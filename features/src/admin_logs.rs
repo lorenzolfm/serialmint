@@ -187,28 +187,19 @@ pub struct DecryptedLog {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListRequest {
-    pub cursor: Option<database::queries::admin_logs::Cursor>,
     pub order: database::queries::admin_logs::Order,
     pub page_size: database::queries::admin_logs::PageSize,
     pub methods: Vec<database::queries::admin_logs::MethodName>,
     pub admin_public_id: Option<database::types::Uuidv7>,
     pub codes: Vec<database::queries::admin_logs::Code>,
-    pub from: Option<time::OffsetDateTime>,
-    pub to: Option<time::OffsetDateTime>,
+    pub time_range: database::queries::admin_logs::TimeRange,
     pub mutations_only: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Page {
-    pub logs: Vec<DecryptedLog>,
-    pub next_after: Option<database::types::AdminLogId>,
-    pub next_before: Option<database::types::AdminLogId>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 #[must_use]
 pub enum ListOutcome {
-    Listed(Page),
+    Listed(database::Page<DecryptedLog>),
     NoSession,
     MustChangePassword,
     Forbidden,
@@ -216,11 +207,9 @@ pub enum ListOutcome {
 
 enum ReadOutcome {
     Listed {
-        rows: Vec<database::queries::admin_logs::LoggedRow>,
+        page: database::Page<database::queries::admin_logs::LoggedRow>,
         public_ids:
             std::collections::BTreeMap<database::types::AdminUserId, database::types::Uuidv7>,
-        next_after: Option<database::types::AdminLogId>,
-        next_before: Option<database::types::AdminLogId>,
     },
     NoSession,
     MustChangePassword,
@@ -231,34 +220,28 @@ fn expand_methods(
     methods: &[database::queries::admin_logs::MethodName],
     mutations_only: bool,
 ) -> Option<Vec<database::queries::admin_logs::StoredMethod>> {
-    if mutations_only {
-        let mut expanded = Vec::new();
-        if methods.is_empty() {
-            for rpc in crate::admin_permissions::Rpc::ALL {
-                if rpc.is_mutation() {
-                    let name = database::queries::admin_logs::MethodName::from(rpc.method());
-                    expanded.extend(name.stored_pair());
-                }
-            }
-        } else {
-            for method in methods {
-                let is_mutation = crate::admin_permissions::Rpc::named(method.as_str())
-                    .is_some_and(crate::admin_permissions::Rpc::is_mutation);
-                if is_mutation {
-                    expanded.extend(method.stored_pair());
-                }
-            }
-        }
-        Some(expanded)
-    } else if methods.is_empty() {
-        None
-    } else {
-        let mut expanded = Vec::with_capacity(methods.len() * 2);
-        for method in methods {
-            expanded.extend(method.stored_pair());
-        }
-        Some(expanded)
+    if methods.is_empty() {
+        return mutations_only.then(|| {
+            crate::admin_permissions::Rpc::ALL
+                .into_iter()
+                .filter(|rpc| rpc.is_mutation())
+                .flat_map(|rpc| {
+                    database::queries::admin_logs::MethodName::from(rpc.method()).stored_pair()
+                })
+                .collect()
+        });
     }
+    let mut expanded = Vec::with_capacity(methods.len() * 2);
+    for method in methods {
+        if mutations_only
+            && !crate::admin_permissions::Rpc::named(method.as_str())
+                .is_some_and(crate::admin_permissions::Rpc::is_mutation)
+        {
+            continue;
+        }
+        expanded.extend(method.stored_pair());
+    }
+    Some(expanded)
 }
 
 pub async fn list(
@@ -268,14 +251,12 @@ pub async fn list(
     request: ListRequest,
 ) -> Result<ListOutcome, ListError> {
     let ListRequest {
-        cursor,
         order,
         page_size,
         methods,
         admin_public_id,
         codes,
-        from,
-        to,
+        time_range,
         mutations_only,
     } = request;
     let stored_methods = expand_methods(&methods, mutations_only);
@@ -296,49 +277,17 @@ pub async fn list(
                     return Ok(ReadOutcome::MustChangePassword);
                 },
             }
-            if stored_methods.as_ref().is_some_and(Vec::is_empty) {
-                return Ok(ReadOutcome::Listed {
-                    rows: Vec::new(),
-                    public_ids: std::collections::BTreeMap::new(),
-                    next_after: None,
-                    next_before: None,
-                });
-            }
-            let admin_user_id = match admin_public_id {
-                None => None,
-                Some(public_id) => {
-                    let Some(target) =
-                        database::queries::admin_users::find_by_public_id(connection, public_id)
-                            .await?
-                    else {
-                        return Ok(ReadOutcome::Listed {
-                            rows: Vec::new(),
-                            public_ids: std::collections::BTreeMap::new(),
-                            next_after: None,
-                            next_before: None,
-                        });
-                    };
-                    Some(target.id)
-                },
-            };
             let query = database::queries::admin_logs::ListQuery {
-                cursor,
                 order,
                 page_size,
                 methods: stored_methods.as_deref(),
-                admin_user_id,
+                admin_public_id,
                 codes: &codes,
-                from,
-                to,
+                time_range,
             };
             let page = database::queries::admin_logs::list(connection, query).await?;
-            let more = page.more_after().map(|row| row.id);
-            let (next_after, next_before) = match order {
-                database::queries::admin_logs::Order::Asc => (more, None),
-                database::queries::admin_logs::Order::Desc => (None, more),
-            };
-            let rows = page.into_rows();
-            let mut admin_user_ids: Vec<database::types::AdminUserId> = rows
+            let mut admin_user_ids: Vec<database::types::AdminUserId> = page
+                .rows()
                 .iter()
                 .filter_map(|row| row.session.map(|session| session.admin_user_id))
                 .collect();
@@ -353,20 +302,17 @@ pub async fn list(
                 }
                 assert_eq!(public_ids.len(), admin_user_ids.len());
             }
-            Ok(ReadOutcome::Listed { rows, public_ids, next_after, next_before })
+            Ok(ReadOutcome::Listed { page, public_ids })
         })
         .await
         .map_err(ListError::Database)?;
-    let (rows, public_ids, next_after, next_before) = match read {
-        ReadOutcome::Listed { rows, public_ids, next_after, next_before } => {
-            (rows, public_ids, next_after, next_before)
-        },
+    let (page, public_ids) = match read {
+        ReadOutcome::Listed { page, public_ids } => (page, public_ids),
         ReadOutcome::NoSession => return Ok(ListOutcome::NoSession),
         ReadOutcome::MustChangePassword => return Ok(ListOutcome::MustChangePassword),
         ReadOutcome::Forbidden => return Ok(ListOutcome::Forbidden),
     };
-    let mut logs = Vec::with_capacity(rows.len());
-    for row in rows {
+    let logs = page.try_map(|row| {
         let body = match row.body {
             Some(sealed) => {
                 cipher.open::<seal::AdminLog, Vec<u8>, _>(&sealed).map_err(ListError::Open)?
@@ -379,7 +325,7 @@ pub async fn list(
             };
             LoggedSession { id: session.id, admin_public_id }
         });
-        logs.push(DecryptedLog {
+        Ok(DecryptedLog {
             id: row.id,
             session,
             method: row.method,
@@ -388,9 +334,9 @@ pub async fn list(
             trace_id: row.trace_id,
             at: row.at,
             code: row.code,
-        });
-    }
-    Ok(ListOutcome::Listed(Page { logs, next_after, next_before }))
+        })
+    })?;
+    Ok(ListOutcome::Listed(logs))
 }
 
 #[cfg(test)]
@@ -400,6 +346,18 @@ mod tests {
     fn method(name: &'static str) -> database::queries::admin_logs::Method {
         database::queries::admin_logs::Method::new(database::queries::admin_logs::SERVICE, name)
             .unwrap()
+    }
+
+    #[test]
+    fn mutation_filter_intersects_the_selected_methods_for_both_services() {
+        let names = ["ListAdmins", "ReconcileStuckMelt", "GetSolvency", "ResolvePendingMelt"]
+            .map(|name| database::queries::admin_logs::MethodName::from(method(name)));
+        let all = crate::admin_logs::expand_methods(&names, false).unwrap();
+        assert_eq!(all.len(), 8);
+        let mutations = crate::admin_logs::expand_methods(&names, true).unwrap();
+        assert_eq!(mutations, [names[1].stored_pair(), names[3].stored_pair()].concat());
+        assert_eq!(crate::admin_logs::expand_methods(&names[..1], true), Some(Vec::new()));
+        assert_eq!(crate::admin_logs::expand_methods(&[], false), None);
     }
 
     async fn open(
@@ -581,14 +539,12 @@ mod tests {
         let unauthed = crate::admin_sessions::Token::generate().unwrap();
         let list_request = |after: Option<database::types::AdminLogId>, page_size| {
             crate::admin_logs::ListRequest {
-                cursor: after.map(database::queries::admin_logs::Cursor::After),
-                order: database::queries::admin_logs::Order::Asc,
+                order: database::queries::admin_logs::Order::Asc { after },
                 page_size: database::queries::admin_logs::PageSize::new(page_size).unwrap(),
                 methods: Vec::new(),
                 admin_public_id: None,
                 codes: Vec::new(),
-                from: None,
-                to: None,
+                time_range: database::queries::admin_logs::TimeRange::default(),
                 mutations_only: false,
             }
         };
@@ -660,31 +616,32 @@ mod tests {
         let crate::admin_logs::ListOutcome::Listed(page_one) = first else {
             panic!("expected Listed, got {first:?}");
         };
-        assert_eq!(page_one.logs.len(), 2);
-        assert!(page_one.next_after.is_some());
-        assert!(page_one.next_before.is_none());
-        assert_eq!(page_one.logs[0].method.to_string(), "/serialmint.admin.v1.AdminService/WhoAmI");
-        assert_eq!(page_one.logs[0].method.name(), "WhoAmI");
-        assert_eq!(page_one.logs[0].trace_id.map(|trace| *trace.as_bytes()), Some([1; 16]));
-        assert_eq!(page_one.logs[0].body, [b'x', 0]);
-        assert_eq!(page_one.logs[0].code, Some(database::queries::admin_logs::Code::Ok));
-        assert!(page_one.logs[0].session.is_some());
+        assert_eq!(page_one.rows().len(), 2);
+        assert!(page_one.more_after().is_some());
+        assert_eq!(
+            page_one.rows()[0].method.to_string(),
+            "/serialmint.admin.v1.AdminService/WhoAmI"
+        );
+        assert_eq!(page_one.rows()[0].method.name(), "WhoAmI");
+        assert_eq!(page_one.rows()[0].trace_id.map(|trace| *trace.as_bytes()), Some([1; 16]));
+        assert_eq!(page_one.rows()[0].body, [b'x', 0]);
+        assert_eq!(page_one.rows()[0].code, Some(database::queries::admin_logs::Code::Ok));
+        assert!(page_one.rows()[0].session.is_some());
 
         let second = crate::admin_logs::list(
             &setup.database,
             &cipher,
             &token,
-            list_request(page_one.next_after, 2),
+            list_request(page_one.more_after().map(|entry| entry.id), 2),
         )
         .await
         .unwrap();
         let crate::admin_logs::ListOutcome::Listed(page_two) = second else {
             panic!("expected Listed");
         };
-        assert_eq!(page_two.logs.len(), 1);
-        assert!(page_two.next_after.is_none());
-        assert!(page_two.next_before.is_none());
-        assert_eq!(page_two.logs[0].body, [b'x', 2]);
+        assert_eq!(page_two.rows().len(), 1);
+        assert!(page_two.more_after().is_none());
+        assert_eq!(page_two.rows()[0].body, [b'x', 2]);
     }
 
     #[tokio::test]
@@ -814,14 +771,12 @@ mod tests {
             &cipher,
             &token,
             crate::admin_logs::ListRequest {
-                cursor: None,
-                order: database::queries::admin_logs::Order::Desc,
+                order: database::queries::admin_logs::Order::Desc { before: None },
                 page_size: database::queries::admin_logs::PageSize::new(2).unwrap(),
                 methods: Vec::new(),
                 admin_public_id: None,
                 codes: Vec::new(),
-                from: None,
-                to: None,
+                time_range: database::queries::admin_logs::TimeRange::default(),
                 mutations_only: false,
             },
         )
@@ -830,26 +785,25 @@ mod tests {
         let crate::admin_logs::ListOutcome::Listed(desc_one) = desc_one else {
             panic!("expected Listed");
         };
-        assert_eq!(desc_one.logs.len(), 2);
-        assert!(desc_one.next_after.is_none());
-        assert!(desc_one.next_before.is_some());
-        assert!(*desc_one.logs[0].id > *desc_one.logs[1].id);
-        assert_eq!(desc_one.logs[0].method.name(), "SignIn");
-        assert_eq!(desc_one.logs[1].method.name(), "SetCronEnabled");
+        assert_eq!(desc_one.rows().len(), 2);
+        assert!(desc_one.more_after().is_some());
+        assert!(*desc_one.rows()[0].id > *desc_one.rows()[1].id);
+        assert_eq!(desc_one.rows()[0].method.name(), "SignIn");
+        assert_eq!(desc_one.rows()[1].method.name(), "SetCronEnabled");
 
         let desc_two = crate::admin_logs::list(
             &setup.database,
             &cipher,
             &token,
             crate::admin_logs::ListRequest {
-                cursor: desc_one.next_before.map(database::queries::admin_logs::Cursor::Before),
-                order: database::queries::admin_logs::Order::Desc,
+                order: database::queries::admin_logs::Order::Desc {
+                    before: desc_one.more_after().map(|entry| entry.id),
+                },
                 page_size: database::queries::admin_logs::PageSize::new(2).unwrap(),
                 methods: Vec::new(),
                 admin_public_id: None,
                 codes: Vec::new(),
-                from: None,
-                to: None,
+                time_range: database::queries::admin_logs::TimeRange::default(),
                 mutations_only: false,
             },
         )
@@ -858,26 +812,24 @@ mod tests {
         let crate::admin_logs::ListOutcome::Listed(desc_two) = desc_two else {
             panic!("expected Listed");
         };
-        assert_eq!(desc_two.logs.len(), 2);
-        assert!(desc_two.next_before.is_none());
-        assert_eq!(desc_two.logs[0].method.name(), "SetCronEnabled");
-        assert_eq!(desc_two.logs[1].method.name(), "WhoAmI");
+        assert_eq!(desc_two.rows().len(), 2);
+        assert!(desc_two.more_after().is_none());
+        assert_eq!(desc_two.rows()[0].method.name(), "SetCronEnabled");
+        assert_eq!(desc_two.rows()[1].method.name(), "WhoAmI");
 
         let by_method = crate::admin_logs::list(
             &setup.database,
             &cipher,
             &token,
             crate::admin_logs::ListRequest {
-                cursor: None,
-                order: database::queries::admin_logs::Order::Desc,
+                order: database::queries::admin_logs::Order::Desc { before: None },
                 page_size: database::queries::admin_logs::PageSize::DEFAULT,
                 methods: vec![
                     database::queries::admin_logs::MethodName::parse("SetCronEnabled").unwrap(),
                 ],
                 admin_public_id: None,
                 codes: Vec::new(),
-                from: None,
-                to: None,
+                time_range: database::queries::admin_logs::TimeRange::default(),
                 mutations_only: false,
             },
         )
@@ -886,13 +838,13 @@ mod tests {
         let crate::admin_logs::ListOutcome::Listed(by_method) = by_method else {
             panic!("expected Listed");
         };
-        assert_eq!(by_method.logs.len(), 2);
+        assert_eq!(by_method.rows().len(), 2);
         assert_eq!(
-            by_method.logs[0].method.to_string(),
+            by_method.rows()[0].method.to_string(),
             "/cashu_mint.admin.v1.AdminService/SetCronEnabled",
         );
         assert_eq!(
-            by_method.logs[1].method.to_string(),
+            by_method.rows()[1].method.to_string(),
             "/serialmint.admin.v1.AdminService/SetCronEnabled",
         );
 
@@ -901,14 +853,13 @@ mod tests {
             &cipher,
             &token,
             crate::admin_logs::ListRequest {
-                cursor: None,
-                order: database::queries::admin_logs::Order::Desc,
+                order: database::queries::admin_logs::Order::Desc { before: None },
                 page_size: database::queries::admin_logs::PageSize::DEFAULT,
                 methods: Vec::new(),
                 admin_public_id: Some(admin_public_id),
                 codes: vec![database::queries::admin_logs::Code::PermissionDenied],
-                from: Some(t2),
-                to: Some(t3),
+                time_range: database::queries::admin_logs::TimeRange::new(Some(t2), Some(t3))
+                    .unwrap(),
                 mutations_only: true,
             },
         )
@@ -917,10 +868,10 @@ mod tests {
         let crate::admin_logs::ListOutcome::Listed(by_code) = by_code else {
             panic!("expected Listed");
         };
-        assert_eq!(by_code.logs.len(), 1);
-        assert_eq!(by_code.logs[0].body, b"m1");
+        assert_eq!(by_code.rows().len(), 1);
+        assert_eq!(by_code.rows()[0].body, b"m1");
         assert_eq!(
-            by_code.logs[0].code,
+            by_code.rows()[0].code,
             Some(database::queries::admin_logs::Code::PermissionDenied)
         );
 
@@ -929,14 +880,12 @@ mod tests {
             &cipher,
             &token,
             crate::admin_logs::ListRequest {
-                cursor: None,
-                order: database::queries::admin_logs::Order::Desc,
+                order: database::queries::admin_logs::Order::Desc { before: None },
                 page_size: database::queries::admin_logs::PageSize::DEFAULT,
                 methods: Vec::new(),
                 admin_public_id: None,
                 codes: Vec::new(),
-                from: None,
-                to: None,
+                time_range: database::queries::admin_logs::TimeRange::default(),
                 mutations_only: true,
             },
         )
@@ -945,22 +894,20 @@ mod tests {
         let crate::admin_logs::ListOutcome::Listed(mutations) = mutations else {
             panic!("expected Listed");
         };
-        assert_eq!(mutations.logs.len(), 3);
-        assert!(mutations.logs.iter().all(|row| row.method.name() != "WhoAmI"));
+        assert_eq!(mutations.rows().len(), 3);
+        assert!(mutations.rows().iter().all(|row| row.method.name() != "WhoAmI"));
 
         let read_plus_mutations = crate::admin_logs::list(
             &setup.database,
             &cipher,
             &token,
             crate::admin_logs::ListRequest {
-                cursor: None,
-                order: database::queries::admin_logs::Order::Desc,
+                order: database::queries::admin_logs::Order::Desc { before: None },
                 page_size: database::queries::admin_logs::PageSize::DEFAULT,
                 methods: vec![database::queries::admin_logs::MethodName::parse("WhoAmI").unwrap()],
                 admin_public_id: None,
                 codes: Vec::new(),
-                from: None,
-                to: None,
+                time_range: database::queries::admin_logs::TimeRange::default(),
                 mutations_only: true,
             },
         )
@@ -970,7 +917,7 @@ mod tests {
         else {
             panic!("expected Listed");
         };
-        assert_eq!(read_plus_mutations.logs, Vec::new());
+        assert_eq!(read_plus_mutations.rows(), &[]);
 
         let unknown_admin = database::types::Uuidv7::try_from(
             uuid::Uuid::try_parse("01900000-0000-7000-8000-000000000099").unwrap(),
@@ -981,14 +928,12 @@ mod tests {
             &cipher,
             &token,
             crate::admin_logs::ListRequest {
-                cursor: None,
-                order: database::queries::admin_logs::Order::Desc,
+                order: database::queries::admin_logs::Order::Desc { before: None },
                 page_size: database::queries::admin_logs::PageSize::DEFAULT,
                 methods: Vec::new(),
                 admin_public_id: Some(unknown_admin),
                 codes: Vec::new(),
-                from: None,
-                to: None,
+                time_range: database::queries::admin_logs::TimeRange::default(),
                 mutations_only: false,
             },
         )
@@ -997,8 +942,7 @@ mod tests {
         let crate::admin_logs::ListOutcome::Listed(unknown) = unknown else {
             panic!("expected Listed");
         };
-        assert_eq!(unknown.logs, Vec::new());
-        assert!(unknown.next_after.is_none());
-        assert!(unknown.next_before.is_none());
+        assert_eq!(unknown.rows(), &[]);
+        assert!(unknown.more_after().is_none());
     }
 }

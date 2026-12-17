@@ -34,6 +34,36 @@ impl diesel::query_source::TableNotEqual<crate::schema::admin_log_answers::table
 {
 }
 
+impl diesel::query_source::TableNotEqual<crate::schema::admin_sessions::table>
+    for crate::schema::admin_users::table
+{
+}
+
+impl diesel::query_source::TableNotEqual<crate::schema::admin_users::table>
+    for crate::schema::admin_sessions::table
+{
+}
+
+impl diesel::query_source::TableNotEqual<crate::schema::admin_logs::table>
+    for crate::schema::admin_users::table
+{
+}
+
+impl diesel::query_source::TableNotEqual<crate::schema::admin_users::table>
+    for crate::schema::admin_logs::table
+{
+}
+
+impl diesel::query_source::TableNotEqual<crate::schema::admin_log_answers::table>
+    for crate::schema::admin_users::table
+{
+}
+
+impl diesel::query_source::TableNotEqual<crate::schema::admin_users::table>
+    for crate::schema::admin_log_answers::table
+{
+}
+
 pub type BodyClass = seal::AdminLog;
 
 pub const PAGE_ROWS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(100).unwrap();
@@ -571,73 +601,96 @@ struct SessionRow {
     admin_user_id: crate::types::AdminUserId,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Order {
-    #[default]
-    Asc,
-    Desc,
+    Asc { after: Option<crate::types::AdminLogId> },
+    Desc { before: Option<crate::types::AdminLogId> },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Cursor {
-    After(crate::types::AdminLogId),
-    Before(crate::types::AdminLogId),
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TimeRange {
+    from: Option<time::OffsetDateTime>,
+    to: Option<time::OffsetDateTime>,
+}
+
+impl TimeRange {
+    #[must_use]
+    pub fn new(
+        from: Option<time::OffsetDateTime>,
+        to: Option<time::OffsetDateTime>,
+    ) -> Option<Self> {
+        if let (Some(start), Some(end)) = (from, to)
+            && start > end
+        {
+            return None;
+        }
+        Some(Self { from, to })
+    }
+}
+
+fn microsecond_floor(at: time::OffsetDateTime) -> time::OffsetDateTime {
+    let remainder = at.nanosecond() % 1_000;
+    at - time::Duration::nanoseconds(i64::from(remainder))
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct ListQuery<'a> {
-    pub cursor: Option<Cursor>,
     pub order: Order,
     pub page_size: PageSize,
     pub methods: Option<&'a [StoredMethod]>,
-    pub admin_user_id: Option<crate::types::AdminUserId>,
+    pub admin_public_id: Option<crate::types::Uuidv7>,
     pub codes: &'a [Code],
-    pub from: Option<time::OffsetDateTime>,
-    pub to: Option<time::OffsetDateTime>,
+    pub time_range: TimeRange,
 }
 
 pub async fn list(
     connection: &mut crate::ReadConnection<'_>,
     list_query: ListQuery<'_>,
 ) -> Result<crate::Page<LoggedRow>, crate::Error> {
-    let ListQuery { cursor, order, page_size, methods, admin_user_id, codes, from, to } =
-        list_query;
+    let ListQuery { order, page_size, methods, admin_public_id, codes, time_range } = list_query;
     let mut query = crate::schema::admin_logs::table
         .left_join(crate::schema::admin_log_answers::table)
         .select(LogRow::as_select())
         .into_boxed();
-    query = match order {
-        Order::Asc => query.order(crate::schema::admin_logs::id.asc()),
-        Order::Desc => query.order(crate::schema::admin_logs::id.desc()),
-    };
-    match cursor {
-        Some(Cursor::After(after)) => {
-            assert_eq!(order, Order::Asc);
-            query = query.filter(crate::schema::admin_logs::id.gt(after));
+    match order {
+        Order::Asc { after } => {
+            query = query.order(crate::schema::admin_logs::id.asc());
+            if let Some(id) = after {
+                query = query.filter(crate::schema::admin_logs::id.gt(id));
+            }
         },
-        Some(Cursor::Before(before)) => {
-            assert_eq!(order, Order::Desc);
-            query = query.filter(crate::schema::admin_logs::id.lt(before));
+        Order::Desc { before } => {
+            query = query.order(crate::schema::admin_logs::id.desc());
+            if let Some(id) = before {
+                query = query.filter(crate::schema::admin_logs::id.lt(id));
+            }
         },
-        None => {},
     }
     if let Some(methods) = methods {
         query = query.filter(crate::schema::admin_logs::method.eq_any(methods));
     }
-    if let Some(admin_user_id) = admin_user_id {
+    if let Some(public_id) = admin_public_id {
+        let users = crate::schema::admin_users::table
+            .filter(crate::schema::admin_users::public_id.eq(public_id))
+            .select(crate::schema::admin_users::id);
         let sessions = crate::schema::admin_sessions::table
-            .filter(crate::schema::admin_sessions::admin_user_id.eq(admin_user_id))
+            .filter(crate::schema::admin_sessions::admin_user_id.eq_any(users))
             .select(crate::schema::admin_sessions::id.nullable());
         query = query.filter(crate::schema::admin_logs::admin_session_id.eq_any(sessions));
     }
     if !codes.is_empty() {
         query = query.filter(crate::schema::admin_log_answers::code.eq_any(codes));
     }
-    if let Some(from) = from {
-        query = query.filter(crate::schema::admin_logs::at.ge(from));
+    if let Some(from) = time_range.from {
+        let floor = microsecond_floor(from);
+        query = if from == floor {
+            query.filter(crate::schema::admin_logs::at.ge(from))
+        } else {
+            query.filter(crate::schema::admin_logs::at.gt(floor))
+        };
     }
-    if let Some(to) = to {
-        query = query.filter(crate::schema::admin_logs::at.le(to));
+    if let Some(to) = time_range.to {
+        query = query.filter(crate::schema::admin_logs::at.le(microsecond_floor(to)));
     }
     let page: crate::Page<LogRow> = query.load_page(connection, page_size.get()).await?;
     assert!(page.rows().len() <= usize::from(page_size.get().get()));
@@ -678,30 +731,20 @@ pub async fn list(
             code: log.answer.map(|answer| answer.code),
         }
     });
-    match order {
-        Order::Asc => {
-            for pair in page.rows().windows(2) {
-                assert!(*pair[0].id < *pair[1].id, "{} {}", *pair[0].id, *pair[1].id);
+    let mut previous = match order {
+        Order::Asc { after } => after,
+        Order::Desc { before } => before,
+    };
+    for row in page.rows() {
+        if let Some(id) = previous {
+            match order {
+                Order::Asc { .. } => assert!(*row.id > *id),
+                Order::Desc { .. } => assert!(*row.id < *id),
             }
-        },
-        Order::Desc => {
-            for pair in page.rows().windows(2) {
-                assert!(*pair[0].id > *pair[1].id, "{} {}", *pair[0].id, *pair[1].id);
-            }
-        },
-    }
-    match cursor {
-        Some(Cursor::After(after)) => {
-            for row in page.rows() {
-                assert!(*row.id > *after, "{} after {}", *row.id, *after);
-            }
-        },
-        Some(Cursor::Before(before)) => {
-            for row in page.rows() {
-                assert!(*row.id < *before, "{} before {}", *row.id, *before);
-            }
-        },
-        None => {},
+        }
+        assert!(time_range.from.is_none_or(|from| row.at >= from));
+        assert!(time_range.to.is_none_or(|to| row.at <= to));
+        previous = Some(row.id);
     }
     Ok(page)
 }

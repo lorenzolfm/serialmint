@@ -209,14 +209,12 @@ async fn list_filters_by_response_code_only_when_codes_are_provided() {
             database::queries::admin_logs::list(
                 connection,
                 database::queries::admin_logs::ListQuery {
-                    cursor: None,
-                    order: database::queries::admin_logs::Order::Asc,
+                    order: database::queries::admin_logs::Order::Asc { after: None },
                     page_size: database::queries::admin_logs::PageSize::DEFAULT,
                     methods: None,
-                    admin_user_id: None,
+                    admin_public_id: None,
                     codes: &[],
-                    from: None,
-                    to: None,
+                    time_range: database::queries::admin_logs::TimeRange::default(),
                 },
             )
             .await
@@ -231,14 +229,12 @@ async fn list_filters_by_response_code_only_when_codes_are_provided() {
             database::queries::admin_logs::list(
                 connection,
                 database::queries::admin_logs::ListQuery {
-                    cursor: None,
-                    order: database::queries::admin_logs::Order::Asc,
+                    order: database::queries::admin_logs::Order::Asc { after: None },
                     page_size: database::queries::admin_logs::PageSize::DEFAULT,
                     methods: None,
-                    admin_user_id: None,
+                    admin_public_id: None,
                     codes: &[database::queries::admin_logs::Code::Unauthenticated],
-                    from: None,
-                    to: None,
+                    time_range: database::queries::admin_logs::TimeRange::default(),
                 },
             )
             .await
@@ -246,6 +242,58 @@ async fn list_filters_by_response_code_only_when_codes_are_provided() {
         .await
         .unwrap();
     assert_eq!(only_unauth.rows().iter().map(|row| row.id).collect::<Vec<_>>(), vec![first]);
+}
+
+#[tokio::test]
+async fn list_respects_inclusive_bounds_between_stored_microseconds() {
+    let setup = setup().await.unwrap();
+    setup
+        .client()
+        .await
+        .unwrap()
+        .batch_execute(
+            "INSERT INTO admin_logs (method, at) VALUES
+         ('/serialmint.admin.v1.AdminService/SignIn', '1999-12-31 23:59:59.999999+00'),
+         ('/serialmint.admin.v1.AdminService/SignIn', '2000-01-01 00:00:00+00'),
+         ('/serialmint.admin.v1.AdminService/SignIn', '2000-01-01 00:00:00.000001+00')",
+        )
+        .await
+        .unwrap();
+    let middle = time::OffsetDateTime::from_unix_timestamp(946_684_800).unwrap();
+    let nanos = time::Duration::nanoseconds;
+    for (start, end, expected) in [
+        (0, 0, vec![middle]),
+        (-999, 999, vec![middle]),
+        (1, 999, vec![]),
+        (1, 1000, vec![middle + nanos(1000)]),
+        (-1000, -1, vec![middle - nanos(1000)]),
+    ] {
+        let time_range = database::queries::admin_logs::TimeRange::new(
+            Some(middle + nanos(start)),
+            Some(middle + nanos(end)),
+        )
+        .unwrap();
+        let page = setup
+            .database
+            .read(async move |connection| {
+                database::queries::admin_logs::list(
+                    connection,
+                    database::queries::admin_logs::ListQuery {
+                        order: database::queries::admin_logs::Order::Asc { after: None },
+                        page_size: database::queries::admin_logs::PageSize::DEFAULT,
+                        methods: None,
+                        admin_public_id: None,
+                        codes: &[],
+                        time_range,
+                    },
+                )
+                .await
+            })
+            .await
+            .unwrap();
+        assert_eq!(page.rows().iter().map(|row| row.at).collect::<Vec<_>>(), expected);
+        assert!(page.more_after().is_none());
+    }
 }
 
 #[test]

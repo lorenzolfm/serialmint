@@ -146,6 +146,8 @@ impl Rpc {
             | Self::ListPendingMelts
             | Self::ListDeadMessages
             | Self::ListKeysets
+            | Self::ListAdmins
+            | Self::GetSolvency
             | Self::ListAdminLogs => false,
             Self::SignIn
             | Self::SignOut
@@ -163,6 +165,8 @@ impl Rpc {
             | Self::RevokePermission
             | Self::SetCronEnabled
             | Self::RotateKeyset
+            | Self::ReconcileStuckMelt
+            | Self::ResolvePendingMelt
             | Self::ReviveMessage => true,
         }
     }

@@ -22,13 +22,11 @@ static TEMP_FILE_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 
 #[derive(Debug, PartialEq)]
 pub(crate) struct LogsList {
-    pub(crate) after: Option<database::types::AdminLogId>,
-    pub(crate) before: Option<database::types::AdminLogId>,
     pub(crate) order: database::queries::admin_logs::Order,
     pub(crate) page_size: Option<database::queries::admin_logs::PageSize>,
-    pub(crate) methods: Vec<String>,
-    pub(crate) admin: Option<String>,
-    pub(crate) codes: Vec<i32>,
+    pub(crate) methods: Vec<database::queries::admin_logs::MethodName>,
+    pub(crate) admin: Option<database::types::Uuidv7>,
+    pub(crate) codes: Vec<database::queries::admin_logs::Code>,
     pub(crate) since: Option<prost_types::Timestamp>,
     pub(crate) until: Option<prost_types::Timestamp>,
     pub(crate) mutations_only: bool,
@@ -436,7 +434,7 @@ fn parse_logs(tail: &[String]) -> Result<Action, String> {
                 };
                 let parsed = database::queries::admin_logs::MethodName::parse(value)
                     .map_err(|error| format!("--method {value}: {error}"))?;
-                methods.push(parsed.as_str().to_owned());
+                methods.push(parsed);
                 index += 2;
             },
             "--admin" => {
@@ -450,7 +448,7 @@ fn parse_logs(tail: &[String]) -> Result<Action, String> {
                     .map_err(|_| format!("--admin {value}: is not a uuid"))?;
                 let parsed = database::types::Uuidv7::try_from(uuid)
                     .map_err(|error| format!("--admin {value}: {error}"))?;
-                admin = Some(parsed.to_string());
+                admin = Some(parsed);
                 index += 2;
             },
             "--code" => {
@@ -467,7 +465,7 @@ fn parse_logs(tail: &[String]) -> Result<Action, String> {
                 let Some(value) = args.get(index + 1) else {
                     return Err("--since requires a UTC timestamp or unix seconds".to_owned());
                 };
-                since = Some(parse_timestamp("--since", value)?);
+                since = Some(parse_log_timestamp("--since", value)?);
                 index += 2;
             },
             "--until" => {
@@ -477,7 +475,7 @@ fn parse_logs(tail: &[String]) -> Result<Action, String> {
                 let Some(value) = args.get(index + 1) else {
                     return Err("--until requires a UTC timestamp or unix seconds".to_owned());
                 };
-                until = Some(parse_timestamp("--until", value)?);
+                until = Some(parse_log_timestamp("--until", value)?);
                 index += 2;
             },
             "--mutations-only" => {
@@ -495,26 +493,29 @@ fn parse_logs(tail: &[String]) -> Result<Action, String> {
     if after.is_some() && before.is_some() {
         return Err("--after and --before cannot be used together".to_owned());
     }
-    let resolved_order = match order {
-        Some(explicit) => explicit,
-        None if after.is_some() => database::queries::admin_logs::Order::Asc,
-        None => database::queries::admin_logs::Order::Desc,
+    let order = match order {
+        Some(crate::proto::admin::admin_log_order::Direction::Asc(())) => {
+            if before.is_some() {
+                return Err("--before requires --order desc".to_owned());
+            }
+            database::queries::admin_logs::Order::Asc { after }
+        },
+        Some(crate::proto::admin::admin_log_order::Direction::Desc(())) => {
+            if after.is_some() {
+                return Err("--after cannot be used with --order desc".to_owned());
+            }
+            database::queries::admin_logs::Order::Desc { before }
+        },
+        None if after.is_some() => database::queries::admin_logs::Order::Asc { after },
+        None => database::queries::admin_logs::Order::Desc { before },
     };
-    if after.is_some() && resolved_order != database::queries::admin_logs::Order::Asc {
-        return Err("--after cannot be used with --order desc".to_owned());
-    }
-    if before.is_some() && resolved_order != database::queries::admin_logs::Order::Desc {
-        return Err("--before requires --order desc".to_owned());
-    }
     if let (Some(since_ts), Some(until_ts)) = (since, until)
         && (since_ts.seconds, since_ts.nanos) > (until_ts.seconds, until_ts.nanos)
     {
         return Err("--since must not be after --until".to_owned());
     }
     Ok(Action::LogsList(Box::new(LogsList {
-        after,
-        before,
-        order: resolved_order,
+        order,
         page_size,
         methods,
         admin,
@@ -525,67 +526,79 @@ fn parse_logs(tail: &[String]) -> Result<Action, String> {
     })))
 }
 
-fn parse_order(value: &str) -> Result<database::queries::admin_logs::Order, String> {
+fn parse_log_timestamp(flag: &str, value: &str) -> Result<prost_types::Timestamp, String> {
+    let timestamp = match value.split_once('.') {
+        None => parse_timestamp(flag, value)?,
+        Some((whole, fraction)) => {
+            let digits = fraction.strip_suffix('Z').unwrap_or_default();
+            if !(1..=9).contains(&digits.len()) || !digits.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                return Err(format!("{flag} {value}: expected 1 to 9 fractional digits and Z"));
+            }
+            let mut timestamp = parse_timestamp(flag, &format!("{whole}Z"))?;
+            timestamp.nanos = format!("{digits:0<9}")
+                .parse::<i32>()
+                .map_err(|error| format!("{flag} {value}: {error}"))?;
+            timestamp
+        },
+    };
+    if timestamp.seconds < -62_135_596_800 {
+        return Err(format!("{flag} {value}: must be in year 1 or later"));
+    }
+    Ok(timestamp)
+}
+
+fn parse_order(value: &str) -> Result<crate::proto::admin::admin_log_order::Direction, String> {
     if value.eq_ignore_ascii_case("asc") {
-        Ok(database::queries::admin_logs::Order::Asc)
+        Ok(crate::proto::admin::admin_log_order::Direction::Asc(()))
     } else if value.eq_ignore_ascii_case("desc") {
-        Ok(database::queries::admin_logs::Order::Desc)
+        Ok(crate::proto::admin::admin_log_order::Direction::Desc(()))
     } else {
         Err(format!("--order {value}: expected asc or desc"))
     }
 }
 
-fn parse_grpc_code(value: &str) -> Result<i32, String> {
-    if let Ok(number) = value.parse::<i32>() {
-        if (0..=16).contains(&number) {
-            return Ok(number);
-        }
-        return Err(format!("--code {value}: must be between 0 and 16"));
-    }
-    match value.to_ascii_uppercase().as_str() {
-        "OK" => Ok(0),
-        "CANCELLED" => Ok(1),
-        "UNKNOWN" => Ok(2),
-        "INVALID_ARGUMENT" => Ok(3),
-        "DEADLINE_EXCEEDED" => Ok(4),
-        "NOT_FOUND" => Ok(5),
-        "ALREADY_EXISTS" => Ok(6),
-        "PERMISSION_DENIED" => Ok(7),
-        "RESOURCE_EXHAUSTED" => Ok(8),
-        "FAILED_PRECONDITION" => Ok(9),
-        "ABORTED" => Ok(10),
-        "OUT_OF_RANGE" => Ok(11),
-        "UNIMPLEMENTED" => Ok(12),
-        "INTERNAL" => Ok(13),
-        "UNAVAILABLE" => Ok(14),
-        "DATA_LOSS" => Ok(15),
-        "UNAUTHENTICATED" => Ok(16),
-        _ => Err(format!("--code {value}: unknown gRPC status code")),
-    }
+const GRPC_CODE_NAMES: [&str; 17] = [
+    "OK",
+    "CANCELLED",
+    "UNKNOWN",
+    "INVALID_ARGUMENT",
+    "DEADLINE_EXCEEDED",
+    "NOT_FOUND",
+    "ALREADY_EXISTS",
+    "PERMISSION_DENIED",
+    "RESOURCE_EXHAUSTED",
+    "FAILED_PRECONDITION",
+    "ABORTED",
+    "OUT_OF_RANGE",
+    "UNIMPLEMENTED",
+    "INTERNAL",
+    "UNAVAILABLE",
+    "DATA_LOSS",
+    "UNAUTHENTICATED",
+];
+
+fn parse_grpc_code(value: &str) -> Result<database::queries::admin_logs::Code, String> {
+    let number = match value.parse::<i32>() {
+        Ok(number) => i16::try_from(number).ok(),
+        Err(_) => GRPC_CODE_NAMES
+            .iter()
+            .position(|name| name.eq_ignore_ascii_case(value))
+            .and_then(|index| i16::try_from(index).ok()),
+    };
+    number
+        .and_then(|number| database::queries::admin_logs::Code::try_from(number).ok())
+        .ok_or_else(|| format!("--code {value}: expected a gRPC status name or 0 to 16"))
 }
 
 fn format_grpc_code(code: Option<i32>) -> String {
-    match code {
-        None => "UNANSWERED".to_owned(),
-        Some(0) => "OK".to_owned(),
-        Some(1) => "CANCELLED".to_owned(),
-        Some(2) => "UNKNOWN".to_owned(),
-        Some(3) => "INVALID_ARGUMENT".to_owned(),
-        Some(4) => "DEADLINE_EXCEEDED".to_owned(),
-        Some(5) => "NOT_FOUND".to_owned(),
-        Some(6) => "ALREADY_EXISTS".to_owned(),
-        Some(7) => "PERMISSION_DENIED".to_owned(),
-        Some(8) => "RESOURCE_EXHAUSTED".to_owned(),
-        Some(9) => "FAILED_PRECONDITION".to_owned(),
-        Some(10) => "ABORTED".to_owned(),
-        Some(11) => "OUT_OF_RANGE".to_owned(),
-        Some(12) => "UNIMPLEMENTED".to_owned(),
-        Some(13) => "INTERNAL".to_owned(),
-        Some(14) => "UNAVAILABLE".to_owned(),
-        Some(15) => "DATA_LOSS".to_owned(),
-        Some(16) => "UNAUTHENTICATED".to_owned(),
-        Some(other) => format!("UNKNOWN({other})"),
-    }
+    let Some(code) = code else {
+        return "UNANSWERED".to_owned();
+    };
+    usize::try_from(code)
+        .ok()
+        .and_then(|index| GRPC_CODE_NAMES.get(index))
+        .map_or_else(|| format!("UNKNOWN({code})"), |name| (*name).to_owned())
 }
 
 fn parse_melts(tail: &[String]) -> Result<Action, String> {
@@ -1344,9 +1357,23 @@ fn step_up_kind(proof: Option<&crate::proto::admin::StepUpProof>) -> Option<&'st
     }
 }
 
+const LOG_SUMMARY_BYTES_MAX: usize = 1024;
+
+fn log_value(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        if character.is_ascii_graphic() && !matches!(character, '\\' | ',' | '=') {
+            escaped.push(character);
+        } else {
+            escaped.extend(character.escape_unicode());
+        }
+    }
+    escaped
+}
+
 fn decode_request_body(method: &str, body: &[u8]) -> String {
     let fallback = || format!("body_bytes={}", body.len());
-    if body.is_empty() {
+    if body.is_empty() || body.len() > features::admin_logs::BODY_BYTES_MAX {
         return fallback();
     }
     let Some(name) = database::queries::admin_logs::Method::name_of_stored_path(method) else {
@@ -1359,7 +1386,7 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
                 return fallback();
             };
             if !req.email.is_empty() {
-                parts.push(format!("email={}", req.email));
+                parts.push(format!("email={}", log_value(&req.email)));
             }
             if let Some(factor) = req.second_factor {
                 let kind = match factor {
@@ -1402,7 +1429,7 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
                 return fallback();
             };
             if !req.name.is_empty() {
-                parts.push(format!("name={}", req.name));
+                parts.push(format!("name={}", log_value(&req.name)));
             }
             if let Some(kind) = step_up_kind(req.proof.as_ref()) {
                 parts.push(format!("proof={kind}"));
@@ -1434,10 +1461,10 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
                 return fallback();
             };
             if !req.public_id.is_empty() {
-                parts.push(format!("public_id={}", req.public_id));
+                parts.push(format!("public_id={}", log_value(&req.public_id)));
             }
             if !req.method.is_empty() {
-                parts.push(format!("target_method={}", req.method));
+                parts.push(format!("target_method={}", log_value(&req.method)));
             }
             if let Some(expiry) = req.expiry {
                 match expiry {
@@ -1455,10 +1482,10 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
                 return fallback();
             };
             if !req.public_id.is_empty() {
-                parts.push(format!("public_id={}", req.public_id));
+                parts.push(format!("public_id={}", log_value(&req.public_id)));
             }
             if !req.method.is_empty() {
-                parts.push(format!("target_method={}", req.method));
+                parts.push(format!("target_method={}", log_value(&req.method)));
             }
         },
         "ListPermissions" => {
@@ -1466,7 +1493,7 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
                 return fallback();
             };
             if !req.public_id.is_empty() {
-                parts.push(format!("public_id={}", req.public_id));
+                parts.push(format!("public_id={}", log_value(&req.public_id)));
             }
             if let Some(after) = req.after {
                 parts.push(format!("after={after}"));
@@ -1477,7 +1504,7 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
                 return fallback();
             };
             if !req.key.is_empty() {
-                parts.push(format!("key={}", req.key));
+                parts.push(format!("key={}", log_value(&req.key)));
             }
             if let Some(switch) = req.switch {
                 let state = match switch {
@@ -1505,7 +1532,8 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
                 }
             }
             if !req.expected_active_keyset_id.is_empty() {
-                parts.push(format!("expected_active={}", req.expected_active_keyset_id));
+                parts
+                    .push(format!("expected_active={}", log_value(&req.expected_active_keyset_id)));
             }
         },
         "ListPendingMelts" => {
@@ -1521,7 +1549,7 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
                 return fallback();
             };
             if let Some(address) = req.address {
-                parts.push(format!("address={address}"));
+                parts.push(format!("address={}", log_value(&address)));
             }
             if let Some(after) = req.after {
                 parts.push(format!("after={after}"));
@@ -1556,10 +1584,11 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
                 parts.push(format!("page_size={page_size}"));
             }
             if !req.methods.is_empty() {
-                parts.push(format!("methods={}", req.methods.join(",")));
+                let methods: Vec<_> = req.methods.iter().map(|name| log_value(name)).collect();
+                parts.push(format!("methods={}", methods.join(",")));
             }
             if let Some(admin_id) = req.admin_public_id {
-                parts.push(format!("filter_admin={admin_id}"));
+                parts.push(format!("filter_admin={}", log_value(&admin_id)));
             }
             if !req.response_codes.is_empty() {
                 let names: Vec<String> = req
@@ -1581,7 +1610,8 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
         },
         _ => return fallback(),
     }
-    if parts.is_empty() { fallback() } else { parts.join(" ") }
+    let summary = parts.join(" ");
+    if summary.is_empty() || summary.len() > LOG_SUMMARY_BYTES_MAX { fallback() } else { summary }
 }
 
 async fn run_with_io<R: std::io::BufRead, W: std::io::Write, E: std::io::Write>(
@@ -2021,25 +2051,15 @@ async fn run_with_io<R: std::io::BufRead, W: std::io::Write, E: std::io::Write>(
             .map_err(|error| format!("stdout: {error}"))
         },
         Action::LogsList(logs_list) => {
-            let LogsList {
-                after,
-                before,
-                order,
-                page_size,
-                methods,
-                admin,
-                codes,
-                since,
-                until,
-                mutations_only,
-            } = *logs_list;
+            let LogsList { order, page_size, methods, admin, codes, since, until, mutations_only } =
+                *logs_list;
             let token = read_session_token(session_file)?;
-            let direction = match order {
-                database::queries::admin_logs::Order::Asc => {
-                    crate::proto::admin::admin_log_order::Direction::Asc(())
+            let (direction, after, before) = match order {
+                database::queries::admin_logs::Order::Asc { after } => {
+                    (crate::proto::admin::admin_log_order::Direction::Asc(()), after, None)
                 },
-                database::queries::admin_logs::Order::Desc => {
-                    crate::proto::admin::admin_log_order::Direction::Desc(())
+                database::queries::admin_logs::Order::Desc { before } => {
+                    (crate::proto::admin::admin_log_order::Direction::Desc(()), None, before)
                 },
             };
             let request = authorized(
@@ -2048,9 +2068,12 @@ async fn run_with_io<R: std::io::BufRead, W: std::io::Write, E: std::io::Write>(
                     page_size: page_size.map(|size| u32::from(size.get().get())),
                     before: before.map(|id| *id),
                     order: Some(crate::proto::admin::AdminLogOrder { direction: Some(direction) }),
-                    methods,
-                    admin_public_id: admin,
-                    response_codes: codes,
+                    methods: methods.into_iter().map(|name| name.as_str().to_owned()).collect(),
+                    admin_public_id: admin.map(|id| id.to_string()),
+                    response_codes: codes
+                        .into_iter()
+                        .map(|code| i32::from(i16::from(code)))
+                        .collect(),
                     from: since,
                     to: until,
                     mutations_only: mutations_only.then_some(true),
@@ -2474,9 +2497,9 @@ mod tests {
                 endpoint: Some("127.0.0.1:50052".parse().unwrap()),
                 session_file: Some(std::path::PathBuf::from("/tmp/tok")),
                 action: crate::admin_cli::Action::LogsList(Box::new(crate::admin_cli::LogsList {
-                    after: Some(database::types::AdminLogId::from_positive(42).unwrap()),
-                    before: None,
-                    order: database::queries::admin_logs::Order::Asc,
+                    order: database::queries::admin_logs::Order::Asc {
+                        after: Some(database::types::AdminLogId::from_positive(42).unwrap()),
+                    },
                     page_size: Some(database::queries::admin_logs::PageSize::new(25).unwrap()),
                     methods: Vec::new(),
                     admin: None,
@@ -3839,6 +3862,35 @@ mod tests {
                 },
                 "from",
             ),
+            (
+                crate::proto::admin::ListAdminLogsRequest {
+                    from: Some(prost_types::Timestamp { seconds: 100, nanos: 2 }),
+                    to: Some(prost_types::Timestamp { seconds: 100, nanos: 1 }),
+                    ..Default::default()
+                },
+                "from",
+            ),
+            (
+                crate::proto::admin::ListAdminLogsRequest {
+                    to: Some(prost_types::Timestamp { seconds: -62_135_596_801, nanos: 0 }),
+                    ..Default::default()
+                },
+                "to",
+            ),
+            (
+                crate::proto::admin::ListAdminLogsRequest {
+                    from: Some(prost_types::Timestamp { seconds: 100, nanos: -1 }),
+                    ..Default::default()
+                },
+                "from",
+            ),
+            (
+                crate::proto::admin::ListAdminLogsRequest {
+                    to: Some(prost_types::Timestamp { seconds: 100, nanos: 1_000_000_000 }),
+                    ..Default::default()
+                },
+                "to",
+            ),
         ];
         for (request, expected) in invalid_requests {
             let req = crate::admin_cli::authorized(request, &raw_token).unwrap();
@@ -3849,8 +3901,8 @@ mod tests {
 
         let equal_bounds_req = crate::admin_cli::authorized(
             crate::proto::admin::ListAdminLogsRequest {
-                from: Some(prost_types::Timestamp { seconds: 100, nanos: 0 }),
-                to: Some(prost_types::Timestamp { seconds: 100, nanos: 0 }),
+                from: Some(prost_types::Timestamp { seconds: -62_135_596_800, nanos: 0 }),
+                to: Some(prost_types::Timestamp { seconds: -62_135_596_800, nanos: 0 }),
                 ..Default::default()
             },
             &raw_token,
@@ -3969,9 +4021,7 @@ mod tests {
         assert_eq!(
             default_req.action,
             crate::admin_cli::Action::LogsList(Box::new(crate::admin_cli::LogsList {
-                after: None,
-                before: None,
-                order: database::queries::admin_logs::Order::Desc,
+                order: database::queries::admin_logs::Order::Desc { before: None },
                 page_size: None,
                 methods: Vec::new(),
                 admin: None,
@@ -4013,13 +4063,21 @@ mod tests {
         assert_eq!(
             full.action,
             crate::admin_cli::Action::LogsList(Box::new(crate::admin_cli::LogsList {
-                after: None,
-                before: Some(database::types::AdminLogId::from_positive(99).unwrap()),
-                order: database::queries::admin_logs::Order::Desc,
+                order: database::queries::admin_logs::Order::Desc {
+                    before: Some(database::types::AdminLogId::from_positive(99).unwrap()),
+                },
                 page_size: Some(database::queries::admin_logs::PageSize::new(20).unwrap()),
-                methods: vec!["SetCronEnabled".to_owned(), "RotateKeyset".to_owned()],
-                admin: Some(uid.to_owned()),
-                codes: vec![7, 0],
+                methods: vec![
+                    database::queries::admin_logs::MethodName::parse("SetCronEnabled").unwrap(),
+                    database::queries::admin_logs::MethodName::parse("RotateKeyset").unwrap(),
+                ],
+                admin: Some(
+                    database::types::Uuidv7::try_from(uuid::Uuid::try_parse(uid).unwrap()).unwrap()
+                ),
+                codes: vec![
+                    database::queries::admin_logs::Code::PermissionDenied,
+                    database::queries::admin_logs::Code::Ok,
+                ],
                 since: Some(prost_types::Timestamp { seconds: 1_767_225_600, nanos: 0 }),
                 until: Some(prost_types::Timestamp { seconds: 1_767_312_000, nanos: 0 }),
                 mutations_only: true,
@@ -4039,9 +4097,7 @@ mod tests {
         assert_eq!(
             equal_window.action,
             crate::admin_cli::Action::LogsList(Box::new(crate::admin_cli::LogsList {
-                after: None,
-                before: None,
-                order: database::queries::admin_logs::Order::Desc,
+                order: database::queries::admin_logs::Order::Desc { before: None },
                 page_size: None,
                 methods: Vec::new(),
                 admin: None,
@@ -4070,6 +4126,103 @@ mod tests {
     }
 
     #[test]
+    fn log_time_filters_accept_displayed_timestamps_without_losing_precision() {
+        for nanos in [0, 1, 1000, 123_456_000, 999_999_999] {
+            let at = prost_types::Timestamp { seconds: -1, nanos };
+            let displayed = crate::admin_cli::format_timestamp(Some(&at));
+            assert_eq!(crate::admin_cli::parse_log_timestamp("--since", &displayed), Ok(at));
+        }
+        let earliest = prost_types::Timestamp { seconds: -62_135_596_800, nanos: 0 };
+        assert_eq!(
+            crate::admin_cli::parse_log_timestamp("--until", "0001-01-01T00:00:00Z"),
+            Ok(earliest),
+        );
+        for value in [
+            "-62135596801",
+            "2026-01-01T00:00:00.Z",
+            "2026-01-01T00:00:00.1",
+            "2026-01-01T00:00:00.1234567890Z",
+            "2026-01-01T00:00:00.1aZ",
+            "2026-01-01T00:00:00.+1Z",
+        ] {
+            assert!(crate::admin_cli::parse_log_timestamp("--until", value).is_err());
+        }
+    }
+
+    #[test]
+    fn decoded_audit_values_cannot_add_fields_lines_or_terminal_commands() {
+        use prost::Message as _;
+
+        let sign_in = crate::proto::admin::SignInRequest {
+            email: "ops\r\nid=1 \x1b[2J\u{202e}\\".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(
+            crate::admin_cli::decode_request_body(
+                "/serialmint.admin.v1.AdminService/SignIn",
+                &sign_in.encode_to_vec(),
+            ),
+            r"email=ops\u{d}\u{a}id\u{3d}1\u{20}\u{1b}[2J\u{202e}\u{5c}",
+        );
+        let list = crate::proto::admin::ListAdminLogsRequest {
+            methods: vec!["A,B".into(), "C".into()],
+            admin_public_id: Some("\tcode=OK".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            crate::admin_cli::decode_request_body(
+                "/serialmint.admin.v1.AdminService/ListAdminLogs",
+                &list.encode_to_vec(),
+            ),
+            r"methods=A\u{2c}B,C filter_admin=\u{9}code\u{3d}OK",
+        );
+        let path = "/serialmint.admin.v1.AdminService/SignIn";
+        let limit = crate::admin_cli::LOG_SUMMARY_BYTES_MAX - "email=".len();
+        let mut sign_in =
+            crate::proto::admin::SignInRequest { email: "a".repeat(limit), ..Default::default() };
+        assert_eq!(
+            crate::admin_cli::decode_request_body(path, &sign_in.encode_to_vec()),
+            format!("email={}", sign_in.email),
+        );
+        sign_in.email.push('a');
+        let bytes = sign_in.encode_to_vec();
+        assert_eq!(
+            crate::admin_cli::decode_request_body(path, &bytes),
+            format!("body_bytes={}", bytes.len()),
+        );
+    }
+
+    #[test]
+    fn decode_only_nonempty_bodies_within_the_request_limit() {
+        use prost::Message as _;
+
+        let limit = features::admin_logs::BODY_BYTES_MAX;
+        let mut sign_in = crate::proto::admin::SignInRequest {
+            email: "a".into(),
+            password: "x".repeat(limit - 7),
+            ..Default::default()
+        };
+        let path = "/serialmint.admin.v1.AdminService/SignIn";
+        assert_eq!(sign_in.encoded_len(), limit);
+        assert_eq!(
+            crate::admin_cli::decode_request_body(path, &sign_in.encode_to_vec()),
+            "email=a",
+        );
+        sign_in.password.push('x');
+        assert_eq!(
+            crate::admin_cli::decode_request_body(path, &sign_in.encode_to_vec()),
+            format!("body_bytes={}", limit + 1),
+        );
+        assert_eq!(
+            crate::admin_cli::decode_request_body(
+                "/serialmint.admin.v1.AdminService/ReviveMessage",
+                &[]
+            ),
+            "body_bytes=0",
+        );
+    }
+
+    #[test]
     fn formats_grpc_codes_and_decodes_request_bodies_safely() {
         use prost::Message as _;
 
@@ -4094,10 +4247,11 @@ mod tests {
             (16, "UNAUTHENTICATED"),
         ];
         for (num, name) in all_codes {
-            assert_eq!(crate::admin_cli::parse_grpc_code(name), Ok(num));
-            assert_eq!(crate::admin_cli::parse_grpc_code(&name.to_ascii_lowercase()), Ok(num));
-            assert_eq!(crate::admin_cli::parse_grpc_code(&num.to_string()), Ok(num));
-            assert_eq!(crate::admin_cli::format_grpc_code(Some(num)), name);
+            let code = database::queries::admin_logs::Code::try_from(num).unwrap();
+            assert_eq!(crate::admin_cli::parse_grpc_code(name), Ok(code));
+            assert_eq!(crate::admin_cli::parse_grpc_code(&name.to_ascii_lowercase()), Ok(code));
+            assert_eq!(crate::admin_cli::parse_grpc_code(&num.to_string()), Ok(code));
+            assert_eq!(crate::admin_cli::format_grpc_code(Some(i32::from(num))), name);
         }
         assert_eq!(crate::admin_cli::format_grpc_code(Some(99)), "UNKNOWN(99)");
 
