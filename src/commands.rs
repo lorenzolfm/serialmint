@@ -2,9 +2,10 @@ use std::io::BufRead as _;
 use std::io::Write as _;
 
 const USAGE: &str = "usage: serialmint, to serve, serialmint admin create [--solo], \
-                     serialmint admin deactivate, serialmint admin remove-passkeys, or \
-                     serialmint admin <sign-in|sign-out|change-password|whoami|totp|permissions|\
-                     crons|keysets|logs|melts|messages>";
+                     serialmint admin deactivate, serialmint admin remove-passkeys, \
+                     serialmint admin sync-permissions, or \
+                     serialmint admin <sign-in|sign-out|change-password|whoami|list|totp|\
+                     permissions|crons|keysets|logs|melts|messages>";
 
 const ROOT_HELP: &str = "\
 serialmint - Bolt11 Cashu mint
@@ -15,22 +16,24 @@ Usage:
   serialmint admin [GLOBAL OPTIONS] <SUBCOMMAND> [ARGS]
 
 Local Admin Commands:
-  admin create [--solo]  Create an admin user (reads email from stdin)
-  admin deactivate       Deactivate an admin user (reads email from stdin)
-  admin remove-passkeys  Remove live passkeys for an admin (reads email from stdin)
+  admin create [--solo]   Create an admin user (reads email from stdin)
+  admin deactivate        Deactivate an admin user (reads email from stdin)
+  admin remove-passkeys   Remove live passkeys for an admin (reads email from stdin)
+  admin sync-permissions  Grant all missing permissions to an admin (reads email from stdin)
 
 Remote Admin gRPC Commands:
-  admin sign-in          Sign in and save a session token
-  admin sign-out         End the active session and remove the token file
-  admin change-password  Change the signed-in admin's password
-  admin whoami           Show the signed-in admin's public ID
-  admin totp             Manage TOTP second-factor authentication
-  admin permissions      List, grant, or revoke admin permissions
-  admin crons            List, enable, or disable scheduled crons
-  admin keysets          List or rotate Cashu keysets
-  admin logs             List admin audit logs
-  admin melts            List pending Lightning melts
-  admin messages         List dead outbox messages or revive one
+  admin sign-in           Sign in and save a session token
+  admin sign-out          End the active session and remove the token file
+  admin change-password   Change the signed-in admin's password
+  admin whoami            Show the signed-in admin's public ID and password change status
+  admin list              List admins and their email addresses (requires ListAdmins)
+  admin totp              Manage TOTP second-factor authentication
+  admin permissions       List, grant, or revoke admin permissions
+  admin crons             List, enable, or disable scheduled crons
+  admin keysets           List or rotate Cashu keysets
+  admin logs              List admin audit logs
+  admin melts             List pending Lightning melts
+  admin messages          List dead outbox messages or revive one
 
 Global Admin Options (for remote gRPC commands):
   --endpoint <URI|IP:PORT>  Admin gRPC endpoint (http://, https://, or ip:port)
@@ -50,22 +53,24 @@ Usage:
   serialmint admin <SUBCOMMAND> [ARGS] [GLOBAL OPTIONS]
 
 Local Commands (direct database access):
-  create [--solo]  Create an admin user (DATABASE_URL, BLIND_INDEX_KEY, CIPHER_KEY_*)
-  deactivate       Deactivate an admin user (DATABASE_URL, BLIND_INDEX_KEY)
-  remove-passkeys  Remove live passkeys (DATABASE_URL, BLIND_INDEX_KEY)
+  create [--solo]   Create an admin user (DATABASE_URL, BLIND_INDEX_KEY, CIPHER_KEY_*)
+  deactivate        Deactivate an admin user (DATABASE_URL, BLIND_INDEX_KEY)
+  remove-passkeys   Remove live passkeys (DATABASE_URL, BLIND_INDEX_KEY)
+  sync-permissions  Grant missing permissions (DATABASE_URL, BLIND_INDEX_KEY)
 
 Remote gRPC Commands:
-  sign-in          Sign in with email and password and save a session token
-  sign-out         End the active session and remove the saved token
-  change-password  Change the signed-in admin's password
-  whoami           Print the signed-in admin's public ID
-  totp             Enrol, confirm, or remove TOTP second-factor authentication
-  permissions      List, grant, or revoke admin permissions
-  crons            List, enable, or disable scheduled crons
-  keysets          List or rotate Cashu keysets
-  logs             List admin audit logs
-  melts            List pending Lightning melts
-  messages         List dead outbox messages or revive a message
+  sign-in           Sign in with email and password and save a session token
+  sign-out          End the active session and remove the saved token
+  change-password   Change the signed-in admin's password
+  whoami            Show the signed-in admin's public ID and any required password change
+  list              List admins and their email addresses (requires ListAdmins)
+  totp              Enrol, confirm, or remove TOTP second-factor authentication
+  permissions       List, grant, or revoke admin permissions
+  crons             List, enable, or disable scheduled crons
+  keysets           List or rotate Cashu keysets
+  logs              List admin audit logs
+  melts             List pending Lightning melts
+  messages          List dead outbox messages or revive a message
 
 Global Options (remote gRPC commands; may appear before or after the subcommand):
   --endpoint <URI|IP:PORT>  Target endpoint (http://, https://, or ip:port;
@@ -111,6 +116,22 @@ Remove all live passkeys for an admin user and end active sessions
 
 Usage:
   serialmint admin remove-passkeys
+
+Reads the admin email from the first line of stdin.
+Required environment variables: DATABASE_URL, BLIND_INDEX_KEY.
+
+Options:
+  -h, --help  Print help
+";
+
+const ADMIN_SYNC_PERMISSIONS_HELP: &str = "\
+Grant every missing admin permission to an active admin user
+
+New grants never expire. This restores revoked and expired permissions.
+Existing grants keep their expiry. Run only for an admin who should have full access.
+
+Usage:
+  serialmint admin sync-permissions
 
 Reads the admin email from the first line of stdin.
 Required environment variables: DATABASE_URL, BLIND_INDEX_KEY.
@@ -465,6 +486,25 @@ Options:
   -h, --help                Print help
 ";
 
+const ADMIN_LIST_HELP: &str = "\
+List admin public ids, email addresses, creation times and deactivation status
+
+Usage:
+  serialmint admin list [--after <id>] [--active-only] [GLOBAL OPTIONS]
+
+Requires a signed-in session with a changed password and the ListAdmins permission.
+
+Global Options:
+  --endpoint <URI|IP:PORT>  Admin gRPC endpoint (http://, https://, or ip:port)
+  --session-file <PATH>     Session token file path
+  --ca-cert <PATH>          Custom PEM CA certificate for https:// endpoints
+
+Options:
+  --after <id>              Continue from the previous page's next_after value
+  --active-only             Exclude deactivated admins
+  -h, --help                Print help
+";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HelpTopic {
     Root,
@@ -472,10 +512,12 @@ pub(crate) enum HelpTopic {
     AdminCreate,
     AdminDeactivate,
     AdminRemovePasskeys,
+    AdminSyncPermissions,
     AdminSignIn,
     AdminSignOut,
     AdminChangePassword,
     AdminWhoAmI,
+    AdminList,
     AdminTotp,
     AdminPermissions,
     AdminPermissionsList,
@@ -502,6 +544,7 @@ pub(crate) enum Command {
     AdminCreate { solo: bool },
     AdminDeactivate,
     AdminRemovePasskeys,
+    AdminSyncPermissions,
     AdminClient(Box<crate::admin_cli::Request>),
 }
 
@@ -561,6 +604,14 @@ impl Command {
             {
                 Ok(Self::Help(HelpTopic::AdminRemovePasskeys))
             },
+            [admin, sync] if admin == "admin" && sync == "sync-permissions" => {
+                Ok(Self::AdminSyncPermissions)
+            },
+            [admin, sync, flag]
+                if admin == "admin" && sync == "sync-permissions" && is_help(flag) =>
+            {
+                Ok(Self::Help(HelpTopic::AdminSyncPermissions))
+            },
             [admin, rest @ ..] if admin == "admin" => match crate::admin_cli::parse(rest) {
                 Some(Ok(crate::admin_cli::Parsed::Request(request))) => {
                     Ok(Self::AdminClient(request))
@@ -581,10 +632,12 @@ pub(crate) fn help_text(topic: HelpTopic) -> &'static str {
         HelpTopic::AdminCreate => ADMIN_CREATE_HELP,
         HelpTopic::AdminDeactivate => ADMIN_DEACTIVATE_HELP,
         HelpTopic::AdminRemovePasskeys => ADMIN_REMOVE_PASSKEYS_HELP,
+        HelpTopic::AdminSyncPermissions => ADMIN_SYNC_PERMISSIONS_HELP,
         HelpTopic::AdminSignIn => ADMIN_SIGN_IN_HELP,
         HelpTopic::AdminSignOut => ADMIN_SIGN_OUT_HELP,
         HelpTopic::AdminChangePassword => ADMIN_CHANGE_PASSWORD_HELP,
         HelpTopic::AdminWhoAmI => ADMIN_WHOAMI_HELP,
+        HelpTopic::AdminList => ADMIN_LIST_HELP,
         HelpTopic::AdminTotp => ADMIN_TOTP_HELP,
         HelpTopic::AdminPermissions => ADMIN_PERMISSIONS_HELP,
         HelpTopic::AdminPermissionsList => ADMIN_PERMISSIONS_LIST_HELP,
@@ -736,6 +789,58 @@ async fn remove_passkeys(
         },
         features::admin_passkeys::RemoveAllOutcome::NoPasskey => {
             Err("admin remove-passkeys: the admin of that email has no live passkey".to_owned())
+        },
+    }
+}
+
+pub(crate) async fn admin_sync_permissions(
+    settings: crate::environment::AdminSettings,
+) -> Result<(), String> {
+    let email = read_stdin_email("admin sync-permissions")?;
+    let crate::environment::AdminSettings { database_url, indexes } = settings;
+    with_database(database_url, async |database, sessions, out| {
+        sync_permissions(database, sessions, &indexes, &email, out).await
+    })
+    .await
+}
+
+async fn sync_permissions(
+    database: &database_runtime::Database,
+    sessions: &database_runtime::Sessions,
+    indexes: &blind_index::Indexes,
+    email: &features::admins::Email,
+    out: &mut impl std::io::Write,
+) -> Result<(), String> {
+    check_migrations(sessions).await?;
+    let pool = database.pool();
+    let outcome = database::within(
+        database::Budget::of(1),
+        features::admins::sync_permissions(&pool, indexes, email),
+    )
+    .await;
+    match outcome.map_err(|error| format!("admin sync-permissions: {error}"))? {
+        features::admins::SyncPermissionsOutcome::Synced { public_id, granted } => {
+            let granted = if granted.is_empty() {
+                "nothing".to_owned()
+            } else {
+                granted
+                    .into_iter()
+                    .map(features::admin_permissions::Permission::path)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            writeln!(out, "public id: {}", *public_id)
+                .and_then(|()| writeln!(out, "granted: {granted}"))
+                .and_then(|()| out.flush())
+                .map_err(|error| {
+                    format!("the permissions were synced, and it wasn't shown: {error}")
+                })
+        },
+        features::admins::SyncPermissionsOutcome::NotFound => {
+            Err("admin sync-permissions: no admin has that email".to_owned())
+        },
+        features::admins::SyncPermissionsOutcome::Deactivated => {
+            Err("admin sync-permissions: the admin of that email is deactivated".to_owned())
         },
     }
 }
@@ -1280,6 +1385,10 @@ mod tests {
             parse(&["admin", "remove-passkeys"]),
             Ok(crate::commands::Command::AdminRemovePasskeys)
         );
+        assert_eq!(
+            parse(&["admin", "sync-permissions"]),
+            Ok(crate::commands::Command::AdminSyncPermissions)
+        );
         assert!(matches!(
             parse(&["admin", "whoami"]),
             Ok(crate::commands::Command::AdminClient(_))
@@ -1321,6 +1430,12 @@ mod tests {
                 parse(&["admin", "remove-passkeys", flag]),
                 Ok(crate::commands::Command::Help(crate::commands::HelpTopic::AdminRemovePasskeys))
             );
+            assert_eq!(
+                parse(&["admin", "sync-permissions", flag]),
+                Ok(crate::commands::Command::Help(
+                    crate::commands::HelpTopic::AdminSyncPermissions,
+                ))
+            );
             for (args, expected) in [
                 (&["admin", "sign-in", flag][..], crate::commands::HelpTopic::AdminSignIn),
                 (&["admin", "sign-out", flag], crate::commands::HelpTopic::AdminSignOut),
@@ -1329,6 +1444,8 @@ mod tests {
                     crate::commands::HelpTopic::AdminChangePassword,
                 ),
                 (&["admin", "whoami", flag], crate::commands::HelpTopic::AdminWhoAmI),
+                (&["admin", "list", flag], crate::commands::HelpTopic::AdminList),
+                (&["admin", "list", "--active-only", flag], crate::commands::HelpTopic::AdminList),
                 (&["admin", "totp", flag], crate::commands::HelpTopic::AdminTotp),
                 (&["admin", "totp", "enrol", flag], crate::commands::HelpTopic::AdminTotp),
                 (&["admin", "permissions", flag], crate::commands::HelpTopic::AdminPermissions),
@@ -1385,10 +1502,12 @@ mod tests {
             crate::commands::HelpTopic::AdminCreate,
             crate::commands::HelpTopic::AdminDeactivate,
             crate::commands::HelpTopic::AdminRemovePasskeys,
+            crate::commands::HelpTopic::AdminSyncPermissions,
             crate::commands::HelpTopic::AdminSignIn,
             crate::commands::HelpTopic::AdminSignOut,
             crate::commands::HelpTopic::AdminChangePassword,
             crate::commands::HelpTopic::AdminWhoAmI,
+            crate::commands::HelpTopic::AdminList,
             crate::commands::HelpTopic::AdminTotp,
             crate::commands::HelpTopic::AdminPermissions,
             crate::commands::HelpTopic::AdminPermissionsList,
@@ -1415,10 +1534,12 @@ mod tests {
                 "--endpoint",
                 "--session-file",
                 "--ca-cert",
+                "sync-permissions",
                 "sign-in",
                 "sign-out",
                 "change-password",
                 "whoami",
+                "list",
                 "totp",
                 "permissions",
                 "crons",
@@ -1442,11 +1563,14 @@ mod tests {
             &["serve"][..],
             &["admin"],
             &["other", "whoami"],
+            &["other", "list", "--help"],
+            &["admin", "other", "--help"],
             &["admin", "create", "admin@example.com"],
             &["admin", "create", "a@b", "c@d"],
             &["admin", "delete"],
             &["admin", "deactivate", "admin@example.com"],
             &["admin", "remove-passkeys", "admin@example.com"],
+            &["admin", "sync-permissions", "admin@example.com"],
             &["admin", "remove_passkeys"],
             &["Admin", "create"],
             &["admin", "Deactivate"],
@@ -1520,5 +1644,61 @@ mod tests {
             crate::commands::Command::parse(arguments),
             Err(format!("not UTF-8: {}", crate::commands::USAGE))
         );
+    }
+
+    #[tokio::test]
+    async fn sync_permissions_checks_migrations_grants_missing_idempotently_and_handles_states() {
+        let (_test_database, database, sessions, client) = setup().await;
+        create(&database, &sessions, &mut Writes(Vec::new())).await.unwrap();
+        let indexes = blind_index::testing::indexes();
+        let email = features::admins::Email::try_from("admin@example.com".to_owned()).unwrap();
+
+        let latest = "DELETE FROM __diesel_schema_migrations
+                      WHERE version = (SELECT max(version) FROM __diesel_schema_migrations)
+                      RETURNING version";
+        let version: String = client.query_one(latest, &[]).await.unwrap().get(0);
+        let mut out = Vec::new();
+        let pending =
+            crate::commands::sync_permissions(&database, &sessions, &indexes, &email, &mut out)
+                .await
+                .unwrap_err();
+        assert!(pending.contains("the database has migrations to run"), "{pending}");
+        let restore = "INSERT INTO __diesel_schema_migrations (version) VALUES ($1)";
+        client.execute(restore, &[&version]).await.unwrap();
+
+        let missing = features::admins::Email::try_from("other@example.com".to_owned()).unwrap();
+        let not_found =
+            crate::commands::sync_permissions(&database, &sessions, &indexes, &missing, &mut out)
+                .await
+                .unwrap_err();
+        assert_eq!(not_found, "admin sync-permissions: no admin has that email");
+
+        crate::commands::sync_permissions(&database, &sessions, &indexes, &email, &mut out)
+            .await
+            .unwrap();
+        let first_out = String::from_utf8(out).unwrap();
+        assert!(first_out.contains("public id: "), "{first_out}");
+        assert!(first_out.contains("granted: "), "{first_out}");
+        assert!(first_out.contains("ListAdmins"), "{first_out}");
+
+        let mut second_out = Vec::new();
+        crate::commands::sync_permissions(&database, &sessions, &indexes, &email, &mut second_out)
+            .await
+            .unwrap();
+        let second_out = String::from_utf8(second_out).unwrap();
+        assert!(second_out.contains("granted: nothing"), "{second_out}");
+
+        client.execute("UPDATE admin_users SET deactivated_at = now()", &[]).await.unwrap();
+        let mut third_out = Vec::new();
+        let deactivated = crate::commands::sync_permissions(
+            &database,
+            &sessions,
+            &indexes,
+            &email,
+            &mut third_out,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(deactivated, "admin sync-permissions: the admin of that email is deactivated");
     }
 }

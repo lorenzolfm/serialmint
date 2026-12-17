@@ -65,6 +65,11 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             crate::commands::admin_remove_passkeys(settings).await?;
             Ok(std::process::ExitCode::SUCCESS)
         },
+        crate::commands::Command::AdminSyncPermissions => {
+            let settings = crate::environment::AdminSettings::read()?;
+            crate::commands::admin_sync_permissions(settings).await?;
+            Ok(std::process::ExitCode::SUCCESS)
+        },
         crate::commands::Command::AdminClient(request) => {
             crate::admin_cli::run(*request).await?;
             Ok(std::process::ExitCode::SUCCESS)

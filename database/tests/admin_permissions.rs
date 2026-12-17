@@ -442,7 +442,7 @@ async fn a_legacy_cashu_mint_grant_is_live_held_listed_and_revocable() {
             "INSERT INTO admin_user_permissions (admin_user_id, method, granted_at)
              VALUES ($1, $2::text, $3)
              RETURNING id",
-            &[&*first.id, &legacy_grant, &granted_at],
+            &[&*first.id, &legacy_grant, &std::time::SystemTime::from(first.created_at)],
         )
         .await
         .unwrap()
@@ -519,4 +519,97 @@ async fn a_legacy_cashu_mint_grant_is_live_held_listed_and_revocable() {
     };
     assert_eq!(revoked_row.method, LIST);
     assert_eq!(revoked_row.revocation.map(|revocation| revocation.by), Some(first.id));
+}
+
+#[tokio::test]
+async fn grant_missing_inserts_only_unheld_methods_idempotently() {
+    let setup = setup().await.unwrap();
+    let (first, _) = root(&setup, "first@example.com").await.unwrap();
+    let missing = setup
+        .database
+        .write(async move |connection| {
+            let admin = database::queries::admin_users::find_active(connection, first.id).await?;
+            database::queries::admin_user_permissions::grant_missing(connection, &admin).await
+        })
+        .await
+        .unwrap();
+    let expected: Vec<_> = database::queries::admin_user_permissions::PermissionMethod::ALL
+        .into_iter()
+        .filter(|method| *method != GRANT)
+        .collect();
+    assert_eq!(missing, expected);
+    let page = setup
+        .database
+        .read(async move |connection| {
+            database::queries::admin_user_permissions::list_granted_to(connection, first.id, None)
+                .await
+        })
+        .await
+        .unwrap();
+    let (bootstrap, recovered) = page.rows().split_first().unwrap();
+    assert_eq!(bootstrap.granter, database::queries::admin_user_permissions::Granter::AtCreation);
+    assert_eq!(recovered.len(), expected.len());
+    for grant in recovered {
+        assert_eq!(grant.granter, database::queries::admin_user_permissions::Granter::Host);
+        assert_eq!(grant.granted_at, setup.now());
+        assert_eq!(live(&setup, first.id, grant.method).await.unwrap(), Some(grant.id));
+    }
+
+    let rerun = setup
+        .database
+        .write(async move |connection| {
+            let admin = database::queries::admin_users::find_active(connection, first.id).await?;
+            database::queries::admin_user_permissions::grant_missing(connection, &admin).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(rerun, Vec::new());
+}
+
+#[tokio::test]
+async fn a_self_revoke_cannot_update_the_grant_even_through_the_query() {
+    let setup = setup().await.unwrap();
+    let (first, _) = granting(&setup).await.unwrap();
+    let permission = live(&setup, first.id, REVOKE).await.unwrap().unwrap();
+
+    let refused = revoke(&setup, permission, first.id).await.unwrap_err();
+
+    assert!(matches!(refused, database::Error::RowCount { .. }), "{refused:?}");
+    assert_eq!(live(&setup, first.id, REVOKE).await.unwrap(), Some(permission));
+}
+
+#[tokio::test]
+async fn recovery_keeps_held_grants_and_replaces_revoked_and_expired_grants() {
+    let setup = setup().await.unwrap();
+    let (first, other) = granting(&setup).await.unwrap();
+    let expires = setup.now() + time::Duration::seconds(1);
+    let expiring = grant(&setup, other.id, LIST, first.id, Some(expires)).await.unwrap();
+    let original = live(&setup, other.id, GRANT).await.unwrap().unwrap();
+    let recover = async || {
+        setup
+            .database
+            .write(async move |connection| {
+                let admin =
+                    database::queries::admin_users::find_active(connection, other.id).await?;
+                database::queries::admin_user_permissions::grant_missing(connection, &admin).await
+            })
+            .await
+            .unwrap()
+    };
+
+    setup.pass(-time::Duration::microseconds(1));
+    let added = recover().await;
+    assert!(!added.contains(&GRANT));
+    assert!(!added.contains(&LIST));
+    assert_eq!(granted(&setup, other.id, LIST).await.unwrap(), Some(expiring));
+    setup.pass(time::Duration::microseconds(1));
+    revoke(&setup, original, first.id).await.unwrap();
+    assert_eq!(recover().await, [GRANT]);
+    assert_eq!(live(&setup, other.id, LIST).await.unwrap(), Some(expiring));
+
+    setup.pass(time::Duration::seconds(1));
+    assert_eq!(recover().await, [LIST]);
+    let replacement = live(&setup, other.id, LIST).await.unwrap().unwrap();
+    assert_ne!(replacement, expiring);
+    assert_eq!(recover().await, Vec::new());
 }
