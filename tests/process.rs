@@ -743,6 +743,34 @@ async fn single_node_starts_with_forty_usable_connections_and_rejects_fewer() {
     assert!(ended.stdout.contains("the database allows 38 connections"), "{}", ended.stdout);
 }
 
+#[tokio::test]
+async fn binds_lnd_identity_pubkey_and_refuses_mismatched_node_before_subscribing() {
+    let test_database = database::testing::test_database().await;
+    let first_pubkey = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+    let other_pubkey = "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
+
+    let first_lnd = lnd::MockLnd::start_with_pubkey(LND_MACAROON.1, first_pubkey).await;
+    let first_env =
+        [("LND_ENDPOINT", first_lnd.endpoint()), ("LND_TLS_CERT", first_lnd.tls_cert_base64())];
+    let first_boot = booted::Booted::start("lnd_bind_first", test_database.url(), &first_env).await;
+    first_boot.terminate().await.well();
+
+    let second_boot =
+        booted::Booted::start("lnd_bind_second", test_database.url(), &first_env).await;
+    second_boot.terminate().await.well();
+
+    let other_lnd = lnd::MockLnd::start_with_pubkey(LND_MACAROON.1, other_pubkey).await;
+    let other_env =
+        [("LND_ENDPOINT", other_lnd.endpoint()), ("LND_TLS_CERT", other_lnd.tls_cert_base64())];
+    let refused =
+        booted::Booted::refused("lnd_bind_mismatch", test_database.url(), &other_env).await;
+    assert_eq!(refused.stderr, "");
+    assert!(refused.stdout.contains(first_pubkey), "{}", refused.stdout);
+    assert!(refused.stdout.contains(other_pubkey), "{}", refused.stdout);
+    assert!(refused.stdout.contains("docs/runbooks/disaster-recovery.md"), "{}", refused.stdout);
+    assert_eq!(other_lnd.subscribe_calls(), 0);
+}
+
 fn line_of<'text>(text: &'text str, part: &str) -> &'text str {
     let lines: Vec<_> = text.lines().filter(|line| line.contains(part)).collect();
     assert_eq!(lines.len(), 1, "{part}: {text}");

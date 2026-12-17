@@ -213,6 +213,13 @@ All operator info variables are optional. When set, they must be non-empty.
 Per-signal header variables (`OTEL_EXPORTER_OTLP_{TRACES,LOGS,METRICS}_HEADERS`) are rejected;
 use `OTEL_EXPORTER_OTLP_HEADERS` instead.
 
+## Operations & Disaster Recovery
+
+See [docs/runbooks/disaster-recovery.md](docs/runbooks/disaster-recovery.md) for secret backup and
+custody (`MINT_SEED`, `CIPHER_KEY_*`, `BLIND_INDEX_KEY`, and `key_checks_fixed`), coordinated
+PostgreSQL and LND backup/restore ordering, intentional LND node migration and cursor reset, and
+admin lockout recovery.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).

@@ -244,6 +244,42 @@ async fn mint_quote_lifecycle_and_lightning_cursor_advance_monotonically() {
         .await
         .unwrap();
     assert_eq!(stored_sync, Some(later));
+
+    let first_pubkey = cashu::Point::from_hex(
+        "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+    )
+    .unwrap();
+    let other_pubkey = cashu::Point::from_hex(
+        "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+    )
+    .unwrap();
+
+    let first_bind = database
+        .write(async move |connection| {
+            database::queries::lightning_cursor::bind_node(connection, first_pubkey).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(first_bind, database::queries::lightning_cursor::NodeBinding::Recorded);
+
+    let repeat_bind = database
+        .write(async move |connection| {
+            database::queries::lightning_cursor::bind_node(connection, first_pubkey).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(repeat_bind, database::queries::lightning_cursor::NodeBinding::Matched);
+
+    let mismatched_bind = database
+        .write(async move |connection| {
+            database::queries::lightning_cursor::bind_node(connection, other_pubkey).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        mismatched_bind,
+        database::queries::lightning_cursor::NodeBinding::Mismatch { expected: first_pubkey }
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

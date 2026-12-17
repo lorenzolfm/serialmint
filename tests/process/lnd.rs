@@ -50,8 +50,13 @@ oEMSXSq2FTBnAiEAhgeJK/RCQiQ7K9rS3erCVhah3n8W1KvsLtfbNQY//Yo=
 -----END CERTIFICATE-----
 ";
 
+const DEFAULT_IDENTITY_PUBKEY: &str =
+    "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+
 struct Service {
     expected_macaroon: String,
+    identity_pubkey: String,
+    subscribe_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[tonic::async_trait]
@@ -65,8 +70,7 @@ impl lnrpc::lightning_server::Lightning for Service {
             return Err(tonic::Status::unauthenticated("invalid macaroon"));
         }
         Ok(tonic::Response::new(lnrpc::GetInfoResponse {
-            identity_pubkey: "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
-                .to_owned(),
+            identity_pubkey: self.identity_pubkey.clone(),
             chains: vec![lnrpc::Chain {
                 chain: "bitcoin".to_owned(),
                 network: "regtest".to_owned(),
@@ -99,6 +103,7 @@ impl lnrpc::lightning_server::Lightning for Service {
         &self,
         request: tonic::Request<lnrpc::InvoiceSubscription>,
     ) -> Result<tonic::Response<Self::SubscribeInvoicesStream>, tonic::Status> {
+        self.subscribe_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let actual = request.metadata().get("macaroon").and_then(|value| value.to_str().ok());
         if actual != Some(self.expected_macaroon.as_str()) {
             return Err(tonic::Status::unauthenticated("invalid macaroon"));
@@ -124,18 +129,28 @@ impl lnrpc::lightning_server::Lightning for Service {
 pub struct MockLnd {
     endpoint: String,
     tls_cert_base64: String,
+    subscribe_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl MockLnd {
     pub async fn start(expected_macaroon: &str) -> Self {
+        Self::start_with_pubkey(expected_macaroon, DEFAULT_IDENTITY_PUBKEY).await
+    }
+
+    pub async fn start_with_pubkey(expected_macaroon: &str, identity_pubkey: &str) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
         let identity =
             tonic::transport::Identity::from_pem(SELF_SIGNED_CERT_PEM, SELF_SIGNED_KEY_PEM);
         let tls = tonic::transport::ServerTlsConfig::new().identity(identity);
-        let service = Service { expected_macaroon: expected_macaroon.to_owned() };
+        let subscribe_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let service = Service {
+            expected_macaroon: expected_macaroon.to_owned(),
+            identity_pubkey: identity_pubkey.to_owned(),
+            subscribe_calls: std::sync::Arc::clone(&subscribe_calls),
+        };
         let task = tokio::spawn(async move {
             let _served = tonic::transport::Server::builder()
                 .tls_config(tls)
@@ -147,8 +162,13 @@ impl MockLnd {
         Self {
             endpoint: format!("https://{address}"),
             tls_cert_base64: base64::engine::general_purpose::STANDARD.encode(SELF_SIGNED_CERT_PEM),
+            subscribe_calls,
             task,
         }
+    }
+
+    pub fn subscribe_calls(&self) -> usize {
+        self.subscribe_calls.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub fn endpoint(&self) -> &str {

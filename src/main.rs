@@ -230,7 +230,25 @@ async fn serve(
             Ok(info) => info,
             Err(error) => break 'ran failed(&format!("LND: {error}")),
         };
-        tracing::info!(network = ?lightning_node_info.network, "LND is reachable");
+        let node_bound = tokio::select! {
+            biased;
+            signal = signals.next() => {
+                break 'ran failed(&format!("{} during the boot", signal.name()))
+            },
+            bound = database::within(
+                database::Budget::of(1),
+                features::mint::verify_lightning_node(
+                    &public_pool,
+                    lightning_node_info.identity_pubkey,
+                ),
+            )
+            .instrument(tracing::info_span!("lightning node check")) => bound,
+        };
+        let binding = match node_bound {
+            Ok(binding) => binding,
+            Err(error) => break 'ran failed(&error),
+        };
+        tracing::info!(network = ?lightning_node_info.network, ?binding, "LND is reachable");
         let state = handlers::state::AppState {
             database: public_pool,
             cipher,

@@ -254,6 +254,21 @@ impl NodePubkey {
     pub fn to_compressed_bytes(self) -> [u8; NODE_PUBKEY_BYTES] {
         self.0.to_compressed_bytes()
     }
+
+    #[must_use]
+    pub fn to_hex(self) -> String {
+        self.0.to_hex()
+    }
+
+    #[must_use]
+    pub(crate) const fn into_point(self) -> cashu::Point {
+        self.0
+    }
+
+    #[must_use]
+    pub(crate) const fn from_point(point: cashu::Point) -> Self {
+        Self(point)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
