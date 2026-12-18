@@ -1562,7 +1562,9 @@ async fn an_admin_with_the_grants_switches_a_cron_and_lists_each_cron_with_its_s
     let (prune, purge) = (prune.key().get(), purge.key().get());
 
     let never = crons(&mut client, &other).await.unwrap();
-    set_cron(&mut client, &other, purge, Some(true)).await.unwrap();
+    set_cron(&mut client, &other, prune, Some(true)).await.unwrap();
+    assert_eq!(count(&served, "crons").await, 0);
+    set_cron(&mut client, &other, purge, Some(false)).await.unwrap();
     let look = served.look().await.unwrap();
     let select = "SELECT EXTRACT(EPOCH FROM date_trunc('second', changed_at))::bigint,
                          EXTRACT(MICROSECONDS FROM changed_at)::bigint % 1000000
@@ -1570,9 +1572,8 @@ async fn an_admin_with_the_grants_switches_a_cron_and_lists_each_cron_with_its_s
     let row = look.query_one(select, &[&purge]).await.unwrap();
     let (seconds, microseconds): (i64, i64) = (row.get(0), row.get(1));
     let nanos = i32::try_from(microseconds * 1000).unwrap();
-    let on_at = prost_types::Timestamp { seconds, nanos };
-    set_cron(&mut client, &other, purge, Some(true)).await.unwrap();
-    set_cron(&mut client, &other, prune, Some(false)).await.unwrap();
+    let off_at = prost_types::Timestamp { seconds, nanos };
+    set_cron(&mut client, &other, purge, Some(false)).await.unwrap();
     let switched = crons(&mut client, &other).await.unwrap();
 
     let listed = |switch_of: &dyn Fn(&str) -> crate::proto::admin::cron::Switch| {
@@ -1581,19 +1582,22 @@ async fn an_admin_with_the_grants_switches_a_cron_and_lists_each_cron_with_its_s
             interval: Some(prost_types::Duration::try_from(cron.interval().get()).unwrap()),
             timeout: Some(prost_types::Duration::try_from(cron.timeout().get()).unwrap()),
             switch: Some(switch_of(cron.key().get())),
+            default_enabled: Some(cron.default_enabled()),
+            latest_run: None,
         });
         crons.collect::<Vec<_>>()
     };
     let never_changed = |_: &str| crate::proto::admin::cron::Switch::NeverChanged(());
     assert!(never == listed(&never_changed), "each cron is listed never changed");
     assert_eq!(never[0].key, "prune-cron-runs");
-    let on = crate::proto::admin::cron::Switch::Changed(crate::proto::admin::CronChange {
-        enabled: true,
-        at: Some(on_at),
+    assert!(never.iter().all(|cron| cron.default_enabled == Some(true)));
+    let off = crate::proto::admin::cron::Switch::Changed(crate::proto::admin::CronChange {
+        enabled: false,
+        at: Some(off_at),
         by: other_id.clone(),
     });
-    let after = |key: &str| if key == purge { on.clone() } else { never_changed(key) };
-    assert!(switched == listed(&after), "the cron switched on is listed with its change");
+    let after = |key: &str| if key == purge { off.clone() } else { never_changed(key) };
+    assert!(switched == listed(&after), "the cron switched off is listed with its change");
     assert_eq!(count(&served, "crons").await, 1);
     let bodies = bodies(&served).await;
     let asked: Vec<_> = bodies
@@ -1605,8 +1609,80 @@ async fn an_admin_with_the_grants_switches_a_cron_and_lists_each_cron_with_its_s
         key: key.to_owned(),
         switch: Some(cron_switch(enabled)),
     };
-    let kept = [set(purge, true), set(purge, true), set(prune, false)];
+    let kept = [set(prune, true), set(purge, false), set(purge, false)];
     assert!(asked == kept, "each switch is logged whole");
+
+    look.batch_execute(
+        "INSERT INTO cron_runs (key, interval_ms, slot, started_at, deadline)
+         VALUES ('prune-cron-runs', 3600000, '2026-11-11T12:00:00Z',
+                 '2026-11-11T12:00:05Z', '2026-11-11T12:01:05Z');
+         INSERT INTO cron_runs
+           (key, interval_ms, slot, started_at, deadline, finished_at, outcome, error)
+         VALUES ('expire-totp-enrolments', 60000, '2026-11-11T12:00:00Z',
+                 '2026-11-11T12:00:02Z', '2026-11-11T12:00:32Z',
+                 '2026-11-11T12:00:04Z', 'failure', 'db busy'),
+                ('expire-passkey-challenges', 60000, '2026-11-11T12:00:00Z',
+                 '2026-11-11T12:00:02Z', '2026-11-11T12:00:32Z',
+                 '2026-11-11T12:00:03Z', 'success', NULL),
+                ('settle-mint-invoices', 60000, '2026-11-11T12:00:00Z',
+                 '2026-11-11T12:00:02Z', '2026-11-11T12:00:12Z',
+                 '2026-11-11T12:00:09Z', 'interrupted', NULL),
+                ('settle-pending-melts', 10000, '2026-11-11T12:00:00Z',
+                 '2026-11-11T12:00:02Z', '2026-11-11T12:00:32Z',
+                 '2026-11-11T12:02:34Z', 'abandoned', NULL)",
+    )
+    .await
+    .unwrap();
+    let with_runs = crons(&mut client, &other).await.unwrap();
+    let slot = 1_794_398_400_i64;
+    let at = |seconds| Some(prost_types::Timestamp { seconds: slot + seconds, nanos: 0 });
+    let expected = [
+        ("prune-cron-runs", crate::proto::admin::CronRunOutcome::Running, 5, 65, None, None),
+        (
+            "expire-totp-enrolments",
+            crate::proto::admin::CronRunOutcome::Failure,
+            2,
+            32,
+            at(4),
+            Some("db busy".to_owned()),
+        ),
+        (
+            "expire-passkey-challenges",
+            crate::proto::admin::CronRunOutcome::Success,
+            2,
+            32,
+            at(3),
+            None,
+        ),
+        (
+            "settle-mint-invoices",
+            crate::proto::admin::CronRunOutcome::Interrupted,
+            2,
+            12,
+            at(9),
+            None,
+        ),
+        (
+            "settle-pending-melts",
+            crate::proto::admin::CronRunOutcome::Abandoned,
+            2,
+            32,
+            at(154),
+            None,
+        ),
+    ];
+    for (key, outcome, start, deadline, finished_at, error) in expected {
+        let cron = with_runs.iter().find(|cron| cron.key == key).unwrap();
+        let expected = crate::proto::admin::CronRun {
+            slot: at(0),
+            started_at: at(start),
+            deadline: at(deadline),
+            finished_at,
+            outcome: outcome.into(),
+            error,
+        };
+        assert!(cron.latest_run == Some(expected), "{key}");
+    }
 }
 
 #[tokio::test]

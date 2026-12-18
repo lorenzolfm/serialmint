@@ -13,6 +13,9 @@
   The same macaroon must also authorize the startup permission check. Grant
   `uri:/lnrpc.Lightning/CheckMacaroonPermissions` for just that RPC. The broader
   `macaroon:read` permission also works.
+  For solvency checks, grant `uri:/lnrpc.Lightning/WalletBalance` or `onchain:read`.
+  Run `serialmint doctor` before upgrading to verify wallet access. A missing grant fails
+  the check and the solvency cron. It does not prevent the server from starting.
 - Either the `serialmint` binary (built via `cargo build --release` or `nix build .#default`)
   or the OCI image.
 
@@ -61,14 +64,22 @@ serialmint
 
 On startup, `serialmint` validates all configuration variables at once, checks PostgreSQL
 connection capacity, runs pending database migrations, verifies encryption keys and mint
-keysets, then checks LND before binding REST, gRPC and admin gRPC sockets. The LND probe checks
-the pinned certificate and its validity period, requests at most one invoice, validates the node
+keysets, checks LND, and checks the background cron switches (logging a warning if any scheduled
+cron is disabled) before binding REST, gRPC and admin gRPC sockets. The LND probe checks the
+pinned certificate and its validity period, requests at most one invoice, validates the node
 identity and network, reads the channel balance and calls `CheckMacaroonPermissions` to verify
-the required scopes.
+the required scopes. The first startup with the node binding migration records the connected
+LND identity, even on an existing database. Verify the original node and invoice history before
+upgrading. See the [disaster recovery runbook](docs/runbooks/disaster-recovery.md) before
+switching nodes or restoring lost history.
+
+All seven [background crons](#background-crons) run by default, including on upgrades.
+Review your cron switches before starting the first upgraded pod.
 
 ## CLI Reference
 
-Run `serialmint --help` or `serialmint --version` without setting any environment variables:
+Run `serialmint --help`, `serialmint --version`, or `<subcommand> --help` without setting any
+environment variables:
 
 ```sh
 serialmint --help
@@ -80,19 +91,46 @@ serialmint admin deactivate --help
 serialmint admin remove-passkeys --help
 serialmint admin sync-permissions --help
 serialmint admin list --help
+serialmint admin logs --help
 ```
+
+### Direct-Database Subcommands
+
+| Command | Stdin | Required Environment Variables |
+| --- | --- | --- |
+| `serialmint` | None | Full server configuration (see below) |
+| `serialmint admin create [--solo]` | Email | `DATABASE_URL`, `BLIND_INDEX_KEY`, `CIPHER_KEY_*` |
+| `serialmint admin deactivate` | Email | `DATABASE_URL`, `BLIND_INDEX_KEY` |
+| `serialmint admin remove-passkeys` | Email | `DATABASE_URL`, `BLIND_INDEX_KEY` |
+| `serialmint admin sync-permissions` | Email | `DATABASE_URL`, `BLIND_INDEX_KEY` |
+
+Direct-database admin commands work on Linux and macOS. They need no mint seed, LND settings,
+socket bindings, or telemetry settings. They check `BLIND_INDEX_KEY` against the record in
+`key_checks` before looking up an email. If that record is absent, only `admin create` can
+initialize it among these commands.
+
+To bootstrap an admin with every permission, use `--solo` only when no active admin holds
+`GrantPermission`. Save the generated password when the command prints it.
+
+```sh
+printf 'admin@example.com\n' | serialmint admin create --solo
+```
+
+For an existing account, choose the command that matches the task. Both `remove-passkeys`
+and `deactivate` end active sessions. See [admin permission recovery](#admin-permission-recovery)
+before using `sync-permissions`.
 
 ### Deployment checks
 
 Run `serialmint doctor` with the server's settings. Add `--json` for the overall `ok` and
 `status` fields and a `checks` array with each check's name, status and detail. The command
 checks configuration, cron and outbox registrations, PostgreSQL capacity, pending migrations,
-stored keys and keysets, certificate dates and LND access. It opens no listeners, runs no
-migrations, writes no keys and creates no invoices or payments.
+stored keys and keysets, certificate dates, LND access and the stored node identity.
+It opens no listeners, runs no migrations, writes no keys and creates no invoices or payments.
 
 A failed check returns exit code 1. Pending migrations fail the check even on a new database.
 A warning alone returns 0. Warnings include development keys being allowed, missing initial key
-records on a migrated database and a certificate expiring within 30 days.
+records on a migrated database, an unbound LND node and a certificate expiring within 30 days.
 
 ### Admin permission recovery
 
@@ -117,38 +155,46 @@ decode that permission in grant history. Once the database contains a `ListAdmin
 even a revoked one, the previous permission constraint cannot be restored without losing
 history. Keep the expanded schema and roll forward.
 
-### Subcommands
-
-| Command | Stdin | Required Environment Variables |
-| --- | --- | --- |
-| `serialmint` | None | Full server configuration (see below) |
-| `serialmint admin create` | Admin email | `DATABASE_URL`, `BLIND_INDEX_KEY`, `CIPHER_KEY_*` |
-| `serialmint admin deactivate` | Admin email | `DATABASE_URL`, `BLIND_INDEX_KEY` |
-| `serialmint admin remove-passkeys` | Admin email | `DATABASE_URL`, `BLIND_INDEX_KEY` |
-| `serialmint admin sign-in <email>` | Prompts | `ADMIN_GRPC_SOCKET` |
-| `serialmint admin keysets list` | None | `ADMIN_GRPC_SOCKET` |
-| `serialmint admin keysets rotate --input-fee <ppk> [--unit sat]` | Prompts | `ADMIN_GRPC_SOCKET` |
-
-Database admin subcommands (`create`, `deactivate`, `remove-passkeys`) load only their scoped
-environment variables and do not require `MINT_SEED`, `LND_*`, socket bindings, or telemetry
-settings. These commands work on Linux and macOS.
-
-```sh
-printf 'admin@example.com\n' | serialmint admin create
-printf 'admin@example.com\n' | serialmint admin remove-passkeys
-printf 'admin@example.com\n' | serialmint admin deactivate
-```
+### gRPC Operator Subcommands
 
 Admin gRPC commands connect to a running mint over plaintext HTTP. Use a trusted loopback
-address or an encrypted tunnel. Set `ADMIN_GRPC_SOCKET` or pass `--endpoint <ip:port>` immediately
-after `admin`. Sign in with an active account that has both keyset permissions.
+address or an encrypted tunnel. Operate a running mint over `ADMIN_GRPC_SOCKET` with the
+following `serialmint admin` subcommands (each supports `-h` / `--help`):
 
-```sh
-serialmint admin sign-in operator@example.com
-serialmint admin keysets list
-```
+| Subcommand | Usage |
+| --- | --- |
+| `sign-in` | `serialmint admin sign-in <email>` |
+| `sign-out` | `serialmint admin sign-out` |
+| `change-password` | `serialmint admin change-password` |
+| `whoami` | `serialmint admin whoami` |
+| `list` | `serialmint admin list [--after <id>] [--active-only]` |
+| `totp` | `serialmint admin totp <enrol\|confirm\|remove>` |
+| `permissions` | `serialmint admin permissions <list\|grant\|revoke> ...` |
+| `crons` | `serialmint admin crons <list\|enable <key>\|disable <key>>` |
+| `keysets` | `serialmint admin keysets <list\|rotate --input-fee <ppk> [--unit sat]>` |
+| `logs` | `serialmint admin logs list [--before <id>\|--after <id>] [--order <asc\|desc>] ...` |
+| `melts` | `serialmint admin melts <list-pending\|reconcile\|resolve> ...` |
+| `messages` | `serialmint admin messages <list-dead [--address <a>] [--after <id>]\|revive <id>>` |
+| `solvency` | `serialmint admin solvency` |
 
-Every rotation now requires `--input-fee`, including rotations that keep the current fee.
+After `serialmint admin`, global options may appear before, between, or after arguments
+to a gRPC subcommand.
+
+- `--endpoint <host:port>` accepts a hostname, IPv4 address, or bracketed IPv6 address with a
+  port. Without it, the CLI reads `ADMIN_GRPC_SOCKET` (an IP address and port) from the process
+  environment, then `.env.override`, then `.env`.
+- `--session-file <path>` selects the token file, written with mode `0600` on Unix. Prefix a
+  filename starting with a dash with `./`. By default the CLI uses the first non-empty setting
+  in this order, with the paths shown below.
+  1. `SERIALMINT_ADMIN_SESSION`
+  2. `$XDG_RUNTIME_DIR/serialmint-admin.token`
+  3. `$HOME/.config/serialmint/admin.token`
+
+`admin logs list` includes decoded request summaries by default. When a summary is unavailable,
+the CLI prints the body size in bytes. Treat the output as sensitive since it can include
+email addresses.
+
+Every keyset rotation requires `--input-fee`, including rotations that keep the current fee.
 Update scripts to pass the intended value explicitly. See the runbooks before rotating.
 
 ### Operator Recovery Commands (Admin gRPC)
@@ -161,13 +207,25 @@ melts and dead outbox messages over the admin gRPC API:
 | `serialmint admin melts list-pending` | List pending melts with outbox ID and state. |
 | `serialmint admin melts reconcile` | Settle or unlock a verified attempt with step-up. |
 | `serialmint admin melts resolve` | Resolve by quote digest and state version with step-up. |
-| `serialmint admin solvency` | Show keyset liabilities, anomalies and local channel balance. |
+| `serialmint admin solvency` | Show liabilities, reserves and ledger anomalies. |
 | `serialmint admin messages list-dead` | List dead outbox messages (`--address` filter). |
 | `serialmint admin messages revive <id>` | Revive a dead outbox message for retry. |
 
-The `GetSolvency` permission grants access to `admin solvency`. The ledger snapshot and the
-Lightning balance are sampled separately. If LND is unavailable, the report still shows the
-ledger. Treat an unavailable balance or a ledger anomaly as a reason to investigate.
+The `GetSolvency` permission grants access to `admin solvency`. The command and the
+`check-solvency` cron use the same calculation.
+
+- Liabilities include outstanding ecash and paid amounts still available to mint. Pending
+  melts lock proofs that remain outstanding until settlement. The report shows the payment
+  amounts and fee reserves separately to avoid counting them twice.
+- Reserves include local channel balances and confirmed wallet funds. The report lists
+  pending channel openings, unsettled payments and unconfirmed wallet funds separately.
+- A deficit or a keyset with more spent than issued triggers a failed solvency check.
+  An anomaly can therefore produce an insolvent status even with a zero deficit.
+
+PostgreSQL and LND are sampled separately. Recheck a discrepancy after in-flight payments
+settle. If LND is unavailable, the command still shows the ledger. If only the wallet call
+fails, it also shows the local channel balance. Both cases give an unknown status, as does
+a server that predates the expanded report.
 
 ### Day-2 Runbooks
 
@@ -177,6 +235,46 @@ ledger. Treat an unavailable balance or a ledger anomaly as a reason to investig
   (`0..=100000`) after first boot.
 - [Stuck-Melt Recovery](docs/runbooks/stuck-melts.md) covers step-by-step triage, dead outbox
   revival, LND payment verification, and step-up reconciliation.
+
+### Background Crons
+
+`serialmint` schedules seven built-in background crons, all enabled by default:
+
+| Key | Interval | Timeout | Purpose |
+| --- | --- | --- | --- |
+| `prune-cron-runs` | 1h | 60s | Abandons overdue runs and prunes finished runs older than 30d. |
+| `expire-totp-enrolments` | 1m | 30s | Ends expired admin TOTP enrolments. |
+| `expire-passkey-challenges` | 1m | 30s | Deletes expired admin passkey challenges. |
+| `settle-mint-invoices` | 1m | 10s | Reconciles settled LND mint invoices. |
+| `settle-pending-melts` | 10s | 30s | Reconciles pending Lightning melt payments with LND. |
+| `expire-quotes` | 1h | 60s | Deletes expired unpaid mint and melt quotes. |
+| `check-solvency` | 5m | 30s | Checks mint liabilities against LND reserves. |
+
+Sign in with `serialmint admin sign-in <email>`. Listing requires `ListCrons` and changing a
+switch requires `SetCronEnabled`.
+
+```sh
+serialmint admin crons list
+serialmint admin crons disable settle-pending-melts
+serialmint admin crons enable settle-pending-melts
+```
+
+The list shows the latest retained slot for each job. A running job shows its deadline.
+Finished jobs show their finish time and failures include a single-line error preview.
+`last_run=none` means no run is retained. `last_run=unknown` means the server predates run
+reporting or supplied an inconsistent result.
+
+Startup logs a warning listing disabled scheduled crons. Disabling a cron prevents future
+claims and lets a run already in progress finish.
+
+**Upgrades.** Upgrade the CLI first. Older CLIs always display unconfigured crons as disabled.
+The new CLI reports the default of the server it contacts. During a rolling upgrade, a job
+shown as `disabled (default)` by an old server can already run on an upgraded pod.
+
+Stored switches survive upgrades. Check for `disabled at=…` on any job that must stay off.
+On older servers, disabling a never-changed job leaves no stored switch. The first upgraded
+pod can claim that job immediately, before an operator can disable it through the new API.
+On upgraded servers, unconfigured jobs appear as `enabled (default)`.
 
 ## Single-Node Database Sizing
 
@@ -295,6 +393,13 @@ All operator info variables are optional. When set, they must be non-empty.
 
 Per-signal header variables (`OTEL_EXPORTER_OTLP_{TRACES,LOGS,METRICS}_HEADERS`) are rejected;
 use `OTEL_EXPORTER_OTLP_HEADERS` instead.
+
+## Operations & Disaster Recovery
+
+See [docs/runbooks/disaster-recovery.md](docs/runbooks/disaster-recovery.md) for secret backup and
+custody (`MINT_SEED`, `CIPHER_KEY_*`, `BLIND_INDEX_KEY`, and `key_checks_fixed`), coordinated
+PostgreSQL and LND backup/restore ordering, intentional LND node migration and cursor reset, and
+admin lockout recovery.
 
 ## License
 

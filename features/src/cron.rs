@@ -3,6 +3,7 @@ pub struct Spec {
     pub key: database::queries::cron_runs::Key,
     pub interval: database::queries::cron_runs::Interval,
     pub timeout: database::queries::cron_runs::Timeout,
+    pub default_enabled: bool,
 }
 
 pub trait Schedule: Send + Sync {
@@ -13,6 +14,7 @@ pub trait Schedule: Send + Sync {
 
 pub struct Scheduled<S: ?Sized> {
     key: database::queries::cron_runs::Key,
+    default_enabled: bool,
     _schedule: std::marker::PhantomData<fn() -> S>,
 }
 
@@ -29,6 +31,11 @@ impl<S: ?Sized> Scheduled<S> {
     pub const fn key(self) -> database::queries::cron_runs::Key {
         self.key
     }
+
+    #[must_use]
+    pub const fn default_enabled(self) -> bool {
+        self.default_enabled
+    }
 }
 
 #[must_use]
@@ -36,9 +43,9 @@ pub fn find<S: Schedule + ?Sized>(
     schedule: &S,
     key: database::queries::cron_runs::KeyName<'_>,
 ) -> Option<Scheduled<S>> {
-    schedule
-        .specs()
-        .iter()
-        .find(|spec| spec.key.get() == key.as_str())
-        .map(|spec| Scheduled { key: spec.key, _schedule: std::marker::PhantomData })
+    schedule.specs().iter().find(|spec| spec.key.get() == key.as_str()).map(|spec| Scheduled {
+        key: spec.key,
+        default_enabled: spec.default_enabled,
+        _schedule: std::marker::PhantomData,
+    })
 }

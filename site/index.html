@@ -1110,6 +1110,25 @@ UNIQUE keysets(unit, active)</code></pre>
           </p>
         </div>
 
+        <aside class="deploy-prereq" aria-label="Deployment prerequisites">
+          <div class="deploy-prereq-item">
+            <p class="deploy-prereq-title">Clean checkout (no LND)</p>
+            <p class="deploy-prereq-body">
+              Run <code>nix run --no-update-lock-file .#dev -- test</code> from the repository
+              root. The tests use an isolated Postgres instance.
+            </p>
+          </div>
+          <div class="deploy-prereq-item">
+            <p class="deploy-prereq-title">Live local mint (requires LND)</p>
+            <p class="deploy-prereq-body">
+              In Step 02, set <code>LND_ENDPOINT</code> and replace the sample paths for
+              <code>LND_TLS_CERT</code> and <code>LND_MACAROON</code> before creating
+              <code>.env.override</code>. If the file exists, skip the command and edit it
+              in place to preserve your keys.
+            </p>
+          </div>
+        </aside>
+
         <ol class="workbench-grid">
           <li class="bench-step">
             <div class="bench-head">
@@ -1181,6 +1200,7 @@ EOF</code></pre>
             <div class="bench-head">
               <span class="bench-num">03</span>
               <h3 id="step-run-title">Boot the mint</h3>
+              <span class="bench-badge">Requires LND</span>
               <button
                 class="copy-btn"
                 type="button"

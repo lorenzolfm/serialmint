@@ -154,7 +154,7 @@ pub struct AdminState<S: features::cron::Schedule> {
     pub relying_party: std::sync::Arc<webauthn::RelyingParty>,
     pub schedule: std::sync::Arc<S>,
     pub outbox_addresses: &'static [features::outbox::Address],
-    pub channel_balance: std::sync::Arc<dyn features::solvency::ChannelBalance>,
+    pub reserves: std::sync::Arc<dyn features::solvency::ReserveBalance>,
 }
 
 impl<S: features::cron::Schedule> Clone for AdminState<S> {
@@ -170,7 +170,7 @@ impl<S: features::cron::Schedule> Clone for AdminState<S> {
             relying_party: std::sync::Arc::clone(&self.relying_party),
             schedule: std::sync::Arc::clone(&self.schedule),
             outbox_addresses: self.outbox_addresses,
-            channel_balance: std::sync::Arc::clone(&self.channel_balance),
+            reserves: std::sync::Arc::clone(&self.reserves),
         }
     }
 }
@@ -367,6 +367,36 @@ fn timestamp(at: time::OffsetDateTime) -> prost_types::Timestamp {
     #[expect(clippy::expect_used, reason = "a second has fewer nanoseconds than an i32 holds")]
     let nanoseconds = i32::try_from(at.nanosecond()).expect("below 10^9");
     prost_types::Timestamp { seconds: at.unix_timestamp(), nanos: nanoseconds }
+}
+
+fn cron_run(run: database::queries::cron_runs::LatestRun) -> crate::proto::admin::CronRun {
+    let (outcome, finished_at, error) = match run.state {
+        database::queries::cron_runs::RunState::Running => {
+            (crate::proto::admin::CronRunOutcome::Running, None, None)
+        },
+        database::queries::cron_runs::RunState::Success { finished_at } => {
+            (crate::proto::admin::CronRunOutcome::Success, Some(finished_at), None)
+        },
+        database::queries::cron_runs::RunState::Failure { finished_at, error } => (
+            crate::proto::admin::CronRunOutcome::Failure,
+            Some(finished_at),
+            Some((*error).to_owned()),
+        ),
+        database::queries::cron_runs::RunState::Interrupted { finished_at } => {
+            (crate::proto::admin::CronRunOutcome::Interrupted, Some(finished_at), None)
+        },
+        database::queries::cron_runs::RunState::Abandoned { finished_at } => {
+            (crate::proto::admin::CronRunOutcome::Abandoned, Some(finished_at), None)
+        },
+    };
+    crate::proto::admin::CronRun {
+        slot: Some(timestamp(run.slot)),
+        started_at: Some(timestamp(run.started_at)),
+        deadline: Some(timestamp(run.deadline)),
+        finished_at: finished_at.map(timestamp),
+        outcome: outcome.into(),
+        error,
+    }
 }
 
 fn parse_timestamp(
@@ -1523,7 +1553,14 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         let crons = listed
             .into_iter()
             .map(|listed| {
-                let features::crons::Listed { key, interval, timeout, switch } = listed;
+                let features::crons::Listed {
+                    key,
+                    interval,
+                    timeout,
+                    default_enabled,
+                    switch,
+                    latest_run,
+                } = listed;
                 let switch = match switch {
                     database::queries::crons::Switch::NeverChanged => {
                         crate::proto::admin::cron::Switch::NeverChanged(())
@@ -1555,10 +1592,15 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
                     interval: Some(interval),
                     timeout: Some(timeout),
                     switch: Some(switch),
+                    default_enabled: Some(default_enabled),
+                    latest_run: latest_run.map(cron_run),
                 }
             })
             .collect();
-        Ok(tonic::Response::new(crate::proto::admin::ListCronsResponse { crons }))
+        Ok(tonic::Response::new(crate::proto::admin::ListCronsResponse {
+            crons,
+            enabled_by_default: database::queries::crons::ENABLED_BY_DEFAULT,
+        }))
     }
 
     type BeginAddPasskeyMode = SignedIn<{ logged_transactions(1) }>;
@@ -2380,8 +2422,8 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         token: features::admin_sessions::Token,
         _: tonic::Request<crate::grpc::whole::admin::GetSolvencyRequest>,
     ) -> Result<tonic::Response<crate::proto::admin::GetSolvencyResponse>, tonic::Status> {
-        let AdminState { database, channel_balance, .. } = &admin.0;
-        let outcome = features::solvency::get_solvency(database, channel_balance.as_ref(), &token)
+        let AdminState { database, reserves, .. } = &admin.0;
+        let outcome = features::solvency::get_solvency(database, reserves.as_ref(), &token)
             .await
             .map_err(|error| crate::grpc::database_status(&error))?;
         let reported = match outcome {
@@ -2394,8 +2436,8 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
                 return Err(tonic::Status::permission_denied(FORBIDDEN));
             },
         };
-        let keysets = reported
-            .report
+        let report = reported.report;
+        let keysets = report
             .keysets
             .into_iter()
             .map(|keyset| crate::proto::admin::KeysetSolvency {
@@ -2406,8 +2448,7 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
                 outstanding_satoshis: keyset.outstanding_satoshis,
             })
             .collect();
-        let ledger_anomalies = reported
-            .report
+        let ledger_anomalies = report
             .ledger_anomalies
             .into_iter()
             .map(|anomaly| crate::proto::admin::KeysetLedgerAnomaly {
@@ -2418,19 +2459,40 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
                 excess_spent_satoshis: anomaly.excess_spent_satoshis,
             })
             .collect();
-        let channel_balance = match reported.channel_balance {
-            features::solvency::ChannelBalanceStatus::Available(satoshis) => {
-                crate::proto::admin::get_solvency_response::ChannelBalance::Satoshis(satoshis)
+        let (channel_balance, evaluation) = match reported.reserves {
+            features::solvency::ReserveBalanceStatus::Available(evaluation) => {
+                let balances = evaluation.reserves;
+                let channel = crate::proto::admin::get_solvency_response::ChannelBalance::Satoshis(
+                    balances.channel_local_satoshis,
+                );
+                let summary = crate::proto::admin::SolvencyEvaluation {
+                    channel_pending_open_satoshis: balances.channel_pending_open_satoshis,
+                    channel_unsettled_satoshis: balances.channel_unsettled_satoshis,
+                    onchain_confirmed_satoshis: balances.onchain_confirmed_satoshis,
+                    onchain_unconfirmed_satoshis: balances.onchain_unconfirmed_satoshis,
+                    total_reserves_satoshis: evaluation.total_reserves_satoshis,
+                    solvent: evaluation.solvent,
+                    deficit_satoshis: evaluation.deficit_satoshis,
+                };
+                (channel, Some(summary))
             },
-            features::solvency::ChannelBalanceStatus::Unavailable => {
-                crate::proto::admin::get_solvency_response::ChannelBalance::Unavailable(())
+            features::solvency::ReserveBalanceStatus::ChannelOnly(local) => {
+                (crate::proto::admin::get_solvency_response::ChannelBalance::Satoshis(local), None)
+            },
+            features::solvency::ReserveBalanceStatus::Unavailable => {
+                (crate::proto::admin::get_solvency_response::ChannelBalance::Unavailable(()), None)
             },
         };
         Ok(tonic::Response::new(crate::proto::admin::GetSolvencyResponse {
             keysets,
-            total_outstanding_satoshis: reported.report.total_outstanding_satoshis,
+            total_outstanding_satoshis: report.total_outstanding_satoshis,
             ledger_anomalies,
             channel_balance: Some(channel_balance),
+            paid_unminted_satoshis: report.paid_unminted_satoshis,
+            pending_melt_amount_satoshis: report.pending_melt_amount_satoshis,
+            pending_melt_fee_reserve_satoshis: report.pending_melt_fee_reserve_satoshis,
+            total_liabilities_satoshis: Some(report.total_liabilities_satoshis),
+            evaluation,
         }))
     }
 }

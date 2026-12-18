@@ -553,6 +553,18 @@ diesel::table! {
 diesel::table! {
     use diesel::sql_types::*;
     use super::sql_types::Tautology;
+    use super::sql_types::CashuPoint;
+
+    lightning_node (id) {
+        id -> Tautology,
+        identity_pubkey -> CashuPoint,
+        bound_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::Tautology;
 
     lightning_settlement_sync (id) {
         id -> Tautology,

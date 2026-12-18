@@ -2030,6 +2030,15 @@ async fn mint_quotes_and_lightning_cursor_refuse_every_illegal_state() {
              );
              INSERT INTO lightning_cursor (id, settle_index, moved_at)
              VALUES (TRUE, 1, '2026-11-29 12:00:00+00');
+             INSERT INTO lightning_node (id, identity_pubkey, bound_at)
+             VALUES (
+               TRUE,
+               decode(
+                 '0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798',
+                 'hex'
+               ),
+               '2026-11-29 12:00:00+00'
+             );
              INSERT INTO lightning_settlement_sync (id, synced_at)
              VALUES (TRUE, '2026-11-29 12:00:00+00');",
         )
@@ -2165,6 +2174,32 @@ async fn mint_quotes_and_lightning_cursor_refuse_every_illegal_state() {
              VALUES (TRUE, 1, '2026-11-29 12:01:00+00')",
             tokio_postgres::error::SqlState::UNIQUE_VIOLATION,
             Some("lightning_cursor_pkey"),
+        ),
+        (
+            "lightning_node with invalid identity_pubkey",
+            "UPDATE lightning_node SET identity_pubkey = decode('010203', 'hex')",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("cashu_point_compressed_secp256k1"),
+        ),
+        (
+            "lightning_node with infinite bound_at",
+            "UPDATE lightning_node SET bound_at = 'infinity'",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("lightning_node_bound_at_finite"),
+        ),
+        (
+            "lightning_node second row",
+            "INSERT INTO lightning_node (id, identity_pubkey, bound_at)
+             VALUES (
+               TRUE,
+               decode(
+                 '02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5',
+                 'hex'
+               ),
+               '2026-11-29 12:01:00+00'
+             )",
+            tokio_postgres::error::SqlState::UNIQUE_VIOLATION,
+            Some("lightning_node_pkey"),
         ),
         (
             "lightning_settlement_sync with infinite synced_at",

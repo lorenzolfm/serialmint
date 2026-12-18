@@ -46,6 +46,7 @@ pub struct Cron {
     key: database::queries::cron_runs::Key,
     interval: database::queries::cron_runs::Interval,
     timeout: database::queries::cron_runs::Timeout,
+    default_enabled: bool,
     transactions: database::Budget,
     job: Job,
 }
@@ -56,6 +57,7 @@ impl Cron {
         key: &'static str,
         interval: std::time::Duration,
         timeout: std::time::Duration,
+        default_enabled: bool,
         transactions: database::Budget,
         job: Job,
     ) -> Self {
@@ -64,7 +66,7 @@ impl Cron {
             database::queries::cron_runs::Interval::new(interval),
             database::queries::cron_runs::Timeout::new(timeout),
         );
-        Self { key, interval, timeout, transactions, job }
+        Self { key, interval, timeout, default_enabled, transactions, job }
     }
 
     #[must_use]
@@ -82,6 +84,11 @@ impl Cron {
         self.timeout
     }
 
+    #[must_use]
+    pub const fn default_enabled(&self) -> bool {
+        self.default_enabled
+    }
+
     #[cfg(test)]
     #[must_use]
     pub(crate) const fn transactions(&self) -> database::Budget {
@@ -93,6 +100,7 @@ static PRUNE: Cron = Cron::new(
     "prune-cron-runs",
     PRUNE_INTERVAL,
     std::time::Duration::from_secs(60),
+    true,
     database::Budget::of(1 + PRUNE_BATCHES_MAX.get()),
     |context, stop| {
         Box::pin(async move {
@@ -225,6 +233,7 @@ impl Schedule {
                 key: cron.key,
                 interval: cron.interval,
                 timeout: cron.timeout,
+                default_enabled: cron.default_enabled,
             })
             .collect();
         let keys = database::queries::crons::Keys::new(specs.iter().map(|spec| spec.key).collect())
@@ -289,11 +298,18 @@ pub async fn run(
                 );
                 let slot = async {
                     let woke = tokio::time::Instant::now();
-                    let (key, interval, timeout) = (cron.key, cron.interval, cron.timeout);
+                    let (key, interval, timeout, default_enabled) =
+                        (cron.key, cron.interval, cron.timeout, cron.default_enabled);
                     let claimed = writes
                         .write(async move |connection| {
-                            database::queries::cron_runs::claim(connection, key, interval, timeout)
-                                .await
+                            database::queries::cron_runs::claim(
+                                connection,
+                                key,
+                                interval,
+                                timeout,
+                                default_enabled,
+                            )
+                            .await
                         })
                         .await;
                     let answered = tokio::time::Instant::now();
@@ -596,6 +612,7 @@ mod tests {
             "a",
             std::time::Duration::from_secs(1),
             std::time::Duration::from_secs(1),
+            false,
             database::Budget::of(0),
             |_, _| Box::pin(async { Ok(crate::cron::JobEnd::Finished) }),
         ),
@@ -603,6 +620,7 @@ mod tests {
             "b",
             std::time::Duration::from_secs(1),
             std::time::Duration::from_secs(1),
+            false,
             database::Budget::of(0),
             |_, _| Box::pin(async { Ok(crate::cron::JobEnd::Finished) }),
         ),
@@ -613,6 +631,7 @@ mod tests {
             "a",
             std::time::Duration::from_secs(1),
             std::time::Duration::from_secs(1),
+            false,
             database::Budget::of(0),
             |_, _| Box::pin(async { Ok(crate::cron::JobEnd::Finished) }),
         ),
@@ -620,6 +639,7 @@ mod tests {
             "b",
             std::time::Duration::from_secs(1),
             std::time::Duration::from_secs(1),
+            false,
             database::Budget::of(0),
             |_, _| Box::pin(async { Ok(crate::cron::JobEnd::Finished) }),
         ),
@@ -627,6 +647,7 @@ mod tests {
             "a",
             std::time::Duration::from_secs(2),
             std::time::Duration::from_secs(1),
+            false,
             database::Budget::of(0),
             |_, _| Box::pin(async { Err("another".into()) }),
         ),
@@ -636,6 +657,7 @@ mod tests {
         "prune-cron-runs",
         std::time::Duration::from_secs(1),
         std::time::Duration::from_secs(1),
+        false,
         database::Budget::of(0),
         |_, _| Box::pin(async { Ok(crate::cron::JobEnd::Finished) }),
     )];
@@ -643,22 +665,22 @@ mod tests {
     static TOO_MANY: [crate::cron::Cron; 16] = {
         const SECOND: std::time::Duration = std::time::Duration::from_secs(1);
         [
-            crate::cron::Cron::new("c0", SECOND, SECOND, database::Budget::of(0), finished),
-            crate::cron::Cron::new("c1", SECOND, SECOND, database::Budget::of(0), finished),
-            crate::cron::Cron::new("c2", SECOND, SECOND, database::Budget::of(0), finished),
-            crate::cron::Cron::new("c3", SECOND, SECOND, database::Budget::of(0), finished),
-            crate::cron::Cron::new("c4", SECOND, SECOND, database::Budget::of(0), finished),
-            crate::cron::Cron::new("c5", SECOND, SECOND, database::Budget::of(0), finished),
-            crate::cron::Cron::new("c6", SECOND, SECOND, database::Budget::of(0), finished),
-            crate::cron::Cron::new("c7", SECOND, SECOND, database::Budget::of(0), finished),
-            crate::cron::Cron::new("c8", SECOND, SECOND, database::Budget::of(0), finished),
-            crate::cron::Cron::new("c9", SECOND, SECOND, database::Budget::of(0), finished),
-            crate::cron::Cron::new("c10", SECOND, SECOND, database::Budget::of(0), finished),
-            crate::cron::Cron::new("c11", SECOND, SECOND, database::Budget::of(0), finished),
-            crate::cron::Cron::new("c12", SECOND, SECOND, database::Budget::of(0), finished),
-            crate::cron::Cron::new("c13", SECOND, SECOND, database::Budget::of(0), finished),
-            crate::cron::Cron::new("c14", SECOND, SECOND, database::Budget::of(0), finished),
-            crate::cron::Cron::new("c15", SECOND, SECOND, database::Budget::of(0), finished),
+            crate::cron::Cron::new("c0", SECOND, SECOND, false, database::Budget::of(0), finished),
+            crate::cron::Cron::new("c1", SECOND, SECOND, false, database::Budget::of(0), finished),
+            crate::cron::Cron::new("c2", SECOND, SECOND, false, database::Budget::of(0), finished),
+            crate::cron::Cron::new("c3", SECOND, SECOND, false, database::Budget::of(0), finished),
+            crate::cron::Cron::new("c4", SECOND, SECOND, false, database::Budget::of(0), finished),
+            crate::cron::Cron::new("c5", SECOND, SECOND, false, database::Budget::of(0), finished),
+            crate::cron::Cron::new("c6", SECOND, SECOND, false, database::Budget::of(0), finished),
+            crate::cron::Cron::new("c7", SECOND, SECOND, false, database::Budget::of(0), finished),
+            crate::cron::Cron::new("c8", SECOND, SECOND, false, database::Budget::of(0), finished),
+            crate::cron::Cron::new("c9", SECOND, SECOND, false, database::Budget::of(0), finished),
+            crate::cron::Cron::new("c10", SECOND, SECOND, false, database::Budget::of(0), finished),
+            crate::cron::Cron::new("c11", SECOND, SECOND, false, database::Budget::of(0), finished),
+            crate::cron::Cron::new("c12", SECOND, SECOND, false, database::Budget::of(0), finished),
+            crate::cron::Cron::new("c13", SECOND, SECOND, false, database::Budget::of(0), finished),
+            crate::cron::Cron::new("c14", SECOND, SECOND, false, database::Budget::of(0), finished),
+            crate::cron::Cron::new("c15", SECOND, SECOND, false, database::Budget::of(0), finished),
         ]
     };
 
@@ -666,6 +688,7 @@ mod tests {
         "too-frequent",
         std::time::Duration::from_millis(10),
         std::time::Duration::from_millis(10),
+        false,
         database::Budget::of(0),
         finished,
     )];
@@ -678,12 +701,16 @@ mod tests {
     fn an_interval_of_a_week_and_a_timeout_of_a_day_are_the_most() {
         let week = std::time::Duration::from_hours(7 * 24);
         let day = std::time::Duration::from_hours(24);
-        let cron = crate::cron::Cron::new("most", week, day, database::Budget::of(0), finished);
+        let cron =
+            crate::cron::Cron::new("most", week, day, false, database::Budget::of(0), finished);
         assert_eq!((cron.interval.get(), cron.timeout.get()), (week, day));
+        assert!(!cron.default_enabled());
+        assert!(crate::cron::PRUNE.default_enabled());
         let least = crate::cron::Cron::new(
             "least",
             std::time::Duration::from_millis(1),
             std::time::Duration::from_millis(1),
+            false,
             database::Budget::of(0),
             finished,
         );
@@ -701,6 +728,7 @@ mod tests {
             "past",
             past,
             std::time::Duration::from_secs(1),
+            false,
             database::Budget::of(0),
             finished,
         );
@@ -713,6 +741,7 @@ mod tests {
             "part",
             std::time::Duration::from_micros(1_500),
             std::time::Duration::from_secs(1),
+            false,
             database::Budget::of(0),
             finished,
         );

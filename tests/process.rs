@@ -514,8 +514,21 @@ async fn plain_errors_escape_terminal_controls() {
     assert_eq!(output.stdout, b"");
     assert_eq!(
         output.stderr,
-        b"--endpoint bad\\u{1b}[0m\\r\\u{202e}: invalid socket address syntax\n"
+        b"--endpoint bad\\u{1b}[0m\\r\\u{202e}: expected host:port: invalid uri character\n"
     );
+}
+
+#[tokio::test]
+async fn rejected_admin_endpoint_does_not_print_credentials() {
+    let directory = directory("rejected_admin_endpoint_does_not_print_credentials");
+    let output = binary(&directory, &[])
+        .args(["admin", "whoami", "--endpoint", "user:secret@localhost:50052"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.stdout, b"");
+    assert_eq!(output.stderr, b"--endpoint: expected host:port without userinfo\n");
 }
 
 async fn refused(directory: &std::path::Path, environment: &[(&str, &str)]) -> String {
@@ -707,6 +720,9 @@ async fn help_and_version_succeed_without_any_environment_variables() {
         &["admin", "remove-passkeys", "--help"],
         &["admin", "sync-permissions", "--help"],
         &["admin", "list", "--help"],
+        &["admin", "logs", "list", "--endpoint", "mint.internal:50052", "-h"],
+        &["admin", "sign-in", "--session-file", "session.token", "--help"],
+        &["admin", "create", "--solo", "--help"],
     ] {
         let output = binary(&directory, &[]).args(arguments).output().await.unwrap();
         assert!(output.status.success(), "{arguments:?}: {}", output.status);
@@ -803,6 +819,57 @@ async fn single_node_starts_with_forty_usable_connections_and_rejects_fewer() {
 }
 
 #[tokio::test]
+async fn binds_lnd_identity_pubkey_and_refuses_mismatched_node_before_subscribing() {
+    let test_database = database::testing::test_database().await;
+    let first_pubkey = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+    let other_pubkey = "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
+
+    let first_lnd = lnd::MockLnd::start_with_pubkey(LND_MACAROON.1, first_pubkey).await;
+    let first_env =
+        [("LND_ENDPOINT", first_lnd.endpoint()), ("LND_TLS_CERT", first_lnd.tls_cert_base64())];
+    let first_boot = booted::Booted::start("lnd_bind_first", test_database.url(), &first_env).await;
+    first_boot.terminate().await.well();
+
+    let second_boot =
+        booted::Booted::start("lnd_bind_second", test_database.url(), &first_env).await;
+    second_boot.terminate().await.well();
+
+    let other_lnd = lnd::MockLnd::start_with_pubkey(LND_MACAROON.1, other_pubkey).await;
+    let doctor = tokio::time::timeout(
+        WAIT_MAX,
+        booted::command("doctor_lnd_mismatch", test_database.url(), Some(&other_lnd), &[])
+            .args(["doctor", "--json"])
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    assert_eq!(doctor.status.code(), Some(1), "{report}");
+    assert_eq!(report["ok"], false);
+    let probe = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["name"] == "lnd_probe")
+        .unwrap();
+    assert_eq!(probe["status"], "fail");
+    let detail = probe["detail"].as_str().unwrap();
+    assert!(detail.contains(first_pubkey), "{detail}");
+    assert!(detail.contains(other_pubkey), "{detail}");
+
+    let other_env =
+        [("LND_ENDPOINT", other_lnd.endpoint()), ("LND_TLS_CERT", other_lnd.tls_cert_base64())];
+    let refused =
+        booted::Booted::refused("lnd_bind_mismatch", test_database.url(), &other_env).await;
+    assert_eq!(refused.stderr, "");
+    assert!(refused.stdout.contains(first_pubkey), "{}", refused.stdout);
+    assert!(refused.stdout.contains(other_pubkey), "{}", refused.stdout);
+    assert!(refused.stdout.contains("docs/runbooks/disaster-recovery.md"), "{}", refused.stdout);
+    assert_eq!(other_lnd.subscribe_calls(), 0);
+}
+
+#[tokio::test]
 async fn doctor_passes_healthy_stack_and_is_read_only_without_leaking_secrets() {
     let test_database = database::testing::test_database().await;
     let mock_lnd = lnd::MockLnd::start(LND_MACAROON.1).await;
@@ -828,11 +895,16 @@ async fn doctor_passes_healthy_stack_and_is_read_only_without_leaking_secrets() 
         tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
     tokio::spawn(connection);
     let rows = client
-        .query_one("SELECT (SELECT count(*) FROM key_checks), (SELECT count(*) FROM keysets)", &[])
+        .query_one(
+            "SELECT (SELECT count(*) FROM key_checks), (SELECT count(*) FROM keysets),
+                    (SELECT count(*) FROM lightning_node)",
+            &[],
+        )
         .await
         .unwrap();
     assert_eq!(rows.get::<_, i64>(0), 0, "doctor must not write to key_checks");
     assert_eq!(rows.get::<_, i64>(1), 0, "doctor must not create a keyset");
+    assert_eq!(rows.get::<_, i64>(2), 0, "doctor must not bind an LND node");
 
     let json_output = tokio::time::timeout(WAIT_MAX, doctor().args(["doctor", "--json"]).output())
         .await
@@ -859,6 +931,8 @@ async fn doctor_passes_healthy_stack_and_is_read_only_without_leaking_secrets() 
         ]
     );
     assert_eq!(checks[4]["status"], "warn");
+    assert_eq!(checks[6]["status"], "warn");
+    assert!(checks[6]["detail"].as_str().unwrap().contains("unbound"));
     for secret in
         [SENSITIVE.1, REGULAR.1, TOTP.1, ADMIN_LOG.1, BLIND_INDEX.1, MINT_SEED.1, LND_MACAROON.1]
     {
@@ -1017,6 +1091,30 @@ async fn doctor_and_serve_reject_expired_lnd_tls_certificate() {
         .unwrap();
     assert_eq!(tls_check["status"], "fail", "{tls_check}");
     assert!(tls_check["detail"].as_str().unwrap().contains("expired"), "{tls_check}");
+}
+
+#[tokio::test]
+async fn doctor_reports_missing_wallet_permission_for_solvency() {
+    let test_database = database::testing::test_database().await;
+    let lnd = lnd::MockLnd::start_with_permissions(
+        LND_MACAROON.1,
+        &[
+            ("info", "read"),
+            ("invoices", "read"),
+            ("invoices", "write"),
+            ("offchain", "read"),
+            ("offchain", "write"),
+            ("macaroon", "read"),
+        ],
+    )
+    .await;
+    let mut command = booted::command("doctor_no_wallet", test_database.url(), Some(&lnd), &[]);
+    let output =
+        tokio::time::timeout(WAIT_MAX, command.arg("doctor").output()).await.unwrap().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("WalletBalance"), "{text}");
+    assert!(text.contains("onchain:read"), "{text}");
 }
 
 #[tokio::test]

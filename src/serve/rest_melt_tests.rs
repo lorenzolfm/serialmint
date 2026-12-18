@@ -333,7 +333,7 @@ async fn melt_end_to_end_returns_nut08_change_with_dleq_that_swaps_cleanly() {
     )
     .await;
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
-    assert_eq!(at_max_inputs["code"], 10001);
+    assert_eq!(at_max_inputs["code"], 11006);
 
     let valid_shaped_proof = serde_json::json!({
         "amount": 16,
@@ -539,6 +539,12 @@ async fn unknown_is_not_failed_and_only_definite_failure_frees_pending_proofs() 
     )
     .await;
 
+    lightning.set_channel_balance_satoshis(16);
+    let pending = served.check_solvency().await.unwrap();
+    assert_eq!(pending.total_outstanding_satoshis, 16);
+    assert_eq!(pending.total_liabilities_satoshis, 16);
+    assert!(pending.solvent);
+
     let check_in_flight = served.settle_pending_melts(std::time::Duration::ZERO).await.unwrap();
     assert_eq!(check_in_flight.settled, 0);
     assert_eq!(check_in_flight.failed, 0);
@@ -553,7 +559,7 @@ async fn unknown_is_not_failed_and_only_definite_failure_frees_pending_proofs() 
     assert_eq!(check_error.failed, 0);
     assert_eq!(check_error.still_pending, 1);
 
-    lightning.set_tracked_payment(payment_hash, serialmint::lightning::PaymentState::Unknown);
+    lightning.set_tracked_payment(payment_hash, serialmint::lightning::PaymentState::NotFound);
     let check_unknown = served.settle_pending_melts(std::time::Duration::ZERO).await.unwrap();
     assert_eq!(check_unknown.failed, 0);
     assert_eq!(check_unknown.still_pending, 1);
@@ -614,6 +620,10 @@ async fn unknown_is_not_failed_and_only_definite_failure_frees_pending_proofs() 
     assert_eq!(check_failed.failed, 1);
     assert_eq!(check_failed.settled, 0);
     assert_eq!(check_failed.still_pending, 0);
+
+    let released = served.check_solvency().await.unwrap();
+    assert_eq!(released.total_liabilities_satoshis, pending.total_liabilities_satoshis);
+    assert!(released.solvent);
 
     let (status, after_fail_state) = post_json(
         &served,
@@ -726,6 +736,105 @@ async fn unknown_is_not_failed_and_only_definite_failure_frees_pending_proofs() 
     assert_eq!(check_settled.failed, 0);
     assert_eq!(check_settled.still_pending, 0);
     assert_eq!(lightning.payment_attempts(cron_hash), 1);
+}
+
+#[tokio::test]
+async fn rejected_payment_releases_proof_only_after_outbox_retries_run_out() {
+    use features::outbox::Message as _;
+
+    let lightning = std::sync::Arc::new(serialmint::lightning::FakeLightning::new());
+    let served = crate::testing::Served::start_with_lightning(std::sync::Arc::clone(&lightning))
+        .await
+        .unwrap();
+    let (status, keys) = crate::serve::rest_keysets_tests::get_json(&served, "/v1/keys").await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let keyset = &keys["keysets"][0];
+    let id = keyset["id"].as_str().unwrap();
+    let key = cashu::Point::from_hex(keyset["keys"]["16"].as_str().unwrap()).unwrap();
+    let (secret, signature) = mint_proof(&served, &lightning, id, &key, 16, "rejected").await;
+    let y = cashu::hash_to_curve(secret.as_bytes()).unwrap().to_hex();
+    let preimage = database::queries::melt_quotes::PaymentPreimage::new([0xb3; 32]);
+    let hash = preimage.payment_hash();
+    lightning.set_payment_behavior(
+        hash,
+        serialmint::lightning::FakePaymentBehavior::Error("SendPaymentV2 rejected".to_owned()),
+    );
+    let (status, quoted) = post_json(
+        &served,
+        "/v1/melt/quote/bolt11",
+        &serde_json::json!({ "request": signed_invoice(10, preimage), "unit": "sat" }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{quoted}");
+    let quote_id = quoted["quote"].as_str().unwrap();
+    let (status, melted) = post_json(
+        &served,
+        "/v1/melt/bolt11",
+        &serde_json::json!({
+            "quote": quote_id,
+            "inputs": [{ "amount": 16, "id": id, "secret": secret, "C": signature.to_hex() }],
+            "prefer_async": true,
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{melted}");
+    assert_eq!(melted["state"], "PENDING");
+
+    let check_states = async |quote: &str, proof: &str| {
+        let (status, body) = crate::serve::rest_keysets_tests::get_json(
+            &served,
+            &format!("/v1/melt/quote/bolt11/{quote_id}"),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(body["state"], quote);
+        let (status, body) =
+            post_json(&served, "/v1/checkstate", &serde_json::json!({ "Ys": [y] })).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(body["states"][0]["state"], proof);
+    };
+    let pg = served.look().await.unwrap();
+    let tries = u32::from(features::melt::PayRequested::RETRY.tries_max());
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while lightning.payment_attempts(hash) == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let live = served.settle_pending_melts(std::time::Duration::ZERO).await.unwrap();
+        assert_eq!(live.still_pending, 1);
+        assert_eq!(live.failed, 0);
+        check_states("PENDING", "PENDING").await;
+        while lightning.payment_attempts(hash) < tries {
+            pg.execute(
+                "UPDATE outbox SET available_at = now()
+                  WHERE address = 'melt-pay-requested' AND claim IS NULL AND dead_at IS NULL
+                    AND available_at > now()",
+                &[],
+            )
+            .await
+            .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    crate::serve::rest_followups_tests::wait_for_pay_outbox_idle(&served, &lightning, hash, tries)
+        .await;
+    assert_eq!(lightning.payment_attempts(hash), tries);
+    let dead = pg
+        .query_one(
+            "SELECT last_error::text FROM outbox WHERE address = 'melt-pay-requested'
+              AND attempts = tries_max AND dead_at IS NOT NULL",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(dead.get::<_, String>(0).contains("SendPaymentV2 rejected"));
+    check_states("PENDING", "PENDING").await;
+
+    let recovered = served.settle_pending_melts(std::time::Duration::ZERO).await.unwrap();
+    assert_eq!(recovered.failed, 1);
+    assert_eq!(recovered.still_pending, 0);
+    check_states("UNPAID", "UNSPENT").await;
 }
 
 #[tokio::test]
@@ -883,7 +992,7 @@ async fn admin_lists_pending_melts_revives_dead_pay_requested_and_expire_quotes_
     let dispatch_live = served.settle_pending_melts(std::time::Duration::ZERO).await.unwrap();
     assert_eq!(dispatch_live.failed, 0);
     assert_eq!(dispatch_live.still_pending, 1);
-    lightning.set_tracked_payment(payment_hash, serialmint::lightning::PaymentState::Unknown);
+    lightning.set_tracked_payment(payment_hash, serialmint::lightning::PaymentState::NotFound);
 
     let client = served.look().await.unwrap();
     let updated = client
@@ -1333,9 +1442,11 @@ async fn melt_quote_rejects_wrong_network_and_self_payment_at_intake() {
     )
     .await;
     assert_eq!(status, axum::http::StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["detail"], "request: bolt11 invoice network does not match mint");
 
     let self_payment = lightning_invoice::InvoiceBuilder::new(lightning_invoice::Currency::Regtest)
         .description("self payment".to_owned())
+        .payee_pub_key(mint_pubkey)
         .amount_milli_satoshis(10_000)
         .payment_hash(payment_hash)
         .payment_secret(lightning_invoice::PaymentSecret([0x66; 32]))
@@ -1353,6 +1464,132 @@ async fn melt_quote_rejects_wrong_network_and_self_payment_at_intake() {
     )
     .await;
     assert_eq!(status, axum::http::StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["detail"], "request: cannot pay invoice issued by this mint");
+    let pg = served.look().await.unwrap();
+    let row = pg.query_one("SELECT count(*) FROM melt_quotes", &[]).await.unwrap();
+    assert_eq!(row.get::<_, i64>(0), 0);
+    assert_eq!(lightning.payment_attempts(preimage.payment_hash()), 0);
+}
+
+#[tokio::test]
+async fn melt_accepts_large_witness_payloads_past_default_body_limit_and_refuses_oversized() {
+    const DEFAULT_BODY_MAX: usize = 64 * 1024;
+    const MELT_BODY_MAX: usize = 512 * 1024;
+
+    let lightning = std::sync::Arc::new(serialmint::lightning::FakeLightning::new());
+    let served = crate::testing::Served::start_with_lightning(std::sync::Arc::clone(&lightning))
+        .await
+        .unwrap();
+
+    let (status, keys_body) = crate::serve::rest_keysets_tests::get_json(&served, "/v1/keys").await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let keyset_id = keys_body["keysets"][0]["id"].as_str().unwrap().to_owned();
+    let public_key_2 =
+        cashu::Point::from_hex(keys_body["keysets"][0]["keys"]["2"].as_str().unwrap()).unwrap();
+
+    let large_witness = "w".repeat(15_000);
+    let mut inputs = Vec::with_capacity(6);
+    for index in 0_u8..6 {
+        let (secret, signature) = mint_proof(
+            &served,
+            &lightning,
+            &keyset_id,
+            &public_key_2,
+            2,
+            &format!("large-melt-body-{index}"),
+        )
+        .await;
+        inputs.push(serde_json::json!({
+            "amount": 2,
+            "id": keyset_id,
+            "secret": secret,
+            "C": signature.to_hex(),
+            "witness": large_witness,
+        }));
+    }
+
+    let preimage = database::queries::melt_quotes::PaymentPreimage::new([0xab; 32]);
+    let payment_hash = preimage.payment_hash();
+    let invoice = signed_invoice(10, preimage);
+    lightning.set_payment_behavior(
+        payment_hash,
+        serialmint::lightning::FakePaymentBehavior::Succeed { preimage, fee_paid_satoshis: 0 },
+    );
+
+    let (status, quoted) = post_json(
+        &served,
+        "/v1/melt/quote/bolt11",
+        &serde_json::json!({ "request": invoice, "unit": "sat" }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{quoted}");
+    let quote_id = quoted["quote"].as_str().unwrap().to_owned();
+
+    let (_, _, change_blinded) = blind_output("large-melt-change");
+    let payload = serde_json::json!({
+        "quote": quote_id,
+        "inputs": inputs,
+        "outputs": [{ "amount": 0, "id": keyset_id, "B_": change_blinded.to_hex() }],
+    });
+    let mut encoded = serde_json::to_vec(&payload).unwrap();
+    assert!(encoded.len() > DEFAULT_BODY_MAX);
+    assert!(encoded.len() <= MELT_BODY_MAX);
+    encoded.resize(MELT_BODY_MAX + 1, b' ');
+    let encoded = axum::body::Bytes::from(encoded);
+    let post_melt = || {
+        axum::http::Request::post("/v1/melt/bolt11")
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+    };
+
+    let past_default = axum::body::Bytes::from(vec![b' '; DEFAULT_BODY_MAX + 1]);
+    for (builder, bytes) in [
+        (post_melt(), encoded.clone()),
+        (
+            axum::http::Request::post("/v1/melt/quote/bolt11")
+                .header(axum::http::header::CONTENT_TYPE, "application/json"),
+            past_default.clone(),
+        ),
+        (
+            axum::http::Request::get(format!("/v1/melt/quote/bolt11/{quote_id}")),
+            past_default.clone(),
+        ),
+        (axum::http::Request::get("/v1/melt/bolt11"), past_default.clone()),
+    ] {
+        let request = builder.body(axum::body::Body::from(bytes)).unwrap();
+        let route = format!("{} {}", request.method(), request.uri());
+        let response = served.rest(request).await;
+        assert_eq!(response.status(), axum::http::StatusCode::PAYLOAD_TOO_LARGE, "{route}");
+        let body = axum::body::to_bytes(response.into_body(), DEFAULT_BODY_MAX).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({ "detail": "request body is too large", "code": 0 }),
+            "{route}"
+        );
+    }
+    assert_eq!(lightning.payment_attempts(payment_hash), 0);
+
+    let request = post_melt().body(axum::body::Body::from(encoded.slice(..MELT_BODY_MAX))).unwrap();
+    let response = served.rest(request).await;
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), DEFAULT_BODY_MAX).await.unwrap();
+    let melted: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(melted["state"], "PAID");
+    assert_eq!(melted["payment_preimage"], preimage.to_hex());
+    assert_eq!(melted["change"].as_array().unwrap().len(), 1);
+    assert_eq!(lightning.payment_attempts(payment_hash), 1);
+
+    let wrong_method = axum::http::Request::get("/v1/melt/bolt11")
+        .body(axum::body::Body::from(past_default.slice(..DEFAULT_BODY_MAX)))
+        .unwrap();
+    let response = served.rest(wrong_method).await;
+    assert_eq!(response.status(), axum::http::StatusCode::METHOD_NOT_ALLOWED);
+    let body = axum::body::to_bytes(response.into_body(), DEFAULT_BODY_MAX).await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({ "detail": "the route doesn't take that method", "code": 0 })
+    );
 }
 
 #[tokio::test]

@@ -39,6 +39,8 @@ pub async fn set<S: ?Sized>(
 ) -> Result<SetOutcome, database::Error> {
     let SetEnabled { cron, enabled } = set;
     let key = cron.key();
+    let setting =
+        database::queries::crons::Setting { enabled, default_enabled: cron.default_enabled() };
     let digest = token.digest();
     let written = database.write(async move |connection| {
         let permission = crate::admin_permissions::Permission::SET_CRON_ENABLED;
@@ -47,18 +49,20 @@ pub async fn set<S: ?Sized>(
                 std::ops::ControlFlow::Continue(admin) => admin,
                 std::ops::ControlFlow::Break(refused) => return Ok(refused.into()),
             };
-        database::queries::crons::set(connection, key, enabled, admin.id()).await?;
+        database::queries::crons::set(connection, key, setting, admin.id()).await?;
         Ok(SetOutcome::Set)
     });
     written.await
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Listed {
     pub key: database::queries::cron_runs::Key,
     pub interval: database::queries::cron_runs::Interval,
     pub timeout: database::queries::cron_runs::Timeout,
+    pub default_enabled: bool,
     pub switch: database::queries::crons::Switch,
+    pub latest_run: Option<database::queries::cron_runs::LatestRun>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,23 +102,28 @@ pub async fn list<S: crate::cron::Schedule + ?Sized>(
             return Ok(refused.into());
         }
         let switches = database::queries::crons::switches(connection, &keys).await?;
-        Ok(ListOutcome::Listed(switches))
+        let latest_runs = database::queries::cron_runs::latest(connection, &keys).await?;
+        Ok(ListOutcome::Listed((switches, latest_runs)))
     });
-    let switches = match read.await? {
-        ListOutcome::Listed(switches) => switches,
+    let (switches, latest_runs) = match read.await? {
+        ListOutcome::Listed(listed) => listed,
         ListOutcome::NoSession => return Ok(ListOutcome::NoSession),
         ListOutcome::MustChangePassword => return Ok(ListOutcome::MustChangePassword),
         ListOutcome::Forbidden => return Ok(ListOutcome::Forbidden),
     };
     assert_eq!(switches.len(), crons.len(), "a switch for each cron");
+    assert_eq!(latest_runs.len(), crons.len(), "a latest run slot for each cron");
     let listed = crons
         .iter()
         .zip(switches)
-        .map(|(cron, switch)| Listed {
+        .zip(latest_runs)
+        .map(|((cron, switch), latest_run)| Listed {
             key: cron.key,
             interval: cron.interval,
             timeout: cron.timeout,
+            default_enabled: cron.default_enabled,
             switch,
+            latest_run,
         })
         .collect();
     Ok(ListOutcome::Listed(listed))
@@ -136,28 +145,30 @@ mod tests {
         key: &'static str,
         interval: std::time::Duration,
         timeout: std::time::Duration,
+        default_enabled: bool,
     ) -> crate::cron::Spec {
         crate::cron::Spec {
             key: database::queries::cron_runs::Key::new(key),
             interval: database::queries::cron_runs::Interval::new(interval),
             timeout: database::queries::cron_runs::Timeout::new(timeout),
+            default_enabled,
         }
     }
 
-    const PRUNE: crate::cron::Spec = spec("prune-cron-runs", HOUR, MINUTE);
+    const PRUNE: crate::cron::Spec = spec("prune-cron-runs", HOUR, MINUTE, true);
 
     const CRONS: &[crate::cron::Spec] = &[
-        spec("a-cron", HOUR, MINUTE),
-        spec("another-cron", MINUTE, std::time::Duration::from_secs(5)),
+        spec("a-cron", HOUR, MINUTE, true),
+        spec("another-cron", MINUTE, std::time::Duration::from_secs(5), true),
     ];
 
     const RACED: &[crate::cron::Spec] = &[
-        spec("race-zero", HOUR, MINUTE),
-        spec("race-one", HOUR, MINUTE),
-        spec("race-two", HOUR, MINUTE),
-        spec("race-three", HOUR, MINUTE),
-        spec("race-four", HOUR, MINUTE),
-        spec("race-five", HOUR, MINUTE),
+        spec("race-zero", HOUR, MINUTE, true),
+        spec("race-one", HOUR, MINUTE, true),
+        spec("race-two", HOUR, MINUTE, true),
+        spec("race-three", HOUR, MINUTE, true),
+        spec("race-four", HOUR, MINUTE, true),
+        spec("race-five", HOUR, MINUTE, true),
     ];
 
     struct TestSchedule {
@@ -271,51 +282,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_cron_is_made_on_with_its_admin_and_the_transaction_s_time_then_switched_off() {
+    async fn a_cron_is_made_off_with_its_admin_and_the_transaction_s_time_then_switched_on() {
         let setup = crate::admin_sessions::tests::setup().await;
         let root = crate::admin_permissions::tests::first(&setup).await;
         let schedule = schedule(CRONS);
         let other = holder(&setup, &root, OTHER).await;
         let third = holder(&setup, &root, THIRD).await;
         setup.pass(MINUTE);
-        let on_at = now(&setup);
+        let off_at = now(&setup);
 
-        let on = switch(&setup.database, &schedule, &other.token, "a-cron", true).await;
+        let off = switch(&setup.database, &schedule, &other.token, "a-cron", false).await;
         let made = rows(&setup).await;
         setup.pass(MINUTE);
-        let off_at = now(&setup);
-        let off = switch(&setup.database, &schedule, &third.token, "a-cron", false).await;
+        let on_at = now(&setup);
+        let on = switch(&setup.database, &schedule, &third.token, "a-cron", true).await;
 
-        assert_eq!([on, off], [crate::crons::SetOutcome::Set; 2]);
-        assert_eq!(made, [row("a-cron", true, on_at, &other)]);
-        assert_eq!(rows(&setup).await, [row("a-cron", false, off_at, &third)]);
+        assert_eq!([off, on], [crate::crons::SetOutcome::Set; 2]);
+        assert_eq!(made, [row("a-cron", false, off_at, &other)]);
+        assert_eq!(rows(&setup).await, [row("a-cron", true, on_at, &third)]);
     }
 
     #[tokio::test]
-    async fn a_switch_to_what_is_already_set_or_off_with_no_row_succeeds_and_writes_nothing() {
+    async fn a_switch_to_what_is_already_set_or_on_with_no_row_succeeds_and_writes_nothing() {
         let setup = crate::admin_sessions::tests::setup().await;
         let root = crate::admin_permissions::tests::first(&setup).await;
         let schedule = schedule(CRONS);
         let other = holder(&setup, &root, OTHER).await;
         let third = holder(&setup, &root, THIRD).await;
-        let on_at = now(&setup);
-        let on = switch(&setup.database, &schedule, &other.token, "a-cron", true).await;
-        let other_on = switch(&setup.database, &schedule, &other.token, "another-cron", true).await;
         let off_at = now(&setup);
-        let off = switch(&setup.database, &schedule, &other.token, "another-cron", false).await;
-        assert_eq!([on, other_on, off], [crate::crons::SetOutcome::Set; 3]);
+        let off = switch(&setup.database, &schedule, &other.token, "a-cron", false).await;
+        let other_off =
+            switch(&setup.database, &schedule, &other.token, "another-cron", false).await;
+        let on_at = now(&setup);
+        let on = switch(&setup.database, &schedule, &other.token, "another-cron", true).await;
+        assert_eq!([off, other_off, on], [crate::crons::SetOutcome::Set; 3]);
         setup.pass(MINUTE);
 
-        let again_on = switch(&setup.database, &schedule, &third.token, "a-cron", true).await;
-        let again_off =
-            switch(&setup.database, &schedule, &third.token, "another-cron", false).await;
-        let never_on =
-            switch(&setup.database, &schedule, &third.token, "prune-cron-runs", false).await;
+        let again_off = switch(&setup.database, &schedule, &third.token, "a-cron", false).await;
+        let again_on = switch(&setup.database, &schedule, &third.token, "another-cron", true).await;
+        let never_off =
+            switch(&setup.database, &schedule, &third.token, "prune-cron-runs", true).await;
 
-        assert_eq!([again_on, again_off, never_on], [crate::crons::SetOutcome::Set; 3]);
+        assert_eq!([again_off, again_on, never_off], [crate::crons::SetOutcome::Set; 3]);
         assert_eq!(
             rows(&setup).await,
-            [row("a-cron", true, on_at, &other), row("another-cron", false, off_at, &other)]
+            [row("a-cron", false, off_at, &other), row("another-cron", true, on_at, &other)]
         );
     }
 
@@ -333,7 +344,7 @@ mod tests {
 
         let mut outcomes = Vec::new();
         for by in [&root.token, &signed_out.token, &issued.signed_in.token] {
-            outcomes.push(switch(&setup.database, &schedule, by, "a-cron", true).await);
+            outcomes.push(switch(&setup.database, &schedule, by, "a-cron", false).await);
         }
 
         let refused = [
@@ -343,8 +354,8 @@ mod tests {
         ];
         assert_eq!(outcomes, refused);
         assert_eq!(rows(&setup).await, Vec::<String>::new());
-        let on = switch(&setup.database, &schedule, &other.token, "a-cron", true).await;
-        assert_eq!(on, crate::crons::SetOutcome::Set);
+        let off = switch(&setup.database, &schedule, &other.token, "a-cron", false).await;
+        assert_eq!(off, crate::crons::SetOutcome::Set);
     }
 
     #[tokio::test]
@@ -380,14 +391,14 @@ mod tests {
         let other = holder(&setup, &root, OTHER).await;
         let third = holder(&setup, &root, THIRD).await;
         let both = schedule(CRONS);
+        let a_off = switch(&setup.database, &both, &third.token, "a-cron", false).await;
+        setup.pass(MINUTE);
         let on_at = now(&setup);
         let on = switch(&setup.database, &both, &other.token, "a-cron", true).await;
         setup.pass(MINUTE);
-        let prune_on = switch(&setup.database, &both, &third.token, "prune-cron-runs", true).await;
-        setup.pass(MINUTE);
         let prune_off =
             switch(&setup.database, &both, &other.token, "prune-cron-runs", false).await;
-        assert_eq!([on, prune_on, prune_off], [crate::crons::SetOutcome::Set; 3]);
+        assert_eq!([a_off, on, prune_off], [crate::crons::SetOutcome::Set; 3]);
         let off_at = now(&setup);
         let permission = crate::admin_permissions::Permission::LIST_CRONS;
         let reader = holder_of(&setup, &root, FOURTH, permission).await;
@@ -409,21 +420,30 @@ mod tests {
             key: database::queries::cron_runs::Key::new("prune-cron-runs"),
             interval: database::queries::cron_runs::Interval::new(HOUR),
             timeout: database::queries::cron_runs::Timeout::new(MINUTE),
+            default_enabled: true,
             switch: changed(false, off_at, &other),
+            latest_run: None,
         };
         let a_cron = crate::crons::Listed {
             key: database::queries::cron_runs::Key::new("a-cron"),
             interval: database::queries::cron_runs::Interval::new(HOUR),
             timeout: database::queries::cron_runs::Timeout::new(MINUTE),
+            default_enabled: true,
             switch: changed(true, on_at, &other),
+            latest_run: None,
         };
         let another = crate::crons::Listed {
             key: database::queries::cron_runs::Key::new("another-cron"),
             interval: database::queries::cron_runs::Interval::new(MINUTE),
             timeout: database::queries::cron_runs::Timeout::new(std::time::Duration::from_secs(5)),
+            default_enabled: true,
             switch: database::queries::crons::Switch::NeverChanged,
+            latest_run: None,
         };
-        assert_eq!(listed, crate::crons::ListOutcome::Listed(vec![prune, a_cron, another]));
+        assert_eq!(
+            listed,
+            crate::crons::ListOutcome::Listed(vec![prune.clone(), a_cron, another.clone()])
+        );
         assert_eq!(dropped, crate::crons::ListOutcome::Listed(vec![prune, another]));
     }
 
@@ -456,11 +476,11 @@ mod tests {
 
         for cron in RACED {
             let key = cron.key.get();
-            let outcomes = race(key, true, true).await;
+            let outcomes = race(key, false, false).await;
             assert_eq!(outcomes, [crate::crons::SetOutcome::Set; 2], "{key}");
             let made = row_of(&setup, key).await;
-            let by_other = [row(key, true, at, &other)];
-            let by_third = [row(key, true, at, &third)];
+            let by_other = [row(key, false, at, &other)];
+            let by_third = [row(key, false, at, &third)];
             assert!(made == by_other || made == by_third, "{key}: {made:?}");
         }
 
@@ -468,12 +488,113 @@ mod tests {
         let later = now(&setup);
         for cron in RACED {
             let key = cron.key.get();
-            let outcomes = race(key, false, true).await;
+            let outcomes = race(key, true, false).await;
             assert_eq!(outcomes, [crate::crons::SetOutcome::Set; 2], "{key}");
             let switched = row_of(&setup, key).await;
-            let off_first = [row(key, true, later, &third)];
-            let on_first = [row(key, false, later, &other)];
-            assert!(switched == off_first || switched == on_first, "{key}: {switched:?}");
+            let on_first = [row(key, false, later, &third)];
+            let off_first = [row(key, true, later, &other)];
+            assert!(switched == on_first || switched == off_first, "{key}: {switched:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_default_on_cron_writes_only_when_disabled_and_list_embeds_latest_run() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let root = crate::admin_permissions::tests::first(&setup).await;
+        let switcher = holder(&setup, &root, OTHER).await;
+        let reader =
+            holder_of(&setup, &root, THIRD, crate::admin_permissions::Permission::LIST_CRONS).await;
+        let default_on_specs = [
+            spec("a-default-on", HOUR, MINUTE, true),
+            spec("another-default-on", MINUTE, std::time::Duration::from_secs(5), true),
+        ];
+        let schedule = schedule(&default_on_specs);
+
+        let noop_on =
+            switch(&setup.database, &schedule, &switcher.token, "a-default-on", true).await;
+        assert_eq!(noop_on, crate::crons::SetOutcome::Set);
+        assert_eq!(rows(&setup).await, Vec::<String>::new());
+
+        let disabled_at = now(&setup);
+        let off = switch(&setup.database, &schedule, &switcher.token, "a-default-on", false).await;
+        assert_eq!(off, crate::crons::SetOutcome::Set);
+        assert_eq!(rows(&setup).await, [row("a-default-on", false, disabled_at, &switcher)]);
+
+        let claimed_at = now(&setup);
+        let key = database::queries::cron_runs::Key::new("another-default-on");
+        let interval = database::queries::cron_runs::Interval::new(MINUTE);
+        let timeout = database::queries::cron_runs::Timeout::new(std::time::Duration::from_secs(5));
+        let claim = setup
+            .database
+            .write(async move |connection| {
+                database::queries::cron_runs::claim(connection, key, interval, timeout, true).await
+            })
+            .await
+            .unwrap();
+        let database::queries::cron_runs::SlotRun::Claimed(run) = claim.run else {
+            panic!("expected default-on cron to claim slot");
+        };
+        setup.pass(std::time::Duration::from_secs(2));
+        let finished_at = now(&setup);
+        let finished = setup
+            .database
+            .write(async move |connection| {
+                let ended = database::queries::cron_runs::Ended::Failure(
+                    database::queries::cron_runs::CronError::cut("upstream failed"),
+                );
+                database::queries::cron_runs::finish(connection, &run, &ended).await
+            })
+            .await
+            .unwrap();
+        assert!(finished);
+
+        let listed = crate::crons::list(&setup.database, &reader.token, &schedule).await.unwrap();
+        let crate::crons::ListOutcome::Listed(listed) = listed else {
+            panic!("expected listed outcome: {listed:?}");
+        };
+        assert_eq!(listed.len(), 3);
+        assert!(listed[1].default_enabled);
+        assert_eq!(listed[1].latest_run, None);
+        assert!(listed[2].default_enabled);
+        assert_eq!(
+            listed[2].latest_run,
+            Some(database::queries::cron_runs::LatestRun {
+                slot: claim.slot,
+                started_at: claimed_at,
+                deadline: claimed_at + timeout.get(),
+                state: database::queries::cron_runs::RunState::Failure {
+                    finished_at,
+                    error: database::queries::cron_runs::CronError::cut("upstream failed"),
+                },
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_default_off_cron_writes_only_when_enabled() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let root = crate::admin_permissions::tests::first(&setup).await;
+        let switcher = holder(&setup, &root, OTHER).await;
+        let reader =
+            holder_of(&setup, &root, THIRD, crate::admin_permissions::Permission::LIST_CRONS).await;
+        let default_off_specs = [spec("a-default-off", HOUR, MINUTE, false)];
+        let schedule = schedule(&default_off_specs);
+
+        let noop_off =
+            switch(&setup.database, &schedule, &switcher.token, "a-default-off", false).await;
+        assert_eq!(noop_off, crate::crons::SetOutcome::Set);
+        assert_eq!(rows(&setup).await, Vec::<String>::new());
+
+        let enabled_at = now(&setup);
+        let on = switch(&setup.database, &schedule, &switcher.token, "a-default-off", true).await;
+        assert_eq!(on, crate::crons::SetOutcome::Set);
+        assert_eq!(rows(&setup).await, [row("a-default-off", true, enabled_at, &switcher)]);
+
+        let listed = crate::crons::list(&setup.database, &reader.token, &schedule).await.unwrap();
+        let crate::crons::ListOutcome::Listed(listed) = listed else {
+            panic!("expected listed outcome: {listed:?}");
+        };
+        assert_eq!(listed.len(), 2);
+        assert!(!listed[1].default_enabled);
     }
 }

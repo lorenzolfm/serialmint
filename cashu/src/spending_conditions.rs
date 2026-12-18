@@ -95,28 +95,31 @@ pub enum SpendingConditionError {
     InsufficientSignatures,
 }
 
+impl SpendingConditionError {
+    #[must_use]
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::UnsupportedKind => "unsupported NUT-10 spending condition kind",
+            Self::MalformedSecret => "malformed spending condition",
+            Self::MalformedWitness => "malformed spending condition witness",
+            Self::TooManySignatures => {
+                "witness exceeds maximum signature count for spending condition"
+            },
+            Self::VerificationLimitExceeded => {
+                "spending condition signature verification limit exceeded"
+            },
+            Self::SignatureFlagMismatch => {
+                "SIG_ALL requires all inputs to share the same spending condition"
+            },
+            Self::InvalidPreimage => "HTLC witness preimage does not match hash",
+            Self::InsufficientSignatures => "witness does not satisfy spending condition",
+        }
+    }
+}
+
 impl std::fmt::Display for SpendingConditionError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::UnsupportedKind => {
-                formatter.write_str("unsupported NUT-10 spending condition kind")
-            },
-            Self::MalformedSecret => formatter.write_str("malformed spending condition"),
-            Self::MalformedWitness => formatter.write_str("malformed spending condition witness"),
-            Self::TooManySignatures => formatter
-                .write_str("witness exceeds maximum signature count for spending condition"),
-            Self::VerificationLimitExceeded => {
-                formatter.write_str("spending condition signature verification limit exceeded")
-            },
-            Self::SignatureFlagMismatch => formatter
-                .write_str("SIG_ALL requires all inputs to share the same spending condition"),
-            Self::InvalidPreimage => {
-                formatter.write_str("HTLC witness preimage does not match hash")
-            },
-            Self::InsufficientSignatures => {
-                formatter.write_str("witness does not satisfy spending condition")
-            },
-        }
+        formatter.write_str(self.message())
     }
 }
 
