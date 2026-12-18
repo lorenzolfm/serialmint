@@ -9,6 +9,7 @@
   --ink-3: #9a9183;
   --border: rgba(244, 238, 227, 0.10);
   --border-strong: rgba(244, 238, 227, 0.19);
+  --border-control: #767168;
   --border-top: rgba(244, 238, 227, 0.18);
   --brass: #e2b25c;
   --brass-bright: #f3cc82;
@@ -40,6 +41,7 @@
   --ink-3: #5e574c;
   --border: rgba(21, 19, 16, 0.12);
   --border-strong: rgba(21, 19, 16, 0.24);
+  --border-control: #70695e;
   --border-top: rgba(255, 255, 255, 0.88);
   --brass: #8b570c;
   --brass-bright: #6f4307;
@@ -242,7 +244,7 @@ pre code {
   letter-spacing: 0.03em;
   color: var(--ink);
   background: var(--bg-plate);
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--border-control);
   border-radius: var(--radius-sm);
   padding: 0.42rem 0.78rem;
   min-height: 36px;
@@ -540,7 +542,7 @@ pre code {
 .btn-ghost {
   background: var(--bg-plate);
   color: var(--ink);
-  border-color: var(--border-strong);
+  border-color: var(--border-control);
   box-shadow: inset 0 1px 0 var(--border-top);
 }
 
@@ -818,7 +820,7 @@ pre code {
   gap: 0.12rem;
   padding: 0.5rem 0.6rem;
   min-height: 46px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-control);
   border-radius: var(--radius-sm);
   background: var(--bg-elev);
   color: var(--ink-3);
@@ -828,7 +830,7 @@ pre code {
 }
 
 .chapter-tab:hover {
-  border-color: var(--border-strong);
+  border-color: var(--brass);
   color: var(--ink);
 }
 
@@ -1057,7 +1059,7 @@ pre code {
   min-height: 40px;
   padding: 0.5rem 0.75rem;
   border-radius: var(--radius-sm);
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--border-control);
   background: var(--bg-code);
   color: var(--ink);
   font-family: var(--font-mono);
@@ -2236,7 +2238,7 @@ pre code {
     pointer-events: auto;
     transition: none;
     padding: 1.2rem;
-    border: 1px solid var(--border);
+    border: 1px solid var(--border-control);
     border-radius: var(--radius);
     background: var(--bg-elev);
     cursor: pointer;
