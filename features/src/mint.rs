@@ -379,6 +379,31 @@ impl std::fmt::Display for LightningNodeError {
 
 impl std::error::Error for LightningNodeError {}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum LightningNodeInspection {
+    Unbound,
+    Matched,
+}
+
+pub async fn inspect_lightning_node(
+    database: &database::Pool,
+    observed: crate::melt::NodePubkey,
+) -> Result<LightningNodeInspection, LightningNodeError> {
+    let stored = database
+        .read(async |connection| database::queries::lightning_cursor::read_node(connection).await)
+        .await
+        .map_err(LightningNodeError::Database)?;
+    let Some(expected) = stored.map(crate::melt::NodePubkey::from_point) else {
+        return Ok(LightningNodeInspection::Unbound);
+    };
+    if expected == observed {
+        Ok(LightningNodeInspection::Matched)
+    } else {
+        Err(LightningNodeError::Mismatch { expected, observed })
+    }
+}
+
 pub async fn verify_lightning_node(
     database: &database::Pool,
     identity_pubkey: crate::melt::NodePubkey,

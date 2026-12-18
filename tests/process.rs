@@ -787,6 +787,29 @@ async fn binds_lnd_identity_pubkey_and_refuses_mismatched_node_before_subscribin
     second_boot.terminate().await.well();
 
     let other_lnd = lnd::MockLnd::start_with_pubkey(LND_MACAROON.1, other_pubkey).await;
+    let doctor = tokio::time::timeout(
+        WAIT_MAX,
+        booted::command("doctor_lnd_mismatch", test_database.url(), Some(&other_lnd), &[])
+            .args(["doctor", "--json"])
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    assert_eq!(doctor.status.code(), Some(1), "{report}");
+    assert_eq!(report["ok"], false);
+    let probe = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["name"] == "lnd_probe")
+        .unwrap();
+    assert_eq!(probe["status"], "fail");
+    let detail = probe["detail"].as_str().unwrap();
+    assert!(detail.contains(first_pubkey), "{detail}");
+    assert!(detail.contains(other_pubkey), "{detail}");
+
     let other_env =
         [("LND_ENDPOINT", other_lnd.endpoint()), ("LND_TLS_CERT", other_lnd.tls_cert_base64())];
     let refused =
@@ -824,11 +847,16 @@ async fn doctor_passes_healthy_stack_and_is_read_only_without_leaking_secrets() 
         tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
     tokio::spawn(connection);
     let rows = client
-        .query_one("SELECT (SELECT count(*) FROM key_checks), (SELECT count(*) FROM keysets)", &[])
+        .query_one(
+            "SELECT (SELECT count(*) FROM key_checks), (SELECT count(*) FROM keysets),
+                    (SELECT count(*) FROM lightning_node)",
+            &[],
+        )
         .await
         .unwrap();
     assert_eq!(rows.get::<_, i64>(0), 0, "doctor must not write to key_checks");
     assert_eq!(rows.get::<_, i64>(1), 0, "doctor must not create a keyset");
+    assert_eq!(rows.get::<_, i64>(2), 0, "doctor must not bind an LND node");
 
     let json_output = tokio::time::timeout(WAIT_MAX, doctor().args(["doctor", "--json"]).output())
         .await
@@ -855,6 +883,8 @@ async fn doctor_passes_healthy_stack_and_is_read_only_without_leaking_secrets() 
         ]
     );
     assert_eq!(checks[4]["status"], "warn");
+    assert_eq!(checks[6]["status"], "warn");
+    assert!(checks[6]["detail"].as_str().unwrap().contains("unbound"));
     for secret in
         [SENSITIVE.1, REGULAR.1, TOTP.1, ADMIN_LOG.1, BLIND_INDEX.1, MINT_SEED.1, LND_MACAROON.1]
     {
