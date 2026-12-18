@@ -9,6 +9,7 @@ service Lightning {
   rpc SubscribeInvoices(InvoiceSubscription) returns (stream Invoice);
   rpc ChannelBalance(ChannelBalanceRequest) returns (ChannelBalanceResponse);
   rpc WalletBalance(WalletBalanceRequest) returns (WalletBalanceResponse);
+  rpc CheckMacaroonPermissions(CheckMacPermRequest) returns (CheckMacPermResponse);
 }
 
 message Invoice {
@@ -114,4 +115,19 @@ message Chain {
 message GetInfoResponse {
   string identity_pubkey = 1;
   repeated Chain chains = 16;
+}
+
+message MacaroonPermission {
+  string entity = 1;
+  string action = 2;
+}
+
+message CheckMacPermRequest {
+  bytes macaroon = 1;
+  repeated MacaroonPermission permissions = 2;
+  string full_method = 3;
+}
+
+message CheckMacPermResponse {
+  bool valid = 1;
 }
