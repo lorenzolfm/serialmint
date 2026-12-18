@@ -98,12 +98,10 @@ pub(crate) async fn check_blind_index(
     indexes: &blind_index::Indexes,
 ) -> Result<(), KeyCheckError> {
     let checked = async {
-        let tag = blind_index::KeyCheckBlindIndex::generate(indexes);
-        let ours = database::types::BlindIndex::from(&tag);
         let recorded = database::within(
             database::Budget::of(1),
             database.read(async move |connection| {
-                database::queries::key_checks::find(connection).await
+                database::queries::key_checks::find_blind_index(connection).await
             }),
         )
         .await
@@ -111,7 +109,8 @@ pub(crate) async fn check_blind_index(
         let Some(recorded) = recorded else {
             return Ok(());
         };
-        if recorded.blind_index != ours {
+        let tag = blind_index::KeyCheckBlindIndex::generate(indexes);
+        if recorded != database::types::BlindIndex::from(&tag) {
             return Err(KeyCheckError::OtherBlindIndexKey);
         }
         Ok(())

@@ -104,20 +104,21 @@ serialmint admin logs --help
 | `serialmint admin remove-passkeys` | Email | `DATABASE_URL`, `BLIND_INDEX_KEY` |
 | `serialmint admin sync-permissions` | Email | `DATABASE_URL`, `BLIND_INDEX_KEY` |
 
-Pass `--solo` to `serialmint admin create` to grant all admin permissions at creation (only
-permitted when no active admin holds `GrantPermission`). Direct-database admin subcommands load
-only their scoped environment variables, verify `BLIND_INDEX_KEY` against `key_checks`, and do
-not require `MINT_SEED`, `LND_*`, socket bindings, or telemetry settings. They work on both
-Linux and macOS.
+Direct-database admin commands work on Linux and macOS. They need no mint seed, LND settings,
+socket bindings, or telemetry settings. They check `BLIND_INDEX_KEY` against the record in
+`key_checks` before looking up an email. If that record is absent, only `admin create` can
+initialize it among these commands.
 
-Example:
+To bootstrap an admin with every permission, use `--solo` only when no active admin holds
+`GrantPermission`. Save the generated password when the command prints it.
 
 ```sh
 printf 'admin@example.com\n' | serialmint admin create --solo
-printf 'admin@example.com\n' | serialmint admin remove-passkeys
-printf 'admin@example.com\n' | serialmint admin deactivate
-printf 'admin@example.com\n' | serialmint admin sync-permissions
 ```
+
+For an existing account, choose the command that matches the task. Both `remove-passkeys`
+and `deactivate` end active sessions. See [admin permission recovery](#admin-permission-recovery)
+before using `sync-permissions`.
 
 ### Deployment checks
 
@@ -176,15 +177,22 @@ following `serialmint admin` subcommands (each supports `-h` / `--help`):
 | `messages` | `serialmint admin messages <list-dead [--address <a>] [--after <id>]\|revive <id>>` |
 | `solvency` | `serialmint admin solvency` |
 
-Global options may appear before, between, or after subcommand arguments:
+After `serialmint admin`, global options may appear before, between, or after arguments
+to a gRPC subcommand.
 
-- `--endpoint <host:port>`: Admin gRPC target (hostname, IPv4, or bracketed IPv6). Defaults to
-  `ADMIN_GRPC_SOCKET` from process environment, `.env.override`, or `.env`.
-- `--session-file <path>`: Session token file path (written with mode `0600` on Unix). Defaults
-  to the first non-empty path from:
+- `--endpoint <host:port>` accepts a hostname, IPv4 address, or bracketed IPv6 address with a
+  port. Without it, the CLI reads `ADMIN_GRPC_SOCKET` (an IP address and port) from the process
+  environment, then `.env.override`, then `.env`.
+- `--session-file <path>` selects the token file, written with mode `0600` on Unix. Prefix a
+  filename starting with a dash with `./`. By default the CLI uses the first non-empty setting
+  in this order, with the paths shown below.
   1. `SERIALMINT_ADMIN_SESSION`
   2. `$XDG_RUNTIME_DIR/serialmint-admin.token`
   3. `$HOME/.config/serialmint/admin.token`
+
+`admin logs list` includes decoded request summaries by default. When a summary is unavailable,
+the CLI prints the body size in bytes. Treat the output as sensitive since it can include
+email addresses.
 
 Every keyset rotation requires `--input-fee`, including rotations that keep the current fee.
 Update scripts to pass the intended value explicitly. See the runbooks before rotating.

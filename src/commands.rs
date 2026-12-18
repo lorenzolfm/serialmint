@@ -34,7 +34,7 @@ Commands:
   admin logs              List admin audit logs
   admin melts             List pending melts, reconcile by ID, or resolve by digest
   admin messages          List or revive dead outbox messages
-  admin solvency          Show keyset liabilities and channel balance (requires GetSolvency)
+  admin solvency          Show liabilities, reserves and ledger anomalies (requires GetSolvency)
 
 Admin Client Options:
   --endpoint <host:port>  Admin gRPC endpoint (defaults to ADMIN_GRPC_SOCKET)
@@ -60,7 +60,6 @@ const ADMIN_HELP: &str = "\
 Manage serialmint admin users and operate the mint via admin gRPC
 
 Usage:
-  serialmint admin <SUBCOMMAND>
   serialmint admin [OPTIONS] <SUBCOMMAND>
 
 Direct-Database Commands:
@@ -86,8 +85,14 @@ gRPC Operator Commands:
 
 Options (gRPC Operator Commands):
   --endpoint <host:port>  Admin gRPC endpoint (defaults to ADMIN_GRPC_SOCKET)
-  --session-file <path>   Session token file (defaults to SERIALMINT_ADMIN_SESSION)
+  --session-file <path>   Path to the session token file
   -h, --help              Print help
+
+Use a trusted loopback address or an encrypted tunnel. Admin gRPC uses plaintext HTTP.
+Session file defaults, in order of preference:
+  SERIALMINT_ADMIN_SESSION
+  $XDG_RUNTIME_DIR/serialmint-admin.token
+  $HOME/.config/serialmint/admin.token
 ";
 
 const ADMIN_CREATE_HELP: &str = "\
@@ -188,7 +193,7 @@ Options:
 ";
 
 const ADMIN_WHOAMI_HELP: &str = "\
-Print the signed-in admin's public id
+Print the signed-in admin's public id and any required password change
 
 Usage:
   serialmint admin whoami [OPTIONS]
@@ -240,6 +245,9 @@ Usage:
   serialmint admin permissions grant <public_id> <method> [--expires-at <ts> | --never] [OPTIONS]
   serialmint admin permissions revoke <public_id> <method> [OPTIONS]
 
+Use the full RPC path for <method>, for example /serialmint.admin.v1.AdminService/ListKeysets.
+An expiry must be in the future and at most 8760 hours from the grant.
+
 Options:
   --after <id>            Pagination cursor for list
   --expires-at <ts>       Grant expiry as RFC3339 UTC (YYYY-MM-DDTHH:MM:SSZ) or unix seconds
@@ -279,7 +287,7 @@ Options:
 ";
 
 const ADMIN_LOGS_HELP: &str = "\
-List admin audit logs
+List admin audit logs with decoded request summaries or the body size in bytes
 
 Usage:
   serialmint admin logs list [--before <id> | --after <id>] [--order <asc|desc>] \\
@@ -424,6 +432,11 @@ impl Command {
                 Ok(Self::AdminCreate { solo: true })
             },
             [admin, create, flag] if admin == "admin" && create == "create" && is_help(flag) => {
+                Ok(Self::Help(HelpTopic::AdminCreate))
+            },
+            [admin, create, solo, flag]
+                if admin == "admin" && create == "create" && solo == "--solo" && is_help(flag) =>
+            {
                 Ok(Self::Help(HelpTopic::AdminCreate))
             },
             [admin, deactivate] if admin == "admin" && deactivate == "deactivate" => {
@@ -1191,7 +1204,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deactivate_and_remove_passkeys_fail_on_blind_index_key_mismatch() {
+    async fn admin_email_lookups_fail_on_blind_index_key_mismatch() {
         let (_test_database, database, sessions, _client) = setup().await;
         create(&database, &sessions, &mut Writes(Vec::new())).await.unwrap();
         let wrong_indexes =
@@ -1305,6 +1318,10 @@ mod tests {
             );
             assert_eq!(
                 parse(&["admin", "create", flag]),
+                Ok(crate::commands::Command::Help(crate::commands::HelpTopic::AdminCreate))
+            );
+            assert_eq!(
+                parse(&["admin", "create", "--solo", flag]),
                 Ok(crate::commands::Command::Help(crate::commands::HelpTopic::AdminCreate))
             );
             assert_eq!(
@@ -1436,6 +1453,10 @@ mod tests {
             &["admin", "Deactivate"],
             &["admin", "--version"],
             &["admin", "create", "--version"],
+            &["other", "create", "--solo", "--help"],
+            &["admin", "other", "--solo", "--help"],
+            &["admin", "create", "--other", "--help"],
+            &["admin", "create", "--solo", "--version"],
         ];
         for arguments in refused {
             assert_eq!(parse(arguments), Err(crate::commands::USAGE.to_owned()), "{arguments:?}");
