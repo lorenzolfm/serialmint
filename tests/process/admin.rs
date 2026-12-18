@@ -336,3 +336,85 @@ async fn admin_sync_permissions_grants_missing_permissions_on_this_host() {
         assert!(!stderr.contains("example.com"), "{stdin:?}: {stderr}");
     }
 }
+
+fn open_pty() -> (std::fs::File, std::fs::File) {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let master =
+        rustix::pty::openpt(rustix::pty::OpenptFlags::RDWR | rustix::pty::OpenptFlags::NOCTTY)
+            .unwrap();
+    rustix::pty::grantpt(&master).unwrap();
+    rustix::pty::unlockpt(&master).unwrap();
+    let name = rustix::pty::ptsname(&master, Vec::new()).unwrap();
+    let slave = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(std::ffi::OsStr::from_bytes(name.to_bytes()))
+        .unwrap();
+    (master.into(), slave)
+}
+
+#[tokio::test]
+async fn tty_sign_in_hides_secrets_and_remains_interruptible_until_the_reply() {
+    use std::io::Write as _;
+    use tokio::io::AsyncReadExt as _;
+
+    let directory = crate::directory("tty_sign_in");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = listener.local_addr().unwrap().to_string();
+    for (after_prompts, signal) in [
+        (false, rustix::process::Signal::INT),
+        (false, rustix::process::Signal::TERM),
+        (true, rustix::process::Signal::INT),
+    ] {
+        let (mut master, slave) = open_pty();
+        let modes = || rustix::termios::tcgetattr(&slave).unwrap().local_modes;
+        let original = modes();
+        assert!(original.contains(rustix::termios::LocalModes::ECHO));
+        let mut child = crate::binary(&directory, &[])
+            .args(["admin", "--endpoint", &endpoint, "--session-file", "token"])
+            .args(["sign-in", "admin@example.com"])
+            .stdin(slave.try_clone().unwrap())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (_connection, _) = listener.accept().await.unwrap();
+            for prompt in ["Password: ", "\nTOTP or recovery code (leave blank if not enrolled): "]
+            {
+                let mut bytes = vec![0; prompt.len()];
+                stderr.read_exact(&mut bytes).await.unwrap();
+                assert_eq!(bytes, prompt.as_bytes());
+                assert_eq!(modes(), original - rustix::termios::LocalModes::ECHO);
+                if !after_prompts {
+                    master.write_all(b"partial").unwrap();
+                    break;
+                }
+                master.write_all(b"123456\n").unwrap();
+            }
+            if after_prompts {
+                assert_eq!(stderr.read_u8().await.unwrap(), b'\n');
+                assert_eq!(modes(), original);
+            }
+            let pid =
+                rustix::process::Pid::from_raw(child.id().unwrap().try_into().unwrap()).unwrap();
+            rustix::process::kill_process(pid, signal).unwrap();
+            let output = child.wait_with_output().await.unwrap();
+            assert_eq!(output.status.code(), Some(1));
+            assert_eq!(output.stdout, b"");
+            let mut tail = String::new();
+            stderr.take(128).read_to_string(&mut tail).await.unwrap();
+            assert_eq!(tail, "\ninterrupted\n");
+            assert_eq!(modes(), original);
+            assert!(!directory.join("token").exists());
+            master.write_all(b"next\n").unwrap();
+            let mut next = [0; 5];
+            std::io::Read::read_exact(&mut &slave, &mut next).unwrap();
+            assert_eq!(&next, b"next\n");
+        })
+        .await
+        .unwrap();
+    }
+}

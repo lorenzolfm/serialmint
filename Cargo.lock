@@ -2285,6 +2285,7 @@ dependencies = [
  "password",
  "prost",
  "prost-types",
+ "rustix",
  "rustls",
  "seal",
  "serde",

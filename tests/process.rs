@@ -403,8 +403,8 @@ async fn a_wrong_setting_stops_the_boot_and_is_named() {
             over: None,
             environment: DATABASE,
             error: "RUST_LOG=info,serialmint=loud: error parsing level filter: expected one of \
-                        \\\"off\\\", \\\"error\\\", \\\"warn\\\", \\\"info\\\", \\\"debug\\\", \
-                        \\\"trace\\\", or a number 0-5",
+                        \"off\", \"error\", \"warn\", \"info\", \"debug\", \
+                        \"trace\", or a number 0-5",
         },
         Refused {
             name: "at_the_most",
@@ -431,7 +431,7 @@ async fn a_wrong_setting_stops_the_boot_and_is_named() {
         }
 
         let stderr = refused(&directory, environment).await;
-        assert_eq!(stderr, format!("Error: \"{error}\"\n"), "{name}");
+        assert_eq!(stderr, format!("{error}\n"), "{name}");
     }
 }
 
@@ -483,7 +483,39 @@ async fn a_settings_file_that_cant_be_opened_stops_the_boot() {
     let opened = std::fs::File::open(&link).unwrap_err();
 
     let stderr = refused(&directory, &[("DATABASE_URL", NO_DATABASE)]).await;
-    assert_eq!(stderr, format!("Error: \".env.override: {opened}\"\n"));
+    assert_eq!(stderr, format!(".env.override: {opened}\n"));
+}
+
+#[tokio::test]
+async fn multiple_wrong_settings_are_printed_on_separate_lines() {
+    let directory = directory("multiple_wrong_settings_are_printed_on_separate_lines");
+    let bad = settings()
+        .replace("GRPC_SOCKET=127.0.0.1:1\n", "GRPC_SOCKET=localhost\n")
+        .replace("REST_SOCKET=127.0.0.1:2\n", "REST_SOCKET=localhost\n");
+    std::fs::write(directory.join(".env"), bad).unwrap();
+
+    let stderr = refused(&directory, &[("DATABASE_URL", NO_DATABASE)]).await;
+    assert_eq!(
+        stderr,
+        "GRPC_SOCKET=localhost: invalid socket address syntax\n\
+         REST_SOCKET=localhost: invalid socket address syntax\n"
+    );
+}
+
+#[tokio::test]
+async fn plain_errors_escape_terminal_controls() {
+    let directory = directory("plain_errors_escape_terminal_controls");
+    let output = binary(&directory, &[])
+        .args(["admin", "--endpoint", "bad\x1b[0m\r\u{202e}", "whoami"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.stdout, b"");
+    assert_eq!(
+        output.stderr,
+        b"--endpoint bad\\u{1b}[0m\\r\\u{202e}: invalid socket address syntax\n"
+    );
 }
 
 async fn refused(directory: &std::path::Path, environment: &[(&str, &str)]) -> String {
