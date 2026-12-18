@@ -622,12 +622,20 @@ mod tests {
         .await;
         let outbox_took = began.elapsed();
         let cron = &serialmint::crons::CRONS[0];
-        let (key, interval, timeout) = (cron.key(), cron.interval(), cron.timeout());
+        let (key, interval, timeout, default_enabled) =
+            (cron.key(), cron.interval(), cron.timeout(), cron.default_enabled());
         let began = tokio::time::Instant::now();
         let slot = database::within(
             one,
             databases.crons.write(async move |connection| {
-                database::queries::cron_runs::claim(connection, key, interval, timeout).await
+                database::queries::cron_runs::claim(
+                    connection,
+                    key,
+                    interval,
+                    timeout,
+                    default_enabled,
+                )
+                .await
             }),
         )
         .await;

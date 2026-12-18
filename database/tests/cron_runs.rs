@@ -63,7 +63,7 @@ impl Setup {
         timeout: database::queries::cron_runs::Timeout,
     ) -> Result<database::queries::cron_runs::Claim, database::Error> {
         let claim = self.database.write(async |connection| {
-            database::queries::cron_runs::claim(connection, key, EVERY, timeout).await
+            database::queries::cron_runs::claim(connection, key, EVERY, timeout, false).await
         });
         claim.await
     }
@@ -586,4 +586,97 @@ fn the_slot_of_a_time_is_the_one_that_the_table_takes() {
             Ok(())
         })
         .unwrap();
+}
+
+#[tokio::test]
+async fn latest_returns_each_cron_s_newest_slot_in_requested_order() {
+    let setup = Setup::new().await.unwrap();
+    let third = database::queries::cron_runs::Key::new("third");
+    let never = database::queries::cron_runs::Key::new("never-ran");
+    let unasked = database::queries::cron_runs::Key::new("finished");
+
+    setup.at(5);
+    let first_key = setup.claimed(KEY).await.unwrap().unwrap();
+    let first_other = setup.claimed(OTHER).await.unwrap().unwrap();
+    let _running_third = setup.claimed(third).await.unwrap().unwrap();
+    let unasked_run = setup.claimed(unasked).await.unwrap().unwrap();
+
+    setup.at(10);
+    assert!(
+        setup
+            .finish(
+                &first_key,
+                database::queries::cron_runs::Ended::Failure(
+                    database::queries::cron_runs::CronError::cut("first failed")
+                )
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        setup
+            .finish(
+                &first_other,
+                database::queries::cron_runs::Ended::Failure(
+                    database::queries::cron_runs::CronError::cut("rpc timeout")
+                )
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        setup.finish(&unasked_run, database::queries::cron_runs::Ended::Success).await.unwrap()
+    );
+
+    setup.at(65);
+    let second_key = setup.claimed(KEY).await.unwrap().unwrap();
+    setup.at(70);
+    assert!(setup.finish(&second_key, database::queries::cron_runs::Ended::Success).await.unwrap());
+
+    let empty = database::queries::crons::Keys::new(vec![]).unwrap();
+    let no_runs = setup
+        .database
+        .read(async move |connection| {
+            database::queries::cron_runs::latest(connection, &empty).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(no_runs.len(), 0);
+
+    let asked = database::queries::crons::Keys::new(vec![OTHER, never, third, KEY]).unwrap();
+    let latest = setup
+        .database
+        .read(async move |connection| {
+            database::queries::cron_runs::latest(connection, &asked).await
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(
+        latest,
+        vec![
+            Some(database::queries::cron_runs::LatestRun {
+                slot: at(0),
+                started_at: at(5),
+                deadline: at(65),
+                state: database::queries::cron_runs::RunState::Failure {
+                    finished_at: at(10),
+                    error: database::queries::cron_runs::CronError::cut("rpc timeout"),
+                },
+            }),
+            None,
+            Some(database::queries::cron_runs::LatestRun {
+                slot: at(0),
+                started_at: at(5),
+                deadline: at(65),
+                state: database::queries::cron_runs::RunState::Running,
+            }),
+            Some(database::queries::cron_runs::LatestRun {
+                slot: at(60),
+                started_at: at(65),
+                deadline: at(125),
+                state: database::queries::cron_runs::RunState::Success { finished_at: at(70) },
+            }),
+        ]
+    );
 }

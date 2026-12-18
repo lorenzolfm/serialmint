@@ -369,6 +369,36 @@ fn timestamp(at: time::OffsetDateTime) -> prost_types::Timestamp {
     prost_types::Timestamp { seconds: at.unix_timestamp(), nanos: nanoseconds }
 }
 
+fn cron_run(run: database::queries::cron_runs::LatestRun) -> crate::proto::admin::CronRun {
+    let (outcome, finished_at, error) = match run.state {
+        database::queries::cron_runs::RunState::Running => {
+            (crate::proto::admin::CronRunOutcome::Running, None, None)
+        },
+        database::queries::cron_runs::RunState::Success { finished_at } => {
+            (crate::proto::admin::CronRunOutcome::Success, Some(finished_at), None)
+        },
+        database::queries::cron_runs::RunState::Failure { finished_at, error } => (
+            crate::proto::admin::CronRunOutcome::Failure,
+            Some(finished_at),
+            Some((*error).to_owned()),
+        ),
+        database::queries::cron_runs::RunState::Interrupted { finished_at } => {
+            (crate::proto::admin::CronRunOutcome::Interrupted, Some(finished_at), None)
+        },
+        database::queries::cron_runs::RunState::Abandoned { finished_at } => {
+            (crate::proto::admin::CronRunOutcome::Abandoned, Some(finished_at), None)
+        },
+    };
+    crate::proto::admin::CronRun {
+        slot: Some(timestamp(run.slot)),
+        started_at: Some(timestamp(run.started_at)),
+        deadline: Some(timestamp(run.deadline)),
+        finished_at: finished_at.map(timestamp),
+        outcome: outcome.into(),
+        error,
+    }
+}
+
 fn parse_timestamp(
     field: &str,
     timestamp: prost_types::Timestamp,
@@ -1523,7 +1553,14 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         let crons = listed
             .into_iter()
             .map(|listed| {
-                let features::crons::Listed { key, interval, timeout, switch } = listed;
+                let features::crons::Listed {
+                    key,
+                    interval,
+                    timeout,
+                    default_enabled,
+                    switch,
+                    latest_run,
+                } = listed;
                 let switch = match switch {
                     database::queries::crons::Switch::NeverChanged => {
                         crate::proto::admin::cron::Switch::NeverChanged(())
@@ -1555,6 +1592,8 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
                     interval: Some(interval),
                     timeout: Some(timeout),
                     switch: Some(switch),
+                    default_enabled: Some(default_enabled),
+                    latest_run: latest_run.map(cron_run),
                 }
             })
             .collect();

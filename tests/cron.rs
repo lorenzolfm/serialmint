@@ -199,6 +199,7 @@ static ONCE: [serialmint::cron::Cron; 1] = [serialmint::cron::Cron::new(
     "once-a-slot",
     EVERY,
     std::time::Duration::from_secs(5),
+    false,
     database::Budget::of(0),
     |_, _| {
         Box::pin(async {
@@ -228,6 +229,7 @@ static TWO: [serialmint::cron::Cron; 1] = [serialmint::cron::Cron::new(
     "two-pods",
     EVERY,
     std::time::Duration::from_secs(5),
+    false,
     database::Budget::of(0),
     |_, _| {
         Box::pin(async {
@@ -263,6 +265,7 @@ static LONG: [serialmint::cron::Cron; 1] = [serialmint::cron::Cron::new(
     "outlasts-its-interval",
     EVERY,
     std::time::Duration::from_secs(5),
+    false,
     database::Budget::of(0),
     |_, _| {
         Box::pin(async {
@@ -299,6 +302,7 @@ static FAILING: [serialmint::cron::Cron; 1] = [serialmint::cron::Cron::new(
     "fails-then-panics",
     EVERY,
     std::time::Duration::from_secs(5),
+    false,
     database::Budget::of(0),
     |_, _| {
         Box::pin(async {
@@ -339,6 +343,7 @@ static OVER_BUDGET: [serialmint::cron::Cron; 1] = [serialmint::cron::Cron::new(
     "past-its-budget",
     EVERY,
     std::time::Duration::from_secs(5),
+    false,
     database::Budget::of(1),
     |context, _| {
         Box::pin(async move {
@@ -411,6 +416,7 @@ static BESIDE: [serialmint::cron::Cron; 1] = [serialmint::cron::Cron::new(
     "panics-beside-its-poll",
     EVERY,
     BESIDE_TIMEOUT,
+    false,
     database::Budget::of(0),
     |_, _| {
         let job: serialmint::cron::JobFuture =
@@ -465,6 +471,7 @@ static HUNG: [serialmint::cron::Cron; 1] = [serialmint::cron::Cron::new(
     "hangs-past-its-timeout",
     std::time::Duration::from_millis(500),
     HUNG_TIMEOUT,
+    false,
     database::Budget::of(0),
     |_, _| {
         Box::pin(async {
@@ -487,6 +494,7 @@ static PAST_THE_CATCH: [serialmint::cron::Cron; 1] = [serialmint::cron::Cron::ne
     "panics-past-the-catch",
     EVERY,
     std::time::Duration::from_secs(5),
+    false,
     database::Budget::of(0),
     |_, _| {
         let job: serialmint::cron::JobFuture = Box::pin(async {
@@ -515,6 +523,7 @@ static LATE: [serialmint::cron::Cron; 1] = [serialmint::cron::Cron::new(
     "claimed-past-its-timeout",
     std::time::Duration::from_hours(1),
     std::time::Duration::from_millis(100),
+    false,
     database::Budget::of(0),
     |_, _| {
         LATE_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -570,6 +579,7 @@ static STOPPING: [serialmint::cron::Cron; 3] = [
         "sees-the-stop",
         std::time::Duration::from_hours(1),
         std::time::Duration::from_secs(60),
+        false,
         database::Budget::of(0),
         |_, stop| {
             Box::pin(async move {
@@ -583,6 +593,7 @@ static STOPPING: [serialmint::cron::Cron; 3] = [
         "ignores-the-stop",
         std::time::Duration::from_hours(1),
         std::time::Duration::from_secs(60),
+        false,
         database::Budget::of(0),
         |_, _| {
             Box::pin(async {
@@ -596,6 +607,7 @@ static STOPPING: [serialmint::cron::Cron; 3] = [
         "would-start",
         std::time::Duration::from_millis(100),
         std::time::Duration::from_secs(5),
+        false,
         database::Budget::of(0),
         |_, _| {
             Box::pin(async {
@@ -648,6 +660,7 @@ static DRAINING: [serialmint::cron::Cron; 2] = [
         "runs-through-the-drain",
         std::time::Duration::from_hours(1),
         std::time::Duration::from_secs(60),
+        false,
         database::Budget::of(0),
         |_, stop| {
             Box::pin(async move {
@@ -660,6 +673,7 @@ static DRAINING: [serialmint::cron::Cron; 2] = [
         "would-claim",
         std::time::Duration::from_millis(100),
         std::time::Duration::from_secs(5),
+        false,
         database::Budget::of(0),
         |_, _| {
             Box::pin(async {
@@ -704,6 +718,7 @@ static QUEUED: [serialmint::cron::Cron; 1] = [serialmint::cron::Cron::new(
     "queued-behind-the-prune",
     EVERY,
     std::time::Duration::from_secs(5),
+    false,
     database::Budget::of(0),
     |_, _| Box::pin(async { Ok(serialmint::cron::JobEnd::Finished) }),
 )];
@@ -742,6 +757,7 @@ static HANGS: [serialmint::cron::Cron; 1] = [serialmint::cron::Cron::new(
     "killed-mid-run",
     HANGS_EVERY,
     HANGS_TIMEOUT,
+    false,
     database::Budget::of(0),
     |_, _| {
         Box::pin(async {
@@ -756,6 +772,7 @@ static AFTER_KILL: [serialmint::cron::Cron; 1] = [serialmint::cron::Cron::new(
     "killed-mid-run",
     HANGS_EVERY,
     HANGS_TIMEOUT,
+    false,
     database::Budget::of(0),
     |_, _| {
         Box::pin(async {
@@ -829,6 +846,7 @@ static RETRIES: [serialmint::cron::Cron; 1] = [serialmint::cron::Cron::new(
     "retries",
     std::time::Duration::from_secs(30),
     std::time::Duration::from_secs(5),
+    false,
     database::Budget::of(0),
     |_, _| Box::pin(async { Ok(serialmint::cron::JobEnd::Finished) }),
 )];
@@ -928,6 +946,7 @@ static OLD: [serialmint::cron::Cron; 1] = [serialmint::cron::Cron::new(
     "long-ago",
     EVERY,
     std::time::Duration::from_secs(5),
+    false,
     database::Budget::of(0),
     |_, _| Box::pin(async { Ok(serialmint::cron::JobEnd::Finished) }),
 )];
@@ -936,6 +955,7 @@ static RECENT: [serialmint::cron::Cron; 1] = [serialmint::cron::Cron::new(
     "not-so-long-ago",
     EVERY,
     std::time::Duration::from_secs(5),
+    false,
     database::Budget::of(0),
     |_, _| Box::pin(async { Ok(serialmint::cron::JobEnd::Finished) }),
 )];
@@ -1054,6 +1074,7 @@ static SWITCHED: [serialmint::cron::Cron; 2] = [
         "switched-off",
         EVERY,
         std::time::Duration::from_secs(5),
+        false,
         database::Budget::of(0),
         |_, _| {
             Box::pin(async {
@@ -1066,6 +1087,7 @@ static SWITCHED: [serialmint::cron::Cron; 2] = [
         "left-on",
         EVERY,
         std::time::Duration::from_secs(5),
+        false,
         database::Budget::of(0),
         |_, _| Box::pin(async { Ok(serialmint::cron::JobEnd::Finished) }),
     ),
@@ -1095,6 +1117,7 @@ static IN_FLIGHT: [serialmint::cron::Cron; 1] = [serialmint::cron::Cron::new(
     "in-flight",
     EVERY,
     std::time::Duration::from_secs(5),
+    false,
     database::Budget::of(0),
     |_, _| {
         Box::pin(async {
@@ -1130,6 +1153,7 @@ static UNSWITCHED: [serialmint::cron::Cron; 2] = [
         "never-switched",
         EVERY,
         std::time::Duration::from_secs(5),
+        true,
         database::Budget::of(0),
         |_, _| {
             Box::pin(async {
@@ -1142,6 +1166,7 @@ static UNSWITCHED: [serialmint::cron::Cron; 2] = [
         "beside-the-unswitched",
         EVERY,
         std::time::Duration::from_secs(5),
+        true,
         database::Budget::of(0),
         |_, _| Box::pin(async { Ok(serialmint::cron::JobEnd::Finished) }),
     ),
@@ -1161,4 +1186,46 @@ async fn a_cron_no_admin_switched_runs_by_default_and_its_claims_write_no_switch
     assert_eq!(UNSWITCHED_CALLS.load(std::sync::atomic::Ordering::SeqCst), completed);
     let rows = client.query("SELECT FROM crons WHERE key = 'never-switched'", &[]).await.unwrap();
     assert_eq!(rows.len(), 0);
+}
+
+static DEFAULT_ON_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static DEFAULT_ON: [serialmint::cron::Cron; 1] = [serialmint::cron::Cron::new(
+    "default-on",
+    EVERY,
+    std::time::Duration::from_secs(5),
+    true,
+    database::Budget::of(0),
+    |_, _| {
+        Box::pin(async {
+            DEFAULT_ON_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(serialmint::cron::JobEnd::Finished)
+        })
+    },
+)];
+
+#[tokio::test]
+async fn a_default_on_cron_runs_with_zero_rows_in_crons_until_switched_off() {
+    let test_database = database::testing::test_database().await;
+    let (client, connection) =
+        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    client.batch_execute("SET default_transaction_isolation = 'read committed'").await.unwrap();
+    let rows = client.query("SELECT FROM crons", &[]).await.unwrap();
+    assert_eq!(rows.len(), 0);
+
+    let scheduler = Scheduler::on(&DEFAULT_ON, test_database.url());
+    until_finished(&client, "default-on", 2).await;
+    until_finished(&client, "prune-cron-runs", 1).await;
+    let rows = client.query("SELECT FROM crons", &[]).await.unwrap();
+    assert_eq!(rows.len(), 0);
+
+    let switcher = database::testing::Switcher::new(test_database.url()).await.unwrap();
+    switcher.switch("default-on", false).await.unwrap();
+    let count_after_off = until_finished(&client, "default-on", 2).await.len();
+    tokio::time::sleep(EVERY * 3).await;
+    scheduler.stop().await;
+
+    let final_runs = runs(&client, "default-on").await;
+    assert!(final_runs.len() <= count_after_off + 1, "{final_runs:?}");
+    assert!(DEFAULT_ON_CALLS.load(std::sync::atomic::Ordering::SeqCst) >= 2);
 }

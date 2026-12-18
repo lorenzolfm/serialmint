@@ -3,6 +3,10 @@ const DURATION_BUCKETS: [f64; 14] =
 
 const OPERATION_BUCKETS: [f64; 9] = [0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 5.0, 10.0];
 
+const BLIND_SIGNATURES_QUERIES: &str = "database/src/queries/blind_signatures.rs";
+
+const LIGHTNING_CURSOR_QUERIES: &str = "database/src/queries/lightning_cursor.rs";
+
 const MELT_QUOTES_QUERIES: &str = "database/src/queries/melt_quotes.rs";
 
 const MINT_QUOTES_QUERIES: &str = "database/src/queries/mint_quotes.rs";
@@ -17,7 +21,7 @@ const KEY_CHECKS_QUERIES: &str = "database/src/queries/key_checks.rs";
 
 const KEYSETS_QUERIES: &str = "database/src/queries/keysets.rs";
 
-const LIGHTNING_CURSOR_QUERIES: &str = "database/src/queries/lightning_cursor.rs";
+const SOLVENCY_QUERIES: &str = "database/src/queries/solvency.rs";
 
 const ADMIN_USER_TOTPS_QUERIES: &str = "database/src/queries/admin_user_totps.rs";
 
@@ -291,6 +295,29 @@ fn operation_series(
     let crons = include_str!("../../database/src/queries/crons.rs");
     let claimed = line_in(crons, "let enabled = switch.load_at_most_one(connection).await?;");
     let switches = line_in(crons, ".load_at_most(connection, *count)");
+    let blind_signatures = include_str!("../../database/src/queries/blind_signatures.rs");
+    let compact_deltas = line_after(
+        blind_signatures,
+        "pub async fn compact_balance_deltas(",
+        ".load_one(connection)",
+    );
+    let solvency =
+        line_after(blind_signatures, "pub async fn outstanding_by_keyset(", ".load_at_most");
+    let pending_melts = line_after(
+        include_str!("../../database/src/queries/melt_quotes.rs"),
+        "pub async fn list_pending_older_than(",
+        ".load_at_most",
+    );
+    let expire_melts = line_after(
+        include_str!("../../database/src/queries/melt_quotes.rs"),
+        "pub async fn delete_unpaid_expired_before(",
+        "diesel::delete(targets).execute_at_most",
+    );
+    let expire_mints = line_after(
+        include_str!("../../database/src/queries/mint_quotes.rs"),
+        "pub async fn delete_unpaid_expired_before(",
+        "diesel::delete(targets).execute_at_most",
+    );
     let mut series: Vec<_> = points
         .into_iter()
         .map(|(attributes, count)| {
@@ -322,12 +349,22 @@ fn operation_series(
                     CRON_RUNS_QUERIES
                     | KEY_CHECKS_QUERIES
                     | KEYSETS_QUERIES
-                    | LIGHTNING_CURSOR_QUERIES,
+                    | LIGHTNING_CURSOR_QUERIES
+                    | SOLVENCY_QUERIES,
                 ) => true,
                 Some(CRONS_QUERIES) => {
                     line.as_deref() == Some(claimed.as_str())
                         || line.as_deref() == Some(switches.as_str())
                 },
+                Some(BLIND_SIGNATURES_QUERIES) => {
+                    line.as_deref() == Some(compact_deltas.as_str())
+                        || line.as_deref() == Some(solvency.as_str())
+                },
+                Some(MELT_QUOTES_QUERIES) => {
+                    line.as_deref() == Some(pending_melts.as_str())
+                        || line.as_deref() == Some(expire_melts.as_str())
+                },
+                Some(MINT_QUOTES_QUERIES) => line.as_deref() == Some(expire_mints.as_str()),
                 Some(ADMIN_USER_TOTPS_QUERIES) => line.as_deref() == Some(expire.as_str()),
                 Some(ADMIN_PASSKEY_CHALLENGES_QUERIES) => {
                     line.as_deref() == Some(expire_challenges.as_str())

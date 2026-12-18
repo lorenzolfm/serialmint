@@ -41,27 +41,43 @@ impl Keys {
         }
         Ok(Self { keys, count })
     }
+
+    pub(crate) fn as_slice(&self) -> &[crate::queries::cron_runs::Key] {
+        &self.keys
+    }
+
+    pub(crate) const fn count(&self) -> u16 {
+        self.count
+    }
 }
 
 pub(crate) async fn switched_on(
     connection: &mut crate::WriteConnection<'_>,
     key: crate::queries::cron_runs::Key,
+    default_enabled: bool,
 ) -> Result<bool, crate::Error> {
     let switch = crate::schema::crons::table.find(key).select(crate::schema::crons::enabled);
     let enabled = switch.load_at_most_one(connection).await?;
-    Ok(enabled.unwrap_or(ENABLED_BY_DEFAULT))
+    Ok(enabled.unwrap_or(default_enabled))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Setting {
+    pub enabled: bool,
+    pub default_enabled: bool,
 }
 
 pub async fn set(
     connection: &mut crate::WriteConnection<'_>,
     key: crate::queries::cron_runs::Key,
-    enabled: bool,
+    setting: Setting,
     by: crate::types::AdminUserId,
 ) -> Result<(), crate::Error> {
+    let Setting { enabled, default_enabled } = setting;
     let now = connection.now();
     let switch = crate::schema::crons::table.find(key).select(crate::schema::crons::enabled);
     let found = switch.load_at_most_one(connection).await?;
-    if found.unwrap_or(ENABLED_BY_DEFAULT) == enabled {
+    if found.unwrap_or(default_enabled) == enabled {
         return Ok(());
     }
     let changed = (
@@ -94,9 +110,9 @@ pub enum Switch {
 
 impl Switch {
     #[must_use]
-    pub const fn enabled(&self) -> bool {
+    pub const fn enabled(&self, default_enabled: bool) -> bool {
         match self {
-            Self::NeverChanged => ENABLED_BY_DEFAULT,
+            Self::NeverChanged => default_enabled,
             Self::Changed(change) => change.enabled,
         }
     }
@@ -110,7 +126,7 @@ pub struct Change {
 }
 
 #[derive(Debug, diesel::deserialize::FromSqlRow)]
-struct StoredKey(String);
+pub(crate) struct StoredKey(pub(crate) String);
 
 crate::types::sql::delegate_from_sql!(
     StoredKey as crate::schema::sql_types::CronKey => Text(String),
