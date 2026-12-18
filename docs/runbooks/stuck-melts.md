@@ -6,8 +6,8 @@ wallet spend the same funds twice. Keep the proofs locked whenever the payment i
 
 ## Before you start
 
-- Use the matching CLI and server versions on every pod. The admin CLI uses plaintext gRPC.
-  Check the destination and use trusted loopback or an encrypted tunnel before signing in.
+- Use matching CLI and server versions on every pod. Check the destination before signing in.
+  Use [HTTPS](../../README.md#grpc-operator-subcommands), trusted loopback or an encrypted tunnel.
 - Sign in with `serialmint admin sign-in <email>`. Use the same endpoint and session file
   throughout. Complete any required password change first.
 - Check permissions under `/serialmint.admin.v1.AdminService/`. Triage needs

@@ -43,7 +43,10 @@ Remote Admin gRPC Commands:
 Global Admin Options (for remote gRPC commands):
   --endpoint <URI|HOST:PORT>  Admin gRPC endpoint (http://, https://, or host:port)
   --session-file <PATH>       Session token file path
-  --ca-cert <PATH>            Custom PEM CA certificate for https:// endpoints
+  --ca-cert <PATH>            PEM CA bundle for https:// (defaults to system roots)
+
+Use https:// for remote servers. Bare host:port and http:// send credentials in plaintext.
+Use plaintext only on trusted loopback or through an encrypted tunnel.
 
 Options:
   -h, --help                Print help
@@ -89,11 +92,13 @@ Remote gRPC Commands:
   messages          List dead outbox messages or revive a message
   solvency          Show liabilities, reserves and ledger anomalies (requires GetSolvency)
 
-Global Options (remote gRPC commands; may appear before or after the subcommand):
-  --endpoint <URI|HOST:PORT>  Target endpoint (http://, https://, or host:port;
-                              defaults to ADMIN_GRPC_SOCKET)
+Global Options (anywhere after admin for remote gRPC commands):
+  --endpoint <URI|HOST:PORT>  Admin gRPC endpoint (defaults to ADMIN_GRPC_SOCKET)
   --session-file <PATH>       Session token file path
-  --ca-cert <PATH>            Custom PEM CA certificate for https:// endpoints
+  --ca-cert <PATH>            PEM CA bundle for https:// (defaults to system roots)
+
+Use https:// for remote servers. Bare host:port and http:// send credentials in plaintext.
+Use plaintext only on trusted loopback or through an encrypted tunnel.
 
 Options:
   -h, --help                  Print help
@@ -161,7 +166,25 @@ Options:
   -h, --help  Print help
 ";
 
-const ADMIN_SIGN_IN_HELP: &str = "\
+macro_rules! remote_help {
+    ($usage:literal) => {
+        concat!(
+            $usage,
+            "
+Global Options:
+  --endpoint <URI|HOST:PORT>  Admin gRPC endpoint (defaults to ADMIN_GRPC_SOCKET)
+  --session-file <PATH>       Session token file path
+  --ca-cert <PATH>            PEM CA bundle for https:// (defaults to system roots)
+
+Use https:// for remote servers. Bare host:port and http:// send credentials in plaintext.
+Use plaintext only on trusted loopback or through an encrypted tunnel.
+"
+        )
+    };
+}
+
+const ADMIN_SIGN_IN_HELP: &str = remote_help!(
+    "\
 Sign in to the admin gRPC service and save the session token
 
 Usage:
@@ -169,31 +192,25 @@ Usage:
 
 Prompts for password and optional TOTP or recovery code.
 
-Global Options:
-  --endpoint <URI|IP:PORT>  Admin gRPC endpoint (http://, https://, or ip:port)
-  --session-file <PATH>     Session token file path
-  --ca-cert <PATH>          Custom PEM CA certificate for https:// endpoints
-
 Options:
   -h, --help                Print help
-";
+"
+);
 
-const ADMIN_SIGN_OUT_HELP: &str = "\
+const ADMIN_SIGN_OUT_HELP: &str = remote_help!(
+    "\
 End the active admin session and remove the local session token file
 
 Usage:
   serialmint admin sign-out [GLOBAL OPTIONS]
 
-Global Options:
-  --endpoint <URI|IP:PORT>  Admin gRPC endpoint (http://, https://, or ip:port)
-  --session-file <PATH>     Session token file path
-  --ca-cert <PATH>          Custom PEM CA certificate for https:// endpoints
-
 Options:
   -h, --help                Print help
-";
+"
+);
 
-const ADMIN_CHANGE_PASSWORD_HELP: &str = "\
+const ADMIN_CHANGE_PASSWORD_HELP: &str = remote_help!(
+    "\
 Change the password for the signed-in admin user
 
 Usage:
@@ -201,31 +218,25 @@ Usage:
 
 Prompts for current password, new password, confirmation, and optional second factor.
 
-Global Options:
-  --endpoint <URI|IP:PORT>  Admin gRPC endpoint (http://, https://, or ip:port)
-  --session-file <PATH>     Session token file path
-  --ca-cert <PATH>          Custom PEM CA certificate for https:// endpoints
-
 Options:
   -h, --help                Print help
-";
+"
+);
 
-const ADMIN_WHOAMI_HELP: &str = "\
-Print the signed-in admin user's public ID
+const ADMIN_WHOAMI_HELP: &str = remote_help!(
+    "\
+Show the signed-in admin's public ID and any required password change
 
 Usage:
   serialmint admin whoami [GLOBAL OPTIONS]
 
-Global Options:
-  --endpoint <URI|IP:PORT>  Admin gRPC endpoint (http://, https://, or ip:port)
-  --session-file <PATH>     Session token file path
-  --ca-cert <PATH>          Custom PEM CA certificate for https:// endpoints
-
 Options:
   -h, --help                Print help
-";
+"
+);
 
-const ADMIN_TOTP_HELP: &str = "\
+const ADMIN_TOTP_HELP: &str = remote_help!(
+    "\
 Manage TOTP second-factor authentication for the signed-in admin
 
 Usage:
@@ -236,16 +247,13 @@ Subcommands:
   confirm  Confirm TOTP enrolment and print recovery codes
   remove   Remove TOTP from the signed-in admin (requires step-up proof)
 
-Global Options:
-  --endpoint <URI|IP:PORT>  Admin gRPC endpoint (http://, https://, or ip:port)
-  --session-file <PATH>     Session token file path
-  --ca-cert <PATH>          Custom PEM CA certificate for https:// endpoints
-
 Options:
   -h, --help                Print help
-";
+"
+);
 
-const ADMIN_PERMISSIONS_HELP: &str = "\
+const ADMIN_PERMISSIONS_HELP: &str = remote_help!(
+    "\
 List, grant, or revoke admin gRPC permissions
 
 Usage:
@@ -256,16 +264,13 @@ Subcommands:
   grant   Grant a permission method to an admin user (requires step-up proof)
   revoke  Revoke a permission method from an admin user (requires step-up proof)
 
-Global Options:
-  --endpoint <URI|IP:PORT>  Admin gRPC endpoint (http://, https://, or ip:port)
-  --session-file <PATH>     Session token file path
-  --ca-cert <PATH>          Custom PEM CA certificate for https:// endpoints
-
 Options:
   -h, --help                Print help
-";
+"
+);
 
-const ADMIN_PERMISSIONS_LIST_HELP: &str = "\
+const ADMIN_PERMISSIONS_LIST_HELP: &str = remote_help!(
+    "\
 List permissions for an admin user
 
 Usage:
@@ -274,46 +279,42 @@ Usage:
 Options:
   --after <id>              Pagination cursor from a previous response
   -h, --help                Print help
+"
+);
 
-Global Options:
-  --endpoint <URI|IP:PORT>  Admin gRPC endpoint (http://, https://, or ip:port)
-  --session-file <PATH>     Session token file path
-  --ca-cert <PATH>          Custom PEM CA certificate for https:// endpoints
-";
-
-const ADMIN_PERMISSIONS_GRANT_HELP: &str = "\
+const ADMIN_PERMISSIONS_GRANT_HELP: &str = remote_help!(
+    "\
 Grant an admin gRPC permission to an admin user
 
 Usage:
   serialmint admin permissions grant <public_id> <method> [OPTIONS] [GLOBAL OPTIONS]
 
+Use the full RPC path for <method>, such as /serialmint.admin.v1.AdminService/ListKeysets.
+An expiry must be in the future and at most 8760 hours after the grant.
+
 Options:
   --expires-at <TIMESTAMP>  Expiry as RFC3339 UTC (YYYY-MM-DDTHH:MM:SSZ) or unix seconds
   --never                   Grant without expiry (default)
   -h, --help                Print help
+"
+);
 
-Global Options:
-  --endpoint <URI|IP:PORT>  Admin gRPC endpoint (http://, https://, or ip:port)
-  --session-file <PATH>     Session token file path
-  --ca-cert <PATH>          Custom PEM CA certificate for https:// endpoints
-";
-
-const ADMIN_PERMISSIONS_REVOKE_HELP: &str = "\
+const ADMIN_PERMISSIONS_REVOKE_HELP: &str = remote_help!(
+    "\
 Revoke an admin gRPC permission from an admin user
 
 Usage:
   serialmint admin permissions revoke <public_id> <method> [GLOBAL OPTIONS]
 
-Global Options:
-  --endpoint <URI|IP:PORT>  Admin gRPC endpoint (http://, https://, or ip:port)
-  --session-file <PATH>     Session token file path
-  --ca-cert <PATH>          Custom PEM CA certificate for https:// endpoints
+Use the full RPC path for <method>, such as /serialmint.admin.v1.AdminService/ListKeysets.
 
 Options:
   -h, --help                Print help
-";
+"
+);
 
-const ADMIN_CRONS_HELP: &str = "\
+const ADMIN_CRONS_HELP: &str = remote_help!(
+    "\
 List, enable, or disable scheduled crons
 
 Usage:
@@ -324,16 +325,13 @@ Subcommands:
   enable <key>   Enable a scheduled cron by key
   disable <key>  Disable a scheduled cron by key
 
-Global Options:
-  --endpoint <URI|IP:PORT>  Admin gRPC endpoint (http://, https://, or ip:port)
-  --session-file <PATH>     Session token file path
-  --ca-cert <PATH>          Custom PEM CA certificate for https:// endpoints
-
 Options:
   -h, --help                Print help
-";
+"
+);
 
-const ADMIN_KEYSETS_HELP: &str = "\
+const ADMIN_KEYSETS_HELP: &str = remote_help!(
+    "\
 List or rotate Cashu mint keysets
 
 Usage:
@@ -343,31 +341,25 @@ Subcommands:
   list    List all keysets and their status
   rotate  Rotate the active keyset (requires confirmation and step-up proof)
 
-Global Options:
-  --endpoint <URI|IP:PORT>  Admin gRPC endpoint (http://, https://, or ip:port)
-  --session-file <PATH>     Session token file path
-  --ca-cert <PATH>          Custom PEM CA certificate for https:// endpoints
-
 Options:
   -h, --help                Print help
-";
+"
+);
 
-const ADMIN_KEYSETS_LIST_HELP: &str = "\
+const ADMIN_KEYSETS_LIST_HELP: &str = remote_help!(
+    "\
 List all Cashu mint keysets
 
 Usage:
   serialmint admin keysets list [GLOBAL OPTIONS]
 
-Global Options:
-  --endpoint <URI|IP:PORT>  Admin gRPC endpoint (http://, https://, or ip:port)
-  --session-file <PATH>     Session token file path
-  --ca-cert <PATH>          Custom PEM CA certificate for https:// endpoints
-
 Options:
   -h, --help                Print help
-";
+"
+);
 
-const ADMIN_KEYSETS_ROTATE_HELP: &str = "\
+const ADMIN_KEYSETS_ROTATE_HELP: &str = remote_help!(
+    "\
 Rotate the active Cashu mint keyset
 
 Usage:
@@ -376,16 +368,13 @@ Usage:
 Options:
   --input-fee <ppk>                  Required input fee in parts per thousand (0..=100000)
   --unit <sat>                       Keyset unit (default: sat)
-  --expected-active-keyset-id <id>   Active keyset ID to rotate (skips ListKeysets)
+  --expected-active-keyset-id <id>   Active v2 ID (66 hex digits, skips ListKeysets)
   -h, --help                         Print help
+"
+);
 
-Global Options:
-  --endpoint <URI|IP:PORT>           Admin gRPC endpoint (http://, https://, or ip:port)
-  --session-file <PATH>              Session token file path
-  --ca-cert <PATH>                   Custom PEM CA certificate for https:// endpoints
-";
-
-const ADMIN_LOGS_HELP: &str = "\
+const ADMIN_LOGS_HELP: &str = remote_help!(
+    "\
 List admin audit logs with decoded request summaries or the body size in bytes
 
 Usage:
@@ -396,16 +385,13 @@ Usage:
 Subcommands:
   list  List admin audit log entries
 
-Global Options:
-  --endpoint <URI|HOST:PORT>  Admin gRPC endpoint (http://, https://, or host:port)
-  --session-file <PATH>       Session token file path
-  --ca-cert <PATH>            Custom PEM CA certificate for https:// endpoints
-
 Options:
   -h, --help                  Print help
-";
+"
+);
 
-const ADMIN_LOGS_LIST_HELP: &str = "\
+const ADMIN_LOGS_LIST_HELP: &str = remote_help!(
+    "\
 List admin audit log entries with decoded request summaries or the body size in bytes
 
 Usage:
@@ -416,21 +402,18 @@ Options:
   --after <id>              Positive log ID cursor for ascending pages
   --order <asc|desc>        Sort order (defaults to desc, or asc with --after)
   --page-size <n>           Number of entries to return (1..=100)
-  --method <name>           Filter by RPC method name (repeatable)
+  --method <name>           Filter by RPC name or path (repeatable)
   --admin <public_id>       Filter by acting admin UUIDv7
   --code <status>           Filter by gRPC status name or 0..=16 (repeatable)
-  --since <ts>              Lower bound RFC 3339 UTC timestamp
-  --until <ts>              Upper bound RFC 3339 UTC timestamp
+  --since <ts>              Lower bound UTC timestamp or Unix seconds
+  --until <ts>              Upper bound UTC timestamp or Unix seconds
   --mutations-only          Only include state-mutating RPCs
   -h, --help                Print help
+"
+);
 
-Global Options:
-  --endpoint <URI|IP:PORT>  Admin gRPC endpoint (http://, https://, or ip:port)
-  --session-file <PATH>     Session token file path
-  --ca-cert <PATH>          Custom PEM CA certificate for https:// endpoints
-";
-
-const ADMIN_MELTS_HELP: &str = "\
+const ADMIN_MELTS_HELP: &str = remote_help!(
+    "\
 Inspect pending Lightning melts, reconcile by ID, or resolve by digest
 
 Usage:
@@ -441,34 +424,28 @@ Subcommands:
   reconcile     Settle or fail a verified stuck melt by ID (requires step-up proof)
   resolve       Resolve a pending melt by quote digest and state version (step-up)
 
-Global Options:
-  --endpoint <URI|IP:PORT>  Admin gRPC endpoint (http://, https://, or ip:port)
-  --session-file <PATH>     Session token file path
-  --ca-cert <PATH>          Custom PEM CA certificate for https:// endpoints
-
 Options:
   -h, --help                Print help
-";
+"
+);
 
-const ADMIN_MELTS_LIST_PENDING_HELP: &str = "\
+const ADMIN_MELTS_LIST_PENDING_HELP: &str = remote_help!(
+    "\
 List pending Lightning melts
 
 Usage:
   serialmint admin melts list-pending [OPTIONS] [GLOBAL OPTIONS]
 
 Options:
-  --after-seconds <n>       Cursor timestamp seconds (requires --after-id)
+  --after-seconds <n>       Unix seconds of pending_at (requires --after-id)
   --after-nanos <n>         Cursor timestamp nanoseconds (0..=999999999)
   --after-id <id>           Cursor melt ID (requires --after-seconds)
   -h, --help                Print help
+"
+);
 
-Global Options:
-  --endpoint <URI|IP:PORT>  Admin gRPC endpoint (http://, https://, or ip:port)
-  --session-file <PATH>     Session token file path
-  --ca-cert <PATH>          Custom PEM CA certificate for https:// endpoints
-";
-
-const ADMIN_MELTS_RECONCILE_HELP: &str = "\
+const ADMIN_MELTS_RECONCILE_HELP: &str = remote_help!(
+    "\
 Reconcile a verified stuck Lightning melt attempt
 
 Usage:
@@ -486,14 +463,11 @@ Options:
   --fee-paid <sat>             Non-negative fee paid in satoshis (required with --settle)
   --fail <state>               Release proofs (dead:<revivals>, expired, or finished)
   -h, --help                   Print help
+"
+);
 
-Global Options:
-  --endpoint <URI|IP:PORT>     Admin gRPC endpoint (http://, https://, or ip:port)
-  --session-file <PATH>        Session token file path
-  --ca-cert <PATH>             Custom PEM CA certificate for https:// endpoints
-";
-
-const ADMIN_MELTS_RESOLVE_HELP: &str = "\
+const ADMIN_MELTS_RESOLVE_HELP: &str = remote_help!(
+    "\
 Resolve a pending Lightning melt by quote digest and state version
 
 Usage:
@@ -508,14 +482,11 @@ Options:
   --fee-paid <sat>             Non-negative fee paid in satoshis (required with --settle)
   --fail <state>               Release proofs (dead:<revivals>, expired, or finished)
   -h, --help                   Print help
+"
+);
 
-Global Options:
-  --endpoint <URI|IP:PORT>     Admin gRPC endpoint (http://, https://, or ip:port)
-  --session-file <PATH>        Session token file path
-  --ca-cert <PATH>             Custom PEM CA certificate for https:// endpoints
-";
-
-const ADMIN_MESSAGES_HELP: &str = "\
+const ADMIN_MESSAGES_HELP: &str = remote_help!(
+    "\
 Inspect dead outbox messages and revive them
 
 Usage:
@@ -525,16 +496,13 @@ Subcommands:
   list-dead    List dead outbox messages
   revive <id>  Revive a dead outbox message by ID
 
-Global Options:
-  --endpoint <URI|IP:PORT>  Admin gRPC endpoint (http://, https://, or ip:port)
-  --session-file <PATH>     Session token file path
-  --ca-cert <PATH>          Custom PEM CA certificate for https:// endpoints
-
 Options:
   -h, --help                Print help
-";
+"
+);
 
-const ADMIN_MESSAGES_LIST_DEAD_HELP: &str = "\
+const ADMIN_MESSAGES_LIST_DEAD_HELP: &str = remote_help!(
+    "\
 List dead outbox messages
 
 Usage:
@@ -544,29 +512,23 @@ Options:
   --address <addr>          Filter by outbox queue address
   --after <id>              Positive message ID cursor from a previous response
   -h, --help                Print help
+"
+);
 
-Global Options:
-  --endpoint <URI|IP:PORT>  Admin gRPC endpoint (http://, https://, or ip:port)
-  --session-file <PATH>     Session token file path
-  --ca-cert <PATH>          Custom PEM CA certificate for https:// endpoints
-";
-
-const ADMIN_MESSAGES_REVIVE_HELP: &str = "\
+const ADMIN_MESSAGES_REVIVE_HELP: &str = remote_help!(
+    "\
 Revive a dead outbox message by ID
 
 Usage:
   serialmint admin messages revive <id> [GLOBAL OPTIONS]
 
-Global Options:
-  --endpoint <URI|IP:PORT>  Admin gRPC endpoint (http://, https://, or ip:port)
-  --session-file <PATH>     Session token file path
-  --ca-cert <PATH>          Custom PEM CA certificate for https:// endpoints
-
 Options:
   -h, --help                Print help
-";
+"
+);
 
-const ADMIN_LIST_HELP: &str = "\
+const ADMIN_LIST_HELP: &str = remote_help!(
+    "\
 List admin public ids, email addresses, creation times and deactivation status
 
 Usage:
@@ -574,18 +536,15 @@ Usage:
 
 Requires a signed-in session with a changed password and the ListAdmins permission.
 
-Global Options:
-  --endpoint <URI|IP:PORT>  Admin gRPC endpoint (http://, https://, or ip:port)
-  --session-file <PATH>     Session token file path
-  --ca-cert <PATH>          Custom PEM CA certificate for https:// endpoints
-
 Options:
   --after <id>              Continue from the previous page's next_after value
   --active-only             Exclude deactivated admins
   -h, --help                Print help
-";
+"
+);
 
-const ADMIN_SOLVENCY_HELP: &str = "\
+const ADMIN_SOLVENCY_HELP: &str = remote_help!(
+    "\
 Show liabilities, reserves and ledger anomalies
 
 Usage:
@@ -593,14 +552,10 @@ Usage:
 
 Requires a signed-in session with a changed password and the GetSolvency permission.
 
-Global Options:
-  --endpoint <URI|HOST:PORT>  Admin gRPC endpoint (http://, https://, or host:port)
-  --session-file <PATH>       Session token file path
-  --ca-cert <PATH>            Custom PEM CA certificate for https:// endpoints
-
 Options:
   -h, --help                  Print help
-";
+"
+);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HelpTopic {

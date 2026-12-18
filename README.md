@@ -161,9 +161,9 @@ history. Keep the expanded schema and roll forward.
 
 ### gRPC Operator Subcommands
 
-Operate a running mint over `ADMIN_GRPC_SOCKET` or a remote `https://` endpoint with the
-following `serialmint admin` subcommands (each subcommand and nested action supports `-h` /
-`--help`):
+The mint listens for plaintext gRPC on `ADMIN_GRPC_SOCKET`. For remote access, use an
+`https://` endpoint on a trusted TLS proxy that supports gRPC, or an encrypted tunnel.
+Keep the plaintext connection to the mint private.
 
 | Subcommand | Usage |
 | --- | --- |
@@ -184,13 +184,14 @@ following `serialmint admin` subcommands (each subcommand and nested action supp
 After `serialmint admin`, global options may appear before, between, or after arguments
 to a gRPC subcommand.
 
-- `--endpoint <uri|host:port>` accepts an `http://` or `https://` URI, or a bare hostname, IPv4
-  address, or bracketed IPv6 address with a port. Without it, the CLI reads `ADMIN_GRPC_SOCKET`
+- `--endpoint <uri|host:port>` accepts an `http://` or `https://` URI with a hostname, IPv4
+  address or bracketed IPv6 address. Omit credentials, paths, queries and fragments.
+  Bare `host:port` uses plaintext HTTP. Without this flag, the CLI reads `ADMIN_GRPC_SOCKET`
   (an IP address and port) from the process environment, then `.env.override`, then `.env`,
   rewriting `0.0.0.0` to `127.0.0.1` and `::` to `::1`. Use `https://` for remote servers, or a
   trusted loopback address / encrypted tunnel for plaintext HTTP.
-- `--ca-cert <path>` specifies a custom PEM CA certificate bundle for `https://` endpoints
-  (defaults to system native root certificates; rejected on plaintext `http://` endpoints).
+- `--ca-cert <path>` replaces the system trust roots with a PEM CA bundle of up to 1 MiB.
+  It requires an explicit `https://` endpoint.
 - `--session-file <path>` selects the token file, written with mode `0600` on Unix. Prefix a
   filename starting with a dash with `./`. By default the CLI uses the first non-empty setting
   in this order, with the paths shown below.
@@ -198,12 +199,14 @@ to a gRPC subcommand.
   2. `$XDG_RUNTIME_DIR/serialmint-admin.token`
   3. `$HOME/.config/serialmint/admin.token`
 
-Examples:
+Repeat the endpoint and any CA option on each command. The token file stores only the token.
+Use a separate session file for each mint. This example uses a private CA.
 
 ```sh
-serialmint admin sign-in admin@example.com --endpoint https://mint.example.com:443
-serialmint admin --endpoint https://mint.example.com:443 --ca-cert /path/to/ca.pem whoami
-serialmint admin keysets rotate --input-fee 50 --expected-active-keyset-id 009a1f293253e41e
+endpoint=https://mint.example.com:443
+export SERIALMINT_ADMIN_SESSION="$HOME/.config/serialmint/mint-example.token"
+serialmint admin sign-in admin@example.com --endpoint "$endpoint" --ca-cert /path/to/ca.pem
+serialmint admin --endpoint "$endpoint" --ca-cert /path/to/ca.pem whoami
 ```
 
 `admin logs list` includes decoded request summaries by default. When a summary is unavailable,
@@ -211,7 +214,9 @@ the CLI prints the body size in bytes. Treat the output as sensitive since it ca
 email addresses.
 
 Every keyset rotation requires `--input-fee`, including rotations that keep the current fee.
-Update scripts to pass the intended value explicitly. See the runbooks before rotating.
+To skip the `ListKeysets` call, pass `--expected-active-keyset-id <id>` with the full active
+v2 ID (66 hex digits starting with `01`). The server checks that the ID is still active.
+See the [rotation runbook](docs/runbooks/keyset-rotation.md) before rotating.
 
 ### Operator Recovery Commands (Admin gRPC)
 

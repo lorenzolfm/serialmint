@@ -24,31 +24,29 @@ const _: () = assert!(CONNECT_TIMEOUT.as_secs() <= REQUEST_TIMEOUT.as_secs());
 static TEMP_FILE_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct AdminEndpoint {
-    uri: tonic::transport::Uri,
-    tls: bool,
+enum AdminEndpoint {
+    Http(axum::http::uri::Authority),
+    Https { authority: axum::http::uri::Authority, ca_cert: Option<std::path::PathBuf> },
 }
 
 impl AdminEndpoint {
-    pub(crate) fn from_socket_addr(address: std::net::SocketAddr) -> Self {
-        let uri = format!("http://{address}")
-            .parse::<tonic::transport::Uri>()
-            .unwrap_or_else(|error| unreachable!("SocketAddr formats as valid HTTP URI: {error}"));
-        Self { uri, tls: false }
-    }
-
-    pub(crate) const fn uri(&self) -> &tonic::transport::Uri {
-        &self.uri
-    }
-
-    pub(crate) const fn is_tls(&self) -> bool {
-        self.tls
+    fn uri(&self) -> tonic::transport::Uri {
+        let (scheme, authority) = match self {
+            Self::Http(authority) => ("http", authority),
+            Self::Https { authority, .. } => ("https", authority),
+        };
+        tonic::transport::Uri::builder()
+            .scheme(scheme)
+            .authority(authority.clone())
+            .path_and_query("/")
+            .build()
+            .unwrap_or_else(|error| unreachable!("validated admin authority: {error}"))
     }
 }
 
 impl std::fmt::Display for AdminEndpoint {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(&self.uri, formatter)
+        std::fmt::Display::fmt(&self.uri(), formatter)
     }
 }
 
@@ -56,46 +54,51 @@ impl std::str::FromStr for AdminEndpoint {
     type Err = String;
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        if raw.contains("://") {
-            if raw.contains('@') {
-                return Err("--endpoint: must not contain embedded credentials".to_owned());
-            }
-            let uri: tonic::transport::Uri =
-                raw.parse().map_err(|_| format!("--endpoint {raw}: is not a valid URI"))?;
-            let tls = match uri.scheme_str() {
-                Some("http") => false,
-                Some("https") => true,
-                _ => return Err(format!("--endpoint {raw}: scheme must be http or https")),
-            };
-            let Some(authority) = uri.authority() else {
-                return Err(format!("--endpoint {raw}: is missing a host"));
-            };
-            if authority.host().is_empty() {
-                return Err(format!("--endpoint {raw}: is missing a host"));
-            }
-            if uri.path() != "/" {
-                return Err(format!("--endpoint {raw}: must not contain a path"));
-            }
-            if uri.query().is_some() {
-                return Err(format!("--endpoint {raw}: must not contain a query string"));
-            }
-            return Ok(Self { uri, tls });
-        }
-        if raw.contains('@') {
+        let (scheme, address) = match raw.split_once("://") {
+            Some((scheme, address)) => {
+                if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+                    return Err("--endpoint: scheme must be http or https".to_owned());
+                }
+                (Some(scheme), address.strip_suffix('/').unwrap_or(address))
+            },
+            None => (None, raw),
+        };
+        if address.contains('@') {
             return Err("--endpoint: expected host:port without userinfo".to_owned());
         }
-        let invalid = || format!("--endpoint {raw}: expected http:// or https:// URI or host:port");
-        let uri = format!("http://{raw}")
-            .parse::<tonic::transport::Uri>()
-            .map_err(|error| format!("{}: {error}", invalid()))?;
-        if raw.parse::<std::net::SocketAddr>().is_err() {
-            let (host, port) = raw.rsplit_once(':').ok_or_else(invalid)?;
-            rustls::pki_types::DnsName::try_from(host).map_err(|_| invalid())?;
-            if !port.bytes().all(|byte| byte.is_ascii_digit()) || uri.port_u16().is_none() {
-                return Err(invalid());
-            }
+        if address.contains(['/', '?', '#']) {
+            return Err("--endpoint: paths, queries and fragments are not supported".to_owned());
         }
-        Ok(Self { uri, tls: false })
+        let invalid = || match scheme {
+            Some(_) => "--endpoint: invalid HTTP or HTTPS authority".to_owned(),
+            None => format!("--endpoint {raw}: expected http:// or https:// URI or host:port"),
+        };
+        let authority = address
+            .parse::<axum::http::uri::Authority>()
+            .map_err(|error| format!("{}: {error}", invalid()))?;
+        if scheme.is_none() && address.parse::<std::net::SocketAddrV6>().is_ok() {
+            return Ok(Self::Http(authority));
+        }
+        let host = authority.host();
+        if let Some(literal) = host.strip_prefix('[').and_then(|host| host.strip_suffix(']')) {
+            literal.parse::<std::net::Ipv6Addr>().map_err(|_| invalid())?;
+        } else {
+            rustls::pki_types::ServerName::try_from(host).map_err(|_| invalid())?;
+        }
+        match &address[host.len()..] {
+            "" if scheme.is_some() => {},
+            suffix => {
+                let port = suffix.strip_prefix(':').ok_or_else(invalid)?;
+                if !port.bytes().all(|byte| byte.is_ascii_digit()) || authority.port().is_none() {
+                    return Err(invalid());
+                }
+            },
+        }
+        if scheme.is_some_and(|scheme| scheme.eq_ignore_ascii_case("https")) {
+            Ok(Self::Https { authority, ca_cert: None })
+        } else {
+            Ok(Self::Http(authority))
+        }
     }
 }
 
@@ -120,9 +123,8 @@ pub(crate) struct MeltCursor {
 
 #[derive(Debug, PartialEq)]
 pub(crate) struct Request {
-    pub(crate) endpoint: Option<AdminEndpoint>,
+    endpoint: Option<AdminEndpoint>,
     pub(crate) session_file: Option<std::path::PathBuf>,
-    pub(crate) ca_cert: Option<std::path::PathBuf>,
     pub(crate) action: Action,
 }
 
@@ -181,7 +183,7 @@ pub(crate) enum Action {
     KeysetsList,
     KeysetsRotate {
         input_fee_ppk: database::queries::keysets::InputFeePartsPerThousand,
-        expected_active_keyset_id: Option<String>,
+        expected_active_keyset_id: Option<database::queries::keysets::KeysetIdV2>,
     },
     LogsList(Box<LogsList>),
     MeltsListPending {
@@ -225,51 +227,41 @@ pub(crate) fn parse(words: &[String]) -> Option<Result<Parsed, String>> {
                     return Some(Err(error));
                 }
             },
-            "--session-file" => {
-                if let Err(error) =
-                    take_flag_value(&mut iter, word, &mut session_file, "a path", |value| {
-                        if value.starts_with('-') {
-                            return Err("--session-file requires a path".to_owned());
-                        }
-                        if value.is_empty() {
-                            return Err("--session-file must not be empty".to_owned());
-                        }
-                        Ok(std::path::PathBuf::from(value))
-                    })
-                {
-                    return Some(Err(error));
-                }
-            },
-            "--ca-cert" => {
-                if let Err(error) =
-                    take_flag_value(&mut iter, word, &mut ca_cert, "a path", |value| {
-                        if value.starts_with('-') {
-                            return Err("--ca-cert requires a path".to_owned());
-                        }
-                        if value.is_empty() {
-                            return Err("--ca-cert must not be empty".to_owned());
-                        }
-                        Ok(std::path::PathBuf::from(value))
-                    })
-                {
+            "--session-file" | "--ca-cert" => {
+                let slot = if word == "--session-file" { &mut session_file } else { &mut ca_cert };
+                if let Err(error) = take_flag_value(&mut iter, word, slot, "a path", |value| {
+                    if value.starts_with('-') {
+                        return Err(format!("{word} requires a path"));
+                    }
+                    if value.is_empty() {
+                        return Err(format!("{word} must not be empty"));
+                    }
+                    Ok(std::path::PathBuf::from(value))
+                }) {
                     return Some(Err(error));
                 }
             },
             _ => rest.push(word.clone()),
         }
     }
-    let parsed_action = parse_action(&rest)?;
-    Some(parsed_action.map(|outcome| match outcome {
-        ParsedAction::Action(action) => {
-            Parsed::Request(Box::new(Request { endpoint, session_file, ca_cert, action }))
-        },
-        ParsedAction::Help(topic) => Parsed::Help(topic),
+    Some(parse_action(&rest)?.and_then(|outcome| {
+        let action = match outcome {
+            ParsedAction::Help(topic) => return Ok(Parsed::Help(topic)),
+            ParsedAction::Action(action) => action,
+        };
+        if let Some(path) = ca_cert {
+            let Some(AdminEndpoint::Https { ca_cert, .. }) = &mut endpoint else {
+                return Err("--ca-cert requires an https:// endpoint".to_owned());
+            };
+            *ca_cert = Some(path);
+        }
+        Ok(Parsed::Request(Box::new(Request { endpoint, session_file, action })))
     }))
 }
 
 fn parse_action(words: &[String]) -> Option<Result<ParsedAction, String>> {
-    let first = words.first()?.as_str();
-    let tail = words.get(1..).unwrap_or_default();
+    let (first, tail) = words.split_first()?;
+    let first = first.as_str();
     if crate::commands::is_help(first) && tail.is_empty() {
         return Some(Ok(ParsedAction::Help(crate::commands::HelpTopic::Admin)));
     }
@@ -479,6 +471,15 @@ fn parse_crons(tail: &[String]) -> Result<ParsedAction, String> {
     }
 }
 
+fn parse_active_keyset_id(
+    source: &str,
+    value: &str,
+) -> Result<database::queries::keysets::KeysetIdV2, String> {
+    let id = cashu::KeysetId::from_hex(value).map_err(|error| format!("{source}: {error}"))?;
+    database::queries::keysets::KeysetIdV2::try_from(id)
+        .map_err(|error| format!("{source}: {error}"))
+}
+
 fn parse_keysets(tail: &[String]) -> Result<ParsedAction, String> {
     let Some((sub, args)) = tail.split_first() else {
         return Err("usage: serialmint admin keysets <list|rotate>".to_owned());
@@ -537,15 +538,8 @@ fn parse_keysets(tail: &[String]) -> Result<ParsedAction, String> {
                             &mut iter,
                             flag,
                             &mut expected_active_keyset_id,
-                            "a keyset id",
-                            |value| {
-                                if value.is_empty() {
-                                    return Err(
-                                        "--expected-active-keyset-id must not be empty".to_owned()
-                                    );
-                                }
-                                Ok(value.to_owned())
-                            },
+                            "a v2 keyset id",
+                            |value| parse_active_keyset_id(flag, value),
                         )?;
                     },
                     other => {
@@ -556,7 +550,7 @@ fn parse_keysets(tail: &[String]) -> Result<ParsedAction, String> {
             let Some(input_fee_ppk) = input_fee_ppk else {
                 return Err(format!(
                     "--input-fee is required (0..={}); usage: serialmint admin keysets rotate \
-                     --input-fee <ppk> [--unit sat]",
+                     --input-fee <ppk> [--unit sat] [--expected-active-keyset-id <id>]",
                     database::queries::keysets::INPUT_FEE_PARTS_PER_THOUSAND_MAX,
                 ));
             };
@@ -802,6 +796,9 @@ fn parse_melts(tail: &[String]) -> Result<ParsedAction, String> {
     }
     match sub.as_str() {
         "list-pending" => parse_melts_list_pending(args),
+        "reconcile" if contains_help(args) => {
+            Ok(ParsedAction::Help(crate::commands::HelpTopic::AdminMeltsReconcile))
+        },
         "reconcile" => parse_melts_reconcile(args, None),
         "resolve" => {
             if contains_help(args) {
@@ -880,13 +877,6 @@ fn parse_melts_reconcile(
     args: &[String],
     quote_digest: Option<database::queries::mint_quotes::QuoteDigest>,
 ) -> Result<ParsedAction, String> {
-    if contains_help(args) {
-        return Ok(ParsedAction::Help(if quote_digest.is_some() {
-            crate::commands::HelpTopic::AdminMeltsResolve
-        } else {
-            crate::commands::HelpTopic::AdminMeltsReconcile
-        }));
-    }
     let mut state_version = None;
     let mut iter = args.iter();
     let mut id = None;
@@ -1226,9 +1216,9 @@ fn dial_socket_addr(address: std::net::SocketAddr) -> std::net::SocketAddr {
 pub(crate) async fn run(request: Request) -> Result<(), String> {
     let endpoint = match request.endpoint {
         Some(endpoint) => endpoint,
-        None => AdminEndpoint::from_socket_addr(dial_socket_addr(
-            crate::environment::read_admin_grpc_socket()?,
-        )),
+        None => {
+            dial_socket_addr(crate::environment::read_admin_grpc_socket()?).to_string().parse()?
+        },
     };
     let session_file = match request.session_file {
         Some(path) => path,
@@ -1246,7 +1236,6 @@ pub(crate) async fn run(request: Request) -> Result<(), String> {
             _ = signals.next() => {},
             result = run_with_io(
                 &endpoint,
-                request.ca_cert.as_deref(),
                 &session_file,
                 request.action,
                 &mut io,
@@ -1257,8 +1246,7 @@ pub(crate) async fn run(request: Request) -> Result<(), String> {
     } else {
         let mut input = stdin.lock();
         let mut io = Io { input: Input::Buffered(&mut input), out: &mut out, prompt: &mut prompt };
-        run_with_io(&endpoint, request.ca_cert.as_deref(), &session_file, request.action, &mut io)
-            .await
+        run_with_io(&endpoint, &session_file, request.action, &mut io).await
     }
 }
 
@@ -1724,26 +1712,33 @@ fn read_ca_cert_pem(path: &std::path::Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn build_endpoint(
-    endpoint: &AdminEndpoint,
-    ca_cert: Option<&std::path::Path>,
-) -> Result<tonic::transport::Endpoint, String> {
-    if !endpoint.is_tls() && ca_cert.is_some() {
-        return Err("--ca-cert can only be used with an https:// endpoint".to_owned());
-    }
-    let builder = tonic::transport::Endpoint::from(endpoint.uri().clone())
+fn build_endpoint(endpoint: &AdminEndpoint) -> Result<tonic::transport::Endpoint, String> {
+    use rustls::pki_types::pem::PemObject as _;
+
+    let builder = tonic::transport::Endpoint::from(endpoint.uri())
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(REQUEST_TIMEOUT);
-    if !endpoint.is_tls() {
+    let AdminEndpoint::Https { ca_cert, .. } = endpoint else {
         return Ok(builder);
-    }
+    };
+    let tls = tonic::transport::ClientTlsConfig::new().timeout(CONNECT_TIMEOUT);
     let tls = match ca_cert {
         Some(path) => {
             let pem = read_ca_cert_pem(path)?;
-            tonic::transport::ClientTlsConfig::new()
-                .ca_certificate(tonic::transport::Certificate::from_pem(pem))
+            let mut roots = rustls::RootCertStore::empty();
+            for certificate in rustls::pki_types::CertificateDer::pem_slice_iter(&pem) {
+                let certificate =
+                    certificate.map_err(|error| format!("ca-cert {}: {error}", path.display()))?;
+                roots
+                    .add(certificate)
+                    .map_err(|error| format!("ca-cert {}: {error}", path.display()))?;
+            }
+            if roots.is_empty() {
+                return Err(format!("ca-cert {}: no PEM certificates", path.display()));
+            }
+            tls.trust_anchors(roots.roots)
         },
-        None => tonic::transport::ClientTlsConfig::new().with_native_roots(),
+        None => tls.with_native_roots(),
     };
     builder.tls_config(tls).map_err(|error| format!("tls {endpoint}: {error}"))
 }
@@ -2039,12 +2034,11 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
 
 async fn run_with_io(
     endpoint: &AdminEndpoint,
-    ca_cert: Option<&std::path::Path>,
     session_file: &std::path::Path,
     action: Action,
     io: &mut Io<'_>,
 ) -> Result<(), String> {
-    let channel = build_endpoint(endpoint, ca_cert)?
+    let channel = build_endpoint(endpoint)?
         .connect()
         .await
         .map_err(|error| format!("connect {endpoint}: {error}"))?;
@@ -2356,14 +2350,8 @@ async fn run_with_io(
         },
         Action::KeysetsRotate { input_fee_ppk, expected_active_keyset_id } => {
             let token = read_session_token(session_file)?;
-            let (expected_active_keyset_id, prompt_text) = if let Some(keyset_id) =
-                expected_active_keyset_id
-            {
-                let prompt_text = format!(
-                    "Rotate active sat keyset {keyset_id} to new fee_ppk={}? Type yes to confirm",
-                    input_fee_ppk.get(),
-                );
-                (keyset_id, prompt_text)
+            let (keyset_id, details) = if let Some(id) = expected_active_keyset_id {
+                (id, String::new())
             } else {
                 let listed = client
                     .list_keysets(authorized(crate::proto::admin::ListKeysetsRequest {}, &token)?)
@@ -2380,17 +2368,20 @@ async fn run_with_io(
                 if active_sat.next().is_some() {
                     return Err("server returned more than one active sat keyset".to_owned());
                 }
-                let prompt_text = format!(
-                    "Rotate active sat keyset {} (index {}, fee_ppk={}) to new fee_ppk={}? Type \
-                     yes to confirm",
-                    active.keyset_id,
-                    active.derivation_index,
-                    active.input_fee_parts_per_thousand,
-                    input_fee_ppk.get(),
+                let id = parse_active_keyset_id("ListKeysets", &active.keyset_id)?;
+                let details = format!(
+                    " (index {}, fee_ppk={})",
+                    active.derivation_index, active.input_fee_parts_per_thousand,
                 );
-                (active.keyset_id, prompt_text)
+                (id, details)
             };
-            let confirmation = io.prompt_line(&prompt_text).await?;
+            let confirmation = io
+                .prompt_line(&format!(
+                    "Rotate active sat keyset {keyset_id}{details} to new fee_ppk={}? Type yes \
+                 to confirm",
+                    input_fee_ppk.get(),
+                ))
+                .await?;
             if confirmation.as_str() != "yes" {
                 return Err("keyset rotation aborted".to_owned());
             }
@@ -2406,7 +2397,7 @@ async fn run_with_io(
                 crate::proto::admin::RotateKeysetRequest {
                     unit: Some(crate::proto::admin::rotate_keyset_request::Unit::Sat(())),
                     input_fee: Some(input_fee),
-                    expected_active_keyset_id,
+                    expected_active_keyset_id: keyset_id.to_hex(),
                     proof: Some(proof),
                 },
                 &token,
@@ -2846,6 +2837,11 @@ fn write_solvency(
 
 #[cfg(test)]
 mod tests {
+    const ACTIVE_KEYSET_ID: &str =
+        "01aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const ROTATED_KEYSET_ID: &str =
+        "01bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
     fn words(items: &[&str]) -> Vec<String> {
         items.iter().map(|item| (*item).to_owned()).collect()
     }
@@ -2972,7 +2968,6 @@ mod tests {
             crate::admin_cli::Request {
                 endpoint: Some("127.0.0.1:50052".parse().unwrap()),
                 session_file: Some(std::path::PathBuf::from("/tmp/tok")),
-                ca_cert: None,
                 action: crate::admin_cli::Action::LogsList(Box::new(crate::admin_cli::LogsList {
                     order: database::queries::admin_logs::Order::Asc {
                         after: Some(database::types::AdminLogId::from_positive(42).unwrap()),
@@ -3033,8 +3028,13 @@ mod tests {
             "/tmp/tok",
         ]);
         assert_eq!(with_tls_before, with_tls_after);
-        assert!(with_tls_before.endpoint.as_ref().unwrap().is_tls());
-        assert_eq!(with_tls_before.ca_cert, Some(std::path::PathBuf::from("/tmp/ca.pem")));
+        assert_eq!(
+            with_tls_before.endpoint,
+            Some(crate::admin_cli::AdminEndpoint::Https {
+                authority: "mint.example.com:443".parse().unwrap(),
+                ca_cert: Some("/tmp/ca.pem".into()),
+            })
+        );
 
         assert!(crate::admin_cli::parse(&words(&["--endpoint"])).unwrap().is_err());
         assert!(crate::admin_cli::parse(&words(&["--endpoint", "bad"])).unwrap().is_err());
@@ -3258,7 +3258,7 @@ mod tests {
             "keysets",
             "rotate",
             "--expected-active-keyset-id",
-            "009a1f293253e41e",
+            ACTIVE_KEYSET_ID,
             "--input-fee",
             "25",
         ]);
@@ -3267,36 +3267,25 @@ mod tests {
             crate::admin_cli::Action::KeysetsRotate {
                 input_fee_ppk: database::queries::keysets::InputFeePartsPerThousand::new(25)
                     .unwrap(),
-                expected_active_keyset_id: Some("009a1f293253e41e".to_owned()),
+                expected_active_keyset_id: Some(
+                    cashu::KeysetId::from_hex(ACTIVE_KEYSET_ID).unwrap().try_into().unwrap(),
+                ),
             }
         );
-        assert!(
-            crate::admin_cli::parse(&words(&["keysets", "rotate", "--expected-active-keyset-id"]))
-                .unwrap()
-                .is_err()
-        );
-        assert!(
-            crate::admin_cli::parse(&words(&[
-                "keysets",
-                "rotate",
-                "--expected-active-keyset-id",
-                "",
-            ]))
-            .unwrap()
-            .is_err()
-        );
-        assert!(
-            crate::admin_cli::parse(&words(&[
-                "keysets",
-                "rotate",
-                "--expected-active-keyset-id",
-                "a",
-                "--expected-active-keyset-id",
-                "b",
-            ]))
-            .unwrap()
-            .is_err()
-        );
+        let rotate_args = ["keysets", "rotate", "--input-fee", "0", "--expected-active-keyset-id"];
+        for tail in [
+            &[][..],
+            &[""],
+            &["009a1f293253e41e"],
+            &["not-hex"],
+            &["\x1b[2J"],
+            &[ACTIVE_KEYSET_ID, "--expected-active-keyset-id", ROTATED_KEYSET_ID],
+        ] {
+            let args = [&rotate_args[..], tail].concat();
+            let error = crate::admin_cli::parse(&words(&args)).unwrap().unwrap_err();
+            assert!(error.contains("--expected-active-keyset-id"), "{error}");
+            assert!(!error.contains('\x1b'));
+        }
         let missing_fee =
             crate::admin_cli::parse(&words(&["keysets", "rotate"])).unwrap().unwrap_err();
         assert!(missing_fee.contains("--input-fee"), "{missing_fee}");
@@ -3653,7 +3642,6 @@ mod tests {
             crate::admin_cli::Request {
                 endpoint: Some("mint.internal:50052".parse().unwrap()),
                 session_file: Some(std::path::PathBuf::from("/tmp/tok")),
-                ca_cert: None,
                 action: crate::admin_cli::Action::LogsList(Box::new(crate::admin_cli::LogsList {
                     order: database::queries::admin_logs::Order::Asc {
                         after: Some(database::types::AdminLogId::from_positive(42).unwrap()),
@@ -3705,6 +3693,7 @@ mod tests {
             "mint.example.org.:65535",
             "[::1]:50052",
             "[2001:db8::1]:443",
+            "[fe80::1%2]:50052",
         ] {
             let parsed = parse_request(&["whoami", "--endpoint", valid]);
             assert_eq!(parsed.endpoint.unwrap().to_string(), format!("http://{valid}/"));
@@ -4030,7 +4019,6 @@ mod tests {
         let request = crate::admin_cli::Request {
             endpoint: Some("127.0.0.1:1".parse().unwrap()),
             session_file: Some(missing),
-            ca_cert: None,
             action: crate::admin_cli::Action::WhoAmI,
         };
         assert!(crate::admin_cli::run(request).await.is_err());
@@ -4039,26 +4027,26 @@ mod tests {
     #[test]
     fn admin_endpoint_and_wildcard_dialing_work_for_uris_and_sockets() {
         let bare_v4: crate::admin_cli::AdminEndpoint = "127.0.0.1:50052".parse().unwrap();
-        assert!(!bare_v4.is_tls());
+        assert_eq!(bare_v4.uri().scheme_str(), Some("http"));
         assert_eq!(bare_v4.to_string(), "http://127.0.0.1:50052/");
 
         let bare_v6: crate::admin_cli::AdminEndpoint = "[::1]:50052".parse().unwrap();
-        assert!(!bare_v6.is_tls());
+        assert_eq!(bare_v6.uri().scheme_str(), Some("http"));
         assert_eq!(bare_v6.to_string(), "http://[::1]:50052/");
 
         let plain_host: crate::admin_cli::AdminEndpoint =
             "http://mint.internal:50052".parse().unwrap();
-        assert!(!plain_host.is_tls());
+        assert_eq!(plain_host.uri().scheme_str(), Some("http"));
         assert_eq!(plain_host.uri().host(), Some("mint.internal"));
 
         let tls_host: crate::admin_cli::AdminEndpoint =
             "https://mint.example.com:443".parse().unwrap();
-        assert!(tls_host.is_tls());
+        assert_eq!(tls_host.uri().scheme_str(), Some("https"));
         assert_eq!(tls_host.uri().host(), Some("mint.example.com"));
 
         let https_default_port: crate::admin_cli::AdminEndpoint =
             "https://mint.example.com".parse().unwrap();
-        assert!(https_default_port.is_tls());
+        assert_eq!(https_default_port.uri().scheme_str(), Some("https"));
 
         for bad in [
             "",
@@ -4068,6 +4056,21 @@ mod tests {
             "https://mint.example.com:443/v1",
             "https://mint.example.com:443?a=1",
             "https://",
+            "https://:443",
+            "http://mint..internal",
+            "http://127.1",
+            "http://localhost:",
+            "https://localhost:65536",
+            "https://localhost:+443",
+            "https://localhost:abc",
+            "https://localhost:443#fragment",
+            "https://localhost/#",
+            "https://[localhost]",
+            "https://[::1].example.org:443",
+            "https://[::1]extra",
+            "https://[::1]:invalid",
+            "https://[::1]:99999",
+            "http://127.0.0.1:1[::1]:50052",
         ] {
             assert!(bad.parse::<crate::admin_cli::AdminEndpoint>().is_err(), "{bad}");
         }
@@ -4089,23 +4092,48 @@ mod tests {
             "[2001:db8::1]:50052".parse().unwrap()
         );
 
-        let ca_err = crate::admin_cli::build_endpoint(
-            &bare_v4,
-            Some(std::path::Path::new("/tmp/does-not-exist.pem")),
-        )
-        .unwrap_err();
-        assert!(ca_err.contains("https://"), "{ca_err}");
-        let missing_ca = crate::admin_cli::build_endpoint(
-            &tls_host,
-            Some(std::path::Path::new("/tmp/serialmint-nonexistent-ca.pem")),
-        )
-        .unwrap_err();
-        assert!(missing_ca.contains("ca-cert"), "{missing_ca}");
+        for address in
+            ["https://[::1]", "https://[::1]:443", "https://127.0.0.1:65535", "http://localhost"]
+        {
+            let endpoint =
+                format!("{address}/").parse::<crate::admin_cli::AdminEndpoint>().unwrap();
+            assert_eq!(endpoint.to_string(), format!("{address}/"));
+        }
+        for args in [
+            &["whoami", "--ca-cert", "ca.pem"][..],
+            &["whoami", "--ca-cert", "ca.pem", "--endpoint", "http://localhost"],
+            &["--endpoint", "localhost:443", "whoami", "--ca-cert", "ca.pem"],
+        ] {
+            let error = crate::admin_cli::parse(&words(args)).unwrap().unwrap_err();
+            assert!(error.contains("https://"), "{error}");
+        }
+    }
 
-        let dir = std::env::temp_dir()
-            .join(format!("serialmint-cli-ca-cert-bounds-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+    #[test]
+    fn ca_cert_must_contain_valid_certificates_and_fit_within_one_mib() {
+        let dir = test_directory("ca-cert");
+        let path = dir.join("ca.pem");
+        let endpoint = parse_request(&[
+            "whoami",
+            "--endpoint",
+            "https://localhost",
+            "--ca-cert",
+            path.to_str().unwrap(),
+        ])
+        .endpoint
+        .unwrap();
+        let missing_ca = crate::admin_cli::build_endpoint(&endpoint).unwrap_err();
+        assert!(missing_ca.contains("ca-cert"), "{missing_ca}");
+        for invalid in [
+            "",
+            "no certificate",
+            "-----BEGIN CERTIFICATE-----\nYQ==\n-----END CERTIFICATE-----",
+            "-----BEGIN CERTIFICATE-----\n??\n-----END CERTIFICATE-----",
+        ] {
+            std::fs::write(&path, invalid).unwrap();
+            let error = crate::admin_cli::build_endpoint(&endpoint).unwrap_err();
+            assert!(error.contains("ca-cert"), "{error}");
+        }
 
         let exact_path = dir.join("exact.pem");
         let exact_bytes = vec![b'a'; 1_048_576];
@@ -4122,7 +4150,14 @@ mod tests {
         let empty_err = crate::admin_cli::read_ca_cert_pem(&empty_path).unwrap_err();
         assert!(empty_err.contains("empty"), "{empty_err}");
 
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn test_directory(name: &str) -> std::path::PathBuf {
+        let directory =
+            std::env::temp_dir().join(format!("serialmint-cli-{name}-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        directory
     }
 
     const TEST_CA_PEM: &str = "\
@@ -4214,7 +4249,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                             prost::Message::decode(payload).unwrap();
                         rotated_ids.lock().unwrap().push(decoded.expected_active_keyset_id);
                         let msg = crate::proto::admin::RotateKeysetResponse {
-                            keyset_id: "00deadbeef123456".to_owned(),
+                            keyset_id: ROTATED_KEYSET_ID.to_owned(),
                             unit: Some(crate::proto::admin::rotate_keyset_response::Unit::Sat(())),
                             derivation_index: 2,
                             input_fee_parts_per_thousand: 75,
@@ -4243,13 +4278,9 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
 
     #[tokio::test]
     async fn tls_ca_cert_and_rotate_with_expected_active_keyset_id_work() {
-        let dir = std::env::temp_dir().join("serialmint-cli-tls-mock-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = test_directory("tls-mock");
         let ca_path = dir.join("ca.pem");
         std::fs::write(&ca_path, TEST_CA_PEM).unwrap();
-        let empty_ca_path = dir.join("empty.pem");
-        std::fs::write(&empty_ca_path, "").unwrap();
         let token_path = dir.join("session.token");
         crate::admin_cli::write_session_token(&token_path, "test-token").unwrap();
 
@@ -4265,86 +4296,76 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         let identity =
             tonic::transport::Identity::from_pem(TEST_SERVER_CERT_PEM, TEST_SERVER_KEY_PEM);
         let server_tls = tonic::transport::ServerTlsConfig::new().identity(identity);
+        let (shutdown, stopped) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
-            let _served = tonic::transport::Server::builder()
+            tonic::transport::Server::builder()
                 .tls_config(server_tls)
                 .unwrap()
                 .add_service(mock)
-                .serve_with_incoming(incoming)
-                .await;
+                .serve_with_incoming_shutdown(incoming, async { stopped.await.unwrap() })
+                .await
         });
 
-        let https_endpoint: crate::admin_cli::AdminEndpoint =
-            format!("https://localhost:{}", addr.port()).parse().unwrap();
+        let url = format!("https://{addr}");
+        let untrusted = url.parse().unwrap();
+        assert!(run_cli(&untrusted, &token_path, &["whoami"], "").await.is_err());
+        let trusted =
+            parse_request(&["whoami", "--endpoint", &url, "--ca-cert", ca_path.to_str().unwrap()])
+                .endpoint
+                .unwrap();
+        let (whoami, _) = run_cli(&trusted, &token_path, &["whoami"], "").await.unwrap();
+        assert!(whoami.contains("01955555-5555-7555-8555-555555555555"), "{whoami}");
 
-        assert!(crate::admin_cli::build_endpoint(&https_endpoint, Some(&empty_ca_path)).is_err());
-
-        let mut input = std::io::Cursor::new(b"".as_slice());
-        let mut out = Vec::new();
-        let mut prompt = Vec::new();
-        let mut io = crate::admin_cli::Io {
-            input: crate::admin_cli::Input::Buffered(&mut input),
-            out: &mut out,
-            prompt: &mut prompt,
-        };
-        let untrusted = crate::admin_cli::run_with_io(
-            &https_endpoint,
-            None,
-            &token_path,
-            crate::admin_cli::Action::WhoAmI,
-            &mut io,
-        )
-        .await;
-        assert!(untrusted.is_err());
-
-        let mut input = std::io::Cursor::new(b"".as_slice());
-        let mut out = Vec::new();
-        let mut prompt = Vec::new();
-        let mut io = crate::admin_cli::Io {
-            input: crate::admin_cli::Input::Buffered(&mut input),
-            out: &mut out,
-            prompt: &mut prompt,
-        };
-        crate::admin_cli::run_with_io(
-            &https_endpoint,
-            Some(&ca_path),
-            &token_path,
-            crate::admin_cli::Action::WhoAmI,
-            &mut io,
-        )
-        .await
-        .unwrap();
-        let whoami_out = String::from_utf8(out).unwrap();
-        assert!(whoami_out.contains("01955555-5555-7555-8555-555555555555"), "{whoami_out}");
-
-        let mut rotate_stdin = std::io::Cursor::new(b"yes\nsecret-pass\n\n".as_slice());
-        let mut rotate_out = Vec::new();
-        let mut rotate_prompt = Vec::new();
-        let mut rotate_io = crate::admin_cli::Io {
-            input: crate::admin_cli::Input::Buffered(&mut rotate_stdin),
-            out: &mut rotate_out,
-            prompt: &mut rotate_prompt,
-        };
-        crate::admin_cli::run_with_io(
-            &https_endpoint,
-            Some(&ca_path),
-            &token_path,
-            crate::admin_cli::Action::KeysetsRotate {
-                input_fee_ppk: database::queries::keysets::InputFeePartsPerThousand::new(75)
-                    .unwrap(),
-                expected_active_keyset_id: Some("009a1f293253e41e".to_owned()),
-            },
-            &mut rotate_io,
-        )
-        .await
-        .unwrap();
+        let rotate = [
+            "keysets",
+            "rotate",
+            "--expected-active-keyset-id",
+            ACTIVE_KEYSET_ID,
+            "--input-fee",
+            "75",
+        ];
+        let aborted = run_cli(&trusted, &token_path, &rotate, "no\n").await.unwrap_err();
+        assert!(aborted.contains("aborted"), "{aborted}");
+        assert!(rotated_ids.lock().unwrap().is_empty());
+        let (output, prompt) =
+            run_cli(&trusted, &token_path, &rotate, "yes\nsecret-pass\n\n").await.unwrap();
         assert_eq!(list_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-        assert_eq!(*rotated_ids.lock().unwrap(), vec!["009a1f293253e41e".to_owned()]);
-        let rotate_out = String::from_utf8(rotate_out).unwrap();
-        assert!(rotate_out.contains("rotated to 00deadbeef123456"), "{rotate_out}");
+        assert_eq!(*rotated_ids.lock().unwrap(), [ACTIVE_KEYSET_ID]);
+        assert!(prompt.contains(ACTIVE_KEYSET_ID), "{prompt}");
+        assert!(prompt.contains("fee_ppk=75"), "{prompt}");
+        assert!(output.contains(&format!("rotated to {ROTATED_KEYSET_ID}")), "{output}");
 
-        server.abort();
-        let _ = std::fs::remove_dir_all(&dir);
+        shutdown.send(()).unwrap();
+        server.await.unwrap().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn tls_handshake_times_out_when_the_peer_stays_silent() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("https://{}", listener.local_addr().unwrap());
+        let dir = test_directory("tls-timeout");
+        let path = dir.join("ca.pem");
+        std::fs::write(&path, TEST_CA_PEM).unwrap();
+        let endpoint =
+            parse_request(&["whoami", "--endpoint", &url, "--ca-cert", path.to_str().unwrap()])
+                .endpoint
+                .unwrap();
+        let builder = crate::admin_cli::build_endpoint(&endpoint).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let client = tokio::spawn(async move { builder.connect().await });
+        let peer = tokio::time::timeout(crate::admin_cli::CONNECT_TIMEOUT, async {
+            let (peer, _) = listener.accept().await.unwrap();
+            peer.readable().await.unwrap();
+            peer
+        })
+        .await
+        .unwrap();
+        assert!(!client.is_finished());
+        tokio::time::pause();
+        let result = tokio::time::timeout(crate::admin_cli::REQUEST_TIMEOUT, client).await;
+        assert!(result.unwrap().unwrap().is_err());
+        drop(peer);
     }
 
     async fn run_cli(
@@ -4367,7 +4388,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             out: &mut out,
             prompt: &mut prompt,
         };
-        crate::admin_cli::run_with_io(endpoint, None, session_file, parsed.action, &mut io).await?;
+        crate::admin_cli::run_with_io(endpoint, session_file, parsed.action, &mut io).await?;
         Ok((String::from_utf8(out).unwrap(), String::from_utf8(prompt).unwrap()))
     }
 
@@ -4568,8 +4589,9 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         assert!(out.contains("totp confirmed"), "{out}");
         assert!(!out.contains(new_password), "{out}");
         assert!(!out.contains(&confirm_code), "{out}");
-        let recovery_code =
-            out.lines().skip(1).find_map(|line| line.strip_prefix("  ")).unwrap().to_owned();
+        let mut codes = out.lines().skip(1).filter_map(|line| line.strip_prefix("  "));
+        let recovery_code = codes.next().unwrap().to_owned();
+        let retry_code = codes.next().unwrap().to_owned();
 
         let (out, _) = run_cli(&endpoint, &session_path, &["crons", "list"], "").await.unwrap();
         assert!(out.contains("enabled (default)"), "{out}");
@@ -4631,19 +4653,32 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         assert!(!out.contains(new_password), "{out}");
         assert!(!out.contains(&rotate_code), "{out}");
 
+        let active_id = out.split_whitespace().nth(2).unwrap();
+        let rotate =
+            ["keysets", "rotate", "--input-fee", "0", "--expected-active-keyset-id", active_id];
         let (out, prompt) = run_cli(
             &endpoint,
             &session_path,
-            &["keysets", "rotate", "--input-fee", "0"],
+            &rotate,
             &format!("yes\n{new_password}\n{recovery_code}\n"),
         )
         .await
         .unwrap();
-        assert!(prompt.contains("(index 1, fee_ppk=50) to new fee_ppk=0?"), "{prompt}");
+        assert!(prompt.contains(&format!("{active_id} to new fee_ppk=0?")), "{prompt}");
         assert!(out.contains("rotated to "), "{out}");
         assert!(out.contains("index=2 fee_ppk=0"), "{out}");
         assert!(!out.contains(new_password), "{out}");
         assert!(!out.contains(&recovery_code), "{out}");
+
+        let stale = run_cli(
+            &endpoint,
+            &session_path,
+            &rotate,
+            &format!("yes\n{new_password}\n{retry_code}\n"),
+        )
+        .await
+        .unwrap_err();
+        assert!(stale.contains(handlers::grpc::admin::ACTIVE_KEYSET_CHANGED), "{stale}");
 
         let (out, _) = run_cli(&endpoint, &session_path, &["keysets", "list"], "").await.unwrap();
         assert!(out.contains("index=2 fee_ppk=0 state=active"), "{out}");
@@ -4668,15 +4703,9 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             prompt: &mut abort_prompt,
         };
         assert!(
-            crate::admin_cli::run_with_io(
-                &endpoint,
-                None,
-                &session_path,
-                parsed.action,
-                &mut abort_io
-            )
-            .await
-            .is_err()
+            crate::admin_cli::run_with_io(&endpoint, &session_path, parsed.action, &mut abort_io)
+                .await
+                .is_err()
         );
         let abort_prompt = String::from_utf8(abort_prompt).unwrap();
         assert!(abort_prompt.contains(&rotated_keyset_id), "{abort_prompt}");
@@ -4700,8 +4729,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             .unwrap_err();
         assert!(neg_after.contains("after"), "{neg_after}");
 
-        let raw_channel =
-            tonic::transport::Endpoint::from(endpoint.uri().clone()).connect().await.unwrap();
+        let raw_channel = tonic::transport::Endpoint::from(endpoint.uri()).connect().await.unwrap();
         let mut raw_client =
             crate::proto::admin::admin_service_client::AdminServiceClient::new(raw_channel);
         let raw_token = zeroize::Zeroizing::new(saved_token.clone());
