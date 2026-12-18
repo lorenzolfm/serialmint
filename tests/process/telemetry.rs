@@ -17,6 +17,8 @@ const KEY_CHECKS_QUERIES: &str = "database/src/queries/key_checks.rs";
 
 const KEYSETS_QUERIES: &str = "database/src/queries/keysets.rs";
 
+const LIGHTNING_CURSOR_QUERIES: &str = "database/src/queries/lightning_cursor.rs";
+
 const ADMIN_USER_TOTPS_QUERIES: &str = "database/src/queries/admin_user_totps.rs";
 
 const ADMIN_PASSKEY_CHALLENGES_QUERIES: &str = "database/src/queries/admin_passkey_challenges.rs";
@@ -24,6 +26,8 @@ const ADMIN_PASSKEY_CHALLENGES_QUERIES: &str = "database/src/queries/admin_passk
 const KEY_CHECK: &str = "key check";
 
 const KEYSET_BOOT: &str = "keyset boot";
+
+const LIGHTNING_NODE_CHECK: &str = "lightning node check";
 
 const CRON_SLOT: &str = "cron slot";
 
@@ -66,6 +70,7 @@ fn without_background(
     let mut theirs = background_traces(spans);
     theirs.extend(traces_of(spans, KEY_CHECK));
     theirs.extend(traces_of(spans, KEYSET_BOOT));
+    theirs.extend(traces_of(spans, LIGHTNING_NODE_CHECK));
     let others = spans.iter().filter(|(_, span)| !theirs.contains(&span.trace_id));
     others.cloned().collect()
 }
@@ -297,7 +302,12 @@ fn operation_series(
         .filter(|(statement, _)| {
             let (_, file, line, _) = statement;
             let runs_in_the_background = match file.as_deref() {
-                Some(CRON_RUNS_QUERIES | KEY_CHECKS_QUERIES | KEYSETS_QUERIES) => true,
+                Some(
+                    CRON_RUNS_QUERIES
+                    | KEY_CHECKS_QUERIES
+                    | KEYSETS_QUERIES
+                    | LIGHTNING_CURSOR_QUERIES,
+                ) => true,
                 Some(CRONS_QUERIES) => line.as_deref() == Some(claimed.as_str()),
                 Some(ADMIN_USER_TOTPS_QUERIES) => line.as_deref() == Some(expire.as_str()),
                 Some(ADMIN_PASSKEY_CHALLENGES_QUERIES) => {
@@ -1109,6 +1119,7 @@ async fn an_idle_server_exports_no_spans_or_logs() {
     assert_eq!(names(&without_background(&spans)), ["read transaction"]);
     assert_eq!(traces_of(&spans, KEY_CHECK).len(), 1);
     assert_eq!(traces_of(&spans, KEYSET_BOOT).len(), 1);
+    assert_eq!(traces_of(&spans, LIGHTNING_NODE_CHECK).len(), 1);
     let passes = spans.iter().filter(|(_, span)| span.name == OUTBOX_CLAIM);
     let claimed: Vec<_> =
         passes.map(|(_, span)| attribute(&span.attributes, "outbox.claimed")).collect();

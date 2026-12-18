@@ -162,6 +162,7 @@ async fn nut20_mint_quote_signature_nut11_p2pk_swap_and_melt_and_nut19_replays()
     .await;
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
     assert_eq!(no_witness_swap["code"], 10001);
+    assert_eq!(no_witness_swap["detail"], "witness does not satisfy spending condition");
 
     let swap_signature = cashu::sign_schnorr_message(&alice_secret, p2pk_inputs_secret.as_bytes());
     let swap_witness = serde_json::json!({ "signatures": [swap_signature.to_hex()] }).to_string();
@@ -244,6 +245,7 @@ async fn nut20_mint_quote_signature_nut11_p2pk_swap_and_melt_and_nut19_replays()
     .await;
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
     assert_eq!(no_witness_melt["code"], 10001);
+    assert_eq!(no_witness_melt["detail"], "witness does not satisfy spending condition");
 
     let sig_all_message = format!(
         "{p2pk_all_secret}{}0{}0{}{melt_quote_id}",
@@ -1145,6 +1147,12 @@ async fn check_solvency_cron_detects_solvent_and_insolvent_balances() {
     assert!(lightning.settle(mint_hash) > 0);
     assert_eq!(served.settle_mint_invoices().await.unwrap().credited, 1);
 
+    lightning.set_channel_balance_satoshis(16);
+    let paid = served.check_solvency().await.unwrap();
+    assert_eq!(paid.total_outstanding_satoshis, 0);
+    assert_eq!(paid.total_liabilities_satoshis, 16);
+    assert!(paid.solvent);
+
     let secret = "solvency-16";
     let (blinding, blinded) = blind_with_secret(secret);
     let (status, minted) = post_json(
@@ -1161,8 +1169,8 @@ async fn check_solvency_cron_detects_solvent_and_insolvent_balances() {
         cashu::Point::from_hex(minted["signatures"][0]["C_"].as_str().unwrap()).unwrap();
     let proof_signature = cashu::unblind(&blinded_signature, &blinding, &public_key_16).unwrap();
 
-    lightning.set_channel_balance_satoshis(16);
     let exact = served.check_solvency().await.unwrap();
+    assert_eq!(exact.total_liabilities_satoshis, paid.total_liabilities_satoshis);
     assert_eq!(exact.total_outstanding_satoshis, 16);
     assert_eq!(exact.channel_balance_satoshis, 16);
     assert!(exact.solvent);
@@ -1213,6 +1221,7 @@ async fn check_solvency_cron_detects_solvent_and_insolvent_balances() {
 
     let after_melt = served.check_solvency().await.unwrap();
     assert_eq!(after_melt.total_outstanding_satoshis, 6);
+    assert_eq!(after_melt.total_liabilities_satoshis, 6);
     assert_eq!(after_melt.channel_balance_satoshis, 10);
     assert!(after_melt.solvent);
 }
@@ -1302,6 +1311,7 @@ async fn nut10_unknown_kind_rejected_and_nut14_htlc_swap_melt_refund_and_concurr
     .await;
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{rejected_swap}");
     assert_eq!(rejected_swap["code"], 10001);
+    assert_eq!(rejected_swap["detail"], "unsupported NUT-10 spending condition kind");
 
     let melt_preimage_unknown = database::queries::melt_quotes::PaymentPreimage::new([0xa1; 32]);
     let melt_invoice_unknown = signed_invoice(10, melt_preimage_unknown);
@@ -1329,6 +1339,7 @@ async fn nut10_unknown_kind_rejected_and_nut14_htlc_swap_melt_refund_and_concurr
     .await;
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{rejected_melt}");
     assert_eq!(rejected_melt["code"], 10001);
+    assert_eq!(rejected_melt["detail"], "unsupported NUT-10 spending condition kind");
 
     let preimage_hex = "0000000000000000000000000000000000000000000000000000000000000001";
     let wrong_preimage_hex = "0000000000000000000000000000000000000000000000000000000000000002";
@@ -1378,6 +1389,7 @@ async fn nut10_unknown_kind_rejected_and_nut14_htlc_swap_melt_refund_and_concurr
     .await;
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{missing_sig}");
     assert_eq!(missing_sig["code"], 10001);
+    assert_eq!(missing_sig["detail"], "witness does not satisfy spending condition");
 
     let swap_sig = cashu::sign_schnorr_message(&receiver_secret, htlc_swap_secret.as_bytes());
     let wrong_preimage_witness = serde_json::json!({
@@ -1402,6 +1414,7 @@ async fn nut10_unknown_kind_rejected_and_nut14_htlc_swap_melt_refund_and_concurr
     .await;
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{wrong_preimage}");
     assert_eq!(wrong_preimage["code"], 10001);
+    assert_eq!(wrong_preimage["detail"], "HTLC witness preimage does not match hash");
 
     let valid_htlc_witness = serde_json::json!({
         "preimage": preimage_hex,

@@ -38,7 +38,7 @@ Remote Admin gRPC Commands:
   admin logs              List admin audit logs
   admin melts             List pending melts, reconcile by ID, or resolve by digest
   admin messages          List dead outbox messages or revive one
-  admin solvency          Show keyset liabilities and channel balance (requires GetSolvency)
+  admin solvency          Show liabilities, reserves and ledger anomalies (requires GetSolvency)
 
 Global Admin Options (for remote gRPC commands):
   --endpoint <URI|IP:PORT>  Admin gRPC endpoint (http://, https://, or ip:port)
@@ -87,7 +87,7 @@ Remote gRPC Commands:
   logs              List admin audit logs
   melts             List pending melts, reconcile by ID, or resolve by digest
   messages          List dead outbox messages or revive a message
-  solvency          Show keyset liabilities and channel balance (requires GetSolvency)
+  solvency          Show liabilities, reserves and ledger anomalies (requires GetSolvency)
 
 Global Options (remote gRPC commands; may appear before or after the subcommand):
   --endpoint <URI|IP:PORT>  Target endpoint (http://, https://, or ip:port;
@@ -580,7 +580,7 @@ Options:
 ";
 
 const ADMIN_SOLVENCY_HELP: &str = "\
-Show keyset liabilities, anomalies, and local Lightning channel balance
+Show liabilities, reserves and ledger anomalies
 
 Usage:
   serialmint admin solvency [GLOBAL OPTIONS]
