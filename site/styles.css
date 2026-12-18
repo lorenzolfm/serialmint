@@ -1839,6 +1839,27 @@ pre code {
   color: var(--ink-2);
 }
 
+.runbook-strip {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  margin-bottom: 1.25rem;
+}
+
+.runbook-strip li:nth-child(3n) {
+  border-right: 1px solid var(--border);
+}
+
+.runbook-strip li:nth-child(2n) {
+  border-right: 0;
+}
+
+.runbook-strip li:nth-last-child(-n + 3) {
+  border-bottom: 1px solid var(--border);
+}
+
+.runbook-strip li:nth-last-child(-n + 2) {
+  border-bottom: 0;
+}
+
 .site-footer {
   padding: 2.25rem 0;
   font-size: 0.88rem;

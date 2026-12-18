@@ -945,16 +945,26 @@ UNIQUE keysets(unit, active)</code></pre>
                 <strong>Hardened operator controls</strong>
                 <span>
                   Dedicated <code>ADMIN_GRPC_SOCKET</code> with Argon2id passwords, WebAuthn
-                  passkeys, TOTP, solo bootstrap CLI, step-up gated <code>RotateKeyset</code>,
-                  <code>ListKeysets</code>, <code>ListPendingMelts</code>, and encrypted
+                  passkeys, TOTP, solo bootstrap CLI, <code>ListAdmins</code>, step-up gated
+                  <code>RotateKeyset</code>, <code>ListKeysets</code>, and encrypted
                   <code>ListAdminLogs</code>.
+                </span>
+              </li>
+              <li>
+                <strong>Stuck-melt &amp; outbox recovery</strong>
+                <span>
+                  Inspect and recover with <code>ListPendingMelts</code>,
+                  <code>ListDeadMessages</code>, <code>ReviveMessage</code>, and step-up gated
+                  <code>ReconcileStuckMelt</code> and <code>ResolvePendingMelt</code>.
                 </span>
               </li>
               <li>
                 <strong>Solvency &amp; observability</strong>
                 <span>
-                  LND solvency cron, OTLP traces/metrics/logs, <code>/healthz</code> &amp;
-                  <code>/readyz</code> graceful drain, and rootless Nix OCI packaging.
+                  <code>GetSolvency</code> RPC, default-on <code>check-solvency</code> cron,
+                  <code>serialmint doctor</code> pre-flight checks, OTLP traces/metrics/logs,
+                  <code>/healthz</code> &amp; <code>/readyz</code> graceful drain, and rootless
+                  Nix OCI packaging.
                 </span>
               </li>
             </ul>
@@ -1199,8 +1209,10 @@ EOF</code></pre>
               Precedence is <code>process environment &gt; .env.override &gt; .env</code>. Tracked
               <code>.env</code> placeholder keys are rejected in all three sources by default.
               The LND macaroon needs <code>info:read</code>, read and write access to
-              <code>invoices</code> and <code>offchain</code>, and permission to call
-              <code>CheckMacaroonPermissions</code>.
+              <code>invoices</code> and <code>offchain</code>, permission to call
+              <code>CheckMacaroonPermissions</code>, and
+              <code>uri:/lnrpc.Lightning/WalletBalance</code> or <code>onchain:read</code> for the
+              default-on <code>check-solvency</code> cron that runs every 5 minutes.
             </p>
           </li>
 
@@ -1234,33 +1246,71 @@ EOF</code></pre>
           <li class="bench-step">
             <div class="bench-head">
               <span class="bench-num">04</span>
-              <h3 id="step-verify-title">Verify API, tests &amp; OCI image</h3>
+              <h3 id="step-verify-title">Run doctor, verify API &amp; OCI image</h3>
               <span class="bench-badge">OCI: Linux only</span>
               <button
                 class="copy-btn"
                 type="button"
                 data-copy="cmd-verify"
                 hidden
-                aria-label="Copy verify, test, and image build commands"
+                aria-label="Copy doctor, verify, test, and image build commands"
               >Copy</button>
             </div>
             <pre
               tabindex="0"
               role="region"
               aria-labelledby="step-verify-title"
-            ><code id="cmd-verify">curl -s http://127.0.0.1:8080/v1/info | jq
+            ><code id="cmd-verify">serialmint doctor
+curl -s http://127.0.0.1:8080/v1/info | jq
 curl -s http://127.0.0.1:8080/v1/keys | jq
 nix run .#dev -- test
 nix build .#image</code></pre>
             <p class="bench-note">
-              Queries the live Cashu API in another terminal, runs workspace <code>nextest</code>
-              and doctests on isolated Postgres without live LND, or builds the rootless
+              <code>serialmint doctor</code> runs read-only pre-flight checks, including LND wallet
+              balance permissions, without starting listeners, applying migrations, or writing
+              keys. Also queries the live Cashu API, runs workspace <code>nextest</code> and
+              doctests on isolated Postgres without live LND, or builds the rootless
               (<code>uid 65532</code>) OCI container image on <code>x86_64-linux</code> /
               <code>aarch64-linux</code>.
             </p>
           </li>
         </ol>
         <span id="copy-status" class="sr-only" role="status" aria-live="polite"></span>
+
+        <ul class="resource-strip runbook-strip" aria-label="Day-2 operator runbooks">
+          <li>
+            <a
+    href="https://github.com/lorenzolfm/serialmint/blob/main/docs/runbooks/keyset-rotation.md"
+            >
+              <strong>Runbook: Keyset rotation</strong>
+              <span>Step-up rotation and verification across pods</span>
+            </a>
+          </li>
+          <li>
+            <a
+    href="https://github.com/lorenzolfm/serialmint/blob/main/docs/runbooks/fee-updates.md"
+            >
+              <strong>Runbook: Fee updates</strong>
+              <span>Set or change <code>input_fee_ppk</code> via rotation</span>
+            </a>
+          </li>
+          <li>
+            <a
+    href="https://github.com/lorenzolfm/serialmint/blob/main/docs/runbooks/stuck-melts.md"
+            >
+              <strong>Runbook: Stuck melts</strong>
+              <span>Triage, dead outbox revival &amp; reconciliation</span>
+            </a>
+          </li>
+          <li>
+            <a
+    href="https://github.com/lorenzolfm/serialmint/blob/main/docs/runbooks/disaster-recovery.md"
+            >
+              <strong>Runbook: Disaster recovery</strong>
+              <span>Secret custody, backups, LND migration &amp; lockout</span>
+            </a>
+          </li>
+        </ul>
 
         <ul class="resource-strip" aria-label="Project links">
           <li>
@@ -1284,7 +1334,7 @@ nix build .#image</code></pre>
           <li>
             <a href="https://github.com/lorenzolfm/serialmint/issues">
               <strong>Issues &amp; roadmap</strong>
-              <span>Tracking #1 and NUT-15 work #46</span>
+              <span>Open milestones and NUT-15 multi-path melt</span>
             </a>
           </li>
           <li>
