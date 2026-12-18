@@ -41,7 +41,7 @@ tokio = { workspace = true, features = [
   "time",
 ] }
 tokio-util = { workspace = true, features = ["rt"] }
-tonic = { workspace = true, features = ["channel", "server", "tls-ring"] }
+tonic = { workspace = true, features = ["channel", "server", "tls-native-roots", "tls-ring"] }
 tonic-health = { workspace = true }
 tonic-prost = { workspace = true }
 tonic-reflection = { workspace = true }

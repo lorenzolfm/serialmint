@@ -95,7 +95,7 @@ async fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             Ok(std::process::ExitCode::SUCCESS)
         },
         crate::commands::Command::AdminClient(request) => {
-            crate::admin_cli::run(request).await?;
+            crate::admin_cli::run(*request).await?;
             Ok(std::process::ExitCode::SUCCESS)
         },
     }

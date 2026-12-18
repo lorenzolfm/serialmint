@@ -514,7 +514,8 @@ async fn plain_errors_escape_terminal_controls() {
     assert_eq!(output.stdout, b"");
     assert_eq!(
         output.stderr,
-        b"--endpoint bad\\u{1b}[0m\\r\\u{202e}: expected host:port: invalid uri character\n"
+        b"--endpoint bad\\u{1b}[0m\\r\\u{202e}: \
+          expected http:// or https:// URI or host:port: invalid uri character\n"
     );
 }
 
@@ -529,6 +530,23 @@ async fn rejected_admin_endpoint_does_not_print_credentials() {
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(output.stdout, b"");
     assert_eq!(output.stderr, b"--endpoint: expected host:port without userinfo\n");
+    for endpoint in [
+        "https://user:secret@localhost",
+        "https://localhost/?token=secret",
+        "https://localhost/secret",
+        "https://localhost#secret",
+    ] {
+        let output = binary(&directory, &[])
+            .args(["admin", "whoami", "--endpoint", endpoint])
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(output.stdout, b"");
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(error.starts_with("--endpoint:"), "{error}");
+        assert!(!error.contains("secret"));
+    }
 }
 
 async fn refused(directory: &std::path::Path, environment: &[(&str, &str)]) -> String {

@@ -5,17 +5,16 @@ See [Fee Updates](fee-updates.md) for first boot and fee calculations.
 
 ## Prerequisites
 
-- Your active admin account needs both of these permissions.
+- To run every step in this procedure, your active admin account needs both permissions.
   - `/serialmint.admin.v1.AdminService/ListKeysets`
   - `/serialmint.admin.v1.AdminService/RotateKeyset`
-- The CLI sends passwords, second factors and session tokens over plaintext gRPC. Connect on
-  trusted loopback or through an encrypted tunnel. Check the destination before signing in.
-  The CLI reads `ADMIN_GRPC_SOCKET` from the process environment, then `.env.override`, then
-  `.env`. To override it, put `--endpoint <ip:port>` after `admin` and before the subcommand.
+- Check the destination before signing in. The default `ADMIN_GRPC_SOCKET` uses plaintext
+  gRPC. Use trusted loopback, an encrypted tunnel or a trusted HTTPS proxy with gRPC support.
+  See [gRPC operator options](../../README.md#grpc-operator-subcommands) for TLS settings.
 - Sign in with `serialmint admin sign-in <email>`. If the CLI prints `password_must_change: true`,
   run `serialmint admin change-password` before continuing.
 - Use the same endpoint and session file for every command. The CLI chooses the session path
-  from `--session-file` (before the subcommand), `SERIALMINT_ADMIN_SESSION`,
+  from `--session-file`, `SERIALMINT_ADMIN_SESSION`,
   `$XDG_RUNTIME_DIR/serialmint-admin.token`, or `$HOME/.config/serialmint/admin.token`, in that
   order.
 
@@ -48,18 +47,27 @@ the fee only if the active row shows `fee_ppk=50`.
 serialmint admin keysets rotate --input-fee 50
 ```
 
+If you already verified the active v2 ID, pass it to skip the CLI's `ListKeysets` call.
+This form requires only `RotateKeyset` for rotation. The server rejects a stale ID.
+Set `active_id` to the full 66 hex digits starting with `01` from the active row.
+
+```sh
+serialmint admin keysets rotate --input-fee 50 --expected-active-keyset-id "$active_id"
+```
+
 ### Confirmation and Step-Up Auth
 
-1. The CLI calls `ListKeysets` again and prompts on stderr. For example, when keeping a fee
+1. By default the CLI calls `ListKeysets` again and prompts on stderr. When keeping a fee
    of 50 ppk at index 1, the prompt looks like this with the ID shortened.
 
    ```text
    Rotate active sat keyset 01... (index 1, fee_ppk=50) to new fee_ppk=50? Type yes to confirm:
    ```
 
-   Compare the ID, index and both fees with your plan. A rotation since your pre-flight check
-   can change the current fee. Type `yes` only if everything matches. Any other answer stops
-   before the CLI calls `RotateKeyset`.
+   With an explicit ID the prompt shows only that ID and the new fee. Compare the values
+   with your plan. A rotation since your pre-flight check can change the current fee.
+   Type `yes` only if everything matches. Any other answer stops before the CLI calls
+   `RotateKeyset`.
 
 2. Enter your password. If enrolled, use a fresh six-digit TOTP or an unused recovery code.
    If you just signed in with TOTP, wait for the next code. Leave the second prompt blank
@@ -84,8 +92,8 @@ serialmint admin keysets rotate --input-fee 50
   `expected_active_keyset_id: the active keyset has already changed`. List keysets again and
   reassess the fee before retrying.
 - If the connection drops or the result is unclear, check `serialmint admin keysets list`
-  before retrying. The transaction may have committed. Running the command again fetches a
-  fresh ID and can rotate a second time.
+  before retrying. The transaction may have committed. Retrying without an explicit ID
+  fetches a fresh ID and can rotate a second time.
 - New output requests must use the active keyset. A pending melt can still return change
   signed under the keyset selected before rotation. Existing proofs remain spendable under
   their original fee schedule.
