@@ -15,6 +15,8 @@ impl diesel::query_source::TableNotEqual<crate::schema::crons::table>
 
 pub const SWITCHES_MAX: usize = 16;
 
+pub const ENABLED_BY_DEFAULT: bool = true;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Keys {
     keys: Vec<crate::queries::cron_runs::Key>,
@@ -68,24 +70,25 @@ pub async fn set(
 ) -> Result<(), crate::Error> {
     let now = connection.now();
     let switch = crate::schema::crons::table.find(key).select(crate::schema::crons::enabled);
-    let found: Option<bool> = switch.load_at_most_one(connection).await?;
+    let found = switch.load_at_most_one(connection).await?;
+    if found.unwrap_or(default_enabled) == enabled {
+        return Ok(());
+    }
     let changed = (
         crate::schema::crons::enabled.eq(enabled),
         crate::schema::crons::changed_at.eq(now),
         crate::schema::crons::changed_by_admin_user_id.eq(by),
     );
     match found {
-        None if enabled == default_enabled => Ok(()),
         None => {
             diesel::insert_into(crate::schema::crons::table)
                 .values((crate::schema::crons::key.eq(key), changed))
                 .execute_one(connection)
                 .await
         },
-        Some(current) if current == enabled => Ok(()),
-        Some(_) => {
-            let other_way = crate::schema::crons::enabled.eq(!enabled);
-            diesel::update(crate::schema::crons::table.find(key).filter(other_way))
+        Some(previous) => {
+            let unchanged = crate::schema::crons::enabled.eq(previous);
+            diesel::update(crate::schema::crons::table.find(key).filter(unchanged))
                 .set(changed)
                 .execute_one(connection)
                 .await
@@ -97,6 +100,16 @@ pub async fn set(
 pub enum Switch {
     NeverChanged,
     Changed(Change),
+}
+
+impl Switch {
+    #[must_use]
+    pub const fn enabled(&self) -> bool {
+        match self {
+            Self::NeverChanged => ENABLED_BY_DEFAULT,
+            Self::Changed(change) => change.enabled,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

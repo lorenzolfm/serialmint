@@ -213,7 +213,7 @@ async fn look(database_url: &str) -> tokio_postgres::Client {
 async fn waiting(client: &tokio_postgres::Client) -> i64 {
     let waiting = "SELECT count(*) FROM pg_stat_activity \
                    WHERE wait_event_type = 'Lock' AND datname = current_database() \
-                   AND application_name IN ('public', 'admin')";
+                     AND application_name IN ('public', 'admin')";
     client.query_one(waiting, &[]).await.unwrap().get(0)
 }
 

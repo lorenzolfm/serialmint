@@ -1406,6 +1406,25 @@ fn format_latest_run(run: Option<&crate::proto::admin::CronRun>) -> String {
     parts
 }
 
+fn format_cron_switch(
+    switch: Option<&crate::proto::admin::cron::Switch>,
+    enabled_by_default: bool,
+) -> String {
+    let status = |enabled| if enabled { "enabled" } else { "disabled" };
+    match switch {
+        Some(crate::proto::admin::cron::Switch::NeverChanged(())) => {
+            format!("{} (default)", status(enabled_by_default))
+        },
+        Some(crate::proto::admin::cron::Switch::Changed(change)) => format!(
+            "{} at={} by={}",
+            status(change.enabled),
+            format_timestamp(change.at.as_ref()),
+            change.by
+        ),
+        None => "unknown".to_owned(),
+    }
+}
+
 fn encode_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -1973,24 +1992,7 @@ async fn run_with_io(
                 .map_err(|status| format_status(&status))?
                 .into_inner();
             for cron in response.crons {
-                let state = match cron.switch {
-                    Some(crate::proto::admin::cron::Switch::NeverChanged(())) => {
-                        if cron.default_enabled {
-                            "enabled (default)".to_owned()
-                        } else {
-                            "disabled (default)".to_owned()
-                        }
-                    },
-                    Some(crate::proto::admin::cron::Switch::Changed(change)) => {
-                        let status = if change.enabled { "enabled" } else { "disabled" };
-                        format!(
-                            "{status} at={} by={}",
-                            format_timestamp(change.at.as_ref()),
-                            change.by
-                        )
-                    },
-                    None => "unknown".to_owned(),
-                };
+                let state = format_cron_switch(cron.switch.as_ref(), response.enabled_by_default);
                 let latest_run = format_latest_run(cron.latest_run.as_ref());
                 writeln!(
                     io.out,
@@ -3318,6 +3320,27 @@ mod tests {
         assert!(crate::admin_cli::parse(&words(&["messages", "revive", "-1"])).unwrap().is_err());
     }
 
+    #[test]
+    fn a_cron_with_no_switch_row_uses_the_server_default() {
+        use prost::Message as _;
+
+        let cron = crate::proto::admin::Cron {
+            key: "prune-cron-runs".to_owned(),
+            switch: Some(crate::proto::admin::cron::Switch::NeverChanged(())),
+            ..crate::proto::admin::Cron::default()
+        };
+        let mut legacy = Vec::new();
+        prost::encoding::message::encode(1, &cron, &mut legacy);
+        let response = crate::proto::admin::ListCronsResponse::decode(&legacy[..]).unwrap();
+        let switch = response.crons[0].switch.as_ref();
+        assert_eq!(
+            crate::admin_cli::format_cron_switch(switch, response.enabled_by_default),
+            "disabled (default)"
+        );
+        assert_eq!(crate::admin_cli::format_cron_switch(switch, true), "enabled (default)");
+        assert_eq!(crate::admin_cli::format_cron_switch(None, true), "unknown");
+    }
+
     #[tokio::test]
     async fn helpers_format_parse_and_handle_tokens_correctly() {
         assert!(crate::admin_cli::parse_timestamp("--expires-at", "2027-01-01T00:00:00").is_err());
@@ -3750,6 +3773,7 @@ mod tests {
         let (out, _) = run_cli(endpoint, &session_path, &["crons", "list"], "").await.unwrap();
         assert!(out.contains("enabled (default)"), "{out}");
         assert!(out.contains("last_run=none"), "{out}");
+        assert!(!out.contains("disabled (default)"), "{out}");
         let first_cron_key =
             out.lines().next().unwrap().split_whitespace().next().unwrap().to_owned();
         let (out, _) = run_cli(endpoint, &session_path, &["crons", "enable", &first_cron_key], "")
