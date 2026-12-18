@@ -39,7 +39,8 @@ pub async fn set<S: ?Sized>(
 ) -> Result<SetOutcome, database::Error> {
     let SetEnabled { cron, enabled } = set;
     let key = cron.key();
-    let default_enabled = cron.default_enabled();
+    let setting =
+        database::queries::crons::Setting { enabled, default_enabled: cron.default_enabled() };
     let digest = token.digest();
     let written = database.write(async move |connection| {
         let permission = crate::admin_permissions::Permission::SET_CRON_ENABLED;
@@ -48,8 +49,7 @@ pub async fn set<S: ?Sized>(
                 std::ops::ControlFlow::Continue(admin) => admin,
                 std::ops::ControlFlow::Break(refused) => return Ok(refused.into()),
             };
-        database::queries::crons::set(connection, key, enabled, default_enabled, admin.id())
-            .await?;
+        database::queries::crons::set(connection, key, setting, admin.id()).await?;
         Ok(SetOutcome::Set)
     });
     written.await
@@ -562,9 +562,10 @@ mod tests {
                 slot: claim.slot,
                 started_at: claimed_at,
                 deadline: claimed_at + timeout.get(),
-                finished_at: Some(finished_at),
-                outcome: Some(database::queries::cron_runs::Outcome::Failure),
-                error: Some(database::queries::cron_runs::CronError::cut("upstream failed")),
+                state: database::queries::cron_runs::RunState::Failure {
+                    finished_at,
+                    error: database::queries::cron_runs::CronError::cut("upstream failed"),
+                },
             })
         );
     }

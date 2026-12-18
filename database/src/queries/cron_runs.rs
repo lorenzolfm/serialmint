@@ -1,6 +1,7 @@
 use crate::Run as _;
 use diesel::expression::SelectableHelper as _;
 use diesel::expression_methods::ExpressionMethods as _;
+use diesel::expression_methods::NullableExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
 
 pub const KEY_SIZE_MAX: usize = 64;
@@ -348,9 +349,16 @@ pub struct LatestRun {
     pub slot: time::OffsetDateTime,
     pub started_at: time::OffsetDateTime,
     pub deadline: time::OffsetDateTime,
-    pub finished_at: Option<time::OffsetDateTime>,
-    pub outcome: Option<Outcome>,
-    pub error: Option<CronError>,
+    pub state: RunState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunState {
+    Running,
+    Success { finished_at: time::OffsetDateTime },
+    Failure { finished_at: time::OffsetDateTime, error: CronError },
+    Interrupted { finished_at: time::OffsetDateTime },
+    Abandoned { finished_at: time::OffsetDateTime },
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
@@ -365,32 +373,56 @@ struct LatestRow {
     error: Option<CronError>,
 }
 
+impl LatestRun {
+    fn from_row(row: LatestRow) -> Result<Self, crate::Error> {
+        let state = match (row.outcome, row.finished_at, row.error) {
+            (None, None, None) => RunState::Running,
+            (Some(Outcome::Success), Some(finished_at), None) => RunState::Success { finished_at },
+            (Some(Outcome::Failure), Some(finished_at), Some(error)) => {
+                RunState::Failure { finished_at, error }
+            },
+            (Some(Outcome::Interrupted), Some(finished_at), None) => {
+                RunState::Interrupted { finished_at }
+            },
+            (Some(Outcome::Abandoned), Some(finished_at), None) => {
+                RunState::Abandoned { finished_at }
+            },
+            _ => {
+                return Err(crate::Error::Query(diesel::result::Error::DeserializationError(
+                    "cron run violates cron_runs_state".into(),
+                )));
+            },
+        };
+        Ok(Self { slot: row.slot, started_at: row.started_at, deadline: row.deadline, state })
+    }
+}
+
 pub async fn latest(
     connection: &mut crate::ReadConnection<'_>,
     keys: &crate::queries::crons::Keys,
 ) -> Result<Vec<Option<LatestRun>>, crate::Error> {
     let slice = keys.as_slice();
-    let rows: Vec<LatestRow> = crate::schema::cron_runs::table
-        .filter(crate::schema::cron_runs::key.eq_any(slice.iter().copied()))
-        .distinct_on(crate::schema::cron_runs::key)
-        .order((crate::schema::cron_runs::key.asc(), crate::schema::cron_runs::slot.desc()))
-        .select(LatestRow::as_select())
-        .load_at_most(connection, keys.count())
-        .await?;
+    if slice.is_empty() {
+        return Ok(Vec::new());
+    }
+    let runs = diesel::alias!(crate::schema::cron_runs as runs);
+    let mut query = crate::schema::cron_runs::table.select(LatestRow::as_select()).into_boxed();
+    for &key in slice {
+        let newest = runs
+            .filter(runs.field(crate::schema::cron_runs::key).eq(key))
+            .order(runs.field(crate::schema::cron_runs::slot).desc())
+            .select(runs.field(crate::schema::cron_runs::id))
+            .single_value();
+        query = query.or_filter(crate::schema::cron_runs::id.nullable().eq(newest));
+    }
+    let rows: Vec<LatestRow> = query.load_at_most(connection, keys.count()).await?;
     let mut latest = vec![None; slice.len()];
     for row in rows {
         let Some(index) = slice.iter().position(|key| key.get() == row.key.0) else {
             unreachable!("{}: a cron asked for", row.key.0);
         };
         assert!(latest[index].is_none(), "{}: one latest run a cron", row.key.0);
-        latest[index] = Some(LatestRun {
-            slot: row.slot,
-            started_at: row.started_at,
-            deadline: row.deadline,
-            finished_at: row.finished_at,
-            outcome: row.outcome,
-            error: row.error,
-        });
+        latest[index] = Some(LatestRun::from_row(row)?);
     }
     Ok(latest)
 }

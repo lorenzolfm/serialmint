@@ -1368,52 +1368,67 @@ fn format_duration(duration: Option<&prost_types::Duration>) -> String {
 
 const CRON_ERROR_PREVIEW_MAX: usize = 120;
 
-fn truncate_single_line(text: &str, max_chars: usize) -> String {
-    let single: String =
-        text.chars().map(|ch| if matches!(ch, '\r' | '\n') { ' ' } else { ch }).collect();
-    if single.chars().count() <= max_chars {
-        return single;
+fn cron_error_preview(text: &str) -> String {
+    let mut characters = text.chars();
+    let mut preview: String = characters
+        .by_ref()
+        .take(CRON_ERROR_PREVIEW_MAX)
+        .map(|ch| match ch {
+            '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => ' ',
+            ch if ch.is_control() => ' ',
+            ch => ch,
+        })
+        .collect();
+    if characters.next().is_some() {
+        preview.push_str("...");
     }
-    let truncated: String = single.chars().take(max_chars).collect();
-    format!("{truncated}...")
+    preview
 }
 
-fn format_latest_run(run: Option<&crate::proto::admin::CronRun>) -> String {
-    let Some(run) = run else {
-        return "last_run=none".to_owned();
+fn format_latest_run(cron: &crate::proto::admin::Cron) -> String {
+    let Some(run) = &cron.latest_run else {
+        return match cron.default_enabled {
+            Some(_) => "last_run=none".to_owned(),
+            None => "last_run=unknown".to_owned(),
+        };
     };
-    let outcome = match crate::proto::admin::CronRunOutcome::try_from(run.outcome) {
-        Ok(crate::proto::admin::CronRunOutcome::Running) => "running",
-        Ok(crate::proto::admin::CronRunOutcome::Success) => "success",
-        Ok(crate::proto::admin::CronRunOutcome::Failure) => "failure",
-        Ok(crate::proto::admin::CronRunOutcome::Interrupted) => "interrupted",
-        Ok(crate::proto::admin::CronRunOutcome::Abandoned) => "abandoned",
-        Ok(crate::proto::admin::CronRunOutcome::Unspecified) | Err(_) => "unknown",
+    let (Some(_), Some(started), Some(deadline)) = (run.slot, run.started_at, run.deadline) else {
+        return "last_run=unknown".to_owned();
     };
-    let mut parts =
-        format!("last_run={outcome} started_at={}", format_timestamp(run.started_at.as_ref()));
-    if run.finished_at.is_some() {
+    let outcome = crate::proto::admin::CronRunOutcome::try_from(run.outcome);
+    let label = match (outcome, run.finished_at, run.error.as_deref()) {
+        (Ok(crate::proto::admin::CronRunOutcome::Running), None, None) => "running",
+        (Ok(crate::proto::admin::CronRunOutcome::Success), Some(_), None) => "success",
+        (Ok(crate::proto::admin::CronRunOutcome::Failure), Some(_), Some(error))
+            if !error.is_empty() =>
+        {
+            "failure"
+        },
+        (Ok(crate::proto::admin::CronRunOutcome::Interrupted), Some(_), None) => "interrupted",
+        (Ok(crate::proto::admin::CronRunOutcome::Abandoned), Some(_), None) => "abandoned",
+        _ => return "last_run=unknown".to_owned(),
+    };
+    let mut parts = format!("last_run={label} started_at={}", format_timestamp(Some(&started)));
+    if let Some(finished_at) = &run.finished_at {
         parts.push_str(" finished_at=");
-        parts.push_str(&format_timestamp(run.finished_at.as_ref()));
+        parts.push_str(&format_timestamp(Some(finished_at)));
     } else {
         parts.push_str(" deadline=");
-        parts.push_str(&format_timestamp(run.deadline.as_ref()));
+        parts.push_str(&format_timestamp(Some(&deadline)));
     }
     if let Some(error) = run.error.as_deref() {
         parts.push_str(" error=");
-        parts.push_str(&truncate_single_line(error, CRON_ERROR_PREVIEW_MAX));
+        parts.push_str(&cron_error_preview(error));
     }
     parts
 }
 
-fn format_cron_switch(
-    switch: Option<&crate::proto::admin::cron::Switch>,
-    enabled_by_default: bool,
-) -> String {
+fn format_cron_switch(cron: &crate::proto::admin::Cron, server_default: bool) -> String {
     let status = |enabled| if enabled { "enabled" } else { "disabled" };
-    match switch {
+    match cron.switch.as_ref() {
         Some(crate::proto::admin::cron::Switch::NeverChanged(())) => {
-            format!("{} (default)", status(enabled_by_default))
+            let enabled = cron.default_enabled.unwrap_or(server_default);
+            format!("{} (default)", status(enabled))
         },
         Some(crate::proto::admin::cron::Switch::Changed(change)) => format!(
             "{} at={} by={}",
@@ -1992,8 +2007,8 @@ async fn run_with_io(
                 .map_err(|status| format_status(&status))?
                 .into_inner();
             for cron in response.crons {
-                let state = format_cron_switch(cron.switch.as_ref(), response.enabled_by_default);
-                let latest_run = format_latest_run(cron.latest_run.as_ref());
+                let state = format_cron_switch(&cron, response.enabled_by_default);
+                let latest_run = format_latest_run(&cron);
                 writeln!(
                     io.out,
                     "{} interval={} timeout={} {state} {latest_run}",
@@ -3332,13 +3347,21 @@ mod tests {
         let mut legacy = Vec::new();
         prost::encoding::message::encode(1, &cron, &mut legacy);
         let response = crate::proto::admin::ListCronsResponse::decode(&legacy[..]).unwrap();
-        let switch = response.crons[0].switch.as_ref();
+        let mut cron = response.crons[0].clone();
         assert_eq!(
-            crate::admin_cli::format_cron_switch(switch, response.enabled_by_default),
+            crate::admin_cli::format_cron_switch(&cron, response.enabled_by_default),
             "disabled (default)"
         );
-        assert_eq!(crate::admin_cli::format_cron_switch(switch, true), "enabled (default)");
-        assert_eq!(crate::admin_cli::format_cron_switch(None, true), "unknown");
+        assert_eq!(crate::admin_cli::format_cron_switch(&cron, true), "enabled (default)");
+        cron.default_enabled = Some(false);
+        let mut encoded = Vec::new();
+        cron.encode(&mut encoded).unwrap();
+        let mut cron = crate::proto::admin::Cron::decode(&encoded[..]).unwrap();
+        assert_eq!(crate::admin_cli::format_cron_switch(&cron, true), "disabled (default)");
+        cron.default_enabled = Some(true);
+        assert_eq!(crate::admin_cli::format_cron_switch(&cron, false), "enabled (default)");
+        cron.switch = None;
+        assert_eq!(crate::admin_cli::format_cron_switch(&cron, true), "unknown");
     }
 
     #[tokio::test]
@@ -4214,7 +4237,10 @@ mod tests {
 
     #[test]
     fn format_latest_run_renders_none_running_finished_and_truncated_error() {
-        assert_eq!(crate::admin_cli::format_latest_run(None), "last_run=none");
+        let mut cron = crate::proto::admin::Cron::default();
+        assert_eq!(crate::admin_cli::format_latest_run(&cron), "last_run=unknown");
+        cron.default_enabled = Some(false);
+        assert_eq!(crate::admin_cli::format_latest_run(&cron), "last_run=none");
         let started = prost_types::Timestamp { seconds: 1_700_000_000, nanos: 0 };
         let deadline = prost_types::Timestamp { seconds: 1_700_000_060, nanos: 0 };
         let finished = prost_types::Timestamp { seconds: 1_700_000_005, nanos: 0 };
@@ -4226,8 +4252,9 @@ mod tests {
             outcome: crate::proto::admin::CronRunOutcome::Running.into(),
             error: None,
         };
+        cron.latest_run = Some(running.clone());
         assert_eq!(
-            crate::admin_cli::format_latest_run(Some(&running)),
+            crate::admin_cli::format_latest_run(&cron),
             "last_run=running started_at=2023-11-14T22:13:20Z deadline=2023-11-14T22:14:20Z"
         );
         let long_error = format!("first line\n{}", "x".repeat(130));
@@ -4239,7 +4266,8 @@ mod tests {
             outcome: crate::proto::admin::CronRunOutcome::Failure.into(),
             error: Some(long_error),
         };
-        let rendered = crate::admin_cli::format_latest_run(Some(&failed));
+        cron.latest_run = Some(failed);
+        let rendered = crate::admin_cli::format_latest_run(&cron);
         assert!(
             rendered.starts_with(
                 "last_run=failure started_at=2023-11-14T22:13:20Z \
@@ -4249,6 +4277,55 @@ mod tests {
         );
         assert!(rendered.ends_with("..."), "{rendered}");
         assert!(!rendered.contains('\n'), "{rendered}");
+
+        for (outcome, label) in [
+            (crate::proto::admin::CronRunOutcome::Success, "success"),
+            (crate::proto::admin::CronRunOutcome::Interrupted, "interrupted"),
+            (crate::proto::admin::CronRunOutcome::Abandoned, "abandoned"),
+        ] {
+            cron.latest_run = Some(crate::proto::admin::CronRun {
+                outcome: outcome.into(),
+                finished_at: Some(finished),
+                ..running.clone()
+            });
+            assert_eq!(
+                crate::admin_cli::format_latest_run(&cron),
+                format!(
+                    "last_run={label} started_at=2023-11-14T22:13:20Z \
+                     finished_at=2023-11-14T22:13:25Z"
+                )
+            );
+        }
+
+        let failure = crate::proto::admin::CronRunOutcome::Failure.into();
+        let ended = crate::proto::admin::CronRun { finished_at: Some(finished), ..running.clone() };
+        for invalid in [
+            crate::proto::admin::CronRun { outcome: 99, ..running.clone() },
+            crate::proto::admin::CronRun { slot: None, ..running.clone() },
+            crate::proto::admin::CronRun { error: Some("bad".to_owned()), ..running },
+            crate::proto::admin::CronRun { outcome: failure, ..ended.clone() },
+            crate::proto::admin::CronRun {
+                outcome: failure,
+                error: Some(String::new()),
+                ..ended.clone()
+            },
+            ended,
+        ] {
+            cron.latest_run = Some(invalid);
+            assert_eq!(crate::admin_cli::format_latest_run(&cron), "last_run=unknown");
+        }
+    }
+
+    #[test]
+    fn cron_error_preview_is_bounded_and_safe_for_a_terminal() {
+        let text = "a\r\nb\tc\x1b[2J\u{9b}\u{2028}\u{202e}\u{2066}\u{2069}d";
+        assert_eq!(crate::admin_cli::cron_error_preview(text), "a  b c [2J     d");
+        let exact = "é".repeat(120);
+        assert_eq!(crate::admin_cli::cron_error_preview(&exact), exact);
+        assert_eq!(
+            crate::admin_cli::cron_error_preview(&format!("{exact}x")),
+            format!("{exact}...")
+        );
     }
 
     #[test]

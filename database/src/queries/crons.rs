@@ -61,13 +61,19 @@ pub(crate) async fn switched_on(
     Ok(enabled.unwrap_or(default_enabled))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Setting {
+    pub enabled: bool,
+    pub default_enabled: bool,
+}
+
 pub async fn set(
     connection: &mut crate::WriteConnection<'_>,
     key: crate::queries::cron_runs::Key,
-    enabled: bool,
-    default_enabled: bool,
+    setting: Setting,
     by: crate::types::AdminUserId,
 ) -> Result<(), crate::Error> {
+    let Setting { enabled, default_enabled } = setting;
     let now = connection.now();
     let switch = crate::schema::crons::table.find(key).select(crate::schema::crons::enabled);
     let found = switch.load_at_most_one(connection).await?;
@@ -104,9 +110,9 @@ pub enum Switch {
 
 impl Switch {
     #[must_use]
-    pub const fn enabled(&self) -> bool {
+    pub const fn enabled(&self, default_enabled: bool) -> bool {
         match self {
-            Self::NeverChanged => ENABLED_BY_DEFAULT,
+            Self::NeverChanged => default_enabled,
             Self::Changed(change) => change.enabled,
         }
     }

@@ -633,6 +633,16 @@ async fn latest_returns_each_cron_s_newest_slot_in_requested_order() {
     setup.at(70);
     assert!(setup.finish(&second_key, database::queries::cron_runs::Ended::Success).await.unwrap());
 
+    let empty = database::queries::crons::Keys::new(vec![]).unwrap();
+    let no_runs = setup
+        .database
+        .read(async move |connection| {
+            database::queries::cron_runs::latest(connection, &empty).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(no_runs.len(), 0);
+
     let asked = database::queries::crons::Keys::new(vec![OTHER, never, third, KEY]).unwrap();
     let latest = setup
         .database
@@ -649,26 +659,23 @@ async fn latest_returns_each_cron_s_newest_slot_in_requested_order() {
                 slot: at(0),
                 started_at: at(5),
                 deadline: at(65),
-                finished_at: Some(at(10)),
-                outcome: Some(database::queries::cron_runs::Outcome::Failure),
-                error: Some(database::queries::cron_runs::CronError::cut("rpc timeout")),
+                state: database::queries::cron_runs::RunState::Failure {
+                    finished_at: at(10),
+                    error: database::queries::cron_runs::CronError::cut("rpc timeout"),
+                },
             }),
             None,
             Some(database::queries::cron_runs::LatestRun {
                 slot: at(0),
                 started_at: at(5),
                 deadline: at(65),
-                finished_at: None,
-                outcome: None,
-                error: None,
+                state: database::queries::cron_runs::RunState::Running,
             }),
             Some(database::queries::cron_runs::LatestRun {
                 slot: at(60),
                 started_at: at(65),
                 deadline: at(125),
-                finished_at: Some(at(70)),
-                outcome: Some(database::queries::cron_runs::Outcome::Success),
-                error: None,
+                state: database::queries::cron_runs::RunState::Success { finished_at: at(70) },
             }),
         ]
     );

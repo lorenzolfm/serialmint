@@ -179,7 +179,7 @@ message Cron {
     google.protobuf.Empty never_changed = 4;
     CronChange changed = 5;
   }
-  bool default_enabled = 6;
+  optional bool default_enabled = 6;
   CronRun latest_run = 7;
 }
 

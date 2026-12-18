@@ -226,6 +226,11 @@ serialmint admin crons disable settle-pending-melts
 serialmint admin crons enable settle-pending-melts
 ```
 
+The list shows the latest retained slot for each job. A running job shows its deadline.
+Finished jobs show their finish time and failures include a single-line error preview.
+`last_run=none` means no run is retained. `last_run=unknown` means the server predates run
+reporting or supplied an inconsistent result.
+
 Startup logs a warning listing disabled scheduled crons. Disabling a cron prevents future
 claims and lets a run already in progress finish.
 

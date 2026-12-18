@@ -78,30 +78,23 @@ impl Setup {
         claim(&self.database, key, true).await
     }
 
-    async fn claim_default_on(
-        &self,
-        key: database::queries::cron_runs::Key,
-    ) -> Result<database::queries::cron_runs::Claim, database::Error> {
-        claim(&self.database, key, true).await
-    }
-
     async fn switch(
         &self,
         key: database::queries::cron_runs::Key,
         enabled: bool,
     ) -> Result<(), database::Error> {
-        self.switch_with_default(key, enabled, true).await
+        let setting = database::queries::crons::Setting { enabled, default_enabled: true };
+        self.set(key, setting).await
     }
 
-    async fn switch_with_default(
+    async fn set(
         &self,
         key: database::queries::cron_runs::Key,
-        enabled: bool,
-        default_enabled: bool,
+        setting: database::queries::crons::Setting,
     ) -> Result<(), database::Error> {
         let by = self.switcher;
         let switch = self.database.write(async move |connection| {
-            database::queries::crons::set(connection, key, enabled, default_enabled, by).await
+            database::queries::crons::set(connection, key, setting, by).await
         });
         switch.await
     }
@@ -233,6 +226,10 @@ async fn a_cron_switched_off_claims_no_slot_and_writes_no_run_until_it_is_on_aga
     let run = claimed(&setup.claim(KEY).await.unwrap().run);
     setup.at(10);
     setup.switch(KEY, false).await.unwrap();
+    setup.at(15);
+    setup.switch(KEY, false).await.unwrap();
+    let switcher = *setup.switcher;
+    assert_eq!(setup.rows().await.unwrap(), [format!("a-cron off 10 {switcher}")]);
 
     setup.at(20);
     let finished = setup.database.write(async |connection| {
@@ -253,7 +250,6 @@ async fn a_cron_switched_off_claims_no_slot_and_writes_no_run_until_it_is_on_aga
     setup.at(125);
     let _next = claimed(&setup.claim(KEY).await.unwrap().run);
     assert_eq!(setup.runs().await.unwrap(), ["a-cron 0 success", "a-cron 120 open"]);
-    let switcher = *setup.switcher;
     assert_eq!(setup.rows().await.unwrap(), [format!("a-cron on 70 {switcher}")]);
 }
 
@@ -389,48 +385,25 @@ fn the_keys_asked_for_are_each_of_a_cron_of_its_own_and_switches_max_at_most() {
 }
 
 #[tokio::test]
-async fn a_default_on_cron_claims_with_no_row_and_disabling_inserts_a_row_that_stops_claims() {
+async fn a_default_off_cron_requires_a_stored_switch_to_claim() {
     let setup = Setup::new().await.unwrap();
     setup.at(5);
-
-    let first = setup.claim_default_on(KEY).await.unwrap();
-    let run = claimed(&first.run);
+    let mut setting = database::queries::crons::Setting { enabled: false, default_enabled: false };
+    setup.set(KEY, setting).await.unwrap();
+    assert_eq!(setup.rows().await.unwrap(), Vec::<String>::new());
     assert_eq!(
-        claim(&setup.database, OTHER, false).await.unwrap().run,
+        claim(&setup.database, KEY, false).await.unwrap().run,
         database::queries::cron_runs::SlotRun::SwitchedOff
     );
-    setup.switch_with_default(OTHER, false, false).await.unwrap();
-    assert_eq!(setup.rows().await.unwrap(), Vec::<String>::new());
-    assert_eq!(setup.runs().await.unwrap(), ["a-cron 0 open"]);
-
-    setup.switch_with_default(KEY, true, true).await.unwrap();
-    assert_eq!(setup.rows().await.unwrap(), Vec::<String>::new());
+    assert_eq!(setup.runs().await.unwrap(), Vec::<String>::new());
 
     setup.at(10);
-    setup.switch_with_default(KEY, false, true).await.unwrap();
-    let switcher = *setup.switcher;
-    assert_eq!(setup.rows().await.unwrap(), [format!("a-cron off 10 {switcher}")]);
-
+    setting.enabled = true;
+    setup.set(KEY, setting).await.unwrap();
     setup.at(15);
-    setup.switch_with_default(KEY, false, true).await.unwrap();
-    assert_eq!(setup.rows().await.unwrap(), [format!("a-cron off 10 {switcher}")]);
-
-    setup.at(20);
-    let finished = setup.database.write(async |connection| {
-        let ended = database::queries::cron_runs::Ended::Success;
-        database::queries::cron_runs::finish(connection, &run, &ended).await
-    });
-    assert!(finished.await.unwrap());
-
-    setup.at(65);
-    let skipped = setup.claim_default_on(KEY).await.unwrap();
-    assert_eq!(skipped.run, database::queries::cron_runs::SlotRun::SwitchedOff);
-    assert_eq!(setup.runs().await.unwrap(), ["a-cron 0 success"]);
-
-    setup.at(70);
-    setup.switch_with_default(KEY, true, true).await.unwrap();
-    setup.at(125);
-    let _next = claimed(&setup.claim_default_on(KEY).await.unwrap().run);
-    assert_eq!(setup.rows().await.unwrap(), [format!("a-cron on 70 {switcher}")]);
-    assert_eq!(setup.runs().await.unwrap(), ["a-cron 0 success", "a-cron 120 open"]);
+    setup.set(KEY, setting).await.unwrap();
+    let switcher = *setup.switcher;
+    assert_eq!(setup.rows().await.unwrap(), [format!("a-cron on 10 {switcher}")]);
+    let _run = claimed(&claim(&setup.database, KEY, false).await.unwrap().run);
+    assert_eq!(setup.runs().await.unwrap(), ["a-cron 0 open"]);
 }

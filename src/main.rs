@@ -473,7 +473,7 @@ fn disabled_cron_keys(
         .crons()
         .iter()
         .zip(switches)
-        .filter(|(_, switch)| !switch.enabled())
+        .filter(|(cron, switch)| !switch.enabled(cron.default_enabled()))
         .map(|(cron, _)| cron.key().get())
         .collect()
 }
@@ -516,6 +516,21 @@ mod tests {
                 "{window:?}"
             );
         }
+    }
+
+    #[test]
+    fn disabled_cron_keys_includes_an_unswitched_default_off_cron() {
+        static JOBS: [serialmint::cron::Cron; 1] = [serialmint::cron::Cron::new(
+            "default-off",
+            std::time::Duration::from_mins(1),
+            std::time::Duration::from_secs(5),
+            false,
+            database::Budget::of(0),
+            |_, _| Box::pin(async { Ok(serialmint::cron::JobEnd::Finished) }),
+        )];
+        let schedule = serialmint::cron::Schedule::new(&JOBS).unwrap();
+        let switches = [database::queries::crons::Switch::NeverChanged; 2];
+        assert_eq!(crate::disabled_cron_keys(&schedule, &switches), ["default-off"]);
     }
 
     #[test]
