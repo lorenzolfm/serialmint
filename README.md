@@ -64,13 +64,17 @@ serialmint
 
 On startup, `serialmint` validates all configuration variables at once, checks PostgreSQL
 connection capacity, runs pending database migrations, verifies encryption keys and mint
-keysets, then checks LND before binding REST, gRPC and admin gRPC sockets. The LND probe checks
-the pinned certificate and its validity period, requests at most one invoice, validates the node
+keysets, checks LND, and checks the background cron switches (logging a warning if any scheduled
+cron is disabled) before binding REST, gRPC and admin gRPC sockets. The LND probe checks the
+pinned certificate and its validity period, requests at most one invoice, validates the node
 identity and network, reads the channel balance and calls `CheckMacaroonPermissions` to verify
 the required scopes. The first startup with the node binding migration records the connected
 LND identity, even on an existing database. Verify the original node and invoice history before
 upgrading. See the [disaster recovery runbook](docs/runbooks/disaster-recovery.md) before
 switching nodes or restoring lost history.
+
+All seven [background crons](#background-crons) run by default, including on upgrades.
+Review your cron switches before starting the first upgraded pod.
 
 ## CLI Reference
 
@@ -134,6 +138,9 @@ history. Keep the expanded schema and roll forward.
 | `serialmint admin sign-in <email>` | Prompts | `ADMIN_GRPC_SOCKET` |
 | `serialmint admin keysets list` | None | `ADMIN_GRPC_SOCKET` |
 | `serialmint admin keysets rotate --input-fee <ppk> [--unit sat]` | Prompts | `ADMIN_GRPC_SOCKET` |
+| `serialmint admin crons list` | None | `ADMIN_GRPC_SOCKET` |
+| `serialmint admin crons disable <key>` | None | `ADMIN_GRPC_SOCKET` |
+| `serialmint admin crons enable <key>` | None | `ADMIN_GRPC_SOCKET` |
 
 Database admin subcommands (`create`, `deactivate`, `remove-passkeys`) load only their scoped
 environment variables and do not require `MINT_SEED`, `LND_*`, socket bindings, or telemetry
@@ -195,6 +202,41 @@ a server that predates the expanded report.
   (`0..=100000`) after first boot.
 - [Stuck-Melt Recovery](docs/runbooks/stuck-melts.md) covers step-by-step triage, dead outbox
   revival, LND payment verification, and step-up reconciliation.
+
+### Background Crons
+
+`serialmint` schedules seven built-in background crons, all enabled by default:
+
+| Key | Interval | Timeout | Purpose |
+| --- | --- | --- | --- |
+| `prune-cron-runs` | 1h | 60s | Abandons overdue runs and prunes finished runs older than 30d. |
+| `expire-totp-enrolments` | 1m | 30s | Ends expired admin TOTP enrolments. |
+| `expire-passkey-challenges` | 1m | 30s | Deletes expired admin passkey challenges. |
+| `settle-mint-invoices` | 1m | 10s | Reconciles settled LND mint invoices. |
+| `settle-pending-melts` | 10s | 30s | Reconciles pending Lightning melt payments with LND. |
+| `expire-quotes` | 1h | 60s | Deletes expired unpaid mint and melt quotes. |
+| `check-solvency` | 5m | 30s | Checks mint liabilities against LND reserves. |
+
+Sign in with `serialmint admin sign-in <email>`. Listing requires `ListCrons` and changing a
+switch requires `SetCronEnabled`.
+
+```sh
+serialmint admin crons list
+serialmint admin crons disable settle-pending-melts
+serialmint admin crons enable settle-pending-melts
+```
+
+Startup logs a warning listing disabled scheduled crons. Disabling a cron prevents future
+claims and lets a run already in progress finish.
+
+**Upgrades.** Upgrade the CLI first. Older CLIs always display unconfigured crons as disabled.
+The new CLI reports the default of the server it contacts. During a rolling upgrade, a job
+shown as `disabled (default)` by an old server can already run on an upgraded pod.
+
+Stored switches survive upgrades. Check for `disabled at=…` on any job that must stay off.
+On older servers, disabling a never-changed job leaves no stored switch. The first upgraded
+pod can claim that job immediately, before an operator can disable it through the new API.
+On upgraded servers, unconfigured jobs appear as `enabled (default)`.
 
 ## Single-Node Database Sizing
 

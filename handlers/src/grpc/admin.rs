@@ -1558,7 +1558,10 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
                 }
             })
             .collect();
-        Ok(tonic::Response::new(crate::proto::admin::ListCronsResponse { crons }))
+        Ok(tonic::Response::new(crate::proto::admin::ListCronsResponse {
+            crons,
+            enabled_by_default: database::queries::crons::ENABLED_BY_DEFAULT,
+        }))
     }
 
     type BeginAddPasskeyMode = SignedIn<{ logged_transactions(1) }>;
