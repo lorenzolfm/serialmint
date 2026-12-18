@@ -1694,6 +1694,42 @@ pre code {
   color: var(--mint);
 }
 
+.deploy-prereq {
+  margin: 0 0 1.25rem;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  background: var(--bg-elev);
+  border: 1px solid var(--border-strong);
+  border-left: 2px solid var(--brass);
+  border-radius: var(--radius);
+  box-shadow: inset 0 1px 0 var(--border-top);
+}
+
+.deploy-prereq-item {
+  padding: 0.95rem 1.35rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  min-width: 0;
+}
+
+.deploy-prereq-item:first-child {
+  border-right: 1px solid var(--border);
+}
+
+.deploy-prereq-title {
+  margin: 0;
+  font-size: 0.88rem;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.deploy-prereq-body {
+  margin: 0;
+  font-size: 0.86rem;
+  color: var(--ink-2);
+}
+
 .workbench-grid {
   list-style: none;
   margin: 0 0 2.5rem;
@@ -2016,9 +2052,15 @@ pre code {
   }
 
   .nut-grid,
+  .deploy-prereq,
   .workbench-grid,
   .resource-strip {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  .deploy-prereq-item:first-child {
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
   }
 
   .resource-strip li,
