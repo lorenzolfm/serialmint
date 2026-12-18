@@ -348,6 +348,89 @@ pub struct CursorSnapshot {
     pub read_at: time::OffsetDateTime,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum LightningNodeBinding {
+    Recorded,
+    Matched,
+}
+
+#[derive(Debug)]
+pub enum LightningNodeError {
+    Database(database::Error),
+    Mismatch { expected: crate::melt::NodePubkey, observed: crate::melt::NodePubkey },
+}
+
+impl std::fmt::Display for LightningNodeError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Database(error) => write!(formatter, "the lightning node binding: {error}"),
+            Self::Mismatch { expected, observed } => write!(
+                formatter,
+                "LND identity_pubkey mismatch: database is bound to {}, connected LND node is {}; \
+                 refusing to start to prevent silent settlement cursor skew \
+                 (see docs/runbooks/disaster-recovery.md)",
+                expected.to_hex(),
+                observed.to_hex(),
+            ),
+        }
+    }
+}
+
+impl std::error::Error for LightningNodeError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum LightningNodeInspection {
+    Unbound,
+    Matched,
+}
+
+pub async fn inspect_lightning_node(
+    database: &database::Pool,
+    observed: crate::melt::NodePubkey,
+) -> Result<LightningNodeInspection, LightningNodeError> {
+    let stored = database
+        .read(async |connection| database::queries::lightning_cursor::read_node(connection).await)
+        .await
+        .map_err(LightningNodeError::Database)?;
+    let Some(expected) = stored.map(crate::melt::NodePubkey::from_point) else {
+        return Ok(LightningNodeInspection::Unbound);
+    };
+    if expected == observed {
+        Ok(LightningNodeInspection::Matched)
+    } else {
+        Err(LightningNodeError::Mismatch { expected, observed })
+    }
+}
+
+pub async fn verify_lightning_node(
+    database: &database::Pool,
+    identity_pubkey: crate::melt::NodePubkey,
+) -> Result<LightningNodeBinding, LightningNodeError> {
+    let binding = database
+        .write(async move |connection| {
+            database::queries::lightning_cursor::bind_node(connection, identity_pubkey.into_point())
+                .await
+        })
+        .await
+        .map_err(LightningNodeError::Database)?;
+    match binding {
+        database::queries::lightning_cursor::NodeBinding::Recorded => {
+            Ok(LightningNodeBinding::Recorded)
+        },
+        database::queries::lightning_cursor::NodeBinding::Matched => {
+            Ok(LightningNodeBinding::Matched)
+        },
+        database::queries::lightning_cursor::NodeBinding::Mismatch { expected } => {
+            Err(LightningNodeError::Mismatch {
+                expected: crate::melt::NodePubkey::from_point(expected),
+                observed: identity_pubkey,
+            })
+        },
+    }
+}
+
 pub async fn read_cursor(database: &database::Pool) -> Result<CursorSnapshot, database::Error> {
     database
         .read(async |connection| {
@@ -3102,5 +3185,34 @@ mod tests {
             panic!("expected quote");
         };
         assert_eq!(still_unissued_after.amount_issued(), 0);
+    }
+
+    #[tokio::test]
+    async fn verify_lightning_node_records_matches_and_rejects_mismatch() {
+        let (_test_database, database, _mint_keys, _keyset) = setup(2).await;
+        let first_hex = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+        let other_hex = "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
+        let first = crate::melt::NodePubkey::from_hex(first_hex).unwrap();
+        let other = crate::melt::NodePubkey::from_hex(other_hex).unwrap();
+
+        assert_eq!(
+            crate::mint::verify_lightning_node(&database, first).await.unwrap(),
+            crate::mint::LightningNodeBinding::Recorded
+        );
+        assert_eq!(
+            crate::mint::verify_lightning_node(&database, first).await.unwrap(),
+            crate::mint::LightningNodeBinding::Matched
+        );
+
+        let error = crate::mint::verify_lightning_node(&database, other).await.unwrap_err();
+        let crate::mint::LightningNodeError::Mismatch { expected, observed } = error else {
+            panic!("expected Mismatch: {error:?}");
+        };
+        assert_eq!(expected, first);
+        assert_eq!(observed, other);
+        let message = error.to_string();
+        assert!(message.contains(first_hex), "{message}");
+        assert!(message.contains(other_hex), "{message}");
+        assert!(message.contains("docs/runbooks/disaster-recovery.md"), "{message}");
     }
 }
