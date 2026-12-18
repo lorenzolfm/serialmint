@@ -84,6 +84,8 @@ pub struct PointSignature<'a> {
 }
 
 pub fn hash_to_curve(message: &[u8]) -> Result<crate::Point, HashToCurveError> {
+    #[cfg(feature = "testing")]
+    crate::testing::HASH_TO_CURVE_CALLS.update(|calls| calls + 1);
     let mut initial = sha2::Sha256::new();
     initial.update(HASH_TO_CURVE_DOMAIN);
     initial.update(message);
@@ -130,6 +132,8 @@ pub fn verify_point(
     secret_key: &crate::SecretKey,
     statement: PointSignature<'_>,
 ) -> Result<(), InvalidSignature> {
+    #[cfg(feature = "testing")]
+    crate::testing::VERIFY_POINT_CALLS.update(|calls| calls + 1);
     let expected = sign(secret_key, statement.hashed_secret);
     if expected.constant_time_eq(statement.signature) {
         return Ok(());

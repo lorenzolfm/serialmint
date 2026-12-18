@@ -211,44 +211,49 @@ pub(crate) fn parse(words: &[String]) -> Option<Result<Parsed, String>> {
     let mut session_file = None;
     let mut ca_cert = None;
     let mut rest = Vec::with_capacity(words.len());
-    let mut args = words.iter();
-    while let Some(word) = args.next() {
+    let mut iter = words.iter();
+    while let Some(word) = iter.next() {
         match word.as_str() {
             "--endpoint" => {
-                if endpoint.is_some() {
-                    return Some(Err("--endpoint specified more than once".to_owned()));
-                }
-                let Some(value) = args.next() else {
-                    return Some(Err("--endpoint requires a URI or host:port address".to_owned()));
-                };
-                match value.parse::<AdminEndpoint>() {
-                    Ok(parsed) => endpoint = Some(parsed),
-                    Err(error) => return Some(Err(error)),
+                if let Err(error) = take_flag_value(
+                    &mut iter,
+                    word,
+                    &mut endpoint,
+                    "a URI or host:port address",
+                    str::parse::<AdminEndpoint>,
+                ) {
+                    return Some(Err(error));
                 }
             },
             "--session-file" => {
-                if session_file.is_some() {
-                    return Some(Err("--session-file specified more than once".to_owned()));
+                if let Err(error) =
+                    take_flag_value(&mut iter, word, &mut session_file, "a path", |value| {
+                        if value.starts_with('-') {
+                            return Err("--session-file requires a path".to_owned());
+                        }
+                        if value.is_empty() {
+                            return Err("--session-file must not be empty".to_owned());
+                        }
+                        Ok(std::path::PathBuf::from(value))
+                    })
+                {
+                    return Some(Err(error));
                 }
-                let Some(value) = args.next().filter(|path| !path.starts_with('-')) else {
-                    return Some(Err("--session-file requires a path".to_owned()));
-                };
-                if value.is_empty() {
-                    return Some(Err("--session-file must not be empty".to_owned()));
-                }
-                session_file = Some(std::path::PathBuf::from(value));
             },
             "--ca-cert" => {
-                if ca_cert.is_some() {
-                    return Some(Err("--ca-cert specified more than once".to_owned()));
+                if let Err(error) =
+                    take_flag_value(&mut iter, word, &mut ca_cert, "a path", |value| {
+                        if value.starts_with('-') {
+                            return Err("--ca-cert requires a path".to_owned());
+                        }
+                        if value.is_empty() {
+                            return Err("--ca-cert must not be empty".to_owned());
+                        }
+                        Ok(std::path::PathBuf::from(value))
+                    })
+                {
+                    return Some(Err(error));
                 }
-                let Some(value) = args.next().filter(|path| !path.starts_with('-')) else {
-                    return Some(Err("--ca-cert requires a path".to_owned()));
-                };
-                if value.is_empty() {
-                    return Some(Err("--ca-cert must not be empty".to_owned()));
-                }
-                ca_cert = Some(std::path::PathBuf::from(value));
             },
             _ => rest.push(word.clone()),
         }
@@ -492,56 +497,56 @@ fn parse_keysets(tail: &[String]) -> Result<ParsedAction, String> {
             if contains_help(args) {
                 return Ok(ParsedAction::Help(crate::commands::HelpTopic::AdminKeysetsRotate));
             }
-            let mut index = 0;
-            let mut unit_seen = false;
+            let mut iter = args.iter();
+            let mut unit_seen = None;
             let mut input_fee_ppk = None;
             let mut expected_active_keyset_id = None;
-            while index < args.len() {
-                match args[index].as_str() {
+            while let Some(flag) = iter.next() {
+                match flag.as_str() {
                     "--unit" => {
-                        if unit_seen {
-                            return Err("--unit specified more than once".to_owned());
-                        }
-                        let Some(value) = args.get(index + 1) else {
-                            return Err("--unit requires a unit (sat)".to_owned());
-                        };
-                        if value != "sat" {
-                            return Err(format!("--unit {value}: only sat is supported"));
-                        }
-                        unit_seen = true;
-                        index += 2;
+                        take_flag_value(
+                            &mut iter,
+                            flag,
+                            &mut unit_seen,
+                            "a unit (sat)",
+                            |value| {
+                                if value != "sat" {
+                                    return Err(format!("{flag} {value}: only sat is supported"));
+                                }
+                                Ok(())
+                            },
+                        )?;
                     },
                     "--input-fee" => {
-                        if input_fee_ppk.is_some() {
-                            return Err("--input-fee specified more than once".to_owned());
-                        }
-                        let Some(value) = args.get(index + 1) else {
-                            return Err("--input-fee requires parts per thousand".to_owned());
-                        };
-                        let raw = value
-                            .parse::<u32>()
-                            .map_err(|error| format!("--input-fee {value}: {error}"))?;
-                        let fee = database::queries::keysets::InputFeePartsPerThousand::new(raw)
-                            .map_err(|error| format!("--input-fee {value}: {error}"))?;
-                        input_fee_ppk = Some(fee);
-                        index += 2;
+                        take_flag_value(
+                            &mut iter,
+                            flag,
+                            &mut input_fee_ppk,
+                            "parts per thousand",
+                            |value| {
+                                let raw = value
+                                    .parse::<u32>()
+                                    .map_err(|error| format!("{flag} {value}: {error}"))?;
+                                database::queries::keysets::InputFeePartsPerThousand::new(raw)
+                                    .map_err(|error| format!("{flag} {value}: {error}"))
+                            },
+                        )?;
                     },
                     "--expected-active-keyset-id" => {
-                        if expected_active_keyset_id.is_some() {
-                            return Err(
-                                "--expected-active-keyset-id specified more than once".to_owned()
-                            );
-                        }
-                        let Some(value) = args.get(index + 1) else {
-                            return Err(
-                                "--expected-active-keyset-id requires a keyset id".to_owned()
-                            );
-                        };
-                        if value.is_empty() {
-                            return Err("--expected-active-keyset-id must not be empty".to_owned());
-                        }
-                        expected_active_keyset_id = Some(value.clone());
-                        index += 2;
+                        take_flag_value(
+                            &mut iter,
+                            flag,
+                            &mut expected_active_keyset_id,
+                            "a keyset id",
+                            |value| {
+                                if value.is_empty() {
+                                    return Err(
+                                        "--expected-active-keyset-id must not be empty".to_owned()
+                                    );
+                                }
+                                Ok(value.to_owned())
+                            },
+                        )?;
                     },
                     other => {
                         return Err(format!("admin keysets rotate: unexpected argument {other}"));
@@ -581,7 +586,7 @@ fn parse_logs(tail: &[String]) -> Result<ParsedAction, String> {
     if contains_help(args) {
         return Ok(ParsedAction::Help(crate::commands::HelpTopic::AdminLogsList));
     }
-    let mut index = 0;
+    let mut iter = args.iter();
     let mut after = None;
     let mut before = None;
     let mut order = None;
@@ -592,115 +597,85 @@ fn parse_logs(tail: &[String]) -> Result<ParsedAction, String> {
     let mut since = None;
     let mut until = None;
     let mut mutations_only = false;
-    while index < args.len() {
-        match args[index].as_str() {
+    while let Some(flag) = iter.next() {
+        match flag.as_str() {
             "--after" => {
-                if after.is_some() {
-                    return Err("--after specified more than once".to_owned());
-                }
-                let Some(value) = args.get(index + 1) else {
-                    return Err("--after requires a positive log id".to_owned());
-                };
-                let raw = parse_i64("--after", value)?;
-                let id = database::types::AdminLogId::from_positive(raw)
-                    .ok_or_else(|| format!("after: {raw} must be positive"))?;
-                after = Some(id);
-                index += 2;
+                take_flag_value(&mut iter, flag, &mut after, "a positive log id", |value| {
+                    let raw = parse_i64(flag, value)?;
+                    database::types::AdminLogId::from_positive(raw)
+                        .ok_or_else(|| format!("after: {raw} must be positive"))
+                })?;
             },
             "--before" => {
-                if before.is_some() {
-                    return Err("--before specified more than once".to_owned());
-                }
-                let Some(value) = args.get(index + 1) else {
-                    return Err("--before requires a positive log id".to_owned());
-                };
-                let raw = parse_i64("--before", value)?;
-                let id = database::types::AdminLogId::from_positive(raw)
-                    .ok_or_else(|| format!("before: {raw} must be positive"))?;
-                before = Some(id);
-                index += 2;
+                take_flag_value(&mut iter, flag, &mut before, "a positive log id", |value| {
+                    let raw = parse_i64(flag, value)?;
+                    database::types::AdminLogId::from_positive(raw)
+                        .ok_or_else(|| format!("before: {raw} must be positive"))
+                })?;
             },
             "--order" => {
-                if order.is_some() {
-                    return Err("--order specified more than once".to_owned());
-                }
-                let Some(value) = args.get(index + 1) else {
-                    return Err("--order requires asc or desc".to_owned());
-                };
-                order = Some(parse_order(value)?);
-                index += 2;
+                take_flag_value(&mut iter, flag, &mut order, "asc or desc", parse_order)?;
             },
             "--page-size" => {
-                if page_size.is_some() {
-                    return Err("--page-size specified more than once".to_owned());
-                }
-                let Some(value) = args.get(index + 1) else {
-                    return Err("--page-size requires a number between 1 and 100".to_owned());
-                };
-                let raw = value
-                    .parse::<u32>()
-                    .map_err(|error| format!("--page-size {value}: {error}"))?;
-                let bounded = database::queries::admin_logs::PageSize::new(raw)
-                    .map_err(|error| format!("page_size: {error}"))?;
-                page_size = Some(bounded);
-                index += 2;
+                take_flag_value(
+                    &mut iter,
+                    flag,
+                    &mut page_size,
+                    "a number between 1 and 100",
+                    |value| {
+                        let raw = value
+                            .parse::<u32>()
+                            .map_err(|error| format!("{flag} {value}: {error}"))?;
+                        database::queries::admin_logs::PageSize::new(raw)
+                            .map_err(|error| format!("page_size: {error}"))
+                    },
+                )?;
             },
             "--method" => {
-                let Some(value) = args.get(index + 1) else {
+                let Some(value) = iter.next() else {
                     return Err("--method requires an RPC name or path".to_owned());
                 };
                 let parsed = database::queries::admin_logs::MethodName::parse(value)
                     .map_err(|error| format!("--method {value}: {error}"))?;
                 methods.push(parsed);
-                index += 2;
             },
             "--admin" => {
-                if admin.is_some() {
-                    return Err("--admin specified more than once".to_owned());
-                }
-                let Some(value) = args.get(index + 1) else {
-                    return Err("--admin requires an admin public id".to_owned());
-                };
-                let uuid = uuid::Uuid::try_parse(value)
-                    .map_err(|_| format!("--admin {value}: is not a uuid"))?;
-                let parsed = database::types::Uuidv7::try_from(uuid)
-                    .map_err(|error| format!("--admin {value}: {error}"))?;
-                admin = Some(parsed);
-                index += 2;
+                take_flag_value(&mut iter, flag, &mut admin, "an admin public id", |value| {
+                    let uuid = uuid::Uuid::try_parse(value)
+                        .map_err(|_| format!("{flag} {value}: is not a uuid"))?;
+                    database::types::Uuidv7::try_from(uuid)
+                        .map_err(|error| format!("{flag} {value}: {error}"))
+                })?;
             },
             "--code" => {
-                let Some(value) = args.get(index + 1) else {
+                let Some(value) = iter.next() else {
                     return Err("--code requires a gRPC status name or number".to_owned());
                 };
                 codes.push(parse_grpc_code(value)?);
-                index += 2;
             },
             "--since" => {
-                if since.is_some() {
-                    return Err("--since specified more than once".to_owned());
-                }
-                let Some(value) = args.get(index + 1) else {
-                    return Err("--since requires a UTC timestamp or unix seconds".to_owned());
-                };
-                since = Some(parse_log_timestamp("--since", value)?);
-                index += 2;
+                take_flag_value(
+                    &mut iter,
+                    flag,
+                    &mut since,
+                    "a UTC timestamp or unix seconds",
+                    |value| parse_log_timestamp(flag, value),
+                )?;
             },
             "--until" => {
-                if until.is_some() {
-                    return Err("--until specified more than once".to_owned());
-                }
-                let Some(value) = args.get(index + 1) else {
-                    return Err("--until requires a UTC timestamp or unix seconds".to_owned());
-                };
-                until = Some(parse_log_timestamp("--until", value)?);
-                index += 2;
+                take_flag_value(
+                    &mut iter,
+                    flag,
+                    &mut until,
+                    "a UTC timestamp or unix seconds",
+                    |value| parse_log_timestamp(flag, value),
+                )?;
             },
             "--mutations-only" => {
                 if mutations_only {
                     return Err("--mutations-only specified more than once".to_owned());
                 }
                 mutations_only = true;
-                index += 1;
             },
             other => {
                 return Err(format!("admin logs list: unexpected argument {other}"));
@@ -847,55 +822,39 @@ fn parse_melts_list_pending(args: &[String]) -> Result<ParsedAction, String> {
     if contains_help(args) {
         return Ok(ParsedAction::Help(crate::commands::HelpTopic::AdminMeltsListPending));
     }
-    let mut index = 0;
+    let mut iter = args.iter();
     let mut seconds = None;
     let mut nanos = None;
     let mut id = None;
-    while index < args.len() {
-        match args[index].as_str() {
+    while let Some(flag) = iter.next() {
+        match flag.as_str() {
             "--after-seconds" => {
-                if seconds.is_some() {
-                    return Err("--after-seconds specified more than once".to_owned());
-                }
-                let Some(value) = args.get(index + 1) else {
-                    return Err("--after-seconds requires seconds".to_owned());
-                };
-                let parsed = parse_i64("--after-seconds", value)?;
-                if parsed < 0 {
-                    return Err(format!("--after-seconds {value}: must be non-negative"));
-                }
-                seconds = Some(parsed);
-                index += 2;
+                take_flag_value(&mut iter, flag, &mut seconds, "seconds", |value| {
+                    let parsed = parse_i64(flag, value)?;
+                    if parsed < 0 {
+                        return Err(format!("{flag} {value}: must be non-negative"));
+                    }
+                    Ok(parsed)
+                })?;
             },
             "--after-nanos" => {
-                if nanos.is_some() {
-                    return Err("--after-nanos specified more than once".to_owned());
-                }
-                let Some(value) = args.get(index + 1) else {
-                    return Err("--after-nanos requires nanoseconds".to_owned());
-                };
-                let parsed = value
-                    .parse::<i32>()
-                    .map_err(|error| format!("--after-nanos {value}: {error}"))?;
-                if !(0..NANOS_PER_SECOND).contains(&parsed) {
-                    return Err(format!("--after-nanos {value}: must be between 0 and 999999999"));
-                }
-                nanos = Some(parsed);
-                index += 2;
+                take_flag_value(&mut iter, flag, &mut nanos, "nanoseconds", |value| {
+                    let parsed =
+                        value.parse::<i32>().map_err(|error| format!("{flag} {value}: {error}"))?;
+                    if !(0..NANOS_PER_SECOND).contains(&parsed) {
+                        return Err(format!("{flag} {value}: must be between 0 and 999999999"));
+                    }
+                    Ok(parsed)
+                })?;
             },
             "--after-id" => {
-                if id.is_some() {
-                    return Err("--after-id specified more than once".to_owned());
-                }
-                let Some(value) = args.get(index + 1) else {
-                    return Err("--after-id requires an id".to_owned());
-                };
-                let parsed = parse_i64("--after-id", value)?;
-                if parsed <= 0 {
-                    return Err(format!("--after-id {value}: must be positive"));
-                }
-                id = Some(parsed);
-                index += 2;
+                take_flag_value(&mut iter, flag, &mut id, "an id", |value| {
+                    let parsed = parse_i64(flag, value)?;
+                    if parsed <= 0 {
+                        return Err(format!("{flag} {value}: must be positive"));
+                    }
+                    Ok(parsed)
+                })?;
             },
             other => {
                 return Err(format!("admin melts list-pending: unexpected argument {other}"));
@@ -1129,34 +1088,28 @@ fn parse_messages(tail: &[String]) -> Result<ParsedAction, String> {
             if contains_help(args) {
                 return Ok(ParsedAction::Help(crate::commands::HelpTopic::AdminMessagesListDead));
             }
-            let mut index = 0;
+            let mut iter = args.iter();
             let mut address = None;
             let mut after = None;
-            while index < args.len() {
-                match args[index].as_str() {
+            while let Some(flag) = iter.next() {
+                match flag.as_str() {
                     "--address" => {
-                        if address.is_some() {
-                            return Err("--address specified more than once".to_owned());
-                        }
-                        let Some(value) = args.get(index + 1) else {
-                            return Err("--address requires a queue address".to_owned());
-                        };
-                        address = Some(value.clone());
-                        index += 2;
+                        take_flag_value(
+                            &mut iter,
+                            flag,
+                            &mut address,
+                            "a queue address",
+                            |value| Ok(value.to_owned()),
+                        )?;
                     },
                     "--after" => {
-                        if after.is_some() {
-                            return Err("--after specified more than once".to_owned());
-                        }
-                        let Some(value) = args.get(index + 1) else {
-                            return Err("--after requires a message id".to_owned());
-                        };
-                        let parsed = parse_i64("--after", value)?;
-                        if parsed <= 0 {
-                            return Err(format!("--after {value}: must be positive"));
-                        }
-                        after = Some(parsed);
-                        index += 2;
+                        take_flag_value(&mut iter, flag, &mut after, "a message id", |value| {
+                            let parsed = parse_i64(flag, value)?;
+                            if parsed <= 0 {
+                                return Err(format!("{flag} {value}: must be positive"));
+                            }
+                            Ok(parsed)
+                        })?;
                     },
                     other => {
                         return Err(format!(
@@ -1184,6 +1137,23 @@ fn parse_messages(tail: &[String]) -> Result<ParsedAction, String> {
         },
         _ => Err("usage: serialmint admin messages <list-dead|revive <id>>".to_owned()),
     }
+}
+
+fn take_flag_value<T>(
+    iter: &mut std::slice::Iter<'_, String>,
+    flag: &str,
+    slot: &mut Option<T>,
+    expected: &str,
+    parse: impl FnOnce(&str) -> Result<T, String>,
+) -> Result<(), String> {
+    if slot.is_some() {
+        return Err(format!("{flag} specified more than once"));
+    }
+    let Some(value) = iter.next() else {
+        return Err(format!("{flag} requires {expected}"));
+    };
+    *slot = Some(parse(value)?);
+    Ok(())
 }
 
 fn parse_i64(flag: &str, value: &str) -> Result<i64, String> {
@@ -1434,6 +1404,28 @@ enum SecondFactor {
     None,
 }
 
+macro_rules! second_factor_into {
+    ($($target:ty),+ $(,)?) => {
+        $(
+            impl From<SecondFactor> for $target {
+                fn from(factor: SecondFactor) -> Self {
+                    match factor {
+                        SecondFactor::Totp(code) => Self::TotpCode((*code).clone()),
+                        SecondFactor::Recovery(code) => Self::RecoveryCode((*code).clone()),
+                        SecondFactor::None => Self::None(()),
+                    }
+                }
+            }
+        )+
+    };
+}
+
+second_factor_into!(
+    crate::proto::admin::sign_in_request::SecondFactor,
+    crate::proto::admin::change_password_request::SecondFactor,
+    crate::proto::admin::password_proof::SecondFactor,
+);
+
 async fn prompt_second_factor(io: &mut Io<'_>) -> Result<SecondFactor, String> {
     let Some(code) =
         io.prompt_optional_secret("TOTP or recovery code (leave blank if not enrolled)").await?
@@ -1449,15 +1441,7 @@ async fn prompt_second_factor(io: &mut Io<'_>) -> Result<SecondFactor, String> {
 
 async fn prompt_step_up(io: &mut Io<'_>) -> Result<crate::proto::admin::StepUpProof, String> {
     let password = io.prompt_secret("Password").await?;
-    let second_factor = match prompt_second_factor(io).await? {
-        SecondFactor::Totp(code) => {
-            crate::proto::admin::password_proof::SecondFactor::TotpCode((*code).clone())
-        },
-        SecondFactor::Recovery(code) => {
-            crate::proto::admin::password_proof::SecondFactor::RecoveryCode((*code).clone())
-        },
-        SecondFactor::None => crate::proto::admin::password_proof::SecondFactor::None(()),
-    };
+    let second_factor = prompt_second_factor(io).await?.into();
     Ok(crate::proto::admin::StepUpProof {
         by: Some(crate::proto::admin::step_up_proof::By::Password(
             crate::proto::admin::PasswordProof {
@@ -1764,6 +1748,31 @@ fn build_endpoint(
     builder.tls_config(tls).map_err(|error| format!("tls {endpoint}: {error}"))
 }
 
+async fn set_cron_enabled(
+    client: &mut crate::proto::admin::admin_service_client::AdminServiceClient<
+        tonic::transport::Channel,
+    >,
+    session_file: &std::path::Path,
+    out: &mut dyn std::io::Write,
+    key: &str,
+    enabled: bool,
+) -> Result<(), String> {
+    let token = read_session_token(session_file)?;
+    let (switch, label) = if enabled {
+        (crate::proto::admin::set_cron_enabled_request::Switch::On(()), "enabled")
+    } else {
+        (crate::proto::admin::set_cron_enabled_request::Switch::Off(()), "disabled")
+    };
+    let request = authorized(
+        crate::proto::admin::SetCronEnabledRequest { key: key.to_owned(), switch: Some(switch) },
+        &token,
+    )?;
+    client.set_cron_enabled(request).await.map_err(|status| format_status(&status))?;
+    writeln!(out, "cron {key}: {label}")
+        .and_then(|()| out.flush())
+        .map_err(|error| format!("stdout: {error}"))
+}
+
 fn step_up_kind(proof: Option<&crate::proto::admin::StepUpProof>) -> Option<&'static str> {
     match proof?.by.as_ref()? {
         crate::proto::admin::step_up_proof::By::Password(_) => Some("password"),
@@ -2043,17 +2052,7 @@ async fn run_with_io(
     match action {
         Action::SignIn { email } => {
             let password = io.prompt_secret("Password").await?;
-            let second_factor = match prompt_second_factor(io).await? {
-                SecondFactor::Totp(code) => {
-                    crate::proto::admin::sign_in_request::SecondFactor::TotpCode((*code).clone())
-                },
-                SecondFactor::Recovery(code) => {
-                    crate::proto::admin::sign_in_request::SecondFactor::RecoveryCode(
-                        (*code).clone(),
-                    )
-                },
-                SecondFactor::None => crate::proto::admin::sign_in_request::SecondFactor::None(()),
-            };
+            let second_factor = prompt_second_factor(io).await?.into();
             let response = client
                 .sign_in(crate::proto::admin::SignInRequest {
                     email,
@@ -2095,21 +2094,7 @@ async fn run_with_io(
             if *new_password != *confirm_password {
                 return Err("new password confirmation did not match".to_owned());
             }
-            let second_factor = match prompt_second_factor(io).await? {
-                SecondFactor::Totp(code) => {
-                    crate::proto::admin::change_password_request::SecondFactor::TotpCode(
-                        (*code).clone(),
-                    )
-                },
-                SecondFactor::Recovery(code) => {
-                    crate::proto::admin::change_password_request::SecondFactor::RecoveryCode(
-                        (*code).clone(),
-                    )
-                },
-                SecondFactor::None => {
-                    crate::proto::admin::change_password_request::SecondFactor::None(())
-                },
-            };
+            let second_factor = prompt_second_factor(io).await?.into();
             let request = authorized(
                 crate::proto::admin::ChangePasswordRequest {
                     current_password: (*current_password).clone(),
@@ -2332,32 +2317,10 @@ async fn run_with_io(
             io.out.flush().map_err(|error| format!("stdout: {error}"))
         },
         Action::CronsEnable { key } => {
-            let token = read_session_token(session_file)?;
-            let request = authorized(
-                crate::proto::admin::SetCronEnabledRequest {
-                    key: key.clone(),
-                    switch: Some(crate::proto::admin::set_cron_enabled_request::Switch::On(())),
-                },
-                &token,
-            )?;
-            client.set_cron_enabled(request).await.map_err(|status| format_status(&status))?;
-            writeln!(io.out, "cron {key}: enabled")
-                .and_then(|()| io.out.flush())
-                .map_err(|error| format!("stdout: {error}"))
+            set_cron_enabled(&mut client, session_file, io.out, &key, true).await
         },
         Action::CronsDisable { key } => {
-            let token = read_session_token(session_file)?;
-            let request = authorized(
-                crate::proto::admin::SetCronEnabledRequest {
-                    key: key.clone(),
-                    switch: Some(crate::proto::admin::set_cron_enabled_request::Switch::Off(())),
-                },
-                &token,
-            )?;
-            client.set_cron_enabled(request).await.map_err(|status| format_status(&status))?;
-            writeln!(io.out, "cron {key}: disabled")
-                .and_then(|()| io.out.flush())
-                .map_err(|error| format!("stdout: {error}"))
+            set_cron_enabled(&mut client, session_file, io.out, &key, false).await
         },
         Action::KeysetsList => {
             let token = read_session_token(session_file)?;
@@ -4017,6 +3980,49 @@ mod tests {
         }
     }
 
+    #[test]
+    fn second_factor_preserves_the_variant_and_code_for_each_request() {
+        type SignIn = crate::proto::admin::sign_in_request::SecondFactor;
+        type ChangePassword = crate::proto::admin::change_password_request::SecondFactor;
+        type PasswordProof = crate::proto::admin::password_proof::SecondFactor;
+
+        let totp =
+            || crate::admin_cli::SecondFactor::Totp(zeroize::Zeroizing::new("123456".to_owned()));
+        let recovery = || {
+            crate::admin_cli::SecondFactor::Recovery(zeroize::Zeroizing::new(
+                "ABCD-EFGH".to_owned(),
+            ))
+        };
+        let none = || crate::admin_cli::SecondFactor::None;
+
+        assert!(matches!(SignIn::from(totp()), SignIn::TotpCode(code) if code == "123456"));
+        assert!(matches!(
+            SignIn::from(recovery()),
+            SignIn::RecoveryCode(code) if code == "ABCD-EFGH"
+        ));
+        assert!(matches!(SignIn::from(none()), SignIn::None(())));
+
+        assert!(matches!(
+            ChangePassword::from(totp()),
+            ChangePassword::TotpCode(code) if code == "123456"
+        ));
+        assert!(matches!(
+            ChangePassword::from(recovery()),
+            ChangePassword::RecoveryCode(code) if code == "ABCD-EFGH"
+        ));
+        assert!(matches!(ChangePassword::from(none()), ChangePassword::None(())));
+
+        assert!(matches!(
+            PasswordProof::from(totp()),
+            PasswordProof::TotpCode(code) if code == "123456"
+        ));
+        assert!(matches!(
+            PasswordProof::from(recovery()),
+            PasswordProof::RecoveryCode(code) if code == "ABCD-EFGH"
+        ));
+        assert!(matches!(PasswordProof::from(none()), PasswordProof::None(())));
+    }
+
     #[tokio::test]
     async fn run_fails_when_endpoint_is_unreachable() {
         let missing = std::env::temp_dir().join("serialmint-cli-run-missing.token");
@@ -5472,6 +5478,30 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
 
         std::fs::remove_file(&solo_session).unwrap();
         std::fs::remove_file(&unpriv_session).unwrap();
+    }
+
+    #[test]
+    fn log_flags_report_missing_values_and_reject_duplicates_before_reading_again() {
+        for (flag, value, expected) in [
+            ("--after", "1", "a positive log id"),
+            ("--before", "1", "a positive log id"),
+            ("--order", "asc", "asc or desc"),
+            ("--page-size", "1", "a number between 1 and 100"),
+            ("--admin", "01955555-5555-7555-8555-555555555555", "an admin public id"),
+            ("--since", "0", "a UTC timestamp or unix seconds"),
+            ("--until", "0", "a UTC timestamp or unix seconds"),
+        ] {
+            let missing = words(&["logs", "list", flag]);
+            assert_eq!(
+                crate::admin_cli::parse(&missing).unwrap().unwrap_err(),
+                format!("{flag} requires {expected}")
+            );
+            let duplicate = words(&["logs", "list", flag, value, flag]);
+            assert_eq!(
+                crate::admin_cli::parse(&duplicate).unwrap().unwrap_err(),
+                format!("{flag} specified more than once")
+            );
+        }
     }
 
     #[test]

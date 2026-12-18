@@ -90,13 +90,36 @@ pub async fn changed_many<W: Watch>(
     connection: &mut database::WriteConnection<'_>,
     keys: &[W::Key],
 ) -> Result<(), database::Error> {
-    assert!(keys.len() <= database::listen::NOTIFY_BATCH_MAX, "{} keys", keys.len());
-    if keys.is_empty() {
-        return Ok(());
+    PreparedChanges::new::<W>(keys).notify(connection).await
+}
+
+pub(crate) struct PreparedChanges<Keys> {
+    keys: Keys,
+    payloads: Vec<String>,
+}
+
+impl<Keys> PreparedChanges<Keys> {
+    pub(crate) fn new<W: Watch>(keys: Keys) -> Self
+    where
+        Keys: std::ops::Deref<Target = [W::Key]>,
+    {
+        assert!(keys.len() <= database::listen::NOTIFY_BATCH_MAX, "{} keys", keys.len());
+        let payloads: Vec<String> = keys.iter().map(changed_payload::<W>).collect();
+        assert_eq!(payloads.len(), keys.len());
+        Self { keys, payloads }
     }
-    let payloads: Vec<String> = keys.iter().map(changed_payload::<W>).collect();
-    let refs: Vec<&str> = payloads.iter().map(String::as_str).collect();
-    database::listen::notify_many(connection, database::listen::Channel::Watch, &refs).await
+
+    pub(crate) fn keys(&self) -> &Keys {
+        &self.keys
+    }
+
+    pub(crate) async fn notify(
+        &self,
+        connection: &mut database::WriteConnection<'_>,
+    ) -> Result<(), database::Error> {
+        let refs: Vec<&str> = self.payloads.iter().map(String::as_str).collect();
+        database::listen::notify_many(connection, database::listen::Channel::Watch, &refs).await
+    }
 }
 
 fn changed_payload<W: Watch>(key: &W::Key) -> String {
