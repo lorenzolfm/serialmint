@@ -78,7 +78,8 @@ Review your cron switches before starting the first upgraded pod.
 
 ## CLI Reference
 
-Run `serialmint --help` or `serialmint --version` without setting any environment variables:
+Run `serialmint --help`, `serialmint --version`, or `<subcommand> --help` without setting any
+environment variables:
 
 ```sh
 serialmint --help
@@ -90,7 +91,34 @@ serialmint admin deactivate --help
 serialmint admin remove-passkeys --help
 serialmint admin sync-permissions --help
 serialmint admin list --help
+serialmint admin logs --help
 ```
+
+### Direct-Database Subcommands
+
+| Command | Stdin | Required Environment Variables |
+| --- | --- | --- |
+| `serialmint` | None | Full server configuration (see below) |
+| `serialmint admin create [--solo]` | Email | `DATABASE_URL`, `BLIND_INDEX_KEY`, `CIPHER_KEY_*` |
+| `serialmint admin deactivate` | Email | `DATABASE_URL`, `BLIND_INDEX_KEY` |
+| `serialmint admin remove-passkeys` | Email | `DATABASE_URL`, `BLIND_INDEX_KEY` |
+| `serialmint admin sync-permissions` | Email | `DATABASE_URL`, `BLIND_INDEX_KEY` |
+
+Direct-database admin commands work on Linux and macOS. They need no mint seed, LND settings,
+socket bindings, or telemetry settings. They check `BLIND_INDEX_KEY` against the record in
+`key_checks` before looking up an email. If that record is absent, only `admin create` can
+initialize it among these commands.
+
+To bootstrap an admin with every permission, use `--solo` only when no active admin holds
+`GrantPermission`. Save the generated password when the command prints it.
+
+```sh
+printf 'admin@example.com\n' | serialmint admin create --solo
+```
+
+For an existing account, choose the command that matches the task. Both `remove-passkeys`
+and `deactivate` end active sessions. See [admin permission recovery](#admin-permission-recovery)
+before using `sync-permissions`.
 
 ### Deployment checks
 
@@ -127,41 +155,46 @@ decode that permission in grant history. Once the database contains a `ListAdmin
 even a revoked one, the previous permission constraint cannot be restored without losing
 history. Keep the expanded schema and roll forward.
 
-### Subcommands
-
-| Command | Stdin | Required Environment Variables |
-| --- | --- | --- |
-| `serialmint` | None | Full server configuration (see below) |
-| `serialmint admin create` | Admin email | `DATABASE_URL`, `BLIND_INDEX_KEY`, `CIPHER_KEY_*` |
-| `serialmint admin deactivate` | Admin email | `DATABASE_URL`, `BLIND_INDEX_KEY` |
-| `serialmint admin remove-passkeys` | Admin email | `DATABASE_URL`, `BLIND_INDEX_KEY` |
-| `serialmint admin sign-in <email>` | Prompts | `ADMIN_GRPC_SOCKET` |
-| `serialmint admin keysets list` | None | `ADMIN_GRPC_SOCKET` |
-| `serialmint admin keysets rotate --input-fee <ppk> [--unit sat]` | Prompts | `ADMIN_GRPC_SOCKET` |
-| `serialmint admin crons list` | None | `ADMIN_GRPC_SOCKET` |
-| `serialmint admin crons disable <key>` | None | `ADMIN_GRPC_SOCKET` |
-| `serialmint admin crons enable <key>` | None | `ADMIN_GRPC_SOCKET` |
-
-Database admin subcommands (`create`, `deactivate`, `remove-passkeys`) load only their scoped
-environment variables and do not require `MINT_SEED`, `LND_*`, socket bindings, or telemetry
-settings. These commands work on Linux and macOS.
-
-```sh
-printf 'admin@example.com\n' | serialmint admin create
-printf 'admin@example.com\n' | serialmint admin remove-passkeys
-printf 'admin@example.com\n' | serialmint admin deactivate
-```
+### gRPC Operator Subcommands
 
 Admin gRPC commands connect to a running mint over plaintext HTTP. Use a trusted loopback
-address or an encrypted tunnel. Set `ADMIN_GRPC_SOCKET` or pass `--endpoint <ip:port>` immediately
-after `admin`. Sign in with an active account that has both keyset permissions.
+address or an encrypted tunnel. Operate a running mint over `ADMIN_GRPC_SOCKET` with the
+following `serialmint admin` subcommands (each supports `-h` / `--help`):
 
-```sh
-serialmint admin sign-in operator@example.com
-serialmint admin keysets list
-```
+| Subcommand | Usage |
+| --- | --- |
+| `sign-in` | `serialmint admin sign-in <email>` |
+| `sign-out` | `serialmint admin sign-out` |
+| `change-password` | `serialmint admin change-password` |
+| `whoami` | `serialmint admin whoami` |
+| `list` | `serialmint admin list [--after <id>] [--active-only]` |
+| `totp` | `serialmint admin totp <enrol\|confirm\|remove>` |
+| `permissions` | `serialmint admin permissions <list\|grant\|revoke> ...` |
+| `crons` | `serialmint admin crons <list\|enable <key>\|disable <key>>` |
+| `keysets` | `serialmint admin keysets <list\|rotate --input-fee <ppk> [--unit sat]>` |
+| `logs` | `serialmint admin logs list [--before <id>\|--after <id>] [--order <asc\|desc>] ...` |
+| `melts` | `serialmint admin melts <list-pending\|reconcile\|resolve> ...` |
+| `messages` | `serialmint admin messages <list-dead [--address <a>] [--after <id>]\|revive <id>>` |
+| `solvency` | `serialmint admin solvency` |
 
-Every rotation now requires `--input-fee`, including rotations that keep the current fee.
+After `serialmint admin`, global options may appear before, between, or after arguments
+to a gRPC subcommand.
+
+- `--endpoint <host:port>` accepts a hostname, IPv4 address, or bracketed IPv6 address with a
+  port. Without it, the CLI reads `ADMIN_GRPC_SOCKET` (an IP address and port) from the process
+  environment, then `.env.override`, then `.env`.
+- `--session-file <path>` selects the token file, written with mode `0600` on Unix. Prefix a
+  filename starting with a dash with `./`. By default the CLI uses the first non-empty setting
+  in this order, with the paths shown below.
+  1. `SERIALMINT_ADMIN_SESSION`
+  2. `$XDG_RUNTIME_DIR/serialmint-admin.token`
+  3. `$HOME/.config/serialmint/admin.token`
+
+`admin logs list` includes decoded request summaries by default. When a summary is unavailable,
+the CLI prints the body size in bytes. Treat the output as sensitive since it can include
+email addresses.
+
+Every keyset rotation requires `--input-fee`, including rotations that keep the current fee.
 Update scripts to pass the intended value explicitly. See the runbooks before rotating.
 
 ### Operator Recovery Commands (Admin gRPC)

@@ -14,15 +14,31 @@ Usage:
   serialmint
   serialmint [OPTIONS]
   serialmint doctor [--json]
-  serialmint admin <SUBCOMMAND>
+  serialmint admin [OPTIONS] <SUBCOMMAND>
 
 Commands:
   doctor                  Run read-only preflight checks without binding ports
-  admin create            Create an admin user (reads email from stdin)
+  admin create [--solo]   Create an admin user (reads email from stdin)
   admin deactivate        Deactivate an admin user (reads email from stdin)
   admin remove-passkeys   Remove live passkeys for an admin (reads email from stdin)
   admin sync-permissions  Grant all missing permissions to an admin (reads email from stdin)
+  admin sign-in           Sign in via admin gRPC and save a session token
+  admin sign-out          Sign out and remove the saved session token
+  admin change-password   Change the signed-in admin password
+  admin whoami            Print the signed-in admin public id
   admin list              List admins and their email addresses (requires ListAdmins)
+  admin totp              Enrol, confirm, or remove TOTP
+  admin permissions       List, grant, or revoke admin permissions
+  admin crons             List, enable, or disable scheduled crons
+  admin keysets           List or rotate Cashu keysets
+  admin logs              List admin audit logs
+  admin melts             List pending melts, reconcile by ID, or resolve by digest
+  admin messages          List or revive dead outbox messages
+  admin solvency          Show liabilities, reserves and ledger anomalies (requires GetSolvency)
+
+Admin Client Options:
+  --endpoint <host:port>  Admin gRPC endpoint (defaults to ADMIN_GRPC_SOCKET)
+  --session-file <path>   Path to admin session token file
 
 Options:
   -h, --help              Print help
@@ -41,23 +57,42 @@ Options:
 ";
 
 const ADMIN_HELP: &str = "\
-Manage serialmint admin users
+Manage serialmint admin users and operate the mint via admin gRPC
 
 Usage:
-  serialmint admin <SUBCOMMAND>
+  serialmint admin [OPTIONS] <SUBCOMMAND>
 
-Commands:
-  create            Create an admin user (requires DATABASE_URL, BLIND_INDEX_KEY, CIPHER_KEY_*)
-  deactivate        Deactivate an admin user (requires DATABASE_URL, BLIND_INDEX_KEY)
-  remove-passkeys   Remove live passkeys (requires DATABASE_URL, BLIND_INDEX_KEY)
-  sync-permissions  Grant missing permissions (requires DATABASE_URL, BLIND_INDEX_KEY)
-  list              List admins and their email addresses (requires ListAdmins)
-  melts             List pending melts or reconcile by ID or resolve by digest
-  solvency          Show liabilities, reserves and ledger anomalies (requires GetSolvency)
+Direct-Database Commands:
+  create [--solo]   Create an admin user (DATABASE_URL, BLIND_INDEX_KEY, CIPHER_KEY_*)
+  deactivate        Deactivate an admin user (DATABASE_URL, BLIND_INDEX_KEY)
+  remove-passkeys   Remove live passkeys (DATABASE_URL, BLIND_INDEX_KEY)
+  sync-permissions  Grant missing permissions (DATABASE_URL, BLIND_INDEX_KEY)
+
+gRPC Operator Commands:
+  sign-in           Sign in and save a session token
+  sign-out          Sign out and remove the saved session token
+  change-password   Change the signed-in admin password
   whoami            Show the signed-in admin's public id and any required password change
+  list              List admins and their email addresses (requires ListAdmins)
+  totp              Manage TOTP (enrol, confirm, remove)
+  permissions       Manage admin permissions (list, grant, revoke)
+  crons             Manage scheduled crons (list, enable, disable)
+  keysets           Manage Cashu keysets (list, rotate)
+  logs              List admin audit logs (list)
+  melts             List pending melts or reconcile by ID or resolve by digest
+  messages          Manage dead outbox messages (list-dead, revive)
+  solvency          Show liabilities, reserves and ledger anomalies (requires GetSolvency)
 
-Options:
-  -h, --help        Print help
+Options (gRPC Operator Commands):
+  --endpoint <host:port>  Admin gRPC endpoint (defaults to ADMIN_GRPC_SOCKET)
+  --session-file <path>   Path to the session token file
+  -h, --help              Print help
+
+Use a trusted loopback address or an encrypted tunnel. Admin gRPC uses plaintext HTTP.
+Session file defaults, in order of preference:
+  SERIALMINT_ADMIN_SESSION
+  $XDG_RUNTIME_DIR/serialmint-admin.token
+  $HOME/.config/serialmint/admin.token
 ";
 
 const ADMIN_CREATE_HELP: &str = "\
@@ -117,18 +152,210 @@ Options:
   -h, --help  Print help
 ";
 
+const ADMIN_SIGN_IN_HELP: &str = "\
+Sign in to the admin gRPC service and save the session token
+
+Usage:
+  serialmint admin sign-in <email> [OPTIONS]
+
+Prompts for password and optional TOTP or recovery code on stderr/stdin.
+
+Options:
+  --endpoint <host:port>  Admin gRPC endpoint (defaults to ADMIN_GRPC_SOCKET)
+  --session-file <path>   Path to save the session token
+  -h, --help              Print help
+";
+
+const ADMIN_SIGN_OUT_HELP: &str = "\
+Sign out of the admin gRPC service and remove the local session token
+
+Usage:
+  serialmint admin sign-out [OPTIONS]
+
+Options:
+  --endpoint <host:port>  Admin gRPC endpoint (defaults to ADMIN_GRPC_SOCKET)
+  --session-file <path>   Path to the session token file
+  -h, --help              Print help
+";
+
+const ADMIN_CHANGE_PASSWORD_HELP: &str = "\
+Change the signed-in admin's password
+
+Usage:
+  serialmint admin change-password [OPTIONS]
+
+Prompts for current password, new password, confirmation, and optional second factor.
+
+Options:
+  --endpoint <host:port>  Admin gRPC endpoint (defaults to ADMIN_GRPC_SOCKET)
+  --session-file <path>   Path to the session token file
+  -h, --help              Print help
+";
+
+const ADMIN_WHOAMI_HELP: &str = "\
+Print the signed-in admin's public id and any required password change
+
+Usage:
+  serialmint admin whoami [OPTIONS]
+
+Options:
+  --endpoint <host:port>  Admin gRPC endpoint (defaults to ADMIN_GRPC_SOCKET)
+  --session-file <path>   Path to the session token file
+  -h, --help              Print help
+";
+
 const ADMIN_LIST_HELP: &str = "\
 List admin public ids, email addresses, creation times and deactivation status
 
 Usage:
-  serialmint admin list [--after <id>] [--active-only]
+  serialmint admin list [--after <id>] [--active-only] [OPTIONS]
 
 Requires a signed-in session with a changed password and the ListAdmins permission.
 
 Options:
-  --after <id>   Continue from the previous page's next_after value
-  --active-only  Exclude deactivated admins
-  -h, --help     Print help
+  --after <id>            Continue from the previous page's next_after value
+  --active-only           Exclude deactivated admins
+  --endpoint <host:port>  Admin gRPC endpoint (defaults to ADMIN_GRPC_SOCKET)
+  --session-file <path>   Path to the session token file
+  -h, --help              Print help
+";
+
+const ADMIN_TOTP_HELP: &str = "\
+Manage TOTP two-factor authentication for the signed-in admin
+
+Usage:
+  serialmint admin totp <enrol|confirm|remove> [OPTIONS]
+
+Subcommands:
+  enrol     Begin TOTP enrolment and print the otpauth URI
+  confirm   Confirm TOTP enrolment and print recovery codes
+  remove    Remove TOTP from the signed-in admin (requires step-up)
+
+Options:
+  --endpoint <host:port>  Admin gRPC endpoint (defaults to ADMIN_GRPC_SOCKET)
+  --session-file <path>   Path to the session token file
+  -h, --help              Print help
+";
+
+const ADMIN_PERMISSIONS_HELP: &str = "\
+List, grant, or revoke admin permissions
+
+Usage:
+  serialmint admin permissions list <public_id> [--after <id>] [OPTIONS]
+  serialmint admin permissions grant <public_id> <method> [--expires-at <ts> | --never] [OPTIONS]
+  serialmint admin permissions revoke <public_id> <method> [OPTIONS]
+
+Use the full RPC path for <method>, for example /serialmint.admin.v1.AdminService/ListKeysets.
+An expiry must be in the future and at most 8760 hours from the grant.
+
+Options:
+  --after <id>            Pagination cursor for list
+  --expires-at <ts>       Grant expiry as RFC3339 UTC (YYYY-MM-DDTHH:MM:SSZ) or unix seconds
+  --never                 Grant permission without expiration (default)
+  --endpoint <host:port>  Admin gRPC endpoint (defaults to ADMIN_GRPC_SOCKET)
+  --session-file <path>   Path to the session token file
+  -h, --help              Print help
+";
+
+const ADMIN_CRONS_HELP: &str = "\
+List, enable, or disable scheduled crons
+
+Usage:
+  serialmint admin crons list [OPTIONS]
+  serialmint admin crons enable <key> [OPTIONS]
+  serialmint admin crons disable <key> [OPTIONS]
+
+Options:
+  --endpoint <host:port>  Admin gRPC endpoint (defaults to ADMIN_GRPC_SOCKET)
+  --session-file <path>   Path to the session token file
+  -h, --help              Print help
+";
+
+const ADMIN_KEYSETS_HELP: &str = "\
+List or rotate Cashu keysets
+
+Usage:
+  serialmint admin keysets list [OPTIONS]
+  serialmint admin keysets rotate --input-fee <ppk> [--unit sat] [OPTIONS]
+
+Options:
+  --input-fee <ppk>       Required input fee in parts per thousand (0..=100000)
+  --unit <unit>           Keyset unit (only sat is supported)
+  --endpoint <host:port>  Admin gRPC endpoint (defaults to ADMIN_GRPC_SOCKET)
+  --session-file <path>   Path to the session token file
+  -h, --help              Print help
+";
+
+const ADMIN_LOGS_HELP: &str = "\
+List admin audit logs with decoded request summaries or the body size in bytes
+
+Usage:
+  serialmint admin logs list [--before <id> | --after <id>] [--order <asc|desc>] \\
+    [--page-size <n>] [--method <name>] [--admin <public_id>] [--code <status>] \\
+    [--since <ts>] [--until <ts>] [--mutations-only] [OPTIONS]
+
+Options:
+  --before <id>           Return logs before this positive log id (desc order)
+  --after <id>            Return logs after this positive log id (asc order)
+  --order <asc|desc>      Log sort order (default: desc, or asc with --after)
+  --page-size <n>         Number of logs per page (1..=100)
+  --method <name>         Filter by RPC name or path (repeatable)
+  --admin <public_id>     Filter by admin public UUIDv7
+  --code <status>         Filter by gRPC status name or 0..=16 (repeatable)
+  --since <ts>            Lower bound UTC timestamp or unix seconds
+  --until <ts>            Upper bound UTC timestamp or unix seconds
+  --mutations-only        Exclude read-only RPCs
+  --endpoint <host:port>  Admin gRPC endpoint (defaults to ADMIN_GRPC_SOCKET)
+  --session-file <path>   Path to the session token file
+  -h, --help              Print help
+";
+
+const ADMIN_MELTS_HELP: &str = "\
+List pending melt quotes, reconcile by ID, or resolve by quote digest
+
+Usage:
+  serialmint admin melts list-pending [--after-seconds <s> [--after-nanos <ns>] --after-id <id>]
+  serialmint admin melts reconcile --id <id> --pay-message-id <id> --payment-hash <hex> \\
+    --reason <text> (--settle --fee-paid <sat> | --fail <dead:<n>|expired|finished>) [OPTIONS]
+  serialmint admin melts resolve <quote_digest> --state-version <n> --reason <text> \\
+    (--settle --fee-paid <sat> | --fail <dead:<n>|expired|finished>) [OPTIONS]
+
+Options:
+  --after-seconds <s>     Cursor pending_at unix seconds (must pair with --after-id)
+  --after-nanos <ns>      Cursor pending_at nanoseconds (0..=999999999)
+  --after-id <id>         Cursor positive melt id (must pair with --after-seconds)
+  --endpoint <host:port>  Admin gRPC endpoint (defaults to ADMIN_GRPC_SOCKET)
+  --session-file <path>   Path to the session token file
+  -h, --help              Print help
+";
+
+const ADMIN_MESSAGES_HELP: &str = "\
+List or revive dead outbox messages
+
+Usage:
+  serialmint admin messages list-dead [--address <addr>] [--after <id>] [OPTIONS]
+  serialmint admin messages revive <id> [OPTIONS]
+
+Options:
+  --address <addr>        Filter dead messages by queue address
+  --after <id>            Return dead messages after this positive message id
+  --endpoint <host:port>  Admin gRPC endpoint (defaults to ADMIN_GRPC_SOCKET)
+  --session-file <path>   Path to the session token file
+  -h, --help              Print help
+";
+
+const ADMIN_SOLVENCY_HELP: &str = "\
+Show liabilities, reserves and ledger anomalies
+
+Usage:
+  serialmint admin solvency [OPTIONS]
+
+Requires a signed-in session with the GetSolvency permission.
+
+Options:
+  --endpoint <host:port>  Admin gRPC endpoint (defaults to ADMIN_GRPC_SOCKET)
+  --session-file <path>   Path to the session token file
+  -h, --help              Print help
 ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,7 +367,19 @@ pub(crate) enum HelpTopic {
     AdminDeactivate,
     AdminRemovePasskeys,
     AdminSyncPermissions,
+    AdminSignIn,
+    AdminSignOut,
+    AdminChangePassword,
+    AdminWhoAmI,
     AdminList,
+    AdminTotp,
+    AdminPermissions,
+    AdminCrons,
+    AdminKeysets,
+    AdminLogs,
+    AdminMelts,
+    AdminMessages,
+    AdminSolvency,
 }
 
 #[derive(Debug, PartialEq)]
@@ -156,7 +395,7 @@ pub(crate) enum Command {
     AdminClient(crate::admin_cli::Request),
 }
 
-fn is_help(flag: &str) -> bool {
+pub(crate) fn is_help(flag: &str) -> bool {
     matches!(flag, "-h" | "--help")
 }
 
@@ -195,6 +434,11 @@ impl Command {
             [admin, create, flag] if admin == "admin" && create == "create" && is_help(flag) => {
                 Ok(Self::Help(HelpTopic::AdminCreate))
             },
+            [admin, create, solo, flag]
+                if admin == "admin" && create == "create" && solo == "--solo" && is_help(flag) =>
+            {
+                Ok(Self::Help(HelpTopic::AdminCreate))
+            },
             [admin, deactivate] if admin == "admin" && deactivate == "deactivate" => {
                 Ok(Self::AdminDeactivate)
             },
@@ -219,11 +463,12 @@ impl Command {
             {
                 Ok(Self::Help(HelpTopic::AdminSyncPermissions))
             },
-            [admin, list, flag] if admin == "admin" && list == "list" && is_help(flag) => {
-                Ok(Self::Help(HelpTopic::AdminList))
-            },
             [admin, rest @ ..] if admin == "admin" => match crate::admin_cli::parse(rest) {
-                Some(parsed) => parsed.map(Self::AdminClient),
+                Some(Ok(crate::admin_cli::Parsed::Request(request))) => {
+                    Ok(Self::AdminClient(request))
+                },
+                Some(Ok(crate::admin_cli::Parsed::Help(topic))) => Ok(Self::Help(topic)),
+                Some(Err(error)) => Err(error),
                 None => Err(USAGE.to_owned()),
             },
             _ => Err(USAGE.to_owned()),
@@ -240,7 +485,19 @@ pub(crate) fn help_text(topic: HelpTopic) -> &'static str {
         HelpTopic::AdminDeactivate => ADMIN_DEACTIVATE_HELP,
         HelpTopic::AdminRemovePasskeys => ADMIN_REMOVE_PASSKEYS_HELP,
         HelpTopic::AdminSyncPermissions => ADMIN_SYNC_PERMISSIONS_HELP,
+        HelpTopic::AdminSignIn => ADMIN_SIGN_IN_HELP,
+        HelpTopic::AdminSignOut => ADMIN_SIGN_OUT_HELP,
+        HelpTopic::AdminChangePassword => ADMIN_CHANGE_PASSWORD_HELP,
+        HelpTopic::AdminWhoAmI => ADMIN_WHOAMI_HELP,
         HelpTopic::AdminList => ADMIN_LIST_HELP,
+        HelpTopic::AdminTotp => ADMIN_TOTP_HELP,
+        HelpTopic::AdminPermissions => ADMIN_PERMISSIONS_HELP,
+        HelpTopic::AdminCrons => ADMIN_CRONS_HELP,
+        HelpTopic::AdminKeysets => ADMIN_KEYSETS_HELP,
+        HelpTopic::AdminLogs => ADMIN_LOGS_HELP,
+        HelpTopic::AdminMelts => ADMIN_MELTS_HELP,
+        HelpTopic::AdminMessages => ADMIN_MESSAGES_HELP,
+        HelpTopic::AdminSolvency => ADMIN_SOLVENCY_HELP,
     }
 }
 
@@ -315,6 +572,7 @@ async fn deactivate(
     out: &mut impl std::io::Write,
 ) -> Result<(), String> {
     check_migrations(sessions).await?;
+    crate::keys::check_blind_index(database, indexes).await.map_err(|error| error.to_string())?;
     let pool = database.pool();
     let outcome = database::within(
         database::Budget::of(1),
@@ -357,6 +615,7 @@ async fn remove_passkeys(
     out: &mut impl std::io::Write,
 ) -> Result<(), String> {
     check_migrations(sessions).await?;
+    crate::keys::check_blind_index(database, indexes).await.map_err(|error| error.to_string())?;
     let pool = database.pool();
     let outcome = database::within(
         database::Budget::of(1),
@@ -399,6 +658,7 @@ async fn sync_permissions(
     out: &mut impl std::io::Write,
 ) -> Result<(), String> {
     check_migrations(sessions).await?;
+    crate::keys::check_blind_index(database, indexes).await.map_err(|error| error.to_string())?;
     let pool = database.pool();
     let outcome = database::within(
         database::Budget::of(1),
@@ -943,6 +1203,55 @@ mod tests {
         assert_eq!(on, "serialmint-7d9f8b6c4-x2k8q");
     }
 
+    #[tokio::test]
+    async fn admin_email_lookups_fail_on_blind_index_key_mismatch() {
+        let (_test_database, database, sessions, _client) = setup().await;
+        create(&database, &sessions, &mut Writes(Vec::new())).await.unwrap();
+        let wrong_indexes =
+            blind_index::Indexes::new(&format!("{}==", "A".repeat(86)).parse().unwrap());
+        let email = features::admins::Email::try_from("admin@example.com".to_owned()).unwrap();
+        let host =
+            database::queries::admin_users::Host::try_from("serialmint-7d9f8b6c4-x2k8q".to_owned())
+                .unwrap();
+
+        let deactivate_err = crate::commands::deactivate(
+            &database,
+            &sessions,
+            &wrong_indexes,
+            &email,
+            &mut Writes(Vec::new()),
+        )
+        .await
+        .unwrap_err();
+        assert!(deactivate_err.starts_with("BLIND_INDEX_KEY:"), "{deactivate_err}");
+        assert!(!deactivate_err.contains("no admin has that email"), "{deactivate_err}");
+
+        let remove_err = crate::commands::remove_passkeys(
+            &database,
+            &sessions,
+            &wrong_indexes,
+            &email,
+            &host,
+            &mut Writes(Vec::new()),
+        )
+        .await
+        .unwrap_err();
+        assert!(remove_err.starts_with("BLIND_INDEX_KEY:"), "{remove_err}");
+        assert!(!remove_err.contains("no admin has that email"), "{remove_err}");
+
+        let sync_err = crate::commands::sync_permissions(
+            &database,
+            &sessions,
+            &wrong_indexes,
+            &email,
+            &mut Writes(Vec::new()),
+        )
+        .await
+        .unwrap_err();
+        assert!(sync_err.starts_with("BLIND_INDEX_KEY:"), "{sync_err}");
+        assert!(!sync_err.contains("no admin has that email"), "{sync_err}");
+    }
+
     #[test]
     fn the_system_hostname_is_read_cross_platform() {
         let expected = gethostname::gethostname().into_string().unwrap();
@@ -1012,6 +1321,10 @@ mod tests {
                 Ok(crate::commands::Command::Help(crate::commands::HelpTopic::AdminCreate))
             );
             assert_eq!(
+                parse(&["admin", "create", "--solo", flag]),
+                Ok(crate::commands::Command::Help(crate::commands::HelpTopic::AdminCreate))
+            );
+            assert_eq!(
                 parse(&["admin", "deactivate", flag]),
                 Ok(crate::commands::Command::Help(crate::commands::HelpTopic::AdminDeactivate))
             );
@@ -1020,14 +1333,43 @@ mod tests {
                 Ok(crate::commands::Command::Help(crate::commands::HelpTopic::AdminRemovePasskeys))
             );
             assert_eq!(
-                parse(&["admin", "list", flag]),
-                Ok(crate::commands::Command::Help(crate::commands::HelpTopic::AdminList))
-            );
-            assert_eq!(
                 parse(&["admin", "sync-permissions", flag]),
                 Ok(crate::commands::Command::Help(
                     crate::commands::HelpTopic::AdminSyncPermissions,
                 ))
+            );
+            for (subcommand, topic) in [
+                ("sign-in", crate::commands::HelpTopic::AdminSignIn),
+                ("sign-out", crate::commands::HelpTopic::AdminSignOut),
+                ("change-password", crate::commands::HelpTopic::AdminChangePassword),
+                ("whoami", crate::commands::HelpTopic::AdminWhoAmI),
+                ("list", crate::commands::HelpTopic::AdminList),
+                ("totp", crate::commands::HelpTopic::AdminTotp),
+                ("permissions", crate::commands::HelpTopic::AdminPermissions),
+                ("crons", crate::commands::HelpTopic::AdminCrons),
+                ("keysets", crate::commands::HelpTopic::AdminKeysets),
+                ("logs", crate::commands::HelpTopic::AdminLogs),
+                ("melts", crate::commands::HelpTopic::AdminMelts),
+                ("messages", crate::commands::HelpTopic::AdminMessages),
+                ("solvency", crate::commands::HelpTopic::AdminSolvency),
+            ] {
+                assert_eq!(
+                    parse(&["admin", subcommand, flag]),
+                    Ok(crate::commands::Command::Help(topic)),
+                    "{subcommand} {flag}"
+                );
+            }
+            assert_eq!(
+                parse(&["admin", "logs", "list", flag]),
+                Ok(crate::commands::Command::Help(crate::commands::HelpTopic::AdminLogs))
+            );
+            assert_eq!(
+                parse(&["admin", "--endpoint", "mint.internal:50052", "logs", flag]),
+                Ok(crate::commands::Command::Help(crate::commands::HelpTopic::AdminLogs))
+            );
+            assert_eq!(
+                parse(&["admin", "--endpoint", "mint.internal:50052", flag]),
+                Ok(crate::commands::Command::Help(crate::commands::HelpTopic::Admin))
             );
         }
         for flag in ["-V", "--version"] {
@@ -1044,9 +1386,51 @@ mod tests {
             crate::commands::HelpTopic::AdminDeactivate,
             crate::commands::HelpTopic::AdminRemovePasskeys,
             crate::commands::HelpTopic::AdminSyncPermissions,
+            crate::commands::HelpTopic::AdminSignIn,
+            crate::commands::HelpTopic::AdminSignOut,
+            crate::commands::HelpTopic::AdminChangePassword,
+            crate::commands::HelpTopic::AdminWhoAmI,
             crate::commands::HelpTopic::AdminList,
+            crate::commands::HelpTopic::AdminTotp,
+            crate::commands::HelpTopic::AdminPermissions,
+            crate::commands::HelpTopic::AdminCrons,
+            crate::commands::HelpTopic::AdminKeysets,
+            crate::commands::HelpTopic::AdminLogs,
+            crate::commands::HelpTopic::AdminMelts,
+            crate::commands::HelpTopic::AdminMessages,
+            crate::commands::HelpTopic::AdminSolvency,
         ] {
             assert!(crate::commands::help_text(topic).contains("Usage:"), "{topic:?}");
+        }
+        for help in [
+            crate::commands::help_text(crate::commands::HelpTopic::Root),
+            crate::commands::help_text(crate::commands::HelpTopic::Admin),
+        ] {
+            for token in [
+                "--solo",
+                "--endpoint",
+                "--session-file",
+                "sync-permissions",
+                "sign-in",
+                "sign-out",
+                "change-password",
+                "whoami",
+                "list",
+                "totp",
+                "permissions",
+                "crons",
+                "keysets",
+                "logs",
+                "melts",
+                "messages",
+                "solvency",
+            ] {
+                assert!(help.contains(token), "missing {token} in:\n{help}");
+            }
+        }
+        let logs_help = crate::commands::help_text(crate::commands::HelpTopic::AdminLogs);
+        for token in ["--before", "--order", "--method", "--mutations-only"] {
+            assert!(logs_help.contains(token), "missing {token} in:\n{logs_help}");
         }
     }
 
@@ -1069,6 +1453,10 @@ mod tests {
             &["admin", "Deactivate"],
             &["admin", "--version"],
             &["admin", "create", "--version"],
+            &["other", "create", "--solo", "--help"],
+            &["admin", "other", "--solo", "--help"],
+            &["admin", "create", "--other", "--help"],
+            &["admin", "create", "--solo", "--version"],
         ];
         for arguments in refused {
             assert_eq!(parse(arguments), Err(crate::commands::USAGE.to_owned()), "{arguments:?}");
