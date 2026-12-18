@@ -259,7 +259,6 @@ async fn serve(
             Err(error) => break 'ran failed(&error),
         };
         tracing::info!(network = ?lightning_node_info.network, ?binding, "LND is reachable");
-        let cron_keys = schedule.keys().clone();
         let cron_switches = tokio::select! {
             biased;
             signal = signals.next() => {
@@ -267,8 +266,8 @@ async fn serve(
             },
             switches = database::within(
                 database::Budget::of(1),
-                databases.crons.read(async move |connection| {
-                    database::queries::crons::switches(connection, &cron_keys).await
+                databases.crons.read(async |connection| {
+                    database::queries::crons::switches(connection, schedule.keys()).await
                 }),
             )
             .instrument(tracing::info_span!("cron switches")) => switches,
@@ -475,13 +474,8 @@ fn disabled_cron_keys(
         .crons()
         .iter()
         .zip(switches)
-        .filter_map(|(cron, switch)| match switch {
-            database::queries::crons::Switch::Changed(change) if !change.enabled => {
-                Some(cron.key().get())
-            },
-            database::queries::crons::Switch::NeverChanged
-            | database::queries::crons::Switch::Changed(_) => None,
-        })
+        .filter(|(_, switch)| !switch.enabled())
+        .map(|(cron, _)| cron.key().get())
         .collect()
 }
 

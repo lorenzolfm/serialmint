@@ -70,8 +70,8 @@ LND identity, even on an existing database. Verify the original node and invoice
 upgrading. See the [disaster recovery runbook](docs/runbooks/disaster-recovery.md) before
 switching nodes or restoring lost history.
 
-All seven built-in background crons are enabled by default on a fresh deployment so stuck-melt
-reconciliation, solvency checks, quote expiration, and maintenance jobs run automatically.
+All seven [background crons](#background-crons) run by default, including on upgrades.
+Review your cron switches before starting the first upgraded pod.
 
 ## CLI Reference
 
@@ -200,10 +200,10 @@ ledger. Treat an unavailable balance or a ledger anomaly as a reason to investig
 | `settle-mint-invoices` | 1m | 10s | Reconciles settled LND mint invoices. |
 | `settle-pending-melts` | 10s | 30s | Reconciles pending Lightning melt payments with LND. |
 | `expire-quotes` | 1h | 60s | Deletes expired unpaid mint and melt quotes. |
-| `check-solvency` | 5m | 30s | Checks outstanding ecash against LND channel balances. |
+| `check-solvency` | 5m | 30s | Checks mint liabilities against LND reserves. |
 
-Operators with `ListCrons` and `SetCronEnabled` permissions can inspect or toggle crons over the
-admin gRPC API after signing in (`serialmint admin sign-in`):
+Sign in with `serialmint admin sign-in <email>`. Listing requires `ListCrons` and changing a
+switch requires `SetCronEnabled`.
 
 ```sh
 serialmint admin crons list
@@ -211,8 +211,17 @@ serialmint admin crons disable settle-pending-melts
 serialmint admin crons enable settle-pending-melts
 ```
 
-Unconfigured crons appear as `enabled (default)` in `serialmint admin crons list`. If any
-scheduled cron is disabled, server startup emits a warning listing the disabled cron keys.
+Startup logs a warning listing disabled scheduled crons. Disabling a cron prevents future
+claims and lets a run already in progress finish.
+
+**Upgrades.** Upgrade the CLI first. Older CLIs always display unconfigured crons as disabled.
+The new CLI reports the default of the server it contacts. During a rolling upgrade, a job
+shown as `disabled (default)` by an old server can already run on an upgraded pod.
+
+Stored switches survive upgrades. Check for `disabled at=…` on any job that must stay off.
+On older servers, disabling a never-changed job leaves no stored switch. The first upgraded
+pod can claim that job immediately, before an operator can disable it through the new API.
+On upgraded servers, unconfigured jobs appear as `enabled (default)`.
 
 ## Single-Node Database Sizing
 

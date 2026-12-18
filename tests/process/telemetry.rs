@@ -23,7 +23,10 @@ const ADMIN_USER_TOTPS_QUERIES: &str = "database/src/queries/admin_user_totps.rs
 
 const ADMIN_PASSKEY_CHALLENGES_QUERIES: &str = "database/src/queries/admin_passkey_challenges.rs";
 
-const BLIND_SIGNATURES_QUERIES: &str = "database/src/queries/blind_signatures.rs";
+const QUOTE_AND_SOLVENCY_CRONS: [&str; 4] =
+    ["settle-mint-invoices", "settle-pending-melts", "expire-quotes", "check-solvency"];
+
+const DISABLED_WARNING: &str = "scheduled background crons are disabled";
 
 const KEY_CHECK: &str = "key check";
 
@@ -78,6 +81,13 @@ fn without_background(
     theirs.extend(traces_of(spans, LIGHTNING_NODE_CHECK));
     let others = spans.iter().filter(|(_, span)| !theirs.contains(&span.trace_id));
     others.cloned().collect()
+}
+
+async fn disable_quote_and_solvency_crons(database_url: &str) {
+    let switcher = database::testing::Switcher::new(database_url).await.unwrap();
+    for key in QUOTE_AND_SOLVENCY_CRONS {
+        switcher.switch(key, false).await.unwrap();
+    }
 }
 
 async fn leader_elsewhere(database_url: &str) -> database_runtime::lock::Held {
@@ -281,22 +291,6 @@ fn operation_series(
     let crons = include_str!("../../database/src/queries/crons.rs");
     let claimed = line_in(crons, "let enabled = switch.load_at_most_one(connection).await?;");
     let switches = line_in(crons, ".load_at_most(connection, *count)");
-    let blind_signatures = include_str!("../../database/src/queries/blind_signatures.rs");
-    let solvency = line_in(
-        blind_signatures,
-        ".load_at_most(connection, crate::queries::keysets::KEYSET_COUNT_MAX.get())",
-    );
-    let compact_deltas = line_in(blind_signatures, ".load_one(connection)");
-    let expire_mint_quotes = line_in(
-        include_str!("../../database/src/queries/mint_quotes.rs"),
-        "diesel::delete(targets).execute_at_most(connection, usize::from(batch.get())).await",
-    );
-    let melt_quotes = include_str!("../../database/src/queries/melt_quotes.rs");
-    let pending_melts = line_in(melt_quotes, ".load_at_most(connection, limit.get())");
-    let expire_melt_quotes = line_in(
-        melt_quotes,
-        "diesel::delete(targets).execute_at_most(connection, usize::from(batch.get())).await",
-    );
     let mut series: Vec<_> = points
         .into_iter()
         .map(|(attributes, count)| {
@@ -333,15 +327,6 @@ fn operation_series(
                 Some(CRONS_QUERIES) => {
                     line.as_deref() == Some(claimed.as_str())
                         || line.as_deref() == Some(switches.as_str())
-                },
-                Some(BLIND_SIGNATURES_QUERIES) => {
-                    line.as_deref() == Some(solvency.as_str())
-                        || line.as_deref() == Some(compact_deltas.as_str())
-                },
-                Some(MINT_QUOTES_QUERIES) => line.as_deref() == Some(expire_mint_quotes.as_str()),
-                Some(MELT_QUOTES_QUERIES) => {
-                    line.as_deref() == Some(pending_melts.as_str())
-                        || line.as_deref() == Some(expire_melt_quotes.as_str())
                 },
                 Some(ADMIN_USER_TOTPS_QUERIES) => line.as_deref() == Some(expire.as_str()),
                 Some(ADMIN_PASSKEY_CHALLENGES_QUERIES) => {
@@ -487,6 +472,7 @@ async fn each_request_arrives_as_a_span_a_log_record_and_metrics() {
     assert_eq!(attribute(&read.attributes, "db.transaction.mode").as_deref(), Some("read"));
 
     let logs = collector.logs();
+    assert!(logs.iter().all(|(_, record)| crate::collector::body(record) != DISABLED_WARNING));
     for (message, trace, span) in
         [("gRPC request", grpc_trace, grpc), ("HTTP request", rest_trace, http)]
     {
@@ -741,6 +727,7 @@ async fn each_statement_is_an_event_on_its_attempt_and_a_series_by_its_call_site
     let endpoint = collector.endpoint();
     let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str()), ("RUST_LOG", "trace")];
     let _leader = leader_elsewhere(test_database.url()).await;
+    disable_quote_and_solvency_crons(test_database.url()).await;
     let booted = crate::booted::Booted::start(
         "each_statement_is_an_event",
         test_database.url(),
@@ -968,6 +955,7 @@ async fn a_statement_that_a_unique_key_refuses_says_so_on_its_event_and_its_poin
     let endpoint = collector.endpoint();
     let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str())];
     let _leader = leader_elsewhere(test_database.url()).await;
+    disable_quote_and_solvency_crons(test_database.url()).await;
     let booted = crate::booted::Booted::start(
         "a_statement_a_unique_key_refuses",
         test_database.url(),
@@ -1142,11 +1130,8 @@ async fn an_idle_server_exports_no_spans_or_logs() {
     let endpoint = collector.endpoint();
     let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str()), ("RUST_LOG", "trace")];
     let test_database = database::testing::test_database().await;
-    let switcher = database::testing::Switcher::new(test_database.url()).await.unwrap();
     let keys = ["expire-passkey-challenges", "expire-totp-enrolments", "prune-cron-runs"];
-    let switched_off =
-        ["settle-mint-invoices", "settle-pending-melts", "expire-quotes", "check-solvency"];
-    switcher.off(&switched_off).await.unwrap();
+    disable_quote_and_solvency_crons(test_database.url()).await;
     let booted =
         crate::booted::Booted::start("an_idle_server", test_database.url(), &environment).await;
     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
@@ -1174,7 +1159,7 @@ async fn an_idle_server_exports_no_spans_or_logs() {
             span.name == CRON_SLOT
                 && !attribute(&span.attributes, "cron.key")
                     .as_deref()
-                    .is_some_and(|key| switched_off.contains(&key))
+                    .is_some_and(|key| QUOTE_AND_SOLVENCY_CRONS.contains(&key))
         })
         .map(|(_, span)| attribute(&span.attributes, "cron.run"))
         .collect();
@@ -1186,7 +1171,7 @@ async fn an_idle_server_exports_no_spans_or_logs() {
             span.name == CRON_SLOT
                 && attribute(&span.attributes, "cron.key")
                     .as_deref()
-                    .is_some_and(|key| switched_off.contains(&key))
+                    .is_some_and(|key| QUOTE_AND_SOLVENCY_CRONS.contains(&key))
         })
         .map(|(_, span)| attribute(&span.attributes, "cron.run"))
         .collect();
@@ -1215,7 +1200,7 @@ async fn an_idle_server_exports_no_spans_or_logs() {
         "the keys are the database's",
         "the keysets are ready",
         "LND is reachable",
-        "scheduled background crons are disabled",
+        DISABLED_WARNING,
         "gRPC listening",
         "REST listening",
         "admin gRPC listening",
@@ -1224,14 +1209,14 @@ async fn an_idle_server_exports_no_spans_or_logs() {
         "the leader's tasks stopped, so its lock goes",
     ];
     assert_eq!(logs, std::collections::BTreeSet::from(boot_and_stop.map(str::to_owned)));
-    let warned = others
-        .iter()
-        .find(|(_, record)| {
-            crate::collector::body(record) == "scheduled background crons are disabled"
-        })
-        .expect("startup warning for disabled crons");
+    let mut warnings =
+        others.iter().filter(|(_, record)| crate::collector::body(record) == DISABLED_WARNING);
+    let (_, warning) = warnings.next().expect("startup warning for disabled crons");
+    assert!(warnings.next().is_none());
+    assert_eq!(warning.severity_text, "WARN");
+    assert_eq!(attribute(&warning.attributes, "count").as_deref(), Some("4"));
     assert_eq!(
-        attribute(&warned.1.attributes, "crons").as_deref(),
+        attribute(&warning.attributes, "crons").as_deref(),
         Some("settle-mint-invoices, settle-pending-melts, expire-quotes, check-solvency")
     );
 }

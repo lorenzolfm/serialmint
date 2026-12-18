@@ -1156,7 +1156,9 @@ async fn a_cron_no_admin_switched_runs_by_default_and_its_claims_write_no_switch
     scheduler.stop().await;
 
     let runs = runs(&client, "never-switched").await;
-    assert_eq!(UNSWITCHED_CALLS.load(std::sync::atomic::Ordering::SeqCst), successes(&runs, 2));
+    let completed = successes(&runs, 1);
+    assert!(completed >= 2, "{runs:?}");
+    assert_eq!(UNSWITCHED_CALLS.load(std::sync::atomic::Ordering::SeqCst), completed);
     let rows = client.query("SELECT FROM crons WHERE key = 'never-switched'", &[]).await.unwrap();
     assert_eq!(rows.len(), 0);
 }

@@ -168,6 +168,7 @@ message ListCronsRequest {}
 
 message ListCronsResponse {
   repeated Cron crons = 1;
+  bool enabled_by_default = 2;
 }
 
 message Cron {

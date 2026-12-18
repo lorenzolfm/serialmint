@@ -104,23 +104,14 @@ const SWITCHER_ADMINS: &str = "
       AND root.public_id = '01a1bb07-9a00-7e5f-8a6b-00000000c001';
     COMMIT";
 
-const SWITCH_ON: &str = "
+const SWITCH: &str = "
     INSERT INTO crons (key, enabled, changed_at, changed_by_admin_user_id)
-    SELECT $1::text, TRUE, now(), id
+    SELECT $1::text, $2, now(), id
     FROM admin_users WHERE public_id = '01a1bb07-9a00-7e5f-8a6b-00000000c002'
     ON CONFLICT (key) DO UPDATE
-      SET enabled = TRUE, changed_at = EXCLUDED.changed_at,
+      SET enabled = EXCLUDED.enabled, changed_at = EXCLUDED.changed_at,
         changed_by_admin_user_id = EXCLUDED.changed_by_admin_user_id
-      WHERE NOT crons.enabled";
-
-const SWITCH_OFF: &str = "
-    INSERT INTO crons (key, enabled, changed_at, changed_by_admin_user_id)
-    SELECT $1::text, FALSE, now(), id
-    FROM admin_users WHERE public_id = '01a1bb07-9a00-7e5f-8a6b-00000000c002'
-    ON CONFLICT (key) DO UPDATE
-      SET enabled = FALSE, changed_at = EXCLUDED.changed_at,
-        changed_by_admin_user_id = EXCLUDED.changed_by_admin_user_id
-      WHERE crons.enabled";
+      WHERE crons.enabled <> EXCLUDED.enabled";
 
 pub struct Switcher {
     client: tokio_postgres::Client,
@@ -136,8 +127,7 @@ impl Switcher {
     }
 
     pub async fn switch(&self, key: &str, enabled: bool) -> Result<(), tokio_postgres::Error> {
-        let switch = if enabled { SWITCH_ON } else { SWITCH_OFF };
-        let switched = self.client.execute(switch, &[&key]).await?;
+        let switched = self.client.execute(SWITCH, &[&key, &enabled]).await?;
         assert_eq!(switched, 1, "{key} switched to {enabled}");
         Ok(())
     }
@@ -145,13 +135,6 @@ impl Switcher {
     pub async fn on(&self, keys: &[&str]) -> Result<(), tokio_postgres::Error> {
         for key in keys {
             self.switch(key, true).await?;
-        }
-        Ok(())
-    }
-
-    pub async fn off(&self, keys: &[&str]) -> Result<(), tokio_postgres::Error> {
-        for key in keys {
-            self.switch(key, false).await?;
         }
         Ok(())
     }
