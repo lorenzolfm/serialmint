@@ -514,7 +514,7 @@ async fn plain_errors_escape_terminal_controls() {
     assert_eq!(output.stdout, b"");
     assert_eq!(
         output.stderr,
-        b"--endpoint bad\\u{1b}[0m\\r\\u{202e}: invalid socket address syntax\n"
+        b"--endpoint bad\\u{1b}[0m\\r\\u{202e}: expected host:port: invalid uri character\n"
     );
 }
 
