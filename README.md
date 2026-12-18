@@ -64,7 +64,10 @@ connection capacity, runs pending database migrations, verifies encryption keys 
 keysets, then checks LND before binding REST, gRPC and admin gRPC sockets. The LND probe checks
 the pinned certificate and its validity period, requests at most one invoice, validates the node
 identity and network, reads the channel balance and calls `CheckMacaroonPermissions` to verify
-the required scopes.
+the required scopes. The first startup with the node binding migration records the connected
+LND identity, even on an existing database. Verify the original node and invoice history before
+upgrading. See the [disaster recovery runbook](docs/runbooks/disaster-recovery.md) before
+switching nodes or restoring lost history.
 
 ## CLI Reference
 
@@ -87,12 +90,12 @@ serialmint admin list --help
 Run `serialmint doctor` with the server's settings. Add `--json` for the overall `ok` and
 `status` fields and a `checks` array with each check's name, status and detail. The command
 checks configuration, cron and outbox registrations, PostgreSQL capacity, pending migrations,
-stored keys and keysets, certificate dates and LND access. It opens no listeners, runs no
-migrations, writes no keys and creates no invoices or payments.
+stored keys and keysets, certificate dates, LND access and the stored node identity.
+It opens no listeners, runs no migrations, writes no keys and creates no invoices or payments.
 
 A failed check returns exit code 1. Pending migrations fail the check even on a new database.
 A warning alone returns 0. Warnings include development keys being allowed, missing initial key
-records on a migrated database and a certificate expiring within 30 days.
+records on a migrated database, an unbound LND node and a certificate expiring within 30 days.
 
 ### Admin permission recovery
 
@@ -295,6 +298,13 @@ All operator info variables are optional. When set, they must be non-empty.
 
 Per-signal header variables (`OTEL_EXPORTER_OTLP_{TRACES,LOGS,METRICS}_HEADERS`) are rejected;
 use `OTEL_EXPORTER_OTLP_HEADERS` instead.
+
+## Operations & Disaster Recovery
+
+See [docs/runbooks/disaster-recovery.md](docs/runbooks/disaster-recovery.md) for secret backup and
+custody (`MINT_SEED`, `CIPHER_KEY_*`, `BLIND_INDEX_KEY`, and `key_checks_fixed`), coordinated
+PostgreSQL and LND backup/restore ordering, intentional LND node migration and cursor reset, and
+admin lockout recovery.
 
 ## License
 
