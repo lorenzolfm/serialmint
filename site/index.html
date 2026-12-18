@@ -1111,14 +1111,17 @@ UNIQUE keysets(unit, active)</code></pre>
           <div class="deploy-prereq-item">
             <p class="deploy-prereq-title">Clean checkout (no LND)</p>
             <p class="deploy-prereq-body">
-              Run <code>nix run .#dev -- test</code> against isolated Postgres.
+              Run <code>nix run --no-update-lock-file .#dev -- test</code> from the repository
+              root. The tests use an isolated Postgres instance.
             </p>
           </div>
           <div class="deploy-prereq-item">
             <p class="deploy-prereq-title">Live local mint (requires LND)</p>
             <p class="deploy-prereq-body">
-              Set <code>LND_ENDPOINT</code>, <code>LND_TLS_CERT</code>, and
-              <code>LND_MACAROON</code> in <code>.env.override</code> before Step 03.
+              In Step 02, set <code>LND_ENDPOINT</code> and replace the sample paths for
+              <code>LND_TLS_CERT</code> and <code>LND_MACAROON</code> before creating
+              <code>.env.override</code>. If the file exists, skip the command and edit it
+              in place to preserve your keys.
             </p>
           </div>
         </aside>
