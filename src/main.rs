@@ -44,7 +44,15 @@ async fn main() -> std::process::ExitCode {
         Ok(code) => code,
         Err(error) => {
             let mut stderr = std::io::stderr();
-            drop(writeln!(stderr, "{error}"));
+            let message = error.to_string();
+            let mut plain = String::with_capacity(message.len());
+            for character in message.chars() {
+                match character {
+                    '\n' | '\\' | '"' | '\'' => plain.push(character),
+                    _ => plain.extend(character.escape_debug()),
+                }
+            }
+            drop(writeln!(stderr, "{plain}"));
             std::process::ExitCode::FAILURE
         },
     }

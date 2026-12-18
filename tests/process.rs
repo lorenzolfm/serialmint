@@ -502,6 +502,22 @@ async fn multiple_wrong_settings_are_printed_on_separate_lines() {
     );
 }
 
+#[tokio::test]
+async fn plain_errors_escape_terminal_controls() {
+    let directory = directory("plain_errors_escape_terminal_controls");
+    let output = binary(&directory, &[])
+        .args(["admin", "--endpoint", "bad\x1b[0m\r\u{202e}", "whoami"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.stdout, b"");
+    assert_eq!(
+        output.stderr,
+        b"--endpoint bad\\u{1b}[0m\\r\\u{202e}: invalid socket address syntax\n"
+    );
+}
+
 async fn refused(directory: &std::path::Path, environment: &[(&str, &str)]) -> String {
     let output = binary(directory, environment).output();
     let output = tokio::time::timeout(WAIT_MAX, output).await.unwrap().unwrap();
