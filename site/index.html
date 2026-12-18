@@ -1170,8 +1170,10 @@ LND_MACAROON=$(xxd -p -c 0 /path/to/lnd/mint.macaroon)
 EOF</code></pre>
             <p class="bench-note">
               Precedence is <code>process environment &gt; .env.override &gt; .env</code>. Tracked
-              <code>.env</code> placeholder keys are rejected only when passed via process
-              environment.
+              <code>.env</code> placeholder keys are rejected in all three sources by default.
+              The LND macaroon needs <code>info:read</code>, read and write access to
+              <code>invoices</code> and <code>offchain</code>, and permission to call
+              <code>CheckMacaroonPermissions</code>.
             </p>
           </li>
 
@@ -1194,8 +1196,9 @@ EOF</code></pre>
             ><code id="cmd-run">nix run .#dev -- run</code></pre>
             <p class="bench-note">
               Validates configuration, checks PostgreSQL connection capacity, applies migrations,
-              verifies encryption keys and keysets, probes LND (<code>ListInvoices</code> and
-              <code>GetInfo</code>), and only then binds REST on <code>127.0.0.1:8080</code>, gRPC
+              verifies encryption keys and keysets, then checks the pinned certificate, node,
+              channel balance and macaroon permissions before binding REST on
+              <code>127.0.0.1:8080</code>, gRPC
               on <code>:50051</code>, and admin gRPC on <code>:50052</code>.
             </p>
           </li>

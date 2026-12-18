@@ -900,6 +900,18 @@ pub enum AdminListOutcome {
     Forbidden,
 }
 
+impl From<crate::admin_permissions::PermissionRefused> for AdminListOutcome {
+    fn from(refused: crate::admin_permissions::PermissionRefused) -> Self {
+        match refused {
+            crate::admin_permissions::PermissionRefused::NoSession => Self::NoSession,
+            crate::admin_permissions::PermissionRefused::MustChangePassword => {
+                Self::MustChangePassword
+            },
+            crate::admin_permissions::PermissionRefused::Forbidden => Self::Forbidden,
+        }
+    }
+}
+
 pub async fn list_for_admin(
     database: &database::Pool,
     token: &crate::admin_sessions::Token,
@@ -907,19 +919,11 @@ pub async fn list_for_admin(
     let digest = token.digest();
     database
         .write(async move |connection| {
-            let Some(admin) = crate::admin_sessions::authenticated(connection, &digest).await?
-            else {
-                return Ok(AdminListOutcome::NoSession);
-            };
             let permission = crate::admin_permissions::Permission::LIST_KEYSETS;
-            match crate::admin_permissions::checked(connection, &admin, permission).await? {
-                crate::admin_permissions::Checked::Permitted => {},
-                crate::admin_permissions::Checked::Forbidden => {
-                    return Ok(AdminListOutcome::Forbidden);
-                },
-                crate::admin_permissions::Checked::MustChangePassword => {
-                    return Ok(AdminListOutcome::MustChangePassword);
-                },
+            if let std::ops::ControlFlow::Break(refused) =
+                crate::admin_permissions::permitted(connection, &digest, permission).await?
+            {
+                return Ok(refused.into());
             }
             let keysets = database::queries::keysets::list(connection).await?;
             Ok(AdminListOutcome::Listed(keysets))
@@ -985,20 +989,33 @@ pub async fn boot(
             .map_err(BootError::Database)?,
     };
     drop(initial_derived);
-    for keyset in &existing {
+    match verify_existing(mint_keys, &existing) {
+        Ok(()) => {
+            mint_keys.cache_metadata_and_refresh_active(&existing, read);
+            Ok(BootOutcome::Verified { count: existing.len() })
+        },
+        Err(error) => {
+            if matches!(error, BootError::NoActiveSatKeyset) {
+                mint_keys.cache_metadata(&existing);
+            }
+            Err(error)
+        },
+    }
+}
+
+pub fn verify_existing(
+    mint_keys: &MintKeys,
+    existing: &[database::queries::keysets::Keyset],
+) -> Result<(), BootError> {
+    assert!(existing.len() <= database::queries::keysets::KEYSET_COUNT_MAX_USIZE);
+    for keyset in existing {
         drop(mint_keys.keyset_for(keyset).map_err(BootError::Derivation)?);
     }
     let has_active_sat = existing
         .iter()
         .filter(|keyset| keyset.unit() == database::queries::keysets::MintUnit::Sat)
         .any(database::queries::keysets::Keyset::is_active);
-    if has_active_sat {
-        mint_keys.cache_metadata_and_refresh_active(&existing, read);
-        Ok(BootOutcome::Verified { count: existing.len() })
-    } else {
-        mint_keys.cache_metadata(&existing);
-        Err(BootError::NoActiveSatKeyset)
-    }
+    if has_active_sat { Ok(()) } else { Err(BootError::NoActiveSatKeyset) }
 }
 
 #[derive(Debug)]
