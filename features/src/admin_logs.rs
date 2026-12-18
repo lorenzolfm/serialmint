@@ -205,15 +205,25 @@ pub enum ListOutcome {
     Forbidden,
 }
 
+impl From<crate::admin_permissions::PermissionRefused> for ListOutcome {
+    fn from(refused: crate::admin_permissions::PermissionRefused) -> Self {
+        match refused {
+            crate::admin_permissions::PermissionRefused::NoSession => Self::NoSession,
+            crate::admin_permissions::PermissionRefused::MustChangePassword => {
+                Self::MustChangePassword
+            },
+            crate::admin_permissions::PermissionRefused::Forbidden => Self::Forbidden,
+        }
+    }
+}
+
 enum ReadOutcome {
     Listed {
         page: database::Page<database::queries::admin_logs::LoggedRow>,
         public_ids:
             std::collections::BTreeMap<database::types::AdminUserId, database::types::Uuidv7>,
     },
-    NoSession,
-    MustChangePassword,
-    Forbidden,
+    Refused(crate::admin_permissions::PermissionRefused),
 }
 
 fn expand_methods(
@@ -263,19 +273,11 @@ pub async fn list(
     let digest = token.digest();
     let read = database
         .write(async move |connection| {
-            let Some(admin) = crate::admin_sessions::authenticated(connection, &digest).await?
-            else {
-                return Ok(ReadOutcome::NoSession);
-            };
             let permission = crate::admin_permissions::Permission::LIST_ADMIN_LOGS;
-            match crate::admin_permissions::checked(connection, &admin, permission).await? {
-                crate::admin_permissions::Checked::Permitted => {},
-                crate::admin_permissions::Checked::Forbidden => {
-                    return Ok(ReadOutcome::Forbidden);
-                },
-                crate::admin_permissions::Checked::MustChangePassword => {
-                    return Ok(ReadOutcome::MustChangePassword);
-                },
+            if let std::ops::ControlFlow::Break(refused) =
+                crate::admin_permissions::permitted(connection, &digest, permission).await?
+            {
+                return Ok(ReadOutcome::Refused(refused));
             }
             let query = database::queries::admin_logs::ListQuery {
                 order,
@@ -308,9 +310,7 @@ pub async fn list(
         .map_err(ListError::Database)?;
     let (page, public_ids) = match read {
         ReadOutcome::Listed { page, public_ids } => (page, public_ids),
-        ReadOutcome::NoSession => return Ok(ListOutcome::NoSession),
-        ReadOutcome::MustChangePassword => return Ok(ListOutcome::MustChangePassword),
-        ReadOutcome::Forbidden => return Ok(ListOutcome::Forbidden),
+        ReadOutcome::Refused(refused) => return Ok(refused.into()),
     };
     let logs = page.try_map(|row| {
         let body = match row.body {

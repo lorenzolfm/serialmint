@@ -20,6 +20,18 @@ pub enum SetOutcome {
     Forbidden,
 }
 
+impl From<crate::admin_permissions::PermissionRefused> for SetOutcome {
+    fn from(refused: crate::admin_permissions::PermissionRefused) -> Self {
+        match refused {
+            crate::admin_permissions::PermissionRefused::NoSession => Self::NoSession,
+            crate::admin_permissions::PermissionRefused::MustChangePassword => {
+                Self::MustChangePassword
+            },
+            crate::admin_permissions::PermissionRefused::Forbidden => Self::Forbidden,
+        }
+    }
+}
+
 pub async fn set<S: ?Sized>(
     database: &database::Pool,
     token: &crate::admin_sessions::Token,
@@ -29,19 +41,12 @@ pub async fn set<S: ?Sized>(
     let key = cron.key();
     let digest = token.digest();
     let written = database.write(async move |connection| {
-        let Some(admin) = crate::admin_sessions::authenticated(connection, &digest).await? else {
-            return Ok(SetOutcome::NoSession);
-        };
         let permission = crate::admin_permissions::Permission::SET_CRON_ENABLED;
-        match crate::admin_permissions::checked(connection, &admin, permission).await? {
-            crate::admin_permissions::Checked::Permitted => {},
-            crate::admin_permissions::Checked::Forbidden => {
-                return Ok(SetOutcome::Forbidden);
-            },
-            crate::admin_permissions::Checked::MustChangePassword => {
-                return Ok(SetOutcome::MustChangePassword);
-            },
-        }
+        let admin =
+            match crate::admin_permissions::permitted(connection, &digest, permission).await? {
+                std::ops::ControlFlow::Continue(admin) => admin,
+                std::ops::ControlFlow::Break(refused) => return Ok(refused.into()),
+            };
         database::queries::crons::set(connection, key, enabled, admin.id()).await?;
         Ok(SetOutcome::Set)
     });
@@ -65,6 +70,18 @@ pub enum ListOutcome<L = Vec<Listed>> {
     Forbidden,
 }
 
+impl<L> From<crate::admin_permissions::PermissionRefused> for ListOutcome<L> {
+    fn from(refused: crate::admin_permissions::PermissionRefused) -> Self {
+        match refused {
+            crate::admin_permissions::PermissionRefused::NoSession => Self::NoSession,
+            crate::admin_permissions::PermissionRefused::MustChangePassword => {
+                Self::MustChangePassword
+            },
+            crate::admin_permissions::PermissionRefused::Forbidden => Self::Forbidden,
+        }
+    }
+}
+
 pub async fn list<S: crate::cron::Schedule + ?Sized>(
     database: &database::Pool,
     token: &crate::admin_sessions::Token,
@@ -74,18 +91,11 @@ pub async fn list<S: crate::cron::Schedule + ?Sized>(
     let keys = schedule.keys().clone();
     let digest = token.digest();
     let read = database.write(async move |connection| {
-        let Some(admin) = crate::admin_sessions::authenticated(connection, &digest).await? else {
-            return Ok(ListOutcome::NoSession);
-        };
         let permission = crate::admin_permissions::Permission::LIST_CRONS;
-        match crate::admin_permissions::checked(connection, &admin, permission).await? {
-            crate::admin_permissions::Checked::Permitted => {},
-            crate::admin_permissions::Checked::Forbidden => {
-                return Ok(ListOutcome::Forbidden);
-            },
-            crate::admin_permissions::Checked::MustChangePassword => {
-                return Ok(ListOutcome::MustChangePassword);
-            },
+        if let std::ops::ControlFlow::Break(refused) =
+            crate::admin_permissions::permitted(connection, &digest, permission).await?
+        {
+            return Ok(refused.into());
         }
         let switches = database::queries::crons::switches(connection, &keys).await?;
         Ok(ListOutcome::Listed(switches))
