@@ -582,7 +582,7 @@ pub struct PayInvoiceRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
 pub enum PaymentState {
-    Unknown,
+    NotFound,
     InFlight,
     Succeeded { preimage: database::queries::melt_quotes::PaymentPreimage, fee_paid_satoshis: u64 },
     Failed { created_at: Option<time::OffsetDateTime> },
@@ -1529,7 +1529,7 @@ impl Lightning for LndClient {
             let mut stream = match opened {
                 Ok(response) => response.into_inner(),
                 Err(status) if status.code() == tonic::Code::NotFound => {
-                    return Ok(PaymentState::Unknown);
+                    return Ok(PaymentState::NotFound);
                 },
                 Err(status) => return Err(LightningError::Rpc(status.to_string())),
             };
@@ -1540,7 +1540,7 @@ impl Lightning for LndClient {
             match first {
                 Ok(Some(payment)) => parse_payment_state(&payment),
                 Ok(None) => Ok(PaymentState::InFlight),
-                Err(status) if status.code() == tonic::Code::NotFound => Ok(PaymentState::Unknown),
+                Err(status) if status.code() == tonic::Code::NotFound => Ok(PaymentState::NotFound),
                 Err(status) => Err(LightningError::Rpc(status.to_string())),
             }
         })
@@ -1628,7 +1628,7 @@ impl Lightning for LndClient {
                                 });
                             },
                             PaymentState::Failed { .. } => return Ok(PaymentOutcome::Failed),
-                            PaymentState::InFlight | PaymentState::Unknown => {},
+                            PaymentState::InFlight | PaymentState::NotFound => {},
                         }
                     },
                     Ok(Ok(None)) | Err(_) => return Ok(PaymentOutcome::InFlight),
@@ -2204,7 +2204,7 @@ impl Lightning for FakeLightning {
             if let Some(message) = state.track_errors.get(&payment_hash) {
                 return Err(LightningError::Rpc(message.clone()));
             }
-            Ok(state.tracked_payments.get(&payment_hash).copied().unwrap_or(PaymentState::Unknown))
+            Ok(state.tracked_payments.get(&payment_hash).copied().unwrap_or(PaymentState::NotFound))
         })
     }
 
@@ -3571,7 +3571,8 @@ mod tests {
         let hash_fail = database::queries::mint_quotes::PaymentHash::new([0x22; 32]);
         let hash_fail_timed = database::queries::mint_quotes::PaymentHash::new([0x23; 32]);
         let hash_flight = database::queries::mint_quotes::PaymentHash::new([0x33; 32]);
-        let hash_unknown = database::queries::mint_quotes::PaymentHash::new([0x44; 32]);
+        let hash_not_found = database::queries::mint_quotes::PaymentHash::new([0x44; 32]);
+        let hash_unknown = database::queries::mint_quotes::PaymentHash::new([0x48; 32]);
         let hash_open_err = database::queries::mint_quotes::PaymentHash::new([0x45; 32]);
         let hash_stream_not_found = database::queries::mint_quotes::PaymentHash::new([0x46; 32]);
         let hash_stream_err = database::queries::mint_quotes::PaymentHash::new([0x47; 32]);
@@ -3610,6 +3611,13 @@ mod tests {
             hash_flight.as_bytes().to_vec(),
             MockTrackOutcome::StreamItem(Ok(crate::lightning::lnrpc::Payment {
                 status: crate::lightning::lnrpc::payment::PaymentStatus::InFlight.into(),
+                ..Default::default()
+            })),
+        ));
+        drop(track_map.insert(
+            hash_unknown.as_bytes().to_vec(),
+            MockTrackOutcome::StreamItem(Ok(crate::lightning::lnrpc::Payment {
+                status: crate::lightning::lnrpc::payment::PaymentStatus::Unknown.into(),
                 ..Default::default()
             })),
         ));
@@ -3709,12 +3717,16 @@ mod tests {
         );
         assert_eq!(
             client.track_payment(hash_unknown).await.unwrap(),
-            crate::lightning::PaymentState::Unknown
+            crate::lightning::PaymentState::InFlight
+        );
+        assert_eq!(
+            client.track_payment(hash_not_found).await.unwrap(),
+            crate::lightning::PaymentState::NotFound
         );
         assert!(client.track_payment(hash_open_err).await.is_err());
         assert_eq!(
             client.track_payment(hash_stream_not_found).await.unwrap(),
-            crate::lightning::PaymentState::Unknown
+            crate::lightning::PaymentState::NotFound
         );
         assert!(client.track_payment(hash_stream_err).await.is_err());
 
