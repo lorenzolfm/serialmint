@@ -13,6 +13,18 @@ pub enum ListDeadMessagesOutcome {
     Forbidden,
 }
 
+impl From<crate::admin_permissions::PermissionRefused> for ListDeadMessagesOutcome {
+    fn from(refused: crate::admin_permissions::PermissionRefused) -> Self {
+        match refused {
+            crate::admin_permissions::PermissionRefused::NoSession => Self::NoSession,
+            crate::admin_permissions::PermissionRefused::MustChangePassword => {
+                Self::MustChangePassword
+            },
+            crate::admin_permissions::PermissionRefused::Forbidden => Self::Forbidden,
+        }
+    }
+}
+
 pub async fn list_dead_messages(
     database: &database::Pool,
     token: &crate::admin_sessions::Token,
@@ -22,19 +34,11 @@ pub async fn list_dead_messages(
     let digest = token.digest();
     database
         .write(async move |connection| {
-            let Some(admin) = crate::admin_sessions::authenticated(connection, &digest).await?
-            else {
-                return Ok(ListDeadMessagesOutcome::NoSession);
-            };
             let permission = crate::admin_permissions::Permission::LIST_DEAD_MESSAGES;
-            match crate::admin_permissions::checked(connection, &admin, permission).await? {
-                crate::admin_permissions::Checked::Permitted => {},
-                crate::admin_permissions::Checked::Forbidden => {
-                    return Ok(ListDeadMessagesOutcome::Forbidden);
-                },
-                crate::admin_permissions::Checked::MustChangePassword => {
-                    return Ok(ListDeadMessagesOutcome::MustChangePassword);
-                },
+            if let std::ops::ControlFlow::Break(refused) =
+                crate::admin_permissions::permitted(connection, &digest, permission).await?
+            {
+                return Ok(refused.into());
             }
             let page = database::queries::outbox::list_dead(connection, address, after).await?;
             let next_after =
@@ -58,6 +62,18 @@ pub enum ReviveMessageOutcome {
     Forbidden,
 }
 
+impl From<crate::admin_permissions::PermissionRefused> for ReviveMessageOutcome {
+    fn from(refused: crate::admin_permissions::PermissionRefused) -> Self {
+        match refused {
+            crate::admin_permissions::PermissionRefused::NoSession => Self::NoSession,
+            crate::admin_permissions::PermissionRefused::MustChangePassword => {
+                Self::MustChangePassword
+            },
+            crate::admin_permissions::PermissionRefused::Forbidden => Self::Forbidden,
+        }
+    }
+}
+
 pub async fn revive_message(
     database: &database::Pool,
     token: &crate::admin_sessions::Token,
@@ -68,19 +84,11 @@ pub async fn revive_message(
     let addresses = addresses.to_vec();
     database
         .write(async move |connection| {
-            let Some(admin) = crate::admin_sessions::authenticated(connection, &digest).await?
-            else {
-                return Ok(ReviveMessageOutcome::NoSession);
-            };
             let permission = crate::admin_permissions::Permission::REVIVE_MESSAGE;
-            match crate::admin_permissions::checked(connection, &admin, permission).await? {
-                crate::admin_permissions::Checked::Permitted => {},
-                crate::admin_permissions::Checked::Forbidden => {
-                    return Ok(ReviveMessageOutcome::Forbidden);
-                },
-                crate::admin_permissions::Checked::MustChangePassword => {
-                    return Ok(ReviveMessageOutcome::MustChangePassword);
-                },
+            if let std::ops::ControlFlow::Break(refused) =
+                crate::admin_permissions::permitted(connection, &digest, permission).await?
+            {
+                return Ok(refused.into());
             }
             let outcome =
                 match database::queries::outbox::revive(connection, id, &addresses).await? {

@@ -3,6 +3,7 @@ use std::io::BufRead as _;
 use std::io::IsTerminal as _;
 use std::io::Read as _;
 use std::io::Write as _;
+use std::os::fd::AsFd as _;
 
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -1255,62 +1256,86 @@ pub(crate) async fn run(request: Request) -> Result<(), String> {
         None => crate::environment::default_admin_session_path()?,
     };
     let stdin = std::io::stdin();
-    let tty = stdin.is_terminal();
-    let mut input = stdin.lock();
-    let mut out = std::io::stdout().lock();
-    let mut prompt = std::io::stderr().lock();
-    let mut io = Io { input: &mut input, out: &mut out, prompt: &mut prompt, tty };
-    run_with_io(&endpoint, request.ca_cert.as_deref(), &session_file, request.action, &mut io).await
-}
-
-struct Io<'io, R, W, E> {
-    input: &'io mut R,
-    out: &'io mut W,
-    prompt: &'io mut E,
-    tty: bool,
-}
-
-struct EchoGuard {
-    active: bool,
-}
-
-impl EchoGuard {
-    fn disable(tty: bool) -> Result<Self, String> {
-        if !tty {
-            return Ok(Self { active: false });
+    let mut out = std::io::stdout();
+    let mut prompt = std::io::stderr();
+    if stdin.is_terminal() {
+        let mut signals =
+            crate::shutdown::Signals::new().map_err(|error| format!("signals: {error}"))?;
+        let mut io = Io { input: Input::Terminal, out: &mut out, prompt: &mut prompt };
+        tokio::select! {
+            biased;
+            _ = signals.next() => {},
+            result = run_with_io(
+                &endpoint,
+                request.ca_cert.as_deref(),
+                &session_file,
+                request.action,
+                &mut io,
+            ) => return result,
         }
-        let status = std::process::Command::new("stty")
-            .arg("-echo")
-            .status()
-            .map_err(|error| format!("stty -echo: {error}"))?;
-        if !status.success() {
-            return Err("stty -echo failed; refusing to echo secret".to_owned());
-        }
-        Ok(Self { active: true })
+        writeln!(prompt).map_err(|error| format!("prompt: {error}"))?;
+        Err("interrupted".to_owned())
+    } else {
+        let mut input = stdin.lock();
+        let mut io = Io { input: Input::Buffered(&mut input), out: &mut out, prompt: &mut prompt };
+        run_with_io(&endpoint, request.ca_cert.as_deref(), &session_file, request.action, &mut io)
+            .await
     }
 }
 
-impl Drop for EchoGuard {
+enum Input<'io> {
+    Terminal,
+    Buffered(&'io mut dyn std::io::BufRead),
+}
+
+struct Io<'io> {
+    input: Input<'io>,
+    out: &'io mut dyn std::io::Write,
+    prompt: &'io mut dyn std::io::Write,
+}
+
+struct EchoGuard<'fd> {
+    state: Option<(std::os::fd::BorrowedFd<'fd>, rustix::termios::Termios)>,
+}
+
+impl<'fd> EchoGuard<'fd> {
+    fn disable_on(fd: std::os::fd::BorrowedFd<'fd>) -> Result<Self, String> {
+        let original =
+            rustix::termios::tcgetattr(fd).map_err(|error| format!("tcgetattr: {error}"))?;
+        let mut hidden = original.clone();
+        hidden.local_modes.remove(rustix::termios::LocalModes::ECHO);
+        rustix::termios::tcsetattr(fd, rustix::termios::OptionalActions::Now, &hidden)
+            .map_err(|error| format!("tcsetattr: {error}"))?;
+        let guard = Self { state: Some((fd, original)) };
+        let applied =
+            rustix::termios::tcgetattr(fd).map_err(|error| format!("tcgetattr: {error}"))?;
+        if applied.local_modes.contains(rustix::termios::LocalModes::ECHO) {
+            return Err("terminal echo is still enabled; refusing to read secret".to_owned());
+        }
+        Ok(guard)
+    }
+
+    fn restore(&mut self) -> Result<(), String> {
+        if let Some((fd, original)) = &self.state {
+            rustix::termios::tcsetattr(fd, rustix::termios::OptionalActions::Now, original)
+                .map_err(|error| format!("failed to restore terminal echo: {error}"))?;
+            self.state = None;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for EchoGuard<'_> {
     fn drop(&mut self) {
-        if self.active {
-            let mut stderr = std::io::stderr();
-            match std::process::Command::new("stty").arg("echo").status() {
-                Ok(status) if status.success() => {},
-                Ok(status) => {
-                    drop(writeln!(
-                        stderr,
-                        "warning: stty echo exited with {status}; run `stty echo` to restore \
-                         terminal echo"
-                    ));
-                },
-                Err(error) => {
-                    drop(writeln!(
-                        stderr,
-                        "warning: stty echo failed ({error}); run `stty echo` to restore terminal \
-                         echo"
-                    ));
-                },
-            }
+        let Some((fd, _)) = &self.state else {
+            return;
+        };
+        let mut stderr = std::io::stderr();
+        if let Err(error) = rustix::termios::tcflush(fd, rustix::termios::QueueSelector::IFlush) {
+            drop(writeln!(stderr, "warning: failed to discard interrupted input: {error}"));
+        }
+        if let Err(error) = self.restore() {
+            drop(writeln!(stderr, "warning: {error}; run `stty echo` to restore terminal echo"));
         }
     }
 }
@@ -1340,36 +1365,48 @@ fn read_bounded_line(
     Ok(line)
 }
 
-impl<R: std::io::BufRead, W: std::io::Write, E: std::io::Write> Io<'_, R, W, E> {
-    fn prompt_secret(&mut self, label: &str) -> Result<zeroize::Zeroizing<String>, String> {
-        write!(self.prompt, "{label}: ")
+impl Io<'_> {
+    async fn prompt_secret(&mut self, label: &str) -> Result<zeroize::Zeroizing<String>, String> {
+        let stdin = std::io::stdin();
+        let mut guard = match self.input {
+            Input::Terminal => EchoGuard::disable_on(stdin.as_fd())?,
+            Input::Buffered(_) => return self.prompt_line(label).await,
+        };
+        let result = self.prompt_line(label).await;
+        guard.restore()?;
+        writeln!(self.prompt)
             .and_then(|()| self.prompt.flush())
             .map_err(|error| format!("prompt: {error}"))?;
-        let guard = EchoGuard::disable(self.tty)?;
-        let result = read_bounded_line(self.input, label);
-        drop(guard);
-        if self.tty {
-            writeln!(self.prompt)
-                .and_then(|()| self.prompt.flush())
-                .map_err(|error| format!("prompt: {error}"))?;
-        }
         result
     }
 
-    fn prompt_optional_secret(
+    async fn prompt_optional_secret(
         &mut self,
         label: &str,
     ) -> Result<Option<zeroize::Zeroizing<String>>, String> {
-        let value = self.prompt_secret(label)?;
+        let value = self.prompt_secret(label).await?;
         if value.is_empty() { Ok(None) } else { Ok(Some(value)) }
     }
 
-    fn prompt_line(&mut self, label: &str) -> Result<String, String> {
+    async fn prompt_line(&mut self, label: &str) -> Result<zeroize::Zeroizing<String>, String> {
         write!(self.prompt, "{label}: ")
             .and_then(|()| self.prompt.flush())
             .map_err(|error| format!("prompt: {error}"))?;
-        let line = read_bounded_line(self.input, label)?;
-        Ok((*line).clone())
+        match &mut self.input {
+            Input::Buffered(input) => read_bounded_line(input, label),
+            Input::Terminal => {
+                let (sender, receiver) = tokio::sync::oneshot::channel();
+                let reader_label = label.to_owned();
+                std::thread::Builder::new()
+                    .name("admin-prompt-read".to_owned())
+                    .spawn(move || {
+                        let line = read_bounded_line(&mut std::io::stdin().lock(), &reader_label);
+                        drop(sender.send(line));
+                    })
+                    .map_err(|error| format!("{label}: {error}"))?;
+                receiver.await.map_err(|_| format!("{label}: reader thread exited unexpectedly"))?
+            },
+        }
     }
 }
 
@@ -1388,11 +1425,9 @@ enum SecondFactor {
     None,
 }
 
-fn prompt_second_factor<R: std::io::BufRead, W: std::io::Write, E: std::io::Write>(
-    io: &mut Io<'_, R, W, E>,
-) -> Result<SecondFactor, String> {
+async fn prompt_second_factor(io: &mut Io<'_>) -> Result<SecondFactor, String> {
     let Some(code) =
-        io.prompt_optional_secret("TOTP or recovery code (leave blank if not enrolled)")?
+        io.prompt_optional_secret("TOTP or recovery code (leave blank if not enrolled)").await?
     else {
         return Ok(SecondFactor::None);
     };
@@ -1403,11 +1438,9 @@ fn prompt_second_factor<R: std::io::BufRead, W: std::io::Write, E: std::io::Writ
     }
 }
 
-fn prompt_step_up<R: std::io::BufRead, W: std::io::Write, E: std::io::Write>(
-    io: &mut Io<'_, R, W, E>,
-) -> Result<crate::proto::admin::StepUpProof, String> {
-    let password = io.prompt_secret("Password")?;
-    let second_factor = match prompt_second_factor(io)? {
+async fn prompt_step_up(io: &mut Io<'_>) -> Result<crate::proto::admin::StepUpProof, String> {
+    let password = io.prompt_secret("Password").await?;
+    let second_factor = match prompt_second_factor(io).await? {
         SecondFactor::Totp(code) => {
             crate::proto::admin::password_proof::SecondFactor::TotpCode((*code).clone())
         },
@@ -1567,7 +1600,7 @@ fn authorized<T>(
 }
 
 fn format_status(status: &tonic::Status) -> String {
-    format!("{}: {}", status.code(), status.message())
+    format!("{}: {}", status.code(), status.message().replace('\n', "\\n"))
 }
 
 fn format_timestamp(timestamp: Option<&prost_types::Timestamp>) -> String {
@@ -1912,12 +1945,12 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
     if summary.is_empty() || summary.len() > LOG_SUMMARY_BYTES_MAX { fallback() } else { summary }
 }
 
-async fn run_with_io<R: std::io::BufRead, W: std::io::Write, E: std::io::Write>(
+async fn run_with_io(
     endpoint: &AdminEndpoint,
     ca_cert: Option<&std::path::Path>,
     session_file: &std::path::Path,
     action: Action,
-    io: &mut Io<'_, R, W, E>,
+    io: &mut Io<'_>,
 ) -> Result<(), String> {
     let channel = build_endpoint(endpoint, ca_cert)?
         .connect()
@@ -1926,8 +1959,8 @@ async fn run_with_io<R: std::io::BufRead, W: std::io::Write, E: std::io::Write>(
     let mut client = crate::proto::admin::admin_service_client::AdminServiceClient::new(channel);
     match action {
         Action::SignIn { email } => {
-            let password = io.prompt_secret("Password")?;
-            let second_factor = match prompt_second_factor(io)? {
+            let password = io.prompt_secret("Password").await?;
+            let second_factor = match prompt_second_factor(io).await? {
                 SecondFactor::Totp(code) => {
                     crate::proto::admin::sign_in_request::SecondFactor::TotpCode((*code).clone())
                 },
@@ -1973,13 +2006,13 @@ async fn run_with_io<R: std::io::BufRead, W: std::io::Write, E: std::io::Write>(
         },
         Action::ChangePassword => {
             let token = read_session_token(session_file)?;
-            let current_password = io.prompt_secret("Current password")?;
-            let new_password = io.prompt_secret("New password")?;
-            let confirm_password = io.prompt_secret("Confirm new password")?;
+            let current_password = io.prompt_secret("Current password").await?;
+            let new_password = io.prompt_secret("New password").await?;
+            let confirm_password = io.prompt_secret("Confirm new password").await?;
             if *new_password != *confirm_password {
                 return Err("new password confirmation did not match".to_owned());
             }
-            let second_factor = match prompt_second_factor(io)? {
+            let second_factor = match prompt_second_factor(io).await? {
                 SecondFactor::Totp(code) => {
                     crate::proto::admin::change_password_request::SecondFactor::TotpCode(
                         (*code).clone(),
@@ -2072,8 +2105,8 @@ async fn run_with_io<R: std::io::BufRead, W: std::io::Write, E: std::io::Write>(
         },
         Action::TotpConfirm => {
             let token = read_session_token(session_file)?;
-            let password = io.prompt_secret("Password")?;
-            let totp_code = io.prompt_secret("TOTP code")?;
+            let password = io.prompt_secret("Password").await?;
+            let totp_code = io.prompt_secret("TOTP code").await?;
             let request = authorized(
                 crate::proto::admin::ConfirmTotpRequest {
                     password: (*password).clone(),
@@ -2096,7 +2129,7 @@ async fn run_with_io<R: std::io::BufRead, W: std::io::Write, E: std::io::Write>(
         },
         Action::TotpRemove => {
             let token = read_session_token(session_file)?;
-            let proof = prompt_step_up(io)?;
+            let proof = prompt_step_up(io).await?;
             let request =
                 authorized(crate::proto::admin::RemoveTotpRequest { proof: Some(proof) }, &token)?;
             client.remove_totp(request).await.map_err(|status| format_status(&status))?;
@@ -2159,7 +2192,7 @@ async fn run_with_io<R: std::io::BufRead, W: std::io::Write, E: std::io::Write>(
         },
         Action::PermissionsGrant { public_id, method, expires_at } => {
             let token = read_session_token(session_file)?;
-            let proof = prompt_step_up(io)?;
+            let proof = prompt_step_up(io).await?;
             let expiry = match expires_at {
                 Some(ts) => crate::proto::admin::grant_permission_request::Expiry::ExpiresAt(ts),
                 None => crate::proto::admin::grant_permission_request::Expiry::Never(()),
@@ -2180,7 +2213,7 @@ async fn run_with_io<R: std::io::BufRead, W: std::io::Write, E: std::io::Write>(
         },
         Action::PermissionsRevoke { public_id, method } => {
             let token = read_session_token(session_file)?;
-            let proof = prompt_step_up(io)?;
+            let proof = prompt_step_up(io).await?;
             let request = authorized(
                 crate::proto::admin::RevokePermissionRequest {
                     public_id,
@@ -2323,11 +2356,11 @@ async fn run_with_io<R: std::io::BufRead, W: std::io::Write, E: std::io::Write>(
                 );
                 (active.keyset_id, prompt_text)
             };
-            let confirmation = io.prompt_line(&prompt_text)?;
-            if confirmation != "yes" {
+            let confirmation = io.prompt_line(&prompt_text).await?;
+            if confirmation.as_str() != "yes" {
                 return Err("keyset rotation aborted".to_owned());
             }
-            let proof = prompt_step_up(io)?;
+            let proof = prompt_step_up(io).await?;
             let input_fee = if input_fee_ppk.get() == 0 {
                 crate::proto::admin::rotate_keyset_request::InputFee::Zero(())
             } else {
@@ -2506,16 +2539,19 @@ async fn run_with_io<R: std::io::BufRead, W: std::io::Write, E: std::io::Write>(
                     )
                 },
             };
-            let confirmation = io.prompt_line(&format!(
-                "Reconcile stuck melt {target} as {summary} with reason {reason:?}? \
+            let confirmation = io
+                .prompt_line(&format!(
+                    "Reconcile stuck melt {target} as {summary} with reason {reason:?}? \
                  Type yes to confirm",
-            ))?;
-            if confirmation != "yes" {
+                ))
+                .await?;
+            if confirmation.as_str() != "yes" {
                 return Err("melt reconciliation aborted".to_owned());
             }
             let (proto_resolution, verb) = match resolution {
                 MeltReconcileResolution::Settle { fee_paid_satoshis } => {
-                    let secret = io.prompt_secret("Payment preimage (64 lowercase hex digits)")?;
+                    let secret =
+                        io.prompt_secret("Payment preimage (64 lowercase hex digits)").await?;
                     let preimage =
                         database::queries::melt_quotes::PaymentPreimage::from_hex(&secret)
                             .map_err(|error| format!("payment preimage: {error}"))?;
@@ -2537,7 +2573,7 @@ async fn run_with_io<R: std::io::BufRead, W: std::io::Write, E: std::io::Write>(
                 },
                 MeltReconcileResolution::Fail(state) => (fail_resolution(state), "failed"),
             };
-            let proof = prompt_step_up(io)?;
+            let proof = prompt_step_up(io).await?;
             match attempt {
                 features::melt::MeltAttempt::ById {
                     id,
@@ -3461,8 +3497,8 @@ mod tests {
         assert!(crate::admin_cli::parse(&words(&["messages", "revive", "-1"])).unwrap().is_err());
     }
 
-    #[test]
-    fn helpers_format_parse_and_handle_tokens_correctly() {
+    #[tokio::test]
+    async fn helpers_format_parse_and_handle_tokens_correctly() {
         assert!(crate::admin_cli::parse_timestamp("--expires-at", "2027-01-01T00:00:00").is_err());
         assert!(crate::admin_cli::parse_timestamp("--expires-at", "2027-01-01 00:00:00Z").is_err());
         assert!(crate::admin_cli::parse_timestamp("--expires-at", "2027-01T00:00:00Z").is_err());
@@ -3544,8 +3580,8 @@ mod tests {
             Some(std::path::Path::new("/a"))
         );
         assert_eq!(
-            crate::admin_cli::format_status(&tonic::Status::invalid_argument("bad")),
-            "Client specified an invalid argument: bad"
+            crate::admin_cli::format_status(&tonic::Status::invalid_argument("bad\nmessage")),
+            "Client specified an invalid argument: bad\\nmessage"
         );
 
         let dir = std::env::temp_dir().join("serialmint-cli-helpers-test");
@@ -3617,23 +3653,25 @@ mod tests {
         let mut oversized_in = std::io::Cursor::new(oversized.as_slice());
         assert!(crate::admin_cli::read_bounded_line(&mut oversized_in, "Password").is_err());
 
-        let guard = crate::admin_cli::EchoGuard::disable(false).unwrap();
-        assert!(!guard.active);
         if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-            assert!(crate::admin_cli::EchoGuard::disable(true).is_err());
+            let err = crate::admin_cli::EchoGuard::disable_on(std::os::fd::AsFd::as_fd(
+                &std::io::stdin(),
+            ))
+            .err()
+            .unwrap();
+            assert!(err.starts_with("tcgetattr: "), "{err}");
         }
 
         let mut empty_in = std::io::Cursor::new(b"".as_slice());
         let mut out = Vec::new();
         let mut prompt = Vec::new();
         let mut io = crate::admin_cli::Io {
-            input: &mut empty_in,
+            input: crate::admin_cli::Input::Buffered(&mut empty_in),
             out: &mut out,
             prompt: &mut prompt,
-            tty: false,
         };
-        assert!(io.prompt_secret("Password").is_err());
-        assert!(io.prompt_line("Confirm").is_err());
+        assert!(io.prompt_secret("Password").await.is_err());
+        assert!(io.prompt_line("Confirm").await.is_err());
 
         for (raw, expect_totp) in [
             (&b"123456\n"[..], true),
@@ -3643,12 +3681,11 @@ mod tests {
         ] {
             let mut input = std::io::Cursor::new(raw);
             let mut io_factor = crate::admin_cli::Io {
-                input: &mut input,
+                input: crate::admin_cli::Input::Buffered(&mut input),
                 out: &mut out,
                 prompt: &mut prompt,
-                tty: false,
             };
-            let factor = crate::admin_cli::prompt_second_factor(&mut io_factor).unwrap();
+            let factor = crate::admin_cli::prompt_second_factor(&mut io_factor).await.unwrap();
             if expect_totp {
                 assert!(matches!(factor, crate::admin_cli::SecondFactor::Totp(_)));
             } else {
@@ -3917,10 +3954,9 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         let mut out = Vec::new();
         let mut prompt = Vec::new();
         let mut io = crate::admin_cli::Io {
-            input: &mut input,
+            input: crate::admin_cli::Input::Buffered(&mut input),
             out: &mut out,
             prompt: &mut prompt,
-            tty: false,
         };
         let untrusted = crate::admin_cli::run_with_io(
             &https_endpoint,
@@ -3936,10 +3972,9 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         let mut out = Vec::new();
         let mut prompt = Vec::new();
         let mut io = crate::admin_cli::Io {
-            input: &mut input,
+            input: crate::admin_cli::Input::Buffered(&mut input),
             out: &mut out,
             prompt: &mut prompt,
-            tty: false,
         };
         crate::admin_cli::run_with_io(
             &https_endpoint,
@@ -3957,10 +3992,9 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         let mut rotate_out = Vec::new();
         let mut rotate_prompt = Vec::new();
         let mut rotate_io = crate::admin_cli::Io {
-            input: &mut rotate_stdin,
+            input: crate::admin_cli::Input::Buffered(&mut rotate_stdin),
             out: &mut rotate_out,
             prompt: &mut rotate_prompt,
-            tty: false,
         };
         crate::admin_cli::run_with_io(
             &https_endpoint,
@@ -4000,10 +4034,9 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         let mut out = Vec::new();
         let mut prompt = Vec::new();
         let mut io = crate::admin_cli::Io {
-            input: &mut input,
+            input: crate::admin_cli::Input::Buffered(&mut input),
             out: &mut out,
             prompt: &mut prompt,
-            tty: false,
         };
         crate::admin_cli::run_with_io(endpoint, None, session_file, parsed.action, &mut io).await?;
         Ok((String::from_utf8(out).unwrap(), String::from_utf8(prompt).unwrap()))
@@ -4292,10 +4325,9 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         let mut abort_out = Vec::new();
         let mut abort_prompt = Vec::new();
         let mut abort_io = crate::admin_cli::Io {
-            input: &mut abort_stdin,
+            input: crate::admin_cli::Input::Buffered(&mut abort_stdin),
             out: &mut abort_out,
             prompt: &mut abort_prompt,
-            tty: false,
         };
         assert!(
             crate::admin_cli::run_with_io(
