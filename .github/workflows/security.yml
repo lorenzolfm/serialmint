@@ -26,7 +26,7 @@ jobs:
       - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569
         with:
           primary-key: nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}
-          restore-prefixes-first-match: nix-package-${{ runner.os }}-${{ runner.arch }}-
+          restore-prefixes-first-match: nix-deps-${{ runner.os }}-${{ runner.arch }}-
           save: false
 
       - name: Deny
