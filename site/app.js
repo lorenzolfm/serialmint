@@ -160,33 +160,28 @@
     return 1 - (f * f * f) / 2;
   }
 
-  function getPalette() {
-    const light = document.documentElement.getAttribute("data-theme") === THEMES.LIGHT;
-    if (light) {
-      return {
-        light: true,
-        bg: "#f6f1e7",
-        elev: "#ede6d7",
-        plate: "#fcf9f2",
-        code: "#e7dfd0",
-        ink: "#151310",
-        ink2: "#474239",
-        ink3: "#5e574c",
-        line: "rgba(21, 19, 16, 0.14)",
-        lineStrong: "rgba(21, 19, 16, 0.28)",
-        brass: "#8b570c",
-        brassBright: "#a36812",
-        brassGlow: "rgba(139, 87, 12, 0.15)",
-        brassSoft: "rgba(139, 87, 12, 0.12)",
-        mint: "#0d6c51",
-        mintGlow: "rgba(13, 108, 81, 0.18)",
-        mintSoft: "rgba(13, 108, 81, 0.12)",
-        vermilion: "#b63125",
-        vermilionSoft: "rgba(182, 49, 37, 0.12)",
-      };
-    }
-    return {
-      light: false,
+  const PALETTE_FALLBACKS = Object.freeze({
+    [THEMES.LIGHT]: Object.freeze({
+      bg: "#f6f1e7",
+      elev: "#ede6d7",
+      plate: "#fcf9f2",
+      code: "#e7dfd0",
+      ink: "#151310",
+      ink2: "#474239",
+      ink3: "#5e574c",
+      line: "rgba(21, 19, 16, 0.14)",
+      lineStrong: "rgba(21, 19, 16, 0.28)",
+      brass: "#8b570c",
+      brassBright: "#6f4307",
+      brassGlow: "rgba(139, 87, 12, 0.15)",
+      brassSoft: "rgba(139, 87, 12, 0.11)",
+      mint: "#0a5a43",
+      mintGlow: "rgba(13, 108, 81, 0.18)",
+      mintSoft: "rgba(13, 108, 81, 0.11)",
+      vermilion: "#9c2419",
+      vermilionSoft: "rgba(182, 49, 37, 0.11)",
+    }),
+    [THEMES.DARK]: Object.freeze({
       bg: "#070706",
       elev: "#0e0d0b",
       plate: "#151411",
@@ -199,13 +194,68 @@
       brass: "#e2b25c",
       brassBright: "#f3cc82",
       brassGlow: "rgba(226, 178, 92, 0.18)",
-      brassSoft: "rgba(226, 178, 92, 0.14)",
+      brassSoft: "rgba(226, 178, 92, 0.13)",
       mint: "#5fd4ae",
       mintGlow: "rgba(95, 212, 174, 0.22)",
-      mintSoft: "rgba(95, 212, 174, 0.14)",
+      mintSoft: "rgba(95, 212, 174, 0.13)",
       vermilion: "#f07167",
-      vermilionSoft: "rgba(240, 113, 103, 0.16)",
-    };
+      vermilionSoft: "rgba(240, 113, 103, 0.14)",
+    }),
+  });
+
+  let cachedPaletteTheme = null;
+  let cachedPalette = null;
+
+  function invalidatePaletteCache() {
+    cachedPaletteTheme = null;
+    cachedPalette = null;
+  }
+
+  function readCssToken(style, name, fallback) {
+    if (style !== null) {
+      const value = style.getPropertyValue(name).trim();
+      if (value.length > 0) {
+        return value;
+      }
+    }
+    return fallback;
+  }
+
+  function getPalette() {
+    const root = document.documentElement;
+    const theme = resolveTheme(root);
+    if (cachedPalette !== null && cachedPaletteTheme === theme) {
+      return cachedPalette;
+    }
+    const light = theme === THEMES.LIGHT;
+    const fallback = PALETTE_FALLBACKS[theme];
+    const style = typeof window.getComputedStyle === "function"
+      ? window.getComputedStyle(root)
+      : null;
+    const palette = Object.freeze({
+      light,
+      bg: readCssToken(style, "--bg", fallback.bg),
+      elev: readCssToken(style, "--bg-elev", fallback.elev),
+      plate: readCssToken(style, "--bg-plate", fallback.plate),
+      code: readCssToken(style, "--bg-code", fallback.code),
+      ink: readCssToken(style, "--ink", fallback.ink),
+      ink2: readCssToken(style, "--ink-2", fallback.ink2),
+      ink3: readCssToken(style, "--ink-3", fallback.ink3),
+      line: readCssToken(style, "--canvas-line", fallback.line),
+      lineStrong: readCssToken(style, "--canvas-line-strong", fallback.lineStrong),
+      brass: readCssToken(style, "--brass", fallback.brass),
+      brassBright: readCssToken(style, "--brass-bright", fallback.brassBright),
+      brassGlow: readCssToken(style, "--canvas-brass-glow", fallback.brassGlow),
+      brassSoft: readCssToken(style, "--brass-soft", fallback.brassSoft),
+      mint: readCssToken(style, "--mint", fallback.mint),
+      mintGlow: readCssToken(style, "--canvas-mint-glow", fallback.mintGlow),
+      mintSoft: readCssToken(style, "--mint-soft", fallback.mintSoft),
+      vermilion: readCssToken(style, "--vermilion", fallback.vermilion),
+      vermilionSoft: readCssToken(style, "--vermilion-soft", fallback.vermilionSoft),
+    });
+    cachedPaletteTheme = theme;
+    cachedPalette = palette;
+    return palette;
   }
 
   function roundRectPath(ctx, x, y, w, h, r) {
@@ -376,6 +426,8 @@
     const toggle = document.getElementById("theme-toggle");
     function refresh() {
       const current = resolveTheme(root);
+      invalidatePaletteCache();
+      getPalette();
       syncThemeMeta(current);
       if (toggle instanceof HTMLButtonElement) {
         toggle.hidden = false;
@@ -3225,6 +3277,17 @@
     initSectionObserver();
     initCopyButtons();
     initScrollableTables();
+
+    if (document.readyState !== "complete") {
+      window.addEventListener(
+        "load",
+        () => {
+          invalidatePaletteCache();
+          redrawAllCanvases();
+        },
+        { once: true },
+      );
+    }
 
     if (document.fonts && document.fonts.ready && typeof document.fonts.ready.then === "function") {
       document.fonts.ready.then(redrawAllCanvases).catch(() => {});
