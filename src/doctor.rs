@@ -92,7 +92,12 @@ async fn evaluate(settings: crate::environment::DoctorSettings) -> DoctorReport 
 
     let environment = check_environment(&errors, allow_tracked_dev_keys);
     let registrations = check_cron_and_outbox();
-    let [capacity, migrations, keys] = if let Some(database_url) = database_url {
+    let certificate = lnd_tls_certificate.as_ref();
+    let tls = check_lnd_tls_certificate(certificate, serialmint::clock::now_utc());
+    let probe = async |database: Option<&database_runtime::Database>| {
+        check_lnd_probe(lnd_endpoint.as_ref(), certificate, lnd_macaroon, database).await
+    };
+    let [capacity, migrations, keys, lnd] = if let Some(database_url) = database_url {
         let (database, close_pool) =
             database_runtime::Database::build(database_url.expose(), crate::databases::COMMAND);
         let (sessions, close_sessions) = database_runtime::Sessions::new(database_url.expose());
@@ -103,21 +108,21 @@ async fn evaluate(settings: crate::environment::DoctorSettings) -> DoctorReport 
             check_migrations(&sessions).await,
             check_encryption_keys(&database, cipher.as_ref(), indexes.as_ref(), mint_keys.as_ref())
                 .await,
+            probe(Some(&database)).await,
         ];
         close_pool.close();
         close_sessions.close();
         results
     } else {
-        ["postgres_capacity", "migrations", "encryption_keys"].map(|name| CheckResult {
-            name,
-            status: CheckStatus::Fail,
-            detail: "skipped: DATABASE_URL is missing or invalid".to_owned(),
-        })
+        let [capacity, migrations, keys] = ["postgres_capacity", "migrations", "encryption_keys"]
+            .map(|name| CheckResult {
+                name,
+                status: CheckStatus::Fail,
+                detail: "skipped: DATABASE_URL is missing or invalid".to_owned(),
+            });
+        [capacity, migrations, keys, probe(None).await]
     };
 
-    let certificate = lnd_tls_certificate.as_ref();
-    let tls = check_lnd_tls_certificate(certificate, serialmint::clock::now_utc());
-    let lnd = check_lnd_probe(lnd_endpoint.as_ref(), certificate, lnd_macaroon).await;
     DoctorReport { checks: [environment, registrations, capacity, migrations, keys, tls, lnd] }
 }
 
@@ -331,15 +336,14 @@ async fn check_lnd_probe(
     endpoint: Option<&serialmint::lightning::LndEndpoint>,
     certificate: Option<&serialmint::lightning::LndTlsCertificate>,
     macaroon: Option<crate::environment::Secret<serialmint::lightning::LndMacaroon>>,
+    database: Option<&database_runtime::Database>,
 ) -> CheckResult {
+    let failed = |detail| CheckResult { name: "lnd_probe", status: CheckStatus::Fail, detail };
     let (Some(endpoint), Some(certificate), Some(macaroon)) = (endpoint, certificate, macaroon)
     else {
-        return CheckResult {
-            name: "lnd_probe",
-            status: CheckStatus::Fail,
-            detail: "skipped: LND_ENDPOINT, LND_TLS_CERT, or LND_MACAROON is missing or invalid"
-                .to_owned(),
-        };
+        return failed(
+            "skipped: LND_ENDPOINT, LND_TLS_CERT, or LND_MACAROON is missing or invalid".to_owned(),
+        );
     };
     let client = match serialmint::lightning::LndClient::connect_lazy(
         endpoint,
@@ -347,23 +351,40 @@ async fn check_lnd_probe(
         macaroon.into_exposed(),
     ) {
         Ok(client) => client,
-        Err(error) => {
-            return CheckResult {
-                name: "lnd_probe",
-                status: CheckStatus::Fail,
-                detail: error.to_string(),
-            };
-        },
+        Err(error) => return failed(error.to_string()),
     };
-    match client.probe().await {
-        Ok(_) => CheckResult {
+    let node = match client.probe().await {
+        Ok(node) => node,
+        Err(error) => return failed(error.to_string()),
+    };
+    let Some(database) = database else {
+        return CheckResult {
+            name: "lnd_probe",
+            status: CheckStatus::Warn,
+            detail: "LND reachable but no database to check the node identity".to_owned(),
+        };
+    };
+    let pool = database.pool();
+    let inspection = database::within(
+        database::Budget::of(1),
+        features::mint::inspect_lightning_node(&pool, node.identity_pubkey),
+    );
+    match tokio::time::timeout(database::TRANSACTION_TIMEOUT, inspection).await {
+        Ok(Ok(features::mint::LightningNodeInspection::Matched)) => CheckResult {
             name: "lnd_probe",
             status: CheckStatus::Pass,
-            detail: "LND reachable and macaroon has all required permissions".to_owned(),
+            detail: "LND identity matches and macaroon has all required permissions".to_owned(),
         },
-        Err(error) => {
-            CheckResult { name: "lnd_probe", status: CheckStatus::Fail, detail: error.to_string() }
+        Ok(Ok(features::mint::LightningNodeInspection::Unbound)) => CheckResult {
+            name: "lnd_probe",
+            status: CheckStatus::Warn,
+            detail: format!(
+                "LND reachable but database unbound. Verify identity_pubkey {} before first boot",
+                node.identity_pubkey.to_hex(),
+            ),
         },
+        Ok(Err(error)) => failed(error.to_string()),
+        Err(_) => failed("database LND identity inspection timed out".to_owned()),
     }
 }
 

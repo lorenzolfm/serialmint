@@ -257,6 +257,98 @@ async fn mint_quote_lifecycle_and_lightning_cursor_advance_monotonically() {
         .await
         .unwrap();
     assert_eq!(stored_sync, Some(later));
+
+    let first_pubkey = cashu::Point::from_hex(
+        "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+    )
+    .unwrap();
+    let other_pubkey = cashu::Point::from_hex(
+        "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+    )
+    .unwrap();
+
+    let first_bind = database
+        .write(async move |connection| {
+            database::queries::lightning_cursor::bind_node(connection, first_pubkey).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(first_bind, database::queries::lightning_cursor::NodeBinding::Recorded);
+
+    let repeat_bind = database
+        .write(async move |connection| {
+            database::queries::lightning_cursor::bind_node(connection, first_pubkey).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(repeat_bind, database::queries::lightning_cursor::NodeBinding::Matched);
+
+    let mismatched_bind = database
+        .write(async move |connection| {
+            database::queries::lightning_cursor::bind_node(connection, other_pubkey).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        mismatched_bind,
+        database::queries::lightning_cursor::NodeBinding::Mismatch { expected: first_pubkey }
+    );
+
+    database
+        .read(async |connection| {
+            let node = database::queries::lightning_cursor::read_node(connection).await?;
+            let cursor = database::queries::lightning_cursor::read(connection).await?;
+            let sync = database::queries::lightning_cursor::read_synced_at(connection).await?;
+            assert_eq!(node, Some(first_pubkey));
+            assert_eq!(cursor, Some(advanced));
+            assert_eq!(sync, Some(later));
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_lightning_node_bindings_agree_on_one_identity() {
+    let test_database = database::testing::test_database().await;
+    let database = database::testing::pool(
+        test_database.url(),
+        std::num::NonZeroU16::new(3).unwrap(),
+        CONNECTION_WAIT_MAX,
+    )
+    .unwrap();
+    let first = cashu::SecretKey::from_bytes(&[1; 32]).unwrap().public_key();
+    let other = cashu::SecretKey::from_bytes(&[2; 32]).unwrap().public_key();
+    assert_ne!(first, other);
+    let bind = async |key| {
+        database
+            .write(async move |connection| {
+                database::queries::lightning_cursor::bind_node(connection, key).await
+            })
+            .await
+            .unwrap()
+    };
+    let (initial, repeat, different) = tokio::join!(bind(first), bind(first), bind(other));
+    let stored = database
+        .read(async |connection| database::queries::lightning_cursor::read_node(connection).await)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut recorded = 0;
+    for (key, binding) in [(first, initial), (first, repeat), (other, different)] {
+        match binding {
+            database::queries::lightning_cursor::NodeBinding::Recorded => {
+                assert_eq!(key, stored);
+                recorded += 1;
+            },
+            database::queries::lightning_cursor::NodeBinding::Matched => assert_eq!(key, stored),
+            database::queries::lightning_cursor::NodeBinding::Mismatch { expected } => {
+                assert_ne!(key, stored);
+                assert_eq!(expected, stored);
+            },
+        }
+    }
+    assert_eq!(recorded, 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -360,6 +360,41 @@ pub(crate) async fn checked(
     Ok(if live.await?.is_some() { Checked::Permitted } else { Checked::Forbidden })
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum PermissionRefused {
+    NoSession,
+    MustChangePassword,
+    Forbidden,
+}
+
+pub(crate) async fn permitted(
+    connection: &mut database::WriteConnection<'_>,
+    digest: &database::queries::admin_sessions::TokenDigest,
+    permission: Permission,
+) -> Result<
+    std::ops::ControlFlow<PermissionRefused, database::queries::admin_users::ActiveAdmin>,
+    database::Error,
+> {
+    let admin = match crate::admin_sessions::fresh_session(connection, digest).await? {
+        std::ops::ControlFlow::Continue(admin) => admin,
+        std::ops::ControlFlow::Break(crate::admin_sessions::FreshRefused::NoSession) => {
+            return Ok(std::ops::ControlFlow::Break(PermissionRefused::NoSession));
+        },
+        std::ops::ControlFlow::Break(crate::admin_sessions::FreshRefused::MustChangePassword) => {
+            return Ok(std::ops::ControlFlow::Break(PermissionRefused::MustChangePassword));
+        },
+    };
+    let live = database::queries::admin_user_permissions::live(
+        connection,
+        admin.id(),
+        permission.method(),
+    );
+    if live.await?.is_none() {
+        return Ok(std::ops::ControlFlow::Break(PermissionRefused::Forbidden));
+    }
+    Ok(std::ops::ControlFlow::Continue(admin))
+}
+
 type Rechecked<'fresh> = std::ops::ControlFlow<Refused, crate::admin_step_up::Rechecked<'fresh>>;
 
 pub(crate) async fn fresh_admin<'fresh>(
@@ -577,6 +612,16 @@ pub enum ListOutcome {
     NoAdmin,
 }
 
+impl From<PermissionRefused> for ListOutcome {
+    fn from(refused: PermissionRefused) -> Self {
+        match refused {
+            PermissionRefused::NoSession => Self::NoSession,
+            PermissionRefused::MustChangePassword => Self::MustChangePassword,
+            PermissionRefused::Forbidden => Self::Forbidden,
+        }
+    }
+}
+
 pub async fn list(
     database: &database::Pool,
     token: &crate::admin_sessions::Token,
@@ -585,13 +630,10 @@ pub async fn list(
 ) -> Result<ListOutcome, database::Error> {
     let digest = token.digest();
     let listed = database.write(async move |connection| {
-        let Some(reader) = crate::admin_sessions::authenticated(connection, &digest).await? else {
-            return Ok(ListOutcome::NoSession);
-        };
-        match checked(connection, &reader, Permission::LIST).await? {
-            Checked::Permitted => {},
-            Checked::Forbidden => return Ok(ListOutcome::Forbidden),
-            Checked::MustChangePassword => return Ok(ListOutcome::MustChangePassword),
+        if let std::ops::ControlFlow::Break(refused) =
+            permitted(connection, &digest, Permission::LIST).await?
+        {
+            return Ok(refused.into());
         }
         let found = database::queries::admin_users::find_by_public_id(connection, admin).await?;
         let Some(holder) = found else {
@@ -1154,6 +1196,104 @@ pub(crate) mod tests {
             crate::admin_permissions::Check::NoSession
         );
         assert_eq!(setup.sessions().await, ["replaced", "idle"]);
+    }
+
+    #[tokio::test]
+    async fn pending_melts_and_dead_messages_preserve_each_permission_refusal() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let first = first(&setup).await;
+        let issued = issued(&setup, OTHER).await;
+        let unknown = crate::admin_sessions::Token::generate().unwrap();
+        let id = database::queries::outbox::MessageId::parse("1").unwrap();
+        let addresses = [database::queries::outbox::Address::new("a-message")];
+        let cases = [
+            (
+                &unknown,
+                crate::melt::ListPendingMeltsOutcome::NoSession,
+                crate::admin_outbox::ListDeadMessagesOutcome::NoSession,
+                crate::admin_outbox::ReviveMessageOutcome::NoSession,
+            ),
+            (
+                &issued.signed_in.token,
+                crate::melt::ListPendingMeltsOutcome::MustChangePassword,
+                crate::admin_outbox::ListDeadMessagesOutcome::MustChangePassword,
+                crate::admin_outbox::ReviveMessageOutcome::MustChangePassword,
+            ),
+            (
+                &first.token,
+                crate::melt::ListPendingMeltsOutcome::Forbidden,
+                crate::admin_outbox::ListDeadMessagesOutcome::Forbidden,
+                crate::admin_outbox::ReviveMessageOutcome::Forbidden,
+            ),
+        ];
+        for (token, pending, dead, revival) in cases {
+            let melts = crate::melt::list_pending_melts(&setup.database, token, None);
+            assert_eq!(melts.await.unwrap(), pending);
+            let messages =
+                crate::admin_outbox::list_dead_messages(&setup.database, token, None, None);
+            assert_eq!(messages.await.unwrap(), dead);
+            let revive =
+                crate::admin_outbox::revive_message(&setup.database, token, id, &addresses);
+            assert_eq!(revive.await.unwrap(), revival);
+        }
+
+        let reader = other(&setup, READER).await;
+        let granted = grant(&setup, &first, reader.public_id, "ListPendingMelts", NEVER).await;
+        assert_eq!(granted, crate::admin_permissions::GrantOutcome::Granted);
+        let melts = crate::melt::list_pending_melts(&setup.database, &reader.token, None);
+        assert!(matches!(melts.await.unwrap(), crate::melt::ListPendingMeltsOutcome::Listed(_)));
+    }
+
+    #[tokio::test]
+    async fn revival_rechecks_its_own_grant_after_the_log_opens() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let first = first(&setup).await;
+        let reader = other(&setup, READER).await;
+        let granted = grant(&setup, &first, reader.public_id, "ListDeadMessages", NEVER).await;
+        assert_eq!(granted, crate::admin_permissions::GrantOutcome::Granted);
+        let address = database::queries::outbox::Address::new("a-message");
+        let insert = "INSERT INTO outbox (
+                        address, payload, created_at, attempts, available_at, last_error, dead_at,
+                        tries_max, pause_first_ms, pause_max_ms, revivals, kind, concurrency
+                      ) SELECT $1::text, '{}', due, 1, due, 'failed', due, 1, 1000, 1000, 0,
+                          'lasting', 'concurrent' FROM (SELECT to_timestamp($2::bigint) AS due) t";
+        let now = *setup.clock.lock().unwrap();
+        let inserted = setup.client.execute(insert, &[&address.get(), &now.unix_timestamp()]).await;
+        assert_eq!(inserted.unwrap(), 1);
+        let list =
+            || crate::admin_outbox::list_dead_messages(&setup.database, &reader.token, None, None);
+        let listed = list().await.unwrap();
+        let crate::admin_outbox::ListDeadMessagesOutcome::Listed(page) = &listed else {
+            panic!("the reader can list dead messages");
+        };
+        let [message] = page.messages.as_slice() else {
+            panic!("one dead message");
+        };
+        let addresses = [address];
+        let revive = || {
+            crate::admin_outbox::revive_message(
+                &setup.database,
+                &reader.token,
+                message.id,
+                &addresses,
+            )
+        };
+        assert_eq!(revive().await.unwrap(), crate::admin_outbox::ReviveMessageOutcome::Forbidden);
+
+        let expires_at = now + time::Duration::seconds(1);
+        let expiry = database::queries::admin_user_permissions::Expiry::At(expires_at);
+        let granted = grant(&setup, &first, reader.public_id, "ReviveMessage", expiry).await;
+        assert_eq!(granted, crate::admin_permissions::GrantOutcome::Granted);
+        let checked = check(&setup, &reader.token, "ReviveMessage").await;
+        assert_eq!(checked, crate::admin_permissions::Check::Permitted);
+        setup.pass(std::time::Duration::from_secs(1));
+
+        assert_eq!(revive().await.unwrap(), crate::admin_outbox::ReviveMessageOutcome::Forbidden);
+        assert_eq!(list().await.unwrap(), listed);
+
+        let granted = grant(&setup, &first, reader.public_id, "ReviveMessage", NEVER).await;
+        assert_eq!(granted, crate::admin_permissions::GrantOutcome::Granted);
+        assert_eq!(revive().await.unwrap(), crate::admin_outbox::ReviveMessageOutcome::Revived);
     }
 
     #[tokio::test]

@@ -212,15 +212,7 @@ impl std::fmt::Display for Method {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::AdminMethod, diesel::pg::Pg> for Method {
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        std::io::Write::write_fmt(out, format_args!("{self}"))?;
-        Ok(diesel::serialize::IsNull::No)
-    }
-}
+crate::types::sql::format_to_sql!(Method as crate::schema::sql_types::AdminMethod);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StoredService {

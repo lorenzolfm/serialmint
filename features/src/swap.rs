@@ -81,6 +81,7 @@ pub enum SwapOutcome {
     UnitMismatch,
     Unbalanced,
     ProofVerificationFailed,
+    SpendingConditionFailed(cashu::SpendingConditionError),
     AlreadySpent,
     Pending,
     AlreadySigned,
@@ -764,7 +765,10 @@ pub(crate) fn sign_outputs_for_keyset<T: Sync>(
     collect_signed_chunks(outputs.len(), chunk_results)
 }
 
-fn verify_spending_conditions_for_swap(staged: &StagedSwap, now_unix: i64) -> bool {
+fn verify_spending_conditions_for_swap(
+    staged: &StagedSwap,
+    now_unix: i64,
+) -> Result<(), cashu::SpendingConditionError> {
     let inputs = build_spending_condition_inputs(&staged.inputs, StagedInput::as_input_to_verify);
     let outputs: Vec<cashu::SpendingConditionOutputInput> = staged
         .outputs
@@ -779,7 +783,6 @@ fn verify_spending_conditions_for_swap(staged: &StagedSwap, now_unix: i64) -> bo
         cashu::SpendingConditionOperation::Swap { outputs: &outputs },
         now_unix,
     )
-    .is_ok()
 }
 
 fn verify_and_sign(
@@ -799,8 +802,8 @@ fn verify_and_sign(
         return Ok(VerifyAndSignOutcome::Refused(SwapOutcome::ProofVerificationFailed));
     }
 
-    if !verify_spending_conditions_for_swap(staged, now_unix) {
-        return Ok(VerifyAndSignOutcome::Refused(SwapOutcome::ProofVerificationFailed));
+    if let Err(error) = verify_spending_conditions_for_swap(staged, now_unix) {
+        return Ok(VerifyAndSignOutcome::Refused(SwapOutcome::SpendingConditionFailed(error)));
     }
 
     let output_keyset = resolved.output_keyset;
@@ -940,13 +943,13 @@ pub async fn swap_staged(
                 return Ok(SwapOutcome::InactiveKeyset);
             };
             let staged_for_conditions = std::sync::Arc::clone(&staged);
-            let conditions_ok = crate::admins::off_the_workers(move || {
+            let conditions = crate::admins::off_the_workers(move || {
                 verify_spending_conditions_for_swap(&staged_for_conditions, now_unix)
             })
             .await
             .map_err(|cancelled| SwapError::CryptoCancelled(cancelled.0))?;
-            if !conditions_ok {
-                return Ok(SwapOutcome::ProofVerificationFailed);
+            if let Err(error) = conditions {
+                return Ok(SwapOutcome::SpendingConditionFailed(error));
             }
             return Ok(SwapOutcome::Swapped(replayed));
         },
@@ -3170,14 +3173,19 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(rejected, crate::swap::SwapOutcome::ProofVerificationFailed);
+        assert_eq!(
+            rejected,
+            crate::swap::SwapOutcome::SpendingConditionFailed(
+                cashu::SpendingConditionError::InsufficientSignatures,
+            )
+        );
 
         let signature = cashu::sign_schnorr_message(&p2pk_secret_key, p2pk_secret.as_bytes());
         let witness = database::queries::proofs::ProofWitness::try_from(
             serde_json::json!({ "signatures": [signature.to_hex()] }).to_string(),
         )
         .unwrap();
-        let mut signed_input = unsigned_input;
+        let mut signed_input = unsigned_input.clone();
         signed_input.witness = Some(witness);
 
         let crate::swap::SwapOutcome::Swapped(first) = crate::swap::swap(
@@ -3258,6 +3266,16 @@ mod tests {
         .unwrap() else {
             panic!("expected Rotated");
         };
+
+        let rejected_replay = crate::swap::swap(
+            &setup.database,
+            &keys,
+            swap_batch(vec![unsigned_input]),
+            swap_batch(vec![output]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rejected_replay, rejected);
 
         let crate::swap::SwapOutcome::Swapped(replayed_rotated) = crate::swap::swap(
             &setup.database,
@@ -3429,7 +3447,9 @@ mod tests {
             )
             .await
             .unwrap(),
-            crate::swap::SwapOutcome::ProofVerificationFailed
+            crate::swap::SwapOutcome::SpendingConditionFailed(
+                cashu::SpendingConditionError::TooManySignatures,
+            )
         );
         assert_eq!(probe.count(), 0);
 
@@ -3461,7 +3481,9 @@ mod tests {
             )
             .await
             .unwrap(),
-            crate::swap::SwapOutcome::ProofVerificationFailed
+            crate::swap::SwapOutcome::SpendingConditionFailed(
+                cashu::SpendingConditionError::TooManySignatures,
+            )
         );
         assert_eq!(one_sig_probe.count(), 0);
 
@@ -3474,7 +3496,9 @@ mod tests {
             )
             .await
             .unwrap(),
-            crate::swap::SwapOutcome::ProofVerificationFailed
+            crate::swap::SwapOutcome::SpendingConditionFailed(
+                cashu::SpendingConditionError::InsufficientSignatures,
+            )
         );
         assert_eq!(
             probe.count(),

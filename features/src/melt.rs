@@ -252,6 +252,21 @@ impl NodePubkey {
     pub fn to_compressed_bytes(self) -> [u8; NODE_PUBKEY_BYTES] {
         self.0.to_compressed_bytes()
     }
+
+    #[must_use]
+    pub fn to_hex(self) -> String {
+        self.0.to_hex()
+    }
+
+    #[must_use]
+    pub(crate) const fn into_point(self) -> cashu::Point {
+        self.0
+    }
+
+    #[must_use]
+    pub(crate) const fn from_point(point: cashu::Point) -> Self {
+        Self(point)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -499,6 +514,7 @@ pub enum MeltOutcome {
     UnitMismatch,
     Unbalanced,
     ProofVerificationFailed,
+    SpendingConditionFailed(cashu::SpendingConditionError),
     AlreadySpent,
     ProofsPending,
     OutputsAlreadySigned,
@@ -848,7 +864,10 @@ async fn melt_preflight(
     }))
 }
 
-fn verify_spending_conditions_for_melt(staged: &StagedMelt, now_unix: i64) -> bool {
+fn verify_spending_conditions_for_melt(
+    staged: &StagedMelt,
+    now_unix: i64,
+) -> Result<(), cashu::SpendingConditionError> {
     assert_ne!(staged.quote_id_string, "");
     let condition_inputs = crate::swap::build_spending_condition_inputs(
         &staged.inputs,
@@ -871,7 +890,6 @@ fn verify_spending_conditions_for_melt(staged: &StagedMelt, now_unix: i64) -> bo
         },
         now_unix,
     )
-    .is_ok()
 }
 
 fn verify_melt(
@@ -899,8 +917,8 @@ fn verify_melt(
         return Ok(VerifyOutcome::Refused(MeltOutcome::Unbalanced));
     }
 
-    if !verify_spending_conditions_for_melt(staged, now_unix) {
-        return Ok(VerifyOutcome::Refused(MeltOutcome::ProofVerificationFailed));
+    if let Err(error) = verify_spending_conditions_for_melt(staged, now_unix) {
+        return Ok(VerifyOutcome::Refused(MeltOutcome::SpendingConditionFailed(error)));
     }
 
     let new_pending_proofs = crate::swap::prepare_sorted_spent_proofs(
@@ -2015,6 +2033,18 @@ pub enum ListPendingMeltsOutcome {
     Forbidden,
 }
 
+impl From<crate::admin_permissions::PermissionRefused> for ListPendingMeltsOutcome {
+    fn from(refused: crate::admin_permissions::PermissionRefused) -> Self {
+        match refused {
+            crate::admin_permissions::PermissionRefused::NoSession => Self::NoSession,
+            crate::admin_permissions::PermissionRefused::MustChangePassword => {
+                Self::MustChangePassword
+            },
+            crate::admin_permissions::PermissionRefused::Forbidden => Self::Forbidden,
+        }
+    }
+}
+
 pub async fn list_pending_melts(
     database: &database::Pool,
     token: &crate::admin_sessions::Token,
@@ -2023,19 +2053,11 @@ pub async fn list_pending_melts(
     let digest = token.digest();
     database
         .write(async move |connection| {
-            let Some(admin) = crate::admin_sessions::authenticated(connection, &digest).await?
-            else {
-                return Ok(ListPendingMeltsOutcome::NoSession);
-            };
             let permission = crate::admin_permissions::Permission::LIST_PENDING_MELTS;
-            match crate::admin_permissions::checked(connection, &admin, permission).await? {
-                crate::admin_permissions::Checked::Permitted => {},
-                crate::admin_permissions::Checked::Forbidden => {
-                    return Ok(ListPendingMeltsOutcome::Forbidden);
-                },
-                crate::admin_permissions::Checked::MustChangePassword => {
-                    return Ok(ListPendingMeltsOutcome::MustChangePassword);
-                },
+            if let std::ops::ControlFlow::Break(refused) =
+                crate::admin_permissions::permitted(connection, &digest, permission).await?
+            {
+                return Ok(refused.into());
             }
             let page = database::queries::melt_quotes::list_pending_page(connection, after).await?;
             let next_after = page.more_after().map(|quote| {
@@ -4294,7 +4316,9 @@ mod tests {
             )
             .await
             .unwrap(),
-            crate::melt::MeltOutcome::ProofVerificationFailed
+            crate::melt::MeltOutcome::SpendingConditionFailed(
+                cashu::SpendingConditionError::TooManySignatures,
+            )
         );
         assert_eq!(probe.count(), 0);
 
@@ -4329,7 +4353,9 @@ mod tests {
             )
             .await
             .unwrap(),
-            crate::melt::MeltOutcome::ProofVerificationFailed
+            crate::melt::MeltOutcome::SpendingConditionFailed(
+                cashu::SpendingConditionError::TooManySignatures,
+            )
         );
         assert_eq!(one_sig_probe.count(), 0);
 
@@ -4346,7 +4372,9 @@ mod tests {
             )
             .await
             .unwrap(),
-            crate::melt::MeltOutcome::ProofVerificationFailed
+            crate::melt::MeltOutcome::SpendingConditionFailed(
+                cashu::SpendingConditionError::InsufficientSignatures,
+            )
         );
         let expected_bound_checks =
             (cashu::SPENDING_CONDITION_KEYS_MAX - 8 + 1) * cashu::SPENDING_CONDITION_SIGNATURES_MAX;

@@ -1,3 +1,4 @@
+use std::io::Write as _;
 use tracing::Instrument as _;
 
 mod admin_cli;
@@ -38,7 +39,26 @@ const _: () =
 const _: () = assert!(telemetry::EXPORT_TIMEOUT.as_nanos() < crate::shutdown::FLUSH_MAX.as_nanos());
 
 #[tokio::main]
-async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
+async fn main() -> std::process::ExitCode {
+    match run().await {
+        Ok(code) => code,
+        Err(error) => {
+            let mut stderr = std::io::stderr();
+            let message = error.to_string();
+            let mut plain = String::with_capacity(message.len());
+            for character in message.chars() {
+                match character {
+                    '\n' | '\\' | '"' | '\'' => plain.push(character),
+                    _ => plain.extend(character.escape_debug()),
+                }
+            }
+            drop(writeln!(stderr, "{plain}"));
+            std::process::ExitCode::FAILURE
+        },
+    }
+}
+
+async fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     let command = crate::commands::Command::parse(std::env::args_os().skip(1))?;
     match command {
         crate::commands::Command::Help(topic) => {
@@ -220,7 +240,25 @@ async fn serve(
         let lnd_for_solvency = std::sync::Arc::clone(&lnd);
         let reserves: std::sync::Arc<dyn features::solvency::ReserveBalance> = lnd_for_solvency;
         let lightning: std::sync::Arc<dyn serialmint::lightning::Lightning> = lnd;
-        tracing::info!(network = ?lightning_node_info.network, "LND is reachable");
+        let node_bound = tokio::select! {
+            biased;
+            signal = signals.next() => {
+                break 'ran failed(&format!("{} during the boot", signal.name()))
+            },
+            bound = database::within(
+                database::Budget::of(1),
+                features::mint::verify_lightning_node(
+                    &public_pool,
+                    lightning_node_info.identity_pubkey,
+                ),
+            )
+            .instrument(tracing::info_span!("lightning node check")) => bound,
+        };
+        let binding = match node_bound {
+            Ok(binding) => binding,
+            Err(error) => break 'ran failed(&error),
+        };
+        tracing::info!(network = ?lightning_node_info.network, ?binding, "LND is reachable");
         let admin = handlers::grpc::admin::AdminState {
             database: databases.admin.pool(),
             cipher: std::sync::Arc::clone(&cipher),

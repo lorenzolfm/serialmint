@@ -51,6 +51,9 @@ oEMSXSq2FTBnAiEAhgeJK/RCQiQ7K9rS3erCVhah3n8W1KvsLtfbNQY//Yo=
 -----END CERTIFICATE-----
 ";
 
+const DEFAULT_IDENTITY_PUBKEY: &str =
+    "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+
 const EXPIRED_CERT_PEM: &str = "\
 -----BEGIN CERTIFICATE-----
 MIIB2zCCAYGgAwIBAgIBATAKBggqhkjOPQQDAjBHMR8wHQYDVQQKDBZsbmQgYXV0
@@ -85,6 +88,8 @@ const ALL_PERMISSIONS: &[(&str, &str)] = &[
 
 struct Service {
     expected_macaroon: String,
+    identity_pubkey: String,
+    subscribe_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     granted_permissions: Vec<(String, String)>,
 }
 
@@ -120,8 +125,7 @@ impl lnrpc::lightning_server::Lightning for Service {
     ) -> Result<tonic::Response<lnrpc::GetInfoResponse>, tonic::Status> {
         self.check_auth(&request, "info", "read")?;
         Ok(tonic::Response::new(lnrpc::GetInfoResponse {
-            identity_pubkey: "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
-                .to_owned(),
+            identity_pubkey: self.identity_pubkey.clone(),
             chains: vec![lnrpc::Chain {
                 chain: "bitcoin".to_owned(),
                 network: "regtest".to_owned(),
@@ -151,6 +155,7 @@ impl lnrpc::lightning_server::Lightning for Service {
         &self,
         request: tonic::Request<lnrpc::InvoiceSubscription>,
     ) -> Result<tonic::Response<Self::SubscribeInvoicesStream>, tonic::Status> {
+        self.subscribe_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.check_auth(&request, "invoices", "read")?;
         let (_sender, receiver) = tokio::sync::mpsc::channel(1);
         Ok(tonic::Response::new(tokio_stream::wrappers::ReceiverStream::new(receiver)))
@@ -201,6 +206,7 @@ impl lnrpc::lightning_server::Lightning for Service {
 pub struct MockLnd {
     endpoint: String,
     tls_cert_base64: String,
+    subscribe_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -208,6 +214,18 @@ impl MockLnd {
     pub async fn start(expected_macaroon: &str) -> Self {
         Self::start_with_config(
             expected_macaroon,
+            DEFAULT_IDENTITY_PUBKEY,
+            ALL_PERMISSIONS,
+            SELF_SIGNED_CERT_PEM,
+            SELF_SIGNED_KEY_PEM,
+        )
+        .await
+    }
+
+    pub async fn start_with_pubkey(expected_macaroon: &str, identity_pubkey: &str) -> Self {
+        Self::start_with_config(
+            expected_macaroon,
+            identity_pubkey,
             ALL_PERMISSIONS,
             SELF_SIGNED_CERT_PEM,
             SELF_SIGNED_KEY_PEM,
@@ -221,6 +239,7 @@ impl MockLnd {
     ) -> Self {
         Self::start_with_config(
             expected_macaroon,
+            DEFAULT_IDENTITY_PUBKEY,
             permissions,
             SELF_SIGNED_CERT_PEM,
             SELF_SIGNED_KEY_PEM,
@@ -231,6 +250,7 @@ impl MockLnd {
     pub async fn start_expired(expected_macaroon: &str) -> Self {
         Self::start_with_config(
             expected_macaroon,
+            DEFAULT_IDENTITY_PUBKEY,
             ALL_PERMISSIONS,
             EXPIRED_CERT_PEM,
             EXPIRED_KEY_PEM,
@@ -240,6 +260,7 @@ impl MockLnd {
 
     async fn start_with_config(
         expected_macaroon: &str,
+        identity_pubkey: &str,
         permissions: &[(&str, &str)],
         cert_pem: &'static str,
         key_pem: &'static str,
@@ -249,8 +270,11 @@ impl MockLnd {
         let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
         let identity = tonic::transport::Identity::from_pem(cert_pem, key_pem);
         let tls = tonic::transport::ServerTlsConfig::new().identity(identity);
+        let subscribe_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let service = Service {
             expected_macaroon: expected_macaroon.to_owned(),
+            identity_pubkey: identity_pubkey.to_owned(),
+            subscribe_calls: std::sync::Arc::clone(&subscribe_calls),
             granted_permissions: permissions
                 .iter()
                 .map(|(entity, action)| ((*entity).to_owned(), (*action).to_owned()))
@@ -267,8 +291,13 @@ impl MockLnd {
         Self {
             endpoint: format!("https://{address}"),
             tls_cert_base64: base64::engine::general_purpose::STANDARD.encode(cert_pem),
+            subscribe_calls,
             task,
         }
+    }
+
+    pub fn subscribe_calls(&self) -> usize {
+        self.subscribe_calls.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub fn endpoint(&self) -> &str {
