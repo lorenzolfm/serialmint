@@ -1415,66 +1415,65 @@ async fn melt_accepts_large_witness_payloads_past_default_body_limit_and_refuses
         "inputs": inputs,
         "outputs": [{ "amount": 0, "id": keyset_id, "B_": change_blinded.to_hex() }],
     });
-    let encoded = serde_json::to_vec(&payload).unwrap();
-    assert!(encoded.len() > DEFAULT_BODY_MAX, "expected >64KiB payload, got {}", encoded.len());
-    assert!(encoded.len() < MELT_BODY_MAX, "expected <512KiB payload, got {}", encoded.len());
+    let mut encoded = serde_json::to_vec(&payload).unwrap();
+    assert!(encoded.len() > DEFAULT_BODY_MAX);
+    assert!(encoded.len() <= MELT_BODY_MAX);
+    encoded.resize(MELT_BODY_MAX + 1, b' ');
+    let encoded = axum::body::Bytes::from(encoded);
+    let post_melt = || {
+        axum::http::Request::post("/v1/melt/bolt11")
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+    };
 
-    let (status, melted) = post_json(&served, "/v1/melt/bolt11", &payload).await;
-    assert_eq!(status, axum::http::StatusCode::OK, "{melted}");
+    let past_default = axum::body::Bytes::from(vec![b' '; DEFAULT_BODY_MAX + 1]);
+    for (builder, bytes) in [
+        (post_melt(), encoded.clone()),
+        (
+            axum::http::Request::post("/v1/melt/quote/bolt11")
+                .header(axum::http::header::CONTENT_TYPE, "application/json"),
+            past_default.clone(),
+        ),
+        (
+            axum::http::Request::get(format!("/v1/melt/quote/bolt11/{quote_id}")),
+            past_default.clone(),
+        ),
+        (axum::http::Request::get("/v1/melt/bolt11"), past_default.clone()),
+    ] {
+        let request = builder.body(axum::body::Body::from(bytes)).unwrap();
+        let route = format!("{} {}", request.method(), request.uri());
+        let response = served.rest(request).await;
+        assert_eq!(response.status(), axum::http::StatusCode::PAYLOAD_TOO_LARGE, "{route}");
+        let body = axum::body::to_bytes(response.into_body(), DEFAULT_BODY_MAX).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({ "detail": "request body is too large", "code": 0 }),
+            "{route}"
+        );
+    }
+    assert_eq!(lightning.payment_attempts(payment_hash), 0);
+
+    let request = post_melt().body(axum::body::Body::from(encoded.slice(..MELT_BODY_MAX))).unwrap();
+    let response = served.rest(request).await;
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), DEFAULT_BODY_MAX).await.unwrap();
+    let melted: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(melted["state"], "PAID");
     assert_eq!(melted["payment_preimage"], preimage.to_hex());
     assert_eq!(melted["change"].as_array().unwrap().len(), 1);
+    assert_eq!(lightning.payment_attempts(payment_hash), 1);
 
-    let oversized = vec![b' '; MELT_BODY_MAX + 1];
-    let request = axum::http::Request::post("/v1/melt/bolt11")
-        .header(axum::http::header::CONTENT_TYPE, "application/json")
-        .body(axum::body::Body::from(oversized))
+    let wrong_method = axum::http::Request::get("/v1/melt/bolt11")
+        .body(axum::body::Body::from(past_default.slice(..DEFAULT_BODY_MAX)))
         .unwrap();
-    let response = served.rest(request).await;
-    assert_eq!(response.status(), axum::http::StatusCode::PAYLOAD_TOO_LARGE);
-    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(body, serde_json::json!({ "detail": "request body is too large", "code": 0 }));
-
-    let past_default = vec![b' '; DEFAULT_BODY_MAX + 1];
-    let oversized_quote_post = axum::http::Request::post("/v1/melt/quote/bolt11")
-        .header(axum::http::header::CONTENT_TYPE, "application/json")
-        .body(axum::body::Body::from(past_default.clone()))
-        .unwrap();
-    let response = served.rest(oversized_quote_post).await;
-    assert_eq!(response.status(), axum::http::StatusCode::PAYLOAD_TOO_LARGE);
-    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(body, serde_json::json!({ "detail": "request body is too large", "code": 0 }));
-
-    let oversized_quote_get = axum::http::Request::get(format!("/v1/melt/quote/bolt11/{quote_id}"))
-        .body(axum::body::Body::from(past_default.clone()))
-        .unwrap();
-    let response = served.rest(oversized_quote_get).await;
-    assert_eq!(response.status(), axum::http::StatusCode::PAYLOAD_TOO_LARGE);
-    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(body, serde_json::json!({ "detail": "request body is too large", "code": 0 }));
-
-    let wrong_method =
-        axum::http::Request::get("/v1/melt/bolt11").body(axum::body::Body::empty()).unwrap();
     let response = served.rest(wrong_method).await;
     assert_eq!(response.status(), axum::http::StatusCode::METHOD_NOT_ALLOWED);
-    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let body = axum::body::to_bytes(response.into_body(), DEFAULT_BODY_MAX).await.unwrap();
     let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(
         body,
         serde_json::json!({ "detail": "the route doesn't take that method", "code": 0 })
     );
-
-    let wrong_method_oversized = axum::http::Request::get("/v1/melt/bolt11")
-        .body(axum::body::Body::from(past_default))
-        .unwrap();
-    let response = served.rest(wrong_method_oversized).await;
-    assert_eq!(response.status(), axum::http::StatusCode::PAYLOAD_TOO_LARGE);
-    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(body, serde_json::json!({ "detail": "request body is too large", "code": 0 }));
 }
 
 #[tokio::test]

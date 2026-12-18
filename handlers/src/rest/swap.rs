@@ -1,11 +1,7 @@
-const SWAP_BODY_MAX: std::num::NonZeroUsize = std::num::NonZeroUsize::new(512 * 1024).unwrap();
-
-const _: () = assert!(SWAP_BODY_MAX.get() > crate::rest::BODY_MAX.get());
-
 pub(crate) fn routes() -> crate::rest::budgeted::BudgetedRouter<crate::state::AppState> {
     let swap_route = crate::rest::budgeted::BudgetedRouter::with_body_limit(
         database::Budget::of(3),
-        SWAP_BODY_MAX,
+        crate::rest::PROOF_BATCH_BODY_MAX,
         axum::Router::new().route("/v1/swap", axum::routing::post(post_swap)),
     );
     let read_routes = crate::rest::budgeted::BudgetedRouter::new(

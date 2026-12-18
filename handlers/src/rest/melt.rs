@@ -1,7 +1,3 @@
-const MELT_BODY_MAX: std::num::NonZeroUsize = std::num::NonZeroUsize::new(512 * 1024).unwrap();
-
-const _: () = assert!(MELT_BODY_MAX.get() > crate::rest::BODY_MAX.get());
-
 const MELT_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(15);
 
 const WATCH_UPDATES_MAX: usize = 32;
@@ -15,7 +11,7 @@ pub(crate) fn routes() -> crate::rest::budgeted::BudgetedRouter<crate::state::Ap
     );
     let melt_route = crate::rest::budgeted::BudgetedRouter::with_body_limit(
         database::Budget::of(4),
-        MELT_BODY_MAX,
+        crate::rest::PROOF_BATCH_BODY_MAX,
         axum::Router::new().route("/v1/melt/bolt11", axum::routing::post(post_melt)),
     );
     single_transaction.merge(melt_route)
