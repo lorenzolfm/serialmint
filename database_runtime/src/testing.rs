@@ -138,13 +138,6 @@ impl Switcher {
         }
         Ok(())
     }
-
-    pub async fn off(&self, keys: &[&str]) -> Result<(), tokio_postgres::Error> {
-        for key in keys {
-            self.switch(key, false).await?;
-        }
-        Ok(())
-    }
 }
 
 #[derive(Clone, Copy)]

@@ -568,4 +568,32 @@ mod tests {
             })
         );
     }
+
+    #[tokio::test]
+    async fn a_default_off_cron_writes_only_when_enabled() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let root = crate::admin_permissions::tests::first(&setup).await;
+        let switcher = holder(&setup, &root, OTHER).await;
+        let reader =
+            holder_of(&setup, &root, THIRD, crate::admin_permissions::Permission::LIST_CRONS).await;
+        let default_off_specs = [spec("a-default-off", HOUR, MINUTE, false)];
+        let schedule = schedule(&default_off_specs);
+
+        let noop_off =
+            switch(&setup.database, &schedule, &switcher.token, "a-default-off", false).await;
+        assert_eq!(noop_off, crate::crons::SetOutcome::Set);
+        assert_eq!(rows(&setup).await, Vec::<String>::new());
+
+        let enabled_at = now(&setup);
+        let on = switch(&setup.database, &schedule, &switcher.token, "a-default-off", true).await;
+        assert_eq!(on, crate::crons::SetOutcome::Set);
+        assert_eq!(rows(&setup).await, [row("a-default-off", true, enabled_at, &switcher)]);
+
+        let listed = crate::crons::list(&setup.database, &reader.token, &schedule).await.unwrap();
+        let crate::crons::ListOutcome::Listed(listed) = listed else {
+            panic!("expected listed outcome: {listed:?}");
+        };
+        assert_eq!(listed.len(), 2);
+        assert!(!listed[1].default_enabled);
+    }
 }
