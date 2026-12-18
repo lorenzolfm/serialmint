@@ -1,9 +1,9 @@
 use std::io::BufRead as _;
 use std::io::Write as _;
 
-const USAGE: &str = "usage: serialmint, to serve, serialmint admin create [--solo], \
-                     serialmint admin deactivate, serialmint admin remove-passkeys, \
-                     serialmint admin sync-permissions, or \
+const USAGE: &str = "usage: serialmint, to serve, serialmint doctor [--json], \
+                     serialmint admin create [--solo], serialmint admin deactivate, \
+                     serialmint admin remove-passkeys, serialmint admin sync-permissions, or \
                      serialmint admin <sign-in|sign-out|change-password|whoami|list|totp|\
                      permissions|crons|keysets|logs|melts|messages|solvency>";
 
@@ -13,9 +13,11 @@ serialmint - Bolt11 Cashu mint
 Usage:
   serialmint
   serialmint [OPTIONS]
+  serialmint doctor [--json]
   serialmint admin [OPTIONS] <SUBCOMMAND>
 
 Commands:
+  doctor                  Run read-only preflight checks without binding ports
   admin create [--solo]   Create an admin user (reads email from stdin)
   admin deactivate        Deactivate an admin user (reads email from stdin)
   admin remove-passkeys   Remove live passkeys for an admin (reads email from stdin)
@@ -41,6 +43,17 @@ Admin Client Options:
 Options:
   -h, --help              Print help
   -V, --version           Print version
+";
+
+const DOCTOR_HELP: &str = "\
+Run read-only deployment preflight checks without binding ports or mutating state
+
+Usage:
+  serialmint doctor [--json]
+
+Options:
+  --json      Emit a structured JSON report
+  -h, --help  Print help
 ";
 
 const ADMIN_HELP: &str = "\
@@ -340,6 +353,7 @@ Options:
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HelpTopic {
     Root,
+    Doctor,
     Admin,
     AdminCreate,
     AdminDeactivate,
@@ -363,6 +377,7 @@ pub(crate) enum HelpTopic {
 #[derive(Debug, PartialEq)]
 pub(crate) enum Command {
     Serve,
+    Doctor { json: bool },
     Help(HelpTopic),
     Version,
     AdminCreate { solo: bool },
@@ -394,6 +409,13 @@ impl Command {
             [] => Ok(Self::Serve),
             [flag] if is_help(flag) => Ok(Self::Help(HelpTopic::Root)),
             [flag] if is_version(flag) => Ok(Self::Version),
+            [doctor] if doctor == "doctor" => Ok(Self::Doctor { json: false }),
+            [doctor, flag] if doctor == "doctor" && flag == "--json" => {
+                Ok(Self::Doctor { json: true })
+            },
+            [doctor, flag] if doctor == "doctor" && is_help(flag) => {
+                Ok(Self::Help(HelpTopic::Doctor))
+            },
             [admin, flag] if admin == "admin" && is_help(flag) => Ok(Self::Help(HelpTopic::Admin)),
             [admin, create] if admin == "admin" && create == "create" => {
                 Ok(Self::AdminCreate { solo: false })
@@ -444,6 +466,7 @@ impl Command {
 pub(crate) fn help_text(topic: HelpTopic) -> &'static str {
     match topic {
         HelpTopic::Root => ROOT_HELP,
+        HelpTopic::Doctor => DOCTOR_HELP,
         HelpTopic::Admin => ADMIN_HELP,
         HelpTopic::AdminCreate => ADMIN_CREATE_HELP,
         HelpTopic::AdminDeactivate => ADMIN_DEACTIVATE_HELP,
@@ -1232,6 +1255,20 @@ mod tests {
     #[test]
     fn no_arguments_serve_and_each_admin_command_takes_none() {
         assert_eq!(parse(&[]), Ok(crate::commands::Command::Serve));
+        assert_eq!(parse(&["doctor"]), Ok(crate::commands::Command::Doctor { json: false }));
+        assert_eq!(
+            parse(&["doctor", "--json"]),
+            Ok(crate::commands::Command::Doctor { json: true })
+        );
+        assert_eq!(
+            parse(&["doctor", "--help"]),
+            Ok(crate::commands::Command::Help(crate::commands::HelpTopic::Doctor))
+        );
+        assert_eq!(
+            parse(&["doctor", "-h"]),
+            Ok(crate::commands::Command::Help(crate::commands::HelpTopic::Doctor))
+        );
+        assert!(parse(&["doctor", "--unknown"]).is_err());
         assert_eq!(
             parse(&["admin", "create"]),
             Ok(crate::commands::Command::AdminCreate { solo: false })

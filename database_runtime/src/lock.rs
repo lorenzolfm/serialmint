@@ -22,10 +22,11 @@ const MIGRATION_SETTINGS: &str = "SET SESSION default_transaction_isolation = 's
                                   SET SESSION lock_timeout = '2s'; \
                                   SET SESSION transaction_timeout = '10s'";
 
-const CAPACITY_SESSION: &str = "SET SESSION default_transaction_isolation = 'read committed'; \
-                                SET SESSION statement_timeout = '5s'; \
-                                SET SESSION lock_timeout = '2s'; \
-                                SET SESSION transaction_timeout = '10s'";
+const PROBE_SESSION: &str = "SET SESSION default_transaction_isolation = 'read committed'; \
+                             SET SESSION default_transaction_read_only = on; \
+                             SET SESSION statement_timeout = '5s'; \
+                             SET SESSION lock_timeout = '2s'; \
+                             SET SESSION transaction_timeout = '10s'";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lock {
@@ -109,7 +110,7 @@ pub(crate) async fn usable_connections(config: &tokio_postgres::Config) -> Resul
         config.connect_timeout(crate::TRANSACTION_TIMEOUT);
     }
     let mut connection = connect_raw(config).await?;
-    connection.batch_execute(CAPACITY_SESSION).await.map_err(Error::Query)?;
+    connection.batch_execute(PROBE_SESSION).await.map_err(Error::Query)?;
     #[expect(
         clippy::disallowed_methods,
         reason = "a single-row server setting query outside any pool"
@@ -197,28 +198,53 @@ impl Held {
 
 const MIGRATIONS_TABLE: &str = "__diesel_schema_migrations";
 
+#[derive(diesel::deserialize::QueryableByName)]
+struct PendingMigrations {
+    #[diesel(sql_type = diesel::sql_types::Array<diesel::sql_types::Text>)]
+    versions: Vec<String>,
+}
+
+const PENDING_MIGRATIONS: &str = "
+    SELECT ARRAY(
+        SELECT expected.version
+        FROM unnest($1::text[]) AS expected(version)
+        WHERE NOT EXISTS (
+            SELECT FROM __diesel_schema_migrations AS applied
+            WHERE applied.version = expected.version
+        )
+        ORDER BY expected.version
+    ) AS versions";
+
 pub(crate) async fn pending(config: &tokio_postgres::Config) -> Result<Vec<String>, MigrateError> {
-    let connected = connect(config.clone()).await;
-    let mut connection = connected.map_err(|error| MigrateError(error.into()))?;
+    let mut connection =
+        connect_raw(config.clone()).await.map_err(|error| MigrateError(error.into()))?;
+    connection.batch_execute(PROBE_SESSION).await.map_err(|error| MigrateError(error.into()))?;
     let recorded = diesel::select(sql::to_regclass(MIGRATIONS_TABLE).is_not_null());
     #[expect(
         clippy::disallowed_methods,
         reason = "a select of one value is one row, and get_result fails on none"
     )]
     let recorded = recorded.get_result::<bool>(&mut connection).await;
-    if !recorded.map_err(|error| MigrateError(error.into()))? {
-        let every = diesel::migration::MigrationSource::<diesel::pg::Pg>::migrations(&MIGRATIONS)
-            .map_err(MigrateError)?;
-        let mut every: Vec<String> =
-            every.iter().map(|migration| migration.name().version().to_string()).collect();
-        every.sort_unstable();
-        return Ok(every);
+    let recorded = recorded.map_err(|error| MigrateError(error.into()))?;
+    let migrations = diesel::migration::MigrationSource::<diesel::pg::Pg>::migrations(&MIGRATIONS)
+        .map_err(MigrateError)?;
+    let mut versions: Vec<String> =
+        migrations.iter().map(|migration| migration.name().version().to_string()).collect();
+    if !recorded {
+        versions.sort_unstable();
+        return Ok(versions);
     }
-    off_the_workers(connection, |connection| {
-        let pending = connection.pending_migrations(MIGRATIONS)?;
-        Ok(pending.iter().map(|migration| migration.name().version().to_string()).collect())
-    })
-    .await
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "one array bounded by the embedded migrations, without Diesel's table setup"
+    )]
+    let pending = diesel::sql_query(PENDING_MIGRATIONS)
+        .bind::<diesel::sql_types::Array<diesel::sql_types::Text>, _>(&versions)
+        .get_result::<PendingMigrations>(&mut connection)
+        .await
+        .map_err(|error| MigrateError(error.into()))?;
+    assert!(pending.versions.len() <= versions.len());
+    Ok(pending.versions)
 }
 
 type SyncConnection =

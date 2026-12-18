@@ -7,9 +7,17 @@ pub(crate) enum Checked {
     Matched,
 }
 
+#[derive(Debug, PartialEq)]
+pub(crate) enum Inspected {
+    Uninitialized,
+    NoKeysets,
+    Matched,
+}
+
 #[derive(Debug)]
 pub(crate) enum KeyCheckError {
     Database(database::Error),
+    Keysets(features::keysets::BootError),
     Seal(seal::SealError),
     OtherKey(seal::KeyId, seal::OpenError),
     NotTheValue(seal::KeyId),
@@ -20,6 +28,7 @@ impl std::fmt::Display for KeyCheckError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Database(error) => write!(formatter, "the key checks: {error}"),
+            Self::Keysets(error) => std::fmt::Display::fmt(error, formatter),
             Self::Seal(error) => write!(formatter, "the key checks: {error}"),
             Self::OtherKey(id, error) => write!(
                 formatter,
@@ -78,13 +87,7 @@ pub(crate) async fn check(
         else {
             return Ok(Checked::Recorded);
         };
-        opens(cipher, &recorded.sensitive)?;
-        opens(cipher, &recorded.regular)?;
-        opens(cipher, &recorded.totp)?;
-        opens(cipher, &recorded.admin_log)?;
-        if recorded.blind_index != ours {
-            return Err(KeyCheckError::OtherBlindIndexKey);
-        }
+        verify_recorded(cipher, &ours, &recorded)?;
         Ok(Checked::Matched)
     };
     checked.instrument(tracing::info_span!("key check")).await
@@ -114,6 +117,56 @@ pub(crate) async fn check_blind_index(
         Ok(())
     };
     checked.instrument(tracing::info_span!("blind index key check")).await
+}
+
+pub(crate) async fn inspect(
+    database: &database_runtime::Database,
+    cipher: &impl seal::Open,
+    indexes: &blind_index::Indexes,
+    mint_keys: &features::keysets::MintKeys,
+) -> Result<Inspected, KeyCheckError> {
+    let inspected = async {
+        let tag = blind_index::KeyCheckBlindIndex::generate(indexes);
+        let ours = database::types::BlindIndex::from(&tag);
+        let (recorded, keysets) = database::within(
+            database::Budget::of(1),
+            database.read(async move |connection| {
+                let recorded = database::queries::key_checks::find(connection).await?;
+                let keysets = database::queries::keysets::list(connection).await?;
+                Ok((recorded, keysets))
+            }),
+        )
+        .await
+        .map_err(KeyCheckError::Database)?;
+        if !keysets.is_empty() {
+            features::keysets::verify_existing(mint_keys, &keysets)
+                .map_err(KeyCheckError::Keysets)?;
+        }
+        let Some(recorded) = recorded else {
+            return Ok(Inspected::Uninitialized);
+        };
+        verify_recorded(cipher, &ours, &recorded)?;
+        if keysets.is_empty() {
+            return Ok(Inspected::NoKeysets);
+        }
+        Ok(Inspected::Matched)
+    };
+    inspected.instrument(tracing::info_span!("key inspect")).await
+}
+
+fn verify_recorded(
+    cipher: &impl seal::Open,
+    ours: &database::types::BlindIndex,
+    recorded: &database::queries::key_checks::KeyChecks,
+) -> Result<(), KeyCheckError> {
+    opens(cipher, &recorded.sensitive)?;
+    opens(cipher, &recorded.regular)?;
+    opens(cipher, &recorded.totp)?;
+    opens(cipher, &recorded.admin_log)?;
+    if recorded.blind_index != *ours {
+        return Err(KeyCheckError::OtherBlindIndexKey);
+    }
+    Ok(())
 }
 
 fn opens<C: seal::Class>(
@@ -285,5 +338,49 @@ mod tests {
             "BLIND_INDEX_KEY: not the key that the database's tags are under, as it makes another \
              tag of the key check than the first boot did",
         );
+    }
+
+    #[tokio::test]
+    async fn inspect_reports_uninitialized_without_writing_and_verifies_recorded_keys() {
+        let (test_database, database) = setup().await;
+        let mint_keys = features::keysets::MintKeys::new(cashu::testing::seed()).unwrap();
+        let (cipher, indexes) = (seal::testing::cipher(), blind_index::testing::indexes());
+        let (client, connection) =
+            tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(connection);
+
+        assert_eq!(
+            crate::keys::inspect(&database, &cipher, &indexes, &mint_keys).await.unwrap(),
+            crate::keys::Inspected::Uninitialized
+        );
+        let rows: i64 =
+            client.query_one("SELECT count(*) FROM key_checks", &[]).await.unwrap().get(0);
+        assert_eq!(rows, 0);
+
+        assert_eq!(
+            crate::keys::check(&database, &cipher, &indexes).await.unwrap(),
+            crate::keys::Checked::Recorded
+        );
+        assert_eq!(
+            crate::keys::inspect(&database, &cipher, &indexes, &mint_keys).await.unwrap(),
+            crate::keys::Inspected::NoKeysets
+        );
+        let booted = database::within(
+            database::Budget::of(2),
+            features::keysets::boot(&database.pool(), &mint_keys),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(booted, features::keysets::BootOutcome::CreatedInitial(_)));
+        assert_eq!(
+            crate::keys::inspect(&database, &cipher, &indexes, &mint_keys).await.unwrap(),
+            crate::keys::Inspected::Matched
+        );
+
+        let wrong_indexes =
+            blind_index::Indexes::new(&format!("{}==", "A".repeat(86)).parse().unwrap());
+        let error =
+            crate::keys::inspect(&database, &cipher, &wrong_indexes, &mint_keys).await.unwrap_err();
+        assert!(matches!(error, crate::keys::KeyCheckError::OtherBlindIndexKey), "{error:?}");
     }
 }
