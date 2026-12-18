@@ -5,11 +5,24 @@ std::thread_local! {
         const { std::cell::Cell::new(0) };
     pub(crate) static VERIFY_POINT_CALLS: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
+    pub(crate) static DECOMPRESS_POINT_CALLS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct PointCalls {
+    hash_to_curve: usize,
+    verify_point: usize,
+    decompress_point: usize,
 }
 
 #[must_use]
-pub fn bdhke_calls_on_current_thread() -> (usize, usize) {
-    (HASH_TO_CURVE_CALLS.get(), VERIFY_POINT_CALLS.get())
+pub fn point_calls_on_current_thread() -> PointCalls {
+    PointCalls {
+        hash_to_curve: HASH_TO_CURVE_CALLS.get(),
+        verify_point: VERIFY_POINT_CALLS.get(),
+        decompress_point: DECOMPRESS_POINT_CALLS.get(),
+    }
 }
 
 #[must_use]
@@ -20,17 +33,22 @@ pub fn seed() -> crate::Seed {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn bdhke_counts_hashing_and_verification_separately() {
+    fn counts_hashing_verification_and_point_decoding_separately() {
         let key = crate::SecretKey::from_bytes(&[1; crate::SCALAR_BYTES]).unwrap();
-        let (hashes, checks) = super::bdhke_calls_on_current_thread();
+        let mut expected = super::point_calls_on_current_thread();
         let hashed_secret = crate::hash_to_curve(b"counter").unwrap();
-        assert_eq!(super::bdhke_calls_on_current_thread(), (hashes + 1, checks));
+        expected.hash_to_curve += 1;
+        assert_eq!(super::point_calls_on_current_thread(), expected);
         let signature = crate::sign(&key, &hashed_secret);
         crate::verify_point(
             &key,
             crate::PointSignature { hashed_secret: &hashed_secret, signature: &signature },
         )
         .unwrap();
-        assert_eq!(super::bdhke_calls_on_current_thread(), (hashes + 1, checks + 1));
+        expected.verify_point += 1;
+        assert_eq!(super::point_calls_on_current_thread(), expected);
+        assert_eq!(crate::Point::from_hex(&hashed_secret.to_hex()).unwrap(), hashed_secret);
+        expected.decompress_point += 1;
+        assert_eq!(super::point_calls_on_current_thread(), expected);
     }
 }

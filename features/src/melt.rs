@@ -605,7 +605,7 @@ struct ReservedChangeOutputs {
 struct MeltCommit {
     quote_digest: database::queries::mint_quotes::QuoteDigest,
     request_digest: database::queries::RequestDigest,
-    hashed_secrets: crate::swap::QueryBatch<cashu::Point>,
+    proof_changes: crate::watch::PreparedChanges<crate::swap::QueryBatch<cashu::Point>>,
     quote_unit: database::queries::keysets::MintUnit,
     quote_amount: u64,
     quote_fee_reserve: u64,
@@ -614,7 +614,7 @@ struct MeltCommit {
 }
 
 enum VerifyOutcome {
-    Verified(MeltCommit),
+    Verified(std::sync::Arc<MeltCommit>),
     Refused(MeltOutcome),
 }
 
@@ -923,6 +923,8 @@ fn verify_melt(
     )
     .unwrap_or_else(|_| unreachable!("staged inputs came from a SwapBatch"));
     assert_eq!(hashed_secrets.len(), staged.inputs.len());
+    let proof_changes =
+        crate::watch::PreparedChanges::new::<crate::swap::ProofStateWatch>(hashed_secrets);
 
     let change_outputs = resolved.output_keyset.map(|keyset| {
         let mut outputs = Vec::with_capacity(staged.outputs.len());
@@ -947,16 +949,16 @@ fn verify_melt(
         ReservedChangeOutputs { keyset, outputs }
     });
 
-    Ok(VerifyOutcome::Verified(MeltCommit {
+    Ok(VerifyOutcome::Verified(std::sync::Arc::new(MeltCommit {
         quote_digest: staged.quote_digest,
         request_digest: staged.request_digest,
-        hashed_secrets,
+        proof_changes,
         quote_unit: resolved.quote_unit,
         quote_amount: resolved.quote_amount,
         quote_fee_reserve: resolved.quote_fee_reserve,
         new_pending_proofs,
         change_outputs,
-    }))
+    })))
 }
 
 pub async fn melt(
@@ -1006,7 +1008,7 @@ pub async fn melt(
     .await
     .map_err(|cancelled| MeltError::CryptoCancelled(cancelled.0))??;
     let commit = match verified {
-        VerifyOutcome::Verified(commit) => std::sync::Arc::new(commit),
+        VerifyOutcome::Verified(commit) => commit,
         VerifyOutcome::Refused(refused) => return Ok(refused),
     };
 
@@ -1030,7 +1032,7 @@ pub async fn melt(
                         }
                         let existing = database::queries::proofs::find_by_hashed_secrets(
                             connection,
-                            &commit.hashed_secrets,
+                            commit.proof_changes.keys(),
                         )
                         .await?;
                         let any_spent = existing.iter().any(|proof| {
@@ -1160,7 +1162,7 @@ async fn melt_commit(
     connection: &mut database::WriteConnection<'_>,
     commit: &MeltCommit,
 ) -> Result<CommitOutcome, database::Error> {
-    assert_eq!(commit.new_pending_proofs.len(), commit.hashed_secrets.len());
+    assert_eq!(commit.new_pending_proofs.len(), commit.proof_changes.keys().len());
     let Some(quote) =
         database::queries::melt_quotes::find_by_digest_for_update(connection, commit.quote_digest)
             .await?
@@ -1200,15 +1202,15 @@ async fn melt_commit(
     .await?
     .unwrap_or_else(|| unreachable!("FOR UPDATE lock holds unpaid quote at state_version"));
     assert_eq!(pending_quote.state_version(), next_state_version);
+    assert_eq!(pending_quote.request_digest(), Some(commit.request_digest));
     database::queries::proofs::insert_pending(
         connection,
         pending_quote.id(),
         &commit.new_pending_proofs,
     )
     .await?;
-    database::queries::proofs::bump_state_versions(connection, &commit.hashed_secrets).await?;
-    crate::watch::changed_many::<crate::swap::ProofStateWatch>(connection, &commit.hashed_secrets)
-        .await?;
+    database::queries::proofs::bump_state_versions(connection, commit.proof_changes.keys()).await?;
+    commit.proof_changes.notify(connection).await?;
     if let Some(change) = &commit.change_outputs {
         database::queries::melt_quotes::insert_change_outputs(
             connection,
@@ -5190,7 +5192,7 @@ mod tests {
             let (blank, _, _) =
                 make_blank_output(keyset.keyset_id().get(), &format!("point-math-{tag}"));
 
-            let before = cashu::testing::bdhke_calls_on_current_thread();
+            let before = cashu::testing::point_calls_on_current_thread();
             let result = database::within(
                 database::Budget::of(2),
                 crate::melt::melt(&pool, keys, quote_id, inputs, vec![blank]),
@@ -5198,7 +5200,8 @@ mod tests {
             .await
             .unwrap();
             assert!(matches!(result, crate::melt::MeltOutcome::Sent { .. }));
-            assert_eq!(cashu::testing::bdhke_calls_on_current_thread(), before);
+            assert_eq!(cashu::testing::point_calls_on_current_thread(), before);
+            assert!(keys.cached_keyset(keyset.keyset_id().get()).is_some());
         }
     }
 
