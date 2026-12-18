@@ -258,6 +258,32 @@ async fn serve(
             Err(error) => break 'ran failed(&error),
         };
         tracing::info!(network = ?lightning_node_info.network, ?binding, "LND is reachable");
+        let cron_switches = tokio::select! {
+            biased;
+            signal = signals.next() => {
+                break 'ran failed(&format!("{} during the boot", signal.name()))
+            },
+            switches = database::within(
+                database::Budget::of(1),
+                databases.crons.read(async |connection| {
+                    database::queries::crons::switches(connection, schedule.keys()).await
+                }),
+            )
+            .instrument(tracing::info_span!("cron switches")) => switches,
+        };
+        let cron_switches = match cron_switches {
+            Ok(switches) => switches,
+            Err(error) => break 'ran failed(&error),
+        };
+        let disabled_crons = disabled_cron_keys(&schedule, &cron_switches);
+        if !disabled_crons.is_empty() {
+            let crons = disabled_crons.join(", ");
+            tracing::warn!(
+                count = disabled_crons.len(),
+                %crons,
+                "scheduled background crons are disabled"
+            );
+        }
         let admin = handlers::grpc::admin::AdminState {
             database: databases.admin.pool(),
             cipher: std::sync::Arc::clone(&cipher),
@@ -438,6 +464,20 @@ fn ended(
     }
 }
 
+fn disabled_cron_keys(
+    schedule: &serialmint::cron::Schedule,
+    switches: &[database::queries::crons::Switch],
+) -> Vec<&'static str> {
+    assert_eq!(switches.len(), schedule.crons().len(), "a switch for each cron");
+    schedule
+        .crons()
+        .iter()
+        .zip(switches)
+        .filter(|(_, switch)| !switch.enabled())
+        .map(|(cron, _)| cron.key().get())
+        .collect()
+}
+
 fn stopped(error: &dyn std::fmt::Display) {
     tracing::error!(%error, "stopped");
 }
@@ -476,5 +516,38 @@ mod tests {
                 "{window:?}"
             );
         }
+    }
+
+    #[test]
+    fn disabled_cron_keys_lists_only_crons_switched_off_in_schedule_order() {
+        let schedule = serialmint::cron::Schedule::new(serialmint::crons::CRONS).unwrap();
+        let count = schedule.crons().len();
+        assert_eq!(count, 7);
+
+        let all_default = vec![database::queries::crons::Switch::NeverChanged; count];
+        assert_eq!(crate::disabled_cron_keys(&schedule, &all_default), Vec::<&str>::new());
+
+        let at = time::OffsetDateTime::UNIX_EPOCH;
+        let by_public_id = database::types::Uuidv7::new(database::testing::transaction_at(at));
+        let mut mixed = all_default;
+        mixed[0] = database::queries::crons::Switch::Changed(database::queries::crons::Change {
+            enabled: false,
+            at,
+            by_public_id,
+        });
+        mixed[2] = database::queries::crons::Switch::Changed(database::queries::crons::Change {
+            enabled: true,
+            at,
+            by_public_id,
+        });
+        mixed[4] = database::queries::crons::Switch::Changed(database::queries::crons::Change {
+            enabled: false,
+            at,
+            by_public_id,
+        });
+        assert_eq!(
+            crate::disabled_cron_keys(&schedule, &mixed),
+            vec![schedule.crons()[0].key().get(), schedule.crons()[4].key().get()]
+        );
     }
 }

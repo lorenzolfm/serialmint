@@ -168,45 +168,50 @@ fn claimed(run: &database::queries::cron_runs::SlotRun) -> database::queries::cr
 }
 
 #[tokio::test]
-async fn a_cron_no_admin_switched_claims_no_slot_and_its_claim_writes_no_row() {
+async fn a_cron_no_admin_switched_claims_a_slot_and_its_claim_writes_no_switch_row() {
     let setup = Setup::new().await.unwrap();
     setup.at(5);
 
     let claim = setup.claim(KEY).await.unwrap();
+    let run = claimed(&claim.run);
+    assert_eq!(claim.slot, at(0));
 
-    assert_eq!(
-        (claim.slot, claim.run),
-        (at(0), database::queries::cron_runs::SlotRun::SwitchedOff)
-    );
+    setup.at(20);
+    let finished = setup.database.write(async |connection| {
+        let ended = database::queries::cron_runs::Ended::Success;
+        database::queries::cron_runs::finish(connection, &run, &ended).await
+    });
+    assert!(finished.await.unwrap());
+
     setup.at(65);
     let next = setup.claim(KEY).await.unwrap();
-    assert_eq!(next.run, database::queries::cron_runs::SlotRun::SwitchedOff);
+    let _next_run = claimed(&next.run);
+    assert_eq!(next.slot, at(60));
     assert_eq!(setup.rows().await.unwrap(), Vec::<String>::new());
-    assert_eq!(setup.runs().await.unwrap(), Vec::<String>::new());
+    assert_eq!(setup.runs().await.unwrap(), ["a-cron 0 success", "a-cron 60 open"]);
 }
 
 #[tokio::test]
-async fn a_cron_with_no_row_is_switched_off_with_no_write_and_on_with_its_row() {
+async fn a_cron_with_no_row_is_switched_on_with_no_write_and_off_with_its_row() {
     let setup = Setup::new().await.unwrap();
     setup.at(5);
 
-    setup.switch(KEY, false).await.unwrap();
-    setup.switch(OTHER, true).await.unwrap();
+    setup.switch(KEY, true).await.unwrap();
+    setup.switch(OTHER, false).await.unwrap();
 
     setup.at(10);
-    let off = setup.claim(KEY).await.unwrap();
-    let on = setup.claim(OTHER).await.unwrap();
-    assert_eq!(off.run, database::queries::cron_runs::SlotRun::SwitchedOff);
+    let on = setup.claim(KEY).await.unwrap();
+    let off = setup.claim(OTHER).await.unwrap();
     let _run = claimed(&on.run);
+    assert_eq!(off.run, database::queries::cron_runs::SlotRun::SwitchedOff);
     let switcher = *setup.switcher;
-    assert_eq!(setup.rows().await.unwrap(), [format!("another-cron on 5 {switcher}")]);
-    assert_eq!(setup.runs().await.unwrap(), ["another-cron 0 open"]);
+    assert_eq!(setup.rows().await.unwrap(), [format!("another-cron off 5 {switcher}")]);
+    assert_eq!(setup.runs().await.unwrap(), ["a-cron 0 open"]);
 }
 
 #[tokio::test]
 async fn a_cron_switched_off_claims_no_slot_and_writes_no_run_until_it_is_on_again() {
     let setup = Setup::new().await.unwrap();
-    setup.switch(KEY, true).await.unwrap();
     setup.at(5);
     let run = claimed(&setup.claim(KEY).await.unwrap().run);
     setup.at(10);
@@ -238,7 +243,6 @@ async fn a_cron_switched_off_claims_no_slot_and_writes_no_run_until_it_is_on_aga
 #[tokio::test]
 async fn a_dead_pod_s_overdue_run_is_abandoned_with_its_cron_off() {
     let setup = Setup::new().await.unwrap();
-    setup.switch(KEY, true).await.unwrap();
     setup.at(5);
     let _run = claimed(&setup.claim(KEY).await.unwrap().run);
     setup.at(10);
@@ -256,7 +260,7 @@ async fn a_dead_pod_s_overdue_run_is_abandoned_with_its_cron_off() {
 }
 
 #[tokio::test]
-async fn a_claim_and_a_first_switch_on_of_one_cron_at_once_keep_the_switch() {
+async fn a_claim_and_a_first_switch_off_of_one_cron_at_once_keep_the_switch() {
     let setup = Setup::new().await.unwrap();
     let claimer = pod(&setup.url, &setup.seconds).unwrap_or_else(|error| unreachable!("{error}"));
     let keys = ["race-zero", "race-one", "race-two", "race-three", "race-four", "race-five"]
@@ -273,7 +277,7 @@ async fn a_claim_and_a_first_switch_on_of_one_cron_at_once_keep_the_switch() {
         };
         let switching = async {
             barrier.wait().await;
-            setup.switch(key, true).await.unwrap();
+            setup.switch(key, false).await.unwrap();
         };
 
         let (claim, ()) = tokio::join!(claiming, switching);
@@ -289,7 +293,7 @@ async fn a_claim_and_a_first_switch_on_of_one_cron_at_once_keep_the_switch() {
 
     let switcher = *switcher;
     let mut rows: Vec<_> =
-        keys.iter().map(|key| format!("{} on 5 {switcher}", key.get())).collect();
+        keys.iter().map(|key| format!("{} off 5 {switcher}", key.get())).collect();
     rows.sort();
     assert_eq!(setup.rows().await.unwrap(), rows);
     won.sort();
@@ -299,7 +303,7 @@ async fn a_claim_and_a_first_switch_on_of_one_cron_at_once_keep_the_switch() {
 #[tokio::test]
 async fn a_claim_s_run_is_labelled_claimed_taken_or_switched_off() {
     let setup = Setup::new().await.unwrap();
-    setup.switch(KEY, true).await.unwrap();
+    setup.switch(OTHER, false).await.unwrap();
     setup.at(5);
 
     let first = setup.claim(KEY).await.unwrap();
@@ -316,10 +320,10 @@ async fn the_switches_asked_for_come_in_their_order_and_a_cron_with_no_row_never
     let no_row = database::queries::cron_runs::Key::new("a-never-switched-cron");
     let not_asked = database::queries::cron_runs::Key::new("a-cron-not-asked");
     setup.at(5);
-    setup.switch(KEY, true).await.unwrap();
-    setup.switch(not_asked, true).await.unwrap();
+    setup.switch(KEY, false).await.unwrap();
+    setup.switch(not_asked, false).await.unwrap();
     setup.at(10);
-    setup.switch(OTHER, true).await.unwrap();
+    setup.switch(KEY, true).await.unwrap();
     setup.at(15);
     setup.switch(OTHER, false).await.unwrap();
     let admin = setup.switcher;
@@ -344,7 +348,7 @@ async fn the_switches_asked_for_come_in_their_order_and_a_cron_with_no_row_never
         [
             changed(false, at(15)),
             database::queries::crons::Switch::NeverChanged,
-            changed(true, at(5))
+            changed(true, at(10))
         ]
     );
 }
