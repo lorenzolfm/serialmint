@@ -2015,6 +2015,18 @@ pub enum ListPendingMeltsOutcome {
     Forbidden,
 }
 
+impl From<crate::admin_permissions::PermissionRefused> for ListPendingMeltsOutcome {
+    fn from(refused: crate::admin_permissions::PermissionRefused) -> Self {
+        match refused {
+            crate::admin_permissions::PermissionRefused::NoSession => Self::NoSession,
+            crate::admin_permissions::PermissionRefused::MustChangePassword => {
+                Self::MustChangePassword
+            },
+            crate::admin_permissions::PermissionRefused::Forbidden => Self::Forbidden,
+        }
+    }
+}
+
 pub async fn list_pending_melts(
     database: &database::Pool,
     token: &crate::admin_sessions::Token,
@@ -2023,19 +2035,11 @@ pub async fn list_pending_melts(
     let digest = token.digest();
     database
         .write(async move |connection| {
-            let Some(admin) = crate::admin_sessions::authenticated(connection, &digest).await?
-            else {
-                return Ok(ListPendingMeltsOutcome::NoSession);
-            };
             let permission = crate::admin_permissions::Permission::LIST_PENDING_MELTS;
-            match crate::admin_permissions::checked(connection, &admin, permission).await? {
-                crate::admin_permissions::Checked::Permitted => {},
-                crate::admin_permissions::Checked::Forbidden => {
-                    return Ok(ListPendingMeltsOutcome::Forbidden);
-                },
-                crate::admin_permissions::Checked::MustChangePassword => {
-                    return Ok(ListPendingMeltsOutcome::MustChangePassword);
-                },
+            if let std::ops::ControlFlow::Break(refused) =
+                crate::admin_permissions::permitted(connection, &digest, permission).await?
+            {
+                return Ok(refused.into());
             }
             let page = database::queries::melt_quotes::list_pending_page(connection, after).await?;
             let next_after = page.more_after().map(|quote| {

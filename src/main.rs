@@ -1,8 +1,10 @@
+use std::io::Write as _;
 use tracing::Instrument as _;
 
 mod admin_cli;
 mod commands;
 mod databases;
+mod doctor;
 mod environment;
 mod keys;
 mod leader;
@@ -37,7 +39,26 @@ const _: () =
 const _: () = assert!(telemetry::EXPORT_TIMEOUT.as_nanos() < crate::shutdown::FLUSH_MAX.as_nanos());
 
 #[tokio::main]
-async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
+async fn main() -> std::process::ExitCode {
+    match run().await {
+        Ok(code) => code,
+        Err(error) => {
+            let mut stderr = std::io::stderr();
+            let message = error.to_string();
+            let mut plain = String::with_capacity(message.len());
+            for character in message.chars() {
+                match character {
+                    '\n' | '\\' | '"' | '\'' => plain.push(character),
+                    _ => plain.extend(character.escape_debug()),
+                }
+            }
+            drop(writeln!(stderr, "{plain}"));
+            std::process::ExitCode::FAILURE
+        },
+    }
+}
+
+async fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     let command = crate::commands::Command::parse(std::env::args_os().skip(1))?;
     match command {
         crate::commands::Command::Help(topic) => {
@@ -52,6 +73,7 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             let settings = crate::environment::Settings::read()?;
             serve(settings).await
         },
+        crate::commands::Command::Doctor { json } => Ok(crate::doctor::run(json).await?),
         crate::commands::Command::AdminCreate { solo } => {
             let settings = crate::environment::AdminCreateSettings::read()?;
             crate::commands::admin_create(settings, solo).await?;
@@ -209,25 +231,15 @@ async fn serve(
             },
             probed = lnd.probe() => probed,
         };
-        if let Err(error) = lnd_probed {
-            break 'ran failed(&format!("LND: {error}"));
-        }
+        let lightning_node_info = match lnd_probed {
+            Ok(info) => info,
+            Err(error) => break 'ran failed(&format!("LND: {error}")),
+        };
         let lnd = std::sync::Arc::new(lnd);
         let lnd_for_solvency = std::sync::Arc::clone(&lnd);
         let channel_balance: std::sync::Arc<dyn features::solvency::ChannelBalance> =
             lnd_for_solvency;
         let lightning: std::sync::Arc<dyn serialmint::lightning::Lightning> = lnd;
-        let lnd_node_info = tokio::select! {
-            biased;
-            signal = signals.next() => {
-                break 'ran failed(&format!("{} during the boot", signal.name()))
-            },
-            info = lightning.node_info() => info,
-        };
-        let lightning_node_info = match lnd_node_info {
-            Ok(info) => info,
-            Err(error) => break 'ran failed(&format!("LND: {error}")),
-        };
         tracing::info!(network = ?lightning_node_info.network, "LND is reachable");
         let admin = handlers::grpc::admin::AdminState {
             database: databases.admin.pool(),
