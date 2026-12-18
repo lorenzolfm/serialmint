@@ -13,6 +13,9 @@
   The same macaroon must also authorize the startup permission check. Grant
   `uri:/lnrpc.Lightning/CheckMacaroonPermissions` for just that RPC. The broader
   `macaroon:read` permission also works.
+  For solvency checks, grant `uri:/lnrpc.Lightning/WalletBalance` or `onchain:read`.
+  Run `serialmint doctor` before upgrading to verify wallet access. A missing grant fails
+  the check and the solvency cron. It does not prevent the server from starting.
 - Either the `serialmint` binary (built via `cargo build --release` or `nix build .#default`)
   or the OCI image.
 
@@ -64,7 +67,10 @@ connection capacity, runs pending database migrations, verifies encryption keys 
 keysets, then checks LND before binding REST, gRPC and admin gRPC sockets. The LND probe checks
 the pinned certificate and its validity period, requests at most one invoice, validates the node
 identity and network, reads the channel balance and calls `CheckMacaroonPermissions` to verify
-the required scopes.
+the required scopes. The first startup with the node binding migration records the connected
+LND identity, even on an existing database. Verify the original node and invoice history before
+upgrading. See the [disaster recovery runbook](docs/runbooks/disaster-recovery.md) before
+switching nodes or restoring lost history.
 
 ## CLI Reference
 
@@ -87,12 +93,12 @@ serialmint admin list --help
 Run `serialmint doctor` with the server's settings. Add `--json` for the overall `ok` and
 `status` fields and a `checks` array with each check's name, status and detail. The command
 checks configuration, cron and outbox registrations, PostgreSQL capacity, pending migrations,
-stored keys and keysets, certificate dates and LND access. It opens no listeners, runs no
-migrations, writes no keys and creates no invoices or payments.
+stored keys and keysets, certificate dates, LND access and the stored node identity.
+It opens no listeners, runs no migrations, writes no keys and creates no invoices or payments.
 
 A failed check returns exit code 1. Pending migrations fail the check even on a new database.
 A warning alone returns 0. Warnings include development keys being allowed, missing initial key
-records on a migrated database and a certificate expiring within 30 days.
+records on a migrated database, an unbound LND node and a certificate expiring within 30 days.
 
 ### Admin permission recovery
 
@@ -161,13 +167,25 @@ melts and dead outbox messages over the admin gRPC API:
 | `serialmint admin melts list-pending` | List pending melts with outbox ID and state. |
 | `serialmint admin melts reconcile` | Settle or unlock a verified attempt with step-up. |
 | `serialmint admin melts resolve` | Resolve by quote digest and state version with step-up. |
-| `serialmint admin solvency` | Show keyset liabilities, anomalies and local channel balance. |
+| `serialmint admin solvency` | Show liabilities, reserves and ledger anomalies. |
 | `serialmint admin messages list-dead` | List dead outbox messages (`--address` filter). |
 | `serialmint admin messages revive <id>` | Revive a dead outbox message for retry. |
 
-The `GetSolvency` permission grants access to `admin solvency`. The ledger snapshot and the
-Lightning balance are sampled separately. If LND is unavailable, the report still shows the
-ledger. Treat an unavailable balance or a ledger anomaly as a reason to investigate.
+The `GetSolvency` permission grants access to `admin solvency`. The command and the
+`check-solvency` cron use the same calculation.
+
+- Liabilities include outstanding ecash and paid amounts still available to mint. Pending
+  melts lock proofs that remain outstanding until settlement. The report shows the payment
+  amounts and fee reserves separately to avoid counting them twice.
+- Reserves include local channel balances and confirmed wallet funds. The report lists
+  pending channel openings, unsettled payments and unconfirmed wallet funds separately.
+- A deficit or a keyset with more spent than issued triggers a failed solvency check.
+  An anomaly can therefore produce an insolvent status even with a zero deficit.
+
+PostgreSQL and LND are sampled separately. Recheck a discrepancy after in-flight payments
+settle. If LND is unavailable, the command still shows the ledger. If only the wallet call
+fails, it also shows the local channel balance. Both cases give an unknown status, as does
+a server that predates the expanded report.
 
 ### Day-2 Runbooks
 
@@ -295,6 +313,13 @@ All operator info variables are optional. When set, they must be non-empty.
 
 Per-signal header variables (`OTEL_EXPORTER_OTLP_{TRACES,LOGS,METRICS}_HEADERS`) are rejected;
 use `OTEL_EXPORTER_OTLP_HEADERS` instead.
+
+## Operations & Disaster Recovery
+
+See [docs/runbooks/disaster-recovery.md](docs/runbooks/disaster-recovery.md) for secret backup and
+custody (`MINT_SEED`, `CIPHER_KEY_*`, `BLIND_INDEX_KEY`, and `key_checks_fixed`), coordinated
+PostgreSQL and LND backup/restore ordering, intentional LND node migration and cursor reset, and
+admin lockout recovery.
 
 ## License
 

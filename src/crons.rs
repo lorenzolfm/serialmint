@@ -406,7 +406,9 @@ pub async fn expire_quotes_once(
 #[must_use]
 pub struct SolvencyChecked {
     pub total_outstanding_satoshis: u64,
+    pub total_liabilities_satoshis: u64,
     pub channel_balance_satoshis: u64,
+    pub total_reserves_satoshis: u64,
     pub solvent: bool,
     pub end: crate::cron::JobEnd,
 }
@@ -426,8 +428,10 @@ pub const CHECK_SOLVENCY: crate::cron::Cron = crate::cron::Cron::new(
 );
 
 struct SolvencyMetrics {
-    outstanding_satoshis: opentelemetry::metrics::Gauge<u64>,
-    channel_balance_satoshis: opentelemetry::metrics::Gauge<u64>,
+    outstanding: opentelemetry::metrics::Gauge<u64>,
+    total_liabilities: opentelemetry::metrics::Gauge<u64>,
+    channel_balance: opentelemetry::metrics::Gauge<u64>,
+    total_reserves: opentelemetry::metrics::Gauge<u64>,
 }
 
 fn solvency_metrics() -> &'static SolvencyMetrics {
@@ -435,15 +439,25 @@ fn solvency_metrics() -> &'static SolvencyMetrics {
     METRICS.get_or_init(|| {
         let meter = opentelemetry::global::meter(env!("CARGO_PKG_NAME"));
         SolvencyMetrics {
-            outstanding_satoshis: meter
+            outstanding: meter
                 .u64_gauge("serialmint.outstanding_satoshis")
                 .with_unit("sat")
                 .with_description("Outstanding ecash per keyset")
                 .build(),
-            channel_balance_satoshis: meter
+            total_liabilities: meter
+                .u64_gauge("serialmint.total_liabilities_satoshis")
+                .with_unit("sat")
+                .with_description("Total mint liabilities including quotes")
+                .build(),
+            channel_balance: meter
                 .u64_gauge("serialmint.channel_balance_satoshis")
                 .with_unit("sat")
                 .with_description("Local Lightning channel balance reported by LND")
+                .build(),
+            total_reserves: meter
+                .u64_gauge("serialmint.total_reserves_satoshis")
+                .with_unit("sat")
+                .with_description("Local channel and confirmed on-chain reserves")
                 .build(),
         }
     })
@@ -454,11 +468,10 @@ pub async fn check_solvency_once(
 ) -> Result<SolvencyChecked, crate::cron::Error> {
     let pool = context.database.pool();
     let report = features::solvency::report(&pool).await?;
-    let channel_balance_satoshis = context.lightning.channel_balance_satoshis().await?;
 
     let metrics = solvency_metrics();
     for keyset in &report.keysets {
-        metrics.outstanding_satoshis.record(
+        metrics.outstanding.record(
             keyset.outstanding_satoshis,
             &[
                 opentelemetry::KeyValue::new("keyset.id", keyset.keyset_id.to_hex()),
@@ -466,7 +479,7 @@ pub async fn check_solvency_once(
             ],
         );
     }
-    metrics.channel_balance_satoshis.record(channel_balance_satoshis, &[]);
+    metrics.total_liabilities.record(report.total_liabilities_satoshis, &[]);
 
     for anomaly in &report.ledger_anomalies {
         tracing::error!(
@@ -479,29 +492,48 @@ pub async fn check_solvency_once(
         );
     }
 
-    let solvent = report.ledger_anomalies.is_empty()
-        && channel_balance_satoshis >= report.total_outstanding_satoshis;
-    if solvent {
+    let reserves = context.lightning.reserve_balances().await.inspect_err(|error| {
+        if let features::solvency::ReserveBalanceError::WalletUnavailable {
+            channel_local_satoshis,
+            ..
+        } = error
+        {
+            metrics.channel_balance.record(*channel_local_satoshis, &[]);
+        }
+    })?;
+    let evaluation = report.evaluate(reserves)?;
+    metrics.channel_balance.record(reserves.channel_local_satoshis, &[]);
+    metrics.total_reserves.record(evaluation.total_reserves_satoshis, &[]);
+
+    if evaluation.solvent {
         tracing::debug!(
             total_outstanding_satoshis = report.total_outstanding_satoshis,
-            channel_balance_satoshis,
+            paid_unminted_satoshis = report.paid_unminted_satoshis,
+            pending_melt_amount_satoshis = report.pending_melt_amount_satoshis,
+            pending_melt_fee_reserve_satoshis = report.pending_melt_fee_reserve_satoshis,
+            total_liabilities_satoshis = report.total_liabilities_satoshis,
+            total_reserves_satoshis = evaluation.total_reserves_satoshis,
             "mint solvency check passed"
         );
     } else {
-        let deficit_satoshis =
-            report.total_outstanding_satoshis.saturating_sub(channel_balance_satoshis);
         tracing::error!(
             total_outstanding_satoshis = report.total_outstanding_satoshis,
-            channel_balance_satoshis,
-            deficit_satoshis,
+            paid_unminted_satoshis = report.paid_unminted_satoshis,
+            pending_melt_amount_satoshis = report.pending_melt_amount_satoshis,
+            pending_melt_fee_reserve_satoshis = report.pending_melt_fee_reserve_satoshis,
+            total_liabilities_satoshis = report.total_liabilities_satoshis,
+            total_reserves_satoshis = evaluation.total_reserves_satoshis,
+            deficit_satoshis = evaluation.deficit_satoshis,
             ledger_anomalies = report.ledger_anomalies.len(),
-            "mint insolvency detected: channel balance is below outstanding ecash"
+            "mint solvency check failed"
         );
     }
     Ok(SolvencyChecked {
         total_outstanding_satoshis: report.total_outstanding_satoshis,
-        channel_balance_satoshis,
-        solvent,
+        total_liabilities_satoshis: report.total_liabilities_satoshis,
+        channel_balance_satoshis: reserves.channel_local_satoshis,
+        total_reserves_satoshis: evaluation.total_reserves_satoshis,
+        solvent: evaluation.solvent,
         end: crate::cron::JobEnd::Finished,
     })
 }
@@ -899,6 +931,12 @@ mod tests {
             if !self.completed {
                 self.lightning.cancelled.send_modify(|count| *count += 1);
             }
+        }
+    }
+
+    impl features::solvency::ReserveBalance for StubLightning {
+        fn reserve_balances(&self) -> features::solvency::ReserveBalanceFuture<'_> {
+            panic!("unused in melt test")
         }
     }
 

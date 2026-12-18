@@ -532,6 +532,16 @@ message KeysetLedgerAnomaly {
   uint64 excess_spent_satoshis = 5;
 }
 
+message SolvencyEvaluation {
+  optional uint64 channel_pending_open_satoshis = 1;
+  optional uint64 channel_unsettled_satoshis = 2;
+  uint64 onchain_confirmed_satoshis = 3;
+  uint64 onchain_unconfirmed_satoshis = 4;
+  uint64 total_reserves_satoshis = 5;
+  bool solvent = 6;
+  uint64 deficit_satoshis = 7;
+}
+
 message GetSolvencyResponse {
   repeated KeysetSolvency keysets = 1;
   uint64 total_outstanding_satoshis = 2;
@@ -540,4 +550,9 @@ message GetSolvencyResponse {
     uint64 satoshis = 4;
     google.protobuf.Empty unavailable = 5;
   }
+  uint64 paid_unminted_satoshis = 6;
+  uint64 pending_melt_amount_satoshis = 7;
+  uint64 pending_melt_fee_reserve_satoshis = 8;
+  optional uint64 total_liabilities_satoshis = 9;
+  SolvencyEvaluation evaluation = 10;
 }

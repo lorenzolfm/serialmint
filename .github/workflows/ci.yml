@@ -467,6 +467,7 @@ jobs:
     needs: publish
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    environment: production
     permissions:
       contents: read
     concurrency:
@@ -568,6 +569,10 @@ jobs:
               exit 1
               ;;
           esac
+          if [ "$fresh" != "true" ]; then
+            echo "::error::Cannot mark stale commit ${SHA} as deployed to production" >&2
+            exit 1
+          fi
           echo "fresh=${fresh}" >> "$GITHUB_OUTPUT"
 
       - name: Checkout homelab

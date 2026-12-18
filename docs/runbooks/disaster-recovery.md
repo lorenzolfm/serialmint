@@ -1,0 +1,266 @@
+# Disaster Recovery Runbook
+
+This runbook covers secret custody, coordinated PostgreSQL and LND backup and restore, intentional
+LND node migration with cursor reset, and admin lockout recovery for production `serialmint`
+deployments.
+
+## 1. Secret Backup and Custody
+
+### Irreplaceable Secrets
+
+Preserve all six secrets from the original deployment. New values cannot recover existing data.
+
+| Variable | Size / Format | Purpose |
+| --- | --- | --- |
+| `MINT_SEED` | 64 bytes (base64) | Master seed for Cashu keyset derivation. |
+| `CIPHER_KEY_SENSITIVE` | 32 bytes (base64) | AES-256-GCM key for sensitive fields. |
+| `CIPHER_KEY_REGULAR` | 32 bytes (base64) | AES-256-GCM key for regular fields. |
+| `CIPHER_KEY_TOTP` | 32 bytes (base64) | AES-256-GCM key for admin TOTP secrets. |
+| `CIPHER_KEY_ADMIN_LOG` | 32 bytes (base64) | AES-256-GCM key for admin audit logs. |
+| `BLIND_INDEX_KEY` | 64 bytes (base64) | HMAC key for blind indexes (e.g., admin emails). |
+
+All four `CIPHER_KEY_*` values must be distinct. You can re-export `LND_TLS_CERT` and
+`LND_MACAROON` from LND if lost.
+
+### Permanent `key_checks` Pinning (`key_checks_fixed`)
+
+On first boot against a fresh database, `keys::check` seals a fixed sentinel value under all four
+`CIPHER_KEY_*` keys, computes a blind-index tag with `BLIND_INDEX_KEY`, and inserts the singleton
+row into `key_checks` (`id = TRUE`).
+
+The migration `2026-11-12-120000-0000_key_checks` protects `key_checks` with two triggers.
+
+- `key_checks_fixed` (`BEFORE UPDATE OR DELETE FOR EACH ROW`)
+- `key_checks_fixed_truncate` (`BEFORE TRUNCATE FOR EACH STATEMENT`)
+
+Both triggers raise `check_violation` (`the key checks are written once, by the first boot`). On
+every subsequent boot, `keys::check` opens all four ciphertexts and recomputes the blind-index tag.
+If any `CIPHER_KEY_*` or `BLIND_INDEX_KEY` differs from the values recorded on first boot,
+`serialmint` aborts startup before serving traffic.
+
+Never disable `key_checks_fixed` or overwrite `key_checks` to work around a wrong key. Existing
+encrypted columns, TOTP secrets, audit logs and blind indexes in PostgreSQL would become
+unreadable or unmatchable.
+
+### Custody Practices
+
+- Store an offline, encrypted copy of all six secrets separate from PostgreSQL backups (for
+  example, split across an M-of-N quorum or stored in a dedicated KMS/HSM vault).
+- Protect `MINT_SEED` as carefully as the LND wallet seed. Losing it prevents the mint from
+  deriving the signing keys for existing keysets.
+- Verify backups with `serialmint doctor` on an isolated restore with the matching release and a
+  test LND endpoint. Inspect the `encryption_keys` result specifically. Require `pass`, since a
+  missing sentinel or keyset only warns. Expect an identity failure for a different test node.
+  Never start workers on a clone with access to production LND or production queues.
+
+## 2. Coordinated PostgreSQL and LND Backup and Restore
+
+Three PostgreSQL tables track the incoming settlement stream. Each holds at most one row.
+
+- `lightning_node` records the LND node's compressed public key and the time it was bound.
+- `lightning_cursor` records the highest processed `settle_index`, including unmatched invoices.
+  No row means replay from the beginning.
+- `lightning_settlement_sync` records the last catch-up watermark. Without it, `expire-quotes`
+  skips unpaid mint quotes. With it, the cutoff is five minutes before the earlier of
+  `synced_at` and the current time. Melt quote expiry is independent.
+
+### What to Back Up
+
+- Keep periodic PostgreSQL base backups and continuously archive WAL. Monitor archive lag and
+  rehearse [point-in-time recovery](https://www.postgresql.org/docs/18/continuous-archiving.html).
+  A gap or an unarchived tail can lose committed spends. A missing `proofs` row can let a wallet
+  spend the same ecash twice.
+- Keep the 24-word LND `aezeed` and any seed passphrase offline. Copy the static channel backup
+  (`channel.backup`, SCB) off-host whenever channels open or close. Record the network and
+  `identity_pubkey` independently. Retain access-controlled invoice and payment records for
+  reconciliation. A seed and SCB cannot reconstruct that history.
+- **Never put a stale `channel.db` online.** An outdated commitment can cost channel funds.
+  Follow [LND disaster recovery][lnd-recovery] for the installed version.
+
+### Planned Snapshot
+
+1. Block traffic, suspend automatic restarts and send `SIGTERM` to every mint pod. Wait for clean
+   exits. Check for unresolved payments even after the requests have drained.
+2. Take a PostgreSQL base backup and verify the required WAL is archived.
+3. Preserve the latest SCB. Stopping the mint does not stop Lightning payments. Keep the original
+   LND state current and retain the payment records across the snapshot interval.
+4. Confirm LND is synced, then restart the mint. Keep the cursor when resuming the same history.
+
+### Disaster Restore Order
+
+1. Fence the old hosts and keep all mint pods stopped. Preserve surviving data. If LND is intact,
+   leave its history in place. For lost LND state, follow [LND disaster recovery][lnd-recovery]
+   as a last resort. SCB recovery asks peers to force-close channels. Recovery can take time
+   or require manual intervention. Verify chain sync, funds and usable liquidity.
+2. Restore PostgreSQL from the latest suitable base backup and replay all available WAL. Verify
+   you reached the last committed state. **Keep the mint offline if any acknowledged transactions
+   may be missing.** Settlement replay cannot rebuild spent proofs or issued signatures.
+3. Restore the six original secrets. Verify the pinned TLS certificate and macaroon for the
+   intended endpoint. Run `serialmint doctor` and require a pass for `encryption_keys`.
+4. Compare the network, key and invoice history with the pre-outage records. Keep both settlement
+   tables if the original node and history are intact. A fresh invoice database can restart
+   numbering even with the same public key. For changed or lost history, follow Section 3 before
+   starting any pod. Investigate an unexpected identity mismatch before changing the binding.
+5. Perform the restart checks in Section 3 before reopening traffic.
+
+[lnd-recovery]: https://docs.lightning.engineering/lightning-network-tools/lnd/disaster-recovery
+
+## 3. Intentional LND Node Migration and Cursor Reset
+
+### First Boot and Upgrades
+
+After probing LND, startup checks `GetInfo.identity_pubkey` in a serializable transaction before
+opening listeners or starting workers. A mismatch stops startup and reports both public keys.
+`serialmint doctor` checks the same identity without binding it. An unbound database produces a
+warning and shows the key that startup would record.
+
+**The first boot with this migration trusts the configured node**, even if an older release
+already populated the cursor. Before upgrading, verify the original key, network and continuous
+invoice history independently. Upgrade on the original node first. Never combine the first bind
+with a node change. Restart all pods together for a migration. Older binaries and running
+connections cannot enforce a new binding.
+
+### Drain or Reconcile Before Switching
+
+For a planned move, follow steps 1–3. For host loss, use the queries in step 2 and follow
+step 4 with every mint pod stopped.
+
+1. Block all external writes, including execution of existing melt quotes. Drain in-flight
+   requests and pause operator retries. Keep the old node, mint workers and settlement and
+   expiry jobs running. Block new requests throughout the cutover.
+2. Inspect the following counts. Include mint quotes awaiting an invoice and expired quotes
+   still inside the settlement grace period. Also wait out unused melt quotes because the old
+   node's identity was used to validate their payees.
+
+   ```sql
+   SELECT count(*) AS unpaid_mints FROM mint_quotes WHERE paid_at IS NULL;
+
+   SELECT count(*) AS pending_or_live_melts FROM melt_quotes
+   WHERE paid_at IS NULL AND (pending_at IS NOT NULL OR expires_at > now());
+   ```
+
+3. For a planned move, wait for both counts to reach zero. Check that old settlements have
+   caught up and investigate unmatched invoices. An expired invoice can still have a settlement
+   awaiting processing. Follow [Stuck Melts](stuck-melts.md) for pending payments on the old node.
+   Stop all mint pods and repeat the checks after clean exit.
+4. After host loss, keep pods stopped during reconciliation. Check every outstanding invoice
+   and payment against the original records. Never infer failure from missing payment history.
+   A worker may retry a payment or unlock proofs on the wrong node. Escalate any uncertainty.
+   Wait for unused quotes to expire. Only proceed with residual expired mint rows if each was
+   independently verified unpaid and its grace period has elapsed.
+
+### Switch the Binding and Reset the Cursor
+
+Keep every pod stopped, including automatic replacements. Save the database recovery point and
+the current binding, cursor and sync watermark. Confirm the replacement uses the same network.
+Verify its identity independently and configure `LND_ENDPOINT`, `LND_TLS_CERT` and `LND_MACAROON`
+on every pod. For a rebuilt node with the same key and fresh invoice history, use the same key
+at both prompts. Do not reset for a certificate or macaroon rotation alone.
+
+Save the following as `reset.sql`. Run `psql -X -v ON_ERROR_STOP=1 -f reset.sql` with the intended
+database selected. Supply the verified 66-digit hex public keys at the prompts. Enter `0` for
+unpaid mints on a planned move. After host loss, enter the number of expired mint quotes you
+independently confirmed unpaid. A count alone cannot establish an invoice's payment status.
+The transaction pins the intended node and clears both settlement tables together.
+The update must return **one row** with the intended key. Zero rows means nothing changed.
+Stop and investigate a failed check or an unexpected result.
+
+```sql
+\prompt 'Previous identity_pubkey: ' previous_key
+\prompt 'Replacement identity_pubkey: ' replacement_key
+\prompt 'Verified unpaid mint quotes (0 for planned moves): ' verified_unpaid
+BEGIN ISOLATION LEVEL SERIALIZABLE;
+WITH rebound AS (
+  UPDATE lightning_node
+  SET identity_pubkey = decode(:'replacement_key', 'hex'), bound_at = now()
+  WHERE identity_pubkey = decode(:'previous_key', 'hex')
+    AND (SELECT count(*) FROM mint_quotes WHERE paid_at IS NULL) = :'verified_unpaid'::bigint
+    AND NOT EXISTS (
+      SELECT FROM mint_quotes
+      WHERE paid_at IS NULL AND expires_at > now() - interval '5 minutes'
+    )
+    AND NOT EXISTS (
+      SELECT FROM melt_quotes
+      WHERE paid_at IS NULL AND (pending_at IS NOT NULL OR expires_at > now())
+    )
+  RETURNING id, identity_pubkey
+), reset_cursor AS (
+  DELETE FROM lightning_cursor USING rebound WHERE lightning_cursor.id = rebound.id
+), reset_sync AS (
+  DELETE FROM lightning_settlement_sync USING rebound
+  WHERE lightning_settlement_sync.id = rebound.id
+)
+SELECT encode(identity_pubkey, 'hex') AS bound_key FROM rebound;
+COMMIT;
+```
+
+### Restart Checks
+
+1. Run `serialmint doctor` on each pod. Require a matching `lnd_probe`. Check any warnings.
+2. Start one pod with external traffic blocked. Expect `binding=Matched` and `LND is reachable`.
+   After a reset, replay starts at zero. If the node has prior settlements, the initial scan
+   must find index 1. Investigate scan failures or gaps before continuing.
+3. Verify a fresh `lightning_settlement_sync.synced_at`, check for settlement or outbox errors
+   and compare `serialmint admin solvency` with the pre-outage records and available funds.
+   `/healthz` alone only confirms HTTP liveness. Start the remaining pods and restore traffic
+   once the checks pass.
+
+## 4. Admin Lockout Recovery
+
+Use the matching release and a private terminal. Keep generated passwords, enrolment URIs,
+recovery codes and session tokens out of logs. The host commands below require a migrated
+database, `DATABASE_URL` and `BLIND_INDEX_KEY`. Both forms of `admin create` also require all
+four `CIPHER_KEY_*` values and check the database keys. None requires `MINT_SEED` or `LND_*`.
+
+The sign-in and TOTP commands use the running admin service. Set `ADMIN_GRPC_SOCKET` to trusted
+loopback or use an encrypted tunnel because admin gRPC is plaintext. Keep the same endpoint
+and session file throughout.
+
+### Lost Passkey or TOTP Device
+
+If the password and TOTP are available, remove all live passkeys for the affected account
+from the host. This also ends its active sessions.
+
+```sh
+printf 'admin@example.com\n' | serialmint admin remove-passkeys
+```
+
+If only the TOTP device is lost, try an unused recovery code at the second-factor prompt for
+`serialmint admin sign-in admin@example.com`. Use a separate unused code for step-up with
+`serialmint admin totp remove`, then enrol and confirm a new device as below.
+
+### Lost Password or No Usable Second Factor
+
+There is no offline password or TOTP reset. Check for a working admin with `GrantPermission`
+before deactivating a locked account. Deactivation ends sessions and preserves audit history.
+The email stays reserved. Use a distinct email for the replacement.
+
+```sh
+printf 'locked-admin@example.com\n' | serialmint admin deactivate
+```
+
+- With a working granter, run `printf 'recovery-admin@example.com\n' | serialmint admin create`
+  on the host. Have the granter assign the required permissions to the new public ID.
+- For a sole-admin lockout, after deactivating the locked granter, run the following on the host.
+  It grants every permission and refuses while any active admin holds `GrantPermission`.
+
+  ```sh
+  printf 'recovery-admin@example.com\n' | serialmint admin create --solo
+  ```
+
+Check that creation succeeded and recorded the new public ID. The CLI prints the initial
+password before the transaction commits. A printed password alone does not confirm success.
+
+### First Sign-In and TOTP Enrolment
+
+```sh
+serialmint admin sign-in recovery-admin@example.com
+serialmint admin change-password
+serialmint admin totp enrol
+serialmint admin totp confirm
+serialmint admin whoami
+```
+
+Leave the second-factor prompt blank until enrolled. Import the enrolment URI into the
+authenticator, then confirm with the new password and a fresh code. Store the recovery codes
+securely and verify the account's public ID.

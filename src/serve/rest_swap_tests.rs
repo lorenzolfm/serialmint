@@ -150,7 +150,27 @@ async fn swap_checkstate_and_restore_follow_nut03_07_09_12() {
     )
     .await;
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
-    assert_eq!(empty_witness["code"], 10001, "{empty_witness}");
+    assert_eq!(
+        empty_witness,
+        serde_json::json!({ "detail": "malformed spending condition witness", "code": 10001 })
+    );
+
+    let mut nul_secret_proof = input_proof.clone();
+    nul_secret_proof["secret"] = serde_json::json!("short\0secret");
+    let (status, nul_secret) = post_json(
+        &served,
+        "/v1/swap",
+        &serde_json::json!({
+            "inputs": [nul_secret_proof],
+            "outputs": [first_output_json, second_output_json],
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(
+        nul_secret,
+        serde_json::json!({ "detail": "proof secret contains a NUL character", "code": 10001 })
+    );
 
     let invalid_amount_output = serde_json::json!({
         "amount": 3,
@@ -169,7 +189,11 @@ async fn swap_checkstate_and_restore_follow_nut03_07_09_12() {
     )
     .await;
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
-    assert_eq!(bad_input_point["code"], 10001, "{bad_input_point}");
+    assert_eq!(
+        bad_input_point,
+        serde_json::json!({ "detail": "invalid cryptographic point", "code": 10000 }),
+        "{bad_input_point}"
+    );
 
     let bad_output_point_json = serde_json::json!({
         "amount": 4,

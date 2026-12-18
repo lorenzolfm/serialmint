@@ -14,27 +14,12 @@ macro_rules! diesel_ids {
                 }
             }
 
-            impl diesel::deserialize::FromSql<diesel::sql_types::$sql, diesel::pg::Pg> for $id {
-                fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-                    diesel::deserialize::FromSql::<
-                        diesel::sql_types::$sql,
-                        diesel::pg::Pg,
-                    >::from_sql(bytes)
-                    .map(Self)
-                }
-            }
+            crate::types::sql::delegate_from_sql!($id as diesel::sql_types::$sql => $sql);
 
-            impl diesel::serialize::ToSql<diesel::sql_types::$sql, diesel::pg::Pg> for $id {
-                fn to_sql<'bytes>(
-                    &'bytes self,
-                    out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-                ) -> diesel::serialize::Result {
-                    diesel::serialize::ToSql::<diesel::sql_types::$sql, diesel::pg::Pg>::to_sql(
-                        &self.0,
-                        &mut out.reborrow(),
-                    )
-                }
-            }
+            crate::types::sql::delegate_to_sql!(
+                $id as diesel::sql_types::$sql => $sql,
+                |value| &value.0,
+            );
         )+
     };
 }
