@@ -333,7 +333,7 @@ async fn melt_end_to_end_returns_nut08_change_with_dleq_that_swaps_cleanly() {
     )
     .await;
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
-    assert_eq!(at_max_inputs["code"], 10001);
+    assert_eq!(at_max_inputs["code"], 11006);
 
     let valid_shaped_proof = serde_json::json!({
         "amount": 16,

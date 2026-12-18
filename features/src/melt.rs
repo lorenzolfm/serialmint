@@ -499,6 +499,7 @@ pub enum MeltOutcome {
     UnitMismatch,
     Unbalanced,
     ProofVerificationFailed,
+    SpendingConditionFailed(cashu::SpendingConditionError),
     AlreadySpent,
     ProofsPending,
     OutputsAlreadySigned,
@@ -848,7 +849,10 @@ async fn melt_preflight(
     }))
 }
 
-fn verify_spending_conditions_for_melt(staged: &StagedMelt, now_unix: i64) -> bool {
+fn verify_spending_conditions_for_melt(
+    staged: &StagedMelt,
+    now_unix: i64,
+) -> Result<(), cashu::SpendingConditionError> {
     assert_ne!(staged.quote_id_string, "");
     let condition_inputs = crate::swap::build_spending_condition_inputs(
         &staged.inputs,
@@ -871,7 +875,6 @@ fn verify_spending_conditions_for_melt(staged: &StagedMelt, now_unix: i64) -> bo
         },
         now_unix,
     )
-    .is_ok()
 }
 
 fn verify_melt(
@@ -899,8 +902,8 @@ fn verify_melt(
         return Ok(VerifyOutcome::Refused(MeltOutcome::Unbalanced));
     }
 
-    if !verify_spending_conditions_for_melt(staged, now_unix) {
-        return Ok(VerifyOutcome::Refused(MeltOutcome::ProofVerificationFailed));
+    if let Err(error) = verify_spending_conditions_for_melt(staged, now_unix) {
+        return Ok(VerifyOutcome::Refused(MeltOutcome::SpendingConditionFailed(error)));
     }
 
     let new_pending_proofs = crate::swap::prepare_sorted_spent_proofs(
@@ -4298,7 +4301,9 @@ mod tests {
             )
             .await
             .unwrap(),
-            crate::melt::MeltOutcome::ProofVerificationFailed
+            crate::melt::MeltOutcome::SpendingConditionFailed(
+                cashu::SpendingConditionError::TooManySignatures,
+            )
         );
         assert_eq!(probe.count(), 0);
 
@@ -4333,7 +4338,9 @@ mod tests {
             )
             .await
             .unwrap(),
-            crate::melt::MeltOutcome::ProofVerificationFailed
+            crate::melt::MeltOutcome::SpendingConditionFailed(
+                cashu::SpendingConditionError::TooManySignatures,
+            )
         );
         assert_eq!(one_sig_probe.count(), 0);
 
@@ -4350,7 +4357,9 @@ mod tests {
             )
             .await
             .unwrap(),
-            crate::melt::MeltOutcome::ProofVerificationFailed
+            crate::melt::MeltOutcome::SpendingConditionFailed(
+                cashu::SpendingConditionError::InsufficientSignatures,
+            )
         );
         let expected_bound_checks =
             (cashu::SPENDING_CONDITION_KEYS_MAX - 8 + 1) * cashu::SPENDING_CONDITION_SIGNATURES_MAX;

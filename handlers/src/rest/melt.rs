@@ -365,6 +365,11 @@ async fn post_melt(
                 crate::rest::cashu::CashuProtocolError::ProofVerificationFailed,
             ));
         },
+        features::melt::MeltOutcome::SpendingConditionFailed(error) => {
+            return Err(crate::rest::cashu::CashuRefusal::protocol(
+                crate::rest::cashu::CashuProtocolError::SpendingConditionFailed(error),
+            ));
+        },
         features::melt::MeltOutcome::AlreadySpent => {
             return Err(crate::rest::cashu::CashuRefusal::protocol(
                 crate::rest::cashu::CashuProtocolError::ProofsAlreadySpent,

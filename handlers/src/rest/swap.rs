@@ -196,6 +196,11 @@ async fn post_swap(
                 crate::rest::cashu::CashuProtocolError::ProofVerificationFailed,
             ))
         },
+        features::swap::SwapOutcome::SpendingConditionFailed(error) => {
+            Err(crate::rest::cashu::CashuRefusal::protocol(
+                crate::rest::cashu::CashuProtocolError::SpendingConditionFailed(error),
+            ))
+        },
         features::swap::SwapOutcome::AlreadySpent => {
             Err(crate::rest::cashu::CashuRefusal::protocol(
                 crate::rest::cashu::CashuProtocolError::ProofsAlreadySpent,
