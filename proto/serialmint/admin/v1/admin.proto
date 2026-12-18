@@ -410,9 +410,24 @@ message ListKeysetsResponse {
   repeated Keyset keysets = 1;
 }
 
+message AdminLogOrder {
+  oneof direction {
+    google.protobuf.Empty asc = 1;
+    google.protobuf.Empty desc = 2;
+  }
+}
+
 message ListAdminLogsRequest {
   optional int64 after = 1;
   optional uint32 page_size = 2;
+  optional int64 before = 3;
+  optional AdminLogOrder order = 4;
+  repeated string methods = 5;
+  optional string admin_public_id = 6;
+  repeated int32 response_codes = 7;
+  optional google.protobuf.Timestamp from = 8;
+  optional google.protobuf.Timestamp to = 9;
+  optional bool mutations_only = 10;
 }
 
 message AdminLogSession {
@@ -434,6 +449,7 @@ message AdminLog {
 message ListAdminLogsResponse {
   repeated AdminLog logs = 1;
   optional int64 next_after = 2;
+  optional int64 next_before = 3;
 }
 
 message ListAdminsRequest {

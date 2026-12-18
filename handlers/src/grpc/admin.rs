@@ -373,12 +373,21 @@ fn parse_timestamp(
     field: &str,
     timestamp: prost_types::Timestamp,
 ) -> Result<time::OffsetDateTime, tonic::Status> {
+    let at = parse_exact_timestamp(field, timestamp)?;
+    let nanos = at.nanosecond();
+    at.replace_nanosecond(nanos - nanos % NANOSECONDS_PER_MICROSECOND)
+        .map_err(|error| invalid(field, &error))
+}
+
+fn parse_exact_timestamp(
+    field: &str,
+    timestamp: prost_types::Timestamp,
+) -> Result<time::OffsetDateTime, tonic::Status> {
     let prost_types::Timestamp { seconds, nanos } = timestamp;
     let nanos =
         u32::try_from(nanos).ok().filter(|nanos| *nanos < NANOSECONDS_PER_SECOND).ok_or_else(
             || tonic::Status::invalid_argument(format!("{field}: nanos is from 0 to 999999999")),
         )?;
-    let nanos = nanos - nanos % NANOSECONDS_PER_MICROSECOND;
     time::OffsetDateTime::from_unix_timestamp(seconds)
         .and_then(|at| at.replace_nanosecond(nanos))
         .map_err(|error| invalid(field, &error))
@@ -407,12 +416,16 @@ struct LogCall {
 }
 
 impl LogCall {
-    fn from_request<Q: kept::Kept>(request: &tonic::Request<Q>) -> Self {
-        Self {
-            method: const { Q::RPC.method() },
-            body: request.get_ref().kept().encode_to_vec(),
-            trace_id: telemetry::trace_id().and_then(database::queries::admin_logs::TraceId::new),
+    fn from_request<Q: kept::Kept>(request: &tonic::Request<Q>) -> Result<Self, tonic::Status> {
+        let kept = request.get_ref().kept();
+        if kept.encoded_len() > features::admin_logs::BODY_BYTES_MAX {
+            return Err(tonic::Status::resource_exhausted("admin log body exceeds the size limit"));
         }
+        Ok(Self {
+            method: const { Q::RPC.method() },
+            body: kept.encode_to_vec(),
+            trace_id: telemetry::trace_id().and_then(database::queries::admin_logs::TraceId::new),
+        })
     }
 
     fn as_call<'a>(
@@ -428,7 +441,40 @@ impl LogCall {
     }
 }
 
-const DEAD_RESPONSE_BYTES_MAX: usize = 4 * 1024 * 1024;
+const PAGE_RESPONSE_BYTES_MAX: usize = 4 * 1024 * 1024;
+
+fn admin_logs_response(
+    rows: impl ExactSizeIterator<Item = crate::proto::admin::AdminLog>,
+    order: database::queries::admin_logs::Order,
+    mut more: bool,
+) -> Result<crate::proto::admin::ListAdminLogsResponse, tonic::Status> {
+    assert!(rows.len() <= usize::from(database::queries::admin_logs::PAGE_ROWS_MAX.get()));
+    let mut logs = Vec::with_capacity(rows.len());
+    let cursor_bytes = prost::encoding::int64::encoded_len(3, &i64::MAX);
+    let mut remaining = PAGE_RESPONSE_BYTES_MAX - cursor_bytes;
+    for row in rows {
+        let bytes = prost::encoding::message::encoded_len(1, &row);
+        let Some(left) = remaining.checked_sub(bytes) else {
+            if logs.is_empty() {
+                return Err(tonic::Status::resource_exhausted(
+                    "admin log exceeds the response size limit",
+                ));
+            }
+            more = true;
+            break;
+        };
+        remaining = left;
+        logs.push(row);
+    }
+    let next = logs.last().filter(|_| more).map(|log| log.id);
+    let (next_after, next_before) = match order {
+        database::queries::admin_logs::Order::Asc { .. } => (next, None),
+        database::queries::admin_logs::Order::Desc { .. } => (None, next),
+    };
+    let response = crate::proto::admin::ListAdminLogsResponse { logs, next_after, next_before };
+    assert!(prost::Message::encoded_len(&response) <= PAGE_RESPONSE_BYTES_MAX);
+    Ok(response)
+}
 
 fn dead_messages_response(
     rows: impl ExactSizeIterator<Item = crate::proto::admin::DeadMessage>,
@@ -437,7 +483,7 @@ fn dead_messages_response(
     assert!(rows.len() <= usize::from(database::queries::outbox::DEAD_LISTED_MAX.get()));
     let mut messages: Vec<crate::proto::admin::DeadMessage> = Vec::with_capacity(rows.len());
     let cursor_bytes = prost::encoding::int64::encoded_len(2, &i64::MAX);
-    let mut remaining = DEAD_RESPONSE_BYTES_MAX - cursor_bytes;
+    let mut remaining = PAGE_RESPONSE_BYTES_MAX - cursor_bytes;
     for row in rows {
         let bytes = prost::encoding::message::encoded_len(1, &row);
         let Some(left) = remaining.checked_sub(bytes) else {
@@ -451,7 +497,7 @@ fn dead_messages_response(
         messages.push(row);
     }
     let response = crate::proto::admin::ListDeadMessagesResponse { messages, next_after };
-    assert!(prost::Message::encoded_len(&response) <= DEAD_RESPONSE_BYTES_MAX);
+    assert!(prost::Message::encoded_len(&response) <= PAGE_RESPONSE_BYTES_MAX);
     Ok(response)
 }
 
@@ -672,7 +718,7 @@ impl<S: features::cron::Schedule> Admin<S> {
         request: &tonic::Request<Q>,
         token: Option<&features::admin_sessions::Token>,
     ) -> Result<features::admin_logs::Opened, tonic::Status> {
-        let log = LogCall::from_request(request);
+        let log = LogCall::from_request(request)?;
         let AdminState { database, cipher, .. } = &self.0;
         features::admin_logs::open(database, &**cipher, log.as_call(token)).await.map_err(log_error)
     }
@@ -684,7 +730,7 @@ impl<S: features::cron::Schedule> Admin<S> {
         permission: features::admin_permissions::Permission,
     ) -> Result<(features::admin_logs::Opened, features::admin_permissions::Check), tonic::Status>
     {
-        let log = LogCall::from_request(request);
+        let log = LogCall::from_request(request)?;
         let AdminState { database, cipher, .. } = &self.0;
         features::admin_logs::open_permissioned(database, &**cipher, log.as_call(token), permission)
             .await
@@ -2129,30 +2175,104 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         request: tonic::Request<crate::grpc::whole::admin::ListAdminLogsRequest>,
     ) -> Result<tonic::Response<crate::proto::admin::ListAdminLogsResponse>, tonic::Status> {
         let AdminState { database, cipher, .. } = &admin.0;
-        let crate::grpc::whole::admin::ListAdminLogsRequest { after, page_size } =
-            request.into_inner();
-        let after = after
-            .map(|id| {
-                database::types::AdminLogId::from_positive(id)
-                    .ok_or_else(|| invalid("after", &"must be positive"))
-            })
-            .transpose()?;
+        let crate::grpc::whole::admin::ListAdminLogsRequest {
+            after,
+            page_size,
+            before,
+            order,
+            methods,
+            admin_public_id,
+            response_codes,
+            from,
+            to,
+            mutations_only,
+        } = request.into_inner();
+        if after.is_some() && before.is_some() {
+            return Err(invalid("before", &"cannot be set together with after"));
+        }
+        let order = match order.map(|order| order.direction) {
+            None | Some(crate::grpc::whole::admin::admin_log_order::Direction::Asc(())) => {
+                if before.is_some() {
+                    return Err(invalid("before", &"requires DESC order"));
+                }
+                let after = after
+                    .map(|id| {
+                        database::types::AdminLogId::from_positive(id)
+                            .ok_or_else(|| invalid("after", &"must be positive"))
+                    })
+                    .transpose()?;
+                database::queries::admin_logs::Order::Asc { after }
+            },
+            Some(crate::grpc::whole::admin::admin_log_order::Direction::Desc(())) => {
+                if after.is_some() {
+                    return Err(invalid("after", &"cannot be used with DESC order"));
+                }
+                let before = before
+                    .map(|id| {
+                        database::types::AdminLogId::from_positive(id)
+                            .ok_or_else(|| invalid("before", &"must be positive"))
+                    })
+                    .transpose()?;
+                database::queries::admin_logs::Order::Desc { before }
+            },
+        };
         let page_size = match page_size {
             None => database::queries::admin_logs::PageSize::DEFAULT,
             Some(value) => database::queries::admin_logs::PageSize::new(value)
                 .map_err(|error| invalid("page_size", &error))?,
         };
-        let outcome = features::admin_logs::list(database, &**cipher, &token, after, page_size)
+        let mut parsed_methods = Vec::with_capacity(methods.len());
+        for raw in methods {
+            let parsed = database::queries::admin_logs::MethodName::parse(&raw)
+                .map_err(|error| invalid("methods", &error))?;
+            parsed_methods.push(parsed);
+        }
+        parsed_methods.sort();
+        parsed_methods.dedup();
+        let admin_public_id = admin_public_id
+            .map(|value| crate::parse::parse_field("admin_public_id", value))
+            .transpose()?;
+        let mut codes = Vec::new();
+        for raw in response_codes {
+            let narrow = i16::try_from(raw)
+                .map_err(|_| invalid("response_codes", &"must be between 0 and 16"))?;
+            let code = database::queries::admin_logs::Code::try_from(narrow)
+                .map_err(|_| invalid("response_codes", &"must be between 0 and 16"))?;
+            if !codes.contains(&code) {
+                codes.push(code);
+            }
+        }
+        let parse_bound = |field: &str, ts| {
+            let at = parse_exact_timestamp(field, ts)?;
+            if at.year() < 1 {
+                return Err(invalid(field, &"must be in year 1 or later"));
+            }
+            Ok(at)
+        };
+        let from = from.map(|ts| parse_bound("from", ts)).transpose()?;
+        let to = to.map(|ts| parse_bound("to", ts)).transpose()?;
+        let time_range = database::queries::admin_logs::TimeRange::new(from, to)
+            .ok_or_else(|| invalid("from", &"must not be after to"))?;
+        let list_request = features::admin_logs::ListRequest {
+            order,
+            page_size,
+            methods: parsed_methods,
+            admin_public_id,
+            codes,
+            time_range,
+            mutations_only: mutations_only.unwrap_or(false),
+        };
+        let outcome = features::admin_logs::list(database, &**cipher, &token, list_request)
             .await
             .map_err(|error| match error {
-                features::admin_logs::ListError::Database(error) => {
-                    crate::grpc::database_status(&error)
-                },
-                features::admin_logs::ListError::Open(error) => {
-                    tracing::error!(%error, "an admin log's body didn't open");
-                    tonic::Status::internal("the request failed")
-                },
-            })?;
+            features::admin_logs::ListError::Database(error) => {
+                crate::grpc::database_status(&error)
+            },
+            features::admin_logs::ListError::Open(error) => {
+                tracing::error!(%error, "an admin log's body didn't open");
+                tonic::Status::internal("the request failed")
+            },
+        })?;
         let page = match outcome {
             features::admin_logs::ListOutcome::Listed(page) => page,
             features::admin_logs::ListOutcome::NoSession => return Err(no_session()),
@@ -2163,29 +2283,25 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
                 return Err(tonic::Status::permission_denied(FORBIDDEN));
             },
         };
-        let logs = page
-            .logs
-            .into_iter()
-            .map(|entry| {
-                let request_body = kept::redact_logged_body(&entry.method, &entry.body);
-                let session = entry.session.map(|session| crate::proto::admin::AdminLogSession {
-                    id: *session.id,
-                    admin_public_id: session.admin_public_id.to_string(),
-                });
-                crate::proto::admin::AdminLog {
-                    id: *entry.id,
-                    session,
-                    method: entry.method.to_string(),
-                    request_body,
-                    commit: entry.commit.map(|commit| commit.as_str().to_owned()),
-                    trace_id: entry.trace_id.map(|trace| trace.as_bytes().to_vec()),
-                    at: Some(timestamp(entry.at)),
-                    response_code: entry.code.map(|code| i32::from(i16::from(code))),
-                }
-            })
-            .collect();
-        let next_after = page.next_after.map(|id| *id);
-        Ok(tonic::Response::new(crate::proto::admin::ListAdminLogsResponse { logs, next_after }))
+        let more = page.more_after().is_some();
+        let logs = page.into_rows().into_iter().map(|entry| {
+            let request_body = kept::redact_logged_body(&entry.method, &entry.body);
+            let session = entry.session.map(|session| crate::proto::admin::AdminLogSession {
+                id: *session.id,
+                admin_public_id: session.admin_public_id.to_string(),
+            });
+            crate::proto::admin::AdminLog {
+                id: *entry.id,
+                session,
+                method: entry.method.to_string(),
+                request_body,
+                commit: entry.commit.map(|commit| commit.as_str().to_owned()),
+                trace_id: entry.trace_id.map(|trace| trace.as_bytes().to_vec()),
+                at: Some(timestamp(entry.at)),
+                response_code: entry.code.map(|code| i32::from(i16::from(code))),
+            }
+        });
+        admin_logs_response(logs, order, more).map(tonic::Response::new)
     }
 
     type ListAdminsMode = SignedIn<{ logged_transactions(1) }>;
@@ -2349,13 +2465,94 @@ pub fn routes<S: features::cron::Schedule + 'static>(state: AdminState<S>) -> Ad
 #[cfg(test)]
 mod tests {
     #[test]
+    fn log_bounds_preserve_the_fraction_that_stored_timestamps_drop() {
+        let timestamp = prost_types::Timestamp { seconds: 1, nanos: 123_456_789 };
+        let exact = crate::grpc::admin::parse_exact_timestamp("from", timestamp).unwrap();
+        let stored = crate::grpc::admin::parse_timestamp("expires_at", timestamp).unwrap();
+        assert_eq!(exact.unix_timestamp_nanos(), 1_123_456_789);
+        assert_eq!(stored.unix_timestamp_nanos(), 1_123_456_000);
+    }
+
+    #[test]
+    fn logged_requests_fit_the_limit_after_protobuf_encoding() {
+        use prost::Message as _;
+
+        let limit = features::admin_logs::BODY_BYTES_MAX;
+        let request = crate::proto::admin::ListAdminLogsRequest {
+            response_codes: vec![0; limit - 4],
+            ..Default::default()
+        };
+        assert_eq!(request.encoded_len(), limit);
+        let log = crate::grpc::admin::LogCall::from_request(&tonic::Request::new(request)).unwrap();
+        assert_eq!(log.body.len(), limit);
+
+        let wire = [0x38, 0xff, 0xff, 0xff, 0xff, 0x0f].repeat(limit / 6);
+        let request = crate::proto::admin::ListAdminLogsRequest::decode(&wire[..]).unwrap();
+        assert!(wire.len() <= limit);
+        assert!(request.encoded_len() > limit);
+        let error =
+            crate::grpc::admin::LogCall::from_request(&tonic::Request::new(request)).err().unwrap();
+        assert_eq!(error.code(), tonic::Code::ResourceExhausted);
+    }
+
+    #[test]
+    fn admin_logs_resume_at_the_last_row_that_fits_in_either_direction() {
+        let mut log = crate::proto::admin::AdminLog {
+            id: 1,
+            request_body: vec![1; features::admin_logs::BODY_BYTES_MAX],
+            ..Default::default()
+        };
+        let row_bytes = crate::grpc::admin::PAGE_RESPONSE_BYTES_MAX / 64;
+        let excess = prost::encoding::message::encoded_len(1, &log) - row_bytes;
+        log.request_body.truncate(log.request_body.len() - excess);
+        assert_eq!(prost::encoding::message::encoded_len(1, &log), row_bytes);
+        let row = |id| crate::proto::admin::AdminLog { id, ..log.clone() };
+        let asc = database::queries::admin_logs::Order::Asc { after: None };
+        let desc = database::queries::admin_logs::Order::Desc { before: None };
+        let forward = crate::grpc::admin::admin_logs_response(
+            (1..=100_u16).map(i64::from).map(row),
+            asc,
+            false,
+        )
+        .unwrap();
+        assert_eq!(forward.logs.len(), 63);
+        assert_eq!(forward.next_after, Some(63));
+        assert_eq!(forward.next_before, None);
+        let reverse = crate::grpc::admin::admin_logs_response(
+            (1..=100_u16).rev().map(i64::from).map(row),
+            desc,
+            false,
+        )
+        .unwrap();
+        assert_eq!(reverse.logs.len(), 63);
+        assert_eq!(reverse.next_after, None);
+        assert_eq!(reverse.next_before, Some(38));
+        let last =
+            crate::grpc::admin::admin_logs_response([row(37)].into_iter(), desc, false).unwrap();
+        assert_eq!(last.next_before, None);
+        let more =
+            crate::grpc::admin::admin_logs_response([row(64)].into_iter(), asc, true).unwrap();
+        assert_eq!(more.next_after, Some(64));
+
+        let oversized = crate::proto::admin::AdminLog {
+            id: 1,
+            request_body: vec![0; crate::grpc::admin::PAGE_RESPONSE_BYTES_MAX],
+            ..Default::default()
+        };
+        let error = crate::grpc::admin::admin_logs_response([oversized].into_iter(), asc, false)
+            .err()
+            .unwrap();
+        assert_eq!(error.code(), tonic::Code::ResourceExhausted);
+    }
+
+    #[test]
     fn dead_messages_resume_after_the_last_payload_that_fits() {
         let mut message = crate::proto::admin::DeadMessage {
             id: 1,
             payload: "a".repeat(database::queries::outbox::PAYLOAD_SIZE_MAX),
             ..Default::default()
         };
-        let row_bytes = crate::grpc::admin::DEAD_RESPONSE_BYTES_MAX / 64;
+        let row_bytes = crate::grpc::admin::PAGE_RESPONSE_BYTES_MAX / 64;
         let excess = prost::encoding::message::encoded_len(1, &message) - row_bytes;
         message.payload.truncate(message.payload.len() - excess);
         assert_eq!(prost::encoding::message::encoded_len(1, &message), row_bytes);

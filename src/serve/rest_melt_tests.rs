@@ -1836,7 +1836,11 @@ async fn reconcile_stuck_melt_enforces_auth_guards_and_resolves_fail_or_settle()
 
     let logs = admin
         .list_admin_logs(crate::serve::rest_keysets_tests::with_token(
-            crate::proto::admin::ListAdminLogsRequest { after: None, page_size: Some(50) },
+            crate::proto::admin::ListAdminLogsRequest {
+                page_size: Some(50),
+                mutations_only: Some(true),
+                ..Default::default()
+            },
             &operator_token,
         ))
         .await
@@ -2285,7 +2289,11 @@ async fn admin_resolves_pending_melts_with_correlation_fields_step_up_and_redact
 
     let admin_logs = admin
         .list_admin_logs(crate::serve::rest_keysets_tests::with_token(
-            crate::proto::admin::ListAdminLogsRequest { after: None, page_size: Some(100) },
+            crate::proto::admin::ListAdminLogsRequest {
+                page_size: Some(100),
+                mutations_only: Some(true),
+                ..Default::default()
+            },
             &operator_token,
         ))
         .await

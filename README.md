@@ -9,8 +9,10 @@
 - PostgreSQL 18 (with `max_connections` sized for your pod count; see
   [Single-Node Database Sizing](#single-node-database-sizing)).
 - An LND node reachable over HTTPS gRPC with its TLS certificate (`tls.cert`) and a macaroon
-  that has invoice, offchain, and info permissions (`info:read`, `invoices:read`,
-  `invoices:write`, `offchain:read`, `offchain:write`).
+  with `info:read`, `invoices:read`, `invoices:write`, `offchain:read` and `offchain:write`.
+  The same macaroon must also authorize the startup permission check. Grant
+  `uri:/lnrpc.Lightning/CheckMacaroonPermissions` for just that RPC. The broader
+  `macaroon:read` permission also works.
 - Either the `serialmint` binary (built via `cargo build --release` or `nix build .#default`)
   or the OCI image.
 
@@ -26,8 +28,9 @@ process environment  >  .env.override  >  .env
 - `.env.override` overrides keys in `.env` and may also define keys absent from `.env` (such as
   `DATABASE_URL`).
 - Process environment variables override both files.
-- Secret keys passed via process environment are checked against the public placeholder values
-  in `.env` and rejected if they match.
+- All three sources reject the public development keys shipped in `.env`, even when a key is
+  assigned to a different setting. Only use `ALLOW_TRACKED_DEV_KEYS=true` for isolated local
+  development with disposable data. The default is `false`.
 
 ### Generate Secrets and Boot
 
@@ -58,10 +61,11 @@ serialmint
 
 On startup, `serialmint` validates all configuration variables at once, checks PostgreSQL
 connection capacity, runs pending database migrations, verifies encryption keys and mint
-keysets, probes LND (`ListInvoices` with `num_max_invoices=1` and `GetInfo`) to confirm TLS,
-macaroon validity, and node identity/network, checks the background cron switches (logging a
-warning if any scheduled cron is disabled), and only then binds the REST, gRPC, and admin gRPC
-sockets.
+keysets, checks LND, and checks the background cron switches (logging a warning if any scheduled
+cron is disabled) before binding REST, gRPC and admin gRPC sockets. The LND probe checks the
+pinned certificate and its validity period, requests at most one invoice, validates the node
+identity and network, reads the channel balance and calls `CheckMacaroonPermissions` to verify
+the required scopes.
 
 All seven built-in background crons are enabled by default on a fresh deployment so stuck-melt
 reconciliation, solvency checks, quote expiration, and maintenance jobs run automatically.
@@ -73,6 +77,7 @@ Run `serialmint --help` or `serialmint --version` without setting any environmen
 ```sh
 serialmint --help
 serialmint --version
+serialmint doctor --help
 serialmint admin --help
 serialmint admin create --help
 serialmint admin deactivate --help
@@ -80,6 +85,18 @@ serialmint admin remove-passkeys --help
 serialmint admin sync-permissions --help
 serialmint admin list --help
 ```
+
+### Deployment checks
+
+Run `serialmint doctor` with the server's settings. Add `--json` for the overall `ok` and
+`status` fields and a `checks` array with each check's name, status and detail. The command
+checks configuration, cron and outbox registrations, PostgreSQL capacity, pending migrations,
+stored keys and keysets, certificate dates and LND access. It opens no listeners, runs no
+migrations, writes no keys and creates no invoices or payments.
+
+A failed check returns exit code 1. Pending migrations fail the check even on a new database.
+A warning alone returns 0. Warnings include development keys being allowed, missing initial key
+records on a migrated database and a certificate expiring within 30 days.
 
 ### Admin permission recovery
 
