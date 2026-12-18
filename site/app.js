@@ -450,6 +450,7 @@
   function initHeroMedallion(reducedMotionQuery) {
     const canvas = document.getElementById("hero-canvas");
     const readout = document.getElementById("hero-iris-readout");
+    const motionToggle = document.getElementById("hero-motion-toggle");
     if (!(canvas instanceof HTMLCanvasElement)) {
       return { redraw: () => {}, setScrollRatio: () => {} };
     }
@@ -465,6 +466,7 @@
     let pointerY = 0;
     let rafId = 0;
     let visible = true;
+    let userPaused = false;
 
     function resize() {
       const rect = canvas.getBoundingClientRect();
@@ -622,9 +624,22 @@
       }
     }
 
+    function syncMotionToggle() {
+      if (!(motionToggle instanceof HTMLButtonElement)) {
+        return;
+      }
+      motionToggle.hidden = reducedMotionQuery.matches;
+      motionToggle.setAttribute("aria-pressed", userPaused ? "true" : "false");
+      motionToggle.textContent = userPaused ? "Play" : "Pause";
+      motionToggle.setAttribute(
+        "aria-label",
+        userPaused ? "Play hero medallion animation" : "Pause hero medallion animation",
+      );
+    }
+
     function tick() {
       rafId = 0;
-      if (!visible || reducedMotionQuery.matches) {
+      if (!visible || userPaused || reducedMotionQuery.matches) {
         return;
       }
       time += 0.012;
@@ -633,7 +648,7 @@
     }
 
     function start() {
-      if (reducedMotionQuery.matches) {
+      if (reducedMotionQuery.matches || userPaused) {
         drawFrame();
         return;
       }
@@ -649,6 +664,19 @@
       }
     }
 
+    if (motionToggle instanceof HTMLButtonElement) {
+      motionToggle.addEventListener("click", () => {
+        userPaused = !userPaused;
+        syncMotionToggle();
+        if (userPaused) {
+          stop();
+        } else {
+          start();
+        }
+      });
+    }
+
+    syncMotionToggle();
     resize();
     drawFrame();
 
@@ -669,7 +697,7 @@
     const heroEl = document.getElementById("hero");
     if (heroEl instanceof HTMLElement) {
       heroEl.addEventListener("pointermove", (ev) => {
-        if (reducedMotionQuery.matches) {
+        if (reducedMotionQuery.matches || userPaused) {
           return;
         }
         const rect = heroEl.getBoundingClientRect();
@@ -685,6 +713,7 @@
 
     if (typeof reducedMotionQuery.addEventListener === "function") {
       reducedMotionQuery.addEventListener("change", () => {
+        syncMotionToggle();
         stop();
         start();
       });
