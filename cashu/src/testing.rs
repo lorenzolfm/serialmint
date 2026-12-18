@@ -1,6 +1,54 @@
 pub use crate::schnorr::SchnorrVerificationProbe;
 
+std::thread_local! {
+    pub(crate) static HASH_TO_CURVE_CALLS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    pub(crate) static VERIFY_POINT_CALLS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    pub(crate) static DECOMPRESS_POINT_CALLS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct PointCalls {
+    hash_to_curve: usize,
+    verify_point: usize,
+    decompress_point: usize,
+}
+
+#[must_use]
+pub fn point_calls_on_current_thread() -> PointCalls {
+    PointCalls {
+        hash_to_curve: HASH_TO_CURVE_CALLS.get(),
+        verify_point: VERIFY_POINT_CALLS.get(),
+        decompress_point: DECOMPRESS_POINT_CALLS.get(),
+    }
+}
+
 #[must_use]
 pub fn seed() -> crate::Seed {
     crate::Seed(Box::new(zeroize::Zeroizing::new([0x42_u8; crate::SEED_BYTES])))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn counts_hashing_verification_and_point_decoding_separately() {
+        let key = crate::SecretKey::from_bytes(&[1; crate::SCALAR_BYTES]).unwrap();
+        let mut expected = super::point_calls_on_current_thread();
+        let hashed_secret = crate::hash_to_curve(b"counter").unwrap();
+        expected.hash_to_curve += 1;
+        assert_eq!(super::point_calls_on_current_thread(), expected);
+        let signature = crate::sign(&key, &hashed_secret);
+        crate::verify_point(
+            &key,
+            crate::PointSignature { hashed_secret: &hashed_secret, signature: &signature },
+        )
+        .unwrap();
+        expected.verify_point += 1;
+        assert_eq!(super::point_calls_on_current_thread(), expected);
+        assert_eq!(crate::Point::from_hex(&hashed_secret.to_hex()).unwrap(), hashed_secret);
+        expected.decompress_point += 1;
+        assert_eq!(super::point_calls_on_current_thread(), expected);
+    }
 }

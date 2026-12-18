@@ -69,6 +69,8 @@ impl Point {
             COMPRESSED_EVEN | COMPRESSED_ODD => {},
             _ => return Err(PointBytesError::NotCompressed),
         }
+        #[cfg(feature = "testing")]
+        crate::testing::DECOMPRESS_POINT_CALLS.update(|calls| calls + 1);
         let public_key =
             k256::PublicKey::from_sec1_bytes(bytes).map_err(|_| PointBytesError::NotOnCurve)?;
         assert_eq!(public_key.to_sec1_point(true).as_bytes(), bytes);
