@@ -107,28 +107,16 @@ where
 macro_rules! sealed_columns {
     ($($class:ty: $sql:ty, $domain:literal;)+) => {
         $(
-            impl diesel::serialize::ToSql<$sql, diesel::pg::Pg> for SealedBytea<$class> {
-                fn to_sql<'bytes>(
-                    &'bytes self,
-                    out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-                ) -> diesel::serialize::Result {
-                    diesel::serialize::ToSql::<diesel::sql_types::Binary, diesel::pg::Pg>::to_sql(
-                        self.0.as_slice(),
-                        &mut out.reborrow(),
-                    )
-                }
-            }
+            crate::types::sql::delegate_to_sql!(
+                SealedBytea<$class> as $sql => Binary,
+                |value| value.0.as_slice(),
+            );
 
-            impl diesel::deserialize::FromSql<$sql, diesel::pg::Pg> for SealedBytea<$class> {
-                fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-                    let bytes: Vec<u8> = diesel::deserialize::FromSql::<
-                        diesel::sql_types::Binary,
-                        diesel::pg::Pg,
-                    >::from_sql(bytes)?;
-                    Self::try_from(bytes)
-                        .map_err(|error| format!(concat!("a ", $domain, " that {}"), error).into())
-                }
-            }
+            crate::types::sql::delegate_from_sql!(
+                SealedBytea<$class> as $sql => Binary(Vec<u8>),
+                |raw| Self::try_from(raw)
+                    .map_err(|error| format!(concat!("a ", $domain, " that {}"), error).into()),
+            );
         )+
     };
 }

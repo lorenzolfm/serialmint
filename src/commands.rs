@@ -82,7 +82,7 @@ gRPC Operator Commands:
   logs              List admin audit logs (list)
   melts             List pending melts or reconcile by ID or resolve by digest
   messages          Manage dead outbox messages (list-dead, revive)
-  solvency          Show keyset liabilities and channel balance (requires GetSolvency)
+  solvency          Show liabilities, reserves and ledger anomalies (requires GetSolvency)
 
 Options (gRPC Operator Commands):
   --endpoint <host:port>  Admin gRPC endpoint (defaults to ADMIN_GRPC_SOCKET)
@@ -337,7 +337,7 @@ Options:
 ";
 
 const ADMIN_SOLVENCY_HELP: &str = "\
-Show keyset liabilities, anomalies, and local channel balance
+Show liabilities, reserves and ledger anomalies
 
 Usage:
   serialmint admin solvency [OPTIONS]

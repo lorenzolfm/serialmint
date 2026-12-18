@@ -102,17 +102,9 @@ impl std::fmt::Display for PermissionMethod {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::AdminPermissionMethod, diesel::pg::Pg>
-    for PermissionMethod
-{
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        std::io::Write::write_fmt(out, format_args!("{self}"))?;
-        Ok(diesel::serialize::IsNull::No)
-    }
-}
+crate::types::sql::format_to_sql!(
+    PermissionMethod as crate::schema::sql_types::AdminPermissionMethod
+);
 
 crate::types::sql::delegate_from_sql!(
     PermissionMethod as crate::schema::sql_types::AdminPermissionMethod => Text(String),
@@ -127,20 +119,12 @@ crate::types::sql::delegate_from_sql!(
 #[diesel(sql_type = crate::schema::sql_types::AdminPermissionMethod)]
 struct LegacyMethod(PermissionMethod);
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::AdminPermissionMethod, diesel::pg::Pg>
-    for LegacyMethod
-{
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        std::io::Write::write_fmt(
-            out,
-            format_args!("/{}/{}", crate::queries::admin_logs::LEGACY_SERVICE, self.0.name()),
-        )?;
-        Ok(diesel::serialize::IsNull::No)
-    }
-}
+crate::types::sql::format_to_sql!(
+    LegacyMethod as crate::schema::sql_types::AdminPermissionMethod,
+    |value| "/{}/{}",
+    crate::queries::admin_logs::LEGACY_SERVICE,
+    value.0.name(),
+);
 
 type MatchesMethod = diesel::dsl::Or<
     diesel::dsl::Eq<crate::schema::admin_user_permissions::method, PermissionMethod>,

@@ -1,5 +1,3 @@
-use std::io::Write as _;
-
 pub const DENOMINATION_MAX: u64 = 1_u64 << 31;
 
 const _: () = assert!(DENOMINATION_MAX.is_power_of_two());
@@ -206,17 +204,10 @@ impl<T, const MAX: usize> NonEmptyBatch<T, MAX> {
 #[diesel(sql_type = crate::schema::sql_types::CashuPoint)]
 pub(crate) struct StoredPoint(pub(crate) cashu::Point);
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::CashuPoint, diesel::pg::Pg>
-    for StoredPoint
-{
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        out.write_all(&self.0.to_compressed_bytes())?;
-        Ok(diesel::serialize::IsNull::No)
-    }
-}
+crate::types::sql::delegate_to_sql!(
+    StoredPoint as crate::schema::sql_types::CashuPoint => Binary,
+    |value| value.0.to_compressed_bytes().as_slice(),
+);
 
 crate::types::sql::delegate_from_sql!(
     StoredPoint as crate::schema::sql_types::CashuPoint => Binary(Vec<u8>),
@@ -239,17 +230,10 @@ crate::types::sql::delegate_from_sql!(
 #[diesel(sql_type = crate::schema::sql_types::CashuScalar)]
 pub(crate) struct StoredScalar(pub(crate) cashu::Scalar);
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::CashuScalar, diesel::pg::Pg>
-    for StoredScalar
-{
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        out.write_all(&self.0.to_bytes())?;
-        Ok(diesel::serialize::IsNull::No)
-    }
-}
+crate::types::sql::delegate_to_sql!(
+    StoredScalar as crate::schema::sql_types::CashuScalar => Binary,
+    |value| value.0.to_bytes().as_slice(),
+);
 
 crate::types::sql::delegate_from_sql!(
     StoredScalar as crate::schema::sql_types::CashuScalar => Binary(Vec<u8>),

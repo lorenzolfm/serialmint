@@ -8,6 +8,7 @@ service Lightning {
   rpc ListInvoices(ListInvoiceRequest) returns (ListInvoiceResponse);
   rpc SubscribeInvoices(InvoiceSubscription) returns (stream Invoice);
   rpc ChannelBalance(ChannelBalanceRequest) returns (ChannelBalanceResponse);
+  rpc WalletBalance(WalletBalanceRequest) returns (WalletBalanceResponse);
   rpc CheckMacaroonPermissions(CheckMacPermRequest) returns (CheckMacPermResponse);
 }
 
@@ -93,6 +94,15 @@ message ChannelBalanceRequest {}
 
 message ChannelBalanceResponse {
   Amount local_balance = 3;
+  Amount unsettled_local_balance = 5;
+  Amount pending_open_local_balance = 7;
+}
+
+message WalletBalanceRequest {}
+
+message WalletBalanceResponse {
+  int64 confirmed_balance = 2;
+  int64 unconfirmed_balance = 3;
 }
 
 message GetInfoRequest {}

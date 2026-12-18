@@ -47,6 +47,58 @@ struct SyncRow {
     synced_at: time::OffsetDateTime,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum NodeBinding {
+    Recorded,
+    Matched,
+    Mismatch { expected: cashu::Point },
+}
+
+#[derive(Clone, Copy, diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(
+    table_name = crate::schema::lightning_node,
+    check_for_backend(diesel::pg::Pg)
+)]
+struct NodeRow {
+    identity_pubkey: crate::queries::cashu_types::StoredPoint,
+}
+
+pub async fn read_node(
+    connection: &mut crate::ReadConnection<'_>,
+) -> Result<Option<cashu::Point>, crate::Error> {
+    let existing = crate::schema::lightning_node::table
+        .find(crate::types::Tautology)
+        .select(NodeRow::as_select())
+        .load_at_most_one(connection)
+        .await?;
+    Ok(existing.map(|row| row.identity_pubkey.0))
+}
+
+pub async fn bind_node(
+    connection: &mut crate::WriteConnection<'_>,
+    identity_pubkey: cashu::Point,
+) -> Result<NodeBinding, crate::Error> {
+    if let Some(expected) = read_node(connection).await? {
+        return Ok(if expected == identity_pubkey {
+            NodeBinding::Matched
+        } else {
+            NodeBinding::Mismatch { expected }
+        });
+    }
+    let stored = crate::queries::cashu_types::StoredPoint(identity_pubkey);
+    let now = connection.now();
+    diesel::insert_into(crate::schema::lightning_node::table)
+        .values((
+            crate::schema::lightning_node::id.eq(crate::types::Tautology),
+            crate::schema::lightning_node::identity_pubkey.eq(stored),
+            crate::schema::lightning_node::bound_at.eq(now),
+        ))
+        .execute_one(connection)
+        .await?;
+    Ok(NodeBinding::Recorded)
+}
+
 pub async fn read(
     connection: &mut crate::ReadConnection<'_>,
 ) -> Result<Option<LightningCursor>, crate::Error> {

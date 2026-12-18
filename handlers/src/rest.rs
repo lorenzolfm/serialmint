@@ -12,6 +12,11 @@ mod ws;
 
 pub(crate) const BODY_MAX: std::num::NonZeroUsize = std::num::NonZeroUsize::new(64 * 1024).unwrap();
 
+const PROOF_BATCH_BODY_MAX: std::num::NonZeroUsize =
+    std::num::NonZeroUsize::new(512 * 1024).unwrap();
+
+const _: () = assert!(PROOF_BATCH_BODY_MAX.get() > BODY_MAX.get());
+
 pub(crate) const NO_ROUTE_MESSAGE: &str = "no route has that path";
 
 pub(crate) const NO_METHOD_MESSAGE: &str = "the route doesn't take that method";

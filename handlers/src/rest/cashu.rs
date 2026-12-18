@@ -8,6 +8,9 @@ const RETRY_AFTER_SECONDS: std::num::NonZeroU64 = std::num::NonZeroU64::new(5).u
 pub(crate) enum CashuProtocolError {
     InvalidPoint,
     ProofVerificationFailed,
+    SpendingConditionFailed(cashu::SpendingConditionError),
+    InvalidProofSecretLength,
+    ProofSecretContainsNul,
     ProofsAlreadySpent,
     ProofsPending,
     OutputsAlreadySigned,
@@ -40,7 +43,10 @@ impl CashuProtocolError {
     const fn code(self) -> u16 {
         match self {
             Self::InvalidPoint => 10000,
-            Self::ProofVerificationFailed => 10001,
+            Self::ProofVerificationFailed
+            | Self::SpendingConditionFailed(_)
+            | Self::InvalidProofSecretLength
+            | Self::ProofSecretContainsNul => 10001,
             Self::ProofsAlreadySpent => 11001,
             Self::ProofsPending => 11002,
             Self::OutputsAlreadySigned => 11003,
@@ -74,6 +80,9 @@ impl CashuProtocolError {
         match self {
             Self::InvalidPoint => "invalid cryptographic point",
             Self::ProofVerificationFailed => "proof verification failed",
+            Self::SpendingConditionFailed(error) => error.message(),
+            Self::InvalidProofSecretLength => "proof secret is empty or too long",
+            Self::ProofSecretContainsNul => "proof secret contains a NUL character",
             Self::ProofsAlreadySpent => "proofs already spent",
             Self::ProofsPending => "proofs are pending",
             Self::OutputsAlreadySigned => "outputs already signed",
@@ -283,25 +292,34 @@ pub(crate) struct ProofBody {
 
 pub(crate) fn parse_proof(body: ProofBody) -> Result<features::swap::ProofInput, CashuRefusal> {
     let Ok(amount) = database::queries::Denomination::new(body.amount) else {
-        return Err(CashuRefusal::protocol(CashuProtocolError::ProofVerificationFailed));
+        return Err(CashuRefusal::protocol(CashuProtocolError::AmountOutOfRange));
     };
     let Ok(keyset_id) = cashu::KeysetId::from_hex(&body.keyset_id) else {
         return Err(CashuRefusal::protocol(CashuProtocolError::UnknownKeyset));
     };
-    let Ok(secret) = database::queries::proofs::ProofSecret::try_from(body.secret) else {
-        return Err(CashuRefusal::protocol(CashuProtocolError::ProofVerificationFailed));
-    };
+    let secret =
+        database::queries::proofs::ProofSecret::try_from(body.secret).map_err(|error| {
+            CashuRefusal::protocol(match error {
+                database::queries::proofs::TextBoundsError::Text(
+                    database::types::NonEmptyTextError::HasNul,
+                ) => CashuProtocolError::ProofSecretContainsNul,
+                database::queries::proofs::TextBoundsError::Text(
+                    database::types::NonEmptyTextError::Empty,
+                )
+                | database::queries::proofs::TextBoundsError::TooLong { .. } => {
+                    CashuProtocolError::InvalidProofSecretLength
+                },
+            })
+        })?;
     let Ok(signature) = cashu::Point::from_hex(&body.signature) else {
-        return Err(CashuRefusal::protocol(CashuProtocolError::ProofVerificationFailed));
+        return Err(CashuRefusal::protocol(CashuProtocolError::InvalidPoint));
     };
-    let witness = match body.witness {
-        Some(text) => match database::queries::proofs::ProofWitness::try_from(text) {
-            Ok(witness) => Some(witness),
-            Err(_) => {
-                return Err(CashuRefusal::protocol(CashuProtocolError::ProofVerificationFailed));
-            },
-        },
-        None => None,
+    let Ok(witness) =
+        body.witness.map(database::queries::proofs::ProofWitness::try_from).transpose()
+    else {
+        return Err(CashuRefusal::protocol(CashuProtocolError::SpendingConditionFailed(
+            cashu::SpendingConditionError::MalformedWitness,
+        )));
     };
     Ok(features::swap::ProofInput { amount, keyset_id, secret, signature, witness })
 }
@@ -381,6 +399,146 @@ mod tests {
     use axum::response::IntoResponse as _;
 
     #[test]
+    fn parse_proof_maps_protocol_errors() {
+        let proof = || super::ProofBody {
+            amount: 4,
+            keyset_id: "00456a94ab4e1c46".to_owned(),
+            secret: "valid-proof-secret".to_owned(),
+            signature: "02648eccfa4c026960966276fa5a4cae46ce0fd432211a4f449bf84f13aa5f8303"
+                .to_owned(),
+            witness: None,
+        };
+        let Ok(parsed) = super::parse_proof(proof()) else {
+            panic!("expected valid proof without witness");
+        };
+        assert_eq!(parsed.amount.get(), 4);
+        assert!(parsed.witness.is_none());
+
+        let with_witness = super::ProofBody {
+            secret: "s".repeat(database::queries::proofs::SECRET_BYTES_MAX),
+            witness: Some("w".repeat(database::queries::proofs::WITNESS_BYTES_MAX)),
+            ..proof()
+        };
+        let Ok(parsed) = super::parse_proof(with_witness) else {
+            panic!("expected valid proof at both byte limits");
+        };
+        assert_eq!(parsed.secret.as_str().len(), database::queries::proofs::SECRET_BYTES_MAX);
+        assert_eq!(
+            parsed.witness.unwrap().as_str().len(),
+            database::queries::proofs::WITNESS_BYTES_MAX
+        );
+
+        let cases = [
+            (
+                super::ProofBody { amount: 3, ..proof() },
+                super::CashuProtocolError::AmountOutOfRange,
+            ),
+            (
+                super::ProofBody { keyset_id: "not-a-keyset".to_owned(), ..proof() },
+                super::CashuProtocolError::UnknownKeyset,
+            ),
+            (
+                super::ProofBody { secret: String::new(), ..proof() },
+                super::CashuProtocolError::InvalidProofSecretLength,
+            ),
+            (
+                super::ProofBody {
+                    secret: "s".repeat(database::queries::proofs::SECRET_BYTES_MAX + 1),
+                    ..proof()
+                },
+                super::CashuProtocolError::InvalidProofSecretLength,
+            ),
+            (
+                super::ProofBody { secret: "a\0b".to_owned(), ..proof() },
+                super::CashuProtocolError::ProofSecretContainsNul,
+            ),
+            (
+                super::ProofBody { signature: "not-a-point".to_owned(), ..proof() },
+                super::CashuProtocolError::InvalidPoint,
+            ),
+        ];
+        for (body, expected) in cases {
+            let Err(super::CashuRefusal::Protocol(error)) = super::parse_proof(body) else {
+                panic!("expected {expected:?}");
+            };
+            assert_eq!(error, expected);
+        }
+
+        for witness in [
+            String::new(),
+            "a\0b".to_owned(),
+            "w".repeat(database::queries::proofs::WITNESS_BYTES_MAX + 1),
+        ] {
+            let body = super::ProofBody { witness: Some(witness), ..proof() };
+            assert!(matches!(
+                super::parse_proof(body),
+                Err(super::CashuRefusal::Protocol(
+                    super::CashuProtocolError::SpendingConditionFailed(
+                        cashu::SpendingConditionError::MalformedWitness,
+                    )
+                ))
+            ));
+        }
+    }
+
+    #[test]
+    fn proof_failures_share_code_10001_with_distinct_details() {
+        let failures = [
+            (super::CashuProtocolError::ProofVerificationFailed, "proof verification failed"),
+            (
+                super::CashuProtocolError::InvalidProofSecretLength,
+                "proof secret is empty or too long",
+            ),
+            (
+                super::CashuProtocolError::ProofSecretContainsNul,
+                "proof secret contains a NUL character",
+            ),
+        ];
+        let conditions = [
+            (
+                cashu::SpendingConditionError::UnsupportedKind,
+                "unsupported NUT-10 spending condition kind",
+            ),
+            (cashu::SpendingConditionError::MalformedSecret, "malformed spending condition"),
+            (
+                cashu::SpendingConditionError::MalformedWitness,
+                "malformed spending condition witness",
+            ),
+            (
+                cashu::SpendingConditionError::TooManySignatures,
+                "witness exceeds maximum signature count for spending condition",
+            ),
+            (
+                cashu::SpendingConditionError::VerificationLimitExceeded,
+                "spending condition signature verification limit exceeded",
+            ),
+            (
+                cashu::SpendingConditionError::SignatureFlagMismatch,
+                "SIG_ALL requires all inputs to share the same spending condition",
+            ),
+            (
+                cashu::SpendingConditionError::InvalidPreimage,
+                "HTLC witness preimage does not match hash",
+            ),
+            (
+                cashu::SpendingConditionError::InsufficientSignatures,
+                "witness does not satisfy spending condition",
+            ),
+        ];
+        let conditions = conditions.map(|(error, detail)| {
+            assert_eq!(error.to_string(), detail);
+            (super::CashuProtocolError::SpendingConditionFailed(error), detail)
+        });
+        let mut details = std::collections::BTreeSet::new();
+        for (error, detail) in failures.into_iter().chain(conditions) {
+            assert_eq!(error.code(), 10001, "{error:?}");
+            assert_eq!(error.detail(), detail, "{error:?}");
+            assert_ne!(detail, "", "{error:?}");
+            assert!(details.insert(detail), "duplicate detail for {error:?}");
+        }
+    }
+
+    #[test]
     fn parse_blinded_message_maps_protocol_errors() {
         let valid_point =
             "02648eccfa4c026960966276fa5a4cae46ce0fd432211a4f449bf84f13aa5f8303".to_owned();
@@ -439,7 +597,7 @@ mod tests {
     }
 
     #[test]
-    fn protocol_errors_have_unique_nonzero_codes_and_nonempty_details() {
+    fn protocol_error_categories_have_unique_nonzero_codes_and_nonempty_details() {
         let all = [
             super::CashuProtocolError::InvalidPoint,
             super::CashuProtocolError::ProofVerificationFailed,

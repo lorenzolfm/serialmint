@@ -2438,50 +2438,142 @@ async fn run_with_io(
         },
         Action::Solvency => {
             let token = read_session_token(session_file)?;
+            let request = authorized(crate::proto::admin::GetSolvencyRequest {}, &token)?;
             let response = client
-                .get_solvency(authorized(crate::proto::admin::GetSolvencyRequest {}, &token)?)
+                .get_solvency(request)
                 .await
                 .map_err(|status| format_status(&status))?
                 .into_inner();
-            for keyset in response.keysets {
-                writeln!(
-                    io.out,
-                    "keyset={} unit={} issued={} spent={} outstanding={}",
-                    keyset.keyset_id,
-                    keyset.unit,
-                    keyset.issued_satoshis,
-                    keyset.spent_satoshis,
-                    keyset.outstanding_satoshis,
-                )
-                .map_err(|error| format!("stdout: {error}"))?;
-            }
-            for anomaly in response.ledger_anomalies {
-                writeln!(
-                    io.out,
-                    "anomaly keyset={} unit={} issued={} spent={} excess_spent={}",
-                    anomaly.keyset_id,
-                    anomaly.unit,
-                    anomaly.issued_satoshis,
-                    anomaly.spent_satoshis,
-                    anomaly.excess_spent_satoshis,
-                )
-                .map_err(|error| format!("stdout: {error}"))?;
-            }
-            writeln!(io.out, "total_outstanding_satoshis: {}", response.total_outstanding_satoshis)
-                .map_err(|error| format!("stdout: {error}"))?;
-            match response.channel_balance {
-                Some(crate::proto::admin::get_solvency_response::ChannelBalance::Satoshis(
-                    satoshis,
-                )) => writeln!(io.out, "channel_balance_satoshis: {satoshis}"),
-                Some(crate::proto::admin::get_solvency_response::ChannelBalance::Unavailable(
-                    (),
-                )) => writeln!(io.out, "channel_balance: unavailable"),
-                None => return Err("server omitted channel balance status".to_owned()),
-            }
-            .and_then(|()| io.out.flush())
-            .map_err(|error| format!("stdout: {error}"))
+            write_solvency(io.out, &response).map_err(|error| format!("solvency: {error}"))
         },
     }
+}
+
+fn write_solvency(
+    out: &mut dyn std::io::Write,
+    response: &crate::proto::admin::GetSolvencyResponse,
+) -> std::io::Result<()> {
+    let invalid = |message| std::io::Error::new(std::io::ErrorKind::InvalidData, message);
+    let channel = match response.channel_balance {
+        Some(crate::proto::admin::get_solvency_response::ChannelBalance::Satoshis(amount)) => {
+            Some(amount)
+        },
+        Some(crate::proto::admin::get_solvency_response::ChannelBalance::Unavailable(())) => None,
+        None => return Err(invalid("server omitted channel balance status")),
+    };
+    let limit = database::queries::keysets::KEYSET_COUNT_MAX_USIZE;
+    if response.keysets.len() > limit || response.ledger_anomalies.len() > limit {
+        return Err(invalid("server exceeded keyset limit"));
+    }
+    let liabilities = response.total_liabilities_satoshis;
+    if let Some(total) = liabilities
+        && response.total_outstanding_satoshis.checked_add(response.paid_unminted_satoshis)
+            != Some(total)
+    {
+        return Err(invalid("inconsistent liabilities"));
+    }
+    match (channel, liabilities, response.evaluation) {
+        (Some(local), Some(total), Some(evaluation)) => {
+            let reserves = evaluation.total_reserves_satoshis;
+            let deficit = evaluation.deficit_satoshis;
+            let balances = features::solvency::LndBalances {
+                channel_local_satoshis: local,
+                channel_pending_open_satoshis: evaluation.channel_pending_open_satoshis,
+                channel_unsettled_satoshis: evaluation.channel_unsettled_satoshis,
+                onchain_confirmed_satoshis: evaluation.onchain_confirmed_satoshis,
+                onchain_unconfirmed_satoshis: evaluation.onchain_unconfirmed_satoshis,
+            };
+            let expected = balances
+                .evaluate(total, response.ledger_anomalies.len())
+                .map_err(|_| invalid("reserve total overflow"))?;
+            if reserves != expected.total_reserves_satoshis
+                || deficit != expected.deficit_satoshis
+                || evaluation.solvent != expected.solvent
+            {
+                return Err(invalid("inconsistent solvency evaluation"));
+            }
+            let status = if evaluation.solvent { "solvent" } else { "insolvent" };
+            writeln!(
+                out,
+                "status: {status} (reserves={reserves} sat, liabilities={total} sat, \
+                 deficit={deficit} sat)",
+            )?;
+            writeln!(out, "reserves:")?;
+            writeln!(out, "  channel_local: {local} sat")?;
+            writeln!(out, "  onchain_confirmed: {} sat", evaluation.onchain_confirmed_satoshis)?;
+            writeln!(out, "  total: {reserves} sat")?;
+            writeln!(out, "excluded from reserves:")?;
+            let optional_amount = |amount: Option<u64>| {
+                amount.map_or_else(|| "unavailable".to_owned(), |value| format!("{value} sat"))
+            };
+            let pending = optional_amount(evaluation.channel_pending_open_satoshis);
+            let unsettled = optional_amount(evaluation.channel_unsettled_satoshis);
+            writeln!(out, "  channel_pending_open: {pending}")?;
+            writeln!(out, "  channel_unsettled: {unsettled}")?;
+            writeln!(
+                out,
+                "  onchain_unconfirmed: {} sat",
+                evaluation.onchain_unconfirmed_satoshis
+            )?;
+        },
+        (_, None, None) => writeln!(out, "status: unknown (legacy server)")?,
+        (_, Some(total), None) => {
+            writeln!(out, "status: unknown (reserves=unavailable, liabilities={total} sat)")?;
+            writeln!(out, "reserves: unavailable")?;
+        },
+        _ => return Err(invalid("incomplete solvency evaluation")),
+    }
+    match channel {
+        Some(amount) => writeln!(out, "channel_balance_satoshis: {amount}")?,
+        None => writeln!(out, "channel_balance: unavailable")?,
+    }
+    writeln!(out, "total_outstanding_satoshis: {}", response.total_outstanding_satoshis)?;
+    if let Some(total) = liabilities {
+        writeln!(out, "liabilities:")?;
+        writeln!(out, "  outstanding_ecash: {} sat", response.total_outstanding_satoshis)?;
+        writeln!(out, "  paid_unminted_quotes: {} sat", response.paid_unminted_satoshis)?;
+        writeln!(out, "  total: {total} sat")?;
+        writeln!(out, "pending melts backed by outstanding ecash:")?;
+        writeln!(out, "  pending_melt_amount: {} sat", response.pending_melt_amount_satoshis)?;
+        writeln!(
+            out,
+            "  pending_melt_fee_reserve: {} sat",
+            response.pending_melt_fee_reserve_satoshis,
+        )?;
+    }
+    if response.keysets.is_empty() {
+        writeln!(out, "keysets: none")?;
+    } else {
+        writeln!(out, "keysets:")?;
+        for keyset in &response.keysets {
+            writeln!(
+                out,
+                "keyset={} unit={} issued={} spent={} outstanding={}",
+                keyset.keyset_id,
+                keyset.unit,
+                keyset.issued_satoshis,
+                keyset.spent_satoshis,
+                keyset.outstanding_satoshis,
+            )?;
+        }
+    }
+    if response.ledger_anomalies.is_empty() {
+        writeln!(out, "ledger_anomalies: none")?;
+    } else {
+        writeln!(out, "ledger_anomalies:")?;
+        for anomaly in &response.ledger_anomalies {
+            writeln!(
+                out,
+                "anomaly keyset={} unit={} issued={} spent={} excess_spent={}",
+                anomaly.keyset_id,
+                anomaly.unit,
+                anomaly.issued_satoshis,
+                anomaly.spent_satoshis,
+                anomaly.excess_spent_satoshis,
+            )?;
+        }
+    }
+    out.flush()
 }
 
 #[cfg(test)]
@@ -4166,6 +4258,378 @@ mod tests {
         assert!(after_sign_out.is_err());
         assert!(run_cli(endpoint, &session_path, &["keysets", "list"], "").await.is_err());
         assert!(run_cli(endpoint, &session_path, &["logs", "list"], "").await.is_err());
+    }
+
+    #[test]
+    fn solvency_does_not_invent_a_verdict_for_a_legacy_or_incomplete_report() {
+        let mut out = Vec::new();
+        let mut response = crate::proto::admin::GetSolvencyResponse::default();
+        assert!(crate::admin_cli::write_solvency(&mut out, &response).is_err());
+        assert_eq!(out, Vec::<u8>::new());
+        response.total_outstanding_satoshis = 16;
+        response.channel_balance =
+            Some(crate::proto::admin::get_solvency_response::ChannelBalance::Satoshis(20));
+        crate::admin_cli::write_solvency(&mut out, &response).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("status: unknown"), "{text}");
+        assert!(text.contains("channel_balance_satoshis: 20"), "{text}");
+        assert!(text.contains("total_outstanding_satoshis: 16"), "{text}");
+        assert!(!text.contains("deficit="), "{text}");
+
+        response.total_liabilities_satoshis = Some(16);
+        let mut partial = Vec::new();
+        crate::admin_cli::write_solvency(&mut partial, &response).unwrap();
+        let text = String::from_utf8(partial).unwrap();
+        assert!(text.contains("status: unknown"), "{text}");
+        assert!(text.contains("channel_balance_satoshis: 20"), "{text}");
+        assert!(text.contains("reserves: unavailable"), "{text}");
+
+        let rejected = |report: &crate::proto::admin::GetSolvencyResponse| {
+            let mut out = Vec::new();
+            let error = crate::admin_cli::write_solvency(&mut out, report).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            assert_eq!(out, Vec::<u8>::new());
+        };
+        response.total_liabilities_satoshis = Some(15);
+        rejected(&response);
+        response.total_liabilities_satoshis = Some(16);
+        response.evaluation = Some(crate::proto::admin::SolvencyEvaluation::default());
+        rejected(&response);
+        let evaluation = crate::proto::admin::SolvencyEvaluation {
+            total_reserves_satoshis: 20,
+            ..Default::default()
+        };
+        response.evaluation = Some(evaluation);
+        rejected(&response);
+        response.evaluation = Some(crate::proto::admin::SolvencyEvaluation {
+            solvent: true,
+            deficit_satoshis: 1,
+            ..evaluation
+        });
+        rejected(&response);
+        response.channel_balance =
+            Some(crate::proto::admin::get_solvency_response::ChannelBalance::Unavailable(()));
+        rejected(&response);
+        response.evaluation = None;
+        let limit = database::queries::keysets::KEYSET_COUNT_MAX_USIZE;
+        response.keysets = vec![crate::proto::admin::KeysetSolvency::default(); limit];
+        response.ledger_anomalies =
+            vec![crate::proto::admin::KeysetLedgerAnomaly::default(); limit];
+        crate::admin_cli::write_solvency(&mut std::io::sink(), &response).unwrap();
+        response.keysets.push(crate::proto::admin::KeysetSolvency::default());
+        rejected(&response);
+        response.keysets.truncate(limit);
+        response.ledger_anomalies.push(crate::proto::admin::KeysetLedgerAnomaly::default());
+        rejected(&response);
+    }
+
+    #[test]
+    fn parses_and_formats_solvency_subcommand() {
+        let parsed = parse_request(&["solvency"]);
+        assert_eq!(parsed.action, crate::admin_cli::Action::Solvency);
+        assert!(crate::admin_cli::parse(&words(&["solvency", "extra"])).unwrap().is_err());
+
+        let response = crate::proto::admin::GetSolvencyResponse {
+            keysets: vec![crate::proto::admin::KeysetSolvency {
+                keyset_id: "01abcd".to_owned(),
+                unit: "sat".to_owned(),
+                issued_satoshis: 300,
+                spent_satoshis: 100,
+                outstanding_satoshis: 200,
+            }],
+            ledger_anomalies: vec![crate::proto::admin::KeysetLedgerAnomaly {
+                keyset_id: "01ef01".to_owned(),
+                unit: "sat".to_owned(),
+                issued_satoshis: 10,
+                spent_satoshis: 15,
+                excess_spent_satoshis: 5,
+            }],
+            total_outstanding_satoshis: 200,
+            channel_balance: Some(
+                crate::proto::admin::get_solvency_response::ChannelBalance::Satoshis(100),
+            ),
+            paid_unminted_satoshis: 50,
+            pending_melt_amount_satoshis: 40,
+            pending_melt_fee_reserve_satoshis: 10,
+            total_liabilities_satoshis: Some(250),
+            evaluation: Some(crate::proto::admin::SolvencyEvaluation {
+                channel_pending_open_satoshis: Some(20),
+                channel_unsettled_satoshis: Some(5),
+                onchain_confirmed_satoshis: 80,
+                onchain_unconfirmed_satoshis: 15,
+                total_reserves_satoshis: 180,
+                solvent: false,
+                deficit_satoshis: 70,
+            }),
+        };
+        let mut out = Vec::new();
+        crate::admin_cli::write_solvency(&mut out, &response).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains(
+                "status: insolvent (reserves=180 sat, liabilities=250 sat, deficit=70 sat)"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("paid_unminted_quotes: 50 sat"), "{text}");
+        assert!(text.contains("pending_melt_amount: 40 sat"), "{text}");
+        assert!(text.contains("pending_melt_fee_reserve: 10 sat"), "{text}");
+        assert!(text.contains("channel_local: 100 sat"), "{text}");
+        assert!(text.contains("channel_pending_open: 20 sat"), "{text}");
+        assert!(text.contains("channel_unsettled: 5 sat"), "{text}");
+        assert!(text.contains("onchain_confirmed: 80 sat"), "{text}");
+        assert!(text.contains("onchain_unconfirmed: 15 sat"), "{text}");
+        assert!(text.contains("01abcd unit=sat issued=300 spent=100 outstanding=200"), "{text}");
+        assert!(text.contains("01ef01 unit=sat issued=10 spent=15 excess_spent=5"), "{text}");
+
+        let empty_response = crate::proto::admin::GetSolvencyResponse {
+            channel_balance: Some(
+                crate::proto::admin::get_solvency_response::ChannelBalance::Satoshis(0),
+            ),
+            total_liabilities_satoshis: Some(0),
+            evaluation: Some(crate::proto::admin::SolvencyEvaluation {
+                solvent: true,
+                ..Default::default()
+            }),
+            ..crate::proto::admin::GetSolvencyResponse::default()
+        };
+        let mut empty_out = Vec::new();
+        crate::admin_cli::write_solvency(&mut empty_out, &empty_response).unwrap();
+        let empty_text = String::from_utf8(empty_out).unwrap();
+        assert!(empty_text.contains("status: solvent"), "{empty_text}");
+        assert!(empty_text.contains("keysets: none"), "{empty_text}");
+        assert!(empty_text.contains("ledger_anomalies: none"), "{empty_text}");
+    }
+
+    #[tokio::test]
+    async fn solvency_rpc_and_cli_enforce_permissions_audit_logs_and_match_cron() {
+        let lightning = std::sync::Arc::new(serialmint::lightning::FakeLightning::new());
+        let served =
+            crate::testing::Served::start_with_lightning(std::sync::Arc::clone(&lightning))
+                .await
+                .unwrap();
+        let endpoint: std::net::SocketAddr =
+            served.admin_url.strip_prefix("http://").unwrap().parse().unwrap();
+        let pool = served.database_pool();
+        let cipher = seal::testing::cipher();
+        let indexes = blind_index::testing::indexes();
+        let hasher = password::Hasher::new(std::num::NonZeroU8::MIN);
+        let host =
+            database::queries::admin_users::Host::try_from("serialmint-solv-0".to_owned()).unwrap();
+
+        let solo_email =
+            features::admins::Email::try_from("solo-solv@example.com".to_owned()).unwrap();
+        let features::admins::PrepareSoloOutcome::Prepared(prepared_solo) = database::within(
+            database::Budget::of(1),
+            features::admins::prepare_solo(&pool, &hasher, &cipher, &indexes, &solo_email),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Prepared");
+        };
+        let solo_initial_pw = prepared_solo.password().expose().to_owned();
+        let features::admins::CreateSoloOutcome::Created(created_solo) = database::within(
+            database::Budget::of(1),
+            features::admins::create_solo(&pool, prepared_solo, &host),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Created");
+        };
+
+        let unpriv_email =
+            features::admins::Email::try_from("unpriv-solv@example.com".to_owned()).unwrap();
+        let features::admins::PrepareOutcome::Prepared(prepared_unpriv) = database::within(
+            database::Budget::of(1),
+            features::admins::prepare(&pool, &hasher, &cipher, &indexes, &unpriv_email),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Prepared");
+        };
+        let unpriv_initial_pw = prepared_unpriv.password().expose().to_owned();
+        let features::admins::CreateOutcome::Created(created_unpriv) = database::within(
+            database::Budget::of(1),
+            features::admins::create(&pool, prepared_unpriv, &host),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Created");
+        };
+
+        let solo_session = std::env::temp_dir()
+            .join(format!("serialmint-solv-solo-{}.token", *created_solo.public_id));
+        let unpriv_session = std::env::temp_dir()
+            .join(format!("serialmint-solv-unpriv-{}.token", *created_unpriv.public_id));
+
+        run_cli(
+            endpoint,
+            &solo_session,
+            &["sign-in", "solo-solv@example.com"],
+            &format!("{solo_initial_pw}\n\n"),
+        )
+        .await
+        .unwrap();
+        let solo_pw = "solvency-solo-passphrase-123";
+        run_cli(
+            endpoint,
+            &solo_session,
+            &["change-password"],
+            &format!("{solo_initial_pw}\n{solo_pw}\n{solo_pw}\n\n"),
+        )
+        .await
+        .unwrap();
+
+        run_cli(
+            endpoint,
+            &unpriv_session,
+            &["sign-in", "unpriv-solv@example.com"],
+            &format!("{unpriv_initial_pw}\n\n"),
+        )
+        .await
+        .unwrap();
+        let unpriv_pw = "solvency-unpriv-passphrase-123";
+        run_cli(
+            endpoint,
+            &unpriv_session,
+            &["change-password"],
+            &format!("{unpriv_initial_pw}\n{unpriv_pw}\n{unpriv_pw}\n\n"),
+        )
+        .await
+        .unwrap();
+
+        let mut raw_client =
+            crate::proto::admin::admin_service_client::AdminServiceClient::connect(
+                served.admin_url.clone(),
+            )
+            .await
+            .unwrap();
+
+        let unauth_err = raw_client
+            .get_solvency(crate::proto::admin::GetSolvencyRequest {})
+            .await
+            .map(drop)
+            .unwrap_err();
+        assert_eq!(unauth_err.code(), tonic::Code::Unauthenticated);
+
+        let unpriv_token = crate::admin_cli::read_session_token(&unpriv_session).unwrap();
+        let unpriv_req =
+            crate::admin_cli::authorized(crate::proto::admin::GetSolvencyRequest {}, &unpriv_token)
+                .unwrap();
+        let forbidden_err = raw_client.get_solvency(unpriv_req).await.map(drop).unwrap_err();
+        assert_eq!(forbidden_err.code(), tonic::Code::PermissionDenied);
+
+        let pg_client = served.look().await.unwrap();
+        let inserted = pg_client
+            .execute(
+                "INSERT INTO keyset_balance_deltas (keyset_id, issued_satoshis, spent_satoshis)
+                 SELECT id, 64, 0 FROM keysets",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(inserted, 1);
+        pg_client
+            .execute(
+                "INSERT INTO mint_quotes (
+                    quote_sha256, unit, amount, created_at, expires_at, updated_at,
+                    request, payment_hash, amount_paid, amount_issued, paid_at, issued_at
+                ) VALUES (
+                    decode(repeat('aa', 32), 'hex'), 'sat', 120, now(), now() + interval '1 hour',
+                    now(), 'lnbcrt120n1p000000q', decode(repeat('bb', 32), 'hex'),
+                    120, 20, now(), NULL
+                )",
+                &[],
+            )
+            .await
+            .unwrap();
+        pg_client
+            .execute(
+                "INSERT INTO melt_quotes (
+                    quote_sha256, unit, amount, fee_reserve, request, payment_hash,
+                    created_at, expires_at, pending_at, pay_message_id, paid_at, fee_paid,
+                    preimage, state_version
+                ) VALUES (
+                    decode(repeat('cc', 32), 'hex'), 'sat', 50, 7, 'lnbcrt50n1p000000q',
+                    decode(repeat('dd', 32), 'hex'), now(), now() + interval '1 hour',
+                    now(), 1, NULL, NULL, NULL, 1
+                )",
+                &[],
+            )
+            .await
+            .unwrap();
+        drop(pg_client);
+
+        let balances = features::solvency::LndBalances {
+            channel_local_satoshis: 120,
+            channel_pending_open_satoshis: Some(30),
+            channel_unsettled_satoshis: Some(10),
+            onchain_confirmed_satoshis: 50,
+            onchain_unconfirmed_satoshis: 10,
+        };
+        lightning.set_reserve_balances(balances);
+
+        let solo_token = crate::admin_cli::read_session_token(&solo_session).unwrap();
+        let req =
+            crate::admin_cli::authorized(crate::proto::admin::GetSolvencyRequest {}, &solo_token)
+                .unwrap();
+        let rpc_response = raw_client.get_solvency(req).await.unwrap().into_inner();
+        let cron_checked = served.check_solvency().await.unwrap();
+
+        assert_eq!(rpc_response.total_outstanding_satoshis, 64);
+        assert_eq!(rpc_response.paid_unminted_satoshis, 100);
+        assert_eq!(rpc_response.pending_melt_amount_satoshis, 50);
+        assert_eq!(rpc_response.pending_melt_fee_reserve_satoshis, 7);
+        let evaluation = rpc_response.evaluation.unwrap();
+        assert_eq!(rpc_response.total_liabilities_satoshis, Some(164));
+        assert_eq!(evaluation.total_reserves_satoshis, 170);
+        assert!(evaluation.solvent);
+        assert_eq!(evaluation.deficit_satoshis, 0);
+        assert_eq!(
+            rpc_response.total_liabilities_satoshis,
+            Some(cron_checked.total_liabilities_satoshis)
+        );
+        assert_eq!(evaluation.total_reserves_satoshis, cron_checked.total_reserves_satoshis);
+        assert_eq!(evaluation.solvent, cron_checked.solvent);
+
+        let (cli_out, _) = run_cli(endpoint, &solo_session, &["solvency"], "").await.unwrap();
+        assert!(
+            cli_out
+                .contains("status: solvent (reserves=170 sat, liabilities=164 sat, deficit=0 sat)"),
+            "{cli_out}"
+        );
+        assert!(cli_out.contains("paid_unminted_quotes: 100 sat"), "{cli_out}");
+        assert!(cli_out.contains("pending_melt_amount: 50 sat"), "{cli_out}");
+        assert!(cli_out.contains("pending_melt_fee_reserve: 7 sat"), "{cli_out}");
+        assert!(cli_out.contains("onchain_confirmed: 50 sat"), "{cli_out}");
+        assert!(cli_out.contains("ledger_anomalies: none"), "{cli_out}");
+
+        lightning.set_failure("lnd down");
+        let fail_req =
+            crate::admin_cli::authorized(crate::proto::admin::GetSolvencyRequest {}, &solo_token)
+                .unwrap();
+        let degraded = raw_client.get_solvency(fail_req).await.unwrap().into_inner();
+        assert!(matches!(
+            degraded.channel_balance,
+            Some(crate::proto::admin::get_solvency_response::ChannelBalance::Unavailable(())),
+        ));
+        assert!(degraded.evaluation.is_none());
+        assert_eq!(degraded.total_liabilities_satoshis, Some(164));
+        let (degraded_out, _) = run_cli(endpoint, &solo_session, &["solvency"], "").await.unwrap();
+        assert!(degraded_out.contains("channel_balance: unavailable"), "{degraded_out}");
+        assert!(degraded_out.contains("reserves: unavailable"), "{degraded_out}");
+
+        let (logs_out, _) =
+            run_cli(endpoint, &solo_session, &["logs", "list", "--page-size", "20"], "")
+                .await
+                .unwrap();
+        let method = "method=/serialmint.admin.v1.AdminService/GetSolvency";
+        assert_eq!(logs_out.matches(&format!("{method} code=OK")).count(), 4, "{logs_out}");
+        assert!(logs_out.contains(&format!("{method} code=PERMISSION_DENIED")), "{logs_out}");
+        assert!(logs_out.contains(&format!("{method} code=UNAUTHENTICATED")), "{logs_out}");
+
+        std::fs::remove_file(&solo_session).unwrap();
+        std::fs::remove_file(&unpriv_session).unwrap();
     }
 
     #[test]

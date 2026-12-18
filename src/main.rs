@@ -237,10 +237,27 @@ async fn serve(
         };
         let lnd = std::sync::Arc::new(lnd);
         let lnd_for_solvency = std::sync::Arc::clone(&lnd);
-        let channel_balance: std::sync::Arc<dyn features::solvency::ChannelBalance> =
-            lnd_for_solvency;
+        let reserves: std::sync::Arc<dyn features::solvency::ReserveBalance> = lnd_for_solvency;
         let lightning: std::sync::Arc<dyn serialmint::lightning::Lightning> = lnd;
-        tracing::info!(network = ?lightning_node_info.network, "LND is reachable");
+        let node_bound = tokio::select! {
+            biased;
+            signal = signals.next() => {
+                break 'ran failed(&format!("{} during the boot", signal.name()))
+            },
+            bound = database::within(
+                database::Budget::of(1),
+                features::mint::verify_lightning_node(
+                    &public_pool,
+                    lightning_node_info.identity_pubkey,
+                ),
+            )
+            .instrument(tracing::info_span!("lightning node check")) => bound,
+        };
+        let binding = match node_bound {
+            Ok(binding) => binding,
+            Err(error) => break 'ran failed(&error),
+        };
+        tracing::info!(network = ?lightning_node_info.network, ?binding, "LND is reachable");
         let admin = handlers::grpc::admin::AdminState {
             database: databases.admin.pool(),
             cipher: std::sync::Arc::clone(&cipher),
@@ -252,7 +269,7 @@ async fn serve(
             relying_party: std::sync::Arc::new(relying_party),
             schedule: std::sync::Arc::clone(&schedule),
             outbox_addresses: serialmint::messages::ADDRESSES,
-            channel_balance,
+            reserves,
         };
         let state = handlers::state::AppState {
             database: public_pool,
