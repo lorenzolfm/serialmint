@@ -13,6 +13,9 @@
   The same macaroon must also authorize the startup permission check. Grant
   `uri:/lnrpc.Lightning/CheckMacaroonPermissions` for just that RPC. The broader
   `macaroon:read` permission also works.
+  For solvency checks, grant `uri:/lnrpc.Lightning/WalletBalance` or `onchain:read`.
+  Run `serialmint doctor` before upgrading to verify wallet access. A missing grant fails
+  the check and the solvency cron. It does not prevent the server from starting.
 - Either the `serialmint` binary (built via `cargo build --release` or `nix build .#default`)
   or the OCI image.
 
@@ -164,13 +167,25 @@ melts and dead outbox messages over the admin gRPC API:
 | `serialmint admin melts list-pending` | List pending melts with outbox ID and state. |
 | `serialmint admin melts reconcile` | Settle or unlock a verified attempt with step-up. |
 | `serialmint admin melts resolve` | Resolve by quote digest and state version with step-up. |
-| `serialmint admin solvency` | Show keyset liabilities, anomalies and local channel balance. |
+| `serialmint admin solvency` | Show liabilities, reserves and ledger anomalies. |
 | `serialmint admin messages list-dead` | List dead outbox messages (`--address` filter). |
 | `serialmint admin messages revive <id>` | Revive a dead outbox message for retry. |
 
-The `GetSolvency` permission grants access to `admin solvency`. The ledger snapshot and the
-Lightning balance are sampled separately. If LND is unavailable, the report still shows the
-ledger. Treat an unavailable balance or a ledger anomaly as a reason to investigate.
+The `GetSolvency` permission grants access to `admin solvency`. The command and the
+`check-solvency` cron use the same calculation.
+
+- Liabilities include outstanding ecash and paid amounts still available to mint. Pending
+  melts lock proofs that remain outstanding until settlement. The report shows the payment
+  amounts and fee reserves separately to avoid counting them twice.
+- Reserves include local channel balances and confirmed wallet funds. The report lists
+  pending channel openings, unsettled payments and unconfirmed wallet funds separately.
+- A deficit or a keyset with more spent than issued triggers a failed solvency check.
+  An anomaly can therefore produce an insolvent status even with a zero deficit.
+
+PostgreSQL and LND are sampled separately. Recheck a discrepancy after in-flight payments
+settle. If LND is unavailable, the command still shows the ledger. If only the wallet call
+fails, it also shows the local channel balance. Both cases give an unknown status, as does
+a server that predates the expanded report.
 
 ### Day-2 Runbooks
 

@@ -53,7 +53,7 @@ Commands:
   sync-permissions  Grant missing permissions (requires DATABASE_URL, BLIND_INDEX_KEY)
   list              List admins and their email addresses (requires ListAdmins)
   melts             List pending melts or reconcile by ID or resolve by digest
-  solvency          Show keyset liabilities and channel balance (requires GetSolvency)
+  solvency          Show liabilities, reserves and ledger anomalies (requires GetSolvency)
   whoami            Show the signed-in admin's public id and any required password change
 
 Options:

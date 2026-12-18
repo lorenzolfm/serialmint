@@ -1078,6 +1078,30 @@ async fn doctor_and_serve_reject_expired_lnd_tls_certificate() {
 }
 
 #[tokio::test]
+async fn doctor_reports_missing_wallet_permission_for_solvency() {
+    let test_database = database::testing::test_database().await;
+    let lnd = lnd::MockLnd::start_with_permissions(
+        LND_MACAROON.1,
+        &[
+            ("info", "read"),
+            ("invoices", "read"),
+            ("invoices", "write"),
+            ("offchain", "read"),
+            ("offchain", "write"),
+            ("macaroon", "read"),
+        ],
+    )
+    .await;
+    let mut command = booted::command("doctor_no_wallet", test_database.url(), Some(&lnd), &[]);
+    let output =
+        tokio::time::timeout(WAIT_MAX, command.arg("doctor").output()).await.unwrap().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("WalletBalance"), "{text}");
+    assert!(text.contains("onchain:read"), "{text}");
+}
+
+#[tokio::test]
 async fn doctor_and_serve_reject_readonly_and_invoice_macaroons() {
     let test_database = database::testing::test_database().await;
 

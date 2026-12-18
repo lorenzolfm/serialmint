@@ -27,6 +27,7 @@ pub mod melt_quotes;
 pub mod mint_quotes;
 pub mod outbox;
 pub mod proofs;
+pub mod solvency;
 
 pub(crate) const fn is_words(text: &str, size_max: usize) -> bool {
     database_runtime::is_words(text, size_max)

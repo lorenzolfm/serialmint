@@ -2397,10 +2397,10 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         let report = reported.report;
         let keysets = report
             .keysets
-            .iter()
+            .into_iter()
             .map(|keyset| crate::proto::admin::KeysetSolvency {
                 keyset_id: keyset.keyset_id.to_hex(),
-                unit: keyset.unit.as_str().to_owned(),
+                unit: keyset.unit.to_string(),
                 issued_satoshis: keyset.issued_satoshis,
                 spent_satoshis: keyset.spent_satoshis,
                 outstanding_satoshis: keyset.outstanding_satoshis,
@@ -2408,50 +2408,39 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
             .collect();
         let ledger_anomalies = report
             .ledger_anomalies
-            .iter()
+            .into_iter()
             .map(|anomaly| crate::proto::admin::KeysetLedgerAnomaly {
                 keyset_id: anomaly.keyset_id.to_hex(),
-                unit: anomaly.unit.as_str().to_owned(),
+                unit: anomaly.unit.to_string(),
                 issued_satoshis: anomaly.issued_satoshis,
                 spent_satoshis: anomaly.spent_satoshis,
                 excess_spent_satoshis: anomaly.excess_spent_satoshis,
             })
             .collect();
-        let (channel_balance, lnd_balances, total_reserves_satoshis, solvent, deficit_satoshis) =
-            match reported.reserves {
-                features::solvency::ReserveBalanceStatus::Available(balances) => {
-                    let evaluation = report.evaluate(balances);
-                    let channel_balance =
-                        crate::proto::admin::get_solvency_response::ChannelBalance::Satoshis(
-                            balances.channel_local_satoshis,
-                        );
-                    let lnd_balances = crate::proto::admin::LndBalances {
-                        channel_local_satoshis: evaluation.reserves.channel_local_satoshis,
-                        channel_pending_open_satoshis: evaluation
-                            .reserves
-                            .channel_pending_open_satoshis,
-                        channel_unsettled_satoshis: evaluation.reserves.channel_unsettled_satoshis,
-                        onchain_confirmed_satoshis: evaluation.reserves.onchain_confirmed_satoshis,
-                        onchain_unconfirmed_satoshis: evaluation
-                            .reserves
-                            .onchain_unconfirmed_satoshis,
-                    };
-                    (
-                        channel_balance,
-                        Some(lnd_balances),
-                        evaluation.total_reserves_satoshis,
-                        evaluation.solvent,
-                        evaluation.deficit_satoshis,
-                    )
-                },
-                features::solvency::ReserveBalanceStatus::Unavailable => (
-                    crate::proto::admin::get_solvency_response::ChannelBalance::Unavailable(()),
-                    None,
-                    0,
-                    false,
-                    report.total_liabilities_satoshis,
-                ),
-            };
+        let (channel_balance, evaluation) = match reported.reserves {
+            features::solvency::ReserveBalanceStatus::Available(evaluation) => {
+                let balances = evaluation.reserves;
+                let channel = crate::proto::admin::get_solvency_response::ChannelBalance::Satoshis(
+                    balances.channel_local_satoshis,
+                );
+                let summary = crate::proto::admin::SolvencyEvaluation {
+                    channel_pending_open_satoshis: balances.channel_pending_open_satoshis,
+                    channel_unsettled_satoshis: balances.channel_unsettled_satoshis,
+                    onchain_confirmed_satoshis: balances.onchain_confirmed_satoshis,
+                    onchain_unconfirmed_satoshis: balances.onchain_unconfirmed_satoshis,
+                    total_reserves_satoshis: evaluation.total_reserves_satoshis,
+                    solvent: evaluation.solvent,
+                    deficit_satoshis: evaluation.deficit_satoshis,
+                };
+                (channel, Some(summary))
+            },
+            features::solvency::ReserveBalanceStatus::ChannelOnly(local) => {
+                (crate::proto::admin::get_solvency_response::ChannelBalance::Satoshis(local), None)
+            },
+            features::solvency::ReserveBalanceStatus::Unavailable => {
+                (crate::proto::admin::get_solvency_response::ChannelBalance::Unavailable(()), None)
+            },
+        };
         Ok(tonic::Response::new(crate::proto::admin::GetSolvencyResponse {
             keysets,
             total_outstanding_satoshis: report.total_outstanding_satoshis,
@@ -2460,11 +2449,8 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
             paid_unminted_satoshis: report.paid_unminted_satoshis,
             pending_melt_amount_satoshis: report.pending_melt_amount_satoshis,
             pending_melt_fee_reserve_satoshis: report.pending_melt_fee_reserve_satoshis,
-            total_liabilities_satoshis: report.total_liabilities_satoshis,
-            lnd_balances,
-            total_reserves_satoshis,
-            solvent,
-            deficit_satoshis,
+            total_liabilities_satoshis: Some(report.total_liabilities_satoshis),
+            evaluation,
         }))
     }
 }

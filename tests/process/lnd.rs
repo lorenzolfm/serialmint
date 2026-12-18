@@ -84,6 +84,7 @@ const ALL_PERMISSIONS: &[(&str, &str)] = &[
     ("invoices", "write"),
     ("offchain", "read"),
     ("offchain", "write"),
+    ("onchain", "read"),
 ];
 
 struct Service {
@@ -177,10 +178,7 @@ impl lnrpc::lightning_server::Lightning for Service {
         &self,
         request: tonic::Request<lnrpc::WalletBalanceRequest>,
     ) -> Result<tonic::Response<lnrpc::WalletBalanceResponse>, tonic::Status> {
-        let actual = request.metadata().get("macaroon").and_then(|value| value.to_str().ok());
-        if actual != Some(self.expected_macaroon.as_str()) {
-            return Err(tonic::Status::unauthenticated("invalid macaroon"));
-        }
+        self.check_auth(&request, "onchain", "read")?;
         Ok(tonic::Response::new(lnrpc::WalletBalanceResponse {
             confirmed_balance: 0,
             unconfirmed_balance: 0,

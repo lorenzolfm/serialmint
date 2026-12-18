@@ -125,14 +125,12 @@ async fn serve(
         operator_info,
         telemetry,
     } = settings;
-    let lnd = std::sync::Arc::new(
-        serialmint::lightning::LndClient::connect_lazy(
-            &lnd_endpoint,
-            &lnd_tls_certificate,
-            lnd_macaroon.into_exposed(),
-        )
-        .map_err(|error| format!("LND: {error}"))?,
-    );
+    let lnd = serialmint::lightning::LndClient::connect_lazy(
+        &lnd_endpoint,
+        &lnd_tls_certificate,
+        lnd_macaroon.into_exposed(),
+    )
+    .map_err(|error| format!("LND: {error}"))?;
     let (cipher, indexes, mint_keys) =
         (std::sync::Arc::new(cipher), std::sync::Arc::new(indexes), std::sync::Arc::new(mint_keys));
     let schedule = serialmint::cron::Schedule::new(serialmint::crons::CRONS)
@@ -237,6 +235,7 @@ async fn serve(
             Ok(info) => info,
             Err(error) => break 'ran failed(&format!("LND: {error}")),
         };
+        let lnd = std::sync::Arc::new(lnd);
         let lnd_for_solvency = std::sync::Arc::clone(&lnd);
         let reserves: std::sync::Arc<dyn features::solvency::ReserveBalance> = lnd_for_solvency;
         let lightning: std::sync::Arc<dyn serialmint::lightning::Lightning> = lnd;

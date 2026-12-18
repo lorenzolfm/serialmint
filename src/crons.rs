@@ -451,7 +451,7 @@ fn solvency_metrics() -> &'static SolvencyMetrics {
             total_reserves: meter
                 .u64_gauge("serialmint.total_reserves_satoshis")
                 .with_unit("sat")
-                .with_description("Total LND channel and on-chain reserves")
+                .with_description("Local channel and confirmed on-chain reserves")
                 .build(),
         }
     })
@@ -462,8 +462,6 @@ pub async fn check_solvency_once(
 ) -> Result<SolvencyChecked, crate::cron::Error> {
     let pool = context.database.pool();
     let report = features::solvency::report(&pool).await?;
-    let reserves = context.lightning.reserve_balances().await?;
-    let evaluation = report.evaluate(reserves);
 
     let metrics = solvency_metrics();
     for keyset in &report.keysets {
@@ -476,8 +474,6 @@ pub async fn check_solvency_once(
         );
     }
     metrics.total_liabilities.record(report.total_liabilities_satoshis, &[]);
-    metrics.channel_balance.record(reserves.channel_local_satoshis, &[]);
-    metrics.total_reserves.record(evaluation.total_reserves_satoshis, &[]);
 
     for anomaly in &report.ledger_anomalies {
         tracing::error!(
@@ -489,6 +485,19 @@ pub async fn check_solvency_once(
             "mint ledger anomaly detected: spent proofs exceed issued signatures"
         );
     }
+
+    let reserves = context.lightning.reserve_balances().await.inspect_err(|error| {
+        if let features::solvency::ReserveBalanceError::WalletUnavailable {
+            channel_local_satoshis,
+            ..
+        } = error
+        {
+            metrics.channel_balance.record(*channel_local_satoshis, &[]);
+        }
+    })?;
+    let evaluation = report.evaluate(reserves)?;
+    metrics.channel_balance.record(reserves.channel_local_satoshis, &[]);
+    metrics.total_reserves.record(evaluation.total_reserves_satoshis, &[]);
 
     if evaluation.solvent {
         tracing::debug!(
@@ -510,7 +519,7 @@ pub async fn check_solvency_once(
             total_reserves_satoshis = evaluation.total_reserves_satoshis,
             deficit_satoshis = evaluation.deficit_satoshis,
             ledger_anomalies = report.ledger_anomalies.len(),
-            "mint insolvency detected: reserves are below total liabilities"
+            "mint solvency check failed"
         );
     }
     Ok(SolvencyChecked {
@@ -916,6 +925,12 @@ mod tests {
         }
     }
 
+    impl features::solvency::ReserveBalance for StubLightning {
+        fn reserve_balances(&self) -> features::solvency::ReserveBalanceFuture<'_> {
+            panic!("unused in melt test")
+        }
+    }
+
     impl crate::lightning::Lightning for StubLightning {
         fn add_invoice<'client>(
             &'client self,
@@ -1042,24 +1057,6 @@ mod tests {
         ) -> std::pin::Pin<
             Box<
                 dyn Future<Output = Result<u64, crate::lightning::LightningError>> + Send + 'client,
-            >,
-        > {
-            Box::pin(async {
-                Err(crate::lightning::LightningError::Rpc("unused in melt test".to_owned()))
-            })
-        }
-
-        fn reserve_balances<'client>(
-            &'client self,
-        ) -> std::pin::Pin<
-            Box<
-                dyn Future<
-                        Output = Result<
-                            features::solvency::LndBalances,
-                            crate::lightning::LightningError,
-                        >,
-                    > + Send
-                    + 'client,
             >,
         > {
             Box::pin(async {
