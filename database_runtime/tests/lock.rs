@@ -259,6 +259,24 @@ async fn the_pending_migrations_are_those_that_the_migrations_run() {
     assert_ne!(ran.len(), 0);
     assert_eq!(pending, ran);
     assert_eq!(database.pending_migrations().await.unwrap(), Vec::<String>::new());
+
+    let url = test_database.url();
+    let separator = if url.contains('?') { '&' } else { '?' };
+    let url = format!("{url}{separator}options=-c%20default_transaction_read_only%3Don");
+    let (read_only, _close) = locks(&url).unwrap();
+    assert_eq!(read_only.pending_migrations().await.unwrap(), Vec::<String>::new());
+
+    let deleted = client
+        .query_one(
+            "DELETE FROM __diesel_schema_migrations
+             WHERE version = (SELECT max(version) FROM __diesel_schema_migrations)
+             RETURNING version",
+            &[],
+        )
+        .await
+        .unwrap();
+    let version: String = deleted.get(0);
+    assert_eq!(read_only.pending_migrations().await.unwrap(), [version]);
 }
 
 #[tokio::test]
