@@ -237,8 +237,7 @@ async fn serve(
         };
         let lnd = std::sync::Arc::new(lnd);
         let lnd_for_solvency = std::sync::Arc::clone(&lnd);
-        let channel_balance: std::sync::Arc<dyn features::solvency::ChannelBalance> =
-            lnd_for_solvency;
+        let reserves: std::sync::Arc<dyn features::solvency::ReserveBalance> = lnd_for_solvency;
         let lightning: std::sync::Arc<dyn serialmint::lightning::Lightning> = lnd;
         let node_bound = tokio::select! {
             biased;
@@ -270,7 +269,7 @@ async fn serve(
             relying_party: std::sync::Arc::new(relying_party),
             schedule: std::sync::Arc::clone(&schedule),
             outbox_addresses: serialmint::messages::ADDRESSES,
-            channel_balance,
+            reserves,
         };
         let state = handlers::state::AppState {
             database: public_pool,

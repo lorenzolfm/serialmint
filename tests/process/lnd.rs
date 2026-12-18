@@ -84,6 +84,7 @@ const ALL_PERMISSIONS: &[(&str, &str)] = &[
     ("invoices", "write"),
     ("offchain", "read"),
     ("offchain", "write"),
+    ("onchain", "read"),
 ];
 
 struct Service {
@@ -168,6 +169,19 @@ impl lnrpc::lightning_server::Lightning for Service {
         self.check_auth(&request, "offchain", "read")?;
         Ok(tonic::Response::new(lnrpc::ChannelBalanceResponse {
             local_balance: Some(lnrpc::Amount { sat: 0, msat: 0 }),
+            unsettled_local_balance: Some(lnrpc::Amount { sat: 0, msat: 0 }),
+            pending_open_local_balance: Some(lnrpc::Amount { sat: 0, msat: 0 }),
+        }))
+    }
+
+    async fn wallet_balance(
+        &self,
+        request: tonic::Request<lnrpc::WalletBalanceRequest>,
+    ) -> Result<tonic::Response<lnrpc::WalletBalanceResponse>, tonic::Status> {
+        self.check_auth(&request, "onchain", "read")?;
+        Ok(tonic::Response::new(lnrpc::WalletBalanceResponse {
+            confirmed_balance: 0,
+            unconfirmed_balance: 0,
         }))
     }
 

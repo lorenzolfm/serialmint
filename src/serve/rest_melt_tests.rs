@@ -539,6 +539,12 @@ async fn unknown_is_not_failed_and_only_definite_failure_frees_pending_proofs() 
     )
     .await;
 
+    lightning.set_channel_balance_satoshis(16);
+    let pending = served.check_solvency().await.unwrap();
+    assert_eq!(pending.total_outstanding_satoshis, 16);
+    assert_eq!(pending.total_liabilities_satoshis, 16);
+    assert!(pending.solvent);
+
     let check_in_flight = served.settle_pending_melts(std::time::Duration::ZERO).await.unwrap();
     assert_eq!(check_in_flight.settled, 0);
     assert_eq!(check_in_flight.failed, 0);
@@ -614,6 +620,10 @@ async fn unknown_is_not_failed_and_only_definite_failure_frees_pending_proofs() 
     assert_eq!(check_failed.failed, 1);
     assert_eq!(check_failed.settled, 0);
     assert_eq!(check_failed.still_pending, 0);
+
+    let released = served.check_solvency().await.unwrap();
+    assert_eq!(released.total_liabilities_satoshis, pending.total_liabilities_satoshis);
+    assert!(released.solvent);
 
     let (status, after_fail_state) = post_json(
         &served,

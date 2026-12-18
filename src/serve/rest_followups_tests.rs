@@ -1147,6 +1147,12 @@ async fn check_solvency_cron_detects_solvent_and_insolvent_balances() {
     assert!(lightning.settle(mint_hash) > 0);
     assert_eq!(served.settle_mint_invoices().await.unwrap().credited, 1);
 
+    lightning.set_channel_balance_satoshis(16);
+    let paid = served.check_solvency().await.unwrap();
+    assert_eq!(paid.total_outstanding_satoshis, 0);
+    assert_eq!(paid.total_liabilities_satoshis, 16);
+    assert!(paid.solvent);
+
     let secret = "solvency-16";
     let (blinding, blinded) = blind_with_secret(secret);
     let (status, minted) = post_json(
@@ -1163,8 +1169,8 @@ async fn check_solvency_cron_detects_solvent_and_insolvent_balances() {
         cashu::Point::from_hex(minted["signatures"][0]["C_"].as_str().unwrap()).unwrap();
     let proof_signature = cashu::unblind(&blinded_signature, &blinding, &public_key_16).unwrap();
 
-    lightning.set_channel_balance_satoshis(16);
     let exact = served.check_solvency().await.unwrap();
+    assert_eq!(exact.total_liabilities_satoshis, paid.total_liabilities_satoshis);
     assert_eq!(exact.total_outstanding_satoshis, 16);
     assert_eq!(exact.channel_balance_satoshis, 16);
     assert!(exact.solvent);
@@ -1215,6 +1221,7 @@ async fn check_solvency_cron_detects_solvent_and_insolvent_balances() {
 
     let after_melt = served.check_solvency().await.unwrap();
     assert_eq!(after_melt.total_outstanding_satoshis, 6);
+    assert_eq!(after_melt.total_liabilities_satoshis, 6);
     assert_eq!(after_melt.channel_balance_satoshis, 10);
     assert!(after_melt.solvent);
 }

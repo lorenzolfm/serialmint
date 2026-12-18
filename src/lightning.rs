@@ -808,7 +808,7 @@ fn accept_monotonic(
     Ok(invoice)
 }
 
-pub trait Lightning: Send + Sync + 'static {
+pub trait Lightning: features::solvency::ReserveBalance {
     fn add_invoice<'client>(
         &'client self,
         request: InvoiceRequest,
@@ -859,42 +859,27 @@ pub trait Lightning: Send + Sync + 'static {
     >;
 }
 
-async fn admin_channel_balance(
-    request: impl Future<Output = Result<u64, LightningError>>,
-) -> Result<u64, features::solvency::ChannelBalanceError> {
-    tokio::time::timeout(PROBE_TIMEOUT, request)
+async fn balance_rpc<T>(
+    name: &str,
+    permission: &str,
+    request: impl Future<Output = Result<tonic::Response<T>, tonic::Status>>,
+) -> Result<T, LightningError> {
+    let response = tokio::time::timeout(PROBE_TIMEOUT, request)
         .await
-        .map_err(|_| features::solvency::ChannelBalanceError::new("channel balance timed out"))?
-        .map_err(|error| features::solvency::ChannelBalanceError::new(error.to_string()))
+        .map_err(|_| LightningError::Rpc(format!("{name} timed out")))?
+        .map_err(|status| probe_rpc_error(name, permission, &status))?;
+    Ok(response.into_inner())
 }
 
-impl features::solvency::ChannelBalance for LndClient {
-    fn channel_balance_satoshis<'client>(
-        &'client self,
-    ) -> std::pin::Pin<
-        Box<
-            dyn Future<Output = Result<u64, features::solvency::ChannelBalanceError>>
-                + Send
-                + 'client,
-        >,
-    > {
-        Box::pin(admin_channel_balance(Lightning::channel_balance_satoshis(self)))
-    }
+struct ChannelBalances {
+    local: u64,
+    pending_open: Option<u64>,
+    unsettled: Option<u64>,
 }
 
-#[cfg(feature = "testing")]
-impl features::solvency::ChannelBalance for FakeLightning {
-    fn channel_balance_satoshis<'client>(
-        &'client self,
-    ) -> std::pin::Pin<
-        Box<
-            dyn Future<Output = Result<u64, features::solvency::ChannelBalanceError>>
-                + Send
-                + 'client,
-        >,
-    > {
-        Box::pin(admin_channel_balance(Lightning::channel_balance_satoshis(self)))
-    }
+struct WalletBalances {
+    confirmed: u64,
+    unconfirmed: u64,
 }
 
 #[derive(Debug)]
@@ -1039,25 +1024,48 @@ impl LndClient {
         assert!(response.invoices.len() <= 1);
 
         let node_info = self.node_info().await?;
-        let balance_request =
-            self.unary_request(lnrpc::ChannelBalanceRequest {}, UNARY_RPC_TIMEOUT);
-        let balance_response =
-            tokio::time::timeout(PROBE_TIMEOUT, client.channel_balance(balance_request))
-                .await
-                .map_err(|_| LightningError::Rpc("ChannelBalance probe timed out".to_owned()))?
-                .map_err(|status| probe_rpc_error("ChannelBalance", "offchain:read", &status))?
-                .into_inner();
-        if balance_response.local_balance.is_none() {
-            return Err(LightningError::InvalidResponse(
-                "channel balance missing local_balance".to_owned(),
-            ));
-        }
+        self.channel_balances().await?;
 
         let permissions = self.check_macaroon_permissions(&mut client);
         tokio::time::timeout(PROBE_TIMEOUT, permissions).await.map_err(|_| {
             LightningError::Rpc("CheckMacaroonPermissions probe timed out".to_owned())
         })??;
         Ok(node_info)
+    }
+
+    async fn channel_balances(&self) -> Result<ChannelBalances, LightningError> {
+        let mut client = lnrpc::lightning_client::LightningClient::new(self.channel.clone());
+        let request = self.unary_request(lnrpc::ChannelBalanceRequest {}, UNARY_RPC_TIMEOUT);
+        let balances =
+            balance_rpc("ChannelBalance", "offchain:read", client.channel_balance(request)).await?;
+        let local = balances.local_balance.ok_or_else(|| {
+            LightningError::InvalidResponse("channel balance missing local_balance".to_owned())
+        })?;
+        Ok(ChannelBalances {
+            local: local.sat,
+            pending_open: balances.pending_open_local_balance.map(|amount| amount.sat),
+            unsettled: balances.unsettled_local_balance.map(|amount| amount.sat),
+        })
+    }
+
+    pub async fn probe_wallet_balance(&self) -> Result<(), LightningError> {
+        self.wallet_balances().await.map(drop)
+    }
+
+    async fn wallet_balances(&self) -> Result<WalletBalances, LightningError> {
+        let mut client = lnrpc::lightning_client::LightningClient::new(self.channel.clone());
+        let request = self.unary_request(lnrpc::WalletBalanceRequest {}, UNARY_RPC_TIMEOUT);
+        let balances =
+            balance_rpc("WalletBalance", "onchain:read", client.wallet_balance(request)).await?;
+        let nonnegative = |amount, field| {
+            u64::try_from(amount).map_err(|_| {
+                LightningError::InvalidResponse(format!("wallet balance {field} is negative"))
+            })
+        };
+        Ok(WalletBalances {
+            confirmed: nonnegative(balances.confirmed_balance, "confirmed_balance")?,
+            unconfirmed: nonnegative(balances.unconfirmed_balance, "unconfirmed_balance")?,
+        })
     }
 
     async fn check_permissions(
@@ -1677,19 +1685,7 @@ impl Lightning for LndClient {
     fn channel_balance_satoshis<'client>(
         &'client self,
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<u64, LightningError>> + Send + 'client>> {
-        Box::pin(async move {
-            let mut client = lnrpc::lightning_client::LightningClient::new(self.channel.clone());
-            let request = self.unary_request(lnrpc::ChannelBalanceRequest {}, UNARY_RPC_TIMEOUT);
-            let response = client
-                .channel_balance(request)
-                .await
-                .map_err(|status| LightningError::Rpc(status.to_string()))?
-                .into_inner();
-            let local_balance = response.local_balance.ok_or_else(|| {
-                LightningError::InvalidResponse("channel balance missing local_balance".to_owned())
-            })?;
-            Ok(local_balance.sat)
-        })
+        Box::pin(async move { Ok(self.channel_balances().await?.local) })
     }
 
     fn node_info<'client>(
@@ -1710,6 +1706,30 @@ impl Lightning for LndClient {
                 .map_err(|status| probe_rpc_error("GetInfo", "info:read", &status))?
                 .into_inner();
             parse_node_info(&response)
+        })
+    }
+}
+
+impl features::solvency::ReserveBalance for LndClient {
+    fn reserve_balances(&self) -> features::solvency::ReserveBalanceFuture<'_> {
+        Box::pin(async move {
+            let (channel, wallet) = tokio::join!(self.channel_balances(), self.wallet_balances());
+            let channel = channel.map_err(|error| {
+                features::solvency::ReserveBalanceError::Unavailable(error.to_string())
+            })?;
+            let wallet = wallet.map_err(|error| {
+                features::solvency::ReserveBalanceError::WalletUnavailable {
+                    channel_local_satoshis: channel.local,
+                    message: error.to_string(),
+                }
+            })?;
+            Ok(features::solvency::LndBalances {
+                channel_local_satoshis: channel.local,
+                channel_pending_open_satoshis: channel.pending_open,
+                channel_unsettled_satoshis: channel.unsettled,
+                onchain_confirmed_satoshis: wallet.confirmed,
+                onchain_unconfirmed_satoshis: wallet.unconfirmed,
+            })
         })
     }
 }
@@ -1859,7 +1879,7 @@ struct FakeState {
     subscribers: Vec<FakeSender>,
     subscribe_cursors: Vec<u64>,
     next_subscribe: NextSubscribe,
-    channel_balance_satoshis: u64,
+    reserve_balances: features::solvency::LndBalances,
     now_override: Option<time::OffsetDateTime>,
     node_info: Option<features::melt::LightningNodeInfo>,
 }
@@ -2062,7 +2082,12 @@ impl FakeLightning {
 
     pub fn set_channel_balance_satoshis(&self, satoshis: u64) {
         let mut state = self.lock_state();
-        state.channel_balance_satoshis = satoshis;
+        state.reserve_balances.channel_local_satoshis = satoshis;
+    }
+
+    pub fn set_reserve_balances(&self, balances: features::solvency::LndBalances) {
+        let mut state = self.lock_state();
+        state.reserve_balances = balances;
     }
 
     pub fn set_tracked_payment(
@@ -2281,7 +2306,7 @@ impl Lightning for FakeLightning {
         Box::pin(async move {
             let state = self.lock_state();
             state.check_failure()?;
-            Ok(state.channel_balance_satoshis)
+            Ok(state.reserve_balances.channel_local_satoshis)
         })
     }
 
@@ -2298,6 +2323,19 @@ impl Lightning for FakeLightning {
             let state = self.lock_state();
             state.check_failure()?;
             Ok(state.node_info.unwrap_or_else(default_fake_node_info))
+        })
+    }
+}
+
+#[cfg(feature = "testing")]
+impl features::solvency::ReserveBalance for FakeLightning {
+    fn reserve_balances(&self) -> features::solvency::ReserveBalanceFuture<'_> {
+        Box::pin(async move {
+            let state = self.lock_state();
+            state.check_failure().map_err(|error| {
+                features::solvency::ReserveBalanceError::Unavailable(error.to_string())
+            })?;
+            Ok(state.reserve_balances)
         })
     }
 }
@@ -2330,12 +2368,13 @@ mod tests {
     use rustls::pki_types::pem::PemObject as _;
 
     #[tokio::test(start_paused = true)]
-    async fn admin_channel_balance_bounds_a_stalled_request() {
+    async fn balance_rpc_bounds_a_stalled_request() {
         let start = tokio::time::Instant::now();
         let request = std::future::pending();
-        let result = crate::lightning::admin_channel_balance(request).await;
+        let result =
+            crate::lightning::balance_rpc::<()>("WalletBalance", "onchain:read", request).await;
         assert_eq!(start.elapsed(), crate::lightning::PROBE_TIMEOUT);
-        assert_eq!(result.unwrap_err().to_string(), "channel balance timed out");
+        assert_eq!(result.unwrap_err().to_string(), "LND RPC error: WalletBalance timed out");
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2357,6 +2396,10 @@ mod tests {
         stall_list_offset: bool,
         ignore_max_invoices: bool,
         channel_balance_satoshis: std::sync::Arc<std::sync::Mutex<Option<u64>>>,
+        channel_pending_open_satoshis: std::sync::Arc<std::sync::Mutex<Option<u64>>>,
+        channel_unsettled_satoshis: std::sync::Arc<std::sync::Mutex<Option<u64>>>,
+        wallet_confirmed_balance: std::sync::Arc<std::sync::Mutex<i64>>,
+        wallet_unconfirmed_balance: std::sync::Arc<std::sync::Mutex<i64>>,
         granted_permissions: Vec<(String, String)>,
     }
 
@@ -2367,6 +2410,7 @@ mod tests {
             let (live, _) = tokio::sync::broadcast::channel(32);
             let granted_permissions = crate::lightning::REQUIRED_MACAROON_PERMISSIONS
                 .iter()
+                .chain([&("onchain", "read")])
                 .map(|&(entity, action)| (entity.to_owned(), action.to_owned()))
                 .collect();
             Self {
@@ -2380,6 +2424,10 @@ mod tests {
                 stall_list_offset: false,
                 ignore_max_invoices: false,
                 channel_balance_satoshis: std::sync::Arc::new(std::sync::Mutex::new(Some(123_456))),
+                channel_pending_open_satoshis: std::sync::Arc::new(std::sync::Mutex::new(Some(0))),
+                channel_unsettled_satoshis: std::sync::Arc::new(std::sync::Mutex::new(Some(0))),
+                wallet_confirmed_balance: std::sync::Arc::new(std::sync::Mutex::new(0)),
+                wallet_unconfirmed_balance: std::sync::Arc::new(std::sync::Mutex::new(0)),
                 granted_permissions,
             }
         }
@@ -2584,10 +2632,47 @@ mod tests {
                 .channel_balance_satoshis
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let pending_open_sat = *self
+                .channel_pending_open_satoshis
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let unsettled_sat = *self
+                .channel_unsettled_satoshis
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let local_balance = sat
+                .map(|sat| crate::lightning::lnrpc::Amount { sat, msat: sat.saturating_mul(1000) });
+            let pending_open_local_balance = pending_open_sat
+                .map(|sat| crate::lightning::lnrpc::Amount { sat, msat: sat.saturating_mul(1000) });
+            let unsettled_local_balance = unsettled_sat
                 .map(|sat| crate::lightning::lnrpc::Amount { sat, msat: sat.saturating_mul(1000) });
             Ok(tonic::Response::new(crate::lightning::lnrpc::ChannelBalanceResponse {
                 local_balance,
+                unsettled_local_balance,
+                pending_open_local_balance,
+            }))
+        }
+
+        async fn wallet_balance(
+            &self,
+            request: tonic::Request<crate::lightning::lnrpc::WalletBalanceRequest>,
+        ) -> Result<tonic::Response<crate::lightning::lnrpc::WalletBalanceResponse>, tonic::Status>
+        {
+            self.check_macaroon(&request)?;
+            if !self.has_permission("onchain", "read") {
+                return Err(tonic::Status::permission_denied("echoed deadbeef"));
+            }
+            let confirmed_balance = *self
+                .wallet_confirmed_balance
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let unconfirmed_balance = *self
+                .wallet_unconfirmed_balance
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Ok(tonic::Response::new(crate::lightning::lnrpc::WalletBalanceResponse {
+                confirmed_balance,
+                unconfirmed_balance,
             }))
         }
 
@@ -2908,6 +2993,84 @@ mod tests {
             client.channel_balance_satoshis().await,
             Err(crate::lightning::LightningError::InvalidResponse(_))
         ));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn reserve_balances_preserve_channel_when_wallet_access_is_denied() {
+        let mut mock = MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+        mock.granted_permissions.retain(|(entity, _)| entity != "onchain");
+        let (client, server) = start_mock_lnd(mock).await;
+        client.probe().await.unwrap();
+        let error =
+            features::solvency::ReserveBalance::reserve_balances(&client).await.unwrap_err();
+        assert!(matches!(
+            error,
+            features::solvency::ReserveBalanceError::WalletUnavailable {
+                channel_local_satoshis: 123_456,
+                ..
+            }
+        ));
+        assert!(error.to_string().contains("onchain:read"));
+        assert!(!error.to_string().contains("deadbeef"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn reserve_balances_aggregates_channel_and_wallet_balances_and_validates_responses() {
+        let invoices = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mock = MockLnd::new(invoices);
+        let local = std::sync::Arc::clone(&mock.channel_balance_satoshis);
+        let pending_open = std::sync::Arc::clone(&mock.channel_pending_open_satoshis);
+        let unsettled = std::sync::Arc::clone(&mock.channel_unsettled_satoshis);
+        let confirmed = std::sync::Arc::clone(&mock.wallet_confirmed_balance);
+        let unconfirmed = std::sync::Arc::clone(&mock.wallet_unconfirmed_balance);
+        *local.lock().unwrap() = Some(100_000);
+        *pending_open.lock().unwrap() = Some(25_000);
+        *unsettled.lock().unwrap() = Some(5_000);
+        *confirmed.lock().unwrap() = 40_000;
+        *unconfirmed.lock().unwrap() = 10_000;
+
+        let (client, server) = start_mock_lnd(mock).await;
+
+        let balances = features::solvency::ReserveBalance::reserve_balances(&client).await.unwrap();
+        assert_eq!(
+            balances,
+            features::solvency::LndBalances {
+                channel_local_satoshis: 100_000,
+                channel_pending_open_satoshis: Some(25_000),
+                channel_unsettled_satoshis: Some(5_000),
+                onchain_confirmed_satoshis: 40_000,
+                onchain_unconfirmed_satoshis: 10_000,
+            }
+        );
+        *pending_open.lock().unwrap() = None;
+        *unsettled.lock().unwrap() = None;
+        let optional_absent =
+            features::solvency::ReserveBalance::reserve_balances(&client).await.unwrap();
+        assert_eq!(optional_absent.channel_pending_open_satoshis, None);
+        assert_eq!(optional_absent.channel_unsettled_satoshis, None);
+
+        *confirmed.lock().unwrap() = -1;
+        assert!(matches!(
+            features::solvency::ReserveBalance::reserve_balances(&client).await,
+            Err(features::solvency::ReserveBalanceError::WalletUnavailable { .. })
+        ));
+        *confirmed.lock().unwrap() = 0;
+
+        *unconfirmed.lock().unwrap() = -5;
+        assert!(matches!(
+            features::solvency::ReserveBalance::reserve_balances(&client).await,
+            Err(features::solvency::ReserveBalanceError::WalletUnavailable { .. })
+        ));
+        *unconfirmed.lock().unwrap() = 0;
+
+        *local.lock().unwrap() = None;
+        assert!(matches!(
+            features::solvency::ReserveBalance::reserve_balances(&client).await,
+            Err(features::solvency::ReserveBalanceError::Unavailable(_))
+        ));
+
         server.abort();
     }
 

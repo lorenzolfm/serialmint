@@ -357,6 +357,9 @@ async fn check_lnd_probe(
         Ok(node) => node,
         Err(error) => return failed(error.to_string()),
     };
+    if let Err(error) = client.probe_wallet_balance().await {
+        return failed(error.to_string());
+    }
     let Some(database) = database else {
         return CheckResult {
             name: "lnd_probe",
