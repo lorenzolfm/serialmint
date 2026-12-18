@@ -1906,43 +1906,30 @@ pub enum FailOutcome {
     NotFound,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OutboxGuard {
-    None,
-    NotLive,
-    Dead { revivals: u32 },
-}
-
 pub async fn failed(
     database: &database::Pool,
     quote_digest: database::queries::mint_quotes::QuoteDigest,
     expected_state_version: u32,
 ) -> Result<FailOutcome, database::Error> {
-    fail_quote(database, quote_digest, expected_state_version, OutboxGuard::None).await
+    fail_quote(database, quote_digest, expected_state_version, None).await
 }
 
 pub async fn reconcile_failed(
     database: &database::Pool,
-    quote_digest: database::queries::mint_quotes::QuoteDigest,
-    expected_state_version: u32,
+    melt: &PendingMelt,
 ) -> Result<FailOutcome, database::Error> {
-    fail_quote(database, quote_digest, expected_state_version, OutboxGuard::NotLive).await
-}
-
-pub async fn reconcile_dead_outbox(
-    database: &database::Pool,
-    quote_digest: database::queries::mint_quotes::QuoteDigest,
-    expected_state_version: u32,
-    revivals: u32,
-) -> Result<FailOutcome, database::Error> {
-    fail_quote(database, quote_digest, expected_state_version, OutboxGuard::Dead { revivals }).await
+    let Some(dispatch) = InactiveDispatch::from_state(melt.outbox_state) else {
+        return Ok(FailOutcome::DispatchInProgress);
+    };
+    fail_quote(database, melt.quote.quote_digest(), melt.quote.state_version(), Some(dispatch))
+        .await
 }
 
 async fn fail_quote(
     database: &database::Pool,
     quote_digest: database::queries::mint_quotes::QuoteDigest,
     expected_state_version: u32,
-    outbox_guard: OutboxGuard,
+    expected_dispatch: Option<InactiveDispatch>,
 ) -> Result<FailOutcome, database::Error> {
     database
         .write(async move |connection| {
@@ -1966,16 +1953,14 @@ async fn fail_quote(
             if quote.state_version() != expected_state_version {
                 return Ok(FailOutcome::NotPending);
             }
-            if outbox_guard != OutboxGuard::None {
+            if let Some(expected) = expected_dispatch {
                 let state =
                     database::queries::outbox::message_state_for_update(connection, pay_message_id)
                         .await?;
-                if state == database::queries::outbox::MessageState::Live {
+                let Some(actual) = InactiveDispatch::from_state(state) else {
                     return Ok(FailOutcome::DispatchInProgress);
-                }
-                if let OutboxGuard::Dead { revivals } = outbox_guard
-                    && state != (database::queries::outbox::MessageState::Dead { revivals })
-                {
+                };
+                if actual != expected {
                     return Ok(FailOutcome::DispatchChanged);
                 }
             }
@@ -2086,6 +2071,19 @@ pub enum InactiveDispatch {
     Dead { revivals: u32 },
     Expired,
     Finished,
+}
+
+impl InactiveDispatch {
+    fn from_state(state: database::queries::outbox::MessageState) -> Option<Self> {
+        match state {
+            database::queries::outbox::MessageState::Live => None,
+            database::queries::outbox::MessageState::Dead { revivals } => {
+                Some(Self::Dead { revivals })
+            },
+            database::queries::outbox::MessageState::Expired => Some(Self::Expired),
+            database::queries::outbox::MessageState::Finished => Some(Self::Finished),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2303,17 +2301,10 @@ async fn reconcile_stuck_melt_in_transaction(
             let state =
                 database::queries::outbox::message_state_for_update(connection, pay_message_id)
                     .await?;
-            let actual = match state {
-                database::queries::outbox::MessageState::Live => {
-                    return Ok(std::ops::ControlFlow::Continue(
-                        ReconcileStuckMeltOutcome::DispatchInProgress,
-                    ));
-                },
-                database::queries::outbox::MessageState::Dead { revivals } => {
-                    InactiveDispatch::Dead { revivals }
-                },
-                database::queries::outbox::MessageState::Expired => InactiveDispatch::Expired,
-                database::queries::outbox::MessageState::Finished => InactiveDispatch::Finished,
+            let Some(actual) = InactiveDispatch::from_state(state) else {
+                return Ok(std::ops::ControlFlow::Continue(
+                    ReconcileStuckMeltOutcome::DispatchInProgress,
+                ));
             };
             if actual != expected {
                 return Ok(std::ops::ControlFlow::Continue(
@@ -5099,36 +5090,31 @@ mod tests {
         else {
             panic!("expected Pending");
         };
-        let version = quote.state_version();
+        let mut melt = crate::melt::PendingMelt {
+            quote: *quote,
+            outbox_state: database::queries::outbox::MessageState::Live,
+        };
+        let reconcile = async |melt: &crate::melt::PendingMelt| {
+            database::within(database::Budget::of(1), crate::melt::reconcile_failed(&pool, melt))
+                .await
+                .unwrap()
+        };
+        assert_eq!(reconcile(&melt).await, crate::melt::FailOutcome::DispatchInProgress);
 
-        assert_eq!(
-            database::within(
-                database::Budget::of(1),
-                crate::melt::reconcile_failed(&pool, quote_id.digest(), version),
-            )
-            .await
-            .unwrap(),
-            crate::melt::FailOutcome::DispatchInProgress
-        );
+        melt.outbox_state = database::queries::outbox::MessageState::Dead { revivals: 0 };
+        assert_eq!(reconcile(&melt).await, crate::melt::FailOutcome::DispatchInProgress);
 
         let (pg, connection) =
             tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
-        let pg_task = tokio::spawn(async move {
-            let _ = connection.await;
-        });
-        pg.execute("DELETE FROM outbox WHERE id = $1", &[&*pay_message_id]).await.unwrap();
+        let pg_task = tokio::spawn(connection);
+        let deleted = pg.execute("DELETE FROM outbox WHERE id = $1", &[&*pay_message_id]).await;
+        assert_eq!(deleted.unwrap(), 1);
         drop(pg);
-        pg_task.abort();
+        pg_task.await.unwrap().unwrap();
 
-        assert!(matches!(
-            database::within(
-                database::Budget::of(1),
-                crate::melt::reconcile_failed(&pool, quote_id.digest(), version),
-            )
-            .await
-            .unwrap(),
-            crate::melt::FailOutcome::Failed { .. }
-        ));
+        assert_eq!(reconcile(&melt).await, crate::melt::FailOutcome::DispatchChanged);
+        melt.outbox_state = database::queries::outbox::MessageState::Finished;
+        assert!(matches!(reconcile(&melt).await, crate::melt::FailOutcome::Failed { .. }));
     }
 
     async fn measure_statements<T, Fut>(
