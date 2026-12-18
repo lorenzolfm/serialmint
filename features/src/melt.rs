@@ -1225,11 +1225,9 @@ async fn melt_commit(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingPayment {
-    pub quote_digest: database::queries::mint_quotes::QuoteDigest,
     pub request: database::queries::melt_quotes::MeltRequest,
     pub payment_hash: database::queries::mint_quotes::PaymentHash,
     pub fee_reserve: u64,
-    pub pending_at: time::OffsetDateTime,
     pub state_version: u32,
 }
 
@@ -1275,8 +1273,7 @@ pub async fn pending_payment(
             else {
                 return Ok(PendingPaymentLookup::NotFound);
             };
-            let database::queries::melt_quotes::MeltQuoteState::Pending { pending_at, .. } =
-                quote.state()
+            let database::queries::melt_quotes::MeltQuoteState::Pending { .. } = quote.state()
             else {
                 return Ok(PendingPaymentLookup::NotPending);
             };
@@ -1285,11 +1282,9 @@ pub async fn pending_payment(
             }
             Ok(PendingPaymentLookup::Pending {
                 payment: PendingPayment {
-                    quote_digest: quote.quote_digest(),
                     request: quote.melt_request().clone(),
                     payment_hash: quote.payment_hash(),
                     fee_reserve: quote.fee_reserve(),
-                    pending_at,
                     state_version: quote.state_version(),
                 },
                 now,
@@ -1311,34 +1306,49 @@ pub async fn stale_pending_melts(
     database: &database::Pool,
     minimum_age: std::time::Duration,
     limit: std::num::NonZeroU16,
-) -> Result<Vec<PendingPayment>, database::Error> {
+) -> Result<Vec<PendingMelt>, database::Error> {
     database
         .read(async move |connection| {
             let before = connection.now().get() - minimum_age;
             let quotes =
                 database::queries::melt_quotes::list_pending_older_than(connection, before, limit)
                     .await?;
-            Ok(quotes
-                .into_iter()
-                .map(|quote| {
-                    let database::queries::melt_quotes::MeltQuoteState::Pending {
-                        pending_at, ..
-                    } = quote.state()
-                    else {
-                        unreachable!("list_pending_older_than returns only pending melts");
-                    };
-                    PendingPayment {
-                        quote_digest: quote.quote_digest(),
-                        request: quote.melt_request().clone(),
-                        payment_hash: quote.payment_hash(),
-                        fee_reserve: quote.fee_reserve(),
-                        pending_at,
-                        state_version: quote.state_version(),
-                    }
-                })
-                .collect())
+            pending_with_outbox(connection, quotes).await
         })
         .await
+}
+
+const _: () = assert!(
+    database::queries::melt_quotes::BATCH_MAX.get()
+        <= database::queries::outbox::MESSAGE_STATES_MAX.get()
+);
+
+async fn pending_with_outbox(
+    connection: &mut database::ReadConnection<'_>,
+    quotes: Vec<database::queries::melt_quotes::MeltQuote>,
+) -> Result<Vec<PendingMelt>, database::Error> {
+    let pay_message_ids: Vec<database::queries::outbox::MessageId> = quotes
+        .iter()
+        .map(|quote| {
+            quote
+                .pay_message_id()
+                .unwrap_or_else(|| unreachable!("pending melt always has pay_message_id"))
+        })
+        .collect();
+    let outbox_states =
+        database::queries::outbox::message_states(connection, &pay_message_ids).await?;
+    let melts = quotes
+        .into_iter()
+        .zip(pay_message_ids)
+        .map(|(quote, pay_message_id)| {
+            let outbox_state = outbox_states
+                .get(&pay_message_id)
+                .copied()
+                .unwrap_or_else(|| unreachable!("message_states returns every requested"));
+            PendingMelt { quote, outbox_state }
+        })
+        .collect();
+    Ok(melts)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1890,7 +1900,7 @@ async fn settle_commit_loaded(
 pub enum FailOutcome {
     Failed { quote: Box<database::queries::melt_quotes::MeltQuote> },
     DispatchInProgress,
-    AlreadyDispatched,
+    DispatchChanged,
     AlreadyPaid,
     NotPending,
     NotFound,
@@ -1900,7 +1910,7 @@ pub enum FailOutcome {
 enum OutboxGuard {
     None,
     NotLive,
-    DeadOrExpired,
+    Dead { revivals: u32 },
 }
 
 pub async fn failed(
@@ -1923,8 +1933,9 @@ pub async fn reconcile_dead_outbox(
     database: &database::Pool,
     quote_digest: database::queries::mint_quotes::QuoteDigest,
     expected_state_version: u32,
+    revivals: u32,
 ) -> Result<FailOutcome, database::Error> {
-    fail_quote(database, quote_digest, expected_state_version, OutboxGuard::DeadOrExpired).await
+    fail_quote(database, quote_digest, expected_state_version, OutboxGuard::Dead { revivals }).await
 }
 
 async fn fail_quote(
@@ -1956,22 +1967,16 @@ async fn fail_quote(
                 return Ok(FailOutcome::NotPending);
             }
             if outbox_guard != OutboxGuard::None {
-                match database::queries::outbox::message_state_for_update(
-                    connection,
-                    pay_message_id,
-                )
-                .await?
+                let state =
+                    database::queries::outbox::message_state_for_update(connection, pay_message_id)
+                        .await?;
+                if state == database::queries::outbox::MessageState::Live {
+                    return Ok(FailOutcome::DispatchInProgress);
+                }
+                if let OutboxGuard::Dead { revivals } = outbox_guard
+                    && state != (database::queries::outbox::MessageState::Dead { revivals })
                 {
-                    database::queries::outbox::MessageState::Live => {
-                        return Ok(FailOutcome::DispatchInProgress);
-                    },
-                    database::queries::outbox::MessageState::Finished => {
-                        if outbox_guard == OutboxGuard::DeadOrExpired {
-                            return Ok(FailOutcome::AlreadyDispatched);
-                        }
-                    },
-                    database::queries::outbox::MessageState::Dead { .. }
-                    | database::queries::outbox::MessageState::Expired => {},
+                    return Ok(FailOutcome::DispatchChanged);
                 }
             }
             let quote = fail_commit_loaded(connection, quote).await?;
@@ -2070,28 +2075,7 @@ pub async fn list_pending_melts(
                     .unwrap_or_else(|_| unreachable!("identity id is positive"));
                 database::queries::melt_quotes::PendingMeltCursor { pending_at, id }
             });
-            let quotes = page.into_rows();
-            let pay_message_ids: Vec<database::queries::outbox::MessageId> = quotes
-                .iter()
-                .map(|quote| {
-                    quote
-                        .pay_message_id()
-                        .unwrap_or_else(|| unreachable!("pending melt always has pay_message_id"))
-                })
-                .collect();
-            let outbox_states =
-                database::queries::outbox::message_states(connection, &pay_message_ids).await?;
-            let melts = quotes
-                .into_iter()
-                .zip(pay_message_ids)
-                .map(|(quote, pay_message_id)| {
-                    let outbox_state = outbox_states
-                        .get(&pay_message_id)
-                        .copied()
-                        .unwrap_or_else(|| unreachable!("message_states returns every requested"));
-                    PendingMelt { quote, outbox_state }
-                })
-                .collect();
+            let melts = pending_with_outbox(connection, page.into_rows()).await?;
             Ok(ListPendingMeltsOutcome::Listed(PendingMeltsPage { melts, next_after }))
         })
         .await
@@ -3092,10 +3076,10 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(stale.len(), 1);
-        assert_eq!(stale[0].quote_digest, quote_id.digest());
+        assert_eq!(stale[0].quote.quote_digest(), quote_id.digest());
 
         let crate::melt::PendingPaymentOutcome::Pending { invoice_expired: not_expired, .. } =
-            crate::melt::pending_payment(&pool, quote_id.digest(), stale[0].state_version)
+            crate::melt::pending_payment(&pool, quote_id.digest(), stale[0].quote.state_version())
                 .await
                 .unwrap()
         else {
@@ -3105,7 +3089,7 @@ mod tests {
 
         now.store(1_900_001_000, std::sync::atomic::Ordering::SeqCst);
         let crate::melt::PendingPaymentOutcome::Pending { invoice_expired: expired, .. } =
-            crate::melt::pending_payment(&pool, quote_id.digest(), stale[0].state_version)
+            crate::melt::pending_payment(&pool, quote_id.digest(), stale[0].quote.state_version())
                 .await
                 .unwrap()
         else {
@@ -3885,7 +3869,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(stale.len(), 1);
-        assert_eq!(stale[0].request.amountless_amount_milli_satoshis(), Some(expected_250k));
+        assert_eq!(stale[0].quote.amountless_amount_milli_satoshis(), Some(expected_250k));
     }
 
     #[test]
