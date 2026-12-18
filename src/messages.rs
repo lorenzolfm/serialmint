@@ -126,7 +126,7 @@ impl crate::outbox::Outside for features::melt::PayRequested {
                 );
                 return Ok(());
             },
-            crate::lightning::PaymentState::Unknown
+            crate::lightning::PaymentState::NotFound
             | crate::lightning::PaymentState::Failed { .. } => {
                 if invoice_expired {
                     let outcome =
@@ -463,7 +463,7 @@ mod tests {
 
         let node_info = lightning.node_info_snapshot();
         for (index, tracked_state) in [
-            (0_u8, crate::lightning::PaymentState::Unknown),
+            (0_u8, crate::lightning::PaymentState::NotFound),
             (1_u8, crate::lightning::PaymentState::Failed { created_at: None }),
         ] {
             current.store(START_UNIX, std::sync::atomic::Ordering::SeqCst);

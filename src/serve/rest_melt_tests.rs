@@ -559,7 +559,7 @@ async fn unknown_is_not_failed_and_only_definite_failure_frees_pending_proofs() 
     assert_eq!(check_error.failed, 0);
     assert_eq!(check_error.still_pending, 1);
 
-    lightning.set_tracked_payment(payment_hash, serialmint::lightning::PaymentState::Unknown);
+    lightning.set_tracked_payment(payment_hash, serialmint::lightning::PaymentState::NotFound);
     let check_unknown = served.settle_pending_melts(std::time::Duration::ZERO).await.unwrap();
     assert_eq!(check_unknown.failed, 0);
     assert_eq!(check_unknown.still_pending, 1);
@@ -739,6 +739,105 @@ async fn unknown_is_not_failed_and_only_definite_failure_frees_pending_proofs() 
 }
 
 #[tokio::test]
+async fn rejected_payment_releases_proof_only_after_outbox_retries_run_out() {
+    use features::outbox::Message as _;
+
+    let lightning = std::sync::Arc::new(serialmint::lightning::FakeLightning::new());
+    let served = crate::testing::Served::start_with_lightning(std::sync::Arc::clone(&lightning))
+        .await
+        .unwrap();
+    let (status, keys) = crate::serve::rest_keysets_tests::get_json(&served, "/v1/keys").await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let keyset = &keys["keysets"][0];
+    let id = keyset["id"].as_str().unwrap();
+    let key = cashu::Point::from_hex(keyset["keys"]["16"].as_str().unwrap()).unwrap();
+    let (secret, signature) = mint_proof(&served, &lightning, id, &key, 16, "rejected").await;
+    let y = cashu::hash_to_curve(secret.as_bytes()).unwrap().to_hex();
+    let preimage = database::queries::melt_quotes::PaymentPreimage::new([0xb3; 32]);
+    let hash = preimage.payment_hash();
+    lightning.set_payment_behavior(
+        hash,
+        serialmint::lightning::FakePaymentBehavior::Error("SendPaymentV2 rejected".to_owned()),
+    );
+    let (status, quoted) = post_json(
+        &served,
+        "/v1/melt/quote/bolt11",
+        &serde_json::json!({ "request": signed_invoice(10, preimage), "unit": "sat" }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{quoted}");
+    let quote_id = quoted["quote"].as_str().unwrap();
+    let (status, melted) = post_json(
+        &served,
+        "/v1/melt/bolt11",
+        &serde_json::json!({
+            "quote": quote_id,
+            "inputs": [{ "amount": 16, "id": id, "secret": secret, "C": signature.to_hex() }],
+            "prefer_async": true,
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{melted}");
+    assert_eq!(melted["state"], "PENDING");
+
+    let check_states = async |quote: &str, proof: &str| {
+        let (status, body) = crate::serve::rest_keysets_tests::get_json(
+            &served,
+            &format!("/v1/melt/quote/bolt11/{quote_id}"),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(body["state"], quote);
+        let (status, body) =
+            post_json(&served, "/v1/checkstate", &serde_json::json!({ "Ys": [y] })).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(body["states"][0]["state"], proof);
+    };
+    let pg = served.look().await.unwrap();
+    let tries = u32::from(features::melt::PayRequested::RETRY.tries_max());
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while lightning.payment_attempts(hash) == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let live = served.settle_pending_melts(std::time::Duration::ZERO).await.unwrap();
+        assert_eq!(live.still_pending, 1);
+        assert_eq!(live.failed, 0);
+        check_states("PENDING", "PENDING").await;
+        while lightning.payment_attempts(hash) < tries {
+            pg.execute(
+                "UPDATE outbox SET available_at = now()
+                  WHERE address = 'melt-pay-requested' AND claim IS NULL AND dead_at IS NULL
+                    AND available_at > now()",
+                &[],
+            )
+            .await
+            .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    crate::serve::rest_followups_tests::wait_for_pay_outbox_idle(&served, &lightning, hash, tries)
+        .await;
+    assert_eq!(lightning.payment_attempts(hash), tries);
+    let dead = pg
+        .query_one(
+            "SELECT last_error::text FROM outbox WHERE address = 'melt-pay-requested'
+              AND attempts = tries_max AND dead_at IS NOT NULL",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(dead.get::<_, String>(0).contains("SendPaymentV2 rejected"));
+    check_states("PENDING", "PENDING").await;
+
+    let recovered = served.settle_pending_melts(std::time::Duration::ZERO).await.unwrap();
+    assert_eq!(recovered.failed, 1);
+    assert_eq!(recovered.still_pending, 0);
+    check_states("UNPAID", "UNSPENT").await;
+}
+
+#[tokio::test]
 async fn admin_lists_pending_melts_revives_dead_pay_requested_and_expire_quotes_cleans_unpaid() {
     let lightning = std::sync::Arc::new(serialmint::lightning::FakeLightning::new());
     let served = crate::testing::Served::start_with_lightning(std::sync::Arc::clone(&lightning))
@@ -893,7 +992,7 @@ async fn admin_lists_pending_melts_revives_dead_pay_requested_and_expire_quotes_
     let dispatch_live = served.settle_pending_melts(std::time::Duration::ZERO).await.unwrap();
     assert_eq!(dispatch_live.failed, 0);
     assert_eq!(dispatch_live.still_pending, 1);
-    lightning.set_tracked_payment(payment_hash, serialmint::lightning::PaymentState::Unknown);
+    lightning.set_tracked_payment(payment_hash, serialmint::lightning::PaymentState::NotFound);
 
     let client = served.look().await.unwrap();
     let updated = client
@@ -1343,9 +1442,11 @@ async fn melt_quote_rejects_wrong_network_and_self_payment_at_intake() {
     )
     .await;
     assert_eq!(status, axum::http::StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["detail"], "request: bolt11 invoice network does not match mint");
 
     let self_payment = lightning_invoice::InvoiceBuilder::new(lightning_invoice::Currency::Regtest)
         .description("self payment".to_owned())
+        .payee_pub_key(mint_pubkey)
         .amount_milli_satoshis(10_000)
         .payment_hash(payment_hash)
         .payment_secret(lightning_invoice::PaymentSecret([0x66; 32]))
@@ -1363,6 +1464,11 @@ async fn melt_quote_rejects_wrong_network_and_self_payment_at_intake() {
     )
     .await;
     assert_eq!(status, axum::http::StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["detail"], "request: cannot pay invoice issued by this mint");
+    let pg = served.look().await.unwrap();
+    let row = pg.query_one("SELECT count(*) FROM melt_quotes", &[]).await.unwrap();
+    assert_eq!(row.get::<_, i64>(0), 0);
+    assert_eq!(lightning.payment_attempts(preimage.payment_hash()), 0);
 }
 
 #[tokio::test]

@@ -1,6 +1,7 @@
 use crate::Run as _;
+use diesel::expression::SelectableHelper as _;
 use diesel::expression_methods::ExpressionMethods as _;
-
+use diesel::expression_methods::NullableExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
 
 pub const KEY_SIZE_MAX: usize = 64;
@@ -119,7 +120,9 @@ impl Timeout {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, diesel::expression::AsExpression)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, diesel::expression::AsExpression, diesel::deserialize::FromSqlRow,
+)]
 #[diesel(sql_type = crate::schema::sql_types::CronError)]
 pub struct CronError(String);
 
@@ -143,7 +146,17 @@ crate::types::sql::delegate_to_sql!(
     |value| value.0.as_str(),
 );
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, diesel::expression::AsExpression)]
+crate::types::sql::delegate_from_sql!(CronError as crate::schema::sql_types::CronError => Text);
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
 #[diesel(sql_type = crate::schema::sql_types::CronOutcome)]
 pub enum Outcome {
     Success,
@@ -167,6 +180,13 @@ impl Outcome {
 crate::types::sql::enum_to_sql!(Outcome as crate::schema::sql_types::CronOutcome, |outcome| {
     outcome.label()
 },);
+
+crate::types::sql::enum_from_sql!(
+    Outcome as crate::schema::sql_types::CronOutcome,
+    [Outcome::Success, Outcome::Failure, Outcome::Interrupted, Outcome::Abandoned],
+    |outcome| outcome.label(),
+    "unknown cron_outcome:",
+);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Ended {
@@ -227,6 +247,7 @@ pub async fn claim(
     key: Key,
     interval: Interval,
     timeout: Timeout,
+    default_enabled: bool,
 ) -> Result<Claim, crate::Error> {
     let now = connection.now();
     let slot = interval.slot_of(now.get());
@@ -240,7 +261,7 @@ pub async fn claim(
         crate::schema::cron_runs::error.eq(None::<CronError>),
     ));
     let abandoned = abandon.execute_at_most_one(connection).await?;
-    let switched_on = crate::queries::crons::switched_on(connection, key).await?;
+    let switched_on = crate::queries::crons::switched_on(connection, key, default_enabled).await?;
     let run = if switched_on {
         let insert = diesel::insert_into(crate::schema::cron_runs::table)
             .values((
@@ -321,6 +342,89 @@ pub async fn prune_finished_before(
     let finished =
         crate::schema::cron_runs::table.filter(crate::schema::cron_runs::id.eq_any(oldest));
     diesel::delete(finished).execute_at_most(connection, usize::from(batch.get())).await
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LatestRun {
+    pub slot: time::OffsetDateTime,
+    pub started_at: time::OffsetDateTime,
+    pub deadline: time::OffsetDateTime,
+    pub state: RunState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunState {
+    Running,
+    Success { finished_at: time::OffsetDateTime },
+    Failure { finished_at: time::OffsetDateTime, error: CronError },
+    Interrupted { finished_at: time::OffsetDateTime },
+    Abandoned { finished_at: time::OffsetDateTime },
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::cron_runs, check_for_backend(diesel::pg::Pg))]
+struct LatestRow {
+    key: crate::queries::crons::StoredKey,
+    slot: time::OffsetDateTime,
+    started_at: time::OffsetDateTime,
+    deadline: time::OffsetDateTime,
+    finished_at: Option<time::OffsetDateTime>,
+    outcome: Option<Outcome>,
+    error: Option<CronError>,
+}
+
+impl LatestRun {
+    fn from_row(row: LatestRow) -> Result<Self, crate::Error> {
+        let state = match (row.outcome, row.finished_at, row.error) {
+            (None, None, None) => RunState::Running,
+            (Some(Outcome::Success), Some(finished_at), None) => RunState::Success { finished_at },
+            (Some(Outcome::Failure), Some(finished_at), Some(error)) => {
+                RunState::Failure { finished_at, error }
+            },
+            (Some(Outcome::Interrupted), Some(finished_at), None) => {
+                RunState::Interrupted { finished_at }
+            },
+            (Some(Outcome::Abandoned), Some(finished_at), None) => {
+                RunState::Abandoned { finished_at }
+            },
+            _ => {
+                return Err(crate::Error::Query(diesel::result::Error::DeserializationError(
+                    "cron run violates cron_runs_state".into(),
+                )));
+            },
+        };
+        Ok(Self { slot: row.slot, started_at: row.started_at, deadline: row.deadline, state })
+    }
+}
+
+pub async fn latest(
+    connection: &mut crate::ReadConnection<'_>,
+    keys: &crate::queries::crons::Keys,
+) -> Result<Vec<Option<LatestRun>>, crate::Error> {
+    let slice = keys.as_slice();
+    if slice.is_empty() {
+        return Ok(Vec::new());
+    }
+    let runs = diesel::alias!(crate::schema::cron_runs as runs);
+    let mut query = crate::schema::cron_runs::table.select(LatestRow::as_select()).into_boxed();
+    for &key in slice {
+        let newest = runs
+            .filter(runs.field(crate::schema::cron_runs::key).eq(key))
+            .order(runs.field(crate::schema::cron_runs::slot).desc())
+            .select(runs.field(crate::schema::cron_runs::id))
+            .single_value();
+        query = query.or_filter(crate::schema::cron_runs::id.nullable().eq(newest));
+    }
+    let rows: Vec<LatestRow> = query.load_at_most(connection, keys.count()).await?;
+    let mut latest = vec![None; slice.len()];
+    for row in rows {
+        let Some(index) = slice.iter().position(|key| key.get() == row.key.0) else {
+            unreachable!("{}: a cron asked for", row.key.0);
+        };
+        assert!(latest[index].is_none(), "{}: one latest run a cron", row.key.0);
+        latest[index] = Some(LatestRun::from_row(row)?);
+    }
+    Ok(latest)
 }
 
 #[cfg(test)]

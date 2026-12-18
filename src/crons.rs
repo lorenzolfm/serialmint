@@ -6,6 +6,7 @@ pub const EXPIRE_ENROLMENTS: crate::cron::Cron = crate::cron::Cron::new(
     "expire-totp-enrolments",
     std::time::Duration::from_mins(1),
     std::time::Duration::from_secs(30),
+    true,
     database::Budget::of(1),
     |context, _stop| {
         Box::pin(async move {
@@ -20,6 +21,7 @@ pub const EXPIRE_CHALLENGES: crate::cron::Cron = crate::cron::Cron::new(
     "expire-passkey-challenges",
     std::time::Duration::from_mins(1),
     std::time::Duration::from_secs(30),
+    true,
     database::Budget::of(1),
     |context, _stop| {
         Box::pin(async move {
@@ -35,6 +37,7 @@ pub const SETTLE_MINT_INVOICES: crate::cron::Cron = crate::cron::Cron::new(
     "settle-mint-invoices",
     std::time::Duration::from_mins(1),
     std::time::Duration::from_secs(10),
+    true,
     database::Budget::of(2),
     |context, stop| {
         Box::pin(async move {
@@ -99,6 +102,7 @@ pub const SETTLE_PENDING_MELTS: crate::cron::Cron = crate::cron::Cron::new(
     "settle-pending-melts",
     std::time::Duration::from_secs(10),
     std::time::Duration::from_secs(30),
+    true,
     database::Budget::of(1 + 2 * features::melt::PENDING_SETTLE_BATCH_MAX.get()),
     |context, stop| {
         Box::pin(async move {
@@ -140,11 +144,11 @@ const _: () = {
 
 fn settle_pending_melts_spawn(
     in_flight: &mut tokio::task::JoinSet<(
-        features::melt::PendingPayment,
+        features::melt::PendingMelt,
         Result<crate::lightning::PaymentState, crate::lightning::LightningError>,
     )>,
     lightning: &std::sync::Arc<dyn crate::lightning::Lightning>,
-    melt: features::melt::PendingPayment,
+    melt: features::melt::PendingMelt,
 ) {
     use tracing::Instrument as _;
 
@@ -153,7 +157,7 @@ fn settle_pending_melts_spawn(
     let span = tracing::Span::current();
     in_flight.spawn(
         async move {
-            let tracked = lightning.track_payment(melt.payment_hash).await;
+            let tracked = lightning.track_payment(melt.quote.payment_hash()).await;
             (melt, tracked)
         }
         .instrument(span),
@@ -230,12 +234,18 @@ pub async fn settle_pending_melts_once(
         {
             settle_pending_melts_spawn(&mut in_flight, &context.lightning, next_melt);
         }
-        match tracked {
-            Ok(crate::lightning::PaymentState::Succeeded { preimage, fee_paid_satoshis }) => {
+        let quote = &melt.quote;
+        let database::queries::melt_quotes::MeltQuoteState::Pending { pending_at, .. } =
+            quote.state()
+        else {
+            unreachable!("stale_pending_melts returns only pending quotes");
+        };
+        match (tracked, melt.outbox_state) {
+            (Ok(crate::lightning::PaymentState::Succeeded { preimage, fee_paid_satoshis }), _) => {
                 match features::melt::settled(
                     &pool,
                     &context.mint_keys,
-                    melt.quote_digest,
+                    quote.quote_digest(),
                     preimage,
                     fee_paid_satoshis,
                 )
@@ -244,7 +254,7 @@ pub async fn settle_pending_melts_once(
                     features::melt::SettleOutcome::Settled { .. } => settled += 1,
                     features::melt::SettleOutcome::PreimageMismatch => {
                         tracing::error!(
-                            payment_hash = %melt.payment_hash.to_hex(),
+                            payment_hash = %quote.payment_hash().to_hex(),
                             "node returned mismatched preimage for pending melt"
                         );
                         still_pending += 1;
@@ -254,59 +264,48 @@ pub async fn settle_pending_melts_once(
                     | features::melt::SettleOutcome::NotFound => {},
                 }
             },
-            Ok(crate::lightning::PaymentState::Failed { created_at }) => {
-                if created_at.is_some_and(|at| at + time::Duration::seconds(5) < melt.pending_at) {
-                    tracing::warn!(
-                        payment_hash = %melt.payment_hash.to_hex(),
-                        "node reported a failed payment older than pending_at; leaving melt pending"
-                    );
-                    still_pending += 1;
-                } else {
-                    match features::melt::reconcile_failed(
-                        &pool,
-                        melt.quote_digest,
-                        melt.state_version,
-                    )
-                    .await?
-                    {
-                        features::melt::FailOutcome::Failed { .. } => failed += 1,
-                        features::melt::FailOutcome::DispatchInProgress
-                        | features::melt::FailOutcome::AlreadyDispatched => still_pending += 1,
-                        features::melt::FailOutcome::AlreadyPaid
-                        | features::melt::FailOutcome::NotPending
-                        | features::melt::FailOutcome::NotFound => {},
-                    }
-                }
-            },
-            Ok(crate::lightning::PaymentState::Unknown) => {
-                match features::melt::reconcile_dead_outbox(
-                    &pool,
-                    melt.quote_digest,
-                    melt.state_version,
-                )
-                .await?
-                {
-                    features::melt::FailOutcome::Failed { .. } => {
-                        tracing::warn!(
-                            payment_hash = %melt.payment_hash.to_hex(),
-                            reason = "dead_outbox_unknown_payment",
-                            "unlocked pending melt after outbox died with unknown payment"
-                        );
-                        failed += 1;
-                    },
-                    features::melt::FailOutcome::DispatchInProgress
-                    | features::melt::FailOutcome::AlreadyDispatched => still_pending += 1,
-                    features::melt::FailOutcome::AlreadyPaid
-                    | features::melt::FailOutcome::NotPending
-                    | features::melt::FailOutcome::NotFound => {},
-                }
-            },
-            Ok(crate::lightning::PaymentState::InFlight) => {
+            (Ok(crate::lightning::PaymentState::Failed { created_at: Some(at) }), _)
+                if at + time::Duration::seconds(5) < pending_at =>
+            {
+                tracing::warn!(
+                    payment_hash = %quote.payment_hash().to_hex(),
+                    "node reported a failed payment older than pending_at; leaving melt pending"
+                );
                 still_pending += 1;
             },
-            Err(error) => {
+            (Ok(state @ crate::lightning::PaymentState::Failed { .. }), _)
+            | (
+                Ok(state @ crate::lightning::PaymentState::NotFound),
+                database::queries::outbox::MessageState::Dead { .. },
+            ) => match features::melt::reconcile_failed(&pool, &melt).await? {
+                features::melt::FailOutcome::Failed { .. } => {
+                    if matches!(state, crate::lightning::PaymentState::NotFound) {
+                        tracing::warn!(
+                            payment_hash = %quote.payment_hash().to_hex(),
+                            reason = "dead_outbox_unknown_payment",
+                            "unlocked pending melt after outbox died and LND found no payment"
+                        );
+                    }
+                    failed += 1;
+                },
+                features::melt::FailOutcome::DispatchInProgress
+                | features::melt::FailOutcome::DispatchChanged => still_pending += 1,
+                features::melt::FailOutcome::AlreadyPaid
+                | features::melt::FailOutcome::NotPending
+                | features::melt::FailOutcome::NotFound => {},
+            },
+            (
+                Ok(
+                    crate::lightning::PaymentState::InFlight
+                    | crate::lightning::PaymentState::NotFound,
+                ),
+                _,
+            ) => {
+                still_pending += 1;
+            },
+            (Err(error), _) => {
                 tracing::warn!(
-                    payment_hash = %melt.payment_hash.to_hex(),
+                    payment_hash = %quote.payment_hash().to_hex(),
                     error = %error,
                     "tracking pending melt failed; leaving melt pending"
                 );
@@ -332,6 +331,7 @@ pub const EXPIRE_QUOTES: crate::cron::Cron = crate::cron::Cron::new(
     "expire-quotes",
     std::time::Duration::from_hours(1),
     std::time::Duration::from_secs(60),
+    true,
     database::Budget::of(EXPIRE_QUOTES_BATCHES_MAX.get() * 2),
     |context, stop| {
         Box::pin(async move {
@@ -412,6 +412,7 @@ pub const CHECK_SOLVENCY: crate::cron::Cron = crate::cron::Cron::new(
     "check-solvency",
     std::time::Duration::from_mins(5),
     std::time::Duration::from_secs(30),
+    true,
     database::Budget::of(1),
     |context, _stop| {
         Box::pin(async move {
@@ -581,6 +582,9 @@ mod tests {
             std::time::Duration::from_secs(30)
         );
         assert_eq!(crate::crons::CHECK_SOLVENCY.transactions(), database::Budget::of(1));
+        let schedule = crate::cron::Schedule::new(crate::crons::CRONS).unwrap();
+        assert_eq!(schedule.crons().len(), 7);
+        assert!(schedule.crons().iter().all(|cron| cron.default_enabled()));
     }
 
     #[tokio::test]
@@ -996,18 +1000,15 @@ mod tests {
                         Ok(state)
                     },
                     Some(TrackPlan::Gated { mut gate, state }) => {
-                        if gate.wait_for(|released| *released).await.is_ok() {
-                            Ok(state)
-                        } else {
-                            Ok(crate::lightning::PaymentState::Unknown)
-                        }
+                        gate.wait_for(|released| *released).await.unwrap();
+                        Ok(state)
                     },
                     Some(TrackPlan::Hang) => std::future::pending().await,
                     Some(TrackPlan::GatedPanic { mut gate, message }) => {
                         gate.wait_for(|released| *released).await.unwrap();
                         panic!("{message}");
                     },
-                    None => Ok(crate::lightning::PaymentState::Unknown),
+                    None => panic!("missing tracking plan for {payment_hash:?}"),
                 };
                 guard.completed = true;
                 outcome
@@ -1557,7 +1558,7 @@ mod tests {
         let baseline_start = tokio::time::Instant::now();
         for melt in &melts {
             let state = lightning.track_payment(melt.payment_hash).await.unwrap();
-            assert!(!matches!(state, crate::lightning::PaymentState::Unknown));
+            assert!(!matches!(state, crate::lightning::PaymentState::NotFound));
         }
         let sequential_elapsed = baseline_start.elapsed();
 
@@ -1597,6 +1598,104 @@ mod tests {
             "expected concurrent tracking ({concurrent_elapsed:?}) to beat sequential baseline \
              ({sequential_elapsed:?}) by more than 2x"
         );
+    }
+
+    #[tokio::test]
+    async fn stale_not_found_and_failed_results_cannot_unlock_a_changed_dispatch() {
+        const START_UNIX: i64 = 1_762_600_000;
+        let test_database = database::testing::test_database().await;
+        let current = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(START_UNIX));
+        let current_for_clock = std::sync::Arc::clone(&current);
+        let clock = std::sync::Arc::new(move || {
+            time::OffsetDateTime::from_unix_timestamp(
+                current_for_clock.load(std::sync::atomic::Ordering::SeqCst),
+            )
+            .unwrap()
+        });
+        let (database, _close) = database_runtime::Database::build_with_clock(
+            test_database.database_url(),
+            database_runtime::PoolOptions::new(
+                "crons-melt-retry-test",
+                std::num::NonZeroU16::MIN,
+                database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap(),
+            ),
+            clock,
+            database::Budgeting::Required,
+        );
+        let mint_keys =
+            std::sync::Arc::new(features::keysets::MintKeys::new(cashu::testing::seed()).unwrap());
+        let failed = crate::lightning::PaymentState::Failed {
+            created_at: Some(time::OffsetDateTime::from_unix_timestamp(START_UNIX + 4).unwrap()),
+        };
+        let not_found = crate::lightning::PaymentState::NotFound;
+        let states = [not_found, not_found, failed, failed];
+        let melts =
+            seed_pending_melts(&database.pool(), &mint_keys, &current, START_UNIX, states.len())
+                .await;
+        let (release, gate) = tokio::sync::watch::channel(false);
+        let plans = melts
+            .iter()
+            .zip(states)
+            .map(|(melt, state)| {
+                (melt.payment_hash, TrackPlan::Gated { gate: gate.clone(), state })
+            })
+            .collect();
+        let lightning = std::sync::Arc::new(StubLightning::new(plans));
+        let context = crate::cron::Context { database, lightning: lightning.clone(), mint_keys };
+        let (stop, _guard) = stop::new();
+        let (pg, connection) =
+            tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+        let pg_task = tokio::spawn(connection);
+        let bury = "UPDATE outbox SET dead_at = now(), attempts = tries_max,
+                        last_error = 'exhausted', revivals = revivals + $2::integer
+                    WHERE id = (SELECT pay_message_id FROM melt_quotes WHERE payment_hash = $1)";
+        let revived = [
+            melts[0].payment_hash.as_bytes().as_slice(),
+            melts[2].payment_hash.as_bytes().as_slice(),
+        ];
+        for hash in revived {
+            assert_eq!(pg.execute(bury, &[&hash, &0]).await.unwrap(), 1);
+        }
+        let exhausted = melts[1].payment_hash.as_bytes().as_slice();
+        let finished = melts[3].payment_hash.as_bytes().as_slice();
+
+        let reconcile = || {
+            database::within(
+                database::Budget::of(5),
+                crate::crons::settle_pending_melts_once(
+                    &context,
+                    &stop,
+                    features::melt::PENDING_SETTLE_AGE,
+                ),
+            )
+        };
+        let retry = async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                lightning.wait_started(states.len()),
+            )
+            .await
+            .unwrap();
+            for hash in revived {
+                assert_eq!(pg.execute(bury, &[&hash, &1]).await.unwrap(), 1);
+            }
+            assert_eq!(pg.execute(bury, &[&exhausted, &0]).await.unwrap(), 1);
+            let finish = "DELETE FROM outbox WHERE id = (
+                SELECT pay_message_id FROM melt_quotes WHERE payment_hash = $1
+            )";
+            assert_eq!(pg.execute(finish, &[&finished]).await.unwrap(), 1);
+            release.send(true).unwrap();
+        };
+        let (stale, ()) = tokio::join!(reconcile(), retry);
+        let stale = stale.unwrap();
+        assert_eq!(stale.failed, 0);
+        assert_eq!(stale.still_pending, states.len());
+
+        let fresh = reconcile().await.unwrap();
+        assert_eq!(fresh.failed, states.len());
+        assert_eq!(fresh.still_pending, 0);
+        drop(pg);
+        pg_task.await.unwrap().unwrap();
     }
 
     #[tokio::test]
