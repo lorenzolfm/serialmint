@@ -515,8 +515,21 @@ async fn plain_errors_escape_terminal_controls() {
     assert_eq!(
         output.stderr,
         b"--endpoint bad\\u{1b}[0m\\r\\u{202e}: \
-          expected http:// or https:// URI or ip:port (invalid socket address syntax)\n"
+          expected http:// or https:// URI or host:port: invalid uri character\n"
     );
+}
+
+#[tokio::test]
+async fn rejected_admin_endpoint_does_not_print_credentials() {
+    let directory = directory("rejected_admin_endpoint_does_not_print_credentials");
+    let output = binary(&directory, &[])
+        .args(["admin", "whoami", "--endpoint", "user:secret@localhost:50052"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.stdout, b"");
+    assert_eq!(output.stderr, b"--endpoint: expected host:port without userinfo\n");
 }
 
 async fn refused(directory: &std::path::Path, environment: &[(&str, &str)]) -> String {
@@ -708,6 +721,9 @@ async fn help_and_version_succeed_without_any_environment_variables() {
         &["admin", "remove-passkeys", "--help"],
         &["admin", "sync-permissions", "--help"],
         &["admin", "list", "--help"],
+        &["admin", "logs", "list", "--endpoint", "mint.internal:50052", "-h"],
+        &["admin", "sign-in", "--session-file", "session.token", "--help"],
+        &["admin", "create", "--solo", "--help"],
     ] {
         let output = binary(&directory, &[]).args(arguments).output().await.unwrap();
         assert!(output.status.success(), "{arguments:?}: {}", output.status);

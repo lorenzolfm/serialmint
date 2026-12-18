@@ -41,9 +41,9 @@ Remote Admin gRPC Commands:
   admin solvency          Show liabilities, reserves and ledger anomalies (requires GetSolvency)
 
 Global Admin Options (for remote gRPC commands):
-  --endpoint <URI|IP:PORT>  Admin gRPC endpoint (http://, https://, or ip:port)
-  --session-file <PATH>     Session token file path
-  --ca-cert <PATH>          Custom PEM CA certificate for https:// endpoints
+  --endpoint <URI|HOST:PORT>  Admin gRPC endpoint (http://, https://, or host:port)
+  --session-file <PATH>       Session token file path
+  --ca-cert <PATH>            Custom PEM CA certificate for https:// endpoints
 
 Options:
   -h, --help                Print help
@@ -68,7 +68,7 @@ Usage:
   serialmint admin [GLOBAL OPTIONS] <SUBCOMMAND> [ARGS]
   serialmint admin <SUBCOMMAND> [ARGS] [GLOBAL OPTIONS]
 
-Local Commands (direct database access):
+Direct-Database Commands:
   create [--solo]   Create an admin user (DATABASE_URL, BLIND_INDEX_KEY, CIPHER_KEY_*)
   deactivate        Deactivate an admin user (DATABASE_URL, BLIND_INDEX_KEY)
   remove-passkeys   Remove live passkeys (DATABASE_URL, BLIND_INDEX_KEY)
@@ -90,14 +90,18 @@ Remote gRPC Commands:
   solvency          Show liabilities, reserves and ledger anomalies (requires GetSolvency)
 
 Global Options (remote gRPC commands; may appear before or after the subcommand):
-  --endpoint <URI|IP:PORT>  Target endpoint (http://, https://, or ip:port;
-                            defaults to ADMIN_GRPC_SOCKET)
-  --session-file <PATH>     Session token file (defaults to SERIALMINT_ADMIN_SESSION
-                            or XDG_RUNTIME_DIR/serialmint-admin.token)
-  --ca-cert <PATH>          Custom PEM CA certificate for https:// endpoints
+  --endpoint <URI|HOST:PORT>  Target endpoint (http://, https://, or host:port;
+                              defaults to ADMIN_GRPC_SOCKET)
+  --session-file <PATH>       Session token file path
+  --ca-cert <PATH>            Custom PEM CA certificate for https:// endpoints
 
 Options:
-  -h, --help                Print help
+  -h, --help                  Print help
+
+Session file defaults, in order of preference:
+  SERIALMINT_ADMIN_SESSION
+  $XDG_RUNTIME_DIR/serialmint-admin.token
+  $HOME/.config/serialmint/admin.token
 ";
 
 const ADMIN_CREATE_HELP: &str = "\
@@ -382,25 +386,27 @@ Global Options:
 ";
 
 const ADMIN_LOGS_HELP: &str = "\
-Inspect admin audit logs
+List admin audit logs with decoded request summaries or the body size in bytes
 
 Usage:
-  serialmint admin logs list [OPTIONS] [GLOBAL OPTIONS]
+  serialmint admin logs list [--before <id> | --after <id>] [--order <asc|desc>] \\
+    [--page-size <n>] [--method <name>] [--admin <public_id>] [--code <status>] \\
+    [--since <ts>] [--until <ts>] [--mutations-only] [GLOBAL OPTIONS]
 
 Subcommands:
   list  List admin audit log entries
 
 Global Options:
-  --endpoint <URI|IP:PORT>  Admin gRPC endpoint (http://, https://, or ip:port)
-  --session-file <PATH>     Session token file path
-  --ca-cert <PATH>          Custom PEM CA certificate for https:// endpoints
+  --endpoint <URI|HOST:PORT>  Admin gRPC endpoint (http://, https://, or host:port)
+  --session-file <PATH>       Session token file path
+  --ca-cert <PATH>            Custom PEM CA certificate for https:// endpoints
 
 Options:
-  -h, --help                Print help
+  -h, --help                  Print help
 ";
 
 const ADMIN_LOGS_LIST_HELP: &str = "\
-List admin audit log entries
+List admin audit log entries with decoded request summaries or the body size in bytes
 
 Usage:
   serialmint admin logs list [OPTIONS] [GLOBAL OPTIONS]
@@ -588,12 +594,12 @@ Usage:
 Requires a signed-in session with a changed password and the GetSolvency permission.
 
 Global Options:
-  --endpoint <URI|IP:PORT>  Admin gRPC endpoint (http://, https://, or ip:port)
-  --session-file <PATH>     Session token file path
-  --ca-cert <PATH>          Custom PEM CA certificate for https:// endpoints
+  --endpoint <URI|HOST:PORT>  Admin gRPC endpoint (http://, https://, or host:port)
+  --session-file <PATH>       Session token file path
+  --ca-cert <PATH>            Custom PEM CA certificate for https:// endpoints
 
 Options:
-  -h, --help                Print help
+  -h, --help                  Print help
 ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -835,6 +841,7 @@ async fn deactivate(
     out: &mut impl std::io::Write,
 ) -> Result<(), String> {
     check_migrations(sessions).await?;
+    crate::keys::check_blind_index(database, indexes).await.map_err(|error| error.to_string())?;
     let pool = database.pool();
     let outcome = database::within(
         database::Budget::of(1),
@@ -877,6 +884,7 @@ async fn remove_passkeys(
     out: &mut impl std::io::Write,
 ) -> Result<(), String> {
     check_migrations(sessions).await?;
+    crate::keys::check_blind_index(database, indexes).await.map_err(|error| error.to_string())?;
     let pool = database.pool();
     let outcome = database::within(
         database::Budget::of(1),
@@ -919,6 +927,7 @@ async fn sync_permissions(
     out: &mut impl std::io::Write,
 ) -> Result<(), String> {
     check_migrations(sessions).await?;
+    crate::keys::check_blind_index(database, indexes).await.map_err(|error| error.to_string())?;
     let pool = database.pool();
     let outcome = database::within(
         database::Budget::of(1),
@@ -1463,6 +1472,55 @@ mod tests {
         assert_eq!(on, "serialmint-7d9f8b6c4-x2k8q");
     }
 
+    #[tokio::test]
+    async fn admin_email_lookups_fail_on_blind_index_key_mismatch() {
+        let (_test_database, database, sessions, _client) = setup().await;
+        create(&database, &sessions, &mut Writes(Vec::new())).await.unwrap();
+        let wrong_indexes =
+            blind_index::Indexes::new(&format!("{}==", "A".repeat(86)).parse().unwrap());
+        let email = features::admins::Email::try_from("admin@example.com".to_owned()).unwrap();
+        let host =
+            database::queries::admin_users::Host::try_from("serialmint-7d9f8b6c4-x2k8q".to_owned())
+                .unwrap();
+
+        let deactivate_err = crate::commands::deactivate(
+            &database,
+            &sessions,
+            &wrong_indexes,
+            &email,
+            &mut Writes(Vec::new()),
+        )
+        .await
+        .unwrap_err();
+        assert!(deactivate_err.starts_with("BLIND_INDEX_KEY:"), "{deactivate_err}");
+        assert!(!deactivate_err.contains("no admin has that email"), "{deactivate_err}");
+
+        let remove_err = crate::commands::remove_passkeys(
+            &database,
+            &sessions,
+            &wrong_indexes,
+            &email,
+            &host,
+            &mut Writes(Vec::new()),
+        )
+        .await
+        .unwrap_err();
+        assert!(remove_err.starts_with("BLIND_INDEX_KEY:"), "{remove_err}");
+        assert!(!remove_err.contains("no admin has that email"), "{remove_err}");
+
+        let sync_err = crate::commands::sync_permissions(
+            &database,
+            &sessions,
+            &wrong_indexes,
+            &email,
+            &mut Writes(Vec::new()),
+        )
+        .await
+        .unwrap_err();
+        assert!(sync_err.starts_with("BLIND_INDEX_KEY:"), "{sync_err}");
+        assert!(!sync_err.contains("no admin has that email"), "{sync_err}");
+    }
+
     #[test]
     fn the_system_hostname_is_read_cross_platform() {
         let expected = gethostname::gethostname().into_string().unwrap();
@@ -1615,6 +1673,14 @@ mod tests {
                     crate::commands::HelpTopic::AdminMessagesRevive,
                 ),
                 (&["admin", "solvency", flag], crate::commands::HelpTopic::AdminSolvency),
+                (
+                    &["admin", "--endpoint", "mint.internal:50052", "logs", flag],
+                    crate::commands::HelpTopic::AdminLogs,
+                ),
+                (
+                    &["admin", "--endpoint", "mint.internal:50052", flag],
+                    crate::commands::HelpTopic::Admin,
+                ),
             ] {
                 assert_eq!(parse(args), Ok(crate::commands::Command::Help(expected)), "{args:?}");
             }
@@ -1689,6 +1755,10 @@ mod tests {
             crate::commands::help_text(crate::commands::HelpTopic::AdminKeysetsRotate)
                 .contains("--expected-active-keyset-id")
         );
+        let logs_help = crate::commands::help_text(crate::commands::HelpTopic::AdminLogs);
+        for token in ["--before", "--order", "--method", "--mutations-only"] {
+            assert!(logs_help.contains(token), "missing {token} in:\n{logs_help}");
+        }
     }
 
     #[test]
@@ -1717,6 +1787,8 @@ mod tests {
             &["admin", "--help", "extra"],
             &["other", "create", "--solo", "--help"],
             &["admin", "other", "--solo", "--help"],
+            &["admin", "create", "--other", "--help"],
+            &["admin", "create", "--solo", "--version"],
         ];
         for arguments in refused {
             assert_eq!(parse(arguments), Err(crate::commands::USAGE.to_owned()), "{arguments:?}");

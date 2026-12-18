@@ -78,7 +78,8 @@ Review your cron switches before starting the first upgraded pod.
 
 ## CLI Reference
 
-Run `serialmint --help` or `serialmint --version` without setting any environment variables:
+Run `serialmint --help`, `serialmint --version`, or `<subcommand> --help` without setting any
+environment variables:
 
 ```sh
 serialmint --help
@@ -92,9 +93,36 @@ serialmint admin sync-permissions --help
 serialmint admin list --help
 serialmint admin keysets --help
 serialmint admin keysets rotate --help
+serialmint admin logs --help
 ```
 
 Every local and remote `admin` subcommand (and nested action) accepts `-h` or `--help`.
+
+### Direct-Database Subcommands
+
+| Command | Stdin | Required Environment Variables |
+| --- | --- | --- |
+| `serialmint` | None | Full server configuration (see below) |
+| `serialmint admin create [--solo]` | Email | `DATABASE_URL`, `BLIND_INDEX_KEY`, `CIPHER_KEY_*` |
+| `serialmint admin deactivate` | Email | `DATABASE_URL`, `BLIND_INDEX_KEY` |
+| `serialmint admin remove-passkeys` | Email | `DATABASE_URL`, `BLIND_INDEX_KEY` |
+| `serialmint admin sync-permissions` | Email | `DATABASE_URL`, `BLIND_INDEX_KEY` |
+
+Direct-database admin commands work on Linux and macOS. They need no mint seed, LND settings,
+socket bindings, or telemetry settings. They check `BLIND_INDEX_KEY` against the record in
+`key_checks` before looking up an email. If that record is absent, only `admin create` can
+initialize it among these commands.
+
+To bootstrap an admin with every permission, use `--solo` only when no active admin holds
+`GrantPermission`. Save the generated password when the command prints it.
+
+```sh
+printf 'admin@example.com\n' | serialmint admin create --solo
+```
+
+For an existing account, choose the command that matches the task. Both `remove-passkeys`
+and `deactivate` end active sessions. See [admin permission recovery](#admin-permission-recovery)
+before using `sync-permissions`.
 
 ### Deployment checks
 
@@ -131,59 +159,44 @@ decode that permission in grant history. Once the database contains a `ListAdmin
 even a revoked one, the previous permission constraint cannot be restored without losing
 history. Keep the expanded schema and roll forward.
 
-### Local Admin Subcommands
+### gRPC Operator Subcommands
 
-These subcommands connect directly to PostgreSQL and load only their scoped environment
-variables (no `MINT_SEED`, `LND_*`, socket bindings, or telemetry settings). They work on both
-Linux and macOS.
+Operate a running mint over `ADMIN_GRPC_SOCKET` or a remote `https://` endpoint with the
+following `serialmint admin` subcommands (each subcommand and nested action supports `-h` /
+`--help`):
 
-| Command | Stdin | Required Env Vars |
-| --- | --- | --- |
-| `serialmint` | None | Full server configuration (see below) |
-| `serialmint admin create [--solo]` | Email | `DATABASE_URL`, `BLIND_INDEX_KEY`, `CIPHER_KEY_*` |
-| `serialmint admin deactivate` | Email | `DATABASE_URL`, `BLIND_INDEX_KEY` |
-| `serialmint admin remove-passkeys` | Email | `DATABASE_URL`, `BLIND_INDEX_KEY` |
-| `serialmint admin sync-permissions` | Email | `DATABASE_URL`, `BLIND_INDEX_KEY` |
-
-Pass `--solo` to `serialmint admin create` to grant all admin permissions to the initial admin
-when no active granter exists yet.
-
-Example:
-
-```sh
-printf 'admin@example.com\n' | serialmint admin create --solo
-printf 'admin@example.com\n' | serialmint admin remove-passkeys
-printf 'admin@example.com\n' | serialmint admin deactivate
-```
-
-### Remote Admin gRPC Subcommands
-
-Remote subcommands dial the admin gRPC server. Global flags may appear before or after the
-subcommand:
-
-- `--endpoint <URI|IP:PORT>`: Target endpoint (`http://`, `https://`, or bare `ip:port` for
-  backward compatibility). Defaults to `ADMIN_GRPC_SOCKET` (rewriting `0.0.0.0` to `127.0.0.1`
-  and `::` to `::1`).
-- `--session-file <PATH>`: Path to the session token file (defaults to `SERIALMINT_ADMIN_SESSION`
-  or `$XDG_RUNTIME_DIR/serialmint-admin.token`).
-- `--ca-cert <PATH>`: Custom PEM CA certificate override for `https://` endpoints (defaults to
-  system native root certificates).
-
-| Subcommand | Description |
+| Subcommand | Usage |
 | --- | --- |
-| `admin sign-in <email>` | Sign in and save the session token |
-| `admin sign-out` | End the active session and remove the token file |
-| `admin change-password` | Change the signed-in admin's password |
-| `admin whoami` | Print the signed-in admin's public ID and password change status |
-| `admin list [--after <id>] [--active-only]` | List admins and their email addresses |
-| `admin totp <enrol\|confirm\|remove>` | Manage TOTP second-factor authentication |
-| `admin permissions <list\|grant\|revoke>` | List, grant, or revoke admin permissions |
-| `admin crons <list\|enable\|disable>` | List, enable, or disable scheduled crons |
-| `admin keysets <list\|rotate>` | List or rotate Cashu keysets |
-| `admin logs list` | List and filter admin audit logs (pagination, method, admin, code, time) |
-| `admin melts <list-pending\|reconcile\|resolve>` | List pending melts, reconcile, or resolve |
-| `admin messages <list-dead\|revive>` | List dead outbox messages or revive one |
-| `admin solvency` | Show keyset liabilities and local channel balance |
+| `sign-in` | `serialmint admin sign-in <email>` |
+| `sign-out` | `serialmint admin sign-out` |
+| `change-password` | `serialmint admin change-password` |
+| `whoami` | `serialmint admin whoami` |
+| `list` | `serialmint admin list [--after <id>] [--active-only]` |
+| `totp` | `serialmint admin totp <enrol\|confirm\|remove>` |
+| `permissions` | `serialmint admin permissions <list\|grant\|revoke> ...` |
+| `crons` | `serialmint admin crons <list\|enable <key>\|disable <key>>` |
+| `keysets` | `serialmint admin keysets <list\|rotate --input-fee <ppk> [--unit sat] ...>` |
+| `logs` | `serialmint admin logs list [--before <id>\|--after <id>] [--order <asc\|desc>] ...` |
+| `melts` | `serialmint admin melts <list-pending\|reconcile\|resolve> ...` |
+| `messages` | `serialmint admin messages <list-dead [--address <a>] [--after <id>]\|revive <id>>` |
+| `solvency` | `serialmint admin solvency` |
+
+After `serialmint admin`, global options may appear before, between, or after arguments
+to a gRPC subcommand.
+
+- `--endpoint <uri|host:port>` accepts an `http://` or `https://` URI, or a bare hostname, IPv4
+  address, or bracketed IPv6 address with a port. Without it, the CLI reads `ADMIN_GRPC_SOCKET`
+  (an IP address and port) from the process environment, then `.env.override`, then `.env`,
+  rewriting `0.0.0.0` to `127.0.0.1` and `::` to `::1`. Use `https://` for remote servers, or a
+  trusted loopback address / encrypted tunnel for plaintext HTTP.
+- `--ca-cert <path>` specifies a custom PEM CA certificate bundle for `https://` endpoints
+  (defaults to system native root certificates; rejected on plaintext `http://` endpoints).
+- `--session-file <path>` selects the token file, written with mode `0600` on Unix. Prefix a
+  filename starting with a dash with `./`. By default the CLI uses the first non-empty setting
+  in this order, with the paths shown below.
+  1. `SERIALMINT_ADMIN_SESSION`
+  2. `$XDG_RUNTIME_DIR/serialmint-admin.token`
+  3. `$HOME/.config/serialmint/admin.token`
 
 Examples:
 
@@ -193,7 +206,11 @@ serialmint admin --endpoint https://mint.example.com:443 --ca-cert /path/to/ca.p
 serialmint admin keysets rotate --input-fee 50 --expected-active-keyset-id 009a1f293253e41e
 ```
 
-Every rotation now requires `--input-fee`, including rotations that keep the current fee.
+`admin logs list` includes decoded request summaries by default. When a summary is unavailable,
+the CLI prints the body size in bytes. Treat the output as sensitive since it can include
+email addresses.
+
+Every keyset rotation requires `--input-fee`, including rotations that keep the current fee.
 Update scripts to pass the intended value explicitly. See the runbooks before rotating.
 
 ### Operator Recovery Commands (Admin gRPC)

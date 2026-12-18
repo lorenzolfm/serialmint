@@ -57,34 +57,45 @@ impl std::str::FromStr for AdminEndpoint {
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
         if raw.contains("://") {
+            if raw.contains('@') {
+                return Err("--endpoint: must not contain embedded credentials".to_owned());
+            }
             let uri: tonic::transport::Uri =
-                raw.parse().map_err(|_| "is not a valid URI".to_owned())?;
+                raw.parse().map_err(|_| format!("--endpoint {raw}: is not a valid URI"))?;
             let tls = match uri.scheme_str() {
                 Some("http") => false,
                 Some("https") => true,
-                _ => return Err("scheme must be http or https".to_owned()),
+                _ => return Err(format!("--endpoint {raw}: scheme must be http or https")),
             };
             let Some(authority) = uri.authority() else {
-                return Err("is missing a host".to_owned());
+                return Err(format!("--endpoint {raw}: is missing a host"));
             };
             if authority.host().is_empty() {
-                return Err("is missing a host".to_owned());
-            }
-            if authority.as_str().contains('@') {
-                return Err("must not contain embedded credentials".to_owned());
+                return Err(format!("--endpoint {raw}: is missing a host"));
             }
             if uri.path() != "/" {
-                return Err("must not contain a path".to_owned());
+                return Err(format!("--endpoint {raw}: must not contain a path"));
             }
             if uri.query().is_some() {
-                return Err("must not contain a query string".to_owned());
+                return Err(format!("--endpoint {raw}: must not contain a query string"));
             }
             return Ok(Self { uri, tls });
         }
-        let address = raw
-            .parse::<std::net::SocketAddr>()
-            .map_err(|error| format!("expected http:// or https:// URI or ip:port ({error})"))?;
-        Ok(Self::from_socket_addr(address))
+        if raw.contains('@') {
+            return Err("--endpoint: expected host:port without userinfo".to_owned());
+        }
+        let invalid = || format!("--endpoint {raw}: expected http:// or https:// URI or host:port");
+        let uri = format!("http://{raw}")
+            .parse::<tonic::transport::Uri>()
+            .map_err(|error| format!("{}: {error}", invalid()))?;
+        if raw.parse::<std::net::SocketAddr>().is_err() {
+            let (host, port) = raw.rsplit_once(':').ok_or_else(invalid)?;
+            rustls::pki_types::DnsName::try_from(host).map_err(|_| invalid())?;
+            if !port.bytes().all(|byte| byte.is_ascii_digit()) || uri.port_u16().is_none() {
+                return Err(invalid());
+            }
+        }
+        Ok(Self { uri, tls: false })
     }
 }
 
@@ -208,20 +219,18 @@ pub(crate) fn parse(words: &[String]) -> Option<Result<Parsed, String>> {
                     return Some(Err("--endpoint specified more than once".to_owned()));
                 }
                 let Some(value) = args.next() else {
-                    return Some(Err("--endpoint requires a URI or socket address".to_owned()));
+                    return Some(Err("--endpoint requires a URI or host:port address".to_owned()));
                 };
                 match value.parse::<AdminEndpoint>() {
                     Ok(parsed) => endpoint = Some(parsed),
-                    Err(error) => {
-                        return Some(Err(format!("--endpoint {value}: {error}")));
-                    },
+                    Err(error) => return Some(Err(error)),
                 }
             },
             "--session-file" => {
                 if session_file.is_some() {
                     return Some(Err("--session-file specified more than once".to_owned()));
                 }
-                let Some(value) = args.next() else {
+                let Some(value) = args.next().filter(|path| !path.starts_with('-')) else {
                     return Some(Err("--session-file requires a path".to_owned()));
                 };
                 if value.is_empty() {
@@ -233,7 +242,7 @@ pub(crate) fn parse(words: &[String]) -> Option<Result<Parsed, String>> {
                 if ca_cert.is_some() {
                     return Some(Err("--ca-cert specified more than once".to_owned()));
                 }
-                let Some(value) = args.next() else {
+                let Some(value) = args.next().filter(|path| !path.starts_with('-')) else {
                     return Some(Err("--ca-cert requires a path".to_owned()));
                 };
                 if value.is_empty() {
@@ -3649,6 +3658,137 @@ mod tests {
         assert!(crate::admin_cli::parse(&words(&["messages", "revive"])).unwrap().is_err());
         assert!(crate::admin_cli::parse(&words(&["messages", "revive", "0"])).unwrap().is_err());
         assert!(crate::admin_cli::parse(&words(&["messages", "revive", "-1"])).unwrap().is_err());
+    }
+
+    #[test]
+    fn session_file_requires_a_path_before_another_flag() {
+        for flag in ["--session-file", "--endpoint", "--help", "-h", "--expires-at"] {
+            let args = words(&["sign-in", "admin@example.com", "--session-file", flag]);
+            let error = crate::admin_cli::parse(&args).unwrap().unwrap_err();
+            assert_eq!(error, "--session-file requires a path");
+        }
+        let parsed = parse_request(&["whoami", "--session-file", "./--help"]);
+        assert_eq!(parsed.session_file.unwrap(), std::path::Path::new("./--help"));
+        assert_eq!(parsed.action, crate::admin_cli::Action::WhoAmI);
+    }
+
+    #[test]
+    fn parses_trailing_global_flags_hostnames_and_help() {
+        let trailing = parse_request(&[
+            "logs",
+            "list",
+            "--after",
+            "42",
+            "--mutations-only",
+            "--endpoint",
+            "mint.internal:50052",
+            "--session-file",
+            "/tmp/tok",
+        ]);
+        assert_eq!(
+            trailing,
+            crate::admin_cli::Request {
+                endpoint: Some("mint.internal:50052".parse().unwrap()),
+                session_file: Some(std::path::PathBuf::from("/tmp/tok")),
+                ca_cert: None,
+                action: crate::admin_cli::Action::LogsList(Box::new(crate::admin_cli::LogsList {
+                    order: database::queries::admin_logs::Order::Asc {
+                        after: Some(database::types::AdminLogId::from_positive(42).unwrap()),
+                    },
+                    page_size: None,
+                    methods: Vec::new(),
+                    admin: None,
+                    codes: Vec::new(),
+                    since: None,
+                    until: None,
+                    mutations_only: true,
+                })),
+            }
+        );
+        let interleaved = parse_request(&[
+            "logs",
+            "--endpoint",
+            "[::1]:50052",
+            "list",
+            "--session-file",
+            "/tmp/tok",
+            "--mutations-only",
+            "--after",
+            "42",
+        ]);
+        assert_eq!(interleaved.endpoint, Some("[::1]:50052".parse().unwrap()));
+        assert_eq!(interleaved.session_file, Some(std::path::PathBuf::from("/tmp/tok")));
+        assert_eq!(interleaved.action, trailing.action);
+
+        assert!(
+            crate::admin_cli::parse(&words(&[
+                "whoami",
+                "--endpoint",
+                "localhost:50052",
+                "--endpoint",
+                "localhost:50053",
+            ]))
+            .unwrap()
+            .is_err()
+        );
+        assert!(crate::admin_cli::parse(&words(&["whoami", "--endpoint"])).unwrap().is_err());
+        assert!(crate::admin_cli::parse(&words(&["whoami", "--session-file"])).unwrap().is_err());
+
+        for valid in [
+            "127.0.0.1:50052",
+            "localhost:50052",
+            "mint.internal:50052",
+            "admin-0.serialmint.svc.cluster.local:50052",
+            "mint.example.org.:65535",
+            "[::1]:50052",
+            "[2001:db8::1]:443",
+        ] {
+            let parsed = parse_request(&["whoami", "--endpoint", valid]);
+            assert_eq!(parsed.endpoint.unwrap().to_string(), format!("http://{valid}/"));
+        }
+        for invalid in [
+            "",
+            "localhost",
+            "localhost:",
+            ":50052",
+            "localhost:99999",
+            "localhost:+50052",
+            "mint..internal:50052",
+            "127.1:50052",
+            "[localhost]:50052",
+            "[::1].example.org:50052",
+            "[::1]extra:50052",
+            "127.0.0.1:1[::1]:50052",
+            "localhost:50052/",
+            "localhost:50052/path",
+            "localhost:50052?q=1",
+            "localhost:50052#frag",
+            "user@localhost:50052",
+            "user:pass@localhost:50052",
+            "::1:50052",
+            "local host:50052",
+            "localhost:50052\n",
+        ] {
+            assert!(
+                crate::admin_cli::parse(&words(&["whoami", "--endpoint", invalid]))
+                    .unwrap()
+                    .is_err(),
+                "should reject endpoint {invalid:?}"
+            );
+        }
+
+        for flag in ["-h", "--help"] {
+            assert_eq!(
+                crate::admin_cli::parse(&words(&["permissions", "grant", flag])),
+                Some(Ok(crate::admin_cli::Parsed::Help(
+                    crate::commands::HelpTopic::AdminPermissionsGrant
+                )))
+            );
+            assert_eq!(
+                crate::admin_cli::parse(&words(&[flag])),
+                Some(Ok(crate::admin_cli::Parsed::Help(crate::commands::HelpTopic::Admin)))
+            );
+        }
     }
 
     #[test]

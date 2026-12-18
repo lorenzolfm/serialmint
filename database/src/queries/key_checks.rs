@@ -24,6 +24,15 @@ pub async fn find(
         .await
 }
 
+pub async fn find_blind_index(
+    connection: &mut crate::ReadConnection<'_>,
+) -> Result<Option<crate::types::BlindIndex>, crate::Error> {
+    crate::schema::key_checks::table
+        .select(crate::schema::key_checks::blind_index)
+        .load_at_most_one(connection)
+        .await
+}
+
 pub async fn create(
     connection: &mut crate::WriteConnection<'_>,
     sensitive: &seal::Ciphertext<seal::Sensitive>,

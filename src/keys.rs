@@ -93,6 +93,31 @@ pub(crate) async fn check(
     checked.instrument(tracing::info_span!("key check")).await
 }
 
+pub(crate) async fn check_blind_index(
+    database: &database_runtime::Database,
+    indexes: &blind_index::Indexes,
+) -> Result<(), KeyCheckError> {
+    let checked = async {
+        let recorded = database::within(
+            database::Budget::of(1),
+            database.read(async move |connection| {
+                database::queries::key_checks::find_blind_index(connection).await
+            }),
+        )
+        .await
+        .map_err(KeyCheckError::Database)?;
+        let Some(recorded) = recorded else {
+            return Ok(());
+        };
+        let tag = blind_index::KeyCheckBlindIndex::generate(indexes);
+        if recorded != database::types::BlindIndex::from(&tag) {
+            return Err(KeyCheckError::OtherBlindIndexKey);
+        }
+        Ok(())
+    };
+    checked.instrument(tracing::info_span!("blind index key check")).await
+}
+
 pub(crate) async fn inspect(
     database: &database_runtime::Database,
     cipher: &impl seal::Open,
@@ -285,6 +310,33 @@ mod tests {
             .unwrap();
         let deleted = client.batch_execute("DELETE FROM key_checks").await.unwrap_err();
         assert_eq!(deleted.code(), Some(&tokio_postgres::error::SqlState::CHECK_VIOLATION));
+    }
+
+    #[tokio::test]
+    async fn check_blind_index_allows_uninitialized_db_and_rejects_mismatched_key() {
+        let (test_database, database) = setup().await;
+        let indexes = blind_index::testing::indexes();
+
+        crate::keys::check_blind_index(&database, &indexes).await.unwrap();
+
+        let (client, connection) =
+            tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(connection);
+        let rows: i64 =
+            client.query_one("SELECT count(*) FROM key_checks", &[]).await.unwrap().get(0);
+        assert_eq!(rows, 0);
+
+        crate::keys::check(&database, &seal::testing::cipher(), &indexes).await.unwrap();
+        crate::keys::check_blind_index(&database, &indexes).await.unwrap();
+
+        let theirs = blind_index::Indexes::new(&format!("{}==", "A".repeat(86)).parse().unwrap());
+        let error = crate::keys::check_blind_index(&database, &theirs).await.unwrap_err();
+        assert!(matches!(error, crate::keys::KeyCheckError::OtherBlindIndexKey), "{error:?}");
+        assert_eq!(
+            error.to_string(),
+            "BLIND_INDEX_KEY: not the key that the database's tags are under, as it makes another \
+             tag of the key check than the first boot did",
+        );
     }
 
     #[tokio::test]
