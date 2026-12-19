@@ -462,11 +462,13 @@
     let size = 480;
     let time = 0.8;
     let scrollRatio = 0;
+    let latestScrollRatio = 0;
     let pointerX = 0;
     let pointerY = 0;
     let rafId = 0;
     let visible = true;
     let userPaused = false;
+    let reducedMotion = reducedMotionQuery.matches;
 
     function resize() {
       const rect = canvas.getBoundingClientRect();
@@ -554,7 +556,7 @@
       ctx.stroke();
 
       const irisClosure = clamp(
-        reducedMotionQuery.matches
+        reducedMotion
           ? 0.22
           : 0.14 + Math.sin(time * 0.55) * 0.06 + scrollRatio * 0.84,
         0,
@@ -628,8 +630,8 @@
       if (!(motionToggle instanceof HTMLButtonElement)) {
         return;
       }
-      motionToggle.hidden = reducedMotionQuery.matches;
-      motionToggle.setAttribute("aria-pressed", userPaused ? "true" : "false");
+      motionToggle.hidden = reducedMotion;
+      motionToggle.classList.toggle("is-paused", userPaused);
       motionToggle.textContent = userPaused ? "Play" : "Pause";
       motionToggle.setAttribute(
         "aria-label",
@@ -639,7 +641,7 @@
 
     function tick() {
       rafId = 0;
-      if (!visible || userPaused || reducedMotionQuery.matches) {
+      if (!visible || userPaused || reducedMotion) {
         return;
       }
       time += 0.012;
@@ -648,7 +650,7 @@
     }
 
     function start() {
-      if (reducedMotionQuery.matches || userPaused) {
+      if (reducedMotion || userPaused) {
         drawFrame();
         return;
       }
@@ -671,6 +673,7 @@
         if (userPaused) {
           stop();
         } else {
+          scrollRatio = latestScrollRatio;
           start();
         }
       });
@@ -697,7 +700,7 @@
     const heroEl = document.getElementById("hero");
     if (heroEl instanceof HTMLElement) {
       heroEl.addEventListener("pointermove", (ev) => {
-        if (reducedMotionQuery.matches || userPaused) {
+        if (reducedMotion || userPaused) {
           return;
         }
         const rect = heroEl.getBoundingClientRect();
@@ -713,6 +716,7 @@
 
     if (typeof reducedMotionQuery.addEventListener === "function") {
       reducedMotionQuery.addEventListener("change", () => {
+        reducedMotion = reducedMotionQuery.matches;
         syncMotionToggle();
         stop();
         start();
@@ -722,7 +726,10 @@
     return {
       redraw: drawFrame,
       setScrollRatio: (ratio) => {
-        scrollRatio = clamp(ratio, 0, 1);
+        latestScrollRatio = clamp(ratio, 0, 1);
+        if (!userPaused) {
+          scrollRatio = latestScrollRatio;
+        }
       },
     };
   }

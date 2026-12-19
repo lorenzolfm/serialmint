@@ -605,7 +605,7 @@ pre code {
   border-color: var(--ink-3);
 }
 
-.hero-motion-toggle[aria-pressed="true"] {
+.hero-motion-toggle.is-paused {
   border-color: var(--brass);
   background: var(--brass-soft);
   color: var(--brass-bright);
