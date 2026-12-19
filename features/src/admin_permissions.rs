@@ -1245,6 +1245,23 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn list_admins_accepts_its_grant_alone_until_the_session_times_out() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let cipher = seal::testing::cipher();
+        let first = first(&setup).await;
+        let reader = other(&setup, READER).await;
+        let granted = grant(&setup, &first, reader.public_id, "ListAdmins", NEVER).await;
+        assert_eq!(granted, crate::admin_permissions::GrantOutcome::Granted);
+
+        let listed = crate::admins::list(&setup.database, &cipher, &reader.token, None, false);
+        assert!(matches!(listed.await.unwrap(), crate::admins::ListOutcome::Listed(_)));
+
+        setup.pass(std::time::Duration::from_mins(30));
+        let expired = crate::admins::list(&setup.database, &cipher, &reader.token, None, false);
+        assert_eq!(expired.await.unwrap(), crate::admins::ListOutcome::NoSession);
+    }
+
+    #[tokio::test]
     async fn revival_rechecks_its_own_grant_after_the_log_opens() {
         let setup = crate::admin_sessions::tests::setup().await;
         let first = first(&setup).await;
