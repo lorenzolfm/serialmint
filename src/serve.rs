@@ -5,6 +5,9 @@ mod limit;
 
 const CLIENT_CONNECTIONS_MAX: usize = 512;
 
+const CLIENT_CONNECTIONS_PER_IP_MAX: std::num::NonZeroUsize =
+    std::num::NonZeroUsize::new(64).unwrap();
+
 const CLIENT_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(10);
 
 const HTTP2_KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
@@ -16,12 +19,15 @@ const TCP_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(60);
 const PUBLIC_STREAMS_PER_CONNECTION_MAX: std::num::NonZeroU32 =
     std::num::NonZeroU32::new(128).unwrap();
 
+const _: () = assert!(CLIENT_CONNECTIONS_PER_IP_MAX.get() < CLIENT_CONNECTIONS_MAX);
 const _: () = assert!(CLIENT_WAIT_MAX.as_nanos() < crate::shutdown::WAIT_MIN.as_nanos());
 
 #[derive(Clone, Copy)]
 struct GrpcLimits {
     connections_max: std::num::NonZeroUsize,
+    connections_per_ip_max: std::num::NonZeroUsize,
     handshake_timeout: std::time::Duration,
+    idle_timeout: std::time::Duration,
     http2_keepalive_interval: std::time::Duration,
     http2_keepalive_timeout: std::time::Duration,
     tcp_keepalive: std::time::Duration,
@@ -31,20 +37,26 @@ struct GrpcLimits {
 impl GrpcLimits {
     const fn new(
         connections_max: std::num::NonZeroUsize,
+        connections_per_ip_max: std::num::NonZeroUsize,
         handshake_timeout: std::time::Duration,
+        idle_timeout: std::time::Duration,
         http2_keepalive_interval: std::time::Duration,
         http2_keepalive_timeout: std::time::Duration,
         tcp_keepalive: std::time::Duration,
         streams_per_connection_max: std::num::NonZeroU32,
     ) -> Self {
         assert!(connections_max.get() <= tokio::sync::Semaphore::MAX_PERMITS);
+        assert!(connections_per_ip_max.get() <= connections_max.get());
         assert!(!handshake_timeout.is_zero());
+        assert!(!idle_timeout.is_zero());
         assert!(!http2_keepalive_interval.is_zero());
         assert!(!http2_keepalive_timeout.is_zero());
         assert!(!tcp_keepalive.is_zero());
         Self {
             connections_max,
+            connections_per_ip_max,
             handshake_timeout,
+            idle_timeout,
             http2_keepalive_interval,
             http2_keepalive_timeout,
             tcp_keepalive,
@@ -54,6 +66,8 @@ impl GrpcLimits {
 
     const PUBLIC: Self = Self::new(
         std::num::NonZeroUsize::new(CLIENT_CONNECTIONS_MAX).unwrap(),
+        CLIENT_CONNECTIONS_PER_IP_MAX,
+        CLIENT_WAIT_MAX,
         CLIENT_WAIT_MAX,
         HTTP2_KEEPALIVE_INTERVAL,
         HTTP2_KEEPALIVE_TIMEOUT,
@@ -63,6 +77,8 @@ impl GrpcLimits {
 
     const ADMIN: Self = Self::new(
         std::num::NonZeroUsize::new(CLIENT_CONNECTIONS_MAX).unwrap(),
+        CLIENT_CONNECTIONS_PER_IP_MAX,
+        CLIENT_WAIT_MAX,
         CLIENT_WAIT_MAX,
         HTTP2_KEEPALIVE_INTERVAL,
         HTTP2_KEEPALIVE_TIMEOUT,
@@ -177,7 +193,9 @@ async fn serve_routes(
     let incoming = crate::serve::grpc_limit::LimitedIncoming::new(
         listener,
         limits.connections_max,
+        limits.connections_per_ip_max,
         limits.handshake_timeout,
+        limits.idle_timeout,
         limits.tcp_keepalive,
     );
 
@@ -185,6 +203,7 @@ async fn serve_routes(
         .http2_keepalive_interval(Some(limits.http2_keepalive_interval))
         .http2_keepalive_timeout(Some(limits.http2_keepalive_timeout))
         .max_concurrent_streams(Some(limits.streams_per_connection_max.get()))
+        .layer(crate::serve::grpc_limit::TrackInService)
         .layer(telemetry::Requests::grpc(&telemetry::meter(), methods(&reflected)))
         .layer(AttachPeerAddress)
         .add_routes(routes)
@@ -228,8 +247,8 @@ where
     fn call(&mut self, mut request: axum::http::Request<B>) -> Self::Future {
         if let Some(peer) = request
             .extensions()
-            .get::<tonic::transport::server::TcpConnectInfo>()
-            .and_then(tonic::transport::server::TcpConnectInfo::remote_addr)
+            .get::<crate::serve::grpc_limit::GrpcConnectInfo>()
+            .and_then(crate::serve::grpc_limit::GrpcConnectInfo::remote_addr)
         {
             request.extensions_mut().insert(handlers::grpc::admin::PeerAddress(peer.ip()));
         }

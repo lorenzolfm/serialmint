@@ -2341,6 +2341,7 @@ dependencies = [
  "futures-util",
  "gethostname",
  "handlers",
+ "http-body",
  "lightning-invoice",
  "opentelemetry",
  "opentelemetry-proto",
