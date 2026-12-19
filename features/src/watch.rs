@@ -130,6 +130,11 @@ fn changed_payload<W: Watch>(key: &W::Key) -> String {
 
 pub const STREAMS_PER_HUB_MAX: std::num::NonZeroUsize = std::num::NonZeroUsize::new(1024).unwrap();
 
+pub const SUBSCRIBER_STREAMS_PER_HUB_MAX: std::num::NonZeroUsize =
+    std::num::NonZeroUsize::new(512).unwrap();
+
+const _: () = assert!(SUBSCRIBER_STREAMS_PER_HUB_MAX.get() < STREAMS_PER_HUB_MAX.get());
+
 pub const IDLE_MAX: std::time::Duration = std::time::Duration::from_mins(10);
 
 pub const READ_KEYS_MAX: usize = 100;
@@ -197,6 +202,7 @@ impl<K> KeyBatch<K> {
 struct Bounds {
     stop: stop::Stop,
     streams: std::sync::Arc<tokio::sync::Semaphore>,
+    subscriber_streams: std::sync::Arc<tokio::sync::Semaphore>,
     streams_max: std::num::NonZeroUsize,
     idle_max: std::time::Duration,
 }
@@ -212,6 +218,7 @@ pub struct Builder {
     hubs: Vec<std::sync::Arc<dyn Fanout>>,
     stop: stop::Stop,
     streams_per_hub_max: std::num::NonZeroUsize,
+    subscriber_streams_per_hub_max: std::num::NonZeroUsize,
     idle_max: std::time::Duration,
     guard: stop::Guard,
 }
@@ -223,7 +230,7 @@ impl Builder {
     )]
     #[must_use]
     pub fn new() -> Self {
-        Self::bounded(STREAMS_PER_HUB_MAX, IDLE_MAX)
+        Self::partitioned(STREAMS_PER_HUB_MAX, SUBSCRIBER_STREAMS_PER_HUB_MAX, IDLE_MAX)
     }
 
     #[must_use]
@@ -231,9 +238,29 @@ impl Builder {
         streams_per_hub_max: std::num::NonZeroUsize,
         idle_max: std::time::Duration,
     ) -> Self {
+        Self::partitioned(streams_per_hub_max, streams_per_hub_max, idle_max)
+    }
+
+    #[must_use]
+    pub fn partitioned(
+        streams_per_hub_max: std::num::NonZeroUsize,
+        subscriber_streams_per_hub_max: std::num::NonZeroUsize,
+        idle_max: std::time::Duration,
+    ) -> Self {
         assert!(!idle_max.is_zero(), "a watch idle for no time would end at once");
+        assert!(
+            subscriber_streams_per_hub_max.get() <= streams_per_hub_max.get(),
+            "subscriber stream cap must not exceed hub stream cap"
+        );
         let (stop, guard) = stop::new();
-        Self { hubs: Vec::new(), stop, streams_per_hub_max, idle_max, guard }
+        Self {
+            hubs: Vec::new(),
+            stop,
+            streams_per_hub_max,
+            subscriber_streams_per_hub_max,
+            idle_max,
+            guard,
+        }
     }
 
     pub fn hub<W: Watch>(&mut self) -> Hub<W> {
@@ -242,8 +269,17 @@ impl Builder {
         let held = std::sync::Mutex::new(crate::watch::held::Held::new());
         let streams =
             std::sync::Arc::new(tokio::sync::Semaphore::new(self.streams_per_hub_max.get()));
+        let subscriber_streams = std::sync::Arc::new(tokio::sync::Semaphore::new(
+            self.subscriber_streams_per_hub_max.get(),
+        ));
         let (stop, idle_max) = (self.stop.clone(), self.idle_max);
-        let bounds = Bounds { stop, streams, streams_max: self.streams_per_hub_max, idle_max };
+        let bounds = Bounds {
+            stop,
+            streams,
+            subscriber_streams,
+            streams_max: self.streams_per_hub_max,
+            idle_max,
+        };
         let hub = std::sync::Arc::new(HubState::<W> { held, bounds });
         let fanout: std::sync::Arc<dyn Fanout> = hub.clone();
         self.hubs.push(fanout);
@@ -329,13 +365,15 @@ pub enum OpenedMany<W: Watch> {
 #[must_use]
 pub struct Permit<W: Watch> {
     hub: Hub<W>,
-    permit: tokio::sync::OwnedSemaphorePermit,
+    stream: tokio::sync::OwnedSemaphorePermit,
+    subscriber: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 #[must_use]
 pub struct Permits<W: Watch> {
     hub: Hub<W>,
-    permits: tokio::sync::OwnedSemaphorePermit,
+    streams: tokio::sync::OwnedSemaphorePermit,
+    subscribers: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 impl<W: Watch> Permit<W> {
@@ -344,11 +382,11 @@ impl<W: Watch> Permit<W> {
         database: &database::Pool,
         key: W::Key,
     ) -> Result<Opened<W>, database::Error> {
-        let Self { hub, permit } = self;
+        let Self { hub, stream, subscriber } = self;
         if hub.0.bounds.stop.is_closed() {
             return Ok(Opened::Refused(Refused::Stopping));
         }
-        let mut subscription = hub.subscribe(key.clone(), permit);
+        let mut subscription = hub.subscribe(key.clone(), stream, subscriber);
         let read_key = key.clone();
         let read = database.read(async move |connection| {
             W::read(connection, std::slice::from_ref(&read_key)).await
@@ -381,7 +419,7 @@ impl<W: Watch> Permits<W> {
         database: &database::Pool,
         keys: KeyBatch<W::Key>,
     ) -> Result<OpenedMany<W>, database::Error> {
-        let Self { hub, mut permits } = self;
+        let Self { hub, streams: mut permits, subscribers: mut subscriber_permits } = self;
         let asked = keys.len().get();
         let keys = keys.into_vec();
         assert_eq!(asked, keys.len());
@@ -391,6 +429,14 @@ impl<W: Watch> Permits<W> {
             "{asked} keys for {} permits",
             permits.num_permits()
         );
+        if let Some(subscriber_permits) = &subscriber_permits {
+            assert_eq!(
+                asked,
+                subscriber_permits.num_permits(),
+                "{asked} keys for {} subscriber permits",
+                subscriber_permits.num_permits()
+            );
+        }
         if hub.0.bounds.stop.is_closed() {
             return Ok(OpenedMany::Refused(Refused::Stopping));
         }
@@ -401,17 +447,27 @@ impl<W: Watch> Permits<W> {
                 let permit = permits
                     .split(1)
                     .unwrap_or_else(|| unreachable!("acquired asked permits from semaphore"));
+                let subscriber_permit = subscriber_permits.as_mut().map(|permits| {
+                    permits.split(1).unwrap_or_else(|| {
+                        unreachable!("acquired asked subscriber permits from semaphore")
+                    })
+                });
                 let receiver = held.subscribe(key.clone(), hub.0.bounds.streams_max);
                 subscriptions.push(Subscription {
                     hub: std::sync::Arc::clone(&hub.0),
                     key: key.clone(),
                     receiver: Some(receiver),
                     _permit: permit,
+                    _subscriber_permit: subscriber_permit,
                 });
             }
         }
         assert_eq!(permits.num_permits(), 0);
         drop(permits);
+        if let Some(subscriber_permits) = subscriber_permits {
+            assert_eq!(subscriber_permits.num_permits(), 0);
+            drop(subscriber_permits);
+        }
         let read_keys = keys.clone();
         let mut values =
             database.read(async move |connection| W::read(connection, &read_keys).await).await?;
@@ -466,10 +522,26 @@ impl<W: Watch> Hub<W> {
         if bounds.stop.is_closed() {
             return Err(Refused::Stopping);
         }
-        let Ok(permit) = std::sync::Arc::clone(&bounds.streams).try_acquire_owned() else {
+        let Ok(stream) = std::sync::Arc::clone(&bounds.streams).try_acquire_owned() else {
             return Err(Refused::Full);
         };
-        Ok(Permit { hub: self.clone(), permit })
+        Ok(Permit { hub: self.clone(), stream, subscriber: None })
+    }
+
+    pub fn reserve_subscriber(&self) -> Result<Permit<W>, Refused> {
+        let bounds = &self.0.bounds;
+        if bounds.stop.is_closed() {
+            return Err(Refused::Stopping);
+        }
+        let Ok(subscriber) = std::sync::Arc::clone(&bounds.subscriber_streams).try_acquire_owned()
+        else {
+            return Err(Refused::Full);
+        };
+        let Ok(stream) = std::sync::Arc::clone(&bounds.streams).try_acquire_owned() else {
+            drop(subscriber);
+            return Err(Refused::Full);
+        };
+        Ok(Permit { hub: self.clone(), stream, subscriber: Some(subscriber) })
     }
 
     pub fn reserve_many(&self, count: std::num::NonZeroUsize) -> Result<Permits<W>, Refused> {
@@ -481,12 +553,39 @@ impl<W: Watch> Hub<W> {
         }
         let count_u32 = u32::try_from(count_usize)
             .unwrap_or_else(|_| unreachable!("READ_KEYS_MAX fits in u32"));
-        let Ok(permits) = std::sync::Arc::clone(&bounds.streams).try_acquire_many_owned(count_u32)
+        let Ok(streams) = std::sync::Arc::clone(&bounds.streams).try_acquire_many_owned(count_u32)
         else {
             return Err(Refused::Full);
         };
-        assert_eq!(permits.num_permits(), count_usize);
-        Ok(Permits { hub: self.clone(), permits })
+        assert_eq!(streams.num_permits(), count_usize);
+        Ok(Permits { hub: self.clone(), streams, subscribers: None })
+    }
+
+    pub fn reserve_many_subscriber(
+        &self,
+        count: std::num::NonZeroUsize,
+    ) -> Result<Permits<W>, Refused> {
+        let count_usize = count.get();
+        assert!(count_usize <= READ_KEYS_MAX, "{count_usize} keys");
+        let bounds = &self.0.bounds;
+        if bounds.stop.is_closed() {
+            return Err(Refused::Stopping);
+        }
+        let count_u32 = u32::try_from(count_usize)
+            .unwrap_or_else(|_| unreachable!("READ_KEYS_MAX fits in u32"));
+        let Ok(subscribers) =
+            std::sync::Arc::clone(&bounds.subscriber_streams).try_acquire_many_owned(count_u32)
+        else {
+            return Err(Refused::Full);
+        };
+        let Ok(streams) = std::sync::Arc::clone(&bounds.streams).try_acquire_many_owned(count_u32)
+        else {
+            drop(subscribers);
+            return Err(Refused::Full);
+        };
+        assert_eq!(streams.num_permits(), count_usize);
+        assert_eq!(subscribers.num_permits(), count_usize);
+        Ok(Permits { hub: self.clone(), streams, subscribers: Some(subscribers) })
     }
 
     pub async fn open(
@@ -511,13 +610,30 @@ impl<W: Watch> Hub<W> {
         }
     }
 
-    fn subscribe(&self, key: W::Key, permit: tokio::sync::OwnedSemaphorePermit) -> Subscription<W> {
+    pub async fn open_many_subscriber(
+        &self,
+        database: &database::Pool,
+        keys: KeyBatch<W::Key>,
+    ) -> Result<OpenedMany<W>, database::Error> {
+        match self.reserve_many_subscriber(keys.len()) {
+            Ok(permits) => permits.open_many(database, keys).await,
+            Err(refused) => Ok(OpenedMany::Refused(refused)),
+        }
+    }
+
+    fn subscribe(
+        &self,
+        key: W::Key,
+        permit: tokio::sync::OwnedSemaphorePermit,
+        subscriber_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> Subscription<W> {
         let receiver = self.0.lock().subscribe(key.clone(), self.0.bounds.streams_max);
         Subscription {
             hub: std::sync::Arc::clone(&self.0),
             key,
             receiver: Some(receiver),
             _permit: permit,
+            _subscriber_permit: subscriber_permit,
         }
     }
 }
@@ -639,6 +755,7 @@ struct Subscription<W: Watch> {
     key: W::Key,
     receiver: Option<tokio::sync::watch::Receiver<Slot<W::Value>>>,
     _permit: tokio::sync::OwnedSemaphorePermit,
+    _subscriber_permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 impl<W: Watch> Subscription<W> {
@@ -966,7 +1083,7 @@ mod tests {
         let hub = builder.hub::<Counted>();
         let watches = builder.build();
         let permit = || std::sync::Arc::clone(&hub.0.bounds.streams).try_acquire_owned().unwrap();
-        let (one, two) = (hub.subscribe(1, permit()), hub.subscribe(2, permit()));
+        let (one, two) = (hub.subscribe(1, permit(), None), hub.subscribe(2, permit(), None));
         for payload in ["counter 2", "counter 1", "counter 2"] {
             watches.heard(payload);
         }
@@ -1079,8 +1196,50 @@ mod tests {
     #[test]
     fn the_bounds_are_a_thousand_and_twenty_four_watches_a_hub_ten_minutes_and_a_hundred_keys() {
         assert_eq!(crate::watch::STREAMS_PER_HUB_MAX.get(), 1024);
+        assert_eq!(crate::watch::SUBSCRIBER_STREAMS_PER_HUB_MAX.get(), 512);
         assert_eq!(crate::watch::IDLE_MAX, std::time::Duration::from_mins(10));
         assert_eq!(crate::watch::READ_KEYS_MAX, 100);
+    }
+
+    #[test]
+    fn subscriber_permits_cannot_exhaust_reserved_rest_headroom() {
+        let four = std::num::NonZeroUsize::new(4).unwrap();
+        let two = std::num::NonZeroUsize::new(2).unwrap();
+        let one = std::num::NonZeroUsize::new(1).unwrap();
+        let mut builder = crate::watch::Builder::partitioned(four, two, crate::watch::IDLE_MAX);
+        let hub = builder.hub::<Counted>();
+        let watches = builder.build();
+
+        let sub_a = hub.reserve_subscriber().unwrap();
+        let sub_b = hub.reserve_subscriber().unwrap();
+        assert!(matches!(hub.reserve_subscriber(), Err(crate::watch::Refused::Full)));
+        assert!(matches!(hub.reserve_many_subscriber(one), Err(crate::watch::Refused::Full)));
+
+        let rest_a = hub.reserve().unwrap();
+        let rest_b = hub.reserve().unwrap();
+        assert!(matches!(hub.reserve(), Err(crate::watch::Refused::Full)));
+
+        drop(sub_a);
+        let rest_fill = hub.reserve().unwrap();
+        assert!(matches!(hub.reserve_subscriber(), Err(crate::watch::Refused::Full)));
+        drop(rest_fill);
+        let sub_c = hub.reserve_subscriber().unwrap();
+        assert!(matches!(hub.reserve_subscriber(), Err(crate::watch::Refused::Full)));
+
+        drop(sub_b);
+        drop(sub_c);
+        drop(rest_a);
+        drop(rest_b);
+
+        let batch = hub.reserve_many_subscriber(two).unwrap();
+        assert!(matches!(hub.reserve_many_subscriber(one), Err(crate::watch::Refused::Full)));
+        let rest_c = hub.reserve().unwrap();
+        let rest_d = hub.reserve().unwrap();
+        assert!(matches!(hub.reserve(), Err(crate::watch::Refused::Full)));
+        drop(batch);
+        drop(rest_c);
+        drop(rest_d);
+        drop(watches);
     }
 
     #[test]

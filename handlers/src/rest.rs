@@ -10,6 +10,8 @@ mod mint;
 mod swap;
 mod ws;
 
+pub const WS_CONNECTIONS_MAX: std::num::NonZeroUsize = ws::CONNECTIONS_MAX;
+
 pub(crate) const BODY_MAX: std::num::NonZeroUsize = std::num::NonZeroUsize::new(64 * 1024).unwrap();
 
 const PROOF_BATCH_BODY_MAX: std::num::NonZeroUsize =

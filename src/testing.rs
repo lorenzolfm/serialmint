@@ -127,7 +127,16 @@ impl Served {
         let (sessions, _close_sessions) =
             database_runtime::Sessions::new(test_database.database_url());
         let cipher = std::sync::Arc::new(seal::testing::cipher());
-        let mut watches = serialmint::watch::Builder::bounded(streams_per_hub_max, IDLE_MAX);
+        let subscriber_streams_max = std::num::NonZeroUsize::new(
+            (streams_per_hub_max.get() / 2)
+                .clamp(1, serialmint::watch::SUBSCRIBER_STREAMS_PER_HUB_MAX.get()),
+        )
+        .unwrap();
+        let mut watches = serialmint::watch::Builder::partitioned(
+            streams_per_hub_max,
+            subscriber_streams_max,
+            IDLE_MAX,
+        );
         let mint_quote_watch = watches.hub();
         let melt_quote_watch = watches.hub();
         let proof_state_watch = watches.hub();

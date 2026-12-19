@@ -5,6 +5,8 @@ mod limit;
 
 const CLIENT_CONNECTIONS_MAX: usize = 512;
 
+const _: () = assert!(handlers::rest::WS_CONNECTIONS_MAX.get() < CLIENT_CONNECTIONS_MAX);
+
 const CLIENT_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(10);
 
 const HTTP2_KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
