@@ -579,6 +579,81 @@ in
       superhtml check "''${found[@]}"
     }
 
+    quickstart() {
+      gawk '
+        BEGIN { guard = "(umask 077 && set -C && cat > .env.override <<EOF" }
+        {
+          line = $0
+          if (FILENAME ~ /\.html$/) {
+            gsub(/<[^>]*>/, "", line)
+            gsub(/&lt;/, "<", line)
+            gsub(/&gt;/, ">", line)
+            gsub(/&amp;/, "\\&", line)
+          }
+        }
+        index(line, guard) {
+          guarded[FILENAME] = 1
+          next
+        }
+        line ~ /process environment +> +\.env\.override/ { next }
+        line ~ /(^|[^>])>\|?[[:space:]]*(\.\/)?\.env\.override/ ||
+        line ~ /(^|[^[:alnum:]_])(tee|install)[[:space:]].*\.env\.override/ {
+          printf "%s:%d: writes .env.override without the guard\n",
+            FILENAME, FNR > "/dev/stderr"
+          status = 1
+        }
+        END {
+          for (i = 1; i < ARGC; i++) {
+            if (!(ARGV[i] in guarded)) {
+              printf "%s: no guarded .env.override snippet\n", ARGV[i] > "/dev/stderr"
+              status = 1
+            }
+          }
+          if (status) {
+            printf "create .env.override with: %s\n", guard > "/dev/stderr"
+          }
+          exit status
+        }
+      ' README.md site/index.html
+    }
+
+    runbooks() {
+      local found=() linked=() index file status=0
+      local -A held=() listed=()
+      index="$(gawk '
+        /^### Day-2 Runbooks$/ { inside = 1; next }
+        /^##?#? / { inside = 0 }
+        inside { print }
+      ' README.md)"
+      mapfile -t linked < <(gawk '
+        {
+          while (match($0, /\]\(docs\/runbooks\/[^)#]+/)) {
+            print substr($0, RSTART + 2, RLENGTH - 2)
+            $0 = substr($0, RSTART + RLENGTH)
+          }
+        }
+      ' <<< "$index")
+      wait "$!"
+      for file in "''${linked[@]}"; do
+        listed["$file"]=1
+      done
+      files found 'docs/runbooks/*.md'
+      for file in "''${found[@]}"; do
+        held["$file"]=1
+        if [ -z "''${listed["$file"]:-}" ]; then
+          echo "$file: README.md has no link to it under Day-2 Runbooks" >&2
+          status=1
+        fi
+      done
+      for file in "''${linked[@]}"; do
+        if [ -z "''${held["$file"]:-}" ]; then
+          echo "README.md: Day-2 Runbooks links to $file, which doesn't exist" >&2
+          status=1
+        fi
+      done
+      return "$status"
+    }
+
     rule nix nix_files
     rule proto proto
     rule breaking breaking
@@ -594,6 +669,8 @@ in
     rule dockerfiles dockerfiles
     rule site-biome site_biome
     rule site-html site_html
+    rule quickstart quickstart
+    rule runbooks runbooks
 
     if [ "''${#failed[@]}" -ne 0 ]; then
       echo "dev lint: these rules failed: ''${failed[*]}" >&2

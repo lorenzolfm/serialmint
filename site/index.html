@@ -1192,8 +1192,9 @@ nix run .#dev -- up</code></pre>
               tabindex="0"
               role="region"
               aria-labelledby="step-env-title"
-            ><code id="cmd-env">install -m 600 /dev/null .env.override
-cat &gt; .env.override &lt;&lt;EOF
+            ><code
+              id="cmd-env"
+            >(umask 077 &amp;&amp; set -C &amp;&amp; cat &gt; .env.override &lt;&lt;EOF
 DATABASE_URL=$(nix run .#dev -- database-url)
 CIPHER_KEY_SENSITIVE=$(openssl rand -base64 32)
 CIPHER_KEY_REGULAR=$(openssl rand -base64 32)
@@ -1204,7 +1205,8 @@ MINT_SEED=$(openssl rand -base64 64 | tr -d '\n')
 LND_ENDPOINT=https://127.0.0.1:10009
 LND_TLS_CERT=$(base64 &lt; /path/to/lnd/tls.cert | tr -d '\n')
 LND_MACAROON=$(xxd -p -c 0 /path/to/lnd/mint.macaroon)
-EOF</code></pre>
+EOF
+)</code></pre>
             <p class="bench-note">
               Precedence is <code>process environment &gt; .env.override &gt; .env</code>. Tracked
               <code>.env</code> placeholder keys are rejected in all three sources by default.
