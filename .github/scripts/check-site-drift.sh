@@ -27,6 +27,18 @@ fail() {
   failures=$((failures + 1))
 }
 
+in_list() {
+  local needle="$1"
+  shift
+  local item
+  for item in "$@"; do
+    if [ "$item" = "$needle" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 shopt -s nullglob
 runbooks=("${runbooks_dir}"/*.md)
 shopt -u nullglob
@@ -35,11 +47,29 @@ if [ "${#runbooks[@]}" -eq 0 ]; then
   fail "no runbook markdown files found under ${runbooks_dir}"
 fi
 
+link_prefix='href="https://github.com/lorenzolfm/serialmint/blob/main/docs/runbooks/'
+mapfile -t linked_runbooks < <(
+  awk -v prefix="$link_prefix" '{
+    rest = $0
+    while ((start = index(rest, prefix)) > 0) {
+      rest = substr(rest, start + length(prefix))
+      name = rest
+      sub(/[#"].*/, "", name)
+      print name
+    }
+  }' "$site_html"
+)
+
 for runbook in "${runbooks[@]}"; do
   name="$(basename "$runbook")"
-  ref="docs/runbooks/${name}"
-  if ! grep --quiet --fixed-strings "$ref" "$site_html"; then
-    fail "${site_html} does not reference ${ref}"
+  if ! in_list "$name" "${linked_runbooks[@]}"; then
+    fail "${site_html} does not link to docs/runbooks/${name}"
+  fi
+done
+
+for name in "${linked_runbooks[@]}"; do
+  if [ ! -f "${runbooks_dir}/${name}" ]; then
+    fail "${site_html} links to missing runbook docs/runbooks/${name}"
   fi
 done
 
@@ -98,24 +128,18 @@ if [ "${#proto_rpcs[@]}" -eq 0 ]; then
   fail "no rpc definitions parsed from ${admin_proto}"
 fi
 
-in_list() {
-  local needle="$1"
-  shift
-  local item
-  for item in "$@"; do
-    if [ "$item" = "$needle" ]; then
-      return 0
-    fi
-  done
-  return 1
-}
-
 for rpc in "${tracked_rpcs[@]}"; do
   if ! in_list "$rpc" "${proto_rpcs[@]}"; then
     fail "tracked RPC ${rpc} is missing from ${admin_proto}"
   fi
-  if ! grep --quiet --fixed-strings "$rpc" "$site_html"; then
+  if ! grep --quiet --fixed-strings --word-regexp "$rpc" "$site_html"; then
     fail "${site_html} does not mention tracked admin RPC ${rpc}"
+  fi
+done
+
+for rpc in "${untracked_auth_rpcs[@]}"; do
+  if ! in_list "$rpc" "${proto_rpcs[@]}"; then
+    fail "untracked RPC ${rpc} is missing from ${admin_proto}"
   fi
 done
 

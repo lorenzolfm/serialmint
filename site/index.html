@@ -1260,16 +1260,17 @@ EOF</code></pre>
               tabindex="0"
               role="region"
               aria-labelledby="step-verify-title"
-            ><code id="cmd-verify">serialmint doctor
+            ><code id="cmd-verify">nix run .#dev -- run doctor
 curl -s http://127.0.0.1:8080/v1/info | jq
 curl -s http://127.0.0.1:8080/v1/keys | jq
 nix run .#dev -- test
 nix build .#image</code></pre>
             <p class="bench-note">
-              <code>serialmint doctor</code> runs read-only pre-flight checks, including LND wallet
-              balance permissions, without starting listeners, applying migrations, or writing
-              keys. Also queries the live Cashu API, runs workspace <code>nextest</code> and
-              doctests on isolated Postgres without live LND, or builds the rootless
+              Run these in another terminal while the mint is up. The first command runs
+              <code>serialmint doctor</code>, whose read-only checks include LND wallet balance
+              permissions and never start listeners, apply migrations, or write keys. The rest
+              query the live Cashu API, run workspace <code>nextest</code> and doctests on
+              isolated Postgres without live LND, and build the rootless
               (<code>uid 65532</code>) OCI container image on <code>x86_64-linux</code> /
               <code>aarch64-linux</code>.
             </p>

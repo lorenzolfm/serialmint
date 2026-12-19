@@ -7,10 +7,7 @@ on:
     branches: [main]
     paths:
       - "site/**"
-      - "docs/runbooks/**"
-      - "proto/serialmint/admin/v1/admin.proto"
       - ".github/workflows/site.yml"
-      - ".github/scripts/check-site-drift.sh"
   workflow_dispatch:
 
 permissions: {}
