@@ -2373,6 +2373,7 @@
 
       return Object.freeze({
         ok: true,
+        secret,
         rScalar,
         hexY,
         hexB,
@@ -2597,6 +2598,22 @@
       return selected;
     }
 
+    function syncActiveSecret() {
+      const secret = readLabSecret();
+      if (secret !== activeSecret) {
+        activeSecret = secret;
+        prevBHex = "";
+        trailB.length = 0;
+        resetAuditLog();
+      }
+      return secret;
+    }
+
+    function labShowsSecret(secret) {
+      return (labState.status === LAB_STATES.VERIFIED || labState.status === LAB_STATES.MISMATCH)
+        && labState.result.secret === secret;
+    }
+
     function syncAuditButton() {
       if (!(btnAudit instanceof HTMLButtonElement)) {
         return;
@@ -2612,8 +2629,9 @@
       }
     }
 
-    function clearActiveAudit() {
+    function cancelActiveAudit() {
       if (activeAuditGeneration !== null) {
+        runGeneration += 1;
         activeAuditGeneration = null;
         syncAuditButton();
       }
@@ -2636,14 +2654,10 @@
 
     function runRecompute() {
       cancelPendingSliderFrame();
-      clearActiveAudit();
+      cancelActiveAudit();
       runGeneration += 1;
       const gen = runGeneration;
-      const secret = readLabSecret();
-      if (secret !== activeSecret) {
-        activeSecret = secret;
-        resetAuditLog();
-      }
+      const secret = syncActiveSecret();
       const sliderVal = String(rSlider.value || "317");
       computeTuple(secret, sliderVal).then((result) => {
         if (gen !== runGeneration) {
@@ -2668,13 +2682,6 @@
     }
 
     secretInput.addEventListener("input", () => {
-      const nextSecret = readLabSecret();
-      if (nextSecret !== activeSecret) {
-        activeSecret = nextSecret;
-        resetAuditLog();
-      }
-      prevBHex = "";
-      trailB.length = 0;
       runRecompute();
     });
     function scheduleSliderRecompute() {
@@ -2690,6 +2697,7 @@
     }
 
     rSlider.addEventListener("input", () => {
+      cancelActiveAudit();
       scheduleSliderRecompute();
     });
 
@@ -2699,10 +2707,6 @@
         const suffix = Math.floor(Math.random() * 900 + 100);
         secretInput.value = `${SAMPLE_SECRETS[secretIdx % SAMPLE_SECRETS.length]}-${suffix}`;
         secretIdx += 1;
-        activeSecret = readLabSecret();
-        resetAuditLog();
-        prevBHex = "";
-        trailB.length = 0;
         runRecompute();
       });
     }
@@ -2733,8 +2737,10 @@
         cancelPendingSliderFrame();
         runGeneration += 1;
         const gen = runGeneration;
-        const secret = readLabSecret();
-        activeSecret = secret;
+        const secret = syncActiveSecret();
+        if (!labShowsSecret(secret)) {
+          applyLabPending();
+        }
         const sliderSamples = sampleAuditSliderValues(AUDIT_RUNS_COUNT);
 
         activeAuditGeneration = gen;
