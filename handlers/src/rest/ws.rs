@@ -1560,6 +1560,8 @@ mod tests {
         let idle_frame = super::CloseReason::IdleTimeout.into_frame();
         assert_eq!(idle_frame.code, 1000);
         assert!(!idle_frame.reason.is_empty());
+        assert_eq!(super::SocketTimeouts::DEFAULT.idle_for(true), features::watch::IDLE_MAX);
+        assert_eq!(super::SocketTimeouts::DEFAULT.idle_for(false), super::UNSUBSCRIBED_IDLE_MAX);
         assert_eq!(
             parse_reply(&super::serialize_notification("sub-1", serde_json::json!({"k": 1}))),
             serde_json::json!({
@@ -1604,6 +1606,7 @@ mod tests {
     #[tokio::test]
     async fn active_subscriptions_track_counts_abort_on_remove_and_drop_and_bound_watchers() {
         let mut subscriptions = super::ActiveSubscriptions::new();
+        assert!(!subscriptions.has_active());
         assert!(!subscriptions.remove("missing"));
 
         let task_a = tokio::spawn(std::future::pending::<()>());
@@ -1612,6 +1615,7 @@ mod tests {
         let handle_b = task_b.abort_handle();
         let gen_a = subscriptions.allocate_generation();
         subscriptions.insert("sub-a".to_owned(), gen_a, vec![handle_a, handle_b]);
+        assert!(subscriptions.has_active());
         assert_eq!(subscriptions.watcher_count, 2);
         assert!(subscriptions.matches_generation("sub-a", gen_a));
         assert!(!subscriptions.matches_generation("sub-a", gen_a + 1));
@@ -3504,7 +3508,9 @@ mod tests {
 
         let task = tokio::spawn(std::future::pending::<()>());
         let generation = subscriptions.allocate_generation();
+        assert!(!subscriptions.has_active());
         subscriptions.insert("active-1".to_owned(), generation, vec![task.abort_handle()]);
+        assert!(subscriptions.has_active());
 
         let valid_unsub = super::process_text_message(
             &serde_json::json!({
@@ -3523,6 +3529,7 @@ mod tests {
         .await;
         assert_eq!(valid_unsub.idle_refresh, super::IdleRefresh::Refresh);
         assert_eq!(parse_reply(&valid_unsub.replies[0])["result"]["status"], "OK");
+        assert!(!subscriptions.has_active());
 
         for index in 0..super::SUBSCRIPTION_CHURN_BURST_MAX {
             let outcome = super::process_text_message(
