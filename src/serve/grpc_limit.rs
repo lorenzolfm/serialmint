@@ -35,6 +35,12 @@ impl Serving {
 
 pub(super) struct InService(Serving);
 
+impl InService {
+    fn enter_again(&self) -> Self {
+        self.0.enter()
+    }
+}
+
 impl Drop for InService {
     fn drop(&mut self) {
         let counts = &(self.0).0;
@@ -48,14 +54,14 @@ impl Drop for InService {
 }
 
 struct PeerConnections {
-    max_per_ip: std::num::NonZeroUsize,
+    connections_per_ip_max: std::num::NonZeroUsize,
     active: std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>,
 }
 
 impl PeerConnections {
-    fn new(max_per_ip: std::num::NonZeroUsize) -> std::sync::Arc<Self> {
+    fn new(connections_per_ip_max: std::num::NonZeroUsize) -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
-            max_per_ip,
+            connections_per_ip_max,
             active: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
@@ -64,7 +70,7 @@ impl PeerConnections {
         let ip = ip.to_canonical();
         let mut active = self.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let count = active.entry(ip).or_insert(0);
-        if *count >= self.max_per_ip.get() {
+        if *count >= self.connections_per_ip_max.get() {
             return None;
         }
         *count += 1;
@@ -108,27 +114,22 @@ pub(super) struct LimitedIncoming {
 }
 
 impl LimitedIncoming {
-    pub(super) fn new(
-        listener: tokio::net::TcpListener,
-        connections_max: std::num::NonZeroUsize,
-        connections_per_ip_max: std::num::NonZeroUsize,
-        handshake_timeout: std::time::Duration,
-        idle_timeout: std::time::Duration,
-        tcp_keepalive: std::time::Duration,
-    ) -> Self {
-        assert!(connections_max.get() <= tokio::sync::Semaphore::MAX_PERMITS);
-        assert!(connections_per_ip_max.get() <= connections_max.get());
-        assert!(!handshake_timeout.is_zero());
-        assert!(!idle_timeout.is_zero());
-        assert!(!tcp_keepalive.is_zero());
+    pub(super) fn new(listener: tokio::net::TcpListener, limits: crate::serve::GrpcLimits) -> Self {
         let inner = tonic::transport::server::TcpIncoming::from(listener)
             .with_nodelay(Some(true))
-            .with_keepalive(Some(tcp_keepalive));
+            .with_keepalive(Some(limits.tcp_keepalive));
         let permits = tokio_util::sync::PollSemaphore::new(std::sync::Arc::new(
-            tokio::sync::Semaphore::new(connections_max.get()),
+            tokio::sync::Semaphore::new(limits.connections_max.get()),
         ));
-        let peers = PeerConnections::new(connections_per_ip_max);
-        Self { inner, permits, pending_permit: None, peers, handshake_timeout, idle_timeout }
+        let peers = PeerConnections::new(limits.connections_per_ip_max);
+        Self {
+            inner,
+            permits,
+            pending_permit: None,
+            peers,
+            handshake_timeout: limits.handshake_timeout,
+            idle_timeout: limits.idle_timeout,
+        }
     }
 }
 
@@ -395,15 +396,19 @@ where
     }
 
     fn call(&mut self, request: axum::http::Request<RequestBody>) -> Self::Future {
-        let guard =
-            request.extensions().get::<GrpcConnectInfo>().map(|info| info.serving().enter());
-        TrackedFuture { inner: Box::pin(self.inner.call(request)), guard }
+        #[expect(clippy::expect_used, reason = "tonic gives each request its connection's info")]
+        let info = request
+            .extensions()
+            .get::<GrpcConnectInfo>()
+            .expect("tonic gives each request its connection's info");
+        let in_service = info.serving().enter();
+        TrackedFuture { inner: Box::pin(self.inner.call(request)), in_service }
     }
 }
 
 pub(super) struct TrackedFuture<F> {
     inner: std::pin::Pin<Box<F>>,
-    guard: Option<InService>,
+    in_service: InService,
 }
 
 impl<F, B, E> Future for TrackedFuture<F>
@@ -417,31 +422,20 @@ where
         context: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Self::Output> {
         let this = self.get_mut();
-        match std::task::ready!(this.inner.as_mut().poll(context)) {
-            Ok(response) => {
-                let guard = this.guard.take();
-                let mut guard = Some(guard);
-                let response = response.map(|inner| TrackedBody {
-                    inner: Box::pin(inner),
-                    guard: guard.take().flatten(),
-                });
-                std::task::Poll::Ready(Ok(response))
-            },
-            Err(error) => {
-                drop(this.guard.take());
-                std::task::Poll::Ready(Err(error))
-            },
-        }
+        let response = std::task::ready!(this.inner.as_mut().poll(context))?;
+        let in_service = this.in_service.enter_again();
+        let response = response.map(|inner| TrackedBody { inner: Box::pin(inner), in_service });
+        std::task::Poll::Ready(Ok(response))
     }
 }
 
 pub(super) struct TrackedBody<B> {
     inner: std::pin::Pin<Box<B>>,
-    guard: Option<InService>,
+    in_service: InService,
 }
 
-impl<B: http_body::Body> http_body::Body for TrackedBody<B> {
-    type Data = B::Data;
+impl<B: http_body::Body<Data = axum::body::Bytes>> http_body::Body for TrackedBody<B> {
+    type Data = axum::body::Bytes;
     type Error = B::Error;
 
     fn poll_frame(
@@ -450,10 +444,14 @@ impl<B: http_body::Body> http_body::Body for TrackedBody<B> {
     ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
         let this = self.get_mut();
         let frame = std::task::ready!(this.inner.as_mut().poll_frame(context));
-        if !matches!(frame, Some(Ok(_))) {
-            drop(this.guard.take());
-        }
-        std::task::Poll::Ready(frame)
+        std::task::Poll::Ready(frame.map(|frame| {
+            frame.map(|frame| {
+                frame.map_data(|data| {
+                    let in_service = this.in_service.enter_again();
+                    axum::body::Bytes::from_owner(UnsentData { data, _in_service: in_service })
+                })
+            })
+        }))
     }
 
     fn is_end_stream(&self) -> bool {
@@ -462,6 +460,17 @@ impl<B: http_body::Body> http_body::Body for TrackedBody<B> {
 
     fn size_hint(&self) -> http_body::SizeHint {
         self.inner.size_hint()
+    }
+}
+
+struct UnsentData {
+    data: axum::body::Bytes,
+    _in_service: InService,
+}
+
+impl AsRef<[u8]> for UnsentData {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
     }
 }
 
@@ -482,8 +491,6 @@ mod tests {
 
     const IDLE_WAIT_SHORT: std::time::Duration = std::time::Duration::from_millis(400);
 
-    const TCP_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(60);
-
     async fn limited_with(
         permits: usize,
         per_ip: usize,
@@ -494,11 +501,13 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let incoming = crate::serve::grpc_limit::LimitedIncoming::new(
             listener,
-            std::num::NonZeroUsize::new(permits).unwrap(),
-            std::num::NonZeroUsize::new(per_ip).unwrap(),
-            handshake_wait,
-            idle_wait,
-            TCP_KEEPALIVE,
+            crate::serve::GrpcLimits {
+                connections_max: std::num::NonZeroUsize::new(permits).unwrap(),
+                connections_per_ip_max: std::num::NonZeroUsize::new(per_ip).unwrap(),
+                handshake_timeout: handshake_wait,
+                idle_timeout: idle_wait,
+                ..crate::serve::GrpcLimits::PUBLIC
+            },
         );
         (incoming, address)
     }
@@ -767,14 +776,14 @@ mod tests {
     fn tracked_body_forwards_end_stream_and_size_hint() {
         let empty = crate::serve::grpc_limit::TrackedBody {
             inner: Box::pin(StubBody { remaining: 0 }),
-            guard: None,
+            in_service: crate::serve::grpc_limit::Serving::default().enter(),
         };
         assert!(http_body::Body::is_end_stream(&empty));
         assert_eq!(http_body::Body::size_hint(&empty).exact(), Some(0));
 
         let non_empty = crate::serve::grpc_limit::TrackedBody {
             inner: Box::pin(StubBody { remaining: 5 }),
-            guard: None,
+            in_service: crate::serve::grpc_limit::Serving::default().enter(),
         };
         assert!(!http_body::Body::is_end_stream(&non_empty));
         assert_eq!(http_body::Body::size_hint(&non_empty).exact(), Some(5));

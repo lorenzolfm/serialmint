@@ -529,3 +529,104 @@ async fn active_streaming_rpc_stays_open_past_idle_timeout_then_closes_after_str
     drop(drain);
     drop(tasks);
 }
+
+const LONG_RESPONSE_BYTES: usize = 512 << 10;
+
+struct OneChunk(Option<axum::body::Bytes>);
+
+impl http_body::Body for OneChunk {
+    type Data = axum::body::Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        _context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        std::task::Poll::Ready(self.0.take().map(|chunk| Ok(http_body::Frame::data(chunk))))
+    }
+}
+
+#[derive(Clone)]
+struct LongResponse;
+
+impl tonic::server::NamedService for LongResponse {
+    const NAME: &'static str = "test.Long";
+}
+
+impl tower::Service<axum::http::Request<tonic::body::Body>> for LongResponse {
+    type Response = axum::http::Response<tonic::body::Body>;
+    type Error = std::convert::Infallible;
+    type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
+
+    fn poll_ready(
+        &mut self,
+        _context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, _request: axum::http::Request<tonic::body::Body>) -> Self::Future {
+        let chunk = OneChunk(Some(vec![0; LONG_RESPONSE_BYTES].into()));
+        std::future::ready(Ok(axum::http::Response::new(tonic::body::Body::new(chunk))))
+    }
+}
+
+#[tokio::test]
+async fn a_client_that_reads_a_long_response_as_it_comes_isnt_cut_off_as_idle() {
+    let idle_timeout = std::time::Duration::from_millis(400);
+    let limits = test_limits_with(1, 1, std::time::Duration::from_secs(5), idle_timeout, 8);
+    let routes = tonic::service::Routes::new(LongResponse);
+    let (address, _drain, _tasks) = start_server(routes, limits).await;
+    let mut channel = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
+        .unwrap()
+        .initial_stream_window_size(64 << 10)
+        .connect()
+        .await
+        .unwrap();
+
+    let request = axum::http::Request::post("/test.Long/Read").body(tonic::body::Body::empty());
+    std::future::poll_fn(|context| tower::Service::poll_ready(&mut channel, context))
+        .await
+        .unwrap();
+    let response = tower::Service::call(&mut channel, request.unwrap()).await.unwrap();
+    let mut body = std::pin::pin!(response.into_body());
+
+    let started = tokio::time::Instant::now();
+    let mut read = 0;
+    while let Some(frame) = tokio::time::timeout(
+        WAIT_MAX,
+        std::future::poll_fn(|context| http_body::Body::poll_frame(body.as_mut(), context)),
+    )
+    .await
+    .unwrap()
+    {
+        read += frame.unwrap().into_data().unwrap().len();
+        tokio::time::sleep(idle_timeout / 8).await;
+    }
+    assert_eq!(read, LONG_RESPONSE_BYTES);
+    assert!(started.elapsed() > idle_timeout * 2, "{:?}", started.elapsed());
+
+    tokio::time::timeout(WAIT_MAX, async {
+        let mut next = health_client(address).await;
+        next.check(tonic_health::pb::HealthCheckRequest { service: String::new() }).await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_client_cut_off_as_idle_connects_again_on_its_next_call() {
+    let idle_timeout = std::time::Duration::from_millis(400);
+    let limits = test_limits_with(1, 1, std::time::Duration::from_secs(5), idle_timeout, 8);
+    let (address, _drain, _tasks) = start_server(tonic::service::Routes::default(), limits).await;
+
+    let mut client = health_client(address).await;
+    for _ in 0..2 {
+        client
+            .check(tonic_health::pb::HealthCheckRequest { service: String::new() })
+            .await
+            .unwrap();
+        tokio::time::sleep(idle_timeout * 2).await;
+    }
+    client.check(tonic_health::pb::HealthCheckRequest { service: String::new() }).await.unwrap();
+}

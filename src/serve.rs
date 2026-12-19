@@ -190,14 +190,7 @@ async fn serve_routes(
 
     assert!(!limits.http2_keepalive_interval.is_zero());
     assert!(!limits.http2_keepalive_timeout.is_zero());
-    let incoming = crate::serve::grpc_limit::LimitedIncoming::new(
-        listener,
-        limits.connections_max,
-        limits.connections_per_ip_max,
-        limits.handshake_timeout,
-        limits.idle_timeout,
-        limits.tcp_keepalive,
-    );
+    let incoming = crate::serve::grpc_limit::LimitedIncoming::new(listener, limits);
 
     tonic::transport::Server::builder()
         .http2_keepalive_interval(Some(limits.http2_keepalive_interval))
