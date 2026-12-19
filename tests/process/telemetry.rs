@@ -1510,6 +1510,7 @@ async fn each_served_pool_and_the_lightning_client_export_their_metrics() {
     })
     .await
     .unwrap();
+    booted.subscribed().await;
     booted.terminate().await.well();
 
     let metrics = collector.metrics();

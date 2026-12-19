@@ -472,11 +472,14 @@ histogram also has `_bucket`, `_sum` and `_count` series.
 - Only the leader exports `serialmint_settlement_listening`, `serialmint_quotes` and
   `serialmint_outbox`. A former leader's last points linger for a few minutes after a deploy, so
   take the `max` across pods.
+- The four balances come from whichever pod last ran `check-solvency`. Any other pod that ran it
+  before keeps exporting what it saw then, so with several pods their series can disagree.
 - `serialmint_quotes` is counted once a minute, for `mint` quotes `unpaid` or `paid` (and not yet
   fully issued) and `melt` quotes `unpaid` or `pending`. Finished quotes aren't counted. Expired
   unpaid quotes are, until `expire-quotes` deletes them.
 - A Lightning call that succeeds has no `error_type`. `payment_failed` is a payment that LND gave
   up on, and `cancelled` is a call that its caller stopped waiting for, on a timeout or a shutdown.
+  A payment still in flight when `pay_invoice` stops waiting has no `error_type` either.
   `settled_invoices_after` waits for the stream to go idle, so it takes 150 ms or more.
 
 ## Operations & Disaster Recovery
