@@ -1,10 +1,4 @@
-pub(crate) const MIN_PRED_LOCKS_PER_TRANSACTION: u32 = 64;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Mode {
-    Doctor,
-    Serve,
-}
+const PRED_LOCKS_PER_TRANSACTION_MIN: u32 = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -108,13 +102,13 @@ pub(crate) fn evaluate_postgres_probe(
             detail: failures.join("; "),
         };
     }
-    if probe.max_pred_locks_per_transaction < MIN_PRED_LOCKS_PER_TRANSACTION {
+    if probe.max_pred_locks_per_transaction < PRED_LOCKS_PER_TRANSACTION_MIN {
         return CheckResult {
             name: "postgres_capacity",
             status: CheckStatus::Warn,
             detail: format!(
                 "max_pred_locks_per_transaction is {} (recommended >= \
-                 {MIN_PRED_LOCKS_PER_TRANSACTION} for SERIALIZABLE); usable connections meet \
+                 {PRED_LOCKS_PER_TRANSACTION_MIN} for SERIALIZABLE); usable connections meet \
                  requirement ({required} required)",
                 probe.max_pred_locks_per_transaction,
             ),
@@ -138,7 +132,7 @@ pub(crate) async fn check_postgres(
             name: "postgres_capacity",
             status: CheckStatus::Fail,
             detail: format!(
-                "the database's connection limit: no answer within {:?}",
+                "the database readiness probe: no answer within {:?}",
                 crate::databases::CAPACITY_WAIT_MAX,
             ),
         };
@@ -148,7 +142,7 @@ pub(crate) async fn check_postgres(
         Err(error) => CheckResult {
             name: "postgres_capacity",
             status: CheckStatus::Fail,
-            detail: format!("the database's connection limit: {error}"),
+            detail: format!("the database readiness probe: {error}"),
         },
     }
 }
@@ -167,11 +161,9 @@ pub(crate) fn disabled_cron_keys(
         .collect()
 }
 
-pub(crate) fn evaluate_cron_and_outbox(
-    crons_count: usize,
-    handlers_count: usize,
-    disabled_crons: &[&'static str],
-) -> CheckResult {
+pub(crate) fn evaluate_cron_and_outbox(disabled_crons: &[&'static str]) -> CheckResult {
+    let crons_count = serialmint::crons::CRONS.len();
+    let handlers_count = serialmint::messages::HANDLERS.len();
     if !disabled_crons.is_empty() {
         return CheckResult {
             name: "cron_and_outbox",
@@ -187,27 +179,6 @@ pub(crate) fn evaluate_cron_and_outbox(
         name: "cron_and_outbox",
         status: CheckStatus::Pass,
         detail: format!("{crons_count} crons and {handlers_count} outbox handlers registered"),
-    }
-}
-
-pub(crate) fn evaluate_wallet_balance(
-    mode: Mode,
-    result: Result<(), &serialmint::lightning::LightningError>,
-) -> CheckResult {
-    match result {
-        Ok(()) => CheckResult {
-            name: "lnd_wallet_balance",
-            status: CheckStatus::Pass,
-            detail: "onchain:read wallet balance probe succeeded".to_owned(),
-        },
-        Err(error) => CheckResult {
-            name: "lnd_wallet_balance",
-            status: match mode {
-                Mode::Doctor => CheckStatus::Fail,
-                Mode::Serve => CheckStatus::Warn,
-            },
-            detail: error.to_string(),
-        },
     }
 }
 
@@ -267,7 +238,7 @@ mod tests {
 
         let healthy = database_runtime::lock::PostgresProbe {
             usable_connections: required,
-            max_pred_locks_per_transaction: crate::readiness::MIN_PRED_LOCKS_PER_TRANSACTION,
+            max_pred_locks_per_transaction: crate::readiness::PRED_LOCKS_PER_TRANSACTION_MIN,
             in_recovery: false,
             missing_write_privileges: Vec::new(),
         };
@@ -275,7 +246,7 @@ mod tests {
         assert_eq!(pass.status, crate::readiness::CheckStatus::Pass, "{pass:?}");
 
         let low_pred = database_runtime::lock::PostgresProbe {
-            max_pred_locks_per_transaction: crate::readiness::MIN_PRED_LOCKS_PER_TRANSACTION - 1,
+            max_pred_locks_per_transaction: crate::readiness::PRED_LOCKS_PER_TRANSACTION_MIN - 1,
             ..healthy.clone()
         };
         let warn = crate::readiness::evaluate_postgres_probe(&low_pred, &sizes);
@@ -304,30 +275,6 @@ mod tests {
     }
 
     #[test]
-    fn evaluate_wallet_balance_applies_doctor_fail_and_serve_warn_policies() {
-        let pass_doctor =
-            crate::readiness::evaluate_wallet_balance(crate::readiness::Mode::Doctor, Ok(()));
-        assert_eq!(pass_doctor.status, crate::readiness::CheckStatus::Pass);
-
-        let pass_serve =
-            crate::readiness::evaluate_wallet_balance(crate::readiness::Mode::Serve, Ok(()));
-        assert_eq!(pass_serve.status, crate::readiness::CheckStatus::Pass);
-
-        let error = serialmint::lightning::LightningError::InvalidConfiguration(
-            "WalletBalance probe failed (PermissionDenied, requires onchain:read)".to_owned(),
-        );
-        let fail_doctor =
-            crate::readiness::evaluate_wallet_balance(crate::readiness::Mode::Doctor, Err(&error));
-        assert_eq!(fail_doctor.status, crate::readiness::CheckStatus::Fail);
-        assert!(fail_doctor.detail.contains("onchain:read"), "{fail_doctor:?}");
-
-        let warn_serve =
-            crate::readiness::evaluate_wallet_balance(crate::readiness::Mode::Serve, Err(&error));
-        assert_eq!(warn_serve.status, crate::readiness::CheckStatus::Warn);
-        assert!(warn_serve.detail.contains("onchain:read"), "{warn_serve:?}");
-    }
-
-    #[test]
     fn disabled_cron_keys_and_cron_evaluation_report_disabled_switches() {
         static JOBS: [serialmint::cron::Cron; 1] = [serialmint::cron::Cron::new(
             "default-off",
@@ -351,7 +298,7 @@ mod tests {
             Vec::<&str>::new()
         );
 
-        let pass = crate::readiness::evaluate_cron_and_outbox(count, 2, &[]);
+        let pass = crate::readiness::evaluate_cron_and_outbox(&[]);
         assert_eq!(pass.status, crate::readiness::CheckStatus::Pass);
 
         let at = time::OffsetDateTime::UNIX_EPOCH;
@@ -378,7 +325,7 @@ mod tests {
             vec![schedule.crons()[0].key().get(), schedule.crons()[4].key().get()]
         );
 
-        let warn = crate::readiness::evaluate_cron_and_outbox(count, 2, &disabled);
+        let warn = crate::readiness::evaluate_cron_and_outbox(&disabled);
         assert_eq!(warn.status, crate::readiness::CheckStatus::Warn);
         assert!(warn.detail.contains(schedule.crons()[0].key().get()), "{warn:?}");
         assert!(warn.detail.contains(schedule.crons()[4].key().get()), "{warn:?}");

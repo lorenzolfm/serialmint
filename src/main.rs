@@ -253,12 +253,8 @@ async fn serve(
             },
             probed = lnd.probe_wallet_balance() => probed,
         };
-        let wallet = crate::readiness::evaluate_wallet_balance(
-            crate::readiness::Mode::Serve,
-            wallet_probed.as_ref().copied(),
-        );
-        if wallet.status == crate::readiness::CheckStatus::Warn {
-            tracing::warn!(detail = %wallet.detail, "LND wallet balance probe failed");
+        if let Err(error) = wallet_probed {
+            tracing::warn!(%error, "LND wallet balance probe failed");
         }
         let meter = opentelemetry::global::meter(env!("CARGO_PKG_NAME"));
         let lnd = serialmint::lightning_calls::Measured::new(lnd, &meter);

@@ -120,33 +120,22 @@ async fn evaluate(settings: crate::environment::DoctorSettings) -> DoctorReport 
 async fn check_cron_and_outbox(
     database: Option<&database_runtime::Database>,
 ) -> crate::readiness::CheckResult {
-    let mut failures = Vec::new();
-    let schedule = match serialmint::cron::Schedule::new(serialmint::crons::CRONS) {
-        Ok(schedule) => Some(schedule),
-        Err(error) => {
-            failures.push(format!("crons: {error}"));
-            None
-        },
+    let failed = |detail| crate::readiness::CheckResult {
+        name: "cron_and_outbox",
+        status: crate::readiness::CheckStatus::Fail,
+        detail,
     };
-    if let Err(error) = serialmint::outbox::Outbox::new(serialmint::messages::HANDLERS) {
-        failures.push(format!("outbox: {error}"));
-    }
-    if !failures.is_empty() {
-        return crate::readiness::CheckResult {
-            name: "cron_and_outbox",
-            status: crate::readiness::CheckStatus::Fail,
-            detail: failures.join("; "),
-        };
-    }
-    let Some(schedule) = schedule else {
-        unreachable!("failures was empty, so schedule constructed");
+    let schedule = serialmint::cron::Schedule::new(serialmint::crons::CRONS)
+        .map_err(|error| format!("crons: {error}"));
+    let outbox = serialmint::outbox::Outbox::new(serialmint::messages::HANDLERS)
+        .map_err(|error| format!("outbox: {error}"));
+    let schedule = match (schedule, outbox) {
+        (Ok(schedule), Ok(_)) => schedule,
+        (Err(crons), Err(outbox)) => return failed(format!("{crons}; {outbox}")),
+        (Err(error), Ok(_)) | (Ok(_), Err(error)) => return failed(error),
     };
     let Some(database) = database else {
-        return crate::readiness::evaluate_cron_and_outbox(
-            serialmint::crons::CRONS.len(),
-            serialmint::messages::HANDLERS.len(),
-            &[],
-        );
+        return crate::readiness::evaluate_cron_and_outbox(&[]);
     };
     let switches = database::within(
         database::Budget::of(1),
@@ -156,26 +145,14 @@ async fn check_cron_and_outbox(
     );
     let Ok(switches) = tokio::time::timeout(database_runtime::TRANSACTION_TIMEOUT, switches).await
     else {
-        return crate::readiness::CheckResult {
-            name: "cron_and_outbox",
-            status: crate::readiness::CheckStatus::Fail,
-            detail: "database cron switches check timed out".to_owned(),
-        };
+        return failed("database cron switches check timed out".to_owned());
     };
     match switches {
         Ok(switches) => {
             let disabled = crate::readiness::disabled_cron_keys(&schedule, &switches);
-            crate::readiness::evaluate_cron_and_outbox(
-                serialmint::crons::CRONS.len(),
-                serialmint::messages::HANDLERS.len(),
-                &disabled,
-            )
+            crate::readiness::evaluate_cron_and_outbox(&disabled)
         },
-        Err(error) => crate::readiness::CheckResult {
-            name: "cron_and_outbox",
-            status: crate::readiness::CheckStatus::Fail,
-            detail: error.to_string(),
-        },
+        Err(error) => failed(error.to_string()),
     }
 }
 
@@ -357,13 +334,8 @@ async fn check_lnd_probe(
         Ok(node) => node,
         Err(error) => return failed(error.to_string()),
     };
-    let wallet_probed = client.probe_wallet_balance().await;
-    let wallet = crate::readiness::evaluate_wallet_balance(
-        crate::readiness::Mode::Doctor,
-        wallet_probed.as_ref().copied(),
-    );
-    if wallet.status == crate::readiness::CheckStatus::Fail {
-        return failed(wallet.detail);
+    if let Err(error) = client.probe_wallet_balance().await {
+        return failed(error.to_string());
     }
     let Some(database) = database else {
         return crate::readiness::CheckResult {

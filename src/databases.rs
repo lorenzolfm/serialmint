@@ -316,18 +316,6 @@ impl PoolSizes {
 
 pub(crate) const CAPACITY_WAIT_MAX: std::time::Duration = PUBLIC.wait_max().get();
 
-#[cfg(test)]
-pub(crate) async fn check_capacity(
-    sessions: &database_runtime::Sessions,
-    sizes: &PoolSizes,
-) -> Result<(), String> {
-    let result = crate::readiness::check_postgres(sessions, sizes).await;
-    match result.status {
-        crate::readiness::CheckStatus::Fail => Err(result.detail),
-        crate::readiness::CheckStatus::Pass | crate::readiness::CheckStatus::Warn => Ok(()),
-    }
-}
-
 pub(crate) struct Databases {
     pub(crate) public: database_runtime::Database,
     pub(crate) admin: database_runtime::Database,
@@ -471,11 +459,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn check_capacity_passes_when_the_database_fits_and_refuses_when_it_doesnt() {
+    async fn check_postgres_passes_when_the_database_fits_and_refuses_when_it_doesnt() {
         let test_database = database::testing::test_database().await;
         let (sessions, closer) = database_runtime::Sessions::new(test_database.database_url());
         let default_sizes = crate::databases::PoolSizes::default();
-        crate::databases::check_capacity(&sessions, &default_sizes).await.unwrap();
+        let fits = crate::readiness::check_postgres(&sessions, &default_sizes).await;
+        assert_eq!(fits.status, crate::readiness::CheckStatus::Pass, "{fits:?}");
 
         let (client, connection) =
             tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
@@ -488,7 +477,9 @@ mod tests {
             )
             .await
             .unwrap();
-        let error = crate::databases::check_capacity(&sessions, &default_sizes).await.unwrap_err();
+        let refused = crate::readiness::check_postgres(&sessions, &default_sizes).await;
+        assert_eq!(refused.status, crate::readiness::CheckStatus::Fail, "{refused:?}");
+        let error = refused.detail;
         assert!(error.contains("10 connections"), "{error}");
         assert!(error.contains(&default_sizes.connections_required().to_string()), "{error}");
         assert!(error.contains("1 pod and a command"), "{error}");
@@ -512,8 +503,11 @@ mod tests {
             )
             .await
             .unwrap();
-        crate::databases::check_capacity(&sessions, &minimal).await.unwrap();
-        let error = crate::databases::check_capacity(&sessions, &default_sizes).await.unwrap_err();
+        let fits = crate::readiness::check_postgres(&sessions, &minimal).await;
+        assert_eq!(fits.status, crate::readiness::CheckStatus::Pass, "{fits:?}");
+        let refused = crate::readiness::check_postgres(&sessions, &default_sizes).await;
+        assert_eq!(refused.status, crate::readiness::CheckStatus::Fail, "{refused:?}");
+        let error = refused.detail;
         assert!(error.contains("40 connections"), "{error}");
 
         client
@@ -525,12 +519,13 @@ mod tests {
             ))
             .await
             .unwrap();
-        crate::databases::check_capacity(&sessions, &default_sizes).await.unwrap();
+        let fits = crate::readiness::check_postgres(&sessions, &default_sizes).await;
+        assert_eq!(fits.status, crate::readiness::CheckStatus::Pass, "{fits:?}");
         closer.close();
     }
 
     #[tokio::test]
-    async fn check_capacity_gives_up_when_a_server_never_answers() {
+    async fn check_postgres_gives_up_when_a_server_never_answers() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let url: database_runtime::Url =
@@ -538,17 +533,17 @@ mod tests {
         let (sessions, closer) = database_runtime::Sessions::new(&url);
         let began = tokio::time::Instant::now();
 
-        let error =
-            crate::databases::check_capacity(&sessions, &crate::databases::PoolSizes::default())
-                .await
-                .unwrap_err();
+        let refused =
+            crate::readiness::check_postgres(&sessions, &crate::databases::PoolSizes::default())
+                .await;
         let took = began.elapsed();
 
         let expected = format!(
-            "the database's connection limit: no answer within {:?}",
+            "the database readiness probe: no answer within {:?}",
             crate::databases::CAPACITY_WAIT_MAX
         );
-        assert_eq!(error, expected);
+        assert_eq!(refused.status, crate::readiness::CheckStatus::Fail, "{refused:?}");
+        assert_eq!(refused.detail, expected);
         assert!(
             took < crate::databases::CAPACITY_WAIT_MAX + std::time::Duration::from_secs(2),
             "{took:?}"

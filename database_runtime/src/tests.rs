@@ -200,13 +200,18 @@ async fn postgres_probe_reports_capacity_recovery_pred_locks_and_privileges() {
     .unwrap();
     let (ro_sessions, _ro_close) = crate::Sessions::new(&ro_url);
     let ro_probe = ro_sessions.probe_postgres().await.unwrap();
-    assert!(
-        ro_probe.missing_write_privileges.iter().any(|entry| entry == "keysets (INSERT)")
-            && ro_probe.missing_write_privileges.iter().any(|entry| entry == "keysets (UPDATE)")
-            && ro_probe.missing_write_privileges.iter().any(|entry| entry == "keysets (DELETE)"),
-        "{:?}",
-        ro_probe.missing_write_privileges
-    );
+    let mut missing = ro_probe.missing_write_privileges;
+    missing.sort_unstable();
+    let mut required =
+        crate::lock::CORE_WRITES.map(|(table, privilege)| format!("{table} ({privilege})"));
+    required.sort_unstable();
+    assert_eq!(missing, required);
+
+    for (table, privilege) in crate::lock::CORE_WRITES {
+        client.batch_execute(&format!("GRANT {privilege} ON {table} TO {role}")).await.unwrap();
+    }
+    let granted = ro_sessions.probe_postgres().await.unwrap();
+    assert_eq!(granted.missing_write_privileges, Vec::<String>::new());
 
     client
         .batch_execute(&format!(

@@ -74,15 +74,27 @@ pub(crate) async fn acquire(config: &tokio_postgres::Config, lock: Lock) -> Resu
     Ok(Held { connection, lock })
 }
 
-pub const CORE_TABLES: [&str; 8] = [
-    "keysets",
-    "mint_quotes",
-    "melt_quotes",
-    "proofs",
-    "blind_signatures",
-    "blinded_messages",
-    "outbox",
-    "cron_runs",
+pub(crate) const CORE_WRITES: [(&str, &str); 20] = [
+    ("keysets", "INSERT"),
+    ("keysets", "UPDATE"),
+    ("mint_quotes", "INSERT"),
+    ("mint_quotes", "UPDATE"),
+    ("mint_quotes", "DELETE"),
+    ("melt_quotes", "INSERT"),
+    ("melt_quotes", "UPDATE"),
+    ("melt_quotes", "DELETE"),
+    ("proofs", "INSERT"),
+    ("proofs", "UPDATE"),
+    ("proofs", "DELETE"),
+    ("blind_signatures", "INSERT"),
+    ("blinded_messages", "INSERT"),
+    ("blinded_messages", "DELETE"),
+    ("outbox", "INSERT"),
+    ("outbox", "UPDATE"),
+    ("outbox", "DELETE"),
+    ("cron_runs", "INSERT"),
+    ("cron_runs", "UPDATE"),
+    ("cron_runs", "DELETE"),
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -129,8 +141,7 @@ const POSTGRES_PROBE: &str = "
     pg_is_in_recovery() AS in_recovery,
     ARRAY(
       SELECT format('%s (%s)', tbl, priv)
-      FROM unnest($1::text[]) AS tbl
-      CROSS JOIN unnest(ARRAY['INSERT', 'UPDATE', 'DELETE']::text[]) AS priv
+      FROM unnest($1::text[], $2::text[]) AS required(tbl, priv)
       WHERE to_regclass(tbl) IS NOT NULL
         AND NOT has_table_privilege(to_regclass(tbl), priv)
       ORDER BY tbl, priv
@@ -148,13 +159,14 @@ pub(crate) async fn probe_postgres(
     }
     let mut connection = connect_raw(config).await?;
     connection.batch_execute(PROBE_SESSION).await.map_err(Error::Query)?;
-    let tables: Vec<&str> = CORE_TABLES.to_vec();
+    let (tables, privileges): (Vec<&str>, Vec<&str>) = CORE_WRITES.into_iter().unzip();
     #[expect(
         clippy::disallowed_methods,
         reason = "a single-row server readiness query outside any pool"
     )]
     let row: PostgresProbeRow = diesel::sql_query(POSTGRES_PROBE)
         .bind::<diesel::sql_types::Array<diesel::sql_types::Text>, _>(&tables)
+        .bind::<diesel::sql_types::Array<diesel::sql_types::Text>, _>(&privileges)
         .get_result(&mut connection)
         .await
         .map_err(Error::Query)?;
@@ -168,10 +180,6 @@ pub(crate) async fn probe_postgres(
         in_recovery: row.in_recovery,
         missing_write_privileges: row.missing_write_privileges,
     })
-}
-
-pub(crate) async fn usable_connections(config: &tokio_postgres::Config) -> Result<u32, Error> {
-    Ok(probe_postgres(config).await?.usable_connections)
 }
 
 pub(crate) async fn connect(config: tokio_postgres::Config) -> Result<crate::Connection, Error> {
