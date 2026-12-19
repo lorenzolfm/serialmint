@@ -297,7 +297,7 @@ pre code {
 }
 
 .btn-chip:disabled:hover {
-  border-color: var(--border-strong);
+  border-color: var(--border-control);
   color: var(--ink);
 }
 
