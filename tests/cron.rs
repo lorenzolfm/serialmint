@@ -259,7 +259,11 @@ static LONG_RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicU
 static LONG_MOST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static LONG_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-const LONG_TAKES: std::time::Duration = std::time::Duration::from_millis(500);
+const LONG_TAKES: std::time::Duration = std::time::Duration::from_millis(700);
+
+const LONG_STEP_MIN: std::time::Duration = EVERY.checked_mul(3).unwrap();
+
+const _: () = assert!(LONG_TAKES.as_micros() > LONG_STEP_MIN.as_micros());
 
 static LONG: [serialmint::cron::Cron; 1] = [serialmint::cron::Cron::new(
     "outlasts-its-interval",
@@ -291,7 +295,8 @@ async fn a_run_that_outlasts_its_interval_skips_the_next_slots_and_never_overlap
     let runs = runs(&client, "outlasts-its-interval").await;
     assert_eq!(LONG_CALLS.load(std::sync::atomic::Ordering::SeqCst), successes(&runs, 2));
     assert_eq!(LONG_MOST.load(std::sync::atomic::Ordering::SeqCst), 1);
-    assert!(steps(&runs).iter().all(|step| *step >= 3 * microseconds(EVERY)), "{runs:?}");
+    let step_min = microseconds(LONG_STEP_MIN);
+    assert!(steps(&runs).iter().all(|step| *step >= step_min), "{runs:?}");
     for pair in runs.windows(2) {
         assert!(pair[1].started_at >= pair[0].finished_at.unwrap(), "{pair:?}");
     }
