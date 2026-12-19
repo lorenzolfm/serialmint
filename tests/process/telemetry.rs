@@ -1389,9 +1389,9 @@ async fn no_admin_password_token_or_email_is_exported_or_written() {
         .unwrap()
         .into_inner();
     assert!(!after.password_must_change);
-    let synced = crate::admin::run_command(
+    let synced = crate::admin::run_command_args(
         "no_admin_secret_sync",
-        "sync-permissions",
+        &["sync-permissions", "--yes"],
         test_database.url(),
         crate::admin::KEYS,
         &format!("{ADMIN_EMAIL}\n"),

@@ -79,19 +79,19 @@ async fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             crate::commands::admin_create(settings, solo).await?;
             Ok(std::process::ExitCode::SUCCESS)
         },
-        crate::commands::Command::AdminDeactivate => {
+        crate::commands::Command::AdminDeactivate { yes } => {
             let settings = crate::environment::AdminSettings::read()?;
-            crate::commands::admin_deactivate(settings).await?;
+            crate::commands::admin_deactivate(settings, yes).await?;
             Ok(std::process::ExitCode::SUCCESS)
         },
-        crate::commands::Command::AdminRemovePasskeys => {
+        crate::commands::Command::AdminRemovePasskeys { yes } => {
             let settings = crate::environment::AdminSettings::read()?;
-            crate::commands::admin_remove_passkeys(settings).await?;
+            crate::commands::admin_remove_passkeys(settings, yes).await?;
             Ok(std::process::ExitCode::SUCCESS)
         },
-        crate::commands::Command::AdminSyncPermissions => {
+        crate::commands::Command::AdminSyncPermissions { yes } => {
             let settings = crate::environment::AdminSettings::read()?;
-            crate::commands::admin_sync_permissions(settings).await?;
+            crate::commands::admin_sync_permissions(settings, yes).await?;
             Ok(std::process::ExitCode::SUCCESS)
         },
         crate::commands::Command::AdminClient(request) => {
