@@ -2791,6 +2791,7 @@
     const badgeEl = document.getElementById("vault-layer-badge");
     const pills = document.querySelectorAll(".vault-pill");
     const strata = document.querySelectorAll(".stratum");
+    const strataList = document.getElementById("strata-list");
 
     if (!(canvas instanceof HTMLCanvasElement) || pills.length !== VAULT_COUNT) {
       return { redraw: () => {} };
@@ -2805,6 +2806,7 @@
     let animRaf = 0;
     let scrollLocked = false;
     let scrollLockTimer = 0;
+    let strataObserver = null;
 
     function drawIsoSlab(cx, cy, w, d, h, isActive, pal, meta, idx) {
       ctx.save();
@@ -2975,7 +2977,17 @@
       }
     }
 
-    function releaseScrollLock() {
+    function observeStrata() {
+      if (strataObserver === null) {
+        return;
+      }
+      strataObserver.disconnect();
+      for (let i = 0; i < strata.length; i += 1) {
+        strataObserver.observe(strata[i]);
+      }
+    }
+
+    function clearScrollLock() {
       scrollLocked = false;
       if (scrollLockTimer !== 0) {
         window.clearTimeout(scrollLockTimer);
@@ -2984,8 +2996,13 @@
       window.removeEventListener("scrollend", releaseScrollLock);
     }
 
+    function releaseScrollLock() {
+      clearScrollLock();
+      observeStrata();
+    }
+
     function lockScrollDuringJump() {
-      releaseScrollLock();
+      clearScrollLock();
       scrollLocked = true;
       window.addEventListener("scrollend", releaseScrollLock, { once: true });
       const lockMs = reducedMotionQuery.matches
@@ -3037,27 +3054,34 @@
       }
     }
 
+    if (strataList !== null) {
+      strataList.classList.add("is-switchable");
+    }
+
     if (typeof IntersectionObserver === "function") {
-      const obs = new IntersectionObserver(
+      strataObserver = new IntersectionObserver(
         (entries) => {
           if (compactLayoutQuery.matches || scrollLocked) {
             return;
           }
+          let next = active;
           for (let i = 0; i < entries.length; i += 1) {
             if (entries[i].isIntersecting) {
               const rawStep = entries[i].target.getAttribute("data-vault-step");
               const step = Number(rawStep);
+              if (step === active) {
+                return;
+              }
               if (Number.isInteger(step) && step >= 0 && step < VAULT_COUNT) {
-                setActive(step);
+                next = step;
               }
             }
           }
+          setActive(next);
         },
         { rootMargin: "-35% 0px -45% 0px", threshold: 0 },
       );
-      for (let i = 0; i < strata.length; i += 1) {
-        obs.observe(strata[i]);
-      }
+      observeStrata();
     }
 
     if (typeof compactLayoutQuery.addEventListener === "function") {

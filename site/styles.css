@@ -1993,11 +1993,7 @@ pre code {
     position: static;
   }
 
-  .strata-list {
-    gap: 0;
-  }
-
-  .stratum:not(.is-active) {
+  .strata-list.is-switchable .stratum:not(.is-active) {
     display: none;
   }
 
