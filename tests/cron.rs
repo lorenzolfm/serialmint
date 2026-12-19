@@ -455,6 +455,7 @@ async fn a_job_that_panics_beside_its_poll_is_a_failure_and_the_scheduler_runs_o
     );
 }
 
+static HUNG_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static HUNG_DROPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 struct Dropped;
@@ -474,8 +475,10 @@ static HUNG: [serialmint::cron::Cron; 1] = [serialmint::cron::Cron::new(
     false,
     database::Budget::of(0),
     |_, _| {
-        Box::pin(async {
-            let _dropped = Dropped;
+        HUNG_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dropped = Dropped;
+        Box::pin(async move {
+            let _dropped = dropped;
             std::future::pending::<()>().await;
             Ok(serialmint::cron::JobEnd::Finished)
         })
@@ -551,7 +554,11 @@ async fn a_claim_answered_past_the_timeout_calls_no_job() {
 async fn a_job_past_its_timeout_is_dropped_and_its_run_is_a_failure() {
     let (test_database, client, _switcher) = setup().await;
     let scheduler = Scheduler::on(&HUNG, test_database.url());
-    until_finished(&client, "hangs-past-its-timeout", 2).await;
+    let dropped = || HUNG_DROPPED.load(std::sync::atomic::Ordering::SeqCst);
+    until(&client, "hangs-past-its-timeout", |runs| {
+        dropped() >= 2 && runs.iter().filter(|run| run.finished_at.is_some()).count() >= 2
+    })
+    .await;
     scheduler.stop().await;
 
     let runs = runs(&client, "hangs-past-its-timeout").await;
@@ -568,7 +575,8 @@ async fn a_job_past_its_timeout_is_dropped_and_its_run_is_a_failure() {
             "{run:?}"
         );
     }
-    assert_eq!(HUNG_DROPPED.load(std::sync::atomic::Ordering::SeqCst), failed.len());
+    assert_eq!(dropped(), HUNG_CALLS.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(dropped() <= runs.len(), "{runs:?}");
 }
 
 static STOPPING_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

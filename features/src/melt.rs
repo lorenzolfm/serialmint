@@ -1,5 +1,3 @@
-use sha2::Digest as _;
-
 pub const AMOUNT_MIN: u64 = 1;
 
 pub const AMOUNT_MAX: u64 = 1_000_000;
@@ -108,10 +106,6 @@ impl crate::watch::Watch for MeltQuoteWatch {
     type Key = database::queries::mint_quotes::QuoteDigest;
 
     type Value = MeltQuoteSnapshot;
-
-    fn key(text: &str) -> Option<Self::Key> {
-        database::queries::mint_quotes::QuoteDigest::from_hex(text).ok()
-    }
 
     fn format_key(key: &Self::Key) -> String {
         key.to_hex()
@@ -1030,7 +1024,7 @@ pub async fn melt(
                         {
                             return Ok(replayed);
                         }
-                        let existing = database::queries::proofs::find_by_hashed_secrets(
+                        let existing = database::queries::proofs::find_states_by_hashed_secrets(
                             connection,
                             commit.proof_changes.keys(),
                         )
@@ -1306,15 +1300,17 @@ pub async fn pending_payment(
 pub async fn stale_pending_melts(
     database: &database::Pool,
     minimum_age: std::time::Duration,
+    after: Option<database::queries::melt_quotes::PendingMeltCursor>,
     limit: std::num::NonZeroU16,
-) -> Result<Vec<PendingMelt>, database::Error> {
+) -> Result<PendingMeltsPage, database::Error> {
     database
         .read(async move |connection| {
             let before = connection.now().get() - minimum_age;
-            let quotes =
-                database::queries::melt_quotes::list_pending_older_than(connection, before, limit)
-                    .await?;
-            pending_with_outbox(connection, quotes).await
+            let page = database::queries::melt_quotes::list_pending_older_than(
+                connection, before, after, limit,
+            )
+            .await?;
+            pending_melts_page(connection, page).await
         })
         .await
 }
@@ -1323,6 +1319,27 @@ const _: () = assert!(
     database::queries::melt_quotes::BATCH_MAX.get()
         <= database::queries::outbox::MESSAGE_STATES_MAX.get()
 );
+
+fn pending_melt_cursor(
+    quote: &database::queries::melt_quotes::MeltQuote,
+) -> database::queries::melt_quotes::PendingMeltCursor {
+    let database::queries::melt_quotes::MeltQuoteState::Pending { pending_at, .. } = quote.state()
+    else {
+        unreachable!("pending page only returns pending melts");
+    };
+    let id = database::types::PositiveBigint::try_from(*quote.id())
+        .unwrap_or_else(|_| unreachable!("identity id is positive"));
+    database::queries::melt_quotes::PendingMeltCursor { pending_at, id }
+}
+
+async fn pending_melts_page(
+    connection: &mut database::ReadConnection<'_>,
+    page: database::Page<database::queries::melt_quotes::MeltQuote>,
+) -> Result<PendingMeltsPage, database::Error> {
+    let next_after = page.more_after().map(pending_melt_cursor);
+    let melts = pending_with_outbox(connection, page.into_rows()).await?;
+    Ok(PendingMeltsPage { melts, next_after })
+}
 
 async fn pending_with_outbox(
     connection: &mut database::ReadConnection<'_>,
@@ -1766,16 +1783,10 @@ fn sign_change_outputs(
     }
     assert!(!derived_cache.is_empty());
     assert!(derived_cache.len() <= expected_count);
-    change_signatures
-        .sort_unstable_by_key(|signature| signature.blinded_message().to_compressed_bytes());
-    assert_eq!(change_signatures.len(), expected_count);
-    assert!(change_signatures.windows(2).all(|pair| {
-        pair[0].blinded_message().to_compressed_bytes()
-            < pair[1].blinded_message().to_compressed_bytes()
-    }));
-    let batch = crate::swap::SwapBatch::try_from_vec(change_signatures)
+    let mut change_signatures = crate::swap::SwapBatch::try_from_vec(change_signatures)
         .unwrap_or_else(|_| unreachable!("change_signatures came from SwapBatch"));
-    Ok(batch)
+    crate::swap::sort_and_verify_blind_signatures(&mut change_signatures, expected_count);
+    Ok(change_signatures)
 }
 
 async fn settle_commit(
@@ -2051,18 +2062,7 @@ pub async fn list_pending_melts(
                 return Ok(refused.into());
             }
             let page = database::queries::melt_quotes::list_pending_page(connection, after).await?;
-            let next_after = page.more_after().map(|quote| {
-                let database::queries::melt_quotes::MeltQuoteState::Pending { pending_at, .. } =
-                    quote.state()
-                else {
-                    unreachable!("pending page only returns pending melts");
-                };
-                let id = database::types::PositiveBigint::try_from(*quote.id())
-                    .unwrap_or_else(|_| unreachable!("identity id is positive"));
-                database::queries::melt_quotes::PendingMeltCursor { pending_at, id }
-            });
-            let melts = pending_with_outbox(connection, page.into_rows()).await?;
-            Ok(ListPendingMeltsOutcome::Listed(PendingMeltsPage { melts, next_after }))
+            Ok(ListPendingMeltsOutcome::Listed(pending_melts_page(connection, page).await?))
         })
         .await
 }
@@ -2327,35 +2327,15 @@ fn melt_request_digest(
     assert!(!staged_inputs.is_empty());
     assert!(staged_inputs.len() <= crate::keysets::ARRAY_LENGTH_MAX_USIZE);
     assert!(outputs.len() <= crate::keysets::ARRAY_LENGTH_MAX_USIZE);
-    let mut hasher = sha2::Sha256::new();
-    hasher.update(b"cashu-mint:nut19:melt:v1");
-    hasher.update(quote_digest.to_hex().as_bytes());
-    let input_count = u32::try_from(staged_inputs.len())
-        .unwrap_or_else(|_| unreachable!("staged_inputs length fits in u32"));
-    hasher.update(input_count.to_be_bytes());
-    for staged in staged_inputs {
-        let keyset_bytes = staged.keyset_id.as_bytes();
-        let keyset_length = u32::try_from(keyset_bytes.len())
-            .unwrap_or_else(|_| unreachable!("keyset id length fits in u32"));
-        hasher.update(keyset_length.to_be_bytes());
-        hasher.update(keyset_bytes);
-        hasher.update(staged.amount.get().to_be_bytes());
-        hasher.update(staged.secret.hashed_secret().to_compressed_bytes());
-        hasher.update(staged.signature.to_compressed_bytes());
-    }
-    let output_count =
-        u32::try_from(outputs.len()).unwrap_or_else(|_| unreachable!("outputs length fits in u32"));
-    hasher.update(output_count.to_be_bytes());
-    for output in outputs {
-        let keyset_bytes = output.keyset_id.as_bytes();
-        let keyset_length = u32::try_from(keyset_bytes.len())
-            .unwrap_or_else(|_| unreachable!("keyset id length fits in u32"));
-        hasher.update(keyset_length.to_be_bytes());
-        hasher.update(keyset_bytes);
-        hasher.update(BLANK_OUTPUT_AMOUNT.to_be_bytes());
-        hasher.update(output.blinded_message.to_compressed_bytes());
-    }
-    database::queries::RequestDigest::new(hasher.finalize().into())
+    let mut hasher = crate::swap::Nut19DigestHasher::new(b"cashu-mint:nut19:melt:v1");
+    hasher.update_quote_digest(quote_digest);
+    hasher.update_inputs(staged_inputs, StagedInput::as_input_to_verify);
+    hasher.update_keyset_amount_outputs(outputs, |output| crate::swap::DigestOutput {
+        keyset_id: output.keyset_id,
+        amount: BLANK_OUTPUT_AMOUNT,
+        blinded_message: output.blinded_message,
+    });
+    hasher.finish()
 }
 
 fn decompose_change(amount: u64) -> Vec<u64> {
@@ -3056,19 +3036,40 @@ mod tests {
 
         let limit = std::num::NonZeroU16::new(10).unwrap();
         now.store(1_900_000_010, std::sync::atomic::Ordering::SeqCst);
-        let too_young =
-            crate::melt::stale_pending_melts(&pool, std::time::Duration::from_secs(15), limit)
-                .await
-                .unwrap();
-        assert_eq!(too_young, Vec::new());
+        let too_young = crate::melt::stale_pending_melts(
+            &pool,
+            std::time::Duration::from_secs(15),
+            None,
+            limit,
+        )
+        .await
+        .unwrap();
+        assert_eq!(too_young.melts, Vec::new());
+        assert_eq!(too_young.next_after, None);
 
         now.store(1_900_000_020, std::sync::atomic::Ordering::SeqCst);
-        let stale =
-            crate::melt::stale_pending_melts(&pool, std::time::Duration::from_secs(15), limit)
-                .await
-                .unwrap();
+        let stale = crate::melt::stale_pending_melts(
+            &pool,
+            std::time::Duration::from_secs(15),
+            None,
+            std::num::NonZeroU16::MIN,
+        )
+        .await
+        .unwrap();
+        assert_eq!(stale.next_after, None);
+        let stale = stale.melts;
         assert_eq!(stale.len(), 1);
         assert_eq!(stale[0].quote.quote_digest(), quote_id.digest());
+        let after_first = crate::melt::stale_pending_melts(
+            &pool,
+            std::time::Duration::from_secs(15),
+            Some(crate::melt::pending_melt_cursor(&stale[0].quote)),
+            limit,
+        )
+        .await
+        .unwrap();
+        assert_eq!(after_first.melts, Vec::new());
+        assert_eq!(after_first.next_after, None);
 
         let crate::melt::PendingPaymentOutcome::Pending { invoice_expired: not_expired, .. } =
             crate::melt::pending_payment(&pool, quote_id.digest(), stale[0].quote.state_version())
@@ -3855,13 +3856,14 @@ mod tests {
             crate::melt::stale_pending_melts(
                 &pool,
                 std::time::Duration::ZERO,
+                None,
                 std::num::NonZeroU16::new(10).unwrap(),
             ),
         )
         .await
         .unwrap();
-        assert_eq!(stale.len(), 1);
-        assert_eq!(stale[0].quote.amountless_amount_milli_satoshis(), Some(expected_250k));
+        assert_eq!(stale.melts.len(), 1);
+        assert_eq!(stale.melts[0].quote.amountless_amount_milli_satoshis(), Some(expected_250k));
     }
 
     #[test]
@@ -5779,5 +5781,120 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(stored_proof_f, Vec::new());
+    }
+
+    #[test]
+    fn melt_request_digest_matches_golden_vector() {
+        use sha2::Digest as _;
+        use std::fmt::Write as _;
+
+        let quote_digest = database::queries::mint_quotes::QuoteDigest::from_hex(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        )
+        .unwrap();
+        let keyset_a = cashu::KeysetId::from_hex(
+            "01000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        )
+        .unwrap();
+        let keyset_b = cashu::KeysetId::from_hex(
+            "01202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+        )
+        .unwrap();
+        let point_1 = cashu::Point::from_hex(
+            "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+        )
+        .unwrap();
+        let point_2 = cashu::Point::from_hex(
+            "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+        )
+        .unwrap();
+        let point_3 = cashu::Point::from_hex(
+            "02f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9",
+        )
+        .unwrap();
+        let point_4 = cashu::Point::from_hex(
+            "02e493dbf1c10d80f3581e4904930b1404cc6c13900ee0758474fa94abe8c4cd13",
+        )
+        .unwrap();
+        let secret_1 = database::queries::proofs::HashedProofSecret::new(
+            database::queries::proofs::ProofSecret::try_from("nut19-golden-secret-1".to_owned())
+                .unwrap(),
+        )
+        .unwrap();
+        let secret_2 = database::queries::proofs::HashedProofSecret::new(
+            database::queries::proofs::ProofSecret::try_from("nut19-golden-secret-2".to_owned())
+                .unwrap(),
+        )
+        .unwrap();
+
+        let inputs = vec![
+            crate::melt::StagedInput {
+                amount: database::queries::Denomination::new(8).unwrap(),
+                keyset_id: keyset_a,
+                secret: secret_1.clone(),
+                signature: point_1,
+                witness: None,
+            },
+            crate::melt::StagedInput {
+                amount: database::queries::Denomination::new(4).unwrap(),
+                keyset_id: keyset_b,
+                secret: secret_2.clone(),
+                signature: point_2,
+                witness: None,
+            },
+        ];
+        let outputs = vec![
+            crate::melt::BlankOutputInput { keyset_id: keyset_a, blinded_message: point_3 },
+            crate::melt::BlankOutputInput { keyset_id: keyset_b, blinded_message: point_4 },
+        ];
+
+        let mut reference = sha2::Sha256::new();
+        reference.update(b"cashu-mint:nut19:melt:v1");
+        reference.update(quote_digest.to_hex().as_bytes());
+        reference.update(2_u32.to_be_bytes());
+        reference.update(33_u32.to_be_bytes());
+        reference.update(keyset_a.as_bytes());
+        reference.update(8_u64.to_be_bytes());
+        reference.update(secret_1.hashed_secret().to_compressed_bytes());
+        reference.update(point_1.to_compressed_bytes());
+        reference.update(33_u32.to_be_bytes());
+        reference.update(keyset_b.as_bytes());
+        reference.update(4_u64.to_be_bytes());
+        reference.update(secret_2.hashed_secret().to_compressed_bytes());
+        reference.update(point_2.to_compressed_bytes());
+        let mut reference_no_outputs = reference.clone();
+        reference_no_outputs.update(0_u32.to_be_bytes());
+        let expected_no_outputs =
+            database::queries::RequestDigest::new(reference_no_outputs.finalize().into());
+
+        reference.update(2_u32.to_be_bytes());
+        reference.update(33_u32.to_be_bytes());
+        reference.update(keyset_a.as_bytes());
+        reference.update(crate::melt::BLANK_OUTPUT_AMOUNT.to_be_bytes());
+        reference.update(point_3.to_compressed_bytes());
+        reference.update(33_u32.to_be_bytes());
+        reference.update(keyset_b.as_bytes());
+        reference.update(crate::melt::BLANK_OUTPUT_AMOUNT.to_be_bytes());
+        reference.update(point_4.to_compressed_bytes());
+        let expected = database::queries::RequestDigest::new(reference.finalize().into());
+
+        let actual = crate::melt::melt_request_digest(quote_digest, &inputs, &outputs);
+        assert_eq!(actual, expected);
+        let mut actual_hex = String::with_capacity(64);
+        for byte in actual.as_bytes() {
+            write!(&mut actual_hex, "{byte:02x}").unwrap();
+        }
+        assert_eq!(actual_hex, "ed28b449f47bc73008214e70f1b41024ce27c3029b027850b5320c348c03f530");
+
+        let actual_no_outputs = crate::melt::melt_request_digest(quote_digest, &inputs, &[]);
+        assert_eq!(actual_no_outputs, expected_no_outputs);
+        let mut actual_no_outputs_hex = String::with_capacity(64);
+        for byte in actual_no_outputs.as_bytes() {
+            write!(&mut actual_no_outputs_hex, "{byte:02x}").unwrap();
+        }
+        assert_eq!(
+            actual_no_outputs_hex,
+            "91533a8473612facd67f6e417df0b64f51c7a92b8104ce4cca386b8dc510e32b"
+        );
     }
 }

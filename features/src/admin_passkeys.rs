@@ -871,12 +871,13 @@ pub(crate) mod tests {
                 .await;
 
         assert_eq!(outcome, crate::admin_passkeys::AddOutcome::Added);
-        let crate::admin_sessions::AuthenticateOutcome::Full(session) =
-            setup.authenticated(&token).await
+        let crate::admin_sessions::IdentifyOutcome::Identified(admin) =
+            setup.identified(&token).await
         else {
             panic!("no full session");
         };
-        assert_eq!(begun.user_handle, session.public_id());
+        assert!(!admin.password_must_change());
+        assert_eq!(begun.user_handle, admin.public_id());
         assert_eq!(begun.user_name.as_str(), crate::admin_sessions::tests::EMAIL);
         assert_eq!(begun.excluded, []);
         assert_eq!(last_attempt(&setup).await, "add_passkey password succeeded");

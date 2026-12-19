@@ -307,7 +307,12 @@ impl Served {
         let (stop, _guard) = stop::new();
         database::within(
             database::Budget::of(1 + 2 * features::melt::PENDING_SETTLE_BATCH_MAX.get()),
-            serialmint::crons::settle_pending_melts_once(&context, &stop, minimum_age),
+            serialmint::crons::settle_pending_melts_once(
+                &context,
+                &stop,
+                minimum_age,
+                &serialmint::crons::PendingMeltsCursor::starting_after(None),
+            ),
         )
         .await
     }

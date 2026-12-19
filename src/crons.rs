@@ -98,6 +98,31 @@ pub struct PendingMeltsChecked {
 pub const PENDING_TRACK_CONCURRENCY_MAX: std::num::NonZeroU16 =
     std::num::NonZeroU16::new(16).unwrap();
 
+#[derive(Debug)]
+pub struct PendingMeltsCursor(
+    std::sync::Mutex<Option<database::queries::melt_quotes::PendingMeltCursor>>,
+);
+
+impl PendingMeltsCursor {
+    #[must_use]
+    pub const fn starting_after(
+        after: Option<database::queries::melt_quotes::PendingMeltCursor>,
+    ) -> Self {
+        Self(std::sync::Mutex::new(after))
+    }
+
+    #[must_use]
+    pub fn load(&self) -> Option<database::queries::melt_quotes::PendingMeltCursor> {
+        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn store(&self, after: Option<database::queries::melt_quotes::PendingMeltCursor>) {
+        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = after;
+    }
+}
+
+static PENDING_MELTS_CURSOR: PendingMeltsCursor = PendingMeltsCursor::starting_after(None);
+
 pub const SETTLE_PENDING_MELTS: crate::cron::Cron = crate::cron::Cron::new(
     "settle-pending-melts",
     std::time::Duration::from_secs(10),
@@ -106,18 +131,35 @@ pub const SETTLE_PENDING_MELTS: crate::cron::Cron = crate::cron::Cron::new(
     database::Budget::of(1 + 2 * features::melt::PENDING_SETTLE_BATCH_MAX.get()),
     |context, stop| {
         Box::pin(async move {
-            let checked =
-                settle_pending_melts_once(&context, &stop, features::melt::PENDING_SETTLE_AGE)
-                    .await?;
-            match (checked.settled, checked.failed) {
-                (0, 0) => {
-                    tracing::debug!(still_pending = checked.still_pending, "checked pending melts");
+            let checked = settle_pending_melts_once(
+                &context,
+                &stop,
+                features::melt::PENDING_SETTLE_AGE,
+                &PENDING_MELTS_CURSOR,
+            )
+            .await?;
+            let has_more = PENDING_MELTS_CURSOR.load().is_some();
+            match (checked.settled, checked.failed, has_more) {
+                (0, 0, false) => {
+                    tracing::debug!(
+                        still_pending = checked.still_pending,
+                        has_more,
+                        "checked pending melts"
+                    );
                 },
-                (settled, failed) => {
+                (0, 0, true) => {
+                    tracing::warn!(
+                        still_pending = checked.still_pending,
+                        has_more,
+                        "checked pending melts; continuing to next page"
+                    );
+                },
+                (settled, failed, _) => {
                     tracing::info!(
                         settled,
                         failed,
                         still_pending = checked.still_pending,
+                        has_more,
                         "reconciled pending melts"
                     );
                 },
@@ -169,6 +211,7 @@ pub async fn settle_pending_melts_once(
     context: &crate::cron::Context,
     stop: &stop::Stop,
     minimum_age: std::time::Duration,
+    cursor: &PendingMeltsCursor,
 ) -> Result<PendingMeltsChecked, crate::cron::Error> {
     if stop.is_closed() {
         return Ok(PendingMeltsChecked {
@@ -179,14 +222,21 @@ pub async fn settle_pending_melts_once(
         });
     }
     let pool = context.database.pool();
-    let pending = features::melt::stale_pending_melts(
-        &pool,
-        minimum_age,
-        features::melt::PENDING_SETTLE_BATCH_MAX,
-    )
-    .await?;
-    let pending_count = pending.len();
+    let after = cursor.load();
+    let features::melt::PendingMeltsPage { melts, next_after } =
+        features::melt::stale_pending_melts(
+            &pool,
+            minimum_age,
+            after,
+            features::melt::PENDING_SETTLE_BATCH_MAX,
+        )
+        .await?;
+    let pending_count = melts.len();
     assert!(pending_count <= usize::from(features::melt::PENDING_SETTLE_BATCH_MAX.get()));
+    if next_after.is_some() {
+        assert_eq!(pending_count, usize::from(features::melt::PENDING_SETTLE_BATCH_MAX.get()));
+        assert_ne!(next_after, after, "a page that has more moves the cursor");
+    }
     if stop.is_closed() {
         return Ok(PendingMeltsChecked {
             settled: 0,
@@ -195,7 +245,8 @@ pub async fn settle_pending_melts_once(
             end: crate::cron::JobEnd::Interrupted,
         });
     }
-    let mut pending = pending.into_iter();
+    cursor.store(next_after);
+    let mut pending = melts.into_iter();
     let mut in_flight = tokio::task::JoinSet::new();
     for melt in pending.by_ref().take(usize::from(PENDING_TRACK_CONCURRENCY_MAX.get())) {
         settle_pending_melts_spawn(&mut in_flight, &context.lightning, melt);
@@ -210,6 +261,7 @@ pub async fn settle_pending_melts_once(
             biased;
             () = stop.closed() => {
                 in_flight.shutdown().await;
+                cursor.store(after);
                 return Ok(PendingMeltsChecked {
                     settled,
                     failed,
@@ -1271,6 +1323,7 @@ mod tests {
                     &context,
                     &stop,
                     features::melt::PENDING_SETTLE_AGE,
+                    &crate::crons::PendingMeltsCursor::starting_after(None),
                 ),
             )
             .await
@@ -1379,6 +1432,7 @@ mod tests {
                     &context,
                     &stop,
                     features::melt::PENDING_SETTLE_AGE,
+                    &crate::crons::PendingMeltsCursor::starting_after(None),
                 ),
             )
             .await
@@ -1467,6 +1521,7 @@ mod tests {
                     &context,
                     &stop,
                     features::melt::PENDING_SETTLE_AGE,
+                    &crate::crons::PendingMeltsCursor::starting_after(None),
                 ),
             )
             .await
@@ -1578,6 +1633,7 @@ mod tests {
                 &context,
                 &stop,
                 features::melt::PENDING_SETTLE_AGE,
+                &crate::crons::PendingMeltsCursor::starting_after(None),
             ),
         )
         .await
@@ -1659,6 +1715,7 @@ mod tests {
         let exhausted = melts[1].payment_hash.as_bytes().as_slice();
         let finished = melts[3].payment_hash.as_bytes().as_slice();
 
+        let cursor = crate::crons::PendingMeltsCursor::starting_after(None);
         let reconcile = || {
             database::within(
                 database::Budget::of(5),
@@ -1666,6 +1723,7 @@ mod tests {
                     &context,
                     &stop,
                     features::melt::PENDING_SETTLE_AGE,
+                    &cursor,
                 ),
             )
         };
@@ -1821,6 +1879,7 @@ mod tests {
                 &context,
                 &stop,
                 features::melt::PENDING_SETTLE_AGE,
+                &crate::crons::PendingMeltsCursor::starting_after(None),
             ),
         )
         .await
@@ -1900,5 +1959,386 @@ mod tests {
         assert_eq!(states[1].state, features::swap::TokenState::Pending);
         assert_eq!(states[2].state, features::swap::TokenState::Pending);
         assert_eq!(states[3].state, features::swap::TokenState::Pending);
+    }
+
+    #[tokio::test]
+    async fn pending_melts_paginate_past_unresolved_batch_and_wrap_around() {
+        const START_UNIX: i64 = 1_762_730_000;
+        let batch_max = usize::from(features::melt::PENDING_SETTLE_BATCH_MAX.get());
+        let total_melts = batch_max + 1;
+        let test_database = database::testing::test_database().await;
+        let current = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(START_UNIX));
+        let current_for_clock = std::sync::Arc::clone(&current);
+        let clock = std::sync::Arc::new(move || {
+            time::OffsetDateTime::from_unix_timestamp(
+                current_for_clock.load(std::sync::atomic::Ordering::SeqCst),
+            )
+            .unwrap()
+        });
+        let (database, _close) = database_runtime::Database::build_with_clock(
+            test_database.database_url(),
+            database_runtime::PoolOptions::new(
+                "crons-melt-pagination-test",
+                std::num::NonZeroU16::new(4).unwrap(),
+                database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap(),
+            ),
+            clock,
+            database::Budgeting::Required,
+        );
+        let pool = database.pool();
+        let mint_keys =
+            std::sync::Arc::new(features::keysets::MintKeys::new(cashu::testing::seed()).unwrap());
+        let melts = seed_pending_melts(&pool, &mint_keys, &current, START_UNIX, total_melts).await;
+
+        let mut plans = std::collections::HashMap::new();
+        for (index, melt) in melts.iter().enumerate() {
+            if index < batch_max {
+                let state = if index % 2 == 0 {
+                    crate::lightning::PaymentState::InFlight
+                } else {
+                    crate::lightning::PaymentState::NotFound
+                };
+                plans.insert(melt.payment_hash, TrackPlan::Immediate(state));
+            } else {
+                plans.insert(
+                    melt.payment_hash,
+                    TrackPlan::Immediate(crate::lightning::PaymentState::Succeeded {
+                        preimage: melt.preimage,
+                        fee_paid_satoshis: 1,
+                    }),
+                );
+            }
+        }
+        let lightning = std::sync::Arc::new(StubLightning::new(plans));
+        let cloned_lightning = std::sync::Arc::clone(&lightning);
+        let lightning_client: std::sync::Arc<dyn crate::lightning::Lightning> = cloned_lightning;
+        let context = crate::cron::Context {
+            database: database.clone(),
+            lightning: lightning_client,
+            mint_keys: std::sync::Arc::clone(&mint_keys),
+        };
+        let (stop, _guard) = stop::new();
+
+        let cursor = crate::crons::PendingMeltsCursor::starting_after(None);
+        let first = database::within(
+            database::Budget::of(1 + 2 * features::melt::PENDING_SETTLE_BATCH_MAX.get()),
+            crate::crons::settle_pending_melts_once(
+                &context,
+                &stop,
+                features::melt::PENDING_SETTLE_AGE,
+                &cursor,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.settled, 0);
+        assert_eq!(first.failed, 0);
+        assert_eq!(first.still_pending, batch_max);
+        assert_eq!(first.end, crate::cron::JobEnd::Finished);
+        assert!(cursor.load().is_some());
+
+        let second = database::within(
+            database::Budget::of(1 + 2 * features::melt::PENDING_SETTLE_BATCH_MAX.get()),
+            crate::crons::settle_pending_melts_once(
+                &context,
+                &stop,
+                features::melt::PENDING_SETTLE_AGE,
+                &cursor,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            second,
+            crate::crons::PendingMeltsChecked {
+                settled: 1,
+                failed: 0,
+                still_pending: 0,
+                end: crate::cron::JobEnd::Finished,
+            }
+        );
+        assert_eq!(cursor.load(), None);
+
+        let features::melt::FindQuoteOutcome::Found(newest) = database::within(
+            database::Budget::of(1),
+            features::melt::find_quote(&pool, melts[batch_max].quote_id),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected newest quote Found");
+        };
+        assert!(matches!(
+            newest.quote.state(),
+            database::queries::melt_quotes::MeltQuoteState::Paid { .. }
+        ));
+
+        let wrapped = database::within(
+            database::Budget::of(1 + 2 * features::melt::PENDING_SETTLE_BATCH_MAX.get()),
+            crate::crons::settle_pending_melts_once(
+                &context,
+                &stop,
+                features::melt::PENDING_SETTLE_AGE,
+                &cursor,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(wrapped.settled, 0);
+        assert_eq!(wrapped.failed, 0);
+        assert_eq!(wrapped.still_pending, batch_max);
+        assert_eq!(cursor.load(), None, "a last page that is full has nothing after it");
+        assert_eq!(wrapped.end, crate::cron::JobEnd::Finished);
+    }
+
+    #[tokio::test]
+    async fn stop_preserves_pending_melt_cursor_without_skipping_rows() {
+        const START_UNIX: i64 = 1_762_740_000;
+        let batch_max = usize::from(features::melt::PENDING_SETTLE_BATCH_MAX.get());
+        let total_melts = batch_max + 1;
+        let test_database = database::testing::test_database().await;
+        let current = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(START_UNIX));
+        let current_for_clock = std::sync::Arc::clone(&current);
+        let clock = std::sync::Arc::new(move || {
+            time::OffsetDateTime::from_unix_timestamp(
+                current_for_clock.load(std::sync::atomic::Ordering::SeqCst),
+            )
+            .unwrap()
+        });
+        let (database, _close) = database_runtime::Database::build_with_clock(
+            test_database.database_url(),
+            database_runtime::PoolOptions::new(
+                "crons-melt-stop-cursor-test",
+                std::num::NonZeroU16::new(4).unwrap(),
+                database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap(),
+            ),
+            clock,
+            database::Budgeting::Required,
+        );
+        let pool = database.pool();
+        let mint_keys =
+            std::sync::Arc::new(features::keysets::MintKeys::new(cashu::testing::seed()).unwrap());
+        let melts = seed_pending_melts(&pool, &mint_keys, &current, START_UNIX, total_melts).await;
+
+        let mut hang_plans = std::collections::HashMap::new();
+        for (index, melt) in melts.iter().enumerate() {
+            if index < batch_max {
+                hang_plans.insert(
+                    melt.payment_hash,
+                    TrackPlan::Immediate(crate::lightning::PaymentState::InFlight),
+                );
+            } else {
+                hang_plans.insert(melt.payment_hash, TrackPlan::Hang);
+            }
+        }
+        let hanging_lightning = std::sync::Arc::new(StubLightning::new(hang_plans));
+        let cloned_hanging = std::sync::Arc::clone(&hanging_lightning);
+        let hanging_client: std::sync::Arc<dyn crate::lightning::Lightning> = cloned_hanging;
+        let hanging_context = crate::cron::Context {
+            database: database.clone(),
+            lightning: hanging_client,
+            mint_keys: std::sync::Arc::clone(&mint_keys),
+        };
+        let (run_stop, _run_guard) = stop::new();
+
+        let cursor = std::sync::Arc::new(crate::crons::PendingMeltsCursor::starting_after(None));
+        let first = database::within(
+            database::Budget::of(1 + 2 * features::melt::PENDING_SETTLE_BATCH_MAX.get()),
+            crate::crons::settle_pending_melts_once(
+                &hanging_context,
+                &run_stop,
+                features::melt::PENDING_SETTLE_AGE,
+                &cursor,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.still_pending, batch_max);
+        let after_first = cursor.load();
+        assert!(after_first.is_some());
+
+        let (interrupt_stop, interrupt_guard) = stop::new();
+        let interrupted_context = hanging_context.clone();
+        let interrupted_cursor = std::sync::Arc::clone(&cursor);
+        let interrupted_task = tokio::spawn(async move {
+            database::within(
+                database::Budget::of(1 + 2 * features::melt::PENDING_SETTLE_BATCH_MAX.get()),
+                crate::crons::settle_pending_melts_once(
+                    &interrupted_context,
+                    &interrupt_stop,
+                    features::melt::PENDING_SETTLE_AGE,
+                    &interrupted_cursor,
+                ),
+            )
+            .await
+        });
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            hanging_lightning.wait_started(batch_max + 1),
+        )
+        .await
+        .unwrap();
+        drop(interrupt_guard);
+
+        let interrupted = tokio::time::timeout(std::time::Duration::from_secs(2), interrupted_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            interrupted,
+            crate::crons::PendingMeltsChecked {
+                settled: 0,
+                failed: 0,
+                still_pending: 0,
+                end: crate::cron::JobEnd::Interrupted,
+            }
+        );
+
+        assert_eq!(cursor.load(), after_first);
+
+        let mut settle_plans = std::collections::HashMap::new();
+        for (index, melt) in melts.iter().enumerate() {
+            if index < batch_max {
+                settle_plans.insert(
+                    melt.payment_hash,
+                    TrackPlan::Immediate(crate::lightning::PaymentState::InFlight),
+                );
+            } else {
+                settle_plans.insert(
+                    melt.payment_hash,
+                    TrackPlan::Immediate(crate::lightning::PaymentState::Succeeded {
+                        preimage: melt.preimage,
+                        fee_paid_satoshis: 1,
+                    }),
+                );
+            }
+        }
+        let settling_lightning: std::sync::Arc<dyn crate::lightning::Lightning> =
+            std::sync::Arc::new(StubLightning::new(settle_plans));
+        let settling_context = crate::cron::Context {
+            database: database.clone(),
+            lightning: settling_lightning,
+            mint_keys: std::sync::Arc::clone(&mint_keys),
+        };
+        let resumed = database::within(
+            database::Budget::of(1 + 2 * features::melt::PENDING_SETTLE_BATCH_MAX.get()),
+            crate::crons::settle_pending_melts_once(
+                &settling_context,
+                &run_stop,
+                features::melt::PENDING_SETTLE_AGE,
+                &cursor,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            resumed,
+            crate::crons::PendingMeltsChecked {
+                settled: 1,
+                failed: 0,
+                still_pending: 0,
+                end: crate::cron::JobEnd::Finished,
+            }
+        );
+        assert_eq!(cursor.load(), None);
+    }
+
+    #[tokio::test]
+    async fn a_page_whose_run_panics_does_not_hold_back_the_next_page() {
+        const START_UNIX: i64 = 1_762_750_000;
+        let batch_max = usize::from(features::melt::PENDING_SETTLE_BATCH_MAX.get());
+        let test_database = database::testing::test_database().await;
+        let current = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(START_UNIX));
+        let current_for_clock = std::sync::Arc::clone(&current);
+        let clock = std::sync::Arc::new(move || {
+            time::OffsetDateTime::from_unix_timestamp(
+                current_for_clock.load(std::sync::atomic::Ordering::SeqCst),
+            )
+            .unwrap()
+        });
+        let (database, _close) = database_runtime::Database::build_with_clock(
+            test_database.database_url(),
+            database_runtime::PoolOptions::new(
+                "crons-melt-panicked-page-test",
+                std::num::NonZeroU16::new(4).unwrap(),
+                database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap(),
+            ),
+            clock,
+            database::Budgeting::Required,
+        );
+        let pool = database.pool();
+        let mint_keys =
+            std::sync::Arc::new(features::keysets::MintKeys::new(cashu::testing::seed()).unwrap());
+        let melts =
+            seed_pending_melts(&pool, &mint_keys, &current, START_UNIX, batch_max + 1).await;
+
+        let (_release_tx, release_rx) = tokio::sync::watch::channel(true);
+        let mut plans: std::collections::HashMap<_, _> = melts
+            .iter()
+            .map(|melt| {
+                let state = crate::lightning::PaymentState::InFlight;
+                (melt.payment_hash, TrackPlan::Immediate(state))
+            })
+            .collect();
+        plans.insert(
+            melts[0].payment_hash,
+            TrackPlan::GatedPanic { gate: release_rx, message: "poisoned melt" },
+        );
+        plans.insert(
+            melts[batch_max].payment_hash,
+            TrackPlan::Immediate(crate::lightning::PaymentState::Succeeded {
+                preimage: melts[batch_max].preimage,
+                fee_paid_satoshis: 1,
+            }),
+        );
+        let context = crate::cron::Context {
+            database: database.clone(),
+            lightning: std::sync::Arc::new(StubLightning::new(plans)),
+            mint_keys,
+        };
+        let cursor = std::sync::Arc::new(crate::crons::PendingMeltsCursor::starting_after(None));
+        let (stop, _guard) = stop::new();
+
+        let (panicked_context, panicked_stop, panicked_cursor) =
+            (context.clone(), stop.clone(), std::sync::Arc::clone(&cursor));
+        let panicked = tokio::spawn(async move {
+            database::within(
+                database::Budget::of(1 + 2 * features::melt::PENDING_SETTLE_BATCH_MAX.get()),
+                crate::crons::settle_pending_melts_once(
+                    &panicked_context,
+                    &panicked_stop,
+                    features::melt::PENDING_SETTLE_AGE,
+                    &panicked_cursor,
+                ),
+            )
+            .await
+        })
+        .await
+        .unwrap_err();
+        assert!(panicked.is_panic());
+        assert!(cursor.load().is_some());
+
+        let next = database::within(
+            database::Budget::of(1 + 2 * features::melt::PENDING_SETTLE_BATCH_MAX.get()),
+            crate::crons::settle_pending_melts_once(
+                &context,
+                &stop,
+                features::melt::PENDING_SETTLE_AGE,
+                &cursor,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            next,
+            crate::crons::PendingMeltsChecked {
+                settled: 1,
+                failed: 0,
+                still_pending: 0,
+                end: crate::cron::JobEnd::Finished,
+            }
+        );
+        assert_eq!(cursor.load(), None);
     }
 }

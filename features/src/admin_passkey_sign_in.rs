@@ -241,11 +241,12 @@ mod tests {
         let signed_in = signed_in_by(&setup, &mut laptop).await.unwrap();
 
         assert!(!signed_in.password_must_change, "the password was chosen");
-        let crate::admin_sessions::AuthenticateOutcome::Full(_) =
-            setup.authenticated(&signed_in.token).await
+        let crate::admin_sessions::IdentifyOutcome::Identified(admin) =
+            setup.identified(&signed_in.token).await
         else {
             panic!("no full session");
         };
+        assert!(!admin.password_must_change());
         assert!(!setup.has_session(&token).await, "the earlier session is replaced");
         assert_eq!(
             crate::admin_passkeys::tests::last_attempt(&setup).await,
@@ -593,10 +594,11 @@ mod with_a_passkey {
         let signed_in = signed_in.await.unwrap();
 
         assert!(signed_in.password_must_change, "the password is the one issued");
-        assert!(matches!(
-            setup.authenticated(&signed_in.token).await,
-            crate::admin_sessions::AuthenticateOutcome::MustChangePassword
-        ));
+        let identified = setup.identified(&signed_in.token).await;
+        let crate::admin_sessions::IdentifyOutcome::Identified(admin) = identified else {
+            panic!("expected Identified, got {identified:?}");
+        };
+        assert!(admin.password_must_change());
     }
 
     fn pod(setup: &crate::admin_sessions::tests::Setup) -> database::Pool {

@@ -1046,7 +1046,7 @@ async fn handle_subscribe(
             subscribe::<MintQuoteSubscription>(
                 id,
                 subscription_id,
-                &filters,
+                filters,
                 state,
                 subscriptions,
                 notify_sender,
@@ -1057,7 +1057,7 @@ async fn handle_subscribe(
             subscribe::<MeltQuoteSubscription>(
                 id,
                 subscription_id,
-                &filters,
+                filters,
                 state,
                 subscriptions,
                 notify_sender,
@@ -1068,7 +1068,7 @@ async fn handle_subscribe(
             subscribe::<ProofStateSubscription>(
                 id,
                 subscription_id,
-                &filters,
+                filters,
                 state,
                 subscriptions,
                 notify_sender,
@@ -1078,8 +1078,8 @@ async fn handle_subscribe(
     }
 }
 
-type SubscribeFilters =
-    database::queries::NonEmptyBatch<String, { features::keysets::ARRAY_LENGTH_MAX_USIZE }>;
+type SubscribeFilters<T = String> =
+    database::queries::NonEmptyBatch<T, { features::keysets::ARRAY_LENGTH_MAX_USIZE }>;
 
 enum NotFoundPolicy {
     InvalidParams(&'static str),
@@ -1092,6 +1092,7 @@ trait Subscription {
     type Watch: features::watch::Watch;
     type Filter: Copy + Send + 'static;
 
+    const OFFLOAD_FILTER_PARSING: bool = false;
     const INVALID_FILTER_MESSAGE: &'static str;
     const NOT_FOUND: NotFoundPolicy;
     const SUBSCRIBE_FAILED_LOG: &'static str;
@@ -1201,6 +1202,7 @@ impl Subscription for ProofStateSubscription {
     type Watch = features::swap::ProofStateWatch;
     type Filter = cashu::Point;
 
+    const OFFLOAD_FILTER_PARSING: bool = true;
     const INVALID_FILTER_MESSAGE: &'static str = "invalid proof Y point";
     const NOT_FOUND: NotFoundPolicy = NotFoundPolicy::Impossible;
     const SUBSCRIBE_FAILED_LOG: &'static str = "websocket proof state subscribe failed";
@@ -1233,10 +1235,36 @@ impl Subscription for ProofStateSubscription {
     }
 }
 
-async fn subscribe<S: Subscription>(
+type ParsedFilters<S> = SubscribeFilters<(
+    <S as Subscription>::Filter,
+    <<S as Subscription>::Watch as features::watch::Watch>::Key,
+    WatchKey,
+)>;
+
+fn parse_and_dedup_filters<S: Subscription>(
+    filters: &SubscribeFilters,
+) -> Option<ParsedFilters<S>> {
+    let mut parsed = Vec::with_capacity(filters.len());
+    let mut seen = std::collections::HashSet::with_capacity(filters.len());
+    for raw in filters.iter() {
+        let filter = S::parse_filter(raw)?;
+        let key = S::watch_key(filter);
+        let shared = S::shared_key(&key);
+        if seen.insert(shared) {
+            parsed.push((filter, key, shared));
+        }
+    }
+    assert_eq!(parsed.len(), seen.len());
+    assert!(parsed.len() <= filters.len());
+    Some(ParsedFilters::<S>::try_from_vec(parsed).unwrap_or_else(|_| {
+        unreachable!("deduplication preserves a non-empty subset of the input filters")
+    }))
+}
+
+async fn subscribe<S: Subscription + 'static>(
     id: RequestId,
     subscription_id: String,
-    filters: &SubscribeFilters,
+    filters: SubscribeFilters,
     state: &crate::state::AppState,
     subscriptions: &mut ActiveSubscriptions,
     notify_sender: &tokio::sync::mpsc::Sender<WatcherEvent>,
@@ -1246,24 +1274,29 @@ async fn subscribe<S: Subscription>(
     assert!(!subscriptions.entries.contains_key(&subscription_id));
     assert!(subscriptions.entries.len() < SUBSCRIPTIONS_PER_CONNECTION_MAX);
 
-    let mut parsed = Vec::with_capacity(filters.len());
-    let mut seen = std::collections::HashSet::with_capacity(filters.len());
-    for raw in filters.iter() {
-        let Some(filter) = S::parse_filter(raw) else {
+    let parsed = if S::OFFLOAD_FILTER_PARSING {
+        let Ok(parsed) =
+            crate::rest::cashu::off_the_workers(move || parse_and_dedup_filters::<S>(&filters))
+                .await
+        else {
             return TextReply::idle(serialize_error(
                 Some(id),
-                JSONRPC_INVALID_PARAMS,
-                S::INVALID_FILTER_MESSAGE,
+                JSONRPC_INTERNAL_ERROR,
+                "internal error",
             ));
         };
-        let key = S::watch_key(filter);
-        let shared = S::shared_key(&key);
-        if seen.insert(shared) {
-            parsed.push((filter, key, shared));
-        }
-    }
-    assert!(!parsed.is_empty());
-    assert!(parsed.len() <= filters.len());
+        parsed
+    } else {
+        parse_and_dedup_filters::<S>(&filters)
+    };
+    let Some(parsed) = parsed else {
+        return TextReply::idle(serialize_error(
+            Some(id),
+            JSONRPC_INVALID_PARAMS,
+            S::INVALID_FILTER_MESSAGE,
+        ));
+    };
+    let parsed = parsed.into_vec();
 
     let mut to_open_filters = Vec::new();
     let mut to_open_keys = Vec::new();
@@ -3680,5 +3713,203 @@ mod tests {
                 .is_none()
         );
         wait_for_permits(&mint_quote_watch, two).await;
+    }
+
+    #[tokio::test]
+    async fn only_proof_state_filters_are_parsed_off_the_runtime_thread() {
+        static OFFLOADED_THREAD: std::sync::OnceLock<std::thread::ThreadId> =
+            std::sync::OnceLock::new();
+        static INLINE_THREAD: std::sync::OnceLock<std::thread::ThreadId> =
+            std::sync::OnceLock::new();
+
+        struct Probe<const OFFLOAD: bool>;
+        impl<const OFFLOAD: bool> super::Subscription for Probe<OFFLOAD> {
+            type Watch = features::swap::ProofStateWatch;
+            type Filter = cashu::Point;
+
+            const OFFLOAD_FILTER_PARSING: bool = OFFLOAD;
+            const INVALID_FILTER_MESSAGE: &'static str = "invalid proof Y point";
+            const NOT_FOUND: super::NotFoundPolicy = super::NotFoundPolicy::Impossible;
+            const SUBSCRIBE_FAILED_LOG: &'static str = "probe failed";
+
+            fn parse_filter(raw: &str) -> Option<Self::Filter> {
+                let thread = if OFFLOAD { &OFFLOADED_THREAD } else { &INLINE_THREAD };
+                thread.set(std::thread::current().id()).unwrap();
+                cashu::Point::from_hex(raw).ok()
+            }
+
+            fn watch_key(filter: Self::Filter) -> <Self::Watch as features::watch::Watch>::Key {
+                filter
+            }
+
+            fn shared_key(key: &<Self::Watch as features::watch::Watch>::Key) -> super::WatchKey {
+                super::WatchKey::ProofState(*key)
+            }
+
+            async fn open_many(
+                state: &crate::state::AppState,
+                keys: features::watch::KeyBatch<<Self::Watch as features::watch::Watch>::Key>,
+            ) -> super::OpenedManyResult<Self::Watch> {
+                features::swap::watch_proof_states(&state.database, &state.proof_state_watch, keys)
+                    .await
+            }
+
+            fn format_payload(
+                filter: Self::Filter,
+                value: <Self::Watch as features::watch::Watch>::Value,
+            ) -> Option<serde_json::Value> {
+                super::ProofStateSubscription::format_payload(filter, value)
+            }
+        }
+
+        const {
+            assert!(<super::ProofStateSubscription as super::Subscription>::OFFLOAD_FILTER_PARSING);
+            assert!(!<super::MintQuoteSubscription as super::Subscription>::OFFLOAD_FILTER_PARSING);
+            assert!(!<super::MeltQuoteSubscription as super::Subscription>::OFFLOAD_FILTER_PARSING);
+        }
+
+        let state = test_app_state();
+        let mut subscriptions = super::ActiveSubscriptions::new();
+        let (sender, _receiver) = tokio::sync::mpsc::channel(8);
+
+        let worker_thread = std::thread::current().id();
+        let single_invalid =
+            super::SubscribeFilters::try_from_vec(vec!["not-a-point".to_owned()]).unwrap();
+        let offloaded_reply = super::subscribe::<Probe<true>>(
+            super::RequestId::Integer(1),
+            "probe-offloaded".to_owned(),
+            single_invalid.clone(),
+            &state,
+            &mut subscriptions,
+            &sender,
+        )
+        .await;
+        assert_eq!(
+            parse_reply(&offloaded_reply.frames[0])["error"]["code"],
+            super::JSONRPC_INVALID_PARAMS
+        );
+        assert_ne!(OFFLOADED_THREAD.get().unwrap(), &worker_thread);
+
+        let inline_reply = super::subscribe::<Probe<false>>(
+            super::RequestId::Integer(2),
+            "probe-inline".to_owned(),
+            single_invalid,
+            &state,
+            &mut subscriptions,
+            &sender,
+        )
+        .await;
+        assert_eq!(
+            parse_reply(&inline_reply.frames[0])["error"]["code"],
+            super::JSONRPC_INVALID_PARAMS
+        );
+        assert_eq!(INLINE_THREAD.get().unwrap(), &worker_thread);
+
+        assert!(subscriptions.entries.is_empty());
+        assert_eq!(subscriptions.active_watcher_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn full_proof_filter_batch_validates_every_point_before_applying_watcher_limit() {
+        let state = test_app_state();
+        let mut subscriptions = super::ActiveSubscriptions::new();
+        let mut throttle = super::SubscriptionThrottle::new();
+        let now = tokio::time::Instant::now();
+        let (sender, _receiver) = tokio::sync::mpsc::channel(8);
+        let mut hundred_with_invalid: Vec<String> = (0..(features::keysets::ARRAY_LENGTH_MAX_USIZE
+            - 1))
+            .map(|i| {
+                cashu::hash_to_curve(format!("ws-offload-pt-{i}").as_bytes()).unwrap().to_hex()
+            })
+            .collect();
+        hundred_with_invalid.push("not-a-valid-secp256k1-point".to_owned());
+        let invalid_reply = super::handle_text_message(
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "subscribe",
+                "params": {
+                    "kind": "proof_state",
+                    "subId": "proof-100-invalid",
+                    "filters": hundred_with_invalid,
+                },
+                "id": 3,
+            })
+            .to_string(),
+            now,
+            &state,
+            &mut subscriptions,
+            &mut throttle,
+            &sender,
+        )
+        .await;
+        assert_eq!(parse_reply(&invalid_reply[0])["error"]["code"], super::JSONRPC_INVALID_PARAMS);
+        assert_eq!(parse_reply(&invalid_reply[0])["error"]["message"], "invalid proof Y point");
+        assert!(subscriptions.entries.is_empty());
+
+        let point_a = cashu::hash_to_curve(b"ws-offload-dedup-a").unwrap().to_hex();
+        let point_b = cashu::hash_to_curve(b"ws-offload-dedup-b").unwrap().to_hex();
+        let seed_limit = u8::try_from(super::WATCHERS_PER_CONNECTION_MAX - 1).unwrap();
+        let seeds: Vec<u8> = (1..=seed_limit).collect();
+        let _seed_watchers = insert_dummy_watchers(&mut subscriptions, "seed", &seeds);
+        assert_eq!(subscriptions.active_watcher_count(), super::WATCHERS_PER_CONNECTION_MAX - 1);
+
+        let hundred_duplicates = vec![point_a.clone(); features::keysets::ARRAY_LENGTH_MAX_USIZE];
+        let dedup_reply = super::handle_text_message(
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "subscribe",
+                "params": {
+                    "kind": "proof_state",
+                    "subId": "proof-100-dedup",
+                    "filters": hundred_duplicates,
+                },
+                "id": 4,
+            })
+            .to_string(),
+            now,
+            &state,
+            &mut subscriptions,
+            &mut throttle,
+            &sender,
+        )
+        .await;
+        assert_eq!(
+            parse_reply(&dedup_reply[0])["error"]["code"],
+            super::JSONRPC_WATCH_CAPACITY_UNAVAILABLE
+        );
+        assert_eq!(parse_reply(&dedup_reply[0])["error"]["message"], "watch capacity unavailable");
+
+        let mut hundred_exceeding_limit =
+            vec![point_a; features::keysets::ARRAY_LENGTH_MAX_USIZE - 1];
+        hundred_exceeding_limit.push(point_b);
+        let limit_reply = super::handle_text_message(
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "subscribe",
+                "params": {
+                    "kind": "proof_state",
+                    "subId": "proof-100-limit",
+                    "filters": hundred_exceeding_limit,
+                },
+                "id": 5,
+            })
+            .to_string(),
+            now,
+            &state,
+            &mut subscriptions,
+            &mut throttle,
+            &sender,
+        )
+        .await;
+        assert_eq!(
+            parse_reply(&limit_reply[0])["error"]["code"],
+            super::JSONRPC_WATCHER_LIMIT_EXCEEDED
+        );
+        assert_eq!(
+            parse_reply(&limit_reply[0])["error"]["message"],
+            "active watcher limit exceeded"
+        );
+        assert!(!subscriptions.entries.contains_key("proof-100-limit"));
+        assert_eq!(subscriptions.active_watcher_count(), super::WATCHERS_PER_CONNECTION_MAX - 1);
     }
 }

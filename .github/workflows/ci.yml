@@ -175,6 +175,32 @@ jobs:
           primary-key: ${{ steps.nix-cache.outputs.primary-key }}
           gc-max-store-size: 2G
 
+  test:
+    needs: changes
+    if: ${{ !github.event.pull_request.draft && needs.changes.outputs.run_ci == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+
+      - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569
+        with:
+          primary-key: &test-deps-key >-
+            nix-test-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix',
+            'flake.lock', 'nix/**', 'rust-toolchain.toml', 'Cargo.lock', '**/Cargo.toml') }}
+          restore-prefixes-first-match: &test-deps-prefix >-
+            nix-test-deps-${{ runner.os }}-${{ runner.arch }}-
+          save: false
+
+      - name: Test
+        run: >-
+          nix build -L --no-update-lock-file --out-link result-tests
+          .#checks.x86_64-linux.tests
+
   package:
     needs: changes
     if: ${{ !github.event.pull_request.draft && needs.changes.outputs.run_ci == 'true' }}
@@ -193,7 +219,7 @@ jobs:
           restore-prefixes-first-match: *deps-prefix
           save: false
 
-      - name: Build and test
+      - name: Build
         run: nix build -L --no-update-lock-file .#default
 
       - name: Build the image
@@ -277,7 +303,7 @@ jobs:
 
   publish:
     if: github.ref == 'refs/heads/main'
-    needs: [clippy, checks, package]
+    needs: [clippy, checks, test, package]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -643,9 +669,41 @@ jobs:
         if: *deps-missing
         run: nix build -L --no-update-lock-file --out-link result-deps .#deps
 
+  test-deps-cache:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      cache-key: ${{ steps.nix-cache.outputs.primary-key }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - id: nix-cache
+        uses: nix-community/cache-nix-action/restore@7df957e333c1e5da7721f60227dbba6d06080569
+        with:
+          primary-key: *test-deps-key
+          lookup-only: true
+
+      - if: &test-deps-missing steps.nix-cache.outputs.hit-primary-key != 'true'
+        uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+
+      - if: *test-deps-missing
+        uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569
+        with:
+          primary-key: *test-deps-key
+          restore-prefixes-first-match: *test-deps-prefix
+          save: true
+          gc-max-store-size: 3G
+
+      - name: Build test dependencies
+        if: *test-deps-missing
+        run: nix build -L --no-update-lock-file --out-link result-deps-test .#depsTest
+
   prune-nix-caches:
     if: github.ref == 'refs/heads/main'
-    needs: [checks, deps-cache]
+    needs: [checks, deps-cache, test-deps-cache]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -657,6 +715,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           CHECKS_KEY: ${{ needs.checks.outputs.cache-key }}
           DEPS_KEY: ${{ needs.deps-cache.outputs.cache-key }}
+          TEST_DEPS_KEY: ${{ needs.test-deps-cache.outputs.cache-key }}
         run: |
           caches=$(gh cache list --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF" \
             --key nix- --limit 100 --json id,key)
@@ -666,8 +725,9 @@ jobs:
             exit 0
           fi
 
-          for key in "$CHECKS_KEY" "$DEPS_KEY"; do
-            if [[ ! "$key" =~ ^nix-(checks|deps)-$RUNNER_OS-$RUNNER_ARCH-[0-9a-f]{64}$ ]]; then
+          pattern="^nix-(checks|deps|test-deps)-${RUNNER_OS}-${RUNNER_ARCH}-[0-9a-f]{64}$"
+          for key in "$CHECKS_KEY" "$DEPS_KEY" "$TEST_DEPS_KEY"; do
+            if [[ ! "$key" =~ $pattern ]]; then
               echo "Skipping cleanup for missing or invalid cache key" >&2
               continue
             fi
@@ -816,7 +876,7 @@ jobs:
 
   ci-gate:
     if: ${{ always() && !github.event.pull_request.draft }}
-    needs: [changes, clippy, checks, package, mutants]
+    needs: [changes, clippy, checks, test, package, mutants]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -827,6 +887,7 @@ jobs:
           RUN_CI: ${{ needs.changes.outputs.run_ci }}
           CLIPPY_RESULT: ${{ needs.clippy.result }}
           CHECKS_RESULT: ${{ needs.checks.result }}
+          TEST_RESULT: ${{ needs.test.result }}
           PACKAGE_RESULT: ${{ needs.package.result }}
           MUTANTS_RESULT: ${{ needs.mutants.result }}
         run: |
@@ -852,6 +913,7 @@ jobs:
           for job in \
             "clippy:$expected:$CLIPPY_RESULT" \
             "checks:$expected:$CHECKS_RESULT" \
+            "test:$expected:$TEST_RESULT" \
             "package:$expected:$PACKAGE_RESULT" \
             "mutants:$mutants_expected:$MUTANTS_RESULT"; do
             IFS=: read -r name want result <<< "$job"
