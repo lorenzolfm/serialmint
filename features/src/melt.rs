@@ -1306,14 +1306,16 @@ pub async fn pending_payment(
 pub async fn stale_pending_melts(
     database: &database::Pool,
     minimum_age: std::time::Duration,
+    after: Option<database::queries::melt_quotes::PendingMeltCursor>,
     limit: std::num::NonZeroU16,
 ) -> Result<Vec<PendingMelt>, database::Error> {
     database
         .read(async move |connection| {
             let before = connection.now().get() - minimum_age;
-            let quotes =
-                database::queries::melt_quotes::list_pending_older_than(connection, before, limit)
-                    .await?;
+            let quotes = database::queries::melt_quotes::list_pending_older_than(
+                connection, before, after, limit,
+            )
+            .await?;
             pending_with_outbox(connection, quotes).await
         })
         .await
@@ -2007,6 +2009,20 @@ const _: () = assert!(
 pub struct PendingMelt {
     pub quote: database::queries::melt_quotes::MeltQuote,
     pub outbox_state: database::queries::outbox::MessageState,
+}
+
+impl PendingMelt {
+    #[must_use]
+    pub fn cursor(&self) -> database::queries::melt_quotes::PendingMeltCursor {
+        let database::queries::melt_quotes::MeltQuoteState::Pending { pending_at, .. } =
+            self.quote.state()
+        else {
+            unreachable!("pending melt always has pending state");
+        };
+        let id = database::types::PositiveBigint::try_from(*self.quote.id())
+            .unwrap_or_else(|_| unreachable!("identity id is positive"));
+        database::queries::melt_quotes::PendingMeltCursor { pending_at, id }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -3056,19 +3072,36 @@ mod tests {
 
         let limit = std::num::NonZeroU16::new(10).unwrap();
         now.store(1_900_000_010, std::sync::atomic::Ordering::SeqCst);
-        let too_young =
-            crate::melt::stale_pending_melts(&pool, std::time::Duration::from_secs(15), limit)
-                .await
-                .unwrap();
+        let too_young = crate::melt::stale_pending_melts(
+            &pool,
+            std::time::Duration::from_secs(15),
+            None,
+            limit,
+        )
+        .await
+        .unwrap();
         assert_eq!(too_young, Vec::new());
 
         now.store(1_900_000_020, std::sync::atomic::Ordering::SeqCst);
-        let stale =
-            crate::melt::stale_pending_melts(&pool, std::time::Duration::from_secs(15), limit)
-                .await
-                .unwrap();
+        let stale = crate::melt::stale_pending_melts(
+            &pool,
+            std::time::Duration::from_secs(15),
+            None,
+            limit,
+        )
+        .await
+        .unwrap();
         assert_eq!(stale.len(), 1);
         assert_eq!(stale[0].quote.quote_digest(), quote_id.digest());
+        let after_first = crate::melt::stale_pending_melts(
+            &pool,
+            std::time::Duration::from_secs(15),
+            Some(stale[0].cursor()),
+            limit,
+        )
+        .await
+        .unwrap();
+        assert_eq!(after_first, Vec::new());
 
         let crate::melt::PendingPaymentOutcome::Pending { invoice_expired: not_expired, .. } =
             crate::melt::pending_payment(&pool, quote_id.digest(), stale[0].quote.state_version())
@@ -3855,6 +3888,7 @@ mod tests {
             crate::melt::stale_pending_melts(
                 &pool,
                 std::time::Duration::ZERO,
+                None,
                 std::num::NonZeroU16::new(10).unwrap(),
             ),
         )

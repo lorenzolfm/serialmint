@@ -192,12 +192,25 @@ async fn melt_quotes_lifecycle_pagination_change_outputs_and_expiry_batches() {
         pending_at: pending_b.pending_at().unwrap(),
         id: database::types::PositiveBigint::try_from(*pending_b.id()).unwrap(),
     };
-    let (all_pending, second_half) = later_pool
+    let (all_pending, second_half, older_all, older_after) = later_pool
         .read(async move |connection| {
             let all = database::queries::melt_quotes::list_pending_page(connection, None).await?;
             let rest =
                 database::queries::melt_quotes::list_pending_page(connection, Some(cursor)).await?;
-            Ok((all.into_rows(), rest.into_rows()))
+            let before = base + time::Duration::seconds(10);
+            let limit = std::num::NonZeroU16::new(10).unwrap();
+            let older_all = database::queries::melt_quotes::list_pending_older_than(
+                connection, before, None, limit,
+            )
+            .await?;
+            let older_after = database::queries::melt_quotes::list_pending_older_than(
+                connection,
+                before,
+                Some(cursor),
+                limit,
+            )
+            .await?;
+            Ok((all.into_rows(), rest.into_rows(), older_all, older_after))
         })
         .await
         .unwrap();
@@ -206,6 +219,11 @@ async fn melt_quotes_lifecycle_pagination_change_outputs_and_expiry_batches() {
     assert_eq!(all_pending[1].id(), pending_a.id());
     assert_eq!(second_half.len(), 1);
     assert_eq!(second_half[0].id(), pending_a.id());
+    assert_eq!(older_all.len(), 2);
+    assert_eq!(older_all[0].id(), pending_b.id());
+    assert_eq!(older_all[1].id(), pending_a.id());
+    assert_eq!(older_after.len(), 1);
+    assert_eq!(older_after[0].id(), pending_a.id());
 
     let point_one = cashu::hash_to_curve(b"change-slot-1").unwrap();
     let point_two = cashu::hash_to_curve(b"change-slot-2").unwrap();
