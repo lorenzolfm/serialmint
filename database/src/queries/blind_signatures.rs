@@ -307,6 +307,26 @@ pub async fn find_by_melt_quotes_ordered(
     Ok(rows.into_iter().map(MeltChangeRow::into_pair).collect())
 }
 
+pub(super) async fn reserve_blinded_messages(
+    connection: &mut crate::WriteConnection<'_>,
+    blinded_messages: impl IntoIterator<Item = cashu::Point>,
+) -> Result<(), crate::Error> {
+    let mut reserved: Vec<cashu::Point> = blinded_messages.into_iter().collect();
+    let expected = reserved.len();
+    reserved.sort_unstable_by_key(cashu::Point::to_compressed_bytes);
+    let reserved_rows: Vec<_> = reserved
+        .into_iter()
+        .map(|blinded_message| {
+            crate::schema::blinded_messages::blinded_message
+                .eq(crate::queries::cashu_types::StoredPoint(blinded_message))
+        })
+        .collect();
+    diesel::insert_into(crate::schema::blinded_messages::table)
+        .values(reserved_rows)
+        .execute_exact(connection, expected)
+        .await
+}
+
 pub async fn insert_batch(
     connection: &mut crate::WriteConnection<'_>,
     signatures: &crate::queries::NonEmptyBatch<NewBlindSignature, BATCH_MAX_USIZE>,
@@ -323,20 +343,11 @@ pub async fn insert_batch(
         SignatureQuote::Melt(id) => (None, Some(id)),
     };
     if !matches!(quote, SignatureQuote::Melt(_)) {
-        let mut reserved: Vec<cashu::Point> =
-            signatures.iter().map(|signature| signature.blinded_message).collect();
-        reserved.sort_unstable_by_key(cashu::Point::to_compressed_bytes);
-        let reserved_rows: Vec<_> = reserved
-            .into_iter()
-            .map(|blinded_message| {
-                crate::schema::blinded_messages::blinded_message
-                    .eq(crate::queries::cashu_types::StoredPoint(blinded_message))
-            })
-            .collect();
-        diesel::insert_into(crate::schema::blinded_messages::table)
-            .values(reserved_rows)
-            .execute_exact(connection, expected)
-            .await?;
+        reserve_blinded_messages(
+            connection,
+            signatures.iter().map(|signature| signature.blinded_message),
+        )
+        .await?;
     }
     let rows: Vec<_> = signatures
         .iter()

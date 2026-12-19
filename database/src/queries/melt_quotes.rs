@@ -791,20 +791,11 @@ pub async fn insert_change_outputs(
         outputs.len()
     );
     let expected = outputs.len();
-    let mut reserved: Vec<cashu::Point> =
-        outputs.iter().map(|output| output.blinded_message).collect();
-    reserved.sort_unstable_by_key(cashu::Point::to_compressed_bytes);
-    let reserved_rows: Vec<_> = reserved
-        .into_iter()
-        .map(|blinded_message| {
-            crate::schema::blinded_messages::blinded_message
-                .eq(crate::queries::cashu_types::StoredPoint(blinded_message))
-        })
-        .collect();
-    diesel::insert_into(crate::schema::blinded_messages::table)
-        .values(reserved_rows)
-        .execute_exact(connection, expected)
-        .await?;
+    crate::queries::blind_signatures::reserve_blinded_messages(
+        connection,
+        outputs.iter().map(|output| output.blinded_message),
+    )
+    .await?;
     let rows: Vec<_> = outputs
         .iter()
         .map(|output| {
@@ -828,12 +819,16 @@ pub async fn insert_change_outputs(
         .await
 }
 
-pub async fn delete_change_outputs(
+async fn delete_matching_change_outputs<T>(
     connection: &mut crate::WriteConnection<'_>,
-    melt_quote_id: crate::types::MeltQuoteId,
-) -> Result<usize, crate::Error> {
-    let target = crate::schema::melt_change_outputs::table
-        .filter(crate::schema::melt_change_outputs::melt_quote_id.eq(melt_quote_id));
+    target: T,
+) -> Result<usize, crate::Error>
+where
+    T: diesel::query_builder::IntoUpdateTarget<Table = crate::schema::melt_change_outputs::table>,
+    T::WhereClause: diesel::query_builder::QueryFragment<diesel::pg::Pg>
+        + diesel::query_builder::QueryId
+        + Send,
+{
     let removed: Vec<DeletedChangeBlindedMessage> = diesel::delete(target)
         .returning(DeletedChangeBlindedMessage::as_select())
         .get_at_most(connection, CHANGE_OUTPUTS_MAX)
@@ -847,6 +842,15 @@ pub async fn delete_change_outputs(
         diesel::delete(reserved).execute_exact(connection, removed_count).await?;
     }
     Ok(removed_count)
+}
+
+pub async fn delete_change_outputs(
+    connection: &mut crate::WriteConnection<'_>,
+    melt_quote_id: crate::types::MeltQuoteId,
+) -> Result<usize, crate::Error> {
+    let target = crate::schema::melt_change_outputs::table
+        .filter(crate::schema::melt_change_outputs::melt_quote_id.eq(melt_quote_id));
+    delete_matching_change_outputs(connection, target).await
 }
 
 pub async fn delete_change_outputs_after_slot(
@@ -865,17 +869,5 @@ pub async fn delete_change_outputs_after_slot(
     let target = crate::schema::melt_change_outputs::table
         .filter(crate::schema::melt_change_outputs::melt_quote_id.eq(melt_quote_id))
         .filter(crate::schema::melt_change_outputs::slot.gt(keep));
-    let removed: Vec<DeletedChangeBlindedMessage> = diesel::delete(target)
-        .returning(DeletedChangeBlindedMessage::as_select())
-        .get_at_most(connection, CHANGE_OUTPUTS_MAX)
-        .await?;
-    let removed_count = removed.len();
-    if !removed.is_empty() {
-        let messages: Vec<crate::queries::cashu_types::StoredPoint> =
-            removed.into_iter().map(|row| row.blinded_message).collect();
-        let reserved = crate::schema::blinded_messages::table
-            .filter(crate::schema::blinded_messages::blinded_message.eq_any(messages));
-        diesel::delete(reserved).execute_exact(connection, removed_count).await?;
-    }
-    Ok(removed_count)
+    delete_matching_change_outputs(connection, target).await
 }
