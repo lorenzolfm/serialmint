@@ -344,7 +344,7 @@ pub(crate) async fn gate(
     }
 }
 
-pub(crate) async fn checked(
+async fn checked(
     connection: &mut database::ReadConnection<'_>,
     admin: &database::queries::admin_users::ActiveAdmin,
     permission: Permission,
