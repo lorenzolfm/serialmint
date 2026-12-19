@@ -112,6 +112,7 @@ pub(crate) struct LogsList {
     pub(crate) since: Option<prost_types::Timestamp>,
     pub(crate) until: Option<prost_types::Timestamp>,
     pub(crate) mutations_only: bool,
+    pub(crate) json: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -152,10 +153,13 @@ pub(crate) enum Action {
     },
     SignOut,
     ChangePassword,
-    WhoAmI,
+    WhoAmI {
+        json: bool,
+    },
     AdminsList {
         after: Option<database::types::AdminUserId>,
         active_only: bool,
+        json: bool,
     },
     TotpEnrol,
     TotpConfirm,
@@ -163,6 +167,7 @@ pub(crate) enum Action {
     PermissionsList {
         public_id: String,
         after: Option<i64>,
+        json: bool,
     },
     PermissionsGrant {
         public_id: String,
@@ -173,14 +178,18 @@ pub(crate) enum Action {
         public_id: String,
         method: String,
     },
-    CronsList,
+    CronsList {
+        json: bool,
+    },
     CronsEnable {
         key: String,
     },
     CronsDisable {
         key: String,
     },
-    KeysetsList,
+    KeysetsList {
+        json: bool,
+    },
     KeysetsRotate {
         input_fee_ppk: database::queries::keysets::InputFeePartsPerThousand,
         expected_active_keyset_id: Option<database::queries::keysets::KeysetIdV2>,
@@ -188,6 +197,7 @@ pub(crate) enum Action {
     LogsList(Box<LogsList>),
     MeltsListPending {
         after: Option<MeltCursor>,
+        json: bool,
     },
     MeltsReconcile {
         attempt: features::melt::MeltAttempt,
@@ -197,11 +207,14 @@ pub(crate) enum Action {
     MessagesListDead {
         address: Option<String>,
         after: Option<i64>,
+        json: bool,
     },
     MessagesRevive {
         id: i64,
     },
-    Solvency,
+    Solvency {
+        json: bool,
+    },
 }
 
 fn contains_help(args: &[String]) -> bool {
@@ -279,10 +292,10 @@ fn parse_action(words: &[String]) -> Option<Result<ParsedAction, String>> {
             Action::ChangePassword,
             crate::commands::HelpTopic::AdminChangePassword,
         )),
-        "whoami" => Some(expect_empty(
+        "whoami" => Some(parse_json_only(
             "whoami",
             tail,
-            Action::WhoAmI,
+            |json| Action::WhoAmI { json },
             crate::commands::HelpTopic::AdminWhoAmI,
         )),
         "list" => Some(parse_list_admins(tail)),
@@ -293,14 +306,38 @@ fn parse_action(words: &[String]) -> Option<Result<ParsedAction, String>> {
         "logs" => Some(parse_logs(tail)),
         "melts" => Some(parse_melts(tail)),
         "messages" => Some(parse_messages(tail)),
-        "solvency" => Some(expect_empty(
+        "solvency" => Some(parse_json_only(
             "solvency",
             tail,
-            Action::Solvency,
+            |json| Action::Solvency { json },
             crate::commands::HelpTopic::AdminSolvency,
         )),
         _ => None,
     }
+}
+
+fn parse_json_only(
+    name: &str,
+    tail: &[String],
+    build: impl FnOnce(bool) -> Action,
+    help: crate::commands::HelpTopic,
+) -> Result<ParsedAction, String> {
+    if contains_help(tail) {
+        return Ok(ParsedAction::Help(help));
+    }
+    let mut json = false;
+    for arg in tail {
+        match arg.as_str() {
+            "--json" => {
+                if json {
+                    return Err("--json specified more than once".to_owned());
+                }
+                json = true;
+            },
+            other => return Err(format!("admin {name}: unexpected argument {other}")),
+        }
+    }
+    Ok(ParsedAction::Action(build(json)))
 }
 
 fn expect_empty(
@@ -338,6 +375,7 @@ fn parse_list_admins(tail: &[String]) -> Result<ParsedAction, String> {
     let mut args = tail.iter();
     let mut after = None;
     let mut active_only = false;
+    let mut json = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--after" => {
@@ -358,12 +396,18 @@ fn parse_list_admins(tail: &[String]) -> Result<ParsedAction, String> {
                 }
                 active_only = true;
             },
+            "--json" => {
+                if json {
+                    return Err("--json specified more than once".to_owned());
+                }
+                json = true;
+            },
             other => {
                 return Err(format!("admin list: unexpected argument {other}"));
             },
         }
     }
-    Ok(ParsedAction::Action(Action::AdminsList { after, active_only }))
+    Ok(ParsedAction::Action(Action::AdminsList { after, active_only, json }))
 }
 
 fn parse_totp(tail: &[String]) -> Result<ParsedAction, String> {
@@ -391,22 +435,44 @@ fn parse_permissions(tail: &[String]) -> Result<ParsedAction, String> {
                 return Ok(ParsedAction::Help(crate::commands::HelpTopic::AdminPermissionsList));
             }
             let Some((public_id, rest)) = args.split_first() else {
-                return Err("usage: serialmint admin permissions list <public_id> [--after <id>]"
-                    .to_owned());
+                return Err(
+                    "usage: serialmint admin permissions list <public_id> [--after <id>] [--json]"
+                        .to_owned(),
+                );
             };
-            let after = match rest {
-                [] => None,
-                [flag, value] if flag == "--after" => Some(parse_i64("--after", value)?),
-                _ => {
-                    return Err(
-                        "usage: serialmint admin permissions list <public_id> [--after <id>]"
-                            .to_owned(),
-                    );
-                },
-            };
+            if public_id.starts_with('-') {
+                return Err(
+                    "usage: serialmint admin permissions list <public_id> [--after <id>] [--json]"
+                        .to_owned(),
+                );
+            }
+            let mut iter = rest.iter();
+            let mut after = None;
+            let mut json = false;
+            while let Some(flag) = iter.next() {
+                match flag.as_str() {
+                    "--after" => {
+                        take_flag_value(&mut iter, flag, &mut after, "a permission id", |value| {
+                            parse_i64(flag, value)
+                        })?;
+                    },
+                    "--json" => {
+                        if json {
+                            return Err("--json specified more than once".to_owned());
+                        }
+                        json = true;
+                    },
+                    _ => {
+                        return Err("usage: serialmint admin permissions list <public_id> \
+                             [--after <id>] [--json]"
+                            .to_owned());
+                    },
+                }
+            }
             Ok(ParsedAction::Action(Action::PermissionsList {
                 public_id: public_id.clone(),
                 after,
+                json,
             }))
         },
         "grant" => {
@@ -459,15 +525,32 @@ fn parse_crons(tail: &[String]) -> Result<ParsedAction, String> {
     if contains_help(tail) {
         return Ok(ParsedAction::Help(crate::commands::HelpTopic::AdminCrons));
     }
-    match tail {
-        [sub] if sub == "list" => Ok(ParsedAction::Action(Action::CronsList)),
-        [sub, key] if sub == "enable" => {
-            Ok(ParsedAction::Action(Action::CronsEnable { key: key.clone() }))
+    let Some((sub, args)) = tail.split_first() else {
+        return Err(
+            "usage: serialmint admin crons <list [--json]|enable <key>|disable <key>>".to_owned()
+        );
+    };
+    match sub.as_str() {
+        "list" => parse_json_only(
+            "crons list",
+            args,
+            |json| Action::CronsList { json },
+            crate::commands::HelpTopic::AdminCrons,
+        ),
+        "enable" => match args {
+            [key] => Ok(ParsedAction::Action(Action::CronsEnable { key: key.clone() })),
+            _ => Err("usage: serialmint admin crons <list [--json]|enable <key>|disable <key>>"
+                .to_owned()),
         },
-        [sub, key] if sub == "disable" => {
-            Ok(ParsedAction::Action(Action::CronsDisable { key: key.clone() }))
+        "disable" => match args {
+            [key] => Ok(ParsedAction::Action(Action::CronsDisable { key: key.clone() })),
+            _ => Err("usage: serialmint admin crons <list [--json]|enable <key>|disable <key>>"
+                .to_owned()),
         },
-        _ => Err("usage: serialmint admin crons <list|enable <key>|disable <key>>".to_owned()),
+        _ => {
+            Err("usage: serialmint admin crons <list [--json]|enable <key>|disable <key>>"
+                .to_owned())
+        },
     }
 }
 
@@ -488,10 +571,10 @@ fn parse_keysets(tail: &[String]) -> Result<ParsedAction, String> {
         return Ok(ParsedAction::Help(crate::commands::HelpTopic::AdminKeysets));
     }
     match sub.as_str() {
-        "list" => expect_empty(
+        "list" => parse_json_only(
             "keysets list",
             args,
-            Action::KeysetsList,
+            |json| Action::KeysetsList { json },
             crate::commands::HelpTopic::AdminKeysetsList,
         ),
         "rotate" => {
@@ -591,6 +674,7 @@ fn parse_logs(tail: &[String]) -> Result<ParsedAction, String> {
     let mut since = None;
     let mut until = None;
     let mut mutations_only = false;
+    let mut json = false;
     while let Some(flag) = iter.next() {
         match flag.as_str() {
             "--after" => {
@@ -671,6 +755,12 @@ fn parse_logs(tail: &[String]) -> Result<ParsedAction, String> {
                 }
                 mutations_only = true;
             },
+            "--json" => {
+                if json {
+                    return Err("--json specified more than once".to_owned());
+                }
+                json = true;
+            },
             other => {
                 return Err(format!("admin logs list: unexpected argument {other}"));
             },
@@ -709,6 +799,7 @@ fn parse_logs(tail: &[String]) -> Result<ParsedAction, String> {
         since,
         until,
         mutations_only,
+        json,
     }))))
 }
 
@@ -815,16 +906,49 @@ fn parse_melts(tail: &[String]) -> Result<ParsedAction, String> {
     }
 }
 
+fn parse_melt_cursor(flag: &str, value: &str) -> Result<MeltCursor, String> {
+    let mut parts = value.split(':');
+    let (Some(seconds_raw), Some(nanos_raw), Some(id_raw), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(format!("{flag} {value}: expected <seconds>:<nanos>:<id>"));
+    };
+    let seconds = parse_i64(flag, seconds_raw)?;
+    if seconds < 0 {
+        return Err(format!("{flag} {value}: seconds must be non-negative"));
+    }
+    let nanos = nanos_raw.parse::<i32>().map_err(|error| format!("{flag} {value}: {error}"))?;
+    if !(0..NANOS_PER_SECOND).contains(&nanos) {
+        return Err(format!("{flag} {value}: nanos must be between 0 and 999999999"));
+    }
+    let id = parse_i64(flag, id_raw)?;
+    if id <= 0 {
+        return Err(format!("{flag} {value}: id must be positive"));
+    }
+    Ok(MeltCursor { seconds, nanos, id })
+}
+
 fn parse_melts_list_pending(args: &[String]) -> Result<ParsedAction, String> {
     if contains_help(args) {
         return Ok(ParsedAction::Help(crate::commands::HelpTopic::AdminMeltsListPending));
     }
     let mut iter = args.iter();
+    let mut after_token = None;
     let mut seconds = None;
     let mut nanos = None;
     let mut id = None;
+    let mut json = false;
     while let Some(flag) = iter.next() {
         match flag.as_str() {
+            "--after" => {
+                take_flag_value(
+                    &mut iter,
+                    flag,
+                    &mut after_token,
+                    "<seconds>:<nanos>:<id>",
+                    |value| parse_melt_cursor(flag, value),
+                )?;
+            },
             "--after-seconds" => {
                 take_flag_value(&mut iter, flag, &mut seconds, "seconds", |value| {
                     let parsed = parse_i64(flag, value)?;
@@ -853,24 +977,41 @@ fn parse_melts_list_pending(args: &[String]) -> Result<ParsedAction, String> {
                     Ok(parsed)
                 })?;
             },
+            "--json" => {
+                if json {
+                    return Err("--json specified more than once".to_owned());
+                }
+                json = true;
+            },
             other => {
                 return Err(format!("admin melts list-pending: unexpected argument {other}"));
             },
         }
     }
-    let after = match (seconds, nanos, id) {
-        (None, None, None) => None,
-        (Some(seconds), nanos, Some(id)) => {
-            Some(MeltCursor { seconds, nanos: nanos.unwrap_or(0), id })
-        },
-        _ => {
-            return Err(
-                "admin melts list-pending: --after-seconds and --after-id must be given together"
-                    .to_owned(),
-            );
-        },
+    let has_legacy = seconds.is_some() || nanos.is_some() || id.is_some();
+    if after_token.is_some() && has_legacy {
+        return Err("admin melts list-pending: --after cannot be combined with --after-seconds, \
+             --after-nanos or --after-id"
+            .to_owned());
+    }
+    let after = if let Some(cursor) = after_token {
+        Some(cursor)
+    } else {
+        match (seconds, nanos, id) {
+            (None, None, None) => None,
+            (Some(seconds), nanos, Some(id)) => {
+                Some(MeltCursor { seconds, nanos: nanos.unwrap_or(0), id })
+            },
+            _ => {
+                return Err(
+                    "admin melts list-pending: --after-seconds and --after-id must be given \
+                     together"
+                        .to_owned(),
+                );
+            },
+        }
     };
-    Ok(ParsedAction::Action(Action::MeltsListPending { after }))
+    Ok(ParsedAction::Action(Action::MeltsListPending { after, json }))
 }
 
 fn parse_melts_reconcile(
@@ -1081,6 +1222,7 @@ fn parse_messages(tail: &[String]) -> Result<ParsedAction, String> {
             let mut iter = args.iter();
             let mut address = None;
             let mut after = None;
+            let mut json = false;
             while let Some(flag) = iter.next() {
                 match flag.as_str() {
                     "--address" => {
@@ -1101,6 +1243,12 @@ fn parse_messages(tail: &[String]) -> Result<ParsedAction, String> {
                             Ok(parsed)
                         })?;
                     },
+                    "--json" => {
+                        if json {
+                            return Err("--json specified more than once".to_owned());
+                        }
+                        json = true;
+                    },
                     other => {
                         return Err(format!(
                             "admin messages list-dead: unexpected argument {other}"
@@ -1108,7 +1256,7 @@ fn parse_messages(tail: &[String]) -> Result<ParsedAction, String> {
                     },
                 }
             }
-            Ok(ParsedAction::Action(Action::MessagesListDead { address, after }))
+            Ok(ParsedAction::Action(Action::MessagesListDead { address, after, json }))
         },
         "revive" => {
             if contains_help(args) {
@@ -1213,7 +1361,7 @@ fn dial_socket_addr(address: std::net::SocketAddr) -> std::net::SocketAddr {
     }
 }
 
-pub(crate) async fn run(request: Request) -> Result<(), String> {
+pub(crate) async fn run(request: Request) -> Result<std::process::ExitCode, String> {
     let endpoint = match request.endpoint {
         Some(endpoint) => endpoint,
         None => {
@@ -1584,27 +1732,47 @@ fn format_status(status: &tonic::Status) -> String {
     format!("{}: {}", status.code(), status.message().replace('\n', "\\n"))
 }
 
-fn format_timestamp(timestamp: Option<&prost_types::Timestamp>) -> String {
-    let Some(timestamp) = timestamp else {
-        return "-".to_owned();
-    };
+fn format_optional_timestamp(timestamp: Option<&prost_types::Timestamp>) -> Option<String> {
+    let timestamp = timestamp?;
     let nanos = i128::from(timestamp.seconds) * 1_000_000_000 + i128::from(timestamp.nanos);
-    match time::OffsetDateTime::from_unix_timestamp_nanos(nanos) {
+    Some(match time::OffsetDateTime::from_unix_timestamp_nanos(nanos) {
         Ok(datetime) => datetime
             .format(&time::format_description::well_known::Rfc3339)
             .unwrap_or_else(|_| format!("{}s", timestamp.seconds)),
         Err(_) => format!("{}s", timestamp.seconds),
-    }
+    })
 }
 
-fn format_duration(duration: Option<&prost_types::Duration>) -> String {
-    let Some(duration) = duration else {
-        return "-".to_owned();
-    };
+fn format_timestamp(timestamp: Option<&prost_types::Timestamp>) -> String {
+    format_optional_timestamp(timestamp).unwrap_or_else(|| "-".to_owned())
+}
+
+fn format_optional_duration(duration: Option<&prost_types::Duration>) -> Option<String> {
+    let duration = duration?;
     let sign = if duration.seconds < 0 || duration.nanos < 0 { "-" } else { "" };
     let seconds = duration.seconds.unsigned_abs();
     let nanos = duration.nanos.unsigned_abs();
-    if nanos == 0 { format!("{sign}{seconds}s") } else { format!("{sign}{seconds}.{nanos:09}s") }
+    Some(if nanos == 0 {
+        format!("{sign}{seconds}s")
+    } else {
+        format!("{sign}{seconds}.{nanos:09}s")
+    })
+}
+
+fn format_duration(duration: Option<&prost_types::Duration>) -> String {
+    format_optional_duration(duration).unwrap_or_else(|| "-".to_owned())
+}
+
+fn write_json(out: &mut dyn std::io::Write, value: &impl serde::Serialize) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(value).map_err(|error| format!("json: {error}"))?;
+    writeln!(out, "{json}").and_then(|()| out.flush()).map_err(|error| format!("stdout: {error}"))
+}
+
+fn format_melt_cursor(cursor: &crate::proto::admin::PendingMeltCursor) -> Result<String, String> {
+    let Some(pending_at) = cursor.pending_at.as_ref() else {
+        return Err("server returned next_after without pending_at".to_owned());
+    };
+    Ok(format!("{}:{}:{}", pending_at.seconds, pending_at.nanos, cursor.id))
 }
 
 const CRON_ERROR_PREVIEW_MAX: usize = 120;
@@ -2037,7 +2205,7 @@ async fn run_with_io(
     session_file: &std::path::Path,
     action: Action,
     io: &mut Io<'_>,
-) -> Result<(), String> {
+) -> Result<std::process::ExitCode, String> {
     let channel = build_endpoint(endpoint)?
         .connect()
         .await
@@ -2067,7 +2235,7 @@ async fn run_with_io(
                 )
                 .map_err(|error| format!("stdout: {error}"))?;
             }
-            io.out.flush().map_err(|error| format!("stdout: {error}"))
+            io.out.flush().map_err(|error| format!("stdout: {error}"))?;
         },
         Action::SignOut => {
             let token = read_session_token(session_file)?;
@@ -2078,7 +2246,7 @@ async fn run_with_io(
             remove_session_token(session_file)?;
             writeln!(io.out, "signed out")
                 .and_then(|()| io.out.flush())
-                .map_err(|error| format!("stdout: {error}"))
+                .map_err(|error| format!("stdout: {error}"))?;
         },
         Action::ChangePassword => {
             let token = read_session_token(session_file)?;
@@ -2100,27 +2268,18 @@ async fn run_with_io(
             client.change_password(request).await.map_err(|status| format_status(&status))?;
             writeln!(io.out, "password changed")
                 .and_then(|()| io.out.flush())
-                .map_err(|error| format!("stdout: {error}"))
+                .map_err(|error| format!("stdout: {error}"))?;
         },
-        Action::WhoAmI => {
+        Action::WhoAmI { json } => {
             let token = read_session_token(session_file)?;
             let response = client
                 .who_am_i(authorized(crate::proto::admin::WhoAmIRequest {}, &token)?)
                 .await
                 .map_err(|status| format_status(&status))?
                 .into_inner();
-            writeln!(io.out, "public_id: {}", response.public_id)
-                .map_err(|error| format!("stdout: {error}"))?;
-            if response.password_must_change {
-                writeln!(
-                    io.out,
-                    "password_must_change: true (run `serialmint admin change-password`)"
-                )
-                .map_err(|error| format!("stdout: {error}"))?;
-            }
-            io.out.flush().map_err(|error| format!("stdout: {error}"))
+            write_whoami(io.out, &response, json)?;
         },
-        Action::AdminsList { after, active_only } => {
+        Action::AdminsList { after, active_only, json } => {
             let token = read_session_token(session_file)?;
             let request = authorized(
                 crate::proto::admin::ListAdminsRequest {
@@ -2134,24 +2293,7 @@ async fn run_with_io(
                 .await
                 .map_err(|status| format_status(&status))?
                 .into_inner();
-            for admin in response.admins {
-                let created_at = format_timestamp(admin.created_at.as_ref());
-                let status = match admin.deactivated_at.as_ref() {
-                    Some(ts) => format!("deactivated at={}", format_timestamp(Some(ts))),
-                    None => "active".to_owned(),
-                };
-                writeln!(
-                    io.out,
-                    "{} email={} created_at={created_at} {status}",
-                    admin.public_id, admin.email
-                )
-                .map_err(|error| format!("stdout: {error}"))?;
-            }
-            if let Some(next_after) = response.next_after {
-                writeln!(io.out, "next_after: {next_after}")
-                    .map_err(|error| format!("stdout: {error}"))?;
-            }
-            io.out.flush().map_err(|error| format!("stdout: {error}"))
+            write_admins_list(io.out, &response, json)?;
         },
         Action::TotpEnrol => {
             let token = read_session_token(session_file)?;
@@ -2163,7 +2305,7 @@ async fn run_with_io(
             let otpauth_uri = zeroize::Zeroizing::new(response.otpauth_uri);
             writeln!(io.out, "otpauth_uri: {}", otpauth_uri.as_str())
                 .and_then(|()| io.out.flush())
-                .map_err(|error| format!("stdout: {error}"))
+                .map_err(|error| format!("stdout: {error}"))?;
         },
         Action::TotpConfirm => {
             let token = read_session_token(session_file)?;
@@ -2187,7 +2329,7 @@ async fn run_with_io(
             for code in recovery_codes.iter() {
                 writeln!(io.out, "  {code}").map_err(|error| format!("stdout: {error}"))?;
             }
-            io.out.flush().map_err(|error| format!("stdout: {error}"))
+            io.out.flush().map_err(|error| format!("stdout: {error}"))?;
         },
         Action::TotpRemove => {
             let token = read_session_token(session_file)?;
@@ -2197,9 +2339,9 @@ async fn run_with_io(
             client.remove_totp(request).await.map_err(|status| format_status(&status))?;
             writeln!(io.out, "totp removed")
                 .and_then(|()| io.out.flush())
-                .map_err(|error| format!("stdout: {error}"))
+                .map_err(|error| format!("stdout: {error}"))?;
         },
-        Action::PermissionsList { public_id, after } => {
+        Action::PermissionsList { public_id, after, json } => {
             let token = read_session_token(session_file)?;
             let request = authorized(
                 crate::proto::admin::ListPermissionsRequest { public_id, after },
@@ -2210,47 +2352,7 @@ async fn run_with_io(
                 .await
                 .map_err(|status| format_status(&status))?
                 .into_inner();
-            for permission in response.permissions {
-                let granted_at = format_timestamp(permission.granted_at.as_ref());
-                let granter = match permission.granter {
-                    Some(crate::proto::admin::permission::Granter::AtCreation(())) => {
-                        "at_creation".to_owned()
-                    },
-                    Some(crate::proto::admin::permission::Granter::Host(())) => "host".to_owned(),
-                    Some(crate::proto::admin::permission::Granter::GrantedBy(by)) => {
-                        let expiry = match by.expiry {
-                            Some(crate::proto::admin::granted_by::Expiry::ExpiresAt(ts)) => {
-                                format!("expires_at={}", format_timestamp(Some(&ts)))
-                            },
-                            Some(crate::proto::admin::granted_by::Expiry::Never(())) => {
-                                "never".to_owned()
-                            },
-                            None => "unknown".to_owned(),
-                        };
-                        format!("by={} ({expiry})", by.by)
-                    },
-                    None => "-".to_owned(),
-                };
-                let revocation = match permission.revocation {
-                    Some(revoked) => format!(
-                        " revoked_at={} revoked_by={}",
-                        format_timestamp(revoked.at.as_ref()),
-                        revoked.by
-                    ),
-                    None => String::new(),
-                };
-                writeln!(
-                    io.out,
-                    "{} granted_at={granted_at} {granter}{revocation}",
-                    permission.method
-                )
-                .map_err(|error| format!("stdout: {error}"))?;
-            }
-            if let Some(next_after) = response.next_after {
-                writeln!(io.out, "next_after: {next_after}")
-                    .map_err(|error| format!("stdout: {error}"))?;
-            }
-            io.out.flush().map_err(|error| format!("stdout: {error}"))
+            write_permissions_list(io.out, &response, json)?;
         },
         Action::PermissionsGrant { public_id, method, expires_at } => {
             let token = read_session_token(session_file)?;
@@ -2271,7 +2373,7 @@ async fn run_with_io(
             client.grant_permission(request).await.map_err(|status| format_status(&status))?;
             writeln!(io.out, "permission granted")
                 .and_then(|()| io.out.flush())
-                .map_err(|error| format!("stdout: {error}"))
+                .map_err(|error| format!("stdout: {error}"))?;
         },
         Action::PermissionsRevoke { public_id, method } => {
             let token = read_session_token(session_file)?;
@@ -2287,66 +2389,31 @@ async fn run_with_io(
             client.revoke_permission(request).await.map_err(|status| format_status(&status))?;
             writeln!(io.out, "permission revoked")
                 .and_then(|()| io.out.flush())
-                .map_err(|error| format!("stdout: {error}"))
+                .map_err(|error| format!("stdout: {error}"))?;
         },
-        Action::CronsList => {
+        Action::CronsList { json } => {
             let token = read_session_token(session_file)?;
             let response = client
                 .list_crons(authorized(crate::proto::admin::ListCronsRequest {}, &token)?)
                 .await
                 .map_err(|status| format_status(&status))?
                 .into_inner();
-            for cron in response.crons {
-                let state = format_cron_switch(&cron, response.enabled_by_default);
-                let latest_run = format_latest_run(&cron);
-                writeln!(
-                    io.out,
-                    "{} interval={} timeout={} {state} {latest_run}",
-                    cron.key,
-                    format_duration(cron.interval.as_ref()),
-                    format_duration(cron.timeout.as_ref()),
-                )
-                .map_err(|error| format!("stdout: {error}"))?;
-            }
-            io.out.flush().map_err(|error| format!("stdout: {error}"))
+            write_crons_list(io.out, &response, json)?;
         },
         Action::CronsEnable { key } => {
-            set_cron_enabled(&mut client, session_file, io.out, &key, true).await
+            set_cron_enabled(&mut client, session_file, io.out, &key, true).await?;
         },
         Action::CronsDisable { key } => {
-            set_cron_enabled(&mut client, session_file, io.out, &key, false).await
+            set_cron_enabled(&mut client, session_file, io.out, &key, false).await?;
         },
-        Action::KeysetsList => {
+        Action::KeysetsList { json } => {
             let token = read_session_token(session_file)?;
             let response = client
                 .list_keysets(authorized(crate::proto::admin::ListKeysetsRequest {}, &token)?)
                 .await
                 .map_err(|status| format_status(&status))?
                 .into_inner();
-            for keyset in response.keysets {
-                let unit = match keyset.unit {
-                    Some(crate::proto::admin::keyset::Unit::Sat(())) => "sat",
-                    None => "unknown",
-                };
-                let (state, deactivated) = match keyset.status {
-                    Some(crate::proto::admin::keyset::Status::Active(())) => {
-                        ("active", String::new())
-                    },
-                    Some(crate::proto::admin::keyset::Status::DeactivatedAt(ts)) => {
-                        ("inactive", format!(" deactivated_at={}", format_timestamp(Some(&ts))))
-                    },
-                    None => ("unknown", String::new()),
-                };
-                let created_at = format_timestamp(keyset.created_at.as_ref());
-                writeln!(
-                    io.out,
-                    "{} unit={unit} index={} fee_ppk={} state={state} \
-                     created_at={created_at}{deactivated}",
-                    keyset.keyset_id, keyset.derivation_index, keyset.input_fee_parts_per_thousand,
-                )
-                .map_err(|error| format!("stdout: {error}"))?;
-            }
-            io.out.flush().map_err(|error| format!("stdout: {error}"))
+            write_keysets_list(io.out, &response, json)?;
         },
         Action::KeysetsRotate { input_fee_ppk, expected_active_keyset_id } => {
             let token = read_session_token(session_file)?;
@@ -2413,11 +2480,20 @@ async fn run_with_io(
                 rotated.keyset_id, rotated.derivation_index, rotated.input_fee_parts_per_thousand
             )
             .and_then(|()| io.out.flush())
-            .map_err(|error| format!("stdout: {error}"))
+            .map_err(|error| format!("stdout: {error}"))?;
         },
         Action::LogsList(logs_list) => {
-            let LogsList { order, page_size, methods, admin, codes, since, until, mutations_only } =
-                *logs_list;
+            let LogsList {
+                order,
+                page_size,
+                methods,
+                admin,
+                codes,
+                since,
+                until,
+                mutations_only,
+                json,
+            } = *logs_list;
             let token = read_session_token(session_file)?;
             let (direction, after, before) = match order {
                 database::queries::admin_logs::Order::Asc { after } => {
@@ -2450,35 +2526,9 @@ async fn run_with_io(
                 .await
                 .map_err(|status| format_status(&status))?
                 .into_inner();
-            for log in response.logs {
-                let at = format_timestamp(log.at.as_ref());
-                let code = format_grpc_code(log.response_code);
-                let (admin, session) = match log.session.as_ref() {
-                    Some(session) => (session.admin_public_id.as_str(), session.id.to_string()),
-                    None => ("-", "-".to_owned()),
-                };
-                let commit = log.commit.as_deref().unwrap_or("-");
-                let trace = log.trace_id.as_deref().map_or_else(|| "-".to_owned(), encode_hex);
-                let body = decode_request_body(&log.method, &log.request_body);
-                writeln!(
-                    io.out,
-                    "id={} at={at} method={} code={code} admin={admin} session={session} \
-                     commit={commit} trace={trace} {body}",
-                    log.id, log.method,
-                )
-                .map_err(|error| format!("stdout: {error}"))?;
-            }
-            if let Some(next_after) = response.next_after {
-                writeln!(io.out, "next_after: {next_after}")
-                    .map_err(|error| format!("stdout: {error}"))?;
-            }
-            if let Some(next_before) = response.next_before {
-                writeln!(io.out, "next_before: {next_before}")
-                    .map_err(|error| format!("stdout: {error}"))?;
-            }
-            io.out.flush().map_err(|error| format!("stdout: {error}"))
+            write_logs_list(io.out, &response, json)?;
         },
-        Action::MeltsListPending { after } => {
+        Action::MeltsListPending { after, json } => {
             let token = read_session_token(session_file)?;
             let after = after.map(|cursor| crate::proto::admin::PendingMeltCursor {
                 pending_at: Some(prost_types::Timestamp {
@@ -2494,48 +2544,7 @@ async fn run_with_io(
                 .await
                 .map_err(|status| format_status(&status))?
                 .into_inner();
-            for melt in response.melts {
-                let outbox_state =
-                    match crate::proto::admin::OutboxState::try_from(melt.outbox_state) {
-                        Ok(crate::proto::admin::OutboxState::Live) => "live",
-                        Ok(crate::proto::admin::OutboxState::Dead) => "dead",
-                        Ok(crate::proto::admin::OutboxState::Expired) => "expired",
-                        Ok(crate::proto::admin::OutboxState::Finished) => "finished",
-                        Ok(crate::proto::admin::OutboxState::Unspecified) | Err(_) => "unspecified",
-                    };
-                let revivals = melt
-                    .dead_revivals
-                    .map_or_else(String::new, |count| format!(" dead_revivals={count}"));
-                writeln!(
-                    io.out,
-                    "id={} unit={} amount={} fee_reserve={} hash={} pay_message_id={} \
-                     outbox_state={outbox_state}{revivals} pending_at={} expires_at={} \
-                     quote_digest={} state_version={}",
-                    melt.id,
-                    melt.unit,
-                    melt.amount,
-                    melt.fee_reserve,
-                    melt.payment_hash,
-                    melt.pay_message_id,
-                    format_timestamp(melt.pending_at.as_ref()),
-                    format_timestamp(melt.expires_at.as_ref()),
-                    melt.quote_digest,
-                    melt.state_version,
-                )
-                .map_err(|error| format!("stdout: {error}"))?;
-            }
-            if let Some(next) = response.next_after {
-                let Some(pending_at) = next.pending_at else {
-                    return Err("server returned next_after without pending_at".to_owned());
-                };
-                writeln!(
-                    io.out,
-                    "next_after: seconds={} nanos={} id={}",
-                    pending_at.seconds, pending_at.nanos, next.id
-                )
-                .map_err(|error| format!("stdout: {error}"))?;
-            }
-            io.out.flush().map_err(|error| format!("stdout: {error}"))
+            write_melts_list_pending(io.out, &response, json)?;
         },
         Action::MeltsReconcile { attempt, reason, resolution } => {
             let token = read_session_token(session_file)?;
@@ -2654,9 +2663,9 @@ async fn run_with_io(
                 },
             }
             .and_then(|()| io.out.flush())
-            .map_err(|error| format!("stdout: {error}"))
+            .map_err(|error| format!("stdout: {error}"))?;
         },
-        Action::MessagesListDead { address, after } => {
+        Action::MessagesListDead { address, after, json } => {
             let token = read_session_token(session_file)?;
             let request = authorized(
                 crate::proto::admin::ListDeadMessagesRequest { address, after },
@@ -2667,25 +2676,7 @@ async fn run_with_io(
                 .await
                 .map_err(|status| format_status(&status))?
                 .into_inner();
-            for message in response.messages {
-                writeln!(
-                    io.out,
-                    "id={} address={} attempts={} revivals={} dead_at={} error={} payload={}",
-                    message.id,
-                    message.address,
-                    message.attempts,
-                    message.revivals,
-                    format_timestamp(message.dead_at.as_ref()),
-                    message.last_error,
-                    message.payload,
-                )
-                .map_err(|error| format!("stdout: {error}"))?;
-            }
-            if let Some(next_after) = response.next_after {
-                writeln!(io.out, "next_after: {next_after}")
-                    .map_err(|error| format!("stdout: {error}"))?;
-            }
-            io.out.flush().map_err(|error| format!("stdout: {error}"))
+            write_messages_list_dead(io.out, &response, json)?;
         },
         Action::MessagesRevive { id } => {
             let token = read_session_token(session_file)?;
@@ -2693,9 +2684,9 @@ async fn run_with_io(
             client.revive_message(request).await.map_err(|status| format_status(&status))?;
             writeln!(io.out, "message {id} revived")
                 .and_then(|()| io.out.flush())
-                .map_err(|error| format!("stdout: {error}"))
+                .map_err(|error| format!("stdout: {error}"))?;
         },
-        Action::Solvency => {
+        Action::Solvency { json } => {
             let token = read_session_token(session_file)?;
             let request = authorized(crate::proto::admin::GetSolvencyRequest {}, &token)?;
             let response = client
@@ -2703,15 +2694,647 @@ async fn run_with_io(
                 .await
                 .map_err(|status| format_status(&status))?
                 .into_inner();
-            write_solvency(io.out, &response).map_err(|error| format!("solvency: {error}"))
+            return write_solvency(io.out, &response, json)
+                .map_err(|error| format!("solvency: {error}"));
         },
     }
+    Ok(std::process::ExitCode::SUCCESS)
+}
+
+fn write_whoami(
+    out: &mut dyn std::io::Write,
+    response: &crate::proto::admin::WhoAmIResponse,
+    json: bool,
+) -> Result<(), String> {
+    if json {
+        #[derive(serde::Serialize)]
+        struct JsonWhoAmI<'a> {
+            public_id: &'a str,
+            password_must_change: bool,
+        }
+        return write_json(
+            out,
+            &JsonWhoAmI {
+                public_id: &response.public_id,
+                password_must_change: response.password_must_change,
+            },
+        );
+    }
+    writeln!(out, "public_id: {}", response.public_id)
+        .map_err(|error| format!("stdout: {error}"))?;
+    if response.password_must_change {
+        writeln!(out, "password_must_change: true (run `serialmint admin change-password`)")
+            .map_err(|error| format!("stdout: {error}"))?;
+    }
+    out.flush().map_err(|error| format!("stdout: {error}"))
+}
+
+fn write_admins_list(
+    out: &mut dyn std::io::Write,
+    response: &crate::proto::admin::ListAdminsResponse,
+    json: bool,
+) -> Result<(), String> {
+    if json {
+        #[derive(serde::Serialize)]
+        struct JsonAdmin<'a> {
+            public_id: &'a str,
+            email: &'a str,
+            created_at: Option<String>,
+            deactivated_at: Option<String>,
+            active: bool,
+        }
+        #[derive(serde::Serialize)]
+        struct JsonAdminsList<'a> {
+            admins: Vec<JsonAdmin<'a>>,
+            next_after: Option<i64>,
+        }
+        let admins = response
+            .admins
+            .iter()
+            .map(|admin| JsonAdmin {
+                public_id: &admin.public_id,
+                email: &admin.email,
+                created_at: format_optional_timestamp(admin.created_at.as_ref()),
+                deactivated_at: format_optional_timestamp(admin.deactivated_at.as_ref()),
+                active: admin.deactivated_at.is_none(),
+            })
+            .collect();
+        return write_json(out, &JsonAdminsList { admins, next_after: response.next_after });
+    }
+    if response.admins.is_empty() {
+        writeln!(out, "admins: none").map_err(|error| format!("stdout: {error}"))?;
+    } else {
+        for admin in &response.admins {
+            let created_at = format_timestamp(admin.created_at.as_ref());
+            let status = match admin.deactivated_at.as_ref() {
+                Some(ts) => format!("deactivated at={}", format_timestamp(Some(ts))),
+                None => "active".to_owned(),
+            };
+            writeln!(
+                out,
+                "{} email={} created_at={created_at} {status}",
+                admin.public_id, admin.email
+            )
+            .map_err(|error| format!("stdout: {error}"))?;
+        }
+    }
+    if let Some(next_after) = response.next_after {
+        writeln!(out, "next_after: {next_after}").map_err(|error| format!("stdout: {error}"))?;
+    }
+    out.flush().map_err(|error| format!("stdout: {error}"))
+}
+
+fn write_permissions_list(
+    out: &mut dyn std::io::Write,
+    response: &crate::proto::admin::ListPermissionsResponse,
+    json: bool,
+) -> Result<(), String> {
+    if json {
+        #[derive(serde::Serialize)]
+        struct JsonPermission<'a> {
+            method: &'a str,
+            granted_at: Option<String>,
+            granter: &'static str,
+            granted_by: Option<&'a str>,
+            expires_at: Option<String>,
+            revoked_at: Option<String>,
+            revoked_by: Option<&'a str>,
+        }
+        #[derive(serde::Serialize)]
+        struct JsonPermissionsList<'a> {
+            permissions: Vec<JsonPermission<'a>>,
+            next_after: Option<i64>,
+        }
+        let permissions = response
+            .permissions
+            .iter()
+            .map(|permission| {
+                let (granter, granted_by, expires_at) = match permission.granter.as_ref() {
+                    Some(crate::proto::admin::permission::Granter::AtCreation(())) => {
+                        ("at_creation", None, None)
+                    },
+                    Some(crate::proto::admin::permission::Granter::Host(())) => {
+                        ("host", None, None)
+                    },
+                    Some(crate::proto::admin::permission::Granter::GrantedBy(by)) => {
+                        let expires_at = match by.expiry.as_ref() {
+                            Some(crate::proto::admin::granted_by::Expiry::ExpiresAt(ts)) => {
+                                format_optional_timestamp(Some(ts))
+                            },
+                            Some(crate::proto::admin::granted_by::Expiry::Never(())) | None => None,
+                        };
+                        ("granted_by", Some(by.by.as_str()), expires_at)
+                    },
+                    None => ("unknown", None, None),
+                };
+                let (revoked_at, revoked_by) = match permission.revocation.as_ref() {
+                    Some(revoked) => {
+                        (format_optional_timestamp(revoked.at.as_ref()), Some(revoked.by.as_str()))
+                    },
+                    None => (None, None),
+                };
+                JsonPermission {
+                    method: &permission.method,
+                    granted_at: format_optional_timestamp(permission.granted_at.as_ref()),
+                    granter,
+                    granted_by,
+                    expires_at,
+                    revoked_at,
+                    revoked_by,
+                }
+            })
+            .collect();
+        return write_json(
+            out,
+            &JsonPermissionsList { permissions, next_after: response.next_after },
+        );
+    }
+    if response.permissions.is_empty() {
+        writeln!(out, "permissions: none").map_err(|error| format!("stdout: {error}"))?;
+    } else {
+        for permission in &response.permissions {
+            let granted_at = format_timestamp(permission.granted_at.as_ref());
+            let granter = match permission.granter.as_ref() {
+                Some(crate::proto::admin::permission::Granter::AtCreation(())) => {
+                    "at_creation".to_owned()
+                },
+                Some(crate::proto::admin::permission::Granter::Host(())) => "host".to_owned(),
+                Some(crate::proto::admin::permission::Granter::GrantedBy(by)) => {
+                    let expiry = match by.expiry.as_ref() {
+                        Some(crate::proto::admin::granted_by::Expiry::ExpiresAt(ts)) => {
+                            format!("expires_at={}", format_timestamp(Some(ts)))
+                        },
+                        Some(crate::proto::admin::granted_by::Expiry::Never(())) => {
+                            "never".to_owned()
+                        },
+                        None => "unknown".to_owned(),
+                    };
+                    format!("by={} ({expiry})", by.by)
+                },
+                None => "-".to_owned(),
+            };
+            let revocation = match permission.revocation.as_ref() {
+                Some(revoked) => format!(
+                    " revoked_at={} revoked_by={}",
+                    format_timestamp(revoked.at.as_ref()),
+                    revoked.by
+                ),
+                None => String::new(),
+            };
+            writeln!(out, "{} granted_at={granted_at} {granter}{revocation}", permission.method)
+                .map_err(|error| format!("stdout: {error}"))?;
+        }
+    }
+    if let Some(next_after) = response.next_after {
+        writeln!(out, "next_after: {next_after}").map_err(|error| format!("stdout: {error}"))?;
+    }
+    out.flush().map_err(|error| format!("stdout: {error}"))
+}
+
+fn cron_latest_run_label(run: &crate::proto::admin::CronRun) -> Option<&'static str> {
+    let (Some(_), Some(_), Some(_)) = (run.slot, run.started_at, run.deadline) else {
+        return None;
+    };
+    let outcome = crate::proto::admin::CronRunOutcome::try_from(run.outcome);
+    match (outcome, run.finished_at, run.error.as_deref()) {
+        (Ok(crate::proto::admin::CronRunOutcome::Running), None, None) => Some("running"),
+        (Ok(crate::proto::admin::CronRunOutcome::Success), Some(_), None) => Some("success"),
+        (Ok(crate::proto::admin::CronRunOutcome::Failure), Some(_), Some(error))
+            if !error.is_empty() =>
+        {
+            Some("failure")
+        },
+        (Ok(crate::proto::admin::CronRunOutcome::Interrupted), Some(_), None) => {
+            Some("interrupted")
+        },
+        (Ok(crate::proto::admin::CronRunOutcome::Abandoned), Some(_), None) => Some("abandoned"),
+        _ => None,
+    }
+}
+
+fn write_crons_list(
+    out: &mut dyn std::io::Write,
+    response: &crate::proto::admin::ListCronsResponse,
+    json: bool,
+) -> Result<(), String> {
+    if json {
+        #[derive(serde::Serialize)]
+        struct JsonCronRun {
+            outcome: &'static str,
+            slot: Option<String>,
+            started_at: Option<String>,
+            deadline: Option<String>,
+            finished_at: Option<String>,
+            error: Option<String>,
+        }
+        #[derive(serde::Serialize)]
+        struct JsonCron<'a> {
+            key: &'a str,
+            interval: Option<String>,
+            timeout: Option<String>,
+            enabled: Option<bool>,
+            default_enabled: Option<bool>,
+            switch: &'static str,
+            changed_at: Option<String>,
+            changed_by: Option<&'a str>,
+            latest_run: Option<JsonCronRun>,
+        }
+        #[derive(serde::Serialize)]
+        struct JsonCronsList<'a> {
+            enabled_by_default: bool,
+            crons: Vec<JsonCron<'a>>,
+        }
+        let crons = response
+            .crons
+            .iter()
+            .map(|cron| {
+                let (enabled, switch, changed_at, changed_by) = match cron.switch.as_ref() {
+                    Some(crate::proto::admin::cron::Switch::NeverChanged(())) => (
+                        Some(cron.default_enabled.unwrap_or(response.enabled_by_default)),
+                        "default",
+                        None,
+                        None,
+                    ),
+                    Some(crate::proto::admin::cron::Switch::Changed(change)) => (
+                        Some(change.enabled),
+                        "changed",
+                        format_optional_timestamp(change.at.as_ref()),
+                        Some(change.by.as_str()),
+                    ),
+                    None => (None, "unknown", None, None),
+                };
+                let latest_run = cron.latest_run.as_ref().and_then(|run| {
+                    let outcome = cron_latest_run_label(run)?;
+                    Some(JsonCronRun {
+                        outcome,
+                        slot: format_optional_timestamp(run.slot.as_ref()),
+                        started_at: format_optional_timestamp(run.started_at.as_ref()),
+                        deadline: format_optional_timestamp(run.deadline.as_ref()),
+                        finished_at: format_optional_timestamp(run.finished_at.as_ref()),
+                        error: run.error.as_deref().map(cron_error_preview),
+                    })
+                });
+                JsonCron {
+                    key: &cron.key,
+                    interval: format_optional_duration(cron.interval.as_ref()),
+                    timeout: format_optional_duration(cron.timeout.as_ref()),
+                    enabled,
+                    default_enabled: cron.default_enabled,
+                    switch,
+                    changed_at,
+                    changed_by,
+                    latest_run,
+                }
+            })
+            .collect();
+        return write_json(
+            out,
+            &JsonCronsList { enabled_by_default: response.enabled_by_default, crons },
+        );
+    }
+    if response.crons.is_empty() {
+        writeln!(out, "crons: none").map_err(|error| format!("stdout: {error}"))?;
+    } else {
+        for cron in &response.crons {
+            let state = format_cron_switch(cron, response.enabled_by_default);
+            let latest_run = format_latest_run(cron);
+            writeln!(
+                out,
+                "{} interval={} timeout={} {state} {latest_run}",
+                cron.key,
+                format_duration(cron.interval.as_ref()),
+                format_duration(cron.timeout.as_ref()),
+            )
+            .map_err(|error| format!("stdout: {error}"))?;
+        }
+    }
+    out.flush().map_err(|error| format!("stdout: {error}"))
+}
+
+fn write_keysets_list(
+    out: &mut dyn std::io::Write,
+    response: &crate::proto::admin::ListKeysetsResponse,
+    json: bool,
+) -> Result<(), String> {
+    if json {
+        #[derive(serde::Serialize)]
+        struct JsonKeyset<'a> {
+            keyset_id: &'a str,
+            unit: &'static str,
+            derivation_index: u32,
+            input_fee_parts_per_thousand: u32,
+            state: &'static str,
+            created_at: Option<String>,
+            deactivated_at: Option<String>,
+        }
+        #[derive(serde::Serialize)]
+        struct JsonKeysetsList<'a> {
+            keysets: Vec<JsonKeyset<'a>>,
+        }
+        let keysets = response
+            .keysets
+            .iter()
+            .map(|keyset| {
+                let unit = match keyset.unit {
+                    Some(crate::proto::admin::keyset::Unit::Sat(())) => "sat",
+                    None => "unknown",
+                };
+                let (state, deactivated_at) = match keyset.status.as_ref() {
+                    Some(crate::proto::admin::keyset::Status::Active(())) => ("active", None),
+                    Some(crate::proto::admin::keyset::Status::DeactivatedAt(ts)) => {
+                        ("inactive", format_optional_timestamp(Some(ts)))
+                    },
+                    None => ("unknown", None),
+                };
+                JsonKeyset {
+                    keyset_id: &keyset.keyset_id,
+                    unit,
+                    derivation_index: keyset.derivation_index,
+                    input_fee_parts_per_thousand: keyset.input_fee_parts_per_thousand,
+                    state,
+                    created_at: format_optional_timestamp(keyset.created_at.as_ref()),
+                    deactivated_at,
+                }
+            })
+            .collect();
+        return write_json(out, &JsonKeysetsList { keysets });
+    }
+    if response.keysets.is_empty() {
+        writeln!(out, "keysets: none").map_err(|error| format!("stdout: {error}"))?;
+    } else {
+        for keyset in &response.keysets {
+            let unit = match keyset.unit {
+                Some(crate::proto::admin::keyset::Unit::Sat(())) => "sat",
+                None => "unknown",
+            };
+            let (state, deactivated) = match keyset.status.as_ref() {
+                Some(crate::proto::admin::keyset::Status::Active(())) => ("active", String::new()),
+                Some(crate::proto::admin::keyset::Status::DeactivatedAt(ts)) => {
+                    ("inactive", format!(" deactivated_at={}", format_timestamp(Some(ts))))
+                },
+                None => ("unknown", String::new()),
+            };
+            let created_at = format_timestamp(keyset.created_at.as_ref());
+            writeln!(
+                out,
+                "{} unit={unit} index={} fee_ppk={} state={state} \
+                 created_at={created_at}{deactivated}",
+                keyset.keyset_id, keyset.derivation_index, keyset.input_fee_parts_per_thousand,
+            )
+            .map_err(|error| format!("stdout: {error}"))?;
+        }
+    }
+    out.flush().map_err(|error| format!("stdout: {error}"))
+}
+
+fn write_logs_list(
+    out: &mut dyn std::io::Write,
+    response: &crate::proto::admin::ListAdminLogsResponse,
+    json: bool,
+) -> Result<(), String> {
+    if json {
+        #[derive(serde::Serialize)]
+        struct JsonAdminLog<'a> {
+            id: i64,
+            at: Option<String>,
+            method: &'a str,
+            response_code: Option<i32>,
+            code: String,
+            admin_public_id: Option<&'a str>,
+            session_id: Option<i64>,
+            commit: Option<&'a str>,
+            trace_id: Option<String>,
+            request_summary: String,
+        }
+        #[derive(serde::Serialize)]
+        struct JsonLogsList<'a> {
+            logs: Vec<JsonAdminLog<'a>>,
+            next_after: Option<i64>,
+            next_before: Option<i64>,
+        }
+        let logs = response
+            .logs
+            .iter()
+            .map(|log| JsonAdminLog {
+                id: log.id,
+                at: format_optional_timestamp(log.at.as_ref()),
+                method: &log.method,
+                response_code: log.response_code,
+                code: format_grpc_code(log.response_code),
+                admin_public_id: log
+                    .session
+                    .as_ref()
+                    .map(|session| session.admin_public_id.as_str()),
+                session_id: log.session.as_ref().map(|session| session.id),
+                commit: log.commit.as_deref(),
+                trace_id: log.trace_id.as_deref().map(encode_hex),
+                request_summary: decode_request_body(&log.method, &log.request_body),
+            })
+            .collect();
+        return write_json(
+            out,
+            &JsonLogsList {
+                logs,
+                next_after: response.next_after,
+                next_before: response.next_before,
+            },
+        );
+    }
+    if response.logs.is_empty() {
+        writeln!(out, "logs: none").map_err(|error| format!("stdout: {error}"))?;
+    } else {
+        for log in &response.logs {
+            let at = format_timestamp(log.at.as_ref());
+            let code = format_grpc_code(log.response_code);
+            let (admin, session) = match log.session.as_ref() {
+                Some(session) => (session.admin_public_id.as_str(), session.id.to_string()),
+                None => ("-", "-".to_owned()),
+            };
+            let commit = log.commit.as_deref().unwrap_or("-");
+            let trace = log.trace_id.as_deref().map_or_else(|| "-".to_owned(), encode_hex);
+            let body = decode_request_body(&log.method, &log.request_body);
+            writeln!(
+                out,
+                "id={} at={at} method={} code={code} admin={admin} session={session} \
+                 commit={commit} trace={trace} {body}",
+                log.id, log.method,
+            )
+            .map_err(|error| format!("stdout: {error}"))?;
+        }
+    }
+    if let Some(next_after) = response.next_after {
+        writeln!(out, "next_after: {next_after}").map_err(|error| format!("stdout: {error}"))?;
+    }
+    if let Some(next_before) = response.next_before {
+        writeln!(out, "next_before: {next_before}").map_err(|error| format!("stdout: {error}"))?;
+    }
+    out.flush().map_err(|error| format!("stdout: {error}"))
+}
+
+fn outbox_state_label(value: i32) -> &'static str {
+    match crate::proto::admin::OutboxState::try_from(value) {
+        Ok(crate::proto::admin::OutboxState::Live) => "live",
+        Ok(crate::proto::admin::OutboxState::Dead) => "dead",
+        Ok(crate::proto::admin::OutboxState::Expired) => "expired",
+        Ok(crate::proto::admin::OutboxState::Finished) => "finished",
+        Ok(crate::proto::admin::OutboxState::Unspecified) | Err(_) => "unspecified",
+    }
+}
+
+fn write_melts_list_pending(
+    out: &mut dyn std::io::Write,
+    response: &crate::proto::admin::ListPendingMeltsResponse,
+    json: bool,
+) -> Result<(), String> {
+    let next_after = response.next_after.as_ref().map(format_melt_cursor).transpose()?;
+    if json {
+        #[derive(serde::Serialize)]
+        struct JsonPendingMelt<'a> {
+            id: i64,
+            unit: &'a str,
+            amount: u64,
+            fee_reserve: u64,
+            payment_hash: &'a str,
+            pay_message_id: i64,
+            outbox_state: &'static str,
+            dead_revivals: Option<u32>,
+            created_at: Option<String>,
+            pending_at: Option<String>,
+            expires_at: Option<String>,
+            quote_digest: &'a str,
+            state_version: u32,
+        }
+        #[derive(serde::Serialize)]
+        struct JsonPendingMeltsList<'a> {
+            melts: Vec<JsonPendingMelt<'a>>,
+            next_after: Option<String>,
+        }
+        let melts = response
+            .melts
+            .iter()
+            .map(|melt| JsonPendingMelt {
+                id: melt.id,
+                unit: &melt.unit,
+                amount: melt.amount,
+                fee_reserve: melt.fee_reserve,
+                payment_hash: &melt.payment_hash,
+                pay_message_id: melt.pay_message_id,
+                outbox_state: outbox_state_label(melt.outbox_state),
+                dead_revivals: melt.dead_revivals,
+                created_at: format_optional_timestamp(melt.created_at.as_ref()),
+                pending_at: format_optional_timestamp(melt.pending_at.as_ref()),
+                expires_at: format_optional_timestamp(melt.expires_at.as_ref()),
+                quote_digest: &melt.quote_digest,
+                state_version: melt.state_version,
+            })
+            .collect();
+        return write_json(out, &JsonPendingMeltsList { melts, next_after });
+    }
+    if response.melts.is_empty() {
+        writeln!(out, "pending_melts: none").map_err(|error| format!("stdout: {error}"))?;
+    } else {
+        for melt in &response.melts {
+            let outbox_state = outbox_state_label(melt.outbox_state);
+            let revivals = melt
+                .dead_revivals
+                .map_or_else(String::new, |count| format!(" dead_revivals={count}"));
+            writeln!(
+                out,
+                "id={} unit={} amount={} fee_reserve={} hash={} pay_message_id={} \
+                 outbox_state={outbox_state}{revivals} pending_at={} expires_at={} \
+                 quote_digest={} state_version={}",
+                melt.id,
+                melt.unit,
+                melt.amount,
+                melt.fee_reserve,
+                melt.payment_hash,
+                melt.pay_message_id,
+                format_timestamp(melt.pending_at.as_ref()),
+                format_timestamp(melt.expires_at.as_ref()),
+                melt.quote_digest,
+                melt.state_version,
+            )
+            .map_err(|error| format!("stdout: {error}"))?;
+        }
+    }
+    if let Some(next) = next_after {
+        writeln!(out, "next_after: {next}").map_err(|error| format!("stdout: {error}"))?;
+    }
+    out.flush().map_err(|error| format!("stdout: {error}"))
+}
+
+fn write_messages_list_dead(
+    out: &mut dyn std::io::Write,
+    response: &crate::proto::admin::ListDeadMessagesResponse,
+    json: bool,
+) -> Result<(), String> {
+    if json {
+        #[derive(serde::Serialize)]
+        struct JsonDeadMessage<'a> {
+            id: i64,
+            address: &'a str,
+            attempts: u32,
+            revivals: u32,
+            created_at: Option<String>,
+            dead_at: Option<String>,
+            expires_at: Option<String>,
+            last_error: &'a str,
+            payload: &'a str,
+        }
+        #[derive(serde::Serialize)]
+        struct JsonDeadMessagesList<'a> {
+            messages: Vec<JsonDeadMessage<'a>>,
+            next_after: Option<i64>,
+        }
+        let messages = response
+            .messages
+            .iter()
+            .map(|message| JsonDeadMessage {
+                id: message.id,
+                address: &message.address,
+                attempts: message.attempts,
+                revivals: message.revivals,
+                created_at: format_optional_timestamp(message.created_at.as_ref()),
+                dead_at: format_optional_timestamp(message.dead_at.as_ref()),
+                expires_at: format_optional_timestamp(message.expires_at.as_ref()),
+                last_error: &message.last_error,
+                payload: &message.payload,
+            })
+            .collect();
+        return write_json(
+            out,
+            &JsonDeadMessagesList { messages, next_after: response.next_after },
+        );
+    }
+    if response.messages.is_empty() {
+        writeln!(out, "dead_messages: none").map_err(|error| format!("stdout: {error}"))?;
+    } else {
+        for message in &response.messages {
+            writeln!(
+                out,
+                "id={} address={} attempts={} revivals={} dead_at={} error={} payload={}",
+                message.id,
+                message.address,
+                message.attempts,
+                message.revivals,
+                format_timestamp(message.dead_at.as_ref()),
+                message.last_error,
+                message.payload,
+            )
+            .map_err(|error| format!("stdout: {error}"))?;
+        }
+    }
+    if let Some(next_after) = response.next_after {
+        writeln!(out, "next_after: {next_after}").map_err(|error| format!("stdout: {error}"))?;
+    }
+    out.flush().map_err(|error| format!("stdout: {error}"))
 }
 
 fn write_solvency(
     out: &mut dyn std::io::Write,
     response: &crate::proto::admin::GetSolvencyResponse,
-) -> std::io::Result<()> {
+    json: bool,
+) -> std::io::Result<std::process::ExitCode> {
     let invalid = |message| std::io::Error::new(std::io::ErrorKind::InvalidData, message);
     let channel = match response.channel_balance {
         Some(crate::proto::admin::get_solvency_response::ChannelBalance::Satoshis(amount)) => {
@@ -2731,7 +3354,7 @@ fn write_solvency(
     {
         return Err(invalid("inconsistent liabilities"));
     }
-    match (channel, liabilities, response.evaluation) {
+    let evaluated = match (channel, liabilities, response.evaluation) {
         (Some(local), Some(total), Some(evaluation)) => {
             let reserves = evaluation.total_reserves_satoshis;
             let deficit = evaluation.deficit_satoshis;
@@ -2751,6 +3374,132 @@ fn write_solvency(
             {
                 return Err(invalid("inconsistent solvency evaluation"));
             }
+            Some((local, total, evaluation))
+        },
+        (_, None | Some(_), None) => None,
+        _ => return Err(invalid("incomplete solvency evaluation")),
+    };
+    let healthy = evaluated.is_some_and(|(_, _, evaluation)| {
+        evaluation.solvent && response.ledger_anomalies.is_empty()
+    });
+    let exit_code =
+        if healthy { std::process::ExitCode::SUCCESS } else { std::process::ExitCode::FAILURE };
+    if json {
+        #[derive(serde::Serialize)]
+        #[expect(clippy::struct_field_names, reason = "JSON keys carry satoshis unit")]
+        struct JsonExcludedReserves {
+            channel_pending_open_satoshis: Option<u64>,
+            channel_unsettled_satoshis: Option<u64>,
+            onchain_unconfirmed_satoshis: u64,
+        }
+        #[derive(serde::Serialize)]
+        struct JsonReserves {
+            channel_local_satoshis: u64,
+            onchain_confirmed_satoshis: u64,
+            total_satoshis: u64,
+            excluded: JsonExcludedReserves,
+        }
+        #[derive(serde::Serialize)]
+        #[expect(clippy::struct_field_names, reason = "JSON keys carry satoshis unit")]
+        struct JsonLiabilities {
+            outstanding_ecash_satoshis: u64,
+            paid_unminted_satoshis: u64,
+            total_satoshis: u64,
+            pending_melt_amount_satoshis: u64,
+            pending_melt_fee_reserve_satoshis: u64,
+        }
+        #[derive(serde::Serialize)]
+        struct JsonKeysetSolvency<'a> {
+            keyset_id: &'a str,
+            unit: &'a str,
+            issued_satoshis: u64,
+            spent_satoshis: u64,
+            outstanding_satoshis: u64,
+        }
+        #[derive(serde::Serialize)]
+        struct JsonLedgerAnomaly<'a> {
+            keyset_id: &'a str,
+            unit: &'a str,
+            issued_satoshis: u64,
+            spent_satoshis: u64,
+            excess_spent_satoshis: u64,
+        }
+        #[derive(serde::Serialize)]
+        struct JsonSolvency<'a> {
+            ok: bool,
+            status: &'static str,
+            channel_balance_satoshis: Option<u64>,
+            total_outstanding_satoshis: u64,
+            liabilities: Option<JsonLiabilities>,
+            reserves: Option<JsonReserves>,
+            deficit_satoshis: Option<u64>,
+            keysets: Vec<JsonKeysetSolvency<'a>>,
+            ledger_anomalies: Vec<JsonLedgerAnomaly<'a>>,
+        }
+        let status = match evaluated {
+            Some((_, _, evaluation)) if evaluation.solvent => "solvent",
+            Some(_) => "insolvent",
+            None => "unknown",
+        };
+        let reserves = evaluated.map(|(local, _, evaluation)| JsonReserves {
+            channel_local_satoshis: local,
+            onchain_confirmed_satoshis: evaluation.onchain_confirmed_satoshis,
+            total_satoshis: evaluation.total_reserves_satoshis,
+            excluded: JsonExcludedReserves {
+                channel_pending_open_satoshis: evaluation.channel_pending_open_satoshis,
+                channel_unsettled_satoshis: evaluation.channel_unsettled_satoshis,
+                onchain_unconfirmed_satoshis: evaluation.onchain_unconfirmed_satoshis,
+            },
+        });
+        let json_liabilities = liabilities.map(|total| JsonLiabilities {
+            outstanding_ecash_satoshis: response.total_outstanding_satoshis,
+            paid_unminted_satoshis: response.paid_unminted_satoshis,
+            total_satoshis: total,
+            pending_melt_amount_satoshis: response.pending_melt_amount_satoshis,
+            pending_melt_fee_reserve_satoshis: response.pending_melt_fee_reserve_satoshis,
+        });
+        let keysets = response
+            .keysets
+            .iter()
+            .map(|keyset| JsonKeysetSolvency {
+                keyset_id: &keyset.keyset_id,
+                unit: &keyset.unit,
+                issued_satoshis: keyset.issued_satoshis,
+                spent_satoshis: keyset.spent_satoshis,
+                outstanding_satoshis: keyset.outstanding_satoshis,
+            })
+            .collect();
+        let ledger_anomalies = response
+            .ledger_anomalies
+            .iter()
+            .map(|anomaly| JsonLedgerAnomaly {
+                keyset_id: &anomaly.keyset_id,
+                unit: &anomaly.unit,
+                issued_satoshis: anomaly.issued_satoshis,
+                spent_satoshis: anomaly.spent_satoshis,
+                excess_spent_satoshis: anomaly.excess_spent_satoshis,
+            })
+            .collect();
+        let report = JsonSolvency {
+            ok: healthy,
+            status,
+            channel_balance_satoshis: channel,
+            total_outstanding_satoshis: response.total_outstanding_satoshis,
+            liabilities: json_liabilities,
+            reserves,
+            deficit_satoshis: evaluated.map(|(_, _, evaluation)| evaluation.deficit_satoshis),
+            keysets,
+            ledger_anomalies,
+        };
+        let rendered = serde_json::to_string_pretty(&report).map_err(std::io::Error::other)?;
+        writeln!(out, "{rendered}")?;
+        out.flush()?;
+        return Ok(exit_code);
+    }
+    match (evaluated, liabilities) {
+        (Some((local, total, evaluation)), _) => {
+            let reserves = evaluation.total_reserves_satoshis;
+            let deficit = evaluation.deficit_satoshis;
             let status = if evaluation.solvent { "solvent" } else { "insolvent" };
             writeln!(
                 out,
@@ -2775,12 +3524,11 @@ fn write_solvency(
                 evaluation.onchain_unconfirmed_satoshis
             )?;
         },
-        (_, None, None) => writeln!(out, "status: unknown (legacy server)")?,
-        (_, Some(total), None) => {
+        (None, None) => writeln!(out, "status: unknown (legacy server)")?,
+        (None, Some(total)) => {
             writeln!(out, "status: unknown (reserves=unavailable, liabilities={total} sat)")?;
             writeln!(out, "reserves: unavailable")?;
         },
-        _ => return Err(invalid("incomplete solvency evaluation")),
     }
     match channel {
         Some(amount) => writeln!(out, "channel_balance_satoshis: {amount}")?,
@@ -2832,7 +3580,8 @@ fn write_solvency(
             )?;
         }
     }
-    out.flush()
+    out.flush()?;
+    Ok(exit_code)
 }
 
 #[cfg(test)]
@@ -2979,6 +3728,7 @@ mod tests {
                     since: None,
                     until: None,
                     mutations_only: false,
+                    json: false,
                 })),
             }
         );
@@ -3089,6 +3839,7 @@ mod tests {
             crate::admin_cli::Action::AdminsList {
                 after: Some(database::types::AdminUserId::from_positive(42).unwrap()),
                 active_only: true,
+                json: false,
             }
         );
         assert_eq!(
@@ -3096,6 +3847,7 @@ mod tests {
             crate::admin_cli::Action::AdminsList {
                 after: Some(database::types::AdminUserId::from_positive(42).unwrap()),
                 active_only: true,
+                json: false,
             }
         );
         assert!(crate::admin_cli::parse(&words(&["list", "--after"])).unwrap().is_err());
@@ -3116,7 +3868,7 @@ mod tests {
         for (cmd, expected) in [
             ("sign-out", crate::admin_cli::Action::SignOut),
             ("change-password", crate::admin_cli::Action::ChangePassword),
-            ("whoami", crate::admin_cli::Action::WhoAmI),
+            ("whoami", crate::admin_cli::Action::WhoAmI { json: false }),
         ] {
             assert_eq!(parse_request(&[cmd]).action, expected);
             assert!(crate::admin_cli::parse(&words(&[cmd, "extra"])).unwrap().is_err());
@@ -3134,11 +3886,19 @@ mod tests {
         let method = "/serialmint.admin.v1.AdminService/ListKeysets";
         assert_eq!(
             parse_request(&["permissions", "list", uid]).action,
-            crate::admin_cli::Action::PermissionsList { public_id: uid.to_owned(), after: None }
+            crate::admin_cli::Action::PermissionsList {
+                public_id: uid.to_owned(),
+                after: None,
+                json: false,
+            }
         );
         assert_eq!(
             parse_request(&["permissions", "list", uid, "--after", "9"]).action,
-            crate::admin_cli::Action::PermissionsList { public_id: uid.to_owned(), after: Some(9) }
+            crate::admin_cli::Action::PermissionsList {
+                public_id: uid.to_owned(),
+                after: Some(9),
+                json: false,
+            }
         );
         assert!(crate::admin_cli::parse(&words(&["permissions"])).unwrap().is_err());
         assert!(crate::admin_cli::parse(&words(&["permissions", "list"])).unwrap().is_err());
@@ -3217,7 +3977,10 @@ mod tests {
         assert!(crate::admin_cli::parse(&words(&["permissions", "revoke", uid])).unwrap().is_err());
         assert!(crate::admin_cli::parse(&words(&["permissions", "bad"])).unwrap().is_err());
 
-        assert_eq!(parse_request(&["crons", "list"]).action, crate::admin_cli::Action::CronsList);
+        assert_eq!(
+            parse_request(&["crons", "list"]).action,
+            crate::admin_cli::Action::CronsList { json: false }
+        );
         assert_eq!(
             parse_request(&["crons", "enable", "k"]).action,
             crate::admin_cli::Action::CronsEnable { key: "k".to_owned() }
@@ -3231,7 +3994,7 @@ mod tests {
 
         assert_eq!(
             parse_request(&["keysets", "list"]).action,
-            crate::admin_cli::Action::KeysetsList
+            crate::admin_cli::Action::KeysetsList { json: false }
         );
         let rotate =
             parse_request(&["keysets", "rotate", "--unit", "sat", "--input-fee", "100000"]);
@@ -3343,7 +4106,7 @@ mod tests {
 
         assert_eq!(
             parse_request(&["melts", "list-pending"]).action,
-            crate::admin_cli::Action::MeltsListPending { after: None }
+            crate::admin_cli::Action::MeltsListPending { after: None, json: false }
         );
         assert_eq!(
             parse_request(&[
@@ -3359,6 +4122,7 @@ mod tests {
             .action,
             crate::admin_cli::Action::MeltsListPending {
                 after: Some(crate::admin_cli::MeltCursor { seconds: 10, nanos: 5, id: 3 }),
+                json: false,
             }
         );
         assert_eq!(
@@ -3375,6 +4139,7 @@ mod tests {
             .action,
             crate::admin_cli::Action::MeltsListPending {
                 after: Some(crate::admin_cli::MeltCursor { seconds: 10, nanos: 5, id: 3 }),
+                json: false,
             }
         );
         assert_eq!(
@@ -3382,6 +4147,7 @@ mod tests {
                 .action,
             crate::admin_cli::Action::MeltsListPending {
                 after: Some(crate::admin_cli::MeltCursor { seconds: 10, nanos: 0, id: 3 }),
+                json: false,
             }
         );
         assert_eq!(
@@ -3389,6 +4155,7 @@ mod tests {
                 .action,
             crate::admin_cli::Action::MeltsListPending {
                 after: Some(crate::admin_cli::MeltCursor { seconds: 0, nanos: 0, id: 3 }),
+                json: false,
             }
         );
         assert!(crate::admin_cli::parse(&words(&["melts"])).unwrap().is_err());
@@ -3540,7 +4307,10 @@ mod tests {
         }
         assert!(crate::admin_cli::parse(&words(&["melts", "resolve"])).unwrap().is_err());
         assert!(crate::admin_cli::parse(&words(&["melts", "resolve", "bad"])).unwrap().is_err());
-        assert_eq!(parse_request(&["solvency"]).action, crate::admin_cli::Action::Solvency);
+        assert_eq!(
+            parse_request(&["solvency"]).action,
+            crate::admin_cli::Action::Solvency { json: false }
+        );
         assert!(crate::admin_cli::parse(&words(&["solvency", "extra"])).unwrap().is_err());
 
         assert_eq!(
@@ -3548,6 +4318,7 @@ mod tests {
             crate::admin_cli::Action::MessagesListDead {
                 address: Some("melt".to_owned()),
                 after: Some(7),
+                json: false,
             }
         );
         assert_eq!(
@@ -3555,6 +4326,7 @@ mod tests {
             crate::admin_cli::Action::MessagesListDead {
                 address: Some("melt".to_owned()),
                 after: Some(7),
+                json: false,
             }
         );
         assert_eq!(
@@ -3621,7 +4393,7 @@ mod tests {
         }
         let parsed = parse_request(&["whoami", "--session-file", "./--help"]);
         assert_eq!(parsed.session_file.unwrap(), std::path::Path::new("./--help"));
-        assert_eq!(parsed.action, crate::admin_cli::Action::WhoAmI);
+        assert_eq!(parsed.action, crate::admin_cli::Action::WhoAmI { json: false });
     }
 
     #[test]
@@ -3653,6 +4425,7 @@ mod tests {
                     since: None,
                     until: None,
                     mutations_only: true,
+                    json: false,
                 })),
             }
         );
@@ -4019,7 +4792,7 @@ mod tests {
         let request = crate::admin_cli::Request {
             endpoint: Some("127.0.0.1:1".parse().unwrap()),
             session_file: Some(missing),
-            action: crate::admin_cli::Action::WhoAmI,
+            action: crate::admin_cli::Action::WhoAmI { json: false },
         };
         assert!(crate::admin_cli::run(request).await.is_err());
     }
@@ -4368,12 +5141,12 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         drop(peer);
     }
 
-    async fn run_cli(
+    async fn run_cli_with_exit_code(
         endpoint: &crate::admin_cli::AdminEndpoint,
         session_file: &std::path::Path,
         args: &[&str],
         stdin_text: &str,
-    ) -> Result<(String, String), String> {
+    ) -> Result<(String, String, std::process::ExitCode), String> {
         let parsed = match crate::admin_cli::parse(&words(args)).unwrap()? {
             crate::admin_cli::Parsed::Request(request) => request,
             crate::admin_cli::Parsed::Help(topic) => {
@@ -4388,8 +5161,20 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             out: &mut out,
             prompt: &mut prompt,
         };
-        crate::admin_cli::run_with_io(endpoint, session_file, parsed.action, &mut io).await?;
-        Ok((String::from_utf8(out).unwrap(), String::from_utf8(prompt).unwrap()))
+        let exit_code =
+            crate::admin_cli::run_with_io(endpoint, session_file, parsed.action, &mut io).await?;
+        Ok((String::from_utf8(out).unwrap(), String::from_utf8(prompt).unwrap(), exit_code))
+    }
+
+    async fn run_cli(
+        endpoint: &crate::admin_cli::AdminEndpoint,
+        session_file: &std::path::Path,
+        args: &[&str],
+        stdin_text: &str,
+    ) -> Result<(String, String), String> {
+        let (out, prompt, _) =
+            run_cli_with_exit_code(endpoint, session_file, args, stdin_text).await?;
+        Ok((out, prompt))
     }
 
     async fn add_admin_page(pool: &database::Pool) {
@@ -4970,11 +5755,11 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         )
         .await
         .unwrap();
-        assert_eq!(unknown_admin_out, "");
+        assert_eq!(unknown_admin_out, "logs: none\n");
 
         let (out, _) =
             run_cli(&endpoint, &session_path, &["melts", "list-pending"], "").await.unwrap();
-        assert_eq!(out, "");
+        assert_eq!(out, "pending_melts: none\n");
         let aborted_reconcile = run_cli(
             &endpoint,
             &session_path,
@@ -4999,7 +5784,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         assert!(aborted_reconcile.contains("aborted"), "{aborted_reconcile}");
         let (out, _) =
             run_cli(&endpoint, &session_path, &["messages", "list-dead"], "").await.unwrap();
-        assert_eq!(out, "");
+        assert_eq!(out, "dead_messages: none\n");
         assert!(
             run_cli(&endpoint, &session_path, &["messages", "revive", "999999"], "").await.is_err()
         );
@@ -5141,12 +5926,13 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
     fn solvency_does_not_invent_a_verdict_for_a_legacy_or_incomplete_report() {
         let mut out = Vec::new();
         let mut response = crate::proto::admin::GetSolvencyResponse::default();
-        assert!(crate::admin_cli::write_solvency(&mut out, &response).is_err());
+        assert!(crate::admin_cli::write_solvency(&mut out, &response, false).is_err());
         assert_eq!(out, Vec::<u8>::new());
         response.total_outstanding_satoshis = 16;
         response.channel_balance =
             Some(crate::proto::admin::get_solvency_response::ChannelBalance::Satoshis(20));
-        crate::admin_cli::write_solvency(&mut out, &response).unwrap();
+        let exit = crate::admin_cli::write_solvency(&mut out, &response, false).unwrap();
+        assert_eq!(exit, std::process::ExitCode::FAILURE);
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("status: unknown"), "{text}");
         assert!(text.contains("channel_balance_satoshis: 20"), "{text}");
@@ -5155,7 +5941,9 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
 
         response.total_liabilities_satoshis = Some(16);
         let mut partial = Vec::new();
-        crate::admin_cli::write_solvency(&mut partial, &response).unwrap();
+        let partial_exit =
+            crate::admin_cli::write_solvency(&mut partial, &response, false).unwrap();
+        assert_eq!(partial_exit, std::process::ExitCode::FAILURE);
         let text = String::from_utf8(partial).unwrap();
         assert!(text.contains("status: unknown"), "{text}");
         assert!(text.contains("channel_balance_satoshis: 20"), "{text}");
@@ -5163,7 +5951,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
 
         let rejected = |report: &crate::proto::admin::GetSolvencyResponse| {
             let mut out = Vec::new();
-            let error = crate::admin_cli::write_solvency(&mut out, report).unwrap_err();
+            let error = crate::admin_cli::write_solvency(&mut out, report, false).unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
             assert_eq!(out, Vec::<u8>::new());
         };
@@ -5192,7 +5980,9 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         response.keysets = vec![crate::proto::admin::KeysetSolvency::default(); limit];
         response.ledger_anomalies =
             vec![crate::proto::admin::KeysetLedgerAnomaly::default(); limit];
-        crate::admin_cli::write_solvency(&mut std::io::sink(), &response).unwrap();
+        let limit_exit =
+            crate::admin_cli::write_solvency(&mut std::io::sink(), &response, false).unwrap();
+        assert_eq!(limit_exit, std::process::ExitCode::FAILURE);
         response.keysets.push(crate::proto::admin::KeysetSolvency::default());
         rejected(&response);
         response.keysets.truncate(limit);
@@ -5203,7 +5993,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
     #[test]
     fn parses_and_formats_solvency_subcommand() {
         let parsed = parse_request(&["solvency"]);
-        assert_eq!(parsed.action, crate::admin_cli::Action::Solvency);
+        assert_eq!(parsed.action, crate::admin_cli::Action::Solvency { json: false });
         assert!(crate::admin_cli::parse(&words(&["solvency", "extra"])).unwrap().is_err());
 
         let response = crate::proto::admin::GetSolvencyResponse {
@@ -5240,7 +6030,8 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             }),
         };
         let mut out = Vec::new();
-        crate::admin_cli::write_solvency(&mut out, &response).unwrap();
+        let insolvent_exit = crate::admin_cli::write_solvency(&mut out, &response, false).unwrap();
+        assert_eq!(insolvent_exit, std::process::ExitCode::FAILURE);
         let text = String::from_utf8(out).unwrap();
         assert!(
             text.contains(
@@ -5271,7 +6062,9 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             ..crate::proto::admin::GetSolvencyResponse::default()
         };
         let mut empty_out = Vec::new();
-        crate::admin_cli::write_solvency(&mut empty_out, &empty_response).unwrap();
+        let empty_exit =
+            crate::admin_cli::write_solvency(&mut empty_out, &empty_response, false).unwrap();
+        assert_eq!(empty_exit, std::process::ExitCode::SUCCESS);
         let empty_text = String::from_utf8(empty_out).unwrap();
         assert!(empty_text.contains("status: solvent"), "{empty_text}");
         assert!(empty_text.contains("keysets: none"), "{empty_text}");
@@ -5468,7 +6261,9 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         assert_eq!(evaluation.total_reserves_satoshis, cron_checked.total_reserves_satoshis);
         assert_eq!(evaluation.solvent, cron_checked.solvent);
 
-        let (cli_out, _) = run_cli(&endpoint, &solo_session, &["solvency"], "").await.unwrap();
+        let (cli_out, _, cli_exit) =
+            run_cli_with_exit_code(&endpoint, &solo_session, &["solvency"], "").await.unwrap();
+        assert_eq!(cli_exit, std::process::ExitCode::SUCCESS);
         assert!(
             cli_out
                 .contains("status: solvent (reserves=170 sat, liabilities=164 sat, deficit=0 sat)"),
@@ -5491,7 +6286,9 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         ));
         assert!(degraded.evaluation.is_none());
         assert_eq!(degraded.total_liabilities_satoshis, Some(164));
-        let (degraded_out, _) = run_cli(&endpoint, &solo_session, &["solvency"], "").await.unwrap();
+        let (degraded_out, _, degraded_exit) =
+            run_cli_with_exit_code(&endpoint, &solo_session, &["solvency"], "").await.unwrap();
+        assert_eq!(degraded_exit, std::process::ExitCode::FAILURE);
         assert!(degraded_out.contains("channel_balance: unavailable"), "{degraded_out}");
         assert!(degraded_out.contains("reserves: unavailable"), "{degraded_out}");
 
@@ -5546,6 +6343,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                 since: None,
                 until: None,
                 mutations_only: false,
+                json: false,
             }))
         );
 
@@ -5596,6 +6394,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                 since: Some(prost_types::Timestamp { seconds: 1_767_225_600, nanos: 0 }),
                 until: Some(prost_types::Timestamp { seconds: 1_767_312_000, nanos: 0 }),
                 mutations_only: true,
+                json: false,
             }))
         );
 
@@ -5618,6 +6417,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                 since: Some(prost_types::Timestamp { seconds: 1_767_225_600, nanos: 0 }),
                 until: Some(prost_types::Timestamp { seconds: 1_767_225_600, nanos: 0 }),
                 mutations_only: false,
+                json: false,
             }))
         );
 
@@ -6089,5 +6889,631 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             ),
             "body_bytes=3",
         );
+    }
+
+    #[test]
+    fn parses_json_flag_for_read_subcommands_and_rejects_duplicates_and_mutations() {
+        let uid = "01955555-5555-7555-8555-555555555555";
+        let method = "/serialmint.admin.v1.AdminService/ListKeysets";
+
+        assert_eq!(
+            parse_request(&["whoami", "--json"]).action,
+            crate::admin_cli::Action::WhoAmI { json: true }
+        );
+        assert_eq!(
+            parse_request(&["list", "--json", "--active-only", "--after", "5"]).action,
+            crate::admin_cli::Action::AdminsList {
+                after: Some(database::types::AdminUserId::from_positive(5).unwrap()),
+                active_only: true,
+                json: true,
+            }
+        );
+        assert_eq!(
+            parse_request(&["permissions", "list", uid, "--json", "--after", "9"]).action,
+            crate::admin_cli::Action::PermissionsList {
+                public_id: uid.to_owned(),
+                after: Some(9),
+                json: true,
+            }
+        );
+        assert_eq!(
+            parse_request(&["crons", "list", "--json"]).action,
+            crate::admin_cli::Action::CronsList { json: true }
+        );
+        assert_eq!(
+            parse_request(&["keysets", "list", "--json"]).action,
+            crate::admin_cli::Action::KeysetsList { json: true }
+        );
+        assert_eq!(
+            parse_request(&["logs", "list", "--json", "--page-size", "10"]).action,
+            crate::admin_cli::Action::LogsList(Box::new(crate::admin_cli::LogsList {
+                order: database::queries::admin_logs::Order::Desc { before: None },
+                page_size: Some(database::queries::admin_logs::PageSize::new(10).unwrap()),
+                methods: Vec::new(),
+                admin: None,
+                codes: Vec::new(),
+                since: None,
+                until: None,
+                mutations_only: false,
+                json: true,
+            }))
+        );
+        assert_eq!(
+            parse_request(&["melts", "list-pending", "--json", "--after", "10:5:3"]).action,
+            crate::admin_cli::Action::MeltsListPending {
+                after: Some(crate::admin_cli::MeltCursor { seconds: 10, nanos: 5, id: 3 }),
+                json: true,
+            }
+        );
+        assert_eq!(
+            parse_request(&[
+                "messages",
+                "list-dead",
+                "--json",
+                "--address",
+                "melt",
+                "--after",
+                "7"
+            ])
+            .action,
+            crate::admin_cli::Action::MessagesListDead {
+                address: Some("melt".to_owned()),
+                after: Some(7),
+                json: true,
+            }
+        );
+        assert_eq!(
+            parse_request(&["solvency", "--json"]).action,
+            crate::admin_cli::Action::Solvency { json: true }
+        );
+
+        for duplicate in [
+            &["whoami", "--json", "--json"][..],
+            &["list", "--json", "--json"],
+            &["permissions", "list", uid, "--json", "--json"],
+            &["crons", "list", "--json", "--json"],
+            &["keysets", "list", "--json", "--json"],
+            &["logs", "list", "--json", "--json"],
+            &["melts", "list-pending", "--json", "--json"],
+            &["messages", "list-dead", "--json", "--json"],
+            &["solvency", "--json", "--json"],
+        ] {
+            let error = crate::admin_cli::parse(&words(duplicate)).unwrap().unwrap_err();
+            assert_eq!(error, "--json specified more than once", "{duplicate:?}");
+        }
+
+        let digest = "aa".repeat(32);
+        for mutation in [
+            &["sign-in", "a@b.c", "--json"][..],
+            &["sign-out", "--json"],
+            &["change-password", "--json"],
+            &["totp", "enrol", "--json"],
+            &["totp", "confirm", "--json"],
+            &["totp", "remove", "--json"],
+            &["permissions", "grant", uid, method, "--json"],
+            &["permissions", "revoke", uid, method, "--json"],
+            &["crons", "enable", "k", "--json"],
+            &["crons", "disable", "k", "--json"],
+            &["keysets", "rotate", "--input-fee", "0", "--json"],
+            &[
+                "melts",
+                "reconcile",
+                "--id",
+                "1",
+                "--pay-message-id",
+                "2",
+                "--payment-hash",
+                &digest,
+                "--reason",
+                "ok",
+                "--fail",
+                "finished",
+                "--json",
+            ],
+            &["melts", "resolve", "1", "--state-version", "2", "--fail", "finished", "--json"],
+            &["messages", "revive", "9", "--json"],
+        ] {
+            assert!(crate::admin_cli::parse(&words(mutation)).unwrap().is_err(), "{mutation:?}");
+        }
+    }
+
+    #[test]
+    fn melts_list_pending_after_token_parses_and_rejects_invalid_and_mixed_flags() {
+        assert_eq!(
+            parse_request(&["melts", "list-pending", "--after", "1700000000:123456789:42"]).action,
+            crate::admin_cli::Action::MeltsListPending {
+                after: Some(crate::admin_cli::MeltCursor {
+                    seconds: 1_700_000_000,
+                    nanos: 123_456_789,
+                    id: 42,
+                }),
+                json: false,
+            }
+        );
+        assert_eq!(
+            parse_request(&["melts", "list-pending", "--after", "0:0:1"]).action,
+            crate::admin_cli::Action::MeltsListPending {
+                after: Some(crate::admin_cli::MeltCursor { seconds: 0, nanos: 0, id: 1 }),
+                json: false,
+            }
+        );
+        assert_eq!(
+            parse_request(&["melts", "list-pending", "--after", "10:999999999:9"]).action,
+            crate::admin_cli::Action::MeltsListPending {
+                after: Some(crate::admin_cli::MeltCursor {
+                    seconds: 10,
+                    nanos: 999_999_999,
+                    id: 9
+                }),
+                json: false,
+            }
+        );
+
+        for invalid in [
+            &["melts", "list-pending", "--after"][..],
+            &["melts", "list-pending", "--after", ""],
+            &["melts", "list-pending", "--after", "10"],
+            &["melts", "list-pending", "--after", "10:5"],
+            &["melts", "list-pending", "--after", "10:5:3:1"],
+            &["melts", "list-pending", "--after", "-1:0:1"],
+            &["melts", "list-pending", "--after", "10:-1:1"],
+            &["melts", "list-pending", "--after", "10:1000000000:1"],
+            &["melts", "list-pending", "--after", "10:0:0"],
+            &["melts", "list-pending", "--after", "10:0:-1"],
+            &["melts", "list-pending", "--after", "abc:0:1"],
+            &["melts", "list-pending", "--after", "10:abc:1"],
+            &["melts", "list-pending", "--after", "10:0:abc"],
+            &["melts", "list-pending", "--after", "10:0:1", "--after", "11:0:2"],
+        ] {
+            assert!(crate::admin_cli::parse(&words(invalid)).unwrap().is_err(), "{invalid:?}");
+        }
+
+        for mixed in [
+            &["melts", "list-pending", "--after", "10:0:1", "--after-seconds", "10"][..],
+            &["melts", "list-pending", "--after", "10:0:1", "--after-nanos", "0"],
+            &["melts", "list-pending", "--after", "10:0:1", "--after-id", "1"],
+            &["melts", "list-pending", "--after-seconds", "10", "--after", "10:0:1"],
+            &["melts", "list-pending", "--after-nanos", "0", "--after", "10:0:1"],
+            &["melts", "list-pending", "--after-id", "1", "--after", "10:0:1"],
+        ] {
+            let error = crate::admin_cli::parse(&words(mixed)).unwrap().unwrap_err();
+            assert!(error.contains("cannot be combined"), "{mixed:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn solvency_exit_codes_and_json_output_cover_all_verdicts_and_invalid_reports() {
+        let solvent_clean = crate::proto::admin::GetSolvencyResponse {
+            keysets: vec![crate::proto::admin::KeysetSolvency {
+                keyset_id: "01abcd".to_owned(),
+                unit: "sat".to_owned(),
+                issued_satoshis: 300,
+                spent_satoshis: 100,
+                outstanding_satoshis: 200,
+            }],
+            ledger_anomalies: Vec::new(),
+            total_outstanding_satoshis: 200,
+            channel_balance: Some(
+                crate::proto::admin::get_solvency_response::ChannelBalance::Satoshis(250),
+            ),
+            paid_unminted_satoshis: 20,
+            pending_melt_amount_satoshis: 10,
+            pending_melt_fee_reserve_satoshis: 2,
+            total_liabilities_satoshis: Some(220),
+            evaluation: Some(crate::proto::admin::SolvencyEvaluation {
+                channel_pending_open_satoshis: Some(0),
+                channel_unsettled_satoshis: Some(0),
+                onchain_confirmed_satoshis: 50,
+                onchain_unconfirmed_satoshis: 0,
+                total_reserves_satoshis: 300,
+                solvent: true,
+                deficit_satoshis: 0,
+            }),
+        };
+        let mut json_out = Vec::new();
+        let exit = crate::admin_cli::write_solvency(&mut json_out, &solvent_clean, true).unwrap();
+        assert_eq!(exit, std::process::ExitCode::SUCCESS);
+        let parsed: serde_json::Value = serde_json::from_slice(&json_out).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["status"], "solvent");
+        assert_eq!(parsed["deficit_satoshis"], 0);
+        assert_eq!(parsed["ledger_anomalies"], serde_json::json!([]));
+        assert_eq!(parsed["keysets"][0]["keyset_id"], "01abcd");
+
+        let mut solvent_with_anomaly = solvent_clean.clone();
+        solvent_with_anomaly.ledger_anomalies.push(crate::proto::admin::KeysetLedgerAnomaly {
+            keyset_id: "01ef01".to_owned(),
+            unit: "sat".to_owned(),
+            issued_satoshis: 10,
+            spent_satoshis: 15,
+            excess_spent_satoshis: 5,
+        });
+        solvent_with_anomaly.evaluation.as_mut().unwrap().solvent = false;
+        for as_json in [false, true] {
+            let mut out = Vec::new();
+            let exit =
+                crate::admin_cli::write_solvency(&mut out, &solvent_with_anomaly, as_json).unwrap();
+            assert_eq!(exit, std::process::ExitCode::FAILURE);
+            assert_ne!(out, Vec::<u8>::new());
+            if as_json {
+                let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+                assert_eq!(value["ok"], false);
+                assert_eq!(value["status"], "insolvent");
+                assert_eq!(value["deficit_satoshis"], 0);
+                assert_eq!(value["ledger_anomalies"][0]["excess_spent_satoshis"], 5);
+            }
+        }
+
+        let mut insolvent = solvent_clean.clone();
+        insolvent.channel_balance =
+            Some(crate::proto::admin::get_solvency_response::ChannelBalance::Satoshis(150));
+        insolvent.evaluation = Some(crate::proto::admin::SolvencyEvaluation {
+            channel_pending_open_satoshis: None,
+            channel_unsettled_satoshis: None,
+            onchain_confirmed_satoshis: 0,
+            onchain_unconfirmed_satoshis: 0,
+            total_reserves_satoshis: 150,
+            solvent: false,
+            deficit_satoshis: 70,
+        });
+        let mut insolvent_json = Vec::new();
+        let exit = crate::admin_cli::write_solvency(&mut insolvent_json, &insolvent, true).unwrap();
+        assert_eq!(exit, std::process::ExitCode::FAILURE);
+        let value: serde_json::Value = serde_json::from_slice(&insolvent_json).unwrap();
+        assert_eq!(value["ok"], false);
+        assert_eq!(value["status"], "insolvent");
+        assert_eq!(value["deficit_satoshis"], 70);
+
+        let unavailable = crate::proto::admin::GetSolvencyResponse {
+            channel_balance: Some(
+                crate::proto::admin::get_solvency_response::ChannelBalance::Unavailable(()),
+            ),
+            total_outstanding_satoshis: 200,
+            total_liabilities_satoshis: Some(200),
+            evaluation: None,
+            ..Default::default()
+        };
+        let mut unavailable_json = Vec::new();
+        let exit =
+            crate::admin_cli::write_solvency(&mut unavailable_json, &unavailable, true).unwrap();
+        assert_eq!(exit, std::process::ExitCode::FAILURE);
+        let value: serde_json::Value = serde_json::from_slice(&unavailable_json).unwrap();
+        assert_eq!(value["ok"], false);
+        assert_eq!(value["status"], "unknown");
+        assert!(value["channel_balance_satoshis"].is_null());
+        assert!(value["reserves"].is_null());
+        assert!(value["deficit_satoshis"].is_null());
+
+        let invalid = crate::proto::admin::GetSolvencyResponse::default();
+        let mut invalid_json = Vec::new();
+        let error =
+            crate::admin_cli::write_solvency(&mut invalid_json, &invalid, true).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(invalid_json, Vec::<u8>::new());
+    }
+
+    #[test]
+    fn list_and_whoami_writers_emit_explicit_empty_states_and_valid_json() {
+        use prost::Message as _;
+
+        let mut out = Vec::new();
+        crate::admin_cli::write_whoami(
+            &mut out,
+            &crate::proto::admin::WhoAmIResponse {
+                public_id: "01955555-5555-7555-8555-555555555555".to_owned(),
+                password_must_change: true,
+            },
+            true,
+        )
+        .unwrap();
+        let whoami: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(whoami["public_id"], "01955555-5555-7555-8555-555555555555");
+        assert_eq!(whoami["password_must_change"], true);
+
+        let mut out = Vec::new();
+        let empty_admins = crate::proto::admin::ListAdminsResponse::default();
+        crate::admin_cli::write_admins_list(&mut out, &empty_admins, false).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "admins: none\n");
+        let mut out = Vec::new();
+        crate::admin_cli::write_admins_list(&mut out, &empty_admins, true).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v, serde_json::json!({ "admins": [], "next_after": null }));
+
+        let mut out = Vec::new();
+        let empty_perms = crate::proto::admin::ListPermissionsResponse::default();
+        crate::admin_cli::write_permissions_list(&mut out, &empty_perms, false).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "permissions: none\n");
+        let mut out = Vec::new();
+        crate::admin_cli::write_permissions_list(&mut out, &empty_perms, true).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v, serde_json::json!({ "permissions": [], "next_after": null }));
+
+        let mut out = Vec::new();
+        let empty_crons = crate::proto::admin::ListCronsResponse::default();
+        crate::admin_cli::write_crons_list(&mut out, &empty_crons, false).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "crons: none\n");
+        let mut out = Vec::new();
+        crate::admin_cli::write_crons_list(&mut out, &empty_crons, true).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v, serde_json::json!({ "enabled_by_default": false, "crons": [] }));
+
+        let mut out = Vec::new();
+        let empty_keysets = crate::proto::admin::ListKeysetsResponse::default();
+        crate::admin_cli::write_keysets_list(&mut out, &empty_keysets, false).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "keysets: none\n");
+        let mut out = Vec::new();
+        crate::admin_cli::write_keysets_list(&mut out, &empty_keysets, true).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v, serde_json::json!({ "keysets": [] }));
+
+        let mut out = Vec::new();
+        let empty_logs = crate::proto::admin::ListAdminLogsResponse::default();
+        crate::admin_cli::write_logs_list(&mut out, &empty_logs, false).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "logs: none\n");
+        let mut out = Vec::new();
+        crate::admin_cli::write_logs_list(&mut out, &empty_logs, true).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v, serde_json::json!({ "logs": [], "next_after": null, "next_before": null }));
+
+        let mut out = Vec::new();
+        let empty_melts = crate::proto::admin::ListPendingMeltsResponse::default();
+        crate::admin_cli::write_melts_list_pending(&mut out, &empty_melts, false).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "pending_melts: none\n");
+        let mut out = Vec::new();
+        crate::admin_cli::write_melts_list_pending(&mut out, &empty_melts, true).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v, serde_json::json!({ "melts": [], "next_after": null }));
+
+        let mut out = Vec::new();
+        let empty_dead = crate::proto::admin::ListDeadMessagesResponse::default();
+        crate::admin_cli::write_messages_list_dead(&mut out, &empty_dead, false).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "dead_messages: none\n");
+        let mut out = Vec::new();
+        crate::admin_cli::write_messages_list_dead(&mut out, &empty_dead, true).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v, serde_json::json!({ "messages": [], "next_after": null }));
+
+        let populated_melts = crate::proto::admin::ListPendingMeltsResponse {
+            melts: vec![crate::proto::admin::PendingMelt {
+                id: 42,
+                unit: "sat".to_owned(),
+                amount: 1000,
+                fee_reserve: 20,
+                payment_hash: "abcd".to_owned(),
+                created_at: Some(prost_types::Timestamp { seconds: 1_699_999_990, nanos: 0 }),
+                pending_at: Some(prost_types::Timestamp { seconds: 1_700_000_000, nanos: 500 }),
+                expires_at: Some(prost_types::Timestamp { seconds: 1_700_001_000, nanos: 0 }),
+                pay_message_id: 99,
+                outbox_state: crate::proto::admin::OutboxState::Dead.into(),
+                dead_revivals: Some(2),
+                quote_digest: "ef01".to_owned(),
+                state_version: 3,
+            }],
+            next_after: Some(crate::proto::admin::PendingMeltCursor {
+                pending_at: Some(prost_types::Timestamp { seconds: 1_700_000_000, nanos: 500 }),
+                id: 42,
+            }),
+        };
+        let mut text_out = Vec::new();
+        crate::admin_cli::write_melts_list_pending(&mut text_out, &populated_melts, false).unwrap();
+        let text = String::from_utf8(text_out).unwrap();
+        assert!(text.contains("next_after: 1700000000:500:42"), "{text}");
+
+        let mut json_out = Vec::new();
+        crate::admin_cli::write_melts_list_pending(&mut json_out, &populated_melts, true).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&json_out).unwrap();
+        assert_eq!(v["next_after"], "1700000000:500:42");
+        assert_eq!(v["melts"][0]["payment_hash"], "abcd");
+        assert_eq!(v["melts"][0]["outbox_state"], "dead");
+
+        let secret_pw = "super-secret-password-do-not-leak";
+        let sign_in_body = crate::proto::admin::SignInRequest {
+            email: "admin@example.com".to_owned(),
+            password: secret_pw.to_owned(),
+            second_factor: None,
+        }
+        .encode_to_vec();
+        let populated_logs = crate::proto::admin::ListAdminLogsResponse {
+            logs: vec![crate::proto::admin::AdminLog {
+                id: 7,
+                session: Some(crate::proto::admin::AdminLogSession {
+                    id: 11,
+                    admin_public_id: "01955555-5555-7555-8555-555555555555".to_owned(),
+                }),
+                method: "/serialmint.admin.v1.AdminService/SignIn".to_owned(),
+                request_body: sign_in_body,
+                commit: Some("deadbeef".to_owned()),
+                trace_id: None,
+                at: Some(prost_types::Timestamp { seconds: 1_700_000_000, nanos: 0 }),
+                response_code: Some(0),
+            }],
+            next_after: Some(7),
+            next_before: None,
+        };
+        let mut logs_json = Vec::new();
+        crate::admin_cli::write_logs_list(&mut logs_json, &populated_logs, true).unwrap();
+        let logs_json_text = String::from_utf8(logs_json).unwrap();
+        assert!(!logs_json_text.contains(secret_pw), "{logs_json_text}");
+        let v: serde_json::Value = serde_json::from_str(&logs_json_text).unwrap();
+        assert_eq!(v["logs"][0]["response_code"], 0);
+        assert_eq!(v["logs"][0]["code"], "OK");
+        assert_eq!(v["next_after"], 7);
+        assert!(v["next_before"].is_null());
+    }
+
+    #[tokio::test]
+    async fn mock_grpc_runs_melts_cursor_and_solvency_exit_codes_end_to_end() {
+        #[derive(Clone)]
+        struct ReadMock {
+            captured_cursors: std::sync::Arc<
+                std::sync::Mutex<Vec<Option<crate::proto::admin::PendingMeltCursor>>>,
+            >,
+            solvency_response:
+                std::sync::Arc<std::sync::Mutex<crate::proto::admin::GetSolvencyResponse>>,
+        }
+
+        impl tonic::server::NamedService for ReadMock {
+            const NAME: &'static str = "serialmint.admin.v1.AdminService";
+        }
+
+        impl tower::Service<tonic::codegen::http::Request<tonic::body::Body>> for ReadMock {
+            type Response = tonic::codegen::http::Response<tonic::body::Body>;
+            type Error = std::convert::Infallible;
+            type Future = std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>,
+            >;
+
+            fn poll_ready(
+                &mut self,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Result<(), Self::Error>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+
+            fn call(
+                &mut self,
+                req: tonic::codegen::http::Request<tonic::body::Body>,
+            ) -> Self::Future {
+                let captured = std::sync::Arc::clone(&self.captured_cursors);
+                let solvency = std::sync::Arc::clone(&self.solvency_response);
+                Box::pin(async move {
+                    let path = req.uri().path().to_owned();
+                    let body_bytes =
+                        axum::body::to_bytes(axum::body::Body::new(req.into_body()), 64 * 1024)
+                            .await
+                            .unwrap();
+                    let payload = if body_bytes.len() >= 5 { &body_bytes[5..] } else { &[] };
+                    let reply_bytes = match path.as_str() {
+                        "/serialmint.admin.v1.AdminService/ListPendingMelts" => {
+                            let decoded: crate::proto::admin::ListPendingMeltsRequest =
+                                prost::Message::decode(payload).unwrap();
+                            captured.lock().unwrap().push(decoded.after);
+                            let msg = crate::proto::admin::ListPendingMeltsResponse {
+                                melts: Vec::new(),
+                                next_after: Some(crate::proto::admin::PendingMeltCursor {
+                                    pending_at: Some(prost_types::Timestamp {
+                                        seconds: 1_700_000_001,
+                                        nanos: 0,
+                                    }),
+                                    id: 43,
+                                }),
+                            };
+                            prost::Message::encode_to_vec(&msg)
+                        },
+                        "/serialmint.admin.v1.AdminService/GetSolvency" => {
+                            let msg = solvency.lock().unwrap().clone();
+                            prost::Message::encode_to_vec(&msg)
+                        },
+                        other => {
+                            return Ok(tonic::Status::unimplemented(other).into_http());
+                        },
+                    };
+                    let mut framed = Vec::with_capacity(5 + reply_bytes.len());
+                    framed.push(0);
+                    framed.extend_from_slice(
+                        &u32::try_from(reply_bytes.len()).unwrap().to_be_bytes(),
+                    );
+                    framed.extend_from_slice(&reply_bytes);
+                    let response = tonic::codegen::http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/grpc")
+                        .header("grpc-status", "0")
+                        .body(tonic::body::Body::new(axum::body::Body::from(framed)))
+                        .unwrap();
+                    Ok(response)
+                })
+            }
+        }
+
+        let dir = test_directory("read-mock");
+        let token_path = dir.join("session.token");
+        crate::admin_cli::write_session_token(&token_path, "test-token").unwrap();
+
+        let captured_cursors = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let solvent_report = crate::proto::admin::GetSolvencyResponse {
+            channel_balance: Some(
+                crate::proto::admin::get_solvency_response::ChannelBalance::Satoshis(100),
+            ),
+            total_outstanding_satoshis: 50,
+            total_liabilities_satoshis: Some(50),
+            evaluation: Some(crate::proto::admin::SolvencyEvaluation {
+                total_reserves_satoshis: 100,
+                solvent: true,
+                deficit_satoshis: 0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let solvency_response = std::sync::Arc::new(std::sync::Mutex::new(solvent_report.clone()));
+        let mock = ReadMock {
+            captured_cursors: std::sync::Arc::clone(&captured_cursors),
+            solvency_response: std::sync::Arc::clone(&solvency_response),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        let (shutdown, stopped) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(mock)
+                .serve_with_incoming_shutdown(incoming, async { stopped.await.unwrap() })
+                .await
+        });
+
+        let endpoint: crate::admin_cli::AdminEndpoint = addr.to_string().parse().unwrap();
+
+        let (out, _, exit) = run_cli_with_exit_code(
+            &endpoint,
+            &token_path,
+            &["melts", "list-pending", "--after", "1700000000:500:42", "--json"],
+            "",
+        )
+        .await
+        .unwrap();
+        assert_eq!(exit, std::process::ExitCode::SUCCESS);
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["next_after"], "1700000001:0:43");
+        {
+            let captured = captured_cursors.lock().unwrap();
+            assert_eq!(captured.len(), 1);
+            let cursor = captured[0].as_ref().unwrap();
+            assert_eq!(cursor.id, 42);
+            let pending_at = cursor.pending_at.as_ref().unwrap();
+            assert_eq!((pending_at.seconds, pending_at.nanos), (1_700_000_000, 500));
+        }
+
+        let (out, _, exit) =
+            run_cli_with_exit_code(&endpoint, &token_path, &["solvency", "--json"], "")
+                .await
+                .unwrap();
+        assert_eq!(exit, std::process::ExitCode::SUCCESS);
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["status"], "solvent");
+
+        let mut insolvent_report = solvent_report;
+        insolvent_report.channel_balance =
+            Some(crate::proto::admin::get_solvency_response::ChannelBalance::Satoshis(20));
+        insolvent_report.evaluation = Some(crate::proto::admin::SolvencyEvaluation {
+            total_reserves_satoshis: 20,
+            solvent: false,
+            deficit_satoshis: 30,
+            ..Default::default()
+        });
+        *solvency_response.lock().unwrap() = insolvent_report;
+
+        let (out, _, exit) =
+            run_cli_with_exit_code(&endpoint, &token_path, &["solvency", "--json"], "")
+                .await
+                .unwrap();
+        assert_eq!(exit, std::process::ExitCode::FAILURE);
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["status"], "insolvent");
+        assert_eq!(v["deficit_satoshis"], 30);
+
+        shutdown.send(()).unwrap();
+        server.await.unwrap().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

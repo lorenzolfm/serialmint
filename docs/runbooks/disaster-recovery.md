@@ -196,14 +196,17 @@ COMMIT;
 
 ### Restart Checks
 
-1. Run `serialmint doctor` on each pod. Require a matching `lnd_probe`. Check any warnings.
+1. Run `serialmint doctor` (or `serialmint doctor --json` in automation) on each pod. Require a
+   matching `lnd_probe`. Check any warnings.
 2. Start one pod with external traffic blocked. Expect `binding=Matched` and `LND is reachable`.
    After a reset, replay starts at zero. If the node has prior settlements, the initial scan
    must find index 1. Investigate scan failures or gaps before continuing.
 3. Verify a fresh `lightning_settlement_sync.synced_at`, check for settlement or outbox errors
-   and compare `serialmint admin solvency` with the pre-outage records and available funds.
-   `/healthz` alone only confirms HTTP liveness. Start the remaining pods and restore traffic
-   once the checks pass.
+   and compare `serialmint admin solvency` (or `serialmint admin solvency --json`) with the
+   pre-outage records and available funds. `serialmint admin solvency` exits `0` only when the
+   mint is solvent with zero ledger anomalies and exits `1` when insolvent, unknown (reserves
+   unavailable or legacy server) or anomalous. `/healthz` alone only confirms HTTP liveness.
+   Start the remaining pods and restore traffic once the checks pass.
 
 ## 4. Admin Lockout Recovery
 
