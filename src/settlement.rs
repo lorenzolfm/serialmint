@@ -335,7 +335,7 @@ impl Subscribing {
     }
 
     async fn record_sync(
-        &self,
+        &mut self,
         synced_at: time::OffsetDateTime,
         stop: &stop::Stop,
     ) -> SyncRecorded {
@@ -370,7 +370,7 @@ impl Subscribing {
         .await
     }
 
-    async fn credit(&self, batch: SettledBatch, stop: &stop::Stop) -> Credit {
+    async fn credit(&mut self, batch: SettledBatch, stop: &stop::Stop) -> Credit {
         let batch_len = batch.len();
         let max_settle_index = batch.max_settle_index();
         assert!(batch_len >= 1);
