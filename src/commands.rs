@@ -780,11 +780,14 @@ pub(crate) async fn admin_create(
 pub(crate) async fn admin_deactivate(
     settings: crate::environment::AdminSettings,
 ) -> Result<(), String> {
-    let email = read_stdin_email("admin deactivate")?;
-    let crate::environment::AdminSettings { database_url, indexes } = settings;
-    with_database(database_url, async |database, sessions, out| {
-        deactivate(database, sessions, &indexes, &email, out).await
-    })
+    with_admin_email(
+        "admin deactivate",
+        settings,
+        |_| Ok(()),
+        async |database, sessions, indexes, email, (), out| {
+            deactivate(database, sessions, indexes, email, out).await
+        },
+    )
     .await
 }
 
@@ -795,23 +798,18 @@ async fn deactivate(
     email: &features::admins::Email,
     out: &mut impl std::io::Write,
 ) -> Result<(), String> {
-    check_migrations(sessions).await?;
-    crate::keys::check_blind_index(database, indexes).await.map_err(|error| error.to_string())?;
-    let pool = database.pool();
-    let outcome = database::within(
-        database::Budget::of(1),
-        features::admin_sessions::deactivate(&pool, indexes, email),
-    )
-    .await;
-    match outcome.map_err(|error| format!("admin deactivate: {error}"))? {
+    let command = "admin deactivate";
+    let outcome = run_admin_query(command, database, sessions, indexes, async |pool| {
+        features::admin_sessions::deactivate(pool, indexes, email).await
+    })
+    .await?;
+    match outcome {
         features::admin_sessions::DeactivateOutcome::Deactivated => {
-            writeln!(out, "deactivated, and every session of the admin ended")
-                .and_then(|()| out.flush())
-                .map_err(|error| format!("the admin was deactivated, and it wasn't shown: {error}"))
+            write_admin_output(out, "the admin was deactivated", |out| {
+                writeln!(out, "deactivated, and every session of the admin ended")
+            })
         },
-        features::admin_sessions::DeactivateOutcome::NotFound => {
-            Err("admin deactivate: no admin has that email".to_owned())
-        },
+        features::admin_sessions::DeactivateOutcome::NotFound => Err(admin_not_found(command)),
         features::admin_sessions::DeactivateOutcome::AlreadyDeactivated => {
             Err("admin deactivate: the admin of that email is deactivated already".to_owned())
         },
@@ -821,12 +819,14 @@ async fn deactivate(
 pub(crate) async fn admin_remove_passkeys(
     settings: crate::environment::AdminSettings,
 ) -> Result<(), String> {
-    let email = read_stdin_email("admin remove-passkeys")?;
-    let crate::environment::AdminSettings { database_url, indexes } = settings;
-    let host = current_host("admin remove-passkeys")?;
-    with_database(database_url, async |database, sessions, out| {
-        remove_passkeys(database, sessions, &indexes, &email, &host, out).await
-    })
+    with_admin_email(
+        "admin remove-passkeys",
+        settings,
+        current_host,
+        async |database, sessions, indexes, email, host, out| {
+            remove_passkeys(database, sessions, indexes, email, host, out).await
+        },
+    )
     .await
 }
 
@@ -838,25 +838,19 @@ async fn remove_passkeys(
     host: &database::queries::admin_users::Host,
     out: &mut impl std::io::Write,
 ) -> Result<(), String> {
-    check_migrations(sessions).await?;
-    crate::keys::check_blind_index(database, indexes).await.map_err(|error| error.to_string())?;
-    let pool = database.pool();
-    let outcome = database::within(
-        database::Budget::of(1),
-        features::admin_passkeys::remove_all(&pool, indexes, email, host),
-    );
-    match outcome.await.map_err(|error| format!("admin remove-passkeys: {error}"))? {
+    let command = "admin remove-passkeys";
+    let outcome = run_admin_query(command, database, sessions, indexes, async |pool| {
+        features::admin_passkeys::remove_all(pool, indexes, email, host).await
+    })
+    .await?;
+    match outcome {
         features::admin_passkeys::RemoveAllOutcome::Removed(removed) => {
-            writeln!(out, "removed {removed} passkeys, and the admin's session ended")
-                .and_then(|()| out.flush())
-                .map_err(|error| format!("the passkeys were removed, and it wasn't shown: {error}"))
+            write_admin_output(out, "the passkeys were removed", |out| {
+                writeln!(out, "removed {removed} passkeys, and the admin's session ended")
+            })
         },
-        features::admin_passkeys::RemoveAllOutcome::NotFound => {
-            Err("admin remove-passkeys: no admin has that email".to_owned())
-        },
-        features::admin_passkeys::RemoveAllOutcome::Deactivated => {
-            Err("admin remove-passkeys: the admin of that email is deactivated".to_owned())
-        },
+        features::admin_passkeys::RemoveAllOutcome::NotFound => Err(admin_not_found(command)),
+        features::admin_passkeys::RemoveAllOutcome::Deactivated => Err(admin_deactivated(command)),
         features::admin_passkeys::RemoveAllOutcome::NoPasskey => {
             Err("admin remove-passkeys: the admin of that email has no live passkey".to_owned())
         },
@@ -866,11 +860,14 @@ async fn remove_passkeys(
 pub(crate) async fn admin_sync_permissions(
     settings: crate::environment::AdminSettings,
 ) -> Result<(), String> {
-    let email = read_stdin_email("admin sync-permissions")?;
-    let crate::environment::AdminSettings { database_url, indexes } = settings;
-    with_database(database_url, async |database, sessions, out| {
-        sync_permissions(database, sessions, &indexes, &email, out).await
-    })
+    with_admin_email(
+        "admin sync-permissions",
+        settings,
+        |_| Ok(()),
+        async |database, sessions, indexes, email, (), out| {
+            sync_permissions(database, sessions, indexes, email, out).await
+        },
+    )
     .await
 }
 
@@ -881,15 +878,12 @@ async fn sync_permissions(
     email: &features::admins::Email,
     out: &mut impl std::io::Write,
 ) -> Result<(), String> {
-    check_migrations(sessions).await?;
-    crate::keys::check_blind_index(database, indexes).await.map_err(|error| error.to_string())?;
-    let pool = database.pool();
-    let outcome = database::within(
-        database::Budget::of(1),
-        features::admins::sync_permissions(&pool, indexes, email),
-    )
-    .await;
-    match outcome.map_err(|error| format!("admin sync-permissions: {error}"))? {
+    let command = "admin sync-permissions";
+    let outcome = run_admin_query(command, database, sessions, indexes, async |pool| {
+        features::admins::sync_permissions(pool, indexes, email).await
+    })
+    .await?;
+    match outcome {
         features::admins::SyncPermissionsOutcome::Synced { public_id, granted } => {
             let granted = if granted.is_empty() {
                 "nothing".to_owned()
@@ -900,20 +894,81 @@ async fn sync_permissions(
                     .collect::<Vec<_>>()
                     .join(", ")
             };
-            writeln!(out, "public id: {}", *public_id)
-                .and_then(|()| writeln!(out, "granted: {granted}"))
-                .and_then(|()| out.flush())
-                .map_err(|error| {
-                    format!("the permissions were synced, and it wasn't shown: {error}")
-                })
+            write_admin_output(out, "the permissions were synced", |out| {
+                writeln!(out, "public id: {}", *public_id)
+                    .and_then(|()| writeln!(out, "granted: {granted}"))
+            })
         },
-        features::admins::SyncPermissionsOutcome::NotFound => {
-            Err("admin sync-permissions: no admin has that email".to_owned())
-        },
-        features::admins::SyncPermissionsOutcome::Deactivated => {
-            Err("admin sync-permissions: the admin of that email is deactivated".to_owned())
-        },
+        features::admins::SyncPermissionsOutcome::NotFound => Err(admin_not_found(command)),
+        features::admins::SyncPermissionsOutcome::Deactivated => Err(admin_deactivated(command)),
     }
+}
+
+async fn run_admin_email_command<T>(
+    command: &str,
+    read_email_input: impl FnOnce(&str) -> Result<features::admins::Email, String>,
+    prepare: impl FnOnce(&str) -> Result<T, String>,
+    run: impl AsyncFnOnce(&features::admins::Email, &T) -> Result<(), String>,
+) -> Result<(), String> {
+    let email = read_email_input(command)?;
+    let prepared = prepare(command)?;
+    run(&email, &prepared).await
+}
+
+async fn with_admin_email<T>(
+    command: &str,
+    settings: crate::environment::AdminSettings,
+    prepare: impl FnOnce(&str) -> Result<T, String>,
+    run: impl AsyncFnOnce(
+        &database_runtime::Database,
+        &database_runtime::Sessions,
+        &blind_index::Indexes,
+        &features::admins::Email,
+        &T,
+        &mut std::io::StdoutLock<'static>,
+    ) -> Result<(), String>,
+) -> Result<(), String> {
+    let crate::environment::AdminSettings { database_url, indexes } = settings;
+    run_admin_email_command(command, read_stdin_email, prepare, async |email, prepared| {
+        with_database(database_url, async |database, sessions, out| {
+            run(database, sessions, &indexes, email, prepared, out).await
+        })
+        .await
+    })
+    .await
+}
+
+async fn run_admin_query<T, E: std::fmt::Display>(
+    command: &str,
+    database: &database_runtime::Database,
+    sessions: &database_runtime::Sessions,
+    indexes: &blind_index::Indexes,
+    query: impl AsyncFnOnce(&database_runtime::Pool) -> Result<T, E>,
+) -> Result<T, String> {
+    check_migrations(sessions).await?;
+    crate::keys::check_blind_index(database, indexes).await.map_err(|error| error.to_string())?;
+    let pool = database.pool();
+    database::within(database::Budget::of(1), query(&pool))
+        .await
+        .map_err(|error| format!("{command}: {error}"))
+}
+
+fn admin_not_found(command: &str) -> String {
+    format!("{command}: no admin has that email")
+}
+
+fn admin_deactivated(command: &str) -> String {
+    format!("{command}: the admin of that email is deactivated")
+}
+
+fn write_admin_output<W: std::io::Write>(
+    out: &mut W,
+    done: &str,
+    write: impl FnOnce(&mut W) -> std::io::Result<()>,
+) -> Result<(), String> {
+    write(out)
+        .and_then(|()| out.flush())
+        .map_err(|error| format!("{done}, and it wasn't shown: {error}"))
 }
 
 fn read_stdin_email(command: &str) -> Result<features::admins::Email, String> {
@@ -1861,5 +1916,75 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(deactivated, "admin sync-permissions: the admin of that email is deactivated");
+    }
+
+    #[tokio::test]
+    async fn admin_remove_passkeys_checks_stdin_and_hostname_before_opening_database() {
+        let steps = std::cell::RefCell::new(Vec::new());
+        let bad_stdin = crate::commands::run_admin_email_command(
+            "admin remove-passkeys",
+            |command| {
+                steps.borrow_mut().push("email");
+                crate::commands::read_email(&b""[..]).map_err(|error| format!("{command}: {error}"))
+            },
+            |command| {
+                steps.borrow_mut().push("host");
+                crate::commands::current_host(command)
+            },
+            async |_email, _host| {
+                steps.borrow_mut().push("database");
+                Ok(())
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(bad_stdin, "admin remove-passkeys: read no email from stdin");
+        assert_eq!(*steps.borrow(), ["email"]);
+
+        let steps = std::cell::RefCell::new(Vec::new());
+        let bad_host = crate::commands::run_admin_email_command(
+            "admin remove-passkeys",
+            |command| {
+                steps.borrow_mut().push("email");
+                crate::commands::read_email(&b"admin@example.com\n"[..])
+                    .map_err(|error| format!("{command}: {error}"))
+            },
+            |command| {
+                steps.borrow_mut().push("host");
+                database::queries::admin_users::Host::try_from(String::new())
+                    .map_err(|error| format!("{command}: hostname: {error}"))
+            },
+            async |_email, _host| {
+                steps.borrow_mut().push("database");
+                Ok(())
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(bad_host.starts_with("admin remove-passkeys: hostname:"), "{bad_host}");
+        assert_eq!(*steps.borrow(), ["email", "host"]);
+
+        let steps = std::cell::RefCell::new(Vec::new());
+        crate::commands::run_admin_email_command(
+            "admin remove-passkeys",
+            |command| {
+                steps.borrow_mut().push("email");
+                crate::commands::read_email(&b"admin@example.com\n"[..])
+                    .map_err(|error| format!("{command}: {error}"))
+            },
+            |command| {
+                steps.borrow_mut().push("host");
+                crate::commands::current_host(command)
+            },
+            async |email, host| {
+                steps.borrow_mut().push("database");
+                assert_eq!(email.as_str(), "admin@example.com");
+                assert_ne!(host.to_string(), "");
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(*steps.borrow(), ["email", "host", "database"]);
     }
 }
