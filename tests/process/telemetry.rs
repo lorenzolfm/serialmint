@@ -308,7 +308,7 @@ fn operation_series(
     let pending_melts = line_after(
         include_str!("../../database/src/queries/melt_quotes.rs"),
         "pub async fn list_pending_older_than(",
-        ".load_at_most",
+        "let page: crate::Page<Row> = query.load_page",
     );
     let expire_melts = line_after(
         include_str!("../../database/src/queries/melt_quotes.rs"),

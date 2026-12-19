@@ -141,7 +141,7 @@ async fn proofs_and_blind_signatures_round_trip_and_reject_duplicate_primary_key
     let signature_query =
         database::queries::BoundedBatch::try_from_vec(vec![blinded_message]).unwrap();
 
-    let (found_proofs, found_signatures, audited_proofs, state_versions) = database
+    let (found_proofs, found_signatures, state_versions) = database
         .read(async |connection| {
             let found_proofs =
                 database::queries::proofs::find_by_hashed_secrets(connection, &proof_query).await?;
@@ -150,16 +150,10 @@ async fn proofs_and_blind_signatures_round_trip_and_reject_duplicate_primary_key
                 &signature_query,
             )
             .await?;
-            let audited_proofs = database::queries::proofs::list_for_audit(
-                connection,
-                None,
-                database::queries::proofs::BATCH_MAX,
-            )
-            .await?;
             let state_versions =
                 database::queries::proofs::find_state_versions(connection, &[hashed_secret])
                     .await?;
-            Ok((found_proofs, found_signatures, audited_proofs, state_versions))
+            Ok((found_proofs, found_signatures, state_versions))
         })
         .await
         .unwrap();
@@ -177,11 +171,6 @@ async fn proofs_and_blind_signatures_round_trip_and_reject_duplicate_primary_key
     assert_eq!(found_proofs[0].melt_quote_id(), None);
     assert_eq!(found_proofs[0].request_digest(), Some(request_digest));
     assert_eq!(state_versions, vec![(hashed_secret, 2)]);
-
-    assert_eq!(audited_proofs.rows().len(), 1);
-    assert_eq!(audited_proofs.rows()[0].hashed_secret, hashed_secret);
-    assert_eq!(audited_proofs.rows()[0].secret.as_str(), "secret-alpha");
-    assert_eq!(audited_proofs.rows()[0].signature, signature);
 
     assert_eq!(found_signatures.len(), 1);
     assert_eq!(found_signatures[0].blinded_message(), blinded_message);
@@ -225,7 +214,6 @@ async fn proofs_and_blind_signatures_round_trip_and_reject_duplicate_primary_key
         tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
     tokio::spawn(connection);
 
-    let unspent_hashed = cashu::hash_to_curve(b"unspent-secret-alpha").unwrap();
     let pending_hashed = cashu::hash_to_curve(b"pending-secret-alpha").unwrap();
     let melt_quote_id: i64 = client
         .query_one(
@@ -258,27 +246,6 @@ async fn proofs_and_blind_signatures_round_trip_and_reject_duplicate_primary_key
         )
         .await
         .unwrap();
-    let unspent_batch =
-        database::queries::NonEmptyBatch::try_from_vec(vec![unspent_hashed]).unwrap();
-    let pending_batch =
-        database::queries::NonEmptyBatch::try_from_vec(vec![pending_hashed]).unwrap();
-    let mixed_batch =
-        database::queries::NonEmptyBatch::try_from_vec(vec![pending_hashed, hashed_secret])
-            .unwrap();
-    let (unspent_any, pending_any, mixed_any) = database
-        .read(async |connection| {
-            let unspent_any =
-                database::queries::proofs::any_spent(connection, &unspent_batch).await?;
-            let pending_any =
-                database::queries::proofs::any_spent(connection, &pending_batch).await?;
-            let mixed_any = database::queries::proofs::any_spent(connection, &mixed_batch).await?;
-            Ok((unspent_any, pending_any, mixed_any))
-        })
-        .await
-        .unwrap();
-    assert!(!unspent_any);
-    assert!(!pending_any);
-    assert!(mixed_any);
 
     let pending_query =
         database::queries::BoundedBatch::try_from_vec(vec![pending_hashed]).unwrap();
@@ -431,28 +398,9 @@ async fn proofs_and_blind_signatures_round_trip_and_reject_duplicate_primary_key
         ),
         "{corrupted_point_read:?}"
     );
-
-    let audit_corrupted = database
-        .read(async |connection| {
-            database::queries::proofs::list_for_audit(
-                connection,
-                None,
-                database::queries::proofs::BATCH_MAX,
-            )
-            .await
-        })
-        .await
-        .unwrap_err();
     assert!(
-        matches!(
-            audit_corrupted,
-            database::Error::Query(diesel::result::Error::DeserializationError(_))
-        ),
-        "{audit_corrupted:?}"
-    );
-    assert!(
-        format!("{audit_corrupted:?}").contains("a cashu_point that is invalid"),
-        "{audit_corrupted:?}"
+        format!("{corrupted_point_read:?}").contains("a cashu_point that is invalid"),
+        "{corrupted_point_read:?}"
     );
 
     let valid_blinded = cashu::hash_to_curve(b"off-curve-blinded-signature").unwrap();
@@ -1382,6 +1330,196 @@ async fn keyset_balance_deltas_guards_reject_illegal_mutations() {
     assert_eq!(balances.len(), 1);
     assert_eq!(balances[0].issued_satoshis(), 8);
     assert_eq!(balances[0].spent_satoshis(), 8);
+}
+
+#[tokio::test]
+async fn find_states_by_hashed_secrets_covers_all_states_and_matches_full_lookup() {
+    let (_test_database, database) = setup().await;
+    let seed = cashu::testing::seed();
+    let unit = cashu::Unit::parse("sat").unwrap();
+    let eight = std::num::NonZeroU64::new(8).unwrap();
+    let secret_key = seed.derive_secret_key(unit, 0, eight).unwrap();
+    let mut public_keys = std::collections::BTreeMap::new();
+    public_keys.insert(eight, secret_key.public_key());
+    let keyset_keys = cashu::KeysetKeys::new(public_keys).unwrap();
+    let keyset_id = cashu::KeysetId::derive_v2(&keyset_keys, unit, 0, None);
+    let keyset_id_v2 = database::queries::keysets::KeysetIdV2::try_from(keyset_id).unwrap();
+    let keyset = database
+        .write(async |connection| {
+            database::queries::keysets::create_initial(
+                connection,
+                keyset_id_v2,
+                database::queries::keysets::MintUnit::Sat,
+                database::queries::keysets::InputFeePartsPerThousand::ZERO,
+            )
+            .await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+    let empty_batch = database::queries::BoundedBatch::<
+        cashu::Point,
+        { database::queries::proofs::BATCH_MAX_USIZE },
+    >::try_from_vec(Vec::new())
+    .unwrap();
+    let empty_states = database
+        .read(async |connection| {
+            database::queries::proofs::find_states_by_hashed_secrets(connection, &empty_batch).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(empty_states, Vec::new());
+
+    let blinding = cashu::Scalar::from_bytes(&[9_u8; cashu::SCALAR_BYTES]).unwrap();
+    let amount = database::queries::Denomination::new(8).unwrap();
+
+    let spent_with_witness_secret = database::queries::proofs::HashedProofSecret::new(
+        database::queries::proofs::ProofSecret::try_from("state-spent-witness".to_owned()).unwrap(),
+    )
+    .unwrap();
+    let spent_without_witness_secret = database::queries::proofs::HashedProofSecret::new(
+        database::queries::proofs::ProofSecret::try_from("state-spent-plain".to_owned()).unwrap(),
+    )
+    .unwrap();
+    let pending_secret = database::queries::proofs::HashedProofSecret::new(
+        database::queries::proofs::ProofSecret::try_from("state-pending".to_owned()).unwrap(),
+    )
+    .unwrap();
+    let missing_hashed = cashu::hash_to_curve(b"state-missing").unwrap();
+
+    let make_sig = |msg: &[u8]| {
+        let blinded = cashu::blind(msg, &blinding).unwrap();
+        let signed = cashu::sign_with_dleq(&secret_key, &blinded).unwrap();
+        cashu::unblind(&signed.blinded_signature, &blinding, &secret_key.public_key()).unwrap()
+    };
+    let witness =
+        database::queries::proofs::ProofWitness::try_from("{\"signatures\":[\"bb\"]}".to_owned())
+            .unwrap();
+
+    let spent_with_witness_hashed = spent_with_witness_secret.hashed_secret();
+    let spent_without_witness_hashed = spent_without_witness_secret.hashed_secret();
+    let pending_hashed = pending_secret.hashed_secret();
+
+    let spent_batch = database::queries::NonEmptyBatch::try_from_vec(vec![
+        database::queries::proofs::NewSpentProof {
+            secret: spent_with_witness_secret,
+            keyset_row_id: keyset.id(),
+            amount,
+            signature: make_sig(b"state-spent-witness"),
+            witness: Some(witness.clone()),
+        },
+        database::queries::proofs::NewSpentProof {
+            secret: spent_without_witness_secret,
+            keyset_row_id: keyset.id(),
+            amount,
+            signature: make_sig(b"state-spent-plain"),
+            witness: None,
+        },
+    ])
+    .unwrap();
+
+    let quote_digest = database::queries::mint_quotes::QuoteDigest::from_uuidv7(
+        database::types::Uuidv7::new(database_runtime::testing::transaction_at(
+            time::OffsetDateTime::from_unix_timestamp(1_762_604_000).unwrap(),
+        )),
+    );
+    let database::queries::mint_quotes::Bolt11InvoiceKind::Fixed(invoice) =
+        database::queries::mint_quotes::Bolt11Invoice::new("lnbc80n1p0stateq".to_owned())
+            .unwrap()
+            .into_kind()
+    else {
+        panic!("expected fixed invoice");
+    };
+    let melt_request = database::queries::melt_quotes::MeltRequest::Fixed(invoice);
+    let melt_quote = database
+        .write(async |connection| {
+            database::queries::melt_quotes::create(
+                connection,
+                quote_digest,
+                database::queries::keysets::MintUnit::Sat,
+                database::types::PositiveBigint::try_from(8).unwrap(),
+                database::types::NonNegativeBigint::try_from(0).unwrap(),
+                &melt_request,
+                database::queries::mint_quotes::PaymentHash::new([0xbc_u8; 32]),
+                connection.now().get() + std::time::Duration::from_mins(10),
+            )
+            .await
+        })
+        .await
+        .unwrap();
+
+    let pending_proofs = [database::queries::proofs::NewSpentProof {
+        secret: pending_secret,
+        keyset_row_id: keyset.id(),
+        amount,
+        signature: make_sig(b"state-pending"),
+        witness: None,
+    }];
+
+    database
+        .write(async |connection| {
+            database::queries::proofs::insert_spent(connection, &spent_batch, None).await?;
+            database::queries::proofs::insert_pending(connection, melt_quote.id(), &pending_proofs)
+                .await
+        })
+        .await
+        .unwrap();
+
+    let missing_only = database::queries::BoundedBatch::try_from_vec(vec![missing_hashed]).unwrap();
+    let missing_rows = database
+        .read(async |connection| {
+            database::queries::proofs::find_states_by_hashed_secrets(connection, &missing_only)
+                .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(missing_rows, Vec::new());
+
+    let mixed_batch = database::queries::BoundedBatch::try_from_vec(vec![
+        missing_hashed,
+        pending_hashed,
+        spent_without_witness_hashed,
+        spent_with_witness_hashed,
+    ])
+    .unwrap();
+    let (projected, full) = database
+        .read(async |connection| {
+            let projected =
+                database::queries::proofs::find_states_by_hashed_secrets(connection, &mixed_batch)
+                    .await?;
+            let full =
+                database::queries::proofs::find_by_hashed_secrets(connection, &mixed_batch).await?;
+            Ok((projected, full))
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(projected.len(), 3);
+    assert_eq!(full.len(), 3);
+
+    let projected_map: std::collections::HashMap<
+        cashu::Point,
+        database::queries::proofs::ProofState,
+    > = projected.into_iter().map(|row| (row.hashed_secret(), row.state().clone())).collect();
+    let full_map: std::collections::HashMap<cashu::Point, database::queries::proofs::ProofState> =
+        full.into_iter().map(|row| (row.hashed_secret(), row.state().clone())).collect();
+
+    assert_eq!(projected_map, full_map);
+    assert!(!projected_map.contains_key(&missing_hashed));
+    assert_eq!(
+        projected_map.get(&pending_hashed),
+        Some(&database::queries::proofs::ProofState::Pending)
+    );
+    assert!(matches!(
+        projected_map.get(&spent_without_witness_hashed),
+        Some(database::queries::proofs::ProofState::Spent { witness: None, .. })
+    ));
+    assert!(matches!(
+        projected_map.get(&spent_with_witness_hashed),
+        Some(database::queries::proofs::ProofState::Spent { witness: Some(found), .. })
+            if found == &witness
+    ));
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
