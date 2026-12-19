@@ -711,6 +711,42 @@ impl MintKeys {
         metadata.is_active_fresh(tokio::time::Instant::now())
     }
 
+    fn cached_keysets(&self) -> Option<Vec<database::queries::keysets::Keyset>> {
+        let metadata = self.metadata.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !metadata.is_active_fresh(tokio::time::Instant::now()) {
+            return None;
+        }
+        assert!(
+            metadata.entries.len() <= database::queries::keysets::KEYSET_COUNT_MAX_USIZE,
+            "keyset metadata cache count {} exceeds KEYSET_COUNT_MAX",
+            metadata.entries.len()
+        );
+        let mut keysets = Vec::with_capacity(metadata.entries.len());
+        for unit in database::queries::keysets::MintUnit::ALL {
+            let mut active_index: Option<u32> = None;
+            let mut inactive_count: u32 = 0;
+            for entry in metadata.entries.values().filter(|entry| entry.unit() == unit) {
+                match *entry {
+                    CachedKeyset::Active(active) => {
+                        active_index = Some(active.derivation_index().get());
+                        keysets.push(database::queries::keysets::Keyset::Active(active));
+                    },
+                    CachedKeyset::Inactive(InactiveKeysetMetadata::Deactivated(deactivated)) => {
+                        inactive_count += 1;
+                        keysets.push(database::queries::keysets::Keyset::Deactivated(deactivated));
+                    },
+                    CachedKeyset::Inactive(InactiveKeysetMetadata::Demoted { .. }) => return None,
+                }
+            }
+            if active_index != Some(inactive_count) {
+                return None;
+            }
+        }
+        assert_eq!(keysets.len(), metadata.entries.len());
+        keysets.sort_by_key(|keyset| *keyset.id());
+        Some(keysets)
+    }
+
     fn cached_active_keysets(&self) -> Option<Vec<database::queries::keysets::ActiveKeyset>> {
         let metadata = self.metadata.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         if !metadata.is_active_fresh(tokio::time::Instant::now()) {
@@ -1120,10 +1156,22 @@ pub enum ListOutcome {
     Listed(Vec<database::queries::keysets::Keyset>),
 }
 
-pub async fn list(database: &database::Pool) -> Result<ListOutcome, database::Error> {
+pub async fn list(
+    database: &database::Pool,
+    mint_keys: &MintKeys,
+) -> Result<ListOutcome, database::Error> {
+    if let Some(cached) = mint_keys.cached_keysets() {
+        return Ok(ListOutcome::Listed(cached));
+    }
+    let read = mint_keys.begin_active_read();
     let rows = database
         .read(async move |connection| database::queries::keysets::list(connection).await)
         .await?;
+    if rows.iter().any(database::queries::keysets::Keyset::is_active) {
+        mint_keys.cache_metadata_and_refresh_active(&rows, read);
+    } else {
+        mint_keys.cache_metadata(&rows);
+    }
     Ok(ListOutcome::Listed(rows))
 }
 
@@ -1484,6 +1532,18 @@ mod tests {
         let refused = crate::keysets::boot(&setup.database, &keys).await.unwrap_err();
         assert!(matches!(refused, crate::keysets::BootError::NoActiveSatKeyset), "{refused}");
         assert!(refused.to_string().contains("none is active"), "{refused}");
+
+        for pod_keys in [&keys, &mint_keys()] {
+            let crate::keysets::ListOutcome::Listed(listed) = database::within(
+                database::Budget::of(1),
+                crate::keysets::list(&setup.database, pod_keys),
+            )
+            .await
+            .unwrap();
+            assert_eq!(listed.len(), 1);
+            assert!(!listed[0].is_active());
+            assert_eq!(pod_keys.cached_keysets(), None);
+        }
     }
 
     #[tokio::test]
@@ -1510,7 +1570,7 @@ mod tests {
         assert_eq!((created, verified), (1, 1), "{outcomes:?}");
 
         let crate::keysets::ListOutcome::Listed(all) =
-            crate::keysets::list(&setup.database).await.unwrap();
+            crate::keysets::list(&setup.database, &keys_a).await.unwrap();
         assert_eq!(all.len(), 1);
     }
 
@@ -1610,7 +1670,7 @@ mod tests {
         assert_eq!(active[0].keyset.keyset_id(), second.keyset_id());
 
         let crate::keysets::ListOutcome::Listed(all) =
-            crate::keysets::list(&setup.database).await.unwrap();
+            crate::keysets::list(&setup.database, &keys).await.unwrap();
         assert_eq!(all.len(), 2);
         assert!(!all[0].is_active());
         assert!(all[1].is_active());
@@ -1813,7 +1873,7 @@ mod tests {
         assert_eq!(rotated[0].derivation_index().get(), 1);
 
         let crate::keysets::ListOutcome::Listed(all) =
-            crate::keysets::list(&setup.database).await.unwrap();
+            crate::keysets::list(&setup.database, &keys).await.unwrap();
         assert_eq!(all.len(), 2);
         assert_eq!(all.iter().filter(|keyset| keyset.is_active()).count(), 1);
         assert_eq!(all[1].derivation_index().get(), 1);
@@ -2612,7 +2672,7 @@ mod tests {
         };
 
         let crate::keysets::ListOutcome::Listed(all) =
-            crate::keysets::list(&setup.database).await.unwrap();
+            crate::keysets::list(&setup.database, &keys).await.unwrap();
         assert_eq!(all.len(), 3);
 
         let read_guard = keys.metadata.read().unwrap();
@@ -2674,7 +2734,7 @@ mod tests {
             panic!("expected Rotated");
         };
         let crate::keysets::ListOutcome::Listed(all) =
-            crate::keysets::list(&setup.database).await.unwrap();
+            crate::keysets::list(&setup.database, &keys).await.unwrap();
         let initial_deactivated = all[0];
         assert!(!initial_deactivated.is_active());
 
@@ -2735,5 +2795,321 @@ mod tests {
             slow_read,
         );
         assert!(!slow_read_cache.active_metadata_is_fresh());
+    }
+
+    #[tokio::test]
+    async fn warm_list_uses_zero_database_queries_preserves_order_and_handles_partial_cache() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let keys = mint_keys();
+        let crate::keysets::BootOutcome::CreatedInitial(initial) =
+            crate::keysets::boot(&setup.database, &keys).await.unwrap()
+        else {
+            panic!("expected CreatedInitial");
+        };
+        assert!(keys.cached_keysets().is_some());
+
+        let crate::keysets::ListOutcome::Listed(after_boot) =
+            database::within(database::Budget::of(0), crate::keysets::list(&setup.database, &keys))
+                .await
+                .unwrap();
+        assert_eq!(after_boot, vec![database::queries::keysets::Keyset::Active(initial)]);
+
+        let first_admin = crate::admin_permissions::tests::first(&setup).await;
+        let operator = crate::admin_permissions::tests::other(&setup, "list-op@example.com").await;
+        grant_rotate(&setup, &first_admin, operator.public_id).await;
+        let (cipher, indexes) = (seal::testing::cipher(), blind_index::testing::indexes());
+        let relying_party = crate::admin_step_up::tests::relying_party();
+        let step_up_keys = crate::admin_step_up::Keys {
+            hasher: &setup.hasher,
+            cipher: &cipher,
+            indexes: &indexes,
+            relying_party: &relying_party,
+        };
+        let crate::keysets::RotateOutcome::Rotated(second) = crate::keysets::rotate(
+            &setup.database,
+            &step_up_keys,
+            &keys,
+            &operator.token,
+            password_proof(crate::admin_sessions::tests::NEW),
+            crate::keysets::Rotate {
+                unit: database::queries::keysets::MintUnit::Sat,
+                input_fee_parts_per_thousand:
+                    database::queries::keysets::InputFeePartsPerThousand::ZERO,
+                expected_active_keyset_id: initial.keyset_id(),
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Rotated");
+        };
+        let crate::keysets::RotateOutcome::Rotated(third) = crate::keysets::rotate(
+            &setup.database,
+            &step_up_keys,
+            &keys,
+            &operator.token,
+            password_proof(crate::admin_sessions::tests::NEW),
+            crate::keysets::Rotate {
+                unit: database::queries::keysets::MintUnit::Sat,
+                input_fee_parts_per_thousand:
+                    database::queries::keysets::InputFeePartsPerThousand::ZERO,
+                expected_active_keyset_id: second.keyset_id(),
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Rotated");
+        };
+
+        let crate::keysets::ListOutcome::Listed(after_rotate) =
+            database::within(database::Budget::of(0), crate::keysets::list(&setup.database, &keys))
+                .await
+                .unwrap();
+        assert_eq!(after_rotate.len(), 3);
+        assert_eq!(after_rotate[0].keyset_id(), initial.keyset_id());
+        assert_eq!(after_rotate[1].keyset_id(), second.keyset_id());
+        assert_eq!(after_rotate[2].keyset_id(), third.keyset_id());
+        assert!(!after_rotate[0].is_active());
+        assert!(!after_rotate[1].is_active());
+        assert!(after_rotate[2].is_active());
+        assert!(*after_rotate[0].id() < *after_rotate[1].id());
+        assert!(*after_rotate[1].id() < *after_rotate[2].id());
+
+        let cold_list = mint_keys();
+        assert_eq!(cold_list.cached_keysets(), None);
+        let crate::keysets::ListOutcome::Listed(loaded_cold) = database::within(
+            database::Budget::of(1),
+            crate::keysets::list(&setup.database, &cold_list),
+        )
+        .await
+        .unwrap();
+        assert_eq!(loaded_cold, after_rotate);
+        assert!(cold_list.cached_keysets().is_some());
+
+        let crate::keysets::ListOutcome::Listed(warm_cold) = database::within(
+            database::Budget::of(0),
+            crate::keysets::list(&setup.database, &cold_list),
+        )
+        .await
+        .unwrap();
+        assert_eq!(warm_cold, after_rotate);
+
+        let partial = mint_keys();
+        let crate::keysets::ActiveKeysOutcome::Found(active_only) = database::within(
+            database::Budget::of(1),
+            crate::keysets::active_keys(&setup.database, &partial),
+        )
+        .await
+        .unwrap();
+        assert_eq!(active_only.len(), 1);
+        assert_eq!(active_only[0].keyset, third);
+        assert!(partial.active_metadata_is_fresh());
+        assert_eq!(partial.cached_keysets(), None);
+
+        let crate::keysets::ListOutcome::Listed(from_partial) = database::within(
+            database::Budget::of(1),
+            crate::keysets::list(&setup.database, &partial),
+        )
+        .await
+        .unwrap();
+        assert_eq!(from_partial, after_rotate);
+        assert!(partial.cached_keysets().is_some());
+
+        let crate::keysets::ListOutcome::Listed(warm_partial) = database::within(
+            database::Budget::of(0),
+            crate::keysets::list(&setup.database, &partial),
+        )
+        .await
+        .unwrap();
+        assert_eq!(warm_partial, after_rotate);
+
+        let cold_rotator = mint_keys();
+        let crate::keysets::RotateOutcome::Rotated(fourth) = crate::keysets::rotate(
+            &setup.database,
+            &step_up_keys,
+            &cold_rotator,
+            &operator.token,
+            password_proof(crate::admin_sessions::tests::NEW),
+            crate::keysets::Rotate {
+                unit: database::queries::keysets::MintUnit::Sat,
+                input_fee_parts_per_thousand:
+                    database::queries::keysets::InputFeePartsPerThousand::ZERO,
+                expected_active_keyset_id: third.keyset_id(),
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Rotated");
+        };
+        assert!(cold_rotator.active_metadata_is_fresh());
+        assert_eq!(cold_rotator.cached_keysets(), None);
+
+        let crate::keysets::ListOutcome::Listed(all_four) = database::within(
+            database::Budget::of(1),
+            crate::keysets::list(&setup.database, &cold_rotator),
+        )
+        .await
+        .unwrap();
+        assert_eq!(all_four.len(), 4);
+        assert_eq!(all_four[3], database::queries::keysets::Keyset::Active(fourth));
+    }
+
+    #[tokio::test]
+    async fn follower_list_picks_up_rotation_after_ttl_expires_and_rejects_incomplete_caches() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        tokio::time::pause();
+
+        let leader = mint_keys();
+        let crate::keysets::BootOutcome::CreatedInitial(initial) =
+            crate::keysets::boot(&setup.database, &leader).await.unwrap()
+        else {
+            panic!("expected CreatedInitial");
+        };
+
+        let follower = mint_keys();
+        let booted = crate::keysets::boot(&setup.database, &follower).await.unwrap();
+        assert_eq!(booted, crate::keysets::BootOutcome::Verified { count: 1 });
+        assert!(follower.cached_keysets().is_some());
+
+        let first_admin = crate::admin_permissions::tests::first(&setup).await;
+        let operator =
+            crate::admin_permissions::tests::other(&setup, "list-ttl-op@example.com").await;
+        grant_rotate(&setup, &first_admin, operator.public_id).await;
+        let (cipher, indexes) = (seal::testing::cipher(), blind_index::testing::indexes());
+        let relying_party = crate::admin_step_up::tests::relying_party();
+        let step_up_keys = crate::admin_step_up::Keys {
+            hasher: &setup.hasher,
+            cipher: &cipher,
+            indexes: &indexes,
+            relying_party: &relying_party,
+        };
+        let crate::keysets::RotateOutcome::Rotated(second) = crate::keysets::rotate(
+            &setup.database,
+            &step_up_keys,
+            &leader,
+            &operator.token,
+            password_proof(crate::admin_sessions::tests::NEW),
+            crate::keysets::Rotate {
+                unit: database::queries::keysets::MintUnit::Sat,
+                input_fee_parts_per_thousand:
+                    database::queries::keysets::InputFeePartsPerThousand::ZERO,
+                expected_active_keyset_id: initial.keyset_id(),
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Rotated");
+        };
+
+        let crate::keysets::ListOutcome::Listed(before_expiry) = database::within(
+            database::Budget::of(0),
+            crate::keysets::list(&setup.database, &follower),
+        )
+        .await
+        .unwrap();
+        assert_eq!(before_expiry, vec![database::queries::keysets::Keyset::Active(initial)]);
+
+        tokio::time::advance(crate::keysets::ACTIVE_METADATA_AGE_MAX).await;
+        assert_eq!(follower.cached_keysets(), None);
+
+        let crate::keysets::ListOutcome::Listed(after_expiry) = database::within(
+            database::Budget::of(1),
+            crate::keysets::list(&setup.database, &follower),
+        )
+        .await
+        .unwrap();
+        assert_eq!(after_expiry.len(), 2);
+        assert!(!after_expiry[0].is_active());
+        assert_eq!(after_expiry[1], database::queries::keysets::Keyset::Active(second));
+
+        let crate::keysets::ListOutcome::Listed(warm_after_expiry) = database::within(
+            database::Budget::of(0),
+            crate::keysets::list(&setup.database, &follower),
+        )
+        .await
+        .unwrap();
+        assert_eq!(warm_after_expiry, after_expiry);
+
+        let crate::keysets::RotateOutcome::Rotated(third) = crate::keysets::rotate(
+            &setup.database,
+            &step_up_keys,
+            &leader,
+            &operator.token,
+            password_proof(crate::admin_sessions::tests::NEW),
+            crate::keysets::Rotate {
+                unit: database::queries::keysets::MintUnit::Sat,
+                input_fee_parts_per_thousand:
+                    database::queries::keysets::InputFeePartsPerThousand::ZERO,
+                expected_active_keyset_id: second.keyset_id(),
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Rotated");
+        };
+
+        let crate::keysets::KeysByIdOutcome::Found(seen_third) = database::within(
+            database::Budget::of(1),
+            crate::keysets::keys_by_id(&setup.database, &follower, third.keyset_id().get()),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Found");
+        };
+        assert_eq!(seen_third.keyset, database::queries::keysets::Keyset::Active(third));
+        assert_eq!(follower.cached_keysets(), None);
+
+        let crate::keysets::ListOutcome::Listed(all_three) = database::within(
+            database::Budget::of(1),
+            crate::keysets::list(&setup.database, &follower),
+        )
+        .await
+        .unwrap();
+        assert_eq!(all_three.len(), 3);
+        assert!(follower.cached_keysets().is_some());
+
+        tokio::time::advance(crate::keysets::ACTIVE_METADATA_AGE_MAX).await;
+        assert_eq!(follower.cached_keysets(), None);
+        let crate::keysets::ActiveKeysOutcome::Found(active) = database::within(
+            database::Budget::of(1),
+            crate::keysets::active_keys(&setup.database, &follower),
+        )
+        .await
+        .unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].keyset, third);
+        let crate::keysets::ListOutcome::Listed(warm_after_active_refresh) = database::within(
+            database::Budget::of(0),
+            crate::keysets::list(&setup.database, &follower),
+        )
+        .await
+        .unwrap();
+        assert_eq!(warm_after_active_refresh, all_three);
+
+        follower.mark_inactive_metadata(third.keyset_id());
+        assert_eq!(follower.cached_keysets(), None);
+
+        let gapped = mint_keys();
+        let gapped_read = gapped.begin_active_read();
+        gapped.cache_metadata_and_refresh_active(&[all_three[0], all_three[2]], gapped_read);
+        assert!(gapped.active_metadata_is_fresh());
+        assert_eq!(gapped.cached_keysets(), None);
+        gapped.cache_metadata(&[all_three[1]]);
+        assert_eq!(gapped.cached_keysets(), Some(all_three));
+
+        let demoted = mint_keys();
+        let demoted_read = demoted.begin_active_read();
+        demoted.cache_metadata_and_refresh_active(
+            &[
+                database::queries::keysets::Keyset::Active(initial),
+                database::queries::keysets::Keyset::Active(second),
+            ],
+            demoted_read,
+        );
+        demoted.cache_metadata_and_refresh_active(
+            &[database::queries::keysets::Keyset::Active(second)],
+            demoted_read,
+        );
+        assert!(demoted.active_metadata_is_fresh());
+        assert_eq!(demoted.cached_keysets(), None);
     }
 }
