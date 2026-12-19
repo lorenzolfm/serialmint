@@ -210,13 +210,21 @@ the site's container build, and the scheduled `security` workflow.
 
 ## Site Checks (`.github/workflows/site.yml`)
 
-Pull requests run a `changes` job that inspects `site/` and `.github/workflows/site.yml` to
-decide whether to run `check`. The `site-gate` job is the required status check on every
-non-draft pull request: it requires `check` to succeed when site files changed and to be
-skipped when no site files changed.
+Pull requests run a `changes` job that inspects `site/`, `docs/runbooks/`,
+`proto/serialmint/admin/v1/admin.proto`, `.github/scripts/check-site-drift.sh`, and
+`.github/workflows/site.yml` to decide whether to run `check`. The `site-gate` job is the
+required status check on every non-draft pull request: it requires `check` to succeed when any
+of those files changed and to be skipped otherwise. Pushes to `main` run the workflow, and
+deploy the site, only when `site/` or `.github/workflows/site.yml` changed.
 
 ### `check` job
 
+- **Site docs drift** (`site/index.html` links every file in `docs/runbooks/` and no missing
+  one, mentions `serialmint doctor` and the wallet balance permission, and names each tracked
+  admin RPC; every RPC in `admin.proto` must be listed in the script as tracked or untracked):
+  ```sh
+  bash .github/scripts/check-site-drift.sh
+  ```
 - **Verify site container image builds**:
   ```sh
   docker buildx build --platform linux/arm64 -f site/Dockerfile site
