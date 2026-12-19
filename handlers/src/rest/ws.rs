@@ -3503,4 +3503,182 @@ mod tests {
         wait_for_permits(&proof_state_watch, two).await;
         drop(proof_state_watch.reserve_subscriber().unwrap());
     }
+
+    #[tokio::test]
+    async fn subscribe_watcher_task_exits_on_terminal_update_and_updates_active_subscriptions() {
+        let test_database = database::testing::test_database().await;
+        let wait = database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
+        let database = database::testing::pool(
+            test_database.url(),
+            std::num::NonZeroU16::new(4).unwrap(),
+            wait,
+        )
+        .unwrap();
+        let two = std::num::NonZeroUsize::new(2).unwrap();
+        let one = std::num::NonZeroUsize::new(1).unwrap();
+        let mut builder =
+            features::watch::Builder::partitioned(two, one, features::watch::IDLE_MAX);
+        let mint_quote_watch = builder.hub::<features::mint::MintQuoteWatch>();
+        let melt_quote_watch = builder.hub::<features::melt::MeltQuoteWatch>();
+        let proof_state_watch = builder.hub::<features::swap::ProofStateWatch>();
+        let watches = builder.build();
+        let state = crate::state::AppState {
+            database: database.clone(),
+            cipher: std::sync::Arc::new(seal::testing::cipher()),
+            indexes: std::sync::Arc::new(blind_index::testing::indexes()),
+            mint_keys: std::sync::Arc::new(
+                features::keysets::MintKeys::new(cashu::testing::seed()).unwrap(),
+            ),
+            mint_version: env!("CARGO_PKG_VERSION"),
+            operator_info: std::sync::Arc::default(),
+            unix_seconds_now: || 1_700_000_000,
+            mint_quote_watch: mint_quote_watch.clone(),
+            melt_quote_watch,
+            proof_state_watch,
+            lightning_node_info: crate::state::test_node_info(),
+        };
+
+        let amount = database::types::PositiveBigint::try_from(16_i64).unwrap();
+        let (mint_id, unpaid) = database
+            .write(async |connection| {
+                let mint_uuid = database::types::Uuidv7::new(connection.now());
+                let mint_id_str = mint_uuid.to_string();
+                let mint_id = features::mint::QuoteId::parse(&mint_id_str).unwrap();
+                let awaiting = database::queries::mint_quotes::create(
+                    connection,
+                    mint_id.digest(),
+                    database::queries::keysets::MintUnit::Sat,
+                    amount,
+                    None,
+                    None,
+                    std::time::Duration::from_secs(3600),
+                )
+                .await?;
+                let invoice = database::queries::mint_quotes::Bolt11Invoice::new(
+                    "lnbc160n1p0qqqqqqqp".to_owned(),
+                )
+                .unwrap();
+                let payment_hash = database::queries::mint_quotes::PaymentHash::new([0x42; 32]);
+                let unpaid = database::queries::mint_quotes::record_invoice(
+                    connection,
+                    &awaiting,
+                    &invoice,
+                    payment_hash,
+                )
+                .await?;
+                Ok::<_, database::Error>((mint_id_str, unpaid))
+            })
+            .await
+            .unwrap();
+
+        let mut subscriptions = super::ActiveSubscriptions::new();
+        let mut throttle = super::SubscriptionThrottle::new();
+        let now = tokio::time::Instant::now();
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(16);
+
+        for (request_id, sub_id) in [(1, "sub-1"), (2, "sub-2")] {
+            let replies = super::handle_text_message(
+                &serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "method": "subscribe",
+                    "params": {
+                        "kind": "bolt11_mint_quote",
+                        "subId": sub_id,
+                        "filters": [mint_id],
+                    },
+                    "id": request_id,
+                })
+                .to_string(),
+                now,
+                &state,
+                &mut subscriptions,
+                &mut throttle,
+                &sender,
+            )
+            .await;
+            assert_eq!(replies.len(), 2);
+            assert_eq!(parse_reply(&replies[0])["result"]["status"], "OK");
+            assert_eq!(parse_reply(&replies[1])["params"]["subId"], sub_id);
+            assert_eq!(parse_reply(&replies[1])["params"]["payload"]["state"], "UNPAID");
+        }
+        drop(sender);
+
+        let paid = database
+            .write(async |connection| {
+                let batch = database::queries::NonEmptyBatch::try_from_vec(vec![(&unpaid, amount)])
+                    .unwrap();
+                let paid = database::queries::mint_quotes::mark_paid(connection, &batch)
+                    .await?
+                    .pop()
+                    .unwrap();
+                Ok::<_, database::Error>(paid)
+            })
+            .await
+            .unwrap();
+        watches.mark_all();
+        assert_eq!(watches.read_changed(&database).await, features::watch::ReadOutcome::Succeeded);
+
+        let paid_event = tokio::time::timeout(std::time::Duration::from_secs(2), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let super::WatcherEvent::Updated { key, generation, payload, is_last } = paid_event else {
+            panic!("expected Updated event for PAID state");
+        };
+        assert!(!is_last);
+        assert_eq!(payload["state"], "PAID");
+        assert!(
+            subscriptions.handle_watcher_update(key, generation + 1, &payload, is_last).is_none()
+        );
+        assert_eq!(
+            subscriptions.handle_watcher_update(key, generation, &payload, is_last),
+            Some(vec!["sub-1".to_owned(), "sub-2".to_owned()])
+        );
+        assert_eq!(subscriptions.active_watcher_count(), 1);
+
+        database
+            .write(async |connection| {
+                database::queries::mint_quotes::record_issuance(connection, &paid, amount).await?;
+                Ok::<_, database::Error>(())
+            })
+            .await
+            .unwrap();
+        watches.mark_all();
+        assert_eq!(watches.read_changed(&database).await, features::watch::ReadOutcome::Succeeded);
+
+        let issued_event = tokio::time::timeout(std::time::Duration::from_secs(2), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let super::WatcherEvent::Updated {
+            key: issued_key,
+            generation: issued_generation,
+            payload: issued_payload,
+            is_last: issued_is_last,
+        } = issued_event
+        else {
+            panic!("expected Updated event for ISSUED state");
+        };
+        assert_eq!(issued_key, key);
+        assert_eq!(issued_generation, generation);
+        assert!(issued_is_last);
+        assert_eq!(issued_payload["state"], "ISSUED");
+        assert_eq!(
+            subscriptions.handle_watcher_update(
+                issued_key,
+                issued_generation,
+                &issued_payload,
+                issued_is_last,
+            ),
+            Some(vec!["sub-1".to_owned(), "sub-2".to_owned()])
+        );
+        assert_eq!(subscriptions.active_watcher_count(), 0);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), receiver.recv())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        wait_for_permits(&mint_quote_watch, two).await;
+    }
 }
