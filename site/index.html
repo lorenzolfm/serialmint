@@ -692,7 +692,7 @@
             <li class="stratum" data-vault-step="1">
               <div class="stratum-copy">
                 <span class="stratum-index">02 &middot; SCHEMA INVARIANTS</span>
-                <h3>PostgreSQL validates secp256k1 itself</h3>
+                <h3 id="stratum-schema-title">PostgreSQL validates secp256k1 itself</h3>
                 <p>
                   Custom SQL domains reject malformed compressed points, zero scalars, invalid
                   power-of-two denominations, malformed V1/V2 keyset IDs, and broken Bolt11 strings
@@ -703,7 +703,12 @@
                 </p>
               </div>
               <div class="stratum-specimen">
-                <pre class="specimen-code"><code>DOMAIN cashu_point        33B · 02/03 · x &lt; p
+                <pre
+                  class="specimen-code"
+                  tabindex="0"
+                  role="region"
+                  aria-labelledby="stratum-schema-title"
+                ><code>DOMAIN cashu_point        33B · 02/03 · x &lt; p
 DOMAIN cashu_scalar       0 &lt; s &lt; n
 DOMAIN cashu_denomination 2^0 .. 2^31 sat
 PK     proofs(hashed_secret)

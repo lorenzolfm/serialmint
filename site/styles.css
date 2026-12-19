@@ -1385,6 +1385,7 @@ pre code {
   margin: 0;
   padding: 0;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 1.5rem;
 }
 
@@ -1445,6 +1446,11 @@ pre code {
   padding: 1rem 1.05rem;
   font-size: 0.78rem;
   color: var(--ink);
+}
+
+.specimen-code:focus-visible {
+  outline-offset: -2px;
+  border-radius: calc(var(--radius-sm) - 1px);
 }
 
 .gauge-grid {
