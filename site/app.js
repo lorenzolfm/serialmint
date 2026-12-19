@@ -189,9 +189,9 @@
       brassSoft: "rgba(139, 87, 12, 0.11)",
       mint: "#0a5a43",
       mintGlow: "rgba(13, 108, 81, 0.18)",
-      mintSoft: "rgba(13, 108, 81, 0.11)",
+      mintSoft: "rgba(10, 90, 67, 0.11)",
       vermilion: "#9c2419",
-      vermilionSoft: "rgba(182, 49, 37, 0.11)",
+      vermilionSoft: "rgba(156, 36, 25, 0.11)",
     }),
     [THEMES.DARK]: Object.freeze({
       bg: "#070706",
