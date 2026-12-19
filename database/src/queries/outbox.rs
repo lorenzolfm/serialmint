@@ -588,6 +588,7 @@ pub struct Claimed {
     id: MessageId,
     address: Address,
     payload: Payload,
+    revivals: u32,
     hold: Hold,
 }
 
@@ -610,6 +611,11 @@ impl Claimed {
     #[must_use]
     pub const fn tries(&self) -> Try {
         self.hold.tries
+    }
+
+    #[must_use]
+    pub const fn revivals(&self) -> u32 {
+        self.revivals
     }
 
     #[must_use]
@@ -640,6 +646,7 @@ struct ClaimedRow {
     address: AddressText,
     payload: Payload,
     attempts: crate::types::NonNegativeSmallint,
+    revivals: crate::types::NonNegativeInteger,
     expires_at: Option<time::OffsetDateTime>,
     tries_max: crate::types::PositiveSmallint,
     pause_first_ms: crate::types::PositiveInteger,
@@ -1104,6 +1111,7 @@ fn claimed_message(row: ClaimedRow, token: crate::types::Uuidv7, addresses: &[Ad
         address: text,
         payload,
         attempts,
+        revivals,
         expires_at,
         tries_max,
         pause_first_ms,
@@ -1116,7 +1124,8 @@ fn claimed_message(row: ClaimedRow, token: crate::types::Uuidv7, addresses: &[Ad
     let Some(tries) = Try::new(*attempts, policy) else {
         unreachable!("{id:?}: try {}", *attempts);
     };
-    Claimed { id, address: named, payload, hold: Hold { id, token, tries, expiry } }
+    let revivals = (*revivals).unsigned_abs();
+    Claimed { id, address: named, payload, revivals, hold: Hold { id, token, tries, expiry } }
 }
 
 fn map_serial_claim_conflict(error: crate::Error) -> crate::Error {

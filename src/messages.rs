@@ -21,9 +21,10 @@ impl crate::outbox::Outside for features::mint::InvoiceRequested {
 
     async fn handle(
         context: crate::outbox::Context,
-        id: crate::outbox::MessageId,
+        delivery: crate::outbox::Delivery,
         requested: Self,
     ) -> Result<(), crate::outbox::Error> {
+        let id = delivery.id;
         let quote_digest = requested.quote_digest;
         let pool = context.database.pool();
         let (amount_satoshis, memo, expires_at) =
@@ -91,9 +92,10 @@ impl crate::outbox::Outside for features::melt::PayRequested {
 
     async fn handle(
         context: crate::outbox::Context,
-        id: crate::outbox::MessageId,
+        delivery: crate::outbox::Delivery,
         requested: Self,
     ) -> Result<(), crate::outbox::Error> {
+        let id = delivery.id;
         let quote_digest =
             database::queries::mint_quotes::QuoteDigest::from_hex(&requested.quote_digest_hex)?;
         let pool = context.database.pool();
@@ -107,40 +109,43 @@ impl crate::outbox::Outside for features::melt::PayRequested {
                 features::melt::PendingPaymentOutcome::NotPending
                 | features::melt::PendingPaymentOutcome::NotFound => return Ok(()),
             };
-        match context.lightning.track_payment(payment.payment_hash).await? {
-            crate::lightning::PaymentState::Succeeded { preimage, fee_paid_satoshis } => {
-                let outcome = features::melt::settled(
-                    &pool,
-                    &context.mint_keys,
-                    quote_digest,
-                    preimage,
-                    fee_paid_satoshis,
-                )
-                .await?;
-                return handle_settle_outcome(id, &outcome);
-            },
-            crate::lightning::PaymentState::InFlight => {
-                tracing::info!(
-                    message.id = %*id,
-                    "melt payment already in flight; leaving to settle-pending-melts"
-                );
-                return Ok(());
-            },
-            crate::lightning::PaymentState::NotFound
-            | crate::lightning::PaymentState::Failed { .. } => {
-                if invoice_expired {
-                    let outcome =
-                        features::melt::failed(&pool, quote_digest, payment.state_version).await?;
+        if invoice_expired || !delivery.is_first_delivery() {
+            match context.lightning.track_payment(payment.payment_hash).await? {
+                crate::lightning::PaymentState::Succeeded { preimage, fee_paid_satoshis } => {
+                    let outcome = features::melt::settled(
+                        &pool,
+                        &context.mint_keys,
+                        quote_digest,
+                        preimage,
+                        fee_paid_satoshis,
+                    )
+                    .await?;
+                    return handle_settle_outcome(id, &outcome);
+                },
+                crate::lightning::PaymentState::InFlight => {
                     tracing::info!(
                         message.id = %*id,
-                        payment_hash = %payment.payment_hash.to_hex(),
-                        failed = matches!(outcome, features::melt::FailOutcome::Failed { .. }),
-                        reason = "invoice_expired",
-                        "melt payment failed before dispatch"
+                        "melt payment already in flight; leaving to settle-pending-melts"
                     );
                     return Ok(());
-                }
-            },
+                },
+                crate::lightning::PaymentState::NotFound
+                | crate::lightning::PaymentState::Failed { .. } => {
+                    if invoice_expired {
+                        let outcome =
+                            features::melt::failed(&pool, quote_digest, payment.state_version)
+                                .await?;
+                        tracing::info!(
+                            message.id = %*id,
+                            payment_hash = %payment.payment_hash.to_hex(),
+                            failed = matches!(outcome, features::melt::FailOutcome::Failed { .. }),
+                            reason = "invoice_expired",
+                            "melt payment failed before dispatch"
+                        );
+                        return Ok(());
+                    }
+                },
+            }
         }
         match context
             .lightning
@@ -219,6 +224,16 @@ pub static ADDRESSES: &[crate::outbox::Address] =
 
 #[cfg(test)]
 mod tests {
+    fn test_delivery(id: i64, tries: i16, revivals: u32) -> crate::outbox::Delivery {
+        use features::outbox::Message as _;
+
+        let id =
+            crate::outbox::MessageId::new(database::types::PositiveBigint::try_from(id).unwrap());
+        let tries = database::queries::outbox::Try::new(tries, features::melt::PayRequested::RETRY)
+            .unwrap();
+        crate::outbox::Delivery { id, tries, revivals }
+    }
+
     #[test]
     fn handle_settle_outcome_returns_error_only_on_preimage_mismatch() {
         let id =
@@ -287,13 +302,12 @@ mod tests {
         let delayed_now = time::OffsetDateTime::from_unix_timestamp(START_UNIX + 25).unwrap();
         current.store(START_UNIX + 25, std::sync::atomic::Ordering::SeqCst);
         lightning.set_now(Some(delayed_now));
-        let id =
-            crate::outbox::MessageId::new(database::types::PositiveBigint::try_from(1).unwrap());
+        let delivery = test_delivery(1, 1, 0);
         database::within(
             features::mint::InvoiceRequested::TRANSACTIONS,
             features::mint::InvoiceRequested::handle(
                 context.clone(),
-                id,
+                delivery,
                 features::mint::InvoiceRequested { quote_digest: quote.core().quote_digest() },
             ),
         )
@@ -345,13 +359,12 @@ mod tests {
         current
             .store(two_seconds_before_expiry.unix_timestamp(), std::sync::atomic::Ordering::SeqCst);
         lightning.set_now(Some(two_seconds_before_expiry));
-        let id_two =
-            crate::outbox::MessageId::new(database::types::PositiveBigint::try_from(2).unwrap());
+        let delivery_two = test_delivery(2, 1, 0);
         database::within(
             features::mint::InvoiceRequested::TRANSACTIONS,
             features::mint::InvoiceRequested::handle(
                 context,
-                id_two,
+                delivery_two,
                 features::mint::InvoiceRequested {
                     quote_digest: near_expiry.core().quote_digest(),
                 },
@@ -503,14 +516,12 @@ mod tests {
             lightning.set_tracked_payment(preimage.payment_hash(), tracked_state);
 
             current.store(START_UNIX + 121, std::sync::atomic::Ordering::SeqCst);
-            let id = crate::outbox::MessageId::new(
-                database::types::PositiveBigint::try_from(i64::from(index) + 1).unwrap(),
-            );
+            let delivery = test_delivery(i64::from(index) + 1, 1, 0);
             database::within(
                 features::melt::PayRequested::TRANSACTIONS,
                 features::melt::PayRequested::handle(
                     context.clone(),
-                    id,
+                    delivery,
                     features::melt::PayRequested {
                         quote_digest_hex: quote.quote_digest().to_hex(),
                         state_version: pending.state_version(),
@@ -520,6 +531,7 @@ mod tests {
             .await
             .unwrap();
 
+            assert_eq!(lightning.track_attempts(preimage.payment_hash()), 1);
             assert_eq!(lightning.payment_attempts(preimage.payment_hash()), 0);
             let features::melt::FindQuoteOutcome::Found(found) = database::within(
                 database::Budget::of(1),
@@ -546,6 +558,207 @@ mod tests {
             .unwrap();
             assert_eq!(states.len(), 1);
             assert_eq!(states[0].state, features::swap::TokenState::Unspent);
+        }
+    }
+
+    #[tokio::test]
+    async fn pay_requested_skips_track_payment_on_fresh_unexpired_delivery() {
+        use crate::outbox::Outside as _;
+
+        const START_UNIX: i64 = 1_762_600_000;
+        let test_database = database::testing::test_database().await;
+        let clock = std::sync::Arc::new(move || {
+            time::OffsetDateTime::from_unix_timestamp(START_UNIX).unwrap()
+        });
+        let (database, _close) = database_runtime::Database::build_with_clock(
+            test_database.database_url(),
+            database_runtime::PoolOptions::new(
+                "messages-melt-fresh-test",
+                std::num::NonZeroU16::new(2).unwrap(),
+                database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap(),
+            ),
+            clock,
+            database::Budgeting::Required,
+        );
+        let pool = database.pool();
+        let mint_keys =
+            std::sync::Arc::new(features::keysets::MintKeys::new(cashu::testing::seed()).unwrap());
+        let features::keysets::BootOutcome::CreatedInitial(keyset) =
+            database::within(database::Budget::of(1), features::keysets::boot(&pool, &mint_keys))
+                .await
+                .unwrap()
+        else {
+            panic!("expected CreatedInitial");
+        };
+        let lightning = std::sync::Arc::new(crate::lightning::FakeLightning::new());
+        let lightning_client: std::sync::Arc<dyn crate::lightning::Lightning> = lightning.clone();
+        let context = crate::outbox::Context {
+            database: database.clone(),
+            lightning: lightning_client,
+            mint_keys: std::sync::Arc::clone(&mint_keys),
+        };
+
+        let preimage = database::queries::melt_quotes::PaymentPreimage::new([0x42; 32]);
+        let invoice = signed_melt_invoice(preimage, u64::try_from(START_UNIX).unwrap(), 120);
+        let node_info = lightning.node_info_snapshot();
+        let features::melt::QuoteOutcome::Quoted { quote_id, quote } = database::within(
+            database::Budget::of(1),
+            features::melt::quote(
+                &pool,
+                database::queries::keysets::MintUnit::Sat,
+                invoice,
+                None,
+                &node_info,
+            ),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Quoted");
+        };
+
+        let proof = make_melt_proof(&mint_keys, &keyset, 16, "fresh-unexpired-delivery");
+        let features::melt::MeltOutcome::Sent { quote: pending } = database::within(
+            database::Budget::of(2),
+            features::melt::melt(&pool, &mint_keys, quote_id, vec![proof], Vec::new()),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Sent");
+        };
+        lightning.set_payment_behavior(
+            preimage.payment_hash(),
+            crate::lightning::FakePaymentBehavior::Succeed { preimage, fee_paid_satoshis: 1 },
+        );
+
+        database::within(
+            features::melt::PayRequested::TRANSACTIONS,
+            features::melt::PayRequested::handle(
+                context,
+                test_delivery(1, 1, 0),
+                features::melt::PayRequested {
+                    quote_digest_hex: quote.quote_digest().to_hex(),
+                    state_version: pending.state_version(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(lightning.track_attempts(preimage.payment_hash()), 0);
+        assert_eq!(lightning.payment_attempts(preimage.payment_hash()), 1);
+        let features::melt::FindQuoteOutcome::Found(found) =
+            database::within(database::Budget::of(1), features::melt::find_quote(&pool, quote_id))
+                .await
+                .unwrap()
+        else {
+            panic!("expected Found");
+        };
+        assert!(matches!(
+            found.quote.state(),
+            database::queries::melt_quotes::MeltQuoteState::Paid { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn pay_requested_tracks_payment_on_retry_and_revival() {
+        use crate::outbox::Outside as _;
+
+        const START_UNIX: i64 = 1_762_600_000;
+        let test_database = database::testing::test_database().await;
+        let clock = std::sync::Arc::new(move || {
+            time::OffsetDateTime::from_unix_timestamp(START_UNIX).unwrap()
+        });
+        let (database, _close) = database_runtime::Database::build_with_clock(
+            test_database.database_url(),
+            database_runtime::PoolOptions::new(
+                "messages-melt-retry-revival-test",
+                std::num::NonZeroU16::new(2).unwrap(),
+                database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap(),
+            ),
+            clock,
+            database::Budgeting::Required,
+        );
+        let pool = database.pool();
+        let mint_keys =
+            std::sync::Arc::new(features::keysets::MintKeys::new(cashu::testing::seed()).unwrap());
+        let features::keysets::BootOutcome::CreatedInitial(keyset) =
+            database::within(database::Budget::of(1), features::keysets::boot(&pool, &mint_keys))
+                .await
+                .unwrap()
+        else {
+            panic!("expected CreatedInitial");
+        };
+        let lightning = std::sync::Arc::new(crate::lightning::FakeLightning::new());
+        let lightning_client: std::sync::Arc<dyn crate::lightning::Lightning> = lightning.clone();
+        let context = crate::outbox::Context {
+            database: database.clone(),
+            lightning: lightning_client,
+            mint_keys: std::sync::Arc::clone(&mint_keys),
+        };
+        let node_info = lightning.node_info_snapshot();
+
+        for (index, tries, revivals, label) in
+            [(0_u8, 2_i16, 0_u32, "retry"), (1_u8, 1_i16, 1_u32, "revival")]
+        {
+            let preimage = database::queries::melt_quotes::PaymentPreimage::new([0x81 + index; 32]);
+            let invoice = signed_melt_invoice(preimage, u64::try_from(START_UNIX).unwrap(), 120);
+            let features::melt::QuoteOutcome::Quoted { quote_id, quote } = database::within(
+                database::Budget::of(1),
+                features::melt::quote(
+                    &pool,
+                    database::queries::keysets::MintUnit::Sat,
+                    invoice,
+                    None,
+                    &node_info,
+                ),
+            )
+            .await
+            .unwrap() else {
+                panic!("expected Quoted");
+            };
+
+            let proof = make_melt_proof(&mint_keys, &keyset, 16, label);
+            let features::melt::MeltOutcome::Sent { quote: pending } = database::within(
+                database::Budget::of(2),
+                features::melt::melt(&pool, &mint_keys, quote_id, vec![proof], Vec::new()),
+            )
+            .await
+            .unwrap() else {
+                panic!("expected Sent");
+            };
+            lightning.set_tracked_payment(
+                preimage.payment_hash(),
+                crate::lightning::PaymentState::Succeeded { preimage, fee_paid_satoshis: 1 },
+            );
+
+            database::within(
+                features::melt::PayRequested::TRANSACTIONS,
+                features::melt::PayRequested::handle(
+                    context.clone(),
+                    test_delivery(i64::from(index) + 1, tries, revivals),
+                    features::melt::PayRequested {
+                        quote_digest_hex: quote.quote_digest().to_hex(),
+                        state_version: pending.state_version(),
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(lightning.track_attempts(preimage.payment_hash()), 1);
+            assert_eq!(lightning.payment_attempts(preimage.payment_hash()), 0);
+            let features::melt::FindQuoteOutcome::Found(found) = database::within(
+                database::Budget::of(1),
+                features::melt::find_quote(&pool, quote_id),
+            )
+            .await
+            .unwrap() else {
+                panic!("expected Found");
+            };
+            assert!(matches!(
+                found.quote.state(),
+                database::queries::melt_quotes::MeltQuoteState::Paid { .. }
+            ));
         }
     }
 }

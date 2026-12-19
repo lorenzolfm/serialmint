@@ -13,7 +13,7 @@ impl serialmint::outbox::Outside for Noted {
 
     fn handle(
         _: serialmint::outbox::Context,
-        _: serialmint::outbox::MessageId,
+        _: serialmint::outbox::Delivery,
         _: Self,
     ) -> impl Future<Output = Result<(), serialmint::outbox::Error>> {
         std::future::ready(Ok(()))

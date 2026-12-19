@@ -22,12 +22,26 @@ pub trait InDatabase: features::outbox::Message {
     ) -> impl Future<Output = Result<(), database::Error>> + Send;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Delivery {
+    pub id: database::queries::outbox::MessageId,
+    pub tries: database::queries::outbox::Try,
+    pub revivals: u32,
+}
+
+impl Delivery {
+    #[must_use]
+    pub const fn is_first_delivery(self) -> bool {
+        self.tries.get() == 1 && self.revivals == 0
+    }
+}
+
 pub trait Outside: features::outbox::Message {
     const TRANSACTIONS: database::Budget;
 
     fn handle(
         context: Context,
-        id: database::queries::outbox::MessageId,
+        delivery: Delivery,
         message: Self,
     ) -> impl Future<Output = Result<(), Error>> + Send;
 }
@@ -75,7 +89,7 @@ fn undecoded(type_name: &str, error: &str) -> (String, String) {
     (format!("{logged}: {error}"), logged)
 }
 
-type Delivery = std::pin::Pin<Box<dyn Future<Output = Delivered> + Send>>;
+type DeliveryFuture = std::pin::Pin<Box<dyn Future<Output = Delivered> + Send>>;
 
 fn timed_out() -> Delivered {
     Delivered::Failed(format!("timed out after {:?}", database::queries::outbox::HANDLING_MAX))
@@ -84,8 +98,12 @@ fn timed_out() -> Delivered {
 pub struct Handler {
     address: database::queries::outbox::Address,
     mode: Mode,
-    deliver:
-        fn(Context, Writes, database::queries::outbox::Claimed, tokio::time::Instant) -> Delivery,
+    deliver: fn(
+        Context,
+        Writes,
+        database::queries::outbox::Claimed,
+        tokio::time::Instant,
+    ) -> DeliveryFuture,
 }
 
 impl Handler {
@@ -133,7 +151,7 @@ fn deliver_in_database<M: InDatabase>(
     writes: Writes,
     claimed: database::queries::outbox::Claimed,
     deadline: tokio::time::Instant,
-) -> Delivery {
+) -> DeliveryFuture {
     Box::pin(async move {
         let message = match decoded::<M>(&claimed) {
             Ok(message) => message,
@@ -161,13 +179,15 @@ fn deliver_outside<M: Outside>(
     writes: Writes,
     claimed: database::queries::outbox::Claimed,
     deadline: tokio::time::Instant,
-) -> Delivery {
+) -> DeliveryFuture {
     Box::pin(async move {
         let message = match decoded::<M>(&claimed) {
             Ok(message) => message,
             Err(failed) => return failed,
         };
-        let handled = database::within(M::TRANSACTIONS, M::handle(context, claimed.id(), message));
+        let delivery =
+            Delivery { id: claimed.id(), tries: claimed.tries(), revivals: claimed.revivals() };
+        let handled = database::within(M::TRANSACTIONS, M::handle(context, delivery, message));
         match tokio::time::timeout_at(deadline, handled).await {
             Err(_elapsed) => return timed_out(),
             Ok(Err(error)) => return Delivered::Failed(error.to_string()),
@@ -1002,7 +1022,7 @@ fn at_instant(
     answered + until
 }
 
-struct Caught(Option<Delivery>);
+struct Caught(Option<DeliveryFuture>);
 
 impl Future for Caught {
     type Output = Delivered;
@@ -1171,7 +1191,7 @@ mod tests {
 
         fn handle(
             _: crate::outbox::Context,
-            _: crate::outbox::MessageId,
+            _: crate::outbox::Delivery,
             _: Self,
         ) -> impl Future<Output = Result<(), crate::outbox::Error>> {
             std::future::ready(Ok(()))
@@ -1192,7 +1212,7 @@ mod tests {
 
         fn handle(
             _: crate::outbox::Context,
-            _: crate::outbox::MessageId,
+            _: crate::outbox::Delivery,
             _: Self,
         ) -> impl Future<Output = Result<(), crate::outbox::Error>> {
             std::future::ready(Ok(()))
@@ -1213,7 +1233,7 @@ mod tests {
 
         fn handle(
             _: crate::outbox::Context,
-            _: crate::outbox::MessageId,
+            _: crate::outbox::Delivery,
             _: Self,
         ) -> impl Future<Output = Result<(), crate::outbox::Error>> {
             std::future::ready(Ok(()))
@@ -1254,7 +1274,7 @@ mod tests {
 
         fn handle(
             _: crate::outbox::Context,
-            _: crate::outbox::MessageId,
+            _: crate::outbox::Delivery,
             _: Self,
         ) -> impl Future<Output = Result<(), crate::outbox::Error>> {
             std::future::ready(Ok(()))
@@ -1661,16 +1681,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_delivery_s_panic_is_its_failure_and_one_as_it_is_dropped_is_caught() {
-        let panics: crate::outbox::Delivery = Box::pin(async { panic!("refused") });
+        let panics: crate::outbox::DeliveryFuture = Box::pin(async { panic!("refused") });
         assert_eq!(
             crate::outbox::Caught(Some(panics)).await,
             crate::outbox::Delivered::Failed("panicked: refused".to_owned())
         );
-        let handled: crate::outbox::Delivery =
+        let handled: crate::outbox::DeliveryFuture =
             Box::pin(async { crate::outbox::Delivered::Handled });
         assert_eq!(crate::outbox::Caught(Some(handled)).await, crate::outbox::Delivered::Handled);
 
-        let unpolled: crate::outbox::Delivery = Box::pin({
+        let unpolled: crate::outbox::DeliveryFuture = Box::pin({
             let guard = PanicsOnDrop;
             async move {
                 let _guard = guard;
@@ -1678,7 +1698,7 @@ mod tests {
             }
         });
         drop(crate::outbox::Caught(Some(unpolled)));
-        let mut pending: crate::outbox::Delivery = Box::pin({
+        let mut pending: crate::outbox::DeliveryFuture = Box::pin({
             let guard = PanicsOnDrop;
             async move {
                 let _guard = guard;
@@ -1731,5 +1751,23 @@ mod tests {
             crate::outbox::at_instant(answered, now, now - time::Duration::seconds(1)),
             answered
         );
+    }
+
+    #[test]
+    fn delivery_is_first_delivery_only_on_first_try_without_revivals() {
+        let id =
+            crate::outbox::MessageId::new(database::types::PositiveBigint::try_from(1).unwrap());
+        let policy = database::queries::outbox::Policy::new_or_panic(
+            2,
+            std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(2),
+        );
+        let first_try = database::queries::outbox::Try::new(1, policy).unwrap();
+        let retry = database::queries::outbox::Try::new(2, policy).unwrap();
+
+        assert!(crate::outbox::Delivery { id, tries: first_try, revivals: 0 }.is_first_delivery());
+        assert!(!crate::outbox::Delivery { id, tries: retry, revivals: 0 }.is_first_delivery());
+        assert!(!crate::outbox::Delivery { id, tries: first_try, revivals: 1 }.is_first_delivery());
+        assert!(!crate::outbox::Delivery { id, tries: retry, revivals: 1 }.is_first_delivery());
     }
 }

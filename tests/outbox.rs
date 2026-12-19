@@ -188,10 +188,10 @@ impl serialmint::outbox::Outside for Ping {
 
     fn handle(
         _: serialmint::outbox::Context,
-        id: serialmint::outbox::MessageId,
+        delivery: serialmint::outbox::Delivery,
         _: Self,
     ) -> impl Future<Output = Result<(), serialmint::outbox::Error>> {
-        PINGED.lock().unwrap().push(id);
+        PINGED.lock().unwrap().push(delivery.id);
         std::future::ready(Ok(()))
     }
 }
@@ -355,9 +355,10 @@ impl serialmint::outbox::Outside for Touched {
 
     async fn handle(
         _: serialmint::outbox::Context,
-        id: serialmint::outbox::MessageId,
+        delivery: serialmint::outbox::Delivery,
         _: Self,
     ) -> Result<(), serialmint::outbox::Error> {
+        let id = delivery.id;
         if !TOUCHING.lock().unwrap().insert(id) {
             OVERLAPS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
@@ -436,7 +437,7 @@ impl serialmint::outbox::Outside for Refused {
 
     fn handle(
         _: serialmint::outbox::Context,
-        _: serialmint::outbox::MessageId,
+        _: serialmint::outbox::Delivery,
         _: Self,
     ) -> impl Future<Output = Result<(), serialmint::outbox::Error>> {
         let call = REFUSALS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
@@ -541,11 +542,11 @@ impl serialmint::outbox::Outside for Once {
 
     fn handle(
         _: serialmint::outbox::Context,
-        id: serialmint::outbox::MessageId,
+        delivery: serialmint::outbox::Delivery,
         _: Self,
     ) -> impl Future<Output = Result<(), serialmint::outbox::Error>> {
         let mut calls = ONCE_CALLS.lock().unwrap();
-        calls.push(id);
+        calls.push(delivery.id);
         let handled = if calls.len() == 1 { Err("refused, the first call".into()) } else { Ok(()) };
         std::future::ready(handled)
     }
@@ -609,7 +610,7 @@ impl serialmint::outbox::Outside for Stale {
 
     fn handle(
         _: serialmint::outbox::Context,
-        _: serialmint::outbox::MessageId,
+        _: serialmint::outbox::Delivery,
         _: Self,
     ) -> impl Future<Output = Result<(), serialmint::outbox::Error>> {
         let call = STALE_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
@@ -735,7 +736,7 @@ impl serialmint::outbox::Outside for Hangs {
 
     async fn handle(
         _: serialmint::outbox::Context,
-        _: serialmint::outbox::MessageId,
+        _: serialmint::outbox::Delivery,
         _: Self,
     ) -> Result<(), serialmint::outbox::Error> {
         HANG_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -821,7 +822,7 @@ impl serialmint::outbox::Outside for Held {
 
     async fn handle(
         _: serialmint::outbox::Context,
-        _: serialmint::outbox::MessageId,
+        _: serialmint::outbox::Delivery,
         _: Self,
     ) -> Result<(), serialmint::outbox::Error> {
         HELD_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -887,7 +888,7 @@ impl serialmint::outbox::Outside for Large {
 
     fn handle(
         _: serialmint::outbox::Context,
-        _: serialmint::outbox::MessageId,
+        _: serialmint::outbox::Delivery,
         large: Self,
     ) -> impl Future<Output = Result<(), serialmint::outbox::Error>> {
         LARGE_SIZE.store(large.text.len(), std::sync::atomic::Ordering::SeqCst);
@@ -932,7 +933,7 @@ impl serialmint::outbox::Outside for Faulty {
 
     async fn handle(
         _: serialmint::outbox::Context,
-        _: serialmint::outbox::MessageId,
+        _: serialmint::outbox::Delivery,
         faulty: Self,
     ) -> Result<(), serialmint::outbox::Error> {
         match faulty.fault {
@@ -988,7 +989,7 @@ impl serialmint::outbox::Outside for OverBudget {
 
     async fn handle(
         context: serialmint::outbox::Context,
-        _: serialmint::outbox::MessageId,
+        _: serialmint::outbox::Delivery,
         _: Self,
     ) -> Result<(), serialmint::outbox::Error> {
         context
@@ -1157,7 +1158,7 @@ impl serialmint::outbox::Outside for Quick {
 
     async fn handle(
         _: serialmint::outbox::Context,
-        _: serialmint::outbox::MessageId,
+        _: serialmint::outbox::Delivery,
         _: Self,
     ) -> Result<(), serialmint::outbox::Error> {
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -1280,14 +1281,14 @@ impl serialmint::outbox::Outside for Gated {
 
     async fn handle(
         _: serialmint::outbox::Context,
-        id: serialmint::outbox::MessageId,
+        delivery: serialmint::outbox::Delivery,
         message: Self,
     ) -> Result<(), serialmint::outbox::Error> {
         if message.gated {
             GATED_STARTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             GATED_GATE.acquire().await?.forget();
         } else {
-            UNGATED.lock().unwrap().push(id);
+            UNGATED.lock().unwrap().push(delivery.id);
         }
         Ok(())
     }
@@ -1349,12 +1350,12 @@ impl serialmint::outbox::Outside for Paced {
 
     async fn handle(
         _: serialmint::outbox::Context,
-        id: serialmint::outbox::MessageId,
+        delivery: serialmint::outbox::Delivery,
         _: Self,
     ) -> Result<(), serialmint::outbox::Error> {
         let _running = PACED_RUNNING.start();
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        PACED.lock().unwrap().push(id);
+        PACED.lock().unwrap().push(delivery.id);
         Ok(())
     }
 }
@@ -1454,12 +1455,12 @@ impl serialmint::outbox::Outside for Single {
 
     async fn handle(
         _: serialmint::outbox::Context,
-        id: serialmint::outbox::MessageId,
+        delivery: serialmint::outbox::Delivery,
         _: Self,
     ) -> Result<(), serialmint::outbox::Error> {
         let _running = SINGLE_RUNNING.start();
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        SINGLES.lock().unwrap().push(id);
+        SINGLES.lock().unwrap().push(delivery.id);
         Ok(())
     }
 }
@@ -1507,7 +1508,7 @@ impl serialmint::outbox::Outside for Burst {
 
     fn handle(
         _: serialmint::outbox::Context,
-        _: serialmint::outbox::MessageId,
+        _: serialmint::outbox::Delivery,
         _: Self,
     ) -> impl Future<Output = Result<(), serialmint::outbox::Error>> {
         BURST_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1574,14 +1575,14 @@ impl serialmint::outbox::Outside for FullOnError {
 
     async fn handle(
         _: serialmint::outbox::Context,
-        id: serialmint::outbox::MessageId,
+        delivery: serialmint::outbox::Delivery,
         message: Self,
     ) -> Result<(), serialmint::outbox::Error> {
         if message.gated {
             FAILED_STARTED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             FAILED_GATE.acquire().await?.forget();
         }
-        FAILED_DONE.lock().unwrap().push(id);
+        FAILED_DONE.lock().unwrap().push(delivery.id);
         Ok(())
     }
 }
@@ -1604,10 +1605,10 @@ impl serialmint::outbox::Outside for PeerOnError {
 
     fn handle(
         _: serialmint::outbox::Context,
-        id: serialmint::outbox::MessageId,
+        delivery: serialmint::outbox::Delivery,
         _: Self,
     ) -> impl Future<Output = Result<(), serialmint::outbox::Error>> {
-        PEER_DONE.lock().unwrap().push(id);
+        PEER_DONE.lock().unwrap().push(delivery.id);
         std::future::ready(Ok(()))
     }
 }
@@ -1801,7 +1802,7 @@ impl serialmint::outbox::Outside for AfterStop {
 
     fn handle(
         _: serialmint::outbox::Context,
-        _: serialmint::outbox::MessageId,
+        _: serialmint::outbox::Delivery,
         _: Self,
     ) -> impl Future<Output = Result<(), serialmint::outbox::Error>> {
         AFTER_STOP_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1856,7 +1857,7 @@ impl serialmint::outbox::Outside for Lapsed {
 
     async fn handle(
         _: serialmint::outbox::Context,
-        _: serialmint::outbox::MessageId,
+        _: serialmint::outbox::Delivery,
         _: Self,
     ) -> Result<(), serialmint::outbox::Error> {
         LAPSED_GATE.acquire().await?.forget();
