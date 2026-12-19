@@ -922,7 +922,7 @@
                 blind_index_key=$(openssl rand -base64 64)
                 mint_seed=$(openssl rand -base64 64)
                 lnd_tls_cert=$(
-                  printf -- '-----BEGIN CERTIFICATE-----\nZmFrZQ==\n-----END CERTIFICATE-----\n' \
+                  printf -- '-----BEGIN CERTIFICATE-----\naW1hZ2U=\n-----END CERTIFICATE-----\n' \
                     | base64 | tr -d '\n'
                 )
                 env --ignore-environment "''${environment[@]}" \
