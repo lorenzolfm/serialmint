@@ -737,12 +737,13 @@ pub(crate) mod tests {
         setup: &crate::admin_sessions::tests::Setup,
         token: &crate::admin_sessions::Token,
     ) -> database::types::Uuidv7 {
-        let crate::admin_sessions::AuthenticateOutcome::Full(session) =
-            setup.authenticated(token).await
+        let crate::admin_sessions::IdentifyOutcome::Identified(admin) =
+            setup.identified(token).await
         else {
             panic!("no full session");
         };
-        session.public_id()
+        assert!(!admin.password_must_change());
+        admin.public_id()
     }
 
     pub(crate) async fn first(setup: &crate::admin_sessions::tests::Setup) -> Signed {
