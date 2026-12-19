@@ -16,6 +16,7 @@
   const NUT_ITEMS_MAX = 64;
   const CHAPTER_COUNT = 5;
   const VAULT_COUNT = 4;
+  const FOCUS_CLEARANCE_PX = 16;
   const COMPACT_LAYOUT_QUERY = "(max-width: 980px)";
   const VAULT_SCROLL_LOCK_MS = 1200;
   const VAULT_SCROLL_LOCK_REDUCED_MS = 250;
@@ -1587,6 +1588,10 @@
       chamber.render(clamped);
     }
 
+    function heroHasVisibleFocus() {
+      return hero instanceof HTMLElement && hero.querySelector(":focus-visible") !== null;
+    }
+
     function computeScrollTargets() {
       const maxScroll = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
       const docProgress = clamp(window.scrollY / maxScroll, 0, 1);
@@ -1598,7 +1603,7 @@
         const heroRect = hero.getBoundingClientRect();
         const heroFade = clamp(-heroRect.top / Math.max(1, heroRect.height * 0.8), 0, 1);
         heroMedallion.setScrollRatio(heroFade);
-        if (reducedMotionQuery.matches) {
+        if (reducedMotionQuery.matches || heroHasVisibleFocus()) {
           heroStage.style.transform = "";
           heroStage.style.opacity = "";
         } else {
@@ -1688,6 +1693,17 @@
           jumpToChapter(i);
         }
       });
+    }
+
+    if (hero instanceof HTMLElement) {
+      hero.addEventListener("focusin", () => {
+        if (heroStage instanceof HTMLElement && heroHasVisibleFocus()) {
+          heroStage.style.transform = "";
+          heroStage.style.opacity = "";
+        }
+        scheduleUpdate();
+      });
+      hero.addEventListener("focusout", scheduleUpdate);
     }
 
     window.addEventListener("scroll", scheduleUpdate, { passive: true });
@@ -3573,6 +3589,76 @@
     }
   }
 
+  function isInsideFixedContainer(element) {
+    let node = element;
+    while (node instanceof HTMLElement && node !== document.documentElement) {
+      if (window.getComputedStyle(node).position === "fixed") {
+        return true;
+      }
+      node = node.parentElement;
+    }
+    return false;
+  }
+
+  function initFocusVisibilityGuard() {
+    const header = document.getElementById("site-header");
+    let pointerDriven = false;
+    let windowRestoreTarget = null;
+
+    document.addEventListener("pointerdown", () => {
+      pointerDriven = true;
+    }, { capture: true, passive: true });
+    document.addEventListener("keydown", () => {
+      pointerDriven = false;
+    }, { capture: true, passive: true });
+    window.addEventListener("blur", () => {
+      windowRestoreTarget = document.activeElement;
+    });
+
+    document.addEventListener("focusin", (event) => {
+      const target = event.target;
+      const restoredByWindow = target === windowRestoreTarget;
+      windowRestoreTarget = null;
+      if (pointerDriven || restoredByWindow) {
+        return;
+      }
+      if (!(target instanceof HTMLElement)) {
+        return;
+      }
+      if (target.classList.contains("skip-link")) {
+        return;
+      }
+      if (header instanceof HTMLElement && header.contains(target)) {
+        return;
+      }
+      if (isInsideFixedContainer(target)) {
+        return;
+      }
+      const rect = target.getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) {
+        return;
+      }
+      const headerBottom = header instanceof HTMLElement
+        ? Math.max(0, header.getBoundingClientRect().bottom)
+        : 0;
+      const topBound = headerBottom + FOCUS_CLEARANCE_PX;
+      let nextTop = window.scrollY;
+      if (rect.top < topBound) {
+        nextTop = Math.max(0, window.scrollY + (rect.top - topBound));
+      } else if (rect.bottom > window.innerHeight) {
+        const maxScrollDown = rect.top - topBound;
+        const neededScrollDown = rect.bottom - window.innerHeight + FOCUS_CLEARANCE_PX;
+        const delta = Math.min(maxScrollDown, neededScrollDown);
+        if (delta > 0) {
+          nextTop = window.scrollY + delta;
+        }
+      }
+      if (nextTop !== window.scrollY) {
+        window.scrollTo({ top: nextTop, behavior: "instant" });
+      }
+    });
+  }
+
   function boot() {
     const root = document.documentElement;
     const reducedMotionQuery = typeof window.matchMedia === "function"
@@ -3604,6 +3690,7 @@
     initSectionObserver();
     initCopyButtons();
     initScrollableTables();
+    initFocusVisibilityGuard();
 
     if (document.readyState !== "complete") {
       window.addEventListener(
