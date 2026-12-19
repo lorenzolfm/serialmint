@@ -1196,10 +1196,6 @@ impl crate::watch::Watch for ProofStateWatch {
 
     type Value = CheckedProofState;
 
-    fn key(text: &str) -> Option<Self::Key> {
-        cashu::Point::from_hex(text).ok()
-    }
-
     fn format_key(key: &Self::Key) -> String {
         key.to_hex()
     }

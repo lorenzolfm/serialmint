@@ -66,8 +66,6 @@ pub trait Watch: Send + Sync + 'static {
 
     type Value: Clone + Send + Sync + 'static;
 
-    fn key(text: &str) -> Option<Self::Key>;
-
     fn format_key(key: &Self::Key) -> String;
 
     fn read(
@@ -124,8 +122,20 @@ impl<Keys> PreparedChanges<Keys> {
 
 fn changed_payload<W: Watch>(key: &W::Key) -> String {
     let text = W::format_key(key);
-    assert_eq!(W::key(&text).as_ref(), Some(key), "{text}: a key of {:?}", W::TOPIC);
-    format!("{} {text}", W::TOPIC.get())
+    assert!(!text.is_empty(), "an empty formatted key of {:?}", W::TOPIC);
+    assert!(
+        !text.bytes().any(|byte| byte.is_ascii_whitespace() || byte == b'\0'),
+        "{text:?}: a formatted key of {:?} has whitespace or NUL",
+        W::TOPIC
+    );
+    let payload = format!("{} {text}", W::TOPIC.get());
+    assert!(
+        payload.len() <= database::listen::PAYLOAD_SIZE_MAX,
+        "a payload of {} bytes for {:?}",
+        payload.len(),
+        W::TOPIC
+    );
+    payload
 }
 
 pub const STREAMS_PER_HUB_MAX: std::num::NonZeroUsize = std::num::NonZeroUsize::new(1024).unwrap();
@@ -575,14 +585,7 @@ impl<W: Watch> Fanout for HubState<W> {
     }
 
     fn changed(&self, text: &str) {
-        let Some(key) = W::key(text) else {
-            tracing::warn!(
-                topic = W::TOPIC.get(),
-                "a watch's notification of a key that isn't one"
-            );
-            return;
-        };
-        self.lock().mark(&key);
+        self.lock().mark_text(text);
     }
 
     fn all_changed(&self) {
@@ -801,10 +804,6 @@ mod tests {
 
         type Value = i32;
 
-        fn key(text: &str) -> Option<i32> {
-            text.parse().ok()
-        }
-
         fn format_key(key: &i32) -> String {
             key.to_string()
         }
@@ -838,10 +837,6 @@ mod tests {
 
         type Value = i32;
 
-        fn key(text: &str) -> Option<i32> {
-            text.parse().ok()
-        }
-
         fn format_key(key: &i32) -> String {
             key.to_string()
         }
@@ -867,10 +862,6 @@ mod tests {
         type Key = i32;
 
         type Value = i32;
-
-        fn key(text: &str) -> Option<i32> {
-            text.parse().ok()
-        }
 
         fn format_key(key: &i32) -> String {
             key.to_string()
@@ -1285,5 +1276,262 @@ mod tests {
             stopping,
             crate::watch::OpenedMany::Refused(crate::watch::Refused::Stopping)
         ));
+    }
+
+    struct Colliding;
+
+    impl crate::watch::Watch for Colliding {
+        const TOPIC: crate::watch::Topic = crate::watch::Topic::new("colliding");
+
+        type Key = i32;
+
+        type Value = i32;
+
+        fn format_key(_: &i32) -> String {
+            String::from("same")
+        }
+
+        fn read(
+            _: &mut database::ReadConnection<'_>,
+            _: &[i32],
+        ) -> impl Future<Output = Result<crate::watch::Values<Self>, database::Error>> + Send
+        {
+            std::future::ready(Ok(Vec::new()))
+        }
+
+        fn is_last(_: &i32) -> bool {
+            false
+        }
+    }
+
+    struct TextKey;
+
+    impl crate::watch::Watch for TextKey {
+        const TOPIC: crate::watch::Topic = crate::watch::Topic::new("text-key");
+
+        type Key = String;
+
+        type Value = i32;
+
+        fn format_key(key: &String) -> String {
+            key.clone()
+        }
+
+        fn read(
+            _: &mut database::ReadConnection<'_>,
+            _: &[String],
+        ) -> impl Future<Output = Result<crate::watch::Values<Self>, database::Error>> + Send
+        {
+            std::future::ready(Ok(Vec::new()))
+        }
+
+        fn is_last(_: &i32) -> bool {
+            false
+        }
+    }
+
+    static FORMAT_KEY_CALLS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    struct CountingKey;
+
+    impl crate::watch::Watch for CountingKey {
+        const TOPIC: crate::watch::Topic = crate::watch::Topic::new("counting");
+
+        type Key = i32;
+
+        type Value = i32;
+
+        fn format_key(key: &i32) -> String {
+            FORMAT_KEY_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            key.to_string()
+        }
+
+        fn read(
+            _: &mut database::ReadConnection<'_>,
+            _: &[i32],
+        ) -> impl Future<Output = Result<crate::watch::Values<Self>, database::Error>> + Send
+        {
+            std::future::ready(Ok(Vec::new()))
+        }
+
+        fn is_last(_: &i32) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn held_text_index_tracks_subscriptions_preserves_order_and_ignores_unknown_payloads() {
+        let mut builder = crate::watch::Builder::bounded(STREAMS, crate::watch::IDLE_MAX);
+        let hub = builder.hub::<Counted>();
+        let watches = builder.build();
+        let permit = || std::sync::Arc::clone(&hub.0.bounds.streams).try_acquire_owned().unwrap();
+
+        let first_one = hub.subscribe(1, permit());
+        let second_one = hub.subscribe(1, permit());
+        let two = hub.subscribe(2, permit());
+
+        for payload in [
+            "counter 3",
+            "counter not-a-number",
+            "counter ",
+            "counter 1 2",
+            "counter 1\0",
+            "other 1",
+            "counter",
+            "",
+        ] {
+            watches.heard(payload);
+            assert!(!watches.has_changed(), "{payload:?}");
+        }
+
+        for payload in ["counter 2", "counter 1", "counter 2"] {
+            watches.heard(payload);
+        }
+        assert_eq!(hub.0.lock().take(), [2, 1]);
+
+        drop(first_one);
+        watches.heard("counter 1");
+        assert_eq!(hub.0.lock().take(), [1]);
+
+        drop(second_one);
+        watches.heard("counter 1");
+        assert!(!watches.has_changed());
+
+        let resubscribed_one = hub.subscribe(1, permit());
+        watches.heard("counter 1");
+        assert_eq!(hub.0.lock().take(), [1]);
+
+        drop(resubscribed_one);
+        drop(two);
+        assert_eq!(keys(&hub), 0);
+    }
+
+    #[test]
+    #[should_panic = "formatted key collides"]
+    fn held_subscribe_rejects_colliding_formatted_keys() {
+        let mut builder = crate::watch::Builder::bounded(STREAMS, crate::watch::IDLE_MAX);
+        let hub = builder.hub::<Colliding>();
+        let _watches = builder.build();
+        let permit = || std::sync::Arc::clone(&hub.0.bounds.streams).try_acquire_owned().unwrap();
+        let _first = hub.subscribe(1, permit());
+        let _second = hub.subscribe(2, permit());
+    }
+
+    #[test]
+    fn changed_payload_accepts_valid_and_max_length_keys() {
+        assert_eq!(
+            crate::watch::changed_payload::<TextKey>(&String::from("abc-123")),
+            "text-key abc-123"
+        );
+        let topic_len = <TextKey as crate::watch::Watch>::TOPIC.get().len();
+        let max_key_len = database::listen::PAYLOAD_SIZE_MAX - topic_len - 1;
+        let payload = crate::watch::changed_payload::<TextKey>(&"a".repeat(max_key_len));
+        assert_eq!(payload.len(), database::listen::PAYLOAD_SIZE_MAX);
+    }
+
+    #[test]
+    #[should_panic = "an empty formatted key"]
+    fn changed_payload_rejects_empty_key() {
+        let _ = crate::watch::changed_payload::<TextKey>(&String::new());
+    }
+
+    #[test]
+    #[should_panic = "has whitespace or NUL"]
+    fn changed_payload_rejects_ascii_whitespace_in_key() {
+        let _ = crate::watch::changed_payload::<TextKey>(&String::from("a b"));
+    }
+
+    #[test]
+    #[should_panic = "has whitespace or NUL"]
+    fn changed_payload_rejects_nul_byte_in_key() {
+        let _ = crate::watch::changed_payload::<TextKey>(&String::from("a\0b"));
+    }
+
+    #[test]
+    #[should_panic = "a payload of"]
+    fn changed_payload_rejects_oversized_payload() {
+        let topic_len = <TextKey as crate::watch::Watch>::TOPIC.get().len();
+        let over_key_len = database::listen::PAYLOAD_SIZE_MAX - topic_len;
+        let _ = crate::watch::changed_payload::<TextKey>(&"a".repeat(over_key_len));
+    }
+
+    #[test]
+    fn proof_state_watch_payloads_and_heard_perform_zero_point_decompressions() {
+        let points: Vec<cashu::Point> =
+            (0_u32..3).map(|i| cashu::hash_to_curve(&i.to_le_bytes()).unwrap()).collect();
+
+        let before = cashu::testing::point_calls_on_current_thread();
+
+        let prepared =
+            crate::watch::PreparedChanges::new::<crate::swap::ProofStateWatch>(&points[..]);
+        let payloads: Vec<String> = points
+            .iter()
+            .map(crate::watch::changed_payload::<crate::swap::ProofStateWatch>)
+            .collect();
+        assert_eq!(prepared.keys().len(), points.len());
+
+        let mut builder = crate::watch::Builder::bounded(STREAMS, crate::watch::IDLE_MAX);
+        let hub = builder.hub::<crate::swap::ProofStateWatch>();
+        let watches = builder.build();
+        let permit = || std::sync::Arc::clone(&hub.0.bounds.streams).try_acquire_owned().unwrap();
+
+        for payload in &payloads {
+            watches.heard(payload);
+        }
+        assert!(!watches.has_changed());
+
+        let first = hub.subscribe(points[0], permit());
+        let first_dup = hub.subscribe(points[0], permit());
+        let second = hub.subscribe(points[1], permit());
+
+        watches.heard("proof-state not-a-valid-point");
+        for payload in &payloads {
+            watches.heard(payload);
+        }
+        assert_eq!(hub.0.lock().take(), [points[0], points[1]]);
+
+        drop(first);
+        watches.heard(&payloads[0]);
+        assert_eq!(hub.0.lock().take(), [points[0]]);
+
+        drop(first_dup);
+        drop(second);
+        watches.heard(&payloads[0]);
+        assert!(!watches.has_changed());
+
+        assert_eq!(cashu::testing::point_calls_on_current_thread(), before);
+    }
+
+    #[test]
+    fn heard_and_duplicate_subscribes_do_not_reformat_keys() {
+        let calls = || FORMAT_KEY_CALLS.load(std::sync::atomic::Ordering::SeqCst);
+        let mut builder = crate::watch::Builder::bounded(STREAMS, crate::watch::IDLE_MAX);
+        let hub = builder.hub::<CountingKey>();
+        let watches = builder.build();
+        let permit = || std::sync::Arc::clone(&hub.0.bounds.streams).try_acquire_owned().unwrap();
+
+        let start = calls();
+        let payload = crate::watch::changed_payload::<CountingKey>(&7);
+        assert_eq!(payload, "counting 7");
+        assert_eq!(calls(), start + 1);
+
+        let first = hub.subscribe(7, permit());
+        assert_eq!(calls(), start + 2);
+
+        let second = hub.subscribe(7, permit());
+        assert_eq!(calls(), start + 2);
+
+        watches.heard(&payload);
+        watches.heard("counting 999");
+        watches.heard("counting malformed");
+        assert_eq!(calls(), start + 2);
+        assert_eq!(hub.0.lock().take(), [7]);
+
+        drop(first);
+        assert_eq!(calls(), start + 2);
+
+        drop(second);
+        assert_eq!(calls(), start + 3);
     }
 }
