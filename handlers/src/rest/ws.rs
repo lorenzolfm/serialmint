@@ -571,14 +571,17 @@ impl ActiveSubscriptions {
         let subscribers = std::mem::take(&mut watcher.subscribers);
         drop(watcher);
         for subscription_id in subscribers {
-            let became_empty = match self.entries.get_mut(&subscription_id) {
-                Some(entry) => {
-                    entry.keys.retain(|held_key| *held_key != key);
-                    entry.keys.is_empty()
-                },
-                None => continue,
+            let Some(entry) = self.entries.get_mut(&subscription_id) else {
+                unreachable!("shared watcher subscriber must be an active subscription");
             };
-            if became_empty {
+            let before = entry.keys.len();
+            entry.keys.retain(|held_key| *held_key != key);
+            assert_eq!(
+                entry.keys.len() + 1,
+                before,
+                "watcher key must be registered on its subscription"
+            );
+            if entry.keys.is_empty() {
                 let removed = self.entries.remove(&subscription_id);
                 assert!(removed.is_some(), "entry verified present must be removed");
                 self.record_completed(subscription_id);
@@ -2318,12 +2321,12 @@ mod tests {
         count: std::num::NonZeroUsize,
     ) {
         for _ in 0..50 {
-            if hub.reserve_many(count).is_ok() {
+            if hub.reserve_many_subscriber(count).is_ok() {
                 return;
             }
             tokio::task::yield_now().await;
         }
-        assert!(hub.reserve_many(count).is_ok(), "hub did not release {count} permits");
+        assert!(hub.reserve_many_subscriber(count).is_ok(), "hub did not release {count} permits");
     }
 
     #[tokio::test]
@@ -3107,7 +3110,10 @@ mod tests {
             assert_eq!(parsed["params"]["payload"]["state"], "UNSPENT");
         }
         let one = std::num::NonZeroUsize::new(1).unwrap();
-        assert!(matches!(proof_state_watch.reserve_many(one), Err(features::watch::Refused::Full)));
+        assert!(matches!(
+            proof_state_watch.reserve_many_subscriber(one),
+            Err(features::watch::Refused::Full)
+        ));
 
         assert!(subscriptions.remove("batch-100"));
 
@@ -3141,7 +3147,7 @@ mod tests {
             parse_reply(&missing_quote_reply[0])["error"]["message"],
             "mint quote not found"
         );
-        drop(mint_quote_watch.reserve_many(capacity).unwrap());
+        drop(mint_quote_watch.reserve_many_subscriber(capacity).unwrap());
         drop(watches);
     }
 
@@ -3383,7 +3389,7 @@ mod tests {
         }
         let one = std::num::NonZeroUsize::new(1).unwrap();
         assert!(matches!(
-            state.proof_state_watch.reserve_many(one),
+            state.proof_state_watch.reserve_many_subscriber(one),
             Err(features::watch::Refused::Full)
         ));
 
@@ -3894,7 +3900,7 @@ mod tests {
         assert_eq!(parse_reply(&first[1])["params"]["payload"]["state"], "UNSPENT");
         assert_eq!(subscriptions.active_watcher_count(), 1);
         assert!(matches!(
-            proof_state_watch.reserve_subscriber(),
+            proof_state_watch.reserve_many_subscriber(one),
             Err(features::watch::Refused::Full)
         ));
         let rest_headroom = proof_state_watch.reserve().unwrap();
@@ -3924,14 +3930,15 @@ mod tests {
         assert!(subscriptions.remove("sub-1"));
         assert_eq!(subscriptions.active_watcher_count(), 1);
         assert!(matches!(
-            proof_state_watch.reserve_subscriber(),
+            proof_state_watch.reserve_many_subscriber(one),
             Err(features::watch::Refused::Full)
         ));
 
         assert!(subscriptions.remove("sub-2"));
         assert_eq!(subscriptions.active_watcher_count(), 0);
-        wait_for_permits(&proof_state_watch, two).await;
-        drop(proof_state_watch.reserve_subscriber().unwrap());
+        wait_for_permits(&proof_state_watch, one).await;
+        let streams = [proof_state_watch.reserve().unwrap(), proof_state_watch.reserve().unwrap()];
+        drop(streams);
     }
 
     #[tokio::test]
@@ -4110,7 +4117,9 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        wait_for_permits(&mint_quote_watch, two).await;
+        wait_for_permits(&mint_quote_watch, one).await;
+        let streams = [mint_quote_watch.reserve().unwrap(), mint_quote_watch.reserve().unwrap()];
+        drop(streams);
     }
 
     #[tokio::test]

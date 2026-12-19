@@ -376,14 +376,13 @@ pub enum OpenedMany<W: Watch> {
 pub struct Permit<W: Watch> {
     hub: Hub<W>,
     stream: tokio::sync::OwnedSemaphorePermit,
-    subscriber: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 #[must_use]
 pub struct Permits<W: Watch> {
     hub: Hub<W>,
     streams: tokio::sync::OwnedSemaphorePermit,
-    subscribers: Option<tokio::sync::OwnedSemaphorePermit>,
+    subscribers: tokio::sync::OwnedSemaphorePermit,
 }
 
 impl<W: Watch> Permit<W> {
@@ -392,11 +391,11 @@ impl<W: Watch> Permit<W> {
         database: &database::Pool,
         key: W::Key,
     ) -> Result<Opened<W>, database::Error> {
-        let Self { hub, stream, subscriber } = self;
+        let Self { hub, stream } = self;
         if hub.0.bounds.stop.is_closed() {
             return Ok(Opened::Refused(Refused::Stopping));
         }
-        let mut subscription = hub.subscribe(key.clone(), stream, subscriber);
+        let mut subscription = hub.subscribe(key.clone(), stream);
         let read_key = key.clone();
         let read = database.read(async move |connection| {
             W::read(connection, std::slice::from_ref(&read_key)).await
@@ -439,14 +438,12 @@ impl<W: Watch> Permits<W> {
             "{asked} keys for {} permits",
             permits.num_permits()
         );
-        if let Some(subscriber_permits) = &subscriber_permits {
-            assert_eq!(
-                asked,
-                subscriber_permits.num_permits(),
-                "{asked} keys for {} subscriber permits",
-                subscriber_permits.num_permits()
-            );
-        }
+        assert_eq!(
+            asked,
+            subscriber_permits.num_permits(),
+            "{asked} keys for {} subscriber permits",
+            subscriber_permits.num_permits()
+        );
         if hub.0.bounds.stop.is_closed() {
             return Ok(OpenedMany::Refused(Refused::Stopping));
         }
@@ -457,10 +454,8 @@ impl<W: Watch> Permits<W> {
                 let permit = permits
                     .split(1)
                     .unwrap_or_else(|| unreachable!("acquired asked permits from semaphore"));
-                let subscriber_permit = subscriber_permits.as_mut().map(|permits| {
-                    permits.split(1).unwrap_or_else(|| {
-                        unreachable!("acquired asked subscriber permits from semaphore")
-                    })
+                let subscriber_permit = subscriber_permits.split(1).unwrap_or_else(|| {
+                    unreachable!("acquired asked subscriber permits from semaphore")
                 });
                 let receiver = held.subscribe(key.clone(), hub.0.bounds.streams_max);
                 subscriptions.push(Subscription {
@@ -468,16 +463,14 @@ impl<W: Watch> Permits<W> {
                     key: key.clone(),
                     receiver: Some(receiver),
                     _permit: permit,
-                    _subscriber_permit: subscriber_permit,
+                    _subscriber_permit: Some(subscriber_permit),
                 });
             }
         }
         assert_eq!(permits.num_permits(), 0);
         drop(permits);
-        if let Some(subscriber_permits) = subscriber_permits {
-            assert_eq!(subscriber_permits.num_permits(), 0);
-            drop(subscriber_permits);
-        }
+        assert_eq!(subscriber_permits.num_permits(), 0);
+        drop(subscriber_permits);
         let read_keys = keys.clone();
         let mut values =
             database.read(async move |connection| W::read(connection, &read_keys).await).await?;
@@ -535,40 +528,7 @@ impl<W: Watch> Hub<W> {
         let Ok(stream) = std::sync::Arc::clone(&bounds.streams).try_acquire_owned() else {
             return Err(Refused::Full);
         };
-        Ok(Permit { hub: self.clone(), stream, subscriber: None })
-    }
-
-    pub fn reserve_subscriber(&self) -> Result<Permit<W>, Refused> {
-        let bounds = &self.0.bounds;
-        if bounds.stop.is_closed() {
-            return Err(Refused::Stopping);
-        }
-        let Ok(subscriber) = std::sync::Arc::clone(&bounds.subscriber_streams).try_acquire_owned()
-        else {
-            return Err(Refused::Full);
-        };
-        let Ok(stream) = std::sync::Arc::clone(&bounds.streams).try_acquire_owned() else {
-            drop(subscriber);
-            return Err(Refused::Full);
-        };
-        Ok(Permit { hub: self.clone(), stream, subscriber: Some(subscriber) })
-    }
-
-    pub fn reserve_many(&self, count: std::num::NonZeroUsize) -> Result<Permits<W>, Refused> {
-        let count_usize = count.get();
-        assert!(count_usize <= READ_KEYS_MAX, "{count_usize} keys");
-        let bounds = &self.0.bounds;
-        if bounds.stop.is_closed() {
-            return Err(Refused::Stopping);
-        }
-        let count_u32 = u32::try_from(count_usize)
-            .unwrap_or_else(|_| unreachable!("READ_KEYS_MAX fits in u32"));
-        let Ok(streams) = std::sync::Arc::clone(&bounds.streams).try_acquire_many_owned(count_u32)
-        else {
-            return Err(Refused::Full);
-        };
-        assert_eq!(streams.num_permits(), count_usize);
-        Ok(Permits { hub: self.clone(), streams, subscribers: None })
+        Ok(Permit { hub: self.clone(), stream })
     }
 
     pub fn reserve_many_subscriber(
@@ -595,7 +555,7 @@ impl<W: Watch> Hub<W> {
         };
         assert_eq!(streams.num_permits(), count_usize);
         assert_eq!(subscribers.num_permits(), count_usize);
-        Ok(Permits { hub: self.clone(), streams, subscribers: Some(subscribers) })
+        Ok(Permits { hub: self.clone(), streams, subscribers })
     }
 
     pub async fn open(
@@ -606,17 +566,6 @@ impl<W: Watch> Hub<W> {
         match self.reserve() {
             Ok(permit) => permit.open(database, key).await,
             Err(refused) => Ok(Opened::Refused(refused)),
-        }
-    }
-
-    pub async fn open_many(
-        &self,
-        database: &database::Pool,
-        keys: KeyBatch<W::Key>,
-    ) -> Result<OpenedMany<W>, database::Error> {
-        match self.reserve_many(keys.len()) {
-            Ok(permits) => permits.open_many(database, keys).await,
-            Err(refused) => Ok(OpenedMany::Refused(refused)),
         }
     }
 
@@ -631,19 +580,14 @@ impl<W: Watch> Hub<W> {
         }
     }
 
-    fn subscribe(
-        &self,
-        key: W::Key,
-        permit: tokio::sync::OwnedSemaphorePermit,
-        subscriber_permit: Option<tokio::sync::OwnedSemaphorePermit>,
-    ) -> Subscription<W> {
+    fn subscribe(&self, key: W::Key, permit: tokio::sync::OwnedSemaphorePermit) -> Subscription<W> {
         let receiver = self.0.lock().subscribe(key.clone(), self.0.bounds.streams_max);
         Subscription {
             hub: std::sync::Arc::clone(&self.0),
             key,
             receiver: Some(receiver),
             _permit: permit,
-            _subscriber_permit: subscriber_permit,
+            _subscriber_permit: None,
         }
     }
 }
@@ -1074,7 +1018,7 @@ mod tests {
         let hub = builder.hub::<Counted>();
         let watches = builder.build();
         let permit = || std::sync::Arc::clone(&hub.0.bounds.streams).try_acquire_owned().unwrap();
-        let (one, two) = (hub.subscribe(1, permit(), None), hub.subscribe(2, permit(), None));
+        let (one, two) = (hub.subscribe(1, permit()), hub.subscribe(2, permit()));
         for payload in ["counter 2", "counter 1", "counter 2"] {
             watches.heard(payload);
         }
@@ -1201,9 +1145,8 @@ mod tests {
         let hub = builder.hub::<Counted>();
         let watches = builder.build();
 
-        let sub_a = hub.reserve_subscriber().unwrap();
-        let sub_b = hub.reserve_subscriber().unwrap();
-        assert!(matches!(hub.reserve_subscriber(), Err(crate::watch::Refused::Full)));
+        let sub_a = hub.reserve_many_subscriber(one).unwrap();
+        let sub_b = hub.reserve_many_subscriber(one).unwrap();
         assert!(matches!(hub.reserve_many_subscriber(one), Err(crate::watch::Refused::Full)));
 
         let rest_a = hub.reserve().unwrap();
@@ -1212,10 +1155,10 @@ mod tests {
 
         drop(sub_a);
         let rest_fill = hub.reserve().unwrap();
-        assert!(matches!(hub.reserve_subscriber(), Err(crate::watch::Refused::Full)));
+        assert!(matches!(hub.reserve_many_subscriber(one), Err(crate::watch::Refused::Full)));
         drop(rest_fill);
-        let sub_c = hub.reserve_subscriber().unwrap();
-        assert!(matches!(hub.reserve_subscriber(), Err(crate::watch::Refused::Full)));
+        let sub_c = hub.reserve_many_subscriber(one).unwrap();
+        assert!(matches!(hub.reserve_many_subscriber(one), Err(crate::watch::Refused::Full)));
 
         drop(sub_b);
         drop(sub_c);
@@ -1298,9 +1241,10 @@ mod tests {
 
         let requested: Vec<i32> = (1..=count).rev().collect();
         let batch = crate::watch::KeyBatch::try_from_vec(requested.clone()).unwrap();
-        let opened = database::within(database::Budget::of(1), hub.open_many(&database, batch))
-            .await
-            .unwrap();
+        let opened =
+            database::within(database::Budget::of(1), hub.open_many_subscriber(&database, batch))
+                .await
+                .unwrap();
         let crate::watch::OpenedMany::Watching(mut streams) = opened else {
             panic!("expected OpenedMany::Watching");
         };
@@ -1309,7 +1253,7 @@ mod tests {
         assert_eq!(returned, requested);
         assert_eq!(keys(&hub), crate::watch::READ_KEYS_MAX);
         let one = std::num::NonZeroUsize::new(1).unwrap();
-        assert!(matches!(hub.reserve_many(one), Err(crate::watch::Refused::Full)));
+        assert!(matches!(hub.reserve_many_subscriber(one), Err(crate::watch::Refused::Full)));
 
         client
             .execute("UPDATE counters SET value = 7777, version = 2 WHERE id = 42", &[])
@@ -1322,11 +1266,11 @@ mod tests {
 
         drop(streams.pop());
         assert_eq!(keys(&hub), crate::watch::READ_KEYS_MAX - 1);
-        drop(hub.reserve_many(one).unwrap());
+        drop(hub.reserve_many_subscriber(one).unwrap());
 
         drop(streams);
         assert_eq!(keys(&hub), 0);
-        drop(hub.reserve_many(capacity).unwrap());
+        drop(hub.reserve_many_subscriber(capacity).unwrap());
         drop(watches);
     }
 
@@ -1351,7 +1295,7 @@ mod tests {
         }
 
         let batch = crate::watch::KeyBatch::try_from_vec(vec![2, 1, 3]).unwrap();
-        let opened = hub.open_many(&database, batch.clone()).await.unwrap();
+        let opened = hub.open_many_subscriber(&database, batch.clone()).await.unwrap();
         let crate::watch::OpenedMany::Watching(streams) = opened else {
             panic!("expected OpenedMany::Watching");
         };
@@ -1366,7 +1310,7 @@ mod tests {
             let sender = held.sender(&1).unwrap();
             crate::watch::offer(sender, None);
         }
-        let gone = hub.open_many(&database, batch).await.unwrap();
+        let gone = hub.open_many_subscriber(&database, batch).await.unwrap();
         assert!(matches!(gone, crate::watch::OpenedMany::NotFound));
         assert_eq!(hub.0.bounds.streams.available_permits(), STREAMS.get() - 1);
         assert_eq!(keys(&hub), 1);
@@ -1386,12 +1330,13 @@ mod tests {
         let watches = builder.build();
 
         let batch = crate::watch::KeyBatch::try_from_vec(vec![1, 999, 2]).unwrap();
-        let opened = database::within(database::Budget::of(1), hub.open_many(&database, batch))
-            .await
-            .unwrap();
+        let opened =
+            database::within(database::Budget::of(1), hub.open_many_subscriber(&database, batch))
+                .await
+                .unwrap();
         assert!(matches!(opened, crate::watch::OpenedMany::NotFound));
         assert_eq!(keys(&hub), 0);
-        drop(hub.reserve_many(capacity).unwrap());
+        drop(hub.reserve_many_subscriber(capacity).unwrap());
         drop(watches);
     }
 
@@ -1410,17 +1355,17 @@ mod tests {
         .unwrap();
 
         let held = hub.reserve().unwrap();
-        assert!(matches!(hub.reserve_many(two), Err(crate::watch::Refused::Full)));
+        assert!(matches!(hub.reserve_many_subscriber(two), Err(crate::watch::Refused::Full)));
         let two_keys = crate::watch::KeyBatch::try_from_vec(vec![1, 2]).unwrap();
-        let refused = hub.open_many(&unreachable_database, two_keys).await.unwrap();
+        let refused = hub.open_many_subscriber(&unreachable_database, two_keys).await.unwrap();
         assert!(matches!(refused, crate::watch::OpenedMany::Refused(crate::watch::Refused::Full)));
 
         drop(held);
-        let permits = hub.reserve_many(two).unwrap();
-        assert!(matches!(hub.reserve_many(one), Err(crate::watch::Refused::Full)));
+        let permits = hub.reserve_many_subscriber(two).unwrap();
+        assert!(matches!(hub.reserve_many_subscriber(one), Err(crate::watch::Refused::Full)));
         drop(permits);
 
-        let reserved_before_stop = hub.reserve_many(one).unwrap();
+        let reserved_before_stop = hub.reserve_many_subscriber(one).unwrap();
         drop(watches);
         let one_key = crate::watch::KeyBatch::try_from_vec(vec![1]).unwrap();
         let stopping_after_reserve =
@@ -1429,8 +1374,8 @@ mod tests {
             stopping_after_reserve,
             crate::watch::OpenedMany::Refused(crate::watch::Refused::Stopping)
         ));
-        assert!(matches!(hub.reserve_many(one), Err(crate::watch::Refused::Stopping)));
-        let stopping = hub.open_many(&unreachable_database, one_key).await.unwrap();
+        assert!(matches!(hub.reserve_many_subscriber(one), Err(crate::watch::Refused::Stopping)));
+        let stopping = hub.open_many_subscriber(&unreachable_database, one_key).await.unwrap();
         assert!(matches!(
             stopping,
             crate::watch::OpenedMany::Refused(crate::watch::Refused::Stopping)
@@ -1526,9 +1471,9 @@ mod tests {
         let watches = builder.build();
         let permit = || std::sync::Arc::clone(&hub.0.bounds.streams).try_acquire_owned().unwrap();
 
-        let first_one = hub.subscribe(1, permit(), None);
-        let second_one = hub.subscribe(1, permit(), None);
-        let two = hub.subscribe(2, permit(), None);
+        let first_one = hub.subscribe(1, permit());
+        let second_one = hub.subscribe(1, permit());
+        let two = hub.subscribe(2, permit());
 
         for payload in [
             "counter 3",
@@ -1557,7 +1502,7 @@ mod tests {
         watches.heard("counter 1");
         assert!(!watches.has_changed());
 
-        let resubscribed_one = hub.subscribe(1, permit(), None);
+        let resubscribed_one = hub.subscribe(1, permit());
         watches.heard("counter 1");
         assert_eq!(hub.0.lock().take(), [1]);
 
@@ -1573,8 +1518,8 @@ mod tests {
         let hub = builder.hub::<Colliding>();
         let _watches = builder.build();
         let permit = || std::sync::Arc::clone(&hub.0.bounds.streams).try_acquire_owned().unwrap();
-        let _first = hub.subscribe(1, permit(), None);
-        let _second = hub.subscribe(2, permit(), None);
+        let _first = hub.subscribe(1, permit());
+        let _second = hub.subscribe(2, permit());
     }
 
     #[test]
@@ -1640,9 +1585,9 @@ mod tests {
         }
         assert!(!watches.has_changed());
 
-        let first = hub.subscribe(points[0], permit(), None);
-        let first_dup = hub.subscribe(points[0], permit(), None);
-        let second = hub.subscribe(points[1], permit(), None);
+        let first = hub.subscribe(points[0], permit());
+        let first_dup = hub.subscribe(points[0], permit());
+        let second = hub.subscribe(points[1], permit());
 
         watches.heard("proof-state not-a-valid-point");
         for payload in &payloads {
@@ -1675,10 +1620,10 @@ mod tests {
         assert_eq!(payload, "counting 7");
         assert_eq!(calls(), start + 1);
 
-        let first = hub.subscribe(7, permit(), None);
+        let first = hub.subscribe(7, permit());
         assert_eq!(calls(), start + 2);
 
-        let second = hub.subscribe(7, permit(), None);
+        let second = hub.subscribe(7, permit());
         assert_eq!(calls(), start + 2);
 
         watches.heard(&payload);
