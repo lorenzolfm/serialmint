@@ -1308,15 +1308,15 @@ pub async fn stale_pending_melts(
     minimum_age: std::time::Duration,
     after: Option<database::queries::melt_quotes::PendingMeltCursor>,
     limit: std::num::NonZeroU16,
-) -> Result<Vec<PendingMelt>, database::Error> {
+) -> Result<PendingMeltsPage, database::Error> {
     database
         .read(async move |connection| {
             let before = connection.now().get() - minimum_age;
-            let quotes = database::queries::melt_quotes::list_pending_older_than(
+            let page = database::queries::melt_quotes::list_pending_older_than(
                 connection, before, after, limit,
             )
             .await?;
-            pending_with_outbox(connection, quotes).await
+            pending_melts_page(connection, page).await
         })
         .await
 }
@@ -1325,6 +1325,27 @@ const _: () = assert!(
     database::queries::melt_quotes::BATCH_MAX.get()
         <= database::queries::outbox::MESSAGE_STATES_MAX.get()
 );
+
+fn pending_melt_cursor(
+    quote: &database::queries::melt_quotes::MeltQuote,
+) -> database::queries::melt_quotes::PendingMeltCursor {
+    let database::queries::melt_quotes::MeltQuoteState::Pending { pending_at, .. } = quote.state()
+    else {
+        unreachable!("pending page only returns pending melts");
+    };
+    let id = database::types::PositiveBigint::try_from(*quote.id())
+        .unwrap_or_else(|_| unreachable!("identity id is positive"));
+    database::queries::melt_quotes::PendingMeltCursor { pending_at, id }
+}
+
+async fn pending_melts_page(
+    connection: &mut database::ReadConnection<'_>,
+    page: database::Page<database::queries::melt_quotes::MeltQuote>,
+) -> Result<PendingMeltsPage, database::Error> {
+    let next_after = page.more_after().map(pending_melt_cursor);
+    let melts = pending_with_outbox(connection, page.into_rows()).await?;
+    Ok(PendingMeltsPage { melts, next_after })
+}
 
 async fn pending_with_outbox(
     connection: &mut database::ReadConnection<'_>,
@@ -2011,20 +2032,6 @@ pub struct PendingMelt {
     pub outbox_state: database::queries::outbox::MessageState,
 }
 
-impl PendingMelt {
-    #[must_use]
-    pub fn cursor(&self) -> database::queries::melt_quotes::PendingMeltCursor {
-        let database::queries::melt_quotes::MeltQuoteState::Pending { pending_at, .. } =
-            self.quote.state()
-        else {
-            unreachable!("pending melt always has pending state");
-        };
-        let id = database::types::PositiveBigint::try_from(*self.quote.id())
-            .unwrap_or_else(|_| unreachable!("identity id is positive"));
-        database::queries::melt_quotes::PendingMeltCursor { pending_at, id }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct PendingMeltsPage {
     pub melts: Vec<PendingMelt>,
@@ -2067,18 +2074,7 @@ pub async fn list_pending_melts(
                 return Ok(refused.into());
             }
             let page = database::queries::melt_quotes::list_pending_page(connection, after).await?;
-            let next_after = page.more_after().map(|quote| {
-                let database::queries::melt_quotes::MeltQuoteState::Pending { pending_at, .. } =
-                    quote.state()
-                else {
-                    unreachable!("pending page only returns pending melts");
-                };
-                let id = database::types::PositiveBigint::try_from(*quote.id())
-                    .unwrap_or_else(|_| unreachable!("identity id is positive"));
-                database::queries::melt_quotes::PendingMeltCursor { pending_at, id }
-            });
-            let melts = pending_with_outbox(connection, page.into_rows()).await?;
-            Ok(ListPendingMeltsOutcome::Listed(PendingMeltsPage { melts, next_after }))
+            Ok(ListPendingMeltsOutcome::Listed(pending_melts_page(connection, page).await?))
         })
         .await
 }
@@ -3080,28 +3076,32 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(too_young, Vec::new());
+        assert_eq!(too_young.melts, Vec::new());
+        assert_eq!(too_young.next_after, None);
 
         now.store(1_900_000_020, std::sync::atomic::Ordering::SeqCst);
         let stale = crate::melt::stale_pending_melts(
             &pool,
             std::time::Duration::from_secs(15),
             None,
-            limit,
+            std::num::NonZeroU16::MIN,
         )
         .await
         .unwrap();
+        assert_eq!(stale.next_after, None);
+        let stale = stale.melts;
         assert_eq!(stale.len(), 1);
         assert_eq!(stale[0].quote.quote_digest(), quote_id.digest());
         let after_first = crate::melt::stale_pending_melts(
             &pool,
             std::time::Duration::from_secs(15),
-            Some(stale[0].cursor()),
+            Some(crate::melt::pending_melt_cursor(&stale[0].quote)),
             limit,
         )
         .await
         .unwrap();
-        assert_eq!(after_first, Vec::new());
+        assert_eq!(after_first.melts, Vec::new());
+        assert_eq!(after_first.next_after, None);
 
         let crate::melt::PendingPaymentOutcome::Pending { invoice_expired: not_expired, .. } =
             crate::melt::pending_payment(&pool, quote_id.digest(), stale[0].quote.state_version())
@@ -3894,8 +3894,8 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(stale.len(), 1);
-        assert_eq!(stale[0].quote.amountless_amount_milli_satoshis(), Some(expected_250k));
+        assert_eq!(stale.melts.len(), 1);
+        assert_eq!(stale.melts[0].quote.amountless_amount_milli_satoshis(), Some(expected_250k));
     }
 
     #[test]

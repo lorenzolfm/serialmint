@@ -629,7 +629,7 @@ pub async fn list_pending_older_than(
     before: time::OffsetDateTime,
     after: Option<PendingMeltCursor>,
     limit: std::num::NonZeroU16,
-) -> Result<Vec<MeltQuote>, crate::Error> {
+) -> Result<crate::Page<MeltQuote>, crate::Error> {
     assert!(limit.get() <= BATCH_MAX.get(), "limit exceeds BATCH_MAX");
     let mut query = crate::schema::melt_quotes::table
         .filter(crate::schema::melt_quotes::pending_at.is_not_null())
@@ -648,7 +648,7 @@ pub async fn list_pending_older_than(
         );
     }
     let page: crate::Page<Row> = query.load_page(connection, limit).await?;
-    Ok(page.into_rows().into_iter().map(Row::into_melt_quote).collect())
+    Ok(page.map(Row::into_melt_quote))
 }
 
 pub async fn list_pending_page(

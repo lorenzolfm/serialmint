@@ -5,14 +5,20 @@ Never edit quotes, proofs or outbox rows directly. Unlocking proofs after paymen
 wallet spend the same funds twice. Keep the proofs locked whenever the payment is uncertain.
 
 `settle-pending-melts` runs every 10 seconds and reconciles up to 50 pending melts per slot in
-`(pending_at, id)` round-robin order, advancing an in-memory keyset cursor across full batches
-and wrapping back to the oldest pending melts after a partial batch of fewer than 50 rows.
-Newer melts that exceed the 4-second synchronous payment wait are still reached automatically
-even when 50 or more older melts stay unresolved, with sweep latency scaling by roughly
-`ceil(N / 50) * 10` seconds for `N` pending melts (in addition to the 15-second minimum pending
-age). A leader restart resets the in-memory cursor to the oldest pending melt. When a sweep
-continues to another page, `settle-pending-melts` logs `has_more=true`; sustained `has_more=true`
-logs indicate a backlog of more than 50 pending melts that warrants inspection below.
+`(pending_at, id)` round-robin order. An in-memory keyset cursor moves past each page as its run
+starts and wraps back to the oldest pending melts after the last page. A run that fails or times
+out does not hold back the next page; its unresolved melts are tried again after the wrap. Newer
+melts that exceed the 4-second synchronous payment wait are still reached automatically even when
+50 or more older melts stay unresolved.
+
+On one pod, a full sweep of `N` pending melts takes roughly `ceil(N / 50) * 10` seconds, in
+addition to the 15-second minimum pending age. Any pod can claim a slot, not only the leader, and
+each pod keeps its own cursor, so with several pods a sweep can take up to that long times the
+number of pods. Restarting a pod resets its cursor to the oldest pending melt.
+
+A run that leaves another page for later logs `has_more=true`, and the run on the last page logs
+`has_more=false`. If `has_more=true` keeps coming back, more than 50 melts are pending and the
+backlog warrants the inspection below.
 
 ## Before you start
 
