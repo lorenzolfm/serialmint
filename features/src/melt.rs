@@ -1764,10 +1764,10 @@ fn sign_change_outputs(
     }
     assert!(!derived_cache.is_empty());
     assert!(derived_cache.len() <= expected_count);
-    crate::swap::sort_and_verify_blind_signatures(&mut change_signatures, expected_count);
-    let batch = crate::swap::SwapBatch::try_from_vec(change_signatures)
+    let mut change_signatures = crate::swap::SwapBatch::try_from_vec(change_signatures)
         .unwrap_or_else(|_| unreachable!("change_signatures came from SwapBatch"));
-    Ok(batch)
+    crate::swap::sort_and_verify_blind_signatures(&mut change_signatures, expected_count);
+    Ok(change_signatures)
 }
 
 async fn settle_commit(

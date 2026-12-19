@@ -766,7 +766,7 @@ pub(crate) fn sign_outputs_for_keyset<T: Sync>(
 }
 
 pub(crate) fn sort_and_verify_blind_signatures(
-    signatures: &mut [database::queries::blind_signatures::NewBlindSignature],
+    signatures: &mut SwapBatch<database::queries::blind_signatures::NewBlindSignature>,
     expected_len: usize,
 ) {
     signatures.sort_unstable_by_key(|signature| signature.blinded_message().to_compressed_bytes());
@@ -782,8 +782,7 @@ pub(crate) fn sort_and_verify_signed_outputs(
     expected_len: usize,
     expected_sum: u64,
 ) -> SignedOutputs {
-    let SignedOutputs { new_signatures, issued } = signed;
-    let mut new_signatures = new_signatures.into_vec();
+    let SignedOutputs { mut new_signatures, issued } = signed;
     sort_and_verify_blind_signatures(&mut new_signatures, expected_len);
     assert_eq!(issued.len(), expected_len);
     let signatures_sum: u64 = new_signatures
@@ -791,8 +790,6 @@ pub(crate) fn sort_and_verify_signed_outputs(
         .try_fold(0_u64, |total, signature| total.checked_add(signature.amount().get()))
         .unwrap_or_else(|| unreachable!("ARRAY_LENGTH_MAX * DENOMINATION_MAX fits in u64"));
     assert_eq!(signatures_sum, expected_sum);
-    let new_signatures = SwapBatch::try_from_vec(new_signatures)
-        .unwrap_or_else(|_| unreachable!("new_signatures came from SwapBatch"));
     SignedOutputs { new_signatures, issued }
 }
 
@@ -3754,19 +3751,19 @@ mod tests {
             dleq: signed_low.dleq,
         };
 
-        let mut unsorted = vec![sig_high, sig_low];
+        let mut unsorted = swap_batch(vec![sig_high, sig_low]);
         crate::swap::sort_and_verify_blind_signatures(&mut unsorted, 2);
         assert_eq!(unsorted[0].blinded_message(), low_point);
         assert_eq!(unsorted[1].blinded_message(), high_point);
 
         let wrong_len = std::panic::catch_unwind(|| {
-            let mut items = vec![sig_low];
+            let mut items = swap_batch(vec![sig_low]);
             crate::swap::sort_and_verify_blind_signatures(&mut items, 2);
         });
         assert!(wrong_len.is_err());
 
         let duplicate = std::panic::catch_unwind(|| {
-            let mut items = vec![sig_low, sig_low];
+            let mut items = swap_batch(vec![sig_low, sig_low]);
             crate::swap::sort_and_verify_blind_signatures(&mut items, 2);
         });
         assert!(duplicate.is_err());
@@ -3778,6 +3775,7 @@ mod tests {
         let verified = crate::swap::sort_and_verify_signed_outputs(signed_outputs, 2, 12);
         assert_eq!(verified.new_signatures[0].blinded_message(), low_point);
         assert_eq!(verified.new_signatures[1].blinded_message(), high_point);
+        assert_eq!(verified.issued, vec![issued_high, issued_low]);
 
         let wrong_issued_len = std::panic::catch_unwind(|| {
             let mismatched = crate::swap::SignedOutputs {
