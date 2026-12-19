@@ -382,6 +382,40 @@ pub(crate) async fn off_the_workers<T: Send + 'static>(
     }
 }
 
+pub(crate) fn swap_batch<T>(
+    items: Vec<T>,
+    too_large: CashuProtocolError,
+) -> Result<features::swap::SwapBatch<T>, CashuRefusal> {
+    features::swap::SwapBatch::try_from_vec(items).map_err(|error| {
+        CashuRefusal::protocol(match error {
+            database::queries::NonEmptyBatchError::Empty => {
+                CashuProtocolError::TransactionUnbalanced
+            },
+            database::queries::NonEmptyBatchError::TooLarge { .. } => too_large,
+        })
+    })
+}
+
+pub(crate) async fn parse_point_query_batch<T: Send + 'static>(
+    items: Vec<T>,
+    too_large: CashuProtocolError,
+    hex: impl Fn(&T) -> &str + Send + 'static,
+) -> Result<features::swap::QueryBatch<cashu::Point>, CashuRefusal> {
+    let batch = features::swap::QueryBatch::try_from_vec(items)
+        .map_err(|_| CashuRefusal::protocol(too_large))?;
+    if batch.is_empty() {
+        return Ok(features::swap::QueryBatch::try_from_vec(Vec::new())
+            .unwrap_or_else(|_| unreachable!("empty batch stays within ARRAY_LENGTH_MAX")));
+    }
+    off_the_workers(move || {
+        batch.try_map_into(|item| {
+            cashu::Point::from_hex(hex(&item))
+                .map_err(|_| CashuRefusal::protocol(CashuProtocolError::InvalidPoint))
+        })
+    })
+    .await?
+}
+
 pub(crate) fn parse_blinded_message(
     body: &BlindedMessageBody,
 ) -> Result<features::swap::BlindedMessageInput, CashuRefusal> {
@@ -772,5 +806,125 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn swap_batch_validates_bounds_and_maps_protocol_errors() {
+        let max_items = features::keysets::ARRAY_LENGTH_MAX_USIZE;
+
+        let Ok(single) =
+            super::swap_batch(vec![1_u8], super::CashuProtocolError::MaxInputsExceeded)
+        else {
+            panic!("expected single-item swap batch to succeed");
+        };
+        assert_eq!(single.len(), 1);
+
+        let Ok(at_limit) =
+            super::swap_batch(vec![0_u8; max_items], super::CashuProtocolError::MaxOutputsExceeded)
+        else {
+            panic!("expected swap batch at max limit to succeed");
+        };
+        assert_eq!(at_limit.len(), max_items);
+
+        let Err(super::CashuRefusal::Protocol(error)) =
+            super::swap_batch(Vec::<u8>::new(), super::CashuProtocolError::MaxInputsExceeded)
+        else {
+            panic!("expected empty batch to fail with protocol error");
+        };
+        assert_eq!(error, super::CashuProtocolError::TransactionUnbalanced);
+
+        let Err(super::CashuRefusal::Protocol(error)) = super::swap_batch(
+            vec![0_u8; max_items + 1],
+            super::CashuProtocolError::MaxInputsExceeded,
+        ) else {
+            panic!("expected oversized input batch to fail with protocol error");
+        };
+        assert_eq!(error, super::CashuProtocolError::MaxInputsExceeded);
+
+        let Err(super::CashuRefusal::Protocol(error)) = super::swap_batch(
+            vec![0_u8; max_items + 1],
+            super::CashuProtocolError::MaxOutputsExceeded,
+        ) else {
+            panic!("expected oversized output batch to fail with protocol error");
+        };
+        assert_eq!(error, super::CashuProtocolError::MaxOutputsExceeded);
+    }
+
+    #[tokio::test]
+    async fn parse_point_query_batch_decodes_points_and_maps_protocol_errors() {
+        struct WrappedPoint {
+            hex: String,
+        }
+
+        let valid_hex =
+            "02648eccfa4c026960966276fa5a4cae46ce0fd432211a4f449bf84f13aa5f8303".to_owned();
+        let expected_point = cashu::Point::from_hex(&valid_hex).unwrap();
+        let max_items = features::keysets::ARRAY_LENGTH_MAX_USIZE;
+
+        let Ok(empty) = super::parse_point_query_batch(
+            Vec::<String>::new(),
+            super::CashuProtocolError::MaxInputsExceeded,
+            |_| unreachable!("empty query batch must short-circuit before decoding"),
+        )
+        .await
+        else {
+            panic!("expected empty query batch to succeed");
+        };
+        assert!(empty.is_empty());
+
+        let Ok(decoded) = super::parse_point_query_batch(
+            vec![valid_hex.clone()],
+            super::CashuProtocolError::MaxInputsExceeded,
+            String::as_str,
+        )
+        .await
+        else {
+            panic!("expected valid point query batch to succeed");
+        };
+        assert_eq!(decoded.as_ref(), &[expected_point]);
+
+        let Ok(wrapped) = super::parse_point_query_batch(
+            vec![WrappedPoint { hex: valid_hex.clone() }],
+            super::CashuProtocolError::MaxOutputsExceeded,
+            |item| item.hex.as_str(),
+        )
+        .await
+        else {
+            panic!("expected wrapped point query batch to succeed");
+        };
+        assert_eq!(wrapped.as_ref(), &[expected_point]);
+
+        let Err(super::CashuRefusal::Protocol(error)) = super::parse_point_query_batch(
+            vec![valid_hex.clone(); max_items + 1],
+            super::CashuProtocolError::MaxInputsExceeded,
+            String::as_str,
+        )
+        .await
+        else {
+            panic!("expected oversized input query batch to fail");
+        };
+        assert_eq!(error, super::CashuProtocolError::MaxInputsExceeded);
+
+        let Err(super::CashuRefusal::Protocol(error)) = super::parse_point_query_batch(
+            vec![valid_hex.clone(); max_items + 1],
+            super::CashuProtocolError::MaxOutputsExceeded,
+            String::as_str,
+        )
+        .await
+        else {
+            panic!("expected oversized output query batch to fail");
+        };
+        assert_eq!(error, super::CashuProtocolError::MaxOutputsExceeded);
+
+        let Err(super::CashuRefusal::Protocol(error)) = super::parse_point_query_batch(
+            vec![valid_hex, "not-a-point".to_owned()],
+            super::CashuProtocolError::MaxInputsExceeded,
+            String::as_str,
+        )
+        .await
+        else {
+            panic!("expected invalid point hex to fail");
+        };
+        assert_eq!(error, super::CashuProtocolError::InvalidPoint);
     }
 }

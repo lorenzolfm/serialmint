@@ -83,7 +83,7 @@ impl Scalar {
 
     #[must_use]
     pub fn public_key(&self) -> crate::Point {
-        let point = k256::ProjectivePoint::GENERATOR * *self.0.as_ref();
+        let point = k256::ProjectivePoint::mul_by_generator(self.0.as_ref());
         crate::Point::from_projective(point)
             .unwrap_or_else(|| unreachable!("a non-zero scalar times G is never the identity"))
     }

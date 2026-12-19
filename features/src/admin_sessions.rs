@@ -386,26 +386,6 @@ impl IdentifyOutcome {
     }
 }
 
-#[derive(Debug)]
-pub struct FullSession {
-    public_id: database::types::Uuidv7,
-}
-
-impl FullSession {
-    #[must_use]
-    pub const fn public_id(&self) -> database::types::Uuidv7 {
-        self.public_id
-    }
-}
-
-#[derive(Debug)]
-#[must_use]
-pub enum AuthenticateOutcome {
-    Full(FullSession),
-    MustChangePassword,
-    NoSession,
-}
-
 pub(crate) struct OpenSession {
     id: database::types::AdminSessionId,
     admin: database::queries::admin_users::ActiveAdmin,
@@ -584,21 +564,6 @@ pub async fn identify(database: &database::Pool, token: &Token) -> Result<Identi
             Ok(written.await?)
         },
     }
-}
-
-pub async fn authenticate(
-    database: &database::Pool,
-    token: &Token,
-) -> Result<AuthenticateOutcome, Error> {
-    Ok(match identify(database, token).await? {
-        IdentifyOutcome::NoSession => AuthenticateOutcome::NoSession,
-        IdentifyOutcome::Identified(admin) if admin.password_must_change() => {
-            AuthenticateOutcome::MustChangePassword
-        },
-        IdentifyOutcome::Identified(admin) => {
-            AuthenticateOutcome::Full(FullSession { public_id: admin.public_id() })
-        },
-    })
 }
 
 #[derive(Debug, PartialEq)]
@@ -886,19 +851,18 @@ pub(crate) mod tests {
             matches!(self.sign_in(password).await, crate::admin_sessions::SignInOutcome::Refused)
         }
 
-        pub(crate) async fn authenticated(
+        pub(crate) async fn identified(
             &self,
             token: &crate::admin_sessions::Token,
-        ) -> crate::admin_sessions::AuthenticateOutcome {
-            let authenticated = crate::admin_sessions::authenticate(&self.database, token);
-            authenticated.await.unwrap()
+        ) -> crate::admin_sessions::IdentifyOutcome {
+            let identified = crate::admin_sessions::identify(&self.database, token);
+            identified.await.unwrap()
         }
 
         pub(crate) async fn has_session(&self, token: &crate::admin_sessions::Token) -> bool {
             matches!(
-                self.authenticated(token).await,
-                crate::admin_sessions::AuthenticateOutcome::Full(_)
-                    | crate::admin_sessions::AuthenticateOutcome::MustChangePassword
+                self.identified(token).await,
+                crate::admin_sessions::IdentifyOutcome::Identified(_)
             )
         }
 
@@ -1037,11 +1001,11 @@ pub(crate) mod tests {
         assert!(!stored.windows(32).any(|window| window == raw.0.as_slice()));
         let digest = <sha2::Sha256 as sha2::Digest>::digest(raw.0.as_slice());
         assert_eq!(stored, digest.as_slice());
-        let authenticated = setup.authenticated(&signed_in.token).await;
-        assert!(matches!(
-            authenticated,
-            crate::admin_sessions::AuthenticateOutcome::MustChangePassword
-        ));
+        let identified = setup.identified(&signed_in.token).await;
+        let crate::admin_sessions::IdentifyOutcome::Identified(admin) = identified else {
+            panic!("expected Identified, got {identified:?}");
+        };
+        assert!(admin.password_must_change());
     }
 
     #[tokio::test]
@@ -1269,8 +1233,11 @@ pub(crate) mod tests {
 
         assert!(matches!(changed, crate::admin_sessions::ChangePasswordOutcome::Changed));
         assert_eq!(setup.row().await.0, 0);
-        let kept = setup.authenticated(&current).await;
-        assert!(matches!(kept, crate::admin_sessions::AuthenticateOutcome::Full(_)));
+        let kept = setup.identified(&current).await;
+        let crate::admin_sessions::IdentifyOutcome::Identified(admin) = kept else {
+            panic!("expected Identified, got {kept:?}");
+        };
+        assert!(!admin.password_must_change());
         assert!(setup.refused(setup.password.expose()).await);
         assert!(!setup.signed_in(NEW).await.password_must_change);
         let row = setup.client.query_one(
@@ -1300,10 +1267,11 @@ pub(crate) mod tests {
         assert!(matches!(refused, crate::admin_sessions::ChangePasswordOutcome::LockedOut));
         assert_eq!(setup.row().await, (5, Some(until), hash));
         assert_eq!(setup.attempts().await.len(), attempts);
-        assert!(matches!(
-            setup.authenticated(&token).await,
-            crate::admin_sessions::AuthenticateOutcome::MustChangePassword
-        ));
+        let identified = setup.identified(&token).await;
+        let crate::admin_sessions::IdentifyOutcome::Identified(admin) = identified else {
+            panic!("expected Identified, got {identified:?}");
+        };
+        assert!(admin.password_must_change());
     }
 
     #[tokio::test]
@@ -1670,10 +1638,6 @@ pub(crate) mod tests {
             panic!("expected Identified, got {early:?}");
         };
         assert!(early.password_must_change());
-        assert!(matches!(
-            setup.authenticated(&token).await,
-            crate::admin_sessions::AuthenticateOutcome::MustChangePassword,
-        ));
 
         setup.pass(std::time::Duration::from_secs(1));
         let changed = setup.change(&token, setup.password.expose(), NEW).await;

@@ -1,12 +1,17 @@
 pub(super) struct Held<W: crate::watch::Watch> {
     keys:
         std::collections::HashMap<W::Key, tokio::sync::watch::Sender<crate::watch::Slot<W::Value>>>,
+    by_text: std::collections::HashMap<String, W::Key>,
     changed: indexmap::IndexSet<W::Key>,
 }
 
 impl<W: crate::watch::Watch> Held<W> {
     pub(super) fn new() -> Self {
-        Self { keys: std::collections::HashMap::new(), changed: indexmap::IndexSet::new() }
+        Self {
+            keys: std::collections::HashMap::new(),
+            by_text: std::collections::HashMap::new(),
+            changed: indexmap::IndexSet::new(),
+        }
     }
 
     pub(super) fn subscribe(
@@ -17,12 +22,20 @@ impl<W: crate::watch::Watch> Held<W> {
         let receiver = match self.keys.entry(key) {
             std::collections::hash_map::Entry::Occupied(occupied) => occupied.get().subscribe(),
             std::collections::hash_map::Entry::Vacant(vacant) => {
+                let text = W::format_key(vacant.key());
+                assert!(
+                    !self.by_text.contains_key(&text),
+                    "{text}: formatted key collides with another key of {:?}",
+                    W::TOPIC
+                );
                 let (sender, receiver) = tokio::sync::watch::channel(crate::watch::Slot::Unread);
+                self.by_text.insert(text, vacant.key().clone());
                 vacant.insert(sender);
                 receiver
             },
         };
         let (keys, keys_max) = (self.keys.len(), keys_max.get());
+        assert_eq!(self.by_text.len(), keys, "text index out of sync with held keys");
         assert!(keys <= keys_max, "{keys} keys, past the {keys_max} watchers that hold them");
         receiver
     }
@@ -42,7 +55,10 @@ impl<W: crate::watch::Watch> Held<W> {
             return;
         }
         self.keys.remove(key);
+        let removed = self.by_text.remove(&W::format_key(key));
+        assert_eq!(removed.as_ref(), Some(key), "a key's formatted text was not held: {key:?}");
         self.changed.shift_remove(key);
+        assert_eq!(self.by_text.len(), self.keys.len(), "text index out of sync with held keys");
         assert!(self.changed.len() <= self.keys.len(), "a key marked and not held");
     }
 
@@ -51,6 +67,13 @@ impl<W: crate::watch::Watch> Held<W> {
             self.changed.insert(key.clone());
         }
         assert!(self.changed.len() <= self.keys.len(), "a key marked and not held: {key:?}");
+    }
+
+    pub(super) fn mark_text(&mut self, text: &str) {
+        if let Some(key) = self.by_text.get(text) {
+            self.changed.insert(key.clone());
+            assert!(self.changed.len() <= self.keys.len(), "a key marked and not held: {key:?}");
+        }
     }
 
     pub(super) fn mark_all(&mut self) {

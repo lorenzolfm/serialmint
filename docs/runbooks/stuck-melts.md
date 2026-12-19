@@ -4,6 +4,22 @@ Use this procedure when a melt stays `PENDING` and `settle-pending-melts` cannot
 Never edit quotes, proofs or outbox rows directly. Unlocking proofs after payment can let a
 wallet spend the same funds twice. Keep the proofs locked whenever the payment is uncertain.
 
+`settle-pending-melts` runs every 10 seconds and reconciles up to 50 pending melts per slot in
+`(pending_at, id)` round-robin order. An in-memory keyset cursor moves past each page as its run
+starts and wraps back to the oldest pending melts after the last page. A run that fails or times
+out does not hold back the next page; its unresolved melts are tried again after the wrap. Newer
+melts that exceed the 4-second synchronous payment wait are still reached automatically even when
+50 or more older melts stay unresolved.
+
+On one pod, a full sweep of `N` pending melts takes roughly `ceil(N / 50) * 10` seconds, in
+addition to the 15-second minimum pending age. Any pod can claim a slot, not only the leader, and
+each pod keeps its own cursor, so with several pods a sweep can take up to that long times the
+number of pods. Restarting a pod resets its cursor to the oldest pending melt.
+
+A run that leaves another page for later logs `has_more=true`, and the run on the last page logs
+`has_more=false`. If `has_more=true` keeps coming back, more than 50 melts are pending and the
+backlog warrants the inspection below.
+
 ## Before you start
 
 - Use matching CLI and server versions on every pod. Check the destination before signing in.
