@@ -618,3 +618,68 @@ async fn subscriber_records_sync_watermark_when_idle_allowing_purge_past_grace()
     drop(guard);
     tokio::time::timeout(WAIT_MAX, task).await.unwrap().unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn the_listening_gauge_is_one_on_a_stream_and_zero_paused_or_stopped() {
+    let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+    let reader = opentelemetry_sdk::metrics::PeriodicReader::builder(exporter.clone()).build();
+    let meters =
+        opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader).build();
+    opentelemetry::global::set_meter_provider(meters.clone());
+    let listening = || {
+        meters.force_flush().unwrap();
+        let finished = exporter.get_finished_metrics().unwrap();
+        let metrics = finished
+            .last()
+            .into_iter()
+            .flat_map(opentelemetry_sdk::metrics::data::ResourceMetrics::scope_metrics)
+            .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics);
+        let values: Vec<u64> = metrics
+            .filter(|metric| metric.name() == "serialmint.settlement.listening")
+            .flat_map(|metric| {
+                let opentelemetry_sdk::metrics::data::AggregatedMetrics::U64(
+                    opentelemetry_sdk::metrics::data::MetricData::Gauge(gauge),
+                ) = metric.data()
+                else {
+                    panic!("serialmint.settlement.listening is a gauge of whole numbers");
+                };
+                gauge.data_points().map(opentelemetry_sdk::metrics::data::GaugeDataPoint::value)
+            })
+            .collect();
+        values
+    };
+    let until = async |expected: u64| {
+        let waited = tokio::time::timeout(WAIT_MAX, async {
+            while listening() != [expected] {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(waited.is_ok(), "listening stayed at {:?}, expected {expected}", listening());
+    };
+
+    let (_test_database, database, _sessions) = setup().await;
+    let lightning = std::sync::Arc::new(crate::lightning::FakeLightning::new());
+    lightning.stall_next_subscribe();
+    let (stop, guard) = stop::new();
+    let task = tokio::spawn(crate::settlement::run(
+        crate::settlement::Subscriber::new()
+            .retry_after(std::time::Duration::from_secs(1))
+            .open_wait_max(FAST_OPEN_WAIT),
+        database,
+        as_lightning(&lightning),
+        stop,
+    ));
+    until(0).await;
+    assert_eq!(lightning.subscriber_count(), 0);
+    until(1).await;
+    assert_eq!(lightning.subscriber_count(), 1);
+
+    lightning.fail_streams("stream reset");
+    until(0).await;
+    until(1).await;
+
+    drop(guard);
+    tokio::time::timeout(WAIT_MAX, task).await.unwrap().unwrap().unwrap();
+    assert_eq!(listening(), [0]);
+}
