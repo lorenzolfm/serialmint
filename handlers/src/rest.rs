@@ -12,6 +12,7 @@ mod ws;
 
 pub const WS_CONNECTIONS_MAX: std::num::NonZeroUsize = ws::CONNECTIONS_MAX;
 
+pub use crate::rest::ws::WsLimits;
 pub(crate) const BODY_MAX: std::num::NonZeroUsize = std::num::NonZeroUsize::new(64 * 1024).unwrap();
 
 const PROOF_BATCH_BODY_MAX: std::num::NonZeroUsize =
@@ -99,11 +100,15 @@ pub mod budgeted {
     }
 }
 
+#[derive(Clone, Copy)]
+struct PeerAddress(std::net::IpAddr);
+
 #[derive(Clone)]
 pub struct Connection<C> {
     router: axum::Router,
     tracked: Tracked<C>,
     upgrade_hold: UpgradeHold,
+    peer: PeerAddress,
 }
 
 impl<C: InService + Clone> tower::Service<axum::http::Request<axum::body::Body>> for Connection<C> {
@@ -124,6 +129,7 @@ impl<C: InService + Clone> tower::Service<axum::http::Request<axum::body::Body>>
     fn call(&mut self, mut request: axum::http::Request<axum::body::Body>) -> Self::Future {
         request.extensions_mut().insert(self.tracked.clone());
         request.extensions_mut().insert(self.upgrade_hold.clone());
+        request.extensions_mut().insert(self.peer);
         tower::Service::call(&mut self.router, request)
     }
 }
@@ -142,13 +148,21 @@ impl<C: InService, S: Clone + Send + Sync + 'static> Served<C, S> {
 
 impl<C: InService + Clone> Served<C> {
     #[must_use]
-    pub fn for_connection(&self, connection: C) -> Connection<C> {
+    pub fn for_connection(&self, connection: C, peer: std::net::IpAddr) -> Connection<C> {
         let upgrade_hold = UpgradeHold::new(connection.clone());
-        Connection { router: self.router.clone(), tracked: Tracked(connection), upgrade_hold }
+        Connection {
+            router: self.router.clone(),
+            tracked: Tracked(connection),
+            upgrade_hold,
+            peer: PeerAddress(peer),
+        }
     }
 }
 
-fn app_routes(draining: stop::Draining) -> budgeted::BudgetedRouter<crate::state::AppState> {
+fn app_routes(
+    draining: stop::Draining,
+    ws_limits: ws::WsLimits,
+) -> budgeted::BudgetedRouter<crate::state::AppState> {
     let ws_draining = draining.clone();
     let readyz = move || {
         std::future::ready(if draining.has_begun() {
@@ -168,7 +182,7 @@ fn app_routes(draining: stop::Draining) -> budgeted::BudgetedRouter<crate::state
         .merge(swap::routes())
         .merge(mint::routes())
         .merge(melt::routes())
-        .merge(ws::routes(ws_draining))
+        .merge(ws::routes(ws_draining, ws_limits))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -268,14 +282,23 @@ fn outer_layers<S: Clone + Send + Sync + 'static>(routes: axum::Router<S>) -> ax
 
 #[cfg(feature = "testing")]
 pub fn router(state: crate::state::AppState, draining: stop::Draining) -> axum::Router {
-    outer_layers(with_read_body(app_routes(draining))).with_state(state)
+    outer_layers(with_read_body(app_routes(draining, ws::WsLimits::DEFAULT))).with_state(state)
 }
 
 pub fn router_with<C: InService + Clone>(
     state: crate::state::AppState,
     draining: stop::Draining,
 ) -> Served<C> {
-    served::<_, C>(app_routes(draining)).with_state(state)
+    served::<_, C>(app_routes(draining, ws::WsLimits::DEFAULT)).with_state(state)
+}
+
+#[cfg(feature = "testing")]
+pub fn router_with_ws_limits<C: InService + Clone>(
+    state: crate::state::AppState,
+    draining: stop::Draining,
+    ws_limits: ws::WsLimits,
+) -> Served<C> {
+    served::<_, C>(app_routes(draining, ws_limits)).with_state(state)
 }
 
 pub fn served<S: Clone + Send + Sync + 'static, C: InService + Clone>(
@@ -510,6 +533,7 @@ mod tests {
             melt_quote_watch,
             proof_state_watch,
             lightning_node_info: crate::state::test_node_info(),
+            trusted_proxies: std::sync::Arc::new(features::forwarded::TrustedProxies::none()),
         };
         let router = crate::rest::router(state, draining);
         let readyz =
@@ -566,14 +590,15 @@ mod tests {
             })
         );
 
-        let response = served.for_connection(Dummy).oneshot(request()).await.unwrap();
+        let peer = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let response = served.for_connection(Dummy, peer).oneshot(request()).await.unwrap();
         assert_eq!(response.status(), axum::http::StatusCode::OK);
 
         let oversized = vec![b'a'; crate::rest::BODY_MAX.get() + 1];
         let oversized_plain = axum::http::Request::post("/ping")
             .body(axum::body::Body::from(oversized.clone()))
             .unwrap();
-        let response = served.for_connection(Dummy).oneshot(oversized_plain).await.unwrap();
+        let response = served.for_connection(Dummy, peer).oneshot(oversized_plain).await.unwrap();
         assert_eq!(response.status(), axum::http::StatusCode::PAYLOAD_TOO_LARGE);
         let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -582,7 +607,7 @@ mod tests {
 
         let oversized_cashu =
             axum::http::Request::post("/v1/ping").body(axum::body::Body::from(oversized)).unwrap();
-        let response = served.for_connection(Dummy).oneshot(oversized_cashu).await.unwrap();
+        let response = served.for_connection(Dummy, peer).oneshot(oversized_cashu).await.unwrap();
         assert_eq!(response.status(), axum::http::StatusCode::PAYLOAD_TOO_LARGE);
         let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();

@@ -19,9 +19,10 @@ const TCP_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(60);
 const PUBLIC_STREAMS_PER_CONNECTION_MAX: std::num::NonZeroU32 =
     std::num::NonZeroU32::new(128).unwrap();
 
-const _: () = assert!(handlers::rest::WS_CONNECTIONS_MAX.get() < CLIENT_CONNECTIONS_MAX);
 const _: () = assert!(CLIENT_CONNECTIONS_PER_IP_MAX.get() < CLIENT_CONNECTIONS_MAX);
 const _: () = assert!(CLIENT_WAIT_MAX.as_nanos() < crate::shutdown::WAIT_MIN.as_nanos());
+
+const _: () = assert!(handlers::rest::WS_CONNECTIONS_MAX.get() <= CLIENT_CONNECTIONS_MAX / 2);
 
 #[derive(Clone, Copy)]
 struct GrpcLimits {
@@ -284,7 +285,9 @@ impl tower::Service<axum::serve::IncomingStream<'_, crate::serve::limit::Limited
         &mut self,
         stream: axum::serve::IncomingStream<'_, crate::serve::limit::Limited>,
     ) -> Self::Future {
-        std::future::ready(Ok(self.router.for_connection(stream.io().serving())))
+        std::future::ready(Ok(self
+            .router
+            .for_connection(stream.io().serving(), stream.remote_addr().ip())))
     }
 }
 

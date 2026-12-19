@@ -253,6 +253,7 @@ mod tests {
             melt_quote_watch: features::watch::Hub::stopped(),
             proof_state_watch: features::watch::Hub::stopped(),
             lightning_node_info: crate::state::test_node_info(),
+            trusted_proxies: std::sync::Arc::new(features::forwarded::TrustedProxies::none()),
         }
     }
 
@@ -662,7 +663,8 @@ mod tests {
             .body(axum::body::Body::empty())
             .unwrap();
 
-        let response = served.for_connection(DummyConnection).oneshot(request).await.unwrap();
+        let peer = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let response = served.for_connection(DummyConnection, peer).oneshot(request).await.unwrap();
 
         assert_eq!(response.status(), axum::http::StatusCode::NO_CONTENT);
         assert_eq!(

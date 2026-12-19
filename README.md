@@ -392,6 +392,11 @@ DB_POOL_CRONS_MAX=9
 | `WEBAUTHN_RELYING_PARTY_ID` | Yes | `localhost` | WebAuthn relying party domain ID. |
 | `WEBAUTHN_ORIGIN` | Yes | `http://localhost` | WebAuthn expected origin URL. |
 
+`GET /v1/ws` holds at most 128 connections per pod, and 8 per client address. Past the first cap
+an upgrade gets HTTP 503, and past the second HTTP 429. The client address comes from
+`X-Forwarded-For` only when the peer is in `TRUSTED_PROXIES`. Behind a reverse proxy or ingress,
+list its networks there: with `none`, all of its clients share the proxy's 8 connections.
+
 ### Database & Pool Sizing
 
 | Variable | Required | Default | Description |

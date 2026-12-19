@@ -1958,6 +1958,7 @@ struct FakeState {
         database::queries::mint_quotes::PaymentHash,
         Vec<FakePaymentAttempt>,
     >,
+    track_attempts: std::collections::HashMap<database::queries::mint_quotes::PaymentHash, u32>,
     track_errors: std::collections::HashMap<database::queries::mint_quotes::PaymentHash, String>,
     subscribers: Vec<FakeSender>,
     subscribe_cursors: Vec<u64>,
@@ -2196,6 +2197,12 @@ impl FakeLightning {
     }
 
     #[must_use]
+    pub fn track_attempts(&self, payment_hash: database::queries::mint_quotes::PaymentHash) -> u32 {
+        let state = self.lock_state();
+        state.track_attempts.get(&payment_hash).copied().unwrap_or(0)
+    }
+
+    #[must_use]
     pub fn payment_attempts(
         &self,
         payment_hash: database::queries::mint_quotes::PaymentHash,
@@ -2282,8 +2289,9 @@ impl Lightning for FakeLightning {
         Box<dyn Future<Output = Result<PaymentState, LightningError>> + Send + 'client>,
     > {
         Box::pin(async move {
-            let state = self.lock_state();
+            let mut state = self.lock_state();
             state.check_failure()?;
+            *state.track_attempts.entry(payment_hash).or_insert(0) += 1;
             if let Some(message) = state.track_errors.get(&payment_hash) {
                 return Err(LightningError::Rpc(message.clone()));
             }

@@ -1,4 +1,7 @@
-pub(crate) const CONNECTIONS_MAX: std::num::NonZeroUsize = std::num::NonZeroUsize::new(64).unwrap();
+pub(crate) const CONNECTIONS_MAX: std::num::NonZeroUsize =
+    std::num::NonZeroUsize::new(128).unwrap();
+
+const CONNECTIONS_PER_IP_MAX: std::num::NonZeroUsize = std::num::NonZeroUsize::new(8).unwrap();
 
 const SUBSCRIPTIONS_PER_CONNECTION_MAX: usize = 32;
 
@@ -16,6 +19,8 @@ const MESSAGE_BYTES_MAX: usize = 64 * 1024;
 
 const PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
+const UNSUBSCRIBED_IDLE_MAX: std::time::Duration = std::time::Duration::from_secs(45);
+
 const MISSED_PONGS_MAX: u8 = 3;
 
 const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -29,6 +34,9 @@ const SUBSCRIPTION_CHURN_REFILL_INTERVAL: std::time::Duration = std::time::Durat
 const _: () = assert!(SUBSCRIPTIONS_PER_CONNECTION_MAX > 0);
 const _: () = assert!(WATCHERS_PER_CONNECTION_MAX > 0);
 const _: () = assert!(!PING_INTERVAL.is_zero());
+const _: () = assert!(UNSUBSCRIBED_IDLE_MAX.as_secs() >= 30);
+const _: () = assert!(UNSUBSCRIBED_IDLE_MAX.as_secs() <= 60);
+const _: () = assert!(UNSUBSCRIBED_IDLE_MAX.as_nanos() < features::watch::IDLE_MAX.as_nanos());
 const _: () = assert!(MISSED_PONGS_MAX > 0);
 const _: () = assert!(!WRITE_TIMEOUT.is_zero());
 const _: () = assert!(!CLOSE_WRITE_TIMEOUT.is_zero());
@@ -47,18 +55,118 @@ const JSONRPC_SUBSCRIPTION_LIMIT_EXCEEDED: i32 = -32002;
 const JSONRPC_WATCHER_LIMIT_EXCEEDED: i32 = -32003;
 const JSONRPC_WATCH_CAPACITY_UNAVAILABLE: i32 = -32004;
 
-pub(crate) fn routes(
-    draining: stop::Draining,
-) -> crate::rest::budgeted::BudgetedRouter<crate::state::AppState> {
-    routes_with_connections_max(draining, CONNECTIONS_MAX)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WsLimits {
+    connections_max: std::num::NonZeroUsize,
+    connections_per_ip_max: std::num::NonZeroUsize,
 }
 
-fn routes_with_connections_max(
+impl WsLimits {
+    #[must_use]
+    pub const fn new(
+        connections_max: std::num::NonZeroUsize,
+        connections_per_ip_max: std::num::NonZeroUsize,
+    ) -> Self {
+        assert!(connections_max.get() <= tokio::sync::Semaphore::MAX_PERMITS);
+        assert!(connections_per_ip_max.get() <= connections_max.get());
+        Self { connections_max, connections_per_ip_max }
+    }
+
+    pub const DEFAULT: Self = Self::new(CONNECTIONS_MAX, CONNECTIONS_PER_IP_MAX);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WsLimitRefusal {
+    GlobalFull,
+    PerIpFull,
+}
+
+#[derive(Clone)]
+struct WsLimiter {
+    global: std::sync::Arc<tokio::sync::Semaphore>,
+    per_ip: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>>,
+    per_ip_max: std::num::NonZeroUsize,
+}
+
+impl WsLimiter {
+    fn new(limits: WsLimits) -> Self {
+        Self {
+            global: std::sync::Arc::new(tokio::sync::Semaphore::new(limits.connections_max.get())),
+            per_ip: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            per_ip_max: limits.connections_per_ip_max,
+        }
+    }
+
+    fn try_acquire(&self, client: std::net::IpAddr) -> Result<WsPermit, WsLimitRefusal> {
+        let client = client.to_canonical();
+        let mut counts = self.per_ip.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let count = counts.get(&client).copied().unwrap_or(0);
+        assert!(count <= self.per_ip_max.get());
+        if count == self.per_ip_max.get() {
+            return Err(WsLimitRefusal::PerIpFull);
+        }
+        let Ok(global_permit) = std::sync::Arc::clone(&self.global).try_acquire_owned() else {
+            return Err(WsLimitRefusal::GlobalFull);
+        };
+        counts.insert(client, count + 1);
+        drop(counts);
+        Ok(WsPermit {
+            per_ip: std::sync::Arc::clone(&self.per_ip),
+            client,
+            _global_permit: global_permit,
+        })
+    }
+}
+
+struct WsPermit {
+    per_ip: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>>,
+    client: std::net::IpAddr,
+    _global_permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl Drop for WsPermit {
+    fn drop(&mut self) {
+        let mut counts = self.per_ip.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(count) = counts.get_mut(&self.client) else {
+            unreachable!("active websocket client entry must exist on permit drop");
+        };
+        assert!(*count > 0);
+        *count -= 1;
+        if *count == 0 {
+            let removed = counts.remove(&self.client);
+            assert_eq!(removed, Some(0));
+        }
+    }
+}
+
+fn acquire_ws_permit(
+    limiter: &WsLimiter,
+    headers: &axum::http::HeaderMap,
+    peer: Option<axum::extract::Extension<crate::rest::PeerAddress>>,
+    trusted_proxies: &features::forwarded::TrustedProxies,
+) -> Result<WsPermit, crate::rest::cashu::CashuRefusal> {
+    let Some(axum::extract::Extension(crate::rest::PeerAddress(peer))) = peer else {
+        tracing::error!("a websocket request arrived with no peer address");
+        return Err(crate::rest::cashu::CashuRefusal::internal());
+    };
+    let lines =
+        headers.get_all(features::forwarded::HEADER).iter().map(axum::http::HeaderValue::as_bytes);
+    let client = features::forwarded::client_address(peer, lines, trusted_proxies);
+    limiter.try_acquire(client).map_err(|refusal| match refusal {
+        WsLimitRefusal::GlobalFull => crate::rest::cashu::CashuRefusal::service_unavailable(
+            "too many websocket connections, try again",
+        ),
+        WsLimitRefusal::PerIpFull => crate::rest::cashu::CashuRefusal::too_many_requests(
+            "too many websocket connections from this address",
+        ),
+    })
+}
+
+pub(crate) fn routes(
     draining: stop::Draining,
-    connections_max: std::num::NonZeroUsize,
+    limits: WsLimits,
 ) -> crate::rest::budgeted::BudgetedRouter<crate::state::AppState> {
-    assert!(connections_max.get() <= tokio::sync::Semaphore::MAX_PERMITS);
-    let connections = std::sync::Arc::new(tokio::sync::Semaphore::new(connections_max.get()));
+    let limiter = WsLimiter::new(limits);
     crate::rest::budgeted::BudgetedRouter::new(
         database::Budget::of(0),
         axum::Router::new().route(
@@ -68,17 +176,16 @@ fn routes_with_connections_max(
                     axum::extract::ws::WebSocketUpgrade,
                     axum::extract::ws::rejection::WebSocketUpgradeRejection,
                 >,
+                      headers: axum::http::HeaderMap,
                       axum::extract::State(state): axum::extract::State<crate::state::AppState>,
-                      upgrade_hold: Option<axum::extract::Extension<crate::rest::UpgradeHold>>| {
+                      upgrade_hold: Option<axum::extract::Extension<crate::rest::UpgradeHold>>,
+                      peer: Option<axum::extract::Extension<crate::rest::PeerAddress>>| {
                     let draining = draining.clone();
-                    let connections = std::sync::Arc::clone(&connections);
+                    let limiter = limiter.clone();
                     async move {
                         let upgrade = upgrade.map_err(crate::rest::cashu::CashuRefusal::from)?;
-                        let Ok(connection_permit) = connections.try_acquire_owned() else {
-                            return Err(crate::rest::cashu::CashuRefusal::service_unavailable(
-                                "websocket connection limit reached, try again",
-                            ));
-                        };
+                        let ws_permit =
+                            acquire_ws_permit(&limiter, &headers, peer, &state.trusted_proxies)?;
                         let upgrade_hold =
                             upgrade_hold.map(|axum::extract::Extension(hold)| hold);
                         Ok::<_, crate::rest::cashu::CashuRefusal>(get_ws(
@@ -86,7 +193,7 @@ fn routes_with_connections_max(
                             state,
                             draining,
                             upgrade_hold,
-                            connection_permit,
+                            ws_permit,
                         ))
                     }
                 },
@@ -100,14 +207,14 @@ fn get_ws(
     state: crate::state::AppState,
     draining: stop::Draining,
     upgrade_hold: Option<crate::rest::UpgradeHold>,
-    connection_permit: tokio::sync::OwnedSemaphorePermit,
+    ws_permit: WsPermit,
 ) -> axum::response::Response {
     upgrade.max_message_size(MESSAGE_BYTES_MAX).max_frame_size(MESSAGE_BYTES_MAX).on_upgrade(
         move |socket| async move {
             let guard = upgrade_hold.map(|hold| hold.enter());
             serve_socket(socket, state, draining).await;
             drop(guard);
-            drop(connection_permit);
+            drop(ws_permit);
         },
     )
 }
@@ -479,6 +586,10 @@ impl ActiveSubscriptions {
         }
     }
 
+    fn has_active(&self) -> bool {
+        !self.entries.is_empty()
+    }
+
     fn exceeds_watcher_limit(&self, additional_unique: usize) -> bool {
         self.watchers.len() + additional_unique > WATCHERS_PER_CONNECTION_MAX
     }
@@ -608,6 +719,7 @@ struct SocketTimeouts {
     close: std::time::Duration,
     ping_interval: std::time::Duration,
     idle_max: std::time::Duration,
+    unsubscribed_idle_max: std::time::Duration,
 }
 
 impl SocketTimeouts {
@@ -616,16 +728,49 @@ impl SocketTimeouts {
         close: std::time::Duration,
         ping_interval: std::time::Duration,
         idle_max: std::time::Duration,
+        unsubscribed_idle_max: std::time::Duration,
     ) -> Self {
         assert!(!write.is_zero());
         assert!(!close.is_zero());
         assert!(!ping_interval.is_zero());
         assert!(!idle_max.is_zero());
-        Self { write, close, ping_interval, idle_max }
+        assert!(!unsubscribed_idle_max.is_zero());
+        assert!(unsubscribed_idle_max.as_nanos() <= idle_max.as_nanos());
+        Self { write, close, ping_interval, idle_max, unsubscribed_idle_max }
     }
 
-    const DEFAULT: Self =
-        Self::new(WRITE_TIMEOUT, CLOSE_WRITE_TIMEOUT, PING_INTERVAL, features::watch::IDLE_MAX);
+    const DEFAULT: Self = Self::new(
+        WRITE_TIMEOUT,
+        CLOSE_WRITE_TIMEOUT,
+        PING_INTERVAL,
+        features::watch::IDLE_MAX,
+        UNSUBSCRIBED_IDLE_MAX,
+    );
+
+    fn idle_for(self, has_active_subscriptions: bool) -> std::time::Duration {
+        if has_active_subscriptions { self.idle_max } else { self.unsubscribed_idle_max }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IdleRefresh {
+    Refresh,
+    Keep,
+}
+
+struct TextMessageOutcome {
+    replies: Vec<String>,
+    idle_refresh: IdleRefresh,
+}
+
+impl TextMessageOutcome {
+    fn keep(reply: String) -> Self {
+        Self { replies: vec![reply], idle_refresh: IdleRefresh::Keep }
+    }
+
+    fn refresh(replies: Vec<String>) -> Self {
+        Self { replies, idle_refresh: IdleRefresh::Refresh }
+    }
 }
 
 enum WriteDrain<'a> {
@@ -720,27 +865,6 @@ async fn send_watcher_end(
     drop(sender.send(event).await);
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TextActivity {
-    Active,
-    Idle,
-}
-
-struct TextReply {
-    frames: Vec<String>,
-    activity: TextActivity,
-}
-
-impl TextReply {
-    fn active(frames: Vec<String>) -> Self {
-        Self { frames, activity: TextActivity::Active }
-    }
-
-    fn idle(frame: String) -> Self {
-        Self { frames: vec![frame], activity: TextActivity::Idle }
-    }
-}
-
 async fn serve_socket<S: WsSocket>(
     socket: S,
     state: crate::state::AppState,
@@ -759,13 +883,15 @@ async fn serve_socket_with_timeouts<S: WsSocket>(
     assert!(!timeouts.close.is_zero());
     assert!(!timeouts.ping_interval.is_zero());
     assert!(!timeouts.idle_max.is_zero());
+    assert!(!timeouts.unsubscribed_idle_max.is_zero());
+    assert!(timeouts.unsubscribed_idle_max <= timeouts.idle_max);
     let (notify_sender, mut notify_receiver) =
         tokio::sync::mpsc::channel::<WatcherEvent>(NOTIFICATION_QUEUE_CAPACITY);
     let mut subscriptions = ActiveSubscriptions::new();
     let mut ping_interval = tokio::time::interval(timeouts.ping_interval);
     ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let first_tick = ping_interval.tick().await;
-    let mut idle_deadline = first_tick + timeouts.idle_max;
+    let mut idle_deadline = first_tick + timeouts.unsubscribed_idle_max;
     let mut throttle = SubscriptionThrottle::new();
     let mut missed_pongs: u8 = 0;
 
@@ -793,7 +919,8 @@ async fn serve_socket_with_timeouts<S: WsSocket>(
                         else {
                             continue;
                         };
-                        idle_deadline = tokio::time::Instant::now() + timeouts.idle_max;
+                        idle_deadline = tokio::time::Instant::now()
+                            + timeouts.idle_for(subscriptions.has_active());
                         for subscription_id in subscribers {
                             let text = serialize_notification(&subscription_id, payload.clone());
                             if matches!(
@@ -806,6 +933,11 @@ async fn serve_socket_with_timeouts<S: WsSocket>(
                     },
                     WatcherEvent::Finished { key, generation } => {
                         subscriptions.finish_watcher(key, generation);
+                        if !subscriptions.has_active() {
+                            idle_deadline = idle_deadline.min(
+                                tokio::time::Instant::now() + timeouts.unsubscribed_idle_max,
+                            );
+                        }
                     },
                     WatcherEvent::CloseSocket(reason) => {
                         send_close(&mut socket, reason, timeouts.close, &draining).await;
@@ -849,7 +981,7 @@ async fn serve_socket_with_timeouts<S: WsSocket>(
                     axum::extract::ws::Message::Text(text) => {
                         missed_pongs = 0;
                         let now = tokio::time::Instant::now();
-                        let reply = process_text_message(
+                        let outcome = process_text_message(
                             text.as_str(),
                             now,
                             &state,
@@ -858,15 +990,16 @@ async fn serve_socket_with_timeouts<S: WsSocket>(
                             &notify_sender,
                         )
                         .await;
-                        if matches!(reply.activity, TextActivity::Active) {
-                            idle_deadline = now + timeouts.idle_max;
+                        if outcome.idle_refresh == IdleRefresh::Refresh {
+                            idle_deadline = now + timeouts.idle_for(subscriptions.has_active());
                         }
-                        let max_frames = 1 + features::keysets::ARRAY_LENGTH_MAX_USIZE;
-                        assert_ne!(reply.frames.len(), 0);
-                        assert!(reply.frames.len() <= max_frames);
-                        for frame in reply.frames {
+                        assert_ne!(outcome.replies.len(), 0);
+                        assert!(
+                            outcome.replies.len() <= 1 + features::keysets::ARRAY_LENGTH_MAX_USIZE
+                        );
+                        for reply in outcome.replies {
                             if matches!(
-                                send_text(&mut socket, frame, timeouts.write, &draining).await,
+                                send_text(&mut socket, reply, timeouts.write, &draining).await,
                                 SendOutcome::Failed,
                             ) {
                                 return;
@@ -919,19 +1052,23 @@ async fn process_text_message(
     subscriptions: &mut ActiveSubscriptions,
     throttle: &mut SubscriptionThrottle,
     notify_sender: &tokio::sync::mpsc::Sender<WatcherEvent>,
-) -> TextReply {
+) -> TextMessageOutcome {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
-        return TextReply::idle(serialize_error(None, JSONRPC_PARSE_ERROR, "invalid JSON"));
+        return TextMessageOutcome::keep(serialize_error(
+            None,
+            JSONRPC_PARSE_ERROR,
+            "invalid JSON",
+        ));
     };
     let serde_json::Value::Object(mut object) = value else {
-        return TextReply::idle(serialize_error(
+        return TextMessageOutcome::keep(serialize_error(
             None,
             JSONRPC_INVALID_REQUEST,
             "request must be an object",
         ));
     };
     let Some(request_id) = RequestId::parse(object.remove("id")) else {
-        return TextReply::idle(serialize_error(
+        return TextMessageOutcome::keep(serialize_error(
             None,
             JSONRPC_INVALID_REQUEST,
             "id must be an integer or non-empty string",
@@ -939,21 +1076,21 @@ async fn process_text_message(
     };
     let jsonrpc = object.get("jsonrpc").and_then(serde_json::Value::as_str);
     if jsonrpc != Some("2.0") {
-        return TextReply::idle(serialize_error(
+        return TextMessageOutcome::keep(serialize_error(
             Some(request_id),
             JSONRPC_INVALID_REQUEST,
             "jsonrpc must be 2.0",
         ));
     }
     let Some(raw_method) = object.get("method").and_then(serde_json::Value::as_str) else {
-        return TextReply::idle(serialize_error(
+        return TextMessageOutcome::keep(serialize_error(
             Some(request_id),
             JSONRPC_INVALID_REQUEST,
             "method must be a string",
         ));
     };
     let Some(method) = RequestMethod::parse(raw_method) else {
-        return TextReply::idle(serialize_error(
+        return TextMessageOutcome::keep(serialize_error(
             Some(request_id),
             JSONRPC_METHOD_NOT_FOUND,
             "method not found",
@@ -963,7 +1100,7 @@ async fn process_text_message(
     match method {
         RequestMethod::Subscribe => {
             if !throttle.try_take(now) {
-                return TextReply::idle(serialize_error(
+                return TextMessageOutcome::keep(serialize_error(
                     Some(request_id),
                     JSONRPC_RATE_LIMIT_EXCEEDED,
                     "rate limit exceeded",
@@ -979,18 +1116,22 @@ fn handle_unsubscribe(
     id: RequestId,
     params: serde_json::Value,
     subscriptions: &mut ActiveSubscriptions,
-) -> TextReply {
+) -> TextMessageOutcome {
     let Ok(UnsubscribeParams { subscription_id }) = serde_json::from_value(params) else {
-        return TextReply::idle(serialize_error(
+        return TextMessageOutcome::keep(serialize_error(
             Some(id),
             JSONRPC_INVALID_PARAMS,
             "invalid unsubscribe params",
         ));
     };
     if !subscriptions.remove(&subscription_id) {
-        return TextReply::idle(serialize_error(Some(id), JSONRPC_INVALID_PARAMS, "unknown subId"));
+        return TextMessageOutcome::keep(serialize_error(
+            Some(id),
+            JSONRPC_INVALID_PARAMS,
+            "unknown subId",
+        ));
     }
-    TextReply::active(vec![serialize_ok(id, subscription_id)])
+    TextMessageOutcome::refresh(vec![serialize_ok(id, subscription_id)])
 }
 
 async fn handle_subscribe(
@@ -999,10 +1140,10 @@ async fn handle_subscribe(
     state: &crate::state::AppState,
     subscriptions: &mut ActiveSubscriptions,
     notify_sender: &tokio::sync::mpsc::Sender<WatcherEvent>,
-) -> TextReply {
+) -> TextMessageOutcome {
     let Ok(SubscribeParams { kind, subscription_id, filters }) = serde_json::from_value(params)
     else {
-        return TextReply::idle(serialize_error(
+        return TextMessageOutcome::keep(serialize_error(
             Some(id),
             JSONRPC_INVALID_PARAMS,
             "invalid subscribe params",
@@ -1012,21 +1153,21 @@ async fn handle_subscribe(
         || subscription_id.len() > SUBSCRIPTION_ID_BYTES_MAX
         || subscriptions.entries.contains_key(&subscription_id)
     {
-        return TextReply::idle(serialize_error(
+        return TextMessageOutcome::keep(serialize_error(
             Some(id),
             JSONRPC_INVALID_PARAMS,
             "invalid or duplicate subId",
         ));
     }
     let Ok(filters) = SubscribeFilters::try_from_vec(filters) else {
-        return TextReply::idle(serialize_error(
+        return TextMessageOutcome::keep(serialize_error(
             Some(id),
             JSONRPC_INVALID_PARAMS,
             "filters must contain 1 to 100 entries",
         ));
     };
     if subscriptions.entries.len() >= SUBSCRIPTIONS_PER_CONNECTION_MAX {
-        return TextReply::idle(serialize_error(
+        return TextMessageOutcome::keep(serialize_error(
             Some(id),
             JSONRPC_SUBSCRIPTION_LIMIT_EXCEEDED,
             "active subscription limit exceeded",
@@ -1034,7 +1175,7 @@ async fn handle_subscribe(
     }
 
     let Some(kind) = SubscriptionKind::parse(&kind) else {
-        return TextReply::idle(serialize_error(
+        return TextMessageOutcome::keep(serialize_error(
             Some(id),
             JSONRPC_INVALID_PARAMS,
             "unsupported subscription kind",
@@ -1268,7 +1409,7 @@ async fn subscribe<S: Subscription + 'static>(
     state: &crate::state::AppState,
     subscriptions: &mut ActiveSubscriptions,
     notify_sender: &tokio::sync::mpsc::Sender<WatcherEvent>,
-) -> TextReply {
+) -> TextMessageOutcome {
     assert_ne!(subscription_id, "");
     assert!(subscription_id.len() <= SUBSCRIPTION_ID_BYTES_MAX);
     assert!(!subscriptions.entries.contains_key(&subscription_id));
@@ -1279,7 +1420,7 @@ async fn subscribe<S: Subscription + 'static>(
             crate::rest::cashu::off_the_workers(move || parse_and_dedup_filters::<S>(&filters))
                 .await
         else {
-            return TextReply::idle(serialize_error(
+            return TextMessageOutcome::keep(serialize_error(
                 Some(id),
                 JSONRPC_INTERNAL_ERROR,
                 "internal error",
@@ -1290,7 +1431,7 @@ async fn subscribe<S: Subscription + 'static>(
         parse_and_dedup_filters::<S>(&filters)
     };
     let Some(parsed) = parsed else {
-        return TextReply::idle(serialize_error(
+        return TextMessageOutcome::keep(serialize_error(
             Some(id),
             JSONRPC_INVALID_PARAMS,
             S::INVALID_FILTER_MESSAGE,
@@ -1307,7 +1448,7 @@ async fn subscribe<S: Subscription + 'static>(
         }
     }
     if subscriptions.exceeds_watcher_limit(to_open_keys.len()) {
-        return TextReply::idle(serialize_error(
+        return TextMessageOutcome::keep(serialize_error(
             Some(id),
             JSONRPC_WATCHER_LIMIT_EXCEEDED,
             "active watcher limit exceeded",
@@ -1328,7 +1469,7 @@ async fn subscribe<S: Subscription + 'static>(
             },
             Ok(features::watch::OpenedMany::NotFound) => match S::NOT_FOUND {
                 NotFoundPolicy::InvalidParams(message) => {
-                    return TextReply::idle(serialize_error(
+                    return TextMessageOutcome::keep(serialize_error(
                         Some(id),
                         JSONRPC_INVALID_PARAMS,
                         message,
@@ -1341,7 +1482,7 @@ async fn subscribe<S: Subscription + 'static>(
                 },
             },
             Ok(features::watch::OpenedMany::Refused(_)) => {
-                return TextReply::idle(serialize_error(
+                return TextMessageOutcome::keep(serialize_error(
                     Some(id),
                     JSONRPC_WATCH_CAPACITY_UNAVAILABLE,
                     "watch capacity unavailable",
@@ -1349,7 +1490,7 @@ async fn subscribe<S: Subscription + 'static>(
             },
             Err(error) => {
                 tracing::warn!(%error, "{}", S::SUBSCRIBE_FAILED_LOG);
-                return TextReply::idle(serialize_error(
+                return TextMessageOutcome::keep(serialize_error(
                     Some(id),
                     JSONRPC_INTERNAL_ERROR,
                     "internal error",
@@ -1432,7 +1573,7 @@ async fn subscribe<S: Subscription + 'static>(
     } else {
         subscriptions.insert_subscription(subscription_id, active_keys);
     }
-    TextReply::active(replies)
+    TextMessageOutcome::refresh(replies)
 }
 
 #[cfg(test)]
@@ -1444,7 +1585,7 @@ async fn handle_text_message(
     throttle: &mut SubscriptionThrottle,
     notify_sender: &tokio::sync::mpsc::Sender<WatcherEvent>,
 ) -> Vec<String> {
-    process_text_message(raw, now, state, subscriptions, throttle, notify_sender).await.frames
+    process_text_message(raw, now, state, subscriptions, throttle, notify_sender).await.replies
 }
 
 #[cfg(test)]
@@ -1505,6 +1646,7 @@ mod tests {
             melt_quote_watch: features::watch::Hub::stopped(),
             proof_state_watch: features::watch::Hub::stopped(),
             lightning_node_info: crate::state::test_node_info(),
+            trusted_proxies: std::sync::Arc::new(features::forwarded::TrustedProxies::none()),
         }
     }
 
@@ -1523,7 +1665,11 @@ mod tests {
         assert_eq!(super::SocketTimeouts::DEFAULT.close, super::CLOSE_WRITE_TIMEOUT);
         assert_eq!(super::SocketTimeouts::DEFAULT.ping_interval, super::PING_INTERVAL);
         assert_eq!(super::SocketTimeouts::DEFAULT.idle_max, features::watch::IDLE_MAX);
-        assert_eq!(super::CONNECTIONS_MAX.get(), 64);
+        assert_eq!(
+            super::SocketTimeouts::DEFAULT.unsubscribed_idle_max,
+            super::UNSUBSCRIBED_IDLE_MAX
+        );
+        assert_eq!(super::CONNECTIONS_MAX.get(), 128);
         assert_eq!(super::JSONRPC_PARSE_ERROR, -32700);
         assert_eq!(super::JSONRPC_INVALID_REQUEST, -32600);
         assert_eq!(super::JSONRPC_METHOD_NOT_FOUND, -32601);
@@ -1597,6 +1743,8 @@ mod tests {
         let idle_frame = super::CloseReason::IdleTimeout.into_frame();
         assert_eq!(idle_frame.code, 1000);
         assert!(!idle_frame.reason.is_empty());
+        assert_eq!(super::SocketTimeouts::DEFAULT.idle_for(true), features::watch::IDLE_MAX);
+        assert_eq!(super::SocketTimeouts::DEFAULT.idle_for(false), super::UNSUBSCRIBED_IDLE_MAX);
         assert_eq!(
             parse_reply(&super::serialize_notification("sub-1", serde_json::json!({"k": 1}))),
             serde_json::json!({
@@ -1641,11 +1789,13 @@ mod tests {
     #[tokio::test]
     async fn active_subscriptions_track_counts_abort_on_remove_and_drop_and_bound_watchers() {
         let mut subscriptions = super::ActiveSubscriptions::new();
+        assert!(!subscriptions.has_active());
         assert!(!subscriptions.remove("missing"));
 
         let mut alpha_watchers = insert_dummy_watchers(&mut subscriptions, "sub-a", &[1, 2]);
         let (second_key, second_gen, second_handle) = alpha_watchers.pop().unwrap();
         let (first_key, first_gen, first_handle) = alpha_watchers.pop().unwrap();
+        assert!(subscriptions.has_active());
         assert_eq!(subscriptions.active_watcher_count(), 2);
 
         let beta_watchers = insert_dummy_watchers(&mut subscriptions, "sub-b", &[3, 4, 5]);
@@ -2158,6 +2308,7 @@ mod tests {
             melt_quote_watch,
             proof_state_watch,
             lightning_node_info: crate::state::test_node_info(),
+            trusted_proxies: std::sync::Arc::new(features::forwarded::TrustedProxies::none()),
         };
         (state, watches)
     }
@@ -2914,6 +3065,7 @@ mod tests {
             melt_quote_watch,
             proof_state_watch: proof_state_watch.clone(),
             lightning_node_info: crate::state::test_node_info(),
+            trusted_proxies: std::sync::Arc::new(features::forwarded::TrustedProxies::none()),
         };
 
         let mut subscriptions = super::ActiveSubscriptions::new();
@@ -3191,6 +3343,7 @@ mod tests {
             std::time::Duration::from_millis(40),
             std::time::Duration::from_millis(30),
             features::watch::IDLE_MAX,
+            super::UNSUBSCRIBED_IDLE_MAX,
         );
         let serve = tokio::spawn(super::serve_socket_with_timeouts(
             socket,
@@ -3260,6 +3413,7 @@ mod tests {
             std::time::Duration::from_millis(50),
             std::time::Duration::from_millis(10),
             features::watch::IDLE_MAX,
+            super::UNSUBSCRIBED_IDLE_MAX,
         );
         let serve = tokio::spawn(super::serve_socket_with_timeouts(
             socket,
@@ -3292,6 +3446,7 @@ mod tests {
             std::time::Duration::from_millis(50),
             std::time::Duration::from_secs(30),
             features::watch::IDLE_MAX,
+            super::UNSUBSCRIBED_IDLE_MAX,
         );
         let serve_close = tokio::spawn(super::serve_socket_with_timeouts(
             socket_close,
@@ -3325,7 +3480,13 @@ mod tests {
             stall_send: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             send_started: None,
         };
-        let timeouts = super::SocketTimeouts::DEFAULT;
+        let timeouts = super::SocketTimeouts::new(
+            super::WRITE_TIMEOUT,
+            super::CLOSE_WRITE_TIMEOUT,
+            super::PING_INTERVAL,
+            features::watch::IDLE_MAX,
+            features::watch::IDLE_MAX,
+        );
         let serve =
             tokio::spawn(super::serve_socket_with_timeouts(socket, state, draining, timeouts));
         let wait_limit = timeouts.ping_interval * 5;
@@ -3384,6 +3545,175 @@ mod tests {
         drop(in_tx);
     }
 
+    #[test]
+    fn ws_limiter_enforces_global_and_per_ip_caps_and_evicts_zero_entries() {
+        let limits = super::WsLimits::new(
+            std::num::NonZeroUsize::new(3).unwrap(),
+            std::num::NonZeroUsize::new(2).unwrap(),
+        );
+        let limiter = super::WsLimiter::new(limits);
+        let ip_a: std::net::IpAddr = "198.51.100.10".parse().unwrap();
+        let ip_a_mapped: std::net::IpAddr = "::ffff:198.51.100.10".parse().unwrap();
+        let ip_b: std::net::IpAddr = "198.51.100.20".parse().unwrap();
+        let ip_c: std::net::IpAddr = "2001:db8::1".parse().unwrap();
+
+        let p1 = limiter.try_acquire(ip_a).unwrap();
+        let p2 = limiter.try_acquire(ip_a_mapped).unwrap();
+        assert_eq!(limiter.try_acquire(ip_a).err(), Some(super::WsLimitRefusal::PerIpFull));
+
+        let p3 = limiter.try_acquire(ip_b).unwrap();
+        assert_eq!(limiter.try_acquire(ip_c).err(), Some(super::WsLimitRefusal::GlobalFull));
+        assert_eq!(limiter.try_acquire(ip_b).err(), Some(super::WsLimitRefusal::GlobalFull));
+        assert_eq!(limiter.try_acquire(ip_a).err(), Some(super::WsLimitRefusal::PerIpFull));
+
+        {
+            let counts = limiter.per_ip.lock().unwrap();
+            assert_eq!(counts.len(), 2);
+            assert_eq!(counts.get(&ip_a), Some(&2));
+            assert_eq!(counts.get(&ip_b), Some(&1));
+        }
+
+        drop(p1);
+        {
+            let counts = limiter.per_ip.lock().unwrap();
+            assert_eq!(counts.len(), 2);
+            assert_eq!(counts.get(&ip_a), Some(&1));
+        }
+
+        drop(p2);
+        {
+            let counts = limiter.per_ip.lock().unwrap();
+            assert_eq!(counts.len(), 1);
+            assert!(counts.get(&ip_a).is_none());
+            assert_eq!(counts.get(&ip_b), Some(&1));
+        }
+
+        drop(p3);
+        {
+            let counts = limiter.per_ip.lock().unwrap();
+            assert!(counts.is_empty());
+        }
+        assert_eq!(limiter.global.available_permits(), 3);
+    }
+
+    #[tokio::test]
+    async fn process_text_message_refreshes_idle_only_on_valid_subscription_activity() {
+        let state = test_app_state();
+        let mut subscriptions = super::ActiveSubscriptions::new();
+        let mut throttle = super::SubscriptionThrottle::new();
+        let now = tokio::time::Instant::now();
+        let (sender, _receiver) = tokio::sync::mpsc::channel(8);
+
+        let invalid_json = super::process_text_message(
+            "x",
+            now,
+            &state,
+            &mut subscriptions,
+            &mut throttle,
+            &sender,
+        )
+        .await;
+        assert_eq!(invalid_json.idle_refresh, super::IdleRefresh::Keep);
+
+        let unknown_method = super::process_text_message(
+            &serde_json::json!({ "jsonrpc": "2.0", "method": "ping", "id": 1 }).to_string(),
+            now,
+            &state,
+            &mut subscriptions,
+            &mut throttle,
+            &sender,
+        )
+        .await;
+        assert_eq!(unknown_method.idle_refresh, super::IdleRefresh::Keep);
+
+        let unknown_unsub = super::process_text_message(
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "unsubscribe",
+                "params": { "subId": "missing" },
+                "id": 2,
+            })
+            .to_string(),
+            now,
+            &state,
+            &mut subscriptions,
+            &mut throttle,
+            &sender,
+        )
+        .await;
+        assert_eq!(unknown_unsub.idle_refresh, super::IdleRefresh::Keep);
+
+        assert!(!subscriptions.has_active());
+        let _watchers = insert_dummy_watchers(&mut subscriptions, "active-1", &[1]);
+        assert!(subscriptions.has_active());
+
+        let valid_unsub = super::process_text_message(
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "unsubscribe",
+                "params": { "subId": "active-1" },
+                "id": 3,
+            })
+            .to_string(),
+            now,
+            &state,
+            &mut subscriptions,
+            &mut throttle,
+            &sender,
+        )
+        .await;
+        assert_eq!(valid_unsub.idle_refresh, super::IdleRefresh::Refresh);
+        assert_eq!(parse_reply(&valid_unsub.replies[0])["result"]["status"], "OK");
+        assert!(!subscriptions.has_active());
+
+        for index in 0..super::SUBSCRIPTION_CHURN_BURST_MAX {
+            let outcome = super::process_text_message(
+                &serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "method": "subscribe",
+                    "params": {
+                        "kind": "invalid_kind",
+                        "subId": format!("bad-{index}"),
+                        "filters": ["a"],
+                    },
+                    "id": index,
+                })
+                .to_string(),
+                now,
+                &state,
+                &mut subscriptions,
+                &mut throttle,
+                &sender,
+            )
+            .await;
+            assert_eq!(outcome.idle_refresh, super::IdleRefresh::Keep);
+        }
+        let throttled = super::process_text_message(
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "subscribe",
+                "params": {
+                    "kind": "proof_state",
+                    "subId": "throttled",
+                    "filters": ["a"],
+                },
+                "id": 999,
+            })
+            .to_string(),
+            now,
+            &state,
+            &mut subscriptions,
+            &mut throttle,
+            &sender,
+        )
+        .await;
+        assert_eq!(throttled.idle_refresh, super::IdleRefresh::Keep);
+        assert_eq!(
+            parse_reply(&throttled.replies[0])["error"]["code"],
+            super::JSONRPC_RATE_LIMIT_EXCEEDED
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn serve_socket_idle_timeout_ignores_keepalive_pings_and_rejected_text() {
         let state = test_app_state();
@@ -3401,6 +3731,7 @@ mod tests {
             std::time::Duration::from_secs(10),
             std::time::Duration::from_secs(2),
             std::time::Duration::from_secs(30),
+            std::time::Duration::from_secs(100),
             std::time::Duration::from_secs(100),
         );
         let started = tokio::time::Instant::now();
@@ -3436,6 +3767,71 @@ mod tests {
         drop(in_tx);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn serve_socket_does_not_extend_idle_on_invalid_json_or_pong_when_unsubscribed() {
+        let state = test_app_state();
+        let tasks = stop::Tasks::new();
+        let (draining, _drain) = stop::Draining::within(&tasks);
+        let (in_tx, in_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel();
+        let socket = FakeSocket {
+            incoming: in_rx,
+            outgoing: out_tx,
+            stall_send: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            send_started: None,
+        };
+        let timeouts = super::SocketTimeouts::DEFAULT;
+        let started = tokio::time::Instant::now();
+        let serve =
+            tokio::spawn(super::serve_socket_with_timeouts(socket, state, draining, timeouts));
+
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        in_tx.send(Ok(axum::extract::ws::Message::Text("x".into()))).unwrap();
+        let error_reply = tokio::time::timeout(std::time::Duration::from_secs(5), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let axum::extract::ws::Message::Text(text) = error_reply else {
+            panic!("expected parse error text reply, got {error_reply:?}");
+        };
+        assert_eq!(parse_reply(text.as_str())["error"]["code"], super::JSONRPC_PARSE_ERROR);
+
+        let ping = tokio::time::timeout(std::time::Duration::from_secs(20), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(ping, axum::extract::ws::Message::Ping(_)));
+        in_tx.send(Ok(axum::extract::ws::Message::Pong(axum::body::Bytes::new()))).unwrap();
+
+        in_tx
+            .send(Ok(axum::extract::ws::Message::Text(
+                serde_json::json!({ "jsonrpc": "2.0", "method": "unknown", "id": 1 })
+                    .to_string()
+                    .into(),
+            )))
+            .unwrap();
+        let method_reply = tokio::time::timeout(std::time::Duration::from_secs(5), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(method_reply, axum::extract::ws::Message::Text(_)));
+
+        let close_frame = loop {
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(30), out_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let axum::extract::ws::Message::Close(Some(close)) = frame {
+                break close;
+            }
+        };
+        assert_eq!(close_frame.code, axum::extract::ws::close_code::NORMAL);
+        assert_eq!(close_frame.reason.as_str(), "connection idle timeout");
+        assert_eq!(started.elapsed(), super::UNSUBSCRIBED_IDLE_MAX);
+        tokio::time::timeout(std::time::Duration::from_secs(5), serve).await.unwrap().unwrap();
+        drop(in_tx);
+    }
+
     #[tokio::test]
     async fn subscribe_deduplicates_across_sub_ids_and_releases_single_permit_on_unsubscribe() {
         let test_database = database::testing::test_database().await;
@@ -3468,6 +3864,7 @@ mod tests {
             melt_quote_watch,
             proof_state_watch: proof_state_watch.clone(),
             lightning_node_info: crate::state::test_node_info(),
+            trusted_proxies: std::sync::Arc::new(features::forwarded::TrustedProxies::none()),
         };
 
         let mut subscriptions = super::ActiveSubscriptions::new();
@@ -3569,6 +3966,7 @@ mod tests {
             melt_quote_watch,
             proof_state_watch,
             lightning_node_info: crate::state::test_node_info(),
+            trusted_proxies: std::sync::Arc::new(features::forwarded::TrustedProxies::none()),
         };
 
         let amount = database::types::PositiveBigint::try_from(16_i64).unwrap();
@@ -3716,6 +4114,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn serve_socket_waits_idle_max_while_subscribed_and_less_once_unsubscribed() {
+        let test_database = database::testing::test_database().await;
+        let wait = database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
+        let database = database::testing::pool(
+            test_database.url(),
+            std::num::NonZeroU16::new(4).unwrap(),
+            wait,
+        )
+        .unwrap();
+        let (state, _watches) = live_app_state(database, std::num::NonZeroUsize::MIN);
+        let tasks = stop::Tasks::new();
+        let (draining, _drain) = stop::Draining::within(&tasks);
+        let (in_tx, in_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel();
+        let socket = FakeSocket {
+            incoming: in_rx,
+            outgoing: out_tx,
+            stall_send: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            send_started: None,
+        };
+        let timeouts = super::SocketTimeouts::new(
+            super::WRITE_TIMEOUT,
+            super::CLOSE_WRITE_TIMEOUT,
+            super::PING_INTERVAL,
+            features::watch::IDLE_MAX,
+            std::time::Duration::from_millis(500),
+        );
+        let wait_max = std::time::Duration::from_secs(10);
+        let request = |method: &str, params: serde_json::Value| {
+            let request = serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": method,
+                "params": params,
+                "id": 1,
+            });
+            Ok(axum::extract::ws::Message::Text(request.to_string().into()))
+        };
+
+        let point = cashu::hash_to_curve(b"ws-idle-point").unwrap().to_hex();
+        let subscribe = serde_json::json!({
+            "kind": "proof_state",
+            "subId": "idle-sub",
+            "filters": [point],
+        });
+        in_tx.send(request("subscribe", subscribe)).unwrap();
+        let serve =
+            tokio::spawn(super::serve_socket_with_timeouts(socket, state, draining, timeouts));
+        let mut texts = Vec::new();
+        while texts.len() < 2 {
+            let frame = tokio::time::timeout(wait_max, out_rx.recv()).await.unwrap().unwrap();
+            match frame {
+                axum::extract::ws::Message::Text(text) => texts.push(parse_reply(text.as_str())),
+                axum::extract::ws::Message::Ping(_) => {},
+                other => panic!("unexpected frame while subscribing: {other:?}"),
+            }
+        }
+        assert_eq!(texts[0]["result"]["status"], "OK");
+        assert_eq!(texts[1]["params"]["payload"]["state"], "UNSPENT");
+
+        let quiet = timeouts.unsubscribed_idle_max * 3;
+        assert!(tokio::time::timeout(quiet, out_rx.recv()).await.is_err());
+
+        let unsubscribed = tokio::time::Instant::now();
+        in_tx.send(request("unsubscribe", serde_json::json!({ "subId": "idle-sub" }))).unwrap();
+        let reply = tokio::time::timeout(wait_max, out_rx.recv()).await.unwrap().unwrap();
+        let axum::extract::ws::Message::Text(text) = reply else {
+            panic!("expected an unsubscribe reply, got {reply:?}");
+        };
+        assert_eq!(parse_reply(text.as_str())["result"]["status"], "OK");
+
+        let closed = tokio::time::timeout(wait_max, out_rx.recv()).await.unwrap().unwrap();
+        let axum::extract::ws::Message::Close(Some(close)) = closed else {
+            panic!("expected an idle close, got {closed:?}");
+        };
+        assert_eq!(close.reason.as_str(), "connection idle timeout");
+        assert!(unsubscribed.elapsed() >= timeouts.unsubscribed_idle_max);
+        tokio::time::timeout(wait_max, serve).await.unwrap().unwrap();
+        drop(in_tx);
+    }
+
+    #[tokio::test]
     async fn only_proof_state_filters_are_parsed_off_the_runtime_thread() {
         static OFFLOADED_THREAD: std::sync::OnceLock<std::thread::ThreadId> =
             std::sync::OnceLock::new();
@@ -3785,9 +4264,10 @@ mod tests {
         )
         .await;
         assert_eq!(
-            parse_reply(&offloaded_reply.frames[0])["error"]["code"],
+            parse_reply(&offloaded_reply.replies[0])["error"]["code"],
             super::JSONRPC_INVALID_PARAMS
         );
+        assert_eq!(offloaded_reply.idle_refresh, super::IdleRefresh::Keep);
         assert_ne!(OFFLOADED_THREAD.get().unwrap(), &worker_thread);
 
         let inline_reply = super::subscribe::<Probe<false>>(
@@ -3800,9 +4280,10 @@ mod tests {
         )
         .await;
         assert_eq!(
-            parse_reply(&inline_reply.frames[0])["error"]["code"],
+            parse_reply(&inline_reply.replies[0])["error"]["code"],
             super::JSONRPC_INVALID_PARAMS
         );
+        assert_eq!(inline_reply.idle_refresh, super::IdleRefresh::Keep);
         assert_eq!(INLINE_THREAD.get().unwrap(), &worker_thread);
 
         assert!(subscriptions.entries.is_empty());

@@ -163,6 +163,10 @@ impl CashuRefusal {
         Self::Operational(OperationalRefusal(OperationalKind::ServiceUnavailable { detail }))
     }
 
+    pub(crate) fn too_many_requests(detail: &'static str) -> Self {
+        Self::operational(axum::http::StatusCode::TOO_MANY_REQUESTS, detail)
+    }
+
     pub(crate) fn unprocessable(detail: &'static str) -> Self {
         Self::operational(axum::http::StatusCode::UNPROCESSABLE_ENTITY, detail)
     }
