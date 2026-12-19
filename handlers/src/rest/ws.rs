@@ -1,6 +1,7 @@
-pub(crate) const CONNECTIONS_MAX: usize = 128;
+pub(crate) const CONNECTIONS_MAX: std::num::NonZeroUsize =
+    std::num::NonZeroUsize::new(128).unwrap();
 
-const CONNECTIONS_PER_IP_MAX: usize = 8;
+const CONNECTIONS_PER_IP_MAX: std::num::NonZeroUsize = std::num::NonZeroUsize::new(8).unwrap();
 
 const SUBSCRIPTIONS_PER_CONNECTION_MAX: usize = 32;
 
@@ -30,10 +31,6 @@ const SUBSCRIPTION_CHURN_BURST_MAX: u32 = 64;
 
 const SUBSCRIPTION_CHURN_REFILL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
-const _: () = assert!(CONNECTIONS_MAX > 0);
-const _: () = assert!(CONNECTIONS_MAX <= tokio::sync::Semaphore::MAX_PERMITS);
-const _: () = assert!(CONNECTIONS_PER_IP_MAX > 0);
-const _: () = assert!(CONNECTIONS_PER_IP_MAX <= CONNECTIONS_MAX);
 const _: () = assert!(SUBSCRIPTIONS_PER_CONNECTION_MAX > 0);
 const _: () = assert!(WATCHERS_PER_CONNECTION_MAX > 0);
 const _: () = assert!(!PING_INTERVAL.is_zero());
@@ -75,10 +72,7 @@ impl WsLimits {
         Self { connections_max, connections_per_ip_max }
     }
 
-    pub const DEFAULT: Self = Self::new(
-        std::num::NonZeroUsize::new(CONNECTIONS_MAX).unwrap(),
-        std::num::NonZeroUsize::new(CONNECTIONS_PER_IP_MAX).unwrap(),
-    );
+    pub const DEFAULT: Self = Self::new(CONNECTIONS_MAX, CONNECTIONS_PER_IP_MAX);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,17 +99,15 @@ impl WsLimiter {
 
     fn try_acquire(&self, client: std::net::IpAddr) -> Result<WsPermit, WsLimitRefusal> {
         let client = client.to_canonical();
-        let Ok(global_permit) = std::sync::Arc::clone(&self.global).try_acquire_owned() else {
-            return Err(WsLimitRefusal::GlobalFull);
-        };
         let mut counts = self.per_ip.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let count = counts.get(&client).copied().unwrap_or(0);
         assert!(count <= self.per_ip_max.get());
-        if count >= self.per_ip_max.get() {
-            drop(counts);
-            drop(global_permit);
+        if count == self.per_ip_max.get() {
             return Err(WsLimitRefusal::PerIpFull);
         }
+        let Ok(global_permit) = std::sync::Arc::clone(&self.global).try_acquire_owned() else {
+            return Err(WsLimitRefusal::GlobalFull);
+        };
         counts.insert(client, count + 1);
         drop(counts);
         Ok(WsPermit {
@@ -3459,6 +3451,7 @@ mod tests {
         let p3 = limiter.try_acquire(ip_b).unwrap();
         assert_eq!(limiter.try_acquire(ip_c).err(), Some(super::WsLimitRefusal::GlobalFull));
         assert_eq!(limiter.try_acquire(ip_b).err(), Some(super::WsLimitRefusal::GlobalFull));
+        assert_eq!(limiter.try_acquire(ip_a).err(), Some(super::WsLimitRefusal::PerIpFull));
 
         {
             let counts = limiter.per_ip.lock().unwrap();
@@ -3672,6 +3665,87 @@ mod tests {
         assert_eq!(close_frame.reason.as_str(), "connection idle timeout");
         assert_eq!(started.elapsed(), super::UNSUBSCRIBED_IDLE_MAX);
         tokio::time::timeout(std::time::Duration::from_secs(5), serve).await.unwrap().unwrap();
+        drop(in_tx);
+    }
+
+    #[tokio::test]
+    async fn serve_socket_waits_idle_max_while_subscribed_and_less_once_unsubscribed() {
+        let test_database = database::testing::test_database().await;
+        let wait = database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
+        let database = database::testing::pool(
+            test_database.url(),
+            std::num::NonZeroU16::new(4).unwrap(),
+            wait,
+        )
+        .unwrap();
+        let (state, _watches) = live_app_state(database, std::num::NonZeroUsize::MIN);
+        let tasks = stop::Tasks::new();
+        let (draining, _drain) = stop::Draining::within(&tasks);
+        let (in_tx, in_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel();
+        let socket = FakeSocket {
+            incoming: in_rx,
+            outgoing: out_tx,
+            stall_send: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            send_started: None,
+        };
+        let timeouts = super::SocketTimeouts::new(
+            super::WRITE_TIMEOUT,
+            super::CLOSE_WRITE_TIMEOUT,
+            super::PING_INTERVAL,
+            features::watch::IDLE_MAX,
+            std::time::Duration::from_millis(500),
+        );
+        let wait_max = std::time::Duration::from_secs(10);
+        let request = |method: &str, params: serde_json::Value| {
+            let request = serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": method,
+                "params": params,
+                "id": 1,
+            });
+            Ok(axum::extract::ws::Message::Text(request.to_string().into()))
+        };
+
+        let point = cashu::hash_to_curve(b"ws-idle-point").unwrap().to_hex();
+        let subscribe = serde_json::json!({
+            "kind": "proof_state",
+            "subId": "idle-sub",
+            "filters": [point],
+        });
+        in_tx.send(request("subscribe", subscribe)).unwrap();
+        let serve =
+            tokio::spawn(super::serve_socket_with_timeouts(socket, state, draining, timeouts));
+        let mut texts = Vec::new();
+        while texts.len() < 2 {
+            let frame = tokio::time::timeout(wait_max, out_rx.recv()).await.unwrap().unwrap();
+            match frame {
+                axum::extract::ws::Message::Text(text) => texts.push(parse_reply(text.as_str())),
+                axum::extract::ws::Message::Ping(_) => {},
+                other => panic!("unexpected frame while subscribing: {other:?}"),
+            }
+        }
+        assert_eq!(texts[0]["result"]["status"], "OK");
+        assert_eq!(texts[1]["params"]["payload"]["state"], "UNSPENT");
+
+        let quiet = timeouts.unsubscribed_idle_max * 3;
+        assert!(tokio::time::timeout(quiet, out_rx.recv()).await.is_err());
+
+        let unsubscribed = tokio::time::Instant::now();
+        in_tx.send(request("unsubscribe", serde_json::json!({ "subId": "idle-sub" }))).unwrap();
+        let reply = tokio::time::timeout(wait_max, out_rx.recv()).await.unwrap().unwrap();
+        let axum::extract::ws::Message::Text(text) = reply else {
+            panic!("expected an unsubscribe reply, got {reply:?}");
+        };
+        assert_eq!(parse_reply(text.as_str())["result"]["status"], "OK");
+
+        let closed = tokio::time::timeout(wait_max, out_rx.recv()).await.unwrap().unwrap();
+        let axum::extract::ws::Message::Close(Some(close)) = closed else {
+            panic!("expected an idle close, got {closed:?}");
+        };
+        assert_eq!(close.reason.as_str(), "connection idle timeout");
+        assert!(unsubscribed.elapsed() >= timeouts.unsubscribed_idle_max);
+        tokio::time::timeout(wait_max, serve).await.unwrap().unwrap();
         drop(in_tx);
     }
 

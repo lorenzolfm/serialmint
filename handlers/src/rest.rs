@@ -10,7 +10,7 @@ mod mint;
 mod swap;
 mod ws;
 
-pub const WS_CONNECTIONS_MAX: usize = ws::CONNECTIONS_MAX;
+pub const WS_CONNECTIONS_MAX: std::num::NonZeroUsize = ws::CONNECTIONS_MAX;
 
 pub use crate::rest::ws::WsLimits;
 
@@ -102,7 +102,7 @@ pub mod budgeted {
 }
 
 #[derive(Clone, Copy)]
-pub struct PeerAddress(pub std::net::IpAddr);
+struct PeerAddress(std::net::IpAddr);
 
 #[derive(Clone)]
 pub struct Connection<C> {

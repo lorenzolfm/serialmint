@@ -138,35 +138,7 @@ async fn a_connection_waits_on_its_client_and_not_on_the_service() {
 #[tokio::test]
 async fn a_websocket_connection_stays_alive_past_client_wait_max_and_releases_permit() {
     const CLIENT_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
-    let wait = database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
-    let database = database::testing::pool(
-        "postgres://serialmint@127.0.0.1:1/serialmint",
-        std::num::NonZeroU16::MIN,
-        wait,
-    )
-    .unwrap();
-    let state = handlers::state::AppState {
-        database,
-        cipher: std::sync::Arc::new(seal::testing::cipher()),
-        indexes: std::sync::Arc::new(blind_index::testing::indexes()),
-        mint_keys: std::sync::Arc::new(
-            features::keysets::MintKeys::new(cashu::testing::seed()).unwrap(),
-        ),
-        mint_version: env!("CARGO_PKG_VERSION"),
-        operator_info: std::sync::Arc::default(),
-        unix_seconds_now: || 0,
-        mint_quote_watch: features::watch::Hub::stopped(),
-        melt_quote_watch: features::watch::Hub::stopped(),
-        proof_state_watch: features::watch::Hub::stopped(),
-        lightning_node_info: features::melt::LightningNodeInfo {
-            network: features::melt::LightningNetwork::Regtest,
-            identity_pubkey: features::melt::NodePubkey::from_hex(
-                "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
-            )
-            .unwrap(),
-        },
-        trusted_proxies: std::sync::Arc::new(features::forwarded::TrustedProxies::none()),
-    };
+    let state = ws_test_state(features::forwarded::TrustedProxies::none());
     let tasks = stop::Tasks::new();
     let (draining, _drain) = stop::Draining::within(&tasks);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -268,7 +240,7 @@ fn ws_request(
 
 #[tokio::test]
 async fn ws_global_cap_rejects_excess_with_503_while_probes_and_info_succeed() {
-    let state = ws_test_state(features::forwarded::TrustedProxies::none());
+    let state = ws_test_state("127.0.0.1/32".parse().unwrap());
     let tasks = stop::Tasks::new();
     let (draining, _drain) = stop::Draining::within(&tasks);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -289,7 +261,7 @@ async fn ws_global_cap_rejects_excess_with_503_while_probes_and_info_succeed() {
     let (mut second, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
 
     let Err(tokio_tungstenite::tungstenite::Error::Http(response)) =
-        tokio_tungstenite::connect_async(&url).await
+        tokio_tungstenite::connect_async(ws_request(&url, Some("198.51.100.1"))).await
     else {
         panic!("expected HTTP 503 when global WebSocket cap is exhausted");
     };
@@ -318,10 +290,21 @@ async fn ws_global_cap_rejects_excess_with_503_while_probes_and_info_succeed() {
     first.close(None).await.unwrap();
     drop(first);
 
-    let (mut third, _) = tokio::time::timeout(WAIT_MAX, tokio_tungstenite::connect_async(&url))
-        .await
-        .unwrap()
-        .unwrap();
+    let mut third = tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let request = ws_request(&url, Some("198.51.100.1"));
+            match tokio_tungstenite::connect_async(request).await {
+                Ok((socket, _)) => break socket,
+                Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+                    assert_eq!(response.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                },
+                Err(error) => panic!("unexpected WebSocket connect failure: {error}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
     third.close(None).await.unwrap();
     second.close(None).await.unwrap();
 }

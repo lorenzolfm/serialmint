@@ -22,7 +22,7 @@ const PUBLIC_STREAMS_PER_CONNECTION_MAX: std::num::NonZeroU32 =
 const _: () = assert!(CLIENT_CONNECTIONS_PER_IP_MAX.get() < CLIENT_CONNECTIONS_MAX);
 const _: () = assert!(CLIENT_WAIT_MAX.as_nanos() < crate::shutdown::WAIT_MIN.as_nanos());
 
-const _: () = assert!(handlers::rest::WS_CONNECTIONS_MAX <= CLIENT_CONNECTIONS_MAX / 2);
+const _: () = assert!(handlers::rest::WS_CONNECTIONS_MAX.get() <= CLIENT_CONNECTIONS_MAX / 2);
 
 #[derive(Clone, Copy)]
 struct GrpcLimits {
