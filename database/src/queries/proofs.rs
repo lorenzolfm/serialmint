@@ -202,6 +202,49 @@ impl StoredProof {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredProofState {
+    hashed_secret: cashu::Point,
+    state: ProofState,
+}
+
+impl StoredProofState {
+    #[must_use]
+    pub const fn hashed_secret(&self) -> cashu::Point {
+        self.hashed_secret
+    }
+
+    #[must_use]
+    pub const fn state(&self) -> &ProofState {
+        &self.state
+    }
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::proofs, check_for_backend(diesel::pg::Pg))]
+struct StateRow {
+    hashed_secret: crate::queries::cashu_types::StoredPoint,
+    witness: Option<ProofWitness>,
+    spent_at: Option<time::OffsetDateTime>,
+}
+
+impl StateRow {
+    fn into_stored(self) -> StoredProofState {
+        let Self { hashed_secret, witness, spent_at } = self;
+        let hashed_secret = hashed_secret.0;
+        assert_eq!(
+            hashed_secret.to_compressed_bytes()[0],
+            0x02,
+            "SQL enforces proofs_hashed_secret_even_y"
+        );
+        let state = match spent_at {
+            Some(at) => ProofState::Spent { at, witness },
+            None => ProofState::Pending,
+        };
+        StoredProofState { hashed_secret, state }
+    }
+}
+
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::proofs, check_for_backend(diesel::pg::Pg))]
 struct Row {
@@ -262,6 +305,40 @@ pub struct NewSpentProof {
     pub amount: crate::queries::Denomination,
     pub signature: cashu::Point,
     pub witness: Option<ProofWitness>,
+}
+
+type ProofsByHashedSecrets = diesel::dsl::Filter<
+    crate::schema::proofs::table,
+    diesel::dsl::EqAny<
+        crate::schema::proofs::hashed_secret,
+        Vec<crate::queries::cashu_types::StoredPoint>,
+    >,
+>;
+
+fn states_by_hashed_secrets_query(
+    stored: Vec<crate::queries::cashu_types::StoredPoint>,
+) -> diesel::dsl::Select<ProofsByHashedSecrets, diesel::dsl::AsSelect<StateRow, diesel::pg::Pg>> {
+    crate::schema::proofs::table
+        .filter(crate::schema::proofs::hashed_secret.eq_any(stored))
+        .select(StateRow::as_select())
+}
+
+pub async fn find_states_by_hashed_secrets(
+    connection: &mut crate::ReadConnection<'_>,
+    hashed_secrets: &crate::queries::BoundedBatch<cashu::Point, BATCH_MAX_USIZE>,
+) -> Result<Vec<StoredProofState>, crate::Error> {
+    if hashed_secrets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let stored: Vec<crate::queries::cashu_types::StoredPoint> =
+        hashed_secrets.iter().copied().map(crate::queries::cashu_types::StoredPoint).collect();
+    let rows: Vec<StateRow> =
+        states_by_hashed_secrets_query(stored).load_at_most(connection, BATCH_MAX.get()).await?;
+    assert!(
+        rows.len() <= hashed_secrets.len(),
+        "proofs primary key guarantees at most one row per queried hashed_secret"
+    );
+    Ok(rows.into_iter().map(StateRow::into_stored).collect())
 }
 
 pub async fn find_by_hashed_secrets(
@@ -484,4 +561,31 @@ pub async fn bump_state_versions(
         )))
         .execute_exact(connection, expected)
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn find_states_by_hashed_secrets_projects_only_state_columns() {
+        let point = cashu::hash_to_curve(b"projection-regression-secret").unwrap();
+        let query =
+            super::states_by_hashed_secrets_query(vec![crate::queries::cashu_types::StoredPoint(
+                point,
+            )]);
+        let sql = diesel::debug_query::<diesel::pg::Pg, _>(&query).to_string();
+        assert!(sql.contains("\"proofs\".\"hashed_secret\""), "{sql}");
+        assert!(sql.contains("\"proofs\".\"witness\""), "{sql}");
+        assert!(sql.contains("\"proofs\".\"spent_at\""), "{sql}");
+        for excluded in [
+            "\"signature\"",
+            "\"secret\"",
+            "\"keyset_id\"",
+            "\"amount\"",
+            "\"seen_at\"",
+            "\"melt_quote_id\"",
+            "\"request_digest\"",
+        ] {
+            assert!(!sql.contains(excluded), "unexpected column {excluded} in SQL: {sql}");
+        }
+    }
 }
