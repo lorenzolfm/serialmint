@@ -228,9 +228,10 @@ const ADMIN_WHOAMI_HELP: &str = remote_help!(
 Show the signed-in admin's public ID and any required password change
 
 Usage:
-  serialmint admin whoami [GLOBAL OPTIONS]
+  serialmint admin whoami [--json] [GLOBAL OPTIONS]
 
 Options:
+  --json                    Emit a structured JSON response
   -h, --help                Print help
 "
 );
@@ -274,10 +275,11 @@ const ADMIN_PERMISSIONS_LIST_HELP: &str = remote_help!(
 List permissions for an admin user
 
 Usage:
-  serialmint admin permissions list <public_id> [--after <id>] [GLOBAL OPTIONS]
+  serialmint admin permissions list <public_id> [--after <id>] [--json] [GLOBAL OPTIONS]
 
 Options:
   --after <id>              Pagination cursor from a previous response
+  --json                    Emit a structured JSON response
   -h, --help                Print help
 "
 );
@@ -318,14 +320,15 @@ const ADMIN_CRONS_HELP: &str = remote_help!(
 List, enable, or disable scheduled crons
 
 Usage:
-  serialmint admin crons <list|enable <key>|disable <key>> [GLOBAL OPTIONS]
+  serialmint admin crons <list [--json]|enable <key>|disable <key>> [GLOBAL OPTIONS]
 
 Subcommands:
-  list           List scheduled crons and their enabled state
+  list [--json]  List scheduled crons and their enabled state
   enable <key>   Enable a scheduled cron by key
   disable <key>  Disable a scheduled cron by key
 
 Options:
+  --json                    Emit a structured JSON response (list only)
   -h, --help                Print help
 "
 );
@@ -351,9 +354,10 @@ const ADMIN_KEYSETS_LIST_HELP: &str = remote_help!(
 List all Cashu mint keysets
 
 Usage:
-  serialmint admin keysets list [GLOBAL OPTIONS]
+  serialmint admin keysets list [--json] [GLOBAL OPTIONS]
 
 Options:
+  --json                    Emit a structured JSON response
   -h, --help                Print help
 "
 );
@@ -380,7 +384,7 @@ List admin audit logs with decoded request summaries or the body size in bytes
 Usage:
   serialmint admin logs list [--before <id> | --after <id>] [--order <asc|desc>] \\
     [--page-size <n>] [--method <name>] [--admin <public_id>] [--code <status>] \\
-    [--since <ts>] [--until <ts>] [--mutations-only] [GLOBAL OPTIONS]
+    [--since <ts>] [--until <ts>] [--mutations-only] [--json] [GLOBAL OPTIONS]
 
 Subcommands:
   list  List admin audit log entries
@@ -408,6 +412,7 @@ Options:
   --since <ts>              Lower bound UTC timestamp or Unix seconds
   --until <ts>              Upper bound UTC timestamp or Unix seconds
   --mutations-only          Only include state-mutating RPCs
+  --json                    Emit a structured JSON response
   -h, --help                Print help
 "
 );
@@ -434,12 +439,14 @@ const ADMIN_MELTS_LIST_PENDING_HELP: &str = remote_help!(
 List pending Lightning melts
 
 Usage:
-  serialmint admin melts list-pending [OPTIONS] [GLOBAL OPTIONS]
+  serialmint admin melts list-pending [--after <seconds>:<nanos>:<id>] [--json] [GLOBAL OPTIONS]
 
 Options:
-  --after-seconds <n>       Unix seconds of pending_at (requires --after-id)
-  --after-nanos <n>         Cursor timestamp nanoseconds (0..=999999999)
-  --after-id <id>           Cursor melt ID (requires --after-seconds)
+  --after <sec>:<ns>:<id>   Pagination cursor from a previous next_after token
+  --after-seconds <n>       Legacy cursor Unix seconds (requires --after-id)
+  --after-nanos <n>         Legacy cursor nanoseconds (0..=999999999)
+  --after-id <id>           Legacy cursor melt ID (requires --after-seconds)
+  --json                    Emit a structured JSON response
   -h, --help                Print help
 "
 );
@@ -506,11 +513,12 @@ const ADMIN_MESSAGES_LIST_DEAD_HELP: &str = remote_help!(
 List dead outbox messages
 
 Usage:
-  serialmint admin messages list-dead [--address <addr>] [--after <id>] [GLOBAL OPTIONS]
+  serialmint admin messages list-dead [--address <addr>] [--after <id>] [--json] [GLOBAL OPTIONS]
 
 Options:
   --address <addr>          Filter by outbox queue address
   --after <id>              Positive message ID cursor from a previous response
+  --json                    Emit a structured JSON response
   -h, --help                Print help
 "
 );
@@ -532,13 +540,14 @@ const ADMIN_LIST_HELP: &str = remote_help!(
 List admin public ids, email addresses, creation times and deactivation status
 
 Usage:
-  serialmint admin list [--after <id>] [--active-only] [GLOBAL OPTIONS]
+  serialmint admin list [--after <id>] [--active-only] [--json] [GLOBAL OPTIONS]
 
 Requires a signed-in session with a changed password and the ListAdmins permission.
 
 Options:
   --after <id>              Continue from the previous page's next_after value
   --active-only             Exclude deactivated admins
+  --json                    Emit a structured JSON response
   -h, --help                Print help
 "
 );
@@ -548,11 +557,14 @@ const ADMIN_SOLVENCY_HELP: &str = remote_help!(
 Show liabilities, reserves and ledger anomalies
 
 Usage:
-  serialmint admin solvency [GLOBAL OPTIONS]
+  serialmint admin solvency [--json] [GLOBAL OPTIONS]
 
 Requires a signed-in session with a changed password and the GetSolvency permission.
+Exits 0 only when solvent with zero ledger anomalies; exits 1 when insolvent, unknown,
+or when ledger anomalies are present.
 
 Options:
+  --json                      Emit a structured JSON response
   -h, --help                  Print help
 "
 );
@@ -1766,9 +1778,35 @@ mod tests {
                 .contains("--expected-active-keyset-id")
         );
         let logs_help = crate::commands::help_text(crate::commands::HelpTopic::AdminLogs);
-        for token in ["--before", "--order", "--method", "--mutations-only"] {
+        for token in ["--before", "--order", "--method", "--mutations-only", "--json"] {
             assert!(logs_help.contains(token), "missing {token} in:\n{logs_help}");
         }
+        for topic in [
+            crate::commands::HelpTopic::AdminWhoAmI,
+            crate::commands::HelpTopic::AdminList,
+            crate::commands::HelpTopic::AdminPermissionsList,
+            crate::commands::HelpTopic::AdminCrons,
+            crate::commands::HelpTopic::AdminKeysetsList,
+            crate::commands::HelpTopic::AdminLogs,
+            crate::commands::HelpTopic::AdminLogsList,
+            crate::commands::HelpTopic::AdminMeltsListPending,
+            crate::commands::HelpTopic::AdminMessagesListDead,
+            crate::commands::HelpTopic::AdminSolvency,
+        ] {
+            let text = crate::commands::help_text(topic);
+            assert!(text.contains("--json"), "{topic:?} missing --json in:\n{text}");
+        }
+        let melts_help =
+            crate::commands::help_text(crate::commands::HelpTopic::AdminMeltsListPending);
+        assert!(
+            melts_help.contains("--after <seconds>:<nanos>:<id>"),
+            "missing single-token --after in:\n{melts_help}"
+        );
+        let solvency_help = crate::commands::help_text(crate::commands::HelpTopic::AdminSolvency);
+        assert!(
+            solvency_help.contains("Exits 0 only when solvent with zero ledger anomalies"),
+            "missing exit code note in:\n{solvency_help}"
+        );
     }
 
     #[test]
