@@ -16,6 +16,18 @@
   const NUT_ITEMS_MAX = 64;
   const CHAPTER_COUNT = 5;
   const VAULT_COUNT = 4;
+  const COMPACT_LAYOUT_QUERY = "(max-width: 980px)";
+  const VAULT_SCROLL_LOCK_MS = 1200;
+  const VAULT_SCROLL_LOCK_REDUCED_MS = 250;
+  const MANUAL_SCROLL_KEYS = Object.freeze([
+    "ArrowUp",
+    "ArrowDown",
+    "PageUp",
+    "PageDown",
+    "Home",
+    "End",
+    " ",
+  ]);
   const NUT_FILTERS = Object.freeze({
     ALL: "all",
     INFO: "info",
@@ -1377,7 +1389,7 @@
     return { render, syncSize };
   }
 
-  function initScrollChoreography(reducedMotionQuery, heroMedallion) {
+  function initScrollChoreography(reducedMotionQuery, compactLayoutQuery, heroMedallion) {
     const meterFill = document.getElementById("scroll-meter-fill");
     const hero = document.getElementById("hero");
     const heroStage = document.getElementById("hero-stage");
@@ -1405,16 +1417,35 @@
     let activeChapter = null;
     let currentProgress = 0;
     let targetProgress = 0;
-    let manualReducedChapter = 0;
+    let manualChapter = 0;
     let rafPending = false;
 
+    function isTapDrivenLifecycle() {
+      return reducedMotionQuery.matches || compactLayoutQuery.matches;
+    }
+
     function syncCardAccessibility() {
-      const stacked = !reducedMotionQuery.matches;
+      const interactive = reducedMotionQuery.matches;
       for (let i = 0; i < CHAPTER_COUNT; i += 1) {
-        if (stacked && i !== activeChapter) {
-          cards[i].setAttribute("aria-hidden", "true");
+        const card = cards[i];
+        const active = i === activeChapter;
+        if (interactive) {
+          card.removeAttribute("aria-hidden");
+          card.setAttribute("tabindex", "0");
+          card.setAttribute("role", "button");
+          card.setAttribute("aria-pressed", active ? "true" : "false");
         } else {
-          cards[i].removeAttribute("aria-hidden");
+          if (active) {
+            card.removeAttribute("aria-hidden");
+          } else {
+            card.setAttribute("aria-hidden", "true");
+          }
+          card.removeAttribute("tabindex");
+          card.removeAttribute("role");
+          card.removeAttribute("aria-pressed");
+          if (document.activeElement === card && card instanceof HTMLElement) {
+            card.blur();
+          }
         }
       }
     }
@@ -1492,7 +1523,7 @@
         }
       }
 
-      if (track instanceof HTMLElement && !reducedMotionQuery.matches) {
+      if (track instanceof HTMLElement && !isTapDrivenLifecycle()) {
         const rect = track.getBoundingClientRect();
         const scrollable = Math.max(1, rect.height - window.innerHeight);
         targetProgress = clamp(-rect.top / scrollable, 0, 1);
@@ -1503,8 +1534,11 @@
       rafPending = false;
       computeScrollTargets();
 
-      if (reducedMotionQuery.matches) {
-        renderChamber(CHAPTER_META[manualReducedChapter].anchorProgress);
+      if (isTapDrivenLifecycle()) {
+        const anchor = CHAPTER_META[manualChapter].anchorProgress;
+        currentProgress = anchor;
+        targetProgress = anchor;
+        renderChamber(anchor);
         return;
       }
 
@@ -1530,9 +1564,12 @@
 
     function jumpToChapter(index) {
       const clamped = clamp(index, 0, CHAPTER_COUNT - 1);
-      if (reducedMotionQuery.matches) {
-        manualReducedChapter = clamped;
-        renderChamber(CHAPTER_META[clamped].anchorProgress);
+      if (isTapDrivenLifecycle()) {
+        manualChapter = clamped;
+        const anchor = CHAPTER_META[clamped].anchorProgress;
+        currentProgress = anchor;
+        targetProgress = anchor;
+        renderChamber(anchor);
         return;
       }
       if (!(track instanceof HTMLElement)) {
@@ -1554,6 +1591,15 @@
           jumpToChapter(i);
         }
       });
+      cards[i].addEventListener("keydown", (event) => {
+        if (!reducedMotionQuery.matches) {
+          return;
+        }
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          jumpToChapter(i);
+        }
+      });
     }
 
     window.addEventListener("scroll", scheduleUpdate, { passive: true });
@@ -1562,24 +1608,33 @@
       scheduleUpdate();
     }, { passive: true });
 
+    function handleLifecycleModeChange() {
+      if (isTapDrivenLifecycle() && activeChapter !== null) {
+        manualChapter = activeChapter;
+      }
+      syncCardAccessibility();
+      chamber.syncSize();
+      scheduleUpdate();
+    }
+
     if (typeof reducedMotionQuery.addEventListener === "function") {
-      reducedMotionQuery.addEventListener("change", () => {
-        syncCardAccessibility();
-        scheduleUpdate();
-      });
+      reducedMotionQuery.addEventListener("change", handleLifecycleModeChange);
+    }
+    if (typeof compactLayoutQuery.addEventListener === "function") {
+      compactLayoutQuery.addEventListener("change", handleLifecycleModeChange);
     }
 
     computeScrollTargets();
-    currentProgress = reducedMotionQuery.matches
-      ? CHAPTER_META[manualReducedChapter].anchorProgress
+    currentProgress = isTapDrivenLifecycle()
+      ? CHAPTER_META[manualChapter].anchorProgress
       : targetProgress;
     renderChamber(currentProgress);
 
     return {
       redraw: () => {
         renderChamber(
-          reducedMotionQuery.matches
-            ? CHAPTER_META[manualReducedChapter].anchorProgress
+          isTapDrivenLifecycle()
+            ? CHAPTER_META[manualChapter].anchorProgress
             : currentProgress,
         );
       },
@@ -2730,12 +2785,13 @@
     return { redraw: drawLabCanvas };
   }
 
-  function initVaultCutaway(reducedMotionQuery) {
+  function initVaultCutaway(reducedMotionQuery, compactLayoutQuery) {
     const canvas = document.getElementById("vault-canvas");
     const codeEl = document.getElementById("vault-layer-code");
     const badgeEl = document.getElementById("vault-layer-badge");
     const pills = document.querySelectorAll(".vault-pill");
     const strata = document.querySelectorAll(".stratum");
+    const strataList = document.getElementById("strata-list");
 
     if (!(canvas instanceof HTMLCanvasElement) || pills.length !== VAULT_COUNT) {
       return { redraw: () => {} };
@@ -2748,6 +2804,9 @@
     let active = 0;
     let displayIndex = 0;
     let animRaf = 0;
+    let scrollLocked = false;
+    let scrollLockTimer = 0;
+    let strataObserver = null;
 
     function drawIsoSlab(cx, cy, w, d, h, isActive, pal, meta, idx) {
       ctx.save();
@@ -2918,15 +2977,75 @@
       }
     }
 
+    function observeStrata() {
+      if (strataObserver === null) {
+        return;
+      }
+      strataObserver.disconnect();
+      for (let i = 0; i < strata.length; i += 1) {
+        strataObserver.observe(strata[i]);
+      }
+    }
+
+    function clearScrollLock() {
+      scrollLocked = false;
+      if (scrollLockTimer !== 0) {
+        window.clearTimeout(scrollLockTimer);
+        scrollLockTimer = 0;
+      }
+      window.removeEventListener("scrollend", releaseScrollLock);
+    }
+
+    function releaseScrollLock() {
+      clearScrollLock();
+      observeStrata();
+    }
+
+    function lockScrollDuringJump() {
+      clearScrollLock();
+      scrollLocked = true;
+      window.addEventListener("scrollend", releaseScrollLock, { once: true });
+      const lockMs = reducedMotionQuery.matches
+        ? VAULT_SCROLL_LOCK_REDUCED_MS
+        : VAULT_SCROLL_LOCK_MS;
+      scrollLockTimer = window.setTimeout(releaseScrollLock, lockMs);
+    }
+
+    window.addEventListener("wheel", () => {
+      if (scrollLocked) {
+        releaseScrollLock();
+      }
+    }, { passive: true });
+    window.addEventListener("touchstart", () => {
+      if (scrollLocked) {
+        releaseScrollLock();
+      }
+    }, { passive: true });
+    window.addEventListener("keydown", (event) => {
+      if (!scrollLocked || !MANUAL_SCROLL_KEYS.includes(event.key)) {
+        return;
+      }
+      if (
+        event.key === " "
+        && event.target instanceof Element
+        && event.target.closest("button, a, input, textarea, select")
+      ) {
+        return;
+      }
+      releaseScrollLock();
+    }, { passive: true });
+
     for (let i = 0; i < VAULT_COUNT; i += 1) {
       pills[i].addEventListener("click", () => {
         setActive(i);
-        if (strata[i]) {
-          strata[i].scrollIntoView({
-            behavior: reducedMotionQuery.matches ? "auto" : "smooth",
-            block: "center",
-          });
+        if (compactLayoutQuery.matches || !strata[i]) {
+          return;
         }
+        lockScrollDuringJump();
+        strata[i].scrollIntoView({
+          behavior: reducedMotionQuery.matches ? "auto" : "smooth",
+          block: "center",
+        });
       });
       if (strata[i]) {
         strata[i].addEventListener("click", () => {
@@ -2935,24 +3054,41 @@
       }
     }
 
+    if (strataList !== null) {
+      strataList.classList.add("is-switchable");
+    }
+
     if (typeof IntersectionObserver === "function") {
-      const obs = new IntersectionObserver(
+      strataObserver = new IntersectionObserver(
         (entries) => {
+          if (compactLayoutQuery.matches || scrollLocked) {
+            return;
+          }
+          let next = active;
           for (let i = 0; i < entries.length; i += 1) {
             if (entries[i].isIntersecting) {
               const rawStep = entries[i].target.getAttribute("data-vault-step");
               const step = Number(rawStep);
+              if (step === active) {
+                return;
+              }
               if (Number.isInteger(step) && step >= 0 && step < VAULT_COUNT) {
-                setActive(step);
+                next = step;
               }
             }
           }
+          setActive(next);
         },
         { rootMargin: "-35% 0px -45% 0px", threshold: 0 },
       );
-      for (let i = 0; i < strata.length; i += 1) {
-        obs.observe(strata[i]);
-      }
+      observeStrata();
+    }
+
+    if (typeof compactLayoutQuery.addEventListener === "function") {
+      compactLayoutQuery.addEventListener("change", () => {
+        releaseScrollLock();
+        draw();
+      });
     }
 
     draw();
@@ -3206,11 +3342,18 @@
     const reducedMotionQuery = typeof window.matchMedia === "function"
       ? window.matchMedia("(prefers-reduced-motion: reduce)")
       : Object.freeze({ matches: false });
+    const compactLayoutQuery = typeof window.matchMedia === "function"
+      ? window.matchMedia(COMPACT_LAYOUT_QUERY)
+      : Object.freeze({ matches: false });
 
     const heroMedallion = initHeroMedallion(reducedMotionQuery);
-    const choreography = initScrollChoreography(reducedMotionQuery, heroMedallion);
+    const choreography = initScrollChoreography(
+      reducedMotionQuery,
+      compactLayoutQuery,
+      heroMedallion,
+    );
     const lab = initBlindfoldLab();
-    const vault = initVaultCutaway(reducedMotionQuery);
+    const vault = initVaultCutaway(reducedMotionQuery, compactLayoutQuery);
 
     function redrawAllCanvases() {
       heroMedallion.redraw();
