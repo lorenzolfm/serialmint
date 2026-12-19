@@ -302,8 +302,8 @@ reporting or supplied an inconsistent result.
 Startup logs a warning listing disabled scheduled crons. Disabling a cron prevents future
 claims and lets a run already in progress finish.
 
-**Metrics and alerts.** The shared cron runner exports OpenTelemetry metrics on the standard
-10s interval and bridges `ERROR` logs to OTLP logs:
+**Metrics and alerts.** The shared cron runner records these OpenTelemetry metrics. See
+[Metrics](#metrics) for their Prometheus names:
 
 | Metric | Type | Unit | Attributes |
 | --- | --- | --- | --- |
@@ -313,7 +313,8 @@ claims and lets a run already in progress finish.
 
 Bounded attribute values:
 
-- `cron.key`: one of the seven static keys in the table above.
+- `cron.key`: one of the seven static keys in the table above. An abandoned run keeps the key it
+  was claimed under, which can be that of a cron that a later release removed.
 - `cron.outcome`: `success`, `failure`, `interrupted`, or `abandoned` (`serialmint.cron.runs`);
   `success`, `failure`, or `interrupted` (`serialmint.cron.run.duration`).
 - `cron.stage`: `claim`, `finish`, `finish_closed`, or `drop_panic`.
@@ -323,6 +324,9 @@ panics log at `ERROR` level with `cron.key`. Single-attempt claim errors increme
 `serialmint.cron.errors` with `cron.stage="claim"` and log at `WARN` to avoid noisy pages on
 transient retries.
 
+`serialmint.cron.runs` counts a run as its job ends, before that end is written. If the write
+fails, another claim or `prune-cron-runs` later counts the same run as `abandoned` too.
+
 Recommended alert signals:
 
 - Sustained `serialmint.cron.runs` increments with `cron.outcome="failure"` or
@@ -331,7 +335,8 @@ Recommended alert signals:
 - Any `serialmint.cron.errors` increment with `cron.stage` in `finish`, `finish_closed`, or
   `drop_panic`, or repeated `cron.stage="claim"` increments across multiple intervals.
 - `ERROR` log records from `serialmint::cron` containing `cron.key` and failure details.
-- `serialmint.cron.run.duration` approaching a job's configured timeout.
+- `serialmint.cron.run.duration` approaching a job's configured timeout. Each timeout in the table
+  above is a bucket bound.
 
 **Upgrades.** Upgrade the CLI first. Older CLIs always display unconfigured crons as disabled.
 The new CLI reports the default of the server it contacts. During a rolling upgrade, a job
@@ -487,6 +492,9 @@ histogram also has `_bucket`, `_sum` and `_count` series.
 | `serialmint_lightning_call_duration_seconds` | `lightning_operation`, `error_type` | LND calls. |
 | `serialmint_settlement_listening` | | 1 while subscribed to LND's settled invoices, else 0. |
 | `serialmint_quotes` | `quote_kind`, `quote_state` | Quotes that have yet to finish. |
+| `serialmint_cron_runs_total` | `cron_key`, `cron_outcome` | Cron runs that ended. |
+| `serialmint_cron_run_duration_seconds` | `cron_key`, `cron_outcome` | Claimed cron runs. |
+| `serialmint_cron_errors_total` | `cron_key`, `cron_stage` | Cron runner coordination errors. |
 | `serialmint_outbox` | `message_state`, `message_address` | Messages that the outbox holds. |
 | `serialmint_mint_settled_without_quote_total` | | Settled invoices that match no quote. |
 | `admin_logs_unanswered_total` | | Admin requests whose log holds no code. |
