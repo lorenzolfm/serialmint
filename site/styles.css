@@ -2055,6 +2055,12 @@ pre code {
     gap: 0.2rem;
   }
 
+  .audit-b,
+  .audit-c {
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+
   .nut-grid,
   .deploy-prereq,
   .workbench-grid,
