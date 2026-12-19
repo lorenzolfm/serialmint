@@ -141,7 +141,7 @@ async fn proofs_and_blind_signatures_round_trip_and_reject_duplicate_primary_key
     let signature_query =
         database::queries::BoundedBatch::try_from_vec(vec![blinded_message]).unwrap();
 
-    let (found_proofs, found_signatures, audited_proofs, state_versions) = database
+    let (found_proofs, found_signatures, state_versions) = database
         .read(async |connection| {
             let found_proofs =
                 database::queries::proofs::find_by_hashed_secrets(connection, &proof_query).await?;
@@ -150,16 +150,10 @@ async fn proofs_and_blind_signatures_round_trip_and_reject_duplicate_primary_key
                 &signature_query,
             )
             .await?;
-            let audited_proofs = database::queries::proofs::list_for_audit(
-                connection,
-                None,
-                database::queries::proofs::BATCH_MAX,
-            )
-            .await?;
             let state_versions =
                 database::queries::proofs::find_state_versions(connection, &[hashed_secret])
                     .await?;
-            Ok((found_proofs, found_signatures, audited_proofs, state_versions))
+            Ok((found_proofs, found_signatures, state_versions))
         })
         .await
         .unwrap();
@@ -177,11 +171,6 @@ async fn proofs_and_blind_signatures_round_trip_and_reject_duplicate_primary_key
     assert_eq!(found_proofs[0].melt_quote_id(), None);
     assert_eq!(found_proofs[0].request_digest(), Some(request_digest));
     assert_eq!(state_versions, vec![(hashed_secret, 2)]);
-
-    assert_eq!(audited_proofs.rows().len(), 1);
-    assert_eq!(audited_proofs.rows()[0].hashed_secret, hashed_secret);
-    assert_eq!(audited_proofs.rows()[0].secret.as_str(), "secret-alpha");
-    assert_eq!(audited_proofs.rows()[0].signature, signature);
 
     assert_eq!(found_signatures.len(), 1);
     assert_eq!(found_signatures[0].blinded_message(), blinded_message);
@@ -225,7 +214,6 @@ async fn proofs_and_blind_signatures_round_trip_and_reject_duplicate_primary_key
         tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
     tokio::spawn(connection);
 
-    let unspent_hashed = cashu::hash_to_curve(b"unspent-secret-alpha").unwrap();
     let pending_hashed = cashu::hash_to_curve(b"pending-secret-alpha").unwrap();
     let melt_quote_id: i64 = client
         .query_one(
@@ -258,27 +246,6 @@ async fn proofs_and_blind_signatures_round_trip_and_reject_duplicate_primary_key
         )
         .await
         .unwrap();
-    let unspent_batch =
-        database::queries::NonEmptyBatch::try_from_vec(vec![unspent_hashed]).unwrap();
-    let pending_batch =
-        database::queries::NonEmptyBatch::try_from_vec(vec![pending_hashed]).unwrap();
-    let mixed_batch =
-        database::queries::NonEmptyBatch::try_from_vec(vec![pending_hashed, hashed_secret])
-            .unwrap();
-    let (unspent_any, pending_any, mixed_any) = database
-        .read(async |connection| {
-            let unspent_any =
-                database::queries::proofs::any_spent(connection, &unspent_batch).await?;
-            let pending_any =
-                database::queries::proofs::any_spent(connection, &pending_batch).await?;
-            let mixed_any = database::queries::proofs::any_spent(connection, &mixed_batch).await?;
-            Ok((unspent_any, pending_any, mixed_any))
-        })
-        .await
-        .unwrap();
-    assert!(!unspent_any);
-    assert!(!pending_any);
-    assert!(mixed_any);
 
     let pending_query =
         database::queries::BoundedBatch::try_from_vec(vec![pending_hashed]).unwrap();
@@ -431,28 +398,9 @@ async fn proofs_and_blind_signatures_round_trip_and_reject_duplicate_primary_key
         ),
         "{corrupted_point_read:?}"
     );
-
-    let audit_corrupted = database
-        .read(async |connection| {
-            database::queries::proofs::list_for_audit(
-                connection,
-                None,
-                database::queries::proofs::BATCH_MAX,
-            )
-            .await
-        })
-        .await
-        .unwrap_err();
     assert!(
-        matches!(
-            audit_corrupted,
-            database::Error::Query(diesel::result::Error::DeserializationError(_))
-        ),
-        "{audit_corrupted:?}"
-    );
-    assert!(
-        format!("{audit_corrupted:?}").contains("a cashu_point that is invalid"),
-        "{audit_corrupted:?}"
+        format!("{corrupted_point_read:?}").contains("a cashu_point that is invalid"),
+        "{corrupted_point_read:?}"
     );
 
     let valid_blinded = cashu::hash_to_curve(b"off-curve-blinded-signature").unwrap();
