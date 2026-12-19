@@ -286,6 +286,7 @@ async fn serve(
                 "scheduled background crons are disabled"
             );
         }
+        let trusted_proxies = std::sync::Arc::new(trusted_proxies);
         let admin = handlers::grpc::admin::AdminState {
             database: databases.admin.pool(),
             cipher: std::sync::Arc::clone(&cipher),
@@ -293,7 +294,7 @@ async fn serve(
             mint_keys: std::sync::Arc::clone(&mint_keys),
             hasher: std::sync::Arc::new(password::Hasher::new(admin_hasher_slots)),
             error_floor: admin_error_floor,
-            trusted_proxies: std::sync::Arc::new(trusted_proxies),
+            trusted_proxies: std::sync::Arc::clone(&trusted_proxies),
             relying_party: std::sync::Arc::new(relying_party),
             schedule: std::sync::Arc::clone(&schedule),
             outbox_addresses: serialmint::messages::ADDRESSES,
@@ -311,6 +312,7 @@ async fn serve(
             melt_quote_watch,
             proof_state_watch,
             lightning_node_info,
+            trusted_proxies,
         };
         let bind_all = async {
             let grpc = bind("gRPC", "GRPC_SOCKET", grpc_socket).await?;

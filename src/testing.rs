@@ -147,6 +147,7 @@ impl Served {
             std::sync::Arc::new(serialmint::cron::Schedule::new(serialmint::crons::CRONS)?);
         let reserves = std::sync::Arc::clone(&lightning);
         let reserves: std::sync::Arc<dyn features::solvency::ReserveBalance> = reserves;
+        let trusted_proxies = std::sync::Arc::new(trusted_proxies);
         let admin = handlers::grpc::admin::AdminState {
             database: pool.clone(),
             cipher: std::sync::Arc::clone(&cipher),
@@ -154,7 +155,7 @@ impl Served {
             mint_keys: std::sync::Arc::clone(&mint_keys),
             hasher: std::sync::Arc::new(password::Hasher::new(std::num::NonZeroU8::MIN)),
             error_floor,
-            trusted_proxies: std::sync::Arc::new(trusted_proxies),
+            trusted_proxies: std::sync::Arc::clone(&trusted_proxies),
             relying_party: std::sync::Arc::new(crate::testing::relying_party()),
             schedule,
             outbox_addresses: serialmint::messages::ADDRESSES,
@@ -172,6 +173,7 @@ impl Served {
             melt_quote_watch,
             proof_state_watch,
             lightning_node_info: lightning.node_info_snapshot(),
+            trusted_proxies,
         };
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
