@@ -1,0 +1,159 @@
+# Liability Reconciliation Runbook
+
+Use this procedure when `check-solvency` fails, `serialmint.solvency.solvent` reports `0`,
+`serialmint.solvency.deficit_satoshis` or `serialmint.solvency.ledger_anomalies` is nonzero, or
+`serialmint.solvency.reserve_check_errors` increases.
+
+Never edit `blind_signatures`, `proofs`, `keyset_balance_deltas`, `mint_quotes`, `melt_quotes`,
+or `outbox` rows directly. Do not run automated reserve rebalancing or automated proof unlocking.
+Treat every real shortfall or ledger anomaly as an incident until reconciled.
+
+## Before you start
+
+- Use matching CLI and server versions on every pod. Check the destination before signing in.
+  Use [HTTPS](../../README.md#grpc-operator-subcommands), trusted loopback, or an encrypted tunnel.
+- Sign in with `serialmint admin sign-in <email>`. Use the same endpoint and session file
+  throughout. Complete any required password change first.
+- Check permissions under `/serialmint.admin.v1.AdminService/`. Reconciliation needs `GetSolvency`
+  and `ListCrons`. Checking in-flight melts needs `ListPendingMelts` and `ListDeadMessages`.
+  Audit verification needs `ListAdminLogs`.
+- Ensure the LND macaroon grants `offchain:read` and either `onchain:read` or
+  `uri:/lnrpc.Lightning/WalletBalance`. Without wallet access, on-chain reserves are unavailable
+  and solvency status is reported as `unknown`.
+- Confirm you are querying the mint's own LND node and network.
+
+## 1. Capture the current solvency snapshot and cron status
+
+Run both commands and save the timestamped output to your incident record:
+
+```sh
+serialmint admin crons list
+serialmint admin solvency
+```
+
+In `serialmint admin crons list`, inspect the `check-solvency` line:
+
+- `last_run=failure` with `error=mint is insolvent: deficit_satoshis=..., ledger_anomalies=...`
+  confirms the scheduled check recorded an insolvency failure.
+- `last_run=failure` with an LND RPC or permission error indicates a degraded reserve lookup
+  rather than a confirmed shortfall.
+
+In `serialmint admin solvency`, inspect each section:
+
+- `status`: `solvent`, `insolvent` (with `reserves`, `liabilities`, and `deficit`), or `unknown`.
+- `reserves`: `channel_local` plus `onchain_confirmed` equals `total`.
+- `excluded from reserves`: `channel_pending_open`, `channel_unsettled`, and
+  `onchain_unconfirmed`. These are informational and excluded from `reserves.total`.
+- `liabilities`: `outstanding_ecash` plus `paid_unminted_quotes` equals `total`.
+- `pending melts backed by outstanding ecash`: `pending_melt_amount` and
+  `pending_melt_fee_reserve`. Pending melts lock proofs that remain in `outstanding_ecash`, so
+  these lines are informational and are not added to `liabilities.total` a second time.
+- `keysets`: per-keyset `issued`, `spent`, and `outstanding` satoshis.
+- `ledger_anomalies`: lists any keyset where `spent > issued` with `excess_spent`.
+
+## 2. Triage transient Postgres-versus-LND sampling discrepancies
+
+PostgreSQL and LND are sampled in separate calls. A small, short-lived deficit can appear while
+funds are in motion between states:
+
+- **In-flight melts**: LND deducts `channel_local` as soon as an HTLC is sent, while PostgreSQL
+  keeps the melt proofs in `outstanding_ecash` until settlement. Check `pending_melt_amount`,
+  `pending_melt_fee_reserve`, and `channel_unsettled`, then inspect pending melts:
+
+  ```sh
+  serialmint admin melts list-pending
+  ```
+
+- **Pending channel openings and unconfirmed on-chain funds**: Funds locked in opening channels
+  (`channel_pending_open`) or unconfirmed UTXOs (`onchain_unconfirmed`) are excluded from
+  `reserves.total` until confirmed. Compare `deficit` against these excluded balances and verify
+  on LND:
+
+  ```sh
+  lncli channelbalance
+  lncli walletbalance
+  lncli pendingchannels
+  ```
+
+- **Mint invoice settlement lag**: A recently settled Lightning invoice increases LND reserves
+  before `settle-mint-invoices` credits `paid_unminted_quotes` (this causes a temporary surplus,
+  not a deficit, unless combined with an outgoing melt).
+
+Wait one to two `check-solvency` intervals (5 to 10 minutes) or until pending melts and
+confirmations settle, then rerun `serialmint admin solvency`.
+
+- If `status` returns to `solvent` (`deficit=0 sat` and `ledger_anomalies: none`), document the
+  transient cause (pending melt IDs, channel txids, or unconfirmed txids) and close triage.
+- If a pending melt remains stuck after LND settlement or failure, follow the
+  [stuck-melts runbook](stuck-melts.md).
+- If the deficit persists with no matching pending melts, pending channels, or unconfirmed funds,
+  treat it as a real shortfall and escalate immediately (see section 5).
+
+## 3. Handle degraded LND states (`ChannelOnly` and `Unavailable`)
+
+When LND reserve collection fails, `check-solvency` increments
+`serialmint.solvency.reserve_check_errors` with `reason=wallet_unavailable` or
+`reason=unavailable`, avoids overwriting evaluation gauges with stale data, and marks the cron
+run `failure`.
+
+| Condition | `admin solvency` output | Metric `reason` |
+| --- | --- | --- |
+| `ChannelOnly` | `reserves: unavailable`, `channel_balance_satoshis` set | `wallet_unavailable` |
+| `Unavailable` | `reserves: unavailable`, `channel_balance: unavailable` | `unavailable` |
+
+- `ChannelOnly` (`wallet_unavailable`): `WalletBalance` failed or the macaroon lacks
+  `onchain:read` / `uri:/lnrpc.Lightning/WalletBalance`.
+- `Unavailable` (`unavailable`): LND is unreachable, TLS/cert validation failed, or
+  `ChannelBalance` RPC failed.
+
+Diagnose the LND failure without modifying ledger state:
+
+1. Run `serialmint doctor` with the server's configuration to check LND reachability, TLS
+   certificate validity, node identity binding, and macaroon permissions.
+2. For `wallet_unavailable` (`ChannelOnly`), verify the macaroon includes
+   `uri:/lnrpc.Lightning/WalletBalance` or `onchain:read`, and check LND logs for wallet lock or
+   chain-sync errors.
+3. For `unavailable`, verify network connectivity to `LND_ENDPOINT`, LND process health, and
+   `LND_TLS_CERT` expiration.
+4. Once `serialmint doctor` passes, rerun `serialmint admin solvency` and confirm `status` is no
+   longer `unknown` and `check-solvency` returns `last_run=success` on its next run.
+
+## 4. Investigate spent-exceeds-issued ledger anomalies
+
+`features::solvency` marks the mint `insolvent` whenever `ledger_anomalies > 0`, even if
+`reserves.total >= liabilities.total` (`deficit=0 sat`). A ledger anomaly means a keyset's
+recorded `spent` satoshis exceed its recorded `issued` satoshis (`excess_spent > 0`).
+
+1. Capture the full `serialmint admin solvency` output, including every `anomaly keyset=...` line.
+2. Inspect server logs for `mint ledger anomaly detected: spent proofs exceed issued signatures`
+   and `mint solvency check failed`, noting the affected `keyset_id`, `issued_satoshis`,
+   `spent_satoshis`, and `excess_spent_satoshis`.
+3. Check for recent keyset rotations, restores, or unscheduled database operations (see the
+   [disaster recovery runbook](disaster-recovery.md) if a backup restore occurred).
+4. Check `serialmint.mint.settled_without_quote` and `serialmint admin messages list-dead` for
+   related settlement anomalies.
+5. Escalate to engineering and security leads with the preserved logs and snapshots. Do not
+   delete proofs, fabricate blind signatures, or alter `keyset_balance_deltas` to clear the alert.
+
+## 5. Escalate persistent shortfalls
+
+If a deficit remains unexplained after sections 2 and 3:
+
+1. Preserve the full `serialmint admin solvency`, `serialmint admin crons list`,
+   `serialmint admin melts list-pending`, and `lncli` outputs.
+2. Check LND routing fees, force-closed channels (`lncli pendingchannels`), and on-chain sweep
+   transactions for unexpected fee drains.
+3. Compare `serialmint.total_reserves_satoshis`, `serialmint.total_liabilities_satoshis`, and
+   `serialmint.solvency.deficit_satoshis` over time to identify when the deficit started.
+4. Escalate with the timeline before taking any funding or operational mitigation.
+
+## 6. Verify audit logs
+
+Confirm that your reconciliation queries were recorded in the encrypted admin audit log:
+
+```sh
+serialmint admin logs list --method GetSolvency --method ListCrons --page-size 50
+```
+
+Match the session and timestamps of your commands and verify `code=OK`. Use `--before <next_before>`
+to page through older entries if needed.

@@ -256,6 +256,10 @@ a server that predates the expanded report.
   (`0..=100000`) after first boot.
 - [Stuck-Melt Recovery](docs/runbooks/stuck-melts.md) covers step-by-step triage, dead outbox
   revival, LND payment verification, and step-up reconciliation.
+- [Liability Reconciliation](docs/runbooks/liability-reconciliation.md) covers `admin solvency`
+  triage, transient Postgres-versus-LND discrepancies, degraded LND states, and ledger anomalies.
+- [Disaster Recovery](docs/runbooks/disaster-recovery.md) covers secret custody, coordinated
+  PostgreSQL and LND backup/restore, LND node migration, and admin lockout recovery.
 
 ### Background Crons
 
@@ -414,6 +418,47 @@ All operator info variables are optional. When set, they must be non-empty.
 
 Per-signal header variables (`OTEL_EXPORTER_OTLP_{TRACES,LOGS,METRICS}_HEADERS`) are rejected;
 use `OTEL_EXPORTER_OTLP_HEADERS` instead.
+
+#### OpenTelemetry Metrics
+
+All application metrics are emitted under the `serialmint` meter:
+
+| Metric | Type | Unit | Attributes |
+| --- | --- | --- | --- |
+| `serialmint.outstanding_satoshis` | Gauge | `sat` | `keyset.id`, `keyset.unit` |
+| `serialmint.total_liabilities_satoshis` | Gauge | `sat` | *(none)* |
+| `serialmint.channel_balance_satoshis` | Gauge | `sat` | *(none)* |
+| `serialmint.total_reserves_satoshis` | Gauge | `sat` | *(none)* |
+| `serialmint.solvency.deficit_satoshis` | Gauge | `sat` | *(none)* |
+| `serialmint.solvency.ledger_anomalies` | Gauge | `{keyset}` | *(none)* |
+| `serialmint.solvency.solvent` | Gauge | `{state}` | *(none)* |
+| `serialmint.solvency.reserve_check_errors` | Counter | `{error}` | `reason` |
+| `serialmint.outbox` | Gauge | `{message}` | `message.state`, `message.address` |
+| `serialmint.mint.settled_without_quote` | Counter | `{invoice}` | *(none)* |
+| `admin.logs.unanswered` | Counter | `{request}` | *(none)* |
+
+Attribute values and alerting guidance:
+
+- `serialmint.outstanding_satoshis`, `serialmint.total_liabilities_satoshis`,
+  `serialmint.channel_balance_satoshis`, and `serialmint.total_reserves_satoshis`: track ecash
+  liabilities and LND reserves. On `wallet_unavailable`, only `channel_balance_satoshis` updates
+  and evaluation gauges are not rewritten.
+- `serialmint.solvency.deficit_satoshis`: shortfall of reserves below total liabilities. Alert if
+  `> 0` for 2+ cron intervals (10+ minutes) to filter transient in-flight melt discrepancies.
+- `serialmint.solvency.ledger_anomalies`: keysets where spent proofs exceed issued signatures.
+  Page immediately if `> 0`, even when deficit is `0`.
+- `serialmint.solvency.solvent`: `1` when solvent, `0` when insolvent (deficit `> 0` or anomalies
+  `> 0`). Alert when `== 0`.
+- `serialmint.solvency.reserve_check_errors`: `reason` is `unavailable` or `wallet_unavailable`.
+  Alert on any sustained increase (rate `> 0`).
+- `serialmint.outbox`: emitted by the leader pod only; `message.state` is `waiting`, `unhandled`,
+  `dead`, or `expired`. Alert when `dead > 0` or `unhandled > 0`.
+- `serialmint.mint.settled_without_quote`: alert on any increment (settled LND invoice matched no
+  mint quote).
+- `admin.logs.unanswered`: alert on any increment (admin handler dropped before recording status).
+
+For solvency alert triage, see the
+[liability reconciliation runbook](docs/runbooks/liability-reconciliation.md).
 
 ## Operations & Disaster Recovery
 
