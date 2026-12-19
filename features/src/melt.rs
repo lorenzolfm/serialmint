@@ -109,10 +109,6 @@ impl crate::watch::Watch for MeltQuoteWatch {
 
     type Value = MeltQuoteSnapshot;
 
-    fn key(text: &str) -> Option<Self::Key> {
-        database::queries::mint_quotes::QuoteDigest::from_hex(text).ok()
-    }
-
     fn format_key(key: &Self::Key) -> String {
         key.to_hex()
     }
