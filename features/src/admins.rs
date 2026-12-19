@@ -390,11 +390,16 @@ pub enum ListOutcome {
     Forbidden,
 }
 
-enum ReadListOutcome {
-    Listed(database::Page<database::queries::admin_users::Listed>),
-    NoSession,
-    MustChangePassword,
-    Forbidden,
+impl From<crate::admin_permissions::PermissionRefused> for ListOutcome {
+    fn from(refused: crate::admin_permissions::PermissionRefused) -> Self {
+        match refused {
+            crate::admin_permissions::PermissionRefused::NoSession => Self::NoSession,
+            crate::admin_permissions::PermissionRefused::MustChangePassword => {
+                Self::MustChangePassword
+            },
+            crate::admin_permissions::PermissionRefused::Forbidden => Self::Forbidden,
+        }
+    }
 }
 
 pub async fn list(
@@ -407,30 +412,20 @@ pub async fn list(
     let digest = token.digest();
     let read = database
         .write(async move |connection| {
-            let Some(admin) = crate::admin_sessions::authenticated(connection, &digest).await?
-            else {
-                return Ok(ReadListOutcome::NoSession);
-            };
             let permission = crate::admin_permissions::Permission::LIST_ADMINS;
-            match crate::admin_permissions::checked(connection, &admin, permission).await? {
-                crate::admin_permissions::Checked::Permitted => {},
-                crate::admin_permissions::Checked::Forbidden => {
-                    return Ok(ReadListOutcome::Forbidden);
-                },
-                crate::admin_permissions::Checked::MustChangePassword => {
-                    return Ok(ReadListOutcome::MustChangePassword);
-                },
+            if let std::ops::ControlFlow::Break(refused) =
+                crate::admin_permissions::permitted(connection, &digest, permission).await?
+            {
+                return Ok(std::ops::ControlFlow::Break(refused));
             }
             let page = database::queries::admin_users::list(connection, after, active_only).await?;
-            Ok(ReadListOutcome::Listed(page))
+            Ok(std::ops::ControlFlow::Continue(page))
         })
         .await
         .map_err(ListError::Database)?;
     let page = match read {
-        ReadListOutcome::Listed(page) => page,
-        ReadListOutcome::NoSession => return Ok(ListOutcome::NoSession),
-        ReadListOutcome::MustChangePassword => return Ok(ListOutcome::MustChangePassword),
-        ReadListOutcome::Forbidden => return Ok(ListOutcome::Forbidden),
+        std::ops::ControlFlow::Continue(page) => page,
+        std::ops::ControlFlow::Break(refused) => return Ok(refused.into()),
     };
     let next_after = page.more_after().map(|row| row.id);
     let admins = page.try_map(|row| {

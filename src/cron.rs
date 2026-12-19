@@ -94,6 +94,15 @@ impl Cron {
     pub(crate) const fn transactions(&self) -> database::Budget {
         self.transactions
     }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn run_caught(
+        &self,
+        context: Context,
+        stop: stop::Stop,
+    ) -> database::queries::cron_runs::Ended {
+        database::within(self.transactions, caught((self.job)(context, stop))).await
+    }
 }
 
 static PRUNE: Cron = Cron::new(

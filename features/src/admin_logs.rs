@@ -432,10 +432,10 @@ mod tests {
         setup.pass(database::queries::admin_sessions::IDLE_MAX);
 
         let timed_out = open(&setup, Some(&signed_in.token), b"").await;
-        let found = setup.authenticated(&signed_in.token).await;
+        let found = setup.identified(&signed_in.token).await;
         let ended = open(&setup, Some(&signed_in.token), b"").await;
 
-        let no_session = matches!(found, crate::admin_sessions::AuthenticateOutcome::NoSession);
+        let no_session = matches!(found, crate::admin_sessions::IdentifyOutcome::NoSession);
         assert!(no_session, "{found:?}");
         drop((timed_out, ended));
         let logs = logs(&setup).await;

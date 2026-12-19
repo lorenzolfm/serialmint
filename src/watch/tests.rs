@@ -41,10 +41,6 @@ impl crate::watch::Watch for Counted {
 
     type Value = i32;
 
-    fn key(text: &str) -> Option<i32> {
-        text.parse().ok()
-    }
-
     fn format_key(key: &i32) -> String {
         key.to_string()
     }

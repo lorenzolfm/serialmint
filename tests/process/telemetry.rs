@@ -23,6 +23,8 @@ const KEYSETS_QUERIES: &str = "database/src/queries/keysets.rs";
 
 const SOLVENCY_QUERIES: &str = "database/src/queries/solvency.rs";
 
+const QUOTES_QUERIES: &str = "database/src/queries/quotes.rs";
+
 const ADMIN_USER_TOTPS_QUERIES: &str = "database/src/queries/admin_user_totps.rs";
 
 const ADMIN_PASSKEY_CHALLENGES_QUERIES: &str = "database/src/queries/admin_passkey_challenges.rs";
@@ -306,7 +308,7 @@ fn operation_series(
     let pending_melts = line_after(
         include_str!("../../database/src/queries/melt_quotes.rs"),
         "pub async fn list_pending_older_than(",
-        ".load_at_most",
+        "let page: crate::Page<Row> = query.load_page",
     );
     let expire_melts = line_after(
         include_str!("../../database/src/queries/melt_quotes.rs"),
@@ -350,6 +352,7 @@ fn operation_series(
                     | KEY_CHECKS_QUERIES
                     | KEYSETS_QUERIES
                     | LIGHTNING_CURSOR_QUERIES
+                    | QUOTES_QUERIES
                     | SOLVENCY_QUERIES,
                 ) => true,
                 Some(CRONS_QUERIES) => {
@@ -449,12 +452,14 @@ async fn each_request_arrives_as_a_span_a_log_record_and_metrics() {
     let (grpc_parent, rest_parent) = ("00f067aa0ba902b7", "b7ad6b7169203331");
     health_check(booted.channel().await, Some(&traceparent(grpc_trace, grpc_parent))).await;
     let traceparent = traceparent(rest_trace, rest_parent);
+    let check_state_body =
+        r#"{"Ys":["0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"]}"#;
     let response = crate::booted::rest(
         booted.rest_address,
-        "GET",
-        "/v1/keysets",
-        &[("traceparent", &traceparent)],
-        "",
+        "POST",
+        "/v1/checkstate",
+        &[("traceparent", &traceparent), ("content-type", "application/json")],
+        check_state_body,
     )
     .await;
     assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
@@ -487,15 +492,15 @@ async fn each_request_arrives_as_a_span_a_log_record_and_metrics() {
     );
     assert_eq!(attribute(&grpc.attributes, "rpc.response.status_code").as_deref(), Some("OK"));
 
-    let http = span_named(&spans, "GET /v1/keysets");
+    let http = span_named(&spans, "POST /v1/checkstate");
     assert_eq!(http.kind(), opentelemetry_proto::tonic::trace::v1::span::SpanKind::Server);
     assert_eq!(
         (crate::collector::hex(&http.trace_id), crate::collector::hex(&http.parent_span_id)),
         (rest_trace.to_owned(), rest_parent.to_owned())
     );
     for (key, value) in [
-        ("http.request.method", "GET"),
-        ("http.route", "/v1/keysets"),
+        ("http.request.method", "POST"),
+        ("http.route", "/v1/checkstate"),
         ("http.response.status_code", "200"),
         ("url.scheme", "http"),
     ] {
@@ -528,9 +533,9 @@ async fn each_request_arrives_as_a_span_a_log_record_and_metrics() {
     let http_points = histogram_points(&metrics, "http.server.request.duration");
     assert!(
         http_points.iter().any(|point| {
-            attribute(point, "http.route").as_deref() == Some("/v1/keysets")
+            attribute(point, "http.route").as_deref() == Some("/v1/checkstate")
                 && attribute(point, "http.response.status_code").as_deref() == Some("200")
-                && attribute(point, "http.request.method").as_deref() == Some("GET")
+                && attribute(point, "http.request.method").as_deref() == Some("POST")
         }),
         "{http_points:?}"
     );
@@ -1175,7 +1180,7 @@ async fn an_idle_server_exports_no_spans_or_logs() {
     booted.terminate().await.well();
 
     let spans = collector.spans();
-    assert_eq!(names(&without_background(&spans)), ["read transaction"]);
+    assert_eq!(names(&without_background(&spans)), ["read transaction"; 2]);
     assert_eq!(traces_of(&spans, KEY_CHECK).len(), 1);
     assert_eq!(traces_of(&spans, KEYSET_BOOT).len(), 1);
     assert_eq!(traces_of(&spans, CRON_SWITCHES).len(), 1);
@@ -1477,13 +1482,13 @@ async fn no_admin_password_token_or_email_is_exported_or_written() {
 }
 
 #[tokio::test]
-async fn each_served_pool_exports_its_own_metrics() {
+async fn each_served_pool_and_the_lightning_client_export_their_metrics() {
     let collector = crate::collector::Collector::start().await;
     let endpoint = collector.endpoint();
     let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str())];
     let test_database = database::testing::test_database().await;
     let booted = crate::booted::Booted::start(
-        "each_served_pool_exports_its_own_metrics",
+        "each_served_pool_and_the_lightning_client_export_their_metrics",
         test_database.url(),
         &environment,
     )
@@ -1507,6 +1512,7 @@ async fn each_served_pool_exports_its_own_metrics() {
     })
     .await
     .unwrap();
+    booted.subscribed().await;
     booted.terminate().await.well();
 
     let metrics = collector.metrics();
@@ -1530,4 +1536,11 @@ async fn each_served_pool_exports_its_own_metrics() {
         .filter_map(|point| attribute(&point.attributes, "db.client.connection.pool.name"))
         .collect();
     assert_eq!(count_pools, expected);
+
+    let lightning =
+        histogram_counts(&metrics, "serialmint.lightning.call.duration", &DURATION_BUCKETS);
+    let subscribed = lightning.iter().any(|(point, _)| {
+        attribute(point, "lightning.operation").as_deref() == Some("subscribe_settled")
+    });
+    assert!(subscribed, "{lightning:?}");
 }

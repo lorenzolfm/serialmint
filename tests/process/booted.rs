@@ -15,7 +15,7 @@ const CONNECTION_WAIT_MAX: database::WaitTimeout =
 pub struct Booted {
     child: tokio::process::Child,
     _test_database: Option<database::testing::TestDatabase>,
-    _lnd: Option<crate::lnd::MockLnd>,
+    lnd: Option<crate::lnd::MockLnd>,
     pub grpc_address: std::net::SocketAddr,
     pub rest_address: std::net::SocketAddr,
     pub admin_address: std::net::SocketAddr,
@@ -89,7 +89,7 @@ impl Booted {
         Self {
             child,
             _test_database: None,
-            _lnd: lnd,
+            lnd,
             grpc_address,
             rest_address,
             admin_address,
@@ -137,6 +137,16 @@ impl Booted {
         });
         let lines = self.lines().join("\n");
         waited.await.unwrap_or_else(|_| panic!("no line with {text:?} in:\n{lines}"))
+    }
+
+    pub async fn subscribed(&self) {
+        let lnd = self.lnd.as_ref().unwrap();
+        let waited = tokio::time::timeout(crate::WAIT_MAX, async {
+            while lnd.subscribe_calls() == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        });
+        waited.await.unwrap();
     }
 
     pub fn lines(&self) -> Vec<String> {

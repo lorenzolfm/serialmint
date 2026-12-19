@@ -39,10 +39,18 @@ process environment  >  .env.override  >  .env
 
 Create a `.env.override` file next to the tracked `.env` (when running without `.env`, such as the
 OCI image or a standalone binary, also set any required network, WebAuthn, and lifecycle variables
-not already provided by the image):
+not already provided by the image).
+
+> **Warning:** If `.env.override` already exists, skip this command and edit the file in place.
+> Overwriting the six custody secrets (`MINT_SEED`, the four `CIPHER_KEY_*` values, and
+> `BLIND_INDEX_KEY`) without a backup makes encrypted records unreadable and existing ecash
+> unredeemable. Startup then fails, because the database pins the cipher and blind-index keys
+> (`key_checks_fixed`) and records the keysets derived from `MINT_SEED`. See the
+> [disaster recovery runbook](docs/runbooks/disaster-recovery.md) for secret custody and backup
+> procedures.
 
 ```sh
-cat > .env.override <<EOF
+(umask 077 && set -C && cat > .env.override <<EOF
 DATABASE_URL=postgres://serialmint:change-me@127.0.0.1:5432/serialmint
 CIPHER_KEY_SENSITIVE=$(openssl rand -base64 32)
 CIPHER_KEY_REGULAR=$(openssl rand -base64 32)
@@ -54,6 +62,7 @@ LND_ENDPOINT=https://127.0.0.1:10009
 LND_TLS_CERT=$(base64 < /path/to/lnd/tls.cert | tr -d '\n')
 LND_MACAROON=$(xxd -p -c 0 /path/to/lnd/mint.macaroon)
 EOF
+)
 ```
 
 Start the mint:
@@ -256,6 +265,11 @@ a server that predates the expanded report.
   (`0..=100000`) after first boot.
 - [Stuck-Melt Recovery](docs/runbooks/stuck-melts.md) covers step-by-step triage, dead outbox
   revival, LND payment verification, and step-up reconciliation.
+- [Liability Reconciliation](docs/runbooks/liability-reconciliation.md) covers `admin solvency`
+  triage, transient Postgres-versus-LND discrepancies, degraded LND states, and ledger anomalies.
+- [Disaster Recovery](docs/runbooks/disaster-recovery.md) covers secret custody
+  (`key_checks_fixed`), coordinated PostgreSQL and LND backup/restore ordering, node migration,
+  and admin lockout recovery.
 
 ### Background Crons
 
@@ -445,6 +459,80 @@ All operator info variables are optional. When set, they must be non-empty.
 
 Per-signal header variables (`OTEL_EXPORTER_OTLP_{TRACES,LOGS,METRICS}_HEADERS`) are rejected;
 use `OTEL_EXPORTER_OTLP_HEADERS` instead.
+
+#### Exporting Metrics Alone
+
+A signal with no endpoint isn't exported. Where the platform already collects logs from stdout,
+set these and leave `OTEL_EXPORTER_OTLP_ENDPOINT` empty:
+
+```sh
+OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=http://collector:4318/v1/metrics
+OTEL_LOGS_EXPORTER=none
+OTEL_RESOURCE_ATTRIBUTES=service.namespace=serialmint
+```
+
+The metrics endpoint is used as given, so it carries its `/v1/metrics` path. A collector that
+converts to Prometheus names the job `<service.namespace>/<service.name>`, which makes these
+series `job="serialmint/serialmint"`. Network policies must let the pod reach the collector.
+
+#### Metrics
+
+Each pod pushes its metrics every 10 seconds. The names below are the Prometheus ones. A
+histogram also has `_bucket`, `_sum` and `_count` series.
+
+| Metric | Labels | Meaning |
+| --- | --- | --- |
+| `http_server_request_duration_seconds` | method, route, status | REST requests. |
+| `rpc_server_call_duration_seconds` | method, status | gRPC calls. |
+| `serialmint_lightning_call_duration_seconds` | `lightning_operation`, `error_type` | LND calls. |
+| `serialmint_settlement_listening` | | 1 while subscribed to LND's settled invoices, else 0. |
+| `serialmint_quotes` | `quote_kind`, `quote_state` | Quotes that have yet to finish. |
+| `serialmint_outbox` | `message_state`, `message_address` | Messages that the outbox holds. |
+| `serialmint_mint_settled_without_quote_total` | | Settled invoices that match no quote. |
+| `admin_logs_unanswered_total` | | Admin requests whose log holds no code. |
+| `db_client_operation_duration_seconds` | operation, call site, `error_type` | SQL statements. |
+| `db_client_connection_wait_time_seconds` | pool | Waits for a pooled connection. |
+| `db_client_connection_count` | pool, state | Pooled connections. |
+| `db_transaction_serialization_failures_total` | mode | Attempts that failed to serialize. |
+| `db_transaction_exhausted_total` | mode | Transactions that ran out of attempts. |
+| `serialmint_outstanding_satoshis_sat` | `keyset_id`, `keyset_unit` | Ecash owed, by keyset. |
+| `serialmint_total_liabilities_satoshis_sat` | | All that the mint owes. |
+| `serialmint_channel_balance_satoshis_sat` | | Local Lightning channel balance. |
+| `serialmint_total_reserves_satoshis_sat` | | Channel and confirmed on-chain reserves. |
+| `serialmint_solvency_deficit_satoshis_sat` | | Shortfall of reserves below total liabilities. |
+| `serialmint_solvency_ledger_anomalies` | | Keysets where spent proofs exceed issued. |
+| `serialmint_solvency_solvent` | | 1 when solvent, 0 when insolvent. |
+| `serialmint_solvency_reserve_check_errors_total` | `reason` | Failed LND reserve checks. |
+
+- The solvency and balance series (`serialmint_outstanding_satoshis_sat` through
+  `serialmint_solvency_reserve_check_errors_total`) say how much money the mint holds and owes.
+  Whoever can read the whole job can read them, so decide that before you share it with a third
+  party.
+- Only the leader exports `serialmint_settlement_listening`, `serialmint_quotes` and
+  `serialmint_outbox`. A former leader's last points linger for a few minutes after a deploy, so
+  take the `max` across pods.
+- The solvency gauges come from whichever pod last ran `check-solvency`. Any other pod that ran it
+  before keeps exporting what it saw then, so with several pods their series can disagree.
+- When the LND reserve check fails, `serialmint_solvency_ledger_anomalies` still updates, because
+  it needs only PostgreSQL. So does `serialmint_channel_balance_satoshis_sat` on
+  `wallet_unavailable`. The other solvency gauges keep exporting their last values, so
+  `serialmint_solvency_solvent` can read `1` throughout an LND outage.
+- Solvency alerting: alert on `serialmint_solvency_deficit_satoshis_sat > 0` or
+  `serialmint_solvency_solvent == 0` for 2+ cron intervals (10+ minutes) to filter transient
+  in-flight melt discrepancies, page immediately on `serialmint_solvency_ledger_anomalies > 0`
+  even when deficit is `0`, and alert on sustained increases in
+  `serialmint_solvency_reserve_check_errors_total` (`reason` is `unavailable` or
+  `wallet_unavailable`). For triage, see the
+  [liability reconciliation runbook](docs/runbooks/liability-reconciliation.md).
+- `serialmint_quotes` is counted once a minute, for `mint` quotes `unpaid` or `paid` (and not yet
+  fully issued) and `melt` quotes `unpaid` or `pending`. Finished quotes aren't counted. Expired
+  unpaid quotes are, until `expire-quotes` deletes them.
+- A Lightning call that succeeds has no `error_type`. `payment_failed` is a payment that LND gave
+  up on, and `cancelled` is a call that its caller stopped waiting for, on a timeout or a shutdown.
+  A payment still in flight when `pay_invoice` stops waiting has no `error_type` either.
+  `settled_invoices_after` waits for the stream to go idle, so it takes 150 ms or more. LND says
+  nothing on a new stream until it has an invoice to send, so with none `settled_invoices_after`
+  and `subscribe_settled` take 2 s or more.
 
 ## Operations & Disaster Recovery
 
