@@ -941,6 +941,7 @@ async fn doctor_passes_healthy_stack_and_is_read_only_without_leaking_secrets() 
         [
             "environment",
             "cron_and_outbox",
+            "postgres_tls",
             "postgres_capacity",
             "migrations",
             "encryption_keys",
@@ -948,9 +949,10 @@ async fn doctor_passes_healthy_stack_and_is_read_only_without_leaking_secrets() 
             "lnd_probe",
         ]
     );
-    assert_eq!(checks[4]["status"], "warn");
-    assert_eq!(checks[6]["status"], "warn");
-    assert!(checks[6]["detail"].as_str().unwrap().contains("unbound"));
+    assert_eq!(checks[2]["status"], "pass");
+    assert_eq!(checks[5]["status"], "warn");
+    assert_eq!(checks[7]["status"], "warn");
+    assert!(checks[7]["detail"].as_str().unwrap().contains("unbound"));
     for secret in
         [SENSITIVE.1, REGULAR.1, TOTP.1, ADMIN_LOG.1, BLIND_INDEX.1, MINT_SEED.1, LND_MACAROON.1]
     {
@@ -984,7 +986,7 @@ async fn doctor_redacts_invalid_credentials_and_reports_all_skipped_checks() {
     assert_eq!(report["ok"], false);
     assert_eq!(report["status"], "fail");
     let checks = report["checks"].as_array().unwrap();
-    assert_eq!(checks.len(), 7);
+    assert_eq!(checks.len(), 8);
     for (name, _) in environment {
         assert!(checks[0]["detail"].as_str().unwrap().contains(name), "{text}");
     }
