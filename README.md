@@ -481,13 +481,15 @@ histogram also has `_bucket`, `_sum` and `_count` series.
   `serialmint_outbox`. A former leader's last points linger for a few minutes after a deploy, so
   take the `max` across pods.
 - The solvency gauges come from whichever pod last ran `check-solvency`. Any other pod that ran it
-  before keeps exporting what it saw then, so with several pods their series can disagree. On
-  `wallet_unavailable`, only `serialmint_channel_balance_satoshis_sat` updates and evaluation
-  gauges are not rewritten.
-- Solvency alerting: alert on `serialmint_solvency_deficit_satoshis_sat > 0` for 2+ cron
-  intervals (10+ minutes) to filter transient in-flight melt discrepancies, page immediately on
-  `serialmint_solvency_ledger_anomalies > 0` even when deficit is `0`, alert on
-  `serialmint_solvency_solvent == 0`, and alert on sustained increases in
+  before keeps exporting what it saw then, so with several pods their series can disagree.
+- When the LND reserve check fails, `serialmint_solvency_ledger_anomalies` still updates, because
+  it needs only PostgreSQL. So does `serialmint_channel_balance_satoshis_sat` on
+  `wallet_unavailable`. The other solvency gauges keep exporting their last values, so
+  `serialmint_solvency_solvent` can read `1` throughout an LND outage.
+- Solvency alerting: alert on `serialmint_solvency_deficit_satoshis_sat > 0` or
+  `serialmint_solvency_solvent == 0` for 2+ cron intervals (10+ minutes) to filter transient
+  in-flight melt discrepancies, page immediately on `serialmint_solvency_ledger_anomalies > 0`
+  even when deficit is `0`, and alert on sustained increases in
   `serialmint_solvency_reserve_check_errors_total` (`reason` is `unavailable` or
   `wallet_unavailable`). For triage, see the
   [liability reconciliation runbook](docs/runbooks/liability-reconciliation.md).

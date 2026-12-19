@@ -95,11 +95,6 @@ impl Cron {
         self.transactions
     }
 
-    #[cfg(test)]
-    pub(crate) fn run_job(&self, context: Context, stop: stop::Stop) -> JobFuture {
-        (self.job)(context, stop)
-    }
-
     #[cfg(any(test, feature = "testing"))]
     pub async fn run_caught(
         &self,

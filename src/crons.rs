@@ -457,7 +457,7 @@ pub struct SolvencyChecked {
     pub channel_balance_satoshis: u64,
     pub total_reserves_satoshis: u64,
     pub deficit_satoshis: u64,
-    pub ledger_anomalies: usize,
+    pub ledger_anomalies: u64,
     pub solvent: bool,
     pub end: crate::cron::JobEnd,
 }
@@ -562,6 +562,9 @@ async fn check_solvency_once_with_metrics(
     let pool = context.database.pool();
     let report = features::solvency::report(&pool).await?;
 
+    let ledger_anomalies = u64::try_from(report.ledger_anomalies.len())
+        .unwrap_or_else(|_| unreachable!("ledger anomalies count fits in u64"));
+    metrics.ledger_anomalies.record(ledger_anomalies, &[]);
     for anomaly in &report.ledger_anomalies {
         tracing::error!(
             keyset_id = %anomaly.keyset_id.to_hex(),
@@ -573,7 +576,9 @@ async fn check_solvency_once_with_metrics(
         );
     }
 
-    let reserves = context.lightning.reserve_balances().await.inspect_err(|error| {
+    let balances = context.lightning.reserve_balances().await;
+    let evaluated = balances.and_then(|balances| report.evaluate(balances));
+    let evaluation = evaluated.inspect_err(|error| {
         let reason = match error {
             features::solvency::ReserveBalanceError::Unavailable(_) => "unavailable",
             features::solvency::ReserveBalanceError::WalletUnavailable {
@@ -586,10 +591,6 @@ async fn check_solvency_once_with_metrics(
         };
         metrics.reserve_check_errors.add(1, &[opentelemetry::KeyValue::new("reason", reason)]);
     })?;
-    let evaluation = report.evaluate(reserves)?;
-    let ledger_anomalies = report.ledger_anomalies.len();
-    let ledger_anomalies_metric = u64::try_from(ledger_anomalies)
-        .unwrap_or_else(|_| unreachable!("ledger anomalies count fits in u64"));
 
     for keyset in &report.keysets {
         metrics.outstanding.record(
@@ -601,10 +602,9 @@ async fn check_solvency_once_with_metrics(
         );
     }
     metrics.total_liabilities.record(report.total_liabilities_satoshis, &[]);
-    metrics.channel_balance.record(reserves.channel_local_satoshis, &[]);
+    metrics.channel_balance.record(evaluation.reserves.channel_local_satoshis, &[]);
     metrics.total_reserves.record(evaluation.total_reserves_satoshis, &[]);
     metrics.deficit.record(evaluation.deficit_satoshis, &[]);
-    metrics.ledger_anomalies.record(ledger_anomalies_metric, &[]);
     metrics.solvent.record(u64::from(evaluation.solvent), &[]);
 
     if evaluation.solvent {
@@ -633,7 +633,7 @@ async fn check_solvency_once_with_metrics(
     Ok(SolvencyChecked {
         total_outstanding_satoshis: report.total_outstanding_satoshis,
         total_liabilities_satoshis: report.total_liabilities_satoshis,
-        channel_balance_satoshis: reserves.channel_local_satoshis,
+        channel_balance_satoshis: evaluation.reserves.channel_local_satoshis,
         total_reserves_satoshis: evaluation.total_reserves_satoshis,
         deficit_satoshis: evaluation.deficit_satoshis,
         ledger_anomalies,
@@ -2619,13 +2619,10 @@ mod tests {
             Vec::new()
         );
 
-        let cron_ok = database::within(
-            crate::crons::CHECK_SOLVENCY.transactions(),
-            crate::crons::CHECK_SOLVENCY.run_job(context.clone(), stop.clone()),
-        )
-        .await
-        .unwrap();
-        assert_eq!(cron_ok, crate::cron::JobEnd::Finished);
+        assert_eq!(
+            crate::crons::CHECK_SOLVENCY.run_caught(context.clone(), stop.clone()).await,
+            database::queries::cron_runs::Ended::Success
+        );
 
         lightning.set_reserves(Ok(features::solvency::LndBalances {
             channel_local_satoshis: 10,
@@ -2653,15 +2650,14 @@ mod tests {
         );
         assert_eq!(gauge_points(&deficit_collected, "serialmint.solvency.solvent")[0].0, 0);
 
-        let deficit_err = database::within(
-            crate::crons::CHECK_SOLVENCY.transactions(),
-            crate::crons::CHECK_SOLVENCY.run_job(context.clone(), stop.clone()),
-        )
-        .await
-        .unwrap_err();
-        let deficit_msg = deficit_err.to_string();
-        assert!(deficit_msg.contains("deficit_satoshis=6"), "{deficit_msg}");
-        assert!(deficit_msg.contains("ledger_anomalies=0"), "{deficit_msg}");
+        assert_eq!(
+            crate::crons::CHECK_SOLVENCY.run_caught(context.clone(), stop.clone()).await,
+            database::queries::cron_runs::Ended::Failure(
+                database::queries::cron_runs::CronError::cut(
+                    "mint is insolvent: deficit_satoshis=6, ledger_anomalies=0"
+                )
+            )
+        );
 
         let (pg, connection) =
             tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
@@ -2708,15 +2704,32 @@ mod tests {
         );
         assert_eq!(gauge_points(&anomaly_collected, "serialmint.solvency.solvent")[0].0, 0);
 
-        let anomaly_err = database::within(
-            crate::crons::CHECK_SOLVENCY.transactions(),
-            crate::crons::CHECK_SOLVENCY.run_job(context, stop),
+        assert_eq!(
+            crate::crons::CHECK_SOLVENCY.run_caught(context.clone(), stop).await,
+            database::queries::cron_runs::Ended::Failure(
+                database::queries::cron_runs::CronError::cut(
+                    "mint is insolvent: deficit_satoshis=0, ledger_anomalies=1"
+                )
+            )
+        );
+
+        lightning.set_reserves(Err(features::solvency::ReserveBalanceError::Unavailable(
+            "lnd offline".to_owned(),
+        )));
+        let offline_harness = MetricHarness::new();
+        let offline_error = database::within(
+            database::Budget::of(1),
+            crate::crons::check_solvency_once_with_metrics(&context, &offline_harness.metrics),
         )
         .await
         .unwrap_err();
-        let anomaly_msg = anomaly_err.to_string();
-        assert!(anomaly_msg.contains("deficit_satoshis=0"), "{anomaly_msg}");
-        assert!(anomaly_msg.contains("ledger_anomalies=1"), "{anomaly_msg}");
+        assert_eq!(offline_error.to_string(), "lnd offline");
+        let offline_collected = offline_harness.collect();
+        assert_eq!(
+            gauge_points(&offline_collected, "serialmint.solvency.ledger_anomalies")[0].0,
+            1
+        );
+        assert_eq!(gauge_points(&offline_collected, "serialmint.solvency.solvent"), Vec::new());
     }
 
     #[tokio::test]
@@ -2746,11 +2759,14 @@ mod tests {
             "serialmint.channel_balance_satoshis",
             "serialmint.total_reserves_satoshis",
             "serialmint.solvency.deficit_satoshis",
-            "serialmint.solvency.ledger_anomalies",
             "serialmint.solvency.solvent",
         ] {
             assert_eq!(gauge_points(&unavailable_collected, gauge), Vec::new(), "{gauge}");
         }
+        assert_eq!(
+            gauge_points(&unavailable_collected, "serialmint.solvency.ledger_anomalies")[0].0,
+            0
+        );
 
         lightning.set_reserves(Err(features::solvency::ReserveBalanceError::WalletUnavailable {
             channel_local_satoshis: 42,
@@ -2779,10 +2795,29 @@ mod tests {
             "serialmint.total_liabilities_satoshis",
             "serialmint.total_reserves_satoshis",
             "serialmint.solvency.deficit_satoshis",
-            "serialmint.solvency.ledger_anomalies",
             "serialmint.solvency.solvent",
         ] {
             assert_eq!(gauge_points(&wallet_collected, gauge), Vec::new(), "{gauge}");
         }
+
+        lightning.set_reserves(Ok(features::solvency::LndBalances {
+            channel_local_satoshis: u64::MAX,
+            onchain_confirmed_satoshis: 1,
+            ..features::solvency::LndBalances::default()
+        }));
+        let overflow_harness = MetricHarness::new();
+        let overflow_error = database::within(
+            database::Budget::of(1),
+            crate::crons::check_solvency_once_with_metrics(&context, &overflow_harness.metrics),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(overflow_error.to_string(), "LND reserve total exceeds u64");
+        let overflow_collected = overflow_harness.collect();
+        let overflow_errors =
+            counter_points(&overflow_collected, "serialmint.solvency.reserve_check_errors");
+        assert_eq!(overflow_errors.len(), 1);
+        assert_eq!(overflow_errors[0].0, 1);
+        assert_eq!(overflow_errors[0].1.get("reason").map(String::as_str), Some("unavailable"));
     }
 }

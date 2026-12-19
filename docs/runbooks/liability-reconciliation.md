@@ -36,7 +36,8 @@ In `serialmint admin crons list`, inspect the `check-solvency` line:
 - `last_run=failure` with `error=mint is insolvent: deficit_satoshis=..., ledger_anomalies=...`
   confirms the scheduled check recorded an insolvency failure.
 - `last_run=failure` with an LND RPC or permission error indicates a degraded reserve lookup
-  rather than a confirmed shortfall.
+  rather than a confirmed shortfall. It does not rule out a ledger anomaly, so still check
+  `ledger_anomalies` in `serialmint admin solvency`, which is reported without LND.
 
 In `serialmint admin solvency`, inspect each section:
 
@@ -93,8 +94,11 @@ confirmations settle, then rerun `serialmint admin solvency`.
 
 When LND reserve collection fails, `check-solvency` increments
 `serialmint.solvency.reserve_check_errors` with `reason=wallet_unavailable` or
-`reason=unavailable`, avoids overwriting evaluation gauges with stale data, and marks the cron
-run `failure`.
+`reason=unavailable` and marks the cron run `failure`. `serialmint.solvency.ledger_anomalies`
+still updates, because it needs only PostgreSQL. The other gauges, including
+`serialmint.solvency.solvent` and `serialmint.solvency.deficit_satoshis`, keep exporting their
+last values, so do not read them as current until the reserve check recovers. The exception is
+`serialmint.channel_balance_satoshis`, which still updates on `wallet_unavailable`.
 
 | Condition | `admin solvency` output | Metric `reason` |
 | --- | --- | --- |
