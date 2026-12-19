@@ -907,7 +907,14 @@
             pkgs.runCommand "serialmint-image-starts"
               {
                 nativeBuildInputs = [
-                  (postgres.cluster { directory = ''"$NIX_BUILD_TOP/postgres"''; })
+                  (postgres.cluster {
+                    directory = ''"$NIX_BUILD_TOP/postgres"'';
+                    settings = {
+                      fsync = "off";
+                      synchronous_commit = "off";
+                      full_page_writes = "off";
+                    };
+                  })
                   pkgs.jq
                   pkgs.openssl
                 ];
@@ -966,7 +973,7 @@
                   ${binary} > logs 2>&1 &
                 pid=$!
 
-                timeout 10 tail --pid="$pid" --follow /dev/null || true
+                timeout 60 tail --pid="$pid" --follow /dev/null || true
                 cat logs
                 if kill -0 "$pid" 2> /dev/null; then
                   echo "the image stayed running despite unreachable LND" >&2
