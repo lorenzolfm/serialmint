@@ -2237,4 +2237,16 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn pending_melts_cursor_round_trips_and_clears() {
+        let cursor = database::queries::melt_quotes::PendingMeltCursor {
+            pending_at: time::OffsetDateTime::from_unix_timestamp(1_762_730_000).unwrap(),
+            id: database::types::PositiveBigint::try_from(42).unwrap(),
+        };
+        crate::crons::store_pending_melts_cursor(Some(cursor));
+        assert_eq!(crate::crons::load_pending_melts_cursor(), Some(cursor));
+        crate::crons::store_pending_melts_cursor(None);
+        assert_eq!(crate::crons::load_pending_melts_cursor(), None);
+    }
 }
