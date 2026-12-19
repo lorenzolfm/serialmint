@@ -235,14 +235,16 @@ async fn requests_in_flight_at_sigterm_finish_and_the_exit_is_0() {
     tokio::spawn(connection);
     held.batch_execute(
         "BEGIN ISOLATION LEVEL READ COMMITTED;
-         LOCK TABLE keysets, admin_users IN ACCESS EXCLUSIVE MODE",
+         LOCK TABLE proofs, admin_users IN ACCESS EXCLUSIVE MODE",
     )
     .await
     .unwrap();
     let look = look(test_database.url()).await;
 
-    let listed_by_rest = tokio::spawn(async move {
-        crate::booted::rest(rest_address, "GET", "/v1/keysets", &[], "").await
+    let checked_by_rest = tokio::spawn(async move {
+        let body =
+            r#"{"Ys":["0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"]}"#;
+        crate::booted::rest(rest_address, "POST", "/v1/checkstate", &[], body).await
     });
     let request = crate::admin_proto::SignInRequest {
         email: "missing@example.com".to_owned(),
@@ -259,9 +261,9 @@ async fn requests_in_flight_at_sigterm_finish_and_the_exit_is_0() {
     assert_eq!(waiting(&look).await, 2, "both are still in flight at the stop");
     held.batch_execute("ROLLBACK").await.unwrap();
 
-    let listed = listed_by_rest.await.unwrap();
-    assert!(listed.starts_with("HTTP/1.1 200 OK\r\n"), "{listed}");
-    assert!(listed.contains("\"keysets\":[{"), "{listed}");
+    let checked = checked_by_rest.await.unwrap();
+    assert!(checked.starts_with("HTTP/1.1 200 OK\r\n"), "{checked}");
+    assert!(checked.contains("\"state\":\"UNSPENT\""), "{checked}");
     let refused = signed_in_by_grpc.await.unwrap().err().unwrap();
     assert_eq!(refused.code(), tonic::Code::Unauthenticated, "{refused:?}");
     booted.ended(signalled).await.well();

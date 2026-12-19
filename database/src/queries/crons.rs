@@ -126,7 +126,15 @@ pub struct Change {
 }
 
 #[derive(Debug, diesel::deserialize::FromSqlRow)]
-pub(crate) struct StoredKey(pub(crate) String);
+pub struct StoredKey(pub(crate) String);
+
+impl StoredKey {
+    #[must_use]
+    pub fn name(&self) -> crate::queries::cron_runs::KeyName<'_> {
+        crate::queries::cron_runs::KeyName::parse(&self.0)
+            .unwrap_or_else(|| unreachable!("{}: a stored key is valid", self.0))
+    }
+}
 
 crate::types::sql::delegate_from_sql!(
     StoredKey as crate::schema::sql_types::CronKey => Text(String),

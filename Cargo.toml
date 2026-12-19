@@ -20,6 +20,7 @@ database_runtime = { workspace = true }
 features = { workspace = true }
 gethostname = { workspace = true }
 handlers = { workspace = true }
+http-body = { workspace = true }
 opentelemetry = { workspace = true, features = ["metrics"] }
 password = { workspace = true }
 prost = { workspace = true }
