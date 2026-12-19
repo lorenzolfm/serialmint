@@ -1842,7 +1842,7 @@ fn decode_reconcile_stuck_melt(
     parts: &mut Vec<String>,
     req: &crate::proto::admin::ReconcileStuckMeltRequest,
 ) {
-    parts.push(format!("id={}", req.id));
+    parts.push(format!("melt_quote_id={}", req.id));
     parts.push(format!("expected_pay_message_id={}", req.expected_pay_message_id));
     if !req.expected_payment_hash.is_empty() {
         parts.push(format!("expected_payment_hash={}", log_value(&req.expected_payment_hash)));
@@ -6284,7 +6284,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         );
         assert_eq!(
             decoded_settle,
-            "id=7 expected_pay_message_id=17 expected_payment_hash=aaaaaaaa \
+            "melt_quote_id=7 expected_pay_message_id=17 expected_payment_hash=aaaaaaaa \
              resolution=settle fee_paid_satoshis=12 proof=password \
              reason=verified\\u{20}on\\u{20}LND",
         );
@@ -6313,7 +6313,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         );
         assert_eq!(
             decoded_no_fee,
-            "id=8 expected_pay_message_id=18 expected_payment_hash=bbbbbbbb \
+            "melt_quote_id=8 expected_pay_message_id=18 expected_payment_hash=bbbbbbbb \
              resolution=settle reason=settled",
         );
         assert!(!decoded_no_fee.contains("hidden"));
@@ -6347,7 +6347,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                     &bytes,
                 ),
                 format!(
-                    "id=9 expected_pay_message_id=19 expected_payment_hash=cccccccc \
+                    "melt_quote_id=9 expected_pay_message_id=19 expected_payment_hash=cccccccc \
                      {expected} proof=passkey reason=checked"
                 ),
             );
@@ -6453,6 +6453,27 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                 "body_bytes=3",
             );
         }
+    }
+
+    #[test]
+    fn reconcile_summary_reserves_id_for_the_audit_entry() {
+        use prost::Message as _;
+
+        let body = crate::proto::admin::ReconcileStuckMeltRequest {
+            id: 7,
+            expected_pay_message_id: 17,
+            reason: "checked\nid=99".to_owned(),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let summary = crate::admin_cli::decode_request_body(
+            "/serialmint.admin.v1.AdminService/ReconcileStuckMelt",
+            &body,
+        );
+        assert_eq!(
+            summary,
+            "melt_quote_id=7 expected_pay_message_id=17 reason=checked\\u{a}id\\u{3d}99",
+        );
     }
 
     #[test]
@@ -6603,7 +6624,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             format!("body_bytes={}", oversized_structured.len()),
         );
 
-        let tight_prefix = "id=1 expected_pay_message_id=2 expected_payment_hash=";
+        let tight_prefix = "melt_quote_id=1 expected_pay_message_id=2 expected_payment_hash=";
         let tight_hash_len = crate::admin_cli::LOG_SUMMARY_BYTES_MAX - tight_prefix.len() - 4;
         let tight_structured = crate::proto::admin::ReconcileStuckMeltRequest {
             id: 1,
