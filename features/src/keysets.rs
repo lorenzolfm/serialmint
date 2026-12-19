@@ -252,37 +252,15 @@ struct ActiveMetadataRead {
     observed_at: tokio::time::Instant,
 }
 
-#[derive(Debug, Clone, Copy)]
-enum MetadataRefresh {
-    Active(ActiveMetadataRead),
-    FullList(ActiveMetadataRead),
-    PreserveList(ActiveMetadataRead),
-}
-
-impl MetadataRefresh {
-    const fn read(self) -> ActiveMetadataRead {
-        match self {
-            Self::Active(read) | Self::FullList(read) | Self::PreserveList(read) => read,
-        }
-    }
-}
-
 struct MetadataCache {
     entries: std::collections::HashMap<database::queries::keysets::KeysetIdV2, CachedKeyset>,
     active_refreshed_at: Option<tokio::time::Instant>,
-    list_refreshed_at: Option<tokio::time::Instant>,
     invalidation_epoch: u64,
 }
 
 impl MetadataCache {
     fn is_active_fresh(&self, now: tokio::time::Instant) -> bool {
         self.active_refreshed_at.is_some_and(|refreshed_at| {
-            now.saturating_duration_since(refreshed_at) < ACTIVE_METADATA_AGE_MAX
-        })
-    }
-
-    fn is_list_fresh(&self, now: tokio::time::Instant) -> bool {
-        self.list_refreshed_at.is_some_and(|refreshed_at| {
             now.saturating_duration_since(refreshed_at) < ACTIVE_METADATA_AGE_MAX
         })
     }
@@ -298,22 +276,6 @@ macro_rules! assert_metadata_invariants {
         );
         for (&key, entry) in &metadata.entries {
             assert_eq!(entry.keyset_id(), key, "metadata cache key mismatch");
-        }
-        if metadata.list_refreshed_at.is_some() {
-            assert!(
-                metadata.active_refreshed_at.is_some(),
-                "fresh list metadata cache requires active metadata freshness"
-            );
-            for entry in metadata.entries.values() {
-                assert!(
-                    !matches!(
-                        entry,
-                        CachedKeyset::Inactive(InactiveKeysetMetadata::Demoted { .. })
-                    ),
-                    "fresh list metadata cache cannot contain demoted keyset without \
-                     deactivated_at"
-                );
-            }
         }
         for unit in database::queries::keysets::MintUnit::ALL {
             let mut active_index: Option<u32> = None;
@@ -390,7 +352,6 @@ impl MintKeys {
             metadata: std::sync::RwLock::new(MetadataCache {
                 entries: std::collections::HashMap::new(),
                 active_refreshed_at: None,
-                list_refreshed_at: None,
                 invalidation_epoch: 0,
             }),
         })
@@ -613,33 +574,13 @@ impl MintKeys {
             keysets.iter().any(database::queries::keysets::Keyset::is_active),
             "refreshing active metadata requires at least one active keyset"
         );
-        self.cache_metadata_inner(keysets, Some(MetadataRefresh::Active(read)));
-    }
-
-    fn cache_metadata_and_refresh_list(
-        &self,
-        keysets: &[database::queries::keysets::Keyset],
-        read: ActiveMetadataRead,
-    ) {
-        self.cache_metadata_inner(keysets, Some(MetadataRefresh::FullList(read)));
-    }
-
-    fn cache_metadata_and_preserve_list(
-        &self,
-        keysets: &[database::queries::keysets::Keyset],
-        read: ActiveMetadataRead,
-    ) {
-        assert!(
-            keysets.iter().any(database::queries::keysets::Keyset::is_active),
-            "refreshing active metadata requires at least one active keyset"
-        );
-        self.cache_metadata_inner(keysets, Some(MetadataRefresh::PreserveList(read)));
+        self.cache_metadata_inner(keysets, Some(read));
     }
 
     fn cache_metadata_inner(
         &self,
         keysets: &[database::queries::keysets::Keyset],
-        refresh: Option<MetadataRefresh>,
+        refresh: Option<ActiveMetadataRead>,
     ) {
         let count_max = database::queries::keysets::KEYSET_COUNT_MAX_USIZE;
         assert!(
@@ -676,7 +617,6 @@ impl MintKeys {
             "keyset metadata cache count {} exceeds KEYSET_COUNT_MAX",
             metadata.entries.len()
         );
-        let mut inserted_unseen = false;
         for &keyset in keysets {
             let incoming = CachedKeyset::from_keyset(keyset);
             let incoming_id = incoming.keyset_id();
@@ -717,7 +657,6 @@ impl MintKeys {
                 std::collections::hash_map::Entry::Vacant(vacant) => {
                     assert!(count < count_max, "keyset metadata cache is full at KEYSET_COUNT_MAX");
                     vacant.insert(effective);
-                    inserted_unseen = true;
                 },
             }
         }
@@ -727,50 +666,28 @@ impl MintKeys {
                 .values()
                 .any(|entry| entry.unit() == unit && matches!(entry, CachedKeyset::Active(_)))
         });
-        let has_demoted = metadata.entries.values().any(|entry| {
-            matches!(entry, CachedKeyset::Inactive(InactiveKeysetMetadata::Demoted { .. }))
-        });
-        if all_units_active {
-            let is_partial = matches!(refresh, None | Some(MetadataRefresh::Active(_)));
-            if has_demoted || (is_partial && inserted_unseen) {
-                metadata.list_refreshed_at = None;
-            }
-            if let Some(refresh) = refresh {
-                let read = refresh.read();
-                let incoming_active_still_active =
-                    keysets.iter().filter(|keyset| keyset.is_active()).all(|keyset| {
-                        matches!(
-                            metadata.entries.get(&keyset.keyset_id()),
-                            Some(CachedKeyset::Active(_))
-                        )
-                    });
-                if metadata.invalidation_epoch == read.invalidation_epoch
-                    && incoming_active_still_active
-                {
-                    metadata.active_refreshed_at = Some(match metadata.active_refreshed_at {
-                        Some(existing) => existing.max(read.observed_at),
-                        None => read.observed_at,
-                    });
-                    let refresh_list = match refresh {
-                        MetadataRefresh::Active(_) => false,
-                        MetadataRefresh::FullList(_) => !has_demoted,
-                        MetadataRefresh::PreserveList(_) => metadata.list_refreshed_at.is_some(),
-                    };
-                    if refresh_list {
-                        metadata.list_refreshed_at = Some(match metadata.list_refreshed_at {
-                            Some(existing) => existing.max(read.observed_at),
-                            None => read.observed_at,
-                        });
-                    }
-                }
-            }
-        } else {
+        if !all_units_active {
             metadata.active_refreshed_at = None;
-            metadata.list_refreshed_at = None;
             metadata.invalidation_epoch = metadata
                 .invalidation_epoch
                 .checked_add(1)
                 .unwrap_or_else(|| unreachable!("invalidation_epoch cannot overflow u64"));
+        } else if let Some(read) = refresh {
+            let incoming_active_still_active =
+                keysets.iter().filter(|keyset| keyset.is_active()).all(|keyset| {
+                    matches!(
+                        metadata.entries.get(&keyset.keyset_id()),
+                        Some(CachedKeyset::Active(_))
+                    )
+                });
+            if metadata.invalidation_epoch == read.invalidation_epoch
+                && incoming_active_still_active
+            {
+                metadata.active_refreshed_at = Some(match metadata.active_refreshed_at {
+                    Some(existing) => existing.max(read.observed_at),
+                    None => read.observed_at,
+                });
+            }
         }
         assert_metadata_invariants!(&metadata);
     }
@@ -781,7 +698,6 @@ impl MintKeys {
             *entry = entry.into_inactive();
         }
         metadata.active_refreshed_at = None;
-        metadata.list_refreshed_at = None;
         metadata.invalidation_epoch = metadata
             .invalidation_epoch
             .checked_add(1)
@@ -795,15 +711,9 @@ impl MintKeys {
         metadata.is_active_fresh(tokio::time::Instant::now())
     }
 
-    #[cfg(test)]
-    fn list_metadata_is_fresh(&self) -> bool {
-        let metadata = self.metadata.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-        metadata.is_list_fresh(tokio::time::Instant::now())
-    }
-
     fn cached_keysets(&self) -> Option<Vec<database::queries::keysets::Keyset>> {
         let metadata = self.metadata.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !metadata.is_list_fresh(tokio::time::Instant::now()) {
+        if !metadata.is_active_fresh(tokio::time::Instant::now()) {
             return None;
         }
         assert!(
@@ -812,21 +722,27 @@ impl MintKeys {
             metadata.entries.len()
         );
         let mut keysets = Vec::with_capacity(metadata.entries.len());
-        for &entry in metadata.entries.values() {
-            let keyset = match entry {
-                CachedKeyset::Active(active) => database::queries::keysets::Keyset::Active(active),
-                CachedKeyset::Inactive(InactiveKeysetMetadata::Deactivated(deactivated)) => {
-                    database::queries::keysets::Keyset::Deactivated(deactivated)
-                },
-                CachedKeyset::Inactive(InactiveKeysetMetadata::Demoted { .. }) => {
-                    unreachable!(
-                        "fresh list metadata cache cannot contain demoted keyset without \
-                         deactivated_at"
-                    );
-                },
-            };
-            keysets.push(keyset);
+        for unit in database::queries::keysets::MintUnit::ALL {
+            let mut active_index: Option<u32> = None;
+            let mut inactive_count: u32 = 0;
+            for entry in metadata.entries.values().filter(|entry| entry.unit() == unit) {
+                match *entry {
+                    CachedKeyset::Active(active) => {
+                        active_index = Some(active.derivation_index().get());
+                        keysets.push(database::queries::keysets::Keyset::Active(active));
+                    },
+                    CachedKeyset::Inactive(InactiveKeysetMetadata::Deactivated(deactivated)) => {
+                        inactive_count += 1;
+                        keysets.push(database::queries::keysets::Keyset::Deactivated(deactivated));
+                    },
+                    CachedKeyset::Inactive(InactiveKeysetMetadata::Demoted { .. }) => return None,
+                }
+            }
+            if active_index != Some(inactive_count) {
+                return None;
+            }
         }
+        assert_eq!(keysets.len(), metadata.entries.len());
         keysets.sort_by_key(|keyset| *keyset.id());
         Some(keysets)
     }
@@ -1095,7 +1011,7 @@ pub async fn boot(
 
     let existing = match written {
         BootWrite::Created(created) => {
-            mint_keys.cache_metadata_and_refresh_list(
+            mint_keys.cache_metadata_and_refresh_active(
                 &[database::queries::keysets::Keyset::Active(created)],
                 read,
             );
@@ -1111,7 +1027,7 @@ pub async fn boot(
     drop(initial_derived);
     match verify_existing(mint_keys, &existing) {
         Ok(()) => {
-            mint_keys.cache_metadata_and_refresh_list(&existing, read);
+            mint_keys.cache_metadata_and_refresh_active(&existing, read);
             Ok(BootOutcome::Verified { count: existing.len() })
         },
         Err(error) => {
@@ -1251,8 +1167,10 @@ pub async fn list(
     let rows = database
         .read(async move |connection| database::queries::keysets::list(connection).await)
         .await?;
-    if !rows.is_empty() {
-        mint_keys.cache_metadata_and_refresh_list(&rows, read);
+    if rows.iter().any(database::queries::keysets::Keyset::is_active) {
+        mint_keys.cache_metadata_and_refresh_active(&rows, read);
+    } else {
+        mint_keys.cache_metadata(&rows);
     }
     Ok(ListOutcome::Listed(rows))
 }
@@ -1346,7 +1264,7 @@ pub async fn rotate(
 
     match result {
         std::ops::ControlFlow::Continue(RotateWrite::Rotated { rotated, derived }) => {
-            mint_keys.cache_metadata_and_preserve_list(
+            mint_keys.cache_metadata_and_refresh_active(
                 &[
                     database::queries::keysets::Keyset::Deactivated(rotated.deactivated),
                     database::queries::keysets::Keyset::Active(rotated.active),
@@ -1614,6 +1532,18 @@ mod tests {
         let refused = crate::keysets::boot(&setup.database, &keys).await.unwrap_err();
         assert!(matches!(refused, crate::keysets::BootError::NoActiveSatKeyset), "{refused}");
         assert!(refused.to_string().contains("none is active"), "{refused}");
+
+        for pod_keys in [&keys, &mint_keys()] {
+            let crate::keysets::ListOutcome::Listed(listed) = database::within(
+                database::Budget::of(1),
+                crate::keysets::list(&setup.database, pod_keys),
+            )
+            .await
+            .unwrap();
+            assert_eq!(listed.len(), 1);
+            assert!(!listed[0].is_active());
+            assert_eq!(pod_keys.cached_keysets(), None);
+        }
     }
 
     #[tokio::test]
@@ -2876,7 +2806,7 @@ mod tests {
         else {
             panic!("expected CreatedInitial");
         };
-        assert!(keys.list_metadata_is_fresh());
+        assert!(keys.cached_keysets().is_some());
 
         let crate::keysets::ListOutcome::Listed(after_boot) =
             database::within(database::Budget::of(0), crate::keysets::list(&setup.database, &keys))
@@ -2945,7 +2875,7 @@ mod tests {
         assert!(*after_rotate[1].id() < *after_rotate[2].id());
 
         let cold_list = mint_keys();
-        assert!(!cold_list.list_metadata_is_fresh());
+        assert_eq!(cold_list.cached_keysets(), None);
         let crate::keysets::ListOutcome::Listed(loaded_cold) = database::within(
             database::Budget::of(1),
             crate::keysets::list(&setup.database, &cold_list),
@@ -2953,7 +2883,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(loaded_cold, after_rotate);
-        assert!(cold_list.list_metadata_is_fresh());
+        assert!(cold_list.cached_keysets().is_some());
 
         let crate::keysets::ListOutcome::Listed(warm_cold) = database::within(
             database::Budget::of(0),
@@ -2973,7 +2903,7 @@ mod tests {
         assert_eq!(active_only.len(), 1);
         assert_eq!(active_only[0].keyset, third);
         assert!(partial.active_metadata_is_fresh());
-        assert!(!partial.list_metadata_is_fresh());
+        assert_eq!(partial.cached_keysets(), None);
 
         let crate::keysets::ListOutcome::Listed(from_partial) = database::within(
             database::Budget::of(1),
@@ -2982,7 +2912,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(from_partial, after_rotate);
-        assert!(partial.list_metadata_is_fresh());
+        assert!(partial.cached_keysets().is_some());
 
         let crate::keysets::ListOutcome::Listed(warm_partial) = database::within(
             database::Budget::of(0),
@@ -3011,7 +2941,7 @@ mod tests {
             panic!("expected Rotated");
         };
         assert!(cold_rotator.active_metadata_is_fresh());
-        assert!(!cold_rotator.list_metadata_is_fresh());
+        assert_eq!(cold_rotator.cached_keysets(), None);
 
         let crate::keysets::ListOutcome::Listed(all_four) = database::within(
             database::Budget::of(1),
@@ -3024,7 +2954,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn follower_list_picks_up_rotation_after_ttl_expires_and_rejects_stale_epochs() {
+    async fn follower_list_picks_up_rotation_after_ttl_expires_and_rejects_incomplete_caches() {
         let setup = crate::admin_sessions::tests::setup().await;
         tokio::time::pause();
 
@@ -3038,7 +2968,7 @@ mod tests {
         let follower = mint_keys();
         let booted = crate::keysets::boot(&setup.database, &follower).await.unwrap();
         assert_eq!(booted, crate::keysets::BootOutcome::Verified { count: 1 });
-        assert!(follower.list_metadata_is_fresh());
+        assert!(follower.cached_keysets().is_some());
 
         let first_admin = crate::admin_permissions::tests::first(&setup).await;
         let operator =
@@ -3079,7 +3009,7 @@ mod tests {
         assert_eq!(before_expiry, vec![database::queries::keysets::Keyset::Active(initial)]);
 
         tokio::time::advance(crate::keysets::ACTIVE_METADATA_AGE_MAX).await;
-        assert!(!follower.list_metadata_is_fresh());
+        assert_eq!(follower.cached_keysets(), None);
 
         let crate::keysets::ListOutcome::Listed(after_expiry) = database::within(
             database::Budget::of(1),
@@ -3126,7 +3056,7 @@ mod tests {
             panic!("expected Found");
         };
         assert_eq!(seen_third.keyset, database::queries::keysets::Keyset::Active(third));
-        assert!(!follower.list_metadata_is_fresh());
+        assert_eq!(follower.cached_keysets(), None);
 
         let crate::keysets::ListOutcome::Listed(all_three) = database::within(
             database::Budget::of(1),
@@ -3135,74 +3065,51 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(all_three.len(), 3);
-        assert!(follower.list_metadata_is_fresh());
+        assert!(follower.cached_keysets().is_some());
 
-        let stale_epoch_read = follower.begin_active_read();
+        tokio::time::advance(crate::keysets::ACTIVE_METADATA_AGE_MAX).await;
+        assert_eq!(follower.cached_keysets(), None);
+        let crate::keysets::ActiveKeysOutcome::Found(active) = database::within(
+            database::Budget::of(1),
+            crate::keysets::active_keys(&setup.database, &follower),
+        )
+        .await
+        .unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].keyset, third);
+        let crate::keysets::ListOutcome::Listed(warm_after_active_refresh) = database::within(
+            database::Budget::of(0),
+            crate::keysets::list(&setup.database, &follower),
+        )
+        .await
+        .unwrap();
+        assert_eq!(warm_after_active_refresh, all_three);
+
         follower.mark_inactive_metadata(third.keyset_id());
-        assert!(!follower.list_metadata_is_fresh());
-        follower.cache_metadata_and_refresh_list(&all_three, stale_epoch_read);
-        assert!(!follower.list_metadata_is_fresh());
+        assert_eq!(follower.cached_keysets(), None);
 
-        let deactivated_observer = mint_keys();
-        let initial_read = deactivated_observer.begin_active_read();
-        deactivated_observer.cache_metadata_and_refresh_list(
-            &[database::queries::keysets::Keyset::Active(initial)],
-            initial_read,
+        let gapped = mint_keys();
+        let gapped_read = gapped.begin_active_read();
+        gapped.cache_metadata_and_refresh_active(&[all_three[0], all_three[2]], gapped_read);
+        assert!(gapped.active_metadata_is_fresh());
+        assert_eq!(gapped.cached_keysets(), None);
+        gapped.cache_metadata(&[all_three[1]]);
+        assert_eq!(gapped.cached_keysets(), Some(all_three));
+
+        let demoted = mint_keys();
+        let demoted_read = demoted.begin_active_read();
+        demoted.cache_metadata_and_refresh_active(
+            &[
+                database::queries::keysets::Keyset::Active(initial),
+                database::queries::keysets::Keyset::Active(second),
+            ],
+            demoted_read,
         );
-        assert!(deactivated_observer.list_metadata_is_fresh());
-        deactivated_observer.cache_metadata(&[all_three[0]]);
-        assert!(!deactivated_observer.list_metadata_is_fresh());
-
-        let superseded_cache = mint_keys();
-        let full_read = superseded_cache.begin_active_read();
-        superseded_cache.cache_metadata_and_refresh_list(&all_three, full_read);
-        tokio::time::advance(crate::keysets::ACTIVE_METADATA_AGE_MAX).await;
-        assert!(!superseded_cache.list_metadata_is_fresh());
-        let same_epoch_read = superseded_cache.begin_active_read();
-        superseded_cache.cache_metadata_and_refresh_list(
-            &[database::queries::keysets::Keyset::Active(initial)],
-            same_epoch_read,
+        demoted.cache_metadata_and_refresh_active(
+            &[database::queries::keysets::Keyset::Active(second)],
+            demoted_read,
         );
-        assert!(!superseded_cache.list_metadata_is_fresh());
-
-        let monotonic_cache = mint_keys();
-        let older_read = monotonic_cache.begin_active_read();
-        tokio::time::advance(std::time::Duration::from_secs(3)).await;
-        let newer_read = monotonic_cache.begin_active_read();
-        monotonic_cache.cache_metadata_and_refresh_list(&all_three, newer_read);
-        monotonic_cache.cache_metadata_and_refresh_list(&all_three, older_read);
-        tokio::time::advance(std::time::Duration::from_secs(3)).await;
-        assert!(monotonic_cache.list_metadata_is_fresh());
-
-        let partial_unseen_cache = mint_keys();
-        let active_third_read = partial_unseen_cache.begin_active_read();
-        partial_unseen_cache.cache_metadata_and_refresh_list(
-            &[database::queries::keysets::Keyset::Active(third)],
-            active_third_read,
-        );
-        assert!(partial_unseen_cache.list_metadata_is_fresh());
-        partial_unseen_cache.cache_metadata(&[all_three[0]]);
-        assert!(!partial_unseen_cache.list_metadata_is_fresh());
-
-        let preserve_cache = mint_keys();
-        let preserve_initial_read = preserve_cache.begin_active_read();
-        preserve_cache.cache_metadata_and_refresh_list(
-            &[database::queries::keysets::Keyset::Active(initial)],
-            preserve_initial_read,
-        );
-        tokio::time::advance(std::time::Duration::from_secs(3)).await;
-        let preserve_rotate_read = preserve_cache.begin_active_read();
-        preserve_cache.cache_metadata_and_preserve_list(
-            &[all_three[0], database::queries::keysets::Keyset::Active(second)],
-            preserve_rotate_read,
-        );
-        tokio::time::advance(std::time::Duration::from_secs(3)).await;
-        assert!(preserve_cache.list_metadata_is_fresh());
-
-        let slow_read_cache = mint_keys();
-        let slow_read = slow_read_cache.begin_active_read();
-        tokio::time::advance(crate::keysets::ACTIVE_METADATA_AGE_MAX).await;
-        slow_read_cache.cache_metadata_and_refresh_list(&all_three, slow_read);
-        assert!(!slow_read_cache.list_metadata_is_fresh());
+        assert!(demoted.active_metadata_is_fresh());
+        assert_eq!(demoted.cached_keysets(), None);
     }
 }
