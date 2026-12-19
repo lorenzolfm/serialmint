@@ -1776,17 +1776,127 @@ fn step_up_kind(proof: Option<&crate::proto::admin::StepUpProof>) -> Option<&'st
 }
 
 const LOG_SUMMARY_BYTES_MAX: usize = 1024;
+const LOG_TRUNCATION_SUFFIX: &str = "...";
+
+fn push_log_char(out: &mut String, character: char) {
+    if character.is_ascii_graphic() && !matches!(character, '\\' | ',' | '=') {
+        out.push(character);
+    } else {
+        out.extend(character.escape_unicode());
+    }
+}
 
 fn log_value(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len());
     for character in value.chars() {
-        if character.is_ascii_graphic() && !matches!(character, '\\' | ',' | '=') {
-            escaped.push(character);
-        } else {
-            escaped.extend(character.escape_unicode());
-        }
+        push_log_char(&mut escaped, character);
     }
     escaped
+}
+
+fn log_value_bounded(value: &str, max_bytes: usize) -> Option<String> {
+    let mut escaped = String::with_capacity(value.len().min(max_bytes));
+    let mut prefix_end = 0;
+    let prefix_limit = max_bytes.checked_sub(LOG_TRUNCATION_SUFFIX.len());
+    for character in value.chars() {
+        push_log_char(&mut escaped, character);
+        if escaped.len() > max_bytes {
+            prefix_limit?;
+            escaped.truncate(prefix_end);
+            escaped.push_str(LOG_TRUNCATION_SUFFIX);
+            return Some(escaped);
+        }
+        if prefix_limit.is_some_and(|limit| escaped.len() <= limit) {
+            prefix_end = escaped.len();
+        }
+    }
+    Some(escaped)
+}
+
+fn push_reason(parts: &mut Vec<String>, reason: &str) {
+    if reason.is_empty() {
+        return;
+    }
+    let structured_len =
+        parts.iter().map(String::len).sum::<usize>() + parts.len().saturating_sub(1);
+    let separator = usize::from(!parts.is_empty());
+    let Some(budget) = LOG_SUMMARY_BYTES_MAX
+        .checked_sub(structured_len)
+        .and_then(|remaining| remaining.checked_sub(separator + "reason=".len()))
+    else {
+        return;
+    };
+    if let Some(bounded) = log_value_bounded(reason, budget) {
+        parts.push(format!("reason={bounded}"));
+    }
+}
+
+fn push_settle_resolution(parts: &mut Vec<String>, settle: &crate::proto::admin::SettleStuckMelt) {
+    parts.push("resolution=settle".to_owned());
+    if let Some(fee) = settle.fee_paid_satoshis {
+        parts.push(format!("fee_paid_satoshis={fee}"));
+    }
+}
+
+fn decode_reconcile_stuck_melt(
+    parts: &mut Vec<String>,
+    req: &crate::proto::admin::ReconcileStuckMeltRequest,
+) {
+    parts.push(format!("id={}", req.id));
+    parts.push(format!("expected_pay_message_id={}", req.expected_pay_message_id));
+    if !req.expected_payment_hash.is_empty() {
+        parts.push(format!("expected_payment_hash={}", log_value(&req.expected_payment_hash)));
+    }
+    if let Some(resolution) = &req.resolution {
+        match resolution {
+            crate::proto::admin::reconcile_stuck_melt_request::Resolution::Settle(settle) => {
+                push_settle_resolution(parts, settle);
+            },
+            crate::proto::admin::reconcile_stuck_melt_request::Resolution::FailDeadRevivals(
+                revivals,
+            ) => parts.push(format!("resolution=fail_dead_revivals={revivals}")),
+            crate::proto::admin::reconcile_stuck_melt_request::Resolution::FailExpired(()) => {
+                parts.push("resolution=fail_expired".to_owned());
+            },
+            crate::proto::admin::reconcile_stuck_melt_request::Resolution::FailFinished(()) => {
+                parts.push("resolution=fail_finished".to_owned());
+            },
+        }
+    }
+    if let Some(kind) = step_up_kind(req.proof.as_ref()) {
+        parts.push(format!("proof={kind}"));
+    }
+    push_reason(parts, &req.reason);
+}
+
+fn decode_resolve_pending_melt(
+    parts: &mut Vec<String>,
+    req: &crate::proto::admin::ResolvePendingMeltRequest,
+) {
+    if !req.quote_digest.is_empty() {
+        parts.push(format!("quote_digest={}", log_value(&req.quote_digest)));
+    }
+    parts.push(format!("expected_state_version={}", req.expected_state_version));
+    if let Some(resolution) = &req.resolution {
+        match resolution {
+            crate::proto::admin::resolve_pending_melt_request::Resolution::Settle(settle) => {
+                push_settle_resolution(parts, settle);
+            },
+            crate::proto::admin::resolve_pending_melt_request::Resolution::FailDeadRevivals(
+                revivals,
+            ) => parts.push(format!("resolution=fail_dead_revivals={revivals}")),
+            crate::proto::admin::resolve_pending_melt_request::Resolution::FailExpired(()) => {
+                parts.push("resolution=fail_expired".to_owned());
+            },
+            crate::proto::admin::resolve_pending_melt_request::Resolution::FailFinished(()) => {
+                parts.push("resolution=fail_finished".to_owned());
+            },
+        }
+    }
+    if let Some(kind) = step_up_kind(req.proof.as_ref()) {
+        parts.push(format!("proof={kind}"));
+    }
+    push_reason(parts, &req.reason);
 }
 
 fn decode_request_body(method: &str, body: &[u8]) -> String {
@@ -1797,9 +1907,12 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
     let Some(name) = database::queries::admin_logs::Method::name_of_stored_path(method) else {
         return fallback();
     };
+    let Some(rpc) = features::admin_permissions::Rpc::named(name) else {
+        return fallback();
+    };
     let mut parts: Vec<String> = Vec::new();
-    match name {
-        "SignIn" => {
+    match rpc {
+        features::admin_permissions::Rpc::SignIn => {
             let Ok(req) = crate::proto::admin::SignInRequest::decode(body) else {
                 return fallback();
             };
@@ -1817,7 +1930,7 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
                 parts.push(format!("second_factor={kind}"));
             }
         },
-        "ChangePassword" => {
+        features::admin_permissions::Rpc::ChangePassword => {
             let Ok(req) = crate::proto::admin::ChangePasswordRequest::decode(body) else {
                 return fallback();
             };
@@ -1834,7 +1947,7 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
                 parts.push(format!("second_factor={kind}"));
             }
         },
-        "RemoveTotp" => {
+        features::admin_permissions::Rpc::RemoveTotp => {
             let Ok(req) = crate::proto::admin::RemoveTotpRequest::decode(body) else {
                 return fallback();
             };
@@ -1842,7 +1955,7 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
                 parts.push(format!("proof={kind}"));
             }
         },
-        "FinishAddPasskey" => {
+        features::admin_permissions::Rpc::FinishAddPasskey => {
             let Ok(req) = crate::proto::admin::FinishAddPasskeyRequest::decode(body) else {
                 return fallback();
             };
@@ -1853,7 +1966,7 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
                 parts.push(format!("proof={kind}"));
             }
         },
-        "RemovePasskey" => {
+        features::admin_permissions::Rpc::RemovePasskey => {
             let Ok(req) = crate::proto::admin::RemovePasskeyRequest::decode(body) else {
                 return fallback();
             };
@@ -1864,7 +1977,7 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
                 parts.push(format!("proof={kind}"));
             }
         },
-        "FinishPasskeySignIn" => {
+        features::admin_permissions::Rpc::FinishPasskeySignIn => {
             let Ok(req) = crate::proto::admin::FinishPasskeySignInRequest::decode(body) else {
                 return fallback();
             };
@@ -1874,7 +1987,7 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
                 parts.push(format!("credential_id={}", encode_hex(&assertion.credential_id)));
             }
         },
-        "GrantPermission" => {
+        features::admin_permissions::Rpc::GrantPermission => {
             let Ok(req) = crate::proto::admin::GrantPermissionRequest::decode(body) else {
                 return fallback();
             };
@@ -1895,7 +2008,7 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
                 }
             }
         },
-        "RevokePermission" => {
+        features::admin_permissions::Rpc::RevokePermission => {
             let Ok(req) = crate::proto::admin::RevokePermissionRequest::decode(body) else {
                 return fallback();
             };
@@ -1906,7 +2019,7 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
                 parts.push(format!("target_method={}", log_value(&req.method)));
             }
         },
-        "ListPermissions" => {
+        features::admin_permissions::Rpc::ListPermissions => {
             let Ok(req) = crate::proto::admin::ListPermissionsRequest::decode(body) else {
                 return fallback();
             };
@@ -1917,7 +2030,7 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
                 parts.push(format!("after={after}"));
             }
         },
-        "SetCronEnabled" => {
+        features::admin_permissions::Rpc::SetCronEnabled => {
             let Ok(req) = crate::proto::admin::SetCronEnabledRequest::decode(body) else {
                 return fallback();
             };
@@ -1932,7 +2045,7 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
                 parts.push(format!("switch={state}"));
             }
         },
-        "RotateKeyset" => {
+        features::admin_permissions::Rpc::RotateKeyset => {
             let Ok(req) = crate::proto::admin::RotateKeysetRequest::decode(body) else {
                 return fallback();
             };
@@ -1954,7 +2067,7 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
                     .push(format!("expected_active={}", log_value(&req.expected_active_keyset_id)));
             }
         },
-        "ListPendingMelts" => {
+        features::admin_permissions::Rpc::ListPendingMelts => {
             let Ok(req) = crate::proto::admin::ListPendingMeltsRequest::decode(body) else {
                 return fallback();
             };
@@ -1962,7 +2075,13 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
                 parts.push(format!("after_id={}", after.id));
             }
         },
-        "ListDeadMessages" => {
+        features::admin_permissions::Rpc::ReconcileStuckMelt => {
+            let Ok(req) = crate::proto::admin::ReconcileStuckMeltRequest::decode(body) else {
+                return fallback();
+            };
+            decode_reconcile_stuck_melt(&mut parts, &req);
+        },
+        features::admin_permissions::Rpc::ListDeadMessages => {
             let Ok(req) = crate::proto::admin::ListDeadMessagesRequest::decode(body) else {
                 return fallback();
             };
@@ -1973,13 +2092,13 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
                 parts.push(format!("after={after}"));
             }
         },
-        "ReviveMessage" => {
+        features::admin_permissions::Rpc::ReviveMessage => {
             let Ok(req) = crate::proto::admin::ReviveMessageRequest::decode(body) else {
                 return fallback();
             };
             parts.push(format!("message_id={}", req.id));
         },
-        "ListAdminLogs" => {
+        features::admin_permissions::Rpc::ListAdminLogs => {
             let Ok(req) = crate::proto::admin::ListAdminLogsRequest::decode(body) else {
                 return fallback();
             };
@@ -2026,7 +2145,34 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
                 parts.push("mutations_only=true".to_owned());
             }
         },
-        _ => return fallback(),
+        features::admin_permissions::Rpc::ListAdmins => {
+            let Ok(req) = crate::proto::admin::ListAdminsRequest::decode(body) else {
+                return fallback();
+            };
+            if let Some(after) = req.after {
+                parts.push(format!("after={after}"));
+            }
+            if let Some(active_only) = req.active_only {
+                parts.push(format!("active_only={active_only}"));
+            }
+        },
+        features::admin_permissions::Rpc::ResolvePendingMelt => {
+            let Ok(req) = crate::proto::admin::ResolvePendingMeltRequest::decode(body) else {
+                return fallback();
+            };
+            decode_resolve_pending_melt(&mut parts, &req);
+        },
+        features::admin_permissions::Rpc::SignOut
+        | features::admin_permissions::Rpc::WhoAmI
+        | features::admin_permissions::Rpc::EnrolTotp
+        | features::admin_permissions::Rpc::ConfirmTotp
+        | features::admin_permissions::Rpc::ListCrons
+        | features::admin_permissions::Rpc::BeginAddPasskey
+        | features::admin_permissions::Rpc::ListPasskeys
+        | features::admin_permissions::Rpc::BeginPasskeySignIn
+        | features::admin_permissions::Rpc::BeginPasskeyStepUp
+        | features::admin_permissions::Rpc::ListKeysets
+        | features::admin_permissions::Rpc::GetSolvency => return fallback(),
     }
     let summary = parts.join(" ");
     if summary.is_empty() || summary.len() > LOG_SUMMARY_BYTES_MAX { fallback() } else { summary }
@@ -6089,5 +6235,371 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             ),
             "body_bytes=3",
         );
+    }
+
+    #[test]
+    fn decodes_melt_recovery_and_list_admins_request_bodies() {
+        use prost::Message as _;
+
+        let password_proof = crate::proto::admin::StepUpProof {
+            by: Some(crate::proto::admin::step_up_proof::By::Password(
+                crate::proto::admin::PasswordProof {
+                    password: "step-up-secret".to_owned(),
+                    second_factor: None,
+                },
+            )),
+        };
+        let passkey_proof = crate::proto::admin::StepUpProof {
+            by: Some(crate::proto::admin::step_up_proof::By::Passkey(
+                crate::proto::admin::PasskeyAssertion {
+                    challenge: vec![1],
+                    credential_id: vec![2],
+                    authenticator_data: vec![3],
+                    client_data_json: vec![4],
+                    signature: vec![5],
+                    user_handle: None,
+                },
+            )),
+        };
+
+        let reconcile_settle = crate::proto::admin::ReconcileStuckMeltRequest {
+            id: 7,
+            expected_pay_message_id: 17,
+            expected_payment_hash: "aa".repeat(4),
+            reason: "verified on LND".to_owned(),
+            resolution: Some(
+                crate::proto::admin::reconcile_stuck_melt_request::Resolution::Settle(
+                    crate::proto::admin::SettleStuckMelt {
+                        preimage: "secret-preimage-never-print".to_owned(),
+                        fee_paid_satoshis: Some(12),
+                    },
+                ),
+            ),
+            proof: Some(password_proof.clone()),
+        }
+        .encode_to_vec();
+        let decoded_settle = crate::admin_cli::decode_request_body(
+            "/serialmint.admin.v1.AdminService/ReconcileStuckMelt",
+            &reconcile_settle,
+        );
+        assert_eq!(
+            decoded_settle,
+            "id=7 expected_pay_message_id=17 expected_payment_hash=aaaaaaaa \
+             resolution=settle fee_paid_satoshis=12 proof=password \
+             reason=verified\\u{20}on\\u{20}LND",
+        );
+        assert!(!decoded_settle.contains("secret-preimage-never-print"));
+        assert!(!decoded_settle.contains("step-up-secret"));
+
+        let reconcile_settle_no_fee = crate::proto::admin::ReconcileStuckMeltRequest {
+            id: 8,
+            expected_pay_message_id: 18,
+            expected_payment_hash: "bb".repeat(4),
+            reason: "settled".to_owned(),
+            resolution: Some(
+                crate::proto::admin::reconcile_stuck_melt_request::Resolution::Settle(
+                    crate::proto::admin::SettleStuckMelt {
+                        preimage: "hidden".to_owned(),
+                        fee_paid_satoshis: None,
+                    },
+                ),
+            ),
+            proof: None,
+        }
+        .encode_to_vec();
+        let decoded_no_fee = crate::admin_cli::decode_request_body(
+            "/serialmint.admin.v1.AdminService/ReconcileStuckMelt",
+            &reconcile_settle_no_fee,
+        );
+        assert_eq!(
+            decoded_no_fee,
+            "id=8 expected_pay_message_id=18 expected_payment_hash=bbbbbbbb \
+             resolution=settle reason=settled",
+        );
+        assert!(!decoded_no_fee.contains("hidden"));
+
+        for (resolution, expected) in [
+            (
+                crate::proto::admin::reconcile_stuck_melt_request::Resolution::FailDeadRevivals(3),
+                "resolution=fail_dead_revivals=3",
+            ),
+            (
+                crate::proto::admin::reconcile_stuck_melt_request::Resolution::FailExpired(()),
+                "resolution=fail_expired",
+            ),
+            (
+                crate::proto::admin::reconcile_stuck_melt_request::Resolution::FailFinished(()),
+                "resolution=fail_finished",
+            ),
+        ] {
+            let bytes = crate::proto::admin::ReconcileStuckMeltRequest {
+                id: 9,
+                expected_pay_message_id: 19,
+                expected_payment_hash: "cc".repeat(4),
+                reason: "checked".to_owned(),
+                resolution: Some(resolution),
+                proof: Some(passkey_proof.clone()),
+            }
+            .encode_to_vec();
+            assert_eq!(
+                crate::admin_cli::decode_request_body(
+                    "/serialmint.admin.v1.AdminService/ReconcileStuckMelt",
+                    &bytes,
+                ),
+                format!(
+                    "id=9 expected_pay_message_id=19 expected_payment_hash=cccccccc \
+                     {expected} proof=passkey reason=checked"
+                ),
+            );
+        }
+
+        let resolve_settle = crate::proto::admin::ResolvePendingMeltRequest {
+            quote_digest: "dd".repeat(4),
+            expected_state_version: 4,
+            resolution: Some(
+                crate::proto::admin::resolve_pending_melt_request::Resolution::Settle(
+                    crate::proto::admin::SettleStuckMelt {
+                        preimage: "resolve-secret-preimage".to_owned(),
+                        fee_paid_satoshis: Some(5),
+                    },
+                ),
+            ),
+            proof: Some(password_proof),
+            reason: "paid on node".to_owned(),
+        }
+        .encode_to_vec();
+        let decoded_resolve = crate::admin_cli::decode_request_body(
+            "/serialmint.admin.v1.AdminService/ResolvePendingMelt",
+            &resolve_settle,
+        );
+        assert_eq!(
+            decoded_resolve,
+            "quote_digest=dddddddd expected_state_version=4 resolution=settle \
+             fee_paid_satoshis=5 proof=password reason=paid\\u{20}on\\u{20}node",
+        );
+        assert!(!decoded_resolve.contains("resolve-secret-preimage"));
+
+        for (resolution, expected) in [
+            (
+                crate::proto::admin::resolve_pending_melt_request::Resolution::FailDeadRevivals(2),
+                "resolution=fail_dead_revivals=2",
+            ),
+            (
+                crate::proto::admin::resolve_pending_melt_request::Resolution::FailExpired(()),
+                "resolution=fail_expired",
+            ),
+            (
+                crate::proto::admin::resolve_pending_melt_request::Resolution::FailFinished(()),
+                "resolution=fail_finished",
+            ),
+        ] {
+            let bytes = crate::proto::admin::ResolvePendingMeltRequest {
+                quote_digest: "ee".repeat(4),
+                expected_state_version: 2,
+                resolution: Some(resolution),
+                proof: Some(passkey_proof.clone()),
+                reason: "failed".to_owned(),
+            }
+            .encode_to_vec();
+            assert_eq!(
+                crate::admin_cli::decode_request_body(
+                    "/serialmint.admin.v1.AdminService/ResolvePendingMelt",
+                    &bytes,
+                ),
+                format!(
+                    "quote_digest=eeeeeeee expected_state_version=2 \
+                     {expected} proof=passkey reason=failed"
+                ),
+            );
+        }
+
+        let list_admins_full =
+            crate::proto::admin::ListAdminsRequest { after: Some(12), active_only: Some(true) }
+                .encode_to_vec();
+        assert_eq!(
+            crate::admin_cli::decode_request_body(
+                "/serialmint.admin.v1.AdminService/ListAdmins",
+                &list_admins_full,
+            ),
+            "after=12 active_only=true",
+        );
+        let list_admins_false =
+            crate::proto::admin::ListAdminsRequest { after: None, active_only: Some(false) }
+                .encode_to_vec();
+        assert_eq!(
+            crate::admin_cli::decode_request_body(
+                "/serialmint.admin.v1.AdminService/ListAdmins",
+                &list_admins_false,
+            ),
+            "active_only=false",
+        );
+        assert_eq!(
+            crate::admin_cli::decode_request_body(
+                "/serialmint.admin.v1.AdminService/ListAdmins",
+                &[],
+            ),
+            "body_bytes=0",
+        );
+
+        for method in [
+            "/serialmint.admin.v1.AdminService/ReconcileStuckMelt",
+            "/serialmint.admin.v1.AdminService/ResolvePendingMelt",
+            "/serialmint.admin.v1.AdminService/ListAdmins",
+            "/serialmint.admin.v1.AdminService/GetSolvency",
+            "/serialmint.admin.v1.AdminService/ConfirmTotp",
+        ] {
+            assert_eq!(
+                crate::admin_cli::decode_request_body(method, &[0xff, 0xff, 0xff]),
+                "body_bytes=3",
+            );
+        }
+    }
+
+    #[test]
+    fn truncates_long_melt_reasons_cleanly_within_log_summary_limit() {
+        use prost::Message as _;
+
+        assert_eq!(
+            crate::admin_cli::log_value_bounded("0123456789", 10),
+            Some("0123456789".into()),
+        );
+        assert_eq!(
+            crate::admin_cli::log_value_bounded("0123456789a", 10),
+            Some("0123456...".into()),
+        );
+        assert_eq!(crate::admin_cli::log_value_bounded("abc def", 10), Some("abc...".into()));
+        assert_eq!(crate::admin_cli::log_value_bounded(" ", 5), Some("...".into()));
+        assert_eq!(crate::admin_cli::log_value_bounded("ok", 2), Some("ok".into()));
+        assert_eq!(crate::admin_cli::log_value_bounded("abc", 2), None);
+
+        let spaced_reason = "word ".repeat(204) + "tail";
+        assert_eq!(spaced_reason.len(), 1024);
+
+        let reconcile_bytes = crate::proto::admin::ReconcileStuckMeltRequest {
+            id: 42,
+            expected_pay_message_id: 99,
+            expected_payment_hash: "ab".repeat(32),
+            reason: spaced_reason.clone(),
+            resolution: Some(
+                crate::proto::admin::reconcile_stuck_melt_request::Resolution::FailFinished(()),
+            ),
+            proof: None,
+        }
+        .encode_to_vec();
+        let reconcile_summary = crate::admin_cli::decode_request_body(
+            "/serialmint.admin.v1.AdminService/ReconcileStuckMelt",
+            &reconcile_bytes,
+        );
+        assert!(!reconcile_summary.starts_with("body_bytes="), "{reconcile_summary}");
+        assert!(reconcile_summary.len() <= crate::admin_cli::LOG_SUMMARY_BYTES_MAX);
+        assert!(reconcile_summary.ends_with("..."), "{reconcile_summary}");
+        let reason_part = reconcile_summary
+            .split(" reason=")
+            .nth(1)
+            .expect("reason field present")
+            .strip_suffix("...")
+            .expect("ellipsis suffix");
+        assert!(
+            !reason_part.ends_with('\\') && !reason_part.contains("\\u{20..."),
+            "{reconcile_summary}",
+        );
+        assert_eq!(
+            reason_part.matches("\\u{").count(),
+            reason_part.matches('}').count(),
+            "{reconcile_summary}",
+        );
+
+        let resolve_bytes = crate::proto::admin::ResolvePendingMeltRequest {
+            quote_digest: "cd".repeat(32),
+            expected_state_version: 3,
+            resolution: Some(
+                crate::proto::admin::resolve_pending_melt_request::Resolution::FailExpired(()),
+            ),
+            proof: None,
+            reason: spaced_reason,
+        }
+        .encode_to_vec();
+        let resolve_summary = crate::admin_cli::decode_request_body(
+            "/serialmint.admin.v1.AdminService/ResolvePendingMelt",
+            &resolve_bytes,
+        );
+        assert!(!resolve_summary.starts_with("body_bytes="), "{resolve_summary}");
+        assert!(resolve_summary.len() <= crate::admin_cli::LOG_SUMMARY_BYTES_MAX);
+        assert!(resolve_summary.ends_with("..."), "{resolve_summary}");
+        let resolve_reason = resolve_summary
+            .split(" reason=")
+            .nth(1)
+            .expect("reason field present")
+            .strip_suffix("...")
+            .expect("ellipsis suffix");
+        assert_eq!(
+            resolve_reason.matches("\\u{").count(),
+            resolve_reason.matches('}').count(),
+            "{resolve_summary}",
+        );
+
+        let utf8_reason = "é".repeat(512);
+        assert_eq!(utf8_reason.len(), 1024);
+        let utf8_bytes = crate::proto::admin::ResolvePendingMeltRequest {
+            quote_digest: "ef".repeat(32),
+            expected_state_version: 1,
+            resolution: Some(
+                crate::proto::admin::resolve_pending_melt_request::Resolution::FailExpired(()),
+            ),
+            proof: None,
+            reason: utf8_reason,
+        }
+        .encode_to_vec();
+        let utf8_summary = crate::admin_cli::decode_request_body(
+            "/serialmint.admin.v1.AdminService/ResolvePendingMelt",
+            &utf8_bytes,
+        );
+        assert!(utf8_summary.len() <= crate::admin_cli::LOG_SUMMARY_BYTES_MAX);
+        assert!(utf8_summary.ends_with("..."), "{utf8_summary}");
+        let utf8_part = utf8_summary
+            .split(" reason=")
+            .nth(1)
+            .expect("reason field present")
+            .strip_suffix("...")
+            .expect("ellipsis suffix");
+        assert_eq!(
+            utf8_part.matches("\\u{e9}").count(),
+            utf8_part.matches("\\u{").count(),
+            "{utf8_summary}",
+        );
+
+        let oversized_structured = crate::proto::admin::ReconcileStuckMeltRequest {
+            id: 1,
+            expected_pay_message_id: 2,
+            expected_payment_hash: "a".repeat(crate::admin_cli::LOG_SUMMARY_BYTES_MAX),
+            reason: "short".to_owned(),
+            resolution: None,
+            proof: None,
+        }
+        .encode_to_vec();
+        assert_eq!(
+            crate::admin_cli::decode_request_body(
+                "/serialmint.admin.v1.AdminService/ReconcileStuckMelt",
+                &oversized_structured,
+            ),
+            format!("body_bytes={}", oversized_structured.len()),
+        );
+
+        let tight_prefix = "id=1 expected_pay_message_id=2 expected_payment_hash=";
+        let tight_hash_len = crate::admin_cli::LOG_SUMMARY_BYTES_MAX - tight_prefix.len() - 4;
+        let tight_structured = crate::proto::admin::ReconcileStuckMeltRequest {
+            id: 1,
+            expected_pay_message_id: 2,
+            expected_payment_hash: "a".repeat(tight_hash_len),
+            reason: "short".to_owned(),
+            resolution: None,
+            proof: None,
+        }
+        .encode_to_vec();
+        let tight_summary = crate::admin_cli::decode_request_body(
+            "/serialmint.admin.v1.AdminService/ReconcileStuckMelt",
+            &tight_structured,
+        );
+        assert_eq!(tight_summary, format!("{tight_prefix}{}", "a".repeat(tight_hash_len)));
     }
 }
