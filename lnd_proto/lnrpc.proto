@@ -114,6 +114,7 @@ message Chain {
 
 message GetInfoResponse {
   string identity_pubkey = 1;
+  bool synced_to_chain = 9;
   repeated Chain chains = 16;
 }
 

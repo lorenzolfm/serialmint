@@ -202,6 +202,49 @@ impl StoredProof {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredProofState {
+    hashed_secret: cashu::Point,
+    state: ProofState,
+}
+
+impl StoredProofState {
+    #[must_use]
+    pub const fn hashed_secret(&self) -> cashu::Point {
+        self.hashed_secret
+    }
+
+    #[must_use]
+    pub const fn state(&self) -> &ProofState {
+        &self.state
+    }
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::proofs, check_for_backend(diesel::pg::Pg))]
+struct StateRow {
+    hashed_secret: crate::queries::cashu_types::StoredPoint,
+    witness: Option<ProofWitness>,
+    spent_at: Option<time::OffsetDateTime>,
+}
+
+impl StateRow {
+    fn into_stored(self) -> StoredProofState {
+        let Self { hashed_secret, witness, spent_at } = self;
+        let hashed_secret = hashed_secret.0;
+        assert_eq!(
+            hashed_secret.to_compressed_bytes()[0],
+            0x02,
+            "SQL enforces proofs_hashed_secret_even_y"
+        );
+        let state = match spent_at {
+            Some(at) => ProofState::Spent { at, witness },
+            None => ProofState::Pending,
+        };
+        StoredProofState { hashed_secret, state }
+    }
+}
+
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::proofs, check_for_backend(diesel::pg::Pg))]
 struct Row {
@@ -255,74 +298,6 @@ impl Row {
     }
 }
 
-#[cfg(feature = "testing")]
-#[derive(Debug, Clone, PartialEq)]
-pub struct AuditProof {
-    pub hashed_secret: cashu::Point,
-    pub keyset_row_id: crate::types::KeysetRowId,
-    pub amount: crate::queries::Denomination,
-    pub secret: ProofSecret,
-    pub signature: cashu::Point,
-    pub seen_at: time::OffsetDateTime,
-    pub melt_quote_id: Option<crate::types::MeltQuoteId>,
-    pub state: ProofState,
-}
-
-#[cfg(feature = "testing")]
-#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::proofs, check_for_backend(diesel::pg::Pg))]
-struct AuditRow {
-    hashed_secret: crate::queries::cashu_types::StoredPoint,
-    keyset_id: crate::types::KeysetRowId,
-    amount: crate::queries::Denomination,
-    secret: ProofSecret,
-    signature: crate::queries::cashu_types::StoredPoint,
-    witness: Option<ProofWitness>,
-    seen_at: time::OffsetDateTime,
-    spent_at: Option<time::OffsetDateTime>,
-    melt_quote_id: Option<crate::types::MeltQuoteId>,
-}
-
-#[cfg(feature = "testing")]
-impl AuditRow {
-    fn into_audit(self) -> AuditProof {
-        let Self {
-            hashed_secret,
-            keyset_id,
-            amount,
-            secret,
-            signature,
-            witness,
-            seen_at,
-            spent_at,
-            melt_quote_id,
-        } = self;
-        let hashed_secret = hashed_secret.0;
-        assert_eq!(
-            hashed_secret.to_compressed_bytes()[0],
-            0x02,
-            "SQL enforces proofs_hashed_secret_even_y"
-        );
-        let state = if let Some(at) = spent_at {
-            assert!(at >= seen_at, "SQL enforces spent_at >= seen_at");
-            ProofState::Spent { at, witness }
-        } else {
-            assert!(melt_quote_id.is_some(), "SQL enforces pending proof has melt_quote_id");
-            ProofState::Pending
-        };
-        AuditProof {
-            hashed_secret,
-            keyset_row_id: keyset_id,
-            amount,
-            secret,
-            signature: signature.0,
-            seen_at,
-            melt_quote_id,
-            state,
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct NewSpentProof {
     pub secret: HashedProofSecret,
@@ -330,6 +305,40 @@ pub struct NewSpentProof {
     pub amount: crate::queries::Denomination,
     pub signature: cashu::Point,
     pub witness: Option<ProofWitness>,
+}
+
+type ProofsByHashedSecrets = diesel::dsl::Filter<
+    crate::schema::proofs::table,
+    diesel::dsl::EqAny<
+        crate::schema::proofs::hashed_secret,
+        Vec<crate::queries::cashu_types::StoredPoint>,
+    >,
+>;
+
+fn states_by_hashed_secrets_query(
+    stored: Vec<crate::queries::cashu_types::StoredPoint>,
+) -> diesel::dsl::Select<ProofsByHashedSecrets, diesel::dsl::AsSelect<StateRow, diesel::pg::Pg>> {
+    crate::schema::proofs::table
+        .filter(crate::schema::proofs::hashed_secret.eq_any(stored))
+        .select(StateRow::as_select())
+}
+
+pub async fn find_states_by_hashed_secrets(
+    connection: &mut crate::ReadConnection<'_>,
+    hashed_secrets: &crate::queries::BoundedBatch<cashu::Point, BATCH_MAX_USIZE>,
+) -> Result<Vec<StoredProofState>, crate::Error> {
+    if hashed_secrets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let stored: Vec<crate::queries::cashu_types::StoredPoint> =
+        hashed_secrets.iter().copied().map(crate::queries::cashu_types::StoredPoint).collect();
+    let rows: Vec<StateRow> =
+        states_by_hashed_secrets_query(stored).load_at_most(connection, BATCH_MAX.get()).await?;
+    assert!(
+        rows.len() <= hashed_secrets.len(),
+        "proofs primary key guarantees at most one row per queried hashed_secret"
+    );
+    Ok(rows.into_iter().map(StateRow::into_stored).collect())
 }
 
 pub async fn find_by_hashed_secrets(
@@ -351,48 +360,6 @@ pub async fn find_by_hashed_secrets(
         "proofs primary key guarantees at most one row per queried hashed_secret"
     );
     Ok(rows.into_iter().map(Row::into_stored).collect())
-}
-
-#[cfg(feature = "testing")]
-pub async fn list_for_audit(
-    connection: &mut crate::ReadConnection<'_>,
-    after: Option<cashu::Point>,
-    size: std::num::NonZeroU16,
-) -> Result<crate::Page<AuditProof>, crate::Error> {
-    assert!(size <= BATCH_MAX, "audit page size {size} exceeds BATCH_MAX {BATCH_MAX}");
-    let mut query = crate::schema::proofs::table
-        .select(AuditRow::as_select())
-        .order(crate::schema::proofs::hashed_secret.asc())
-        .into_boxed();
-    if let Some(after) = after {
-        query = query.filter(
-            crate::schema::proofs::hashed_secret
-                .gt(crate::queries::cashu_types::StoredPoint(after)),
-        );
-    }
-    let page: crate::Page<AuditRow> = query.load_page(connection, size).await?;
-    Ok(page.map(AuditRow::into_audit))
-}
-
-#[cfg(feature = "testing")]
-pub async fn any_spent(
-    connection: &mut crate::ReadConnection<'_>,
-    hashed_secrets: &crate::queries::NonEmptyBatch<cashu::Point, BATCH_MAX_USIZE>,
-) -> Result<bool, crate::Error> {
-    assert!(!hashed_secrets.is_empty());
-    assert!(hashed_secrets.len() <= BATCH_MAX_USIZE);
-    let stored: Vec<crate::queries::cashu_types::StoredPoint> = hashed_secrets
-        .iter()
-        .copied()
-        .map(|hashed_secret| {
-            assert_eq!(hashed_secret.to_compressed_bytes()[0], 0x02, "proofs_hashed_secret_even_y");
-            crate::queries::cashu_types::StoredPoint(hashed_secret)
-        })
-        .collect();
-    let spent = crate::schema::proofs::table
-        .filter(crate::schema::proofs::hashed_secret.eq_any(stored))
-        .filter(crate::schema::proofs::spent_at.is_not_null());
-    diesel::select(diesel::dsl::exists(spent)).load_one(connection).await
 }
 
 pub async fn insert_spent(
@@ -594,4 +561,31 @@ pub async fn bump_state_versions(
         )))
         .execute_exact(connection, expected)
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn find_states_by_hashed_secrets_projects_only_state_columns() {
+        let point = cashu::hash_to_curve(b"projection-regression-secret").unwrap();
+        let query =
+            super::states_by_hashed_secrets_query(vec![crate::queries::cashu_types::StoredPoint(
+                point,
+            )]);
+        let sql = diesel::debug_query::<diesel::pg::Pg, _>(&query).to_string();
+        assert!(sql.contains("\"proofs\".\"hashed_secret\""), "{sql}");
+        assert!(sql.contains("\"proofs\".\"witness\""), "{sql}");
+        assert!(sql.contains("\"proofs\".\"spent_at\""), "{sql}");
+        for excluded in [
+            "\"signature\"",
+            "\"secret\"",
+            "\"keyset_id\"",
+            "\"amount\"",
+            "\"seen_at\"",
+            "\"melt_quote_id\"",
+            "\"request_digest\"",
+        ] {
+            assert!(!sql.contains(excluded), "unexpected column {excluded} in SQL: {sql}");
+        }
+    }
 }

@@ -25,6 +25,7 @@ mod proto {
         tonic::include_proto!("serialmint.admin.v1");
     }
 }
+mod readiness;
 mod serve;
 mod shutdown;
 #[cfg(test)]
@@ -105,6 +106,7 @@ async fn serve(
     settings: crate::environment::Settings,
 ) -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     let crate::environment::Settings {
+        allow_tracked_dev_keys,
         grpc_socket,
         rest_socket,
         admin_grpc_socket,
@@ -143,6 +145,11 @@ async fn serve(
     drop(database_url);
 
     let telemetry = telemetry::init(telemetry)?;
+    for warning in
+        crate::readiness::environment_warnings(allow_tracked_dev_keys, Some(&relying_party))
+    {
+        tracing::warn!("{warning}");
+    }
     let mut watches = serialmint::watch::Builder::new();
     let mint_quote_watch = watches.hub::<features::mint::MintQuoteWatch>();
     let melt_quote_watch = watches.hub::<features::melt::MeltQuoteWatch>();
@@ -177,17 +184,21 @@ async fn serve(
             Ok(held) => held,
             Err(error) => break 'ran failed(&format!("the migrations' lock: {error}")),
         };
-        let capacity = tokio::select! {
+        let postgres = tokio::select! {
             biased;
             signal = signals.next() => {
                 break 'ran failed(&format!("{} during the boot", signal.name()))
             },
-            capacity = crate::databases::check_capacity(&databases.sessions, &database_pools) => {
-                capacity
+            postgres = crate::readiness::check_postgres(&databases.sessions, &database_pools) => {
+                postgres
             },
         };
-        if let Err(error) = capacity {
-            break 'ran failed(&error);
+        match postgres.status {
+            crate::readiness::CheckStatus::Pass => {},
+            crate::readiness::CheckStatus::Warn => {
+                tracing::warn!(detail = %postgres.detail, "database readiness warning");
+            },
+            crate::readiness::CheckStatus::Fail => break 'ran failed(&postgres.detail),
         }
         let ran = match held.migrate().await {
             Ok(ran) => ran,
@@ -235,6 +246,18 @@ async fn serve(
             Ok(info) => info,
             Err(error) => break 'ran failed(&format!("LND: {error}")),
         };
+        let wallet_probed = tokio::select! {
+            biased;
+            signal = signals.next() => {
+                break 'ran failed(&format!("{} during the boot", signal.name()))
+            },
+            probed = lnd.probe_wallet_balance() => probed,
+        };
+        if let Err(error) = wallet_probed {
+            tracing::warn!(%error, "LND wallet balance probe failed");
+        }
+        let meter = opentelemetry::global::meter(env!("CARGO_PKG_NAME"));
+        let lnd = serialmint::lightning_calls::Measured::new(lnd, &meter);
         let lnd = std::sync::Arc::new(lnd);
         let lnd_for_solvency = std::sync::Arc::clone(&lnd);
         let reserves: std::sync::Arc<dyn features::solvency::ReserveBalance> = lnd_for_solvency;
@@ -275,7 +298,7 @@ async fn serve(
             Ok(switches) => switches,
             Err(error) => break 'ran failed(&error),
         };
-        let disabled_crons = disabled_cron_keys(&schedule, &cron_switches);
+        let disabled_crons = crate::readiness::disabled_cron_keys(&schedule, &cron_switches);
         if !disabled_crons.is_empty() {
             let crons = disabled_crons.join(", ");
             tracing::warn!(
@@ -284,6 +307,7 @@ async fn serve(
                 "scheduled background crons are disabled"
             );
         }
+        let trusted_proxies = std::sync::Arc::new(trusted_proxies);
         let admin = handlers::grpc::admin::AdminState {
             database: databases.admin.pool(),
             cipher: std::sync::Arc::clone(&cipher),
@@ -291,7 +315,7 @@ async fn serve(
             mint_keys: std::sync::Arc::clone(&mint_keys),
             hasher: std::sync::Arc::new(password::Hasher::new(admin_hasher_slots)),
             error_floor: admin_error_floor,
-            trusted_proxies: std::sync::Arc::new(trusted_proxies),
+            trusted_proxies: std::sync::Arc::clone(&trusted_proxies),
             relying_party: std::sync::Arc::new(relying_party),
             schedule: std::sync::Arc::clone(&schedule),
             outbox_addresses: serialmint::messages::ADDRESSES,
@@ -309,6 +333,7 @@ async fn serve(
             melt_quote_watch,
             proof_state_watch,
             lightning_node_info,
+            trusted_proxies,
         };
         let bind_all = async {
             let grpc = bind("gRPC", "GRPC_SOCKET", grpc_socket).await?;
@@ -464,20 +489,6 @@ fn ended(
     }
 }
 
-fn disabled_cron_keys(
-    schedule: &serialmint::cron::Schedule,
-    switches: &[database::queries::crons::Switch],
-) -> Vec<&'static str> {
-    assert_eq!(switches.len(), schedule.crons().len(), "a switch for each cron");
-    schedule
-        .crons()
-        .iter()
-        .zip(switches)
-        .filter(|(cron, switch)| !switch.enabled(cron.default_enabled()))
-        .map(|(cron, _)| cron.key().get())
-        .collect()
-}
-
 fn stopped(error: &dyn std::fmt::Display) {
     tracing::error!(%error, "stopped");
 }
@@ -516,53 +527,5 @@ mod tests {
                 "{window:?}"
             );
         }
-    }
-
-    #[test]
-    fn disabled_cron_keys_includes_an_unswitched_default_off_cron() {
-        static JOBS: [serialmint::cron::Cron; 1] = [serialmint::cron::Cron::new(
-            "default-off",
-            std::time::Duration::from_mins(1),
-            std::time::Duration::from_secs(5),
-            false,
-            database::Budget::of(0),
-            |_, _| Box::pin(async { Ok(serialmint::cron::JobEnd::Finished) }),
-        )];
-        let schedule = serialmint::cron::Schedule::new(&JOBS).unwrap();
-        let switches = [database::queries::crons::Switch::NeverChanged; 2];
-        assert_eq!(crate::disabled_cron_keys(&schedule, &switches), ["default-off"]);
-    }
-
-    #[test]
-    fn disabled_cron_keys_lists_only_crons_switched_off_in_schedule_order() {
-        let schedule = serialmint::cron::Schedule::new(serialmint::crons::CRONS).unwrap();
-        let count = schedule.crons().len();
-        assert_eq!(count, 7);
-
-        let all_default = vec![database::queries::crons::Switch::NeverChanged; count];
-        assert_eq!(crate::disabled_cron_keys(&schedule, &all_default), Vec::<&str>::new());
-
-        let at = time::OffsetDateTime::UNIX_EPOCH;
-        let by_public_id = database::types::Uuidv7::new(database::testing::transaction_at(at));
-        let mut mixed = all_default;
-        mixed[0] = database::queries::crons::Switch::Changed(database::queries::crons::Change {
-            enabled: false,
-            at,
-            by_public_id,
-        });
-        mixed[2] = database::queries::crons::Switch::Changed(database::queries::crons::Change {
-            enabled: true,
-            at,
-            by_public_id,
-        });
-        mixed[4] = database::queries::crons::Switch::Changed(database::queries::crons::Change {
-            enabled: false,
-            at,
-            by_public_id,
-        });
-        assert_eq!(
-            crate::disabled_cron_keys(&schedule, &mixed),
-            vec![schedule.crons()[0].key().get(), schedule.crons()[4].key().get()]
-        );
     }
 }

@@ -41,9 +41,6 @@ pub const CLAIMED_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(64).unwr
 #[expect(clippy::as_conversions, reason = "a u16 to a usize, which widens, as `From` isn't const")]
 const _: () = assert!(CLAIMED_MAX.get() as usize >= ADDRESSES_MAX);
 
-#[cfg(feature = "testing")]
-pub const REVIVED_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(1000).unwrap();
-
 const TIME_TO_LIVE_MIN: std::time::Duration = std::time::Duration::from_secs(1);
 
 const TIME_TO_LIVE_MAX: std::time::Duration = std::time::Duration::from_hours(24 * 7);
@@ -588,6 +585,7 @@ pub struct Claimed {
     id: MessageId,
     address: Address,
     payload: Payload,
+    revivals: u32,
     hold: Hold,
 }
 
@@ -610,6 +608,11 @@ impl Claimed {
     #[must_use]
     pub const fn tries(&self) -> Try {
         self.hold.tries
+    }
+
+    #[must_use]
+    pub const fn revivals(&self) -> u32 {
+        self.revivals
     }
 
     #[must_use]
@@ -640,6 +643,7 @@ struct ClaimedRow {
     address: AddressText,
     payload: Payload,
     attempts: crate::types::NonNegativeSmallint,
+    revivals: crate::types::NonNegativeInteger,
     expires_at: Option<time::OffsetDateTime>,
     tries_max: crate::types::PositiveSmallint,
     pause_first_ms: crate::types::PositiveInteger,
@@ -1104,6 +1108,7 @@ fn claimed_message(row: ClaimedRow, token: crate::types::Uuidv7, addresses: &[Ad
         address: text,
         payload,
         attempts,
+        revivals,
         expires_at,
         tries_max,
         pause_first_ms,
@@ -1116,7 +1121,8 @@ fn claimed_message(row: ClaimedRow, token: crate::types::Uuidv7, addresses: &[Ad
     let Some(tries) = Try::new(*attempts, policy) else {
         unreachable!("{id:?}: try {}", *attempts);
     };
-    Claimed { id, address: named, payload, hold: Hold { id, token, tries, expiry } }
+    let revivals = (*revivals).unsigned_abs();
+    Claimed { id, address: named, payload, revivals, hold: Hold { id, token, tries, expiry } }
 }
 
 fn map_serial_claim_conflict(error: crate::Error) -> crate::Error {
@@ -1285,41 +1291,6 @@ pub async fn revive(
         .filter(crate::schema::outbox::expires_at.le(now));
     let past = past.load_at_most_one(connection).await?;
     Ok(past.map_or(Revival::NoneDead, |expires_at| Revival::PastItsExpiry { expires_at }))
-}
-
-#[cfg(feature = "testing")]
-pub async fn revive_all(
-    connection: &mut crate::WriteConnection<'_>,
-    address: Address,
-    addresses: &[Address],
-) -> Result<Vec<MessageId>, crate::Error> {
-    assert!(addresses.len() <= ADDRESSES_MAX, "{} addresses", addresses.len());
-    assert!(addresses.contains(&address), "{} is not handled", address.get());
-    let now = connection.now();
-    let dead = diesel::alias!(crate::schema::outbox as dead);
-    let ids = dead
-        .select(dead.field(crate::schema::outbox::id))
-        .filter(dead.field(crate::schema::outbox::dead_at).is_not_null())
-        .filter(dead.field(crate::schema::outbox::address).eq(address))
-        .filter(
-            dead.field(crate::schema::outbox::kind)
-                .eq(StoredKind::Lasting)
-                .or(dead.field(crate::schema::outbox::expires_at).gt(now)),
-        )
-        .order(dead.field(crate::schema::outbox::id))
-        .limit(i64::from(REVIVED_MAX.get()));
-    let revive =
-        diesel::update(crate::schema::outbox::table.filter(crate::schema::outbox::id.eq_any(ids)))
-            .set(revived(now));
-    let mut ids = revive
-        .returning(crate::schema::outbox::id)
-        .get_at_most(connection, REVIVED_MAX.get())
-        .await?;
-    ids.sort_unstable();
-    if !ids.is_empty() {
-        crate::listen::notify(connection, crate::listen::Channel::Outbox, "").await?;
-    }
-    Ok(ids)
 }
 
 type Revived = (
@@ -1879,8 +1850,7 @@ mod tests {
     }
 
     #[test]
-    fn a_revive_of_an_address_takes_a_thousand_at_most_and_a_list_a_hundred() {
-        assert_eq!(crate::queries::outbox::REVIVED_MAX.get(), 1000);
+    fn a_list_of_the_dead_takes_a_hundred_at_most() {
         assert_eq!(crate::queries::outbox::DEAD_LISTED_MAX.get(), 100);
     }
 

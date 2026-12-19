@@ -11,6 +11,7 @@ pub struct AppState {
     pub melt_quote_watch: features::watch::Hub<features::melt::MeltQuoteWatch>,
     pub proof_state_watch: features::watch::Hub<features::swap::ProofStateWatch>,
     pub lightning_node_info: features::melt::LightningNodeInfo,
+    pub trusted_proxies: std::sync::Arc<features::forwarded::TrustedProxies>,
 }
 
 #[cfg(test)]

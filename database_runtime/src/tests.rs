@@ -166,3 +166,59 @@ async fn rows_back_read_to_their_end_settle_the_write_and_rows_left_unread_misco
         "{written:?}"
     );
 }
+
+#[tokio::test]
+async fn postgres_probe_reports_capacity_recovery_pred_locks_and_privileges() {
+    let test_database = crate::testing::test_database().await;
+    let (client, connection) =
+        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+
+    let (sessions, _close) = crate::Sessions::new(test_database.database_url());
+    let probe = sessions.probe_postgres().await.unwrap();
+    assert!(!probe.in_recovery);
+    assert!(probe.usable_connections > 0);
+    assert!(probe.max_pred_locks_per_transaction >= 64);
+    assert!(probe.missing_write_privileges.is_empty(), "{:?}", probe.missing_write_privileges);
+
+    let db_name: String = client.query_one("SELECT current_database()", &[]).await.unwrap().get(0);
+    let role = format!("{db_name}_ro");
+    client
+        .batch_execute(&format!(
+            "CREATE ROLE {role} LOGIN; \
+             GRANT USAGE ON SCHEMA public TO {role}; \
+             GRANT SELECT ON ALL TABLES IN SCHEMA public TO {role};"
+        ))
+        .await
+        .unwrap();
+    let rest = test_database.url().strip_prefix("postgres://").unwrap();
+    let ro_url: crate::Url = match rest.split_once('@') {
+        Some((_, after)) => format!("postgres://{role}@{after}"),
+        None => format!("postgres://{role}@{rest}"),
+    }
+    .parse()
+    .unwrap();
+    let (ro_sessions, _ro_close) = crate::Sessions::new(&ro_url);
+    let ro_probe = ro_sessions.probe_postgres().await.unwrap();
+    let mut missing = ro_probe.missing_write_privileges;
+    missing.sort_unstable();
+    let mut required =
+        crate::lock::CORE_WRITES.map(|(table, privilege)| format!("{table} ({privilege})"));
+    required.sort_unstable();
+    assert_eq!(missing, required);
+
+    for (table, privilege) in crate::lock::CORE_WRITES {
+        client.batch_execute(&format!("GRANT {privilege} ON {table} TO {role}")).await.unwrap();
+    }
+    let granted = ro_sessions.probe_postgres().await.unwrap();
+    assert_eq!(granted.missing_write_privileges, Vec::<String>::new());
+
+    client
+        .batch_execute(&format!(
+            "REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {role}; \
+             REVOKE USAGE ON SCHEMA public FROM {role}; \
+             DROP ROLE {role};"
+        ))
+        .await
+        .unwrap();
+}

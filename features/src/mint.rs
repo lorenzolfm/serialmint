@@ -1,5 +1,3 @@
-use sha2::Digest as _;
-
 pub const AMOUNT_MIN: u64 = 1;
 
 pub const AMOUNT_MAX: u64 = 1_000_000;
@@ -104,10 +102,6 @@ impl crate::watch::Watch for MintQuoteWatch {
 
     type Value = database::queries::mint_quotes::MintQuote;
 
-    fn key(text: &str) -> Option<Self::Key> {
-        database::queries::mint_quotes::QuoteDigest::from_hex(text).ok()
-    }
-
     fn format_key(key: &Self::Key) -> String {
         key.to_hex()
     }
@@ -154,7 +148,7 @@ pub async fn watch_many(
     hub: &crate::watch::Hub<MintQuoteWatch>,
     quote_digests: crate::watch::KeyBatch<database::queries::mint_quotes::QuoteDigest>,
 ) -> Result<crate::watch::OpenedMany<MintQuoteWatch>, database::Error> {
-    hub.open_many(database, quote_digests).await
+    hub.open_many_subscriber(database, quote_digests).await
 }
 
 mod quote_digest_hex {
@@ -884,22 +878,14 @@ fn mint_request_digest(
     quote_digest: database::queries::mint_quotes::QuoteDigest,
     outputs: &crate::swap::SwapBatch<crate::swap::BlindedMessageInput>,
 ) -> database::queries::RequestDigest {
-    let mut hasher = sha2::Sha256::new();
-    hasher.update(b"cashu-mint:nut19:mint:v1");
-    hasher.update(quote_digest.to_hex().as_bytes());
-    let output_count =
-        u32::try_from(outputs.len()).unwrap_or_else(|_| unreachable!("outputs length fits in u32"));
-    hasher.update(output_count.to_be_bytes());
-    for output in outputs.iter() {
-        hasher.update(output.amount.get().to_be_bytes());
-        let keyset_bytes = output.keyset_id.as_bytes();
-        let keyset_length = u32::try_from(keyset_bytes.len())
-            .unwrap_or_else(|_| unreachable!("keyset id length fits in u32"));
-        hasher.update(keyset_length.to_be_bytes());
-        hasher.update(keyset_bytes);
-        hasher.update(output.blinded_message.to_compressed_bytes());
-    }
-    database::queries::RequestDigest::new(hasher.finalize().into())
+    let mut hasher = crate::swap::Nut19DigestHasher::new(b"cashu-mint:nut19:mint:v1");
+    hasher.update_quote_digest(quote_digest);
+    hasher.update_amount_keyset_outputs(outputs, |output| crate::swap::DigestOutput {
+        keyset_id: output.keyset_id,
+        amount: output.amount.get(),
+        blinded_message: output.blinded_message,
+    });
+    hasher.finish()
 }
 
 fn match_mint_replay(
@@ -1069,33 +1055,24 @@ fn mint_sign(
         mint_keys.active_keyset_for(&output_keyset).map_err(MintError::Derivation)?;
 
     let sign_workers = crate::swap::available_batch_workers(staged.outputs.len());
-    let crate::swap::SignedOutputs { mut new_signatures, issued } =
-        crate::swap::sign_outputs_for_keyset(
-            &staged.outputs,
-            &output_keyset,
-            &output_derived,
-            sign_workers,
-            |output| crate::swap::OutputToSign {
-                amount: output.amount,
-                keyset_id: output.keyset_id,
-                blinded_message: output.blinded_message,
-            },
-        )
-        .map_err(MintError::Dleq)?;
-    new_signatures
-        .sort_unstable_by_key(|signature| signature.blinded_message().to_compressed_bytes());
-
-    assert_eq!(new_signatures.len(), staged.outputs.len());
-    assert_eq!(issued.len(), staged.outputs.len());
-    assert!(new_signatures.windows(2).all(|pair| {
-        pair[0].blinded_message().to_compressed_bytes()
-            < pair[1].blinded_message().to_compressed_bytes()
-    }));
-    let signatures_sum: u64 = new_signatures
-        .iter()
-        .try_fold(0_u64, |total, signature| total.checked_add(signature.amount().get()))
-        .unwrap_or_else(|| unreachable!("ARRAY_LENGTH_MAX * DENOMINATION_MAX fits in u64"));
-    assert_eq!(signatures_sum, staged.output_sum);
+    let signed = crate::swap::sign_outputs_for_keyset(
+        &staged.outputs,
+        &output_keyset,
+        &output_derived,
+        sign_workers,
+        |output| crate::swap::OutputToSign {
+            amount: output.amount,
+            keyset_id: output.keyset_id,
+            blinded_message: output.blinded_message,
+        },
+    )
+    .map_err(MintError::Dleq)?;
+    let crate::swap::SignedOutputs { new_signatures, issued } =
+        crate::swap::sort_and_verify_signed_outputs(
+            signed,
+            staged.outputs.len(),
+            staged.output_sum,
+        );
 
     Ok(SignedMint { commit: MintCommit { new_signatures, output_keyset }, issued })
 }
@@ -3214,5 +3191,76 @@ mod tests {
         assert!(message.contains(first_hex), "{message}");
         assert!(message.contains(other_hex), "{message}");
         assert!(message.contains("docs/runbooks/disaster-recovery.md"), "{message}");
+    }
+
+    #[test]
+    fn mint_request_digest_matches_golden_vector() {
+        use sha2::Digest as _;
+        use std::fmt::Write as _;
+
+        let quote_digest = database::queries::mint_quotes::QuoteDigest::from_hex(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        )
+        .unwrap();
+        let keyset_a = cashu::KeysetId::from_hex(
+            "01000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        )
+        .unwrap();
+        let keyset_b = cashu::KeysetId::from_hex(
+            "01202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+        )
+        .unwrap();
+        let point_1 = cashu::Point::from_hex(
+            "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+        )
+        .unwrap();
+        let point_2 = cashu::Point::from_hex(
+            "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+        )
+        .unwrap();
+        let outputs = crate::swap::SwapBatch::try_from_vec(vec![
+            crate::swap::BlindedMessageInput {
+                amount: database::queries::Denomination::new(8).unwrap(),
+                keyset_id: keyset_a,
+                blinded_message: point_1,
+            },
+            crate::swap::BlindedMessageInput {
+                amount: database::queries::Denomination::new(4).unwrap(),
+                keyset_id: keyset_b,
+                blinded_message: point_2,
+            },
+        ])
+        .unwrap();
+
+        let mut reference = sha2::Sha256::new();
+        reference.update(b"cashu-mint:nut19:mint:v1");
+        reference.update(quote_digest.to_hex().as_bytes());
+        reference.update(2_u32.to_be_bytes());
+        reference.update(8_u64.to_be_bytes());
+        reference.update(33_u32.to_be_bytes());
+        reference.update(keyset_a.as_bytes());
+        reference.update(point_1.to_compressed_bytes());
+        reference.update(4_u64.to_be_bytes());
+        reference.update(33_u32.to_be_bytes());
+        reference.update(keyset_b.as_bytes());
+        reference.update(point_2.to_compressed_bytes());
+        let expected = database::queries::RequestDigest::new(reference.finalize().into());
+
+        let mut keyset_first = crate::swap::Nut19DigestHasher::new(b"cashu-mint:nut19:mint:v1");
+        keyset_first.update_quote_digest(quote_digest);
+        keyset_first.update_keyset_amount_outputs(&outputs, |output| crate::swap::DigestOutput {
+            keyset_id: output.keyset_id,
+            amount: output.amount.get(),
+            blinded_message: output.blinded_message,
+        });
+
+        let actual = crate::mint::mint_request_digest(quote_digest, &outputs);
+        assert_eq!(actual, expected);
+        assert_ne!(actual, keyset_first.finish());
+        let mut actual_hex = String::with_capacity(64);
+        for byte in actual.as_bytes() {
+            write!(&mut actual_hex, "{byte:02x}").unwrap();
+        }
+        assert_eq!(actual_hex, "2f52faa4193c273f4422e7c5d07030776faf87fe14b954c62bd286e5bbb3ff5e");
     }
 }

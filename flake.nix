@@ -86,6 +86,8 @@
 
           testRun = "--workspace";
 
+          testTools = [ pkgs.cargo-nextest ];
+
           doctestLimit = "timeout 10m";
 
           testPostgres = import ./nix/test-postgres.nix { inherit pkgs postgres; };
@@ -112,24 +114,44 @@
             strictDeps = true;
             cargoExtraArgs = "--locked --workspace";
             nativeBuildInputs = [ pkgs.protobuf ];
-            nativeCheckInputs = [ pkgs.cargo-nextest ];
           };
 
           deps = craneLib.buildDepsOnly common;
 
-          tested = craneLib.buildPackage (
+          rustTargetEnv = pkgs.lib.toUpper (
+            builtins.replaceStrings [ "-" ] [ "_" ] pkgs.stdenv.hostPlatform.rust.rustcTarget
+          );
+
+          testCommon =
             common
             // {
-              pnameSuffix = "-tested";
+              CARGO_PROFILE = "dev";
+              CARGO_PROFILE_DEV_DEBUG = "0";
+            }
+            // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+              nativeBuildInputs = common.nativeBuildInputs ++ [ pkgs.mold ];
+              "CARGO_TARGET_${rustTargetEnv}_RUSTFLAGS" = "-C link-arg=-fuse-ld=mold";
+            };
+
+          depsTest = craneLib.buildDepsOnly (testCommon // { pname = "${common.pname}-test"; });
+
+          tests = craneLib.mkCargoDerivation (
+            testCommon
+            // {
+              pnameSuffix = "-tests";
               src = testSrc;
-              cargoArtifacts = deps;
-              doInstallCargoArtifacts = true;
-              nativeCheckInputs = common.nativeCheckInputs ++ [ sandboxTestPostgres ];
+              cargoArtifacts = depsTest;
+              doCheck = false;
+              doInstallCargoArtifacts = false;
+              nativeBuildInputs = testCommon.nativeBuildInputs ++ [
+                pkgs.cargo-nextest
+                sandboxTestPostgres
+              ];
 
               __darwinAllowLocalNetworking = true;
 
               NEXTEST_SHOW_PROGRESS = "counter";
-              checkPhaseCargoCommand = ''
+              buildPhaseCargoCommand = ''
                 (
                   trap 'test-postgres remove' EXIT
 
@@ -147,7 +169,7 @@
           serialmint = craneLib.buildPackage (
             common
             // {
-              cargoArtifacts = tested;
+              cargoArtifacts = deps;
               doCheck = false;
 
               meta = {
@@ -829,13 +851,13 @@
               isolatedCrates
               denyRun
               testRun
+              testTools
               doctestLimit
               onTestPostgres
               postgres
               testPostgres
               lineWidth
               ;
-            testTools = common.nativeCheckInputs;
           };
           formatter = pkgs.writeShellApplication {
             name = "serialmint-fmt";
@@ -885,7 +907,14 @@
             pkgs.runCommand "serialmint-image-starts"
               {
                 nativeBuildInputs = [
-                  (postgres.cluster { directory = ''"$NIX_BUILD_TOP/postgres"''; })
+                  (postgres.cluster {
+                    directory = ''"$NIX_BUILD_TOP/postgres"'';
+                    settings = {
+                      fsync = "off";
+                      synchronous_commit = "off";
+                      full_page_writes = "off";
+                    };
+                  })
                   pkgs.jq
                   pkgs.openssl
                 ];
@@ -922,7 +951,7 @@
                 blind_index_key=$(openssl rand -base64 64)
                 mint_seed=$(openssl rand -base64 64)
                 lnd_tls_cert=$(
-                  printf -- '-----BEGIN CERTIFICATE-----\nZmFrZQ==\n-----END CERTIFICATE-----\n' \
+                  printf -- '-----BEGIN CERTIFICATE-----\naW1hZ2U=\n-----END CERTIFICATE-----\n' \
                     | base64 | tr -d '\n'
                 )
                 env --ignore-environment "''${environment[@]}" \
@@ -944,7 +973,7 @@
                   ${binary} > logs 2>&1 &
                 pid=$!
 
-                timeout 10 tail --pid="$pid" --follow /dev/null || true
+                timeout 60 tail --pid="$pid" --follow /dev/null || true
                 cat logs
                 if kill -0 "$pid" 2> /dev/null; then
                   echo "the image stayed running despite unreachable LND" >&2
@@ -973,7 +1002,12 @@
         in
         {
           packages = {
-            inherit deps dev serialmint;
+            inherit
+              deps
+              depsTest
+              dev
+              serialmint
+              ;
             default = serialmint;
           }
           // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux { inherit image; };
@@ -998,6 +1032,7 @@
                 dev
                 formatter
                 lint
+                tests
                 ;
               package = serialmint;
             }

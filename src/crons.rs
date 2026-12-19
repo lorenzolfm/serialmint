@@ -98,6 +98,31 @@ pub struct PendingMeltsChecked {
 pub const PENDING_TRACK_CONCURRENCY_MAX: std::num::NonZeroU16 =
     std::num::NonZeroU16::new(16).unwrap();
 
+#[derive(Debug)]
+pub struct PendingMeltsCursor(
+    std::sync::Mutex<Option<database::queries::melt_quotes::PendingMeltCursor>>,
+);
+
+impl PendingMeltsCursor {
+    #[must_use]
+    pub const fn starting_after(
+        after: Option<database::queries::melt_quotes::PendingMeltCursor>,
+    ) -> Self {
+        Self(std::sync::Mutex::new(after))
+    }
+
+    #[must_use]
+    pub fn load(&self) -> Option<database::queries::melt_quotes::PendingMeltCursor> {
+        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn store(&self, after: Option<database::queries::melt_quotes::PendingMeltCursor>) {
+        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = after;
+    }
+}
+
+static PENDING_MELTS_CURSOR: PendingMeltsCursor = PendingMeltsCursor::starting_after(None);
+
 pub const SETTLE_PENDING_MELTS: crate::cron::Cron = crate::cron::Cron::new(
     "settle-pending-melts",
     std::time::Duration::from_secs(10),
@@ -106,18 +131,35 @@ pub const SETTLE_PENDING_MELTS: crate::cron::Cron = crate::cron::Cron::new(
     database::Budget::of(1 + 2 * features::melt::PENDING_SETTLE_BATCH_MAX.get()),
     |context, stop| {
         Box::pin(async move {
-            let checked =
-                settle_pending_melts_once(&context, &stop, features::melt::PENDING_SETTLE_AGE)
-                    .await?;
-            match (checked.settled, checked.failed) {
-                (0, 0) => {
-                    tracing::debug!(still_pending = checked.still_pending, "checked pending melts");
+            let checked = settle_pending_melts_once(
+                &context,
+                &stop,
+                features::melt::PENDING_SETTLE_AGE,
+                &PENDING_MELTS_CURSOR,
+            )
+            .await?;
+            let has_more = PENDING_MELTS_CURSOR.load().is_some();
+            match (checked.settled, checked.failed, has_more) {
+                (0, 0, false) => {
+                    tracing::debug!(
+                        still_pending = checked.still_pending,
+                        has_more,
+                        "checked pending melts"
+                    );
                 },
-                (settled, failed) => {
+                (0, 0, true) => {
+                    tracing::warn!(
+                        still_pending = checked.still_pending,
+                        has_more,
+                        "checked pending melts; continuing to next page"
+                    );
+                },
+                (settled, failed, _) => {
                     tracing::info!(
                         settled,
                         failed,
                         still_pending = checked.still_pending,
+                        has_more,
                         "reconciled pending melts"
                     );
                 },
@@ -169,6 +211,7 @@ pub async fn settle_pending_melts_once(
     context: &crate::cron::Context,
     stop: &stop::Stop,
     minimum_age: std::time::Duration,
+    cursor: &PendingMeltsCursor,
 ) -> Result<PendingMeltsChecked, crate::cron::Error> {
     if stop.is_closed() {
         return Ok(PendingMeltsChecked {
@@ -179,14 +222,21 @@ pub async fn settle_pending_melts_once(
         });
     }
     let pool = context.database.pool();
-    let pending = features::melt::stale_pending_melts(
-        &pool,
-        minimum_age,
-        features::melt::PENDING_SETTLE_BATCH_MAX,
-    )
-    .await?;
-    let pending_count = pending.len();
+    let after = cursor.load();
+    let features::melt::PendingMeltsPage { melts, next_after } =
+        features::melt::stale_pending_melts(
+            &pool,
+            minimum_age,
+            after,
+            features::melt::PENDING_SETTLE_BATCH_MAX,
+        )
+        .await?;
+    let pending_count = melts.len();
     assert!(pending_count <= usize::from(features::melt::PENDING_SETTLE_BATCH_MAX.get()));
+    if next_after.is_some() {
+        assert_eq!(pending_count, usize::from(features::melt::PENDING_SETTLE_BATCH_MAX.get()));
+        assert_ne!(next_after, after, "a page that has more moves the cursor");
+    }
     if stop.is_closed() {
         return Ok(PendingMeltsChecked {
             settled: 0,
@@ -195,7 +245,8 @@ pub async fn settle_pending_melts_once(
             end: crate::cron::JobEnd::Interrupted,
         });
     }
-    let mut pending = pending.into_iter();
+    cursor.store(next_after);
+    let mut pending = melts.into_iter();
     let mut in_flight = tokio::task::JoinSet::new();
     for melt in pending.by_ref().take(usize::from(PENDING_TRACK_CONCURRENCY_MAX.get())) {
         settle_pending_melts_spawn(&mut in_flight, &context.lightning, melt);
@@ -210,6 +261,7 @@ pub async fn settle_pending_melts_once(
             biased;
             () = stop.closed() => {
                 in_flight.shutdown().await;
+                cursor.store(after);
                 return Ok(PendingMeltsChecked {
                     settled,
                     failed,
@@ -404,6 +456,8 @@ pub struct SolvencyChecked {
     pub total_liabilities_satoshis: u64,
     pub channel_balance_satoshis: u64,
     pub total_reserves_satoshis: u64,
+    pub deficit_satoshis: u64,
+    pub ledger_anomalies: u64,
     pub solvent: bool,
     pub end: crate::cron::JobEnd,
 }
@@ -417,6 +471,13 @@ pub const CHECK_SOLVENCY: crate::cron::Cron = crate::cron::Cron::new(
     |context, _stop| {
         Box::pin(async move {
             let checked = check_solvency_once(&context).await?;
+            if !checked.solvent {
+                return Err(format!(
+                    "mint is insolvent: deficit_satoshis={}, ledger_anomalies={}",
+                    checked.deficit_satoshis, checked.ledger_anomalies,
+                )
+                .into());
+            }
             Ok(checked.end)
         })
     },
@@ -427,13 +488,15 @@ struct SolvencyMetrics {
     total_liabilities: opentelemetry::metrics::Gauge<u64>,
     channel_balance: opentelemetry::metrics::Gauge<u64>,
     total_reserves: opentelemetry::metrics::Gauge<u64>,
+    deficit: opentelemetry::metrics::Gauge<u64>,
+    ledger_anomalies: opentelemetry::metrics::Gauge<u64>,
+    solvent: opentelemetry::metrics::Gauge<u64>,
+    reserve_check_errors: opentelemetry::metrics::Counter<u64>,
 }
 
-fn solvency_metrics() -> &'static SolvencyMetrics {
-    static METRICS: std::sync::OnceLock<SolvencyMetrics> = std::sync::OnceLock::new();
-    METRICS.get_or_init(|| {
-        let meter = opentelemetry::global::meter(env!("CARGO_PKG_NAME"));
-        SolvencyMetrics {
+impl SolvencyMetrics {
+    fn new(meter: &opentelemetry::metrics::Meter) -> Self {
+        Self {
             outstanding: meter
                 .u64_gauge("serialmint.outstanding_satoshis")
                 .with_unit("sat")
@@ -454,28 +517,54 @@ fn solvency_metrics() -> &'static SolvencyMetrics {
                 .with_unit("sat")
                 .with_description("Local channel and confirmed on-chain reserves")
                 .build(),
+            deficit: meter
+                .u64_gauge("serialmint.solvency.deficit_satoshis")
+                .with_unit("sat")
+                .with_description("Shortfall of reserves below total mint liabilities")
+                .build(),
+            ledger_anomalies: meter
+                .u64_gauge("serialmint.solvency.ledger_anomalies")
+                .with_unit("{keyset}")
+                .with_description("Keysets where spent proofs exceed issued signatures")
+                .build(),
+            solvent: meter
+                .u64_gauge("serialmint.solvency.solvent")
+                .with_unit("{state}")
+                .with_description("Whether the mint is solvent (1) or insolvent (0)")
+                .build(),
+            reserve_check_errors: meter
+                .u64_counter("serialmint.solvency.reserve_check_errors")
+                .with_unit("{error}")
+                .with_description("Failed LND reserve balance checks during solvency cron")
+                .build(),
         }
+    }
+}
+
+fn solvency_metrics() -> &'static SolvencyMetrics {
+    static METRICS: std::sync::OnceLock<SolvencyMetrics> = std::sync::OnceLock::new();
+    METRICS.get_or_init(|| {
+        let meter = opentelemetry::global::meter(env!("CARGO_PKG_NAME"));
+        SolvencyMetrics::new(&meter)
     })
 }
 
 pub async fn check_solvency_once(
     context: &crate::cron::Context,
 ) -> Result<SolvencyChecked, crate::cron::Error> {
+    check_solvency_once_with_metrics(context, solvency_metrics()).await
+}
+
+async fn check_solvency_once_with_metrics(
+    context: &crate::cron::Context,
+    metrics: &SolvencyMetrics,
+) -> Result<SolvencyChecked, crate::cron::Error> {
     let pool = context.database.pool();
     let report = features::solvency::report(&pool).await?;
 
-    let metrics = solvency_metrics();
-    for keyset in &report.keysets {
-        metrics.outstanding.record(
-            keyset.outstanding_satoshis,
-            &[
-                opentelemetry::KeyValue::new("keyset.id", keyset.keyset_id.to_hex()),
-                opentelemetry::KeyValue::new("keyset.unit", keyset.unit.as_str()),
-            ],
-        );
-    }
-    metrics.total_liabilities.record(report.total_liabilities_satoshis, &[]);
-
+    let ledger_anomalies = u64::try_from(report.ledger_anomalies.len())
+        .unwrap_or_else(|_| unreachable!("ledger anomalies count fits in u64"));
+    metrics.ledger_anomalies.record(ledger_anomalies, &[]);
     for anomaly in &report.ledger_anomalies {
         tracing::error!(
             keyset_id = %anomaly.keyset_id.to_hex(),
@@ -487,18 +576,36 @@ pub async fn check_solvency_once(
         );
     }
 
-    let reserves = context.lightning.reserve_balances().await.inspect_err(|error| {
-        if let features::solvency::ReserveBalanceError::WalletUnavailable {
-            channel_local_satoshis,
-            ..
-        } = error
-        {
-            metrics.channel_balance.record(*channel_local_satoshis, &[]);
-        }
+    let balances = context.lightning.reserve_balances().await;
+    let evaluated = balances.and_then(|balances| report.evaluate(balances));
+    let evaluation = evaluated.inspect_err(|error| {
+        let reason = match error {
+            features::solvency::ReserveBalanceError::Unavailable(_) => "unavailable",
+            features::solvency::ReserveBalanceError::WalletUnavailable {
+                channel_local_satoshis,
+                ..
+            } => {
+                metrics.channel_balance.record(*channel_local_satoshis, &[]);
+                "wallet_unavailable"
+            },
+        };
+        metrics.reserve_check_errors.add(1, &[opentelemetry::KeyValue::new("reason", reason)]);
     })?;
-    let evaluation = report.evaluate(reserves)?;
-    metrics.channel_balance.record(reserves.channel_local_satoshis, &[]);
+
+    for keyset in &report.keysets {
+        metrics.outstanding.record(
+            keyset.outstanding_satoshis,
+            &[
+                opentelemetry::KeyValue::new("keyset.id", keyset.keyset_id.to_hex()),
+                opentelemetry::KeyValue::new("keyset.unit", keyset.unit.as_str()),
+            ],
+        );
+    }
+    metrics.total_liabilities.record(report.total_liabilities_satoshis, &[]);
+    metrics.channel_balance.record(evaluation.reserves.channel_local_satoshis, &[]);
     metrics.total_reserves.record(evaluation.total_reserves_satoshis, &[]);
+    metrics.deficit.record(evaluation.deficit_satoshis, &[]);
+    metrics.solvent.record(u64::from(evaluation.solvent), &[]);
 
     if evaluation.solvent {
         tracing::debug!(
@@ -519,15 +626,17 @@ pub async fn check_solvency_once(
             total_liabilities_satoshis = report.total_liabilities_satoshis,
             total_reserves_satoshis = evaluation.total_reserves_satoshis,
             deficit_satoshis = evaluation.deficit_satoshis,
-            ledger_anomalies = report.ledger_anomalies.len(),
+            ledger_anomalies,
             "mint solvency check failed"
         );
     }
     Ok(SolvencyChecked {
         total_outstanding_satoshis: report.total_outstanding_satoshis,
         total_liabilities_satoshis: report.total_liabilities_satoshis,
-        channel_balance_satoshis: reserves.channel_local_satoshis,
+        channel_balance_satoshis: evaluation.reserves.channel_local_satoshis,
         total_reserves_satoshis: evaluation.total_reserves_satoshis,
+        deficit_satoshis: evaluation.deficit_satoshis,
+        ledger_anomalies,
         solvent: evaluation.solvent,
         end: crate::cron::JobEnd::Finished,
     })
@@ -868,6 +977,11 @@ mod tests {
 
     struct StubLightning {
         plans: std::collections::HashMap<database::queries::mint_quotes::PaymentHash, TrackPlan>,
+        reserves: std::sync::Mutex<
+            Option<
+                Result<features::solvency::LndBalances, features::solvency::ReserveBalanceError>,
+            >,
+        >,
         in_flight: std::sync::atomic::AtomicUsize,
         peak_in_flight: std::sync::atomic::AtomicUsize,
         started: tokio::sync::watch::Sender<usize>,
@@ -885,11 +999,33 @@ mod tests {
             let (cancelled, _cancelled_rx) = tokio::sync::watch::channel(0);
             Self {
                 plans,
+                reserves: std::sync::Mutex::new(None),
                 in_flight: std::sync::atomic::AtomicUsize::new(0),
                 peak_in_flight: std::sync::atomic::AtomicUsize::new(0),
                 started,
                 cancelled,
             }
+        }
+
+        fn with_reserves(
+            reserves: Result<
+                features::solvency::LndBalances,
+                features::solvency::ReserveBalanceError,
+            >,
+        ) -> Self {
+            let stub = Self::new(std::collections::HashMap::new());
+            stub.set_reserves(reserves);
+            stub
+        }
+
+        fn set_reserves(
+            &self,
+            reserves: Result<
+                features::solvency::LndBalances,
+                features::solvency::ReserveBalanceError,
+            >,
+        ) {
+            *self.reserves.lock().unwrap() = Some(reserves);
         }
 
         fn peak_in_flight(&self) -> usize {
@@ -931,7 +1067,8 @@ mod tests {
 
     impl features::solvency::ReserveBalance for StubLightning {
         fn reserve_balances(&self) -> features::solvency::ReserveBalanceFuture<'_> {
-            panic!("unused in melt test")
+            let reserves = self.reserves.lock().unwrap().clone().expect("unused in melt test");
+            Box::pin(async move { reserves })
         }
     }
 
@@ -1271,6 +1408,7 @@ mod tests {
                     &context,
                     &stop,
                     features::melt::PENDING_SETTLE_AGE,
+                    &crate::crons::PendingMeltsCursor::starting_after(None),
                 ),
             )
             .await
@@ -1379,6 +1517,7 @@ mod tests {
                     &context,
                     &stop,
                     features::melt::PENDING_SETTLE_AGE,
+                    &crate::crons::PendingMeltsCursor::starting_after(None),
                 ),
             )
             .await
@@ -1467,6 +1606,7 @@ mod tests {
                     &context,
                     &stop,
                     features::melt::PENDING_SETTLE_AGE,
+                    &crate::crons::PendingMeltsCursor::starting_after(None),
                 ),
             )
             .await
@@ -1578,6 +1718,7 @@ mod tests {
                 &context,
                 &stop,
                 features::melt::PENDING_SETTLE_AGE,
+                &crate::crons::PendingMeltsCursor::starting_after(None),
             ),
         )
         .await
@@ -1659,6 +1800,7 @@ mod tests {
         let exhausted = melts[1].payment_hash.as_bytes().as_slice();
         let finished = melts[3].payment_hash.as_bytes().as_slice();
 
+        let cursor = crate::crons::PendingMeltsCursor::starting_after(None);
         let reconcile = || {
             database::within(
                 database::Budget::of(5),
@@ -1666,6 +1808,7 @@ mod tests {
                     &context,
                     &stop,
                     features::melt::PENDING_SETTLE_AGE,
+                    &cursor,
                 ),
             )
         };
@@ -1821,6 +1964,7 @@ mod tests {
                 &context,
                 &stop,
                 features::melt::PENDING_SETTLE_AGE,
+                &crate::crons::PendingMeltsCursor::starting_after(None),
             ),
         )
         .await
@@ -1900,5 +2044,780 @@ mod tests {
         assert_eq!(states[1].state, features::swap::TokenState::Pending);
         assert_eq!(states[2].state, features::swap::TokenState::Pending);
         assert_eq!(states[3].state, features::swap::TokenState::Pending);
+    }
+
+    #[tokio::test]
+    async fn pending_melts_paginate_past_unresolved_batch_and_wrap_around() {
+        const START_UNIX: i64 = 1_762_730_000;
+        let batch_max = usize::from(features::melt::PENDING_SETTLE_BATCH_MAX.get());
+        let total_melts = batch_max + 1;
+        let test_database = database::testing::test_database().await;
+        let current = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(START_UNIX));
+        let current_for_clock = std::sync::Arc::clone(&current);
+        let clock = std::sync::Arc::new(move || {
+            time::OffsetDateTime::from_unix_timestamp(
+                current_for_clock.load(std::sync::atomic::Ordering::SeqCst),
+            )
+            .unwrap()
+        });
+        let (database, _close) = database_runtime::Database::build_with_clock(
+            test_database.database_url(),
+            database_runtime::PoolOptions::new(
+                "crons-melt-pagination-test",
+                std::num::NonZeroU16::new(4).unwrap(),
+                database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap(),
+            ),
+            clock,
+            database::Budgeting::Required,
+        );
+        let pool = database.pool();
+        let mint_keys =
+            std::sync::Arc::new(features::keysets::MintKeys::new(cashu::testing::seed()).unwrap());
+        let melts = seed_pending_melts(&pool, &mint_keys, &current, START_UNIX, total_melts).await;
+
+        let mut plans = std::collections::HashMap::new();
+        for (index, melt) in melts.iter().enumerate() {
+            if index < batch_max {
+                let state = if index % 2 == 0 {
+                    crate::lightning::PaymentState::InFlight
+                } else {
+                    crate::lightning::PaymentState::NotFound
+                };
+                plans.insert(melt.payment_hash, TrackPlan::Immediate(state));
+            } else {
+                plans.insert(
+                    melt.payment_hash,
+                    TrackPlan::Immediate(crate::lightning::PaymentState::Succeeded {
+                        preimage: melt.preimage,
+                        fee_paid_satoshis: 1,
+                    }),
+                );
+            }
+        }
+        let lightning = std::sync::Arc::new(StubLightning::new(plans));
+        let cloned_lightning = std::sync::Arc::clone(&lightning);
+        let lightning_client: std::sync::Arc<dyn crate::lightning::Lightning> = cloned_lightning;
+        let context = crate::cron::Context {
+            database: database.clone(),
+            lightning: lightning_client,
+            mint_keys: std::sync::Arc::clone(&mint_keys),
+        };
+        let (stop, _guard) = stop::new();
+
+        let cursor = crate::crons::PendingMeltsCursor::starting_after(None);
+        let first = database::within(
+            database::Budget::of(1 + 2 * features::melt::PENDING_SETTLE_BATCH_MAX.get()),
+            crate::crons::settle_pending_melts_once(
+                &context,
+                &stop,
+                features::melt::PENDING_SETTLE_AGE,
+                &cursor,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.settled, 0);
+        assert_eq!(first.failed, 0);
+        assert_eq!(first.still_pending, batch_max);
+        assert_eq!(first.end, crate::cron::JobEnd::Finished);
+        assert!(cursor.load().is_some());
+
+        let second = database::within(
+            database::Budget::of(1 + 2 * features::melt::PENDING_SETTLE_BATCH_MAX.get()),
+            crate::crons::settle_pending_melts_once(
+                &context,
+                &stop,
+                features::melt::PENDING_SETTLE_AGE,
+                &cursor,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            second,
+            crate::crons::PendingMeltsChecked {
+                settled: 1,
+                failed: 0,
+                still_pending: 0,
+                end: crate::cron::JobEnd::Finished,
+            }
+        );
+        assert_eq!(cursor.load(), None);
+
+        let features::melt::FindQuoteOutcome::Found(newest) = database::within(
+            database::Budget::of(1),
+            features::melt::find_quote(&pool, melts[batch_max].quote_id),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected newest quote Found");
+        };
+        assert!(matches!(
+            newest.quote.state(),
+            database::queries::melt_quotes::MeltQuoteState::Paid { .. }
+        ));
+
+        let wrapped = database::within(
+            database::Budget::of(1 + 2 * features::melt::PENDING_SETTLE_BATCH_MAX.get()),
+            crate::crons::settle_pending_melts_once(
+                &context,
+                &stop,
+                features::melt::PENDING_SETTLE_AGE,
+                &cursor,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(wrapped.settled, 0);
+        assert_eq!(wrapped.failed, 0);
+        assert_eq!(wrapped.still_pending, batch_max);
+        assert_eq!(cursor.load(), None, "a last page that is full has nothing after it");
+        assert_eq!(wrapped.end, crate::cron::JobEnd::Finished);
+    }
+
+    #[tokio::test]
+    async fn stop_preserves_pending_melt_cursor_without_skipping_rows() {
+        const START_UNIX: i64 = 1_762_740_000;
+        let batch_max = usize::from(features::melt::PENDING_SETTLE_BATCH_MAX.get());
+        let total_melts = batch_max + 1;
+        let test_database = database::testing::test_database().await;
+        let current = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(START_UNIX));
+        let current_for_clock = std::sync::Arc::clone(&current);
+        let clock = std::sync::Arc::new(move || {
+            time::OffsetDateTime::from_unix_timestamp(
+                current_for_clock.load(std::sync::atomic::Ordering::SeqCst),
+            )
+            .unwrap()
+        });
+        let (database, _close) = database_runtime::Database::build_with_clock(
+            test_database.database_url(),
+            database_runtime::PoolOptions::new(
+                "crons-melt-stop-cursor-test",
+                std::num::NonZeroU16::new(4).unwrap(),
+                database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap(),
+            ),
+            clock,
+            database::Budgeting::Required,
+        );
+        let pool = database.pool();
+        let mint_keys =
+            std::sync::Arc::new(features::keysets::MintKeys::new(cashu::testing::seed()).unwrap());
+        let melts = seed_pending_melts(&pool, &mint_keys, &current, START_UNIX, total_melts).await;
+
+        let mut hang_plans = std::collections::HashMap::new();
+        for (index, melt) in melts.iter().enumerate() {
+            if index < batch_max {
+                hang_plans.insert(
+                    melt.payment_hash,
+                    TrackPlan::Immediate(crate::lightning::PaymentState::InFlight),
+                );
+            } else {
+                hang_plans.insert(melt.payment_hash, TrackPlan::Hang);
+            }
+        }
+        let hanging_lightning = std::sync::Arc::new(StubLightning::new(hang_plans));
+        let cloned_hanging = std::sync::Arc::clone(&hanging_lightning);
+        let hanging_client: std::sync::Arc<dyn crate::lightning::Lightning> = cloned_hanging;
+        let hanging_context = crate::cron::Context {
+            database: database.clone(),
+            lightning: hanging_client,
+            mint_keys: std::sync::Arc::clone(&mint_keys),
+        };
+        let (run_stop, _run_guard) = stop::new();
+
+        let cursor = std::sync::Arc::new(crate::crons::PendingMeltsCursor::starting_after(None));
+        let first = database::within(
+            database::Budget::of(1 + 2 * features::melt::PENDING_SETTLE_BATCH_MAX.get()),
+            crate::crons::settle_pending_melts_once(
+                &hanging_context,
+                &run_stop,
+                features::melt::PENDING_SETTLE_AGE,
+                &cursor,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.still_pending, batch_max);
+        let after_first = cursor.load();
+        assert!(after_first.is_some());
+
+        let (interrupt_stop, interrupt_guard) = stop::new();
+        let interrupted_context = hanging_context.clone();
+        let interrupted_cursor = std::sync::Arc::clone(&cursor);
+        let interrupted_task = tokio::spawn(async move {
+            database::within(
+                database::Budget::of(1 + 2 * features::melt::PENDING_SETTLE_BATCH_MAX.get()),
+                crate::crons::settle_pending_melts_once(
+                    &interrupted_context,
+                    &interrupt_stop,
+                    features::melt::PENDING_SETTLE_AGE,
+                    &interrupted_cursor,
+                ),
+            )
+            .await
+        });
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            hanging_lightning.wait_started(batch_max + 1),
+        )
+        .await
+        .unwrap();
+        drop(interrupt_guard);
+
+        let interrupted = tokio::time::timeout(std::time::Duration::from_secs(2), interrupted_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            interrupted,
+            crate::crons::PendingMeltsChecked {
+                settled: 0,
+                failed: 0,
+                still_pending: 0,
+                end: crate::cron::JobEnd::Interrupted,
+            }
+        );
+
+        assert_eq!(cursor.load(), after_first);
+
+        let mut settle_plans = std::collections::HashMap::new();
+        for (index, melt) in melts.iter().enumerate() {
+            if index < batch_max {
+                settle_plans.insert(
+                    melt.payment_hash,
+                    TrackPlan::Immediate(crate::lightning::PaymentState::InFlight),
+                );
+            } else {
+                settle_plans.insert(
+                    melt.payment_hash,
+                    TrackPlan::Immediate(crate::lightning::PaymentState::Succeeded {
+                        preimage: melt.preimage,
+                        fee_paid_satoshis: 1,
+                    }),
+                );
+            }
+        }
+        let settling_lightning: std::sync::Arc<dyn crate::lightning::Lightning> =
+            std::sync::Arc::new(StubLightning::new(settle_plans));
+        let settling_context = crate::cron::Context {
+            database: database.clone(),
+            lightning: settling_lightning,
+            mint_keys: std::sync::Arc::clone(&mint_keys),
+        };
+        let resumed = database::within(
+            database::Budget::of(1 + 2 * features::melt::PENDING_SETTLE_BATCH_MAX.get()),
+            crate::crons::settle_pending_melts_once(
+                &settling_context,
+                &run_stop,
+                features::melt::PENDING_SETTLE_AGE,
+                &cursor,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            resumed,
+            crate::crons::PendingMeltsChecked {
+                settled: 1,
+                failed: 0,
+                still_pending: 0,
+                end: crate::cron::JobEnd::Finished,
+            }
+        );
+        assert_eq!(cursor.load(), None);
+    }
+
+    #[tokio::test]
+    async fn a_page_whose_run_panics_does_not_hold_back_the_next_page() {
+        const START_UNIX: i64 = 1_762_750_000;
+        let batch_max = usize::from(features::melt::PENDING_SETTLE_BATCH_MAX.get());
+        let test_database = database::testing::test_database().await;
+        let current = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(START_UNIX));
+        let current_for_clock = std::sync::Arc::clone(&current);
+        let clock = std::sync::Arc::new(move || {
+            time::OffsetDateTime::from_unix_timestamp(
+                current_for_clock.load(std::sync::atomic::Ordering::SeqCst),
+            )
+            .unwrap()
+        });
+        let (database, _close) = database_runtime::Database::build_with_clock(
+            test_database.database_url(),
+            database_runtime::PoolOptions::new(
+                "crons-melt-panicked-page-test",
+                std::num::NonZeroU16::new(4).unwrap(),
+                database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap(),
+            ),
+            clock,
+            database::Budgeting::Required,
+        );
+        let pool = database.pool();
+        let mint_keys =
+            std::sync::Arc::new(features::keysets::MintKeys::new(cashu::testing::seed()).unwrap());
+        let melts =
+            seed_pending_melts(&pool, &mint_keys, &current, START_UNIX, batch_max + 1).await;
+
+        let (_release_tx, release_rx) = tokio::sync::watch::channel(true);
+        let mut plans: std::collections::HashMap<_, _> = melts
+            .iter()
+            .map(|melt| {
+                let state = crate::lightning::PaymentState::InFlight;
+                (melt.payment_hash, TrackPlan::Immediate(state))
+            })
+            .collect();
+        plans.insert(
+            melts[0].payment_hash,
+            TrackPlan::GatedPanic { gate: release_rx, message: "poisoned melt" },
+        );
+        plans.insert(
+            melts[batch_max].payment_hash,
+            TrackPlan::Immediate(crate::lightning::PaymentState::Succeeded {
+                preimage: melts[batch_max].preimage,
+                fee_paid_satoshis: 1,
+            }),
+        );
+        let context = crate::cron::Context {
+            database: database.clone(),
+            lightning: std::sync::Arc::new(StubLightning::new(plans)),
+            mint_keys,
+        };
+        let cursor = std::sync::Arc::new(crate::crons::PendingMeltsCursor::starting_after(None));
+        let (stop, _guard) = stop::new();
+
+        let (panicked_context, panicked_stop, panicked_cursor) =
+            (context.clone(), stop.clone(), std::sync::Arc::clone(&cursor));
+        let panicked = tokio::spawn(async move {
+            database::within(
+                database::Budget::of(1 + 2 * features::melt::PENDING_SETTLE_BATCH_MAX.get()),
+                crate::crons::settle_pending_melts_once(
+                    &panicked_context,
+                    &panicked_stop,
+                    features::melt::PENDING_SETTLE_AGE,
+                    &panicked_cursor,
+                ),
+            )
+            .await
+        })
+        .await
+        .unwrap_err();
+        assert!(panicked.is_panic());
+        assert!(cursor.load().is_some());
+
+        let next = database::within(
+            database::Budget::of(1 + 2 * features::melt::PENDING_SETTLE_BATCH_MAX.get()),
+            crate::crons::settle_pending_melts_once(
+                &context,
+                &stop,
+                features::melt::PENDING_SETTLE_AGE,
+                &cursor,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            next,
+            crate::crons::PendingMeltsChecked {
+                settled: 1,
+                failed: 0,
+                still_pending: 0,
+                end: crate::cron::JobEnd::Finished,
+            }
+        );
+        assert_eq!(cursor.load(), None);
+    }
+
+    struct MetricHarness {
+        exporter: opentelemetry_sdk::metrics::InMemoryMetricExporter,
+        provider: opentelemetry_sdk::metrics::SdkMeterProvider,
+        metrics: crate::crons::SolvencyMetrics,
+    }
+
+    impl MetricHarness {
+        fn new() -> Self {
+            use opentelemetry::metrics::MeterProvider as _;
+
+            let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+            let reader =
+                opentelemetry_sdk::metrics::PeriodicReader::builder(exporter.clone()).build();
+            let provider =
+                opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader).build();
+            let meter = provider.meter("serialmint");
+            let metrics = crate::crons::SolvencyMetrics::new(&meter);
+            Self { exporter, provider, metrics }
+        }
+
+        fn collect(self) -> Vec<opentelemetry_sdk::metrics::data::ResourceMetrics> {
+            self.provider.force_flush().unwrap();
+            let collected = self.exporter.get_finished_metrics().unwrap();
+            self.provider.shutdown().unwrap();
+            collected
+        }
+    }
+
+    fn gauge_points(
+        collected: &[opentelemetry_sdk::metrics::data::ResourceMetrics],
+        name: &str,
+    ) -> Vec<(u64, std::collections::BTreeMap<String, String>)> {
+        let Some(last) = collected.last() else {
+            return Vec::new();
+        };
+        last.scope_metrics()
+            .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
+            .filter(|metric| metric.name() == name)
+            .flat_map(|metric| {
+                let opentelemetry_sdk::metrics::data::AggregatedMetrics::U64(
+                    opentelemetry_sdk::metrics::data::MetricData::Gauge(gauge),
+                ) = metric.data()
+                else {
+                    panic!("{name} must be a u64 gauge");
+                };
+                gauge
+                    .data_points()
+                    .map(|point| {
+                        let attrs = point
+                            .attributes()
+                            .map(|kv| (kv.key.as_str().to_owned(), kv.value.as_str().into_owned()))
+                            .collect();
+                        (point.value(), attrs)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    fn counter_points(
+        collected: &[opentelemetry_sdk::metrics::data::ResourceMetrics],
+        name: &str,
+    ) -> Vec<(u64, std::collections::BTreeMap<String, String>)> {
+        let Some(last) = collected.last() else {
+            return Vec::new();
+        };
+        last.scope_metrics()
+            .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
+            .filter(|metric| metric.name() == name)
+            .flat_map(|metric| {
+                let opentelemetry_sdk::metrics::data::AggregatedMetrics::U64(
+                    opentelemetry_sdk::metrics::data::MetricData::Sum(sum),
+                ) = metric.data()
+                else {
+                    panic!("{name} must be a u64 counter");
+                };
+                sum.data_points()
+                    .map(|point| {
+                        let attrs = point
+                            .attributes()
+                            .map(|kv| (kv.key.as_str().to_owned(), kv.value.as_str().into_owned()))
+                            .collect();
+                        (point.value(), attrs)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    async fn setup_solvency_context(
+        reserves: Result<features::solvency::LndBalances, features::solvency::ReserveBalanceError>,
+    ) -> (
+        database::testing::TestDatabase,
+        crate::cron::Context,
+        std::sync::Arc<StubLightning>,
+        database::queries::keysets::ActiveKeyset,
+        cashu::Point,
+    ) {
+        let test_database = database::testing::test_database().await;
+        let (database, _close) = database_runtime::Database::build_with_budgeting(
+            test_database.database_url(),
+            database_runtime::PoolOptions::new(
+                "crons-solvency-test",
+                std::num::NonZeroU16::new(2).unwrap(),
+                database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap(),
+            ),
+            database::Budgeting::Required,
+        );
+        let pool = database.pool();
+        let mint_keys =
+            std::sync::Arc::new(features::keysets::MintKeys::new(cashu::testing::seed()).unwrap());
+        let features::keysets::BootOutcome::CreatedInitial(keyset) =
+            database::within(database::Budget::of(1), features::keysets::boot(&pool, &mint_keys))
+                .await
+                .unwrap()
+        else {
+            panic!("expected CreatedInitial");
+        };
+        let derived = mint_keys.active_keyset_for(&keyset).unwrap();
+        let amount = database::queries::Denomination::new(16).unwrap();
+        let blinding = cashu::Scalar::from_bytes(&[0x33; cashu::SCALAR_BYTES]).unwrap();
+        let blinded = cashu::blind(b"cron-solvency-secret", &blinding).unwrap();
+        let signed = cashu::sign_with_dleq(derived.secret_key(amount), &blinded).unwrap();
+        let signature_point = signed.blinded_signature;
+        let new_signature = database::queries::blind_signatures::NewBlindSignature::new(
+            &keyset, blinded, amount, signed,
+        );
+        let batch = database::queries::NonEmptyBatch::try_from_vec(vec![new_signature]).unwrap();
+        database::within(
+            database::Budget::of(1),
+            database.write(async |connection| {
+                database::queries::blind_signatures::insert_batch(
+                    connection,
+                    &batch,
+                    database::queries::blind_signatures::SignatureQuote::Swap,
+                    None,
+                )
+                .await
+            }),
+        )
+        .await
+        .unwrap();
+
+        let lightning = std::sync::Arc::new(StubLightning::with_reserves(reserves));
+        let lightning_client: std::sync::Arc<dyn crate::lightning::Lightning> = lightning.clone();
+        let context = crate::cron::Context { database, lightning: lightning_client, mint_keys };
+        (test_database, context, lightning, keyset, signature_point)
+    }
+
+    #[tokio::test]
+    async fn check_solvency_emits_metrics_and_fails_cron_on_deficit_or_ledger_anomaly() {
+        let solvent_reserves = features::solvency::LndBalances {
+            channel_local_satoshis: 10,
+            onchain_confirmed_satoshis: 10,
+            ..features::solvency::LndBalances::default()
+        };
+        let (test_database, context, lightning, keyset, signature_point) =
+            setup_solvency_context(Ok(solvent_reserves)).await;
+        let (stop, _guard) = stop::new();
+
+        let harness = MetricHarness::new();
+        let checked = database::within(
+            database::Budget::of(1),
+            crate::crons::check_solvency_once_with_metrics(&context, &harness.metrics),
+        )
+        .await
+        .unwrap();
+        assert!(checked.solvent);
+        assert_eq!(checked.deficit_satoshis, 0);
+        assert_eq!(checked.ledger_anomalies, 0);
+        assert_eq!(checked.total_liabilities_satoshis, 16);
+        assert_eq!(checked.total_reserves_satoshis, 20);
+        let collected = harness.collect();
+        let outstanding = gauge_points(&collected, "serialmint.outstanding_satoshis");
+        assert_eq!(outstanding.len(), 1);
+        assert_eq!(outstanding[0].0, 16);
+        assert_eq!(
+            outstanding[0].1.get("keyset.id").map(String::as_str),
+            Some(keyset.keyset_id().to_hex().as_str())
+        );
+        assert_eq!(outstanding[0].1.get("keyset.unit").map(String::as_str), Some("sat"));
+        assert_eq!(gauge_points(&collected, "serialmint.total_liabilities_satoshis")[0].0, 16);
+        assert_eq!(gauge_points(&collected, "serialmint.channel_balance_satoshis")[0].0, 10);
+        assert_eq!(gauge_points(&collected, "serialmint.total_reserves_satoshis")[0].0, 20);
+        assert_eq!(gauge_points(&collected, "serialmint.solvency.deficit_satoshis")[0].0, 0);
+        assert_eq!(gauge_points(&collected, "serialmint.solvency.ledger_anomalies")[0].0, 0);
+        assert_eq!(gauge_points(&collected, "serialmint.solvency.solvent")[0].0, 1);
+        assert_eq!(
+            counter_points(&collected, "serialmint.solvency.reserve_check_errors"),
+            Vec::new()
+        );
+
+        assert_eq!(
+            crate::crons::CHECK_SOLVENCY.run_caught(context.clone(), stop.clone()).await,
+            database::queries::cron_runs::Ended::Success
+        );
+
+        lightning.set_reserves(Ok(features::solvency::LndBalances {
+            channel_local_satoshis: 10,
+            onchain_confirmed_satoshis: 0,
+            ..features::solvency::LndBalances::default()
+        }));
+        let deficit_harness = MetricHarness::new();
+        let deficit_checked = database::within(
+            database::Budget::of(1),
+            crate::crons::check_solvency_once_with_metrics(&context, &deficit_harness.metrics),
+        )
+        .await
+        .unwrap();
+        assert!(!deficit_checked.solvent);
+        assert_eq!(deficit_checked.deficit_satoshis, 6);
+        assert_eq!(deficit_checked.ledger_anomalies, 0);
+        let deficit_collected = deficit_harness.collect();
+        assert_eq!(
+            gauge_points(&deficit_collected, "serialmint.solvency.deficit_satoshis")[0].0,
+            6
+        );
+        assert_eq!(
+            gauge_points(&deficit_collected, "serialmint.solvency.ledger_anomalies")[0].0,
+            0
+        );
+        assert_eq!(gauge_points(&deficit_collected, "serialmint.solvency.solvent")[0].0, 0);
+
+        assert_eq!(
+            crate::crons::CHECK_SOLVENCY.run_caught(context.clone(), stop.clone()).await,
+            database::queries::cron_runs::Ended::Failure(
+                database::queries::cron_runs::CronError::cut(
+                    "mint is insolvent: deficit_satoshis=6, ledger_anomalies=0"
+                )
+            )
+        );
+
+        let (pg, connection) =
+            tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+        let pg_task = tokio::spawn(connection);
+        let excess_hashed = cashu::hash_to_curve(b"cron-solvency-excess-spent").unwrap();
+        pg.execute(
+            "INSERT INTO proofs (
+               hashed_secret, keyset_id, amount, secret, signature, seen_at, spent_at
+             ) VALUES ($1::bytea, $2, 64, 'cron-solvency-excess-spent', $3::bytea, now(), now())",
+            &[
+                &excess_hashed.to_compressed_bytes().as_slice(),
+                &*keyset.id(),
+                &signature_point.to_compressed_bytes().as_slice(),
+            ],
+        )
+        .await
+        .unwrap();
+        drop(pg);
+        pg_task.await.unwrap().unwrap();
+
+        lightning.set_reserves(Ok(features::solvency::LndBalances {
+            channel_local_satoshis: 100,
+            onchain_confirmed_satoshis: 0,
+            ..features::solvency::LndBalances::default()
+        }));
+        let anomaly_harness = MetricHarness::new();
+        let anomaly_checked = database::within(
+            database::Budget::of(1),
+            crate::crons::check_solvency_once_with_metrics(&context, &anomaly_harness.metrics),
+        )
+        .await
+        .unwrap();
+        assert!(!anomaly_checked.solvent);
+        assert_eq!(anomaly_checked.deficit_satoshis, 0);
+        assert_eq!(anomaly_checked.ledger_anomalies, 1);
+        let anomaly_collected = anomaly_harness.collect();
+        assert_eq!(
+            gauge_points(&anomaly_collected, "serialmint.solvency.deficit_satoshis")[0].0,
+            0
+        );
+        assert_eq!(
+            gauge_points(&anomaly_collected, "serialmint.solvency.ledger_anomalies")[0].0,
+            1
+        );
+        assert_eq!(gauge_points(&anomaly_collected, "serialmint.solvency.solvent")[0].0, 0);
+
+        assert_eq!(
+            crate::crons::CHECK_SOLVENCY.run_caught(context.clone(), stop).await,
+            database::queries::cron_runs::Ended::Failure(
+                database::queries::cron_runs::CronError::cut(
+                    "mint is insolvent: deficit_satoshis=0, ledger_anomalies=1"
+                )
+            )
+        );
+
+        lightning.set_reserves(Err(features::solvency::ReserveBalanceError::Unavailable(
+            "lnd offline".to_owned(),
+        )));
+        let offline_harness = MetricHarness::new();
+        let offline_error = database::within(
+            database::Budget::of(1),
+            crate::crons::check_solvency_once_with_metrics(&context, &offline_harness.metrics),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(offline_error.to_string(), "lnd offline");
+        let offline_collected = offline_harness.collect();
+        assert_eq!(
+            gauge_points(&offline_collected, "serialmint.solvency.ledger_anomalies")[0].0,
+            1
+        );
+        assert_eq!(gauge_points(&offline_collected, "serialmint.solvency.solvent"), Vec::new());
+    }
+
+    #[tokio::test]
+    async fn check_solvency_records_reserve_check_errors_without_stale_evaluation_gauges() {
+        let (_test_database, context, lightning, _keyset, _signature) = setup_solvency_context(
+            Err(features::solvency::ReserveBalanceError::Unavailable("lnd offline".to_owned())),
+        )
+        .await;
+
+        let unavailable_harness = MetricHarness::new();
+        let err = database::within(
+            database::Budget::of(1),
+            crate::crons::check_solvency_once_with_metrics(&context, &unavailable_harness.metrics),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("lnd offline"), "{err}");
+        let unavailable_collected = unavailable_harness.collect();
+        let unavailable_errors =
+            counter_points(&unavailable_collected, "serialmint.solvency.reserve_check_errors");
+        assert_eq!(unavailable_errors.len(), 1);
+        assert_eq!(unavailable_errors[0].0, 1);
+        assert_eq!(unavailable_errors[0].1.get("reason").map(String::as_str), Some("unavailable"));
+        for gauge in [
+            "serialmint.outstanding_satoshis",
+            "serialmint.total_liabilities_satoshis",
+            "serialmint.channel_balance_satoshis",
+            "serialmint.total_reserves_satoshis",
+            "serialmint.solvency.deficit_satoshis",
+            "serialmint.solvency.solvent",
+        ] {
+            assert_eq!(gauge_points(&unavailable_collected, gauge), Vec::new(), "{gauge}");
+        }
+        assert_eq!(
+            gauge_points(&unavailable_collected, "serialmint.solvency.ledger_anomalies")[0].0,
+            0
+        );
+
+        lightning.set_reserves(Err(features::solvency::ReserveBalanceError::WalletUnavailable {
+            channel_local_satoshis: 42,
+            message: "wallet permission denied".to_owned(),
+        }));
+        let wallet_harness = MetricHarness::new();
+        let wallet_err = database::within(
+            database::Budget::of(1),
+            crate::crons::check_solvency_once_with_metrics(&context, &wallet_harness.metrics),
+        )
+        .await
+        .unwrap_err();
+        assert!(wallet_err.to_string().contains("wallet permission denied"), "{wallet_err}");
+        let wallet_collected = wallet_harness.collect();
+        let wallet_errors =
+            counter_points(&wallet_collected, "serialmint.solvency.reserve_check_errors");
+        assert_eq!(wallet_errors.len(), 1);
+        assert_eq!(wallet_errors[0].0, 1);
+        assert_eq!(
+            wallet_errors[0].1.get("reason").map(String::as_str),
+            Some("wallet_unavailable")
+        );
+        assert_eq!(gauge_points(&wallet_collected, "serialmint.channel_balance_satoshis")[0].0, 42);
+        for gauge in [
+            "serialmint.outstanding_satoshis",
+            "serialmint.total_liabilities_satoshis",
+            "serialmint.total_reserves_satoshis",
+            "serialmint.solvency.deficit_satoshis",
+            "serialmint.solvency.solvent",
+        ] {
+            assert_eq!(gauge_points(&wallet_collected, gauge), Vec::new(), "{gauge}");
+        }
+
+        lightning.set_reserves(Ok(features::solvency::LndBalances {
+            channel_local_satoshis: u64::MAX,
+            onchain_confirmed_satoshis: 1,
+            ..features::solvency::LndBalances::default()
+        }));
+        let overflow_harness = MetricHarness::new();
+        let overflow_error = database::within(
+            database::Budget::of(1),
+            crate::crons::check_solvency_once_with_metrics(&context, &overflow_harness.metrics),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(overflow_error.to_string(), "LND reserve total exceeds u64");
+        let overflow_collected = overflow_harness.collect();
+        let overflow_errors =
+            counter_points(&overflow_collected, "serialmint.solvency.reserve_check_errors");
+        assert_eq!(overflow_errors.len(), 1);
+        assert_eq!(overflow_errors[0].0, 1);
+        assert_eq!(overflow_errors[0].1.get("reason").map(String::as_str), Some("unavailable"));
     }
 }

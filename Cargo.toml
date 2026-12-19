@@ -20,6 +20,7 @@ database_runtime = { workspace = true }
 features = { workspace = true }
 gethostname = { workspace = true }
 handlers = { workspace = true }
+http-body = { workspace = true }
 opentelemetry = { workspace = true, features = ["metrics"] }
 password = { workspace = true }
 prost = { workspace = true }
@@ -156,7 +157,12 @@ hmac = { version = "0.13.0", features = ["zeroize"], default-features = false }
 http = { version = "1.5.0", features = ["std"], default-features = false }
 http-body = { version = "1.1.0", default-features = false }
 indexmap = { version = "2.14.2", features = ["std"], default-features = false }
-k256 = { version = "0.14.0", features = ["arithmetic", "schnorr"], default-features = false }
+k256 = { version = "0.14.0", features = [
+  "arithmetic",
+  "precomputed-tables",
+  "schnorr",
+  "std",
+], default-features = false }
 keytext = { path = "keytext" }
 lightning-invoice = { version = "0.34.2", features = ["std"], default-features = false }
 opentelemetry = { version = "0.33.1", default-features = false }

@@ -204,17 +204,6 @@ impl Setup {
             .await
     }
 
-    async fn revive_all(
-        &self,
-        address: database::queries::outbox::Address,
-    ) -> Result<Vec<database::queries::outbox::MessageId>, database::Error> {
-        self.database
-            .write(async |connection| {
-                database::queries::outbox::revive_all(connection, address, &[ADDRESS, OTHER]).await
-            })
-            .await
-    }
-
     async fn dead(
         &self,
         address: Option<database::queries::outbox::Address>,
@@ -1713,17 +1702,20 @@ async fn a_revived_message_waits_under_its_id_with_its_error_and_a_fresh_round_o
     let two = policy(2, 1, 1);
     let id = setup.send_under(ADDRESS, serde_json::json!({"n": 1}), LASTING, two).await.unwrap();
     assert!(notified_soon(&mut listener).await.unwrap());
-    let die = async |from: i64| {
+    let die = async |from: i64, expected_revivals: u32| {
         let first = one(setup.claim(&[ADDRESS]).await.unwrap()).unwrap();
-        assert_eq!((first.id(), first.tries().get(), first.tries().policy()), (id, 1, two));
+        assert_eq!(
+            (first.id(), first.tries().get(), first.revivals(), first.tries().policy()),
+            (id, 1, expected_revivals, two)
+        );
         setup.fail(first.hold(), "refused").await.unwrap();
         setup.at(from + 1_000);
         let last = one(setup.claim(&[ADDRESS]).await.unwrap()).unwrap();
-        assert_eq!((last.id(), last.tries().get()), (id, 2));
+        assert_eq!((last.id(), last.tries().get(), last.revivals()), (id, 2, expected_revivals));
         let put = setup.fail(last.hold(), "the last").await.unwrap();
         assert_eq!(put, database::queries::outbox::PutBack::Dead);
     };
-    die(0).await;
+    die(0, 0).await;
     let dead = database::queries::outbox::Counts {
         waiting: vec![],
         unhandled: vec![],
@@ -1751,7 +1743,7 @@ async fn a_revived_message_waits_under_its_id_with_its_error_and_a_fresh_round_o
     assert_eq!(setup.count(&[ADDRESS]).await.unwrap(), waiting);
     assert_eq!(setup.dead(None, None).await.unwrap().messages, []);
 
-    die(5_000).await;
+    die(5_000, 1).await;
     let observed = setup
         .database
         .write(async |connection| {
@@ -1778,7 +1770,7 @@ async fn a_revived_message_waits_under_its_id_with_its_error_and_a_fresh_round_o
     );
     assert_eq!(setup.row(id).await.unwrap().revivals, 2);
     let claimed = one(setup.claim(&[ADDRESS]).await.unwrap()).unwrap();
-    assert_eq!((claimed.id(), claimed.tries().get()), (id, 1));
+    assert_eq!((claimed.id(), claimed.tries().get(), claimed.revivals()), (id, 1, 2));
     assert!(setup.finish(claimed.hold()).await.unwrap());
     assert_eq!(setup.rows().await.unwrap(), []);
 }
@@ -1827,58 +1819,7 @@ async fn a_revive_of_a_message_not_dead_past_its_expiry_or_of_another_address_ch
         )]
     );
     assert_eq!(listed.now, at(microseconds(SECOND.get())));
-    assert_eq!(setup.revive_all(ADDRESS).await.unwrap(), []);
     assert_eq!(setup.rows().await.unwrap(), before);
-
-    assert_eq!(setup.revive_all(OTHER).await.unwrap(), [dead_of_other]);
-}
-
-#[tokio::test]
-async fn a_revive_of_an_address_takes_its_dead_alone_in_order_a_thousand_at_most() {
-    let setup = Setup::new().await.unwrap();
-    let dead = "INSERT INTO outbox (
-                  address, payload, created_at, attempts, available_at, last_error, dead_at,
-                  tries_max, pause_first_ms, pause_max_ms, revivals, kind, concurrency
-                ) SELECT CASE n WHEN 2 THEN 'another-message' ELSE 'a-message' END, '{}', due,
-                    12, due, 'refused', due, 12, 1000, 600000, 0, 'lasting', 'concurrent'
-                FROM generate_series(1, 1002) AS n,
-                  (SELECT TIMESTAMPTZ '2025-11-08 11:06:00+00') AS at(due)";
-    setup.client.batch_execute(dead).await.unwrap();
-    let ids = setup.client.query("SELECT id FROM outbox ORDER BY id", &[]).await.unwrap();
-    let ids: Vec<i64> = ids.iter().map(|row| row.get(0)).collect();
-    let of_address: Vec<i64> = [&ids[..1], &ids[2..]].concat();
-    let mut listener = listening(&setup).await.unwrap();
-
-    let revived = setup.revive_all(ADDRESS).await.unwrap();
-    assert_eq!(revived.iter().map(|id| **id).collect::<Vec<_>>(), of_address[..1000]);
-    assert!(notified_soon(&mut listener).await.unwrap());
-    let revived = setup.revive_all(ADDRESS).await.unwrap();
-    assert_eq!(revived.iter().map(|id| **id).collect::<Vec<_>>(), of_address[1000..]);
-    assert!(notified_soon(&mut listener).await.unwrap());
-    listener.drain().unwrap();
-    assert_eq!(setup.revive_all(ADDRESS).await.unwrap(), []);
-    assert!(!notified_soon(&mut listener).await.unwrap());
-
-    let counts = setup.count(&[ADDRESS, OTHER]).await.unwrap();
-    let state = (counts.waiting, counts.dead, counts.unhandled, counts.expired);
-    assert_eq!(
-        state,
-        (
-            vec![counted(ADDRESS, 1001), counted(OTHER, 0)]
-                .into_iter()
-                .filter(|count| count.messages > 0)
-                .collect(),
-            vec![counted(OTHER, 1)],
-            vec![],
-            vec![]
-        )
-    );
-    let rows = setup.rows().await.unwrap();
-    assert!(
-        rows.iter().all(|row| (row.address == "a-message")
-            == (row.dead_at.is_none() && row.attempts == 0 && row.revivals == 1)),
-        "{rows:?}"
-    );
 }
 
 #[tokio::test]

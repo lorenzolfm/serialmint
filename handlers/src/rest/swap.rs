@@ -103,29 +103,14 @@ async fn post_swap(
 ) -> Result<axum::Json<PostSwapResponse>, crate::rest::cashu::CashuRefusal> {
     let axum::Json(PostSwapBody { inputs, outputs }) =
         body.map_err(crate::rest::cashu::CashuRefusal::from)?;
-    let inputs = features::swap::SwapBatch::try_from_vec(inputs).map_err(|error| match error {
-        database::queries::NonEmptyBatchError::Empty => crate::rest::cashu::CashuRefusal::protocol(
-            crate::rest::cashu::CashuProtocolError::TransactionUnbalanced,
-        ),
-        database::queries::NonEmptyBatchError::TooLarge { .. } => {
-            crate::rest::cashu::CashuRefusal::protocol(
-                crate::rest::cashu::CashuProtocolError::MaxInputsExceeded,
-            )
-        },
-    })?;
-    let outputs =
-        features::swap::SwapBatch::try_from_vec(outputs).map_err(|error| match error {
-            database::queries::NonEmptyBatchError::Empty => {
-                crate::rest::cashu::CashuRefusal::protocol(
-                    crate::rest::cashu::CashuProtocolError::TransactionUnbalanced,
-                )
-            },
-            database::queries::NonEmptyBatchError::TooLarge { .. } => {
-                crate::rest::cashu::CashuRefusal::protocol(
-                    crate::rest::cashu::CashuProtocolError::MaxOutputsExceeded,
-                )
-            },
-        })?;
+    let inputs = crate::rest::cashu::swap_batch(
+        inputs,
+        crate::rest::cashu::CashuProtocolError::MaxInputsExceeded,
+    )?;
+    let outputs = crate::rest::cashu::swap_batch(
+        outputs,
+        crate::rest::cashu::CashuProtocolError::MaxOutputsExceeded,
+    )?;
     let outputs_count = outputs.len();
     let staged = crate::rest::cashu::off_the_workers(move || {
         let inputs = inputs.try_map_into(crate::rest::cashu::parse_proof)?;
@@ -224,28 +209,13 @@ async fn post_check_state(
 ) -> Result<axum::Json<PostCheckStateResponse>, crate::rest::cashu::CashuRefusal> {
     let axum::Json(PostCheckStateBody { hashed_secrets }) =
         body.map_err(crate::rest::cashu::CashuRefusal::from)?;
-    let hashed_secrets =
-        features::swap::QueryBatch::try_from_vec(hashed_secrets).map_err(|_| {
-            crate::rest::cashu::CashuRefusal::protocol(
-                crate::rest::cashu::CashuProtocolError::MaxInputsExceeded,
-            )
-        })?;
     let requested_count = hashed_secrets.len();
-    let points = if requested_count == 0 {
-        features::swap::QueryBatch::try_from_vec(Vec::new())
-            .unwrap_or_else(|_| unreachable!("empty batch stays within ARRAY_LENGTH_MAX"))
-    } else {
-        crate::rest::cashu::off_the_workers(move || {
-            hashed_secrets.try_map_into(|raw| {
-                cashu::Point::from_hex(&raw).map_err(|_| {
-                    crate::rest::cashu::CashuRefusal::protocol(
-                        crate::rest::cashu::CashuProtocolError::InvalidPoint,
-                    )
-                })
-            })
-        })
-        .await??
-    };
+    let points = crate::rest::cashu::parse_point_query_batch(
+        hashed_secrets,
+        crate::rest::cashu::CashuProtocolError::MaxInputsExceeded,
+        String::as_str,
+    )
+    .await?;
 
     let states = features::swap::check_state(&state.database, points)
         .await
@@ -262,27 +232,13 @@ async fn post_restore(
 ) -> Result<axum::Json<PostRestoreResponse>, crate::rest::cashu::CashuRefusal> {
     let axum::Json(PostRestoreBody { outputs }) =
         body.map_err(crate::rest::cashu::CashuRefusal::from)?;
-    let outputs = features::swap::QueryBatch::try_from_vec(outputs).map_err(|_| {
-        crate::rest::cashu::CashuRefusal::protocol(
-            crate::rest::cashu::CashuProtocolError::MaxOutputsExceeded,
-        )
-    })?;
     let requested_count = outputs.len();
-    let blinded_messages = if requested_count == 0 {
-        features::swap::QueryBatch::try_from_vec(Vec::new())
-            .unwrap_or_else(|_| unreachable!("empty batch stays within ARRAY_LENGTH_MAX"))
-    } else {
-        crate::rest::cashu::off_the_workers(move || {
-            outputs.try_map_into(|output| {
-                cashu::Point::from_hex(&output.blinded_message).map_err(|_| {
-                    crate::rest::cashu::CashuRefusal::protocol(
-                        crate::rest::cashu::CashuProtocolError::InvalidPoint,
-                    )
-                })
-            })
-        })
-        .await??
-    };
+    let blinded_messages = crate::rest::cashu::parse_point_query_batch(
+        outputs,
+        crate::rest::cashu::CashuProtocolError::MaxOutputsExceeded,
+        |output| output.blinded_message.as_str(),
+    )
+    .await?;
 
     let entries = features::swap::restore(&state.database, blinded_messages)
         .await
