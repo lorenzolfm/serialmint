@@ -95,11 +95,12 @@ impl Setup {
     async fn abandon_all_overdue(
         &self,
         batch: std::num::NonZeroU16,
-    ) -> Result<usize, database::Error> {
+    ) -> Result<Vec<String>, database::Error> {
         let abandon = self.database.write(async |connection| {
             database::queries::cron_runs::abandon_all_overdue(connection, batch).await
         });
-        abandon.await
+        let abandoned = abandon.await?;
+        Ok(abandoned.iter().map(|key| key.name().as_str().to_owned()).collect())
     }
 
     async fn runs(&self) -> Result<Vec<Row>, tokio_postgres::Error> {
@@ -320,7 +321,8 @@ async fn the_overdue_runs_of_any_key_are_closed_due_longest_ago_first_a_batch_at
         finished(open(finished_key, 0, 0), 1, database::queries::cron_runs::Outcome::Success, None);
 
     setup.at(211);
-    assert_eq!(setup.abandon_all_overdue(std::num::NonZeroU16::MIN).await.unwrap(), 1);
+    let one = setup.abandon_all_overdue(std::num::NonZeroU16::MIN).await.unwrap();
+    assert_eq!(one, [KEY.get()]);
     let first =
         finished(open(KEY, 0, 0), 211, database::queries::cron_runs::Outcome::Abandoned, None);
     let runs = [first.clone(), open(OTHER, 0, 30), done.clone(), open(third, 60, 100)];
@@ -328,8 +330,10 @@ async fn the_overdue_runs_of_any_key_are_closed_due_longest_ago_first_a_batch_at
 
     setup.at(212);
     let ten = std::num::NonZeroU16::new(10).unwrap();
-    assert_eq!(setup.abandon_all_overdue(ten).await.unwrap(), 1);
-    assert_eq!(setup.abandon_all_overdue(ten).await.unwrap(), 0);
+    let rest = setup.abandon_all_overdue(ten).await.unwrap();
+    assert_eq!(rest, [OTHER.get()]);
+    let none = setup.abandon_all_overdue(ten).await.unwrap();
+    assert_eq!(none, [""; 0]);
     let second =
         finished(open(OTHER, 0, 30), 212, database::queries::cron_runs::Outcome::Abandoned, None);
     assert_eq!(setup.runs().await.unwrap(), [first, second, done, open(third, 60, 100)]);

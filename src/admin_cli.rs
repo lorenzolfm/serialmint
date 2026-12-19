@@ -5626,6 +5626,25 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         assert!(cli_out.contains("onchain_confirmed: 50 sat"), "{cli_out}");
         assert!(cli_out.contains("ledger_anomalies: none"), "{cli_out}");
 
+        lightning.set_reserve_balances(features::solvency::LndBalances {
+            channel_local_satoshis: 50,
+            onchain_confirmed_satoshis: 0,
+            ..features::solvency::LndBalances::default()
+        });
+        let ended = served.run_check_solvency_cron().await;
+        assert!(matches!(ended, database::queries::cron_runs::Ended::Failure(_)));
+
+        let (crons_out, _) =
+            run_cli(&endpoint, &solo_session, &["crons", "list"], "").await.unwrap();
+        let solvency_line =
+            crons_out.lines().find(|line| line.starts_with("check-solvency ")).unwrap();
+        assert!(solvency_line.contains("last_run=failure"), "{solvency_line}");
+        assert!(
+            solvency_line
+                .contains("error=mint is insolvent: deficit_satoshis=114, ledger_anomalies=0"),
+            "{solvency_line}"
+        );
+
         lightning.set_failure("lnd down");
         let fail_req =
             crate::admin_cli::authorized(crate::proto::admin::GetSolvencyRequest {}, &solo_token)
