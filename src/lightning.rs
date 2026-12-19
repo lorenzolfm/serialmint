@@ -1368,7 +1368,11 @@ impl LndClient {
         after_settle_index: u64,
     ) -> Result<bool, LightningError> {
         assert!(after_settle_index > 0);
-        let newest = self.list_invoices_page(0, true, SILENCE_CHECK_TIMEOUT).await?;
+        let listing = self.list_invoices_page(0, true, SILENCE_CHECK_TIMEOUT);
+        let newest =
+            tokio::time::timeout(SILENCE_CHECK_TIMEOUT, listing).await.map_err(|_| {
+                LightningError::Rpc("ListInvoices timed out checking a silent stream".to_owned())
+            })??;
         for invoice in &newest.invoices {
             let later = parse_settled_invoice(invoice, after_settle_index)
                 .map_err(LightningError::InvalidResponse)?;
@@ -2455,6 +2459,21 @@ mod tests {
         assert_eq!(start.elapsed(), crate::lightning::PROBE_TIMEOUT);
         assert_eq!(result.unwrap_err().to_string(), "LND RPC error: WalletBalance timed out");
     }
+
+    const PINNED_CERT_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIB2jCCAYCgAwIBAgICEAEwCgYIKoZIzj0EAwIwRjEfMB0GA1UECgwWbG5kIGF1
+dG9nZW5lcmF0ZWQgY2VydDEjMCEGA1UEAwwac2VyaWFsbWludC10ZXN0LWxuZC1w
+aW5uZWQwHhcNMjAwMTAxMDAwMDAwWhcNNDkxMjMxMjM1OTU5WjBGMR8wHQYDVQQK
+DBZsbmQgYXV0b2dlbmVyYXRlZCBjZXJ0MSMwIQYDVQQDDBpzZXJpYWxtaW50LXRl
+c3QtbG5kLXBpbm5lZDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABBIqqQU6jLpB
+2YSueBNRjDE+Q7XV1DNIjtkT3pFRXjU96sKix4aJfCY+xE9i+nfs2gqbV4mIkcxt
+reTXqEoeMSGjXjBcMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgKkMBoG
+A1UdEQQTMBGCCWxvY2FsaG9zdIcEfwAAATAdBgNVHQ4EFgQU/Ii7IkCg+TJDZHvo
+Btzl19Pa8F8wCgYIKoZIzj0EAwIDSAAwRQIgOhkh5637I01w0UDiw8lElwsqvbgi
+olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
+-----END CERTIFICATE-----
+";
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum SubscribeMode {
@@ -4405,6 +4424,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_silence_check_stops_waiting_for_a_connection_that_never_opens() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let endpoint: crate::lightning::LndEndpoint = format!("https://{address}").parse().unwrap();
+        let certificate: crate::lightning::LndTlsCertificate =
+            base64::engine::general_purpose::STANDARD.encode(PINNED_CERT_PEM).parse().unwrap();
+        let macaroon: crate::lightning::LndMacaroon = "deadbeef".parse().unwrap();
+        let client =
+            crate::lightning::LndClient::connect_lazy(&endpoint, &certificate, macaroon).unwrap();
+
+        let (synced, subscribed) =
+            tokio::join!(client.settled_invoices_after(1), client.subscribe_settled(1));
+        let timed_out = crate::lightning::LightningError::Rpc(
+            "ListInvoices timed out checking a silent stream".to_owned(),
+        );
+        assert_eq!(synced.unwrap_err(), timed_out);
+        assert_eq!(subscribed.err(), Some(timed_out));
+        drop(listener);
+    }
+
+    #[tokio::test]
     async fn a_live_stream_from_the_start_refuses_to_skip_the_first_settled_invoice() {
         let mock = MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
         let live = mock.live.clone();
@@ -4829,21 +4869,6 @@ mod tests {
 
     #[tokio::test]
     async fn connect_lazy_pins_ca_self_signed_cert_and_verifies_handshake_signatures() {
-        const PINNED_CERT_PEM: &str = "\
------BEGIN CERTIFICATE-----
-MIIB2jCCAYCgAwIBAgICEAEwCgYIKoZIzj0EAwIwRjEfMB0GA1UECgwWbG5kIGF1
-dG9nZW5lcmF0ZWQgY2VydDEjMCEGA1UEAwwac2VyaWFsbWludC10ZXN0LWxuZC1w
-aW5uZWQwHhcNMjAwMTAxMDAwMDAwWhcNNDkxMjMxMjM1OTU5WjBGMR8wHQYDVQQK
-DBZsbmQgYXV0b2dlbmVyYXRlZCBjZXJ0MSMwIQYDVQQDDBpzZXJpYWxtaW50LXRl
-c3QtbG5kLXBpbm5lZDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABBIqqQU6jLpB
-2YSueBNRjDE+Q7XV1DNIjtkT3pFRXjU96sKix4aJfCY+xE9i+nfs2gqbV4mIkcxt
-reTXqEoeMSGjXjBcMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgKkMBoG
-A1UdEQQTMBGCCWxvY2FsaG9zdIcEfwAAATAdBgNVHQ4EFgQU/Ii7IkCg+TJDZHvo
-Btzl19Pa8F8wCgYIKoZIzj0EAwIDSAAwRQIgOhkh5637I01w0UDiw8lElwsqvbgi
-olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
------END CERTIFICATE-----
-";
-
         const PINNED_KEY_PEM: &str = "\
 -----BEGIN EC PRIVATE KEY-----
 MHcCAQEEIKLlG/moMBNvNGitjljORnm7WJlyjB5RCcEkw2HaFWgDoAoGCCqGSM49
