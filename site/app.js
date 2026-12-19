@@ -2469,13 +2469,17 @@
     ]);
 
     let runGeneration = 0;
+    let cachedSecretEntry = null;
 
     async function computeTuple(secret, rSeed) {
       const pubK = getMintPubK();
       const rHex = await sha256HexText(`serialmint-blind-r:${rSeed}`);
       const rScalar = mod(BigInt(`0x${rHex}`), GROUP_N - 1n) + 1n;
 
-      const yPoint = await hashToCurve(secret);
+      const cachedSecret = cachedSecretEntry !== null && cachedSecretEntry.secret === secret
+        ? cachedSecretEntry
+        : null;
+      const yPoint = cachedSecret !== null ? cachedSecret.yPoint : await hashToCurve(secret);
       if (yPoint === null) {
         return Object.freeze({ ok: false, reason: "hash_to_curve exhausted attempts" });
       }
@@ -2491,9 +2495,14 @@
 
       const rK = pointMul(rScalar, pubK);
       const cUnblind = pointAdd(cBlind, pointNeg(rK));
-      const cDirect = pointMul(MINT_PRIV_K, yPoint);
+      const cDirect = cachedSecret !== null
+        ? cachedSecret.cDirect
+        : pointMul(MINT_PRIV_K, yPoint);
       if (cUnblind === null || cDirect === null) {
         return Object.freeze({ ok: false, reason: "unblinding produced point at infinity" });
+      }
+      if (cachedSecret === null) {
+        cachedSecretEntry = Object.freeze({ secret, yPoint, cDirect });
       }
 
       const dleqNonce = await deriveDleqNonce(mintKeyBytes, pubK, bBlind, cBlind);
@@ -2724,7 +2733,7 @@
     }
 
     let activeSecret = readLabSecret();
-    let sliderRafId = null;
+    let recomputeRafId = null;
     let activeAuditGeneration = null;
     const auditIdleLabel = btnAudit instanceof HTMLButtonElement
       ? ((btnAudit.textContent || "").trim() || "Run 5× unlinkability audit")
@@ -2796,10 +2805,12 @@
       }
     }
 
-    function cancelPendingSliderFrame() {
-      if (sliderRafId !== null) {
-        window.cancelAnimationFrame(sliderRafId);
-        sliderRafId = null;
+    function cancelPendingRecompute() {
+      if (recomputeRafId !== null) {
+        if (typeof window.cancelAnimationFrame === "function") {
+          window.cancelAnimationFrame(recomputeRafId);
+        }
+        recomputeRafId = null;
       }
     }
 
@@ -2812,7 +2823,7 @@
     }
 
     function runRecompute() {
-      cancelPendingSliderFrame();
+      cancelPendingRecompute();
       cancelActiveAudit();
       runGeneration += 1;
       const gen = runGeneration;
@@ -2840,24 +2851,30 @@
       });
     }
 
-    secretInput.addEventListener("input", () => {
-      runRecompute();
-    });
-    function scheduleSliderRecompute() {
-      if (sliderRafId !== null) {
+    function scheduleRecompute() {
+      if (typeof window.requestAnimationFrame !== "function") {
+        runRecompute();
+        return;
+      }
+      if (recomputeRafId !== null) {
         return;
       }
       const frameId = window.requestAnimationFrame(() => {
-        sliderRafId = null;
+        recomputeRafId = null;
         runRecompute();
       });
       assert(Number.isInteger(frameId) && frameId > 0, "expected positive rAF handle");
-      sliderRafId = frameId;
+      recomputeRafId = frameId;
     }
+
+    secretInput.addEventListener("input", () => {
+      cancelActiveAudit();
+      scheduleRecompute();
+    });
 
     rSlider.addEventListener("input", () => {
       cancelActiveAudit();
-      scheduleSliderRecompute();
+      scheduleRecompute();
     });
 
     if (btnRandSecret instanceof HTMLButtonElement) {
@@ -2893,7 +2910,7 @@
         if (activeAuditGeneration !== null) {
           return;
         }
-        cancelPendingSliderFrame();
+        cancelPendingRecompute();
         runGeneration += 1;
         const gen = runGeneration;
         const secret = syncActiveSecret();
