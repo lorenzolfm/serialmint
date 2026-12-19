@@ -584,3 +584,33 @@ async fn swap_accepts_large_witness_payloads_past_default_body_limit_and_refuses
     let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(body, serde_json::json!({ "detail": "request body is too large", "code": 0 }));
 }
+
+#[tokio::test]
+async fn oversized_batches_are_refused_with_their_direction_code_before_decoding() {
+    const OVER_LIMIT: usize = features::keysets::ARRAY_LENGTH_MAX_USIZE + 1;
+
+    let served = crate::testing::Served::start().await.unwrap();
+    let proof = serde_json::json!({ "amount": 0, "id": "", "secret": "", "C": "" });
+    let output = serde_json::json!({ "amount": 0, "id": "", "B_": "" });
+    let proofs = vec![proof.clone(); OVER_LIMIT];
+    let outputs = vec![output.clone(); OVER_LIMIT];
+
+    for (path, payload, code) in [
+        ("/v1/swap", serde_json::json!({ "inputs": proofs, "outputs": [output] }), 11014),
+        ("/v1/swap", serde_json::json!({ "inputs": [proof], "outputs": outputs }), 11015),
+        ("/v1/checkstate", serde_json::json!({ "Ys": vec![""; OVER_LIMIT] }), 11014),
+        ("/v1/restore", serde_json::json!({ "outputs": outputs }), 11015),
+        (
+            "/v1/mint/bolt11",
+            serde_json::json!({
+                "quote": "01950000-0000-7000-8000-000000000001",
+                "outputs": outputs,
+            }),
+            11015,
+        ),
+    ] {
+        let (status, body) = post_json(&served, path, &payload).await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{path}: {body}");
+        assert_eq!(body["code"], code, "{path}: {body}");
+    }
+}

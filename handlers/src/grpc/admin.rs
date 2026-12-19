@@ -473,30 +473,44 @@ impl LogCall {
 
 const PAGE_RESPONSE_BYTES_MAX: usize = 4 * 1024 * 1024;
 
-fn admin_logs_response(
-    rows: impl ExactSizeIterator<Item = crate::proto::admin::AdminLog>,
-    order: database::queries::admin_logs::Order,
-    mut more: bool,
-) -> Result<crate::proto::admin::ListAdminLogsResponse, tonic::Status> {
-    assert!(rows.len() <= usize::from(database::queries::admin_logs::PAGE_ROWS_MAX.get()));
-    let mut logs = Vec::with_capacity(rows.len());
-    let cursor_bytes = prost::encoding::int64::encoded_len(3, &i64::MAX);
+fn pack_page<T: prost::Message>(
+    rows: impl ExactSizeIterator<Item = T>,
+    max_rows: usize,
+    cursor_tag: u32,
+    oversized: &'static str,
+) -> Result<(Vec<T>, bool), tonic::Status> {
+    assert!(rows.len() <= max_rows);
+    let mut packed = Vec::with_capacity(rows.len());
+    let cursor_bytes = prost::encoding::int64::encoded_len(cursor_tag, &i64::MAX);
     let mut remaining = PAGE_RESPONSE_BYTES_MAX - cursor_bytes;
+    let mut truncated = false;
     for row in rows {
         let bytes = prost::encoding::message::encoded_len(1, &row);
         let Some(left) = remaining.checked_sub(bytes) else {
-            if logs.is_empty() {
-                return Err(tonic::Status::resource_exhausted(
-                    "admin log exceeds the response size limit",
-                ));
+            if packed.is_empty() {
+                return Err(tonic::Status::resource_exhausted(oversized));
             }
-            more = true;
+            truncated = true;
             break;
         };
         remaining = left;
-        logs.push(row);
+        packed.push(row);
     }
-    let next = logs.last().filter(|_| more).map(|log| log.id);
+    Ok((packed, truncated))
+}
+
+fn admin_logs_response(
+    rows: impl ExactSizeIterator<Item = crate::proto::admin::AdminLog>,
+    order: database::queries::admin_logs::Order,
+    more: bool,
+) -> Result<crate::proto::admin::ListAdminLogsResponse, tonic::Status> {
+    let (logs, truncated) = pack_page(
+        rows,
+        usize::from(database::queries::admin_logs::PAGE_ROWS_MAX.get()),
+        3,
+        "admin log exceeds the response size limit",
+    )?;
+    let next = logs.last().filter(|_| more || truncated).map(|log| log.id);
     let (next_after, next_before) = match order {
         database::queries::admin_logs::Order::Asc { .. } => (next, None),
         database::queries::admin_logs::Order::Desc { .. } => (None, next),
@@ -508,27 +522,38 @@ fn admin_logs_response(
 
 fn dead_messages_response(
     rows: impl ExactSizeIterator<Item = crate::proto::admin::DeadMessage>,
-    mut next_after: Option<i64>,
+    next_after: Option<i64>,
 ) -> Result<crate::proto::admin::ListDeadMessagesResponse, tonic::Status> {
-    assert!(rows.len() <= usize::from(database::queries::outbox::DEAD_LISTED_MAX.get()));
-    let mut messages: Vec<crate::proto::admin::DeadMessage> = Vec::with_capacity(rows.len());
-    let cursor_bytes = prost::encoding::int64::encoded_len(2, &i64::MAX);
-    let mut remaining = PAGE_RESPONSE_BYTES_MAX - cursor_bytes;
-    for row in rows {
-        let bytes = prost::encoding::message::encoded_len(1, &row);
-        let Some(left) = remaining.checked_sub(bytes) else {
-            let last = messages.last().ok_or_else(|| {
-                tonic::Status::resource_exhausted("dead message exceeds the response size limit")
-            })?;
-            next_after = Some(last.id);
-            break;
-        };
-        remaining = left;
-        messages.push(row);
-    }
+    let (messages, truncated) = pack_page(
+        rows,
+        usize::from(database::queries::outbox::DEAD_LISTED_MAX.get()),
+        2,
+        "dead message exceeds the response size limit",
+    )?;
+    let next_after = if truncated { messages.last().map(|message| message.id) } else { next_after };
     let response = crate::proto::admin::ListDeadMessagesResponse { messages, next_after };
     assert!(prost::Message::encoded_len(&response) <= PAGE_RESPONSE_BYTES_MAX);
     Ok(response)
+}
+
+macro_rules! parse_resolution {
+    ($resolution:expr, $ty:ty) => {{
+        type Resolution = $ty;
+        match $resolution {
+            Resolution::Settle(settle) => parse_settlement(settle),
+            Resolution::FailDeadRevivals(revivals) => {
+                Ok(features::melt::ReconcileResolution::Fail(
+                    features::melt::InactiveDispatch::Dead { revivals },
+                ))
+            },
+            Resolution::FailExpired(()) => Ok(features::melt::ReconcileResolution::Fail(
+                features::melt::InactiveDispatch::Expired,
+            )),
+            Resolution::FailFinished(()) => Ok(features::melt::ReconcileResolution::Fail(
+                features::melt::InactiveDispatch::Finished,
+            )),
+        }
+    }};
 }
 
 fn parse_reconciliation(
@@ -555,22 +580,10 @@ fn parse_reconciliation(
         database::queries::mint_quotes::PaymentHash::from_hex(&expected_payment_hash)
             .map_err(|error| invalid("expected_payment_hash", &error))?;
     check_melt_reason(&reason)?;
-    let resolution = match resolution {
-        crate::grpc::whole::admin::reconcile_stuck_melt_request::Resolution::Settle(settle) => {
-            parse_settlement(settle)?
-        },
-        crate::grpc::whole::admin::reconcile_stuck_melt_request::Resolution::FailDeadRevivals(
-            revivals,
-        ) => features::melt::ReconcileResolution::Fail(features::melt::InactiveDispatch::Dead {
-            revivals,
-        }),
-        crate::grpc::whole::admin::reconcile_stuck_melt_request::Resolution::FailExpired(()) => {
-            features::melt::ReconcileResolution::Fail(features::melt::InactiveDispatch::Expired)
-        },
-        crate::grpc::whole::admin::reconcile_stuck_melt_request::Resolution::FailFinished(()) => {
-            features::melt::ReconcileResolution::Fail(features::melt::InactiveDispatch::Finished)
-        },
-    };
+    let resolution = parse_resolution!(
+        resolution,
+        crate::grpc::whole::admin::reconcile_stuck_melt_request::Resolution
+    )?;
     let attempt =
         features::melt::MeltAttempt::ById { id, expected_pay_message_id, expected_payment_hash };
     Ok((features::melt::ReconcileStuckMelt { attempt, resolution }, proof))
@@ -626,22 +639,10 @@ fn parse_melt_resolution(
     let expected_state_version = database::types::PositiveInteger::try_from(version)
         .map_err(|error| invalid("expected_state_version", &error))?;
     check_melt_reason(&reason)?;
-    let resolution = match resolution {
-        crate::grpc::whole::admin::resolve_pending_melt_request::Resolution::Settle(settle) => {
-            parse_settlement(settle)?
-        },
-        crate::grpc::whole::admin::resolve_pending_melt_request::Resolution::FailDeadRevivals(
-            revivals,
-        ) => features::melt::ReconcileResolution::Fail(features::melt::InactiveDispatch::Dead {
-            revivals,
-        }),
-        crate::grpc::whole::admin::resolve_pending_melt_request::Resolution::FailExpired(()) => {
-            features::melt::ReconcileResolution::Fail(features::melt::InactiveDispatch::Expired)
-        },
-        crate::grpc::whole::admin::resolve_pending_melt_request::Resolution::FailFinished(()) => {
-            features::melt::ReconcileResolution::Fail(features::melt::InactiveDispatch::Finished)
-        },
-    };
+    let resolution = parse_resolution!(
+        resolution,
+        crate::grpc::whole::admin::resolve_pending_melt_request::Resolution
+    )?;
     let attempt = features::melt::MeltAttempt::ByDigest { quote_digest, expected_state_version };
     Ok((features::melt::ReconcileStuckMelt { attempt, resolution }, proof))
 }
@@ -2632,6 +2633,182 @@ mod tests {
         assert_eq!(next.messages.len(), 1);
         assert_eq!(next.messages[0].id, 64);
         assert_eq!(next.next_after, Some(64));
+        let done = crate::grpc::admin::dead_messages_response([row(64)].into_iter(), None).unwrap();
+        assert_eq!(done.messages.len(), 1);
+        assert_eq!(done.next_after, None);
+
+        let oversized = crate::proto::admin::DeadMessage {
+            id: 1,
+            payload: "a".repeat(crate::grpc::admin::PAGE_RESPONSE_BYTES_MAX),
+            ..Default::default()
+        };
+        let error = crate::grpc::admin::dead_messages_response([oversized].into_iter(), None)
+            .err()
+            .unwrap();
+        assert_eq!(error.code(), tonic::Code::ResourceExhausted);
+        assert_eq!(error.message(), "dead message exceeds the response size limit");
+    }
+
+    fn step_up_proof() -> crate::grpc::whole::admin::StepUpProof {
+        let second_factor = crate::grpc::whole::admin::password_proof::SecondFactor::None(());
+        let password = crate::grpc::whole::admin::PasswordProof {
+            password: String::from("pw"),
+            second_factor,
+        };
+        crate::grpc::whole::admin::StepUpProof {
+            by: crate::grpc::whole::admin::step_up_proof::By::Password(password),
+        }
+    }
+
+    #[test]
+    fn parse_reconciliation_maps_all_resolution_variants() {
+        let request = |resolution| crate::grpc::whole::admin::ReconcileStuckMeltRequest {
+            id: 7,
+            expected_pay_message_id: 11,
+            expected_payment_hash: "11".repeat(32),
+            reason: String::from("manual reconcile"),
+            resolution,
+            proof: step_up_proof(),
+        };
+        let preimage_hex = "22".repeat(32);
+        let expected_preimage =
+            database::queries::melt_quotes::PaymentPreimage::from_hex(&preimage_hex).unwrap();
+        let expected_fee = database::types::NonNegativeBigint::try_from(5_i64).unwrap();
+
+        let (settled, _) = crate::grpc::admin::parse_reconciliation(request(
+            crate::grpc::whole::admin::reconcile_stuck_melt_request::Resolution::Settle(
+                crate::grpc::whole::admin::SettleStuckMelt {
+                    preimage: preimage_hex,
+                    fee_paid_satoshis: Some(5),
+                },
+            ),
+        ))
+        .unwrap();
+        assert_eq!(
+            settled.resolution,
+            features::melt::ReconcileResolution::Settle {
+                preimage: expected_preimage,
+                fee_paid_satoshis: expected_fee,
+            }
+        );
+
+        let (dead, _) = crate::grpc::admin::parse_reconciliation(request(
+            crate::grpc::whole::admin::reconcile_stuck_melt_request::Resolution::FailDeadRevivals(
+                3,
+            ),
+        ))
+        .unwrap();
+        assert_eq!(
+            dead.resolution,
+            features::melt::ReconcileResolution::Fail(features::melt::InactiveDispatch::Dead {
+                revivals: 3,
+            })
+        );
+
+        let (expired, _) = crate::grpc::admin::parse_reconciliation(request(
+            crate::grpc::whole::admin::reconcile_stuck_melt_request::Resolution::FailExpired(()),
+        ))
+        .unwrap();
+        assert_eq!(
+            expired.resolution,
+            features::melt::ReconcileResolution::Fail(features::melt::InactiveDispatch::Expired)
+        );
+
+        let (finished, _) = crate::grpc::admin::parse_reconciliation(request(
+            crate::grpc::whole::admin::reconcile_stuck_melt_request::Resolution::FailFinished(()),
+        ))
+        .unwrap();
+        assert_eq!(
+            finished.resolution,
+            features::melt::ReconcileResolution::Fail(features::melt::InactiveDispatch::Finished)
+        );
+
+        let missing_fee = crate::grpc::admin::parse_reconciliation(request(
+            crate::grpc::whole::admin::reconcile_stuck_melt_request::Resolution::Settle(
+                crate::grpc::whole::admin::SettleStuckMelt {
+                    preimage: "22".repeat(32),
+                    fee_paid_satoshis: None,
+                },
+            ),
+        ))
+        .err()
+        .unwrap();
+        assert_eq!(missing_fee.code(), tonic::Code::InvalidArgument);
+    }
+
+    #[test]
+    fn parse_melt_resolution_maps_all_resolution_variants() {
+        let request = |resolution| crate::grpc::whole::admin::ResolvePendingMeltRequest {
+            quote_digest: "33".repeat(32),
+            expected_state_version: 2,
+            reason: String::from("manual resolve"),
+            resolution,
+            proof: step_up_proof(),
+        };
+        let preimage_hex = "44".repeat(32);
+        let expected_preimage =
+            database::queries::melt_quotes::PaymentPreimage::from_hex(&preimage_hex).unwrap();
+        let expected_fee = database::types::NonNegativeBigint::try_from(0_i64).unwrap();
+
+        let (settled, _) = crate::grpc::admin::parse_melt_resolution(request(
+            crate::grpc::whole::admin::resolve_pending_melt_request::Resolution::Settle(
+                crate::grpc::whole::admin::SettleStuckMelt {
+                    preimage: preimage_hex,
+                    fee_paid_satoshis: Some(0),
+                },
+            ),
+        ))
+        .unwrap();
+        assert_eq!(
+            settled.resolution,
+            features::melt::ReconcileResolution::Settle {
+                preimage: expected_preimage,
+                fee_paid_satoshis: expected_fee,
+            }
+        );
+
+        let (dead, _) = crate::grpc::admin::parse_melt_resolution(request(
+            crate::grpc::whole::admin::resolve_pending_melt_request::Resolution::FailDeadRevivals(
+                4,
+            ),
+        ))
+        .unwrap();
+        assert_eq!(
+            dead.resolution,
+            features::melt::ReconcileResolution::Fail(features::melt::InactiveDispatch::Dead {
+                revivals: 4,
+            })
+        );
+
+        let (expired, _) = crate::grpc::admin::parse_melt_resolution(request(
+            crate::grpc::whole::admin::resolve_pending_melt_request::Resolution::FailExpired(()),
+        ))
+        .unwrap();
+        assert_eq!(
+            expired.resolution,
+            features::melt::ReconcileResolution::Fail(features::melt::InactiveDispatch::Expired)
+        );
+
+        let (finished, _) = crate::grpc::admin::parse_melt_resolution(request(
+            crate::grpc::whole::admin::resolve_pending_melt_request::Resolution::FailFinished(()),
+        ))
+        .unwrap();
+        assert_eq!(
+            finished.resolution,
+            features::melt::ReconcileResolution::Fail(features::melt::InactiveDispatch::Finished)
+        );
+
+        let missing_fee = crate::grpc::admin::parse_melt_resolution(request(
+            crate::grpc::whole::admin::resolve_pending_melt_request::Resolution::Settle(
+                crate::grpc::whole::admin::SettleStuckMelt {
+                    preimage: "44".repeat(32),
+                    fee_paid_satoshis: None,
+                },
+            ),
+        ))
+        .err()
+        .unwrap();
+        assert_eq!(missing_fee.code(), tonic::Code::InvalidArgument);
     }
 
     #[test]

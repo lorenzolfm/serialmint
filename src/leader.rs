@@ -36,6 +36,11 @@ pub(crate) async fn lead(
     tracing::info!("leading");
 
     let mut tasks = stop::Tasks::new();
+    let quotes_database = outbox_database.clone();
+    tasks.spawn("quotes gauge", |stop| async move {
+        serialmint::quotes::gauge(quotes_database, stop).await;
+        Ok(())
+    });
     tasks.spawn("outbox gauge", |stop| async move {
         serialmint::outbox::gauge(outbox_database, outbox_addresses, stop).await;
         Ok(())

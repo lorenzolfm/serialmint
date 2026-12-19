@@ -41,9 +41,6 @@ pub const CLAIMED_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(64).unwr
 #[expect(clippy::as_conversions, reason = "a u16 to a usize, which widens, as `From` isn't const")]
 const _: () = assert!(CLAIMED_MAX.get() as usize >= ADDRESSES_MAX);
 
-#[cfg(feature = "testing")]
-pub const REVIVED_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(1000).unwrap();
-
 const TIME_TO_LIVE_MIN: std::time::Duration = std::time::Duration::from_secs(1);
 
 const TIME_TO_LIVE_MAX: std::time::Duration = std::time::Duration::from_hours(24 * 7);
@@ -1287,41 +1284,6 @@ pub async fn revive(
     Ok(past.map_or(Revival::NoneDead, |expires_at| Revival::PastItsExpiry { expires_at }))
 }
 
-#[cfg(feature = "testing")]
-pub async fn revive_all(
-    connection: &mut crate::WriteConnection<'_>,
-    address: Address,
-    addresses: &[Address],
-) -> Result<Vec<MessageId>, crate::Error> {
-    assert!(addresses.len() <= ADDRESSES_MAX, "{} addresses", addresses.len());
-    assert!(addresses.contains(&address), "{} is not handled", address.get());
-    let now = connection.now();
-    let dead = diesel::alias!(crate::schema::outbox as dead);
-    let ids = dead
-        .select(dead.field(crate::schema::outbox::id))
-        .filter(dead.field(crate::schema::outbox::dead_at).is_not_null())
-        .filter(dead.field(crate::schema::outbox::address).eq(address))
-        .filter(
-            dead.field(crate::schema::outbox::kind)
-                .eq(StoredKind::Lasting)
-                .or(dead.field(crate::schema::outbox::expires_at).gt(now)),
-        )
-        .order(dead.field(crate::schema::outbox::id))
-        .limit(i64::from(REVIVED_MAX.get()));
-    let revive =
-        diesel::update(crate::schema::outbox::table.filter(crate::schema::outbox::id.eq_any(ids)))
-            .set(revived(now));
-    let mut ids = revive
-        .returning(crate::schema::outbox::id)
-        .get_at_most(connection, REVIVED_MAX.get())
-        .await?;
-    ids.sort_unstable();
-    if !ids.is_empty() {
-        crate::listen::notify(connection, crate::listen::Channel::Outbox, "").await?;
-    }
-    Ok(ids)
-}
-
 type Revived = (
     diesel::dsl::Eq<crate::schema::outbox::dead_at, Option<crate::TransactionAt>>,
     diesel::dsl::Eq<crate::schema::outbox::attempts, crate::types::NonNegativeSmallint>,
@@ -1879,8 +1841,7 @@ mod tests {
     }
 
     #[test]
-    fn a_revive_of_an_address_takes_a_thousand_at_most_and_a_list_a_hundred() {
-        assert_eq!(crate::queries::outbox::REVIVED_MAX.get(), 1000);
+    fn a_list_of_the_dead_takes_a_hundred_at_most() {
         assert_eq!(crate::queries::outbox::DEAD_LISTED_MAX.get(), 100);
     }
 

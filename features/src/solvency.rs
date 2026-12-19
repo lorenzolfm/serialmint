@@ -127,6 +127,18 @@ pub enum GetSolvencyOutcome {
     Forbidden,
 }
 
+impl From<crate::admin_permissions::PermissionRefused> for GetSolvencyOutcome {
+    fn from(refused: crate::admin_permissions::PermissionRefused) -> Self {
+        match refused {
+            crate::admin_permissions::PermissionRefused::NoSession => Self::NoSession,
+            crate::admin_permissions::PermissionRefused::MustChangePassword => {
+                Self::MustChangePassword
+            },
+            crate::admin_permissions::PermissionRefused::Forbidden => Self::Forbidden,
+        }
+    }
+}
+
 async fn report_in(
     connection: &mut database::ReadConnection<'_>,
 ) -> Result<SolvencyReport, database::Error> {
@@ -186,13 +198,6 @@ pub async fn report(database: &database::Pool) -> Result<SolvencyReport, databas
     Ok(report)
 }
 
-enum AdminReportQuery {
-    Reported(SolvencyReport),
-    NoSession,
-    MustChangePassword,
-    Forbidden,
-}
-
 pub async fn get_solvency(
     database: &database::Pool,
     reserves: &dyn ReserveBalance,
@@ -201,29 +206,19 @@ pub async fn get_solvency(
     let digest = token.digest();
     let queried = database
         .write(async move |connection| {
-            let Some(admin) = crate::admin_sessions::authenticated(connection, &digest).await?
-            else {
-                return Ok(AdminReportQuery::NoSession);
-            };
             let permission = crate::admin_permissions::Permission::GET_SOLVENCY;
-            match crate::admin_permissions::checked(connection, &admin, permission).await? {
-                crate::admin_permissions::Checked::Permitted => {},
-                crate::admin_permissions::Checked::Forbidden => {
-                    return Ok(AdminReportQuery::Forbidden);
-                },
-                crate::admin_permissions::Checked::MustChangePassword => {
-                    return Ok(AdminReportQuery::MustChangePassword);
-                },
+            if let std::ops::ControlFlow::Break(refused) =
+                crate::admin_permissions::permitted(connection, &digest, permission).await?
+            {
+                return Ok(std::ops::ControlFlow::Break(refused));
             }
             let report = report_in(connection).await?;
-            Ok(AdminReportQuery::Reported(report))
+            Ok(std::ops::ControlFlow::Continue(report))
         })
         .await?;
     let report = match queried {
-        AdminReportQuery::Reported(report) => report,
-        AdminReportQuery::NoSession => return Ok(GetSolvencyOutcome::NoSession),
-        AdminReportQuery::MustChangePassword => return Ok(GetSolvencyOutcome::MustChangePassword),
-        AdminReportQuery::Forbidden => return Ok(GetSolvencyOutcome::Forbidden),
+        std::ops::ControlFlow::Continue(report) => report,
+        std::ops::ControlFlow::Break(refused) => return Ok(refused.into()),
     };
     let balances = reserves.reserve_balances().await;
     let reserves = match balances.and_then(|balances| report.evaluate(balances)) {
