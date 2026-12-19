@@ -1807,3 +1807,243 @@ async fn nut17_websocket_100_filter_subscribe_uses_single_read_transaction_acros
         tokio_tungstenite::tungstenite::Message::Pong(data) if *data == [1, 2, 3]
     ));
 }
+
+#[tokio::test]
+async fn ws_watch_quota_isolation_deduplication_and_rest_headroom() {
+    let lightning = std::sync::Arc::new(serialmint::lightning::FakeLightning::new());
+    let served = crate::testing::Served::start_with_lightning(std::sync::Arc::clone(&lightning))
+        .await
+        .unwrap();
+
+    let (status, keys_body) = crate::serve::rest_keysets_tests::get_json(&served, "/v1/keys").await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let keyset_id = keys_body["keysets"][0]["id"].as_str().unwrap().to_owned();
+    let public_key_16 =
+        cashu::Point::from_hex(keys_body["keysets"][0]["keys"]["16"].as_str().unwrap()).unwrap();
+
+    let mut mint_quote_ids = Vec::new();
+    let mut mint_payment_hashes = Vec::new();
+    for _ in 0..3 {
+        let (status, quoted) = post_json(
+            &served,
+            "/v1/mint/quote/bolt11",
+            &serde_json::json!({ "amount": 16, "unit": "sat" }),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{quoted}");
+        mint_quote_ids.push(quoted["quote"].as_str().unwrap().to_owned());
+        let (payment_hash, _, _) = lightning.last_invoice().unwrap();
+        mint_payment_hashes.push(payment_hash);
+    }
+
+    let (mut socket, _) = tokio_tungstenite::connect_async(&served.ws_url).await.unwrap();
+
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "subscribe",
+                "params": {
+                    "kind": "bolt11_mint_quote",
+                    "subId": "mint-fill",
+                    "filters": [mint_quote_ids[0], mint_quote_ids[1]],
+                },
+                "id": 1,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let ok = next_ws_json(&mut socket).await;
+    assert_eq!(ok["result"]["status"], "OK", "{ok}");
+    for expected in [&mint_quote_ids[0], &mint_quote_ids[1]] {
+        let notification = next_ws_json(&mut socket).await;
+        assert_eq!(notification["params"]["subId"], "mint-fill");
+        assert_eq!(notification["params"]["payload"]["quote"], expected.as_str());
+        assert_eq!(notification["params"]["payload"]["state"], "UNPAID");
+    }
+
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "subscribe",
+                "params": {
+                    "kind": "bolt11_mint_quote",
+                    "subId": "mint-overflow",
+                    "filters": [mint_quote_ids[2]],
+                },
+                "id": 2,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let overflow = next_ws_json(&mut socket).await;
+    assert_eq!(overflow["error"]["code"], -32004, "{overflow}");
+
+    let (status, rest_mint_quote) = post_json(
+        &served,
+        "/v1/mint/quote/bolt11",
+        &serde_json::json!({ "amount": 16, "unit": "sat" }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{rest_mint_quote}");
+
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "subscribe",
+                "params": {
+                    "kind": "bolt11_mint_quote",
+                    "subId": "mint-dup",
+                    "filters": [mint_quote_ids[0]],
+                },
+                "id": 3,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let dup_ok = next_ws_json(&mut socket).await;
+    assert_eq!(dup_ok["result"]["status"], "OK", "{dup_ok}");
+    let dup_initial = next_ws_json(&mut socket).await;
+    assert_eq!(dup_initial["params"]["subId"], "mint-dup");
+    assert_eq!(dup_initial["params"]["payload"]["quote"], mint_quote_ids[0]);
+    assert_eq!(dup_initial["params"]["payload"]["state"], "UNPAID");
+
+    assert!(lightning.settle(mint_payment_hashes[0]) > 0);
+    assert_eq!(served.settle_mint_invoices().await.unwrap().credited, 1);
+
+    let mut paid_sub_ids = std::collections::BTreeSet::new();
+    for _ in 0..2 {
+        let notification = next_ws_json(&mut socket).await;
+        assert_eq!(notification["params"]["payload"]["quote"], mint_quote_ids[0]);
+        assert_eq!(notification["params"]["payload"]["state"], "PAID");
+        paid_sub_ids.insert(notification["params"]["subId"].as_str().unwrap().to_owned());
+    }
+    assert_eq!(
+        paid_sub_ids,
+        std::collections::BTreeSet::from(["mint-dup".to_owned(), "mint-fill".to_owned()])
+    );
+
+    for (request_id, sub_id) in [(4, "mint-fill"), (5, "mint-dup")] {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "method": "unsubscribe",
+                    "params": { "subId": sub_id },
+                    "id": request_id,
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let unsub = next_ws_json(&mut socket).await;
+        assert_eq!(unsub["result"]["status"], "OK", "{unsub}");
+    }
+
+    let (blinding, blinded) = blind_with_secret("ws-quota-isolation-mint-secret");
+    let (status, minted) = post_json(
+        &served,
+        "/v1/mint/bolt11",
+        &serde_json::json!({
+            "quote": mint_quote_ids[0],
+            "outputs": [{ "amount": 16, "id": keyset_id, "B_": blinded.to_hex() }],
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{minted}");
+    let blinded_signature =
+        cashu::Point::from_hex(minted["signatures"][0]["C_"].as_str().unwrap()).unwrap();
+    let unblinded = cashu::unblind(&blinded_signature, &blinding, &public_key_16).unwrap();
+
+    let mut melt_quote_ids = Vec::new();
+    for seed in [0xa1_u8, 0xa2, 0xa3] {
+        let preimage = database::queries::melt_quotes::PaymentPreimage::new([seed; 32]);
+        let payment_hash = preimage.payment_hash();
+        let invoice = signed_invoice(10, preimage);
+        lightning.set_payment_behavior(
+            payment_hash,
+            serialmint::lightning::FakePaymentBehavior::Succeed { preimage, fee_paid_satoshis: 0 },
+        );
+        let (status, melt_quoted) = post_json(
+            &served,
+            "/v1/melt/quote/bolt11",
+            &serde_json::json!({ "request": invoice, "unit": "sat" }),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{melt_quoted}");
+        melt_quote_ids.push(melt_quoted["quote"].as_str().unwrap().to_owned());
+    }
+
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "subscribe",
+                "params": {
+                    "kind": "bolt11_melt_quote",
+                    "subId": "melt-fill",
+                    "filters": [melt_quote_ids[0], melt_quote_ids[1]],
+                },
+                "id": 6,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let melt_ok = next_ws_json(&mut socket).await;
+    assert_eq!(melt_ok["result"]["status"], "OK", "{melt_ok}");
+    for expected in [&melt_quote_ids[0], &melt_quote_ids[1]] {
+        let notification = next_ws_json(&mut socket).await;
+        assert_eq!(notification["params"]["subId"], "melt-fill");
+        assert_eq!(notification["params"]["payload"]["quote"], expected.as_str());
+        assert_eq!(notification["params"]["payload"]["state"], "UNPAID");
+    }
+
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "subscribe",
+                "params": {
+                    "kind": "bolt11_melt_quote",
+                    "subId": "melt-overflow",
+                    "filters": [melt_quote_ids[2]],
+                },
+                "id": 7,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let melt_overflow = next_ws_json(&mut socket).await;
+    assert_eq!(melt_overflow["error"]["code"], -32004, "{melt_overflow}");
+
+    let (status, melted) = post_json(
+        &served,
+        "/v1/melt/bolt11",
+        &serde_json::json!({
+            "quote": melt_quote_ids[2],
+            "inputs": [{
+                "amount": 16,
+                "id": keyset_id,
+                "secret": "ws-quota-isolation-mint-secret",
+                "C": unblinded.to_hex(),
+            }],
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{melted}");
+    assert_eq!(melted["state"], "PAID", "{melted}");
+    assert!(melted["payment_preimage"].as_str().is_some(), "{melted}");
+}

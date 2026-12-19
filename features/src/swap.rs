@@ -1343,7 +1343,7 @@ pub async fn watch_proof_states(
     hub: &crate::watch::Hub<ProofStateWatch>,
     hashed_secrets: crate::watch::KeyBatch<cashu::Point>,
 ) -> Result<crate::watch::OpenedMany<ProofStateWatch>, database::Error> {
-    hub.open_many(database, hashed_secrets).await
+    hub.open_many_subscriber(database, hashed_secrets).await
 }
 
 pub async fn check_state(
