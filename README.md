@@ -359,11 +359,19 @@ DB_POOL_CRONS_MAX=9
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
 | `DATABASE_URL` | Yes | *(none)* | PostgreSQL connection URL (secret). |
+| `DATABASE_TLS_CERT` | No | *(system)* | Base64-encoded PEM CA bundle for PostgreSQL TLS. |
 | `PODS_MAX` | No | `1` | Maximum concurrent mint pods (`1..=65535`). |
 | `DB_POOL_PUBLIC_MAX` | No | `9` | Public pool max connections (`1..=1024`). |
 | `DB_POOL_ADMIN_MAX` | No | `2` | Admin pool max connections (`1..=1024`). |
 | `DB_POOL_OUTBOX_MAX` | No | `24` | Outbox pool max connections (`24..=1024`). |
 | `DB_POOL_CRONS_MAX` | No | `10` | Crons pool max connections (`9..=1024`). |
+
+`DATABASE_URL` supports `sslmode=disable`, `sslmode=prefer` (default), and `sslmode=require`, plus
+`channel_binding=disable`, `channel_binding=prefer` (default), and `channel_binding=require`
+(rejected with `sslmode=disable`). TLS connections use Rustls with certificate and hostname
+verification against system root certificates, or the PEM CA bundle in `DATABASE_TLS_CERT` when
+set. When `sslmode=prefer` falls back to plaintext over TCP, Serialmint logs a warning, and
+`serialmint doctor` flags non-loopback plaintext connections.
 
 ### Cryptographic Secrets
 

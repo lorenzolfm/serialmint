@@ -591,6 +591,7 @@ dependencies = [
 name = "database_runtime"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "database_runtime",
  "deadpool",
  "diesel",
@@ -598,11 +599,16 @@ dependencies = [
  "diesel_migrations",
  "futures-core",
  "opentelemetry",
+ "rustls",
+ "rustls-native-certs",
+ "sha2",
  "time",
  "tokio",
  "tokio-postgres",
+ "tokio-rustls",
  "tracing",
  "tracing-opentelemetry",
+ "tracing-subscriber",
  "zeroize",
 ]
 
