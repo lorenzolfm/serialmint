@@ -1918,73 +1918,54 @@ mod tests {
         assert_eq!(deactivated, "admin sync-permissions: the admin of that email is deactivated");
     }
 
+    #[test]
+    fn admin_output_reports_a_failed_flush_after_a_successful_write() {
+        let mut out = std::io::BufWriter::with_capacity(64, Closed);
+        let error =
+            crate::commands::write_admin_output(&mut out, "the admin was deactivated", |out| {
+                std::io::Write::write_all(out, b"deactivated\n")?;
+                assert_eq!(out.buffer(), b"deactivated\n");
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(error.starts_with("the admin was deactivated, and it wasn't shown: "), "{error}");
+    }
+
     #[tokio::test]
     async fn admin_remove_passkeys_checks_stdin_and_hostname_before_opening_database() {
         let steps = std::cell::RefCell::new(Vec::new());
-        let bad_stdin = crate::commands::run_admin_email_command(
-            "admin remove-passkeys",
-            |command| {
-                steps.borrow_mut().push("email");
-                crate::commands::read_email(&b""[..]).map_err(|error| format!("{command}: {error}"))
-            },
-            |command| {
-                steps.borrow_mut().push("host");
-                crate::commands::current_host(command)
-            },
-            async |_email, _host| {
-                steps.borrow_mut().push("database");
-                Ok(())
-            },
-        )
-        .await
-        .unwrap_err();
+        let run = async |input: &[u8], hostname: &str| {
+            crate::commands::run_admin_email_command(
+                "admin remove-passkeys",
+                |command| {
+                    steps.borrow_mut().push("email");
+                    crate::commands::read_email(input)
+                        .map_err(|error| format!("{command}: {error}"))
+                },
+                |command| {
+                    steps.borrow_mut().push("host");
+                    database::queries::admin_users::Host::try_from(hostname.to_owned())
+                        .map_err(|error| format!("{command}: hostname: {error}"))
+                },
+                async |email, host| {
+                    steps.borrow_mut().push("database");
+                    assert_eq!(email.as_str(), "admin@example.com");
+                    assert_eq!(&**host, hostname);
+                    Ok(())
+                },
+            )
+            .await
+        };
+
+        let bad_stdin = run(b"", "serialmint-1").await.unwrap_err();
         assert_eq!(bad_stdin, "admin remove-passkeys: read no email from stdin");
-        assert_eq!(*steps.borrow(), ["email"]);
+        assert_eq!(steps.take(), ["email"]);
 
-        let steps = std::cell::RefCell::new(Vec::new());
-        let bad_host = crate::commands::run_admin_email_command(
-            "admin remove-passkeys",
-            |command| {
-                steps.borrow_mut().push("email");
-                crate::commands::read_email(&b"admin@example.com\n"[..])
-                    .map_err(|error| format!("{command}: {error}"))
-            },
-            |command| {
-                steps.borrow_mut().push("host");
-                database::queries::admin_users::Host::try_from(String::new())
-                    .map_err(|error| format!("{command}: hostname: {error}"))
-            },
-            async |_email, _host| {
-                steps.borrow_mut().push("database");
-                Ok(())
-            },
-        )
-        .await
-        .unwrap_err();
-        assert!(bad_host.starts_with("admin remove-passkeys: hostname:"), "{bad_host}");
-        assert_eq!(*steps.borrow(), ["email", "host"]);
+        let bad_host = run(b"admin@example.com\n", "").await.unwrap_err();
+        assert_eq!(bad_host, "admin remove-passkeys: hostname: a hostname is empty");
+        assert_eq!(steps.take(), ["email", "host"]);
 
-        let steps = std::cell::RefCell::new(Vec::new());
-        crate::commands::run_admin_email_command(
-            "admin remove-passkeys",
-            |command| {
-                steps.borrow_mut().push("email");
-                crate::commands::read_email(&b"admin@example.com\n"[..])
-                    .map_err(|error| format!("{command}: {error}"))
-            },
-            |command| {
-                steps.borrow_mut().push("host");
-                crate::commands::current_host(command)
-            },
-            async |email, host| {
-                steps.borrow_mut().push("database");
-                assert_eq!(email.as_str(), "admin@example.com");
-                assert_ne!(host.to_string(), "");
-                Ok(())
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(*steps.borrow(), ["email", "host", "database"]);
+        run(b"admin@example.com\n", "serialmint-1").await.unwrap();
+        assert_eq!(steps.take(), ["email", "host", "database"]);
     }
 }
