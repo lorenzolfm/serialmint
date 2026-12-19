@@ -109,6 +109,7 @@ static PRUNE: Cron = Cron::new(
                     .await
             };
             let abandoned = context.database.write(abandon).await?;
+            record_prune_abandoned(cron_metrics(), abandoned);
             let batch = || {
                 context.database.write(async |connection| {
                     let before = connection.now().get() - PRUNE_AFTER;
@@ -317,12 +318,7 @@ pub async fn run(
                         Ok(claim) => claim,
                         Err(error) => {
                             let retry_after = RETRY_AFTER.min(cron.interval.get());
-                            let retry_ms = retry_after.as_millis();
-                            tracing::warn!(
-                                %error,
-                                retry_ms,
-                                "the slot's claim has no answer, so the pod skips it"
-                            );
+                            record_claim_error(cron_metrics(), cron.key, &error, retry_after);
                             return answered + retry_after;
                         },
                     };
@@ -336,72 +332,28 @@ pub async fn run(
                     span.record("cron.slot", tracing::field::display(claim.slot));
                     span.record("cron.run", claim.run.label());
                     if claim.abandoned {
-                        tracing::warn!(
-                            "a run that was overdue, of a pod that looks dead, is abandoned"
-                        );
+                        record_claim_abandoned(cron_metrics(), cron.key);
                     }
                     if let database::queries::cron_runs::SlotRun::Claimed(run) = &claim.run {
+                        let started = tokio::time::Instant::now();
                         let deadline = woke + cron.timeout.get();
-                        if stop.is_closed() {
-                            assert!(
-                                draining.has_begun(),
-                                "the drain begins by the stop at the latest"
-                            );
-                        }
-                        let ended = if draining.has_begun() {
-                            database::queries::cron_runs::Ended::Interrupted
-                        } else {
-                            tracing::info!("cron run started");
-                            'job: {
-                                if tokio::time::Instant::now() >= deadline {
-                                    break 'job timed_out(cron.timeout.get());
-                                }
-                                let called =
-                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                        (cron.job)(context.clone(), stop.clone())
-                                    }));
-                                let job = match called {
-                                    Ok(job) => database::within(cron.transactions, caught(job)),
-                                    Err(payload) => break 'job panicked(&*payload),
-                                };
-                                let stop_wait_over = async {
-                                    stop.closed().await;
-                                    tokio::time::sleep(STOP_WAIT).await;
-                                };
-                                tokio::select! {
-                                    ended = job => ended,
-                                    () = tokio::time::sleep_until(deadline) => {
-                                        timed_out(cron.timeout.get())
-                                    },
-                                    () = stop_wait_over => {
-                                        database::queries::cron_runs::Ended::Interrupted
-                                    },
-                                }
-                            }
-                        };
-                        let outcome = ended.outcome().label();
-                        match &ended {
-                            database::queries::cron_runs::Ended::Failure(error) => {
-                                tracing::warn!(outcome, error = &**error, "cron run ended");
-                            },
-                            database::queries::cron_runs::Ended::Success
-                            | database::queries::cron_runs::Ended::Interrupted => {
-                                tracing::info!(outcome, "cron run ended");
-                            },
-                        }
+                        let ended = run_job(
+                            cron.key,
+                            cron.timeout.get(),
+                            cron.transactions,
+                            stop.clone(),
+                            &draining,
+                            deadline,
+                            cron_metrics(),
+                            || (cron.job)(context.clone(), stop.clone()),
+                        )
+                        .await;
+                        record_ended(cron_metrics(), cron.key, &ended, started.elapsed());
                         let run = run.clone();
                         let finish = writes.write(async move |connection| {
                             database::queries::cron_runs::finish(connection, &run, &ended).await
                         });
-                        match finish.await {
-                            Ok(true) => {},
-                            Ok(false) => {
-                                tracing::warn!(
-                                    "the run was closed already, so its end is left out"
-                                );
-                            },
-                            Err(error) => tracing::warn!(%error, "the run's end wasn't written"),
-                        }
+                        record_finish_result(cron_metrics(), cron.key, &finish.await);
                     }
                     next_slot_at(answered, &claim, cron.interval, tokio::time::Instant::now())
                 };
@@ -513,11 +465,230 @@ fn next_slot_at(
     next
 }
 
-fn caught(job: JobFuture) -> impl Future<Output = database::queries::cron_runs::Ended> + Send {
-    let mut guarded = Guarded(Some(job));
+const RUNS_METRIC: &str = "serialmint.cron.runs";
+const RUN_DURATION_METRIC: &str = "serialmint.cron.run.duration";
+const ERRORS_METRIC: &str = "serialmint.cron.errors";
+
+#[derive(Clone)]
+struct CronMetrics {
+    runs: opentelemetry::metrics::Counter<u64>,
+    run_duration: opentelemetry::metrics::Histogram<f64>,
+    errors: opentelemetry::metrics::Counter<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ErrorStage {
+    Claim,
+    Finish,
+    FinishClosed,
+    DropPanic,
+}
+
+impl ErrorStage {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Claim => "claim",
+            Self::Finish => "finish",
+            Self::FinishClosed => "finish_closed",
+            Self::DropPanic => "drop_panic",
+        }
+    }
+}
+
+impl CronMetrics {
+    fn new(meter: &opentelemetry::metrics::Meter) -> Self {
+        Self {
+            runs: meter
+                .u64_counter(RUNS_METRIC)
+                .with_unit("{run}")
+                .with_description("Cron runs by key and outcome")
+                .build(),
+            run_duration: meter
+                .f64_histogram(RUN_DURATION_METRIC)
+                .with_unit("s")
+                .with_description("Duration of claimed cron runs")
+                .build(),
+            errors: meter
+                .u64_counter(ERRORS_METRIC)
+                .with_unit("{error}")
+                .with_description("Cron runner coordination errors by key and stage")
+                .build(),
+        }
+    }
+
+    fn record_run(
+        &self,
+        key: database::queries::cron_runs::Key,
+        outcome: database::queries::cron_runs::Outcome,
+        duration: std::time::Duration,
+    ) {
+        let attributes = [
+            opentelemetry::KeyValue::new("cron.key", key.get()),
+            opentelemetry::KeyValue::new("cron.outcome", outcome.label()),
+        ];
+        self.runs.add(1, &attributes);
+        self.run_duration.record(duration.as_secs_f64(), &attributes);
+    }
+
+    fn record_abandoned(&self, key: database::queries::cron_runs::Key, count: u64) {
+        self.runs.add(
+            count,
+            &[
+                opentelemetry::KeyValue::new("cron.key", key.get()),
+                opentelemetry::KeyValue::new(
+                    "cron.outcome",
+                    database::queries::cron_runs::Outcome::Abandoned.label(),
+                ),
+            ],
+        );
+    }
+
+    fn record_error(&self, key: database::queries::cron_runs::Key, stage: ErrorStage) {
+        self.errors.add(
+            1,
+            &[
+                opentelemetry::KeyValue::new("cron.key", key.get()),
+                opentelemetry::KeyValue::new("cron.stage", stage.label()),
+            ],
+        );
+    }
+}
+
+fn cron_metrics() -> &'static CronMetrics {
+    static METRICS: std::sync::OnceLock<CronMetrics> = std::sync::OnceLock::new();
+    METRICS.get_or_init(|| {
+        let meter = opentelemetry::global::meter(env!("CARGO_PKG_NAME"));
+        CronMetrics::new(&meter)
+    })
+}
+
+fn record_claim_error(
+    metrics: &CronMetrics,
+    key: database::queries::cron_runs::Key,
+    error: &WriteError,
+    retry_after: std::time::Duration,
+) {
+    metrics.record_error(key, ErrorStage::Claim);
+    let retry_ms = retry_after.as_millis();
+    tracing::warn!(
+        cron.key = key.get(),
+        %error,
+        retry_ms,
+        "the slot's claim has no answer, so the pod skips it"
+    );
+}
+
+fn record_claim_abandoned(metrics: &CronMetrics, key: database::queries::cron_runs::Key) {
+    metrics.record_abandoned(key, 1);
+    tracing::error!(
+        cron.key = key.get(),
+        "a run that was overdue, of a pod that looks dead, is abandoned"
+    );
+}
+
+fn record_prune_abandoned(metrics: &CronMetrics, abandoned: usize) {
+    if abandoned > 0 {
+        let count = u64::try_from(abandoned).unwrap_or_else(|_| unreachable!());
+        metrics.record_abandoned(PRUNE.key, count);
+        tracing::error!(
+            cron.key = PRUNE.key.get(),
+            abandoned,
+            "abandoned overdue runs that no claim did"
+        );
+    }
+}
+
+fn record_ended(
+    metrics: &CronMetrics,
+    key: database::queries::cron_runs::Key,
+    ended: &database::queries::cron_runs::Ended,
+    duration: std::time::Duration,
+) {
+    let outcome = ended.outcome();
+    metrics.record_run(key, outcome, duration);
+    let outcome_label = outcome.label();
+    match ended {
+        database::queries::cron_runs::Ended::Failure(error) => {
+            tracing::error!(
+                cron.key = key.get(),
+                outcome = outcome_label,
+                error = &**error,
+                "cron run ended"
+            );
+        },
+        database::queries::cron_runs::Ended::Success
+        | database::queries::cron_runs::Ended::Interrupted => {
+            tracing::info!(outcome = outcome_label, "cron run ended");
+        },
+    }
+}
+
+fn record_finish_result(
+    metrics: &CronMetrics,
+    key: database::queries::cron_runs::Key,
+    finished: &Result<bool, WriteError>,
+) {
+    match finished {
+        Ok(true) => {},
+        Ok(false) => {
+            metrics.record_error(key, ErrorStage::FinishClosed);
+            tracing::error!(
+                cron.key = key.get(),
+                "the run was closed already, so its end is left out"
+            );
+        },
+        Err(error) => {
+            metrics.record_error(key, ErrorStage::Finish);
+            tracing::error!(cron.key = key.get(), %error, "the run's end wasn't written");
+        },
+    }
+}
+
+async fn run_job(
+    key: database::queries::cron_runs::Key,
+    timeout: std::time::Duration,
+    transactions: database::Budget,
+    stop: stop::Stop,
+    draining: &stop::Draining,
+    deadline: tokio::time::Instant,
+    metrics: &CronMetrics,
+    make_job: impl FnOnce() -> JobFuture,
+) -> database::queries::cron_runs::Ended {
+    if stop.is_closed() {
+        assert!(draining.has_begun(), "the drain begins by the stop at the latest");
+    }
+    if draining.has_begun() {
+        return database::queries::cron_runs::Ended::Interrupted;
+    }
+    tracing::info!("cron run started");
+    if tokio::time::Instant::now() >= deadline {
+        return timed_out(timeout);
+    }
+    let called = std::panic::catch_unwind(std::panic::AssertUnwindSafe(make_job));
+    let job = match called {
+        Ok(job) => database::within(transactions, caught(key, metrics.clone(), job)),
+        Err(payload) => return panicked(&*payload),
+    };
+    let stop_wait_over = async {
+        stop.closed().await;
+        tokio::time::sleep(STOP_WAIT).await;
+    };
+    tokio::select! {
+        ended = job => ended,
+        () = tokio::time::sleep_until(deadline) => timed_out(timeout),
+        () = stop_wait_over => database::queries::cron_runs::Ended::Interrupted,
+    }
+}
+
+fn caught(
+    key: database::queries::cron_runs::Key,
+    metrics: CronMetrics,
+    job: JobFuture,
+) -> impl Future<Output = database::queries::cron_runs::Ended> + Send {
+    let mut guarded = Guarded { key, metrics, job: Some(job) };
     std::future::poll_fn(move |context| {
         let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let Some(job) = guarded.0.as_mut() else {
+            let Some(job) = guarded.job.as_mut() else {
                 unreachable!("a job's future is held until dropped")
             };
             match job.as_mut().poll(context) {
@@ -539,16 +710,25 @@ fn caught(job: JobFuture) -> impl Future<Output = database::queries::cron_runs::
     })
 }
 
-struct Guarded(Option<JobFuture>);
+struct Guarded {
+    key: database::queries::cron_runs::Key,
+    metrics: CronMetrics,
+    job: Option<JobFuture>,
+}
 
 impl Drop for Guarded {
     fn drop(&mut self) {
-        let job = self.0.take();
+        let job = self.job.take();
         if let Err(payload) =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(job)))
         {
             let panic = crate::panics::panic_text(&*payload);
-            tracing::warn!(panic, "the job's future panicked as it was dropped");
+            self.metrics.record_error(self.key, ErrorStage::DropPanic);
+            tracing::error!(
+                cron.key = self.key.get(),
+                panic,
+                "the job's future panicked as it was dropped"
+            );
         }
     }
 }
@@ -867,11 +1047,428 @@ mod tests {
 
     #[test]
     fn a_job_dropped_before_its_first_poll_panics_within_the_catch() {
+        let harness = MetricHarness::new();
+        let events = EventCapture::new();
+        let key = database::queries::cron_runs::Key::new("settle-mint-invoices");
         let dropped = PanicsAsDropped;
         let job: crate::cron::JobFuture = Box::pin(async move {
             let _dropped = dropped;
             Ok(crate::cron::JobEnd::Finished)
         });
-        drop(crate::cron::caught(job));
+        tracing::subscriber::with_default(events.subscriber(), || {
+            drop(crate::cron::caught(key, harness.metrics.clone(), job));
+        });
+
+        let errors = harness.sum_points(crate::cron::ERRORS_METRIC, "{error}");
+        assert_eq!(
+            errors,
+            vec![(
+                std::collections::BTreeMap::from([
+                    ("cron.key".to_owned(), "settle-mint-invoices".to_owned()),
+                    ("cron.stage".to_owned(), "drop_panic".to_owned()),
+                ]),
+                1,
+            )]
+        );
+        let captured = events.events();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].level, tracing::Level::ERROR);
+        assert_eq!(
+            captured[0].fields.get("cron.key").map(String::as_str),
+            Some("settle-mint-invoices")
+        );
+        assert!(
+            captured[0]
+                .fields
+                .get("panic")
+                .is_some_and(|value| value.contains("a bug in the job's drop"))
+        );
+    }
+
+    struct MetricHarness {
+        exporter: opentelemetry_sdk::metrics::InMemoryMetricExporter,
+        provider: opentelemetry_sdk::metrics::SdkMeterProvider,
+        metrics: crate::cron::CronMetrics,
+    }
+
+    impl MetricHarness {
+        fn new() -> Self {
+            use opentelemetry::metrics::MeterProvider as _;
+
+            let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+            let reader =
+                opentelemetry_sdk::metrics::PeriodicReader::builder(exporter.clone()).build();
+            let provider =
+                opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader).build();
+            let meter = provider.meter(env!("CARGO_PKG_NAME"));
+            let metrics = crate::cron::CronMetrics::new(&meter);
+            Self { exporter, provider, metrics }
+        }
+
+        fn sum_points(
+            &self,
+            name: &str,
+            expected_unit: &str,
+        ) -> Vec<(std::collections::BTreeMap<String, String>, u64)> {
+            self.provider.force_flush().unwrap();
+            let exported = self.exporter.get_finished_metrics().unwrap();
+            let Some(last) = exported.last() else {
+                return Vec::new();
+            };
+            last.scope_metrics()
+                .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
+                .filter(|metric| metric.name() == name)
+                .flat_map(|metric| {
+                    assert_eq!(metric.unit(), expected_unit);
+                    let opentelemetry_sdk::metrics::data::AggregatedMetrics::U64(
+                        opentelemetry_sdk::metrics::data::MetricData::Sum(sum),
+                    ) = metric.data()
+                    else {
+                        panic!("{name} must be a u64 counter");
+                    };
+                    sum.data_points()
+                        .map(|point| {
+                            let attrs = point
+                                .attributes()
+                                .map(|kv| (kv.key.as_str().to_owned(), kv.value.to_string()))
+                                .collect();
+                            (attrs, point.value())
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        }
+
+        fn histogram_counts(
+            &self,
+            name: &str,
+            expected_unit: &str,
+        ) -> Vec<(std::collections::BTreeMap<String, String>, u64)> {
+            self.provider.force_flush().unwrap();
+            let exported = self.exporter.get_finished_metrics().unwrap();
+            let Some(last) = exported.last() else {
+                return Vec::new();
+            };
+            last.scope_metrics()
+                .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
+                .filter(|metric| metric.name() == name)
+                .flat_map(|metric| {
+                    assert_eq!(metric.unit(), expected_unit);
+                    let opentelemetry_sdk::metrics::data::AggregatedMetrics::F64(
+                        opentelemetry_sdk::metrics::data::MetricData::Histogram(histogram),
+                    ) = metric.data()
+                    else {
+                        panic!("{name} must be an f64 histogram");
+                    };
+                    histogram
+                        .data_points()
+                        .map(|point| {
+                            let attrs = point
+                                .attributes()
+                                .map(|kv| (kv.key.as_str().to_owned(), kv.value.to_string()))
+                                .collect();
+                            (attrs, point.count())
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct CapturedEvent {
+        level: tracing::Level,
+        fields: std::collections::BTreeMap<String, String>,
+    }
+
+    #[derive(Clone)]
+    struct EventCapture {
+        events: std::sync::Arc<std::sync::Mutex<Vec<CapturedEvent>>>,
+    }
+
+    impl EventCapture {
+        fn new() -> Self {
+            Self { events: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())) }
+        }
+
+        fn subscriber(&self) -> impl tracing::Subscriber + Send + Sync {
+            use tracing_subscriber::layer::SubscriberExt as _;
+
+            tracing_subscriber::registry().with(self.clone())
+        }
+
+        fn events(&self) -> Vec<CapturedEvent> {
+            self.events.lock().unwrap().clone()
+        }
+    }
+
+    struct FieldRecorder(std::collections::BTreeMap<String, String>);
+
+    impl tracing::field::Visit for FieldRecorder {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.0.insert(field.name().to_owned(), value.to_owned());
+        }
+
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.insert(field.name().to_owned(), format!("{value:?}"));
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for EventCapture {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut recorder = FieldRecorder(std::collections::BTreeMap::new());
+            event.record(&mut recorder);
+            self.events
+                .lock()
+                .unwrap()
+                .push(CapturedEvent { level: *event.metadata().level(), fields: recorder.0 });
+        }
+    }
+
+    #[tokio::test]
+    async fn failure_timeout_and_panic_emit_metrics_and_error_logs() {
+        use tracing::instrument::WithSubscriber as _;
+
+        let harness = MetricHarness::new();
+        let events = EventCapture::new();
+        let (stop, _guard) = stop::new();
+        let tasks = stop::Tasks::new();
+        let (draining, _drain) = stop::Draining::within(&tasks);
+        let key = database::queries::cron_runs::Key::new("settle-pending-melts");
+
+        let run_case = async {
+            let started = tokio::time::Instant::now();
+            let timeout = std::time::Duration::from_secs(1);
+            let ended_err = crate::cron::run_job(
+                key,
+                timeout,
+                database::Budget::of(0),
+                stop.clone(),
+                &draining,
+                started + timeout,
+                &harness.metrics,
+                || Box::pin(async { Err("lnd unreachable".into()) }),
+            )
+            .await;
+            crate::cron::record_ended(&harness.metrics, key, &ended_err, started.elapsed());
+
+            let started = tokio::time::Instant::now();
+            let short = std::time::Duration::from_millis(10);
+            let ended_timeout = crate::cron::run_job(
+                key,
+                short,
+                database::Budget::of(0),
+                stop.clone(),
+                &draining,
+                started + short,
+                &harness.metrics,
+                || Box::pin(std::future::pending()),
+            )
+            .await;
+            crate::cron::record_ended(&harness.metrics, key, &ended_timeout, started.elapsed());
+
+            let started = tokio::time::Instant::now();
+            let ended_panic = crate::cron::run_job(
+                key,
+                timeout,
+                database::Budget::of(0),
+                stop.clone(),
+                &draining,
+                started + timeout,
+                &harness.metrics,
+                || Box::pin(async { panic!("boom during poll") }),
+            )
+            .await;
+            crate::cron::record_ended(&harness.metrics, key, &ended_panic, started.elapsed());
+
+            let started = tokio::time::Instant::now();
+            let ended_build_panic = crate::cron::run_job(
+                key,
+                timeout,
+                database::Budget::of(0),
+                stop.clone(),
+                &draining,
+                started + timeout,
+                &harness.metrics,
+                || panic!("boom during build"),
+            )
+            .await;
+            crate::cron::record_ended(&harness.metrics, key, &ended_build_panic, started.elapsed());
+        };
+        run_case.with_subscriber(events.subscriber()).await;
+
+        let expected_attrs = std::collections::BTreeMap::from([
+            ("cron.key".to_owned(), "settle-pending-melts".to_owned()),
+            ("cron.outcome".to_owned(), "failure".to_owned()),
+        ]);
+        assert_eq!(
+            harness.sum_points(crate::cron::RUNS_METRIC, "{run}"),
+            vec![(expected_attrs.clone(), 4)]
+        );
+        assert_eq!(
+            harness.histogram_counts(crate::cron::RUN_DURATION_METRIC, "s"),
+            vec![(expected_attrs, 4)]
+        );
+
+        let error_events: Vec<_> =
+            events.events().into_iter().filter(|e| e.level == tracing::Level::ERROR).collect();
+        assert_eq!(error_events.len(), 4);
+        for event in &error_events {
+            assert_eq!(
+                event.fields.get("cron.key").map(String::as_str),
+                Some("settle-pending-melts")
+            );
+            assert_eq!(event.fields.get("outcome").map(String::as_str), Some("failure"));
+        }
+        assert!(error_events[0].fields.get("error").is_some_and(|v| v.contains("lnd unreachable")));
+        assert!(error_events[1].fields.get("error").is_some_and(|v| v.contains("timed out")));
+        assert!(
+            error_events[2].fields.get("error").is_some_and(|v| v.contains("boom during poll"))
+        );
+        assert!(
+            error_events[3].fields.get("error").is_some_and(|v| v.contains("boom during build"))
+        );
+        assert!(std::ptr::eq(crate::cron::cron_metrics(), crate::cron::cron_metrics()));
+    }
+
+    #[tokio::test]
+    async fn success_and_interrupted_emit_metrics_and_info_logs() {
+        use tracing::instrument::WithSubscriber as _;
+
+        let harness = MetricHarness::new();
+        let events = EventCapture::new();
+        let (stop, _guard) = stop::new();
+        let tasks = stop::Tasks::new();
+        let (draining, drain) = stop::Draining::within(&tasks);
+        let key = database::queries::cron_runs::Key::new("check-solvency");
+
+        let run_case = async {
+            let started = tokio::time::Instant::now();
+            let timeout = std::time::Duration::from_secs(1);
+            let ended_ok = crate::cron::run_job(
+                key,
+                timeout,
+                database::Budget::of(0),
+                stop.clone(),
+                &draining,
+                started + timeout,
+                &harness.metrics,
+                || Box::pin(async { Ok(crate::cron::JobEnd::Finished) }),
+            )
+            .await;
+            crate::cron::record_ended(&harness.metrics, key, &ended_ok, started.elapsed());
+
+            drop(drain);
+            let started = tokio::time::Instant::now();
+            let ended_interrupted = crate::cron::run_job(
+                key,
+                timeout,
+                database::Budget::of(0),
+                stop.clone(),
+                &draining,
+                started + timeout,
+                &harness.metrics,
+                || Box::pin(async { Ok(crate::cron::JobEnd::Finished) }),
+            )
+            .await;
+            crate::cron::record_ended(&harness.metrics, key, &ended_interrupted, started.elapsed());
+        };
+        run_case.with_subscriber(events.subscriber()).await;
+
+        let runs: std::collections::BTreeMap<_, _> =
+            harness.sum_points(crate::cron::RUNS_METRIC, "{run}").into_iter().collect();
+        let durations: std::collections::BTreeMap<_, _> =
+            harness.histogram_counts(crate::cron::RUN_DURATION_METRIC, "s").into_iter().collect();
+        let success_attrs = std::collections::BTreeMap::from([
+            ("cron.key".to_owned(), "check-solvency".to_owned()),
+            ("cron.outcome".to_owned(), "success".to_owned()),
+        ]);
+        let interrupted_attrs = std::collections::BTreeMap::from([
+            ("cron.key".to_owned(), "check-solvency".to_owned()),
+            ("cron.outcome".to_owned(), "interrupted".to_owned()),
+        ]);
+        assert_eq!(runs.get(&success_attrs), Some(&1));
+        assert_eq!(runs.get(&interrupted_attrs), Some(&1));
+        assert_eq!(durations.get(&success_attrs), Some(&1));
+        assert_eq!(durations.get(&interrupted_attrs), Some(&1));
+
+        let captured = events.events();
+        assert!(captured.iter().all(|e| e.level == tracing::Level::INFO));
+    }
+
+    #[test]
+    fn abandonment_emits_metric_and_error_logs() {
+        let harness = MetricHarness::new();
+        let events = EventCapture::new();
+        let key = database::queries::cron_runs::Key::new("expire-quotes");
+
+        tracing::subscriber::with_default(events.subscriber(), || {
+            crate::cron::record_claim_abandoned(&harness.metrics, key);
+            crate::cron::record_prune_abandoned(&harness.metrics, 0);
+            crate::cron::record_prune_abandoned(&harness.metrics, 2);
+        });
+
+        let runs: std::collections::BTreeMap<_, _> =
+            harness.sum_points(crate::cron::RUNS_METRIC, "{run}").into_iter().collect();
+        let claim_attrs = std::collections::BTreeMap::from([
+            ("cron.key".to_owned(), "expire-quotes".to_owned()),
+            ("cron.outcome".to_owned(), "abandoned".to_owned()),
+        ]);
+        let prune_attrs = std::collections::BTreeMap::from([
+            ("cron.key".to_owned(), "prune-cron-runs".to_owned()),
+            ("cron.outcome".to_owned(), "abandoned".to_owned()),
+        ]);
+        assert_eq!(runs.get(&claim_attrs), Some(&1));
+        assert_eq!(runs.get(&prune_attrs), Some(&2));
+
+        let captured = events.events();
+        assert_eq!(captured.len(), 2);
+        assert_eq!(captured[0].level, tracing::Level::ERROR);
+        assert_eq!(captured[0].fields.get("cron.key").map(String::as_str), Some("expire-quotes"));
+        assert_eq!(captured[1].level, tracing::Level::ERROR);
+        assert_eq!(captured[1].fields.get("cron.key").map(String::as_str), Some("prune-cron-runs"));
+    }
+
+    #[test]
+    fn coordination_errors_emit_metrics_and_expected_log_levels() {
+        let harness = MetricHarness::new();
+        let events = EventCapture::new();
+        let key = database::queries::cron_runs::Key::new("settle-mint-invoices");
+
+        tracing::subscriber::with_default(events.subscriber(), || {
+            crate::cron::record_claim_error(
+                &harness.metrics,
+                key,
+                &crate::cron::WriteError::CutShort,
+                std::time::Duration::from_secs(5),
+            );
+            crate::cron::record_finish_result(&harness.metrics, key, &Ok(true));
+            crate::cron::record_finish_result(&harness.metrics, key, &Ok(false));
+            crate::cron::record_finish_result(
+                &harness.metrics,
+                key,
+                &Err(crate::cron::WriteError::CutShort),
+            );
+        });
+
+        let errors: std::collections::BTreeMap<_, _> =
+            harness.sum_points(crate::cron::ERRORS_METRIC, "{error}").into_iter().collect();
+        for stage in ["claim", "finish_closed", "finish"] {
+            let attrs = std::collections::BTreeMap::from([
+                ("cron.key".to_owned(), "settle-mint-invoices".to_owned()),
+                ("cron.stage".to_owned(), stage.to_owned()),
+            ]);
+            assert_eq!(errors.get(&attrs), Some(&1), "stage={stage}");
+        }
+
+        let captured = events.events();
+        assert_eq!(captured.len(), 3);
+        assert_eq!(captured[0].level, tracing::Level::WARN);
+        assert_eq!(captured[1].level, tracing::Level::ERROR);
+        assert_eq!(captured[2].level, tracing::Level::ERROR);
     }
 }

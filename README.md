@@ -288,6 +288,37 @@ reporting or supplied an inconsistent result.
 Startup logs a warning listing disabled scheduled crons. Disabling a cron prevents future
 claims and lets a run already in progress finish.
 
+**Metrics and alerts.** The shared cron runner exports OpenTelemetry metrics on the standard
+10s interval and bridges `ERROR` logs to OTLP logs:
+
+| Metric | Type | Unit | Attributes |
+| --- | --- | --- | --- |
+| `serialmint.cron.runs` | Counter | `{run}` | `cron.key`, `cron.outcome` |
+| `serialmint.cron.run.duration` | Histogram | `s` | `cron.key`, `cron.outcome` |
+| `serialmint.cron.errors` | Counter | `{error}` | `cron.key`, `cron.stage` |
+
+Bounded attribute values:
+
+- `cron.key`: one of the seven static keys in the table above.
+- `cron.outcome`: `success`, `failure`, `interrupted`, or `abandoned` (`serialmint.cron.runs`);
+  `success`, `failure`, or `interrupted` (`serialmint.cron.run.duration`).
+- `cron.stage`: `claim`, `finish`, `finish_closed`, or `drop_panic`.
+
+Job errors, timeouts, panics, overdue abandonments, finish-write failures, and future-drop
+panics log at `ERROR` level with `cron.key`. Single-attempt claim errors increment
+`serialmint.cron.errors` with `cron.stage="claim"` and log at `WARN` to avoid noisy pages on
+transient retries.
+
+Recommended alert signals:
+
+- Sustained `serialmint.cron.runs` increments with `cron.outcome="failure"` or
+  `cron.outcome="abandoned"` for any job key (especially `settle-mint-invoices`,
+  `settle-pending-melts`, and `check-solvency`).
+- Any `serialmint.cron.errors` increment with `cron.stage` in `finish`, `finish_closed`, or
+  `drop_panic`, or repeated `cron.stage="claim"` increments across multiple intervals.
+- `ERROR` log records from `serialmint::cron` containing `cron.key` and failure details.
+- `serialmint.cron.run.duration` approaching a job's configured timeout.
+
 **Upgrades.** Upgrade the CLI first. Older CLIs always display unconfigured crons as disabled.
 The new CLI reports the default of the server it contacts. During a rolling upgrade, a job
 shown as `disabled (default)` by an old server can already run on an upgraded pod.
