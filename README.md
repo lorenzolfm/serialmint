@@ -39,10 +39,18 @@ process environment  >  .env.override  >  .env
 
 Create a `.env.override` file next to the tracked `.env` (when running without `.env`, such as the
 OCI image or a standalone binary, also set any required network, WebAuthn, and lifecycle variables
-not already provided by the image):
+not already provided by the image).
+
+> **Warning:** If `.env.override` already exists, skip this command and edit the file in place.
+> Overwriting the six custody secrets (`MINT_SEED`, the four `CIPHER_KEY_*` values, and
+> `BLIND_INDEX_KEY`) without a backup makes encrypted records unreadable and existing ecash
+> unredeemable. Startup then fails, because the database pins the cipher and blind-index keys
+> (`key_checks_fixed`) and records the keysets derived from `MINT_SEED`. See the
+> [disaster recovery runbook](docs/runbooks/disaster-recovery.md) for secret custody and backup
+> procedures.
 
 ```sh
-cat > .env.override <<EOF
+(umask 077 && set -C && cat > .env.override <<EOF
 DATABASE_URL=postgres://serialmint:change-me@127.0.0.1:5432/serialmint
 CIPHER_KEY_SENSITIVE=$(openssl rand -base64 32)
 CIPHER_KEY_REGULAR=$(openssl rand -base64 32)
@@ -54,6 +62,7 @@ LND_ENDPOINT=https://127.0.0.1:10009
 LND_TLS_CERT=$(base64 < /path/to/lnd/tls.cert | tr -d '\n')
 LND_MACAROON=$(xxd -p -c 0 /path/to/lnd/mint.macaroon)
 EOF
+)
 ```
 
 Start the mint:
@@ -258,8 +267,9 @@ a server that predates the expanded report.
   revival, LND payment verification, and step-up reconciliation.
 - [Liability Reconciliation](docs/runbooks/liability-reconciliation.md) covers `admin solvency`
   triage, transient Postgres-versus-LND discrepancies, degraded LND states, and ledger anomalies.
-- [Disaster Recovery](docs/runbooks/disaster-recovery.md) covers secret custody, coordinated
-  PostgreSQL and LND backup/restore, LND node migration, and admin lockout recovery.
+- [Disaster Recovery](docs/runbooks/disaster-recovery.md) covers secret custody
+  (`key_checks_fixed`), coordinated PostgreSQL and LND backup/restore ordering, node migration,
+  and admin lockout recovery.
 
 ### Background Crons
 
