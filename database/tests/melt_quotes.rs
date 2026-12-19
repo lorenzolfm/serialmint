@@ -406,3 +406,244 @@ async fn melt_quotes_lifecycle_pagination_change_outputs_and_expiry_batches() {
         .unwrap();
     assert_eq!(reloaded_d.amountless_amount_milli_satoshis(), Some(amount_milli_satoshis));
 }
+
+#[tokio::test]
+async fn delete_change_outputs_and_after_slot_release_blinded_messages() {
+    let test_database = database::testing::test_database().await;
+    let base = time::OffsetDateTime::from_unix_timestamp(1_900_000_000).unwrap();
+    let pool = database::testing::pool_with_clock(
+        test_database.url(),
+        std::num::NonZeroU16::MIN,
+        CONNECTION_WAIT_MAX,
+        std::sync::Arc::new(move || base),
+    )
+    .unwrap();
+
+    let keyset = pool
+        .write(async |connection| {
+            let keyset_id = database::queries::keysets::KeysetIdV2::try_from(
+                cashu::KeysetId::from_hex(&format!("01{}", "03".repeat(32))).unwrap(),
+            )
+            .unwrap();
+            database::queries::keysets::create_initial(
+                connection,
+                keyset_id,
+                database::queries::keysets::MintUnit::Sat,
+                database::queries::keysets::InputFeePartsPerThousand::ZERO,
+            )
+            .await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+    let invoice =
+        database::queries::mint_quotes::Bolt11Invoice::new("lnbc100n1p0testdelete".to_owned())
+            .unwrap();
+    let database::queries::mint_quotes::Bolt11InvoiceKind::Fixed(fixed_invoice) =
+        invoice.into_kind()
+    else {
+        panic!("expected fixed invoice");
+    };
+    let fixed_request = database::queries::melt_quotes::MeltRequest::Fixed(fixed_invoice);
+    let amount = database::types::PositiveBigint::try_from(100).unwrap();
+    let fee_reserve = database::types::NonNegativeBigint::try_from(2).unwrap();
+
+    let request_one = fixed_request.clone();
+    let quote_one = pool
+        .write(async move |connection| {
+            let now = connection.now().get();
+            database::queries::melt_quotes::create(
+                connection,
+                database::queries::mint_quotes::QuoteDigest::from_hex(&"a1".repeat(32)).unwrap(),
+                database::queries::keysets::MintUnit::Sat,
+                amount,
+                fee_reserve,
+                &request_one,
+                database::queries::mint_quotes::PaymentHash::new([0xa1; 32]),
+                now + time::Duration::minutes(10),
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    let quote_two = pool
+        .write(async move |connection| {
+            let now = connection.now().get();
+            database::queries::melt_quotes::create(
+                connection,
+                database::queries::mint_quotes::QuoteDigest::from_hex(&"b2".repeat(32)).unwrap(),
+                database::queries::keysets::MintUnit::Sat,
+                amount,
+                fee_reserve,
+                &fixed_request,
+                database::queries::mint_quotes::PaymentHash::new([0xb2; 32]),
+                now + time::Duration::minutes(10),
+            )
+            .await
+        })
+        .await
+        .unwrap();
+
+    let quote_one_id = quote_one.id();
+    let quote_two_id = quote_two.id();
+    let keyset_row_id = keyset.id();
+    let output = |slot, label: &[u8]| database::queries::melt_quotes::NewChangeOutput {
+        slot,
+        blinded_message: cashu::hash_to_curve(label).unwrap(),
+        keyset_row_id,
+    };
+    let first = output(1, b"delete-change-slot-1");
+    let second = output(2, b"delete-change-slot-2");
+    let third = output(3, b"delete-change-slot-3");
+    let outputs = [third, first, second];
+    let other_outputs: Vec<_> = (1..=database::queries::melt_quotes::CHANGE_OUTPUTS_MAX)
+        .map(|slot| output(slot, &slot.to_be_bytes()))
+        .collect();
+
+    pool.write(async |connection| {
+        database::queries::melt_quotes::insert_change_outputs(connection, quote_one_id, &outputs)
+            .await?;
+        database::queries::melt_quotes::insert_change_outputs(
+            connection,
+            quote_two_id,
+            &other_outputs,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+
+    let kept_all = pool
+        .write(async move |connection| {
+            database::queries::melt_quotes::delete_change_outputs_after_slot(
+                connection,
+                quote_two_id,
+                database::queries::melt_quotes::CHANGE_OUTPUTS_MAX,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(kept_all, 0);
+
+    let trimmed = pool
+        .write(async move |connection| {
+            database::queries::melt_quotes::delete_change_outputs_after_slot(
+                connection,
+                quote_one_id,
+                2,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(trimmed, 1);
+
+    let trimmed_again = pool
+        .write(async move |connection| {
+            database::queries::melt_quotes::delete_change_outputs_after_slot(
+                connection,
+                quote_one_id,
+                2,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(trimmed_again, 0);
+
+    let remaining_after_trim = pool
+        .read(async move |connection| {
+            database::queries::melt_quotes::find_change_outputs_by_melt_quote(
+                connection,
+                quote_one_id,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(remaining_after_trim.len(), 2);
+    assert_eq!(remaining_after_trim[0].slot(), 1);
+    assert_eq!(remaining_after_trim[0].blinded_message(), first.blinded_message);
+    assert_eq!(remaining_after_trim[1].slot(), 2);
+    assert_eq!(remaining_after_trim[1].blinded_message(), second.blinded_message);
+
+    pool.write(async move |connection| {
+        database::queries::melt_quotes::insert_change_outputs(connection, quote_one_id, &[third])
+            .await
+    })
+    .await
+    .unwrap();
+
+    let deleted_zero_keep = pool
+        .write(async move |connection| {
+            database::queries::melt_quotes::delete_change_outputs_after_slot(
+                connection,
+                quote_one_id,
+                0,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(deleted_zero_keep, 3);
+
+    let remaining_after_zero_keep = pool
+        .read(async move |connection| {
+            database::queries::melt_quotes::find_change_outputs_by_melt_quote(
+                connection,
+                quote_one_id,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(remaining_after_zero_keep, Vec::new());
+
+    pool.write(async move |connection| {
+        database::queries::melt_quotes::insert_change_outputs(connection, quote_one_id, &outputs)
+            .await
+    })
+    .await
+    .unwrap();
+
+    let deleted_all = pool
+        .write(async move |connection| {
+            database::queries::melt_quotes::delete_change_outputs(connection, quote_one_id).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(deleted_all, 3);
+
+    let deleted_empty = pool
+        .write(async move |connection| {
+            database::queries::melt_quotes::delete_change_outputs(connection, quote_one_id).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(deleted_empty, 0);
+
+    pool.write(async move |connection| {
+        database::queries::melt_quotes::insert_change_outputs(connection, quote_one_id, &outputs)
+            .await
+    })
+    .await
+    .unwrap();
+
+    let other_quote_outputs = pool
+        .read(async move |connection| {
+            database::queries::melt_quotes::find_change_outputs_by_melt_quote(
+                connection,
+                quote_two_id,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(other_quote_outputs.len(), other_outputs.len());
+    for (actual, expected) in other_quote_outputs.iter().zip(other_outputs) {
+        assert_eq!(actual.slot(), expected.slot);
+        assert_eq!(actual.blinded_message(), expected.blinded_message);
+    }
+}
