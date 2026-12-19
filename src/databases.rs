@@ -314,29 +314,18 @@ impl PoolSizes {
     }
 }
 
-const CAPACITY_WAIT_MAX: std::time::Duration = PUBLIC.wait_max().get();
+pub(crate) const CAPACITY_WAIT_MAX: std::time::Duration = PUBLIC.wait_max().get();
 
+#[cfg(test)]
 pub(crate) async fn check_capacity(
     sessions: &database_runtime::Sessions,
     sizes: &PoolSizes,
 ) -> Result<(), String> {
-    let usable = tokio::time::timeout(CAPACITY_WAIT_MAX, sessions.usable_connections()).await;
-    let Ok(usable) = usable else {
-        return Err(format!(
-            "the database's connection limit: no answer within {CAPACITY_WAIT_MAX:?}"
-        ));
-    };
-    let usable = usable.map_err(|error| format!("the database's connection limit: {error}"))?;
-    let required = sizes.connections_required();
-    if usable < required {
-        let pods = sizes.pods_max.get();
-        let noun = if pods == 1 { "pod" } else { "pods" };
-        return Err(format!(
-            "the database allows {usable} connections, under the {required} that \
-             {pods} {noun} and a command need"
-        ));
+    let result = crate::readiness::check_postgres(sessions, sizes).await;
+    match result.status {
+        crate::readiness::CheckStatus::Fail => Err(result.detail),
+        crate::readiness::CheckStatus::Pass | crate::readiness::CheckStatus::Warn => Ok(()),
     }
-    Ok(())
 }
 
 pub(crate) struct Databases {

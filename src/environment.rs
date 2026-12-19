@@ -14,7 +14,10 @@ static TRACKED_KEYS: std::sync::LazyLock<Vec<zeroize::Zeroizing<String>>> =
             .into_iter()
             .filter(|(name, _)| {
                 name.starts_with("CIPHER_KEY_")
-                    || matches!(name.as_str(), "BLIND_INDEX_KEY" | "MINT_SEED" | "LND_MACAROON")
+                    || matches!(
+                        name.as_str(),
+                        "BLIND_INDEX_KEY" | "MINT_SEED" | "LND_MACAROON" | "LND_TLS_CERT"
+                    )
             })
             .map(|(_, value)| value)
             .collect()
@@ -23,6 +26,7 @@ static TRACKED_KEYS: std::sync::LazyLock<Vec<zeroize::Zeroizing<String>>> =
 const FILE_BYTES_MAX: u16 = u16::MAX;
 
 pub(crate) struct Settings {
+    pub(crate) allow_tracked_dev_keys: bool,
     pub(crate) grpc_socket: std::net::SocketAddr,
     pub(crate) rest_socket: std::net::SocketAddr,
     pub(crate) admin_grpc_socket: std::net::SocketAddr,
@@ -58,6 +62,7 @@ pub(crate) struct AdminSettings {
 pub(crate) struct DoctorSettings {
     pub(crate) errors: Vec<String>,
     pub(crate) allow_tracked_dev_keys: bool,
+    pub(crate) relying_party: Option<webauthn::RelyingParty>,
     pub(crate) database_url: Option<Secret<database_runtime::Url>>,
     pub(crate) database_pools: Option<crate::databases::PoolSizes>,
     pub(crate) cipher: Option<seal::Cipher>,
@@ -172,6 +177,7 @@ impl Settings {
         };
 
         Ok(Self {
+            allow_tracked_dev_keys: parsed.allow_tracked_dev_keys,
             grpc_socket,
             rest_socket,
             admin_grpc_socket,
@@ -202,6 +208,7 @@ impl DoctorSettings {
             Err(error) => Self {
                 errors: vec![error],
                 allow_tracked_dev_keys: false,
+                relying_party: None,
                 database_url: None,
                 database_pools: None,
                 cipher: None,
@@ -219,6 +226,7 @@ impl DoctorSettings {
         Self {
             errors: parsed.errors.0,
             allow_tracked_dev_keys: parsed.allow_tracked_dev_keys,
+            relying_party: parsed.relying_party,
             database_url: parsed.database_url,
             database_pools: parsed.database_pools,
             cipher: parsed.cipher,
@@ -281,8 +289,7 @@ fn parse_server_sources<P: Process>(mut sources: Sources<P>) -> ParsedServerSour
     let lnd_endpoint = errors
         .collect(sources.secret::<serialmint::lightning::LndEndpoint>("LND_ENDPOINT"))
         .map(Secret::into_exposed);
-    let lnd_tls_certificate =
-        errors.collect(sources.secret("LND_TLS_CERT")).map(Secret::into_exposed);
+    let lnd_tls_certificate = errors.collect(sources.key("LND_TLS_CERT")).map(Secret::into_exposed);
     let lnd_macaroon = errors.collect(sources.key("LND_MACAROON"));
     let drain_window = errors.collect(sources.parse("DRAIN_SECONDS"));
     let migrate_wait = errors.collect(sources.parse("MIGRATE_WAIT_SECONDS"));
@@ -502,6 +509,7 @@ impl<T: zeroize::ZeroizeOnDrop> zeroize::ZeroizeOnDrop for Secret<T> {}
 const _: fn(&Settings, &AdminCreateSettings, &AdminSettings, &DoctorSettings, &Entry) =
     |settings, admin_create, admin, doctor, entry| {
         let Settings {
+            allow_tracked_dev_keys: _,
             grpc_socket: _,
             rest_socket: _,
             admin_grpc_socket: _,
@@ -540,6 +548,7 @@ const _: fn(&Settings, &AdminCreateSettings, &AdminSettings, &DoctorSettings, &E
         let DoctorSettings {
             errors: _,
             allow_tracked_dev_keys: _,
+            relying_party: _,
             database_url: doctor_database_url,
             database_pools: _,
             cipher: doctor_cipher,
@@ -1008,6 +1017,7 @@ mod tests {
             crate::environment::Sources::new(files, process),
         )
         .unwrap();
+        assert!(settings.allow_tracked_dev_keys);
         assert_eq!(format!("{:?}", settings.database_url), "Secret(..)");
         assert_eq!(settings.telemetry.service_name, "serialmint");
         assert_eq!(settings.telemetry.endpoints, telemetry::Endpoints::default());
@@ -1495,6 +1505,7 @@ D=postgres://host/db?options=-c%20x=y
             "BLIND_INDEX_KEY",
             "MINT_SEED",
             "LND_MACAROON",
+            "LND_TLS_CERT",
         ] {
             let value = tracked[key].as_str();
             let expected = format!(
