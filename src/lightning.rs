@@ -1778,6 +1778,9 @@ fn parse_node_info(
     let network = network.ok_or_else(|| {
         LightningError::InvalidResponse("GetInfo missing supported bitcoin chain".to_owned())
     })?;
+    if !info.synced_to_chain {
+        return Err(LightningError::Rpc("LND is not synced to chain".to_owned()));
+    }
     Ok(features::melt::LightningNodeInfo { network, identity_pubkey })
 }
 
@@ -2459,6 +2462,7 @@ mod tests {
             Ok(tonic::Response::new(crate::lightning::lnrpc::GetInfoResponse {
                 identity_pubkey:
                     "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798".to_owned(),
+                synced_to_chain: true,
                 chains: vec![crate::lightning::lnrpc::Chain {
                     chain: "bitcoin".to_owned(),
                     network: "regtest".to_owned(),
@@ -4307,6 +4311,7 @@ mod tests {
 
         let bad_pubkey = crate::lightning::lnrpc::GetInfoResponse {
             identity_pubkey: "not-a-pubkey".to_owned(),
+            synced_to_chain: true,
             chains: vec![crate::lightning::lnrpc::Chain {
                 chain: "bitcoin".to_owned(),
                 network: "regtest".to_owned(),
@@ -4316,12 +4321,14 @@ mod tests {
 
         let missing_chain = crate::lightning::lnrpc::GetInfoResponse {
             identity_pubkey: VALID_PUBKEY_EVEN.to_owned(),
+            synced_to_chain: true,
             chains: Vec::new(),
         };
         assert!(crate::lightning::parse_node_info(&missing_chain).is_err());
 
         let unknown_network = crate::lightning::lnrpc::GetInfoResponse {
             identity_pubkey: VALID_PUBKEY_EVEN.to_owned(),
+            synced_to_chain: true,
             chains: vec![crate::lightning::lnrpc::Chain {
                 chain: "bitcoin".to_owned(),
                 network: "mutinynet".to_owned(),
@@ -4331,6 +4338,7 @@ mod tests {
 
         let multiple_bitcoin_chains = crate::lightning::lnrpc::GetInfoResponse {
             identity_pubkey: VALID_PUBKEY_EVEN.to_owned(),
+            synced_to_chain: true,
             chains: vec![
                 crate::lightning::lnrpc::Chain {
                     chain: "bitcoin".to_owned(),
@@ -4343,6 +4351,20 @@ mod tests {
             ],
         };
         assert!(crate::lightning::parse_node_info(&multiple_bitcoin_chains).is_err());
+
+        let unsynced = crate::lightning::lnrpc::GetInfoResponse {
+            identity_pubkey: VALID_PUBKEY_EVEN.to_owned(),
+            synced_to_chain: false,
+            chains: vec![crate::lightning::lnrpc::Chain {
+                chain: "bitcoin".to_owned(),
+                network: "regtest".to_owned(),
+            }],
+        };
+        assert!(matches!(
+            crate::lightning::parse_node_info(&unsynced),
+            Err(crate::lightning::LightningError::Rpc(message))
+                if message.contains("not synced to chain")
+        ));
 
         let mut at_max_chains = vec![
             crate::lightning::lnrpc::Chain {
@@ -4357,6 +4379,7 @@ mod tests {
         });
         let at_max_chains = crate::lightning::lnrpc::GetInfoResponse {
             identity_pubkey: VALID_PUBKEY_EVEN.to_owned(),
+            synced_to_chain: true,
             chains: at_max_chains,
         };
         assert_eq!(
@@ -4377,6 +4400,7 @@ mod tests {
         });
         let too_many_chains = crate::lightning::lnrpc::GetInfoResponse {
             identity_pubkey: VALID_PUBKEY_EVEN.to_owned(),
+            synced_to_chain: true,
             chains: too_many_chains,
         };
         assert!(matches!(
@@ -4387,6 +4411,7 @@ mod tests {
 
         let with_non_bitcoin_chain = crate::lightning::lnrpc::GetInfoResponse {
             identity_pubkey: VALID_PUBKEY_EVEN.to_owned(),
+            synced_to_chain: true,
             chains: vec![
                 crate::lightning::lnrpc::Chain {
                     chain: "litecoin".to_owned(),
@@ -4414,6 +4439,7 @@ mod tests {
             let parsed =
                 crate::lightning::parse_node_info(&crate::lightning::lnrpc::GetInfoResponse {
                     identity_pubkey: VALID_PUBKEY_ODD.to_owned(),
+                    synced_to_chain: true,
                     chains: vec![crate::lightning::lnrpc::Chain {
                         chain: "bitcoin".to_owned(),
                         network: network_name.to_owned(),

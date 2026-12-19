@@ -90,6 +90,7 @@ const ALL_PERMISSIONS: &[(&str, &str)] = &[
 struct Service {
     expected_macaroon: String,
     identity_pubkey: String,
+    synced_to_chain: bool,
     subscribe_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     granted_permissions: Vec<(String, String)>,
 }
@@ -127,6 +128,7 @@ impl lnrpc::lightning_server::Lightning for Service {
         self.check_auth(&request, "info", "read")?;
         Ok(tonic::Response::new(lnrpc::GetInfoResponse {
             identity_pubkey: self.identity_pubkey.clone(),
+            synced_to_chain: self.synced_to_chain,
             chains: vec![lnrpc::Chain {
                 chain: "bitcoin".to_owned(),
                 network: "regtest".to_owned(),
@@ -213,6 +215,19 @@ impl MockLnd {
         Self::start_with_config(
             expected_macaroon,
             DEFAULT_IDENTITY_PUBKEY,
+            true,
+            ALL_PERMISSIONS,
+            SELF_SIGNED_CERT_PEM,
+            SELF_SIGNED_KEY_PEM,
+        )
+        .await
+    }
+
+    pub async fn start_unsynced(expected_macaroon: &str) -> Self {
+        Self::start_with_config(
+            expected_macaroon,
+            DEFAULT_IDENTITY_PUBKEY,
+            false,
             ALL_PERMISSIONS,
             SELF_SIGNED_CERT_PEM,
             SELF_SIGNED_KEY_PEM,
@@ -224,6 +239,7 @@ impl MockLnd {
         Self::start_with_config(
             expected_macaroon,
             identity_pubkey,
+            true,
             ALL_PERMISSIONS,
             SELF_SIGNED_CERT_PEM,
             SELF_SIGNED_KEY_PEM,
@@ -238,6 +254,7 @@ impl MockLnd {
         Self::start_with_config(
             expected_macaroon,
             DEFAULT_IDENTITY_PUBKEY,
+            true,
             permissions,
             SELF_SIGNED_CERT_PEM,
             SELF_SIGNED_KEY_PEM,
@@ -249,6 +266,7 @@ impl MockLnd {
         Self::start_with_config(
             expected_macaroon,
             DEFAULT_IDENTITY_PUBKEY,
+            true,
             ALL_PERMISSIONS,
             EXPIRED_CERT_PEM,
             EXPIRED_KEY_PEM,
@@ -259,6 +277,7 @@ impl MockLnd {
     async fn start_with_config(
         expected_macaroon: &str,
         identity_pubkey: &str,
+        synced_to_chain: bool,
         permissions: &[(&str, &str)],
         cert_pem: &'static str,
         key_pem: &'static str,
@@ -272,6 +291,7 @@ impl MockLnd {
         let service = Service {
             expected_macaroon: expected_macaroon.to_owned(),
             identity_pubkey: identity_pubkey.to_owned(),
+            synced_to_chain,
             subscribe_calls: std::sync::Arc::clone(&subscribe_calls),
             granted_permissions: permissions
                 .iter()

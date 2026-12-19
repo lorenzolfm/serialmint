@@ -379,6 +379,13 @@ impl Sessions {
         }
         lock::usable_connections(&self.config).await
     }
+
+    pub async fn probe_postgres(&self) -> Result<lock::PostgresProbe, lock::Error> {
+        if self.is_closed() {
+            return Err(lock::Error::Closed);
+        }
+        lock::probe_postgres(&self.config).await
+    }
 }
 
 #[derive(Clone)]
