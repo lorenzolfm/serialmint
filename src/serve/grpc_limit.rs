@@ -20,8 +20,8 @@ impl Serving {
     fn register_waker(&self, waker: &std::task::Waker) {
         let mut slot = self.0.waker.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         match &mut *slot {
-            Some(existing) if existing.will_wake(waker) => {},
-            slot => *slot = Some(waker.clone()),
+            Some(existing) => existing.clone_from(waker),
+            None => *slot = Some(waker.clone()),
         }
     }
 
@@ -243,9 +243,9 @@ impl GrpcStream {
     }
 
     fn poll_idle(&mut self, context: &mut std::task::Context<'_>) -> std::task::Poll<()> {
-        if self.serving.0.in_service.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+        if self.serving.0.in_service.load(std::sync::atomic::Ordering::SeqCst) != 0 {
             self.serving.register_waker(context.waker());
-            if self.serving.0.in_service.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            if self.serving.0.in_service.load(std::sync::atomic::Ordering::SeqCst) != 0 {
                 return std::task::Poll::Pending;
             }
         }
@@ -615,7 +615,7 @@ mod tests {
         .unwrap();
         assert_eq!(buffer.filled().len(), 25);
 
-        let read = tokio::time::timeout(WAIT_MAX, held.read(&mut [0; 1])).await.unwrap();
+        let read = tokio::time::timeout(HANDSHAKE_WAIT * 2, held.read(&mut [0; 1])).await.unwrap();
         assert_eq!(read.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
     }
 
@@ -737,5 +737,46 @@ mod tests {
         drop(first_held);
         drop(second_held);
         assert!(incoming.peers.active.lock().unwrap().is_empty());
+    }
+
+    struct StubBody {
+        remaining: u64,
+    }
+
+    impl http_body::Body for StubBody {
+        type Data = tokio_util::bytes::Bytes;
+        type Error = std::convert::Infallible;
+
+        fn poll_frame(
+            self: std::pin::Pin<&mut Self>,
+            _context: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+            std::task::Poll::Ready(None)
+        }
+
+        fn is_end_stream(&self) -> bool {
+            self.remaining == 0
+        }
+
+        fn size_hint(&self) -> http_body::SizeHint {
+            http_body::SizeHint::with_exact(self.remaining)
+        }
+    }
+
+    #[test]
+    fn tracked_body_forwards_end_stream_and_size_hint() {
+        let empty = crate::serve::grpc_limit::TrackedBody {
+            inner: Box::pin(StubBody { remaining: 0 }),
+            guard: None,
+        };
+        assert!(http_body::Body::is_end_stream(&empty));
+        assert_eq!(http_body::Body::size_hint(&empty).exact(), Some(0));
+
+        let non_empty = crate::serve::grpc_limit::TrackedBody {
+            inner: Box::pin(StubBody { remaining: 5 }),
+            guard: None,
+        };
+        assert!(!http_body::Body::is_end_stream(&non_empty));
+        assert_eq!(http_body::Body::size_hint(&non_empty).exact(), Some(5));
     }
 }
