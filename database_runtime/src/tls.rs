@@ -219,7 +219,7 @@ impl TlsConfig {
         } else {
             let native = rustls_native_certs::load_native_certs();
             let added = roots.add_parsable_certificates(native.certs).0;
-            if added == 0 && !native.errors.is_empty() {
+            if should_warn_native_certs(added, native.errors.len()) {
                 tracing::warn!(
                     errors = native.errors.len(),
                     "failed to load system root certificates for PostgreSQL TLS"
@@ -236,6 +236,14 @@ impl TlsConfig {
             .with_no_client_auth();
         Self(std::sync::Arc::new(config))
     }
+}
+
+const fn should_warn_native_certs(added: usize, error_count: usize) -> bool {
+    added == 0 && error_count > 0
+}
+
+fn is_tcp_target(domain: &str, config: &tokio_postgres::Config) -> bool {
+    !domain.is_empty() || (config.get_hosts().is_empty() && !config.get_hostaddrs().is_empty())
 }
 
 #[derive(Debug)]
@@ -421,9 +429,7 @@ pub(crate) async fn connect_postgres(
 
     if config.get_ssl_mode() == tokio_postgres::config::SslMode::Prefer && !state.was_negotiated() {
         let domain = state.last_domain();
-        let is_tcp = !domain.is_empty()
-            || (config.get_hosts().is_empty() && !config.get_hostaddrs().is_empty());
-        if is_tcp {
+        if is_tcp_target(&domain, config) {
             tracing::warn!(
                 sslmode = "prefer",
                 host = domain.as_str(),
@@ -839,21 +845,74 @@ mx1J1A==
         let mixed =
             crate::Url::parse("postgres://u@127.0.0.1,db.example.com/db?sslmode=prefer").unwrap();
         assert_eq!(mixed.tls_posture().transport, crate::tls::Transport::Remote);
+
+        let hostaddr_loopback =
+            crate::Url::parse("postgres://u@/db?hostaddr=127.0.0.1&sslmode=disable").unwrap();
+        assert_eq!(hostaddr_loopback.tls_posture().transport, crate::tls::Transport::Loopback);
+
+        let hostaddr_remote =
+            crate::Url::parse("postgres://u@/db?hostaddr=192.0.2.1&sslmode=require").unwrap();
+        assert_eq!(hostaddr_remote.tls_posture().transport, crate::tls::Transport::Remote);
+
+        assert!(crate::tls::is_loopback_host("LOCALHOST"));
+        assert!(crate::tls::is_loopback_host("::1"));
+        assert!(!crate::tls::is_loopback_host("db.example.com"));
     }
 
     #[test]
     fn tls_certificate_parses_single_and_multi_cert_bundles_and_rejects_malformed() {
+        assert_eq!(crate::tls::TLS_CERTIFICATE_BYTES_MAX, 262_144);
+        assert_eq!(crate::tls::TLS_CERTIFICATE_BASE64_BYTES_MAX, 349_528);
+
         let single: crate::tls::TlsCertificate = encode_b64(CA_CERT_PEM).parse().unwrap();
         assert_eq!(single.certificates().len(), 1);
         assert_eq!(single.validities().len(), 1);
         assert_eq!(single.validities()[0].not_before.year(), 2020);
         assert_eq!(single.validities()[0].not_after.year(), 2049);
 
+        let base_url = crate::Url::parse("postgres://u@localhost/db?sslmode=require").unwrap();
+        assert!(base_url.tls_certificate().is_none());
+        let with_ca = base_url.with_tls_certificate(single.clone());
+        assert_eq!(with_ca.tls_certificate(), Some(&single));
+
         let bundle_pem = format!("{CA_CERT_PEM}\n{SERVER_LOCALHOST_CERT_PEM}");
         let bundle: crate::tls::TlsCertificate = encode_b64(&bundle_pem).parse().unwrap();
         assert_eq!(bundle.certificates().len(), 2);
         assert_eq!(bundle.validities().len(), 2);
 
+        let mut max_pem = String::from(CA_CERT_PEM);
+        max_pem.extend(std::iter::repeat_n(
+            '\n',
+            crate::tls::TLS_CERTIFICATE_BYTES_MAX - max_pem.len(),
+        ));
+        assert_eq!(max_pem.len(), crate::tls::TLS_CERTIFICATE_BYTES_MAX);
+        assert!(crate::tls::TlsCertificate::from_pem(&max_pem).is_ok());
+        let max_b64 = encode_b64(&max_pem);
+        assert_eq!(max_b64.len(), crate::tls::TLS_CERTIFICATE_BASE64_BYTES_MAX);
+        assert!(max_b64.parse::<crate::tls::TlsCertificate>().is_ok());
+
+        let mut over_by_one = max_pem;
+        over_by_one.push('\n');
+        assert_eq!(
+            crate::tls::TlsCertificate::from_pem(&over_by_one),
+            Err(crate::tls::TlsCertificateError::TooLarge),
+        );
+        let over_b64_same_len = encode_b64(&over_by_one);
+        assert_eq!(over_b64_same_len.len(), crate::tls::TLS_CERTIFICATE_BASE64_BYTES_MAX);
+        assert_eq!(
+            over_b64_same_len.parse::<crate::tls::TlsCertificate>(),
+            Err(crate::tls::TlsCertificateError::TooLarge),
+        );
+        let over_raw = "A".repeat(crate::tls::TLS_CERTIFICATE_BASE64_BYTES_MAX + 1);
+        assert_eq!(
+            over_raw.parse::<crate::tls::TlsCertificate>(),
+            Err(crate::tls::TlsCertificateError::TooLarge),
+        );
+
+        assert_eq!(
+            crate::tls::TlsCertificate::from_pem(""),
+            Err(crate::tls::TlsCertificateError::Empty),
+        );
         assert_eq!(
             "not-base64!!!".parse::<crate::tls::TlsCertificate>(),
             Err(crate::tls::TlsCertificateError::NotBase64),
@@ -861,6 +920,11 @@ mx1J1A==
         assert_eq!(
             "".parse::<crate::tls::TlsCertificate>(),
             Err(crate::tls::TlsCertificateError::Empty),
+        );
+        let non_utf8 = base64::engine::general_purpose::STANDARD.encode([0xff, 0xfe]);
+        assert_eq!(
+            non_utf8.parse::<crate::tls::TlsCertificate>(),
+            Err(crate::tls::TlsCertificateError::NotUtf8),
         );
         assert_eq!(
             encode_b64("not pem").parse::<crate::tls::TlsCertificate>(),
@@ -870,11 +934,46 @@ mx1J1A==
             encode_b64(SERVER_KEY_PEM).parse::<crate::tls::TlsCertificate>(),
             Err(crate::tls::TlsCertificateError::NotPemCertificate),
         );
+        let extra_begin = format!("{CA_CERT_PEM}-----BEGIN CERTIFICATE-----\n");
+        assert_eq!(
+            crate::tls::TlsCertificate::from_pem(&extra_begin),
+            Err(crate::tls::TlsCertificateError::NotPemCertificate),
+        );
+        let extra_end = format!("{CA_CERT_PEM}-----END CERTIFICATE-----\n");
+        assert_eq!(
+            crate::tls::TlsCertificate::from_pem(&extra_end),
+            Err(crate::tls::TlsCertificateError::NotPemCertificate),
+        );
         let bad_der = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
         assert_eq!(
             encode_b64(bad_der).parse::<crate::tls::TlsCertificate>(),
             Err(crate::tls::TlsCertificateError::InvalidCertificate),
         );
+    }
+
+    fn der_tlv(tag: u8, value: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        if value.len() < 0x80 {
+            out.push(u8::try_from(value.len()).unwrap());
+        } else if value.len() <= 0xff {
+            out.push(0x81);
+            out.push(u8::try_from(value.len()).unwrap());
+        } else {
+            out.push(0x82);
+            let len = u16::try_from(value.len()).unwrap();
+            out.extend_from_slice(&len.to_be_bytes());
+        }
+        out.extend_from_slice(value);
+        out
+    }
+
+    fn synthetic_cert_with_oid(oid: &[u8]) -> Vec<u8> {
+        let tbs = der_tlv(0x30, &[0x02, 0x01, 0x01]);
+        let sig_alg = der_tlv(0x30, &der_tlv(0x06, oid));
+        let mut cert_body = Vec::new();
+        cert_body.extend_from_slice(&tbs);
+        cert_body.extend_from_slice(&sig_alg);
+        der_tlv(0x30, &cert_body)
     }
 
     #[test]
@@ -884,6 +983,112 @@ mx1J1A==
                 .unwrap();
         let expected = sha2::Sha256::digest(cert.as_ref()).to_vec();
         assert_eq!(crate::tls::tls_server_end_point_hash(cert.as_ref()), expected);
+
+        for oid in [crate::tls::OID_SHA384_WITH_RSA, crate::tls::OID_ECDSA_WITH_SHA384] {
+            let der = synthetic_cert_with_oid(oid);
+            assert_eq!(crate::tls::parse_signature_algorithm_oid(&der), Some(oid));
+            assert_eq!(
+                crate::tls::tls_server_end_point_hash(&der),
+                sha2::Sha384::digest(&der).to_vec(),
+            );
+        }
+
+        for oid in [crate::tls::OID_SHA512_WITH_RSA, crate::tls::OID_ECDSA_WITH_SHA512] {
+            let der = synthetic_cert_with_oid(oid);
+            assert_eq!(crate::tls::parse_signature_algorithm_oid(&der), Some(oid));
+            assert_eq!(
+                crate::tls::tls_server_end_point_hash(&der),
+                sha2::Sha512::digest(&der).to_vec(),
+            );
+        }
+
+        let mut with_trailing = synthetic_cert_with_oid(crate::tls::OID_SHA384_WITH_RSA);
+        with_trailing.push(0x00);
+        assert_eq!(crate::tls::parse_signature_algorithm_oid(&with_trailing), None);
+        assert_eq!(crate::tls::parse_signature_algorithm_oid(&der_tlv(0x31, &[])), None,);
+        let bad_tbs =
+            der_tlv(0x30, &[der_tlv(0x31, &[]), der_tlv(0x30, &der_tlv(0x06, &[0x01]))].concat());
+        assert_eq!(crate::tls::parse_signature_algorithm_oid(&bad_tbs), None);
+        let bad_sig_alg =
+            der_tlv(0x30, &[der_tlv(0x30, &[]), der_tlv(0x31, &der_tlv(0x06, &[0x01]))].concat());
+        assert_eq!(crate::tls::parse_signature_algorithm_oid(&bad_sig_alg), None);
+        let bad_oid =
+            der_tlv(0x30, &[der_tlv(0x30, &[]), der_tlv(0x30, &der_tlv(0x05, &[0x01]))].concat());
+        assert_eq!(crate::tls::parse_signature_algorithm_oid(&bad_oid), None);
+    }
+
+    #[test]
+    fn der_and_x509_time_and_tls_helpers_enforce_boundaries() {
+        assert!(!crate::tls::should_warn_native_certs(0, 0));
+        assert!(crate::tls::should_warn_native_certs(0, 1));
+        assert!(!crate::tls::should_warn_native_certs(1, 0));
+        assert!(!crate::tls::should_warn_native_certs(1, 1));
+
+        let empty_cfg = tokio_postgres::Config::new();
+        assert!(!crate::tls::is_tcp_target("", &empty_cfg));
+        assert!(crate::tls::is_tcp_target("localhost", &empty_cfg));
+        let unix_cfg = crate::Url::parse("postgres://u@%2Ftmp/db").unwrap().config();
+        assert!(!crate::tls::is_tcp_target("", &unix_cfg));
+        let hostaddr_cfg =
+            crate::Url::parse("postgres://u@/db?hostaddr=127.0.0.1").unwrap().config();
+        assert!(crate::tls::is_tcp_target("", &hostaddr_cfg));
+
+        let state = crate::tls::AttemptState::new();
+        assert_eq!(state.last_domain(), "");
+        state.record_attempt("db.example.com");
+        assert_eq!(state.last_domain(), "db.example.com");
+        assert!(!state.was_negotiated());
+        state.mark_negotiated();
+        assert!(state.was_negotiated());
+
+        let name_err = crate::tls::TlsError::InvalidServerName("bad".to_owned());
+        assert!(std::error::Error::source(&name_err).is_none());
+        let io_err = crate::tls::TlsError::Io(std::io::Error::other("boom"));
+        assert!(std::error::Error::source(&io_err).is_some());
+
+        let exact_128 = der_tlv(0x04, &[0xaa; 128]);
+        assert_eq!(
+            crate::tls::read_der_tlv(&exact_128),
+            Some((0x04, [0xaa; 128].as_slice(), [].as_slice())),
+        );
+        let mut non_canonical_127 = vec![0x04, 0x81, 0x7f];
+        non_canonical_127.extend_from_slice(&[0xaa; 127]);
+        assert_eq!(crate::tls::read_der_tlv(&non_canonical_127), None);
+        assert_eq!(crate::tls::read_der_tlv(&[0x04, 0x80]), None);
+        let mut leading_zero = vec![0x04, 0x82, 0x00, 0x80];
+        leading_zero.extend_from_slice(&[0xaa; 128]);
+        assert_eq!(crate::tls::read_der_tlv(&leading_zero), None);
+
+        assert_eq!(crate::tls::parse_two_digits(b'1', b'a'), None);
+        assert_eq!(crate::tls::parse_two_digits(b'a', b'1'), None);
+        assert_eq!(crate::tls::parse_two_digits(b'4', b'2'), Some(42));
+
+        let utc_1999 = crate::tls::parse_x509_time(0x17, b"991231235959Z").unwrap();
+        assert_eq!(utc_1999.year(), 1999);
+        let utc_2049 = crate::tls::parse_x509_time(0x17, b"491231235959Z").unwrap();
+        assert_eq!(utc_2049.year(), 2049);
+        assert_eq!(crate::tls::parse_x509_time(0x17, b"2001010000000Z"), None);
+        assert_eq!(crate::tls::parse_x509_time(0x17, b"200101000000X"), None);
+
+        let gen_2050 = crate::tls::parse_x509_time(0x18, b"20500615123456Z").unwrap();
+        assert_eq!(gen_2050.year(), 2050);
+        assert_eq!(crate::tls::parse_x509_time(0x18, b"205006151234560Z"), None);
+        assert_eq!(crate::tls::parse_x509_time(0x18, b"20500615123456X"), None);
+        assert_eq!(crate::tls::parse_x509_time(0x19, b"20500615123456Z"), None);
+
+        let build_validity_cert = |start: &[u8], end: &[u8]| {
+            let validity = der_tlv(0x30, &[der_tlv(0x17, start), der_tlv(0x17, end)].concat());
+            let tbs = der_tlv(
+                0x30,
+                &[der_tlv(0x02, &[0x01]), der_tlv(0x30, &[]), der_tlv(0x30, &[]), validity]
+                    .concat(),
+            );
+            der_tlv(0x30, &tbs)
+        };
+        let equal_dates = build_validity_cert(b"250101000000Z", b"250101000000Z");
+        assert!(crate::tls::parse_certificate_validity(&equal_dates).is_some());
+        let inverted_dates = build_validity_cert(b"260101000000Z", b"250101000000Z");
+        assert!(crate::tls::parse_certificate_validity(&inverted_dates).is_none());
     }
 
     #[tokio::test]

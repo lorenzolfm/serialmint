@@ -647,6 +647,17 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
         assert_eq!(soon.status, crate::readiness::CheckStatus::Warn);
         assert!(soon.detail.contains("expires soon"));
 
+        let not_soon = crate::doctor::check_postgres_tls(
+            Some(&remote_require),
+            &valid,
+            validity.not_after - crate::doctor::EXPIRY_WARNING_WINDOW - time::Duration::seconds(1),
+        );
+        assert_eq!(not_soon.status, crate::readiness::CheckStatus::Pass);
+
+        let at_expiry =
+            crate::doctor::check_postgres_tls(Some(&remote_require), &valid, validity.not_after);
+        assert_eq!(at_expiry.status, crate::readiness::CheckStatus::Warn);
+
         let expired = crate::doctor::check_postgres_tls(
             Some(&remote_require),
             &valid,
@@ -667,13 +678,42 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
             crate::doctor::check_postgres_tls(Some(&remote_prefer), &unset, validity.not_before);
         assert_eq!(rem_pref.status, crate::readiness::CheckStatus::Warn);
 
+        let rem_pref_soon = crate::doctor::check_postgres_tls(
+            Some(&remote_prefer),
+            &valid,
+            validity.not_after - crate::doctor::EXPIRY_WARNING_WINDOW,
+        );
+        assert_eq!(rem_pref_soon.status, crate::readiness::CheckStatus::Warn);
+        assert!(rem_pref_soon.detail.contains("expires soon"));
+
         let rem_dis =
             crate::doctor::check_postgres_tls(Some(&remote_disable), &unset, validity.not_before);
         assert_eq!(rem_dis.status, crate::readiness::CheckStatus::Warn);
 
+        let rem_dis_soon = crate::doctor::check_postgres_tls(
+            Some(&remote_disable),
+            &valid,
+            validity.not_after - crate::doctor::EXPIRY_WARNING_WINDOW,
+        );
+        assert_eq!(rem_dis_soon.status, crate::readiness::CheckStatus::Warn);
+        assert!(rem_dis_soon.detail.contains("expires soon"));
+
         let loop_pref =
             crate::doctor::check_postgres_tls(Some(&loopback_prefer), &unset, validity.not_before);
         assert_eq!(loop_pref.status, crate::readiness::CheckStatus::Pass);
+
+        let loop_pref_ca =
+            crate::doctor::check_postgres_tls(Some(&loopback_prefer), &valid, validity.not_before);
+        assert_eq!(loop_pref_ca.status, crate::readiness::CheckStatus::Pass);
+        assert!(loop_pref_ca.detail.contains("custom CA"));
+
+        let loop_pref_soon = crate::doctor::check_postgres_tls(
+            Some(&loopback_prefer),
+            &valid,
+            validity.not_after - crate::doctor::EXPIRY_WARNING_WINDOW,
+        );
+        assert_eq!(loop_pref_soon.status, crate::readiness::CheckStatus::Warn);
+        assert!(loop_pref_soon.detail.contains("expires soon"));
 
         let u_pref =
             crate::doctor::check_postgres_tls(Some(&unix_prefer), &unset, validity.not_before);
