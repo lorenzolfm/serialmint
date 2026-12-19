@@ -1,9 +1,11 @@
 use std::io::BufRead as _;
+use std::io::IsTerminal as _;
 use std::io::Write as _;
 
 const USAGE: &str = "usage: serialmint, to serve, serialmint doctor [--json], \
-                     serialmint admin create [--solo], serialmint admin deactivate, \
-                     serialmint admin remove-passkeys, serialmint admin sync-permissions, or \
+                     serialmint admin create [--solo], serialmint admin deactivate [--yes], \
+                     serialmint admin remove-passkeys [--yes], \
+                     serialmint admin sync-permissions [--yes], or \
                      serialmint admin <sign-in|sign-out|change-password|whoami|list|totp|\
                      permissions|crons|keysets|logs|melts|messages|solvency>";
 
@@ -20,10 +22,10 @@ Commands:
   doctor                  Run read-only preflight checks without binding ports
 
 Local Admin Commands:
-  admin create [--solo]   Create an admin user (reads email from stdin)
-  admin deactivate        Deactivate an admin user (reads email from stdin)
-  admin remove-passkeys   Remove live passkeys for an admin (reads email from stdin)
-  admin sync-permissions  Grant all missing permissions to an admin (reads email from stdin)
+  admin create [--solo]          Create an admin user (reads email from stdin)
+  admin deactivate [--yes]       Deactivate an admin user (reads email from stdin)
+  admin remove-passkeys [--yes]  Remove live passkeys for an admin (reads email from stdin)
+  admin sync-permissions [--yes] Grant all missing permissions (reads email from stdin)
 
 Remote Admin gRPC Commands:
   admin sign-in           Sign in and save a session token
@@ -72,10 +74,10 @@ Usage:
   serialmint admin <SUBCOMMAND> [ARGS] [GLOBAL OPTIONS]
 
 Direct-Database Commands:
-  create [--solo]   Create an admin user (DATABASE_URL, BLIND_INDEX_KEY, CIPHER_KEY_*)
-  deactivate        Deactivate an admin user (DATABASE_URL, BLIND_INDEX_KEY)
-  remove-passkeys   Remove live passkeys (DATABASE_URL, BLIND_INDEX_KEY)
-  sync-permissions  Grant missing permissions (DATABASE_URL, BLIND_INDEX_KEY)
+  create [--solo]           Create an admin user (DATABASE_URL, BLIND_INDEX_KEY, CIPHER_KEY_*)
+  deactivate [--yes]        Deactivate an admin user (DATABASE_URL, BLIND_INDEX_KEY)
+  remove-passkeys [--yes]   Remove live passkeys (DATABASE_URL, BLIND_INDEX_KEY)
+  sync-permissions [--yes]  Grant missing permissions (DATABASE_URL, BLIND_INDEX_KEY)
 
 Remote gRPC Commands:
   sign-in           Sign in with email and password and save a session token
@@ -127,13 +129,17 @@ Options:
 const ADMIN_DEACTIVATE_HELP: &str = "\
 Deactivate an admin user and end all active sessions
 
-Usage:
-  serialmint admin deactivate
+Deactivation permanently reserves the email address and cannot be undone.
 
-Reads the admin email from the first line of stdin.
+Usage:
+  serialmint admin deactivate [--yes]
+
+Reads the admin email from the first line of stdin. Prompts for yes in an
+interactive terminal; non-interactive stdin requires --yes.
 Required environment variables: DATABASE_URL, BLIND_INDEX_KEY.
 
 Options:
+  --yes       Skip interactive confirmation (required for non-interactive stdin)
   -h, --help  Print help
 ";
 
@@ -141,12 +147,14 @@ const ADMIN_REMOVE_PASSKEYS_HELP: &str = "\
 Remove all live passkeys for an admin user and end active sessions
 
 Usage:
-  serialmint admin remove-passkeys
+  serialmint admin remove-passkeys [--yes]
 
-Reads the admin email from the first line of stdin.
+Reads the admin email from the first line of stdin. Prompts for yes in an
+interactive terminal; non-interactive stdin requires --yes.
 Required environment variables: DATABASE_URL, BLIND_INDEX_KEY.
 
 Options:
+  --yes       Skip interactive confirmation (required for non-interactive stdin)
   -h, --help  Print help
 ";
 
@@ -157,12 +165,14 @@ New grants never expire. This restores revoked and expired permissions.
 Existing grants keep their expiry. Run only for an admin who should have full access.
 
 Usage:
-  serialmint admin sync-permissions
+  serialmint admin sync-permissions [--yes]
 
-Reads the admin email from the first line of stdin.
+Reads the admin email from the first line of stdin. Prompts for yes in an
+interactive terminal; non-interactive stdin requires --yes.
 Required environment variables: DATABASE_URL, BLIND_INDEX_KEY.
 
 Options:
+  --yes       Skip interactive confirmation (required for non-interactive stdin)
   -h, --help  Print help
 ";
 
@@ -323,7 +333,7 @@ Usage:
 Subcommands:
   list           List scheduled crons and their enabled state
   enable <key>   Enable a scheduled cron by key
-  disable <key>  Disable a scheduled cron by key
+  disable <key>  Disable a scheduled cron by key (requires confirmation)
 
 Options:
   -h, --help                Print help
@@ -494,7 +504,7 @@ Usage:
 
 Subcommands:
   list-dead    List dead outbox messages
-  revive <id>  Revive a dead outbox message by ID
+  revive <id>  Revive a dead outbox message by ID (requires confirmation)
 
 Options:
   -h, --help                Print help
@@ -518,6 +528,9 @@ Options:
 const ADMIN_MESSAGES_REVIVE_HELP: &str = remote_help!(
     "\
 Revive a dead outbox message by ID
+
+Prompts for yes before sending the request. Revival can dispatch another
+Lightning payment attempt.
 
 Usage:
   serialmint admin messages revive <id> [GLOBAL OPTIONS]
@@ -599,9 +612,9 @@ pub(crate) enum Command {
     Help(HelpTopic),
     Version,
     AdminCreate { solo: bool },
-    AdminDeactivate,
-    AdminRemovePasskeys,
-    AdminSyncPermissions,
+    AdminDeactivate { yes: bool },
+    AdminRemovePasskeys { yes: bool },
+    AdminSyncPermissions { yes: bool },
     AdminClient(Box<crate::admin_cli::Request>),
 }
 
@@ -653,26 +666,65 @@ impl Command {
                 Ok(Self::Help(HelpTopic::AdminCreate))
             },
             [admin, deactivate] if admin == "admin" && deactivate == "deactivate" => {
-                Ok(Self::AdminDeactivate)
+                Ok(Self::AdminDeactivate { yes: false })
+            },
+            [admin, deactivate, yes]
+                if admin == "admin" && deactivate == "deactivate" && yes == "--yes" =>
+            {
+                Ok(Self::AdminDeactivate { yes: true })
             },
             [admin, deactivate, flag]
                 if admin == "admin" && deactivate == "deactivate" && is_help(flag) =>
             {
                 Ok(Self::Help(HelpTopic::AdminDeactivate))
             },
+            [admin, deactivate, first, second]
+                if admin == "admin"
+                    && deactivate == "deactivate"
+                    && ((first == "--yes" && is_help(second))
+                        || (is_help(first) && second == "--yes")) =>
+            {
+                Ok(Self::Help(HelpTopic::AdminDeactivate))
+            },
             [admin, remove] if admin == "admin" && remove == "remove-passkeys" => {
-                Ok(Self::AdminRemovePasskeys)
+                Ok(Self::AdminRemovePasskeys { yes: false })
+            },
+            [admin, remove, yes]
+                if admin == "admin" && remove == "remove-passkeys" && yes == "--yes" =>
+            {
+                Ok(Self::AdminRemovePasskeys { yes: true })
             },
             [admin, remove, flag]
                 if admin == "admin" && remove == "remove-passkeys" && is_help(flag) =>
             {
                 Ok(Self::Help(HelpTopic::AdminRemovePasskeys))
             },
+            [admin, remove, first, second]
+                if admin == "admin"
+                    && remove == "remove-passkeys"
+                    && ((first == "--yes" && is_help(second))
+                        || (is_help(first) && second == "--yes")) =>
+            {
+                Ok(Self::Help(HelpTopic::AdminRemovePasskeys))
+            },
             [admin, sync] if admin == "admin" && sync == "sync-permissions" => {
-                Ok(Self::AdminSyncPermissions)
+                Ok(Self::AdminSyncPermissions { yes: false })
+            },
+            [admin, sync, yes]
+                if admin == "admin" && sync == "sync-permissions" && yes == "--yes" =>
+            {
+                Ok(Self::AdminSyncPermissions { yes: true })
             },
             [admin, sync, flag]
                 if admin == "admin" && sync == "sync-permissions" && is_help(flag) =>
+            {
+                Ok(Self::Help(HelpTopic::AdminSyncPermissions))
+            },
+            [admin, sync, first, second]
+                if admin == "admin"
+                    && sync == "sync-permissions"
+                    && ((first == "--yes" && is_help(second))
+                        || (is_help(first) && second == "--yes")) =>
             {
                 Ok(Self::Help(HelpTopic::AdminSyncPermissions))
             },
@@ -777,10 +829,22 @@ pub(crate) async fn admin_create(
     .await
 }
 
+const DEACTIVATE_BLAST_RADIUS: &str =
+    "This ends all active sessions and permanently reserves the email address.";
+
+const REMOVE_PASSKEYS_BLAST_RADIUS: &str =
+    "This removes all live passkeys and ends all active sessions.";
+
+const SYNC_PERMISSIONS_BLAST_RADIUS: &str = concat!(
+    "This permanently grants every missing admin RPC permission, ",
+    "including previously revoked or expired ones.",
+);
+
 pub(crate) async fn admin_deactivate(
     settings: crate::environment::AdminSettings,
+    yes: bool,
 ) -> Result<(), String> {
-    let email = read_stdin_email("admin deactivate")?;
+    let email = read_stdin_email_confirmed("admin deactivate", yes, DEACTIVATE_BLAST_RADIUS)?;
     let crate::environment::AdminSettings { database_url, indexes } = settings;
     with_database(database_url, async |database, sessions, out| {
         deactivate(database, sessions, &indexes, &email, out).await
@@ -820,8 +884,10 @@ async fn deactivate(
 
 pub(crate) async fn admin_remove_passkeys(
     settings: crate::environment::AdminSettings,
+    yes: bool,
 ) -> Result<(), String> {
-    let email = read_stdin_email("admin remove-passkeys")?;
+    let email =
+        read_stdin_email_confirmed("admin remove-passkeys", yes, REMOVE_PASSKEYS_BLAST_RADIUS)?;
     let crate::environment::AdminSettings { database_url, indexes } = settings;
     let host = current_host("admin remove-passkeys")?;
     with_database(database_url, async |database, sessions, out| {
@@ -865,8 +931,10 @@ async fn remove_passkeys(
 
 pub(crate) async fn admin_sync_permissions(
     settings: crate::environment::AdminSettings,
+    yes: bool,
 ) -> Result<(), String> {
-    let email = read_stdin_email("admin sync-permissions")?;
+    let email =
+        read_stdin_email_confirmed("admin sync-permissions", yes, SYNC_PERMISSIONS_BLAST_RADIUS)?;
     let crate::environment::AdminSettings { database_url, indexes } = settings;
     with_database(database_url, async |database, sessions, out| {
         sync_permissions(database, sessions, &indexes, &email, out).await
@@ -916,8 +984,60 @@ async fn sync_permissions(
     }
 }
 
+const CONFIRMATION_LINE_BYTES_MAX: usize = 64;
+
 fn read_stdin_email(command: &str) -> Result<features::admins::Email, String> {
     read_email(std::io::stdin().lock()).map_err(|error| format!("{command}: {error}"))
+}
+
+fn read_stdin_email_confirmed(
+    command: &str,
+    yes: bool,
+    blast_radius: &str,
+) -> Result<features::admins::Email, String> {
+    let stdin = std::io::stdin();
+    let is_terminal = stdin.is_terminal();
+    let mut input = stdin.lock();
+    let mut prompt = std::io::stderr().lock();
+    read_and_confirm_email(command, yes, is_terminal, &mut input, &mut prompt, blast_radius)
+}
+
+fn read_and_confirm_email(
+    command: &str,
+    yes: bool,
+    is_terminal: bool,
+    input: &mut impl std::io::BufRead,
+    prompt: &mut impl std::io::Write,
+    blast_radius: &str,
+) -> Result<features::admins::Email, String> {
+    if !yes && !is_terminal {
+        return Err(format!(
+            "{command}: confirmation required; pass --yes for non-interactive use"
+        ));
+    }
+    let email = read_email(&mut *input).map_err(|error| format!("{command}: {error}"))?;
+    if yes {
+        return Ok(email);
+    }
+    write!(prompt, "{command} for {}: {blast_radius} Type yes to confirm: ", email.as_str())
+        .and_then(|()| prompt.flush())
+        .map_err(|error| format!("{command}: prompt: {error}"))?;
+    let limit = u64::try_from(CONFIRMATION_LINE_BYTES_MAX + 1)
+        .unwrap_or_else(|_| unreachable!("CONFIRMATION_LINE_BYTES_MAX fits in u64"));
+    let mut line = Vec::new();
+    std::io::Read::take(input, limit)
+        .read_until(b'\n', &mut line)
+        .map_err(|error| format!("{command}: stdin: {error}"))?;
+    if line.last() == Some(&b'\n') {
+        line.pop();
+    }
+    if line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    if line != b"yes" {
+        return Err(format!("{command}: aborted"));
+    }
+    Ok(email)
 }
 
 async fn with_database(
@@ -1514,14 +1634,29 @@ mod tests {
             parse(&["admin", "create", "--solo"]),
             Ok(crate::commands::Command::AdminCreate { solo: true })
         );
-        assert_eq!(parse(&["admin", "deactivate"]), Ok(crate::commands::Command::AdminDeactivate));
+        assert_eq!(
+            parse(&["admin", "deactivate"]),
+            Ok(crate::commands::Command::AdminDeactivate { yes: false })
+        );
+        assert_eq!(
+            parse(&["admin", "deactivate", "--yes"]),
+            Ok(crate::commands::Command::AdminDeactivate { yes: true })
+        );
         assert_eq!(
             parse(&["admin", "remove-passkeys"]),
-            Ok(crate::commands::Command::AdminRemovePasskeys)
+            Ok(crate::commands::Command::AdminRemovePasskeys { yes: false })
+        );
+        assert_eq!(
+            parse(&["admin", "remove-passkeys", "--yes"]),
+            Ok(crate::commands::Command::AdminRemovePasskeys { yes: true })
         );
         assert_eq!(
             parse(&["admin", "sync-permissions"]),
-            Ok(crate::commands::Command::AdminSyncPermissions)
+            Ok(crate::commands::Command::AdminSyncPermissions { yes: false })
+        );
+        assert_eq!(
+            parse(&["admin", "sync-permissions", "--yes"]),
+            Ok(crate::commands::Command::AdminSyncPermissions { yes: true })
         );
         assert!(matches!(
             parse(&["admin", "whoami"]),
@@ -1561,11 +1696,39 @@ mod tests {
                 Ok(crate::commands::Command::Help(crate::commands::HelpTopic::AdminDeactivate))
             );
             assert_eq!(
+                parse(&["admin", "deactivate", "--yes", flag]),
+                Ok(crate::commands::Command::Help(crate::commands::HelpTopic::AdminDeactivate))
+            );
+            assert_eq!(
+                parse(&["admin", "deactivate", flag, "--yes"]),
+                Ok(crate::commands::Command::Help(crate::commands::HelpTopic::AdminDeactivate))
+            );
+            assert_eq!(
                 parse(&["admin", "remove-passkeys", flag]),
                 Ok(crate::commands::Command::Help(crate::commands::HelpTopic::AdminRemovePasskeys))
             );
             assert_eq!(
+                parse(&["admin", "remove-passkeys", "--yes", flag]),
+                Ok(crate::commands::Command::Help(crate::commands::HelpTopic::AdminRemovePasskeys))
+            );
+            assert_eq!(
+                parse(&["admin", "remove-passkeys", flag, "--yes"]),
+                Ok(crate::commands::Command::Help(crate::commands::HelpTopic::AdminRemovePasskeys))
+            );
+            assert_eq!(
                 parse(&["admin", "sync-permissions", flag]),
+                Ok(crate::commands::Command::Help(
+                    crate::commands::HelpTopic::AdminSyncPermissions,
+                ))
+            );
+            assert_eq!(
+                parse(&["admin", "sync-permissions", "--yes", flag]),
+                Ok(crate::commands::Command::Help(
+                    crate::commands::HelpTopic::AdminSyncPermissions,
+                ))
+            );
+            assert_eq!(
+                parse(&["admin", "sync-permissions", flag, "--yes"]),
                 Ok(crate::commands::Command::Help(
                     crate::commands::HelpTopic::AdminSyncPermissions,
                 ))
@@ -1706,6 +1869,30 @@ mod tests {
                 assert!(text.contains(expected), "{topic:?} missing {expected}");
             }
         }
+        for topic in [
+            crate::commands::HelpTopic::AdminDeactivate,
+            crate::commands::HelpTopic::AdminRemovePasskeys,
+            crate::commands::HelpTopic::AdminSyncPermissions,
+        ] {
+            let text = crate::commands::help_text(topic);
+            assert!(text.contains("--yes"), "{topic:?} missing --yes");
+        }
+        assert!(
+            crate::commands::help_text(crate::commands::HelpTopic::AdminDeactivate)
+                .contains("permanently reserves")
+        );
+        assert!(
+            crate::commands::help_text(crate::commands::HelpTopic::AdminCrons)
+                .contains("requires confirmation")
+        );
+        assert!(
+            crate::commands::help_text(crate::commands::HelpTopic::AdminMessages)
+                .contains("requires confirmation")
+        );
+        assert!(
+            crate::commands::help_text(crate::commands::HelpTopic::AdminMessagesRevive)
+                .contains("payment attempt")
+        );
         assert!(
             crate::commands::help_text(crate::commands::HelpTopic::AdminKeysetsRotate)
                 .contains("--expected-active-keyset-id")
@@ -1728,8 +1915,12 @@ mod tests {
             &["admin", "create", "a@b", "c@d"],
             &["admin", "delete"],
             &["admin", "deactivate", "admin@example.com"],
+            &["admin", "deactivate", "--yes", "--extra"],
+            &["admin", "deactivate", "--extra", "--help"],
             &["admin", "remove-passkeys", "admin@example.com"],
+            &["admin", "remove-passkeys", "--yes", "--extra"],
             &["admin", "sync-permissions", "admin@example.com"],
+            &["admin", "sync-permissions", "--yes", "--extra"],
             &["admin", "remove_passkeys"],
             &["Admin", "create"],
             &["admin", "Deactivate"],
@@ -1805,6 +1996,109 @@ mod tests {
             crate::commands::Command::parse(arguments),
             Err(format!("not UTF-8: {}", crate::commands::USAGE))
         );
+    }
+
+    #[test]
+    fn local_admin_confirmation_handles_interactive_piped_and_yes_modes() {
+        for (command, blast_radius, expected_fragment) in [
+            (
+                "admin deactivate",
+                crate::commands::DEACTIVATE_BLAST_RADIUS,
+                "permanently reserves the email",
+            ),
+            (
+                "admin remove-passkeys",
+                crate::commands::REMOVE_PASSKEYS_BLAST_RADIUS,
+                "removes all live passkeys",
+            ),
+            (
+                "admin sync-permissions",
+                crate::commands::SYNC_PERMISSIONS_BLAST_RADIUS,
+                "permanently grants every missing",
+            ),
+        ] {
+            let mut piped_input = std::io::Cursor::new(b"admin@example.com\n".as_slice());
+            let mut piped_prompt = Vec::new();
+            let refused = crate::commands::read_and_confirm_email(
+                command,
+                false,
+                false,
+                &mut piped_input,
+                &mut piped_prompt,
+                blast_radius,
+            )
+            .unwrap_err();
+            assert!(refused.contains("--yes"), "{command}: {refused}");
+            assert!(piped_prompt.is_empty(), "{command}: unexpected prompt on piped refusal");
+
+            let mut yes_input = std::io::Cursor::new(b"admin@example.com\n".as_slice());
+            let mut yes_prompt = Vec::new();
+            let email = crate::commands::read_and_confirm_email(
+                command,
+                true,
+                false,
+                &mut yes_input,
+                &mut yes_prompt,
+                blast_radius,
+            )
+            .unwrap();
+            assert_eq!(email.as_str(), "admin@example.com");
+            assert!(yes_prompt.is_empty(), "{command}: unexpected prompt with --yes");
+
+            let mut tty_yes_input = std::io::Cursor::new(b"admin@example.com\n".as_slice());
+            let mut tty_yes_prompt = Vec::new();
+            let email = crate::commands::read_and_confirm_email(
+                command,
+                true,
+                true,
+                &mut tty_yes_input,
+                &mut tty_yes_prompt,
+                blast_radius,
+            )
+            .unwrap();
+            assert_eq!(email.as_str(), "admin@example.com");
+            assert!(tty_yes_prompt.is_empty(), "{command}: unexpected prompt with --yes on tty");
+
+            for reply in [b"admin@example.com\nyes\n".as_slice(), b"admin@example.com\nyes\r\n"] {
+                let mut tty_input = std::io::Cursor::new(reply);
+                let mut tty_prompt = Vec::new();
+                let email = crate::commands::read_and_confirm_email(
+                    command,
+                    false,
+                    true,
+                    &mut tty_input,
+                    &mut tty_prompt,
+                    blast_radius,
+                )
+                .unwrap();
+                assert_eq!(email.as_str(), "admin@example.com");
+                let shown = String::from_utf8(tty_prompt).unwrap();
+                assert!(shown.contains("admin@example.com"), "{shown}");
+                assert!(shown.contains(expected_fragment), "{shown}");
+                assert!(shown.contains("Type yes to confirm"), "{shown}");
+            }
+
+            for bad_reply in [
+                b"admin@example.com\nno\n".as_slice(),
+                b"admin@example.com\nYES\n",
+                b"admin@example.com\ny\n",
+                b"admin@example.com\nyes \n",
+                b"admin@example.com\n",
+            ] {
+                let mut tty_input = std::io::Cursor::new(bad_reply);
+                let mut tty_prompt = Vec::new();
+                let aborted = crate::commands::read_and_confirm_email(
+                    command,
+                    false,
+                    true,
+                    &mut tty_input,
+                    &mut tty_prompt,
+                    blast_radius,
+                )
+                .unwrap_err();
+                assert_eq!(aborted, format!("{command}: aborted"), "{bad_reply:?}");
+            }
+        }
     }
 
     #[tokio::test]

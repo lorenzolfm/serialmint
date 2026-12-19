@@ -104,9 +104,9 @@ Every local and remote `admin` subcommand (and nested action) accepts `-h` or `-
 | --- | --- | --- |
 | `serialmint` | None | Full server configuration (see below) |
 | `serialmint admin create [--solo]` | Email | `DATABASE_URL`, `BLIND_INDEX_KEY`, `CIPHER_KEY_*` |
-| `serialmint admin deactivate` | Email | `DATABASE_URL`, `BLIND_INDEX_KEY` |
-| `serialmint admin remove-passkeys` | Email | `DATABASE_URL`, `BLIND_INDEX_KEY` |
-| `serialmint admin sync-permissions` | Email | `DATABASE_URL`, `BLIND_INDEX_KEY` |
+| `serialmint admin deactivate [--yes]` | Email | `DATABASE_URL`, `BLIND_INDEX_KEY` |
+| `serialmint admin remove-passkeys [--yes]` | Email | `DATABASE_URL`, `BLIND_INDEX_KEY` |
+| `serialmint admin sync-permissions [--yes]` | Email | `DATABASE_URL`, `BLIND_INDEX_KEY` |
 
 Direct-database admin commands work on Linux and macOS. They need no mint seed, LND settings,
 socket bindings, or telemetry settings. They check `BLIND_INDEX_KEY` against the record in
@@ -121,8 +121,9 @@ printf 'admin@example.com\n' | serialmint admin create --solo
 ```
 
 For an existing account, choose the command that matches the task. Both `remove-passkeys`
-and `deactivate` end active sessions. See [admin permission recovery](#admin-permission-recovery)
-before using `sync-permissions`.
+and `deactivate` end active sessions. Interactive runs of `deactivate`, `remove-passkeys`, and
+`sync-permissions` prompt for `yes`; non-interactive piped runs require `--yes`. See
+[admin permission recovery](#admin-permission-recovery) before using `sync-permissions`.
 
 ### Deployment checks
 
@@ -285,8 +286,8 @@ Finished jobs show their finish time and failures include a single-line error pr
 `last_run=none` means no run is retained. `last_run=unknown` means the server predates run
 reporting or supplied an inconsistent result.
 
-Startup logs a warning listing disabled scheduled crons. Disabling a cron prevents future
-claims and lets a run already in progress finish.
+Startup logs a warning listing disabled scheduled crons. Disabling a cron requires typing
+`yes` to confirm, prevents future claims, and lets a run already in progress finish.
 
 **Upgrades.** Upgrade the CLI first. Older CLIs always display unconfigured crons as disabled.
 The new CLI reports the default of the server it contacts. During a rolling upgrade, a job
