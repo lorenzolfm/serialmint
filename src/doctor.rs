@@ -197,8 +197,8 @@ fn check_postgres_tls(
                     ));
                 }
                 earliest_not_after = Some(match earliest_not_after {
-                    Some(current) if current <= validity.not_after => current,
-                    _ => validity.not_after,
+                    Some(current) => current.min(validity.not_after),
+                    None => validity.not_after,
                 });
             }
             let earliest = earliest_not_after
@@ -722,6 +722,42 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
         let u_req =
             crate::doctor::check_postgres_tls(Some(&unix_require), &unset, validity.not_before);
         assert_eq!(u_req.status, crate::readiness::CheckStatus::Fail);
+
+        let earlier_cert_pem = "\
+-----BEGIN CERTIFICATE-----
+MIIBfzCCASWgAwIBAgIUNOpuSKIG1YxlHxg44JEDtPCQaZUwCgYIKoZIzj0EAwIw
+FTETMBEGA1UEAwwKZWFybGllci1jYTAeFw0yNjEyMTkyMzQzNDFaFw00MDA4Mjcy
+MzQzNDFaMBUxEzARBgNVBAMMCmVhcmxpZXItY2EwWTATBgcqhkjOPQIBBggqhkjO
+PQMBBwNCAATUz3CZreSewgZEJZzjcCfDMwfvaKaEGCTZkf5lzhaYdPdL3hb6Rpqy
+K62dBMsTxj1jblpGGrhV/p9xbF+G3w2eo1MwUTAdBgNVHQ4EFgQURbfQDE1HUsoU
+gp8NimZRSBJYMWEwHwYDVR0jBBgwFoAURbfQDE1HUsoUgp8NimZRSBJYMWEwDwYD
+VR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNIADBFAiBpKxCk3Lvpl3yi93wjVu3N
+LCu0OeLaok7rDdDKYpUvlQIhAPX7SF+pNKTJqps9+S3BZee/TVRuiQoai3D8+41T
+u7DF
+-----END CERTIFICATE-----
+";
+        let earlier_cert: database_runtime::TlsCertificate =
+            base64::engine::general_purpose::STANDARD.encode(earlier_cert_pem).parse().unwrap();
+        let earlier_validity = earlier_cert.validities()[0];
+        for combined in [
+            format!("{earlier_cert_pem}{SAMPLE_CERT_PEM}"),
+            format!("{SAMPLE_CERT_PEM}{earlier_cert_pem}"),
+        ] {
+            let bundle: database_runtime::TlsCertificate =
+                base64::engine::general_purpose::STANDARD.encode(combined).parse().unwrap();
+            let valid_bundle = crate::environment::OptionalTlsCertificate::Valid(bundle);
+            let checked = crate::doctor::check_postgres_tls(
+                Some(&remote_require),
+                &valid_bundle,
+                earlier_validity.not_before,
+            );
+            assert_eq!(checked.status, crate::readiness::CheckStatus::Pass);
+            assert!(
+                checked.detail.contains("2040-08-27T23:43:41Z"),
+                "expected earliest expiry, got: {}",
+                checked.detail,
+            );
+        }
     }
 
     #[test]

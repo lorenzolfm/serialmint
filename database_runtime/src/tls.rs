@@ -1087,6 +1087,12 @@ mx1J1A==
         };
         let equal_dates = build_validity_cert(b"250101000000Z", b"250101000000Z");
         assert!(crate::tls::parse_certificate_validity(&equal_dates).is_some());
+        let mut with_trailing = equal_dates.clone();
+        with_trailing.push(0x00);
+        assert!(crate::tls::parse_certificate_validity(&with_trailing).is_none());
+        let mut wrong_outer_tag = equal_dates;
+        wrong_outer_tag[0] = 0x31;
+        assert!(crate::tls::parse_certificate_validity(&wrong_outer_tag).is_none());
         let inverted_dates = build_validity_cert(b"260101000000Z", b"250101000000Z");
         assert!(crate::tls::parse_certificate_validity(&inverted_dates).is_none());
     }
@@ -1199,17 +1205,19 @@ mx1J1A==
 
     #[tokio::test]
     async fn sslmode_prefer_warns_on_plaintext_fallback_and_negotiates_tls_when_available() {
-        let warnings = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let subscriber =
-            tracing_subscriber::registry().with(WarnCapture(std::sync::Arc::clone(&warnings)));
-        let _guard = tracing::subscriber::set_default(subscriber);
-
         let (port, server) = spawn_mock_pg(None).await;
         let url = crate::Url::parse(&format!(
             "postgres://postgres@localhost:{port}/serialmint?sslmode=prefer"
         ))
         .unwrap();
-        let connected = crate::tls::connect_postgres(&url.config(), &url.tls_config()).await;
+        let tls_config = url.tls_config();
+
+        let warnings = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let subscriber =
+            tracing_subscriber::registry().with(WarnCapture(std::sync::Arc::clone(&warnings)));
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let connected = crate::tls::connect_postgres(&url.config(), &tls_config).await;
         match connected {
             Ok(conn) => drop(conn),
             Err(error) => panic!("{error}"),
