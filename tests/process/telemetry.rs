@@ -23,6 +23,8 @@ const KEYSETS_QUERIES: &str = "database/src/queries/keysets.rs";
 
 const SOLVENCY_QUERIES: &str = "database/src/queries/solvency.rs";
 
+const QUOTES_QUERIES: &str = "database/src/queries/quotes.rs";
+
 const ADMIN_USER_TOTPS_QUERIES: &str = "database/src/queries/admin_user_totps.rs";
 
 const ADMIN_PASSKEY_CHALLENGES_QUERIES: &str = "database/src/queries/admin_passkey_challenges.rs";
@@ -350,6 +352,7 @@ fn operation_series(
                     | KEY_CHECKS_QUERIES
                     | KEYSETS_QUERIES
                     | LIGHTNING_CURSOR_QUERIES
+                    | QUOTES_QUERIES
                     | SOLVENCY_QUERIES,
                 ) => true,
                 Some(CRONS_QUERIES) => {
@@ -1175,7 +1178,7 @@ async fn an_idle_server_exports_no_spans_or_logs() {
     booted.terminate().await.well();
 
     let spans = collector.spans();
-    assert_eq!(names(&without_background(&spans)), ["read transaction"]);
+    assert_eq!(names(&without_background(&spans)), ["read transaction"; 2]);
     assert_eq!(traces_of(&spans, KEY_CHECK).len(), 1);
     assert_eq!(traces_of(&spans, KEYSET_BOOT).len(), 1);
     assert_eq!(traces_of(&spans, CRON_SWITCHES).len(), 1);
@@ -1477,13 +1480,13 @@ async fn no_admin_password_token_or_email_is_exported_or_written() {
 }
 
 #[tokio::test]
-async fn each_served_pool_exports_its_own_metrics() {
+async fn each_served_pool_and_the_lightning_client_export_their_metrics() {
     let collector = crate::collector::Collector::start().await;
     let endpoint = collector.endpoint();
     let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str())];
     let test_database = database::testing::test_database().await;
     let booted = crate::booted::Booted::start(
-        "each_served_pool_exports_its_own_metrics",
+        "each_served_pool_and_the_lightning_client_export_their_metrics",
         test_database.url(),
         &environment,
     )
@@ -1507,6 +1510,7 @@ async fn each_served_pool_exports_its_own_metrics() {
     })
     .await
     .unwrap();
+    booted.subscribed().await;
     booted.terminate().await.well();
 
     let metrics = collector.metrics();
@@ -1530,4 +1534,11 @@ async fn each_served_pool_exports_its_own_metrics() {
         .filter_map(|point| attribute(&point.attributes, "db.client.connection.pool.name"))
         .collect();
     assert_eq!(count_pools, expected);
+
+    let lightning =
+        histogram_counts(&metrics, "serialmint.lightning.call.duration", &DURATION_BUCKETS);
+    let subscribed = lightning.iter().any(|(point, _)| {
+        attribute(point, "lightning.operation").as_deref() == Some("subscribe_settled")
+    });
+    assert!(subscribed, "{lightning:?}");
 }

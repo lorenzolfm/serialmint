@@ -158,8 +158,7 @@ impl lnrpc::lightning_server::Lightning for Service {
     ) -> Result<tonic::Response<Self::SubscribeInvoicesStream>, tonic::Status> {
         self.subscribe_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.check_auth(&request, "invoices", "read")?;
-        let (_sender, receiver) = tokio::sync::mpsc::channel(1);
-        Ok(tonic::Response::new(tokio_stream::wrappers::ReceiverStream::new(receiver)))
+        std::future::pending().await
     }
 
     async fn channel_balance(

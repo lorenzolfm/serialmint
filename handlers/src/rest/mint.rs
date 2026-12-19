@@ -236,19 +236,10 @@ async fn post_mint(
             crate::rest::cashu::CashuProtocolError::UnknownQuote,
         ));
     };
-    let outputs =
-        features::swap::SwapBatch::try_from_vec(body.outputs).map_err(|error| match error {
-            database::queries::NonEmptyBatchError::Empty => {
-                crate::rest::cashu::CashuRefusal::protocol(
-                    crate::rest::cashu::CashuProtocolError::TransactionUnbalanced,
-                )
-            },
-            database::queries::NonEmptyBatchError::TooLarge { .. } => {
-                crate::rest::cashu::CashuRefusal::protocol(
-                    crate::rest::cashu::CashuProtocolError::MaxOutputsExceeded,
-                )
-            },
-        })?;
+    let outputs = crate::rest::cashu::swap_batch(
+        body.outputs,
+        crate::rest::cashu::CashuProtocolError::MaxOutputsExceeded,
+    )?;
     let outputs_count = outputs.len();
     let outputs = crate::rest::cashu::off_the_workers(move || {
         outputs.try_map_into(|body| crate::rest::cashu::parse_blinded_message(&body))

@@ -174,7 +174,7 @@ pub fn verify_dleq_blind_signature(
     statement: BlindSignature<'_>,
     proof: &DleqProof,
 ) -> Result<(), InvalidBlindSignatureDleq> {
-    let r1 = k256::ProjectivePoint::GENERATOR * *proof.s.as_k256()
+    let r1 = k256::ProjectivePoint::mul_by_generator(proof.s.as_k256())
         - statement.mint_public_key.projective() * *proof.e.as_k256();
     let r1 = crate::Point::from_projective(r1).ok_or(InvalidBlindSignatureDleq::Identity)?;
     let r2 = statement.blinded_message.projective() * *proof.s.as_k256()
@@ -250,4 +250,49 @@ fn sign_with_dleq_derive_nonce(
         }
     }
     Err(DleqError::NonceExhausted)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn mul_by_generator_matches_generator_multiplication() {
+        let scalar_hexes = [
+            "0000000000000000000000000000000000000000000000000000000000000001",
+            "0000000000000000000000000000000000000000000000000000000000000007",
+            "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+            "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364140",
+        ];
+
+        for hex in scalar_hexes {
+            let scalar = crate::Scalar::from_hex(hex).unwrap();
+            let secret_key = crate::SecretKey::from_bytes(&scalar.to_bytes()).unwrap();
+            let expected =
+                crate::Point::from_projective(k256::ProjectivePoint::GENERATOR * *scalar.as_k256())
+                    .unwrap();
+
+            assert_eq!(secret_key.public_key(), expected);
+            assert_eq!(scalar.public_key(), expected);
+
+            let blinded_message = crate::blind(b"generator-equivalence", &scalar).unwrap();
+            let signed = super::sign_with_dleq(&secret_key, &blinded_message).unwrap();
+            let statement = super::BlindSignature {
+                mint_public_key: &expected,
+                blinded_message: &blinded_message,
+                blinded_signature: &signed.blinded_signature,
+            };
+
+            let r1_reference = crate::Point::from_projective(
+                k256::ProjectivePoint::GENERATOR * *signed.dleq.s.as_k256()
+                    - expected.projective() * *signed.dleq.e.as_k256(),
+            )
+            .unwrap();
+            let r1_mul_by_generator = crate::Point::from_projective(
+                k256::ProjectivePoint::mul_by_generator(signed.dleq.s.as_k256())
+                    - expected.projective() * *signed.dleq.e.as_k256(),
+            )
+            .unwrap();
+            assert_eq!(r1_mul_by_generator, r1_reference);
+            assert_eq!(super::verify_dleq_blind_signature(statement, &signed.dleq), Ok(()));
+        }
+    }
 }
