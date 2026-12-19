@@ -561,8 +561,11 @@ mod tests {
         }
     }
 
+    type TrackedOf =
+        fn(database::queries::melt_quotes::PaymentPreimage) -> crate::lightning::PaymentState;
+
     #[tokio::test]
-    async fn pay_requested_skips_track_payment_on_fresh_unexpired_delivery() {
+    async fn pay_requested_tracks_redeliveries_alone_and_never_repays_one_in_flight_or_paid() {
         use crate::outbox::Outside as _;
 
         const START_UNIX: i64 = 1_762_600_000;
@@ -573,105 +576,7 @@ mod tests {
         let (database, _close) = database_runtime::Database::build_with_clock(
             test_database.database_url(),
             database_runtime::PoolOptions::new(
-                "messages-melt-fresh-test",
-                std::num::NonZeroU16::new(2).unwrap(),
-                database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap(),
-            ),
-            clock,
-            database::Budgeting::Required,
-        );
-        let pool = database.pool();
-        let mint_keys =
-            std::sync::Arc::new(features::keysets::MintKeys::new(cashu::testing::seed()).unwrap());
-        let features::keysets::BootOutcome::CreatedInitial(keyset) =
-            database::within(database::Budget::of(1), features::keysets::boot(&pool, &mint_keys))
-                .await
-                .unwrap()
-        else {
-            panic!("expected CreatedInitial");
-        };
-        let lightning = std::sync::Arc::new(crate::lightning::FakeLightning::new());
-        let lightning_client: std::sync::Arc<dyn crate::lightning::Lightning> = lightning.clone();
-        let context = crate::outbox::Context {
-            database: database.clone(),
-            lightning: lightning_client,
-            mint_keys: std::sync::Arc::clone(&mint_keys),
-        };
-
-        let preimage = database::queries::melt_quotes::PaymentPreimage::new([0x42; 32]);
-        let invoice = signed_melt_invoice(preimage, u64::try_from(START_UNIX).unwrap(), 120);
-        let node_info = lightning.node_info_snapshot();
-        let features::melt::QuoteOutcome::Quoted { quote_id, quote } = database::within(
-            database::Budget::of(1),
-            features::melt::quote(
-                &pool,
-                database::queries::keysets::MintUnit::Sat,
-                invoice,
-                None,
-                &node_info,
-            ),
-        )
-        .await
-        .unwrap() else {
-            panic!("expected Quoted");
-        };
-
-        let proof = make_melt_proof(&mint_keys, &keyset, 16, "fresh-unexpired-delivery");
-        let features::melt::MeltOutcome::Sent { quote: pending } = database::within(
-            database::Budget::of(2),
-            features::melt::melt(&pool, &mint_keys, quote_id, vec![proof], Vec::new()),
-        )
-        .await
-        .unwrap() else {
-            panic!("expected Sent");
-        };
-        lightning.set_payment_behavior(
-            preimage.payment_hash(),
-            crate::lightning::FakePaymentBehavior::Succeed { preimage, fee_paid_satoshis: 1 },
-        );
-
-        database::within(
-            features::melt::PayRequested::TRANSACTIONS,
-            features::melt::PayRequested::handle(
-                context,
-                test_delivery(1, 1, 0),
-                features::melt::PayRequested {
-                    quote_digest_hex: quote.quote_digest().to_hex(),
-                    state_version: pending.state_version(),
-                },
-            ),
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(lightning.track_attempts(preimage.payment_hash()), 0);
-        assert_eq!(lightning.payment_attempts(preimage.payment_hash()), 1);
-        let features::melt::FindQuoteOutcome::Found(found) =
-            database::within(database::Budget::of(1), features::melt::find_quote(&pool, quote_id))
-                .await
-                .unwrap()
-        else {
-            panic!("expected Found");
-        };
-        assert!(matches!(
-            found.quote.state(),
-            database::queries::melt_quotes::MeltQuoteState::Paid { .. }
-        ));
-    }
-
-    #[tokio::test]
-    async fn pay_requested_tracks_payment_on_retry_and_revival() {
-        use crate::outbox::Outside as _;
-
-        const START_UNIX: i64 = 1_762_600_000;
-        let test_database = database::testing::test_database().await;
-        let clock = std::sync::Arc::new(move || {
-            time::OffsetDateTime::from_unix_timestamp(START_UNIX).unwrap()
-        });
-        let (database, _close) = database_runtime::Database::build_with_clock(
-            test_database.database_url(),
-            database_runtime::PoolOptions::new(
-                "messages-melt-retry-revival-test",
+                "messages-melt-redelivery-test",
                 std::num::NonZeroU16::new(2).unwrap(),
                 database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap(),
             ),
@@ -697,10 +602,26 @@ mod tests {
         };
         let node_info = lightning.node_info_snapshot();
 
-        for (index, tries, revivals, label) in
-            [(0_u8, 2_i16, 0_u32, "retry"), (1_u8, 1_i16, 1_u32, "revival")]
-        {
+        let succeeded =
+            |preimage| crate::lightning::PaymentState::Succeeded { preimage, fee_paid_satoshis: 1 };
+        let in_flight = |_| crate::lightning::PaymentState::InFlight;
+        let failed = |_| crate::lightning::PaymentState::Failed { created_at: None };
+        let not_found = |_| crate::lightning::PaymentState::NotFound;
+        let cases: [(i16, u32, TrackedOf, u32, u32, bool); 9] = [
+            (1, 0, not_found, 0, 1, true),
+            (2, 0, succeeded, 1, 0, true),
+            (2, 0, in_flight, 1, 0, false),
+            (2, 0, failed, 1, 1, true),
+            (2, 0, not_found, 1, 1, true),
+            (1, 1, succeeded, 1, 0, true),
+            (1, 1, in_flight, 1, 0, false),
+            (1, 1, failed, 1, 1, true),
+            (1, 1, not_found, 1, 1, true),
+        ];
+        for (index, (tries, revivals, tracked, tracks, payments, paid)) in (0_u8..).zip(cases) {
             let preimage = database::queries::melt_quotes::PaymentPreimage::new([0x81 + index; 32]);
+            let tracked = tracked(preimage);
+            let case = format!("try {tries}, revivals {revivals}, {tracked:?}");
             let invoice = signed_melt_invoice(preimage, u64::try_from(START_UNIX).unwrap(), 120);
             let features::melt::QuoteOutcome::Quoted { quote_id, quote } = database::within(
                 database::Budget::of(1),
@@ -717,7 +638,7 @@ mod tests {
                 panic!("expected Quoted");
             };
 
-            let proof = make_melt_proof(&mint_keys, &keyset, 16, label);
+            let proof = make_melt_proof(&mint_keys, &keyset, 16, &format!("redelivery-{index}"));
             let features::melt::MeltOutcome::Sent { quote: pending } = database::within(
                 database::Budget::of(2),
                 features::melt::melt(&pool, &mint_keys, quote_id, vec![proof], Vec::new()),
@@ -726,9 +647,10 @@ mod tests {
             .unwrap() else {
                 panic!("expected Sent");
             };
-            lightning.set_tracked_payment(
+            lightning.set_tracked_payment(preimage.payment_hash(), tracked);
+            lightning.set_payment_behavior(
                 preimage.payment_hash(),
-                crate::lightning::PaymentState::Succeeded { preimage, fee_paid_satoshis: 1 },
+                crate::lightning::FakePaymentBehavior::Succeed { preimage, fee_paid_satoshis: 1 },
             );
 
             database::within(
@@ -745,8 +667,8 @@ mod tests {
             .await
             .unwrap();
 
-            assert_eq!(lightning.track_attempts(preimage.payment_hash()), 1);
-            assert_eq!(lightning.payment_attempts(preimage.payment_hash()), 0);
+            assert_eq!(lightning.track_attempts(preimage.payment_hash()), tracks, "{case}");
+            assert_eq!(lightning.payment_attempts(preimage.payment_hash()), payments, "{case}");
             let features::melt::FindQuoteOutcome::Found(found) = database::within(
                 database::Budget::of(1),
                 features::melt::find_quote(&pool, quote_id),
@@ -755,10 +677,17 @@ mod tests {
             .unwrap() else {
                 panic!("expected Found");
             };
-            assert!(matches!(
-                found.quote.state(),
-                database::queries::melt_quotes::MeltQuoteState::Paid { .. }
-            ));
+            match found.quote.state() {
+                database::queries::melt_quotes::MeltQuoteState::Paid { .. } => {
+                    assert!(paid, "{case}");
+                },
+                database::queries::melt_quotes::MeltQuoteState::Pending { .. } => {
+                    assert!(!paid, "{case}");
+                },
+                database::queries::melt_quotes::MeltQuoteState::Unpaid => {
+                    panic!("{case}: unpaid");
+                },
+            }
         }
     }
 }

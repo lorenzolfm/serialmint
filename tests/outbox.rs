@@ -437,11 +437,11 @@ impl serialmint::outbox::Outside for Refused {
 
     fn handle(
         _: serialmint::outbox::Context,
-        _: serialmint::outbox::Delivery,
+        delivery: serialmint::outbox::Delivery,
         _: Self,
     ) -> impl Future<Output = Result<(), serialmint::outbox::Error>> {
-        let call = REFUSALS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-        std::future::ready(Err(format!("refused, call {call}").into()))
+        REFUSALS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        std::future::ready(Err(format!("refused, try {}", delivery.tries.get()).into()))
     }
 }
 
@@ -481,7 +481,7 @@ async fn a_failing_handler_is_tried_after_each_pause_and_after_the_last_its_mess
             (row.attempts == tries && !row.claimed).then(|| row.clone())
         };
         let row = until("the try put back", put_back).await;
-        assert_eq!(row.last_error, Some(format!("refused, call {tried}")));
+        assert_eq!(row.last_error, Some(format!("refused, try {tries}")));
         assert_eq!(REFUSALS.load(std::sync::atomic::Ordering::SeqCst), tried);
         let pause =
             database::queries::outbox::Try::new(tries, database::queries::outbox::Policy::DEFAULT)
@@ -509,7 +509,7 @@ async fn a_failing_handler_is_tried_after_each_pause_and_after_the_last_its_mess
     let row = until("the message dead", dead).await;
     let tries_max = usize::try_from(LAST).unwrap();
     let state = (row.attempts, row.claimed, row.last_error.clone());
-    assert_eq!(state, (LAST, false, Some(format!("refused, call {tries_max}"))));
+    assert_eq!(state, (LAST, false, Some(format!("refused, try {LAST}"))));
 
     let year = i64::try_from(std::time::Duration::from_hours(24 * 365).as_micros()).unwrap();
     microseconds.fetch_add(year, std::sync::atomic::Ordering::SeqCst);
@@ -519,7 +519,7 @@ async fn a_failing_handler_is_tried_after_each_pause_and_after_the_last_its_mess
     assert_eq!(rows(&client).await, [row]);
 }
 
-static ONCE_CALLS: std::sync::Mutex<Vec<serialmint::outbox::MessageId>> =
+static ONCE_CALLS: std::sync::Mutex<Vec<(serialmint::outbox::MessageId, i16, u32)>> =
     std::sync::Mutex::new(Vec::new());
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -546,7 +546,7 @@ impl serialmint::outbox::Outside for Once {
         _: Self,
     ) -> impl Future<Output = Result<(), serialmint::outbox::Error>> {
         let mut calls = ONCE_CALLS.lock().unwrap();
-        calls.push(delivery.id);
+        calls.push((delivery.id, delivery.tries.get(), delivery.revivals));
         let handled = if calls.len() == 1 { Err("refused, the first call".into()) } else { Ok(()) };
         std::future::ready(handled)
     }
@@ -570,7 +570,7 @@ async fn a_message_of_one_try_dies_at_its_first_failure_and_revived_is_handled_u
     let row = until("the message dead", dead).await;
     let state = (row.attempts, row.claimed, row.last_error.as_deref());
     assert_eq!(state, (1, false, Some("refused, the first call")));
-    assert_eq!(*ONCE_CALLS.lock().unwrap(), [id]);
+    assert_eq!(*ONCE_CALLS.lock().unwrap(), [(id, 1, 0)]);
 
     let revived = database::within(
         database::Budget::of(1),
@@ -588,7 +588,7 @@ async fn a_message_of_one_try_dies_at_its_first_failure_and_revived_is_handled_u
     assert_eq!(revived, database::queries::outbox::Revival::Revived);
     until_empty(&client).await;
     worker.stop().await;
-    assert_eq!(*ONCE_CALLS.lock().unwrap(), [id, id]);
+    assert_eq!(*ONCE_CALLS.lock().unwrap(), [(id, 1, 0), (id, 1, 1)]);
 }
 
 static STALE_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
