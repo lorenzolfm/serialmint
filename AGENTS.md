@@ -207,7 +207,8 @@ next to GitHub Actions. It builds every check in `checks.<system>`: the `clippy`
   `dev` profile with `CARGO_PROFILE_DEV_DEBUG=0` and `mold` on Linux.
 - `package`: `.#default`, the release binary build.
 - `image` (Linux): `.#image`, its revision label, and its entrypoint run with the image's `Env`
-  against a sandbox Postgres, alive after 10 seconds and logging the migrations and leadership.
+  against a sandbox Postgres with no LND: it logs the migrations, then exits with status 1 within
+  60 seconds because LND is unreachable, and never listens.
 - `deny`: `dev deny`'s checks offline, on the RustSec database pinned as the `advisory-db`
   flake input. Yanked crates need the live crates.io index, so only `dev deny` checks them.
   Offline, cargo-deny never calls the pinned database stale: the weekly `security` workflow
