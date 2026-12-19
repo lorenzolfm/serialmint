@@ -269,44 +269,46 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -o nounset
-          stale=false
+          set -o errexit -o nounset -o pipefail
           for path in site .github/workflows/site.yml; do
             latest=$(gh api \
               "repos/${GITHUB_REPOSITORY}/commits?sha=main&path=${path}&per_page=1" \
               --jq '.[0].sha // empty')
-            if [ -n "$latest" ] && [ "$latest" != "$GITHUB_SHA" ]; then
+            if [ -z "$latest" ]; then
+              echo "::error::no commit found on main for ${path}; failing deploy" >&2
+              exit 1
+            fi
+            if [ "$latest" != "$GITHUB_SHA" ]; then
               status=$(gh api \
                 "repos/${GITHUB_REPOSITORY}/compare/${GITHUB_SHA}...${latest}" \
                 --jq .status)
               case "$status" in
                 behind | identical) ;;
                 ahead | diverged)
-                  echo "main already has newer ${path} commit ${latest}; skipping deploy"
-                  stale=true
-                  break
+                  echo "::error::main has newer ${path} commit ${latest}; failing deploy" >&2
+                  exit 1
                   ;;
                 *)
-                  echo "::error::unexpected compare status ${status} for ${path}"
+                  echo "::error::unexpected compare status ${status} for ${path}" >&2
                   exit 1
                   ;;
               esac
             fi
           done
-          echo "stale=${stale}" >> "$GITHUB_OUTPUT"
+          echo "fresh=true" >> "$GITHUB_OUTPUT"
 
       - name: Checkout serialmint
-        if: steps.fresh.outputs.stale != 'true'
+        if: steps.fresh.outputs.fresh == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
 
       - name: Set up Docker Buildx
-        if: steps.fresh.outputs.stale != 'true'
+        if: steps.fresh.outputs.fresh == 'true'
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
 
       - name: Login to Docker Hub
-        if: steps.fresh.outputs.stale != 'true'
+        if: steps.fresh.outputs.fresh == 'true'
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
@@ -314,7 +316,7 @@ jobs:
 
       - name: Build and push site image
         id: build
-        if: steps.fresh.outputs.stale != 'true'
+        if: steps.fresh.outputs.fresh == 'true'
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
         with:
           context: site
@@ -328,7 +330,7 @@ jobs:
           cache-to: type=gha,mode=max
 
       - name: Attest build provenance
-        if: steps.fresh.outputs.stale != 'true'
+        if: steps.fresh.outputs.fresh == 'true'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
         with:
           subject-name: docker.io/lorenzolfm/serialmint-site
@@ -336,7 +338,7 @@ jobs:
           push-to-registry: true
 
       - name: Publish image summary
-        if: steps.fresh.outputs.stale != 'true'
+        if: steps.fresh.outputs.fresh == 'true'
         env:
           IMAGE: docker.io/lorenzolfm/serialmint-site
           DIGEST: ${{ steps.build.outputs.digest }}
@@ -351,7 +353,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Checkout homelab
-        if: steps.fresh.outputs.stale != 'true'
+        if: steps.fresh.outputs.fresh == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: lorenzolfm/homelab
@@ -359,7 +361,7 @@ jobs:
           path: homelab
 
       - name: Deploy through a homelab pull request
-        if: steps.fresh.outputs.stale != 'true'
+        if: steps.fresh.outputs.fresh == 'true'
         working-directory: homelab
         env:
           GH_TOKEN: ${{ secrets.HOMELAB_REPO_TOKEN }}
