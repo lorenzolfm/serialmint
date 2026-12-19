@@ -16,6 +16,7 @@
   const NUT_ITEMS_MAX = 64;
   const CHAPTER_COUNT = 5;
   const VAULT_COUNT = 4;
+  const FOCUS_CLEARANCE_PX = 16;
   const COMPACT_LAYOUT_QUERY = "(max-width: 980px)";
   const VAULT_SCROLL_LOCK_MS = 1200;
   const VAULT_SCROLL_LOCK_REDUCED_MS = 250;
@@ -172,33 +173,28 @@
     return 1 - (f * f * f) / 2;
   }
 
-  function getPalette() {
-    const light = document.documentElement.getAttribute("data-theme") === THEMES.LIGHT;
-    if (light) {
-      return {
-        light: true,
-        bg: "#f6f1e7",
-        elev: "#ede6d7",
-        plate: "#fcf9f2",
-        code: "#e7dfd0",
-        ink: "#151310",
-        ink2: "#474239",
-        ink3: "#5e574c",
-        line: "rgba(21, 19, 16, 0.14)",
-        lineStrong: "rgba(21, 19, 16, 0.28)",
-        brass: "#8b570c",
-        brassBright: "#a36812",
-        brassGlow: "rgba(139, 87, 12, 0.15)",
-        brassSoft: "rgba(139, 87, 12, 0.12)",
-        mint: "#0d6c51",
-        mintGlow: "rgba(13, 108, 81, 0.18)",
-        mintSoft: "rgba(13, 108, 81, 0.12)",
-        vermilion: "#b63125",
-        vermilionSoft: "rgba(182, 49, 37, 0.12)",
-      };
-    }
-    return {
-      light: false,
+  const PALETTE_FALLBACKS = Object.freeze({
+    [THEMES.LIGHT]: Object.freeze({
+      bg: "#f6f1e7",
+      elev: "#ede6d7",
+      plate: "#fcf9f2",
+      code: "#e7dfd0",
+      ink: "#151310",
+      ink2: "#474239",
+      ink3: "#5e574c",
+      line: "rgba(21, 19, 16, 0.14)",
+      lineStrong: "rgba(21, 19, 16, 0.28)",
+      brass: "#8b570c",
+      brassBright: "#6f4307",
+      brassGlow: "rgba(139, 87, 12, 0.15)",
+      brassSoft: "rgba(139, 87, 12, 0.11)",
+      mint: "#0a5a43",
+      mintGlow: "rgba(13, 108, 81, 0.18)",
+      mintSoft: "rgba(13, 108, 81, 0.11)",
+      vermilion: "#9c2419",
+      vermilionSoft: "rgba(182, 49, 37, 0.11)",
+    }),
+    [THEMES.DARK]: Object.freeze({
       bg: "#070706",
       elev: "#0e0d0b",
       plate: "#151411",
@@ -211,13 +207,68 @@
       brass: "#e2b25c",
       brassBright: "#f3cc82",
       brassGlow: "rgba(226, 178, 92, 0.18)",
-      brassSoft: "rgba(226, 178, 92, 0.14)",
+      brassSoft: "rgba(226, 178, 92, 0.13)",
       mint: "#5fd4ae",
       mintGlow: "rgba(95, 212, 174, 0.22)",
-      mintSoft: "rgba(95, 212, 174, 0.14)",
+      mintSoft: "rgba(95, 212, 174, 0.13)",
       vermilion: "#f07167",
-      vermilionSoft: "rgba(240, 113, 103, 0.16)",
-    };
+      vermilionSoft: "rgba(240, 113, 103, 0.14)",
+    }),
+  });
+
+  let cachedPaletteTheme = null;
+  let cachedPalette = null;
+
+  function invalidatePaletteCache() {
+    cachedPaletteTheme = null;
+    cachedPalette = null;
+  }
+
+  function readCssToken(style, name, fallback) {
+    if (style !== null) {
+      const value = style.getPropertyValue(name).trim();
+      if (value.length > 0) {
+        return value;
+      }
+    }
+    return fallback;
+  }
+
+  function getPalette() {
+    const root = document.documentElement;
+    const theme = resolveTheme(root);
+    if (cachedPalette !== null && cachedPaletteTheme === theme) {
+      return cachedPalette;
+    }
+    const light = theme === THEMES.LIGHT;
+    const fallback = PALETTE_FALLBACKS[theme];
+    const style = typeof window.getComputedStyle === "function"
+      ? window.getComputedStyle(root)
+      : null;
+    const palette = Object.freeze({
+      light,
+      bg: readCssToken(style, "--bg", fallback.bg),
+      elev: readCssToken(style, "--bg-elev", fallback.elev),
+      plate: readCssToken(style, "--bg-plate", fallback.plate),
+      code: readCssToken(style, "--bg-code", fallback.code),
+      ink: readCssToken(style, "--ink", fallback.ink),
+      ink2: readCssToken(style, "--ink-2", fallback.ink2),
+      ink3: readCssToken(style, "--ink-3", fallback.ink3),
+      line: readCssToken(style, "--canvas-line", fallback.line),
+      lineStrong: readCssToken(style, "--canvas-line-strong", fallback.lineStrong),
+      brass: readCssToken(style, "--brass", fallback.brass),
+      brassBright: readCssToken(style, "--brass-bright", fallback.brassBright),
+      brassGlow: readCssToken(style, "--canvas-brass-glow", fallback.brassGlow),
+      brassSoft: readCssToken(style, "--brass-soft", fallback.brassSoft),
+      mint: readCssToken(style, "--mint", fallback.mint),
+      mintGlow: readCssToken(style, "--canvas-mint-glow", fallback.mintGlow),
+      mintSoft: readCssToken(style, "--mint-soft", fallback.mintSoft),
+      vermilion: readCssToken(style, "--vermilion", fallback.vermilion),
+      vermilionSoft: readCssToken(style, "--vermilion-soft", fallback.vermilionSoft),
+    });
+    cachedPaletteTheme = theme;
+    cachedPalette = palette;
+    return palette;
   }
 
   function roundRectPath(ctx, x, y, w, h, r) {
@@ -388,6 +439,8 @@
     const toggle = document.getElementById("theme-toggle");
     function refresh() {
       const current = resolveTheme(root);
+      invalidatePaletteCache();
+      getPalette();
       syncThemeMeta(current);
       if (toggle instanceof HTMLButtonElement) {
         toggle.hidden = false;
@@ -1224,7 +1277,7 @@
           76,
           "PRIMARY KEY BARRIER",
           "proofs(hashed_secret) UNIQUE",
-          pal.lineStrong,
+          null,
           pal,
         );
 
@@ -1535,6 +1588,10 @@
       chamber.render(clamped);
     }
 
+    function heroHasVisibleFocus() {
+      return hero instanceof HTMLElement && hero.querySelector(":focus-visible") !== null;
+    }
+
     function computeScrollTargets() {
       const maxScroll = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
       const docProgress = clamp(window.scrollY / maxScroll, 0, 1);
@@ -1546,7 +1603,7 @@
         const heroRect = hero.getBoundingClientRect();
         const heroFade = clamp(-heroRect.top / Math.max(1, heroRect.height * 0.8), 0, 1);
         heroMedallion.setScrollRatio(heroFade);
-        if (reducedMotionQuery.matches) {
+        if (reducedMotionQuery.matches || heroHasVisibleFocus()) {
           heroStage.style.transform = "";
           heroStage.style.opacity = "";
         } else {
@@ -1636,6 +1693,17 @@
           jumpToChapter(i);
         }
       });
+    }
+
+    if (hero instanceof HTMLElement) {
+      hero.addEventListener("focusin", () => {
+        if (heroStage instanceof HTMLElement && heroHasVisibleFocus()) {
+          heroStage.style.transform = "";
+          heroStage.style.opacity = "";
+        }
+        scheduleUpdate();
+      });
+      hero.addEventListener("focusout", scheduleUpdate);
     }
 
     window.addEventListener("scroll", scheduleUpdate, { passive: true });
@@ -2401,13 +2469,17 @@
     ]);
 
     let runGeneration = 0;
+    let cachedSecretEntry = null;
 
     async function computeTuple(secret, rSeed) {
       const pubK = getMintPubK();
       const rHex = await sha256HexText(`serialmint-blind-r:${rSeed}`);
       const rScalar = mod(BigInt(`0x${rHex}`), GROUP_N - 1n) + 1n;
 
-      const yPoint = await hashToCurve(secret);
+      const cachedSecret = cachedSecretEntry !== null && cachedSecretEntry.secret === secret
+        ? cachedSecretEntry
+        : null;
+      const yPoint = cachedSecret !== null ? cachedSecret.yPoint : await hashToCurve(secret);
       if (yPoint === null) {
         return Object.freeze({ ok: false, reason: "hash_to_curve exhausted attempts" });
       }
@@ -2423,9 +2495,14 @@
 
       const rK = pointMul(rScalar, pubK);
       const cUnblind = pointAdd(cBlind, pointNeg(rK));
-      const cDirect = pointMul(MINT_PRIV_K, yPoint);
+      const cDirect = cachedSecret !== null
+        ? cachedSecret.cDirect
+        : pointMul(MINT_PRIV_K, yPoint);
       if (cUnblind === null || cDirect === null) {
         return Object.freeze({ ok: false, reason: "unblinding produced point at infinity" });
+      }
+      if (cachedSecret === null) {
+        cachedSecretEntry = Object.freeze({ secret, yPoint, cDirect });
       }
 
       const dleqNonce = await deriveDleqNonce(mintKeyBytes, pubK, bBlind, cBlind);
@@ -2656,7 +2733,7 @@
     }
 
     let activeSecret = readLabSecret();
-    let sliderRafId = null;
+    let recomputeRafId = null;
     let activeAuditGeneration = null;
     const auditIdleLabel = btnAudit instanceof HTMLButtonElement
       ? ((btnAudit.textContent || "").trim() || "Run 5× unlinkability audit")
@@ -2728,10 +2805,12 @@
       }
     }
 
-    function cancelPendingSliderFrame() {
-      if (sliderRafId !== null) {
-        window.cancelAnimationFrame(sliderRafId);
-        sliderRafId = null;
+    function cancelPendingRecompute() {
+      if (recomputeRafId !== null) {
+        if (typeof window.cancelAnimationFrame === "function") {
+          window.cancelAnimationFrame(recomputeRafId);
+        }
+        recomputeRafId = null;
       }
     }
 
@@ -2744,7 +2823,7 @@
     }
 
     function runRecompute() {
-      cancelPendingSliderFrame();
+      cancelPendingRecompute();
       cancelActiveAudit();
       runGeneration += 1;
       const gen = runGeneration;
@@ -2772,24 +2851,30 @@
       });
     }
 
-    secretInput.addEventListener("input", () => {
-      runRecompute();
-    });
-    function scheduleSliderRecompute() {
-      if (sliderRafId !== null) {
+    function scheduleRecompute() {
+      if (typeof window.requestAnimationFrame !== "function") {
+        runRecompute();
+        return;
+      }
+      if (recomputeRafId !== null) {
         return;
       }
       const frameId = window.requestAnimationFrame(() => {
-        sliderRafId = null;
+        recomputeRafId = null;
         runRecompute();
       });
       assert(Number.isInteger(frameId) && frameId > 0, "expected positive rAF handle");
-      sliderRafId = frameId;
+      recomputeRafId = frameId;
     }
+
+    secretInput.addEventListener("input", () => {
+      cancelActiveAudit();
+      scheduleRecompute();
+    });
 
     rSlider.addEventListener("input", () => {
       cancelActiveAudit();
-      scheduleSliderRecompute();
+      scheduleRecompute();
     });
 
     if (btnRandSecret instanceof HTMLButtonElement) {
@@ -2825,7 +2910,7 @@
         if (activeAuditGeneration !== null) {
           return;
         }
-        cancelPendingSliderFrame();
+        cancelPendingRecompute();
         runGeneration += 1;
         const gen = runGeneration;
         const secret = syncActiveSecret();
@@ -3521,6 +3606,76 @@
     }
   }
 
+  function isInsideFixedContainer(element) {
+    let node = element;
+    while (node instanceof HTMLElement && node !== document.documentElement) {
+      if (window.getComputedStyle(node).position === "fixed") {
+        return true;
+      }
+      node = node.parentElement;
+    }
+    return false;
+  }
+
+  function initFocusVisibilityGuard() {
+    const header = document.getElementById("site-header");
+    let pointerDriven = false;
+    let windowRestoreTarget = null;
+
+    document.addEventListener("pointerdown", () => {
+      pointerDriven = true;
+    }, { capture: true, passive: true });
+    document.addEventListener("keydown", () => {
+      pointerDriven = false;
+    }, { capture: true, passive: true });
+    window.addEventListener("blur", () => {
+      windowRestoreTarget = document.activeElement;
+    });
+
+    document.addEventListener("focusin", (event) => {
+      const target = event.target;
+      const restoredByWindow = target === windowRestoreTarget;
+      windowRestoreTarget = null;
+      if (pointerDriven || restoredByWindow) {
+        return;
+      }
+      if (!(target instanceof HTMLElement)) {
+        return;
+      }
+      if (target.classList.contains("skip-link")) {
+        return;
+      }
+      if (header instanceof HTMLElement && header.contains(target)) {
+        return;
+      }
+      if (isInsideFixedContainer(target)) {
+        return;
+      }
+      const rect = target.getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) {
+        return;
+      }
+      const headerBottom = header instanceof HTMLElement
+        ? Math.max(0, header.getBoundingClientRect().bottom)
+        : 0;
+      const topBound = headerBottom + FOCUS_CLEARANCE_PX;
+      let nextTop = window.scrollY;
+      if (rect.top < topBound) {
+        nextTop = Math.max(0, window.scrollY + (rect.top - topBound));
+      } else if (rect.bottom > window.innerHeight) {
+        const maxScrollDown = rect.top - topBound;
+        const neededScrollDown = rect.bottom - window.innerHeight + FOCUS_CLEARANCE_PX;
+        const delta = Math.min(maxScrollDown, neededScrollDown);
+        if (delta > 0) {
+          nextTop = window.scrollY + delta;
+        }
+      }
+      if (nextTop !== window.scrollY) {
+        window.scrollTo({ top: nextTop, behavior: "instant" });
+      }
+    });
+  }
+
   function boot() {
     const root = document.documentElement;
     const reducedMotionQuery = typeof window.matchMedia === "function"
@@ -3552,6 +3707,18 @@
     initSectionObserver();
     initCopyButtons();
     initScrollableTables();
+    initFocusVisibilityGuard();
+
+    if (document.readyState !== "complete") {
+      window.addEventListener(
+        "load",
+        () => {
+          invalidatePaletteCache();
+          redrawAllCanvases();
+        },
+        { once: true },
+      );
+    }
 
     if (document.fonts && document.fonts.ready && typeof document.fonts.ready.then === "function") {
       document.fonts.ready.then(redrawAllCanvases).catch(() => {});

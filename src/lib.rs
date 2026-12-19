@@ -2,8 +2,10 @@ pub mod clock;
 pub mod cron;
 pub mod crons;
 pub mod lightning;
+pub mod lightning_calls;
 pub mod messages;
 pub mod outbox;
+pub mod quotes;
 pub mod settlement;
 pub mod watch;
 

@@ -9,6 +9,7 @@
   --ink-3: #9a9183;
   --border: rgba(244, 238, 227, 0.10);
   --border-strong: rgba(244, 238, 227, 0.19);
+  --border-control: #767168;
   --border-top: rgba(244, 238, 227, 0.18);
   --brass: #e2b25c;
   --brass-bright: #f3cc82;
@@ -18,6 +19,10 @@
   --mint-soft: rgba(95, 212, 174, 0.13);
   --vermilion: #f07167;
   --vermilion-soft: rgba(240, 113, 103, 0.14);
+  --canvas-line: rgba(244, 238, 227, 0.11);
+  --canvas-line-strong: rgba(244, 238, 227, 0.24);
+  --canvas-brass-glow: rgba(226, 178, 92, 0.18);
+  --canvas-mint-glow: rgba(95, 212, 174, 0.22);
   --header-bg: rgba(7, 7, 6, 0.80);
   --shadow-plate: 0 28px 64px rgba(0, 0, 0, 0.58);
   --header-h: 3.75rem;
@@ -40,15 +45,20 @@
   --ink-3: #5e574c;
   --border: rgba(21, 19, 16, 0.12);
   --border-strong: rgba(21, 19, 16, 0.24);
+  --border-control: #70695e;
   --border-top: rgba(255, 255, 255, 0.88);
   --brass: #8b570c;
   --brass-bright: #6f4307;
   --brass-soft: rgba(139, 87, 12, 0.11);
   --brass-ink: #fcf9f2;
-  --mint: #0d6c51;
+  --mint: #0a5a43;
   --mint-soft: rgba(13, 108, 81, 0.11);
-  --vermilion: #b63125;
+  --vermilion: #9c2419;
   --vermilion-soft: rgba(182, 49, 37, 0.11);
+  --canvas-line: rgba(21, 19, 16, 0.14);
+  --canvas-line-strong: rgba(21, 19, 16, 0.28);
+  --canvas-brass-glow: rgba(139, 87, 12, 0.15);
+  --canvas-mint-glow: rgba(13, 108, 81, 0.18);
   --header-bg: rgba(246, 241, 231, 0.86);
   --shadow-plate: 0 24px 52px rgba(21, 19, 16, 0.10);
 }
@@ -60,7 +70,6 @@
 }
 
 html {
-  scroll-behavior: smooth;
   scroll-padding-top: calc(var(--header-h) + 1rem);
   -webkit-text-size-adjust: 100%;
   background: var(--bg);
@@ -243,7 +252,7 @@ pre code {
   letter-spacing: 0.03em;
   color: var(--ink);
   background: var(--bg-plate);
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--border-control);
   border-radius: var(--radius-sm);
   padding: 0.42rem 0.78rem;
   min-height: 36px;
@@ -298,7 +307,7 @@ pre code {
 }
 
 .btn-chip:disabled:hover {
-  border-color: var(--border-strong);
+  border-color: var(--border-control);
   color: var(--ink);
 }
 
@@ -543,7 +552,7 @@ pre code {
 .btn-ghost {
   background: var(--bg-plate);
   color: var(--ink);
-  border-color: var(--border-strong);
+  border-color: var(--border-control);
   box-shadow: inset 0 1px 0 var(--border-top);
 }
 
@@ -835,7 +844,7 @@ pre code {
   gap: 0.12rem;
   padding: 0.5rem 0.6rem;
   min-height: 46px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-control);
   border-radius: var(--radius-sm);
   background: var(--bg-elev);
   color: var(--ink-3);
@@ -845,7 +854,7 @@ pre code {
 }
 
 .chapter-tab:hover {
-  border-color: var(--border-strong);
+  border-color: var(--brass);
   color: var(--ink);
 }
 
@@ -967,6 +976,7 @@ pre code {
 .lab-visual-stage {
   display: flex;
   flex-direction: column;
+  min-width: 0;
   border-right: 1px solid var(--border);
   background: var(--bg);
 }
@@ -1041,6 +1051,7 @@ pre code {
   flex-direction: column;
   justify-content: space-between;
   gap: 1.15rem;
+  min-width: 0;
   padding: 1.4rem;
   background: var(--bg-elev);
 }
@@ -1066,7 +1077,7 @@ pre code {
 }
 
 .lab-field input {
-  flex: 1 1 6rem;
+  flex: 1 1 11rem;
   min-width: 0;
 }
 
@@ -1074,7 +1085,7 @@ pre code {
   min-height: 40px;
   padding: 0.5rem 0.75rem;
   border-radius: var(--radius-sm);
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--border-control);
   background: var(--bg-code);
   color: var(--ink);
   font-family: var(--font-mono);
@@ -1101,6 +1112,8 @@ pre code {
 .lab-r-val {
   font-size: 0.76rem;
   color: var(--brass-bright);
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .lab-field input[type="range"] {
@@ -1385,6 +1398,7 @@ pre code {
   margin: 0;
   padding: 0;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 1.5rem;
 }
 
@@ -1445,6 +1459,11 @@ pre code {
   padding: 1rem 1.05rem;
   font-size: 0.78rem;
   color: var(--ink);
+}
+
+.specimen-code:focus-visible {
+  outline-offset: -2px;
+  border-radius: calc(var(--radius-sm) - 1px);
 }
 
 .gauge-grid {
@@ -2104,6 +2123,12 @@ pre code {
     gap: 0.2rem;
   }
 
+  .audit-b,
+  .audit-c {
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+
   .nut-grid,
   .deploy-prereq,
   .workbench-grid,
@@ -2247,6 +2272,12 @@ pre code {
   .spec-cell:last-child {
     border-bottom: 0;
   }
+
+  .lab-controls,
+  .lab-pane,
+  .lab-audit-log {
+    padding-inline: 1rem;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -2289,7 +2320,7 @@ pre code {
     pointer-events: auto;
     transition: none;
     padding: 1.2rem;
-    border: 1px solid var(--border);
+    border: 1px solid var(--border-control);
     border-radius: var(--radius);
     background: var(--bg-elev);
     cursor: pointer;

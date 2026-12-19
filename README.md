@@ -429,46 +429,75 @@ All operator info variables are optional. When set, they must be non-empty.
 Per-signal header variables (`OTEL_EXPORTER_OTLP_{TRACES,LOGS,METRICS}_HEADERS`) are rejected;
 use `OTEL_EXPORTER_OTLP_HEADERS` instead.
 
-#### OpenTelemetry Metrics
+#### Exporting Metrics Alone
 
-All application metrics are emitted under the `serialmint` meter:
+A signal with no endpoint isn't exported. Where the platform already collects logs from stdout,
+set these and leave `OTEL_EXPORTER_OTLP_ENDPOINT` empty:
 
-| Metric | Type | Unit | Attributes |
-| --- | --- | --- | --- |
-| `serialmint.outstanding_satoshis` | Gauge | `sat` | `keyset.id`, `keyset.unit` |
-| `serialmint.total_liabilities_satoshis` | Gauge | `sat` | *(none)* |
-| `serialmint.channel_balance_satoshis` | Gauge | `sat` | *(none)* |
-| `serialmint.total_reserves_satoshis` | Gauge | `sat` | *(none)* |
-| `serialmint.solvency.deficit_satoshis` | Gauge | `sat` | *(none)* |
-| `serialmint.solvency.ledger_anomalies` | Gauge | `{keyset}` | *(none)* |
-| `serialmint.solvency.solvent` | Gauge | `{state}` | *(none)* |
-| `serialmint.solvency.reserve_check_errors` | Counter | `{error}` | `reason` |
-| `serialmint.outbox` | Gauge | `{message}` | `message.state`, `message.address` |
-| `serialmint.mint.settled_without_quote` | Counter | `{invoice}` | *(none)* |
-| `admin.logs.unanswered` | Counter | `{request}` | *(none)* |
+```sh
+OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=http://collector:4318/v1/metrics
+OTEL_LOGS_EXPORTER=none
+OTEL_RESOURCE_ATTRIBUTES=service.namespace=serialmint
+```
 
-Attribute values and alerting guidance:
+The metrics endpoint is used as given, so it carries its `/v1/metrics` path. A collector that
+converts to Prometheus names the job `<service.namespace>/<service.name>`, which makes these
+series `job="serialmint/serialmint"`. Network policies must let the pod reach the collector.
 
-- `serialmint.outstanding_satoshis`, `serialmint.total_liabilities_satoshis`,
-  `serialmint.channel_balance_satoshis`, and `serialmint.total_reserves_satoshis`: track ecash
-  liabilities and LND reserves. On `wallet_unavailable`, only `channel_balance_satoshis` updates
-  and evaluation gauges are not rewritten.
-- `serialmint.solvency.deficit_satoshis`: shortfall of reserves below total liabilities. Alert if
-  `> 0` for 2+ cron intervals (10+ minutes) to filter transient in-flight melt discrepancies.
-- `serialmint.solvency.ledger_anomalies`: keysets where spent proofs exceed issued signatures.
-  Page immediately if `> 0`, even when deficit is `0`.
-- `serialmint.solvency.solvent`: `1` when solvent, `0` when insolvent (deficit `> 0` or anomalies
-  `> 0`). Alert when `== 0`.
-- `serialmint.solvency.reserve_check_errors`: `reason` is `unavailable` or `wallet_unavailable`.
-  Alert on any sustained increase (rate `> 0`).
-- `serialmint.outbox`: emitted by the leader pod only; `message.state` is `waiting`, `unhandled`,
-  `dead`, or `expired`. Alert when `dead > 0` or `unhandled > 0`.
-- `serialmint.mint.settled_without_quote`: alert on any increment (settled LND invoice matched no
-  mint quote).
-- `admin.logs.unanswered`: alert on any increment (admin handler dropped before recording status).
+#### Metrics
 
-For solvency alert triage, see the
-[liability reconciliation runbook](docs/runbooks/liability-reconciliation.md).
+Each pod pushes its metrics every 10 seconds. The names below are the Prometheus ones. A
+histogram also has `_bucket`, `_sum` and `_count` series.
+
+| Metric | Labels | Meaning |
+| --- | --- | --- |
+| `http_server_request_duration_seconds` | method, route, status | REST requests. |
+| `rpc_server_call_duration_seconds` | method, status | gRPC calls. |
+| `serialmint_lightning_call_duration_seconds` | `lightning_operation`, `error_type` | LND calls. |
+| `serialmint_settlement_listening` | | 1 while subscribed to LND's settled invoices, else 0. |
+| `serialmint_quotes` | `quote_kind`, `quote_state` | Quotes that have yet to finish. |
+| `serialmint_outbox` | `message_state`, `message_address` | Messages that the outbox holds. |
+| `serialmint_mint_settled_without_quote_total` | | Settled invoices that match no quote. |
+| `admin_logs_unanswered_total` | | Admin requests whose log holds no code. |
+| `db_client_operation_duration_seconds` | operation, call site, `error_type` | SQL statements. |
+| `db_client_connection_wait_time_seconds` | pool | Waits for a pooled connection. |
+| `db_client_connection_count` | pool, state | Pooled connections. |
+| `db_transaction_serialization_failures_total` | mode | Attempts that failed to serialize. |
+| `db_transaction_exhausted_total` | mode | Transactions that ran out of attempts. |
+| `serialmint_outstanding_satoshis_sat` | `keyset_id`, `keyset_unit` | Ecash owed, by keyset. |
+| `serialmint_total_liabilities_satoshis_sat` | | All that the mint owes. |
+| `serialmint_channel_balance_satoshis_sat` | | Local Lightning channel balance. |
+| `serialmint_total_reserves_satoshis_sat` | | Channel and confirmed on-chain reserves. |
+| `serialmint_solvency_deficit_satoshis_sat` | | Shortfall of reserves below total liabilities. |
+| `serialmint_solvency_ledger_anomalies` | | Keysets where spent proofs exceed issued. |
+| `serialmint_solvency_solvent` | | 1 when solvent, 0 when insolvent. |
+| `serialmint_solvency_reserve_check_errors_total` | `reason` | Failed LND reserve checks. |
+
+- The solvency and balance series (`serialmint_outstanding_satoshis_sat` through
+  `serialmint_solvency_reserve_check_errors_total`) say how much money the mint holds and owes.
+  Whoever can read the whole job can read them, so decide that before you share it with a third
+  party.
+- Only the leader exports `serialmint_settlement_listening`, `serialmint_quotes` and
+  `serialmint_outbox`. A former leader's last points linger for a few minutes after a deploy, so
+  take the `max` across pods.
+- The solvency gauges come from whichever pod last ran `check-solvency`. Any other pod that ran it
+  before keeps exporting what it saw then, so with several pods their series can disagree. On
+  `wallet_unavailable`, only `serialmint_channel_balance_satoshis_sat` updates and evaluation
+  gauges are not rewritten.
+- Solvency alerting: alert on `serialmint_solvency_deficit_satoshis_sat > 0` for 2+ cron
+  intervals (10+ minutes) to filter transient in-flight melt discrepancies, page immediately on
+  `serialmint_solvency_ledger_anomalies > 0` even when deficit is `0`, alert on
+  `serialmint_solvency_solvent == 0`, and alert on sustained increases in
+  `serialmint_solvency_reserve_check_errors_total` (`reason` is `unavailable` or
+  `wallet_unavailable`). For triage, see the
+  [liability reconciliation runbook](docs/runbooks/liability-reconciliation.md).
+- `serialmint_quotes` is counted once a minute, for `mint` quotes `unpaid` or `paid` (and not yet
+  fully issued) and `melt` quotes `unpaid` or `pending`. Finished quotes aren't counted. Expired
+  unpaid quotes are, until `expire-quotes` deletes them.
+- A Lightning call that succeeds has no `error_type`. `payment_failed` is a payment that LND gave
+  up on, and `cancelled` is a call that its caller stopped waiting for, on a timeout or a shutdown.
+  A payment still in flight when `pay_invoice` stops waiting has no `error_type` either.
+  `settled_invoices_after` waits for the stream to go idle, so it takes 150 ms or more.
 
 ## Operations & Disaster Recovery
 

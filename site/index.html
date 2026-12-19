@@ -103,28 +103,28 @@
   </header>
 
   <nav class="chapter-rail" aria-label="Page sections">
-    <a href="#hero" data-rail="hero" aria-label="Intro">
-      <span class="rail-dot"></span>
+    <a href="#hero" data-rail="hero">
+      <span class="rail-dot" aria-hidden="true"></span>
       <span class="rail-label">00 Intro</span>
     </a>
-    <a href="#lifecycle" data-rail="lifecycle" aria-label="Token lifecycle">
-      <span class="rail-dot"></span>
+    <a href="#lifecycle" data-rail="lifecycle">
+      <span class="rail-dot" aria-hidden="true"></span>
       <span class="rail-label">01 Lifecycle</span>
     </a>
-    <a href="#blindfold-lab" data-rail="blindfold-lab" aria-label="Live secp256k1 lab">
-      <span class="rail-dot"></span>
+    <a href="#blindfold-lab" data-rail="blindfold-lab">
+      <span class="rail-dot" aria-hidden="true"></span>
       <span class="rail-label">02 Blindfold</span>
     </a>
-    <a href="#architecture" data-rail="architecture" aria-label="Vault architecture">
-      <span class="rail-dot"></span>
+    <a href="#architecture" data-rail="architecture">
+      <span class="rail-dot" aria-hidden="true"></span>
       <span class="rail-label">03 Vault</span>
     </a>
-    <a href="#protocol" data-rail="protocol" aria-label="Protocol and status">
-      <span class="rail-dot"></span>
+    <a href="#protocol" data-rail="protocol">
+      <span class="rail-dot" aria-hidden="true"></span>
       <span class="rail-label">04 Protocol</span>
     </a>
-    <a href="#deploy" data-rail="deploy" aria-label="Deploy locally">
-      <span class="rail-dot"></span>
+    <a href="#deploy" data-rail="deploy">
+      <span class="rail-dot" aria-hidden="true"></span>
       <span class="rail-label">05 Deploy</span>
     </a>
   </nav>
@@ -692,7 +692,7 @@
             <li class="stratum" data-vault-step="1">
               <div class="stratum-copy">
                 <span class="stratum-index">02 &middot; SCHEMA INVARIANTS</span>
-                <h3>PostgreSQL validates secp256k1 itself</h3>
+                <h3 id="stratum-schema-title">PostgreSQL validates secp256k1 itself</h3>
                 <p>
                   Custom SQL domains reject malformed compressed points, zero scalars, invalid
                   power-of-two denominations, malformed V1/V2 keyset IDs, and broken Bolt11 strings
@@ -703,7 +703,12 @@
                 </p>
               </div>
               <div class="stratum-specimen">
-                <pre class="specimen-code"><code>DOMAIN cashu_point        33B · 02/03 · x &lt; p
+                <pre
+                  class="specimen-code"
+                  tabindex="0"
+                  role="region"
+                  aria-labelledby="stratum-schema-title"
+                ><code>DOMAIN cashu_point        33B · 02/03 · x &lt; p
 DOMAIN cashu_scalar       0 &lt; s &lt; n
 DOMAIN cashu_denomination 2^0 .. 2^31 sat
 PK     proofs(hashed_secret)

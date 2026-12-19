@@ -50,7 +50,7 @@ pass `--no-verify` to bypass it). It compares against `git merge-base HEAD origi
 Skips draft pull requests. On pull requests, diffs `HEAD^1 HEAD` excluding `site/**` and
 `.github/workflows/site.yml` to set `run_ci` (`true` when any other file changed, `false` for
 site-only pull requests; always `true` on pushes to `main`). Downstream `clippy`, `checks`,
-`package`, and `mutants` jobs only run when `run_ci == 'true'`.
+`test`, `package`, and `mutants` jobs only run when `run_ci == 'true'`.
 
 ### `clippy` job
 
@@ -126,9 +126,17 @@ site-only pull requests; always `true` on pushes to `main`). Downstream `clippy`
   dev test
   ```
 
+### `test` job
+
+- **Run workspace nextest and doctests** (`dev` profile with `CARGO_PROFILE_DEV_DEBUG=0` and
+  `mold` on Linux):
+  ```sh
+  nix build --no-update-lock-file .#checks.<system>.tests
+  ```
+
 ### `package` job
 
-- **Build and test default package**:
+- **Build default package** (release profile, without running tests):
   ```sh
   nix build --no-update-lock-file .#default
   ```
@@ -137,26 +145,28 @@ site-only pull requests; always `true` on pushes to `main`). Downstream `clippy`
   nix build --no-update-lock-file .#image
   ```
 
-### `deps-cache` job
+### `deps-cache` and `test-deps-cache` jobs
 
-Runs only on pushes to `main`. The shared `nix-deps` key covers `flake.nix`, `flake.lock`,
-`nix/**`, `rust-toolchain.toml`, `Cargo.lock`, and `**/Cargo.toml`. An exact hit skips Nix setup
-and the cache download. On a miss the job restores a previous cache if available, builds the
-Cargo dependencies and saves the Nix store with a garbage collection target of 3 GiB.
+Run only on pushes to `main`. The shared `nix-deps` and `nix-test-deps` keys cover `flake.nix`,
+`flake.lock`, `nix/**`, `rust-toolchain.toml`, `Cargo.lock`, and `**/Cargo.toml`. An exact hit
+skips Nix setup and the cache download. On a miss each job restores a previous cache if available,
+builds its Cargo dependencies, and saves the Nix store with a garbage collection target of 3 GiB.
 
 ```sh
 nix build --no-update-lock-file .#deps
+nix build --no-update-lock-file .#depsTest
 ```
 
-`clippy`, `package`, and `.github/workflows/security.yml` (`scan`) restore this shared `nix-deps`
-cache in read-only mode (`save: false`). `checks` maintains its own `nix-checks` cache on `main`
-with a garbage collection target of 2 GiB.
+`clippy`, `package`, and `.github/workflows/security.yml` (`scan`) restore `nix-deps` in read-only
+mode (`save: false`). `test` restores `nix-test-deps` in read-only mode (`save: false`). `checks`
+maintains its own `nix-checks` cache on `main` with a garbage collection target of 2 GiB.
 
 ### `prune-nix-caches` job
 
-After `checks` and `deps-cache` succeed on `main`, this job lists up to 100 Nix caches, then
-checks that the commit is still the tip of `main`. For each shared cache it deletes superseded
-entries by ID only if the list includes the current key. Only this job needs `actions: write`.
+After `checks`, `deps-cache`, and `test-deps-cache` succeed on `main`, this job lists up to 100 Nix
+caches, then checks that the commit is still the tip of `main`. For each shared cache it deletes
+superseded entries by ID only if the list includes the current key. Only this job needs
+`actions: write`.
 
 ### `mutants-cache` and `mutants` jobs
 
@@ -183,17 +193,19 @@ entries by ID only if the list includes the current key. Only this job needs `ac
 ### `ci-gate` job
 
 Aggregator job that runs (`always()`, except on draft pull requests) after `changes`,
-`clippy`, `checks`, `package`, and `mutants`. Verifies `changes` succeeded, `clippy`,
-`checks`, and `package` matched `run_ci` (`success` when `true`, `skipped` when `false`), and
-`mutants` matched on pull requests (`skipped` on pushes to `main`).
+`clippy`, `checks`, `test`, `package`, and `mutants`. Verifies `changes` succeeded, `clippy`,
+`checks`, `test`, and `package` matched `run_ci` (`success` when `true`, `skipped` when `false`),
+and `mutants` matched on pull requests (`skipped` on pushes to `main`).
 
 ## Flake Checks (`nix flake check`)
 
 garimpo, the homelab CI, runs `nix flake check` on every push and pull request, in shadow mode
-next to GitHub Actions. It builds every check in `checks.<system>`: the `clippy` and `checks`
-jobs' builds above, plus these, which stand in for the other gates of a pull request:
+next to GitHub Actions. It builds every check in `checks.<system>`: the `clippy`, `checks`, and
+`test` jobs' builds above, plus these, which stand in for the other gates of a pull request:
 
-- `package`: `.#default`, so the build, the tests and the doctests.
+- `tests`: workspace nextest on a sandbox Postgres (with SSI check) and doctests, built under the
+  `dev` profile with `CARGO_PROFILE_DEV_DEBUG=0` and `mold` on Linux.
+- `package`: `.#default`, the release binary build.
 - `image` (Linux): `.#image`, its revision label, and its entrypoint run with the image's `Env`
   against a sandbox Postgres, alive after 10 seconds and logging the migrations and leadership.
 - `deny`: `dev deny`'s checks offline, on the RustSec database pinned as the `advisory-db`
