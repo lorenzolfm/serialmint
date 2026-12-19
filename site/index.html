@@ -159,16 +159,23 @@
             </div>
           </div>
 
-          <div class="hero-medallion-wrap" aria-hidden="true">
+          <div class="hero-medallion-wrap">
             <div class="medallion-frame">
-              <div class="medallion-meta medallion-meta-top">
+              <div class="medallion-meta medallion-meta-top" aria-hidden="true">
                 <span>SPECIMEN // 2^10 SAT</span>
                 <span>SECP256K1</span>
               </div>
-              <canvas id="hero-canvas" width="640" height="640"></canvas>
+              <canvas id="hero-canvas" width="640" height="640" aria-hidden="true"></canvas>
               <div class="medallion-meta medallion-meta-bot">
-                <span id="hero-iris-readout">IRIS: OPEN &middot; Y = H(x)</span>
-                <span>32 DENOMINATIONS</span>
+                <span id="hero-iris-readout" aria-hidden="true">IRIS: OPEN &middot; Y = H(x)</span>
+                <span aria-hidden="true">32 DENOMINATIONS</span>
+                <button
+                  id="hero-motion-toggle"
+                  class="hero-motion-toggle"
+                  type="button"
+                  aria-label="Pause hero medallion animation"
+                  hidden
+                >Pause</button>
               </div>
             </div>
           </div>

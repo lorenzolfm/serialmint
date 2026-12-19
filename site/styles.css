@@ -235,7 +235,8 @@ pre code {
 .copy-btn,
 .btn-chip,
 .filter-pill,
-.vault-pill {
+.vault-pill,
+.hero-motion-toggle {
   font-family: var(--font-mono);
   font-size: 0.75rem;
   font-weight: 600;
@@ -262,6 +263,7 @@ pre code {
 
 .theme-toggle[hidden],
 .copy-btn[hidden],
+.hero-motion-toggle[hidden],
 .mobile-drawer[hidden],
 .lab-audit-log[hidden],
 .lab-field-hint[hidden] {
@@ -273,7 +275,8 @@ pre code {
 .copy-btn:hover,
 .btn-chip:hover,
 .filter-pill:hover,
-.vault-pill:hover {
+.vault-pill:hover,
+.hero-motion-toggle:hover {
   border-color: var(--brass);
   color: var(--brass-bright);
 }
@@ -590,7 +593,21 @@ pre code {
   color: var(--ink-3);
 }
 
+.medallion-meta-bot {
+  flex-wrap: wrap;
+}
+
 .medallion-meta-bot span:first-child {
+  color: var(--brass-bright);
+}
+
+.hero-motion-toggle {
+  border-color: var(--ink-3);
+}
+
+.hero-motion-toggle.is-paused {
+  border-color: var(--brass);
+  background: var(--brass-soft);
   color: var(--brass-bright);
 }
 
@@ -2296,6 +2313,7 @@ pre code {
   .btn-chip,
   .filter-pill,
   .vault-pill,
+  .hero-motion-toggle,
   .chapter-tab,
   .rail-dot,
   .rail-label,
