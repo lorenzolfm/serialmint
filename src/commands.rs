@@ -626,6 +626,24 @@ fn is_version(flag: &str) -> bool {
     matches!(flag, "-V" | "--version")
 }
 
+fn parse_local_admin_with_yes(
+    rest: &[String],
+    help: HelpTopic,
+    build: fn(bool) -> Command,
+) -> Result<Command, String> {
+    match rest {
+        [] => Ok(build(false)),
+        [flag] if flag == "--yes" => Ok(build(true)),
+        [flag] if is_help(flag) => Ok(Command::Help(help)),
+        [first, second]
+            if (first == "--yes" && is_help(second)) || (is_help(first) && second == "--yes") =>
+        {
+            Ok(Command::Help(help))
+        },
+        _ => Err(USAGE.to_owned()),
+    }
+}
+
 impl Command {
     pub(crate) fn parse(
         arguments: impl IntoIterator<Item = std::ffi::OsString>,
@@ -665,68 +683,20 @@ impl Command {
             {
                 Ok(Self::Help(HelpTopic::AdminCreate))
             },
-            [admin, deactivate] if admin == "admin" && deactivate == "deactivate" => {
-                Ok(Self::AdminDeactivate { yes: false })
+            [admin, sub, rest @ ..] if admin == "admin" && sub == "deactivate" => {
+                parse_local_admin_with_yes(rest, HelpTopic::AdminDeactivate, |yes| {
+                    Self::AdminDeactivate { yes }
+                })
             },
-            [admin, deactivate, yes]
-                if admin == "admin" && deactivate == "deactivate" && yes == "--yes" =>
-            {
-                Ok(Self::AdminDeactivate { yes: true })
+            [admin, sub, rest @ ..] if admin == "admin" && sub == "remove-passkeys" => {
+                parse_local_admin_with_yes(rest, HelpTopic::AdminRemovePasskeys, |yes| {
+                    Self::AdminRemovePasskeys { yes }
+                })
             },
-            [admin, deactivate, flag]
-                if admin == "admin" && deactivate == "deactivate" && is_help(flag) =>
-            {
-                Ok(Self::Help(HelpTopic::AdminDeactivate))
-            },
-            [admin, deactivate, first, second]
-                if admin == "admin"
-                    && deactivate == "deactivate"
-                    && ((first == "--yes" && is_help(second))
-                        || (is_help(first) && second == "--yes")) =>
-            {
-                Ok(Self::Help(HelpTopic::AdminDeactivate))
-            },
-            [admin, remove] if admin == "admin" && remove == "remove-passkeys" => {
-                Ok(Self::AdminRemovePasskeys { yes: false })
-            },
-            [admin, remove, yes]
-                if admin == "admin" && remove == "remove-passkeys" && yes == "--yes" =>
-            {
-                Ok(Self::AdminRemovePasskeys { yes: true })
-            },
-            [admin, remove, flag]
-                if admin == "admin" && remove == "remove-passkeys" && is_help(flag) =>
-            {
-                Ok(Self::Help(HelpTopic::AdminRemovePasskeys))
-            },
-            [admin, remove, first, second]
-                if admin == "admin"
-                    && remove == "remove-passkeys"
-                    && ((first == "--yes" && is_help(second))
-                        || (is_help(first) && second == "--yes")) =>
-            {
-                Ok(Self::Help(HelpTopic::AdminRemovePasskeys))
-            },
-            [admin, sync] if admin == "admin" && sync == "sync-permissions" => {
-                Ok(Self::AdminSyncPermissions { yes: false })
-            },
-            [admin, sync, yes]
-                if admin == "admin" && sync == "sync-permissions" && yes == "--yes" =>
-            {
-                Ok(Self::AdminSyncPermissions { yes: true })
-            },
-            [admin, sync, flag]
-                if admin == "admin" && sync == "sync-permissions" && is_help(flag) =>
-            {
-                Ok(Self::Help(HelpTopic::AdminSyncPermissions))
-            },
-            [admin, sync, first, second]
-                if admin == "admin"
-                    && sync == "sync-permissions"
-                    && ((first == "--yes" && is_help(second))
-                        || (is_help(first) && second == "--yes")) =>
-            {
-                Ok(Self::Help(HelpTopic::AdminSyncPermissions))
+            [admin, sub, rest @ ..] if admin == "admin" && sub == "sync-permissions" => {
+                parse_local_admin_with_yes(rest, HelpTopic::AdminSyncPermissions, |yes| {
+                    Self::AdminSyncPermissions { yes }
+                })
             },
             [admin, rest @ ..] if admin == "admin" => match crate::admin_cli::parse(rest) {
                 Some(Ok(crate::admin_cli::Parsed::Request(request))) => {
@@ -984,7 +954,7 @@ async fn sync_permissions(
     }
 }
 
-const CONFIRMATION_LINE_BYTES_MAX: usize = 64;
+const CONFIRMATION_LINE_BYTES_MAX: u64 = 64;
 
 fn read_stdin_email(command: &str) -> Result<features::admins::Email, String> {
     read_email(std::io::stdin().lock()).map_err(|error| format!("{command}: {error}"))
@@ -1022,10 +992,8 @@ fn read_and_confirm_email(
     write!(prompt, "{command} for {}: {blast_radius} Type yes to confirm: ", email.as_str())
         .and_then(|()| prompt.flush())
         .map_err(|error| format!("{command}: prompt: {error}"))?;
-    let limit = u64::try_from(CONFIRMATION_LINE_BYTES_MAX + 1)
-        .unwrap_or_else(|_| unreachable!("CONFIRMATION_LINE_BYTES_MAX fits in u64"));
     let mut line = Vec::new();
-    std::io::Read::take(input, limit)
+    std::io::Read::take(input, CONFIRMATION_LINE_BYTES_MAX)
         .read_until(b'\n', &mut line)
         .map_err(|error| format!("{command}: stdin: {error}"))?;
     if line.last() == Some(&b'\n') {
@@ -1917,6 +1885,8 @@ mod tests {
             &["admin", "deactivate", "admin@example.com"],
             &["admin", "deactivate", "--yes", "--extra"],
             &["admin", "deactivate", "--extra", "--help"],
+            &["admin", "deactivate", "--help", "--extra"],
+            &["admin", "deactivate", "--extra", "--yes"],
             &["admin", "remove-passkeys", "admin@example.com"],
             &["admin", "remove-passkeys", "--yes", "--extra"],
             &["admin", "sync-permissions", "admin@example.com"],
