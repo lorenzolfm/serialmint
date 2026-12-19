@@ -1228,7 +1228,7 @@
           76,
           "PRIMARY KEY BARRIER",
           "proofs(hashed_secret) UNIQUE",
-          pal.lineStrong,
+          null,
           pal,
         );
 
