@@ -1211,11 +1211,12 @@ impl crate::watch::Watch for ProofStateWatch {
         assert!(keys.len() <= crate::watch::READ_KEYS_MAX, "{} proof keys", keys.len());
         let batch = QueryBatch::try_from_vec(keys.to_vec())
             .unwrap_or_else(|_| unreachable!("READ_KEYS_MAX <= ARRAY_LENGTH_MAX_USIZE"));
-        let found = database::queries::proofs::find_by_hashed_secrets(connection, &batch).await?;
+        let found =
+            database::queries::proofs::find_states_by_hashed_secrets(connection, &batch).await?;
         let versions = database::queries::proofs::find_state_versions(connection, keys).await?;
         let by_point: std::collections::HashMap<
             cashu::Point,
-            database::queries::proofs::StoredProof,
+            database::queries::proofs::StoredProofState,
         > = found.into_iter().map(|proof| (proof.hashed_secret(), proof)).collect();
         let version_by_point: std::collections::HashMap<cashu::Point, u64> =
             versions.into_iter().collect();
@@ -1286,14 +1287,14 @@ pub async fn check_state(
 
     let found = database
         .read(async move |connection| {
-            database::queries::proofs::find_by_hashed_secrets(connection, &unique).await
+            database::queries::proofs::find_states_by_hashed_secrets(connection, &unique).await
         })
         .await?;
     assert!(found.len() <= unique_count);
 
     let by_point: std::collections::HashMap<
         [u8; cashu::POINT_COMPRESSED_BYTES],
-        database::queries::proofs::StoredProof,
+        database::queries::proofs::StoredProofState,
     > = found
         .into_iter()
         .map(|proof| (proof.hashed_secret().to_compressed_bytes(), proof))

@@ -1030,7 +1030,7 @@ pub async fn melt(
                         {
                             return Ok(replayed);
                         }
-                        let existing = database::queries::proofs::find_by_hashed_secrets(
+                        let existing = database::queries::proofs::find_states_by_hashed_secrets(
                             connection,
                             commit.proof_changes.keys(),
                         )
