@@ -6472,6 +6472,24 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         assert_eq!(crate::admin_cli::log_value_bounded("ok", 2), Some("ok".into()));
         assert_eq!(crate::admin_cli::log_value_bounded("abc", 2), None);
 
+        let ascii_bytes = crate::proto::admin::ReconcileStuckMeltRequest {
+            id: 42,
+            expected_pay_message_id: 99,
+            expected_payment_hash: "ab".repeat(32),
+            reason: "r".repeat(1024),
+            resolution: Some(
+                crate::proto::admin::reconcile_stuck_melt_request::Resolution::FailFinished(()),
+            ),
+            proof: None,
+        }
+        .encode_to_vec();
+        let ascii_summary = crate::admin_cli::decode_request_body(
+            "/serialmint.admin.v1.AdminService/ReconcileStuckMelt",
+            &ascii_bytes,
+        );
+        assert_eq!(ascii_summary.len(), crate::admin_cli::LOG_SUMMARY_BYTES_MAX);
+        assert!(ascii_summary.ends_with("..."), "{ascii_summary}");
+
         let spaced_reason = "word ".repeat(204) + "tail";
         assert_eq!(spaced_reason.len(), 1024);
 
