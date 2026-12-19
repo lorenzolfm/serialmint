@@ -265,6 +265,8 @@ a server that predates the expanded report.
   (`0..=100000`) after first boot.
 - [Stuck-Melt Recovery](docs/runbooks/stuck-melts.md) covers step-by-step triage, dead outbox
   revival, LND payment verification, and step-up reconciliation.
+- [Liability Reconciliation](docs/runbooks/liability-reconciliation.md) covers `admin solvency`
+  triage, transient Postgres-versus-LND discrepancies, degraded LND states, and ledger anomalies.
 - [Disaster Recovery](docs/runbooks/disaster-recovery.md) covers secret custody
   (`key_checks_fixed`), coordinated PostgreSQL and LND backup/restore ordering, node migration,
   and admin lockout recovery.
@@ -466,14 +468,31 @@ histogram also has `_bucket`, `_sum` and `_count` series.
 | `serialmint_total_liabilities_satoshis_sat` | | All that the mint owes. |
 | `serialmint_channel_balance_satoshis_sat` | | Local Lightning channel balance. |
 | `serialmint_total_reserves_satoshis_sat` | | Channel and confirmed on-chain reserves. |
+| `serialmint_solvency_deficit_satoshis_sat` | | Shortfall of reserves below total liabilities. |
+| `serialmint_solvency_ledger_anomalies` | | Keysets where spent proofs exceed issued. |
+| `serialmint_solvency_solvent` | | 1 when solvent, 0 when insolvent. |
+| `serialmint_solvency_reserve_check_errors_total` | `reason` | Failed LND reserve checks. |
 
-- The last four say how much money the mint holds and owes. Whoever can read the whole job can
-  read them, so decide that before you share it with a third party.
+- The solvency and balance series (`serialmint_outstanding_satoshis_sat` through
+  `serialmint_solvency_reserve_check_errors_total`) say how much money the mint holds and owes.
+  Whoever can read the whole job can read them, so decide that before you share it with a third
+  party.
 - Only the leader exports `serialmint_settlement_listening`, `serialmint_quotes` and
   `serialmint_outbox`. A former leader's last points linger for a few minutes after a deploy, so
   take the `max` across pods.
-- The four balances come from whichever pod last ran `check-solvency`. Any other pod that ran it
+- The solvency gauges come from whichever pod last ran `check-solvency`. Any other pod that ran it
   before keeps exporting what it saw then, so with several pods their series can disagree.
+- When the LND reserve check fails, `serialmint_solvency_ledger_anomalies` still updates, because
+  it needs only PostgreSQL. So does `serialmint_channel_balance_satoshis_sat` on
+  `wallet_unavailable`. The other solvency gauges keep exporting their last values, so
+  `serialmint_solvency_solvent` can read `1` throughout an LND outage.
+- Solvency alerting: alert on `serialmint_solvency_deficit_satoshis_sat > 0` or
+  `serialmint_solvency_solvent == 0` for 2+ cron intervals (10+ minutes) to filter transient
+  in-flight melt discrepancies, page immediately on `serialmint_solvency_ledger_anomalies > 0`
+  even when deficit is `0`, and alert on sustained increases in
+  `serialmint_solvency_reserve_check_errors_total` (`reason` is `unavailable` or
+  `wallet_unavailable`). For triage, see the
+  [liability reconciliation runbook](docs/runbooks/liability-reconciliation.md).
 - `serialmint_quotes` is counted once a minute, for `mint` quotes `unpaid` or `paid` (and not yet
   fully issued) and `melt` quotes `unpaid` or `pending`. Finished quotes aren't counted. Expired
   unpaid quotes are, until `expire-quotes` deletes them.

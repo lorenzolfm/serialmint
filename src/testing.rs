@@ -342,6 +342,49 @@ impl Served {
             .await
     }
 
+    pub(crate) async fn run_check_solvency_cron(&self) -> database::queries::cron_runs::Ended {
+        let cloned_lightning = std::sync::Arc::clone(&self.lightning);
+        let lightning_client: std::sync::Arc<dyn serialmint::lightning::Lightning> =
+            cloned_lightning;
+        let context = serialmint::cron::Context {
+            database: self.database.clone(),
+            lightning: lightning_client,
+            mint_keys: std::sync::Arc::clone(&self.mint_keys),
+        };
+        let (stop, _guard) = stop::new();
+        let claimed = database::within(
+            database::Budget::of(1),
+            self.database.write(async |connection| {
+                database::queries::cron_runs::claim(
+                    connection,
+                    serialmint::crons::CHECK_SOLVENCY.key(),
+                    serialmint::crons::CHECK_SOLVENCY.interval(),
+                    serialmint::crons::CHECK_SOLVENCY.timeout(),
+                    serialmint::crons::CHECK_SOLVENCY.default_enabled(),
+                )
+                .await
+            }),
+        )
+        .await
+        .unwrap();
+        let database::queries::cron_runs::SlotRun::Claimed(claimed_run) = claimed.run else {
+            panic!("expected claimed check-solvency run");
+        };
+        let ended = serialmint::crons::CHECK_SOLVENCY.run_caught(context, stop).await;
+        let ended_to_finish = ended.clone();
+        let finished = database::within(
+            database::Budget::of(1),
+            self.database.write(async move |connection| {
+                database::queries::cron_runs::finish(connection, &claimed_run, &ended_to_finish)
+                    .await
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(finished);
+        ended
+    }
+
     pub(crate) async fn rest(
         &self,
         request: axum::http::Request<axum::body::Body>,
