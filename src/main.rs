@@ -235,6 +235,7 @@ async fn serve(
             Ok(info) => info,
             Err(error) => break 'ran failed(&format!("LND: {error}")),
         };
+        let lnd = serialmint::lightning_calls::Measured::new(lnd, &telemetry::meter());
         let lnd = std::sync::Arc::new(lnd);
         let lnd_for_solvency = std::sync::Arc::clone(&lnd);
         let reserves: std::sync::Arc<dyn features::solvency::ReserveBalance> = lnd_for_solvency;

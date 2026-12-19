@@ -70,7 +70,8 @@ pub async fn run(
     stop: stop::Stop,
 ) -> Result<(), stop::Error> {
     let session = Session::Paused { until: tokio::time::Instant::now() };
-    let mut subscribing = Subscribing { subscriber, database, lightning, session };
+    let listening = Listening::new();
+    let mut subscribing = Subscribing { subscriber, database, lightning, session, listening };
     loop {
         if stop.is_closed() {
             return Ok(());
@@ -218,6 +219,37 @@ struct Subscribing {
     database: database_runtime::Database,
     lightning: std::sync::Arc<dyn crate::lightning::Lightning>,
     session: Session,
+    listening: Listening,
+}
+
+struct Listening(opentelemetry::metrics::Gauge<u64>);
+
+impl Listening {
+    fn new() -> Self {
+        let gauge = opentelemetry::global::meter(env!("CARGO_PKG_NAME"))
+            .u64_gauge("serialmint.settlement.listening")
+            .with_description(
+                "1 while the settlement subscriber has a stream of LND's, else 0, from the \
+                 leader alone",
+            )
+            .build();
+        gauge.record(0, &[]);
+        Self(gauge)
+    }
+
+    fn started(&self) {
+        self.0.record(1, &[]);
+    }
+
+    fn ended(&self) {
+        self.0.record(0, &[]);
+    }
+}
+
+impl Drop for Listening {
+    fn drop(&mut self) {
+        self.ended();
+    }
 }
 
 enum Session {
@@ -283,6 +315,7 @@ impl Subscribing {
                     assert_eq!(stream.last_settle_index(), cursor);
                     self.session =
                         Session::Listening { stream, sync_pending: Some(snapshot.read_at) };
+                    self.listening.started();
                     return;
                 },
                 Ok(Err(error)) => error.to_string(),
@@ -390,6 +423,7 @@ impl Subscribing {
     fn pause(&mut self) {
         self.session =
             Session::Paused { until: tokio::time::Instant::now() + self.subscriber.retry_after };
+        self.listening.ended();
     }
 
     fn listen_again(&mut self, ended: &crate::lightning::StreamEnded) {

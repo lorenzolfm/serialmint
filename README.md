@@ -427,6 +427,58 @@ All operator info variables are optional. When set, they must be non-empty.
 Per-signal header variables (`OTEL_EXPORTER_OTLP_{TRACES,LOGS,METRICS}_HEADERS`) are rejected;
 use `OTEL_EXPORTER_OTLP_HEADERS` instead.
 
+#### Exporting Metrics Alone
+
+A signal with no endpoint isn't exported. Where the platform already collects logs from stdout,
+set these and leave `OTEL_EXPORTER_OTLP_ENDPOINT` empty:
+
+```sh
+OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=http://collector:4318/v1/metrics
+OTEL_LOGS_EXPORTER=none
+OTEL_RESOURCE_ATTRIBUTES=service.namespace=serialmint
+```
+
+The metrics endpoint is used as given, so it carries its `/v1/metrics` path. A collector that
+converts to Prometheus names the job `<service.namespace>/<service.name>`, which makes these
+series `job="serialmint/serialmint"`. Network policies must let the pod reach the collector.
+
+#### Metrics
+
+Each pod pushes its metrics every 10 seconds. The names below are the Prometheus ones. A
+histogram also has `_bucket`, `_sum` and `_count` series.
+
+| Metric | Labels | Meaning |
+| --- | --- | --- |
+| `http_server_request_duration_seconds` | method, route, status | REST requests. |
+| `rpc_server_call_duration_seconds` | method, status | gRPC calls. |
+| `serialmint_lightning_call_duration_seconds` | `lightning_operation`, `error_type` | LND calls. |
+| `serialmint_settlement_listening` | | 1 while subscribed to LND's settled invoices, else 0. |
+| `serialmint_quotes` | `quote_kind`, `quote_state` | Quotes that have yet to finish. |
+| `serialmint_outbox` | `message_state`, `message_address` | Messages that the outbox holds. |
+| `serialmint_mint_settled_without_quote_total` | | Settled invoices that match no quote. |
+| `admin_logs_unanswered_total` | | Admin requests whose log holds no code. |
+| `db_client_operation_duration_seconds` | operation, call site, `error_type` | SQL statements. |
+| `db_client_connection_wait_time_seconds` | pool | Waits for a pooled connection. |
+| `db_client_connection_count` | pool, state | Pooled connections. |
+| `db_transaction_serialization_failures_total` | mode | Attempts that failed to serialize. |
+| `db_transaction_exhausted_total` | mode | Transactions that ran out of attempts. |
+| `serialmint_outstanding_satoshis_sat` | `keyset_id`, `keyset_unit` | Ecash owed, by keyset. |
+| `serialmint_total_liabilities_satoshis_sat` | | All that the mint owes. |
+| `serialmint_channel_balance_satoshis_sat` | | Local Lightning channel balance. |
+| `serialmint_total_reserves_satoshis_sat` | | Channel and confirmed on-chain reserves. |
+
+- The last four say how much money the mint holds and owes. Whoever can read the whole job can
+  read them, so decide that before you share it with a third party.
+- Only the leader exports `serialmint_settlement_listening`, `serialmint_quotes` and
+  `serialmint_outbox`. A former leader's last points linger for a few minutes after a deploy, so
+  take the `max` across pods.
+- `serialmint_quotes` is counted once a minute, for `mint` quotes `unpaid` or `paid` (and not yet
+  fully issued) and `melt` quotes `unpaid` or `pending`. Finished quotes aren't counted. Expired
+  unpaid quotes are, until `expire-quotes` deletes them.
+- A Lightning call that succeeds has no `error_type`. `payment_failed` is a payment that LND gave
+  up on, and `cancelled` is a call that its caller stopped waiting for, on a timeout or a shutdown.
+  `settled_invoices_after` waits for the stream to go idle, so it takes 150 ms or more.
+
 ## Operations & Disaster Recovery
 
 See [docs/runbooks/disaster-recovery.md](docs/runbooks/disaster-recovery.md) for secret backup and
