@@ -449,12 +449,14 @@ async fn each_request_arrives_as_a_span_a_log_record_and_metrics() {
     let (grpc_parent, rest_parent) = ("00f067aa0ba902b7", "b7ad6b7169203331");
     health_check(booted.channel().await, Some(&traceparent(grpc_trace, grpc_parent))).await;
     let traceparent = traceparent(rest_trace, rest_parent);
+    let check_state_body =
+        r#"{"Ys":["0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"]}"#;
     let response = crate::booted::rest(
         booted.rest_address,
-        "GET",
-        "/v1/keysets",
-        &[("traceparent", &traceparent)],
-        "",
+        "POST",
+        "/v1/checkstate",
+        &[("traceparent", &traceparent), ("content-type", "application/json")],
+        check_state_body,
     )
     .await;
     assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
@@ -487,15 +489,15 @@ async fn each_request_arrives_as_a_span_a_log_record_and_metrics() {
     );
     assert_eq!(attribute(&grpc.attributes, "rpc.response.status_code").as_deref(), Some("OK"));
 
-    let http = span_named(&spans, "GET /v1/keysets");
+    let http = span_named(&spans, "POST /v1/checkstate");
     assert_eq!(http.kind(), opentelemetry_proto::tonic::trace::v1::span::SpanKind::Server);
     assert_eq!(
         (crate::collector::hex(&http.trace_id), crate::collector::hex(&http.parent_span_id)),
         (rest_trace.to_owned(), rest_parent.to_owned())
     );
     for (key, value) in [
-        ("http.request.method", "GET"),
-        ("http.route", "/v1/keysets"),
+        ("http.request.method", "POST"),
+        ("http.route", "/v1/checkstate"),
         ("http.response.status_code", "200"),
         ("url.scheme", "http"),
     ] {
@@ -528,9 +530,9 @@ async fn each_request_arrives_as_a_span_a_log_record_and_metrics() {
     let http_points = histogram_points(&metrics, "http.server.request.duration");
     assert!(
         http_points.iter().any(|point| {
-            attribute(point, "http.route").as_deref() == Some("/v1/keysets")
+            attribute(point, "http.route").as_deref() == Some("/v1/checkstate")
                 && attribute(point, "http.response.status_code").as_deref() == Some("200")
-                && attribute(point, "http.request.method").as_deref() == Some("GET")
+                && attribute(point, "http.request.method").as_deref() == Some("POST")
         }),
         "{http_points:?}"
     );
