@@ -373,11 +373,11 @@ impl Sessions {
         Ok(listener)
     }
 
-    pub async fn usable_connections(&self) -> Result<u32, lock::Error> {
+    pub async fn probe_postgres(&self) -> Result<lock::PostgresProbe, lock::Error> {
         if self.is_closed() {
             return Err(lock::Error::Closed);
         }
-        lock::usable_connections(&self.config).await
+        lock::probe_postgres(&self.config).await
     }
 }
 

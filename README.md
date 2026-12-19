@@ -7,9 +7,12 @@
 ### Prerequisites
 
 - PostgreSQL 18 (with `max_connections` sized for your pod count; see
-  [Single-Node Database Sizing](#single-node-database-sizing)).
-- An LND node reachable over HTTPS gRPC with its TLS certificate (`tls.cert`) and a macaroon
-  with `info:read`, `invoices:read`, `invoices:write`, `offchain:read` and `offchain:write`.
+  [Single-Node Database Sizing](#single-node-database-sizing)). Connect to the primary with a
+  role that can write to the mint tables. Keep `max_pred_locks_per_transaction` at its default of
+  `64` or higher.
+- An LND node synced to its chain and reachable over HTTPS gRPC, with its TLS certificate
+  (`tls.cert`) and a macaroon with `info:read`, `invoices:read`, `invoices:write`,
+  `offchain:read` and `offchain:write`.
   The same macaroon must also authorize the startup permission check. Grant
   `uri:/lnrpc.Lightning/CheckMacaroonPermissions` for just that RPC. The broader
   `macaroon:read` permission also works.
@@ -72,12 +75,17 @@ serialmint
 ```
 
 On startup, `serialmint` validates all configuration variables at once, checks PostgreSQL
-connection capacity, runs pending database migrations, verifies encryption keys and mint
-keysets, checks LND, and checks the background cron switches (logging a warning if any scheduled
-cron is disabled) before binding REST, gRPC and admin gRPC sockets. The LND probe checks the
-pinned certificate and its validity period, requests at most one invoice, validates the node
-identity and network, reads the channel balance and calls `CheckMacaroonPermissions` to verify
-the required scopes. The first startup with the node binding migration records the connected
+(connection capacity, write privileges and that it is not a read-only replica), runs pending
+database migrations, verifies encryption keys and mint keysets, checks LND, and checks the
+background cron switches before binding REST, gRPC and admin gRPC sockets. The LND probe checks
+the pinned certificate and its validity period, requests at most one invoice, validates the node
+identity and network, requires `synced_to_chain`, reads the channel balance and calls
+`CheckMacaroonPermissions` to verify the required scopes. LND reports itself unsynced when its
+best block is over two hours old, so mine a block on an idle regtest node before starting.
+
+Startup logs a warning and continues for development keys being allowed, a `localhost` relying
+party, an `http://` origin, a low `max_pred_locks_per_transaction`, a failed wallet balance probe
+or a disabled cron. The first startup with the node binding migration records the connected
 LND identity, even on an existing database. Verify the original node and invoice history before
 upgrading. See the [disaster recovery runbook](docs/runbooks/disaster-recovery.md) before
 switching nodes or restoring lost history.
@@ -137,13 +145,16 @@ before using `sync-permissions`.
 
 Run `serialmint doctor` with the server's settings. Add `--json` for the overall `ok` and
 `status` fields and a `checks` array with each check's name, status and detail. The command
-checks configuration, cron and outbox registrations, PostgreSQL capacity, pending migrations,
-stored keys and keysets, certificate dates, LND access and the stored node identity.
+checks configuration, cron and outbox registrations, cron switches, PostgreSQL capacity, recovery
+state and write privileges, pending migrations, stored keys and keysets, certificate dates, LND
+access and chain sync, and the stored node identity.
 It opens no listeners, runs no migrations, writes no keys and creates no invoices or payments.
 
 A failed check returns exit code 1. Pending migrations fail the check even on a new database.
-A warning alone returns 0. Warnings include development keys being allowed, missing initial key
-records on a migrated database, an unbound LND node and a certificate expiring within 30 days.
+A warning alone returns 0. Warnings include development keys being allowed, a `localhost` relying
+party, an `http://` origin, `max_pred_locks_per_transaction` below 64, a disabled cron, missing
+initial key records on a migrated database, an unbound LND node and a certificate expiring within
+30 days.
 
 ### Admin permission recovery
 

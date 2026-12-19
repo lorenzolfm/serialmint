@@ -51,6 +51,7 @@ unreadable or unmatchable.
 - Verify backups with `serialmint doctor` on an isolated restore with the matching release and a
   test LND endpoint. Inspect the `encryption_keys` result specifically. Require `pass`, since a
   missing sentinel or keyset only warns. Expect an identity failure for a different test node.
+  Promote the restore first, because `postgres_capacity` fails while PostgreSQL is in recovery.
   Never start workers on a clone with access to production LND or production queues.
 
 ## 2. Coordinated PostgreSQL and LND Backup and Restore
@@ -84,7 +85,8 @@ Three PostgreSQL tables track the incoming settlement stream. Each holds at most
 2. Take a PostgreSQL base backup and verify the required WAL is archived.
 3. Preserve the latest SCB. Stopping the mint does not stop Lightning payments. Keep the original
    LND state current and retain the payment records across the snapshot interval.
-4. Confirm LND is synced, then restart the mint. Keep the cursor when resuming the same history.
+4. Confirm LND reports `synced_to_chain`, which startup requires, then restart the mint. Keep the
+   cursor when resuming the same history.
 
 ### Disaster Restore Order
 
