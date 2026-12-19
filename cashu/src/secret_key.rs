@@ -26,7 +26,7 @@ impl SecretKey {
     #[must_use]
     pub fn public_key(&self) -> crate::Point {
         let scalar = self.non_zero_scalar();
-        let point = k256::ProjectivePoint::GENERATOR * *scalar.as_ref();
+        let point = k256::ProjectivePoint::mul_by_generator(scalar.as_ref());
         crate::Point::from_projective(point)
             .unwrap_or_else(|| unreachable!("a valid secret key times G is never the identity"))
     }
