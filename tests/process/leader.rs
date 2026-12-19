@@ -308,7 +308,7 @@ async fn at_sigkill_to_the_leader_the_standby_takes_the_lock_once_the_server_see
 }
 
 #[tokio::test]
-async fn the_outbox_gauge_comes_from_the_leader_alone() {
+async fn the_leader_s_gauges_come_from_it_alone() {
     let test_database = database::testing::test_database().await;
     let collector = crate::collector::Collector::start().await;
     let endpoint = collector.endpoint();
@@ -386,4 +386,10 @@ async fn the_outbox_gauge_comes_from_the_leader_alone() {
     let each =
         each.map(|(state, address, count)| (vec![state.to_owned(), address.to_owned()], count));
     assert_eq!(outbox, each);
+
+    let quotes = last_points("serialmint.quotes", &["quote.kind", "quote.state"]);
+    let none = [("melt", "pending"), ("melt", "unpaid"), ("mint", "paid"), ("mint", "unpaid")];
+    assert_eq!(quotes, none.map(|(kind, state)| (vec![kind.to_owned(), state.to_owned()], 0)));
+    let listening = last_points("serialmint.settlement.listening", &[]);
+    assert_eq!(listening, [(Vec::new(), 0)]);
 }

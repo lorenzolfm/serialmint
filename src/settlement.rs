@@ -70,7 +70,8 @@ pub async fn run(
     stop: stop::Stop,
 ) -> Result<(), stop::Error> {
     let session = Session::Paused { until: tokio::time::Instant::now() };
-    let mut subscribing = Subscribing { subscriber, database, lightning, session };
+    let gauge = ListeningGauge::new();
+    let mut subscribing = Subscribing { subscriber, database, lightning, session, gauge };
     loop {
         if stop.is_closed() {
             return Ok(());
@@ -90,7 +91,7 @@ pub async fn run(
                 }
                 subscribing.subscribe(&stop).await;
             },
-            Session::Listening { stream, sync_pending } => {
+            Session::Listening { stream, sync_pending, .. } => {
                 let first = if let Some(at) = *sync_pending {
                     enum NextEvent {
                         Stopped,
@@ -218,12 +219,43 @@ struct Subscribing {
     database: database_runtime::Database,
     lightning: std::sync::Arc<dyn crate::lightning::Lightning>,
     session: Session,
+    gauge: ListeningGauge,
+}
+
+struct ListeningGauge(opentelemetry::metrics::Gauge<u64>);
+
+impl ListeningGauge {
+    fn new() -> Self {
+        let gauge = opentelemetry::global::meter(env!("CARGO_PKG_NAME"))
+            .u64_gauge("serialmint.settlement.listening")
+            .with_description(
+                "1 while the settlement subscriber has a stream of LND's, else 0, from the \
+                 leader alone",
+            )
+            .build();
+        gauge.record(0, &[]);
+        Self(gauge)
+    }
+
+    fn listening(&self) -> Listening {
+        self.0.record(1, &[]);
+        Listening(self.0.clone())
+    }
+}
+
+struct Listening(opentelemetry::metrics::Gauge<u64>);
+
+impl Drop for Listening {
+    fn drop(&mut self) {
+        self.0.record(0, &[]);
+    }
 }
 
 enum Session {
     Listening {
         stream: crate::lightning::SettledStream,
         sync_pending: Option<time::OffsetDateTime>,
+        _listening: Listening,
     },
     Paused {
         until: tokio::time::Instant,
@@ -281,8 +313,11 @@ impl Subscribing {
             let error = match opened {
                 Ok(Ok(stream)) => {
                     assert_eq!(stream.last_settle_index(), cursor);
-                    self.session =
-                        Session::Listening { stream, sync_pending: Some(snapshot.read_at) };
+                    self.session = Session::Listening {
+                        stream,
+                        sync_pending: Some(snapshot.read_at),
+                        _listening: self.gauge.listening(),
+                    };
                     return;
                 },
                 Ok(Err(error)) => error.to_string(),

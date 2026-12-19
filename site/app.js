@@ -16,6 +16,19 @@
   const NUT_ITEMS_MAX = 64;
   const CHAPTER_COUNT = 5;
   const VAULT_COUNT = 4;
+  const FOCUS_CLEARANCE_PX = 16;
+  const COMPACT_LAYOUT_QUERY = "(max-width: 980px)";
+  const VAULT_SCROLL_LOCK_MS = 1200;
+  const VAULT_SCROLL_LOCK_REDUCED_MS = 250;
+  const MANUAL_SCROLL_KEYS = Object.freeze([
+    "ArrowUp",
+    "ArrowDown",
+    "PageUp",
+    "PageDown",
+    "Home",
+    "End",
+    " ",
+  ]);
   const NUT_FILTERS = Object.freeze({
     ALL: "all",
     INFO: "info",
@@ -160,33 +173,28 @@
     return 1 - (f * f * f) / 2;
   }
 
-  function getPalette() {
-    const light = document.documentElement.getAttribute("data-theme") === THEMES.LIGHT;
-    if (light) {
-      return {
-        light: true,
-        bg: "#f6f1e7",
-        elev: "#ede6d7",
-        plate: "#fcf9f2",
-        code: "#e7dfd0",
-        ink: "#151310",
-        ink2: "#474239",
-        ink3: "#5e574c",
-        line: "rgba(21, 19, 16, 0.14)",
-        lineStrong: "rgba(21, 19, 16, 0.28)",
-        brass: "#8b570c",
-        brassBright: "#a36812",
-        brassGlow: "rgba(139, 87, 12, 0.15)",
-        brassSoft: "rgba(139, 87, 12, 0.12)",
-        mint: "#0d6c51",
-        mintGlow: "rgba(13, 108, 81, 0.18)",
-        mintSoft: "rgba(13, 108, 81, 0.12)",
-        vermilion: "#b63125",
-        vermilionSoft: "rgba(182, 49, 37, 0.12)",
-      };
-    }
-    return {
-      light: false,
+  const PALETTE_FALLBACKS = Object.freeze({
+    [THEMES.LIGHT]: Object.freeze({
+      bg: "#f6f1e7",
+      elev: "#ede6d7",
+      plate: "#fcf9f2",
+      code: "#e7dfd0",
+      ink: "#151310",
+      ink2: "#474239",
+      ink3: "#5e574c",
+      line: "rgba(21, 19, 16, 0.14)",
+      lineStrong: "rgba(21, 19, 16, 0.28)",
+      brass: "#8b570c",
+      brassBright: "#6f4307",
+      brassGlow: "rgba(139, 87, 12, 0.15)",
+      brassSoft: "rgba(139, 87, 12, 0.11)",
+      mint: "#0a5a43",
+      mintGlow: "rgba(13, 108, 81, 0.18)",
+      mintSoft: "rgba(13, 108, 81, 0.11)",
+      vermilion: "#9c2419",
+      vermilionSoft: "rgba(182, 49, 37, 0.11)",
+    }),
+    [THEMES.DARK]: Object.freeze({
       bg: "#070706",
       elev: "#0e0d0b",
       plate: "#151411",
@@ -199,13 +207,68 @@
       brass: "#e2b25c",
       brassBright: "#f3cc82",
       brassGlow: "rgba(226, 178, 92, 0.18)",
-      brassSoft: "rgba(226, 178, 92, 0.14)",
+      brassSoft: "rgba(226, 178, 92, 0.13)",
       mint: "#5fd4ae",
       mintGlow: "rgba(95, 212, 174, 0.22)",
-      mintSoft: "rgba(95, 212, 174, 0.14)",
+      mintSoft: "rgba(95, 212, 174, 0.13)",
       vermilion: "#f07167",
-      vermilionSoft: "rgba(240, 113, 103, 0.16)",
-    };
+      vermilionSoft: "rgba(240, 113, 103, 0.14)",
+    }),
+  });
+
+  let cachedPaletteTheme = null;
+  let cachedPalette = null;
+
+  function invalidatePaletteCache() {
+    cachedPaletteTheme = null;
+    cachedPalette = null;
+  }
+
+  function readCssToken(style, name, fallback) {
+    if (style !== null) {
+      const value = style.getPropertyValue(name).trim();
+      if (value.length > 0) {
+        return value;
+      }
+    }
+    return fallback;
+  }
+
+  function getPalette() {
+    const root = document.documentElement;
+    const theme = resolveTheme(root);
+    if (cachedPalette !== null && cachedPaletteTheme === theme) {
+      return cachedPalette;
+    }
+    const light = theme === THEMES.LIGHT;
+    const fallback = PALETTE_FALLBACKS[theme];
+    const style = typeof window.getComputedStyle === "function"
+      ? window.getComputedStyle(root)
+      : null;
+    const palette = Object.freeze({
+      light,
+      bg: readCssToken(style, "--bg", fallback.bg),
+      elev: readCssToken(style, "--bg-elev", fallback.elev),
+      plate: readCssToken(style, "--bg-plate", fallback.plate),
+      code: readCssToken(style, "--bg-code", fallback.code),
+      ink: readCssToken(style, "--ink", fallback.ink),
+      ink2: readCssToken(style, "--ink-2", fallback.ink2),
+      ink3: readCssToken(style, "--ink-3", fallback.ink3),
+      line: readCssToken(style, "--canvas-line", fallback.line),
+      lineStrong: readCssToken(style, "--canvas-line-strong", fallback.lineStrong),
+      brass: readCssToken(style, "--brass", fallback.brass),
+      brassBright: readCssToken(style, "--brass-bright", fallback.brassBright),
+      brassGlow: readCssToken(style, "--canvas-brass-glow", fallback.brassGlow),
+      brassSoft: readCssToken(style, "--brass-soft", fallback.brassSoft),
+      mint: readCssToken(style, "--mint", fallback.mint),
+      mintGlow: readCssToken(style, "--canvas-mint-glow", fallback.mintGlow),
+      mintSoft: readCssToken(style, "--mint-soft", fallback.mintSoft),
+      vermilion: readCssToken(style, "--vermilion", fallback.vermilion),
+      vermilionSoft: readCssToken(style, "--vermilion-soft", fallback.vermilionSoft),
+    });
+    cachedPaletteTheme = theme;
+    cachedPalette = palette;
+    return palette;
   }
 
   function roundRectPath(ctx, x, y, w, h, r) {
@@ -376,6 +439,8 @@
     const toggle = document.getElementById("theme-toggle");
     function refresh() {
       const current = resolveTheme(root);
+      invalidatePaletteCache();
+      getPalette();
       syncThemeMeta(current);
       if (toggle instanceof HTMLButtonElement) {
         toggle.hidden = false;
@@ -450,6 +515,7 @@
   function initHeroMedallion(reducedMotionQuery) {
     const canvas = document.getElementById("hero-canvas");
     const readout = document.getElementById("hero-iris-readout");
+    const motionToggle = document.getElementById("hero-motion-toggle");
     if (!(canvas instanceof HTMLCanvasElement)) {
       return { redraw: () => {}, setScrollRatio: () => {} };
     }
@@ -461,10 +527,13 @@
     let size = 480;
     let time = 0.8;
     let scrollRatio = 0;
+    let latestScrollRatio = 0;
     let pointerX = 0;
     let pointerY = 0;
     let rafId = 0;
     let visible = true;
+    let userPaused = false;
+    let reducedMotion = reducedMotionQuery.matches;
 
     function resize() {
       const rect = canvas.getBoundingClientRect();
@@ -552,7 +621,7 @@
       ctx.stroke();
 
       const irisClosure = clamp(
-        reducedMotionQuery.matches
+        reducedMotion
           ? 0.22
           : 0.14 + Math.sin(time * 0.55) * 0.06 + scrollRatio * 0.84,
         0,
@@ -622,9 +691,22 @@
       }
     }
 
+    function syncMotionToggle() {
+      if (!(motionToggle instanceof HTMLButtonElement)) {
+        return;
+      }
+      motionToggle.hidden = reducedMotion;
+      motionToggle.classList.toggle("is-paused", userPaused);
+      motionToggle.textContent = userPaused ? "Play" : "Pause";
+      motionToggle.setAttribute(
+        "aria-label",
+        userPaused ? "Play hero medallion animation" : "Pause hero medallion animation",
+      );
+    }
+
     function tick() {
       rafId = 0;
-      if (!visible || reducedMotionQuery.matches) {
+      if (!visible || userPaused || reducedMotion) {
         return;
       }
       time += 0.012;
@@ -633,7 +715,7 @@
     }
 
     function start() {
-      if (reducedMotionQuery.matches) {
+      if (reducedMotion || userPaused) {
         drawFrame();
         return;
       }
@@ -649,6 +731,20 @@
       }
     }
 
+    if (motionToggle instanceof HTMLButtonElement) {
+      motionToggle.addEventListener("click", () => {
+        userPaused = !userPaused;
+        syncMotionToggle();
+        if (userPaused) {
+          stop();
+        } else {
+          scrollRatio = latestScrollRatio;
+          start();
+        }
+      });
+    }
+
+    syncMotionToggle();
     resize();
     drawFrame();
 
@@ -669,7 +765,7 @@
     const heroEl = document.getElementById("hero");
     if (heroEl instanceof HTMLElement) {
       heroEl.addEventListener("pointermove", (ev) => {
-        if (reducedMotionQuery.matches) {
+        if (reducedMotion || userPaused) {
           return;
         }
         const rect = heroEl.getBoundingClientRect();
@@ -685,6 +781,8 @@
 
     if (typeof reducedMotionQuery.addEventListener === "function") {
       reducedMotionQuery.addEventListener("change", () => {
+        reducedMotion = reducedMotionQuery.matches;
+        syncMotionToggle();
         stop();
         start();
       });
@@ -693,7 +791,10 @@
     return {
       redraw: drawFrame,
       setScrollRatio: (ratio) => {
-        scrollRatio = clamp(ratio, 0, 1);
+        latestScrollRatio = clamp(ratio, 0, 1);
+        if (!userPaused) {
+          scrollRatio = latestScrollRatio;
+        }
       },
     };
   }
@@ -1176,7 +1277,7 @@
           76,
           "PRIMARY KEY BARRIER",
           "proofs(hashed_secret) UNIQUE",
-          pal.lineStrong,
+          null,
           pal,
         );
 
@@ -1377,7 +1478,7 @@
     return { render, syncSize };
   }
 
-  function initScrollChoreography(reducedMotionQuery, heroMedallion) {
+  function initScrollChoreography(reducedMotionQuery, compactLayoutQuery, heroMedallion) {
     const meterFill = document.getElementById("scroll-meter-fill");
     const hero = document.getElementById("hero");
     const heroStage = document.getElementById("hero-stage");
@@ -1405,16 +1506,35 @@
     let activeChapter = null;
     let currentProgress = 0;
     let targetProgress = 0;
-    let manualReducedChapter = 0;
+    let manualChapter = 0;
     let rafPending = false;
 
+    function isTapDrivenLifecycle() {
+      return reducedMotionQuery.matches || compactLayoutQuery.matches;
+    }
+
     function syncCardAccessibility() {
-      const stacked = !reducedMotionQuery.matches;
+      const interactive = reducedMotionQuery.matches;
       for (let i = 0; i < CHAPTER_COUNT; i += 1) {
-        if (stacked && i !== activeChapter) {
-          cards[i].setAttribute("aria-hidden", "true");
+        const card = cards[i];
+        const active = i === activeChapter;
+        if (interactive) {
+          card.removeAttribute("aria-hidden");
+          card.setAttribute("tabindex", "0");
+          card.setAttribute("role", "button");
+          card.setAttribute("aria-pressed", active ? "true" : "false");
         } else {
-          cards[i].removeAttribute("aria-hidden");
+          if (active) {
+            card.removeAttribute("aria-hidden");
+          } else {
+            card.setAttribute("aria-hidden", "true");
+          }
+          card.removeAttribute("tabindex");
+          card.removeAttribute("role");
+          card.removeAttribute("aria-pressed");
+          if (document.activeElement === card && card instanceof HTMLElement) {
+            card.blur();
+          }
         }
       }
     }
@@ -1468,6 +1588,10 @@
       chamber.render(clamped);
     }
 
+    function heroHasVisibleFocus() {
+      return hero instanceof HTMLElement && hero.querySelector(":focus-visible") !== null;
+    }
+
     function computeScrollTargets() {
       const maxScroll = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
       const docProgress = clamp(window.scrollY / maxScroll, 0, 1);
@@ -1479,7 +1603,7 @@
         const heroRect = hero.getBoundingClientRect();
         const heroFade = clamp(-heroRect.top / Math.max(1, heroRect.height * 0.8), 0, 1);
         heroMedallion.setScrollRatio(heroFade);
-        if (reducedMotionQuery.matches) {
+        if (reducedMotionQuery.matches || heroHasVisibleFocus()) {
           heroStage.style.transform = "";
           heroStage.style.opacity = "";
         } else {
@@ -1492,7 +1616,7 @@
         }
       }
 
-      if (track instanceof HTMLElement && !reducedMotionQuery.matches) {
+      if (track instanceof HTMLElement && !isTapDrivenLifecycle()) {
         const rect = track.getBoundingClientRect();
         const scrollable = Math.max(1, rect.height - window.innerHeight);
         targetProgress = clamp(-rect.top / scrollable, 0, 1);
@@ -1503,8 +1627,11 @@
       rafPending = false;
       computeScrollTargets();
 
-      if (reducedMotionQuery.matches) {
-        renderChamber(CHAPTER_META[manualReducedChapter].anchorProgress);
+      if (isTapDrivenLifecycle()) {
+        const anchor = CHAPTER_META[manualChapter].anchorProgress;
+        currentProgress = anchor;
+        targetProgress = anchor;
+        renderChamber(anchor);
         return;
       }
 
@@ -1530,9 +1657,12 @@
 
     function jumpToChapter(index) {
       const clamped = clamp(index, 0, CHAPTER_COUNT - 1);
-      if (reducedMotionQuery.matches) {
-        manualReducedChapter = clamped;
-        renderChamber(CHAPTER_META[clamped].anchorProgress);
+      if (isTapDrivenLifecycle()) {
+        manualChapter = clamped;
+        const anchor = CHAPTER_META[clamped].anchorProgress;
+        currentProgress = anchor;
+        targetProgress = anchor;
+        renderChamber(anchor);
         return;
       }
       if (!(track instanceof HTMLElement)) {
@@ -1554,6 +1684,26 @@
           jumpToChapter(i);
         }
       });
+      cards[i].addEventListener("keydown", (event) => {
+        if (!reducedMotionQuery.matches) {
+          return;
+        }
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          jumpToChapter(i);
+        }
+      });
+    }
+
+    if (hero instanceof HTMLElement) {
+      hero.addEventListener("focusin", () => {
+        if (heroStage instanceof HTMLElement && heroHasVisibleFocus()) {
+          heroStage.style.transform = "";
+          heroStage.style.opacity = "";
+        }
+        scheduleUpdate();
+      });
+      hero.addEventListener("focusout", scheduleUpdate);
     }
 
     window.addEventListener("scroll", scheduleUpdate, { passive: true });
@@ -1562,24 +1712,33 @@
       scheduleUpdate();
     }, { passive: true });
 
+    function handleLifecycleModeChange() {
+      if (isTapDrivenLifecycle() && activeChapter !== null) {
+        manualChapter = activeChapter;
+      }
+      syncCardAccessibility();
+      chamber.syncSize();
+      scheduleUpdate();
+    }
+
     if (typeof reducedMotionQuery.addEventListener === "function") {
-      reducedMotionQuery.addEventListener("change", () => {
-        syncCardAccessibility();
-        scheduleUpdate();
-      });
+      reducedMotionQuery.addEventListener("change", handleLifecycleModeChange);
+    }
+    if (typeof compactLayoutQuery.addEventListener === "function") {
+      compactLayoutQuery.addEventListener("change", handleLifecycleModeChange);
     }
 
     computeScrollTargets();
-    currentProgress = reducedMotionQuery.matches
-      ? CHAPTER_META[manualReducedChapter].anchorProgress
+    currentProgress = isTapDrivenLifecycle()
+      ? CHAPTER_META[manualChapter].anchorProgress
       : targetProgress;
     renderChamber(currentProgress);
 
     return {
       redraw: () => {
         renderChamber(
-          reducedMotionQuery.matches
-            ? CHAPTER_META[manualReducedChapter].anchorProgress
+          isTapDrivenLifecycle()
+            ? CHAPTER_META[manualChapter].anchorProgress
             : currentProgress,
         );
       },
@@ -2136,7 +2295,20 @@
       return mintPubK;
     }
 
-    let lastState = null;
+    const LAB_STATES = Object.freeze({
+      PENDING: "pending",
+      VERIFIED: "verified",
+      MISMATCH: "mismatch",
+      ERROR: "error",
+    });
+    const HEX_PENDING_TEXT = "Computing…";
+    const HEX_UNAVAILABLE_TEXT = "Unavailable";
+    const AUDIT_PENDING_STATUS = "PENDING AUDIT";
+    const VERDICT_PENDING_BADGE = "PENDING VERIFICATION";
+    const VERDICT_PENDING_COPY =
+      "Computing secp256k1 blind signature and DLEQ proof in browser…";
+
+    let labState = Object.freeze({ status: LAB_STATES.PENDING, reason: "" });
     let prevBHex = "";
     const trailB = [];
 
@@ -2202,26 +2374,30 @@
         ctx.fillText(label, cx, 26);
       }
 
-      if (!lastState || !lastState.ok) {
+      if (
+        !labState
+        || (labState.status !== LAB_STATES.VERIFIED && labState.status !== LAB_STATES.MISMATCH)
+      ) {
         return;
       }
 
-      const yAng = hexAngle(lastState.hexY);
+      const activeResult = labState.result;
+      const yAng = hexAngle(activeResult.hexY);
       const yRad = rad * 0.44;
       const yPt = { x: leftX + Math.cos(yAng) * yRad, y: cy + Math.sin(yAng) * yRad };
 
-      const cAng = hexAngle(lastState.hexC);
+      const cAng = hexAngle(activeResult.hexC);
       const sepAng = Math.abs(Math.atan2(Math.sin(cAng - yAng), Math.cos(cAng - yAng))) < 0.55
         ? yAng + 1.15
         : cAng;
       const cRad = rad * 0.82;
       const cPt = { x: leftX + Math.cos(sepAng) * cRad, y: cy + Math.sin(sepAng) * cRad };
 
-      const bAng = hexAngle(lastState.hexB);
+      const bAng = hexAngle(activeResult.hexB);
       const bRad = rad * 0.78;
       const bPt = { x: rightX + Math.cos(bAng) * bRad, y: cy + Math.sin(bAng) * bRad };
 
-      const cbAng = hexAngle(lastState.hexCBlind);
+      const cbAng = hexAngle(activeResult.hexCBlind);
       const cbSep = Math.abs(Math.atan2(Math.sin(cbAng - bAng), Math.cos(cbAng - bAng))) < 0.55
         ? bAng + 1.25
         : cbAng;
@@ -2293,13 +2469,17 @@
     ]);
 
     let runGeneration = 0;
+    let cachedSecretEntry = null;
 
     async function computeTuple(secret, rSeed) {
       const pubK = getMintPubK();
       const rHex = await sha256HexText(`serialmint-blind-r:${rSeed}`);
       const rScalar = mod(BigInt(`0x${rHex}`), GROUP_N - 1n) + 1n;
 
-      const yPoint = await hashToCurve(secret);
+      const cachedSecret = cachedSecretEntry !== null && cachedSecretEntry.secret === secret
+        ? cachedSecretEntry
+        : null;
+      const yPoint = cachedSecret !== null ? cachedSecret.yPoint : await hashToCurve(secret);
       if (yPoint === null) {
         return Object.freeze({ ok: false, reason: "hash_to_curve exhausted attempts" });
       }
@@ -2315,9 +2495,14 @@
 
       const rK = pointMul(rScalar, pubK);
       const cUnblind = pointAdd(cBlind, pointNeg(rK));
-      const cDirect = pointMul(MINT_PRIV_K, yPoint);
+      const cDirect = cachedSecret !== null
+        ? cachedSecret.cDirect
+        : pointMul(MINT_PRIV_K, yPoint);
       if (cUnblind === null || cDirect === null) {
         return Object.freeze({ ok: false, reason: "unblinding produced point at infinity" });
+      }
+      if (cachedSecret === null) {
+        cachedSecretEntry = Object.freeze({ secret, yPoint, cDirect });
       }
 
       const dleqNonce = await deriveDleqNonce(mintKeyBytes, pubK, bBlind, cBlind);
@@ -2356,6 +2541,7 @@
 
       return Object.freeze({
         ok: true,
+        secret,
         rScalar,
         hexY,
         hexB,
@@ -2367,31 +2553,104 @@
       });
     }
 
-    function applyLabFailure(reason) {
-      lastState = Object.freeze({ ok: false, reason });
-      drawLabCanvas();
-      if (avalancheEl) {
-        avalancheEl.textContent = "VERIFICATION HALTED";
+    function setHexFields(values) {
+      if (outB) {
+        outB.textContent = values.b;
       }
-      if (verdictBox) {
-        verdictBox.classList.add("is-error");
+      if (outCBlind) {
+        outCBlind.textContent = values.cBlind;
       }
-      if (verdictBadge) {
-        verdictBadge.textContent = "COMPUTATION FAILED";
+      if (outDleqE) {
+        outDleqE.textContent = values.dleqE;
       }
-      if (verdictCopy) {
-        verdictCopy.textContent = reason;
+      if (outY) {
+        outY.textContent = values.y;
+      }
+      if (outCUnblind) {
+        outCUnblind.textContent = values.cUnblind;
+      }
+      if (outCDirect) {
+        outCDirect.textContent = values.cDirect;
       }
     }
 
-    function applyLabResult(result, flipped) {
-      if (!result.ok) {
-        applyLabFailure(result.reason);
-        return;
+    function fillHexFields(placeholder) {
+      setHexFields({
+        b: placeholder,
+        cBlind: placeholder,
+        dleqE: placeholder,
+        y: placeholder,
+        cUnblind: placeholder,
+        cDirect: placeholder,
+      });
+    }
+
+    function renderVerdict(status, badgeText, copyText) {
+      if (verdictBox) {
+        verdictBox.classList.toggle("is-pending", status === LAB_STATES.PENDING);
+        verdictBox.classList.toggle(
+          "is-error",
+          status === LAB_STATES.ERROR || status === LAB_STATES.MISMATCH,
+        );
       }
-      lastState = result;
+      if (verdictBadge) {
+        verdictBadge.textContent = badgeText;
+      }
+      if (verdictCopy) {
+        verdictCopy.textContent = copyText;
+      }
+    }
+
+    function resetAuditLog() {
+      if (auditLog instanceof HTMLElement) {
+        auditLog.hidden = true;
+      }
+      if (auditRows instanceof HTMLElement) {
+        auditRows.textContent = "";
+      }
+      if (auditStatus instanceof HTMLElement) {
+        auditStatus.classList.remove("is-error");
+        auditStatus.textContent = AUDIT_PENDING_STATUS;
+      }
+    }
+
+    function renderLabState(nextState) {
+      assert(
+        nextState.status === LAB_STATES.PENDING
+          || nextState.status === LAB_STATES.VERIFIED
+          || nextState.status === LAB_STATES.MISMATCH
+          || nextState.status === LAB_STATES.ERROR,
+        "unexpected blindfold lab state",
+      );
+      labState = nextState;
       drawLabCanvas();
 
+      if (nextState.status === LAB_STATES.PENDING) {
+        if (avalancheEl) {
+          avalancheEl.textContent = "READY · 256-BIT CURVE";
+        }
+        if (rValEl) {
+          rValEl.textContent = `r = ${HEX_PENDING_TEXT}`;
+        }
+        fillHexFields(HEX_PENDING_TEXT);
+        renderVerdict(LAB_STATES.PENDING, VERDICT_PENDING_BADGE, VERDICT_PENDING_COPY);
+        return;
+      }
+
+      if (nextState.status === LAB_STATES.ERROR) {
+        if (avalancheEl) {
+          avalancheEl.textContent = "VERIFICATION HALTED";
+        }
+        if (rValEl) {
+          rValEl.textContent = `r = ${HEX_UNAVAILABLE_TEXT}`;
+        }
+        fillHexFields(HEX_UNAVAILABLE_TEXT);
+        renderVerdict(LAB_STATES.ERROR, "COMPUTATION FAILED", nextState.reason);
+        return;
+      }
+
+      const { result, flipped } = nextState;
+      const isVerified = nextState.status === LAB_STATES.VERIFIED;
       if (avalancheEl) {
         avalancheEl.textContent = flipped > 0
           ? `${flipped}/256 BITS FLIPPED (${((flipped / 256) * 100).toFixed(1)}%)`
@@ -2400,37 +2659,41 @@
       if (rValEl) {
         rValEl.textContent = `r = 0x${result.rScalar.toString(16).slice(0, 12)}…`;
       }
-      if (outY) {
-        outY.textContent = result.hexY;
-      }
-      if (outB) {
-        outB.textContent = result.hexB;
-      }
-      if (outCBlind) {
-        outCBlind.textContent = result.hexCBlind;
-      }
-      if (outDleqE) {
-        outDleqE.textContent = result.eHex;
-      }
-      if (outCUnblind) {
-        outCUnblind.textContent = result.hexC;
-      }
-      if (outCDirect) {
-        outCDirect.textContent = result.hexCDirect;
-      }
-      if (verdictBox) {
-        verdictBox.classList.toggle("is-error", !result.matches);
-      }
-      if (verdictBadge) {
-        verdictBadge.textContent = result.matches
-          ? "VERIFIED ON SECP256K1"
-          : "VERIFICATION MISMATCH";
-      }
-      if (verdictCopy) {
-        verdictCopy.textContent = result.matches
+      setHexFields({
+        b: result.hexB,
+        cBlind: result.hexCBlind,
+        dleqE: result.eHex,
+        y: result.hexY,
+        cUnblind: result.hexC,
+        cDirect: result.hexCDirect,
+      });
+      renderVerdict(
+        nextState.status,
+        isVerified ? "VERIFIED ON SECP256K1" : "VERIFICATION MISMATCH",
+        isVerified
           ? "C === k·Y bit-for-bit identical · DLEQ (e, s) verified offline"
-          : "Signature or DLEQ verification failed";
+          : "Signature or DLEQ verification failed",
+      );
+    }
+
+    function applyLabPending() {
+      renderLabState(Object.freeze({ status: LAB_STATES.PENDING, reason: "" }));
+    }
+
+    function applyLabFailure(reason) {
+      prevBHex = "";
+      trailB.length = 0;
+      resetAuditLog();
+      renderLabState(Object.freeze({ status: LAB_STATES.ERROR, reason }));
+    }
+
+    function applyLabResult(result, flipped) {
+      if (!result.ok) {
+        applyLabFailure(result.reason);
+        return;
       }
+      const status = result.matches ? LAB_STATES.VERIFIED : LAB_STATES.MISMATCH;
+      renderLabState(Object.freeze({ status, result, flipped }));
     }
 
     function parseLabSecret(rawValue) {
@@ -2469,11 +2732,55 @@
       return parsed.value;
     }
 
-    let sliderRafId = null;
+    let activeSecret = readLabSecret();
+    let recomputeRafId = null;
     let activeAuditGeneration = null;
     const auditIdleLabel = btnAudit instanceof HTMLButtonElement
       ? ((btnAudit.textContent || "").trim() || "Run 5× unlinkability audit")
       : "";
+
+    function sampleAuditSliderValues(count) {
+      const span = R_SLIDER_MAX - R_SLIDER_MIN + 1;
+      assert(count > 0 && count <= span, "audit sample count out of slider range");
+      const selected = [];
+      const seen = new Set();
+      const maxAttempts = count * 16;
+      for (let attempt = 0; attempt < maxAttempts && selected.length < count; attempt += 1) {
+        const candidate = Math.floor(Math.random() * span) + R_SLIDER_MIN;
+        if (!seen.has(candidate)) {
+          seen.add(candidate);
+          selected.push(candidate);
+        }
+      }
+      for (
+        let fallback = R_SLIDER_MIN;
+        fallback <= R_SLIDER_MAX && selected.length < count;
+        fallback += 1
+      ) {
+        if (!seen.has(fallback)) {
+          seen.add(fallback);
+          selected.push(fallback);
+        }
+      }
+      assert(selected.length === count, "failed to sample distinct audit slider values");
+      return selected;
+    }
+
+    function syncActiveSecret() {
+      const secret = readLabSecret();
+      if (secret !== activeSecret) {
+        activeSecret = secret;
+        prevBHex = "";
+        trailB.length = 0;
+        resetAuditLog();
+      }
+      return secret;
+    }
+
+    function labShowsSecret(secret) {
+      return (labState.status === LAB_STATES.VERIFIED || labState.status === LAB_STATES.MISMATCH)
+        && labState.result.secret === secret;
+    }
 
     function syncAuditButton() {
       if (!(btnAudit instanceof HTMLButtonElement)) {
@@ -2490,17 +2797,20 @@
       }
     }
 
-    function clearActiveAudit() {
+    function cancelActiveAudit() {
       if (activeAuditGeneration !== null) {
+        runGeneration += 1;
         activeAuditGeneration = null;
         syncAuditButton();
       }
     }
 
-    function cancelPendingSliderFrame() {
-      if (sliderRafId !== null) {
-        window.cancelAnimationFrame(sliderRafId);
-        sliderRafId = null;
+    function cancelPendingRecompute() {
+      if (recomputeRafId !== null) {
+        if (typeof window.cancelAnimationFrame === "function") {
+          window.cancelAnimationFrame(recomputeRafId);
+        }
+        recomputeRafId = null;
       }
     }
 
@@ -2513,11 +2823,11 @@
     }
 
     function runRecompute() {
-      cancelPendingSliderFrame();
-      clearActiveAudit();
+      cancelPendingRecompute();
+      cancelActiveAudit();
       runGeneration += 1;
       const gen = runGeneration;
-      const secret = readLabSecret();
+      const secret = syncActiveSecret();
       const sliderVal = String(rSlider.value || "317");
       computeTuple(secret, sliderVal).then((result) => {
         if (gen !== runGeneration) {
@@ -2541,25 +2851,30 @@
       });
     }
 
-    secretInput.addEventListener("input", () => {
-      prevBHex = "";
-      trailB.length = 0;
-      runRecompute();
-    });
-    function scheduleSliderRecompute() {
-      if (sliderRafId !== null) {
+    function scheduleRecompute() {
+      if (typeof window.requestAnimationFrame !== "function") {
+        runRecompute();
+        return;
+      }
+      if (recomputeRafId !== null) {
         return;
       }
       const frameId = window.requestAnimationFrame(() => {
-        sliderRafId = null;
+        recomputeRafId = null;
         runRecompute();
       });
       assert(Number.isInteger(frameId) && frameId > 0, "expected positive rAF handle");
-      sliderRafId = frameId;
+      recomputeRafId = frameId;
     }
 
+    secretInput.addEventListener("input", () => {
+      cancelActiveAudit();
+      scheduleRecompute();
+    });
+
     rSlider.addEventListener("input", () => {
-      scheduleSliderRecompute();
+      cancelActiveAudit();
+      scheduleRecompute();
     });
 
     if (btnRandSecret instanceof HTMLButtonElement) {
@@ -2568,8 +2883,6 @@
         const suffix = Math.floor(Math.random() * 900 + 100);
         secretInput.value = `${SAMPLE_SECRETS[secretIdx % SAMPLE_SECRETS.length]}-${suffix}`;
         secretIdx += 1;
-        prevBHex = "";
-        trailB.length = 0;
         runRecompute();
       });
     }
@@ -2597,11 +2910,14 @@
         if (activeAuditGeneration !== null) {
           return;
         }
-        cancelPendingSliderFrame();
+        cancelPendingRecompute();
         runGeneration += 1;
         const gen = runGeneration;
-        const secret = readLabSecret();
-        const baseSeed = Math.floor(Math.random() * 900000) + 10000;
+        const secret = syncActiveSecret();
+        if (!labShowsSecret(secret)) {
+          applyLabPending();
+        }
+        const sliderSamples = sampleAuditSliderValues(AUDIT_RUNS_COUNT);
 
         activeAuditGeneration = gen;
         syncAuditButton();
@@ -2620,7 +2936,7 @@
                   return;
                 }
               }
-              const seed = `${baseSeed}-${i}`;
+              const seed = String(sliderSamples[i]);
               const item = await computeTuple(secret, seed);
               if (gen !== runGeneration) {
                 return;
@@ -2684,6 +3000,12 @@
             for (let i = 0; i < nextTrail.length; i += 1) {
               trailB.push(nextTrail[i]);
             }
+            const lastSliderValue = sliderSamples[sliderSamples.length - 1];
+            assert(
+              lastSliderValue >= R_SLIDER_MIN && lastSliderValue <= R_SLIDER_MAX,
+              "audit slider value out of bounds",
+            );
+            rSlider.value = String(lastSliderValue);
             const last = results[results.length - 1];
             const flipped = prevBHex ? bitDiff(prevBHex, last.hexB) : 0;
             prevBHex = last.hexB;
@@ -2701,6 +3023,8 @@
         })();
       });
     }
+
+    applyLabPending();
 
     const labSection = document.getElementById("blindfold-lab");
     let booted = false;
@@ -2730,12 +3054,13 @@
     return { redraw: drawLabCanvas };
   }
 
-  function initVaultCutaway(reducedMotionQuery) {
+  function initVaultCutaway(reducedMotionQuery, compactLayoutQuery) {
     const canvas = document.getElementById("vault-canvas");
     const codeEl = document.getElementById("vault-layer-code");
     const badgeEl = document.getElementById("vault-layer-badge");
     const pills = document.querySelectorAll(".vault-pill");
     const strata = document.querySelectorAll(".stratum");
+    const strataList = document.getElementById("strata-list");
 
     if (!(canvas instanceof HTMLCanvasElement) || pills.length !== VAULT_COUNT) {
       return { redraw: () => {} };
@@ -2748,6 +3073,9 @@
     let active = 0;
     let displayIndex = 0;
     let animRaf = 0;
+    let scrollLocked = false;
+    let scrollLockTimer = 0;
+    let strataObserver = null;
 
     function drawIsoSlab(cx, cy, w, d, h, isActive, pal, meta, idx) {
       ctx.save();
@@ -2918,15 +3246,75 @@
       }
     }
 
+    function observeStrata() {
+      if (strataObserver === null) {
+        return;
+      }
+      strataObserver.disconnect();
+      for (let i = 0; i < strata.length; i += 1) {
+        strataObserver.observe(strata[i]);
+      }
+    }
+
+    function clearScrollLock() {
+      scrollLocked = false;
+      if (scrollLockTimer !== 0) {
+        window.clearTimeout(scrollLockTimer);
+        scrollLockTimer = 0;
+      }
+      window.removeEventListener("scrollend", releaseScrollLock);
+    }
+
+    function releaseScrollLock() {
+      clearScrollLock();
+      observeStrata();
+    }
+
+    function lockScrollDuringJump() {
+      clearScrollLock();
+      scrollLocked = true;
+      window.addEventListener("scrollend", releaseScrollLock, { once: true });
+      const lockMs = reducedMotionQuery.matches
+        ? VAULT_SCROLL_LOCK_REDUCED_MS
+        : VAULT_SCROLL_LOCK_MS;
+      scrollLockTimer = window.setTimeout(releaseScrollLock, lockMs);
+    }
+
+    window.addEventListener("wheel", () => {
+      if (scrollLocked) {
+        releaseScrollLock();
+      }
+    }, { passive: true });
+    window.addEventListener("touchstart", () => {
+      if (scrollLocked) {
+        releaseScrollLock();
+      }
+    }, { passive: true });
+    window.addEventListener("keydown", (event) => {
+      if (!scrollLocked || !MANUAL_SCROLL_KEYS.includes(event.key)) {
+        return;
+      }
+      if (
+        event.key === " "
+        && event.target instanceof Element
+        && event.target.closest("button, a, input, textarea, select")
+      ) {
+        return;
+      }
+      releaseScrollLock();
+    }, { passive: true });
+
     for (let i = 0; i < VAULT_COUNT; i += 1) {
       pills[i].addEventListener("click", () => {
         setActive(i);
-        if (strata[i]) {
-          strata[i].scrollIntoView({
-            behavior: reducedMotionQuery.matches ? "auto" : "smooth",
-            block: "center",
-          });
+        if (compactLayoutQuery.matches || !strata[i]) {
+          return;
         }
+        lockScrollDuringJump();
+        strata[i].scrollIntoView({
+          behavior: reducedMotionQuery.matches ? "auto" : "smooth",
+          block: "center",
+        });
       });
       if (strata[i]) {
         strata[i].addEventListener("click", () => {
@@ -2935,24 +3323,41 @@
       }
     }
 
+    if (strataList !== null) {
+      strataList.classList.add("is-switchable");
+    }
+
     if (typeof IntersectionObserver === "function") {
-      const obs = new IntersectionObserver(
+      strataObserver = new IntersectionObserver(
         (entries) => {
+          if (compactLayoutQuery.matches || scrollLocked) {
+            return;
+          }
+          let next = active;
           for (let i = 0; i < entries.length; i += 1) {
             if (entries[i].isIntersecting) {
               const rawStep = entries[i].target.getAttribute("data-vault-step");
               const step = Number(rawStep);
+              if (step === active) {
+                return;
+              }
               if (Number.isInteger(step) && step >= 0 && step < VAULT_COUNT) {
-                setActive(step);
+                next = step;
               }
             }
           }
+          setActive(next);
         },
         { rootMargin: "-35% 0px -45% 0px", threshold: 0 },
       );
-      for (let i = 0; i < strata.length; i += 1) {
-        obs.observe(strata[i]);
-      }
+      observeStrata();
+    }
+
+    if (typeof compactLayoutQuery.addEventListener === "function") {
+      compactLayoutQuery.addEventListener("change", () => {
+        releaseScrollLock();
+        draw();
+      });
     }
 
     draw();
@@ -3201,16 +3606,93 @@
     }
   }
 
+  function isInsideFixedContainer(element) {
+    let node = element;
+    while (node instanceof HTMLElement && node !== document.documentElement) {
+      if (window.getComputedStyle(node).position === "fixed") {
+        return true;
+      }
+      node = node.parentElement;
+    }
+    return false;
+  }
+
+  function initFocusVisibilityGuard() {
+    const header = document.getElementById("site-header");
+    let pointerDriven = false;
+    let windowRestoreTarget = null;
+
+    document.addEventListener("pointerdown", () => {
+      pointerDriven = true;
+    }, { capture: true, passive: true });
+    document.addEventListener("keydown", () => {
+      pointerDriven = false;
+    }, { capture: true, passive: true });
+    window.addEventListener("blur", () => {
+      windowRestoreTarget = document.activeElement;
+    });
+
+    document.addEventListener("focusin", (event) => {
+      const target = event.target;
+      const restoredByWindow = target === windowRestoreTarget;
+      windowRestoreTarget = null;
+      if (pointerDriven || restoredByWindow) {
+        return;
+      }
+      if (!(target instanceof HTMLElement)) {
+        return;
+      }
+      if (target.classList.contains("skip-link")) {
+        return;
+      }
+      if (header instanceof HTMLElement && header.contains(target)) {
+        return;
+      }
+      if (isInsideFixedContainer(target)) {
+        return;
+      }
+      const rect = target.getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) {
+        return;
+      }
+      const headerBottom = header instanceof HTMLElement
+        ? Math.max(0, header.getBoundingClientRect().bottom)
+        : 0;
+      const topBound = headerBottom + FOCUS_CLEARANCE_PX;
+      let nextTop = window.scrollY;
+      if (rect.top < topBound) {
+        nextTop = Math.max(0, window.scrollY + (rect.top - topBound));
+      } else if (rect.bottom > window.innerHeight) {
+        const maxScrollDown = rect.top - topBound;
+        const neededScrollDown = rect.bottom - window.innerHeight + FOCUS_CLEARANCE_PX;
+        const delta = Math.min(maxScrollDown, neededScrollDown);
+        if (delta > 0) {
+          nextTop = window.scrollY + delta;
+        }
+      }
+      if (nextTop !== window.scrollY) {
+        window.scrollTo({ top: nextTop, behavior: "instant" });
+      }
+    });
+  }
+
   function boot() {
     const root = document.documentElement;
     const reducedMotionQuery = typeof window.matchMedia === "function"
       ? window.matchMedia("(prefers-reduced-motion: reduce)")
       : Object.freeze({ matches: false });
+    const compactLayoutQuery = typeof window.matchMedia === "function"
+      ? window.matchMedia(COMPACT_LAYOUT_QUERY)
+      : Object.freeze({ matches: false });
 
     const heroMedallion = initHeroMedallion(reducedMotionQuery);
-    const choreography = initScrollChoreography(reducedMotionQuery, heroMedallion);
+    const choreography = initScrollChoreography(
+      reducedMotionQuery,
+      compactLayoutQuery,
+      heroMedallion,
+    );
     const lab = initBlindfoldLab();
-    const vault = initVaultCutaway(reducedMotionQuery);
+    const vault = initVaultCutaway(reducedMotionQuery, compactLayoutQuery);
 
     function redrawAllCanvases() {
       heroMedallion.redraw();
@@ -3225,6 +3707,18 @@
     initSectionObserver();
     initCopyButtons();
     initScrollableTables();
+    initFocusVisibilityGuard();
+
+    if (document.readyState !== "complete") {
+      window.addEventListener(
+        "load",
+        () => {
+          invalidatePaletteCache();
+          redrawAllCanvases();
+        },
+        { once: true },
+      );
+    }
 
     if (document.fonts && document.fonts.ready && typeof document.fonts.ready.then === "function") {
       document.fonts.ready.then(redrawAllCanvases).catch(() => {});

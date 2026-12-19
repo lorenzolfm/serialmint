@@ -260,6 +260,8 @@ async fn serve(
         if wallet.status == crate::readiness::CheckStatus::Warn {
             tracing::warn!(detail = %wallet.detail, "LND wallet balance probe failed");
         }
+        let meter = opentelemetry::global::meter(env!("CARGO_PKG_NAME"));
+        let lnd = serialmint::lightning_calls::Measured::new(lnd, &meter);
         let lnd = std::sync::Arc::new(lnd);
         let lnd_for_solvency = std::sync::Arc::clone(&lnd);
         let reserves: std::sync::Arc<dyn features::solvency::ReserveBalance> = lnd_for_solvency;
