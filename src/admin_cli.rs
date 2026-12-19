@@ -1801,21 +1801,10 @@ fn format_latest_run(cron: &crate::proto::admin::Cron) -> String {
             None => "last_run=unknown".to_owned(),
         };
     };
-    let (Some(_), Some(started), Some(deadline)) = (run.slot, run.started_at, run.deadline) else {
+    let (Some(label), Some(started), Some(deadline)) =
+        (cron_latest_run_label(run), run.started_at, run.deadline)
+    else {
         return "last_run=unknown".to_owned();
-    };
-    let outcome = crate::proto::admin::CronRunOutcome::try_from(run.outcome);
-    let label = match (outcome, run.finished_at, run.error.as_deref()) {
-        (Ok(crate::proto::admin::CronRunOutcome::Running), None, None) => "running",
-        (Ok(crate::proto::admin::CronRunOutcome::Success), Some(_), None) => "success",
-        (Ok(crate::proto::admin::CronRunOutcome::Failure), Some(_), Some(error))
-            if !error.is_empty() =>
-        {
-            "failure"
-        },
-        (Ok(crate::proto::admin::CronRunOutcome::Interrupted), Some(_), None) => "interrupted",
-        (Ok(crate::proto::admin::CronRunOutcome::Abandoned), Some(_), None) => "abandoned",
-        _ => return "last_run=unknown".to_owned(),
     };
     let mut parts = format!("last_run={label} started_at={}", format_timestamp(Some(&started)));
     if let Some(finished_at) = &run.finished_at {
@@ -7339,6 +7328,135 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         assert_eq!(v["logs"][0]["code"], "OK");
         assert_eq!(v["next_after"], 7);
         assert!(v["next_before"].is_null());
+    }
+
+    #[test]
+    fn write_crons_list_renders_populated_crons_and_outcomes_in_json_and_text() {
+        let ts = |seconds| prost_types::Timestamp { seconds, nanos: 0 };
+        let run = |outcome: crate::proto::admin::CronRunOutcome,
+                   finished_at: Option<prost_types::Timestamp>,
+                   error: Option<&str>| crate::proto::admin::CronRun {
+            slot: Some(ts(1_700_000_000)),
+            started_at: Some(ts(1_700_000_001)),
+            deadline: Some(ts(1_700_000_060)),
+            finished_at,
+            outcome: outcome.into(),
+            error: error.map(str::to_owned),
+        };
+        let populated = crate::proto::admin::ListCronsResponse {
+            enabled_by_default: true,
+            crons: vec![
+                crate::proto::admin::Cron {
+                    key: "cron_running".to_owned(),
+                    interval: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+                    timeout: Some(prost_types::Duration { seconds: 30, nanos: 0 }),
+                    switch: Some(crate::proto::admin::cron::Switch::NeverChanged(())),
+                    default_enabled: Some(true),
+                    latest_run: Some(run(crate::proto::admin::CronRunOutcome::Running, None, None)),
+                },
+                crate::proto::admin::Cron {
+                    key: "cron_success".to_owned(),
+                    interval: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+                    timeout: Some(prost_types::Duration { seconds: 30, nanos: 0 }),
+                    switch: Some(crate::proto::admin::cron::Switch::Changed(
+                        crate::proto::admin::CronChange {
+                            enabled: false,
+                            at: Some(ts(1_700_000_100)),
+                            by: "admin@example.com".to_owned(),
+                        },
+                    )),
+                    default_enabled: Some(true),
+                    latest_run: Some(run(
+                        crate::proto::admin::CronRunOutcome::Success,
+                        Some(ts(1_700_000_010)),
+                        None,
+                    )),
+                },
+                crate::proto::admin::Cron {
+                    key: "cron_failure".to_owned(),
+                    interval: None,
+                    timeout: None,
+                    switch: None,
+                    default_enabled: None,
+                    latest_run: Some(run(
+                        crate::proto::admin::CronRunOutcome::Failure,
+                        Some(ts(1_700_000_010)),
+                        Some("boom"),
+                    )),
+                },
+                crate::proto::admin::Cron {
+                    key: "cron_empty_failure".to_owned(),
+                    interval: None,
+                    timeout: None,
+                    switch: None,
+                    default_enabled: None,
+                    latest_run: Some(run(
+                        crate::proto::admin::CronRunOutcome::Failure,
+                        Some(ts(1_700_000_010)),
+                        Some(""),
+                    )),
+                },
+                crate::proto::admin::Cron {
+                    key: "cron_interrupted".to_owned(),
+                    interval: None,
+                    timeout: None,
+                    switch: None,
+                    default_enabled: None,
+                    latest_run: Some(run(
+                        crate::proto::admin::CronRunOutcome::Interrupted,
+                        Some(ts(1_700_000_010)),
+                        None,
+                    )),
+                },
+                crate::proto::admin::Cron {
+                    key: "cron_abandoned".to_owned(),
+                    interval: None,
+                    timeout: None,
+                    switch: None,
+                    default_enabled: None,
+                    latest_run: Some(run(
+                        crate::proto::admin::CronRunOutcome::Abandoned,
+                        Some(ts(1_700_000_010)),
+                        None,
+                    )),
+                },
+            ],
+        };
+
+        let mut json_out = Vec::new();
+        crate::admin_cli::write_crons_list(&mut json_out, &populated, true).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&json_out).unwrap();
+        assert_eq!(v["enabled_by_default"], true);
+        assert_eq!(v["crons"][0]["switch"], "default");
+        assert_eq!(v["crons"][0]["interval"], "60s");
+        assert_eq!(v["crons"][0]["latest_run"]["outcome"], "running");
+        assert_eq!(v["crons"][1]["switch"], "changed");
+        assert_eq!(v["crons"][1]["changed_by"], "admin@example.com");
+        assert_eq!(v["crons"][1]["latest_run"]["outcome"], "success");
+        assert_eq!(v["crons"][2]["switch"], "unknown");
+        assert_eq!(v["crons"][2]["latest_run"]["outcome"], "failure");
+        assert_eq!(v["crons"][2]["latest_run"]["error"], "boom");
+        assert!(v["crons"][3]["latest_run"].is_null());
+        assert_eq!(v["crons"][4]["latest_run"]["outcome"], "interrupted");
+        assert_eq!(v["crons"][5]["latest_run"]["outcome"], "abandoned");
+
+        let mut text_out = Vec::new();
+        crate::admin_cli::write_crons_list(&mut text_out, &populated, false).unwrap();
+        let text = String::from_utf8(text_out).unwrap();
+        assert!(
+            text.contains(
+                "cron_running interval=60s timeout=30s enabled (default) last_run=running"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("cron_failure interval=- timeout=- unknown last_run=failure"),
+            "{text}"
+        );
+        assert!(
+            text.contains("cron_empty_failure interval=- timeout=- unknown last_run=unknown"),
+            "{text}"
+        );
     }
 
     #[tokio::test]
