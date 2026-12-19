@@ -488,47 +488,44 @@ async fn delete_change_outputs_and_after_slot_release_blinded_messages() {
     let quote_one_id = quote_one.id();
     let quote_two_id = quote_two.id();
     let keyset_row_id = keyset.id();
-    let point_1 = cashu::hash_to_curve(b"delete-change-slot-1").unwrap();
-    let point_2 = cashu::hash_to_curve(b"delete-change-slot-2").unwrap();
-    let point_3 = cashu::hash_to_curve(b"delete-change-slot-3").unwrap();
-    let other_point = cashu::hash_to_curve(b"delete-change-other-quote").unwrap();
+    let output = |slot, label: &[u8]| database::queries::melt_quotes::NewChangeOutput {
+        slot,
+        blinded_message: cashu::hash_to_curve(label).unwrap(),
+        keyset_row_id,
+    };
+    let first = output(1, b"delete-change-slot-1");
+    let second = output(2, b"delete-change-slot-2");
+    let third = output(3, b"delete-change-slot-3");
+    let outputs = [third, first, second];
+    let other_outputs: Vec<_> = (1..=database::queries::melt_quotes::CHANGE_OUTPUTS_MAX)
+        .map(|slot| output(slot, &slot.to_be_bytes()))
+        .collect();
 
-    pool.write(async move |connection| {
-        database::queries::melt_quotes::insert_change_outputs(
-            connection,
-            quote_one_id,
-            &[
-                database::queries::melt_quotes::NewChangeOutput {
-                    slot: 3,
-                    blinded_message: point_3,
-                    keyset_row_id,
-                },
-                database::queries::melt_quotes::NewChangeOutput {
-                    slot: 1,
-                    blinded_message: point_1,
-                    keyset_row_id,
-                },
-                database::queries::melt_quotes::NewChangeOutput {
-                    slot: 2,
-                    blinded_message: point_2,
-                    keyset_row_id,
-                },
-            ],
-        )
-        .await?;
+    pool.write(async |connection| {
+        database::queries::melt_quotes::insert_change_outputs(connection, quote_one_id, &outputs)
+            .await?;
         database::queries::melt_quotes::insert_change_outputs(
             connection,
             quote_two_id,
-            &[database::queries::melt_quotes::NewChangeOutput {
-                slot: 1,
-                blinded_message: other_point,
-                keyset_row_id,
-            }],
+            &other_outputs,
         )
         .await
     })
     .await
     .unwrap();
+
+    let kept_all = pool
+        .write(async move |connection| {
+            database::queries::melt_quotes::delete_change_outputs_after_slot(
+                connection,
+                quote_two_id,
+                database::queries::melt_quotes::CHANGE_OUTPUTS_MAX,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(kept_all, 0);
 
     let trimmed = pool
         .write(async move |connection| {
@@ -568,21 +565,13 @@ async fn delete_change_outputs_and_after_slot_release_blinded_messages() {
         .unwrap();
     assert_eq!(remaining_after_trim.len(), 2);
     assert_eq!(remaining_after_trim[0].slot(), 1);
-    assert_eq!(remaining_after_trim[0].blinded_message(), point_1);
+    assert_eq!(remaining_after_trim[0].blinded_message(), first.blinded_message);
     assert_eq!(remaining_after_trim[1].slot(), 2);
-    assert_eq!(remaining_after_trim[1].blinded_message(), point_2);
+    assert_eq!(remaining_after_trim[1].blinded_message(), second.blinded_message);
 
     pool.write(async move |connection| {
-        database::queries::melt_quotes::insert_change_outputs(
-            connection,
-            quote_one_id,
-            &[database::queries::melt_quotes::NewChangeOutput {
-                slot: 3,
-                blinded_message: point_3,
-                keyset_row_id,
-            }],
-        )
-        .await
+        database::queries::melt_quotes::insert_change_outputs(connection, quote_one_id, &[third])
+            .await
     })
     .await
     .unwrap();
@@ -613,28 +602,8 @@ async fn delete_change_outputs_and_after_slot_release_blinded_messages() {
     assert_eq!(remaining_after_zero_keep, Vec::new());
 
     pool.write(async move |connection| {
-        database::queries::melt_quotes::insert_change_outputs(
-            connection,
-            quote_one_id,
-            &[
-                database::queries::melt_quotes::NewChangeOutput {
-                    slot: 1,
-                    blinded_message: point_1,
-                    keyset_row_id,
-                },
-                database::queries::melt_quotes::NewChangeOutput {
-                    slot: 2,
-                    blinded_message: point_2,
-                    keyset_row_id,
-                },
-                database::queries::melt_quotes::NewChangeOutput {
-                    slot: 3,
-                    blinded_message: point_3,
-                    keyset_row_id,
-                },
-            ],
-        )
-        .await
+        database::queries::melt_quotes::insert_change_outputs(connection, quote_one_id, &outputs)
+            .await
     })
     .await
     .unwrap();
@@ -656,28 +625,8 @@ async fn delete_change_outputs_and_after_slot_release_blinded_messages() {
     assert_eq!(deleted_empty, 0);
 
     pool.write(async move |connection| {
-        database::queries::melt_quotes::insert_change_outputs(
-            connection,
-            quote_one_id,
-            &[
-                database::queries::melt_quotes::NewChangeOutput {
-                    slot: 1,
-                    blinded_message: point_1,
-                    keyset_row_id,
-                },
-                database::queries::melt_quotes::NewChangeOutput {
-                    slot: 2,
-                    blinded_message: point_2,
-                    keyset_row_id,
-                },
-                database::queries::melt_quotes::NewChangeOutput {
-                    slot: 3,
-                    blinded_message: point_3,
-                    keyset_row_id,
-                },
-            ],
-        )
-        .await
+        database::queries::melt_quotes::insert_change_outputs(connection, quote_one_id, &outputs)
+            .await
     })
     .await
     .unwrap();
@@ -692,6 +641,9 @@ async fn delete_change_outputs_and_after_slot_release_blinded_messages() {
         })
         .await
         .unwrap();
-    assert_eq!(other_quote_outputs.len(), 1);
-    assert_eq!(other_quote_outputs[0].blinded_message(), other_point);
+    assert_eq!(other_quote_outputs.len(), other_outputs.len());
+    for (actual, expected) in other_quote_outputs.iter().zip(other_outputs) {
+        assert_eq!(actual.slot(), expected.slot);
+        assert_eq!(actual.blinded_message(), expected.blinded_message);
+    }
 }

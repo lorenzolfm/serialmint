@@ -309,10 +309,12 @@ pub async fn find_by_melt_quotes_ordered(
 
 pub(super) async fn reserve_blinded_messages(
     connection: &mut crate::WriteConnection<'_>,
-    blinded_messages: impl IntoIterator<Item = cashu::Point>,
+    blinded_messages: impl ExactSizeIterator<Item = cashu::Point>,
 ) -> Result<(), crate::Error> {
-    let mut reserved: Vec<cashu::Point> = blinded_messages.into_iter().collect();
-    let expected = reserved.len();
+    let expected = blinded_messages.len();
+    assert!(expected >= 1);
+    assert!(expected <= BATCH_MAX_USIZE);
+    let mut reserved: Vec<cashu::Point> = blinded_messages.collect();
     reserved.sort_unstable_by_key(cashu::Point::to_compressed_bytes);
     let reserved_rows: Vec<_> = reserved
         .into_iter()

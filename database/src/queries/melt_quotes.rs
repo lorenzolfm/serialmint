@@ -819,16 +819,26 @@ pub async fn insert_change_outputs(
         .await
 }
 
-async fn delete_matching_change_outputs<T>(
+pub async fn delete_change_outputs(
     connection: &mut crate::WriteConnection<'_>,
-    target: T,
-) -> Result<usize, crate::Error>
-where
-    T: diesel::query_builder::IntoUpdateTarget<Table = crate::schema::melt_change_outputs::table>,
-    T::WhereClause: diesel::query_builder::QueryFragment<diesel::pg::Pg>
-        + diesel::query_builder::QueryId
-        + Send,
-{
+    melt_quote_id: crate::types::MeltQuoteId,
+) -> Result<usize, crate::Error> {
+    delete_change_outputs_after_slot(connection, melt_quote_id, 0).await
+}
+
+pub async fn delete_change_outputs_after_slot(
+    connection: &mut crate::WriteConnection<'_>,
+    melt_quote_id: crate::types::MeltQuoteId,
+    keep_slots: u16,
+) -> Result<usize, crate::Error> {
+    assert!(keep_slots <= CHANGE_OUTPUTS_MAX, "keep_slots {keep_slots} exceeds CHANGE_OUTPUTS_MAX");
+    let first_unused = crate::types::PositiveSmallint::try_from(
+        i16::try_from(keep_slots + 1).unwrap_or_else(|_| unreachable!("keep_slots <= 100")),
+    )
+    .unwrap_or_else(|_| unreachable!("the first unused slot is positive"));
+    let target = crate::schema::melt_change_outputs::table
+        .filter(crate::schema::melt_change_outputs::melt_quote_id.eq(melt_quote_id))
+        .filter(crate::schema::melt_change_outputs::slot.ge(first_unused));
     let removed: Vec<DeletedChangeBlindedMessage> = diesel::delete(target)
         .returning(DeletedChangeBlindedMessage::as_select())
         .get_at_most(connection, CHANGE_OUTPUTS_MAX)
@@ -842,32 +852,4 @@ where
         diesel::delete(reserved).execute_exact(connection, removed_count).await?;
     }
     Ok(removed_count)
-}
-
-pub async fn delete_change_outputs(
-    connection: &mut crate::WriteConnection<'_>,
-    melt_quote_id: crate::types::MeltQuoteId,
-) -> Result<usize, crate::Error> {
-    let target = crate::schema::melt_change_outputs::table
-        .filter(crate::schema::melt_change_outputs::melt_quote_id.eq(melt_quote_id));
-    delete_matching_change_outputs(connection, target).await
-}
-
-pub async fn delete_change_outputs_after_slot(
-    connection: &mut crate::WriteConnection<'_>,
-    melt_quote_id: crate::types::MeltQuoteId,
-    keep_slots: u16,
-) -> Result<usize, crate::Error> {
-    assert!(keep_slots <= CHANGE_OUTPUTS_MAX, "keep_slots {keep_slots} exceeds CHANGE_OUTPUTS_MAX");
-    if keep_slots == 0 {
-        return delete_change_outputs(connection, melt_quote_id).await;
-    }
-    let keep = crate::types::PositiveSmallint::try_from(
-        i16::try_from(keep_slots).unwrap_or_else(|_| unreachable!("keep_slots <= 100")),
-    )
-    .unwrap_or_else(|_| unreachable!("keep_slots >= 1"));
-    let target = crate::schema::melt_change_outputs::table
-        .filter(crate::schema::melt_change_outputs::melt_quote_id.eq(melt_quote_id))
-        .filter(crate::schema::melt_change_outputs::slot.gt(keep));
-    delete_matching_change_outputs(connection, target).await
 }
