@@ -627,19 +627,28 @@ pub async fn clear_pending(
 pub async fn list_pending_older_than(
     connection: &mut crate::ReadConnection<'_>,
     before: time::OffsetDateTime,
+    after: Option<PendingMeltCursor>,
     limit: std::num::NonZeroU16,
-) -> Result<Vec<MeltQuote>, crate::Error> {
+) -> Result<crate::Page<MeltQuote>, crate::Error> {
     assert!(limit.get() <= BATCH_MAX.get(), "limit exceeds BATCH_MAX");
-    let rows: Vec<Row> = crate::schema::melt_quotes::table
+    let mut query = crate::schema::melt_quotes::table
         .filter(crate::schema::melt_quotes::pending_at.is_not_null())
         .filter(crate::schema::melt_quotes::paid_at.is_null())
         .filter(crate::schema::melt_quotes::pending_at.le(before))
         .order((crate::schema::melt_quotes::pending_at.asc(), crate::schema::melt_quotes::id.asc()))
-        .limit(i64::from(limit.get()))
         .select(Row::as_select())
-        .load_at_most(connection, limit.get())
-        .await?;
-    Ok(rows.into_iter().map(Row::into_melt_quote).collect())
+        .into_boxed();
+    if let Some(cursor) = after {
+        query = query.filter(
+            crate::schema::melt_quotes::pending_at.gt(cursor.pending_at).or(
+                crate::schema::melt_quotes::pending_at
+                    .eq(cursor.pending_at)
+                    .and(crate::schema::melt_quotes::id.gt(*cursor.id)),
+            ),
+        );
+    }
+    let page: crate::Page<Row> = query.load_page(connection, limit).await?;
+    Ok(page.map(Row::into_melt_quote))
 }
 
 pub async fn list_pending_page(
