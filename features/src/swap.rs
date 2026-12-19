@@ -765,6 +765,34 @@ pub(crate) fn sign_outputs_for_keyset<T: Sync>(
     collect_signed_chunks(outputs.len(), chunk_results)
 }
 
+pub(crate) fn sort_and_verify_blind_signatures(
+    signatures: &mut SwapBatch<database::queries::blind_signatures::NewBlindSignature>,
+    expected_len: usize,
+) {
+    signatures.sort_unstable_by_key(|signature| signature.blinded_message().to_compressed_bytes());
+    assert_eq!(signatures.len(), expected_len);
+    assert!(signatures.windows(2).all(|pair| {
+        pair[0].blinded_message().to_compressed_bytes()
+            < pair[1].blinded_message().to_compressed_bytes()
+    }));
+}
+
+pub(crate) fn sort_and_verify_signed_outputs(
+    signed: SignedOutputs,
+    expected_len: usize,
+    expected_sum: u64,
+) -> SignedOutputs {
+    let SignedOutputs { mut new_signatures, issued } = signed;
+    sort_and_verify_blind_signatures(&mut new_signatures, expected_len);
+    assert_eq!(issued.len(), expected_len);
+    let signatures_sum: u64 = new_signatures
+        .iter()
+        .try_fold(0_u64, |total, signature| total.checked_add(signature.amount().get()))
+        .unwrap_or_else(|| unreachable!("ARRAY_LENGTH_MAX * DENOMINATION_MAX fits in u64"));
+    assert_eq!(signatures_sum, expected_sum);
+    SignedOutputs { new_signatures, issued }
+}
+
 fn verify_spending_conditions_for_swap(
     staged: &StagedSwap,
     now_unix: i64,
@@ -813,7 +841,7 @@ fn verify_and_sign(
     };
 
     let sign_workers = available_batch_workers(staged.outputs.len());
-    let SignedOutputs { mut new_signatures, issued } = sign_outputs_for_keyset(
+    let signed = sign_outputs_for_keyset(
         &staged.outputs,
         &output_keyset,
         &output_derived,
@@ -832,21 +860,9 @@ fn verify_and_sign(
         staged.input_sum,
         StagedInput::as_input_to_verify,
     );
-    new_signatures
-        .sort_unstable_by_key(|signature| signature.blinded_message().to_compressed_bytes());
-
-    assert_eq!(new_signatures.len(), staged.outputs.len());
-    assert_eq!(issued.len(), staged.outputs.len());
-    assert!(new_signatures.windows(2).all(|pair| {
-        pair[0].blinded_message().to_compressed_bytes()
-            < pair[1].blinded_message().to_compressed_bytes()
-    }));
-    let signatures_sum: u64 = new_signatures
-        .iter()
-        .try_fold(0_u64, |total, signature| total.checked_add(signature.amount().get()))
-        .unwrap_or_else(|| unreachable!("ARRAY_LENGTH_MAX * DENOMINATION_MAX fits in u64"));
-    assert_eq!(signatures_sum, staged.output_sum);
-    assert_eq!(staged.input_sum.checked_sub(resolved.fee), Some(signatures_sum));
+    let SignedOutputs { new_signatures, issued } =
+        sort_and_verify_signed_outputs(signed, staged.outputs.len(), staged.output_sum);
+    assert_eq!(staged.input_sum.checked_sub(resolved.fee), Some(staged.output_sum));
 
     Ok(VerifyAndSignOutcome::Signed(SignedSwap {
         commit: SwapCommit {
@@ -1088,40 +1104,110 @@ async fn try_swap_replay_on_connection(
     ))
 }
 
+pub(crate) struct DigestOutput {
+    pub(crate) keyset_id: cashu::KeysetId,
+    pub(crate) amount: u64,
+    pub(crate) blinded_message: cashu::Point,
+}
+
+pub(crate) struct Nut19DigestHasher {
+    hasher: sha2::Sha256,
+}
+
+impl Nut19DigestHasher {
+    pub(crate) fn new(domain: &[u8]) -> Self {
+        let mut hasher = sha2::Sha256::new();
+        hasher.update(domain);
+        Self { hasher }
+    }
+
+    pub(crate) fn update_quote_digest(
+        &mut self,
+        quote_digest: database::queries::mint_quotes::QuoteDigest,
+    ) {
+        self.hasher.update(quote_digest.to_hex().as_bytes());
+    }
+
+    fn update_length(&mut self, length: usize) {
+        let length = u32::try_from(length)
+            .unwrap_or_else(|_| unreachable!("NUT-19 framed length fits in u32"));
+        self.hasher.update(length.to_be_bytes());
+    }
+
+    fn update_keyset_id(&mut self, keyset_id: cashu::KeysetId) {
+        let keyset_bytes = keyset_id.as_bytes();
+        self.update_length(keyset_bytes.len());
+        self.hasher.update(keyset_bytes);
+    }
+
+    fn update_amount(&mut self, amount: u64) {
+        self.hasher.update(amount.to_be_bytes());
+    }
+
+    fn update_point(&mut self, point: cashu::Point) {
+        self.hasher.update(point.to_compressed_bytes());
+    }
+
+    pub(crate) fn update_inputs<'a, T: 'a>(
+        &mut self,
+        inputs: &'a [T],
+        extract: impl Fn(&'a T) -> InputToVerify<'a>,
+    ) {
+        self.update_length(inputs.len());
+        for item in inputs {
+            let input = extract(item);
+            self.update_keyset_id(input.keyset_id);
+            self.update_amount(input.amount.get());
+            self.update_point(input.secret.hashed_secret());
+            self.update_point(input.signature);
+        }
+    }
+
+    pub(crate) fn update_keyset_amount_outputs<T>(
+        &mut self,
+        outputs: &[T],
+        extract: impl Fn(&T) -> DigestOutput,
+    ) {
+        self.update_length(outputs.len());
+        for item in outputs {
+            let output = extract(item);
+            self.update_keyset_id(output.keyset_id);
+            self.update_amount(output.amount);
+            self.update_point(output.blinded_message);
+        }
+    }
+
+    pub(crate) fn update_amount_keyset_outputs<T>(
+        &mut self,
+        outputs: &[T],
+        extract: impl Fn(&T) -> DigestOutput,
+    ) {
+        self.update_length(outputs.len());
+        for item in outputs {
+            let output = extract(item);
+            self.update_amount(output.amount);
+            self.update_keyset_id(output.keyset_id);
+            self.update_point(output.blinded_message);
+        }
+    }
+
+    pub(crate) fn finish(self) -> database::queries::RequestDigest {
+        database::queries::RequestDigest::new(self.hasher.finalize().into())
+    }
+}
+
 fn swap_request_digest(
     inputs: &SwapBatch<StagedInput>,
     outputs: &SwapBatch<StagedOutput>,
 ) -> database::queries::RequestDigest {
-    let mut hasher = sha2::Sha256::new();
-    hasher.update(b"cashu-mint:nut19:swap:v1");
-    let input_count =
-        u32::try_from(inputs.len()).unwrap_or_else(|_| unreachable!("inputs length fits in u32"));
-    hasher.update(input_count.to_be_bytes());
-    for input in inputs.iter() {
-        let keyset_id = input.keyset_id.get();
-        let keyset_bytes = keyset_id.as_bytes();
-        let keyset_length = u32::try_from(keyset_bytes.len())
-            .unwrap_or_else(|_| unreachable!("keyset id length fits in u32"));
-        hasher.update(keyset_length.to_be_bytes());
-        hasher.update(keyset_bytes);
-        hasher.update(input.amount.get().to_be_bytes());
-        hasher.update(input.secret.hashed_secret().to_compressed_bytes());
-        hasher.update(input.signature.to_compressed_bytes());
-    }
-    let output_count =
-        u32::try_from(outputs.len()).unwrap_or_else(|_| unreachable!("outputs length fits in u32"));
-    hasher.update(output_count.to_be_bytes());
-    for output in outputs.iter() {
-        let keyset_id = output.keyset_id.get();
-        let keyset_bytes = keyset_id.as_bytes();
-        let keyset_length = u32::try_from(keyset_bytes.len())
-            .unwrap_or_else(|_| unreachable!("keyset id length fits in u32"));
-        hasher.update(keyset_length.to_be_bytes());
-        hasher.update(keyset_bytes);
-        hasher.update(output.amount.get().to_be_bytes());
-        hasher.update(output.blinded_message.to_compressed_bytes());
-    }
-    database::queries::RequestDigest::new(hasher.finalize().into())
+    let mut hasher = Nut19DigestHasher::new(b"cashu-mint:nut19:swap:v1");
+    hasher.update_inputs(inputs, StagedInput::as_input_to_verify);
+    hasher.update_keyset_amount_outputs(outputs, |output| DigestOutput {
+        keyset_id: output.keyset_id.get(),
+        amount: output.amount.get(),
+        blinded_message: output.blinded_message,
+    });
+    hasher.finish()
 }
 
 fn match_swap_replay(
@@ -3501,5 +3587,209 @@ mod tests {
             probe.count(),
             (cashu::SPENDING_CONDITION_KEYS_MAX - 8 + 1) * cashu::SPENDING_CONDITION_SIGNATURES_MAX
         );
+    }
+
+    #[test]
+    fn swap_request_digest_matches_golden_vector() {
+        use sha2::Digest as _;
+        use std::fmt::Write as _;
+
+        let keyset_a = database::queries::keysets::KeysetIdV2::try_from(
+            cashu::KeysetId::from_hex(
+                "01000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let keyset_b = database::queries::keysets::KeysetIdV2::try_from(
+            cashu::KeysetId::from_hex(
+                "01202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let point_1 = cashu::Point::from_hex(
+            "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+        )
+        .unwrap();
+        let point_2 = cashu::Point::from_hex(
+            "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+        )
+        .unwrap();
+        let point_3 = cashu::Point::from_hex(
+            "02f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9",
+        )
+        .unwrap();
+        let point_4 = cashu::Point::from_hex(
+            "02e493dbf1c10d80f3581e4904930b1404cc6c13900ee0758474fa94abe8c4cd13",
+        )
+        .unwrap();
+        let secret_1 = database::queries::proofs::HashedProofSecret::new(
+            database::queries::proofs::ProofSecret::try_from("nut19-golden-secret-1".to_owned())
+                .unwrap(),
+        )
+        .unwrap();
+        let secret_2 = database::queries::proofs::HashedProofSecret::new(
+            database::queries::proofs::ProofSecret::try_from("nut19-golden-secret-2".to_owned())
+                .unwrap(),
+        )
+        .unwrap();
+
+        let inputs = crate::swap::SwapBatch::try_from_vec(vec![
+            crate::swap::StagedInput {
+                amount: database::queries::Denomination::new(8).unwrap(),
+                keyset_id: keyset_a,
+                secret: secret_1.clone(),
+                signature: point_1,
+                witness: None,
+            },
+            crate::swap::StagedInput {
+                amount: database::queries::Denomination::new(4).unwrap(),
+                keyset_id: keyset_b,
+                secret: secret_2.clone(),
+                signature: point_2,
+                witness: None,
+            },
+        ])
+        .unwrap();
+        let outputs = crate::swap::SwapBatch::try_from_vec(vec![
+            crate::swap::StagedOutput {
+                amount: database::queries::Denomination::new(8).unwrap(),
+                keyset_id: keyset_a,
+                blinded_message: point_3,
+            },
+            crate::swap::StagedOutput {
+                amount: database::queries::Denomination::new(4).unwrap(),
+                keyset_id: keyset_b,
+                blinded_message: point_4,
+            },
+        ])
+        .unwrap();
+
+        let mut reference = sha2::Sha256::new();
+        reference.update(b"cashu-mint:nut19:swap:v1");
+        reference.update(2_u32.to_be_bytes());
+        reference.update(33_u32.to_be_bytes());
+        reference.update(keyset_a.get().as_bytes());
+        reference.update(8_u64.to_be_bytes());
+        reference.update(secret_1.hashed_secret().to_compressed_bytes());
+        reference.update(point_1.to_compressed_bytes());
+        reference.update(33_u32.to_be_bytes());
+        reference.update(keyset_b.get().as_bytes());
+        reference.update(4_u64.to_be_bytes());
+        reference.update(secret_2.hashed_secret().to_compressed_bytes());
+        reference.update(point_2.to_compressed_bytes());
+        reference.update(2_u32.to_be_bytes());
+        reference.update(33_u32.to_be_bytes());
+        reference.update(keyset_a.get().as_bytes());
+        reference.update(8_u64.to_be_bytes());
+        reference.update(point_3.to_compressed_bytes());
+        reference.update(33_u32.to_be_bytes());
+        reference.update(keyset_b.get().as_bytes());
+        reference.update(4_u64.to_be_bytes());
+        reference.update(point_4.to_compressed_bytes());
+        let expected = database::queries::RequestDigest::new(reference.finalize().into());
+
+        let actual = crate::swap::swap_request_digest(&inputs, &outputs);
+        assert_eq!(actual, expected);
+        let mut actual_hex = String::with_capacity(64);
+        for byte in actual.as_bytes() {
+            write!(&mut actual_hex, "{byte:02x}").unwrap();
+        }
+        assert_eq!(actual_hex, "42d2481c0ff5df08d1cd77ddb22d5e6227239fb84ee6e18c678b5f817cb484a3");
+    }
+
+    #[tokio::test]
+    async fn sort_and_verify_helpers_sort_and_enforce_invariants() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let keys = mint_keys();
+        let crate::keysets::BootOutcome::CreatedInitial(initial) =
+            crate::keysets::boot(&setup.database, &keys).await.unwrap()
+        else {
+            panic!("expected CreatedInitial");
+        };
+        let derived = keys.active_keyset_for(&initial).unwrap();
+        let high_point = cashu::Point::from_hex(
+            "02f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9",
+        )
+        .unwrap();
+        let low_point = cashu::Point::from_hex(
+            "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+        )
+        .unwrap();
+        assert!(low_point.to_compressed_bytes() < high_point.to_compressed_bytes());
+
+        let signed_high =
+            cashu::sign_with_dleq_with_keypair(derived.keypair(denom(8)), &high_point).unwrap();
+        let signed_low =
+            cashu::sign_with_dleq_with_keypair(derived.keypair(denom(4)), &low_point).unwrap();
+        let sig_high = database::queries::blind_signatures::NewBlindSignature::new(
+            &initial,
+            high_point,
+            denom(8),
+            signed_high,
+        );
+        let sig_low = database::queries::blind_signatures::NewBlindSignature::new(
+            &initial,
+            low_point,
+            denom(4),
+            signed_low,
+        );
+        let issued_high = crate::swap::IssuedSignature {
+            amount: denom(8),
+            keyset_id: initial.keyset_id(),
+            blinded_signature: signed_high.blinded_signature,
+            dleq: signed_high.dleq,
+        };
+        let issued_low = crate::swap::IssuedSignature {
+            amount: denom(4),
+            keyset_id: initial.keyset_id(),
+            blinded_signature: signed_low.blinded_signature,
+            dleq: signed_low.dleq,
+        };
+
+        let mut unsorted = swap_batch(vec![sig_high, sig_low]);
+        crate::swap::sort_and_verify_blind_signatures(&mut unsorted, 2);
+        assert_eq!(unsorted[0].blinded_message(), low_point);
+        assert_eq!(unsorted[1].blinded_message(), high_point);
+
+        let wrong_len = std::panic::catch_unwind(|| {
+            let mut items = swap_batch(vec![sig_low]);
+            crate::swap::sort_and_verify_blind_signatures(&mut items, 2);
+        });
+        assert!(wrong_len.is_err());
+
+        let duplicate = std::panic::catch_unwind(|| {
+            let mut items = swap_batch(vec![sig_low, sig_low]);
+            crate::swap::sort_and_verify_blind_signatures(&mut items, 2);
+        });
+        assert!(duplicate.is_err());
+
+        let signed_outputs = crate::swap::SignedOutputs {
+            new_signatures: swap_batch(vec![sig_high, sig_low]),
+            issued: vec![issued_high, issued_low],
+        };
+        let verified = crate::swap::sort_and_verify_signed_outputs(signed_outputs, 2, 12);
+        assert_eq!(verified.new_signatures[0].blinded_message(), low_point);
+        assert_eq!(verified.new_signatures[1].blinded_message(), high_point);
+        assert_eq!(verified.issued, vec![issued_high, issued_low]);
+
+        let wrong_issued_len = std::panic::catch_unwind(|| {
+            let mismatched = crate::swap::SignedOutputs {
+                new_signatures: swap_batch(vec![sig_high, sig_low]),
+                issued: vec![issued_high],
+            };
+            drop(crate::swap::sort_and_verify_signed_outputs(mismatched, 2, 12));
+        });
+        assert!(wrong_issued_len.is_err());
+
+        let wrong_sum = std::panic::catch_unwind(|| {
+            let mismatched = crate::swap::SignedOutputs {
+                new_signatures: swap_batch(vec![sig_high, sig_low]),
+                issued: vec![issued_high, issued_low],
+            };
+            drop(crate::swap::sort_and_verify_signed_outputs(mismatched, 2, 16));
+        });
+        assert!(wrong_sum.is_err());
     }
 }
