@@ -677,7 +677,6 @@ impl MintKeys {
             metadata.entries.len()
         );
         let mut inserted_unseen = false;
-        let mut demoted_any = false;
         for &keyset in keysets {
             let incoming = CachedKeyset::from_keyset(keyset);
             let incoming_id = incoming.keyset_id();
@@ -693,12 +692,7 @@ impl MintKeys {
                 if other.unit() == incoming_unit {
                     let other_index = other.derivation_index().get();
                     match other_index.cmp(&incoming_index) {
-                        std::cmp::Ordering::Less => {
-                            if matches!(*other, CachedKeyset::Active(_)) {
-                                demoted_any = true;
-                            }
-                            *other = other.into_inactive();
-                        },
+                        std::cmp::Ordering::Less => *other = other.into_inactive(),
                         std::cmp::Ordering::Greater => has_newer_for_unit = true,
                         std::cmp::Ordering::Equal => {
                             unreachable!(
@@ -710,14 +704,7 @@ impl MintKeys {
                 }
             }
 
-            let effective = if has_newer_for_unit {
-                if matches!(incoming, CachedKeyset::Active(_)) {
-                    demoted_any = true;
-                }
-                incoming.into_inactive()
-            } else {
-                incoming
-            };
+            let effective = if has_newer_for_unit { incoming.into_inactive() } else { incoming };
             let count = metadata.entries.len();
             match metadata.entries.entry(incoming_id) {
                 std::collections::hash_map::Entry::Occupied(mut occupied) => {
@@ -745,7 +732,7 @@ impl MintKeys {
         });
         if all_units_active {
             let is_partial = matches!(refresh, None | Some(MetadataRefresh::Active(_)));
-            if has_demoted || (is_partial && (inserted_unseen || demoted_any)) {
+            if has_demoted || (is_partial && inserted_unseen) {
                 metadata.list_refreshed_at = None;
             }
             if let Some(refresh) = refresh {
@@ -767,9 +754,7 @@ impl MintKeys {
                     let refresh_list = match refresh {
                         MetadataRefresh::Active(_) => false,
                         MetadataRefresh::FullList(_) => !has_demoted,
-                        MetadataRefresh::PreserveList(_) => {
-                            !has_demoted && metadata.list_refreshed_at.is_some()
-                        },
+                        MetadataRefresh::PreserveList(_) => metadata.list_refreshed_at.is_some(),
                     };
                     if refresh_list {
                         metadata.list_refreshed_at = Some(match metadata.list_refreshed_at {
@@ -3188,6 +3173,31 @@ mod tests {
         monotonic_cache.cache_metadata_and_refresh_list(&all_three, older_read);
         tokio::time::advance(std::time::Duration::from_secs(3)).await;
         assert!(monotonic_cache.list_metadata_is_fresh());
+
+        let partial_unseen_cache = mint_keys();
+        let active_third_read = partial_unseen_cache.begin_active_read();
+        partial_unseen_cache.cache_metadata_and_refresh_list(
+            &[database::queries::keysets::Keyset::Active(third)],
+            active_third_read,
+        );
+        assert!(partial_unseen_cache.list_metadata_is_fresh());
+        partial_unseen_cache.cache_metadata(&[all_three[0]]);
+        assert!(!partial_unseen_cache.list_metadata_is_fresh());
+
+        let preserve_cache = mint_keys();
+        let preserve_initial_read = preserve_cache.begin_active_read();
+        preserve_cache.cache_metadata_and_refresh_list(
+            &[database::queries::keysets::Keyset::Active(initial)],
+            preserve_initial_read,
+        );
+        tokio::time::advance(std::time::Duration::from_secs(3)).await;
+        let preserve_rotate_read = preserve_cache.begin_active_read();
+        preserve_cache.cache_metadata_and_preserve_list(
+            &[all_three[0], database::queries::keysets::Keyset::Active(second)],
+            preserve_rotate_read,
+        );
+        tokio::time::advance(std::time::Duration::from_secs(3)).await;
+        assert!(preserve_cache.list_metadata_is_fresh());
 
         let slow_read_cache = mint_keys();
         let slow_read = slow_read_cache.begin_active_read();
