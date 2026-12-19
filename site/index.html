@@ -478,7 +478,7 @@
               <div class="lab-field">
                 <div class="lab-slider-head">
                   <label for="lab-r">Blinding factor <code>r</code></label>
-                  <code class="lab-r-val" id="lab-r-val">r = 0x1a7f…</code>
+                  <code class="lab-r-val" id="lab-r-val">r = Computing…</code>
                 </div>
                 <div class="lab-slider-row">
                   <input
@@ -505,10 +505,15 @@
                 </span>
               </div>
 
-              <div class="lab-verdict" id="lab-verdict" role="status" aria-live="polite">
-                <span class="verdict-badge" id="lab-verdict-badge">VERIFIED ON SECP256K1</span>
+              <div
+                class="lab-verdict is-pending"
+                id="lab-verdict"
+                role="status"
+                aria-live="polite"
+              >
+                <span class="verdict-badge" id="lab-verdict-badge">PENDING VERIFICATION</span>
                 <span class="verdict-copy" id="lab-verdict-copy">
-                  C === k&middot;Y invariant &middot; DLEQ proof valid &middot; 0 bits leaked
+                  Computing secp256k1 blind signature and DLEQ proof in browser&hellip;
                 </span>
               </div>
             </div>

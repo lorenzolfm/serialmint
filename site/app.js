@@ -2191,7 +2191,20 @@
       return mintPubK;
     }
 
-    let lastState = null;
+    const LAB_STATES = Object.freeze({
+      PENDING: "pending",
+      VERIFIED: "verified",
+      MISMATCH: "mismatch",
+      ERROR: "error",
+    });
+    const HEX_PENDING_TEXT = "Computing…";
+    const HEX_UNAVAILABLE_TEXT = "Unavailable";
+    const AUDIT_PENDING_STATUS = "PENDING AUDIT";
+    const VERDICT_PENDING_BADGE = "PENDING VERIFICATION";
+    const VERDICT_PENDING_COPY =
+      "Computing secp256k1 blind signature and DLEQ proof in browser…";
+
+    let labState = Object.freeze({ status: LAB_STATES.PENDING, reason: "" });
     let prevBHex = "";
     const trailB = [];
 
@@ -2257,26 +2270,30 @@
         ctx.fillText(label, cx, 26);
       }
 
-      if (!lastState || !lastState.ok) {
+      if (
+        !labState
+        || (labState.status !== LAB_STATES.VERIFIED && labState.status !== LAB_STATES.MISMATCH)
+      ) {
         return;
       }
 
-      const yAng = hexAngle(lastState.hexY);
+      const activeResult = labState.result;
+      const yAng = hexAngle(activeResult.hexY);
       const yRad = rad * 0.44;
       const yPt = { x: leftX + Math.cos(yAng) * yRad, y: cy + Math.sin(yAng) * yRad };
 
-      const cAng = hexAngle(lastState.hexC);
+      const cAng = hexAngle(activeResult.hexC);
       const sepAng = Math.abs(Math.atan2(Math.sin(cAng - yAng), Math.cos(cAng - yAng))) < 0.55
         ? yAng + 1.15
         : cAng;
       const cRad = rad * 0.82;
       const cPt = { x: leftX + Math.cos(sepAng) * cRad, y: cy + Math.sin(sepAng) * cRad };
 
-      const bAng = hexAngle(lastState.hexB);
+      const bAng = hexAngle(activeResult.hexB);
       const bRad = rad * 0.78;
       const bPt = { x: rightX + Math.cos(bAng) * bRad, y: cy + Math.sin(bAng) * bRad };
 
-      const cbAng = hexAngle(lastState.hexCBlind);
+      const cbAng = hexAngle(activeResult.hexCBlind);
       const cbSep = Math.abs(Math.atan2(Math.sin(cbAng - bAng), Math.cos(cbAng - bAng))) < 0.55
         ? bAng + 1.25
         : cbAng;
@@ -2411,6 +2428,7 @@
 
       return Object.freeze({
         ok: true,
+        secret,
         rScalar,
         hexY,
         hexB,
@@ -2422,31 +2440,104 @@
       });
     }
 
-    function applyLabFailure(reason) {
-      lastState = Object.freeze({ ok: false, reason });
-      drawLabCanvas();
-      if (avalancheEl) {
-        avalancheEl.textContent = "VERIFICATION HALTED";
+    function setHexFields(values) {
+      if (outB) {
+        outB.textContent = values.b;
       }
-      if (verdictBox) {
-        verdictBox.classList.add("is-error");
+      if (outCBlind) {
+        outCBlind.textContent = values.cBlind;
       }
-      if (verdictBadge) {
-        verdictBadge.textContent = "COMPUTATION FAILED";
+      if (outDleqE) {
+        outDleqE.textContent = values.dleqE;
       }
-      if (verdictCopy) {
-        verdictCopy.textContent = reason;
+      if (outY) {
+        outY.textContent = values.y;
+      }
+      if (outCUnblind) {
+        outCUnblind.textContent = values.cUnblind;
+      }
+      if (outCDirect) {
+        outCDirect.textContent = values.cDirect;
       }
     }
 
-    function applyLabResult(result, flipped) {
-      if (!result.ok) {
-        applyLabFailure(result.reason);
-        return;
+    function fillHexFields(placeholder) {
+      setHexFields({
+        b: placeholder,
+        cBlind: placeholder,
+        dleqE: placeholder,
+        y: placeholder,
+        cUnblind: placeholder,
+        cDirect: placeholder,
+      });
+    }
+
+    function renderVerdict(status, badgeText, copyText) {
+      if (verdictBox) {
+        verdictBox.classList.toggle("is-pending", status === LAB_STATES.PENDING);
+        verdictBox.classList.toggle(
+          "is-error",
+          status === LAB_STATES.ERROR || status === LAB_STATES.MISMATCH,
+        );
       }
-      lastState = result;
+      if (verdictBadge) {
+        verdictBadge.textContent = badgeText;
+      }
+      if (verdictCopy) {
+        verdictCopy.textContent = copyText;
+      }
+    }
+
+    function resetAuditLog() {
+      if (auditLog instanceof HTMLElement) {
+        auditLog.hidden = true;
+      }
+      if (auditRows instanceof HTMLElement) {
+        auditRows.textContent = "";
+      }
+      if (auditStatus instanceof HTMLElement) {
+        auditStatus.classList.remove("is-error");
+        auditStatus.textContent = AUDIT_PENDING_STATUS;
+      }
+    }
+
+    function renderLabState(nextState) {
+      assert(
+        nextState.status === LAB_STATES.PENDING
+          || nextState.status === LAB_STATES.VERIFIED
+          || nextState.status === LAB_STATES.MISMATCH
+          || nextState.status === LAB_STATES.ERROR,
+        "unexpected blindfold lab state",
+      );
+      labState = nextState;
       drawLabCanvas();
 
+      if (nextState.status === LAB_STATES.PENDING) {
+        if (avalancheEl) {
+          avalancheEl.textContent = "READY · 256-BIT CURVE";
+        }
+        if (rValEl) {
+          rValEl.textContent = `r = ${HEX_PENDING_TEXT}`;
+        }
+        fillHexFields(HEX_PENDING_TEXT);
+        renderVerdict(LAB_STATES.PENDING, VERDICT_PENDING_BADGE, VERDICT_PENDING_COPY);
+        return;
+      }
+
+      if (nextState.status === LAB_STATES.ERROR) {
+        if (avalancheEl) {
+          avalancheEl.textContent = "VERIFICATION HALTED";
+        }
+        if (rValEl) {
+          rValEl.textContent = `r = ${HEX_UNAVAILABLE_TEXT}`;
+        }
+        fillHexFields(HEX_UNAVAILABLE_TEXT);
+        renderVerdict(LAB_STATES.ERROR, "COMPUTATION FAILED", nextState.reason);
+        return;
+      }
+
+      const { result, flipped } = nextState;
+      const isVerified = nextState.status === LAB_STATES.VERIFIED;
       if (avalancheEl) {
         avalancheEl.textContent = flipped > 0
           ? `${flipped}/256 BITS FLIPPED (${((flipped / 256) * 100).toFixed(1)}%)`
@@ -2455,37 +2546,41 @@
       if (rValEl) {
         rValEl.textContent = `r = 0x${result.rScalar.toString(16).slice(0, 12)}…`;
       }
-      if (outY) {
-        outY.textContent = result.hexY;
-      }
-      if (outB) {
-        outB.textContent = result.hexB;
-      }
-      if (outCBlind) {
-        outCBlind.textContent = result.hexCBlind;
-      }
-      if (outDleqE) {
-        outDleqE.textContent = result.eHex;
-      }
-      if (outCUnblind) {
-        outCUnblind.textContent = result.hexC;
-      }
-      if (outCDirect) {
-        outCDirect.textContent = result.hexCDirect;
-      }
-      if (verdictBox) {
-        verdictBox.classList.toggle("is-error", !result.matches);
-      }
-      if (verdictBadge) {
-        verdictBadge.textContent = result.matches
-          ? "VERIFIED ON SECP256K1"
-          : "VERIFICATION MISMATCH";
-      }
-      if (verdictCopy) {
-        verdictCopy.textContent = result.matches
+      setHexFields({
+        b: result.hexB,
+        cBlind: result.hexCBlind,
+        dleqE: result.eHex,
+        y: result.hexY,
+        cUnblind: result.hexC,
+        cDirect: result.hexCDirect,
+      });
+      renderVerdict(
+        nextState.status,
+        isVerified ? "VERIFIED ON SECP256K1" : "VERIFICATION MISMATCH",
+        isVerified
           ? "C === k·Y bit-for-bit identical · DLEQ (e, s) verified offline"
-          : "Signature or DLEQ verification failed";
+          : "Signature or DLEQ verification failed",
+      );
+    }
+
+    function applyLabPending() {
+      renderLabState(Object.freeze({ status: LAB_STATES.PENDING, reason: "" }));
+    }
+
+    function applyLabFailure(reason) {
+      prevBHex = "";
+      trailB.length = 0;
+      resetAuditLog();
+      renderLabState(Object.freeze({ status: LAB_STATES.ERROR, reason }));
+    }
+
+    function applyLabResult(result, flipped) {
+      if (!result.ok) {
+        applyLabFailure(result.reason);
+        return;
       }
+      const status = result.matches ? LAB_STATES.VERIFIED : LAB_STATES.MISMATCH;
+      renderLabState(Object.freeze({ status, result, flipped }));
     }
 
     function parseLabSecret(rawValue) {
@@ -2524,11 +2619,55 @@
       return parsed.value;
     }
 
+    let activeSecret = readLabSecret();
     let sliderRafId = null;
     let activeAuditGeneration = null;
     const auditIdleLabel = btnAudit instanceof HTMLButtonElement
       ? ((btnAudit.textContent || "").trim() || "Run 5× unlinkability audit")
       : "";
+
+    function sampleAuditSliderValues(count) {
+      const span = R_SLIDER_MAX - R_SLIDER_MIN + 1;
+      assert(count > 0 && count <= span, "audit sample count out of slider range");
+      const selected = [];
+      const seen = new Set();
+      const maxAttempts = count * 16;
+      for (let attempt = 0; attempt < maxAttempts && selected.length < count; attempt += 1) {
+        const candidate = Math.floor(Math.random() * span) + R_SLIDER_MIN;
+        if (!seen.has(candidate)) {
+          seen.add(candidate);
+          selected.push(candidate);
+        }
+      }
+      for (
+        let fallback = R_SLIDER_MIN;
+        fallback <= R_SLIDER_MAX && selected.length < count;
+        fallback += 1
+      ) {
+        if (!seen.has(fallback)) {
+          seen.add(fallback);
+          selected.push(fallback);
+        }
+      }
+      assert(selected.length === count, "failed to sample distinct audit slider values");
+      return selected;
+    }
+
+    function syncActiveSecret() {
+      const secret = readLabSecret();
+      if (secret !== activeSecret) {
+        activeSecret = secret;
+        prevBHex = "";
+        trailB.length = 0;
+        resetAuditLog();
+      }
+      return secret;
+    }
+
+    function labShowsSecret(secret) {
+      return (labState.status === LAB_STATES.VERIFIED || labState.status === LAB_STATES.MISMATCH)
+        && labState.result.secret === secret;
+    }
 
     function syncAuditButton() {
       if (!(btnAudit instanceof HTMLButtonElement)) {
@@ -2545,8 +2684,9 @@
       }
     }
 
-    function clearActiveAudit() {
+    function cancelActiveAudit() {
       if (activeAuditGeneration !== null) {
+        runGeneration += 1;
         activeAuditGeneration = null;
         syncAuditButton();
       }
@@ -2569,10 +2709,10 @@
 
     function runRecompute() {
       cancelPendingSliderFrame();
-      clearActiveAudit();
+      cancelActiveAudit();
       runGeneration += 1;
       const gen = runGeneration;
-      const secret = readLabSecret();
+      const secret = syncActiveSecret();
       const sliderVal = String(rSlider.value || "317");
       computeTuple(secret, sliderVal).then((result) => {
         if (gen !== runGeneration) {
@@ -2597,8 +2737,6 @@
     }
 
     secretInput.addEventListener("input", () => {
-      prevBHex = "";
-      trailB.length = 0;
       runRecompute();
     });
     function scheduleSliderRecompute() {
@@ -2614,6 +2752,7 @@
     }
 
     rSlider.addEventListener("input", () => {
+      cancelActiveAudit();
       scheduleSliderRecompute();
     });
 
@@ -2623,8 +2762,6 @@
         const suffix = Math.floor(Math.random() * 900 + 100);
         secretInput.value = `${SAMPLE_SECRETS[secretIdx % SAMPLE_SECRETS.length]}-${suffix}`;
         secretIdx += 1;
-        prevBHex = "";
-        trailB.length = 0;
         runRecompute();
       });
     }
@@ -2655,8 +2792,11 @@
         cancelPendingSliderFrame();
         runGeneration += 1;
         const gen = runGeneration;
-        const secret = readLabSecret();
-        const baseSeed = Math.floor(Math.random() * 900000) + 10000;
+        const secret = syncActiveSecret();
+        if (!labShowsSecret(secret)) {
+          applyLabPending();
+        }
+        const sliderSamples = sampleAuditSliderValues(AUDIT_RUNS_COUNT);
 
         activeAuditGeneration = gen;
         syncAuditButton();
@@ -2675,7 +2815,7 @@
                   return;
                 }
               }
-              const seed = `${baseSeed}-${i}`;
+              const seed = String(sliderSamples[i]);
               const item = await computeTuple(secret, seed);
               if (gen !== runGeneration) {
                 return;
@@ -2739,6 +2879,12 @@
             for (let i = 0; i < nextTrail.length; i += 1) {
               trailB.push(nextTrail[i]);
             }
+            const lastSliderValue = sliderSamples[sliderSamples.length - 1];
+            assert(
+              lastSliderValue >= R_SLIDER_MIN && lastSliderValue <= R_SLIDER_MAX,
+              "audit slider value out of bounds",
+            );
+            rSlider.value = String(lastSliderValue);
             const last = results[results.length - 1];
             const flipped = prevBHex ? bitDiff(prevBHex, last.hexB) : 0;
             prevBHex = last.hexB;
@@ -2756,6 +2902,8 @@
         })();
       });
     }
+
+    applyLabPending();
 
     const labSection = document.getElementById("blindfold-lab");
     let booted = false;

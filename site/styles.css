@@ -1115,6 +1115,11 @@ pre code {
   border: 1px solid color-mix(in srgb, var(--mint) 42%, transparent);
 }
 
+.lab-verdict.is-pending {
+  background: var(--bg-elev);
+  border-color: var(--border-strong);
+}
+
 .lab-verdict.is-error {
   background: var(--vermilion-soft);
   border-color: color-mix(in srgb, var(--vermilion) 50%, transparent);
@@ -1126,6 +1131,10 @@ pre code {
   font-weight: 600;
   letter-spacing: 0.08em;
   color: var(--mint);
+}
+
+.lab-verdict.is-pending .verdict-badge {
+  color: var(--ink-2);
 }
 
 .lab-verdict.is-error .verdict-badge,
