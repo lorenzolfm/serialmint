@@ -1,5 +1,10 @@
 # serialmint
 
+[![Build status][build-badge]][build-commits]
+
+[build-badge]: https://garimpo-hooks.lorenzo.sh/badges/serialmint.svg
+[build-commits]: https://github.com/lorenzolfm/serialmint/commits/main
+
 `serialmint` is a Bolt11 Cashu mint backed by PostgreSQL and LND.
 
 ## Quickstart (Single-Node Deployment)
