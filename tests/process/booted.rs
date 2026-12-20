@@ -38,7 +38,14 @@ impl Booted {
         } else {
             Some(crate::lnd::MockLnd::start(crate::LND_MACAROON.1).await)
         };
-        let mut command = command(name, database_url, lnd.as_ref(), environment);
+        let command = command(name, database_url, lnd.as_ref(), environment);
+        Self::spawn(command, lnd).await
+    }
+
+    pub async fn spawn(
+        mut command: tokio::process::Command,
+        lnd: Option<crate::lnd::MockLnd>,
+    ) -> Self {
         let mut child = command
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -155,6 +162,10 @@ impl Booted {
 
     pub async fn channel(&mut self) -> tonic::transport::Channel {
         crate::connect(&mut self.child, self.grpc_address).await
+    }
+
+    pub async fn admin_channel(&mut self) -> tonic::transport::Channel {
+        crate::connect(&mut self.child, self.admin_address).await
     }
 
     pub fn runs(&mut self) -> bool {
