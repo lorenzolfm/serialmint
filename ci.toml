@@ -1,0 +1,67 @@
+[nix]
+systems = ["x86_64-linux"]
+extra_outputs = [
+  "packages.{system}.default",
+  "packages.{system}.deploy",
+  "packages.{system}.deps",
+  "packages.{system}.depsTest",
+  "packages.{system}.dev",
+  "packages.{system}.image",
+  "packages.{system}.serialmint",
+]
+
+[[steps]]
+name = "deny-live"
+command = ["nix", "run", "--no-update-lock-file", ".#dev", "--", "deny"]
+
+[[steps]]
+name = "lint-against-base"
+command = [
+  "nix", "develop", "--no-update-lock-file", ".", "--command",
+  "bash", "nix/against-base.sh", "lint",
+]
+
+[[steps]]
+name = "migrations-only-grow"
+command = [
+  "nix", "develop", "--no-update-lock-file", ".", "--command",
+  "bash", "nix/against-base.sh", "migrations-grow",
+]
+
+[[steps]]
+name = "deploy"
+when.event = ["push"]
+when.branch = ["main"]
+arch = "x86_64-linux"
+timeout_secs = 5400
+needs = [
+  "clippy",
+  "deny",
+  "deny-live",
+  "dev",
+  "fmtNix",
+  "fmtProto",
+  "fmtRust",
+  "formatter",
+  "image",
+  "lineWidth",
+  "lint",
+  "lint-against-base",
+  "migrations",
+  "migrations-only-grow",
+  "package",
+  "packages.x86_64-linux.default",
+  "packages.x86_64-linux.deploy",
+  "packages.x86_64-linux.deps",
+  "packages.x86_64-linux.depsTest",
+  "packages.x86_64-linux.dev",
+  "packages.x86_64-linux.image",
+  "packages.x86_64-linux.serialmint",
+  "selectExpressionsAreOneValue",
+  "testOnlyQueries",
+  "testPostgres",
+  "tests",
+  "vulnixWhitelist",
+]
+secrets = ["GHCR_USERNAME", "GHCR_TOKEN", "HOMELAB_REPO_TOKEN"]
+command = ["nix", "run", "--no-update-lock-file", "--cores", "1", ".#deploy"]

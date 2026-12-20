@@ -98,10 +98,13 @@ site-only pull requests; always `true` on pushes to `main`). Downstream `clippy`
   ```sh
   dev lint --against origin/main
   ```
-- **Migrations only grow** (no `dev` subcommand; runs locally in `.githooks/pre-commit` on
-  staged `migrations/*` changes and in CI): a change edits, deletes or renames no existing
-  file under `migrations/`, and each new migration directory sorts after the newest one on
-  `main`. Refer to [Repository Guardrails](#repository-guardrails).
+- **Migrations only grow** (`.githooks/pre-commit` has its own copy for staged
+  `migrations/*` changes): a change edits, deletes or renames no existing file under
+  `migrations/`, and each new migration directory sorts after the newest one on `main`. Refer
+  to [Repository Guardrails](#repository-guardrails). It reads commits, not the working tree:
+  ```sh
+  dev migrations-grow --against "$(git merge-base HEAD origin/main)"
+  ```
 - **Migrations check**:
   ```sh
   nix build --no-update-lock-file .#checks.<system>.migrations
@@ -206,9 +209,12 @@ next to GitHub Actions. It builds every check in `checks.<system>`: the `clippy`
 - `tests`: workspace nextest on a sandbox Postgres (with SSI check) and doctests, built under the
   `dev` profile with `CARGO_PROFILE_DEV_DEBUG=0` and `mold` on Linux.
 - `package`: `.#default`, the release binary build.
-- `image` (Linux): `.#image`, its revision label, and its entrypoint run with the image's `Env`
-  against a sandbox Postgres with no LND: it logs the migrations, then exits with status 1 within
-  60 seconds because LND is unreachable, and never listens.
+- `image` (Linux): `.#image`, its revision label, and its entrypoint run from the unpacked,
+  read-only layers, on the loader and libraries they hold, with the image's `Env`, against a
+  sandbox Postgres with no LND: it logs the migrations, then exits with status 1 within 60
+  seconds because LND is unreachable, and never listens. garimpo's Nix daemon has no sandbox and
+  no user namespaces, so this starts no container, and because builds there share one network it
+  takes no fixed port: Postgres is on a Unix socket and the kernel picks the listeners' ports.
 - `deny`: `dev deny`'s checks offline, on the RustSec database pinned as the `advisory-db`
   flake input. Yanked crates need the live crates.io index, so only `dev deny` checks them.
   Offline, cargo-deny never calls the pinned database stale: the weekly `security` workflow
@@ -217,10 +223,42 @@ next to GitHub Actions. It builds every check in `checks.<system>`: the `clippy`
 - `lint`: `dev lint --against HEAD` in a throwaway git repository of the source tree.
 - `dev` and `formatter`: the builds of `.#dev` and `.#formatter.<system>`.
 
-A flake check sees one commit and no base, so what compares with the base stays on GitHub only:
-Migrations only grow, `dev lint`'s `breaking` and `one-migration` rules (which pass against
-`HEAD`), and `dev mutants --in-diff`. So do the image's start under Docker as a non-root user,
-the site's container build, and the scheduled `security` workflow.
+A flake check sees one commit and no base, and no network. The steps in `ci.toml` cover what that
+leaves out, on every garimpo run:
+
+- `deny-live`: `dev deny`, with the live advisories and the crates.io index.
+- `lint-against-base` and `migrations-only-grow`: `dev lint` and `dev migrations-grow` against the
+  run's base (`nix/against-base.sh`): the merge base with the pull request's target or with the
+  commit the branch was at before the push. The first push of a branch has no base, so it compares
+  with `HEAD^1`.
+
+These stay on GitHub only: `dev mutants --in-diff`, the image's start under Docker with a read-only
+root as a non-root user, the site's container build, and the scheduled `security` workflow.
+
+## Deploying from garimpo (`ci.toml`, `nix/deploy.sh`)
+
+On a push to `main`, after every gate passes, the `deploy` step pushes `.#image` to
+`ghcr.io/lorenzolfm/serialmint` and pins it in homelab with homelab's `image_deploy.py`.
+
+- A step waits only for what its `needs` lists. When you add a flake check, a package or a step,
+  add it there, and a package to `extra_outputs` too. The flake's checks and `.#deploy` fail to
+  evaluate until you do (`nix/deploy-gates.nix`). They also refuse `allow_failure` on any step:
+  garimpo counts such a failure as passed.
+- garimpo can run two deploys at once. The script deploys only when the commit homelab pins is in
+  this commit's history, and reads homelab again after the merge. When anything about homelab or
+  the commit is unclear, it stops before it pushes.
+- The script also runs the `migrations-grow` check against the commit homelab pins. The
+  `migrations-only-grow` step compares with the push before, so it passes on the push after one
+  that failed it.
+- The step has 90 minutes (`timeout_secs`), not garimpo's default 30: the worker that deploys has
+  its own Nix store and may have to build the image and its dependencies from nothing.
+- It builds on one core (`--cores 1`): that worker has 6 GiB of memory, and a cold Rust build on two
+  can run out.
+- That worker cleans its store. Once homelab pins the commit, the script links the image under
+  `/nix/var/nix/gcroots/deploy`, so the next deploy doesn't start from nothing.
+- A push that changes only `site/` or `.github/workflows/site.yml` deploys nothing.
+- The `publish` and `deploy` jobs in `ci.yml` do the same from GitHub until the repository variable
+  `DEPLOY_FROM_GITHUB` is `off`.
 
 ## Site Checks (`.github/workflows/site.yml`)
 

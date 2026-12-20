@@ -1,0 +1,24 @@
+{ pkgs, image }:
+let
+  grow = import ./dev/commands/migrations-grow.nix { inherit pkgs; };
+  migrationsGrow = pkgs.writeShellApplication {
+    inherit (grow) name text;
+    runtimeInputs = grow.tools;
+  };
+in
+pkgs.writeShellApplication {
+  name = "deploy";
+  runtimeInputs = [
+    pkgs.coreutils
+    pkgs.gh
+    pkgs.git
+    pkgs.gnugrep
+    pkgs.gnused
+    pkgs.jq
+    pkgs.python3
+    pkgs.skopeo
+    migrationsGrow
+  ];
+  runtimeEnv.IMAGE = image;
+  text = builtins.readFile ./deploy.sh;
+}
