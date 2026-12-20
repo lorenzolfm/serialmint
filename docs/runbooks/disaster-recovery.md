@@ -221,10 +221,11 @@ and session file throughout.
 ### Lost Passkey or TOTP Device
 
 If the password and TOTP are available, remove all live passkeys for the affected account
-from the host. This also ends its active sessions.
+from the host. This also ends its active sessions. Interactive runs prompt for `yes`; pass
+`--yes` when piping the email on stdin.
 
 ```sh
-printf 'admin@example.com\n' | serialmint admin remove-passkeys
+printf 'admin@example.com\n' | serialmint admin remove-passkeys --yes
 ```
 
 If only the TOTP device is lost, try an unused recovery code at the second-factor prompt for
@@ -235,10 +236,11 @@ If only the TOTP device is lost, try an unused recovery code at the second-facto
 
 There is no offline password or TOTP reset. Check for a working admin with `GrantPermission`
 before deactivating a locked account. Deactivation ends sessions and preserves audit history.
-The email stays reserved. Use a distinct email for the replacement.
+The email stays reserved. Use a distinct email for the replacement. Interactive runs prompt
+for `yes`; pass `--yes` when piping the email on stdin.
 
 ```sh
-printf 'locked-admin@example.com\n' | serialmint admin deactivate
+printf 'locked-admin@example.com\n' | serialmint admin deactivate --yes
 ```
 
 - With a working granter, run `printf 'recovery-admin@example.com\n' | serialmint admin create`

@@ -121,9 +121,9 @@ Every local and remote `admin` subcommand (and nested action) accepts `-h` or `-
 | --- | --- | --- |
 | `serialmint` | None | Full server configuration (see below) |
 | `serialmint admin create [--solo]` | Email | `DATABASE_URL`, `BLIND_INDEX_KEY`, `CIPHER_KEY_*` |
-| `serialmint admin deactivate` | Email | `DATABASE_URL`, `BLIND_INDEX_KEY` |
-| `serialmint admin remove-passkeys` | Email | `DATABASE_URL`, `BLIND_INDEX_KEY` |
-| `serialmint admin sync-permissions` | Email | `DATABASE_URL`, `BLIND_INDEX_KEY` |
+| `serialmint admin deactivate [--yes]` | Email | `DATABASE_URL`, `BLIND_INDEX_KEY` |
+| `serialmint admin remove-passkeys [--yes]` | Email | `DATABASE_URL`, `BLIND_INDEX_KEY` |
+| `serialmint admin sync-permissions [--yes]` | Email | `DATABASE_URL`, `BLIND_INDEX_KEY` |
 
 Direct-database admin commands work on Linux and macOS. They need no mint seed, LND settings,
 socket bindings, or telemetry settings. They check `BLIND_INDEX_KEY` against the record in
@@ -138,8 +138,10 @@ printf 'admin@example.com\n' | serialmint admin create --solo
 ```
 
 For an existing account, choose the command that matches the task. Both `remove-passkeys`
-and `deactivate` end active sessions. See [admin permission recovery](#admin-permission-recovery)
-before using `sync-permissions`.
+and `deactivate` end active sessions. These commands and `sync-permissions` display the target
+email and prompt for `yes` when stdin and stderr are terminals. If either is redirected, pass
+`--yes` to skip confirmation and keep the email out of logs. See
+[admin permission recovery](#admin-permission-recovery) before using `sync-permissions`.
 
 ### Deployment checks
 
@@ -250,7 +252,7 @@ melts and dead outbox messages over the admin gRPC API:
 | `serialmint admin melts resolve` | Resolve by quote digest and state version with step-up. |
 | `serialmint admin solvency` | Show liabilities, reserves and ledger anomalies. |
 | `serialmint admin messages list-dead` | List dead outbox messages (`--address` filter). |
-| `serialmint admin messages revive <id>` | Revive a dead outbox message for retry. |
+| `serialmint admin messages revive <id>` | Type `yes` to retry a dead message. |
 
 The `GetSolvency` permission grants access to `admin solvency`. The command and the
 `check-solvency` cron use the same calculation.
@@ -310,8 +312,8 @@ Finished jobs show their finish time and failures include a single-line error pr
 `last_run=none` means no run is retained. `last_run=unknown` means the server predates run
 reporting or supplied an inconsistent result.
 
-Startup logs a warning listing disabled scheduled crons. Disabling a cron prevents future
-claims and lets a run already in progress finish.
+Startup logs a warning listing disabled scheduled crons. Disabling a cron requires typing
+`yes` to confirm, prevents future claims, and lets a run already in progress finish.
 
 **Metrics and alerts.** The shared cron runner records these OpenTelemetry metrics. See
 [Metrics](#metrics) for their Prometheus names:

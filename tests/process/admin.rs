@@ -16,15 +16,25 @@ pub(crate) async fn run_command(
     keys: [(&str, &str); 6],
     stdin: &str,
 ) -> std::process::Output {
+    run_command_args(name, &[command_name], database_url, keys, stdin).await
+}
+
+pub(crate) async fn run_command_args(
+    name: &str,
+    command_args: &[&str],
+    database_url: &str,
+    keys: [(&str, &str); 6],
+    stdin: &str,
+) -> std::process::Output {
     let directory = crate::directory(name);
     let [sensitive, regular, totp, admin_log, blind_index, _mint_seed] = keys;
-    let env: Vec<(&str, &str)> = if command_name == "create" {
+    let env: Vec<(&str, &str)> = if command_args.first() == Some(&"create") {
         vec![("DATABASE_URL", database_url), sensitive, regular, totp, admin_log, blind_index]
     } else {
         vec![("DATABASE_URL", database_url), blind_index]
     };
     let mut command = crate::binary(&directory, &env);
-    command.args(["admin", command_name]);
+    command.arg("admin").args(command_args);
     command
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -227,15 +237,30 @@ async fn admin_deactivate_deactivates_the_admin_of_the_email_on_stdin() {
     let made = run(name, test_database.url(), KEYS, "admin@example.com\n").await;
     assert!(made.status.success(), "{made:?}");
 
-    let deactivated =
+    let refused_piped =
         run_command(name, "deactivate", test_database.url(), KEYS, "Admin@Example.com\n").await;
+    assert_eq!(refused_piped.status.code(), Some(1));
+    assert_eq!(String::from_utf8(refused_piped.stdout).unwrap(), "");
+    let piped_stderr = String::from_utf8(refused_piped.stderr).unwrap();
+    assert!(piped_stderr.contains("--yes"), "{piped_stderr}");
+    assert!(!piped_stderr.contains("example.com"), "{piped_stderr}");
+    let client = client(test_database.url()).await;
+    let select = "SELECT deactivated_at IS NOT NULL FROM admin_users";
+    assert!(!client.query_one(select, &[]).await.unwrap().get::<_, bool>(0));
+
+    let deactivated = run_command_args(
+        name,
+        &["deactivate", "--yes"],
+        test_database.url(),
+        KEYS,
+        "Admin@Example.com\n",
+    )
+    .await;
 
     assert_eq!(String::from_utf8(deactivated.stderr).unwrap(), "");
     assert!(deactivated.status.success(), "{:?}", deactivated.status);
     let stdout = String::from_utf8(deactivated.stdout).unwrap();
     assert_eq!(stdout, "deactivated, and every session of the admin ended\n");
-    let client = client(test_database.url()).await;
-    let select = "SELECT deactivated_at IS NOT NULL FROM admin_users";
     assert!(client.query_one(select, &[]).await.unwrap().get::<_, bool>(0));
 
     for (stdin, said) in [
@@ -243,7 +268,9 @@ async fn admin_deactivate_deactivates_the_admin_of_the_email_on_stdin() {
         ("other@example.com\n", "no admin has that email"),
         ("", "admin deactivate: read no email from stdin"),
     ] {
-        let refused = run_command(name, "deactivate", test_database.url(), KEYS, stdin).await;
+        let refused =
+            run_command_args(name, &["deactivate", "--yes"], test_database.url(), KEYS, stdin)
+                .await;
 
         assert_eq!(refused.status.code(), Some(1), "{stdin:?}");
         assert_eq!(String::from_utf8(refused.stdout).unwrap(), "", "{stdin:?}");
@@ -272,23 +299,40 @@ async fn admin_remove_passkeys_clears_the_admin_s_live_passkeys_on_this_host() {
                    FROM admin_users";
     client.batch_execute(added).await.unwrap();
 
-    let removed =
+    let refused_piped =
         run_command(name, "remove-passkeys", test_database.url(), KEYS, "Admin@Example.com\n")
             .await;
+    assert_eq!(refused_piped.status.code(), Some(1));
+    assert_eq!(String::from_utf8(refused_piped.stdout).unwrap(), "");
+    let piped_stderr = String::from_utf8(refused_piped.stderr).unwrap();
+    assert!(piped_stderr.contains("--yes"), "{piped_stderr}");
+    assert!(!piped_stderr.contains("example.com"), "{piped_stderr}");
+    let select = "SELECT removed_on_host IS NOT NULL AND credential_id IS NULL
+                  FROM admin_user_passkeys";
+    assert!(!client.query_one(select, &[]).await.unwrap().get::<_, bool>(0));
+
+    let removed = run_command_args(
+        name,
+        &["remove-passkeys", "--yes"],
+        test_database.url(),
+        KEYS,
+        "Admin@Example.com\n",
+    )
+    .await;
 
     assert_eq!(String::from_utf8(removed.stderr).unwrap(), "");
     assert!(removed.status.success(), "{:?}", removed.status);
     let stdout = String::from_utf8(removed.stdout).unwrap();
     assert_eq!(stdout, "removed 1 passkeys, and the admin's session ended\n");
-    let select = "SELECT removed_on_host IS NOT NULL AND credential_id IS NULL
-                  FROM admin_user_passkeys";
     assert!(client.query_one(select, &[]).await.unwrap().get::<_, bool>(0));
     for (stdin, said) in [
         ("admin@example.com\n", "the admin of that email has no live passkey"),
         ("other@example.com\n", "no admin has that email"),
         ("", "admin remove-passkeys: read no email from stdin"),
     ] {
-        let refused = run_command(name, "remove-passkeys", test_database.url(), KEYS, stdin).await;
+        let refused =
+            run_command_args(name, &["remove-passkeys", "--yes"], test_database.url(), KEYS, stdin)
+                .await;
 
         assert_eq!(refused.status.code(), Some(1), "{stdin:?}");
         assert_eq!(String::from_utf8(refused.stdout).unwrap(), "", "{stdin:?}");
@@ -305,9 +349,28 @@ async fn admin_sync_permissions_grants_missing_permissions_on_this_host() {
     let made = run(name, test_database.url(), KEYS, "admin@example.com\n").await;
     assert!(made.status.success(), "{made:?}");
 
-    let synced =
+    let refused_piped =
         run_command(name, "sync-permissions", test_database.url(), KEYS, "Admin@Example.com\n")
             .await;
+    assert_eq!(refused_piped.status.code(), Some(1));
+    assert_eq!(String::from_utf8(refused_piped.stdout).unwrap(), "");
+    let piped_stderr = String::from_utf8(refused_piped.stderr).unwrap();
+    assert!(piped_stderr.contains("--yes"), "{piped_stderr}");
+    assert!(!piped_stderr.contains("example.com"), "{piped_stderr}");
+
+    let client = client(test_database.url()).await;
+    let select = "SELECT method::text FROM admin_user_permissions";
+    let grant: String = client.query_one(select, &[]).await.unwrap().get(0);
+    assert_eq!(grant, "/serialmint.admin.v1.AdminService/GrantPermission");
+
+    let synced = run_command_args(
+        name,
+        &["sync-permissions", "--yes"],
+        test_database.url(),
+        KEYS,
+        "Admin@Example.com\n",
+    )
+    .await;
 
     assert_eq!(String::from_utf8(synced.stderr).unwrap(), "");
     assert!(synced.status.success(), "{:?}", synced.status);
@@ -315,9 +378,14 @@ async fn admin_sync_permissions_grants_missing_permissions_on_this_host() {
     assert!(stdout.contains("public id: "), "{stdout}");
     assert!(stdout.contains("ListAdmins"), "{stdout}");
 
-    let rerun =
-        run_command(name, "sync-permissions", test_database.url(), KEYS, "admin@example.com\n")
-            .await;
+    let rerun = run_command_args(
+        name,
+        &["sync-permissions", "--yes"],
+        test_database.url(),
+        KEYS,
+        "admin@example.com\n",
+    )
+    .await;
     assert_eq!(String::from_utf8(rerun.stderr).unwrap(), "");
     assert!(rerun.status.success(), "{:?}", rerun.status);
     let rerun_stdout = String::from_utf8(rerun.stdout).unwrap();
@@ -327,7 +395,14 @@ async fn admin_sync_permissions_grants_missing_permissions_on_this_host() {
         ("other@example.com\n", "no admin has that email"),
         ("", "admin sync-permissions: read no email from stdin"),
     ] {
-        let refused = run_command(name, "sync-permissions", test_database.url(), KEYS, stdin).await;
+        let refused = run_command_args(
+            name,
+            &["sync-permissions", "--yes"],
+            test_database.url(),
+            KEYS,
+            stdin,
+        )
+        .await;
 
         assert_eq!(refused.status.code(), Some(1), "{stdin:?}");
         assert_eq!(String::from_utf8(refused.stdout).unwrap(), "", "{stdin:?}");
@@ -352,6 +427,27 @@ fn open_pty() -> (std::fs::File, std::fs::File) {
         .open(std::ffi::OsStr::from_bytes(name.to_bytes()))
         .unwrap();
     (master.into(), slave)
+}
+
+#[tokio::test]
+async fn local_confirmation_keeps_the_email_out_of_redirected_stderr() {
+    use std::io::Write as _;
+
+    let directory = crate::directory("tty_redirected_stderr");
+    let (mut master, slave) = open_pty();
+    master.write_all(b"admin@example.com\nno\n").unwrap();
+    let output =
+        crate::binary(&directory, &[("DATABASE_URL", crate::NO_DATABASE), crate::BLIND_INDEX])
+            .args(["admin", "deactivate"])
+            .stdin(slave)
+            .output()
+            .await
+            .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.stdout, b"");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("--yes"), "{stderr}");
+    assert!(!stderr.contains("example.com"), "{stderr}");
 }
 
 #[tokio::test]

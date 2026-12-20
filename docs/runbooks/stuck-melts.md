@@ -87,7 +87,8 @@ lncli trackpayment --json <payment_hash>
 
 For a transient error on a dead message, confirm the invoice is still valid and LND has
 neither paid it nor retained an active payment. If retrying is appropriate, run the following
-command, then return to step 1. A revival can dispatch another payment attempt.
+command, type `yes` at the confirmation prompt, then return to step 1. A revival can dispatch
+another payment attempt.
 
 ```sh
 serialmint admin messages revive <pay_message_id>
