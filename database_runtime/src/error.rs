@@ -40,7 +40,11 @@ pub(crate) enum BuildFailure {
 
     MismatchedHostaddrs { hosts: usize, hostaddrs: usize },
 
-    RequiresTls(&'static str),
+    ChannelBindingWithoutTls,
+
+    TlsOverUnixSocket,
+
+    DirectTlsWithoutRequire,
 }
 
 impl std::fmt::Display for BuildError {
@@ -72,10 +76,17 @@ impl std::fmt::Display for BuildError {
                 formatter,
                 "the database URL names {hosts} hosts and {hostaddrs} hostaddrs, which must match"
             ),
-            BuildFailure::RequiresTls(setting) => write!(
-                formatter,
-                "the database URL sets {setting}=require, and this client has no TLS, so every \
-                 connection would fail"
+            BuildFailure::ChannelBindingWithoutTls => formatter.write_str(
+                "the database URL sets channel_binding=require with sslmode=disable, so every \
+                 connection would fail",
+            ),
+            BuildFailure::TlsOverUnixSocket => formatter.write_str(
+                "the database URL requires TLS and names only Unix sockets, which have none, so \
+                 every connection would fail",
+            ),
+            BuildFailure::DirectTlsWithoutRequire => formatter.write_str(
+                "the database URL sets sslnegotiation=direct with sslmode=prefer, so every \
+                 connection would fail",
             ),
         }
     }

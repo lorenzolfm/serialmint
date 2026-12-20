@@ -153,9 +153,10 @@ async fn get_keys_by_id(
 async fn get_keysets(
     axum::extract::State(state): axum::extract::State<crate::state::AppState>,
 ) -> Result<axum::Json<GetKeysetsResponse>, crate::rest::cashu::CashuRefusal> {
-    let features::keysets::ListOutcome::Listed(rows) = features::keysets::list(&state.database)
-        .await
-        .map_err(|error| crate::rest::cashu::CashuRefusal::database(&error))?;
+    let features::keysets::ListOutcome::Listed(rows) =
+        features::keysets::list(&state.database, &state.mint_keys)
+            .await
+            .map_err(|error| crate::rest::cashu::CashuRefusal::database(&error))?;
     let keysets = rows
         .into_iter()
         .map(|row| KeysetMetadataResponse {
@@ -294,6 +295,7 @@ mod tests {
             melt_quote_watch: features::watch::Hub::stopped(),
             proof_state_watch: features::watch::Hub::stopped(),
             lightning_node_info: crate::state::test_node_info(),
+            trusted_proxies: std::sync::Arc::new(features::forwarded::TrustedProxies::none()),
         };
         let request = axum::http::Request::get("/v1/info").body(axum::body::Body::empty()).unwrap();
         let response = crate::rest::router(state, draining).oneshot(request).await.unwrap();

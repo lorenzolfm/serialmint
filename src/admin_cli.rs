@@ -181,11 +181,9 @@ pub(crate) enum Action {
     CronsList {
         json: bool,
     },
-    CronsEnable {
+    CronsSet {
         key: String,
-    },
-    CronsDisable {
-        key: String,
+        enabled: bool,
     },
     KeysetsList {
         json: bool,
@@ -537,13 +535,15 @@ fn parse_crons(tail: &[String]) -> Result<ParsedAction, String> {
             |json| Action::CronsList { json },
             crate::commands::HelpTopic::AdminCrons,
         ),
-        "enable" => match args {
-            [key] => Ok(ParsedAction::Action(Action::CronsEnable { key: key.clone() })),
-            _ => Err("usage: serialmint admin crons <list [--json]|enable <key>|disable <key>>"
-                .to_owned()),
-        },
-        "disable" => match args {
-            [key] => Ok(ParsedAction::Action(Action::CronsDisable { key: key.clone() })),
+        "enable" | "disable" => match args {
+            [key] => {
+                let key = database::queries::cron_runs::KeyName::parse(key)
+                    .ok_or_else(|| handlers::grpc::admin::NOT_A_CRON_KEY.to_owned())?;
+                Ok(ParsedAction::Action(Action::CronsSet {
+                    key: key.as_str().to_owned(),
+                    enabled: sub == "enable",
+                }))
+            },
             _ => Err("usage: serialmint admin crons <list [--json]|enable <key>|disable <key>>"
                 .to_owned()),
         },
@@ -1900,31 +1900,6 @@ fn build_endpoint(endpoint: &AdminEndpoint) -> Result<tonic::transport::Endpoint
     builder.tls_config(tls).map_err(|error| format!("tls {endpoint}: {error}"))
 }
 
-async fn set_cron_enabled(
-    client: &mut crate::proto::admin::admin_service_client::AdminServiceClient<
-        tonic::transport::Channel,
-    >,
-    session_file: &std::path::Path,
-    out: &mut dyn std::io::Write,
-    key: &str,
-    enabled: bool,
-) -> Result<(), String> {
-    let token = read_session_token(session_file)?;
-    let (switch, label) = if enabled {
-        (crate::proto::admin::set_cron_enabled_request::Switch::On(()), "enabled")
-    } else {
-        (crate::proto::admin::set_cron_enabled_request::Switch::Off(()), "disabled")
-    };
-    let request = authorized(
-        crate::proto::admin::SetCronEnabledRequest { key: key.to_owned(), switch: Some(switch) },
-        &token,
-    )?;
-    client.set_cron_enabled(request).await.map_err(|status| format_status(&status))?;
-    writeln!(out, "cron {key}: {label}")
-        .and_then(|()| out.flush())
-        .map_err(|error| format!("stdout: {error}"))
-}
-
 fn step_up_kind(proof: Option<&crate::proto::admin::StepUpProof>) -> Option<&'static str> {
     match proof?.by.as_ref()? {
         crate::proto::admin::step_up_proof::By::Password(_) => Some("password"),
@@ -2535,11 +2510,33 @@ async fn run_with_io(
                 .into_inner();
             write_crons_list(io.out, &response, json)?;
         },
-        Action::CronsEnable { key } => {
-            set_cron_enabled(&mut client, session_file, io.out, &key, true).await?;
-        },
-        Action::CronsDisable { key } => {
-            set_cron_enabled(&mut client, session_file, io.out, &key, false).await?;
+        Action::CronsSet { key, enabled } => {
+            let token = read_session_token(session_file)?;
+            let (switch, label) = if enabled {
+                (crate::proto::admin::set_cron_enabled_request::Switch::On(()), "enabled")
+            } else {
+                let confirmation = io
+                    .prompt_line(&format!(
+                        "Disable scheduled cron {key}? Future runs will stop until re-enabled. \
+                         Type yes to confirm",
+                    ))
+                    .await?;
+                if confirmation.as_str() != "yes" {
+                    return Err("cron disable aborted".to_owned());
+                }
+                (crate::proto::admin::set_cron_enabled_request::Switch::Off(()), "disabled")
+            };
+            let request = authorized(
+                crate::proto::admin::SetCronEnabledRequest {
+                    key: key.clone(),
+                    switch: Some(switch),
+                },
+                &token,
+            )?;
+            client.set_cron_enabled(request).await.map_err(|status| format_status(&status))?;
+            writeln!(io.out, "cron {key}: {label}")
+                .and_then(|()| io.out.flush())
+                .map_err(|error| format!("stdout: {error}"))?;
         },
         Action::KeysetsList { json } => {
             let token = read_session_token(session_file)?;
@@ -2815,6 +2812,15 @@ async fn run_with_io(
         },
         Action::MessagesRevive { id } => {
             let token = read_session_token(session_file)?;
+            let confirmation = io
+                .prompt_line(&format!(
+                    "Revive dead outbox message {id}? Revival can dispatch another Lightning \
+                     payment attempt. Type yes to confirm",
+                ))
+                .await?;
+            if confirmation.as_str() != "yes" {
+                return Err("message revival aborted".to_owned());
+            }
             let request = authorized(crate::proto::admin::ReviveMessageRequest { id }, &token)?;
             client.revive_message(request).await.map_err(|status| format_status(&status))?;
             writeln!(io.out, "message {id} revived")
@@ -4118,12 +4124,20 @@ mod tests {
         );
         assert_eq!(
             parse_request(&["crons", "enable", "k"]).action,
-            crate::admin_cli::Action::CronsEnable { key: "k".to_owned() }
+            crate::admin_cli::Action::CronsSet { key: "k".to_owned(), enabled: true }
         );
         assert_eq!(
             parse_request(&["crons", "disable", "k"]).action,
-            crate::admin_cli::Action::CronsDisable { key: "k".to_owned() }
+            crate::admin_cli::Action::CronsSet { key: "k".to_owned(), enabled: false }
         );
+        let longest = "a".repeat(database::queries::cron_runs::KEY_SIZE_MAX);
+        for sub in ["enable", "disable"] {
+            parse_request(&["crons", sub, &longest]);
+            for key in ["", "a\nb", "a\x1b[2J", "--yes", &format!("{longest}a")] {
+                let result = crate::admin_cli::parse(&words(&["crons", sub, key])).unwrap();
+                assert_eq!(result.unwrap_err(), handlers::grpc::admin::NOT_A_CRON_KEY);
+            }
+        }
         assert!(crate::admin_cli::parse(&words(&["crons", "bad"])).unwrap().is_err());
         assert!(crate::admin_cli::parse(&words(&["crons", "bad", "k"])).unwrap().is_err());
 
@@ -5108,6 +5122,8 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
     struct MockAdminGrpc {
         list_keysets_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         rotated_expected_ids: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        cron_switches: std::sync::Arc<std::sync::Mutex<Vec<(String, bool)>>>,
+        revived_ids: std::sync::Arc<std::sync::Mutex<Vec<i64>>>,
     }
 
     impl tonic::server::NamedService for MockAdminGrpc {
@@ -5131,6 +5147,8 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         fn call(&mut self, req: tonic::codegen::http::Request<tonic::body::Body>) -> Self::Future {
             let list_calls = std::sync::Arc::clone(&self.list_keysets_calls);
             let rotated_ids = std::sync::Arc::clone(&self.rotated_expected_ids);
+            let cron_switches = std::sync::Arc::clone(&self.cron_switches);
+            let revived_ids = std::sync::Arc::clone(&self.revived_ids);
             Box::pin(async move {
                 let path = req.uri().path().to_owned();
                 let body_bytes =
@@ -5164,6 +5182,26 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                         };
                         prost::Message::encode_to_vec(&msg)
                     },
+                    "/serialmint.admin.v1.AdminService/SetCronEnabled" => {
+                        let decoded: crate::proto::admin::SetCronEnabledRequest =
+                            prost::Message::decode(payload).unwrap();
+                        let enabled = match decoded.switch.unwrap() {
+                            crate::proto::admin::set_cron_enabled_request::Switch::On(()) => true,
+                            crate::proto::admin::set_cron_enabled_request::Switch::Off(()) => false,
+                        };
+                        cron_switches.lock().unwrap().push((decoded.key, enabled));
+                        prost::Message::encode_to_vec(
+                            &crate::proto::admin::SetCronEnabledResponse {},
+                        )
+                    },
+                    "/serialmint.admin.v1.AdminService/ReviveMessage" => {
+                        let decoded: crate::proto::admin::ReviveMessageRequest =
+                            prost::Message::decode(payload).unwrap();
+                        revived_ids.lock().unwrap().push(decoded.id);
+                        prost::Message::encode_to_vec(
+                            &crate::proto::admin::ReviveMessageResponse {},
+                        )
+                    },
                     other => {
                         let response = tonic::Status::unimplemented(other).into_http();
                         return Ok(response);
@@ -5194,9 +5232,13 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
 
         let list_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let rotated_ids = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let cron_switches = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let revived_ids = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let mock = MockAdminGrpc {
             list_keysets_calls: std::sync::Arc::clone(&list_calls),
             rotated_expected_ids: std::sync::Arc::clone(&rotated_ids),
+            cron_switches: std::sync::Arc::clone(&cron_switches),
+            revived_ids: std::sync::Arc::clone(&revived_ids),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -5242,6 +5284,42 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         assert!(prompt.contains(ACTIVE_KEYSET_ID), "{prompt}");
         assert!(prompt.contains("fee_ppk=75"), "{prompt}");
         assert!(output.contains(&format!("rotated to {ROTATED_KEYSET_ID}")), "{output}");
+
+        let disable_args = ["crons", "disable", "settle-pending-melts"];
+        for bad in ["no\n", "YES\n", "y\n"] {
+            let aborted = run_cli(&trusted, &token_path, &disable_args, bad).await.unwrap_err();
+            assert_eq!(aborted, "cron disable aborted", "{bad:?}");
+        }
+        assert!(cron_switches.lock().unwrap().is_empty());
+        let (out, prompt) = run_cli(&trusted, &token_path, &disable_args, "yes\n").await.unwrap();
+        assert!(prompt.contains("settle-pending-melts"), "{prompt}");
+        assert!(prompt.contains("until re-enabled"), "{prompt}");
+        assert!(prompt.contains("Type yes to confirm"), "{prompt}");
+        assert_eq!(out, "cron settle-pending-melts: disabled\n");
+
+        let (out, prompt) =
+            run_cli(&trusted, &token_path, &["crons", "enable", "settle-pending-melts"], "")
+                .await
+                .unwrap();
+        assert_eq!(prompt, "");
+        assert_eq!(out, "cron settle-pending-melts: enabled\n");
+        assert_eq!(
+            *cron_switches.lock().unwrap(),
+            [("settle-pending-melts".to_owned(), false), ("settle-pending-melts".to_owned(), true),]
+        );
+
+        let revive_args = ["messages", "revive", "42"];
+        for bad in ["no\n", "YES\n", "y\n"] {
+            let aborted = run_cli(&trusted, &token_path, &revive_args, bad).await.unwrap_err();
+            assert_eq!(aborted, "message revival aborted", "{bad:?}");
+        }
+        assert!(revived_ids.lock().unwrap().is_empty());
+        let (out, prompt) = run_cli(&trusted, &token_path, &revive_args, "yes\n").await.unwrap();
+        assert!(prompt.contains("42"), "{prompt}");
+        assert!(prompt.contains("payment attempt"), "{prompt}");
+        assert!(prompt.contains("Type yes to confirm"), "{prompt}");
+        assert_eq!(out, "message 42 revived\n");
+        assert_eq!(*revived_ids.lock().unwrap(), [42]);
 
         shutdown.send(()).unwrap();
         server.await.unwrap().unwrap();
@@ -5525,10 +5603,16 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         assert!(out.contains("enabled"), "{out}");
         let (out, _) = run_cli(&endpoint, &session_path, &["crons", "list"], "").await.unwrap();
         assert!(out.lines().next().unwrap().contains("enabled (default)"), "{out}");
-        let (out, _) =
-            run_cli(&endpoint, &session_path, &["crons", "disable", &first_cron_key], "")
+        let aborted =
+            run_cli(&endpoint, &session_path, &["crons", "disable", &first_cron_key], "no\n")
+                .await
+                .unwrap_err();
+        assert_eq!(aborted, "cron disable aborted");
+        let (out, prompt) =
+            run_cli(&endpoint, &session_path, &["crons", "disable", &first_cron_key], "yes\n")
                 .await
                 .unwrap();
+        assert!(prompt.contains(&first_cron_key), "{prompt}");
         assert!(out.contains("disabled"), "{out}");
         let (out, _) = run_cli(&endpoint, &session_path, &["crons", "list"], "").await.unwrap();
         assert!(out.contains("disabled at="), "{out}");
@@ -5920,8 +6004,14 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         let (out, _) =
             run_cli(&endpoint, &session_path, &["messages", "list-dead"], "").await.unwrap();
         assert_eq!(out, "dead_messages: none\n");
+        let aborted = run_cli(&endpoint, &session_path, &["messages", "revive", "999999"], "no\n")
+            .await
+            .unwrap_err();
+        assert_eq!(aborted, "message revival aborted");
         assert!(
-            run_cli(&endpoint, &session_path, &["messages", "revive", "999999"], "").await.is_err()
+            run_cli(&endpoint, &session_path, &["messages", "revive", "999999"], "yes\n")
+                .await
+                .is_err()
         );
 
         let (out, _) = run_cli(&endpoint, &session_path, &["solvency"], "").await.unwrap();
@@ -6409,6 +6499,25 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         assert!(cli_out.contains("pending_melt_fee_reserve: 7 sat"), "{cli_out}");
         assert!(cli_out.contains("onchain_confirmed: 50 sat"), "{cli_out}");
         assert!(cli_out.contains("ledger_anomalies: none"), "{cli_out}");
+
+        lightning.set_reserve_balances(features::solvency::LndBalances {
+            channel_local_satoshis: 50,
+            onchain_confirmed_satoshis: 0,
+            ..features::solvency::LndBalances::default()
+        });
+        let ended = served.run_check_solvency_cron().await;
+        assert!(matches!(ended, database::queries::cron_runs::Ended::Failure(_)));
+
+        let (crons_out, _) =
+            run_cli(&endpoint, &solo_session, &["crons", "list"], "").await.unwrap();
+        let solvency_line =
+            crons_out.lines().find(|line| line.starts_with("check-solvency ")).unwrap();
+        assert!(solvency_line.contains("last_run=failure"), "{solvency_line}");
+        assert!(
+            solvency_line
+                .contains("error=mint is insolvent: deficit_satoshis=114, ledger_anomalies=0"),
+            "{solvency_line}"
+        );
 
         lightning.set_failure("lnd down");
         let fail_req =

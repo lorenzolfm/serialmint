@@ -286,7 +286,7 @@ pub async fn claim(
 pub async fn abandon_all_overdue(
     connection: &mut crate::WriteConnection<'_>,
     batch: std::num::NonZeroU16,
-) -> Result<usize, crate::Error> {
+) -> Result<Vec<crate::queries::crons::StoredKey>, crate::Error> {
     let now = connection.now();
     let open_runs = diesel::alias!(crate::schema::cron_runs as open_runs);
     let deadline = open_runs.field(crate::schema::cron_runs::deadline);
@@ -305,8 +305,9 @@ pub async fn abandon_all_overdue(
         crate::schema::cron_runs::finished_at.eq(now),
         crate::schema::cron_runs::outcome.eq(Outcome::Abandoned),
         crate::schema::cron_runs::error.eq(None::<CronError>),
-    ));
-    abandon.execute_at_most(connection, usize::from(batch.get())).await
+    ))
+    .returning(crate::schema::cron_runs::key);
+    abandon.get_at_most(connection, batch.get()).await
 }
 
 pub async fn finish(

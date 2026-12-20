@@ -51,6 +51,7 @@ unreadable or unmatchable.
 - Verify backups with `serialmint doctor` on an isolated restore with the matching release and a
   test LND endpoint. Inspect the `encryption_keys` result specifically. Require `pass`, since a
   missing sentinel or keyset only warns. Expect an identity failure for a different test node.
+  Promote the restore first, because `postgres_capacity` fails while PostgreSQL is in recovery.
   Never start workers on a clone with access to production LND or production queues.
 
 ## 2. Coordinated PostgreSQL and LND Backup and Restore
@@ -84,7 +85,8 @@ Three PostgreSQL tables track the incoming settlement stream. Each holds at most
 2. Take a PostgreSQL base backup and verify the required WAL is archived.
 3. Preserve the latest SCB. Stopping the mint does not stop Lightning payments. Keep the original
    LND state current and retain the payment records across the snapshot interval.
-4. Confirm LND is synced, then restart the mint. Keep the cursor when resuming the same history.
+4. Confirm LND reports `synced_to_chain`, which startup requires, then restart the mint. Keep the
+   cursor when resuming the same history.
 
 ### Disaster Restore Order
 
@@ -222,10 +224,11 @@ and session file throughout.
 ### Lost Passkey or TOTP Device
 
 If the password and TOTP are available, remove all live passkeys for the affected account
-from the host. This also ends its active sessions.
+from the host. This also ends its active sessions. Interactive runs prompt for `yes`; pass
+`--yes` when piping the email on stdin.
 
 ```sh
-printf 'admin@example.com\n' | serialmint admin remove-passkeys
+printf 'admin@example.com\n' | serialmint admin remove-passkeys --yes
 ```
 
 If only the TOTP device is lost, try an unused recovery code at the second-factor prompt for
@@ -236,10 +239,11 @@ If only the TOTP device is lost, try an unused recovery code at the second-facto
 
 There is no offline password or TOTP reset. Check for a working admin with `GrantPermission`
 before deactivating a locked account. Deactivation ends sessions and preserves audit history.
-The email stays reserved. Use a distinct email for the replacement.
+The email stays reserved. Use a distinct email for the replacement. Interactive runs prompt
+for `yes`; pass `--yes` when piping the email on stdin.
 
 ```sh
-printf 'locked-admin@example.com\n' | serialmint admin deactivate
+printf 'locked-admin@example.com\n' | serialmint admin deactivate --yes
 ```
 
 - With a working granter, run `printf 'recovery-admin@example.com\n' | serialmint admin create`

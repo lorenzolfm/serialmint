@@ -66,15 +66,15 @@ const MINT_SEED: (&str, &str) = (
 const LND_ENDPOINT: (&str, &str) = ("LND_ENDPOINT", "https://127.0.0.1:10009");
 const LND_TLS_CERT: (&str, &str) = (
     "LND_TLS_CERT",
-    "LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tClptRnJaUT09Ci0tLS0tRU5EIENFUlRJRklDQVRFLS0tLS0K",
+    "LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tClZFVlRWQT09Ci0tLS0tRU5EIENFUlRJRklDQVRFLS0tLS0K",
 );
 const LND_MACAROON: (&str, &str) = ("LND_MACAROON", "0102030405060708090a0b0c0d0e0f10");
 const ADMIN_SOCKET: (&str, &str) = ("ADMIN_GRPC_SOCKET", "127.0.0.1:0");
 const ADMIN_SLOTS: (&str, &str) = ("ADMIN_HASHER_SLOTS", "1");
 const ERROR_FLOOR: (&str, &str) = ("ADMIN_ERROR_FLOOR_MILLIS", "1");
 const TRUSTED: (&str, &str) = ("TRUSTED_PROXIES", "none");
-const RELYING_PARTY_ID: (&str, &str) = ("WEBAUTHN_RELYING_PARTY_ID", "localhost");
-const ORIGIN: (&str, &str) = ("WEBAUTHN_ORIGIN", "http://localhost");
+const RELYING_PARTY_ID: (&str, &str) = ("WEBAUTHN_RELYING_PARTY_ID", "example.com");
+const ORIGIN: (&str, &str) = ("WEBAUTHN_ORIGIN", "https://admin.example.com");
 const DRAIN: (&str, &str) = ("DRAIN_SECONDS", "0");
 const MIGRATE_WAIT: (&str, &str) = ("MIGRATE_WAIT_SECONDS", "60");
 
@@ -180,8 +180,8 @@ async fn reads_the_settings_files_in_its_working_directory() {
     let base = format!(
         "GRPC_SOCKET=127.0.0.1:1\nREST_SOCKET=127.0.0.1:2\nADMIN_GRPC_SOCKET=127.0.0.1:0\n\
          ADMIN_HASHER_SLOTS=1\nADMIN_ERROR_FLOOR_MILLIS=1\nTRUSTED_PROXIES=none\n\
-         WEBAUTHN_RELYING_PARTY_ID=localhost\n\
-         WEBAUTHN_ORIGIN=http://localhost\n{}",
+         WEBAUTHN_RELYING_PARTY_ID=example.com\n\
+         WEBAUTHN_ORIGIN=https://admin.example.com\n{}",
         others()
     );
     let test_database = database::testing::test_database().await;
@@ -438,7 +438,7 @@ async fn a_wrong_setting_stops_the_boot_and_is_named() {
 fn sockets() -> String {
     "GRPC_SOCKET=127.0.0.1:1\nREST_SOCKET=127.0.0.1:2\nADMIN_GRPC_SOCKET=127.0.0.1:3\n\
      ADMIN_HASHER_SLOTS=1\nADMIN_ERROR_FLOOR_MILLIS=1\nTRUSTED_PROXIES=none\n\
-     WEBAUTHN_RELYING_PARTY_ID=localhost\nWEBAUTHN_ORIGIN=http://localhost\n"
+     WEBAUTHN_RELYING_PARTY_ID=example.com\nWEBAUTHN_ORIGIN=https://admin.example.com\n"
         .to_owned()
 }
 
@@ -941,6 +941,7 @@ async fn doctor_passes_healthy_stack_and_is_read_only_without_leaking_secrets() 
         [
             "environment",
             "cron_and_outbox",
+            "postgres_tls",
             "postgres_capacity",
             "migrations",
             "encryption_keys",
@@ -948,9 +949,10 @@ async fn doctor_passes_healthy_stack_and_is_read_only_without_leaking_secrets() 
             "lnd_probe",
         ]
     );
-    assert_eq!(checks[4]["status"], "warn");
-    assert_eq!(checks[6]["status"], "warn");
-    assert!(checks[6]["detail"].as_str().unwrap().contains("unbound"));
+    assert_eq!(checks[2]["status"], "pass");
+    assert_eq!(checks[5]["status"], "warn");
+    assert_eq!(checks[7]["status"], "warn");
+    assert!(checks[7]["detail"].as_str().unwrap().contains("unbound"));
     for secret in
         [SENSITIVE.1, REGULAR.1, TOTP.1, ADMIN_LOG.1, BLIND_INDEX.1, MINT_SEED.1, LND_MACAROON.1]
     {
@@ -984,7 +986,7 @@ async fn doctor_redacts_invalid_credentials_and_reports_all_skipped_checks() {
     assert_eq!(report["ok"], false);
     assert_eq!(report["status"], "fail");
     let checks = report["checks"].as_array().unwrap();
-    assert_eq!(checks.len(), 7);
+    assert_eq!(checks.len(), 8);
     for (name, _) in environment {
         assert!(checks[0]["detail"].as_str().unwrap().contains(name), "{text}");
     }
@@ -1222,6 +1224,207 @@ async fn doctor_and_serve_reject_readonly_and_invoice_macaroons() {
     .await;
     assert_eq!(ended.stderr, "");
     assert!(ended.stdout.contains("info:read"), "{}", ended.stdout);
+}
+
+#[tokio::test]
+async fn doctor_and_serve_reject_unsynced_lnd() {
+    let test_database = database::testing::test_database().await;
+    let unsynced = lnd::MockLnd::start_unsynced(LND_MACAROON.1).await;
+
+    let ended = booted::Booted::refused(
+        "serve_unsynced_lnd",
+        test_database.url(),
+        &[("LND_ENDPOINT", unsynced.endpoint()), ("LND_TLS_CERT", unsynced.tls_cert_base64())],
+    )
+    .await;
+    assert_eq!(ended.stderr, "");
+    assert!(ended.stdout.contains("not synced to chain"), "{}", ended.stdout);
+
+    let output = tokio::time::timeout(
+        WAIT_MAX,
+        booted::command("doctor_unsynced_lnd", test_database.url(), Some(&unsynced), &[])
+            .args(["doctor", "--json"])
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["ok"], serde_json::Value::Bool(false), "{report}");
+    let probe = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["name"] == "lnd_probe")
+        .unwrap();
+    assert_eq!(probe["status"], "fail", "{probe}");
+    assert!(probe["detail"].as_str().unwrap().contains("not synced to chain"), "{probe}");
+}
+
+#[tokio::test]
+async fn doctor_and_serve_warn_on_dev_environment_and_disabled_crons() {
+    let test_database = database::testing::test_database().await;
+    let lnd = lnd::MockLnd::start(LND_MACAROON.1).await;
+    let switcher = database::testing::Switcher::new(test_database.url()).await.unwrap();
+    switcher.switch("expire-quotes", false).await.unwrap();
+
+    let dev_env = [
+        ("ALLOW_TRACKED_DEV_KEYS", "true"),
+        ("WEBAUTHN_RELYING_PARTY_ID", "localhost"),
+        ("WEBAUTHN_ORIGIN", "http://localhost"),
+    ];
+    let output = tokio::time::timeout(
+        WAIT_MAX,
+        booted::command("doctor_dev_warnings", test_database.url(), Some(&lnd), &dev_env)
+            .args(["doctor", "--json"])
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["ok"], serde_json::Value::Bool(true), "{report}");
+    assert_eq!(report["status"], "warn", "{report}");
+    let checks = report["checks"].as_array().unwrap();
+    let env_check = checks.iter().find(|item| item["name"] == "environment").unwrap();
+    assert_eq!(env_check["status"], "warn", "{env_check}");
+    let env_detail = env_check["detail"].as_str().unwrap();
+    assert!(env_detail.contains("ALLOW_TRACKED_DEV_KEYS=true"), "{env_detail}");
+    assert!(env_detail.contains("WEBAUTHN_RELYING_PARTY_ID is localhost"), "{env_detail}");
+    assert!(env_detail.contains("WEBAUTHN_ORIGIN"), "{env_detail}");
+
+    let cron_check = checks.iter().find(|item| item["name"] == "cron_and_outbox").unwrap();
+    assert_eq!(cron_check["status"], "warn", "{cron_check}");
+    assert!(cron_check["detail"].as_str().unwrap().contains("expire-quotes"), "{cron_check}");
+
+    let booted = booted::Booted::start("serve_dev_warnings", test_database.url(), &dev_env).await;
+    let ended = booted.terminate().await;
+    ended.well();
+    assert!(ended.stdout.contains("ALLOW_TRACKED_DEV_KEYS=true"), "{}", ended.stdout);
+    assert!(ended.stdout.contains("WEBAUTHN_RELYING_PARTY_ID is localhost"), "{}", ended.stdout);
+    assert!(ended.stdout.contains("WEBAUTHN_ORIGIN"), "{}", ended.stdout);
+    assert!(ended.stdout.contains("expire-quotes"), "{}", ended.stdout);
+}
+
+#[tokio::test]
+async fn serve_warns_without_blocking_when_wallet_balance_permission_is_missing() {
+    let test_database = database::testing::test_database().await;
+    let lnd = lnd::MockLnd::start_with_permissions(
+        LND_MACAROON.1,
+        &[
+            ("info", "read"),
+            ("invoices", "read"),
+            ("invoices", "write"),
+            ("offchain", "read"),
+            ("offchain", "write"),
+            ("macaroon", "read"),
+        ],
+    )
+    .await;
+    let booted = booted::Booted::start(
+        "serve_missing_wallet_balance",
+        test_database.url(),
+        &[("LND_ENDPOINT", lnd.endpoint()), ("LND_TLS_CERT", lnd.tls_cert_base64())],
+    )
+    .await;
+    let ended = booted.terminate().await;
+    ended.well();
+    assert!(ended.stdout.contains("WalletBalance"), "{}", ended.stdout);
+    assert!(ended.stdout.contains("onchain:read"), "{}", ended.stdout);
+}
+
+#[tokio::test]
+async fn doctor_and_serve_reject_tracked_lnd_tls_cert_placeholder() {
+    let directory = directory("tracked_lnd_tls_cert");
+    let tracked =
+        "LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tClptRnJaUT09Ci0tLS0tRU5EIENFUlRJRklDQVRFLS0tLS0K";
+    std::fs::write(directory.join(".env"), settings().replace(LND_TLS_CERT.1, tracked)).unwrap();
+
+    let stderr = refused(&directory, DATABASE).await;
+    assert!(stderr.contains("LND_TLS_CERT"), "{stderr}");
+    assert!(stderr.contains("the public key that .env tracks"), "{stderr}");
+
+    let output = tokio::time::timeout(
+        WAIT_MAX,
+        binary(&directory, DATABASE).args(["doctor", "--json"]).output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let env_check = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["name"] == "environment")
+        .unwrap();
+    assert_eq!(env_check["status"], "fail", "{env_check}");
+    assert!(env_check["detail"].as_str().unwrap().contains("LND_TLS_CERT"), "{env_check}");
+}
+
+#[tokio::test]
+async fn doctor_and_serve_reject_postgres_role_without_write_privileges() {
+    let test_database = database::testing::test_database().await;
+    let lnd = lnd::MockLnd::start(LND_MACAROON.1).await;
+    let (client, connection) =
+        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    let db_name: String = client.query_one("SELECT current_database()", &[]).await.unwrap().get(0);
+    let role = format!("{db_name}_ro");
+    client
+        .batch_execute(&format!(
+            "CREATE ROLE {role} LOGIN; \
+             GRANT USAGE ON SCHEMA public TO {role}; \
+             GRANT SELECT ON ALL TABLES IN SCHEMA public TO {role};"
+        ))
+        .await
+        .unwrap();
+    let rest = test_database.url().strip_prefix("postgres://").unwrap();
+    let ro_url = match rest.split_once('@') {
+        Some((_, after)) => format!("postgres://{role}@{after}"),
+        None => format!("postgres://{role}@{rest}"),
+    };
+
+    let output = tokio::time::timeout(
+        WAIT_MAX,
+        booted::command("doctor_ro_role", &ro_url, Some(&lnd), &[])
+            .args(["doctor", "--json"])
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let pg = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["name"] == "postgres_capacity")
+        .unwrap();
+    assert_eq!(pg["status"], "fail", "{pg}");
+    assert!(pg["detail"].as_str().unwrap().contains("lacks required write privileges"), "{pg}");
+
+    let ended = booted::Booted::refused(
+        "serve_ro_role",
+        &ro_url,
+        &[("LND_ENDPOINT", lnd.endpoint()), ("LND_TLS_CERT", lnd.tls_cert_base64())],
+    )
+    .await;
+    assert_eq!(ended.stderr, "");
+    assert!(ended.stdout.contains("lacks required write privileges"), "{}", ended.stdout);
+
+    client
+        .batch_execute(&format!(
+            "REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {role}; \
+                                 REVOKE USAGE ON SCHEMA public FROM {role}; \
+                                 DROP ROLE {role};"
+        ))
+        .await
+        .unwrap();
 }
 
 fn line_of<'text>(text: &'text str, part: &str) -> &'text str {

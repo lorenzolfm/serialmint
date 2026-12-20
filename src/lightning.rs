@@ -1861,6 +1861,9 @@ fn parse_node_info(
     let network = network.ok_or_else(|| {
         LightningError::InvalidResponse("GetInfo missing supported bitcoin chain".to_owned())
     })?;
+    if !info.synced_to_chain {
+        return Err(LightningError::Rpc("LND is not synced to chain".to_owned()));
+    }
     Ok(features::melt::LightningNodeInfo { network, identity_pubkey })
 }
 
@@ -1958,6 +1961,7 @@ struct FakeState {
         database::queries::mint_quotes::PaymentHash,
         Vec<FakePaymentAttempt>,
     >,
+    track_attempts: std::collections::HashMap<database::queries::mint_quotes::PaymentHash, u32>,
     track_errors: std::collections::HashMap<database::queries::mint_quotes::PaymentHash, String>,
     subscribers: Vec<FakeSender>,
     subscribe_cursors: Vec<u64>,
@@ -2196,6 +2200,12 @@ impl FakeLightning {
     }
 
     #[must_use]
+    pub fn track_attempts(&self, payment_hash: database::queries::mint_quotes::PaymentHash) -> u32 {
+        let state = self.lock_state();
+        state.track_attempts.get(&payment_hash).copied().unwrap_or(0)
+    }
+
+    #[must_use]
     pub fn payment_attempts(
         &self,
         payment_hash: database::queries::mint_quotes::PaymentHash,
@@ -2282,8 +2292,9 @@ impl Lightning for FakeLightning {
         Box<dyn Future<Output = Result<PaymentState, LightningError>> + Send + 'client>,
     > {
         Box::pin(async move {
-            let state = self.lock_state();
+            let mut state = self.lock_state();
             state.check_failure()?;
+            *state.track_attempts.entry(payment_hash).or_insert(0) += 1;
             if let Some(message) = state.track_errors.get(&payment_hash) {
                 return Err(LightningError::Rpc(message.clone()));
             }
@@ -2557,6 +2568,7 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
             Ok(tonic::Response::new(crate::lightning::lnrpc::GetInfoResponse {
                 identity_pubkey:
                     "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798".to_owned(),
+                synced_to_chain: true,
                 chains: vec![crate::lightning::lnrpc::Chain {
                     chain: "bitcoin".to_owned(),
                     network: "regtest".to_owned(),
@@ -4522,6 +4534,7 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
 
         let bad_pubkey = crate::lightning::lnrpc::GetInfoResponse {
             identity_pubkey: "not-a-pubkey".to_owned(),
+            synced_to_chain: true,
             chains: vec![crate::lightning::lnrpc::Chain {
                 chain: "bitcoin".to_owned(),
                 network: "regtest".to_owned(),
@@ -4531,12 +4544,14 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
 
         let missing_chain = crate::lightning::lnrpc::GetInfoResponse {
             identity_pubkey: VALID_PUBKEY_EVEN.to_owned(),
+            synced_to_chain: true,
             chains: Vec::new(),
         };
         assert!(crate::lightning::parse_node_info(&missing_chain).is_err());
 
         let unknown_network = crate::lightning::lnrpc::GetInfoResponse {
             identity_pubkey: VALID_PUBKEY_EVEN.to_owned(),
+            synced_to_chain: true,
             chains: vec![crate::lightning::lnrpc::Chain {
                 chain: "bitcoin".to_owned(),
                 network: "mutinynet".to_owned(),
@@ -4546,6 +4561,7 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
 
         let multiple_bitcoin_chains = crate::lightning::lnrpc::GetInfoResponse {
             identity_pubkey: VALID_PUBKEY_EVEN.to_owned(),
+            synced_to_chain: true,
             chains: vec![
                 crate::lightning::lnrpc::Chain {
                     chain: "bitcoin".to_owned(),
@@ -4558,6 +4574,20 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
             ],
         };
         assert!(crate::lightning::parse_node_info(&multiple_bitcoin_chains).is_err());
+
+        let unsynced = crate::lightning::lnrpc::GetInfoResponse {
+            identity_pubkey: VALID_PUBKEY_EVEN.to_owned(),
+            synced_to_chain: false,
+            chains: vec![crate::lightning::lnrpc::Chain {
+                chain: "bitcoin".to_owned(),
+                network: "regtest".to_owned(),
+            }],
+        };
+        assert!(matches!(
+            crate::lightning::parse_node_info(&unsynced),
+            Err(crate::lightning::LightningError::Rpc(message))
+                if message.contains("not synced to chain")
+        ));
 
         let mut at_max_chains = vec![
             crate::lightning::lnrpc::Chain {
@@ -4572,6 +4602,7 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
         });
         let at_max_chains = crate::lightning::lnrpc::GetInfoResponse {
             identity_pubkey: VALID_PUBKEY_EVEN.to_owned(),
+            synced_to_chain: true,
             chains: at_max_chains,
         };
         assert_eq!(
@@ -4592,6 +4623,7 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
         });
         let too_many_chains = crate::lightning::lnrpc::GetInfoResponse {
             identity_pubkey: VALID_PUBKEY_EVEN.to_owned(),
+            synced_to_chain: true,
             chains: too_many_chains,
         };
         assert!(matches!(
@@ -4602,6 +4634,7 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
 
         let with_non_bitcoin_chain = crate::lightning::lnrpc::GetInfoResponse {
             identity_pubkey: VALID_PUBKEY_EVEN.to_owned(),
+            synced_to_chain: true,
             chains: vec![
                 crate::lightning::lnrpc::Chain {
                     chain: "litecoin".to_owned(),
@@ -4629,6 +4662,7 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
             let parsed =
                 crate::lightning::parse_node_info(&crate::lightning::lnrpc::GetInfoResponse {
                     identity_pubkey: VALID_PUBKEY_ODD.to_owned(),
+                    synced_to_chain: true,
                     chains: vec![crate::lightning::lnrpc::Chain {
                         chain: "bitcoin".to_owned(),
                         network: network_name.to_owned(),

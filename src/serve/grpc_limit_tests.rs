@@ -16,18 +16,42 @@ const HTTP2_CLIENT_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
 const HTTP2_EMPTY_SETTINGS: &[u8] = &[0, 0, 0, 4, 0, 0, 0, 0, 0];
 
+const HTTP2_SETTINGS_ACK: &[u8] = &[0, 0, 0, 4, 1, 0, 0, 0, 0];
+
+const HTTP2_PING_ACK: &[u8] = &[0, 0, 8, 6, 1, 0, 0, 0, 0];
+
+const IDLE_WAIT_DEFAULT: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn test_limits_with(
+    connections_max: usize,
+    connections_per_ip_max: usize,
+    handshake_timeout: std::time::Duration,
+    idle_timeout: std::time::Duration,
+    streams_per_connection_max: u32,
+) -> crate::serve::GrpcLimits {
+    crate::serve::GrpcLimits::new(
+        std::num::NonZeroUsize::new(connections_max).unwrap(),
+        std::num::NonZeroUsize::new(connections_per_ip_max).unwrap(),
+        handshake_timeout,
+        idle_timeout,
+        KEEPALIVE_INTERVAL,
+        KEEPALIVE_TIMEOUT,
+        std::time::Duration::from_secs(60),
+        std::num::NonZeroU32::new(streams_per_connection_max).unwrap(),
+    )
+}
+
 fn test_limits(
     connections_max: usize,
     handshake_timeout: std::time::Duration,
     streams_per_connection_max: u32,
 ) -> crate::serve::GrpcLimits {
-    crate::serve::GrpcLimits::new(
-        std::num::NonZeroUsize::new(connections_max).unwrap(),
+    test_limits_with(
+        connections_max,
+        connections_max,
         handshake_timeout,
-        KEEPALIVE_INTERVAL,
-        KEEPALIVE_TIMEOUT,
-        std::time::Duration::from_secs(60),
-        std::num::NonZeroU32::new(streams_per_connection_max).unwrap(),
+        IDLE_WAIT_DEFAULT,
+        streams_per_connection_max,
     )
 }
 
@@ -336,4 +360,273 @@ async fn health_takes_a_message_up_to_the_limit_and_refuses_one_past_it() {
 
     let status = client.check(at_limit).await.unwrap_err();
     assert_eq!(status.code(), tonic::Code::NotFound, "{status:?}");
+}
+
+async fn health_client_from(
+    source: std::net::IpAddr,
+    address: std::net::SocketAddr,
+) -> tonic_health::pb::health_client::HealthClient<tonic::transport::Channel> {
+    let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
+        .unwrap()
+        .local_address(Some(source));
+    let channel = endpoint.connect().await.unwrap();
+    tonic_health::pb::health_client::HealthClient::new(channel)
+}
+
+#[tokio::test]
+async fn idle_post_preface_client_that_acks_pings_is_disconnected_and_releases_its_permit() {
+    let idle_timeout = std::time::Duration::from_millis(800);
+    let limits = test_limits_with(1, 1, std::time::Duration::from_secs(5), idle_timeout, 8);
+    let (address, drain, tasks) = start_server(tonic::service::Routes::default(), limits).await;
+
+    let started = tokio::time::Instant::now();
+    let mut idle = tokio::net::TcpStream::connect(address).await.unwrap();
+    idle.write_all(HTTP2_CLIENT_PREFACE).await.unwrap();
+    idle.write_all(HTTP2_EMPTY_SETTINGS).await.unwrap();
+
+    let pings_acked = tokio::time::timeout(WAIT_MAX, async {
+        let mut acked = 0_usize;
+        let mut header = [0_u8; 9];
+        loop {
+            match idle.read_exact(&mut header).await {
+                Ok(_) => {},
+                Err(error) => {
+                    assert_disconnected(Err(error));
+                    return acked;
+                },
+            }
+            let length = (usize::from(header[0]) << 16)
+                | (usize::from(header[1]) << 8)
+                | usize::from(header[2]);
+            let frame_type = header[3];
+            let flags = header[4];
+            let mut payload = vec![0_u8; length];
+            if length > 0 {
+                match idle.read_exact(&mut payload).await {
+                    Ok(_) => {},
+                    Err(error) => {
+                        assert_disconnected(Err(error));
+                        return acked;
+                    },
+                }
+            }
+            if frame_type == 4 && (flags & 1) == 0 {
+                if let Err(error) = idle.write_all(HTTP2_SETTINGS_ACK).await {
+                    assert_disconnected(Err(error));
+                    return acked;
+                }
+            } else if frame_type == 6 && (flags & 1) == 0 {
+                assert_eq!(payload.len(), 8);
+                if let Err(error) = idle.write_all(HTTP2_PING_ACK).await {
+                    assert_disconnected(Err(error));
+                    return acked;
+                }
+                if let Err(error) = idle.write_all(&payload).await {
+                    assert_disconnected(Err(error));
+                    return acked;
+                }
+                acked += 1;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let elapsed = started.elapsed();
+    assert!(pings_acked >= 1, "expected at least one PING ACK before idle disconnect");
+    assert!(elapsed >= idle_timeout, "{elapsed:?}");
+    assert!(elapsed < limits.handshake_timeout, "{elapsed:?}");
+
+    let mut client = tokio::time::timeout(WAIT_MAX, health_client(address)).await.unwrap();
+    client.check(tonic_health::pb::HealthCheckRequest { service: String::new() }).await.unwrap();
+    drop(drain);
+    drop(tasks);
+}
+
+#[tokio::test]
+async fn per_ip_cap_rejects_excess_connections_without_blocking_a_second_ip() {
+    let limits = test_limits_with(4, 2, std::time::Duration::from_secs(5), IDLE_WAIT_DEFAULT, 8);
+    let (address, drain, tasks) = start_server(tonic::service::Routes::default(), limits).await;
+
+    let mut first =
+        health_client_from(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), address).await;
+    first.check(tonic_health::pb::HealthCheckRequest { service: String::new() }).await.unwrap();
+    let mut second =
+        health_client_from(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), address).await;
+    second.check(tonic_health::pb::HealthCheckRequest { service: String::new() }).await.unwrap();
+
+    let excess_socket = tokio::net::TcpSocket::new_v4().unwrap();
+    excess_socket.bind(std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0))).unwrap();
+    let mut excess = excess_socket.connect(address).await.unwrap();
+    let mut drained = Vec::new();
+    let excess_read =
+        tokio::time::timeout(WAIT_MAX, excess.read_to_end(&mut drained)).await.unwrap();
+    assert_disconnected(excess_read);
+
+    let second_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 2));
+    let mut other =
+        tokio::time::timeout(WAIT_MAX, health_client_from(second_ip, address)).await.unwrap();
+    other.check(tonic_health::pb::HealthCheckRequest { service: String::new() }).await.unwrap();
+
+    drop(first);
+    let mut replacement = tokio::time::timeout(
+        WAIT_MAX,
+        health_client_from(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), address),
+    )
+    .await
+    .unwrap();
+    replacement
+        .check(tonic_health::pb::HealthCheckRequest { service: String::new() })
+        .await
+        .unwrap();
+
+    drop(second);
+    drop(other);
+    drop(replacement);
+    drop(drain);
+    drop(tasks);
+}
+
+#[tokio::test]
+async fn active_streaming_rpc_stays_open_past_idle_timeout_then_closes_after_stream_ends() {
+    let idle_timeout = std::time::Duration::from_millis(400);
+    let limits = test_limits_with(1, 1, HANDSHAKE_WAIT, idle_timeout, 8);
+    let (address, drain, tasks) = start_server(tonic::service::Routes::default(), limits).await;
+
+    let mut client = health_client(address).await;
+    let mut stream = client
+        .watch(tonic_health::pb::HealthCheckRequest { service: String::new() })
+        .await
+        .unwrap()
+        .into_inner();
+
+    let first = tokio::time::timeout(WAIT_MAX, stream.next()).await.unwrap().unwrap().unwrap();
+    assert_eq!(
+        first.status,
+        i32::from(tonic_health::pb::health_check_response::ServingStatus::Serving)
+    );
+
+    tokio::time::sleep(idle_timeout * 3).await;
+    assert!(tokio::time::timeout(WAIT_BLOCKED, stream.next()).await.is_err());
+
+    let ended = tokio::time::Instant::now();
+    drop(stream);
+
+    let mut next_client = tokio::time::timeout(WAIT_MAX, async {
+        let mut next = health_client(address).await;
+        next.check(tonic_health::pb::HealthCheckRequest { service: String::new() }).await.unwrap();
+        next
+    })
+    .await
+    .unwrap();
+    assert!(ended.elapsed() >= idle_timeout, "{:?}", ended.elapsed());
+    next_client
+        .check(tonic_health::pb::HealthCheckRequest { service: String::new() })
+        .await
+        .unwrap();
+
+    drop(client);
+    drop(drain);
+    drop(tasks);
+}
+
+const LONG_RESPONSE_BYTES: usize = 512 << 10;
+
+struct OneChunk(Option<axum::body::Bytes>);
+
+impl http_body::Body for OneChunk {
+    type Data = axum::body::Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        _context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        std::task::Poll::Ready(self.0.take().map(|chunk| Ok(http_body::Frame::data(chunk))))
+    }
+}
+
+#[derive(Clone)]
+struct LongResponse;
+
+impl tonic::server::NamedService for LongResponse {
+    const NAME: &'static str = "test.Long";
+}
+
+impl tower::Service<axum::http::Request<tonic::body::Body>> for LongResponse {
+    type Response = axum::http::Response<tonic::body::Body>;
+    type Error = std::convert::Infallible;
+    type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
+
+    fn poll_ready(
+        &mut self,
+        _context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, _request: axum::http::Request<tonic::body::Body>) -> Self::Future {
+        let chunk = OneChunk(Some(vec![0; LONG_RESPONSE_BYTES].into()));
+        std::future::ready(Ok(axum::http::Response::new(tonic::body::Body::new(chunk))))
+    }
+}
+
+#[tokio::test]
+async fn a_client_that_reads_a_long_response_as_it_comes_isnt_cut_off_as_idle() {
+    let idle_timeout = std::time::Duration::from_millis(400);
+    let limits = test_limits_with(1, 1, std::time::Duration::from_secs(5), idle_timeout, 8);
+    let routes = tonic::service::Routes::new(LongResponse);
+    let (address, _drain, _tasks) = start_server(routes, limits).await;
+    let mut channel = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
+        .unwrap()
+        .initial_stream_window_size(64 << 10)
+        .connect()
+        .await
+        .unwrap();
+
+    let request = axum::http::Request::post("/test.Long/Read").body(tonic::body::Body::empty());
+    std::future::poll_fn(|context| tower::Service::poll_ready(&mut channel, context))
+        .await
+        .unwrap();
+    let response = tower::Service::call(&mut channel, request.unwrap()).await.unwrap();
+    let mut body = std::pin::pin!(response.into_body());
+
+    let started = tokio::time::Instant::now();
+    let mut read = 0;
+    while let Some(frame) = tokio::time::timeout(
+        WAIT_MAX,
+        std::future::poll_fn(|context| http_body::Body::poll_frame(body.as_mut(), context)),
+    )
+    .await
+    .unwrap()
+    {
+        read += frame.unwrap().into_data().unwrap().len();
+        tokio::time::sleep(idle_timeout / 8).await;
+    }
+    assert_eq!(read, LONG_RESPONSE_BYTES);
+    assert!(started.elapsed() > idle_timeout * 2, "{:?}", started.elapsed());
+
+    tokio::time::timeout(WAIT_MAX, async {
+        let mut next = health_client(address).await;
+        next.check(tonic_health::pb::HealthCheckRequest { service: String::new() }).await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_client_cut_off_as_idle_connects_again_on_its_next_call() {
+    let idle_timeout = std::time::Duration::from_millis(400);
+    let limits = test_limits_with(1, 1, std::time::Duration::from_secs(5), idle_timeout, 8);
+    let (address, _drain, _tasks) = start_server(tonic::service::Routes::default(), limits).await;
+
+    let mut client = health_client(address).await;
+    for _ in 0..2 {
+        client
+            .check(tonic_health::pb::HealthCheckRequest { service: String::new() })
+            .await
+            .unwrap();
+        tokio::time::sleep(idle_timeout * 2).await;
+    }
+    client.check(tonic_health::pb::HealthCheckRequest { service: String::new() }).await.unwrap();
 }

@@ -107,8 +107,8 @@ serialmint admin keysets rotate --input-fee 50 --expected-active-keyset-id "$act
 1. Run `serialmint admin keysets list` and match the new ID, index and `fee_ppk` to the CLI
    output. The new row must show `state=active`. The previous row must show `state=inactive`
    and a `deactivated_at` timestamp.
-2. The admin list and `/v1/keysets` read PostgreSQL directly. The rotating pod refreshes its
-   active keyset cache immediately. Other pods can serve cached `/v1/keys` data for up to
+2. The admin list reads PostgreSQL directly. The rotating pod refreshes its keyset cache
+   immediately. Other pods can serve cached `/v1/keys` and `/v1/keysets` data for up to
    5 seconds (`ACTIVE_METADATA_AGE_MAX`). Wait at least 5 seconds before checking each pod.
 3. Address each pod directly, bypassing the load balancer. Replace the example URL with
    that pod's reachable REST address.

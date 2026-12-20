@@ -7,9 +7,12 @@
 ### Prerequisites
 
 - PostgreSQL 18 (with `max_connections` sized for your pod count; see
-  [Single-Node Database Sizing](#single-node-database-sizing)).
-- An LND node reachable over HTTPS gRPC with its TLS certificate (`tls.cert`) and a macaroon
-  with `info:read`, `invoices:read`, `invoices:write`, `offchain:read` and `offchain:write`.
+  [Single-Node Database Sizing](#single-node-database-sizing)). Connect to the primary with a
+  role that can write to the mint tables. Keep `max_pred_locks_per_transaction` at its default of
+  `64` or higher.
+- An LND node synced to its chain and reachable over HTTPS gRPC, with its TLS certificate
+  (`tls.cert`) and a macaroon with `info:read`, `invoices:read`, `invoices:write`,
+  `offchain:read` and `offchain:write`.
   The same macaroon must also authorize the startup permission check. Grant
   `uri:/lnrpc.Lightning/CheckMacaroonPermissions` for just that RPC. The broader
   `macaroon:read` permission also works.
@@ -72,12 +75,17 @@ serialmint
 ```
 
 On startup, `serialmint` validates all configuration variables at once, checks PostgreSQL
-connection capacity, runs pending database migrations, verifies encryption keys and mint
-keysets, checks LND, and checks the background cron switches (logging a warning if any scheduled
-cron is disabled) before binding REST, gRPC and admin gRPC sockets. The LND probe checks the
-pinned certificate and its validity period, requests at most one invoice, validates the node
-identity and network, reads the channel balance and calls `CheckMacaroonPermissions` to verify
-the required scopes. The first startup with the node binding migration records the connected
+(connection capacity, write privileges and that it is not a read-only replica), runs pending
+database migrations, verifies encryption keys and mint keysets, checks LND, and checks the
+background cron switches before binding REST, gRPC and admin gRPC sockets. The LND probe checks
+the pinned certificate and its validity period, requests at most one invoice, validates the node
+identity and network, requires `synced_to_chain`, reads the channel balance and calls
+`CheckMacaroonPermissions` to verify the required scopes. LND reports itself unsynced when its
+best block is over two hours old, so mine a block on an idle regtest node before starting.
+
+Startup logs a warning and continues for development keys being allowed, a `localhost` relying
+party, an `http://` origin, a low `max_pred_locks_per_transaction`, a failed wallet balance probe
+or a disabled cron. The first startup with the node binding migration records the connected
 LND identity, even on an existing database. Verify the original node and invoice history before
 upgrading. See the [disaster recovery runbook](docs/runbooks/disaster-recovery.md) before
 switching nodes or restoring lost history.
@@ -113,9 +121,9 @@ Every local and remote `admin` subcommand (and nested action) accepts `-h` or `-
 | --- | --- | --- |
 | `serialmint` | None | Full server configuration (see below) |
 | `serialmint admin create [--solo]` | Email | `DATABASE_URL`, `BLIND_INDEX_KEY`, `CIPHER_KEY_*` |
-| `serialmint admin deactivate` | Email | `DATABASE_URL`, `BLIND_INDEX_KEY` |
-| `serialmint admin remove-passkeys` | Email | `DATABASE_URL`, `BLIND_INDEX_KEY` |
-| `serialmint admin sync-permissions` | Email | `DATABASE_URL`, `BLIND_INDEX_KEY` |
+| `serialmint admin deactivate [--yes]` | Email | `DATABASE_URL`, `BLIND_INDEX_KEY` |
+| `serialmint admin remove-passkeys [--yes]` | Email | `DATABASE_URL`, `BLIND_INDEX_KEY` |
+| `serialmint admin sync-permissions [--yes]` | Email | `DATABASE_URL`, `BLIND_INDEX_KEY` |
 
 Direct-database admin commands work on Linux and macOS. They need no mint seed, LND settings,
 socket bindings, or telemetry settings. They check `BLIND_INDEX_KEY` against the record in
@@ -130,20 +138,25 @@ printf 'admin@example.com\n' | serialmint admin create --solo
 ```
 
 For an existing account, choose the command that matches the task. Both `remove-passkeys`
-and `deactivate` end active sessions. See [admin permission recovery](#admin-permission-recovery)
-before using `sync-permissions`.
+and `deactivate` end active sessions. These commands and `sync-permissions` display the target
+email and prompt for `yes` when stdin and stderr are terminals. If either is redirected, pass
+`--yes` to skip confirmation and keep the email out of logs. See
+[admin permission recovery](#admin-permission-recovery) before using `sync-permissions`.
 
 ### Deployment checks
 
 Run `serialmint doctor` with the server's settings. Add `--json` for the overall `ok` and
 `status` fields and a `checks` array with each check's name, status and detail. The command
-checks configuration, cron and outbox registrations, PostgreSQL capacity, pending migrations,
-stored keys and keysets, certificate dates, LND access and the stored node identity.
+checks configuration, cron and outbox registrations, cron switches, PostgreSQL capacity, recovery
+state and write privileges, pending migrations, stored keys and keysets, certificate dates, LND
+access and chain sync, and the stored node identity.
 It opens no listeners, runs no migrations, writes no keys and creates no invoices or payments.
 
 A failed check returns exit code 1. Pending migrations fail the check even on a new database.
-A warning alone returns 0. Warnings include development keys being allowed, missing initial key
-records on a migrated database, an unbound LND node and a certificate expiring within 30 days.
+A warning alone returns 0. Warnings include development keys being allowed, a `localhost` relying
+party, an `http://` origin, `max_pred_locks_per_transaction` below 64, a disabled cron, missing
+initial key records on a migrated database, an unbound LND node and a certificate expiring within
+30 days.
 
 ### Admin permission recovery
 
@@ -239,7 +252,7 @@ melts and dead outbox messages over the admin gRPC API:
 | `serialmint admin melts resolve` | Resolve by quote digest and state version with step-up. |
 | `serialmint admin solvency` | Show liabilities, reserves and ledger anomalies. |
 | `serialmint admin messages list-dead` | List dead outbox messages (`--address` filter). |
-| `serialmint admin messages revive <id>` | Revive a dead outbox message for retry. |
+| `serialmint admin messages revive <id>` | Type `yes` to retry a dead message. |
 
 The `GetSolvency` permission grants access to `admin solvency`. The command and the
 `check-solvency` cron use the same calculation.
@@ -265,6 +278,8 @@ a server that predates the expanded report.
   (`0..=100000`) after first boot.
 - [Stuck-Melt Recovery](docs/runbooks/stuck-melts.md) covers step-by-step triage, dead outbox
   revival, LND payment verification, and step-up reconciliation.
+- [Liability Reconciliation](docs/runbooks/liability-reconciliation.md) covers `admin solvency`
+  triage, transient Postgres-versus-LND discrepancies, degraded LND states, and ledger anomalies.
 - [Disaster Recovery](docs/runbooks/disaster-recovery.md) covers secret custody
   (`key_checks_fixed`), coordinated PostgreSQL and LND backup/restore ordering, node migration,
   and admin lockout recovery.
@@ -297,8 +312,44 @@ Finished jobs show their finish time and failures include a single-line error pr
 `last_run=none` means no run is retained. `last_run=unknown` means the server predates run
 reporting or supplied an inconsistent result.
 
-Startup logs a warning listing disabled scheduled crons. Disabling a cron prevents future
-claims and lets a run already in progress finish.
+Startup logs a warning listing disabled scheduled crons. Disabling a cron requires typing
+`yes` to confirm, prevents future claims, and lets a run already in progress finish.
+
+**Metrics and alerts.** The shared cron runner records these OpenTelemetry metrics. See
+[Metrics](#metrics) for their Prometheus names:
+
+| Metric | Type | Unit | Attributes |
+| --- | --- | --- | --- |
+| `serialmint.cron.runs` | Counter | `{run}` | `cron.key`, `cron.outcome` |
+| `serialmint.cron.run.duration` | Histogram | `s` | `cron.key`, `cron.outcome` |
+| `serialmint.cron.errors` | Counter | `{error}` | `cron.key`, `cron.stage` |
+
+Bounded attribute values:
+
+- `cron.key`: one of the seven static keys in the table above. An abandoned run keeps the key it
+  was claimed under, which can be that of a cron that a later release removed.
+- `cron.outcome`: `success`, `failure`, `interrupted`, or `abandoned` (`serialmint.cron.runs`);
+  `success`, `failure`, or `interrupted` (`serialmint.cron.run.duration`).
+- `cron.stage`: `claim`, `finish`, `finish_closed`, or `drop_panic`.
+
+Job errors, timeouts, panics, overdue abandonments, finish-write failures, and future-drop
+panics log at `ERROR` level with `cron.key`. Single-attempt claim errors increment
+`serialmint.cron.errors` with `cron.stage="claim"` and log at `WARN` to avoid noisy pages on
+transient retries.
+
+`serialmint.cron.runs` counts a run as its job ends, before that end is written. If the write
+fails, another claim or `prune-cron-runs` later counts the same run as `abandoned` too.
+
+Recommended alert signals:
+
+- Sustained `serialmint.cron.runs` increments with `cron.outcome="failure"` or
+  `cron.outcome="abandoned"` for any job key (especially `settle-mint-invoices`,
+  `settle-pending-melts`, and `check-solvency`).
+- Any `serialmint.cron.errors` increment with `cron.stage` in `finish`, `finish_closed`, or
+  `drop_panic`, or repeated `cron.stage="claim"` increments across multiple intervals.
+- `ERROR` log records from `serialmint::cron` containing `cron.key` and failure details.
+- `serialmint.cron.run.duration` approaching a job's configured timeout. Each timeout in the table
+  above is a bucket bound.
 
 **Upgrades.** Upgrade the CLI first. Older CLIs always display unconfigured crons as disabled.
 The new CLI reports the default of the server it contacts. During a rolling upgrade, a job
@@ -354,16 +405,35 @@ DB_POOL_CRONS_MAX=9
 | `WEBAUTHN_RELYING_PARTY_ID` | Yes | `localhost` | WebAuthn relying party domain ID. |
 | `WEBAUTHN_ORIGIN` | Yes | `http://localhost` | WebAuthn expected origin URL. |
 
+`GET /v1/ws` holds at most 128 connections per pod, and 8 per client address. Past the first cap
+an upgrade gets HTTP 503, and past the second HTTP 429. The client address comes from
+`X-Forwarded-For` only when the peer is in `TRUSTED_PROXIES`. Behind a reverse proxy or ingress,
+list its networks there: with `none`, all of its clients share the proxy's 8 connections.
+
 ### Database & Pool Sizing
 
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
 | `DATABASE_URL` | Yes | *(none)* | PostgreSQL connection URL (secret). |
+| `DATABASE_TLS_CERT` | No | *(system)* | Base64-encoded PEM CA bundle for PostgreSQL TLS. |
 | `PODS_MAX` | No | `1` | Maximum concurrent mint pods (`1..=65535`). |
 | `DB_POOL_PUBLIC_MAX` | No | `9` | Public pool max connections (`1..=1024`). |
 | `DB_POOL_ADMIN_MAX` | No | `2` | Admin pool max connections (`1..=1024`). |
 | `DB_POOL_OUTBOX_MAX` | No | `24` | Outbox pool max connections (`24..=1024`). |
 | `DB_POOL_CRONS_MAX` | No | `10` | Crons pool max connections (`9..=1024`). |
+
+`DATABASE_URL` supports `sslmode=disable`, `sslmode=prefer` (default), and `sslmode=require`, plus
+`channel_binding=disable`, `channel_binding=prefer` (default), and `channel_binding=require`
+(rejected with `sslmode=disable`). Unix sockets have no TLS, so a URL that requires it and names
+only Unix sockets is rejected. `sslnegotiation=direct` needs `sslmode=require` and PostgreSQL 17.
+
+TLS connections use Rustls with certificate and hostname verification against system root
+certificates, or the PEM CA bundle in `DATABASE_TLS_CERT` when set. This includes
+`sslmode=prefer`: when the server offers TLS with a certificate that fails verification, such as a
+self-signed one, the connection fails. Set `DATABASE_TLS_CERT` to trust the server's CA, or
+`sslmode=disable` on a trusted network. When the server declines TLS, `sslmode=prefer` falls back to
+plaintext, which logs a warning over TCP, and `serialmint doctor` flags non-loopback hosts that
+allow it.
 
 ### Cryptographic Secrets
 
@@ -454,6 +524,9 @@ histogram also has `_bucket`, `_sum` and `_count` series.
 | `serialmint_lightning_call_duration_seconds` | `lightning_operation`, `error_type` | LND calls. |
 | `serialmint_settlement_listening` | | 1 while subscribed to LND's settled invoices, else 0. |
 | `serialmint_quotes` | `quote_kind`, `quote_state` | Quotes that have yet to finish. |
+| `serialmint_cron_runs_total` | `cron_key`, `cron_outcome` | Cron runs that ended. |
+| `serialmint_cron_run_duration_seconds` | `cron_key`, `cron_outcome` | Claimed cron runs. |
+| `serialmint_cron_errors_total` | `cron_key`, `cron_stage` | Cron runner coordination errors. |
 | `serialmint_outbox` | `message_state`, `message_address` | Messages that the outbox holds. |
 | `serialmint_mint_settled_without_quote_total` | | Settled invoices that match no quote. |
 | `admin_logs_unanswered_total` | | Admin requests whose log holds no code. |
@@ -466,14 +539,31 @@ histogram also has `_bucket`, `_sum` and `_count` series.
 | `serialmint_total_liabilities_satoshis_sat` | | All that the mint owes. |
 | `serialmint_channel_balance_satoshis_sat` | | Local Lightning channel balance. |
 | `serialmint_total_reserves_satoshis_sat` | | Channel and confirmed on-chain reserves. |
+| `serialmint_solvency_deficit_satoshis_sat` | | Shortfall of reserves below total liabilities. |
+| `serialmint_solvency_ledger_anomalies` | | Keysets where spent proofs exceed issued. |
+| `serialmint_solvency_solvent` | | 1 when solvent, 0 when insolvent. |
+| `serialmint_solvency_reserve_check_errors_total` | `reason` | Failed LND reserve checks. |
 
-- The last four say how much money the mint holds and owes. Whoever can read the whole job can
-  read them, so decide that before you share it with a third party.
+- The solvency and balance series (`serialmint_outstanding_satoshis_sat` through
+  `serialmint_solvency_reserve_check_errors_total`) say how much money the mint holds and owes.
+  Whoever can read the whole job can read them, so decide that before you share it with a third
+  party.
 - Only the leader exports `serialmint_settlement_listening`, `serialmint_quotes` and
   `serialmint_outbox`. A former leader's last points linger for a few minutes after a deploy, so
   take the `max` across pods.
-- The four balances come from whichever pod last ran `check-solvency`. Any other pod that ran it
+- The solvency gauges come from whichever pod last ran `check-solvency`. Any other pod that ran it
   before keeps exporting what it saw then, so with several pods their series can disagree.
+- When the LND reserve check fails, `serialmint_solvency_ledger_anomalies` still updates, because
+  it needs only PostgreSQL. So does `serialmint_channel_balance_satoshis_sat` on
+  `wallet_unavailable`. The other solvency gauges keep exporting their last values, so
+  `serialmint_solvency_solvent` can read `1` throughout an LND outage.
+- Solvency alerting: alert on `serialmint_solvency_deficit_satoshis_sat > 0` or
+  `serialmint_solvency_solvent == 0` for 2+ cron intervals (10+ minutes) to filter transient
+  in-flight melt discrepancies, page immediately on `serialmint_solvency_ledger_anomalies > 0`
+  even when deficit is `0`, and alert on sustained increases in
+  `serialmint_solvency_reserve_check_errors_total` (`reason` is `unavailable` or
+  `wallet_unavailable`). For triage, see the
+  [liability reconciliation runbook](docs/runbooks/liability-reconciliation.md).
 - `serialmint_quotes` is counted once a minute, for `mint` quotes `unpaid` or `paid` (and not yet
   fully issued) and `melt` quotes `unpaid` or `pending`. Finished quotes aren't counted. Expired
   unpaid quotes are, until `expire-quotes` deletes them.

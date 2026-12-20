@@ -1,0 +1,333 @@
+const PRED_LOCKS_PER_TRANSACTION_MIN: u32 = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum CheckStatus {
+    Pass,
+    Warn,
+    Fail,
+}
+
+impl CheckStatus {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Pass => "PASS",
+            Self::Warn => "WARN",
+            Self::Fail => "FAIL",
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct CheckResult {
+    pub(crate) name: &'static str,
+    pub(crate) status: CheckStatus,
+    pub(crate) detail: String,
+}
+
+pub(crate) fn environment_warnings(
+    allow_tracked_dev_keys: bool,
+    relying_party: Option<&webauthn::RelyingParty>,
+) -> Vec<&'static str> {
+    let mut warnings = Vec::new();
+    if allow_tracked_dev_keys {
+        warnings.push("ALLOW_TRACKED_DEV_KEYS=true is enabled");
+    }
+    if let Some(relying_party) = relying_party {
+        if relying_party.id() == "localhost" {
+            warnings.push("WEBAUTHN_RELYING_PARTY_ID is localhost");
+        }
+        if relying_party.origin().starts_with("http://") {
+            warnings.push("WEBAUTHN_ORIGIN uses plaintext http://");
+        }
+    }
+    warnings
+}
+
+pub(crate) fn evaluate_environment(
+    errors: &[String],
+    allow_tracked_dev_keys: bool,
+    relying_party: Option<&webauthn::RelyingParty>,
+) -> CheckResult {
+    if !errors.is_empty() {
+        return CheckResult {
+            name: "environment",
+            status: CheckStatus::Fail,
+            detail: errors.join("; "),
+        };
+    }
+    let warnings = environment_warnings(allow_tracked_dev_keys, relying_party);
+    if !warnings.is_empty() {
+        return CheckResult {
+            name: "environment",
+            status: CheckStatus::Warn,
+            detail: format!("all settings valid ({})", warnings.join("; ")),
+        };
+    }
+    CheckResult {
+        name: "environment",
+        status: CheckStatus::Pass,
+        detail: "all settings valid".to_owned(),
+    }
+}
+
+pub(crate) fn evaluate_postgres_probe(
+    probe: &database_runtime::lock::PostgresProbe,
+    sizes: &crate::databases::PoolSizes,
+) -> CheckResult {
+    let mut failures = Vec::new();
+    if probe.in_recovery {
+        failures.push("the database is in recovery (read-only replica)".to_owned());
+    }
+    if !probe.missing_write_privileges.is_empty() {
+        failures.push(format!(
+            "the database role lacks required write privileges: {}",
+            probe.missing_write_privileges.join(", "),
+        ));
+    }
+    let required = sizes.connections_required();
+    if probe.usable_connections < required {
+        let pods = sizes.pods_max.get();
+        let noun = if pods == 1 { "pod" } else { "pods" };
+        failures.push(format!(
+            "the database allows {} connections, under the {required} that \
+             {pods} {noun} and a command need",
+            probe.usable_connections,
+        ));
+    }
+    if !failures.is_empty() {
+        return CheckResult {
+            name: "postgres_capacity",
+            status: CheckStatus::Fail,
+            detail: failures.join("; "),
+        };
+    }
+    if probe.max_pred_locks_per_transaction < PRED_LOCKS_PER_TRANSACTION_MIN {
+        return CheckResult {
+            name: "postgres_capacity",
+            status: CheckStatus::Warn,
+            detail: format!(
+                "max_pred_locks_per_transaction is {} (recommended >= \
+                 {PRED_LOCKS_PER_TRANSACTION_MIN} for SERIALIZABLE); usable connections meet \
+                 requirement ({required} required)",
+                probe.max_pred_locks_per_transaction,
+            ),
+        };
+    }
+    CheckResult {
+        name: "postgres_capacity",
+        status: CheckStatus::Pass,
+        detail: format!("usable connections meet requirement ({required} required)"),
+    }
+}
+
+pub(crate) async fn check_postgres(
+    sessions: &database_runtime::Sessions,
+    sizes: &crate::databases::PoolSizes,
+) -> CheckResult {
+    let waited =
+        tokio::time::timeout(crate::databases::CAPACITY_WAIT_MAX, sessions.probe_postgres()).await;
+    let Ok(probed) = waited else {
+        return CheckResult {
+            name: "postgres_capacity",
+            status: CheckStatus::Fail,
+            detail: format!(
+                "the database readiness probe: no answer within {:?}",
+                crate::databases::CAPACITY_WAIT_MAX,
+            ),
+        };
+    };
+    match probed {
+        Ok(probe) => evaluate_postgres_probe(&probe, sizes),
+        Err(error) => CheckResult {
+            name: "postgres_capacity",
+            status: CheckStatus::Fail,
+            detail: format!("the database readiness probe: {error}"),
+        },
+    }
+}
+
+pub(crate) fn disabled_cron_keys(
+    schedule: &serialmint::cron::Schedule,
+    switches: &[database::queries::crons::Switch],
+) -> Vec<&'static str> {
+    assert_eq!(switches.len(), schedule.crons().len(), "a switch for each cron");
+    schedule
+        .crons()
+        .iter()
+        .zip(switches)
+        .filter(|(cron, switch)| !switch.enabled(cron.default_enabled()))
+        .map(|(cron, _)| cron.key().get())
+        .collect()
+}
+
+pub(crate) fn evaluate_cron_and_outbox(disabled_crons: &[&'static str]) -> CheckResult {
+    let crons_count = serialmint::crons::CRONS.len();
+    let handlers_count = serialmint::messages::HANDLERS.len();
+    if !disabled_crons.is_empty() {
+        return CheckResult {
+            name: "cron_and_outbox",
+            status: CheckStatus::Warn,
+            detail: format!(
+                "{crons_count} crons and {handlers_count} outbox handlers registered \
+                 (disabled crons: {})",
+                disabled_crons.join(", "),
+            ),
+        };
+    }
+    CheckResult {
+        name: "cron_and_outbox",
+        status: CheckStatus::Pass,
+        detail: format!("{crons_count} crons and {handlers_count} outbox handlers registered"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn evaluate_environment_reports_pass_warn_and_fail() {
+        let prod_rp =
+            webauthn::RelyingParty::new("example.com", "https://admin.example.com").unwrap();
+        let secure_rp = webauthn::RelyingParty::new("localhost", "https://localhost").unwrap();
+        let plain_rp = webauthn::RelyingParty::new("localhost", "http://localhost").unwrap();
+
+        let pass = crate::readiness::evaluate_environment(&[], false, Some(&prod_rp));
+        assert_eq!(pass.status, crate::readiness::CheckStatus::Pass);
+        assert_eq!(pass.detail, "all settings valid");
+
+        let dev_keys = crate::readiness::evaluate_environment(&[], true, Some(&prod_rp));
+        assert_eq!(dev_keys.status, crate::readiness::CheckStatus::Warn);
+        assert!(dev_keys.detail.contains("ALLOW_TRACKED_DEV_KEYS=true"), "{dev_keys:?}");
+
+        let localhost_only = crate::readiness::evaluate_environment(&[], false, Some(&secure_rp));
+        assert_eq!(localhost_only.status, crate::readiness::CheckStatus::Warn);
+        assert!(
+            localhost_only.detail.contains("WEBAUTHN_RELYING_PARTY_ID is localhost"),
+            "{localhost_only:?}"
+        );
+        assert!(!localhost_only.detail.contains("plaintext http://"), "{localhost_only:?}");
+
+        let localhost_http = crate::readiness::evaluate_environment(&[], true, Some(&plain_rp));
+        assert_eq!(localhost_http.status, crate::readiness::CheckStatus::Warn);
+        assert!(
+            localhost_http.detail.contains("ALLOW_TRACKED_DEV_KEYS=true"),
+            "{localhost_http:?}"
+        );
+        assert!(
+            localhost_http.detail.contains("WEBAUTHN_RELYING_PARTY_ID is localhost"),
+            "{localhost_http:?}"
+        );
+        assert!(
+            localhost_http.detail.contains("WEBAUTHN_ORIGIN uses plaintext http://"),
+            "{localhost_http:?}"
+        );
+
+        let fail = crate::readiness::evaluate_environment(
+            &["DATABASE_URL: not set".to_owned()],
+            true,
+            Some(&plain_rp),
+        );
+        assert_eq!(fail.status, crate::readiness::CheckStatus::Fail);
+        assert!(fail.detail.contains("DATABASE_URL: not set"), "{fail:?}");
+    }
+
+    #[test]
+    fn evaluate_postgres_probe_checks_recovery_privileges_capacity_and_pred_locks() {
+        let sizes = crate::databases::PoolSizes::default();
+        let required = sizes.connections_required();
+
+        let healthy = database_runtime::lock::PostgresProbe {
+            usable_connections: required,
+            max_pred_locks_per_transaction: crate::readiness::PRED_LOCKS_PER_TRANSACTION_MIN,
+            in_recovery: false,
+            missing_write_privileges: Vec::new(),
+        };
+        let pass = crate::readiness::evaluate_postgres_probe(&healthy, &sizes);
+        assert_eq!(pass.status, crate::readiness::CheckStatus::Pass, "{pass:?}");
+
+        let low_pred = database_runtime::lock::PostgresProbe {
+            max_pred_locks_per_transaction: crate::readiness::PRED_LOCKS_PER_TRANSACTION_MIN - 1,
+            ..healthy.clone()
+        };
+        let warn = crate::readiness::evaluate_postgres_probe(&low_pred, &sizes);
+        assert_eq!(warn.status, crate::readiness::CheckStatus::Warn, "{warn:?}");
+        assert!(warn.detail.contains("max_pred_locks_per_transaction"), "{warn:?}");
+
+        let recovery =
+            database_runtime::lock::PostgresProbe { in_recovery: true, ..healthy.clone() };
+        let fail_recovery = crate::readiness::evaluate_postgres_probe(&recovery, &sizes);
+        assert_eq!(fail_recovery.status, crate::readiness::CheckStatus::Fail, "{fail_recovery:?}");
+        assert!(fail_recovery.detail.contains("in recovery"), "{fail_recovery:?}");
+
+        let readonly = database_runtime::lock::PostgresProbe {
+            missing_write_privileges: vec!["proofs (INSERT)".to_owned()],
+            ..healthy.clone()
+        };
+        let fail_privs = crate::readiness::evaluate_postgres_probe(&readonly, &sizes);
+        assert_eq!(fail_privs.status, crate::readiness::CheckStatus::Fail, "{fail_privs:?}");
+        assert!(fail_privs.detail.contains("proofs (INSERT)"), "{fail_privs:?}");
+
+        let low_conns =
+            database_runtime::lock::PostgresProbe { usable_connections: required - 1, ..healthy };
+        let fail_conns = crate::readiness::evaluate_postgres_probe(&low_conns, &sizes);
+        assert_eq!(fail_conns.status, crate::readiness::CheckStatus::Fail, "{fail_conns:?}");
+        assert!(fail_conns.detail.contains("connections"), "{fail_conns:?}");
+    }
+
+    #[test]
+    fn disabled_cron_keys_and_cron_evaluation_report_disabled_switches() {
+        static JOBS: [serialmint::cron::Cron; 1] = [serialmint::cron::Cron::new(
+            "default-off",
+            std::time::Duration::from_mins(1),
+            std::time::Duration::from_secs(5),
+            false,
+            database::Budget::of(0),
+            |_, _| Box::pin(async { Ok(serialmint::cron::JobEnd::Finished) }),
+        )];
+        let schedule = serialmint::cron::Schedule::new(&JOBS).unwrap();
+        let switches = [database::queries::crons::Switch::NeverChanged; 2];
+        assert_eq!(crate::readiness::disabled_cron_keys(&schedule, &switches), ["default-off"]);
+
+        let schedule = serialmint::cron::Schedule::new(serialmint::crons::CRONS).unwrap();
+        let count = schedule.crons().len();
+        assert_eq!(count, 7);
+
+        let all_default = vec![database::queries::crons::Switch::NeverChanged; count];
+        assert_eq!(
+            crate::readiness::disabled_cron_keys(&schedule, &all_default),
+            Vec::<&str>::new()
+        );
+
+        let pass = crate::readiness::evaluate_cron_and_outbox(&[]);
+        assert_eq!(pass.status, crate::readiness::CheckStatus::Pass);
+
+        let at = time::OffsetDateTime::UNIX_EPOCH;
+        let by_public_id = database::types::Uuidv7::new(database::testing::transaction_at(at));
+        let mut mixed = all_default;
+        mixed[0] = database::queries::crons::Switch::Changed(database::queries::crons::Change {
+            enabled: false,
+            at,
+            by_public_id,
+        });
+        mixed[2] = database::queries::crons::Switch::Changed(database::queries::crons::Change {
+            enabled: true,
+            at,
+            by_public_id,
+        });
+        mixed[4] = database::queries::crons::Switch::Changed(database::queries::crons::Change {
+            enabled: false,
+            at,
+            by_public_id,
+        });
+        let disabled = crate::readiness::disabled_cron_keys(&schedule, &mixed);
+        assert_eq!(
+            disabled,
+            vec![schedule.crons()[0].key().get(), schedule.crons()[4].key().get()]
+        );
+
+        let warn = crate::readiness::evaluate_cron_and_outbox(&disabled);
+        assert_eq!(warn.status, crate::readiness::CheckStatus::Warn);
+        assert!(warn.detail.contains(schedule.crons()[0].key().get()), "{warn:?}");
+        assert!(warn.detail.contains(schedule.crons()[4].key().get()), "{warn:?}");
+    }
+}

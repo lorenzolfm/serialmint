@@ -127,7 +127,16 @@ impl Served {
         let (sessions, _close_sessions) =
             database_runtime::Sessions::new(test_database.database_url());
         let cipher = std::sync::Arc::new(seal::testing::cipher());
-        let mut watches = serialmint::watch::Builder::bounded(streams_per_hub_max, IDLE_MAX);
+        let subscriber_streams_max = std::num::NonZeroUsize::new(
+            (streams_per_hub_max.get() / 2)
+                .clamp(1, serialmint::watch::SUBSCRIBER_STREAMS_PER_HUB_MAX.get()),
+        )
+        .unwrap();
+        let mut watches = serialmint::watch::Builder::partitioned(
+            streams_per_hub_max,
+            subscriber_streams_max,
+            IDLE_MAX,
+        );
         let mint_quote_watch = watches.hub();
         let melt_quote_watch = watches.hub();
         let proof_state_watch = watches.hub();
@@ -147,6 +156,7 @@ impl Served {
             std::sync::Arc::new(serialmint::cron::Schedule::new(serialmint::crons::CRONS)?);
         let reserves = std::sync::Arc::clone(&lightning);
         let reserves: std::sync::Arc<dyn features::solvency::ReserveBalance> = reserves;
+        let trusted_proxies = std::sync::Arc::new(trusted_proxies);
         let admin = handlers::grpc::admin::AdminState {
             database: pool.clone(),
             cipher: std::sync::Arc::clone(&cipher),
@@ -154,7 +164,7 @@ impl Served {
             mint_keys: std::sync::Arc::clone(&mint_keys),
             hasher: std::sync::Arc::new(password::Hasher::new(std::num::NonZeroU8::MIN)),
             error_floor,
-            trusted_proxies: std::sync::Arc::new(trusted_proxies),
+            trusted_proxies: std::sync::Arc::clone(&trusted_proxies),
             relying_party: std::sync::Arc::new(crate::testing::relying_party()),
             schedule,
             outbox_addresses: serialmint::messages::ADDRESSES,
@@ -172,6 +182,7 @@ impl Served {
             melt_quote_watch,
             proof_state_watch,
             lightning_node_info: lightning.node_info_snapshot(),
+            trusted_proxies,
         };
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -298,7 +309,12 @@ impl Served {
         let (stop, _guard) = stop::new();
         database::within(
             database::Budget::of(1 + 2 * features::melt::PENDING_SETTLE_BATCH_MAX.get()),
-            serialmint::crons::settle_pending_melts_once(&context, &stop, minimum_age),
+            serialmint::crons::settle_pending_melts_once(
+                &context,
+                &stop,
+                minimum_age,
+                &serialmint::crons::PendingMeltsCursor::starting_after(None),
+            ),
         )
         .await
     }
@@ -335,6 +351,49 @@ impl Served {
         };
         database::within(database::Budget::of(1), serialmint::crons::check_solvency_once(&context))
             .await
+    }
+
+    pub(crate) async fn run_check_solvency_cron(&self) -> database::queries::cron_runs::Ended {
+        let cloned_lightning = std::sync::Arc::clone(&self.lightning);
+        let lightning_client: std::sync::Arc<dyn serialmint::lightning::Lightning> =
+            cloned_lightning;
+        let context = serialmint::cron::Context {
+            database: self.database.clone(),
+            lightning: lightning_client,
+            mint_keys: std::sync::Arc::clone(&self.mint_keys),
+        };
+        let (stop, _guard) = stop::new();
+        let claimed = database::within(
+            database::Budget::of(1),
+            self.database.write(async |connection| {
+                database::queries::cron_runs::claim(
+                    connection,
+                    serialmint::crons::CHECK_SOLVENCY.key(),
+                    serialmint::crons::CHECK_SOLVENCY.interval(),
+                    serialmint::crons::CHECK_SOLVENCY.timeout(),
+                    serialmint::crons::CHECK_SOLVENCY.default_enabled(),
+                )
+                .await
+            }),
+        )
+        .await
+        .unwrap();
+        let database::queries::cron_runs::SlotRun::Claimed(claimed_run) = claimed.run else {
+            panic!("expected claimed check-solvency run");
+        };
+        let ended = serialmint::crons::CHECK_SOLVENCY.run_caught(context, stop).await;
+        let ended_to_finish = ended.clone();
+        let finished = database::within(
+            database::Budget::of(1),
+            self.database.write(async move |connection| {
+                database::queries::cron_runs::finish(connection, &claimed_run, &ended_to_finish)
+                    .await
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(finished);
+        ended
     }
 
     pub(crate) async fn rest(

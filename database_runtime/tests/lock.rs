@@ -308,7 +308,7 @@ async fn a_lock_on_no_server_fails_to_connect() {
 async fn closed_sessions_refuse_new_locks_migrations_and_capacity_checks() {
     let test_database = database_runtime::testing::test_database().await;
     let (sessions, closer) = database_runtime::Sessions::new(test_database.database_url());
-    assert!(sessions.usable_connections().await.unwrap() > 0);
+    assert!(sessions.probe_postgres().await.unwrap().usable_connections > 0);
     closer.close();
 
     assert!(matches!(
@@ -319,10 +319,7 @@ async fn closed_sessions_refuse_new_locks_migrations_and_capacity_checks() {
         sessions.listen(database_runtime::listen::Channel::Watch).await,
         Err(database_runtime::listen::Error::Closed)
     ));
-    assert!(matches!(
-        sessions.usable_connections().await,
-        Err(database_runtime::lock::Error::Closed)
-    ));
+    assert!(matches!(sessions.probe_postgres().await, Err(database_runtime::lock::Error::Closed)));
     let pending = sessions.pending_migrations().await.unwrap_err().to_string();
     assert!(pending.contains("closed"), "{pending}");
 }
@@ -349,9 +346,9 @@ async fn usable_connections_uses_the_session_role_even_after_set_role() {
     let rest = url.strip_prefix("postgres://postgres@").unwrap();
     let login_url = format!("postgres://{login}@{rest}");
     let (sessions, closer) = locks(&login_url).unwrap();
-    let usable = sessions.usable_connections().await;
+    let probed = sessions.probe_postgres().await;
     closer.close();
 
     admin.batch_execute(&format!("DROP ROLE {login}, {switched}")).await.unwrap();
-    assert_eq!(usable.unwrap(), 12);
+    assert_eq!(probed.unwrap().usable_connections, 12);
 }

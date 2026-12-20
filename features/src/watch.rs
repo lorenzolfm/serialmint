@@ -66,8 +66,6 @@ pub trait Watch: Send + Sync + 'static {
 
     type Value: Clone + Send + Sync + 'static;
 
-    fn key(text: &str) -> Option<Self::Key>;
-
     fn format_key(key: &Self::Key) -> String;
 
     fn read(
@@ -124,11 +122,28 @@ impl<Keys> PreparedChanges<Keys> {
 
 fn changed_payload<W: Watch>(key: &W::Key) -> String {
     let text = W::format_key(key);
-    assert_eq!(W::key(&text).as_ref(), Some(key), "{text}: a key of {:?}", W::TOPIC);
-    format!("{} {text}", W::TOPIC.get())
+    assert!(!text.is_empty(), "an empty formatted key of {:?}", W::TOPIC);
+    assert!(
+        !text.bytes().any(|byte| byte.is_ascii_whitespace() || byte == b'\0'),
+        "{text:?}: a formatted key of {:?} has whitespace or NUL",
+        W::TOPIC
+    );
+    let payload = format!("{} {text}", W::TOPIC.get());
+    assert!(
+        payload.len() <= database::listen::PAYLOAD_SIZE_MAX,
+        "a payload of {} bytes for {:?}",
+        payload.len(),
+        W::TOPIC
+    );
+    payload
 }
 
 pub const STREAMS_PER_HUB_MAX: std::num::NonZeroUsize = std::num::NonZeroUsize::new(1024).unwrap();
+
+pub const SUBSCRIBER_STREAMS_PER_HUB_MAX: std::num::NonZeroUsize =
+    std::num::NonZeroUsize::new(512).unwrap();
+
+const _: () = assert!(SUBSCRIBER_STREAMS_PER_HUB_MAX.get() < STREAMS_PER_HUB_MAX.get());
 
 pub const IDLE_MAX: std::time::Duration = std::time::Duration::from_mins(10);
 
@@ -197,6 +212,7 @@ impl<K> KeyBatch<K> {
 struct Bounds {
     stop: stop::Stop,
     streams: std::sync::Arc<tokio::sync::Semaphore>,
+    subscriber_streams: std::sync::Arc<tokio::sync::Semaphore>,
     streams_max: std::num::NonZeroUsize,
     idle_max: std::time::Duration,
 }
@@ -212,6 +228,7 @@ pub struct Builder {
     hubs: Vec<std::sync::Arc<dyn Fanout>>,
     stop: stop::Stop,
     streams_per_hub_max: std::num::NonZeroUsize,
+    subscriber_streams_per_hub_max: std::num::NonZeroUsize,
     idle_max: std::time::Duration,
     guard: stop::Guard,
 }
@@ -223,7 +240,7 @@ impl Builder {
     )]
     #[must_use]
     pub fn new() -> Self {
-        Self::bounded(STREAMS_PER_HUB_MAX, IDLE_MAX)
+        Self::partitioned(STREAMS_PER_HUB_MAX, SUBSCRIBER_STREAMS_PER_HUB_MAX, IDLE_MAX)
     }
 
     #[must_use]
@@ -231,9 +248,29 @@ impl Builder {
         streams_per_hub_max: std::num::NonZeroUsize,
         idle_max: std::time::Duration,
     ) -> Self {
+        Self::partitioned(streams_per_hub_max, streams_per_hub_max, idle_max)
+    }
+
+    #[must_use]
+    pub fn partitioned(
+        streams_per_hub_max: std::num::NonZeroUsize,
+        subscriber_streams_per_hub_max: std::num::NonZeroUsize,
+        idle_max: std::time::Duration,
+    ) -> Self {
         assert!(!idle_max.is_zero(), "a watch idle for no time would end at once");
+        assert!(
+            subscriber_streams_per_hub_max.get() <= streams_per_hub_max.get(),
+            "subscriber stream cap must not exceed hub stream cap"
+        );
         let (stop, guard) = stop::new();
-        Self { hubs: Vec::new(), stop, streams_per_hub_max, idle_max, guard }
+        Self {
+            hubs: Vec::new(),
+            stop,
+            streams_per_hub_max,
+            subscriber_streams_per_hub_max,
+            idle_max,
+            guard,
+        }
     }
 
     pub fn hub<W: Watch>(&mut self) -> Hub<W> {
@@ -242,8 +279,17 @@ impl Builder {
         let held = std::sync::Mutex::new(crate::watch::held::Held::new());
         let streams =
             std::sync::Arc::new(tokio::sync::Semaphore::new(self.streams_per_hub_max.get()));
+        let subscriber_streams = std::sync::Arc::new(tokio::sync::Semaphore::new(
+            self.subscriber_streams_per_hub_max.get(),
+        ));
         let (stop, idle_max) = (self.stop.clone(), self.idle_max);
-        let bounds = Bounds { stop, streams, streams_max: self.streams_per_hub_max, idle_max };
+        let bounds = Bounds {
+            stop,
+            streams,
+            subscriber_streams,
+            streams_max: self.streams_per_hub_max,
+            idle_max,
+        };
         let hub = std::sync::Arc::new(HubState::<W> { held, bounds });
         let fanout: std::sync::Arc<dyn Fanout> = hub.clone();
         self.hubs.push(fanout);
@@ -329,13 +375,14 @@ pub enum OpenedMany<W: Watch> {
 #[must_use]
 pub struct Permit<W: Watch> {
     hub: Hub<W>,
-    permit: tokio::sync::OwnedSemaphorePermit,
+    stream: tokio::sync::OwnedSemaphorePermit,
 }
 
 #[must_use]
 pub struct Permits<W: Watch> {
     hub: Hub<W>,
-    permits: tokio::sync::OwnedSemaphorePermit,
+    streams: tokio::sync::OwnedSemaphorePermit,
+    subscribers: tokio::sync::OwnedSemaphorePermit,
 }
 
 impl<W: Watch> Permit<W> {
@@ -344,11 +391,11 @@ impl<W: Watch> Permit<W> {
         database: &database::Pool,
         key: W::Key,
     ) -> Result<Opened<W>, database::Error> {
-        let Self { hub, permit } = self;
+        let Self { hub, stream } = self;
         if hub.0.bounds.stop.is_closed() {
             return Ok(Opened::Refused(Refused::Stopping));
         }
-        let mut subscription = hub.subscribe(key.clone(), permit);
+        let mut subscription = hub.subscribe(key.clone(), stream);
         let read_key = key.clone();
         let read = database.read(async move |connection| {
             W::read(connection, std::slice::from_ref(&read_key)).await
@@ -381,7 +428,7 @@ impl<W: Watch> Permits<W> {
         database: &database::Pool,
         keys: KeyBatch<W::Key>,
     ) -> Result<OpenedMany<W>, database::Error> {
-        let Self { hub, mut permits } = self;
+        let Self { hub, streams: mut permits, subscribers: mut subscriber_permits } = self;
         let asked = keys.len().get();
         let keys = keys.into_vec();
         assert_eq!(asked, keys.len());
@@ -390,6 +437,12 @@ impl<W: Watch> Permits<W> {
             permits.num_permits(),
             "{asked} keys for {} permits",
             permits.num_permits()
+        );
+        assert_eq!(
+            asked,
+            subscriber_permits.num_permits(),
+            "{asked} keys for {} subscriber permits",
+            subscriber_permits.num_permits()
         );
         if hub.0.bounds.stop.is_closed() {
             return Ok(OpenedMany::Refused(Refused::Stopping));
@@ -401,17 +454,23 @@ impl<W: Watch> Permits<W> {
                 let permit = permits
                     .split(1)
                     .unwrap_or_else(|| unreachable!("acquired asked permits from semaphore"));
+                let subscriber_permit = subscriber_permits.split(1).unwrap_or_else(|| {
+                    unreachable!("acquired asked subscriber permits from semaphore")
+                });
                 let receiver = held.subscribe(key.clone(), hub.0.bounds.streams_max);
                 subscriptions.push(Subscription {
                     hub: std::sync::Arc::clone(&hub.0),
                     key: key.clone(),
                     receiver: Some(receiver),
                     _permit: permit,
+                    _subscriber_permit: Some(subscriber_permit),
                 });
             }
         }
         assert_eq!(permits.num_permits(), 0);
         drop(permits);
+        assert_eq!(subscriber_permits.num_permits(), 0);
+        drop(subscriber_permits);
         let read_keys = keys.clone();
         let mut values =
             database.read(async move |connection| W::read(connection, &read_keys).await).await?;
@@ -466,13 +525,16 @@ impl<W: Watch> Hub<W> {
         if bounds.stop.is_closed() {
             return Err(Refused::Stopping);
         }
-        let Ok(permit) = std::sync::Arc::clone(&bounds.streams).try_acquire_owned() else {
+        let Ok(stream) = std::sync::Arc::clone(&bounds.streams).try_acquire_owned() else {
             return Err(Refused::Full);
         };
-        Ok(Permit { hub: self.clone(), permit })
+        Ok(Permit { hub: self.clone(), stream })
     }
 
-    pub fn reserve_many(&self, count: std::num::NonZeroUsize) -> Result<Permits<W>, Refused> {
+    pub fn reserve_many_subscriber(
+        &self,
+        count: std::num::NonZeroUsize,
+    ) -> Result<Permits<W>, Refused> {
         let count_usize = count.get();
         assert!(count_usize <= READ_KEYS_MAX, "{count_usize} keys");
         let bounds = &self.0.bounds;
@@ -481,12 +543,19 @@ impl<W: Watch> Hub<W> {
         }
         let count_u32 = u32::try_from(count_usize)
             .unwrap_or_else(|_| unreachable!("READ_KEYS_MAX fits in u32"));
-        let Ok(permits) = std::sync::Arc::clone(&bounds.streams).try_acquire_many_owned(count_u32)
+        let Ok(subscribers) =
+            std::sync::Arc::clone(&bounds.subscriber_streams).try_acquire_many_owned(count_u32)
         else {
             return Err(Refused::Full);
         };
-        assert_eq!(permits.num_permits(), count_usize);
-        Ok(Permits { hub: self.clone(), permits })
+        let Ok(streams) = std::sync::Arc::clone(&bounds.streams).try_acquire_many_owned(count_u32)
+        else {
+            drop(subscribers);
+            return Err(Refused::Full);
+        };
+        assert_eq!(streams.num_permits(), count_usize);
+        assert_eq!(subscribers.num_permits(), count_usize);
+        Ok(Permits { hub: self.clone(), streams, subscribers })
     }
 
     pub async fn open(
@@ -500,12 +569,12 @@ impl<W: Watch> Hub<W> {
         }
     }
 
-    pub async fn open_many(
+    pub async fn open_many_subscriber(
         &self,
         database: &database::Pool,
         keys: KeyBatch<W::Key>,
     ) -> Result<OpenedMany<W>, database::Error> {
-        match self.reserve_many(keys.len()) {
+        match self.reserve_many_subscriber(keys.len()) {
             Ok(permits) => permits.open_many(database, keys).await,
             Err(refused) => Ok(OpenedMany::Refused(refused)),
         }
@@ -518,6 +587,7 @@ impl<W: Watch> Hub<W> {
             key,
             receiver: Some(receiver),
             _permit: permit,
+            _subscriber_permit: None,
         }
     }
 }
@@ -575,14 +645,7 @@ impl<W: Watch> Fanout for HubState<W> {
     }
 
     fn changed(&self, text: &str) {
-        let Some(key) = W::key(text) else {
-            tracing::warn!(
-                topic = W::TOPIC.get(),
-                "a watch's notification of a key that isn't one"
-            );
-            return;
-        };
-        self.lock().mark(&key);
+        self.lock().mark_text(text);
     }
 
     fn all_changed(&self) {
@@ -639,6 +702,7 @@ struct Subscription<W: Watch> {
     key: W::Key,
     receiver: Option<tokio::sync::watch::Receiver<Slot<W::Value>>>,
     _permit: tokio::sync::OwnedSemaphorePermit,
+    _subscriber_permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 impl<W: Watch> Subscription<W> {
@@ -801,10 +865,6 @@ mod tests {
 
         type Value = i32;
 
-        fn key(text: &str) -> Option<i32> {
-            text.parse().ok()
-        }
-
         fn format_key(key: &i32) -> String {
             key.to_string()
         }
@@ -838,10 +898,6 @@ mod tests {
 
         type Value = i32;
 
-        fn key(text: &str) -> Option<i32> {
-            text.parse().ok()
-        }
-
         fn format_key(key: &i32) -> String {
             key.to_string()
         }
@@ -867,10 +923,6 @@ mod tests {
         type Key = i32;
 
         type Value = i32;
-
-        fn key(text: &str) -> Option<i32> {
-            text.parse().ok()
-        }
 
         fn format_key(key: &i32) -> String {
             key.to_string()
@@ -1079,8 +1131,49 @@ mod tests {
     #[test]
     fn the_bounds_are_a_thousand_and_twenty_four_watches_a_hub_ten_minutes_and_a_hundred_keys() {
         assert_eq!(crate::watch::STREAMS_PER_HUB_MAX.get(), 1024);
+        assert_eq!(crate::watch::SUBSCRIBER_STREAMS_PER_HUB_MAX.get(), 512);
         assert_eq!(crate::watch::IDLE_MAX, std::time::Duration::from_mins(10));
         assert_eq!(crate::watch::READ_KEYS_MAX, 100);
+    }
+
+    #[test]
+    fn subscriber_permits_cannot_exhaust_reserved_rest_headroom() {
+        let four = std::num::NonZeroUsize::new(4).unwrap();
+        let two = std::num::NonZeroUsize::new(2).unwrap();
+        let one = std::num::NonZeroUsize::new(1).unwrap();
+        let mut builder = crate::watch::Builder::partitioned(four, two, crate::watch::IDLE_MAX);
+        let hub = builder.hub::<Counted>();
+        let watches = builder.build();
+
+        let sub_a = hub.reserve_many_subscriber(one).unwrap();
+        let sub_b = hub.reserve_many_subscriber(one).unwrap();
+        assert!(matches!(hub.reserve_many_subscriber(one), Err(crate::watch::Refused::Full)));
+
+        let rest_a = hub.reserve().unwrap();
+        let rest_b = hub.reserve().unwrap();
+        assert!(matches!(hub.reserve(), Err(crate::watch::Refused::Full)));
+
+        drop(sub_a);
+        let rest_fill = hub.reserve().unwrap();
+        assert!(matches!(hub.reserve_many_subscriber(one), Err(crate::watch::Refused::Full)));
+        drop(rest_fill);
+        let sub_c = hub.reserve_many_subscriber(one).unwrap();
+        assert!(matches!(hub.reserve_many_subscriber(one), Err(crate::watch::Refused::Full)));
+
+        drop(sub_b);
+        drop(sub_c);
+        drop(rest_a);
+        drop(rest_b);
+
+        let batch = hub.reserve_many_subscriber(two).unwrap();
+        assert!(matches!(hub.reserve_many_subscriber(one), Err(crate::watch::Refused::Full)));
+        let rest_c = hub.reserve().unwrap();
+        let rest_d = hub.reserve().unwrap();
+        assert!(matches!(hub.reserve(), Err(crate::watch::Refused::Full)));
+        drop(batch);
+        drop(rest_c);
+        drop(rest_d);
+        drop(watches);
     }
 
     #[test]
@@ -1148,9 +1241,10 @@ mod tests {
 
         let requested: Vec<i32> = (1..=count).rev().collect();
         let batch = crate::watch::KeyBatch::try_from_vec(requested.clone()).unwrap();
-        let opened = database::within(database::Budget::of(1), hub.open_many(&database, batch))
-            .await
-            .unwrap();
+        let opened =
+            database::within(database::Budget::of(1), hub.open_many_subscriber(&database, batch))
+                .await
+                .unwrap();
         let crate::watch::OpenedMany::Watching(mut streams) = opened else {
             panic!("expected OpenedMany::Watching");
         };
@@ -1159,7 +1253,7 @@ mod tests {
         assert_eq!(returned, requested);
         assert_eq!(keys(&hub), crate::watch::READ_KEYS_MAX);
         let one = std::num::NonZeroUsize::new(1).unwrap();
-        assert!(matches!(hub.reserve_many(one), Err(crate::watch::Refused::Full)));
+        assert!(matches!(hub.reserve_many_subscriber(one), Err(crate::watch::Refused::Full)));
 
         client
             .execute("UPDATE counters SET value = 7777, version = 2 WHERE id = 42", &[])
@@ -1172,11 +1266,11 @@ mod tests {
 
         drop(streams.pop());
         assert_eq!(keys(&hub), crate::watch::READ_KEYS_MAX - 1);
-        drop(hub.reserve_many(one).unwrap());
+        drop(hub.reserve_many_subscriber(one).unwrap());
 
         drop(streams);
         assert_eq!(keys(&hub), 0);
-        drop(hub.reserve_many(capacity).unwrap());
+        drop(hub.reserve_many_subscriber(capacity).unwrap());
         drop(watches);
     }
 
@@ -1201,7 +1295,7 @@ mod tests {
         }
 
         let batch = crate::watch::KeyBatch::try_from_vec(vec![2, 1, 3]).unwrap();
-        let opened = hub.open_many(&database, batch.clone()).await.unwrap();
+        let opened = hub.open_many_subscriber(&database, batch.clone()).await.unwrap();
         let crate::watch::OpenedMany::Watching(streams) = opened else {
             panic!("expected OpenedMany::Watching");
         };
@@ -1216,7 +1310,7 @@ mod tests {
             let sender = held.sender(&1).unwrap();
             crate::watch::offer(sender, None);
         }
-        let gone = hub.open_many(&database, batch).await.unwrap();
+        let gone = hub.open_many_subscriber(&database, batch).await.unwrap();
         assert!(matches!(gone, crate::watch::OpenedMany::NotFound));
         assert_eq!(hub.0.bounds.streams.available_permits(), STREAMS.get() - 1);
         assert_eq!(keys(&hub), 1);
@@ -1236,12 +1330,13 @@ mod tests {
         let watches = builder.build();
 
         let batch = crate::watch::KeyBatch::try_from_vec(vec![1, 999, 2]).unwrap();
-        let opened = database::within(database::Budget::of(1), hub.open_many(&database, batch))
-            .await
-            .unwrap();
+        let opened =
+            database::within(database::Budget::of(1), hub.open_many_subscriber(&database, batch))
+                .await
+                .unwrap();
         assert!(matches!(opened, crate::watch::OpenedMany::NotFound));
         assert_eq!(keys(&hub), 0);
-        drop(hub.reserve_many(capacity).unwrap());
+        drop(hub.reserve_many_subscriber(capacity).unwrap());
         drop(watches);
     }
 
@@ -1260,17 +1355,17 @@ mod tests {
         .unwrap();
 
         let held = hub.reserve().unwrap();
-        assert!(matches!(hub.reserve_many(two), Err(crate::watch::Refused::Full)));
+        assert!(matches!(hub.reserve_many_subscriber(two), Err(crate::watch::Refused::Full)));
         let two_keys = crate::watch::KeyBatch::try_from_vec(vec![1, 2]).unwrap();
-        let refused = hub.open_many(&unreachable_database, two_keys).await.unwrap();
+        let refused = hub.open_many_subscriber(&unreachable_database, two_keys).await.unwrap();
         assert!(matches!(refused, crate::watch::OpenedMany::Refused(crate::watch::Refused::Full)));
 
         drop(held);
-        let permits = hub.reserve_many(two).unwrap();
-        assert!(matches!(hub.reserve_many(one), Err(crate::watch::Refused::Full)));
+        let permits = hub.reserve_many_subscriber(two).unwrap();
+        assert!(matches!(hub.reserve_many_subscriber(one), Err(crate::watch::Refused::Full)));
         drop(permits);
 
-        let reserved_before_stop = hub.reserve_many(one).unwrap();
+        let reserved_before_stop = hub.reserve_many_subscriber(one).unwrap();
         drop(watches);
         let one_key = crate::watch::KeyBatch::try_from_vec(vec![1]).unwrap();
         let stopping_after_reserve =
@@ -1279,11 +1374,268 @@ mod tests {
             stopping_after_reserve,
             crate::watch::OpenedMany::Refused(crate::watch::Refused::Stopping)
         ));
-        assert!(matches!(hub.reserve_many(one), Err(crate::watch::Refused::Stopping)));
-        let stopping = hub.open_many(&unreachable_database, one_key).await.unwrap();
+        assert!(matches!(hub.reserve_many_subscriber(one), Err(crate::watch::Refused::Stopping)));
+        let stopping = hub.open_many_subscriber(&unreachable_database, one_key).await.unwrap();
         assert!(matches!(
             stopping,
             crate::watch::OpenedMany::Refused(crate::watch::Refused::Stopping)
         ));
+    }
+
+    struct Colliding;
+
+    impl crate::watch::Watch for Colliding {
+        const TOPIC: crate::watch::Topic = crate::watch::Topic::new("colliding");
+
+        type Key = i32;
+
+        type Value = i32;
+
+        fn format_key(_: &i32) -> String {
+            String::from("same")
+        }
+
+        fn read(
+            _: &mut database::ReadConnection<'_>,
+            _: &[i32],
+        ) -> impl Future<Output = Result<crate::watch::Values<Self>, database::Error>> + Send
+        {
+            std::future::ready(Ok(Vec::new()))
+        }
+
+        fn is_last(_: &i32) -> bool {
+            false
+        }
+    }
+
+    struct TextKey;
+
+    impl crate::watch::Watch for TextKey {
+        const TOPIC: crate::watch::Topic = crate::watch::Topic::new("text-key");
+
+        type Key = String;
+
+        type Value = i32;
+
+        fn format_key(key: &String) -> String {
+            key.clone()
+        }
+
+        fn read(
+            _: &mut database::ReadConnection<'_>,
+            _: &[String],
+        ) -> impl Future<Output = Result<crate::watch::Values<Self>, database::Error>> + Send
+        {
+            std::future::ready(Ok(Vec::new()))
+        }
+
+        fn is_last(_: &i32) -> bool {
+            false
+        }
+    }
+
+    static FORMAT_KEY_CALLS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    struct CountingKey;
+
+    impl crate::watch::Watch for CountingKey {
+        const TOPIC: crate::watch::Topic = crate::watch::Topic::new("counting");
+
+        type Key = i32;
+
+        type Value = i32;
+
+        fn format_key(key: &i32) -> String {
+            FORMAT_KEY_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            key.to_string()
+        }
+
+        fn read(
+            _: &mut database::ReadConnection<'_>,
+            _: &[i32],
+        ) -> impl Future<Output = Result<crate::watch::Values<Self>, database::Error>> + Send
+        {
+            std::future::ready(Ok(Vec::new()))
+        }
+
+        fn is_last(_: &i32) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn held_text_index_tracks_subscriptions_preserves_order_and_ignores_unknown_payloads() {
+        let mut builder = crate::watch::Builder::bounded(STREAMS, crate::watch::IDLE_MAX);
+        let hub = builder.hub::<Counted>();
+        let watches = builder.build();
+        let permit = || std::sync::Arc::clone(&hub.0.bounds.streams).try_acquire_owned().unwrap();
+
+        let first_one = hub.subscribe(1, permit());
+        let second_one = hub.subscribe(1, permit());
+        let two = hub.subscribe(2, permit());
+
+        for payload in [
+            "counter 3",
+            "counter not-a-number",
+            "counter ",
+            "counter 1 2",
+            "counter 1\0",
+            "other 1",
+            "counter",
+            "",
+        ] {
+            watches.heard(payload);
+            assert!(!watches.has_changed(), "{payload:?}");
+        }
+
+        for payload in ["counter 2", "counter 1", "counter 2"] {
+            watches.heard(payload);
+        }
+        assert_eq!(hub.0.lock().take(), [2, 1]);
+
+        drop(first_one);
+        watches.heard("counter 1");
+        assert_eq!(hub.0.lock().take(), [1]);
+
+        drop(second_one);
+        watches.heard("counter 1");
+        assert!(!watches.has_changed());
+
+        let resubscribed_one = hub.subscribe(1, permit());
+        watches.heard("counter 1");
+        assert_eq!(hub.0.lock().take(), [1]);
+
+        drop(resubscribed_one);
+        drop(two);
+        assert_eq!(keys(&hub), 0);
+    }
+
+    #[test]
+    #[should_panic = "formatted key collides"]
+    fn held_subscribe_rejects_colliding_formatted_keys() {
+        let mut builder = crate::watch::Builder::bounded(STREAMS, crate::watch::IDLE_MAX);
+        let hub = builder.hub::<Colliding>();
+        let _watches = builder.build();
+        let permit = || std::sync::Arc::clone(&hub.0.bounds.streams).try_acquire_owned().unwrap();
+        let _first = hub.subscribe(1, permit());
+        let _second = hub.subscribe(2, permit());
+    }
+
+    #[test]
+    fn changed_payload_accepts_valid_and_max_length_keys() {
+        assert_eq!(
+            crate::watch::changed_payload::<TextKey>(&String::from("abc-123")),
+            "text-key abc-123"
+        );
+        let topic_len = <TextKey as crate::watch::Watch>::TOPIC.get().len();
+        let max_key_len = database::listen::PAYLOAD_SIZE_MAX - topic_len - 1;
+        let payload = crate::watch::changed_payload::<TextKey>(&"a".repeat(max_key_len));
+        assert_eq!(payload.len(), database::listen::PAYLOAD_SIZE_MAX);
+    }
+
+    #[test]
+    #[should_panic = "an empty formatted key"]
+    fn changed_payload_rejects_empty_key() {
+        let _ = crate::watch::changed_payload::<TextKey>(&String::new());
+    }
+
+    #[test]
+    #[should_panic = "has whitespace or NUL"]
+    fn changed_payload_rejects_ascii_whitespace_in_key() {
+        let _ = crate::watch::changed_payload::<TextKey>(&String::from("a b"));
+    }
+
+    #[test]
+    #[should_panic = "has whitespace or NUL"]
+    fn changed_payload_rejects_nul_byte_in_key() {
+        let _ = crate::watch::changed_payload::<TextKey>(&String::from("a\0b"));
+    }
+
+    #[test]
+    #[should_panic = "a payload of"]
+    fn changed_payload_rejects_oversized_payload() {
+        let topic_len = <TextKey as crate::watch::Watch>::TOPIC.get().len();
+        let over_key_len = database::listen::PAYLOAD_SIZE_MAX - topic_len;
+        let _ = crate::watch::changed_payload::<TextKey>(&"a".repeat(over_key_len));
+    }
+
+    #[test]
+    fn proof_state_watch_payloads_and_heard_perform_zero_point_decompressions() {
+        let points: Vec<cashu::Point> =
+            (0_u32..3).map(|i| cashu::hash_to_curve(&i.to_le_bytes()).unwrap()).collect();
+
+        let before = cashu::testing::point_calls_on_current_thread();
+
+        let prepared =
+            crate::watch::PreparedChanges::new::<crate::swap::ProofStateWatch>(&points[..]);
+        let payloads: Vec<String> = points
+            .iter()
+            .map(crate::watch::changed_payload::<crate::swap::ProofStateWatch>)
+            .collect();
+        assert_eq!(prepared.keys().len(), points.len());
+
+        let mut builder = crate::watch::Builder::bounded(STREAMS, crate::watch::IDLE_MAX);
+        let hub = builder.hub::<crate::swap::ProofStateWatch>();
+        let watches = builder.build();
+        let permit = || std::sync::Arc::clone(&hub.0.bounds.streams).try_acquire_owned().unwrap();
+
+        for payload in &payloads {
+            watches.heard(payload);
+        }
+        assert!(!watches.has_changed());
+
+        let first = hub.subscribe(points[0], permit());
+        let first_dup = hub.subscribe(points[0], permit());
+        let second = hub.subscribe(points[1], permit());
+
+        watches.heard("proof-state not-a-valid-point");
+        for payload in &payloads {
+            watches.heard(payload);
+        }
+        assert_eq!(hub.0.lock().take(), [points[0], points[1]]);
+
+        drop(first);
+        watches.heard(&payloads[0]);
+        assert_eq!(hub.0.lock().take(), [points[0]]);
+
+        drop(first_dup);
+        drop(second);
+        watches.heard(&payloads[0]);
+        assert!(!watches.has_changed());
+
+        assert_eq!(cashu::testing::point_calls_on_current_thread(), before);
+    }
+
+    #[test]
+    fn heard_and_duplicate_subscribes_do_not_reformat_keys() {
+        let calls = || FORMAT_KEY_CALLS.load(std::sync::atomic::Ordering::SeqCst);
+        let mut builder = crate::watch::Builder::bounded(STREAMS, crate::watch::IDLE_MAX);
+        let hub = builder.hub::<CountingKey>();
+        let watches = builder.build();
+        let permit = || std::sync::Arc::clone(&hub.0.bounds.streams).try_acquire_owned().unwrap();
+
+        let start = calls();
+        let payload = crate::watch::changed_payload::<CountingKey>(&7);
+        assert_eq!(payload, "counting 7");
+        assert_eq!(calls(), start + 1);
+
+        let first = hub.subscribe(7, permit());
+        assert_eq!(calls(), start + 2);
+
+        let second = hub.subscribe(7, permit());
+        assert_eq!(calls(), start + 2);
+
+        watches.heard(&payload);
+        watches.heard("counting 999");
+        watches.heard("counting malformed");
+        assert_eq!(calls(), start + 2);
+        assert_eq!(hub.0.lock().take(), [7]);
+
+        drop(first);
+        assert_eq!(calls(), start + 2);
+
+        drop(second);
+        assert_eq!(calls(), start + 3);
     }
 }

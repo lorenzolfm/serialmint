@@ -51,7 +51,11 @@ pub(crate) mod sql {
     }
 }
 
-pub(crate) async fn acquire(config: &tokio_postgres::Config, lock: Lock) -> Result<Held, Error> {
+pub(crate) async fn acquire(
+    config: &tokio_postgres::Config,
+    tls: &crate::tls::TlsConfig,
+    lock: Lock,
+) -> Result<Held, Error> {
     let mut config = config.clone();
     if config.get_application_name().is_none() {
         config.application_name(match lock {
@@ -59,7 +63,7 @@ pub(crate) async fn acquire(config: &tokio_postgres::Config, lock: Lock) -> Resu
             Lock::Leader => "leader lock",
         });
     }
-    let mut connection = connect(config).await?;
+    let mut connection = connect(config, tls).await?;
     let key = match lock {
         Lock::Migrations => 0x5343_4146_0000_0001,
         Lock::Leader => 0x5343_4146_0000_0002,
@@ -74,13 +78,50 @@ pub(crate) async fn acquire(config: &tokio_postgres::Config, lock: Lock) -> Resu
     Ok(Held { connection, lock })
 }
 
-#[derive(diesel::deserialize::QueryableByName)]
-struct UsableConnections {
-    #[diesel(sql_type = diesel::sql_types::Integer)]
-    usable: i32,
+pub(crate) const CORE_WRITES: [(&str, &str); 20] = [
+    ("keysets", "INSERT"),
+    ("keysets", "UPDATE"),
+    ("mint_quotes", "INSERT"),
+    ("mint_quotes", "UPDATE"),
+    ("mint_quotes", "DELETE"),
+    ("melt_quotes", "INSERT"),
+    ("melt_quotes", "UPDATE"),
+    ("melt_quotes", "DELETE"),
+    ("proofs", "INSERT"),
+    ("proofs", "UPDATE"),
+    ("proofs", "DELETE"),
+    ("blind_signatures", "INSERT"),
+    ("blinded_messages", "INSERT"),
+    ("blinded_messages", "DELETE"),
+    ("outbox", "INSERT"),
+    ("outbox", "UPDATE"),
+    ("outbox", "DELETE"),
+    ("cron_runs", "INSERT"),
+    ("cron_runs", "UPDATE"),
+    ("cron_runs", "DELETE"),
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PostgresProbe {
+    pub usable_connections: u32,
+    pub max_pred_locks_per_transaction: u32,
+    pub in_recovery: bool,
+    pub missing_write_privileges: Vec<String>,
 }
 
-const USABLE_CONNECTIONS: &str = "
+#[derive(diesel::deserialize::QueryableByName)]
+struct PostgresProbeRow {
+    #[diesel(sql_type = diesel::sql_types::Integer)]
+    usable: i32,
+    #[diesel(sql_type = diesel::sql_types::Integer)]
+    max_pred_locks: i32,
+    #[diesel(sql_type = diesel::sql_types::Bool)]
+    in_recovery: bool,
+    #[diesel(sql_type = diesel::sql_types::Array<diesel::sql_types::Text>)]
+    missing_write_privileges: Vec<String>,
+}
+
+const POSTGRES_PROBE: &str = "
     SELECT GREATEST(
       0,
       LEAST(
@@ -99,48 +140,73 @@ const USABLE_CONNECTIONS: &str = "
           2147483647
         )
       )
-    )::int AS usable";
+    )::int AS usable,
+    GREATEST(0, current_setting('max_pred_locks_per_transaction')::int)::int AS max_pred_locks,
+    pg_is_in_recovery() AS in_recovery,
+    ARRAY(
+      SELECT format('%s (%s)', tbl, priv)
+      FROM unnest($1::text[], $2::text[]) AS required(tbl, priv)
+      WHERE to_regclass(tbl) IS NOT NULL
+        AND NOT has_table_privilege(to_regclass(tbl), priv)
+      ORDER BY tbl, priv
+    ) AS missing_write_privileges";
 
-pub(crate) async fn usable_connections(config: &tokio_postgres::Config) -> Result<u32, Error> {
+pub(crate) async fn probe_postgres(
+    config: &tokio_postgres::Config,
+    tls: &crate::tls::TlsConfig,
+) -> Result<PostgresProbe, Error> {
     let mut config = config.clone();
     if config.get_application_name().is_none() {
-        config.application_name("capacity check");
+        config.application_name("readiness probe");
     }
     if config.get_connect_timeout().is_none() {
         config.connect_timeout(crate::TRANSACTION_TIMEOUT);
     }
-    let mut connection = connect_raw(config).await?;
+    let mut connection = connect_raw(config, tls).await?;
     connection.batch_execute(PROBE_SESSION).await.map_err(Error::Query)?;
+    let (tables, privileges): (Vec<&str>, Vec<&str>) = CORE_WRITES.into_iter().unzip();
     #[expect(
         clippy::disallowed_methods,
-        reason = "a single-row server setting query outside any pool"
+        reason = "a single-row server readiness query outside any pool"
     )]
-    let row: UsableConnections = diesel::sql_query(USABLE_CONNECTIONS)
+    let row: PostgresProbeRow = diesel::sql_query(POSTGRES_PROBE)
+        .bind::<diesel::sql_types::Array<diesel::sql_types::Text>, _>(&tables)
+        .bind::<diesel::sql_types::Array<diesel::sql_types::Text>, _>(&privileges)
         .get_result(&mut connection)
         .await
         .map_err(Error::Query)?;
-    Ok(u32::try_from(row.usable).unwrap_or_else(|_| unreachable!("GREATEST(0, ..) is >= 0")))
+    let usable_connections =
+        u32::try_from(row.usable).unwrap_or_else(|_| unreachable!("GREATEST(0, ..) is >= 0"));
+    let max_pred_locks_per_transaction = u32::try_from(row.max_pred_locks)
+        .unwrap_or_else(|_| unreachable!("GREATEST(0, ..) is >= 0"));
+    Ok(PostgresProbe {
+        usable_connections,
+        max_pred_locks_per_transaction,
+        in_recovery: row.in_recovery,
+        missing_write_privileges: row.missing_write_privileges,
+    })
 }
 
-pub(crate) async fn connect(config: tokio_postgres::Config) -> Result<crate::Connection, Error> {
-    let mut connection = connect_raw(config).await?;
+pub(crate) async fn connect(
+    config: tokio_postgres::Config,
+    tls: &crate::tls::TlsConfig,
+) -> Result<crate::Connection, Error> {
+    let mut connection = connect_raw(config, tls).await?;
     connection.batch_execute(SESSION).await.map_err(Error::Query)?;
     Ok(connection)
 }
 
-async fn connect_raw(mut config: tokio_postgres::Config) -> Result<crate::Connection, Error> {
+async fn connect_raw(
+    mut config: tokio_postgres::Config,
+    tls: &crate::tls::TlsConfig,
+) -> Result<crate::Connection, Error> {
     config
         .keepalives(true)
         .keepalives_idle(std::time::Duration::from_secs(5))
         .keepalives_interval(std::time::Duration::from_secs(1))
         .keepalives_retries(3)
         .tcp_user_timeout(std::time::Duration::from_secs(8));
-    let connected = config.connect(tokio_postgres::NoTls).await;
-    let (client, connection) = connected.map_err(|error| {
-        Error::Connect(diesel::ConnectionError::BadConnection(error.to_string()))
-    })?;
-    let connection = crate::Connection::try_from_client_and_connection(client, connection).await;
-    connection.map_err(Error::Connect)
+    crate::tls::connect_postgres(&config, tls).await.map_err(Error::Connect)
 }
 
 #[derive(Debug)]
@@ -215,9 +281,12 @@ const PENDING_MIGRATIONS: &str = "
         ORDER BY expected.version
     ) AS versions";
 
-pub(crate) async fn pending(config: &tokio_postgres::Config) -> Result<Vec<String>, MigrateError> {
+pub(crate) async fn pending(
+    config: &tokio_postgres::Config,
+    tls: &crate::tls::TlsConfig,
+) -> Result<Vec<String>, MigrateError> {
     let mut connection =
-        connect_raw(config.clone()).await.map_err(|error| MigrateError(error.into()))?;
+        connect_raw(config.clone(), tls).await.map_err(|error| MigrateError(error.into()))?;
     connection.batch_execute(PROBE_SESSION).await.map_err(|error| MigrateError(error.into()))?;
     let recorded = diesel::select(sql::to_regclass(MIGRATIONS_TABLE).is_not_null());
     #[expect(
