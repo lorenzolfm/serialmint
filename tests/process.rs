@@ -1,5 +1,3 @@
-use tokio::io::AsyncReadExt as _;
-use tokio::io::AsyncWriteExt as _;
 #[path = "process/admin.rs"]
 mod admin;
 #[path = "process/booted.rs"]
@@ -89,43 +87,10 @@ async fn hold(
 
 #[tokio::test]
 async fn serves_on_each_socket_until_sigterm() {
-    let (grpc_address, rest_address) = free_addresses();
-    let (admin_address, _) = free_addresses();
-    let test_database = database::testing::test_database().await;
-    let mock_lnd = lnd::MockLnd::start(LND_MACAROON.1).await;
+    let name = "serves_on_each_socket_until_sigterm";
+    let mut booted = booted::Booted::start_on_its_own(name, &[]).await;
 
-    let directory = directory("serves_on_each_socket_until_sigterm");
-    let mut server = binary(
-        &directory,
-        &[
-            ("GRPC_SOCKET", &grpc_address.to_string()),
-            ("REST_SOCKET", &rest_address.to_string()),
-            ("ADMIN_GRPC_SOCKET", &admin_address.to_string()),
-            ADMIN_SLOTS,
-            ERROR_FLOOR,
-            TRUSTED,
-            RELYING_PARTY_ID,
-            ORIGIN,
-            ("DATABASE_URL", test_database.url()),
-            SENSITIVE,
-            REGULAR,
-            TOTP,
-            ADMIN_LOG,
-            BLIND_INDEX,
-            MINT_SEED,
-            ("LND_ENDPOINT", mock_lnd.endpoint()),
-            ("LND_TLS_CERT", mock_lnd.tls_cert_base64()),
-            LND_MACAROON,
-            LOG,
-            VERSION,
-            DRAIN,
-            MIGRATE_WAIT,
-        ],
-    )
-    .spawn()
-    .unwrap();
-
-    let channel = connect(&mut server, grpc_address).await;
+    let channel = booted.channel().await;
     let mut services = list_services(channel.clone()).await;
     services.sort_unstable();
     assert_eq!(
@@ -146,10 +111,10 @@ async fn serves_on_each_socket_until_sigterm() {
         .into_inner();
     assert_eq!(health.status(), tonic_health::pb::health_check_response::ServingStatus::Serving);
 
-    let response = get_healthz(&mut server, rest_address).await;
+    let response = booted::rest(booted.rest_address, "GET", "/healthz", &[], "").await;
     assert!(response.starts_with("HTTP/1.1 204 No Content\r\n"), "{response}");
 
-    let admin = connect(&mut server, admin_address).await;
+    let admin = booted.admin_channel().await;
     let mut services = list_services(admin.clone()).await;
     services.sort_unstable();
     assert_eq!(
@@ -169,12 +134,11 @@ async fn serves_on_each_socket_until_sigterm() {
         .into_inner();
     assert_eq!(health.status(), tonic_health::pb::health_check_response::ServingStatus::Serving);
 
-    terminate(&mut server).await;
+    booted.terminate().await.well();
 }
 
 #[tokio::test]
 async fn reads_the_settings_files_in_its_working_directory() {
-    let (grpc_address, rest_address) = free_addresses();
     let directory = directory("reads_the_settings_files_in_its_working_directory");
     let mock_lnd = lnd::MockLnd::start(LND_MACAROON.1).await;
     let base = format!(
@@ -189,7 +153,7 @@ async fn reads_the_settings_files_in_its_working_directory() {
     std::fs::write(
         directory.join(".env.override"),
         format!(
-            "GRPC_SOCKET=127.0.0.1:3\nREST_SOCKET={rest_address}\nDATABASE_URL={}\n\
+            "GRPC_SOCKET=127.0.0.1:3\nREST_SOCKET=127.0.0.1:0\nDATABASE_URL={}\n\
              LND_ENDPOINT={}\nLND_TLS_CERT={}\n",
             test_database.url(),
             mock_lnd.endpoint(),
@@ -198,14 +162,15 @@ async fn reads_the_settings_files_in_its_working_directory() {
     )
     .unwrap();
 
-    let mut server =
-        binary(&directory, &[("GRPC_SOCKET", &grpc_address.to_string())]).spawn().unwrap();
+    let command = binary(&directory, &[("GRPC_SOCKET", "127.0.0.1:0")]);
+    let booted = booted::Booted::spawn(command, Some(mock_lnd)).await;
+    assert!(![1, 3].contains(&booted.grpc_address.port()), "{}", booted.grpc_address);
+    assert_ne!(booted.rest_address.port(), 2);
 
-    connect(&mut server, grpc_address).await;
-    let response = get_healthz(&mut server, rest_address).await;
+    let response = booted::rest(booted.rest_address, "GET", "/healthz", &[], "").await;
     assert!(response.starts_with("HTTP/1.1 204 No Content\r\n"), "{response}");
 
-    terminate(&mut server).await;
+    booted.terminate().await.well();
 }
 
 struct Refused {
@@ -556,12 +521,6 @@ async fn refused(directory: &std::path::Path, environment: &[(&str, &str)]) -> S
     String::from_utf8(output.stderr).unwrap()
 }
 
-fn free_addresses() -> (std::net::SocketAddr, std::net::SocketAddr) {
-    let free = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let (grpc, rest) = (free(), free());
-    (grpc.local_addr().unwrap(), rest.local_addr().unwrap())
-}
-
 fn directory(name: &str) -> std::path::PathBuf {
     let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     match std::fs::remove_dir_all(&path) {
@@ -676,17 +635,16 @@ async fn a_socket_that_cant_be_bound_stops_the_boot_and_is_logged() {
         let endpoint = collector.endpoint();
         let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let held_address = held.local_addr().unwrap().to_string();
-        let free = || free_addresses().0.to_string();
-        let address = |of: &str| if of == variable { held_address.clone() } else { free() };
+        let address = |of: &str| if of == variable { &held_address } else { "127.0.0.1:0" };
         let directory = directory(&format!("a_socket_that_cant_be_bound_{variable}"));
         let test_database = database::testing::test_database().await;
         let mock_lnd = lnd::MockLnd::start(LND_MACAROON.1).await;
         let (grpc, rest, admin) =
             (address("GRPC_SOCKET"), address("REST_SOCKET"), address("ADMIN_GRPC_SOCKET"));
         let environment = [
-            ("GRPC_SOCKET", grpc.as_str()),
-            ("REST_SOCKET", rest.as_str()),
-            ("ADMIN_GRPC_SOCKET", admin.as_str()),
+            ("GRPC_SOCKET", grpc),
+            ("REST_SOCKET", rest),
+            ("ADMIN_GRPC_SOCKET", admin),
             ADMIN_SLOTS,
             ERROR_FLOOR,
             TRUSTED,
@@ -1433,16 +1391,6 @@ fn line_of<'text>(text: &'text str, part: &str) -> &'text str {
     lines[0]
 }
 
-async fn terminate(server: &mut tokio::process::Child) {
-    let pid = server.id().unwrap().to_string();
-    let kill_status =
-        tokio::process::Command::new("kill").args(["-TERM", &pid]).status().await.unwrap();
-    assert!(kill_status.success());
-
-    let exit_status = tokio::time::timeout(WAIT_MAX, server.wait()).await.unwrap().unwrap();
-    assert!(exit_status.success(), "{exit_status}");
-}
-
 async fn connect(
     server: &mut tokio::process::Child,
     grpc_address: std::net::SocketAddr,
@@ -1491,27 +1439,4 @@ async fn list_services(channel: tonic::transport::Channel) -> Vec<String> {
         panic!("{:?}", response.message_response);
     };
     list.service.into_iter().map(|service| service.name).collect()
-}
-
-async fn get_healthz(
-    server: &mut tokio::process::Child,
-    rest_address: std::net::SocketAddr,
-) -> String {
-    let connected = tokio::time::timeout(WAIT_MAX, async {
-        loop {
-            if let Ok(stream) = tokio::net::TcpStream::connect(rest_address).await {
-                return stream;
-            }
-            if let Some(status) = server.try_wait().unwrap() {
-                panic!("the server exited before it served, {status}");
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    });
-    let mut stream = connected.await.unwrap();
-    let request = b"GET /healthz HTTP/1.1\r\nHost: serialmint\r\nConnection: close\r\n\r\n";
-    stream.write_all(request).await.unwrap();
-    let mut response = String::new();
-    tokio::time::timeout(WAIT_MAX, stream.read_to_string(&mut response)).await.unwrap().unwrap();
-    response
 }

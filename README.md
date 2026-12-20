@@ -203,6 +203,10 @@ Keep the plaintext connection to the mint private.
 | `messages` | `serialmint admin messages <list-dead [--address <a>] [--after <id>]\|revive <id>>` |
 | `solvency` | `serialmint admin solvency` |
 
+Add `--json` to `whoami`, `list`, `permissions list`, `crons list`, `keysets list`, `logs list`,
+`melts list-pending`, `messages list-dead` or `solvency` for structured output. Errors still go
+to stderr as text.
+
 After `serialmint admin`, global options may appear before, between, or after arguments
 to a gRPC subcommand.
 
@@ -270,6 +274,10 @@ settle. If LND is unavailable, the command still shows the ledger. If only the w
 fails, it also shows the local channel balance. Both cases give an unknown status, as does
 a server that predates the expanded report.
 
+`admin solvency` exits 0 only when the mint is solvent with no ledger anomalies. An insolvent or
+unknown status exits 1 after printing the report. A failed request also exits 1, but prints only
+an error on stderr. With `--json`, `ok` is true exactly when the exit code is 0.
+
 ### Day-2 Runbooks
 
 - [Keyset Rotation](docs/runbooks/keyset-rotation.md) covers step-up authentication and
@@ -310,7 +318,8 @@ serialmint admin crons enable settle-pending-melts
 The list shows the latest retained slot for each job. A running job shows its deadline.
 Finished jobs show their finish time and failures include a single-line error preview.
 `last_run=none` means no run is retained. `last_run=unknown` means the server predates run
-reporting or supplied an inconsistent result.
+reporting or supplied an inconsistent result. With `--json`, these are a null `latest_run` and
+an `unknown` outcome, and failures include the full stored error.
 
 Startup logs a warning listing disabled scheduled crons. Disabling a cron requires typing
 `yes` to confirm, prevents future claims, and lets a run already in progress finish.

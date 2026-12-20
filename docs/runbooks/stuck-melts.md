@@ -40,9 +40,9 @@ serialmint admin melts list-pending
 ```
 
 Record the quote `id`, `quote_digest`, `state_version`, `hash`, `pending_at`, `pay_message_id`,
-`outbox_state` and any `dead_revivals`. To follow `next_after`, repeat the command with all
-three cursor values using `--after-seconds`, `--after-nanos` and `--after-id`. Each page holds
-up to 100 melts.
+`outbox_state` and any `dead_revivals`. To follow `next_after`, repeat the command with
+`--after <next_after>` using the `<seconds>:<nanos>:<id>` token printed on the previous page (pass
+`--json` for structured output). Each page holds up to 100 melts.
 
 | Outbox state | Meaning and next step |
 | --- | --- |
