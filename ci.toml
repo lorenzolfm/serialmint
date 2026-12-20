@@ -64,4 +64,4 @@ needs = [
   "vulnixWhitelist",
 ]
 secrets = ["GHCR_USERNAME", "GHCR_TOKEN", "HOMELAB_REPO_TOKEN"]
-command = ["nix", "run", "--no-update-lock-file", ".#deploy"]
+command = ["nix", "run", "--no-update-lock-file", "--cores", "1", ".#deploy"]
