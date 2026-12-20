@@ -62,6 +62,13 @@ pinned_commit() {
   echo "${BASH_REMATCH[1]}"
 }
 
+keep_build() {
+  local roots=/nix/var/nix/gcroots/deploy
+  if [ -d "$roots" ] && [ -w "$roots" ]; then
+    ln -sfnT "$IMAGE" "$roots/serialmint"
+  fi
+}
+
 copy_image() {
   skopeo --tmpdir "$work" copy --quiet --insecure-policy "$@" >&2
 }
@@ -106,6 +113,7 @@ for attempt in 1 2 3; do
     stop "it is not on main"
   fi
   if [ "$deployed" = "$sha" ]; then
+    keep_build
     echo "homelab pins $sha"
     exit 0
   fi
