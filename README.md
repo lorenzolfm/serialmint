@@ -130,8 +130,9 @@ printf 'admin@example.com\n' | serialmint admin create --solo
 ```
 
 For an existing account, choose the command that matches the task. Both `remove-passkeys`
-and `deactivate` end active sessions. Interactive runs of `deactivate`, `remove-passkeys`, and
-`sync-permissions` prompt for `yes`; non-interactive piped runs require `--yes`. See
+and `deactivate` end active sessions. These commands and `sync-permissions` display the target
+email and prompt for `yes` when stdin and stderr are terminals. If either is redirected, pass
+`--yes` to skip confirmation and keep the email out of logs. See
 [admin permission recovery](#admin-permission-recovery) before using `sync-permissions`.
 
 ### Deployment checks
@@ -240,7 +241,7 @@ melts and dead outbox messages over the admin gRPC API:
 | `serialmint admin melts resolve` | Resolve by quote digest and state version with step-up. |
 | `serialmint admin solvency` | Show liabilities, reserves and ledger anomalies. |
 | `serialmint admin messages list-dead` | List dead outbox messages (`--address` filter). |
-| `serialmint admin messages revive <id>` | Revive a dead outbox message for retry. |
+| `serialmint admin messages revive <id>` | Type `yes` to retry a dead message. |
 
 The `GetSolvency` permission grants access to `admin solvency`. The command and the
 `check-solvency` cron use the same calculation.

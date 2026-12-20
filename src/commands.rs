@@ -134,12 +134,12 @@ Deactivation permanently reserves the email address and cannot be undone.
 Usage:
   serialmint admin deactivate [--yes]
 
-Reads the admin email from the first line of stdin. Prompts for yes in an
-interactive terminal; non-interactive stdin requires --yes.
+Reads the admin email from the first line of stdin. Prompts for yes when
+stdin and stderr are terminals. Otherwise --yes is required.
 Required environment variables: DATABASE_URL, BLIND_INDEX_KEY.
 
 Options:
-  --yes       Skip interactive confirmation (required for non-interactive stdin)
+  --yes       Skip interactive confirmation
   -h, --help  Print help
 ";
 
@@ -149,12 +149,12 @@ Remove all live passkeys for an admin user and end active sessions
 Usage:
   serialmint admin remove-passkeys [--yes]
 
-Reads the admin email from the first line of stdin. Prompts for yes in an
-interactive terminal; non-interactive stdin requires --yes.
+Reads the admin email from the first line of stdin. Prompts for yes when
+stdin and stderr are terminals. Otherwise --yes is required.
 Required environment variables: DATABASE_URL, BLIND_INDEX_KEY.
 
 Options:
-  --yes       Skip interactive confirmation (required for non-interactive stdin)
+  --yes       Skip interactive confirmation
   -h, --help  Print help
 ";
 
@@ -167,12 +167,12 @@ Existing grants keep their expiry. Run only for an admin who should have full ac
 Usage:
   serialmint admin sync-permissions [--yes]
 
-Reads the admin email from the first line of stdin. Prompts for yes in an
-interactive terminal; non-interactive stdin requires --yes.
+Reads the admin email from the first line of stdin. Prompts for yes when
+stdin and stderr are terminals. Otherwise --yes is required.
 Required environment variables: DATABASE_URL, BLIND_INDEX_KEY.
 
 Options:
-  --yes       Skip interactive confirmation (required for non-interactive stdin)
+  --yes       Skip interactive confirmation
   -h, --help  Print help
 ";
 
@@ -1032,23 +1032,25 @@ fn read_stdin_email_confirmed(
     blast_radius: &str,
 ) -> Result<features::admins::Email, String> {
     let stdin = std::io::stdin();
-    let is_terminal = stdin.is_terminal();
+    let stderr = std::io::stderr();
+    let interactive = stdin.is_terminal() && stderr.is_terminal();
     let mut input = stdin.lock();
-    let mut prompt = std::io::stderr().lock();
-    read_and_confirm_email(command, yes, is_terminal, &mut input, &mut prompt, blast_radius)
+    let mut prompt = stderr.lock();
+    read_and_confirm_email(command, yes, interactive, &mut input, &mut prompt, blast_radius)
 }
 
 fn read_and_confirm_email(
     command: &str,
     yes: bool,
-    is_terminal: bool,
+    interactive: bool,
     input: &mut impl std::io::BufRead,
     prompt: &mut impl std::io::Write,
     blast_radius: &str,
 ) -> Result<features::admins::Email, String> {
-    if !yes && !is_terminal {
+    if !yes && !interactive {
         return Err(format!(
-            "{command}: confirmation required; pass --yes for non-interactive use"
+            "{command}: confirmation requires terminal stdin and stderr; \
+             pass --yes for non-interactive use"
         ));
     }
     let email = read_email(&mut *input).map_err(|error| format!("{command}: {error}"))?;
@@ -2065,6 +2067,7 @@ mod tests {
             )
             .unwrap_err();
             assert!(refused.contains("--yes"), "{command}: {refused}");
+            assert_eq!(piped_input.position(), 0);
             assert!(piped_prompt.is_empty(), "{command}: unexpected prompt on piped refusal");
 
             let mut yes_input = std::io::Cursor::new(b"admin@example.com\n".as_slice());

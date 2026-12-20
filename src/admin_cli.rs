@@ -174,11 +174,9 @@ pub(crate) enum Action {
         method: String,
     },
     CronsList,
-    CronsEnable {
+    CronsSet {
         key: String,
-    },
-    CronsDisable {
-        key: String,
+        enabled: bool,
     },
     KeysetsList,
     KeysetsRotate {
@@ -461,11 +459,13 @@ fn parse_crons(tail: &[String]) -> Result<ParsedAction, String> {
     }
     match tail {
         [sub] if sub == "list" => Ok(ParsedAction::Action(Action::CronsList)),
-        [sub, key] if sub == "enable" => {
-            Ok(ParsedAction::Action(Action::CronsEnable { key: key.clone() }))
-        },
-        [sub, key] if sub == "disable" => {
-            Ok(ParsedAction::Action(Action::CronsDisable { key: key.clone() }))
+        [sub, key] if matches!(sub.as_str(), "enable" | "disable") => {
+            let key = database::queries::cron_runs::KeyName::parse(key)
+                .ok_or_else(|| handlers::grpc::admin::NOT_A_CRON_KEY.to_owned())?;
+            Ok(ParsedAction::Action(Action::CronsSet {
+                key: key.as_str().to_owned(),
+                enabled: sub == "enable",
+            }))
         },
         _ => Err("usage: serialmint admin crons <list|enable <key>|disable <key>>".to_owned()),
     }
@@ -1743,30 +1743,6 @@ fn build_endpoint(endpoint: &AdminEndpoint) -> Result<tonic::transport::Endpoint
     builder.tls_config(tls).map_err(|error| format!("tls {endpoint}: {error}"))
 }
 
-async fn set_cron_enabled(
-    client: &mut crate::proto::admin::admin_service_client::AdminServiceClient<
-        tonic::transport::Channel,
-    >,
-    token: &zeroize::Zeroizing<String>,
-    out: &mut dyn std::io::Write,
-    key: &str,
-    enabled: bool,
-) -> Result<(), String> {
-    let (switch, label) = if enabled {
-        (crate::proto::admin::set_cron_enabled_request::Switch::On(()), "enabled")
-    } else {
-        (crate::proto::admin::set_cron_enabled_request::Switch::Off(()), "disabled")
-    };
-    let request = authorized(
-        crate::proto::admin::SetCronEnabledRequest { key: key.to_owned(), switch: Some(switch) },
-        token,
-    )?;
-    client.set_cron_enabled(request).await.map_err(|status| format_status(&status))?;
-    writeln!(out, "cron {key}: {label}")
-        .and_then(|()| out.flush())
-        .map_err(|error| format!("stdout: {error}"))
-}
-
 fn step_up_kind(proof: Option<&crate::proto::admin::StepUpProof>) -> Option<&'static str> {
     match proof?.by.as_ref()? {
         crate::proto::admin::step_up_proof::By::Password(_) => Some("password"),
@@ -2309,22 +2285,33 @@ async fn run_with_io(
             }
             io.out.flush().map_err(|error| format!("stdout: {error}"))
         },
-        Action::CronsEnable { key } => {
+        Action::CronsSet { key, enabled } => {
             let token = read_session_token(session_file)?;
-            set_cron_enabled(&mut client, &token, io.out, &key, true).await
-        },
-        Action::CronsDisable { key } => {
-            let token = read_session_token(session_file)?;
-            let confirmation = io
-                .prompt_line(&format!(
-                    "Disable scheduled cron {key}? Future runs will be halted until re-enabled. \
-                     Type yes to confirm",
-                ))
-                .await?;
-            if confirmation.as_str() != "yes" {
-                return Err("cron disable aborted".to_owned());
-            }
-            set_cron_enabled(&mut client, &token, io.out, &key, false).await
+            let (switch, label) = if enabled {
+                (crate::proto::admin::set_cron_enabled_request::Switch::On(()), "enabled")
+            } else {
+                let confirmation = io
+                    .prompt_line(&format!(
+                        "Disable scheduled cron {key}? Future runs will stop until re-enabled. \
+                         Type yes to confirm",
+                    ))
+                    .await?;
+                if confirmation.as_str() != "yes" {
+                    return Err("cron disable aborted".to_owned());
+                }
+                (crate::proto::admin::set_cron_enabled_request::Switch::Off(()), "disabled")
+            };
+            let request = authorized(
+                crate::proto::admin::SetCronEnabledRequest {
+                    key: key.clone(),
+                    switch: Some(switch),
+                },
+                &token,
+            )?;
+            client.set_cron_enabled(request).await.map_err(|status| format_status(&status))?;
+            writeln!(io.out, "cron {key}: {label}")
+                .and_then(|()| io.out.flush())
+                .map_err(|error| format!("stdout: {error}"))
         },
         Action::KeysetsList => {
             let token = read_session_token(session_file)?;
@@ -3239,12 +3226,20 @@ mod tests {
         assert_eq!(parse_request(&["crons", "list"]).action, crate::admin_cli::Action::CronsList);
         assert_eq!(
             parse_request(&["crons", "enable", "k"]).action,
-            crate::admin_cli::Action::CronsEnable { key: "k".to_owned() }
+            crate::admin_cli::Action::CronsSet { key: "k".to_owned(), enabled: true }
         );
         assert_eq!(
             parse_request(&["crons", "disable", "k"]).action,
-            crate::admin_cli::Action::CronsDisable { key: "k".to_owned() }
+            crate::admin_cli::Action::CronsSet { key: "k".to_owned(), enabled: false }
         );
+        let longest = "a".repeat(database::queries::cron_runs::KEY_SIZE_MAX);
+        for sub in ["enable", "disable"] {
+            parse_request(&["crons", sub, &longest]);
+            for key in ["", "a\nb", "a\x1b[2J", "--yes", &format!("{longest}a")] {
+                let result = crate::admin_cli::parse(&words(&["crons", sub, key])).unwrap();
+                assert_eq!(result.unwrap_err(), handlers::grpc::admin::NOT_A_CRON_KEY);
+            }
+        }
         assert!(crate::admin_cli::parse(&words(&["crons", "bad"])).unwrap().is_err());
         assert!(crate::admin_cli::parse(&words(&["crons", "bad", "k"])).unwrap().is_err());
 
@@ -4282,10 +4277,10 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                     "/serialmint.admin.v1.AdminService/SetCronEnabled" => {
                         let decoded: crate::proto::admin::SetCronEnabledRequest =
                             prost::Message::decode(payload).unwrap();
-                        let enabled = matches!(
-                            decoded.switch,
-                            Some(crate::proto::admin::set_cron_enabled_request::Switch::On(()))
-                        );
+                        let enabled = match decoded.switch.unwrap() {
+                            crate::proto::admin::set_cron_enabled_request::Switch::On(()) => true,
+                            crate::proto::admin::set_cron_enabled_request::Switch::Off(()) => false,
+                        };
                         cron_switches.lock().unwrap().push((decoded.key, enabled));
                         prost::Message::encode_to_vec(
                             &crate::proto::admin::SetCronEnabledResponse {},
@@ -4390,6 +4385,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         assert!(cron_switches.lock().unwrap().is_empty());
         let (out, prompt) = run_cli(&trusted, &token_path, &disable_args, "yes\n").await.unwrap();
         assert!(prompt.contains("settle-pending-melts"), "{prompt}");
+        assert!(prompt.contains("until re-enabled"), "{prompt}");
         assert!(prompt.contains("Type yes to confirm"), "{prompt}");
         assert_eq!(out, "cron settle-pending-melts: disabled\n");
 

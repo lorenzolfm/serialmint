@@ -358,6 +358,11 @@ async fn admin_sync_permissions_grants_missing_permissions_on_this_host() {
     assert!(piped_stderr.contains("--yes"), "{piped_stderr}");
     assert!(!piped_stderr.contains("example.com"), "{piped_stderr}");
 
+    let client = client(test_database.url()).await;
+    let select = "SELECT method::text FROM admin_user_permissions";
+    let grant: String = client.query_one(select, &[]).await.unwrap().get(0);
+    assert_eq!(grant, "/serialmint.admin.v1.AdminService/GrantPermission");
+
     let synced = run_command_args(
         name,
         &["sync-permissions", "--yes"],
@@ -422,6 +427,27 @@ fn open_pty() -> (std::fs::File, std::fs::File) {
         .open(std::ffi::OsStr::from_bytes(name.to_bytes()))
         .unwrap();
     (master.into(), slave)
+}
+
+#[tokio::test]
+async fn local_confirmation_keeps_the_email_out_of_redirected_stderr() {
+    use std::io::Write as _;
+
+    let directory = crate::directory("tty_redirected_stderr");
+    let (mut master, slave) = open_pty();
+    master.write_all(b"admin@example.com\nno\n").unwrap();
+    let output =
+        crate::binary(&directory, &[("DATABASE_URL", crate::NO_DATABASE), crate::BLIND_INDEX])
+            .args(["admin", "deactivate"])
+            .stdin(slave)
+            .output()
+            .await
+            .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.stdout, b"");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("--yes"), "{stderr}");
+    assert!(!stderr.contains("example.com"), "{stderr}");
 }
 
 #[tokio::test]
