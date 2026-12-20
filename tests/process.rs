@@ -138,6 +138,38 @@ async fn serves_on_each_socket_until_sigterm() {
 }
 
 #[tokio::test]
+async fn the_running_commit_is_required_for_releases_and_recorded_in_admin_logs() {
+    let name = "running_commit";
+    let revision = "0123456789abcdef0123456789abcdef01234567";
+    let version = ("SERVICE_VERSION", revision);
+    let key = "SERIALMINT_COMMIT";
+    let path = directory(name);
+    std::fs::write(path.join(".env"), settings()).unwrap();
+    for environment in [
+        vec![version],
+        vec![version, (key, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")],
+        vec![(key, "")],
+        vec![(key, "not-a-commit")],
+    ] {
+        let error = refused(&path, &environment).await;
+        assert!(error.contains("SERIALMINT_COMMIT:"), "{error}");
+    }
+
+    let database = database::testing::test_database().await;
+    let mut booted = booted::Booted::start(name, database.url(), &[version, (key, revision)]).await;
+    let mut admin =
+        admin_proto::admin_service_client::AdminServiceClient::new(booted.admin_channel().await);
+    let error = admin.who_am_i(admin_proto::WhoAmIRequest {}).await.err().unwrap();
+    assert_eq!(error.code(), tonic::Code::Unauthenticated);
+    let (client, connection) =
+        tokio_postgres::connect(database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    let row = client.query_one("SELECT commit::text FROM admin_logs", &[]).await.unwrap();
+    assert_eq!(row.get::<_, String>(0), revision);
+    booted.terminate().await.well();
+}
+
+#[tokio::test]
 async fn reads_the_settings_files_in_its_working_directory() {
     let directory = directory("reads_the_settings_files_in_its_working_directory");
     let mock_lnd = lnd::MockLnd::start(LND_MACAROON.1).await;

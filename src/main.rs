@@ -110,6 +110,7 @@ async fn serve(
         rest_socket,
         admin_grpc_socket,
         admin_hasher_slots,
+        commit,
         admin_error_floor,
         trusted_proxies,
         relying_party,
@@ -308,6 +309,7 @@ async fn serve(
         }
         let trusted_proxies = std::sync::Arc::new(trusted_proxies);
         let admin = handlers::grpc::admin::AdminState {
+            commit,
             database: databases.admin.pool(),
             cipher: std::sync::Arc::clone(&cipher),
             indexes: std::sync::Arc::clone(&indexes),

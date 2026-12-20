@@ -179,7 +179,6 @@
                 platforms = systems;
               };
             }
-            // pkgs.lib.optionalAttrs (self ? rev) { SERIALMINT_COMMIT = self.rev; }
           );
 
           binary = pkgs.lib.getExe serialmint;
@@ -191,7 +190,7 @@
             contents = [ pkgs.dockerTools.caCertificates ];
             config = {
               Entrypoint = [ binary ];
-              Env = [
+              Env = pkgs.lib.optional (self ? rev) "SERIALMINT_COMMIT=${revision}" ++ [
                 "SERVICE_VERSION=${revision}"
                 "RUST_LOG=info"
                 "DRAIN_SECONDS=4"
@@ -942,6 +941,14 @@
                     "not ${binary}" >&2
                   exit 1
                 fi
+                if ! jq -e --arg rev "$label" '
+                  (.config.Env | index("SERVICE_VERSION=" + $rev)) != null and
+                  (.config.Env | map(select(startswith("SERIALMINT_COMMIT=")))) ==
+                    (if $rev == "dirty" then [] else ["SERIALMINT_COMMIT=" + $rev] end)
+                ' "$config" > /dev/null; then
+                  echo "the image environment disagrees with its revision" >&2
+                  exit 1
+                fi
                 mapfile -t environment < <(jq -r '.config.Env[]' "$config")
 
                 root="$NIX_BUILD_TOP/root"
@@ -1039,9 +1046,7 @@
           }
           // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux { inherit image; }
           // pkgs.lib.optionalAttrs deploys {
-            deploy =
-              assert deployWaitsForEveryGate;
-              import ./nix/deploy.nix { inherit pkgs image; };
+            deploy = import ./nix/deploy.nix { inherit pkgs image; };
           };
 
           checks = {
@@ -1074,7 +1079,13 @@
           };
         in
         {
-          inherit packages;
+          packages =
+            packages
+            // pkgs.lib.optionalAttrs deploys {
+              deploy =
+                assert deployWaitsForEveryGate;
+                packages.deploy;
+            };
 
           checks =
             assert mutantTimeoutOutlastsNextest;

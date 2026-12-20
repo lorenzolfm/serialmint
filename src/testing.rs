@@ -158,6 +158,7 @@ impl Served {
         let reserves: std::sync::Arc<dyn features::solvency::ReserveBalance> = reserves;
         let trusted_proxies = std::sync::Arc::new(trusted_proxies);
         let admin = handlers::grpc::admin::AdminState {
+            commit: None,
             database: pool.clone(),
             cipher: std::sync::Arc::clone(&cipher),
             indexes: std::sync::Arc::clone(&indexes),
