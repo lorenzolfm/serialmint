@@ -202,8 +202,8 @@ and `mutants` matched on pull requests (`skipped` on pushes to `main`).
 
 ## Flake Checks (`nix flake check`)
 
-garimpo, the homelab CI, runs `nix flake check` on every push and pull request, in shadow mode
-next to GitHub Actions. It builds every check in `checks.<system>`: the `clippy`, `checks`, and
+garimpo, the homelab CI, runs `nix flake check` on every push and pull request alongside
+GitHub Actions. It builds every check in `checks.<system>`: the `clippy`, `checks`, and
 `test` jobs' builds above, plus these, which stand in for the other gates of a pull request:
 
 - `tests`: workspace nextest on a sandbox Postgres (with SSI check) and doctests, built under the
@@ -257,8 +257,11 @@ On a push to `main`, after every gate passes, the `deploy` step pushes `.#image`
 - That worker cleans its store. Once homelab pins the commit, the script links the image under
   `/nix/var/nix/gcroots/deploy`, so the next deploy doesn't start from nothing.
 - A push that changes only `site/` or `.github/workflows/site.yml` deploys nothing.
-- The `publish` and `deploy` jobs in `ci.yml` do the same from GitHub until the repository variable
-  `DEPLOY_FROM_GITHUB` is `off`.
+- garimpo publishes app images without build provenance attestations. Older images keep the
+  attestations GitHub issued for them.
+
+To restore app deployment from GitHub Actions, revert the change that removed the `publish` and
+`deploy` jobs (#208) and the change that added deployment from garimpo (#207) in one pull request.
 
 ## Site Checks (`.github/workflows/site.yml`)
 
