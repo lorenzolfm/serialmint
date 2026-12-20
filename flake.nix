@@ -188,6 +188,7 @@
           uncheckedImage = pkgs.dockerTools.buildLayeredImage {
             name = common.pname;
             tag = "local";
+            contents = [ pkgs.dockerTools.caCertificates ];
             config = {
               Entrypoint = [ binary ];
               Env = [
@@ -224,6 +225,10 @@
             done > files
             if grep -E '(^|/)s?bin/.' files | grep -vxF '${binary}'; then
               echo "the image holds the programs above, and it should hold only ${binary}" >&2
+              exit 1
+            fi
+            if ! grep -qE '^(\./|/)?etc/ssl/certs/ca-bundle\.crt$' files; then
+              echo "the image has no system root certificates, so its TLS trusts no server" >&2
               exit 1
             fi
 

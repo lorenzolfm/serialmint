@@ -284,20 +284,7 @@ fn parse_server_sources<P: Process>(mut sources: Sources<P>) -> ParsedServerSour
     let admin_error_floor = errors.collect(sources.parse("ADMIN_ERROR_FLOOR_MILLIS"));
     let trusted_proxies = errors.collect(sources.parse("TRUSTED_PROXIES"));
     let relying_party = sources.relying_party(&mut errors);
-    let database_url = errors.collect(sources.secret::<database_runtime::Url>("DATABASE_URL"));
-    let database_tls_certificate = match errors
-        .collect(sources.parse_if_set::<database_runtime::TlsCertificate>("DATABASE_TLS_CERT"))
-    {
-        Some(Some(certificate)) => OptionalTlsCertificate::Valid(certificate),
-        Some(None) => OptionalTlsCertificate::Unset,
-        None => OptionalTlsCertificate::Invalid,
-    };
-    let database_url = match (database_url, &database_tls_certificate) {
-        (Some(url), OptionalTlsCertificate::Valid(certificate)) => {
-            Some(Secret(url.into_exposed().with_tls_certificate(certificate.clone())))
-        },
-        (url, _) => url,
-    };
+    let (database_url, database_tls_certificate) = sources.database_url(&mut errors);
     let database_pools = sources.database_pools(&mut errors);
     let cipher = sources.cipher(&mut errors);
     let indexes = errors
@@ -442,24 +429,15 @@ impl AdminCreateSettings {
     fn from_sources<P: Process>(mut sources: Sources<P>) -> Result<Self, String> {
         let mut errors = Errors::default();
         sources.read_allow_tracked_dev_keys(&mut errors);
-        let database_url = errors.collect(sources.secret::<database_runtime::Url>("DATABASE_URL"));
-        let database_tls_certificate = errors
-            .collect(sources.parse_if_set::<database_runtime::TlsCertificate>("DATABASE_TLS_CERT"));
+        let (database_url, _) = sources.database_url(&mut errors);
         let cipher = sources.cipher(&mut errors);
         let indexes = errors
             .collect(sources.key("BLIND_INDEX_KEY"))
             .map(|key| blind_index::Indexes::new(key.expose()));
         errors.finish()?;
-        let (Some(database_url), Some(database_tls_certificate), Some(cipher), Some(indexes)) =
-            (database_url, database_tls_certificate, cipher, indexes)
+        let (Some(database_url), Some(cipher), Some(indexes)) = (database_url, cipher, indexes)
         else {
             unreachable!("errors was empty, so every admin create setting parsed");
-        };
-        let database_url = match database_tls_certificate {
-            Some(certificate) => {
-                Secret(database_url.into_exposed().with_tls_certificate(certificate))
-            },
-            None => database_url,
         };
         Ok(Self { database_url, cipher, indexes })
     }
@@ -474,23 +452,13 @@ impl AdminSettings {
     fn from_sources<P: Process>(mut sources: Sources<P>) -> Result<Self, String> {
         let mut errors = Errors::default();
         sources.read_allow_tracked_dev_keys(&mut errors);
-        let database_url = errors.collect(sources.secret::<database_runtime::Url>("DATABASE_URL"));
-        let database_tls_certificate = errors
-            .collect(sources.parse_if_set::<database_runtime::TlsCertificate>("DATABASE_TLS_CERT"));
+        let (database_url, _) = sources.database_url(&mut errors);
         let indexes = errors
             .collect(sources.key("BLIND_INDEX_KEY"))
             .map(|key| blind_index::Indexes::new(key.expose()));
         errors.finish()?;
-        let (Some(database_url), Some(database_tls_certificate), Some(indexes)) =
-            (database_url, database_tls_certificate, indexes)
-        else {
+        let (Some(database_url), Some(indexes)) = (database_url, indexes) else {
             unreachable!("errors was empty, so every admin setting parsed");
-        };
-        let database_url = match database_tls_certificate {
-            Some(certificate) => {
-                Secret(database_url.into_exposed().with_tls_certificate(certificate))
-            },
-            None => database_url,
         };
         Ok(Self { database_url, indexes })
     }
@@ -669,6 +637,24 @@ impl<P: Process> Sources<P> {
             errors.collect(self.parse_if_set::<AllowTrackedDevKeys>("ALLOW_TRACKED_DEV_KEYS"))
         {
             self.allow_tracked_dev_keys = allowed;
+        }
+    }
+
+    fn database_url(
+        &mut self,
+        errors: &mut Errors,
+    ) -> (Option<Secret<database_runtime::Url>>, OptionalTlsCertificate) {
+        let url = errors.collect(self.secret::<database_runtime::Url>("DATABASE_URL"));
+        let certificate =
+            self.parse_if_set::<database_runtime::TlsCertificate>("DATABASE_TLS_CERT");
+        match errors.collect(certificate) {
+            None => (url, OptionalTlsCertificate::Invalid),
+            Some(None) => (url, OptionalTlsCertificate::Unset),
+            Some(Some(certificate)) => {
+                let url =
+                    url.map(|Secret(url)| Secret(url.with_tls_certificate(certificate.clone())));
+                (url, OptionalTlsCertificate::Valid(certificate))
+            },
         }
     }
 

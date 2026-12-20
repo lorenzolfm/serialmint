@@ -170,55 +170,45 @@ fn check_postgres_tls(
     database_tls_certificate: &crate::environment::OptionalTlsCertificate,
     now: time::OffsetDateTime,
 ) -> crate::readiness::CheckResult {
-    let fail = |detail: String| crate::readiness::CheckResult {
-        name: "postgres_tls",
-        status: crate::readiness::CheckStatus::Fail,
-        detail,
-    };
+    let result =
+        |status, detail| crate::readiness::CheckResult { name: "postgres_tls", status, detail };
+    let fail = |detail| result(crate::readiness::CheckStatus::Fail, detail);
 
-    let cert_status = match database_tls_certificate {
+    let certificate = match database_tls_certificate {
         crate::environment::OptionalTlsCertificate::Invalid => {
             return fail("skipped: DATABASE_TLS_CERT is invalid".to_owned());
         },
         crate::environment::OptionalTlsCertificate::Unset => None,
         crate::environment::OptionalTlsCertificate::Valid(bundle) => {
-            let mut earliest_not_after: Option<time::OffsetDateTime> = None;
-            for validity in bundle.validities() {
-                if now.unix_timestamp() < validity.not_before.unix_timestamp() {
-                    return fail(format!(
-                        "DATABASE_TLS_CERT is not valid until {}",
-                        format_utc(validity.not_before),
-                    ));
-                }
-                if now.unix_timestamp() > validity.not_after.unix_timestamp() {
-                    return fail(format!(
-                        "DATABASE_TLS_CERT expired at {}",
-                        format_utc(validity.not_after),
-                    ));
-                }
-                earliest_not_after = Some(match earliest_not_after {
-                    Some(current) => current.min(validity.not_after),
-                    None => validity.not_after,
-                });
+            let validity = bundle.validity();
+            if now.unix_timestamp() < validity.not_before.unix_timestamp() {
+                return fail(format!(
+                    "DATABASE_TLS_CERT is not valid until {}",
+                    format_utc(validity.not_before),
+                ));
             }
-            let earliest = earliest_not_after
-                .unwrap_or_else(|| unreachable!("TlsCertificate always holds at least one cert"));
-            let remaining = earliest - now;
-            if remaining <= EXPIRY_WARNING_WINDOW {
-                Some((
+            if now.unix_timestamp() > validity.not_after.unix_timestamp() {
+                return fail(format!(
+                    "DATABASE_TLS_CERT expired at {}",
+                    format_utc(validity.not_after),
+                ));
+            }
+            let remaining = validity.not_after - now;
+            Some(if remaining <= EXPIRY_WARNING_WINDOW {
+                (
                     crate::readiness::CheckStatus::Warn,
                     format!(
                         "custom CA expires soon at {} ({} days remaining)",
-                        format_utc(earliest),
+                        format_utc(validity.not_after),
                         remaining.whole_days(),
                     ),
-                ))
+                )
             } else {
-                Some((
+                (
                     crate::readiness::CheckStatus::Pass,
-                    format!("custom CA valid until {}", format_utc(earliest)),
-                ))
-            }
+                    format!("custom CA valid until {}", format_utc(validity.not_after)),
+                )
+            })
         },
     };
 
@@ -226,90 +216,32 @@ fn check_postgres_tls(
         return fail("skipped: DATABASE_URL is missing or invalid".to_owned());
     };
 
-    let posture = database_url.tls_posture();
-    match (posture.ssl_mode, posture.transport) {
-        (database_runtime::SslMode::Require, database_runtime::Transport::Unix) => {
-            fail("sslmode=require cannot be used with a Unix socket".to_owned())
+    let (status, detail) = match database_url.tls_posture() {
+        database_runtime::TlsPosture::Unix => {
+            (crate::readiness::CheckStatus::Pass, "unix socket".to_owned())
         },
-        (database_runtime::SslMode::Require, _) => match cert_status {
-            Some((crate::readiness::CheckStatus::Warn, detail)) => crate::readiness::CheckResult {
-                name: "postgres_tls",
-                status: crate::readiness::CheckStatus::Warn,
-                detail: format!("sslmode=require; {detail}"),
-            },
-            Some((_, detail)) => crate::readiness::CheckResult {
-                name: "postgres_tls",
-                status: crate::readiness::CheckStatus::Pass,
-                detail: format!("sslmode=require ({detail})"),
-            },
-            None => crate::readiness::CheckResult {
-                name: "postgres_tls",
-                status: crate::readiness::CheckStatus::Pass,
-                detail: "sslmode=require (system root certificates)".to_owned(),
-            },
+        database_runtime::TlsPosture::Loopback(mode) => (
+            crate::readiness::CheckStatus::Pass,
+            format!("sslmode={} on a loopback host", mode.name()),
+        ),
+        database_runtime::TlsPosture::Remote(database_runtime::SslMode::Require) => {
+            (crate::readiness::CheckStatus::Pass, "sslmode=require on a remote host".to_owned())
         },
-        (database_runtime::SslMode::Prefer, database_runtime::Transport::Remote) => {
-            let detail = match cert_status {
-                Some((crate::readiness::CheckStatus::Warn, cert_detail)) => format!(
-                    "sslmode=prefer on a remote host allows plaintext fallback; set \
-                     sslmode=require; {cert_detail}"
-                ),
-                _ => "sslmode=prefer on a remote host allows plaintext fallback; set \
-                      sslmode=require"
-                    .to_owned(),
-            };
-            crate::readiness::CheckResult {
-                name: "postgres_tls",
-                status: crate::readiness::CheckStatus::Warn,
-                detail,
-            }
+        database_runtime::TlsPosture::Remote(database_runtime::SslMode::Prefer) => (
+            crate::readiness::CheckStatus::Warn,
+            "sslmode=prefer on a remote host allows plaintext fallback; set sslmode=require"
+                .to_owned(),
+        ),
+        database_runtime::TlsPosture::Remote(database_runtime::SslMode::Disable) => (
+            crate::readiness::CheckStatus::Warn,
+            "sslmode=disable on a remote host uses plaintext; set sslmode=require".to_owned(),
+        ),
+    };
+    match certificate {
+        Some((certificate_status, certificate_detail)) => {
+            result(status.max(certificate_status), format!("{detail}; {certificate_detail}"))
         },
-        (database_runtime::SslMode::Disable, database_runtime::Transport::Remote) => {
-            let detail = match cert_status {
-                Some((crate::readiness::CheckStatus::Warn, cert_detail)) => format!(
-                    "sslmode=disable on a remote host uses plaintext; set sslmode=require; \
-                     {cert_detail}"
-                ),
-                _ => "sslmode=disable on a remote host uses plaintext; set sslmode=require"
-                    .to_owned(),
-            };
-            crate::readiness::CheckResult {
-                name: "postgres_tls",
-                status: crate::readiness::CheckStatus::Warn,
-                detail,
-            }
-        },
-        (mode, transport) => {
-            let mode_label = match mode {
-                database_runtime::SslMode::Disable => "sslmode=disable",
-                database_runtime::SslMode::Prefer => "sslmode=prefer",
-                database_runtime::SslMode::Require => "sslmode=require",
-            };
-            let transport_label = match transport {
-                database_runtime::Transport::Unix => "unix socket",
-                database_runtime::Transport::Loopback => "loopback",
-                database_runtime::Transport::Remote => "remote",
-            };
-            match cert_status {
-                Some((crate::readiness::CheckStatus::Warn, cert_detail)) => {
-                    crate::readiness::CheckResult {
-                        name: "postgres_tls",
-                        status: crate::readiness::CheckStatus::Warn,
-                        detail: format!("{mode_label} on {transport_label}; {cert_detail}"),
-                    }
-                },
-                Some((_, cert_detail)) => crate::readiness::CheckResult {
-                    name: "postgres_tls",
-                    status: crate::readiness::CheckStatus::Pass,
-                    detail: format!("{mode_label} on {transport_label} ({cert_detail})"),
-                },
-                None => crate::readiness::CheckResult {
-                    name: "postgres_tls",
-                    status: crate::readiness::CheckStatus::Pass,
-                    detail: format!("{mode_label} on {transport_label}"),
-                },
-            }
-        },
+        None => result(status, detail),
     }
 }
 
@@ -602,7 +534,7 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
     fn postgres_tls_check_validates_modes_hosts_and_custom_ca_expiry() {
         let cert: database_runtime::TlsCertificate =
             base64::engine::general_purpose::STANDARD.encode(SAMPLE_CERT_PEM).parse().unwrap();
-        let validity = cert.validities()[0];
+        let validity = cert.validity();
         let remote_require =
             database_runtime::Url::parse("postgres://u@db.example.com/db?sslmode=require").unwrap();
         let remote_prefer =
@@ -613,10 +545,6 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
             database_runtime::Url::parse("postgres://u@127.0.0.1/db?sslmode=prefer").unwrap();
         let unix_prefer =
             database_runtime::Url::parse("postgres://u@%2Fvar%2Frun%2Fpostgresql/db").unwrap();
-        let unix_require = database_runtime::Url::parse(
-            "postgres://u@%2Fvar%2Frun%2Fpostgresql/db?sslmode=require",
-        )
-        .unwrap();
 
         let unset = crate::environment::OptionalTlsCertificate::Unset;
         let valid = crate::environment::OptionalTlsCertificate::Valid(cert);
@@ -719,10 +647,6 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
             crate::doctor::check_postgres_tls(Some(&unix_prefer), &unset, validity.not_before);
         assert_eq!(u_pref.status, crate::readiness::CheckStatus::Pass);
 
-        let u_req =
-            crate::doctor::check_postgres_tls(Some(&unix_require), &unset, validity.not_before);
-        assert_eq!(u_req.status, crate::readiness::CheckStatus::Fail);
-
         let earlier_cert_pem = "\
 -----BEGIN CERTIFICATE-----
 MIIBfzCCASWgAwIBAgIUNOpuSKIG1YxlHxg44JEDtPCQaZUwCgYIKoZIzj0EAwIw
@@ -738,7 +662,7 @@ u7DF
 ";
         let earlier_cert: database_runtime::TlsCertificate =
             base64::engine::general_purpose::STANDARD.encode(earlier_cert_pem).parse().unwrap();
-        let earlier_validity = earlier_cert.validities()[0];
+        let earlier_validity = earlier_cert.validity();
         for combined in [
             format!("{earlier_cert_pem}{SAMPLE_CERT_PEM}"),
             format!("{SAMPLE_CERT_PEM}{earlier_cert_pem}"),

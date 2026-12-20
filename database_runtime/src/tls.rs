@@ -6,8 +6,12 @@ pub const TLS_CERTIFICATE_BYTES_MAX: usize = 256 * 1024;
 
 const TLS_CERTIFICATE_BASE64_BYTES_MAX: usize = TLS_CERTIFICATE_BYTES_MAX.div_ceil(3) * 4;
 
+const ALPN_POSTGRESQL: &[u8] = b"postgresql";
+
+const OID_SHA256_WITH_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b];
 const OID_SHA384_WITH_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0c];
 const OID_SHA512_WITH_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0d];
+const OID_ECDSA_WITH_SHA256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
 const OID_ECDSA_WITH_SHA384: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03];
 const OID_ECDSA_WITH_SHA512: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x04];
 
@@ -26,70 +30,75 @@ impl SslMode {
             _ => Self::Require,
         }
     }
+
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Disable => "disable",
+            Self::Prefer => "prefer",
+            Self::Require => "require",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Transport {
+pub enum TlsPosture {
     Unix,
-    Loopback,
-    Remote,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TlsPosture {
-    pub ssl_mode: SslMode,
-    pub transport: Transport,
+    Loopback(SslMode),
+    Remote(SslMode),
 }
 
 impl TlsPosture {
     pub(crate) fn from_config(config: &tokio_postgres::Config) -> Self {
         let ssl_mode = SslMode::from_postgres(config.get_ssl_mode());
-        let hosts = config.get_hosts();
         let hostaddrs = config.get_hostaddrs();
-        let mut has_tcp = false;
-        let mut has_remote = false;
-
-        for host in hosts {
+        if !hostaddrs.is_empty() {
+            return if hostaddrs.iter().all(std::net::IpAddr::is_loopback) {
+                Self::Loopback(ssl_mode)
+            } else {
+                Self::Remote(ssl_mode)
+            };
+        }
+        let mut posture = Self::Unix;
+        for host in config.get_hosts() {
             match host {
                 tokio_postgres::config::Host::Unix(_) => {},
-                tokio_postgres::config::Host::Tcp(name) => {
-                    has_tcp = true;
-                    if !is_loopback_host(name) {
-                        has_remote = true;
-                    }
+                tokio_postgres::config::Host::Tcp(name) if is_loopback_host(name) => {
+                    posture = Self::Loopback(ssl_mode);
                 },
+                tokio_postgres::config::Host::Tcp(_) => return Self::Remote(ssl_mode),
             }
         }
-        for addr in hostaddrs {
-            has_tcp = true;
-            if !addr.is_loopback() {
-                has_remote = true;
-            }
-        }
+        posture
+    }
 
-        let transport = if has_remote {
-            Transport::Remote
-        } else if has_tcp {
-            Transport::Loopback
-        } else {
-            Transport::Unix
-        };
-        Self { ssl_mode, transport }
+    const fn can_negotiate_tls(self) -> bool {
+        match self {
+            Self::Unix | Self::Loopback(SslMode::Disable) | Self::Remote(SslMode::Disable) => false,
+            Self::Loopback(SslMode::Prefer | SslMode::Require)
+            | Self::Remote(SslMode::Prefer | SslMode::Require) => true,
+        }
     }
 }
 
 fn is_loopback_host(host: &str) -> bool {
-    if host.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    let trimmed = host.strip_prefix('[').and_then(|value| value.strip_suffix(']')).unwrap_or(host);
-    trimmed.parse::<std::net::IpAddr>().is_ok_and(|addr| addr.is_loopback())
+    host.eq_ignore_ascii_case("localhost")
+        || host.parse::<std::net::IpAddr>().is_ok_and(|address| address.is_loopback())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CertificateValidity {
     pub not_before: time::OffsetDateTime,
     pub not_after: time::OffsetDateTime,
+}
+
+impl CertificateValidity {
+    fn intersection(self, other: Self) -> Self {
+        Self {
+            not_before: self.not_before.max(other.not_before),
+            not_after: self.not_after.min(other.not_after),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,7 +136,7 @@ impl std::error::Error for TlsCertificateError {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TlsCertificate {
     certificates: Vec<rustls::pki_types::CertificateDer<'static>>,
-    validities: Vec<CertificateValidity>,
+    validity: CertificateValidity,
 }
 
 impl TlsCertificate {
@@ -139,7 +148,7 @@ impl TlsCertificate {
             return Err(TlsCertificateError::TooLarge);
         }
         let mut certificates = Vec::new();
-        let mut validities = Vec::new();
+        let mut bundle_validity: Option<CertificateValidity> = None;
         let mut roots = rustls::RootCertStore::empty();
 
         for section in
@@ -154,12 +163,15 @@ impl TlsCertificate {
             let der = rustls::pki_types::CertificateDer::from(der_bytes);
             roots.add(der.clone()).map_err(|_| TlsCertificateError::InvalidCertificate)?;
             certificates.push(der);
-            validities.push(validity);
+            bundle_validity = Some(match bundle_validity {
+                Some(bundle) => bundle.intersection(validity),
+                None => validity,
+            });
         }
 
-        if certificates.is_empty() {
+        let Some(validity) = bundle_validity else {
             return Err(TlsCertificateError::NotPemCertificate);
-        }
+        };
         let begin_count =
             pem.split(['\n', '\r']).filter(|line| line.starts_with("-----BEGIN ")).count();
         let end_count =
@@ -168,8 +180,7 @@ impl TlsCertificate {
             return Err(TlsCertificateError::NotPemCertificate);
         }
 
-        assert_eq!(certificates.len(), validities.len());
-        Ok(Self { certificates, validities })
+        Ok(Self { certificates, validity })
     }
 
     #[must_use]
@@ -178,8 +189,8 @@ impl TlsCertificate {
     }
 
     #[must_use]
-    pub fn validities(&self) -> &[CertificateValidity] {
-        &self.validities
+    pub const fn validity(&self) -> CertificateValidity {
+        self.validity
     }
 }
 
@@ -208,112 +219,79 @@ impl std::str::FromStr for TlsCertificate {
 pub(crate) struct TlsConfig(std::sync::Arc<rustls::ClientConfig>);
 
 impl TlsConfig {
-    pub(crate) fn build(custom_ca: Option<&TlsCertificate>) -> Self {
-        let mut roots = rustls::RootCertStore::empty();
-        if let Some(bundle) = custom_ca {
-            for cert in bundle.certificates() {
-                roots.add(cert.clone()).unwrap_or_else(|error| {
-                    unreachable!("validated by TlsCertificate::from_pem: {error}")
-                });
-            }
-        } else {
-            let native = rustls_native_certs::load_native_certs();
-            let added = roots.add_parsable_certificates(native.certs).0;
-            if should_warn_native_certs(added, native.errors.len()) {
-                tracing::warn!(
-                    errors = native.errors.len(),
-                    "failed to load system root certificates for PostgreSQL TLS"
-                );
-            }
-        }
+    pub(crate) fn build(custom_ca: Option<&TlsCertificate>, posture: TlsPosture) -> Self {
+        let roots = trusted_roots(custom_ca, posture, rustls_native_certs::load_native_certs);
         let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
-        let config = rustls::ClientConfig::builder_with_provider(provider)
+        let mut config = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap_or_else(|error| {
                 unreachable!("ring provider supports default TLS versions: {error}")
             })
             .with_root_certificates(roots)
             .with_no_client_auth();
+        config.alpn_protocols = vec![ALPN_POSTGRESQL.to_vec()];
         Self(std::sync::Arc::new(config))
     }
 }
 
-const fn should_warn_native_certs(added: usize, error_count: usize) -> bool {
-    added == 0 && error_count > 0
-}
-
-fn is_tcp_target(domain: &str, config: &tokio_postgres::Config) -> bool {
-    !domain.is_empty() || (config.get_hosts().is_empty() && !config.get_hostaddrs().is_empty())
-}
-
-#[derive(Debug)]
-enum TlsError {
-    InvalidServerName(String),
-    Io(std::io::Error),
-}
-
-impl std::fmt::Display for TlsError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::InvalidServerName(domain) => {
-                write!(formatter, "invalid TLS server name: {domain:?}")
-            },
-            Self::Io(error) => write!(formatter, "{error}"),
-        }
+fn trusted_roots(
+    custom_ca: Option<&TlsCertificate>,
+    posture: TlsPosture,
+    load_system: impl FnOnce() -> rustls_native_certs::CertificateResult,
+) -> rustls::RootCertStore {
+    match custom_ca {
+        Some(bundle) => custom_roots(bundle),
+        None if posture.can_negotiate_tls() => system_roots(load_system()),
+        None => rustls::RootCertStore::empty(),
     }
 }
 
-impl std::error::Error for TlsError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::InvalidServerName(_) => None,
-            Self::Io(error) => Some(error),
-        }
+fn custom_roots(bundle: &TlsCertificate) -> rustls::RootCertStore {
+    let mut roots = rustls::RootCertStore::empty();
+    for certificate in bundle.certificates() {
+        roots
+            .add(certificate.clone())
+            .unwrap_or_else(|error| unreachable!("validated by TlsCertificate::from_pem: {error}"));
     }
+    assert_eq!(roots.len(), bundle.certificates().len());
+    roots
 }
 
-struct AttemptState {
-    negotiated: std::sync::atomic::AtomicBool,
-    domain: std::sync::Mutex<String>,
+fn system_roots(native: rustls_native_certs::CertificateResult) -> rustls::RootCertStore {
+    let mut roots = rustls::RootCertStore::empty();
+    let (_, ignored) = roots.add_parsable_certificates(native.certs);
+    if roots.is_empty() {
+        tracing::warn!(
+            errors = native.errors.len(),
+            ignored,
+            "no system root certificates for PostgreSQL TLS"
+        );
+    }
+    roots
 }
 
-impl AttemptState {
-    fn new() -> Self {
-        Self {
-            negotiated: std::sync::atomic::AtomicBool::new(false),
-            domain: std::sync::Mutex::new(String::new()),
-        }
+#[derive(Clone, Default)]
+struct PlaintextHost(std::sync::Arc<std::sync::Mutex<Option<String>>>);
+
+impl PlaintextHost {
+    fn set(&self, host: Option<String>) {
+        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = host;
     }
 
-    fn record_attempt(&self, domain: &str) {
-        self.negotiated.store(false, std::sync::atomic::Ordering::SeqCst);
-        let mut guard = self.domain.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.clear();
-        guard.push_str(domain);
-    }
-
-    fn mark_negotiated(&self) {
-        self.negotiated.store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    fn was_negotiated(&self) -> bool {
-        self.negotiated.load(std::sync::atomic::Ordering::SeqCst)
-    }
-
-    fn last_domain(&self) -> String {
-        self.domain.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    fn take(&self) -> Option<String> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
     }
 }
 
 struct MakeRustlsConnect {
     config: std::sync::Arc<rustls::ClientConfig>,
-    state: std::sync::Arc<AttemptState>,
+    plaintext_host: PlaintextHost,
 }
 
 struct RustlsConnect {
     config: std::sync::Arc<rustls::ClientConfig>,
     domain: String,
-    state: std::sync::Arc<AttemptState>,
+    plaintext_host: PlaintextHost,
 }
 
 struct RustlsStream<S>(tokio_rustls::client::TlsStream<S>);
@@ -367,9 +345,10 @@ where
         let Some(peer_cert) = session.peer_certificates().and_then(|certs| certs.first()) else {
             return tokio_postgres::tls::ChannelBinding::none();
         };
-        tokio_postgres::tls::ChannelBinding::tls_server_end_point(tls_server_end_point_hash(
-            peer_cert.as_ref(),
-        ))
+        tls_server_end_point_hash(peer_cert.as_ref()).map_or_else(
+            tokio_postgres::tls::ChannelBinding::none,
+            tokio_postgres::tls::ChannelBinding::tls_server_end_point,
+        )
     }
 }
 
@@ -382,11 +361,11 @@ where
     type Error = std::convert::Infallible;
 
     fn make_tls_connect(&mut self, domain: &str) -> Result<Self::TlsConnect, Self::Error> {
-        self.state.record_attempt(domain);
+        self.plaintext_host.set(Some(domain.to_owned()));
         Ok(RustlsConnect {
             config: std::sync::Arc::clone(&self.config),
             domain: domain.to_owned(),
-            state: std::sync::Arc::clone(&self.state),
+            plaintext_host: self.plaintext_host.clone(),
         })
     }
 }
@@ -396,18 +375,18 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     type Stream = RustlsStream<S>;
-    type Error = TlsError;
+    type Error = std::io::Error;
     type Future = std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<Self::Stream, Self::Error>> + Send>,
     >;
 
     fn connect(self, stream: S) -> Self::Future {
         Box::pin(async move {
-            let server_name = rustls::pki_types::ServerName::try_from(self.domain.clone())
-                .map_err(|_| TlsError::InvalidServerName(self.domain))?;
+            let server_name = rustls::pki_types::ServerName::try_from(self.domain)
+                .map_err(std::io::Error::other)?;
             let connector = tokio_rustls::TlsConnector::from(self.config);
-            let tls_stream = connector.connect(server_name, stream).await.map_err(TlsError::Io)?;
-            self.state.mark_negotiated();
+            let tls_stream = connector.connect(server_name, stream).await?;
+            self.plaintext_host.set(None);
             Ok(RustlsStream(tls_stream))
         })
     }
@@ -417,35 +396,45 @@ pub(crate) async fn connect_postgres(
     config: &tokio_postgres::Config,
     tls: &TlsConfig,
 ) -> Result<crate::Connection, diesel::ConnectionError> {
-    let state = std::sync::Arc::new(AttemptState::new());
+    let plaintext_host = PlaintextHost::default();
     let connector = MakeRustlsConnect {
         config: std::sync::Arc::clone(&tls.0),
-        state: std::sync::Arc::clone(&state),
+        plaintext_host: plaintext_host.clone(),
     };
-    let (client, connection) = config
-        .connect(connector)
-        .await
-        .map_err(|error| diesel::ConnectionError::BadConnection(error.to_string()))?;
+    let (client, connection) =
+        config.connect(connector).await.map_err(|error| connect_failure(&error))?;
 
-    if config.get_ssl_mode() == tokio_postgres::config::SslMode::Prefer && !state.was_negotiated() {
-        let domain = state.last_domain();
-        if is_tcp_target(&domain, config) {
-            tracing::warn!(
-                sslmode = "prefer",
-                host = domain.as_str(),
-                "PostgreSQL server declined TLS; connected in plaintext"
-            );
-        }
+    if let Some(host) = plaintext_host.take()
+        && config.get_ssl_mode() == tokio_postgres::config::SslMode::Prefer
+        && is_tcp_target(&host, config)
+    {
+        tracing::warn!(
+            sslmode = "prefer",
+            host,
+            "PostgreSQL server declined TLS; connected in plaintext"
+        );
     }
 
     crate::Connection::try_from_client_and_connection(client, connection).await
 }
 
-fn tls_server_end_point_hash(der: &[u8]) -> Vec<u8> {
-    match parse_signature_algorithm_oid(der) {
-        Some(OID_SHA384_WITH_RSA | OID_ECDSA_WITH_SHA384) => sha2::Sha384::digest(der).to_vec(),
-        Some(OID_SHA512_WITH_RSA | OID_ECDSA_WITH_SHA512) => sha2::Sha512::digest(der).to_vec(),
-        _ => sha2::Sha256::digest(der).to_vec(),
+fn is_tcp_target(host: &str, config: &tokio_postgres::Config) -> bool {
+    !host.is_empty() || !config.get_hostaddrs().is_empty()
+}
+
+fn connect_failure(error: &tokio_postgres::Error) -> diesel::ConnectionError {
+    diesel::ConnectionError::BadConnection(match std::error::Error::source(error) {
+        Some(cause) => format!("{error}: {cause}"),
+        None => error.to_string(),
+    })
+}
+
+fn tls_server_end_point_hash(der: &[u8]) -> Option<Vec<u8>> {
+    match parse_signature_algorithm_oid(der)? {
+        OID_SHA256_WITH_RSA | OID_ECDSA_WITH_SHA256 => Some(sha2::Sha256::digest(der).to_vec()),
+        OID_SHA384_WITH_RSA | OID_ECDSA_WITH_SHA384 => Some(sha2::Sha384::digest(der).to_vec()),
+        OID_SHA512_WITH_RSA | OID_ECDSA_WITH_SHA512 => Some(sha2::Sha512::digest(der).to_vec()),
+        _ => None,
     }
 }
 
@@ -662,12 +651,13 @@ mx1J1A==
         let key =
             rustls::pki_types::PrivateKeyDer::from_pem_slice(SERVER_KEY_PEM.as_bytes()).unwrap();
         let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
-        let config = rustls::ServerConfig::builder_with_provider(provider)
+        let mut config = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_no_client_auth()
             .with_single_cert(vec![cert], key)
             .unwrap();
+        config.alpn_protocols = vec![b"postgresql".to_vec()];
         tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config))
     }
 
@@ -808,55 +798,76 @@ mx1J1A==
 
     #[test]
     fn url_tls_posture_classifies_unix_loopback_and_remote() {
-        let unix = crate::Url::parse("postgres://u@%2Fvar%2Frun%2Fpostgresql/db").unwrap();
-        assert_eq!(
-            unix.tls_posture(),
-            crate::tls::TlsPosture {
-                ssl_mode: crate::tls::SslMode::Prefer,
-                transport: crate::tls::Transport::Unix,
-            }
-        );
-
-        for loopback in [
-            "postgres://u@localhost/db?sslmode=disable",
-            "postgres://u@127.0.0.1/db?sslmode=disable",
-            "postgres://u@[::1]/db?sslmode=disable",
+        let unix = crate::tls::TlsPosture::Unix;
+        let loopback = crate::tls::TlsPosture::Loopback;
+        let remote = crate::tls::TlsPosture::Remote;
+        let disable = crate::tls::SslMode::Disable;
+        let prefer = crate::tls::SslMode::Prefer;
+        let require = crate::tls::SslMode::Require;
+        for (url, posture) in [
+            ("postgres://u@%2Fvar%2Frun%2Fpostgresql/db", unix),
+            ("postgres://u@localhost/db?sslmode=disable", loopback(disable)),
+            ("postgres://u@LOCALHOST/db", loopback(prefer)),
+            ("postgres://u@127.0.0.1/db?sslmode=require", loopback(require)),
+            ("postgres://u@[::1]/db?sslmode=disable", loopback(disable)),
+            ("postgres://u@db.example.com/db?sslmode=require", remote(require)),
+            ("postgres://u@127.0.0.1,db.example.com/db", remote(prefer)),
+            ("postgres://u@db.example.com,127.0.0.1/db", remote(prefer)),
+            ("postgres://u@%2Ftmp,127.0.0.1/db", loopback(prefer)),
+            ("postgres://u@/db?hostaddr=127.0.0.1&sslmode=disable", loopback(disable)),
+            ("postgres://u@/db?hostaddr=192.0.2.1&sslmode=require", remote(require)),
+            ("postgres://u@db.example.com/db?hostaddr=127.0.0.1", loopback(prefer)),
+            ("postgres://u@localhost/db?hostaddr=192.0.2.1", remote(prefer)),
         ] {
-            let parsed = crate::Url::parse(loopback).unwrap();
-            assert_eq!(
-                parsed.tls_posture(),
-                crate::tls::TlsPosture {
-                    ssl_mode: crate::tls::SslMode::Disable,
-                    transport: crate::tls::Transport::Loopback,
-                },
-                "{loopback}"
-            );
+            assert_eq!(crate::Url::parse(url).unwrap().tls_posture(), posture, "{url}");
         }
 
-        let remote = crate::Url::parse("postgres://u@db.example.com/db?sslmode=require").unwrap();
+        for (posture, can_negotiate_tls) in [
+            (unix, false),
+            (loopback(disable), false),
+            (loopback(prefer), true),
+            (loopback(require), true),
+            (remote(disable), false),
+            (remote(prefer), true),
+            (remote(require), true),
+        ] {
+            assert_eq!(posture.can_negotiate_tls(), can_negotiate_tls, "{posture:?}");
+        }
         assert_eq!(
-            remote.tls_posture(),
-            crate::tls::TlsPosture {
-                ssl_mode: crate::tls::SslMode::Require,
-                transport: crate::tls::Transport::Remote,
-            }
+            [disable, prefer, require].map(crate::tls::SslMode::name),
+            ["disable", "prefer", "require"]
         );
+    }
 
-        let mixed =
-            crate::Url::parse("postgres://u@127.0.0.1,db.example.com/db?sslmode=prefer").unwrap();
-        assert_eq!(mixed.tls_posture().transport, crate::tls::Transport::Remote);
+    #[test]
+    fn a_url_whose_every_connection_would_fail_to_negotiate_tls_is_rejected() {
+        for (url, reason) in [
+            ("postgres://u@%2Ftmp/db?sslmode=require", "Unix sockets"),
+            ("postgres://u@%2Ftmp/db?channel_binding=require", "Unix sockets"),
+            ("postgres://u@localhost/db?sslnegotiation=direct", "sslnegotiation=direct"),
+        ] {
+            let message = crate::Url::parse(url).unwrap_err().to_string();
+            assert!(message.contains(reason), "{url}: {message}");
+        }
+        for url in [
+            "postgres://u@%2Ftmp,localhost/db?sslmode=require",
+            "postgres://u@localhost/db?sslnegotiation=direct&sslmode=require",
+            "postgres://u@localhost/db?sslnegotiation=direct&sslmode=disable",
+        ] {
+            assert!(crate::Url::parse(url).is_ok(), "expected valid: {url}");
+        }
+    }
 
-        let hostaddr_loopback =
-            crate::Url::parse("postgres://u@/db?hostaddr=127.0.0.1&sslmode=disable").unwrap();
-        assert_eq!(hostaddr_loopback.tls_posture().transport, crate::tls::Transport::Loopback);
+    #[test]
+    fn a_hostaddr_without_a_host_is_the_name_that_tls_verifies() {
+        let url = crate::Url::parse("postgres://u@/db?hostaddr=127.0.0.1,::1").unwrap();
+        let hosts = ["127.0.0.1", "::1"];
+        let hosts = hosts.map(|host| tokio_postgres::config::Host::Tcp(host.to_owned()));
+        assert_eq!(url.config().get_hosts(), hosts);
 
-        let hostaddr_remote =
-            crate::Url::parse("postgres://u@/db?hostaddr=192.0.2.1&sslmode=require").unwrap();
-        assert_eq!(hostaddr_remote.tls_posture().transport, crate::tls::Transport::Remote);
-
-        assert!(crate::tls::is_loopback_host("LOCALHOST"));
-        assert!(crate::tls::is_loopback_host("::1"));
-        assert!(!crate::tls::is_loopback_host("db.example.com"));
+        let url = crate::Url::parse("postgres://u@db.example.com/db?hostaddr=127.0.0.1").unwrap();
+        let hosts = [tokio_postgres::config::Host::Tcp("db.example.com".to_owned())];
+        assert_eq!(url.config().get_hosts(), hosts);
     }
 
     #[test]
@@ -866,19 +877,34 @@ mx1J1A==
 
         let single: crate::tls::TlsCertificate = encode_b64(CA_CERT_PEM).parse().unwrap();
         assert_eq!(single.certificates().len(), 1);
-        assert_eq!(single.validities().len(), 1);
-        assert_eq!(single.validities()[0].not_before.year(), 2020);
-        assert_eq!(single.validities()[0].not_after.year(), 2049);
+        assert_eq!(single.validity().not_before.year(), 2020);
+        assert_eq!(single.validity().not_after.year(), 2049);
 
         let base_url = crate::Url::parse("postgres://u@localhost/db?sslmode=require").unwrap();
         assert!(base_url.tls_certificate().is_none());
         let with_ca = base_url.with_tls_certificate(single.clone());
         assert_eq!(with_ca.tls_certificate(), Some(&single));
 
-        let bundle_pem = format!("{CA_CERT_PEM}\n{SERVER_LOCALHOST_CERT_PEM}");
-        let bundle: crate::tls::TlsCertificate = encode_b64(&bundle_pem).parse().unwrap();
-        assert_eq!(bundle.certificates().len(), 2);
-        assert_eq!(bundle.validities().len(), 2);
+        for bundle_pem in [
+            format!("{CA_CERT_PEM}\n{SERVER_EXPIRED_CERT_PEM}"),
+            format!("{SERVER_EXPIRED_CERT_PEM}\n{CA_CERT_PEM}"),
+        ] {
+            let bundle: crate::tls::TlsCertificate = encode_b64(&bundle_pem).parse().unwrap();
+            assert_eq!(bundle.certificates().len(), 2);
+            assert_eq!(bundle.validity().not_before.year(), 2020);
+            assert_eq!(bundle.validity().not_after.year(), 2021);
+        }
+        let early = single.validity();
+        let late = crate::tls::CertificateValidity {
+            not_before: early.not_before + time::Duration::days(1),
+            not_after: early.not_after + time::Duration::days(1),
+        };
+        let both = crate::tls::CertificateValidity {
+            not_before: late.not_before,
+            not_after: early.not_after,
+        };
+        assert_eq!(early.intersection(late), both);
+        assert_eq!(late.intersection(early), both);
 
         let mut max_pem = String::from(CA_CERT_PEM);
         max_pem.extend(std::iter::repeat_n(
@@ -977,19 +1003,29 @@ mx1J1A==
     }
 
     #[test]
-    fn channel_binding_hash_uses_sha256_for_ecdsa_sha256_cert() {
+    fn channel_binding_hashes_with_the_signature_hash_and_is_absent_when_unknown() {
         let cert =
             rustls::pki_types::CertificateDer::from_pem_slice(SERVER_LOCALHOST_CERT_PEM.as_bytes())
                 .unwrap();
         let expected = sha2::Sha256::digest(cert.as_ref()).to_vec();
-        assert_eq!(crate::tls::tls_server_end_point_hash(cert.as_ref()), expected);
+        assert_eq!(crate::tls::tls_server_end_point_hash(cert.as_ref()), Some(expected));
+
+        let rsa_sha256 = synthetic_cert_with_oid(crate::tls::OID_SHA256_WITH_RSA);
+        assert_eq!(
+            crate::tls::tls_server_end_point_hash(&rsa_sha256),
+            Some(sha2::Sha256::digest(&rsa_sha256).to_vec()),
+        );
+
+        let ed25519 = synthetic_cert_with_oid(&[0x2b, 0x65, 0x70]);
+        assert_eq!(crate::tls::tls_server_end_point_hash(&ed25519), None);
+        assert_eq!(crate::tls::tls_server_end_point_hash(&[]), None);
 
         for oid in [crate::tls::OID_SHA384_WITH_RSA, crate::tls::OID_ECDSA_WITH_SHA384] {
             let der = synthetic_cert_with_oid(oid);
             assert_eq!(crate::tls::parse_signature_algorithm_oid(&der), Some(oid));
             assert_eq!(
                 crate::tls::tls_server_end_point_hash(&der),
-                sha2::Sha384::digest(&der).to_vec(),
+                Some(sha2::Sha384::digest(&der).to_vec()),
             );
         }
 
@@ -998,7 +1034,7 @@ mx1J1A==
             assert_eq!(crate::tls::parse_signature_algorithm_oid(&der), Some(oid));
             assert_eq!(
                 crate::tls::tls_server_end_point_hash(&der),
-                sha2::Sha512::digest(&der).to_vec(),
+                Some(sha2::Sha512::digest(&der).to_vec()),
             );
         }
 
@@ -1019,32 +1055,12 @@ mx1J1A==
 
     #[test]
     fn der_and_x509_time_and_tls_helpers_enforce_boundaries() {
-        assert!(!crate::tls::should_warn_native_certs(0, 0));
-        assert!(crate::tls::should_warn_native_certs(0, 1));
-        assert!(!crate::tls::should_warn_native_certs(1, 0));
-        assert!(!crate::tls::should_warn_native_certs(1, 1));
-
-        let empty_cfg = tokio_postgres::Config::new();
-        assert!(!crate::tls::is_tcp_target("", &empty_cfg));
-        assert!(crate::tls::is_tcp_target("localhost", &empty_cfg));
         let unix_cfg = crate::Url::parse("postgres://u@%2Ftmp/db").unwrap().config();
         assert!(!crate::tls::is_tcp_target("", &unix_cfg));
+        assert!(crate::tls::is_tcp_target("localhost", &unix_cfg));
         let hostaddr_cfg =
-            crate::Url::parse("postgres://u@/db?hostaddr=127.0.0.1").unwrap().config();
+            crate::Url::parse("postgres://u@%2Ftmp/db?hostaddr=127.0.0.1").unwrap().config();
         assert!(crate::tls::is_tcp_target("", &hostaddr_cfg));
-
-        let state = crate::tls::AttemptState::new();
-        assert_eq!(state.last_domain(), "");
-        state.record_attempt("db.example.com");
-        assert_eq!(state.last_domain(), "db.example.com");
-        assert!(!state.was_negotiated());
-        state.mark_negotiated();
-        assert!(state.was_negotiated());
-
-        let name_err = crate::tls::TlsError::InvalidServerName("bad".to_owned());
-        assert!(std::error::Error::source(&name_err).is_none());
-        let io_err = crate::tls::TlsError::Io(std::io::Error::other("boom"));
-        assert!(std::error::Error::source(&io_err).is_some());
 
         let exact_128 = der_tlv(0x04, &[0xaa; 128]);
         assert_eq!(
@@ -1145,6 +1161,38 @@ mx1J1A==
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
     }
 
+    async fn connect_error(url: &crate::Url) -> String {
+        match crate::tls::connect_postgres(&url.config(), &url.tls_config()).await {
+            Ok(_) => panic!("connected"),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_tls_negotiates_the_postgresql_protocol() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let stream = tls_acceptor(SERVER_LOCALHOST_CERT_PEM).accept(tcp).await.unwrap();
+            let protocol = stream.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
+            serve_pg_startup(stream).await;
+            protocol
+        });
+        let url = crate::Url::parse(&format!(
+            "postgres://postgres@/serialmint?hostaddr=127.0.0.1&port={port}\
+             &sslmode=require&sslnegotiation=direct"
+        ))
+        .unwrap()
+        .with_tls_certificate(encode_b64(CA_CERT_PEM).parse().unwrap());
+        match crate::tls::connect_postgres(&url.config(), &url.tls_config()).await {
+            Ok(connection) => drop(connection),
+            Err(error) => panic!("{error}"),
+        }
+        let protocol = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+        assert_eq!(protocol.unwrap().unwrap().as_deref(), Some(b"postgresql".as_slice()));
+    }
+
     #[tokio::test]
     async fn tls_rejects_untrusted_ca_wrong_hostname_expired_cert_and_plaintext_server() {
         let ca: crate::tls::TlsCertificate = encode_b64(CA_CERT_PEM).parse().unwrap();
@@ -1154,8 +1202,8 @@ mx1J1A==
             "postgres://postgres@localhost:{port}/serialmint?sslmode=require"
         ))
         .unwrap();
-        let untrusted = crate::tls::connect_postgres(&url.config(), &url.tls_config()).await;
-        assert!(untrusted.is_err(), "untrusted CA must fail");
+        let untrusted = connect_error(&url).await;
+        assert!(untrusted.contains("invalid peer certificate: UnknownIssuer"), "{untrusted}");
         let _ = server.await;
 
         let (port, server) = spawn_mock_pg(Some(tls_acceptor(SERVER_WRONGHOST_CERT_PEM))).await;
@@ -1164,8 +1212,8 @@ mx1J1A==
         ))
         .unwrap()
         .with_tls_certificate(ca.clone());
-        let wrong_host = crate::tls::connect_postgres(&url.config(), &url.tls_config()).await;
-        assert!(wrong_host.is_err(), "hostname mismatch must fail");
+        let wrong_host = connect_error(&url).await;
+        assert!(wrong_host.contains("not valid for name \"localhost\""), "{wrong_host}");
         let _ = server.await;
 
         let (port, server) = spawn_mock_pg(Some(tls_acceptor(SERVER_EXPIRED_CERT_PEM))).await;
@@ -1174,8 +1222,8 @@ mx1J1A==
         ))
         .unwrap()
         .with_tls_certificate(ca.clone());
-        let expired = crate::tls::connect_postgres(&url.config(), &url.tls_config()).await;
-        assert!(expired.is_err(), "expired server cert must fail");
+        let expired = connect_error(&url).await;
+        assert!(expired.contains("certificate expired"), "{expired}");
         let _ = server.await;
 
         let (port, server) = spawn_mock_pg(None).await;
@@ -1184,8 +1232,8 @@ mx1J1A==
         ))
         .unwrap()
         .with_tls_certificate(ca);
-        let plaintext = crate::tls::connect_postgres(&url.config(), &url.tls_config()).await;
-        assert!(plaintext.is_err(), "sslmode=require must reject plaintext server");
+        let plaintext = connect_error(&url).await;
+        assert!(plaintext.contains("server does not support TLS"), "{plaintext}");
         let _ = server.await;
     }
 
@@ -1240,5 +1288,48 @@ mx1J1A==
         }
         assert_eq!(warnings.load(std::sync::atomic::Ordering::SeqCst), 0);
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+    }
+
+    #[test]
+    fn system_roots_are_loaded_only_where_tls_can_use_them() {
+        let custom = crate::tls::TlsCertificate::from_pem(CA_CERT_PEM).unwrap();
+        let prefer = crate::tls::TlsPosture::Remote(crate::tls::SslMode::Prefer);
+        let unix = crate::tls::TlsPosture::Unix;
+        for (custom_ca, posture, loads, roots) in
+            [(None, prefer, true, 2), (None, unix, false, 0), (Some(&custom), prefer, false, 1)]
+        {
+            let mut loaded = false;
+            let trusted = crate::tls::trusted_roots(custom_ca, posture, || {
+                loaded = true;
+                let mut native = rustls_native_certs::CertificateResult::default();
+                native.certs = [CA_CERT_PEM, SERVER_LOCALHOST_CERT_PEM]
+                    .map(|pem| {
+                        rustls::pki_types::CertificateDer::from_pem_slice(pem.as_bytes()).unwrap()
+                    })
+                    .to_vec();
+                native
+            });
+            assert_eq!(loaded, loads, "{posture:?}");
+            assert_eq!(trusted.len(), roots, "{posture:?}");
+        }
+    }
+
+    #[test]
+    fn system_roots_warn_only_when_there_are_none() {
+        let warnings = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let subscriber =
+            tracing_subscriber::registry().with(WarnCapture(std::sync::Arc::clone(&warnings)));
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let mut native = rustls_native_certs::CertificateResult::default();
+        native.certs.push(
+            rustls::pki_types::CertificateDer::from_pem_slice(CA_CERT_PEM.as_bytes()).unwrap(),
+        );
+        assert_eq!(crate::tls::system_roots(native).len(), 1);
+        assert_eq!(warnings.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let none = rustls_native_certs::CertificateResult::default();
+        assert!(crate::tls::system_roots(none).is_empty());
+        assert_eq!(warnings.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

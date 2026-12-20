@@ -28,7 +28,7 @@ pub use crate::{
     error::{BuildError, Error, Found, PoolError, PoolOptionsError},
     tls::{
         CertificateValidity, SslMode, TLS_CERTIFICATE_BYTES_MAX, TlsCertificate,
-        TlsCertificateError, TlsPosture, Transport,
+        TlsCertificateError, TlsPosture,
     },
     transaction::{ATTEMPTS_END_WITHIN, ATTEMPTS_MAX, Clock},
 };
@@ -259,11 +259,25 @@ impl Url {
             ));
         }
 
-        if config.get_ssl_mode() == tokio_postgres::config::SslMode::Disable
-            && config.get_channel_binding() == tokio_postgres::config::ChannelBinding::Require
-        {
+        let ssl_mode = crate::tls::SslMode::from_postgres(config.get_ssl_mode());
+        let requires_channel_binding =
+            config.get_channel_binding() == tokio_postgres::config::ChannelBinding::Require;
+        if ssl_mode == crate::tls::SslMode::Disable && requires_channel_binding {
             return Err(crate::error::BuildError(
                 crate::error::BuildFailure::ChannelBindingWithoutTls,
+            ));
+        }
+        let requires_tls = ssl_mode == crate::tls::SslMode::Require || requires_channel_binding;
+        if requires_tls
+            && crate::tls::TlsPosture::from_config(&config) == crate::tls::TlsPosture::Unix
+        {
+            return Err(crate::error::BuildError(crate::error::BuildFailure::TlsOverUnixSocket));
+        }
+        if ssl_mode == crate::tls::SslMode::Prefer
+            && config.get_ssl_negotiation() == tokio_postgres::config::SslNegotiation::Direct
+        {
+            return Err(crate::error::BuildError(
+                crate::error::BuildFailure::DirectTlsWithoutRequire,
             ));
         }
 
@@ -271,8 +285,8 @@ impl Url {
     }
 
     #[must_use]
-    pub fn with_tls_certificate(&self, certificate: crate::tls::TlsCertificate) -> Self {
-        Self { raw: self.raw.clone(), tls_certificate: Some(certificate) }
+    pub fn with_tls_certificate(self, certificate: crate::tls::TlsCertificate) -> Self {
+        Self { raw: self.raw, tls_certificate: Some(certificate) }
     }
 
     #[must_use]
@@ -286,11 +300,21 @@ impl Url {
     }
 
     fn config(&self) -> tokio_postgres::Config {
-        self.raw.parse().unwrap_or_else(|error| unreachable!("validated by Url::parse: {error}"))
+        let mut config: tokio_postgres::Config = self
+            .raw
+            .parse()
+            .unwrap_or_else(|error| unreachable!("validated by Url::parse: {error}"));
+        if config.get_hosts().is_empty() {
+            for address in config.get_hostaddrs().to_vec() {
+                config.host(address.to_string());
+            }
+            assert_eq!(config.get_hosts().len(), config.get_hostaddrs().len());
+        }
+        config
     }
 
     fn tls_config(&self) -> crate::tls::TlsConfig {
-        crate::tls::TlsConfig::build(self.tls_certificate.as_ref())
+        crate::tls::TlsConfig::build(self.tls_certificate.as_ref(), self.tls_posture())
     }
 }
 
