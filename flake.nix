@@ -942,7 +942,8 @@
                   exit 1
                 fi
                 if ! jq -e --arg rev "$label" '
-                  (.config.Env | index("SERVICE_VERSION=" + $rev)) != null and
+                  (.config.Env | map(select(startswith("SERVICE_VERSION=")))) ==
+                    ["SERVICE_VERSION=" + $rev] and
                   (.config.Env | map(select(startswith("SERIALMINT_COMMIT=")))) ==
                     (if $rev == "dirty" then [] else ["SERIALMINT_COMMIT=" + $rev] end)
                 ' "$config" > /dev/null; then

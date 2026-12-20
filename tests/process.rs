@@ -161,11 +161,22 @@ async fn the_running_commit_is_required_for_releases_and_recorded_in_admin_logs(
         admin_proto::admin_service_client::AdminServiceClient::new(booted.admin_channel().await);
     let error = admin.who_am_i(admin_proto::WhoAmIRequest {}).await.err().unwrap();
     assert_eq!(error.code(), tonic::Code::Unauthenticated);
+    let request = admin_proto::ListAdminsRequest { after: None, active_only: None };
+    let error = admin.list_admins(request).await.err().unwrap();
+    assert_eq!(error.code(), tonic::Code::Unauthenticated);
     let (client, connection) =
         tokio_postgres::connect(database.url(), tokio_postgres::NoTls).await.unwrap();
-    tokio::spawn(connection);
-    let row = client.query_one("SELECT commit::text FROM admin_logs", &[]).await.unwrap();
-    assert_eq!(row.get::<_, String>(0), revision);
+    let connection = tokio::spawn(connection);
+    let query = "SELECT method::text, commit::text FROM admin_logs ORDER BY id LIMIT 3";
+    let rows = client.query(query, &[]).await.unwrap();
+    let [session, permissioned] = rows.as_slice() else { panic!("expected two admin logs") };
+    let service = "/serialmint.admin.v1.AdminService";
+    assert_eq!(session.get::<_, &str>(0), format!("{service}/WhoAmI"));
+    assert_eq!(permissioned.get::<_, &str>(0), format!("{service}/ListAdmins"));
+    assert_eq!(session.get::<_, &str>(1), revision);
+    assert_eq!(permissioned.get::<_, &str>(1), revision);
+    drop(client);
+    connection.await.unwrap().unwrap();
     booted.terminate().await.well();
 }
 
