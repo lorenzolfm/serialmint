@@ -25,5 +25,13 @@ let
       "ci.toml: ${list} misses [${lib.concatStringsSep ", " missing}]"
       + " and has the unknown [${lib.concatStringsSep ", " unknown}]"
     );
+
+  mayFail = map (step: step.name) (lib.filter (step: step.allow_failure or false) ci.steps);
+  noneMayFail = lib.assertMsg (mayFail == [ ]) (
+    "ci.toml: the deploy would pass over a failure of [${lib.concatStringsSep ", " mayFail}]:"
+    + " remove allow_failure"
+  );
 in
-same "nix.extra_outputs" built packageOutputs && same "the deploy step's needs" deploy.needs gates
+noneMayFail
+&& same "nix.extra_outputs" built packageOutputs
+&& same "the deploy step's needs" deploy.needs gates

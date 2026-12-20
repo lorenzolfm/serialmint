@@ -228,8 +228,9 @@ leaves out, on every garimpo run:
 
 - `deny-live`: `dev deny`, with the live advisories and the crates.io index.
 - `lint-against-base` and `migrations-only-grow`: `dev lint` and `dev migrations-grow` against the
-  run's base (`nix/against-base.sh`): the merge base with the pull request's target, or the commit
-  `main` was at before the push.
+  run's base (`nix/against-base.sh`): the merge base with the pull request's target or with the
+  commit the branch was at before the push. The first push of a branch has no base, so it compares
+  with `HEAD^1`.
 
 These stay on GitHub only: `dev mutants --in-diff`, the image's start under Docker with a read-only
 root as a non-root user, the site's container build, and the scheduled `security` workflow.
@@ -241,10 +242,14 @@ On a push to `main`, after every gate passes, the `deploy` step pushes `.#image`
 
 - A step waits only for what its `needs` lists. When you add a flake check, a package or a step,
   add it there, and a package to `extra_outputs` too. The flake's checks and `.#deploy` fail to
-  evaluate until you do (`nix/deploy-gates.nix`).
+  evaluate until you do (`nix/deploy-gates.nix`). They also refuse `allow_failure` on any step:
+  garimpo counts such a failure as passed.
 - garimpo can run two deploys at once. The script deploys only when the commit homelab pins is in
   this commit's history, and reads homelab again after the merge. When anything about homelab or
   the commit is unclear, it stops before it pushes.
+- The script also runs the `migrations-grow` check against the commit homelab pins. The
+  `migrations-only-grow` step compares with the push before, so it passes on the push after one
+  that failed it.
 - The step has 90 minutes (`timeout_secs`), not garimpo's default 30: the worker that deploys has
   its own Nix store and may have to build the image and its dependencies from nothing.
 - A push that changes only `site/` or `.github/workflows/site.yml` deploys nothing.

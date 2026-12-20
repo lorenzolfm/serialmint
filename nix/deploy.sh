@@ -124,6 +124,9 @@ for attempt in 1 2 3; do
     echo "only the site changed since $deployed, which homelab pins: nothing to deploy"
     exit 0
   fi
+  if ! migrations-grow --against "$deployed"; then
+    stop "its migrations don't only grow from $deployed, which homelab pins"
+  fi
   if [ "$attempt" -eq 3 ]; then
     break
   fi
