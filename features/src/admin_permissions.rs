@@ -911,6 +911,7 @@ pub(crate) mod tests {
         name: &str,
     ) -> crate::admin_permissions::Check {
         let call = crate::admin_logs::Call {
+            commit: None,
             token: Some(token),
             method: rpc(name).method(),
             body: b"",

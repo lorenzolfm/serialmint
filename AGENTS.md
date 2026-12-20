@@ -232,6 +232,9 @@ leaves out, on every garimpo run:
   commit the branch was at before the push. The first push of a branch has no base, so it compares
   with `HEAD^1`.
 
+The lint step also runs `bash nix/check-package-revision.sh`. It compares the package's derivation
+across two commits in a temporary clone that differ only in `README.md`.
+
 These stay on GitHub only: `dev mutants --in-diff`, the image's start under Docker with a read-only
 root as a non-root user, the site's container build, and the scheduled `security` workflow.
 
@@ -240,10 +243,11 @@ root as a non-root user, the site's container build, and the scheduled `security
 On a push to `main`, after every gate passes, the `deploy` step pushes `.#image` to
 `ghcr.io/lorenzolfm/serialmint` and pins it in homelab with homelab's `image_deploy.py`.
 
-- A step waits only for what its `needs` lists. When you add a flake check, a package or a step,
-  add it there, and a package to `extra_outputs` too. The flake's checks and `.#deploy` fail to
-  evaluate until you do (`nix/deploy-gates.nix`). They also refuse `allow_failure` on any step:
-  garimpo counts such a failure as passed.
+- The deploy step's `needs` must list every check, extra output and other step. Add a package to
+  `extra_outputs` when neither another job nor the deploy script already builds its derivation.
+  Keep `deps` and `depsTest` there so garimpo uploads these build inputs to its binary cache.
+  The checks and `.#deploy` reject duplicate derivations, uncovered packages, missing gates and
+  `allow_failure` on any step (`nix/deploy-gates.nix`).
 - garimpo can run two deploys at once. The script deploys only when the commit homelab pins is in
   this commit's history, and reads homelab again after the merge. When anything about homelab or
   the commit is unclear, it stops before it pushes.

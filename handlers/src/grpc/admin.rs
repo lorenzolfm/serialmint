@@ -144,6 +144,7 @@ trait SessionMode<Q: kept::Kept + crate::grpc::whole::Whole + 'static> {
 include!(concat!(env!("OUT_DIR"), "/admin_requests.rs"));
 
 pub struct AdminState<S: features::cron::Schedule> {
+    pub commit: Option<database::queries::admin_logs::Commit>,
     pub database: database::Pool,
     pub cipher: std::sync::Arc<seal::Cipher>,
     pub indexes: std::sync::Arc<blind_index::Indexes>,
@@ -160,6 +161,7 @@ pub struct AdminState<S: features::cron::Schedule> {
 impl<S: features::cron::Schedule> Clone for AdminState<S> {
     fn clone(&self) -> Self {
         Self {
+            commit: self.commit,
             database: self.database.clone(),
             cipher: std::sync::Arc::clone(&self.cipher),
             indexes: std::sync::Arc::clone(&self.indexes),
@@ -460,9 +462,11 @@ impl LogCall {
 
     fn as_call<'a>(
         &'a self,
+        commit: Option<database::queries::admin_logs::Commit>,
         token: Option<&'a features::admin_sessions::Token>,
     ) -> features::admin_logs::Call<'a> {
         features::admin_logs::Call {
+            commit,
             token,
             method: self.method,
             body: &self.body,
@@ -751,7 +755,9 @@ impl<S: features::cron::Schedule> Admin<S> {
     ) -> Result<features::admin_logs::Opened, tonic::Status> {
         let log = LogCall::from_request(request)?;
         let AdminState { database, cipher, .. } = &self.0;
-        features::admin_logs::open(database, &**cipher, log.as_call(token)).await.map_err(log_error)
+        features::admin_logs::open(database, &**cipher, log.as_call(self.0.commit, token))
+            .await
+            .map_err(log_error)
     }
 
     async fn open_permissioned_log<Q: kept::Kept>(
@@ -763,9 +769,14 @@ impl<S: features::cron::Schedule> Admin<S> {
     {
         let log = LogCall::from_request(request)?;
         let AdminState { database, cipher, .. } = &self.0;
-        features::admin_logs::open_permissioned(database, &**cipher, log.as_call(token), permission)
-            .await
-            .map_err(log_error)
+        features::admin_logs::open_permissioned(
+            database,
+            &**cipher,
+            log.as_call(self.0.commit, token),
+            permission,
+        )
+        .await
+        .map_err(log_error)
     }
 
     async fn answer_log<R>(

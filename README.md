@@ -495,9 +495,15 @@ All operator info variables are optional. When set, they must be non-empty.
 
 ### Logging & OpenTelemetry
 
+Release images set both `SERVICE_VERSION` and `SERIALMINT_COMMIT` to the Git revision.
+When `SERVICE_VERSION` is a full commit (40 lowercase hexadecimal digits), the server requires
+a matching `SERIALMINT_COMMIT` at startup. Local builds can omit it and leave the admin log's
+commit field empty.
+
 | Variable | Required | Default (`.env`) | Description |
 | --- | --- | --- | --- |
 | `SERVICE_VERSION` | Yes | `local` | Service version reported in telemetry. |
+| `SERIALMINT_COMMIT` | For releases | *(unset)* | Git commit recorded in admin logs. |
 | `RUST_LOG` | Yes | `info` | `tracing-subscriber` log level filter. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | No | *(empty)* | Base OTLP HTTP/protobuf collector URL. |
 | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | No | *(empty)* | Override OTLP traces endpoint URL. |

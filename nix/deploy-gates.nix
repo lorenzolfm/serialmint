@@ -10,10 +10,22 @@ let
     step: step.name == "deploy"
   ) (throw "ci.toml has no deploy step") (throw "ci.toml has two deploy steps") ci.steps;
 
-  packageOutputs = map (name: "packages.${system}.${name}") (lib.attrNames packages);
+  outputs = lib.mapAttrs' (name: lib.nameValuePair "packages.${system}.${name}") packages;
   built = map (lib.replaceStrings [ "{system}" ] [ system ]) ci.nix.extra_outputs;
-  gates =
-    lib.attrNames checks ++ packageOutputs ++ lib.remove "deploy" (map (step: step.name) ci.steps);
+  gates = lib.attrNames checks ++ built ++ lib.remove "deploy" (map (step: step.name) ci.steps);
+
+  extra = name: outputs.${name} or (throw "ci.toml: unknown extra output ${name}");
+  jobs = lib.attrValues checks ++ map extra built;
+  paths = map (job: job.drvPath) jobs;
+  distinct = lib.assertMsg (lib.allUnique paths) "ci.toml: two jobs build the same derivation";
+
+  deployed = lib.attrNames (builtins.getContext packages.deploy.text);
+  covered =
+    name: package:
+    lib.assertMsg (
+      builtins.elem package.drvPath paths
+      || (builtins.elem packages.deploy.drvPath paths && builtins.elem package.drvPath deployed)
+    ) "ci.toml: no gate builds ${name}";
 
   same =
     list: listed: expected:
@@ -33,5 +45,6 @@ let
   );
 in
 noneMayFail
-&& same "nix.extra_outputs" built packageOutputs
+&& distinct
+&& lib.all lib.id (lib.mapAttrsToList covered outputs)
 && same "the deploy step's needs" deploy.needs gates

@@ -1,12 +1,3 @@
-pub const COMMIT: Option<database::queries::admin_logs::Commit> =
-    match option_env!("SERIALMINT_COMMIT") {
-        None => None,
-        Some(text) => match database::queries::admin_logs::Commit::new(text) {
-            Ok(commit) => Some(commit),
-            Err(_) => panic!("SERIALMINT_COMMIT is a commit's 40 lowercase hex digits"),
-        },
-    };
-
 pub const BODY_BYTES_MAX: usize = 64 * 1024;
 
 #[derive(Debug)]
@@ -53,6 +44,7 @@ impl Drop for Opened {
 }
 
 pub struct Call<'a> {
+    pub commit: Option<database::queries::admin_logs::Commit>,
     pub token: Option<&'a crate::admin_sessions::Token>,
     pub method: database::queries::admin_logs::Method,
     pub body: &'a [u8],
@@ -71,7 +63,7 @@ where
         Option<&database::queries::admin_sessions::TokenDigest>,
     ) -> Result<(Option<database::types::AdminSessionId>, T), database::Error>,
 {
-    let Call { token, method, body, trace_id } = call;
+    let Call { commit, token, method, body, trace_id } = call;
     assert!(body.len() <= BODY_BYTES_MAX, "{}: an admin's request is bounded", body.len());
     let digest = token.map(crate::admin_sessions::Token::digest);
     let body: Option<seal::Ciphertext<database::queries::admin_logs::BodyClass>> =
@@ -82,7 +74,7 @@ where
             admin_session_id,
             method,
             body: body.as_ref(),
-            commit: COMMIT,
+            commit,
             trace_id,
         };
         let id = database::queries::admin_logs::create(connection, log).await?;
@@ -360,12 +352,15 @@ mod tests {
         assert_eq!(crate::admin_logs::expand_methods(&[], false), None);
     }
 
+    const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
     async fn open(
         setup: &crate::admin_sessions::tests::Setup,
         token: Option<&crate::admin_sessions::Token>,
         body: &[u8],
     ) -> crate::admin_logs::Opened {
         let call = crate::admin_logs::Call {
+            commit: Some(database::queries::admin_logs::Commit::new(COMMIT).unwrap()),
             token,
             method: method("WhoAmI"),
             body,
@@ -402,8 +397,7 @@ mod tests {
             crate::admin_logs::answer(&setup.database, opened, code).await.unwrap();
         }
 
-        let commit = crate::admin_logs::COMMIT
-            .map_or_else(|| "no-commit".to_owned(), |commit| commit.as_str().to_owned());
+        let commit = COMMIT;
         let path = "/serialmint.admin.v1.AdminService/WhoAmI";
         let trace = "07".repeat(16);
         assert_eq!(
@@ -513,6 +507,7 @@ mod tests {
             for round in 0..ROUNDS {
                 let body = round.to_be_bytes();
                 let call = crate::admin_logs::Call {
+                    commit: None,
                     token,
                     method: method("WhoAmI"),
                     body: &body,
@@ -594,6 +589,7 @@ mod tests {
             let body = [b'x', index];
             let trace_id = database::queries::admin_logs::TraceId::new([index + 1; 16]).unwrap();
             let call = crate::admin_logs::Call {
+                commit: None,
                 token: Some(&token),
                 method: method("WhoAmI"),
                 body: &body,
@@ -688,6 +684,7 @@ mod tests {
             &setup.database,
             &cipher,
             crate::admin_logs::Call {
+                commit: None,
                 token: Some(&token),
                 method: method("WhoAmI"),
                 body: b"r1",
@@ -710,6 +707,7 @@ mod tests {
             &setup.database,
             &cipher,
             crate::admin_logs::Call {
+                commit: None,
                 token: Some(&token),
                 method: method("SetCronEnabled"),
                 body: b"m1",
@@ -756,6 +754,7 @@ mod tests {
             &setup.database,
             &cipher,
             crate::admin_logs::Call {
+                commit: None,
                 token: None,
                 method: method("SignIn"),
                 body: b"a1",

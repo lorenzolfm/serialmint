@@ -26,6 +26,7 @@ static TRACKED_KEYS: std::sync::LazyLock<Vec<zeroize::Zeroizing<String>>> =
 const FILE_BYTES_MAX: u16 = u16::MAX;
 
 pub(crate) struct Settings {
+    pub(crate) commit: Option<database::queries::admin_logs::Commit>,
     pub(crate) allow_tracked_dev_keys: bool,
     pub(crate) grpc_socket: std::net::SocketAddr,
     pub(crate) rest_socket: std::net::SocketAddr,
@@ -184,6 +185,7 @@ impl Settings {
         };
 
         Ok(Self {
+            commit: parsed.commit,
             allow_tracked_dev_keys: parsed.allow_tracked_dev_keys,
             grpc_socket,
             rest_socket,
@@ -249,6 +251,7 @@ impl DoctorSettings {
 }
 
 struct ParsedServerSources {
+    commit: Option<database::queries::admin_logs::Commit>,
     errors: Errors,
     allow_tracked_dev_keys: bool,
     grpc_socket: Option<std::net::SocketAddr>,
@@ -313,6 +316,7 @@ fn parse_server_sources<P: Process>(mut sources: Sources<P>) -> ParsedServerSour
     let tos_url = errors.collect(sources.parse_if_set("MINT_TOS_URL"));
     let service_version =
         errors.collect(sources.take("SERVICE_VERSION")).map(|value| value.as_str().to_owned());
+    let commit = errors.collect(sources.commit(service_version.as_deref())).flatten();
     let stdout = errors.collect(sources.parse("RUST_LOG"));
     let protocol = errors
         .collect(sources.optional("OTEL_EXPORTER_OTLP_PROTOCOL"))
@@ -395,6 +399,7 @@ fn parse_server_sources<P: Process>(mut sources: Sources<P>) -> ParsedServerSour
         _ => None,
     };
     ParsedServerSources {
+        commit,
         errors,
         allow_tracked_dev_keys,
         grpc_socket,
@@ -520,6 +525,7 @@ impl<T: zeroize::ZeroizeOnDrop> zeroize::ZeroizeOnDrop for Secret<T> {}
 const _: fn(&Settings, &AdminCreateSettings, &AdminSettings, &DoctorSettings, &Entry) =
     |settings, admin_create, admin, doctor, entry| {
         let Settings {
+            commit: _,
             allow_tracked_dev_keys: _,
             grpc_socket: _,
             rest_socket: _,
@@ -807,6 +813,25 @@ impl<P: Process> Sources<P> {
         };
         crate::databases::PoolSize::try_new(value)
             .map_err(|error| format!("{key}={value}: {error}"))
+    }
+
+    fn commit(
+        &mut self,
+        version: Option<&str>,
+    ) -> Result<Option<database::queries::admin_logs::Commit>, String> {
+        let key = "SERIALMINT_COMMIT";
+        let commit = self
+            .lookup(key)?
+            .map(|text| database::queries::admin_logs::Commit::new(&text))
+            .transpose()
+            .map_err(|error| format!("{key}: {error}"))?;
+        if let Some(revision) =
+            version.and_then(|value| database::queries::admin_logs::Commit::new(value).ok())
+            && commit != Some(revision)
+        {
+            return Err(format!("{key}: must match the release's SERVICE_VERSION"));
+        }
+        Ok(commit)
     }
 
     fn take(&mut self, key: &str) -> Result<zeroize::Zeroizing<String>, String> {

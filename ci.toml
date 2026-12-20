@@ -1,13 +1,9 @@
 [nix]
 systems = ["x86_64-linux"]
 extra_outputs = [
-  "packages.{system}.default",
   "packages.{system}.deploy",
   "packages.{system}.deps",
   "packages.{system}.depsTest",
-  "packages.{system}.dev",
-  "packages.{system}.image",
-  "packages.{system}.serialmint",
 ]
 
 [[steps]]
@@ -50,13 +46,9 @@ needs = [
   "migrations",
   "migrations-only-grow",
   "package",
-  "packages.x86_64-linux.default",
   "packages.x86_64-linux.deploy",
   "packages.x86_64-linux.deps",
   "packages.x86_64-linux.depsTest",
-  "packages.x86_64-linux.dev",
-  "packages.x86_64-linux.image",
-  "packages.x86_64-linux.serialmint",
   "selectExpressionsAreOneValue",
   "testOnlyQueries",
   "testPostgres",

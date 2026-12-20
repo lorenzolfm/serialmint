@@ -138,6 +138,49 @@ async fn serves_on_each_socket_until_sigterm() {
 }
 
 #[tokio::test]
+async fn the_running_commit_is_required_for_releases_and_recorded_in_admin_logs() {
+    let name = "running_commit";
+    let revision = "0123456789abcdef0123456789abcdef01234567";
+    let version = ("SERVICE_VERSION", revision);
+    let key = "SERIALMINT_COMMIT";
+    let path = directory(name);
+    std::fs::write(path.join(".env"), settings()).unwrap();
+    for environment in [
+        vec![version],
+        vec![version, (key, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")],
+        vec![(key, "")],
+        vec![(key, "not-a-commit")],
+    ] {
+        let error = refused(&path, &environment).await;
+        assert!(error.contains("SERIALMINT_COMMIT:"), "{error}");
+    }
+
+    let database = database::testing::test_database().await;
+    let mut booted = booted::Booted::start(name, database.url(), &[version, (key, revision)]).await;
+    let mut admin =
+        admin_proto::admin_service_client::AdminServiceClient::new(booted.admin_channel().await);
+    let error = admin.who_am_i(admin_proto::WhoAmIRequest {}).await.err().unwrap();
+    assert_eq!(error.code(), tonic::Code::Unauthenticated);
+    let request = admin_proto::ListAdminsRequest { after: None, active_only: None };
+    let error = admin.list_admins(request).await.err().unwrap();
+    assert_eq!(error.code(), tonic::Code::Unauthenticated);
+    let (client, connection) =
+        tokio_postgres::connect(database.url(), tokio_postgres::NoTls).await.unwrap();
+    let connection = tokio::spawn(connection);
+    let query = "SELECT method::text, commit::text FROM admin_logs ORDER BY id LIMIT 3";
+    let rows = client.query(query, &[]).await.unwrap();
+    let [session, permissioned] = rows.as_slice() else { panic!("expected two admin logs") };
+    let service = "/serialmint.admin.v1.AdminService";
+    assert_eq!(session.get::<_, &str>(0), format!("{service}/WhoAmI"));
+    assert_eq!(permissioned.get::<_, &str>(0), format!("{service}/ListAdmins"));
+    assert_eq!(session.get::<_, &str>(1), revision);
+    assert_eq!(permissioned.get::<_, &str>(1), revision);
+    drop(client);
+    connection.await.unwrap().unwrap();
+    booted.terminate().await.well();
+}
+
+#[tokio::test]
 async fn reads_the_settings_files_in_its_working_directory() {
     let directory = directory("reads_the_settings_files_in_its_working_directory");
     let mock_lnd = lnd::MockLnd::start(LND_MACAROON.1).await;
