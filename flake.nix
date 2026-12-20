@@ -914,6 +914,7 @@
                 nativeBuildInputs = [
                   (postgres.cluster {
                     directory = ''"$NIX_BUILD_TOP/postgres"'';
+                    reach = postgres.socket;
                     settings = {
                       fsync = "off";
                       synchronous_commit = "off";
@@ -922,6 +923,7 @@
                   })
                   pkgs.jq
                   pkgs.openssl
+                  pkgs.patchelf
                 ];
               }
               ''
@@ -942,6 +944,25 @@
                 fi
                 mapfile -t environment < <(jq -r '.config.Env[]' "$config")
 
+                root="$NIX_BUILD_TOP/root"
+                mkdir "$root"
+                jq -r '.[0].Layers[]' manifest.json | while read -r layer; do
+                  tar --extract --file "$layer" --directory "$root"
+                done
+                chmod --recursive a-w "$root"
+                libraries=("$root"/nix/store/*/lib)
+                loader=(
+                  "$root$(patchelf --print-interpreter "$root${binary}")"
+                  --library-path "$(IFS=:; echo "''${libraries[*]}")"
+                )
+                "''${loader[@]}" --list "$root${binary}" | tee linked
+                if grep --fixed-strings ' => ' linked | grep --invert-match --fixed-strings \
+                  " => $root/"; then
+                  echo "the image lacks each library above, which its program links" >&2
+                  exit 1
+                fi
+
+                logs="$NIX_BUILD_TOP/logs"
                 pid=""
                 stop() {
                   if [ -n "$pid" ]; then
@@ -959,27 +980,29 @@
                   printf -- '-----BEGIN CERTIFICATE-----\naW1hZ2U=\n-----END CERTIFICATE-----\n' \
                     | base64 | tr -d '\n'
                 )
+                database_url="$(postgres-cluster url)"
+                cd "$root"
                 env --ignore-environment "''${environment[@]}" \
-                  GRPC_SOCKET=127.0.0.1:50051 \
-                  REST_SOCKET=127.0.0.1:8080 \
-                  ADMIN_GRPC_SOCKET=127.0.0.1:50052 \
+                  GRPC_SOCKET=127.0.0.1:0 \
+                  REST_SOCKET=127.0.0.1:0 \
+                  ADMIN_GRPC_SOCKET=127.0.0.1:0 \
                   WEBAUTHN_RELYING_PARTY_ID=localhost \
                   WEBAUTHN_ORIGIN=http://localhost \
-                  DATABASE_URL="$(postgres-cluster url)" \
+                  DATABASE_URL="$database_url" \
                   CIPHER_KEY_SENSITIVE="$(openssl rand -base64 32)" \
                   CIPHER_KEY_REGULAR="$(openssl rand -base64 32)" \
                   CIPHER_KEY_TOTP="$(openssl rand -base64 32)" \
                   CIPHER_KEY_ADMIN_LOG="$(openssl rand -base64 32)" \
                   BLIND_INDEX_KEY="''${blind_index_key//$'\n'/}" \
                   MINT_SEED="''${mint_seed//$'\n'/}" \
-                  LND_ENDPOINT=https://127.0.0.1:10009 \
+                  LND_ENDPOINT=https://127.0.0.1:1 \
                   LND_TLS_CERT="$lnd_tls_cert" \
                   LND_MACAROON="$(openssl rand -hex 32)" \
-                  ${binary} > logs 2>&1 &
+                  "''${loader[@]}" --argv0 ${binary} "$root${binary}" > "$logs" 2>&1 &
                 pid=$!
 
                 timeout 60 tail --pid="$pid" --follow /dev/null || true
-                cat logs
+                cat "$logs"
                 if kill -0 "$pid" 2> /dev/null; then
                   echo "the image stayed running despite unreachable LND" >&2
                   exit 1
@@ -992,20 +1015,19 @@
                   exit 1
                 fi
                 for line in ' migration run version=' ' migrated count=' ' stopped error=LND: '; do
-                  if ! grep --quiet --fixed-strings -- "$line" logs; then
+                  if ! grep --quiet --fixed-strings -- "$line" "$logs"; then
                     echo "the image's logs have no line with '$line'" >&2
                     exit 1
                   fi
                 done
-                if grep --quiet --fixed-strings -- ' listening ' logs; then
+                if grep --quiet --fixed-strings -- ' listening ' "$logs"; then
                   echo "the image opened listening sockets despite LND probe failure" >&2
                   exit 1
                 fi
 
                 touch "$out"
               '';
-        in
-        {
+
           packages = {
             inherit
               deps
@@ -1015,33 +1037,51 @@
               ;
             default = serialmint;
           }
-          // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux { inherit image; };
+          // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux { inherit image; }
+          // pkgs.lib.optionalAttrs deploys {
+            deploy =
+              assert deployWaitsForEveryGate;
+              import ./nix/deploy.nix { inherit pkgs image; };
+          };
+
+          checks = {
+            inherit
+              clippy
+              fmtRust
+              fmtNix
+              fmtProto
+              migrations
+              ;
+            lineWidth = lineWidthCheck;
+            inherit selectExpressionsAreOneValue testOnlyQueries vulnixWhitelist;
+            testPostgres = testPostgresCheck;
+            inherit
+              deny
+              dev
+              formatter
+              lint
+              tests
+              ;
+            package = serialmint;
+          }
+          // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux { image = imageStarts; };
+
+          deploys = system == "x86_64-linux";
+          deployWaitsForEveryGate = import ./nix/deploy-gates.nix {
+            inherit system checks packages;
+            inherit (pkgs) lib;
+            ci = builtins.fromTOML (builtins.readFile ./ci.toml);
+          };
+        in
+        {
+          inherit packages;
 
           checks =
             assert mutantTimeoutOutlastsNextest;
             assert mutantsRunDefaultProfile;
             assert mutantsPassNoNextestConfig;
-            {
-              inherit
-                clippy
-                fmtRust
-                fmtNix
-                fmtProto
-                migrations
-                ;
-              lineWidth = lineWidthCheck;
-              inherit selectExpressionsAreOneValue testOnlyQueries vulnixWhitelist;
-              testPostgres = testPostgresCheck;
-              inherit
-                deny
-                dev
-                formatter
-                lint
-                tests
-                ;
-              package = serialmint;
-            }
-            // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux { image = imageStarts; };
+            assert !deploys || deployWaitsForEveryGate;
+            checks;
 
           inherit formatter;
 
