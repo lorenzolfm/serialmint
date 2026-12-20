@@ -117,9 +117,66 @@ pub(crate) struct LogsList {
 
 #[derive(Debug, PartialEq)]
 pub(crate) struct MeltCursor {
-    pub(crate) seconds: i64,
-    pub(crate) nanos: i32,
-    pub(crate) id: i64,
+    seconds: i64,
+    nanos: i32,
+    id: i64,
+}
+
+impl MeltCursor {
+    fn new(seconds: i64, nanos: i32, id: i64) -> Result<Self, String> {
+        if seconds < 0 {
+            return Err("seconds must be non-negative".to_owned());
+        }
+        if !(0..NANOS_PER_SECOND).contains(&nanos) {
+            return Err("nanos must be between 0 and 999999999".to_owned());
+        }
+        if id <= 0 {
+            return Err("id must be positive".to_owned());
+        }
+        Ok(Self { seconds, nanos, id })
+    }
+}
+
+impl std::fmt::Display for MeltCursor {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}:{}:{}", self.seconds, self.nanos, self.id)
+    }
+}
+
+impl std::str::FromStr for MeltCursor {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let mut parts = raw.split(':');
+        let (Some(seconds), Some(nanos), Some(id), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err("expected <seconds>:<nanos>:<id>".to_owned());
+        };
+        Self::new(
+            seconds.parse().map_err(|error| format!("seconds: {error}"))?,
+            nanos.parse().map_err(|error| format!("nanos: {error}"))?,
+            id.parse().map_err(|error| format!("id: {error}"))?,
+        )
+    }
+}
+
+impl TryFrom<&crate::proto::admin::PendingMeltCursor> for MeltCursor {
+    type Error = String;
+
+    fn try_from(cursor: &crate::proto::admin::PendingMeltCursor) -> Result<Self, Self::Error> {
+        let Some(pending_at) = cursor.pending_at.as_ref() else {
+            return Err("server returned next_after without pending_at".to_owned());
+        };
+        Self::new(pending_at.seconds, pending_at.nanos, cursor.id)
+            .map_err(|error| format!("server returned invalid next_after: {error}"))
+    }
+}
+
+impl From<MeltCursor> for crate::proto::admin::PendingMeltCursor {
+    fn from(MeltCursor { seconds, nanos, id }: MeltCursor) -> Self {
+        Self { pending_at: Some(prost_types::Timestamp { seconds, nanos }), id }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -327,10 +384,7 @@ fn parse_json_only(
     for arg in tail {
         match arg.as_str() {
             "--json" => {
-                if json {
-                    return Err("--json specified more than once".to_owned());
-                }
-                json = true;
+                set_switch("--json", &mut json)?;
             },
             other => return Err(format!("admin {name}: unexpected argument {other}")),
         }
@@ -395,10 +449,7 @@ fn parse_list_admins(tail: &[String]) -> Result<ParsedAction, String> {
                 active_only = true;
             },
             "--json" => {
-                if json {
-                    return Err("--json specified more than once".to_owned());
-                }
-                json = true;
+                set_switch("--json", &mut json)?;
             },
             other => {
                 return Err(format!("admin list: unexpected argument {other}"));
@@ -455,10 +506,7 @@ fn parse_permissions(tail: &[String]) -> Result<ParsedAction, String> {
                         })?;
                     },
                     "--json" => {
-                        if json {
-                            return Err("--json specified more than once".to_owned());
-                        }
-                        json = true;
+                        set_switch("--json", &mut json)?;
                     },
                     _ => {
                         return Err("usage: serialmint admin permissions list <public_id> \
@@ -650,7 +698,7 @@ fn parse_logs(tail: &[String]) -> Result<ParsedAction, String> {
     const USAGE: &str = "usage: serialmint admin logs list [--before <id> | --after <id>] \
                          [--order <asc|desc>] [--page-size <n>] [--method <name>] \
                          [--admin <public_id>] [--code <status>] [--since <ts>] \
-                         [--until <ts>] [--mutations-only]";
+                         [--until <ts>] [--mutations-only] [--json]";
     let Some((sub, args)) = tail.split_first() else {
         return Err(USAGE.to_owned());
     };
@@ -756,10 +804,7 @@ fn parse_logs(tail: &[String]) -> Result<ParsedAction, String> {
                 mutations_only = true;
             },
             "--json" => {
-                if json {
-                    return Err("--json specified more than once".to_owned());
-                }
-                json = true;
+                set_switch("--json", &mut json)?;
             },
             other => {
                 return Err(format!("admin logs list: unexpected argument {other}"));
@@ -906,28 +951,6 @@ fn parse_melts(tail: &[String]) -> Result<ParsedAction, String> {
     }
 }
 
-fn parse_melt_cursor(flag: &str, value: &str) -> Result<MeltCursor, String> {
-    let mut parts = value.split(':');
-    let (Some(seconds_raw), Some(nanos_raw), Some(id_raw), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return Err(format!("{flag} {value}: expected <seconds>:<nanos>:<id>"));
-    };
-    let seconds = parse_i64(flag, seconds_raw)?;
-    if seconds < 0 {
-        return Err(format!("{flag} {value}: seconds must be non-negative"));
-    }
-    let nanos = nanos_raw.parse::<i32>().map_err(|error| format!("{flag} {value}: {error}"))?;
-    if !(0..NANOS_PER_SECOND).contains(&nanos) {
-        return Err(format!("{flag} {value}: nanos must be between 0 and 999999999"));
-    }
-    let id = parse_i64(flag, id_raw)?;
-    if id <= 0 {
-        return Err(format!("{flag} {value}: id must be positive"));
-    }
-    Ok(MeltCursor { seconds, nanos, id })
-}
-
 fn parse_melts_list_pending(args: &[String]) -> Result<ParsedAction, String> {
     if contains_help(args) {
         return Ok(ParsedAction::Help(crate::commands::HelpTopic::AdminMeltsListPending));
@@ -946,42 +969,28 @@ fn parse_melts_list_pending(args: &[String]) -> Result<ParsedAction, String> {
                     flag,
                     &mut after_token,
                     "<seconds>:<nanos>:<id>",
-                    |value| parse_melt_cursor(flag, value),
+                    |value| {
+                        value
+                            .parse::<MeltCursor>()
+                            .map_err(|error| format!("{flag} {value}: {error}"))
+                    },
                 )?;
             },
             "--after-seconds" => {
                 take_flag_value(&mut iter, flag, &mut seconds, "seconds", |value| {
-                    let parsed = parse_i64(flag, value)?;
-                    if parsed < 0 {
-                        return Err(format!("{flag} {value}: must be non-negative"));
-                    }
-                    Ok(parsed)
+                    parse_i64(flag, value)
                 })?;
             },
             "--after-nanos" => {
                 take_flag_value(&mut iter, flag, &mut nanos, "nanoseconds", |value| {
-                    let parsed =
-                        value.parse::<i32>().map_err(|error| format!("{flag} {value}: {error}"))?;
-                    if !(0..NANOS_PER_SECOND).contains(&parsed) {
-                        return Err(format!("{flag} {value}: must be between 0 and 999999999"));
-                    }
-                    Ok(parsed)
+                    value.parse::<i32>().map_err(|error| format!("{flag} {value}: {error}"))
                 })?;
             },
             "--after-id" => {
-                take_flag_value(&mut iter, flag, &mut id, "an id", |value| {
-                    let parsed = parse_i64(flag, value)?;
-                    if parsed <= 0 {
-                        return Err(format!("{flag} {value}: must be positive"));
-                    }
-                    Ok(parsed)
-                })?;
+                take_flag_value(&mut iter, flag, &mut id, "an id", |value| parse_i64(flag, value))?;
             },
             "--json" => {
-                if json {
-                    return Err("--json specified more than once".to_owned());
-                }
-                json = true;
+                set_switch("--json", &mut json)?;
             },
             other => {
                 return Err(format!("admin melts list-pending: unexpected argument {other}"));
@@ -1000,7 +1009,9 @@ fn parse_melts_list_pending(args: &[String]) -> Result<ParsedAction, String> {
         match (seconds, nanos, id) {
             (None, None, None) => None,
             (Some(seconds), nanos, Some(id)) => {
-                Some(MeltCursor { seconds, nanos: nanos.unwrap_or(0), id })
+                let cursor = MeltCursor::new(seconds, nanos.unwrap_or(0), id)
+                    .map_err(|error| format!("admin melts list-pending: {error}"))?;
+                Some(cursor)
             },
             _ => {
                 return Err(
@@ -1244,10 +1255,7 @@ fn parse_messages(tail: &[String]) -> Result<ParsedAction, String> {
                         })?;
                     },
                     "--json" => {
-                        if json {
-                            return Err("--json specified more than once".to_owned());
-                        }
-                        json = true;
+                        set_switch("--json", &mut json)?;
                     },
                     other => {
                         return Err(format!(
@@ -1291,6 +1299,14 @@ fn take_flag_value<T>(
         return Err(format!("{flag} requires {expected}"));
     };
     *slot = Some(parse(value)?);
+    Ok(())
+}
+
+fn set_switch(flag: &str, slot: &mut bool) -> Result<(), String> {
+    if *slot {
+        return Err(format!("{flag} specified more than once"));
+    }
+    *slot = true;
     Ok(())
 }
 
@@ -1766,13 +1782,6 @@ fn format_duration(duration: Option<&prost_types::Duration>) -> String {
 fn write_json(out: &mut dyn std::io::Write, value: &impl serde::Serialize) -> Result<(), String> {
     let json = serde_json::to_string_pretty(value).map_err(|error| format!("json: {error}"))?;
     writeln!(out, "{json}").and_then(|()| out.flush()).map_err(|error| format!("stdout: {error}"))
-}
-
-fn format_melt_cursor(cursor: &crate::proto::admin::PendingMeltCursor) -> Result<String, String> {
-    let Some(pending_at) = cursor.pending_at.as_ref() else {
-        return Err("server returned next_after without pending_at".to_owned());
-    };
-    Ok(format!("{}:{}:{}", pending_at.seconds, pending_at.nanos, cursor.id))
 }
 
 const CRON_ERROR_PREVIEW_MAX: usize = 120;
@@ -2662,13 +2671,7 @@ async fn run_with_io(
         },
         Action::MeltsListPending { after, json } => {
             let token = read_session_token(session_file)?;
-            let after = after.map(|cursor| crate::proto::admin::PendingMeltCursor {
-                pending_at: Some(prost_types::Timestamp {
-                    seconds: cursor.seconds,
-                    nanos: cursor.nanos,
-                }),
-                id: cursor.id,
-            });
+            let after = after.map(crate::proto::admin::PendingMeltCursor::from);
             let request =
                 authorized(crate::proto::admin::ListPendingMeltsRequest { after }, &token)?;
             let response = client
@@ -2937,6 +2940,7 @@ fn write_permissions_list(
             granted_at: Option<String>,
             granter: &'static str,
             granted_by: Option<&'a str>,
+            expiry: Option<&'static str>,
             expires_at: Option<String>,
             revoked_at: Option<String>,
             revoked_by: Option<&'a str>,
@@ -2950,23 +2954,26 @@ fn write_permissions_list(
             .permissions
             .iter()
             .map(|permission| {
-                let (granter, granted_by, expires_at) = match permission.granter.as_ref() {
+                let (granter, granted_by, expiry, expires_at) = match permission.granter.as_ref() {
                     Some(crate::proto::admin::permission::Granter::AtCreation(())) => {
-                        ("at_creation", None, None)
+                        ("at_creation", None, None, None)
                     },
                     Some(crate::proto::admin::permission::Granter::Host(())) => {
-                        ("host", None, None)
+                        ("host", None, None, None)
                     },
                     Some(crate::proto::admin::permission::Granter::GrantedBy(by)) => {
-                        let expires_at = match by.expiry.as_ref() {
+                        let (expiry, expires_at) = match by.expiry.as_ref() {
                             Some(crate::proto::admin::granted_by::Expiry::ExpiresAt(ts)) => {
-                                format_optional_timestamp(Some(ts))
+                                ("at", format_optional_timestamp(Some(ts)))
                             },
-                            Some(crate::proto::admin::granted_by::Expiry::Never(())) | None => None,
+                            Some(crate::proto::admin::granted_by::Expiry::Never(())) => {
+                                ("never", None)
+                            },
+                            None => ("unknown", None),
                         };
-                        ("granted_by", Some(by.by.as_str()), expires_at)
+                        ("granted_by", Some(by.by.as_str()), Some(expiry), expires_at)
                     },
-                    None => ("unknown", None, None),
+                    None => ("unknown", None, None, None),
                 };
                 let (revoked_at, revoked_by) = match permission.revocation.as_ref() {
                     Some(revoked) => {
@@ -2979,6 +2986,7 @@ fn write_permissions_list(
                     granted_at: format_optional_timestamp(permission.granted_at.as_ref()),
                     granter,
                     granted_by,
+                    expiry,
                     expires_at,
                     revoked_at,
                     revoked_by,
@@ -3060,13 +3068,13 @@ fn write_crons_list(
 ) -> Result<(), String> {
     if json {
         #[derive(serde::Serialize)]
-        struct JsonCronRun {
+        struct JsonCronRun<'a> {
             outcome: &'static str,
             slot: Option<String>,
             started_at: Option<String>,
             deadline: Option<String>,
             finished_at: Option<String>,
-            error: Option<String>,
+            error: Option<&'a str>,
         }
         #[derive(serde::Serialize)]
         struct JsonCron<'a> {
@@ -3078,13 +3086,14 @@ fn write_crons_list(
             switch: &'static str,
             changed_at: Option<String>,
             changed_by: Option<&'a str>,
-            latest_run: Option<JsonCronRun>,
+            latest_run: Option<JsonCronRun<'a>>,
         }
         #[derive(serde::Serialize)]
         struct JsonCronsList<'a> {
             enabled_by_default: bool,
             crons: Vec<JsonCron<'a>>,
         }
+        let unreported = crate::proto::admin::CronRun::default();
         let crons = response
             .crons
             .iter()
@@ -3104,16 +3113,18 @@ fn write_crons_list(
                     ),
                     None => (None, "unknown", None, None),
                 };
-                let latest_run = cron.latest_run.as_ref().and_then(|run| {
-                    let outcome = cron_latest_run_label(run)?;
-                    Some(JsonCronRun {
-                        outcome,
-                        slot: format_optional_timestamp(run.slot.as_ref()),
-                        started_at: format_optional_timestamp(run.started_at.as_ref()),
-                        deadline: format_optional_timestamp(run.deadline.as_ref()),
-                        finished_at: format_optional_timestamp(run.finished_at.as_ref()),
-                        error: run.error.as_deref().map(cron_error_preview),
-                    })
+                let latest_run = match (cron.latest_run.as_ref(), cron.default_enabled) {
+                    (Some(run), _) => Some(run),
+                    (None, None) => Some(&unreported),
+                    (None, Some(_)) => None,
+                }
+                .map(|run| JsonCronRun {
+                    outcome: cron_latest_run_label(run).unwrap_or("unknown"),
+                    slot: format_optional_timestamp(run.slot.as_ref()),
+                    started_at: format_optional_timestamp(run.started_at.as_ref()),
+                    deadline: format_optional_timestamp(run.deadline.as_ref()),
+                    finished_at: format_optional_timestamp(run.finished_at.as_ref()),
+                    error: run.error.as_deref(),
                 });
                 JsonCron {
                     key: &cron.key,
@@ -3327,7 +3338,11 @@ fn write_melts_list_pending(
     response: &crate::proto::admin::ListPendingMeltsResponse,
     json: bool,
 ) -> Result<(), String> {
-    let next_after = response.next_after.as_ref().map(format_melt_cursor).transpose()?;
+    let next_after = response
+        .next_after
+        .as_ref()
+        .map(|cursor| MeltCursor::try_from(cursor).map(|cursor| cursor.to_string()))
+        .transpose()?;
     if json {
         #[derive(serde::Serialize)]
         struct JsonPendingMelt<'a> {
@@ -3632,9 +3647,7 @@ fn write_solvency(
             keysets,
             ledger_anomalies,
         };
-        let rendered = serde_json::to_string_pretty(&report).map_err(std::io::Error::other)?;
-        writeln!(out, "{rendered}")?;
-        out.flush()?;
+        write_json(out, &report).map_err(std::io::Error::other)?;
         return Ok(exit_code);
     }
     match (evaluated, liabilities) {
@@ -7691,7 +7704,8 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         assert_eq!(v["crons"][2]["switch"], "unknown");
         assert_eq!(v["crons"][2]["latest_run"]["outcome"], "failure");
         assert_eq!(v["crons"][2]["latest_run"]["error"], "boom");
-        assert!(v["crons"][3]["latest_run"].is_null());
+        assert_eq!(v["crons"][3]["latest_run"]["outcome"], "unknown");
+        assert_eq!(v["crons"][3]["latest_run"]["started_at"], "2023-11-14T22:13:21Z");
         assert_eq!(v["crons"][4]["latest_run"]["outcome"], "interrupted");
         assert_eq!(v["crons"][5]["latest_run"]["outcome"], "abandoned");
 
@@ -7712,6 +7726,134 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             text.contains("cron_empty_failure interval=- timeout=- unknown last_run=unknown"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn write_crons_list_json_separates_missing_runs_from_unknown_runs_and_keeps_full_errors() {
+        let cron = |default_enabled, latest_run| crate::proto::admin::Cron {
+            default_enabled,
+            latest_run,
+            ..Default::default()
+        };
+        let ts = |seconds| Some(prost_types::Timestamp { seconds, nanos: 0 });
+        let error = "x".repeat(crate::admin_cli::CRON_ERROR_PREVIEW_MAX + 1);
+        let failed = crate::proto::admin::CronRun {
+            slot: ts(1),
+            started_at: ts(2),
+            deadline: ts(60),
+            finished_at: ts(3),
+            outcome: crate::proto::admin::CronRunOutcome::Failure.into(),
+            error: Some(error.clone()),
+        };
+        let response = crate::proto::admin::ListCronsResponse {
+            enabled_by_default: true,
+            crons: vec![cron(Some(true), None), cron(None, None), cron(Some(true), Some(failed))],
+        };
+        let mut out = Vec::new();
+        crate::admin_cli::write_crons_list(&mut out, &response, true).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert!(v["crons"][0]["latest_run"].is_null());
+        assert_eq!(
+            v["crons"][1]["latest_run"],
+            serde_json::json!({
+                "outcome": "unknown",
+                "slot": null,
+                "started_at": null,
+                "deadline": null,
+                "finished_at": null,
+                "error": null,
+            })
+        );
+        assert_eq!(v["crons"][2]["latest_run"]["outcome"], "failure");
+        assert_eq!(v["crons"][2]["latest_run"]["error"], error);
+    }
+
+    #[test]
+    fn write_permissions_list_json_separates_permanent_expiring_and_unknown_grants() {
+        let granted_by = |expiry| {
+            crate::proto::admin::permission::Granter::GrantedBy(crate::proto::admin::GrantedBy {
+                by: "granter".to_owned(),
+                expiry,
+            })
+        };
+        let cases = [
+            (
+                Some(crate::proto::admin::permission::Granter::AtCreation(())),
+                ["at_creation", "null", "null", "null"],
+            ),
+            (
+                Some(crate::proto::admin::permission::Granter::Host(())),
+                ["host", "null", "null", "null"],
+            ),
+            (
+                Some(granted_by(Some(crate::proto::admin::granted_by::Expiry::Never(())))),
+                ["granted_by", "granter", "never", "null"],
+            ),
+            (
+                Some(granted_by(Some(crate::proto::admin::granted_by::Expiry::ExpiresAt(
+                    prost_types::Timestamp { seconds: 0, nanos: 0 },
+                )))),
+                ["granted_by", "granter", "at", "1970-01-01T00:00:00Z"],
+            ),
+            (Some(granted_by(None)), ["granted_by", "granter", "unknown", "null"]),
+            (None, ["unknown", "null", "null", "null"]),
+        ];
+        for (granter, expected) in cases {
+            let response = crate::proto::admin::ListPermissionsResponse {
+                permissions: vec![crate::proto::admin::Permission {
+                    granter,
+                    ..Default::default()
+                }],
+                next_after: None,
+            };
+            let mut out = Vec::new();
+            crate::admin_cli::write_permissions_list(&mut out, &response, true).unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+            let permission = &v["permissions"][0];
+            let actual = ["granter", "granted_by", "expiry", "expires_at"]
+                .map(|key| permission[key].as_str().unwrap_or("null"));
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn melt_cursor_printed_by_the_cli_parses_back_and_invalid_server_cursors_are_rejected() {
+        let cursor = |seconds, nanos, id| crate::proto::admin::PendingMeltCursor {
+            pending_at: Some(prost_types::Timestamp { seconds, nanos }),
+            id,
+        };
+        for valid in [cursor(0, 0, 1), cursor(1_700_000_000, 999_999_999, i64::MAX)] {
+            let token = crate::admin_cli::MeltCursor::try_from(&valid).unwrap().to_string();
+            let parsed: crate::admin_cli::MeltCursor = token.parse().unwrap();
+            assert!(crate::proto::admin::PendingMeltCursor::from(parsed) == valid, "{token}");
+        }
+        for (invalid, expected) in [
+            (cursor(-1, 0, 1), "seconds must be non-negative"),
+            (cursor(0, -1, 1), "nanos must be between"),
+            (cursor(0, 1_000_000_000, 1), "nanos must be between"),
+            (cursor(0, 0, 0), "id must be positive"),
+            (crate::proto::admin::PendingMeltCursor { pending_at: None, id: 1 }, "pending_at"),
+        ] {
+            let response = crate::proto::admin::ListPendingMeltsResponse {
+                melts: Vec::new(),
+                next_after: Some(invalid),
+            };
+            for json in [false, true] {
+                let mut out = Vec::new();
+                let error = crate::admin_cli::write_melts_list_pending(&mut out, &response, json)
+                    .unwrap_err();
+                assert!(error.contains(expected), "{error}");
+                assert_eq!(String::from_utf8(out).unwrap(), "");
+            }
+        }
+        for args in [
+            ["--after-seconds", "-1", "--after-id", "1"],
+            ["--after-seconds", "1", "--after-id", "0"],
+        ] {
+            let mut command = vec!["melts", "list-pending"];
+            command.extend(args);
+            assert!(crate::admin_cli::parse(&words(&command)).unwrap().is_err(), "{args:?}");
+        }
     }
 
     #[tokio::test]
