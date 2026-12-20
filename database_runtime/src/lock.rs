@@ -51,7 +51,11 @@ pub(crate) mod sql {
     }
 }
 
-pub(crate) async fn acquire(config: &tokio_postgres::Config, lock: Lock) -> Result<Held, Error> {
+pub(crate) async fn acquire(
+    config: &tokio_postgres::Config,
+    tls: &crate::tls::TlsConfig,
+    lock: Lock,
+) -> Result<Held, Error> {
     let mut config = config.clone();
     if config.get_application_name().is_none() {
         config.application_name(match lock {
@@ -59,7 +63,7 @@ pub(crate) async fn acquire(config: &tokio_postgres::Config, lock: Lock) -> Resu
             Lock::Leader => "leader lock",
         });
     }
-    let mut connection = connect(config).await?;
+    let mut connection = connect(config, tls).await?;
     let key = match lock {
         Lock::Migrations => 0x5343_4146_0000_0001,
         Lock::Leader => 0x5343_4146_0000_0002,
@@ -149,6 +153,7 @@ const POSTGRES_PROBE: &str = "
 
 pub(crate) async fn probe_postgres(
     config: &tokio_postgres::Config,
+    tls: &crate::tls::TlsConfig,
 ) -> Result<PostgresProbe, Error> {
     let mut config = config.clone();
     if config.get_application_name().is_none() {
@@ -157,7 +162,7 @@ pub(crate) async fn probe_postgres(
     if config.get_connect_timeout().is_none() {
         config.connect_timeout(crate::TRANSACTION_TIMEOUT);
     }
-    let mut connection = connect_raw(config).await?;
+    let mut connection = connect_raw(config, tls).await?;
     connection.batch_execute(PROBE_SESSION).await.map_err(Error::Query)?;
     let (tables, privileges): (Vec<&str>, Vec<&str>) = CORE_WRITES.into_iter().unzip();
     #[expect(
@@ -182,25 +187,26 @@ pub(crate) async fn probe_postgres(
     })
 }
 
-pub(crate) async fn connect(config: tokio_postgres::Config) -> Result<crate::Connection, Error> {
-    let mut connection = connect_raw(config).await?;
+pub(crate) async fn connect(
+    config: tokio_postgres::Config,
+    tls: &crate::tls::TlsConfig,
+) -> Result<crate::Connection, Error> {
+    let mut connection = connect_raw(config, tls).await?;
     connection.batch_execute(SESSION).await.map_err(Error::Query)?;
     Ok(connection)
 }
 
-async fn connect_raw(mut config: tokio_postgres::Config) -> Result<crate::Connection, Error> {
+async fn connect_raw(
+    mut config: tokio_postgres::Config,
+    tls: &crate::tls::TlsConfig,
+) -> Result<crate::Connection, Error> {
     config
         .keepalives(true)
         .keepalives_idle(std::time::Duration::from_secs(5))
         .keepalives_interval(std::time::Duration::from_secs(1))
         .keepalives_retries(3)
         .tcp_user_timeout(std::time::Duration::from_secs(8));
-    let connected = config.connect(tokio_postgres::NoTls).await;
-    let (client, connection) = connected.map_err(|error| {
-        Error::Connect(diesel::ConnectionError::BadConnection(error.to_string()))
-    })?;
-    let connection = crate::Connection::try_from_client_and_connection(client, connection).await;
-    connection.map_err(Error::Connect)
+    crate::tls::connect_postgres(&config, tls).await.map_err(Error::Connect)
 }
 
 #[derive(Debug)]
@@ -275,9 +281,12 @@ const PENDING_MIGRATIONS: &str = "
         ORDER BY expected.version
     ) AS versions";
 
-pub(crate) async fn pending(config: &tokio_postgres::Config) -> Result<Vec<String>, MigrateError> {
+pub(crate) async fn pending(
+    config: &tokio_postgres::Config,
+    tls: &crate::tls::TlsConfig,
+) -> Result<Vec<String>, MigrateError> {
     let mut connection =
-        connect_raw(config.clone()).await.map_err(|error| MigrateError(error.into()))?;
+        connect_raw(config.clone(), tls).await.map_err(|error| MigrateError(error.into()))?;
     connection.batch_execute(PROBE_SESSION).await.map_err(|error| MigrateError(error.into()))?;
     let recorded = diesel::select(sql::to_regclass(MIGRATIONS_TABLE).is_not_null());
     #[expect(

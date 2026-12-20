@@ -59,11 +59,18 @@ pub(crate) struct AdminSettings {
     pub(crate) indexes: blind_index::Indexes,
 }
 
+pub(crate) enum OptionalTlsCertificate {
+    Unset,
+    Valid(database_runtime::TlsCertificate),
+    Invalid,
+}
+
 pub(crate) struct DoctorSettings {
     pub(crate) errors: Vec<String>,
     pub(crate) allow_tracked_dev_keys: bool,
     pub(crate) relying_party: Option<webauthn::RelyingParty>,
     pub(crate) database_url: Option<Secret<database_runtime::Url>>,
+    pub(crate) database_tls_certificate: OptionalTlsCertificate,
     pub(crate) database_pools: Option<crate::databases::PoolSizes>,
     pub(crate) cipher: Option<seal::Cipher>,
     pub(crate) indexes: Option<blind_index::Indexes>,
@@ -210,6 +217,7 @@ impl DoctorSettings {
                 allow_tracked_dev_keys: false,
                 relying_party: None,
                 database_url: None,
+                database_tls_certificate: OptionalTlsCertificate::Unset,
                 database_pools: None,
                 cipher: None,
                 indexes: None,
@@ -228,6 +236,7 @@ impl DoctorSettings {
             allow_tracked_dev_keys: parsed.allow_tracked_dev_keys,
             relying_party: parsed.relying_party,
             database_url: parsed.database_url,
+            database_tls_certificate: parsed.database_tls_certificate,
             database_pools: parsed.database_pools,
             cipher: parsed.cipher,
             indexes: parsed.indexes,
@@ -250,6 +259,7 @@ struct ParsedServerSources {
     trusted_proxies: Option<features::forwarded::TrustedProxies>,
     relying_party: Option<webauthn::RelyingParty>,
     database_url: Option<Secret<database_runtime::Url>>,
+    database_tls_certificate: OptionalTlsCertificate,
     database_pools: Option<crate::databases::PoolSizes>,
     cipher: Option<seal::Cipher>,
     indexes: Option<blind_index::Indexes>,
@@ -274,7 +284,7 @@ fn parse_server_sources<P: Process>(mut sources: Sources<P>) -> ParsedServerSour
     let admin_error_floor = errors.collect(sources.parse("ADMIN_ERROR_FLOOR_MILLIS"));
     let trusted_proxies = errors.collect(sources.parse("TRUSTED_PROXIES"));
     let relying_party = sources.relying_party(&mut errors);
-    let database_url = errors.collect(sources.secret("DATABASE_URL"));
+    let (database_url, database_tls_certificate) = sources.database_url(&mut errors);
     let database_pools = sources.database_pools(&mut errors);
     let cipher = sources.cipher(&mut errors);
     let indexes = errors
@@ -395,6 +405,7 @@ fn parse_server_sources<P: Process>(mut sources: Sources<P>) -> ParsedServerSour
         trusted_proxies,
         relying_party,
         database_url,
+        database_tls_certificate,
         database_pools,
         cipher,
         indexes,
@@ -418,7 +429,7 @@ impl AdminCreateSettings {
     fn from_sources<P: Process>(mut sources: Sources<P>) -> Result<Self, String> {
         let mut errors = Errors::default();
         sources.read_allow_tracked_dev_keys(&mut errors);
-        let database_url = errors.collect(sources.secret("DATABASE_URL"));
+        let (database_url, _) = sources.database_url(&mut errors);
         let cipher = sources.cipher(&mut errors);
         let indexes = errors
             .collect(sources.key("BLIND_INDEX_KEY"))
@@ -441,7 +452,7 @@ impl AdminSettings {
     fn from_sources<P: Process>(mut sources: Sources<P>) -> Result<Self, String> {
         let mut errors = Errors::default();
         sources.read_allow_tracked_dev_keys(&mut errors);
-        let database_url = errors.collect(sources.secret("DATABASE_URL"));
+        let (database_url, _) = sources.database_url(&mut errors);
         let indexes = errors
             .collect(sources.key("BLIND_INDEX_KEY"))
             .map(|key| blind_index::Indexes::new(key.expose()));
@@ -550,6 +561,7 @@ const _: fn(&Settings, &AdminCreateSettings, &AdminSettings, &DoctorSettings, &E
             allow_tracked_dev_keys: _,
             relying_party: _,
             database_url: doctor_database_url,
+            database_tls_certificate: _,
             database_pools: _,
             cipher: doctor_cipher,
             indexes: doctor_indexes,
@@ -625,6 +637,24 @@ impl<P: Process> Sources<P> {
             errors.collect(self.parse_if_set::<AllowTrackedDevKeys>("ALLOW_TRACKED_DEV_KEYS"))
         {
             self.allow_tracked_dev_keys = allowed;
+        }
+    }
+
+    fn database_url(
+        &mut self,
+        errors: &mut Errors,
+    ) -> (Option<Secret<database_runtime::Url>>, OptionalTlsCertificate) {
+        let url = errors.collect(self.secret::<database_runtime::Url>("DATABASE_URL"));
+        let certificate =
+            self.parse_if_set::<database_runtime::TlsCertificate>("DATABASE_TLS_CERT");
+        match errors.collect(certificate) {
+            None => (url, OptionalTlsCertificate::Invalid),
+            Some(None) => (url, OptionalTlsCertificate::Unset),
+            Some(Some(certificate)) => {
+                let url =
+                    url.map(|Secret(url)| Secret(url.with_tls_certificate(certificate.clone())));
+                (url, OptionalTlsCertificate::Valid(certificate))
+            },
         }
     }
 
@@ -1830,5 +1860,69 @@ D=postgres://host/db?options=-c%20x=y
         );
         let resolved = crate::environment::default_admin_session_path().unwrap();
         assert!(!resolved.as_os_str().is_empty());
+    }
+
+    #[test]
+    fn database_tls_cert_is_optional_and_attaches_to_server_and_admin_settings() {
+        let base_pem = "\
+-----BEGIN CERTIFICATE-----
+MIIB2jCCAYCgAwIBAgICEAEwCgYIKoZIzj0EAwIwRjEfMB0GA1UECgwWbG5kIGF1
+dG9nZW5lcmF0ZWQgY2VydDEjMCEGA1UEAwwac2VyaWFsbWludC10ZXN0LWxuZC1w
+aW5uZWQwHhcNMjAwMTAxMDAwMDAwWhcNNDkxMjMxMjM1OTU5WjBGMR8wHQYDVQQK
+DBZsbmQgYXV0b2dlbmVyYXRlZCBjZXJ0MSMwIQYDVQQDDBpzZXJpYWxtaW50LXRl
+c3QtbG5kLXBpbm5lZDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABBIqqQU6jLpB
+2YSueBNRjDE+Q7XV1DNIjtkT3pFRXjU96sKix4aJfCY+xE9i+nfs2gqbV4mIkcxt
+reTXqEoeMSGjXjBcMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgKkMBoG
+A1UdEQQTMBGCCWxvY2FsaG9zdIcEfwAAATAdBgNVHQ4EFgQU/Ii7IkCg+TJDZHvo
+Btzl19Pa8F8wCgYIKoZIzj0EAwIDSAAwRQIgOhkh5637I01w0UDiw8lElwsqvbgi
+olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
+-----END CERTIFICATE-----
+";
+        let cert_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, base_pem);
+        let pairs = [
+            ("DATABASE_URL", "postgres://localhost/serialmint?sslmode=require"),
+            ("DATABASE_TLS_CERT", cert_b64.as_str()),
+            ("ALLOW_TRACKED_DEV_KEYS", "true"),
+        ];
+
+        let settings = crate::environment::Settings::from_sources(
+            crate::environment::Sources::new(files(include_str!("../.env")), process(&pairs)),
+        )
+        .unwrap();
+        assert!(settings.database_url.expose().tls_certificate().is_some());
+
+        let admin = crate::environment::AdminSettings::from_sources(
+            crate::environment::Sources::new(files(include_str!("../.env")), process(&pairs)),
+        )
+        .unwrap();
+        assert!(admin.database_url.expose().tls_certificate().is_some());
+
+        let admin_create = crate::environment::AdminCreateSettings::from_sources(
+            crate::environment::Sources::new(files(include_str!("../.env")), process(&pairs)),
+        )
+        .unwrap();
+        assert!(admin_create.database_url.expose().tls_certificate().is_some());
+
+        let bad_pairs = [
+            ("DATABASE_URL", "postgres://localhost/serialmint?sslmode=require"),
+            ("DATABASE_TLS_CERT", "secret-invalid-ca-value"),
+            ("ALLOW_TRACKED_DEV_KEYS", "true"),
+        ];
+        let err = crate::environment::Settings::from_sources(crate::environment::Sources::new(
+            files(include_str!("../.env")),
+            process(&bad_pairs),
+        ))
+        .err()
+        .unwrap();
+        assert!(err.contains("DATABASE_TLS_CERT"), "{err}");
+        assert!(!err.contains("secret-invalid-ca-value"), "{err}");
+
+        let doctor = crate::environment::DoctorSettings::from_sources(
+            crate::environment::Sources::new(files(include_str!("../.env")), process(&bad_pairs)),
+        );
+        assert!(matches!(
+            doctor.database_tls_certificate,
+            crate::environment::OptionalTlsCertificate::Invalid
+        ));
     }
 }

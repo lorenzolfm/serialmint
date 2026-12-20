@@ -413,11 +413,25 @@ list its networks there: with `none`, all of its clients share the proxy's 8 con
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
 | `DATABASE_URL` | Yes | *(none)* | PostgreSQL connection URL (secret). |
+| `DATABASE_TLS_CERT` | No | *(system)* | Base64-encoded PEM CA bundle for PostgreSQL TLS. |
 | `PODS_MAX` | No | `1` | Maximum concurrent mint pods (`1..=65535`). |
 | `DB_POOL_PUBLIC_MAX` | No | `9` | Public pool max connections (`1..=1024`). |
 | `DB_POOL_ADMIN_MAX` | No | `2` | Admin pool max connections (`1..=1024`). |
 | `DB_POOL_OUTBOX_MAX` | No | `24` | Outbox pool max connections (`24..=1024`). |
 | `DB_POOL_CRONS_MAX` | No | `10` | Crons pool max connections (`9..=1024`). |
+
+`DATABASE_URL` supports `sslmode=disable`, `sslmode=prefer` (default), and `sslmode=require`, plus
+`channel_binding=disable`, `channel_binding=prefer` (default), and `channel_binding=require`
+(rejected with `sslmode=disable`). Unix sockets have no TLS, so a URL that requires it and names
+only Unix sockets is rejected. `sslnegotiation=direct` needs `sslmode=require` and PostgreSQL 17.
+
+TLS connections use Rustls with certificate and hostname verification against system root
+certificates, or the PEM CA bundle in `DATABASE_TLS_CERT` when set. This includes
+`sslmode=prefer`: when the server offers TLS with a certificate that fails verification, such as a
+self-signed one, the connection fails. Set `DATABASE_TLS_CERT` to trust the server's CA, or
+`sslmode=disable` on a trusted network. When the server declines TLS, `sslmode=prefer` falls back to
+plaintext, which logs a warning over TCP, and `serialmint doctor` flags non-loopback hosts that
+allow it.
 
 ### Cryptographic Secrets
 

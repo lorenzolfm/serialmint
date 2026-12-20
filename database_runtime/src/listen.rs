@@ -47,6 +47,7 @@ pub use crate::lock::Error;
 
 pub(crate) async fn listen(
     config: &tokio_postgres::Config,
+    tls: &crate::tls::TlsConfig,
     channel: Channel,
 ) -> Result<Listener, crate::lock::Error> {
     let mut config = config.clone();
@@ -54,7 +55,7 @@ pub(crate) async fn listen(
         Channel::Outbox => "outbox listener",
         Channel::Watch => "watch listener",
     });
-    let mut connection = crate::lock::connect(config).await?;
+    let mut connection = crate::lock::connect(config, tls).await?;
     let name = channel.name();
     assert!(name.bytes().all(|byte| byte.is_ascii_lowercase()), "{name}");
     connection.batch_execute(&format!("LISTEN {name}")).await.map_err(crate::lock::Error::Query)?;

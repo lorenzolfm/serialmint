@@ -12,6 +12,7 @@ mod doctests;
 mod error;
 mod metrics;
 mod shape;
+mod tls;
 mod transaction;
 
 #[cfg(test)]
@@ -25,6 +26,10 @@ pub use crate::{
     budget::{Budget, within},
     connection::{Page, ReadConnection, Run, TransactionAt, WriteConnection, sealed::Shape},
     error::{BuildError, Error, Found, PoolError, PoolOptionsError},
+    tls::{
+        CertificateValidity, SslMode, TLS_CERTIFICATE_BYTES_MAX, TlsCertificate,
+        TlsCertificateError, TlsPosture,
+    },
     transaction::{ATTEMPTS_END_WITHIN, ATTEMPTS_MAX, Clock},
 };
 
@@ -200,11 +205,14 @@ impl PoolOptions {
 }
 
 #[derive(Clone)]
-pub struct Url(zeroize::Zeroizing<String>);
+pub struct Url {
+    raw: zeroize::Zeroizing<String>,
+    tls_certificate: Option<crate::tls::TlsCertificate>,
+}
 
 impl zeroize::ZeroizeOnDrop for Url {}
 
-const _: fn(&Url) = |url| wipes(&url.0);
+const _: fn(&Url) = |url| wipes(&url.raw);
 
 const fn wipes<T: zeroize::ZeroizeOnDrop>(_: &T) {}
 
@@ -251,29 +259,62 @@ impl Url {
             ));
         }
 
-        if !matches!(
-            config.get_ssl_mode(),
-            tokio_postgres::config::SslMode::Disable | tokio_postgres::config::SslMode::Prefer
-        ) {
-            return Err(crate::error::BuildError(crate::error::BuildFailure::RequiresTls(
-                "sslmode",
-            )));
+        let ssl_mode = crate::tls::SslMode::from_postgres(config.get_ssl_mode());
+        let requires_channel_binding =
+            config.get_channel_binding() == tokio_postgres::config::ChannelBinding::Require;
+        if ssl_mode == crate::tls::SslMode::Disable && requires_channel_binding {
+            return Err(crate::error::BuildError(
+                crate::error::BuildFailure::ChannelBindingWithoutTls,
+            ));
         }
-        if !matches!(
-            config.get_channel_binding(),
-            tokio_postgres::config::ChannelBinding::Disable
-                | tokio_postgres::config::ChannelBinding::Prefer
-        ) {
-            return Err(crate::error::BuildError(crate::error::BuildFailure::RequiresTls(
-                "channel_binding",
-            )));
+        let requires_tls = ssl_mode == crate::tls::SslMode::Require || requires_channel_binding;
+        if requires_tls
+            && crate::tls::TlsPosture::from_config(&config) == crate::tls::TlsPosture::Unix
+        {
+            return Err(crate::error::BuildError(crate::error::BuildFailure::TlsOverUnixSocket));
+        }
+        if ssl_mode == crate::tls::SslMode::Prefer
+            && config.get_ssl_negotiation() == tokio_postgres::config::SslNegotiation::Direct
+        {
+            return Err(crate::error::BuildError(
+                crate::error::BuildFailure::DirectTlsWithoutRequire,
+            ));
         }
 
-        Ok(Self(zeroize::Zeroizing::new(url.to_owned())))
+        Ok(Self { raw: zeroize::Zeroizing::new(url.to_owned()), tls_certificate: None })
+    }
+
+    #[must_use]
+    pub fn with_tls_certificate(self, certificate: crate::tls::TlsCertificate) -> Self {
+        Self { raw: self.raw, tls_certificate: Some(certificate) }
+    }
+
+    #[must_use]
+    pub const fn tls_certificate(&self) -> Option<&crate::tls::TlsCertificate> {
+        self.tls_certificate.as_ref()
+    }
+
+    #[must_use]
+    pub fn tls_posture(&self) -> crate::tls::TlsPosture {
+        crate::tls::TlsPosture::from_config(&self.config())
     }
 
     fn config(&self) -> tokio_postgres::Config {
-        self.0.parse().unwrap_or_else(|error| unreachable!("validated by Url::parse: {error}"))
+        let mut config: tokio_postgres::Config = self
+            .raw
+            .parse()
+            .unwrap_or_else(|error| unreachable!("validated by Url::parse: {error}"));
+        if config.get_hosts().is_empty() {
+            for address in config.get_hostaddrs().to_vec() {
+                config.host(address.to_string());
+            }
+            assert_eq!(config.get_hosts().len(), config.get_hostaddrs().len());
+        }
+        config
+    }
+
+    fn tls_config(&self) -> crate::tls::TlsConfig {
+        crate::tls::TlsConfig::build(self.tls_certificate.as_ref(), self.tls_posture())
     }
 }
 
@@ -293,12 +334,9 @@ impl std::fmt::Debug for Url {
 
 async fn connect(
     config: std::sync::Arc<tokio_postgres::Config>,
+    tls: crate::tls::TlsConfig,
 ) -> Result<Connection, diesel::ConnectionError> {
-    let (client, connection) = config
-        .connect(tokio_postgres::NoTls)
-        .await
-        .map_err(|error| diesel::ConnectionError::BadConnection(error.to_string()))?;
-    let mut connection = Connection::try_from_client_and_connection(client, connection).await?;
+    let mut connection = crate::tls::connect_postgres(&config, &tls).await?;
     let set = connection.batch_execute(SESSION).await;
     set.map_err(diesel::ConnectionError::CouldntSetupConfiguration)?;
     Ok(connection)
@@ -325,6 +363,7 @@ impl Closer {
 #[derive(Clone)]
 pub struct Sessions {
     config: std::sync::Arc<tokio_postgres::Config>,
+    tls: crate::tls::TlsConfig,
     closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -332,8 +371,9 @@ impl Sessions {
     #[must_use]
     pub fn new(url: &Url) -> (Self, Closer) {
         let config = std::sync::Arc::new(url.config());
+        let tls = url.tls_config();
         let closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let sessions = Self { config, closed: std::sync::Arc::clone(&closed) };
+        let sessions = Self { config, tls, closed: std::sync::Arc::clone(&closed) };
         (sessions, Closer(CloseTarget::Sessions(closed)))
     }
 
@@ -345,7 +385,7 @@ impl Sessions {
         if self.is_closed() {
             return Err(lock::Error::Closed);
         }
-        let held = lock::acquire(&self.config, lock).await?;
+        let held = lock::acquire(&self.config, &self.tls, lock).await?;
         if self.is_closed() {
             return Err(lock::Error::Closed);
         }
@@ -356,7 +396,7 @@ impl Sessions {
         if self.is_closed() {
             return Err(lock::MigrateError::closed());
         }
-        lock::pending(&self.config).await
+        lock::pending(&self.config, &self.tls).await
     }
 
     pub async fn listen(
@@ -366,7 +406,7 @@ impl Sessions {
         if self.is_closed() {
             return Err(listen::Error::Closed);
         }
-        let listener = listen::listen(&self.config, channel).await?;
+        let listener = listen::listen(&self.config, &self.tls, channel).await?;
         if self.is_closed() {
             return Err(listen::Error::Closed);
         }
@@ -377,7 +417,7 @@ impl Sessions {
         if self.is_closed() {
             return Err(lock::Error::Closed);
         }
-        lock::probe_postgres(&self.config).await
+        lock::probe_postgres(&self.config, &self.tls).await
     }
 }
 
@@ -525,12 +565,14 @@ impl Database {
             pool_config.application_name(options.name.get());
         }
         let pool_config = std::sync::Arc::new(pool_config);
+        let pool_tls = url.tls_config();
 
         let mut manager_config = diesel_async::pooled_connection::ManagerConfig::default();
         manager_config.recycling_method = diesel_async::pooled_connection::RecyclingMethod::Fast;
         manager_config.custom_setup = Box::new(move |_| {
             let config = std::sync::Arc::clone(&pool_config);
-            Box::pin(connect(config))
+            let tls = pool_tls.clone();
+            Box::pin(connect(config, tls))
         });
         let manager =
             diesel_async::pooled_connection::AsyncDieselConnectionManager::new_with_config(

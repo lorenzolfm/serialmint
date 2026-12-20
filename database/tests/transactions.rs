@@ -1016,17 +1016,23 @@ fn a_url_that_names_no_host_or_an_empty_host_fails_the_build() {
 }
 
 #[test]
-fn a_url_that_requires_tls_fails_the_build() {
+fn a_url_that_requires_tls_builds_and_channel_binding_without_tls_fails() {
     for setting in ["sslmode", "channel_binding"] {
         let url =
             format!("postgres://postgres:hunter2@127.0.0.1:5432/serialmint?{setting}=require");
-        let built = database_runtime::Url::parse(&url);
-
-        let Err(error) = built else { panic!("{setting}=require built") };
-        let message = error.to_string();
-        assert!(message.contains(&format!("{setting}=require")), "{message}");
-        assert!(!message.contains("hunter2"), "{message}");
+        let parsed = database_runtime::Url::parse(&url);
+        assert!(parsed.is_ok(), "{setting}=require failed to build: {parsed:?}");
     }
+
+    let url = "postgres://postgres:hunter2@127.0.0.1:5432/serialmint\
+               ?sslmode=disable&channel_binding=require";
+    let Err(error) = database_runtime::Url::parse(url) else {
+        panic!("sslmode=disable&channel_binding=require built");
+    };
+    let message = error.to_string();
+    assert!(message.contains("channel_binding=require"), "{message}");
+    assert!(message.contains("sslmode=disable"), "{message}");
+    assert!(!message.contains("hunter2"), "{message}");
 }
 
 #[test]
