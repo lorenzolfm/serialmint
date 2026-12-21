@@ -1429,6 +1429,72 @@ async fn doctor_and_serve_reject_postgres_role_without_write_privileges() {
 }
 
 #[tokio::test]
+async fn doctor_and_serve_reject_missing_tables_when_migrations_are_current() {
+    let test_database = database::testing::test_database().await;
+    let (client, connection) =
+        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    client.batch_execute("ALTER TABLE proofs RENAME TO misplaced_proofs").await.unwrap();
+
+    let lnd = lnd::MockLnd::start(LND_MACAROON.1).await;
+    let output = tokio::time::timeout(
+        WAIT_MAX,
+        booted::command("doctor_missing_table", test_database.url(), Some(&lnd), &[])
+            .args(["doctor", "--json"])
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let checks = report["checks"].as_array().unwrap();
+    let migrations = checks.iter().find(|item| item["name"] == "migrations").unwrap();
+    assert_eq!(migrations["status"], "pass", "{report}");
+    let capacity = checks.iter().find(|item| item["name"] == "postgres_capacity").unwrap();
+    assert_eq!(capacity["status"], "fail", "{report}");
+    let detail = "required tables missing despite current migrations: proofs";
+    assert_eq!(capacity["detail"], detail, "{report}");
+
+    let ended = booted::Booted::refused(
+        "serve_missing_table",
+        test_database.url(),
+        &[("LND_ENDPOINT", lnd.endpoint()), ("LND_TLS_CERT", lnd.tls_cert_base64())],
+    )
+    .await;
+    assert!(ended.stdout.contains(detail), "{}", ended.stdout);
+}
+
+#[tokio::test]
+async fn serve_rechecks_missing_tables_after_an_unrelated_migration() {
+    let test_database = database::testing::test_database().await;
+    let (client, connection) =
+        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    client
+        .batch_execute(include_str!("../migrations/2026-12-15-160000-0000_admin_solvency/down.sql"))
+        .await
+        .unwrap();
+    let deleted = client
+        .execute("DELETE FROM __diesel_schema_migrations WHERE version = '202612151600000000'", &[])
+        .await
+        .unwrap();
+    assert_eq!(deleted, 1);
+    client.batch_execute("ALTER TABLE proofs RENAME TO misplaced_proofs").await.unwrap();
+
+    let lnd = lnd::MockLnd::start(LND_MACAROON.1).await;
+    let ended = booted::Booted::refused(
+        "serve_missing_after_migration",
+        test_database.url(),
+        &[("LND_ENDPOINT", lnd.endpoint()), ("LND_TLS_CERT", lnd.tls_cert_base64())],
+    )
+    .await;
+    assert!(ended.stdout.contains("migration run"), "{}", ended.stdout);
+    let detail = "required tables missing despite current migrations: proofs";
+    assert!(ended.stdout.contains(detail), "{}", ended.stdout);
+}
+
+#[tokio::test]
 async fn doctor_unmigrated_database_reports_preflight_diagnostics_and_schema_create_privilege() {
     let test_database = database::testing::empty_test_database().await;
     let pubkey = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";

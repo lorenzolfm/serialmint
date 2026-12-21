@@ -208,6 +208,17 @@ async fn serve(
             tracing::info!(%version, "migration run");
         }
         tracing::info!(count = ran.len(), "migrated");
+        if !ran.is_empty() && postgres.status == crate::readiness::CheckStatus::Warn {
+            let migrated = crate::readiness::check_postgres_with_migrations(
+                &databases.sessions,
+                &database_pools,
+                Some(&crate::readiness::MigrationState::Current),
+            )
+            .await;
+            if migrated.status == crate::readiness::CheckStatus::Fail {
+                break 'ran failed(&migrated.detail);
+            }
+        }
         let checked = tokio::select! {
             biased;
             signal = signals.next() => {

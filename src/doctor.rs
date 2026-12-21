@@ -1,14 +1,5 @@
 const EXPIRY_WARNING_WINDOW: time::Duration = time::Duration::days(30);
 
-const MIGRATIONS_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(5);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MigrationState {
-    Current,
-    Pending,
-    Unavailable,
-}
-
 #[derive(Clone, Copy)]
 enum DatabaseState<'a> {
     Migrated(&'a database_runtime::Database),
@@ -111,13 +102,15 @@ async fn evaluate(settings: crate::environment::DoctorSettings) -> DoctorReport 
         let (sessions, close_sessions) = database_runtime::Sessions::new(database_url.expose());
         drop(database_url);
 
-        let capacity = check_postgres_capacity(&sessions, database_pools.as_ref()).await;
-        let (migrations, migration_state) = check_migrations(&sessions).await;
+        let migration_state = crate::readiness::check_migrations(&sessions).await;
+        let capacity =
+            check_postgres_capacity(&sessions, database_pools.as_ref(), &migration_state).await;
         let database_state = match migration_state {
-            MigrationState::Current => DatabaseState::Migrated(&database),
-            MigrationState::Pending => DatabaseState::PendingMigrations,
-            MigrationState::Unavailable => DatabaseState::Unavailable,
+            crate::readiness::MigrationState::Current => DatabaseState::Migrated(&database),
+            crate::readiness::MigrationState::Pending(_) => DatabaseState::PendingMigrations,
+            crate::readiness::MigrationState::Unavailable(_) => DatabaseState::Unavailable,
         };
+        let migrations = migration_state.into_check();
         let registrations = check_cron_and_outbox(match database_state {
             DatabaseState::Migrated(database) => Some(database),
             DatabaseState::PendingMigrations | DatabaseState::Unavailable => None,
@@ -272,6 +265,7 @@ fn check_postgres_tls(
 async fn check_postgres_capacity(
     sessions: &database_runtime::Sessions,
     pools: Option<&crate::databases::PoolSizes>,
+    migrations: &crate::readiness::MigrationState,
 ) -> crate::readiness::CheckResult {
     let Some(pools) = pools else {
         return crate::readiness::CheckResult {
@@ -280,55 +274,7 @@ async fn check_postgres_capacity(
             detail: "skipped: database pool settings are invalid".to_owned(),
         };
     };
-    crate::readiness::check_postgres(sessions, pools).await
-}
-
-async fn check_migrations(
-    sessions: &database_runtime::Sessions,
-) -> (crate::readiness::CheckResult, MigrationState) {
-    let pending = tokio::time::timeout(MIGRATIONS_WAIT_MAX, sessions.pending_migrations()).await;
-    let Ok(pending) = pending else {
-        return (
-            crate::readiness::CheckResult {
-                name: "migrations",
-                status: crate::readiness::CheckStatus::Fail,
-                detail: format!("migrations check timed out after {MIGRATIONS_WAIT_MAX:?}"),
-            },
-            MigrationState::Unavailable,
-        );
-    };
-    migrations_check_result(pending)
-}
-
-fn migrations_check_result(
-    pending: Result<Vec<String>, impl std::fmt::Display>,
-) -> (crate::readiness::CheckResult, MigrationState) {
-    match pending {
-        Ok(pending) if pending.is_empty() => (
-            crate::readiness::CheckResult {
-                name: "migrations",
-                status: crate::readiness::CheckStatus::Pass,
-                detail: "no pending migrations".to_owned(),
-            },
-            MigrationState::Current,
-        ),
-        Ok(pending) => (
-            crate::readiness::CheckResult {
-                name: "migrations",
-                status: crate::readiness::CheckStatus::Fail,
-                detail: format!("pending migrations: {}", pending.join(", ")),
-            },
-            MigrationState::Pending,
-        ),
-        Err(error) => (
-            crate::readiness::CheckResult {
-                name: "migrations",
-                status: crate::readiness::CheckStatus::Fail,
-                detail: error.to_string(),
-            },
-            MigrationState::Unavailable,
-        ),
-    }
+    crate::readiness::check_postgres_with_migrations(sessions, pools, Some(migrations)).await
 }
 
 async fn check_encryption_keys(
@@ -751,26 +697,6 @@ u7DF
                 checked.detail,
             );
         }
-    }
-
-    #[test]
-    fn migration_results_distinguish_pending_from_unavailable() {
-        let (pass_mig, pass_state) =
-            crate::doctor::migrations_check_result(Ok::<_, &str>(Vec::new()));
-        assert_eq!(pass_mig.status, crate::readiness::CheckStatus::Pass);
-        assert_eq!(pass_state, crate::doctor::MigrationState::Current);
-        let (pending_mig, pending_state) =
-            crate::doctor::migrations_check_result(Ok::<_, &str>(vec![
-                "2026_add_table".to_owned(),
-            ]));
-        assert_eq!(pending_mig.status, crate::readiness::CheckStatus::Fail);
-        assert_eq!(pending_state, crate::doctor::MigrationState::Pending);
-        assert!(pending_mig.detail.contains("2026_add_table"), "{pending_mig:?}");
-        let (err_mig, err_state) =
-            crate::doctor::migrations_check_result(Err("connection refused"));
-        assert_eq!(err_mig.status, crate::readiness::CheckStatus::Fail);
-        assert_eq!(err_state, crate::doctor::MigrationState::Unavailable);
-        assert!(err_mig.detail.contains("connection refused"), "{err_mig:?}");
     }
 
     #[tokio::test]

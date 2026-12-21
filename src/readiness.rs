@@ -71,9 +71,41 @@ pub(crate) fn evaluate_environment(
     }
 }
 
+pub(crate) enum MigrationState {
+    Current,
+    Pending(String),
+    Unavailable(String),
+}
+
+impl MigrationState {
+    pub(crate) fn into_check(self) -> CheckResult {
+        let (status, detail) = match self {
+            Self::Current => (CheckStatus::Pass, "no pending migrations".to_owned()),
+            Self::Pending(versions) => {
+                (CheckStatus::Fail, format!("pending migrations: {versions}"))
+            },
+            Self::Unavailable(error) => (CheckStatus::Fail, error),
+        };
+        CheckResult { name: "migrations", status, detail }
+    }
+}
+
+pub(crate) async fn check_migrations(sessions: &database_runtime::Sessions) -> MigrationState {
+    const WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(5);
+    match tokio::time::timeout(WAIT_MAX, sessions.pending_migrations()).await {
+        Ok(Ok(pending)) if pending.is_empty() => MigrationState::Current,
+        Ok(Ok(pending)) => MigrationState::Pending(pending.join(", ")),
+        Ok(Err(error)) => MigrationState::Unavailable(error.to_string()),
+        Err(_) => {
+            MigrationState::Unavailable(format!("migrations check timed out after {WAIT_MAX:?}"))
+        },
+    }
+}
+
 pub(crate) fn evaluate_postgres_probe(
     probe: &database_runtime::lock::PostgresProbe,
     sizes: &crate::databases::PoolSizes,
+    migrations: Option<&MigrationState>,
 ) -> CheckResult {
     let mut failures = Vec::new();
     if probe.in_recovery {
@@ -85,10 +117,20 @@ pub(crate) fn evaluate_postgres_probe(
             probe.missing_write_privileges.join(", "),
         ));
     }
-    if !probe.missing_write_tables.is_empty() && !probe.can_create_in_schema {
-        failures.push(
-            "the database role lacks schema CREATE privilege required to run migrations".to_owned(),
-        );
+    if !probe.missing_write_tables.is_empty() {
+        let missing = probe.missing_write_tables.join(", ");
+        match migrations {
+            Some(MigrationState::Current) => failures
+                .push(format!("required tables missing despite current migrations: {missing}")),
+            Some(MigrationState::Pending(_)) if probe.can_create_in_schema => {},
+            Some(MigrationState::Pending(_)) => failures.push(format!(
+                "the database role lacks schema CREATE privilege required to run migrations \
+                 for missing tables: {missing}"
+            )),
+            Some(MigrationState::Unavailable(_)) | None => {
+                failures.push(format!("cannot verify migrations for missing tables: {missing}"));
+            },
+        }
     }
     let required = sizes.connections_required();
     if probe.usable_connections < required {
@@ -116,7 +158,10 @@ pub(crate) fn evaluate_postgres_probe(
         ));
     }
     if !probe.missing_write_tables.is_empty() {
-        warnings.push("table write-privilege checks were skipped until migrations run".to_owned());
+        warnings.push(format!(
+            "table write-privilege checks were skipped until migrations run (missing: {})",
+            probe.missing_write_tables.join(", "),
+        ));
     }
     let capacity_detail = format!("usable connections meet requirement ({required} required)");
     if !warnings.is_empty() {
@@ -133,6 +178,14 @@ pub(crate) async fn check_postgres(
     sessions: &database_runtime::Sessions,
     sizes: &crate::databases::PoolSizes,
 ) -> CheckResult {
+    check_postgres_with_migrations(sessions, sizes, None).await
+}
+
+pub(crate) async fn check_postgres_with_migrations(
+    sessions: &database_runtime::Sessions,
+    sizes: &crate::databases::PoolSizes,
+    migrations: Option<&MigrationState>,
+) -> CheckResult {
     let waited =
         tokio::time::timeout(crate::databases::CAPACITY_WAIT_MAX, sessions.probe_postgres()).await;
     let Ok(probed) = waited else {
@@ -146,7 +199,11 @@ pub(crate) async fn check_postgres(
         };
     };
     match probed {
-        Ok(probe) => evaluate_postgres_probe(&probe, sizes),
+        Ok(probe) if migrations.is_none() && !probe.missing_write_tables.is_empty() => {
+            let state = check_migrations(sessions).await;
+            evaluate_postgres_probe(&probe, sizes, Some(&state))
+        },
+        Ok(probe) => evaluate_postgres_probe(&probe, sizes, migrations),
         Err(error) => CheckResult {
             name: "postgres_capacity",
             status: CheckStatus::Fail,
@@ -252,7 +309,7 @@ mod tests {
             missing_write_tables: Vec::new(),
             can_create_in_schema: true,
         };
-        let pass = crate::readiness::evaluate_postgres_probe(&healthy, &sizes);
+        let pass = crate::readiness::evaluate_postgres_probe(&healthy, &sizes, None);
         assert_eq!(pass.status, crate::readiness::CheckStatus::Pass, "{pass:?}");
 
         let migrated_least_priv = database_runtime::lock::PostgresProbe {
@@ -260,7 +317,7 @@ mod tests {
             ..healthy.clone()
         };
         let pass_least_priv =
-            crate::readiness::evaluate_postgres_probe(&migrated_least_priv, &sizes);
+            crate::readiness::evaluate_postgres_probe(&migrated_least_priv, &sizes, None);
         assert_eq!(
             pass_least_priv.status,
             crate::readiness::CheckStatus::Pass,
@@ -271,17 +328,34 @@ mod tests {
             max_pred_locks_per_transaction: crate::readiness::PRED_LOCKS_PER_TRANSACTION_MIN - 1,
             ..healthy.clone()
         };
-        let warn = crate::readiness::evaluate_postgres_probe(&low_pred, &sizes);
+        let warn = crate::readiness::evaluate_postgres_probe(&low_pred, &sizes, None);
         assert_eq!(warn.status, crate::readiness::CheckStatus::Warn, "{warn:?}");
         assert!(warn.detail.contains("max_pred_locks_per_transaction"), "{warn:?}");
 
+        let pending = crate::readiness::MigrationState::Pending("2026_add_table".to_owned());
         let unmigrated_creatable = database_runtime::lock::PostgresProbe {
             missing_write_tables: vec!["keysets".to_owned(), "proofs".to_owned()],
             can_create_in_schema: true,
             ..healthy.clone()
         };
-        let warn_unmigrated =
-            crate::readiness::evaluate_postgres_probe(&unmigrated_creatable, &sizes);
+        let unavailable =
+            crate::readiness::MigrationState::Unavailable("connection refused".to_owned());
+        let failed = crate::readiness::evaluate_postgres_probe(
+            &unmigrated_creatable,
+            &sizes,
+            Some(&unavailable),
+        );
+        assert_eq!(failed.status, crate::readiness::CheckStatus::Fail, "{failed:?}");
+        assert!(failed.detail.contains("cannot verify migrations"), "{failed:?}");
+        let error = unavailable.into_check();
+        assert_eq!(error.status, crate::readiness::CheckStatus::Fail);
+        assert_eq!(error.detail, "connection refused");
+
+        let warn_unmigrated = crate::readiness::evaluate_postgres_probe(
+            &unmigrated_creatable,
+            &sizes,
+            Some(&pending),
+        );
         assert_eq!(
             warn_unmigrated.status,
             crate::readiness::CheckStatus::Warn,
@@ -298,7 +372,8 @@ mod tests {
             max_pred_locks_per_transaction: crate::readiness::PRED_LOCKS_PER_TRANSACTION_MIN - 1,
             ..unmigrated_creatable.clone()
         };
-        let warn_both = crate::readiness::evaluate_postgres_probe(&unmigrated_low_pred, &sizes);
+        let warn_both =
+            crate::readiness::evaluate_postgres_probe(&unmigrated_low_pred, &sizes, Some(&pending));
         assert_eq!(warn_both.status, crate::readiness::CheckStatus::Warn, "{warn_both:?}");
         assert!(warn_both.detail.contains("max_pred_locks_per_transaction"), "{warn_both:?}");
         assert!(
@@ -312,13 +387,17 @@ mod tests {
             can_create_in_schema: false,
             ..unmigrated_creatable
         };
-        let fail_create = crate::readiness::evaluate_postgres_probe(&unmigrated_no_create, &sizes);
+        let fail_create = crate::readiness::evaluate_postgres_probe(
+            &unmigrated_no_create,
+            &sizes,
+            Some(&pending),
+        );
         assert_eq!(fail_create.status, crate::readiness::CheckStatus::Fail, "{fail_create:?}");
         assert!(fail_create.detail.contains("schema CREATE privilege"), "{fail_create:?}");
 
         let recovery =
             database_runtime::lock::PostgresProbe { in_recovery: true, ..healthy.clone() };
-        let fail_recovery = crate::readiness::evaluate_postgres_probe(&recovery, &sizes);
+        let fail_recovery = crate::readiness::evaluate_postgres_probe(&recovery, &sizes, None);
         assert_eq!(fail_recovery.status, crate::readiness::CheckStatus::Fail, "{fail_recovery:?}");
         assert!(fail_recovery.detail.contains("in recovery"), "{fail_recovery:?}");
 
@@ -326,13 +405,13 @@ mod tests {
             missing_write_privileges: vec!["proofs (INSERT)".to_owned()],
             ..healthy.clone()
         };
-        let fail_privs = crate::readiness::evaluate_postgres_probe(&readonly, &sizes);
+        let fail_privs = crate::readiness::evaluate_postgres_probe(&readonly, &sizes, None);
         assert_eq!(fail_privs.status, crate::readiness::CheckStatus::Fail, "{fail_privs:?}");
         assert!(fail_privs.detail.contains("proofs (INSERT)"), "{fail_privs:?}");
 
         let low_conns =
             database_runtime::lock::PostgresProbe { usable_connections: required - 1, ..healthy };
-        let fail_conns = crate::readiness::evaluate_postgres_probe(&low_conns, &sizes);
+        let fail_conns = crate::readiness::evaluate_postgres_probe(&low_conns, &sizes, None);
         assert_eq!(fail_conns.status, crate::readiness::CheckStatus::Fail, "{fail_conns:?}");
         assert!(fail_conns.detail.contains("connections"), "{fail_conns:?}");
     }
