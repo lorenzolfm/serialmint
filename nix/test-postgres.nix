@@ -1,5 +1,15 @@
 { pkgs, postgres }:
-{ directory }:
+{ prefix }:
+let
+  directory = ''${prefix}"-$(printf '%s' "$PWD" | cksum | cut --delimiter=' ' --fields=1)"'';
+  lock =
+    mode:
+    import ./test-postgres-lock.nix {
+      inherit pkgs mode;
+      command = "postgres-cluster";
+    };
+  cleanup = import ./test-postgres-cleanup.nix { inherit pkgs; };
+in
 pkgs.writeShellApplication {
   name = "test-postgres";
   runtimeInputs = [
@@ -36,11 +46,8 @@ pkgs.writeShellApplication {
     export PGREQUIREAUTH=none
 
     take_lock() {
-      exec 9> "$1/lock"
-      if ! flock --timeout "$lock_wait_seconds_max" 9; then
-        echo "another run has held $1/lock for $lock_wait_seconds_max seconds" >&2
-        exit 1
-      fi
+      exec 9>> "$directory/lock"
+      flock --timeout "$lock_wait_seconds_max" 9
     }
 
     sql() {
@@ -80,14 +87,20 @@ pkgs.writeShellApplication {
     }
 
     up() {
-      directory="$(postgres-cluster directory)"
-      take_lock "$directory"
+      seconds="''${SERIALMINT_TEST_POSTGRES_IDLE_SECONDS:-900}"
+      if [[ ! "$seconds" =~ ^(0|[1-9][0-9]{0,8})$ ]]; then
+        echo "invalid test Postgres idle timeout: $seconds" >&2
+        exit 2
+      fi
+      ${lock "shared"}
+      take_lock
+      ${pkgs.python3}/bin/python3 -I ${cleanup} ensure "$directory" "$seconds"
 
       rm -rf "$directory"/data.* "$directory"/migrations.*
 
       : > "$directory/log"
 
-      postgres-cluster start 9>&- > /dev/null
+      postgres-cluster start 8>&- 9>&- > /dev/null
 
       drop_all_but_newest test_building_ 0
 
@@ -105,6 +118,7 @@ pkgs.writeShellApplication {
       fi
       rm -rf "$copy"
 
+      touch "$directory/idle"
       postgres-cluster url "test_template_$hash"
     }
 
@@ -134,8 +148,8 @@ pkgs.writeShellApplication {
     }
 
     remove() {
-      directory="$(postgres-cluster directory)"
-      take_lock "$directory"
+      ${lock "exclusive"}
+      take_lock
       postgres-cluster stop 9>&-
       if [ -d "$directory/data" ]; then
         mv --no-target-directory "$directory/data" "$directory/data.removed"
@@ -144,11 +158,12 @@ pkgs.writeShellApplication {
     }
 
     case "$#:$*" in
+      1:directory) postgres-cluster directory ;;
       1:up) up ;;
       1:ssi-check) ssi_check ;;
       1:remove) remove ;;
       *)
-        echo "usage: test-postgres up|ssi-check|remove" >&2
+        echo "usage: test-postgres directory|up|ssi-check|remove" >&2
         exit 2
         ;;
     esac

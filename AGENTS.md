@@ -129,6 +129,11 @@ site-only pull requests; always `true` on pushes to `main`). Downstream `clippy`
   dev test
   ```
 
+The test Postgres server stays warm for 15 minutes after the last run of `dev test` or
+`dev mutants`. Set `SERIALMINT_TEST_POSTGRES_IDLE_SECONDS` for the run to change the timeout in
+seconds. Set it to `0` to disable idle cleanup. Starting tests also sweeps unused servers whose
+checkout is gone, even with idle cleanup disabled. Use `dev test-stop` for immediate removal.
+
 ### `test` job
 
 - **Run workspace nextest and doctests** (`dev` profile with `CARGO_PROFILE_DEV_DEBUG=0` and

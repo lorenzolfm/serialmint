@@ -2,6 +2,7 @@
   pkgs,
   postgres,
   sandboxTestPostgres,
+  onTestPostgres,
 }:
 pkgs.runCommand "serialmint-test-postgres"
   {
@@ -215,8 +216,89 @@ pkgs.runCommand "serialmint-test-postgres"
       rm "$directory"
     }
 
+    wait_for_removal() {
+      for ((tick = 0; tick < 150; tick++)); do
+        if [ ! -e "$1" ]; then
+          if kill -0 "$2" 2>/dev/null; then
+            fail "cleanup left Postgres running"
+          fi
+          return
+        fi
+        sleep 0.1
+      done
+      fail "cleanup left $1"
+    }
+
+    idle_server_is_removed() {
+      SERIALMINT_TEST_POSTGRES_IDLE_SECONDS=1 test-postgres up > /dev/null
+      wait_for_removal "$directory" "$(head -1 "$directory/data/postmaster.pid")"
+    }
+
+    cleanup_survives_a_killed_group() {
+      SERIALMINT_TEST_POSTGRES_IDLE_SECONDS=2 ${pkgs.python3}/bin/python3 -c '
+    import os
+    import signal
+    import subprocess
+
+    os.setsid()
+    subprocess.run(["test-postgres", "up"], check=True)
+    os.killpg(0, signal.SIGKILL)
+    ' > /dev/null &
+      launcher=$!
+      wait "$launcher" && fail "the launcher survived"
+      [ "$?" = 137 ] || fail "the launcher failed before SIGKILL"
+      wait_for_removal "$directory" "$(head -1 "$directory/data/postmaster.pid")"
+    }
+
+    sibling_up() (
+      cd sibling
+      SERIALMINT_TEST_POSTGRES_IDLE_SECONDS=0 test-postgres up > /dev/null
+    )
+
+    disabling_cleanup_keeps_the_server() {
+      SERIALMINT_TEST_POSTGRES_IDLE_SECONDS=1 test-postgres up > /dev/null
+      postmaster="$(head -1 "$directory/data/postmaster.pid")"
+      test-postgres up > /dev/null
+      sleep 2
+      sibling_up
+      kill -0 "$postmaster" || fail "zero timeout stopped the server"
+      test-postgres remove
+    }
+
+    sweep_recovers_a_dead_worker() {
+      SERIALMINT_TEST_POSTGRES_IDLE_SECONDS=60 test-postgres up > /dev/null
+      kill -KILL "$(cat "$directory/reaper.pid")"
+      postmaster="$(head -1 "$directory/data/postmaster.pid")"
+      touch -d '2 minutes ago' "$directory/idle"
+      sibling_up
+      wait_for_removal "$directory" "$postmaster"
+    }
+
+    hold_server() {
+      sleep 2
+      sibling_up
+      sleep 1
+      sql "SELECT 1" > /dev/null || fail "cleanup stopped a server in use"
+    }
+
+    active_server_is_kept() (
+      export SERIALMINT_TEST_POSTGRES_IDLE_SECONDS=1
+      ${onTestPostgres "hold_server"}
+      wait_for_removal "$directory" "$(head -1 "$directory/data/postmaster.pid")"
+    )
+
+    sweep_removes_a_missing_checkout() {
+      sibling_up
+      sibling="$(cd sibling && test-postgres directory)"
+      postmaster="$(head -1 "$sibling/data/postmaster.pid")"
+      rm -r sibling
+      test-postgres up > /dev/null
+      wait_for_removal "$sibling" "$postmaster"
+    }
+
     cd "$NIX_BUILD_TOP"
-    directory="$NIX_BUILD_TOP/test-postgres"
+    export SERIALMINT_TEST_POSTGRES_IDLE_SECONDS=0
+    directory="$(test-postgres directory)"
     migration=migrations/2000-01-01-000000_first
     mkdir -p "$migration"
     echo 'CREATE TABLE first (id INT);' > "$migration/up.sql"
@@ -238,6 +320,19 @@ pkgs.runCommand "serialmint-test-postgres"
     remove_leaves_only_the_lock
     many_at_once_all_pass
     a_directory_others_can_reach_is_refused
+
+    mkdir sibling
+    cp -r migrations sibling/
+    expect_failure "invalid test Postgres idle timeout" \
+      env SERIALMINT_TEST_POSTGRES_IDLE_SECONDS=-1 test-postgres up
+    idle_server_is_removed
+    cleanup_survives_a_killed_group
+    disabling_cleanup_keeps_the_server
+    mkdir -m 700 "$NIX_BUILD_TOP/pg-0"
+    mkfifo "$NIX_BUILD_TOP/pg-0/lock"
+    sweep_recovers_a_dead_worker
+    active_server_is_kept
+    sweep_removes_a_missing_checkout
 
     touch "$out"
   ''
