@@ -273,19 +273,25 @@ impl LndTlsCertificate {
         &self.certificates
     }
 
-    pub fn validities(&self) -> Result<Vec<CertificateValidity>, CertificateValidityError> {
+    pub fn validities(
+        &self,
+    ) -> Result<
+        Vec<database_runtime::CertificateValidity>,
+        database_runtime::CertificateValidityError,
+    > {
         self.certificates.iter().map(certificate_validity).collect()
     }
 }
 
 fn certificate_validity(
     der: &rustls::pki_types::CertificateDer<'_>,
-) -> Result<CertificateValidity, CertificateValidityError> {
+) -> Result<database_runtime::CertificateValidity, database_runtime::CertificateValidityError> {
     let parsed = rustls::server::ParsedCertificate::try_from(der)
-        .map_err(|_| CertificateValidityError::InvalidDer)?;
+        .map_err(|_| database_runtime::CertificateValidityError::InvalidDer)?;
     assert!(!parsed.subject_public_key_info().is_empty());
     database_runtime::parse_certificate_validity(der.as_ref())
 }
+
 impl std::str::FromStr for LndTlsCertificate {
     type Err = LndTlsCertificateError;
 
