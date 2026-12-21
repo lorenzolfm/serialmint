@@ -40,20 +40,23 @@ pub async fn run(
                     &mut listening;
                 let pool = database.pool();
                 let read = {
-                    let read = async {
-                        match database::within(
-                            database::Budget::of(1),
-                            features::operational_controls::refresh(&pool, controls),
-                        )
-                        .await
-                        {
-                            Ok(()) => Read::Succeeded,
-                            Err(error) => {
-                                tracing::warn!(%error, "operational controls refresh failed");
-                                Read::Failed
-                            },
-                        }
-                    };
+                    let read = tracing::Instrument::instrument(
+                        async {
+                            match database::within(
+                                database::Budget::of(1),
+                                features::operational_controls::refresh(&pool, controls),
+                            )
+                            .await
+                            {
+                                Ok(()) => Read::Succeeded,
+                                Err(error) => {
+                                    tracing::warn!(%error, "operational controls refresh failed");
+                                    Read::Failed
+                                },
+                            }
+                        },
+                        tracing::info_span!("operational controls"),
+                    );
                     let hearing = async {
                         if let Some(listener) = session.listener_mut() {
                             ended = Some(loop {

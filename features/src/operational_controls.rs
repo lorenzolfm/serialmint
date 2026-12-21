@@ -115,7 +115,7 @@ pub async fn get(
     let digest = token.digest();
     database
         .write(async move |connection| {
-            let permission = crate::admin_permissions::Permission::GET_OPERATIONAL_CONTROLS;
+            let permission = crate::admin_permissions::Permission::GET_CONTROLS;
             if let std::ops::ControlFlow::Break(refused) =
                 crate::admin_permissions::permitted(connection, &digest, permission).await?
             {
@@ -182,7 +182,7 @@ pub async fn set(
     let digest = token.digest();
     database
         .write(async move |connection| {
-            let permission = crate::admin_permissions::Permission::SET_OPERATIONAL_CONTROLS;
+            let permission = crate::admin_permissions::Permission::SET_CONTROLS;
             let admin =
                 match crate::admin_permissions::permitted(connection, &digest, permission).await? {
                     std::ops::ControlFlow::Continue(admin) => admin,

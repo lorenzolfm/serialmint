@@ -2048,12 +2048,8 @@ async fn operational_controls_enforce_permissions_circuit_breakers_and_notify_pe
     let mut client = client(&served.admin_url).await;
     let token = changed_as(&served, &mut client, EMAIL).await;
 
-    let forbidden_get = client
-        .get_operational_controls(with_token(
-            crate::proto::admin::GetOperationalControlsRequest {},
-            &token,
-        ))
-        .await;
+    let forbidden_get =
+        client.get_controls(with_token(crate::proto::admin::GetControlsRequest {}, &token)).await;
     assert_status(
         forbidden_get,
         tonic::Code::PermissionDenied,
@@ -2061,13 +2057,11 @@ async fn operational_controls_enforce_permissions_circuit_breakers_and_notify_pe
         &[&token],
     );
     let forbidden_set = client
-        .set_operational_controls(with_token(
-            crate::proto::admin::SetOperationalControlsRequest {
+        .set_controls(with_token(
+            crate::proto::admin::SetControlsRequest {
                 mint_disabled: Some(true),
                 melt_disabled: None,
-                motd_update: Some(
-                    crate::proto::admin::set_operational_controls_request::MotdUpdate::Keep(()),
-                ),
+                motd_update: Some(crate::proto::admin::set_controls_request::MotdUpdate::Keep(())),
             },
             &token,
         ))
@@ -2110,10 +2104,7 @@ async fn operational_controls_enforce_permissions_circuit_breakers_and_notify_pe
     ));
 
     let initial = client
-        .get_operational_controls(with_token(
-            crate::proto::admin::GetOperationalControlsRequest {},
-            &token,
-        ))
+        .get_controls(with_token(crate::proto::admin::GetControlsRequest {}, &token))
         .await
         .unwrap()
         .into_inner();
@@ -2123,15 +2114,13 @@ async fn operational_controls_enforce_permissions_circuit_breakers_and_notify_pe
     assert!(initial.last_change.is_none());
 
     let bad_motd = client
-        .set_operational_controls(with_token(
-            crate::proto::admin::SetOperationalControlsRequest {
+        .set_controls(with_token(
+            crate::proto::admin::SetControlsRequest {
                 mint_disabled: None,
                 melt_disabled: None,
-                motd_update: Some(
-                    crate::proto::admin::set_operational_controls_request::MotdUpdate::Set(
-                        String::new(),
-                    ),
-                ),
+                motd_update: Some(crate::proto::admin::set_controls_request::MotdUpdate::Set(
+                    String::new(),
+                )),
             },
             &token,
         ))
@@ -2162,15 +2151,13 @@ async fn operational_controls_enforce_permissions_circuit_breakers_and_notify_pe
     assert_eq!(settled.credited, 1);
 
     let paused = client
-        .set_operational_controls(with_token(
-            crate::proto::admin::SetOperationalControlsRequest {
+        .set_controls(with_token(
+            crate::proto::admin::SetControlsRequest {
                 mint_disabled: Some(true),
                 melt_disabled: Some(true),
-                motd_update: Some(
-                    crate::proto::admin::set_operational_controls_request::MotdUpdate::Set(
-                        "Maintenance pause".to_owned(),
-                    ),
-                ),
+                motd_update: Some(crate::proto::admin::set_controls_request::MotdUpdate::Set(
+                    "Maintenance pause".to_owned(),
+                )),
             },
             &token,
         ))
@@ -2182,10 +2169,7 @@ async fn operational_controls_enforce_permissions_circuit_breakers_and_notify_pe
     assert_eq!(paused.motd.as_deref(), Some("Maintenance pause"));
 
     let reported = client
-        .get_operational_controls(with_token(
-            crate::proto::admin::GetOperationalControlsRequest {},
-            &token,
-        ))
+        .get_controls(with_token(crate::proto::admin::GetControlsRequest {}, &token))
         .await
         .unwrap()
         .into_inner();
@@ -2321,13 +2305,11 @@ async fn operational_controls_enforce_permissions_circuit_breakers_and_notify_pe
     assert_eq!(blocked_melt_body["code"], 20010);
 
     let resumed = client
-        .set_operational_controls(with_token(
-            crate::proto::admin::SetOperationalControlsRequest {
+        .set_controls(with_token(
+            crate::proto::admin::SetControlsRequest {
                 mint_disabled: Some(false),
                 melt_disabled: Some(false),
-                motd_update: Some(
-                    crate::proto::admin::set_operational_controls_request::MotdUpdate::Clear(()),
-                ),
+                motd_update: Some(crate::proto::admin::set_controls_request::MotdUpdate::Clear(())),
             },
             &token,
         ))
@@ -2340,7 +2322,7 @@ async fn operational_controls_enforce_permissions_circuit_breakers_and_notify_pe
 
     let all_logs = logs(&served).await;
     assert!(all_logs.iter().any(|(_, path, code)| {
-        path == "/serialmint.admin.v1.AdminService/SetOperationalControls" && *code == Some(0)
+        path == "/serialmint.admin.v1.AdminService/SetControls" && *code == Some(0)
     }));
 
     drop(peer_guard);

@@ -48,8 +48,8 @@ pub enum PermissionMethod {
     ListAdmins,
     ResolvePendingMelt,
     GetSolvency,
-    GetOperationalControls,
-    SetOperationalControls,
+    GetControls,
+    SetControls,
 }
 
 impl PermissionMethod {
@@ -69,8 +69,8 @@ impl PermissionMethod {
         Self::ListAdmins,
         Self::ResolvePendingMelt,
         Self::GetSolvency,
-        Self::GetOperationalControls,
-        Self::SetOperationalControls,
+        Self::GetControls,
+        Self::SetControls,
     ];
 
     #[must_use]
@@ -91,8 +91,8 @@ impl PermissionMethod {
             Self::ListAdmins => "ListAdmins",
             Self::ResolvePendingMelt => "ResolvePendingMelt",
             Self::GetSolvency => "GetSolvency",
-            Self::GetOperationalControls => "GetOperationalControls",
-            Self::SetOperationalControls => "SetOperationalControls",
+            Self::GetControls => "GetControls",
+            Self::SetControls => "SetControls",
         }
     }
 

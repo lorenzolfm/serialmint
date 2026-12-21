@@ -29,6 +29,8 @@ const ADMIN_USER_TOTPS_QUERIES: &str = "database/src/queries/admin_user_totps.rs
 
 const ADMIN_PASSKEY_CHALLENGES_QUERIES: &str = "database/src/queries/admin_passkey_challenges.rs";
 
+const OPERATIONAL_CONTROLS_QUERIES: &str = "database/src/queries/operational_controls.rs";
+
 const QUOTE_AND_SOLVENCY_CRONS: [&str; 4] =
     ["settle-mint-invoices", "settle-pending-melts", "expire-quotes", "check-solvency"];
 
@@ -225,6 +227,12 @@ fn melt_quote_found_by_digest() -> Statement {
     melt_quote_statement("SELECT", "find_by_digest", ".load_at_most_one", None)
 }
 
+fn operational_controls_current() -> Statement {
+    let source = include_str!("../../database/src/queries/operational_controls.rs");
+    let line = line_after(source, "pub async fn current(", ".load_at_most_one");
+    statement("SELECT", OPERATIONAL_CONTROLS_QUERIES, &line, None)
+}
+
 fn mint_quote_issued(failure: Option<&str>) -> Statement {
     let source = include_str!("../../database/src/queries/mint_quotes.rs");
     let line = line_after(source, "pub async fn record_issuance(", ".get_one");
@@ -355,6 +363,7 @@ fn operation_series(
                     | KEY_CHECKS_QUERIES
                     | KEYSETS_QUERIES
                     | LIGHTNING_CURSOR_QUERIES
+                    | OPERATIONAL_CONTROLS_QUERIES
                     | QUOTES_QUERIES
                     | SOLVENCY_QUERIES,
                 ) => true,
@@ -789,11 +798,12 @@ async fn each_statement_is_an_event_on_its_attempt_and_a_series_by_its_call_site
     let ended = booted.terminate().await;
     ended.well();
 
+    let controls = operational_controls_current();
     let (found, inserted) = (melt_quote_found_by_payment_hash(), melt_quote_inserted(None));
     let select = melt_quote_found_by_digest();
     let spans = collector.spans();
     let written = statements_of(&spans, "write transaction");
-    assert_eq!(written, [vec![found.clone(), inserted.clone()]]);
+    assert_eq!(written, [vec![controls, found.clone(), inserted.clone()]]);
     let reads = statements_of(&spans, "read transaction");
     assert_eq!(reads, vec![vec![select.clone()]; usize::try_from(READS).unwrap()]);
     let outside_background = without_background(&spans);
@@ -1015,6 +1025,7 @@ async fn a_statement_that_a_unique_key_refuses_says_so_on_its_event_and_its_poin
     assert!(taken.starts_with("HTTP/1.1 500 Internal Server Error\r\n"), "{taken}");
     booted.terminate().await.well();
 
+    let controls = operational_controls_current();
     let found = melt_quote_found_by_payment_hash();
     let inserted = melt_quote_inserted(None);
     let refused = melt_quote_inserted(Some("unique_violation"));
@@ -1022,7 +1033,10 @@ async fn a_statement_that_a_unique_key_refuses_says_so_on_its_event_and_its_poin
     writes.sort();
     assert_eq!(
         writes,
-        [vec![found.clone(), inserted.clone()], vec![found.clone(), refused.clone()]]
+        [
+            vec![controls.clone(), found.clone(), inserted.clone()],
+            vec![controls, found.clone(), refused.clone()],
+        ]
     );
     let series = operation_series(&collector.metrics());
     let mut expected = [(found, 2), (inserted, 1), (refused, 1)];

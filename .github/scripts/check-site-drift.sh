@@ -92,8 +92,8 @@ tracked_rpcs=(
   ListAdmins
   ResolvePendingMelt
   GetSolvency
-  GetOperationalControls
-  SetOperationalControls
+  GetControls
+  SetControls
 )
 
 untracked_auth_rpcs=(

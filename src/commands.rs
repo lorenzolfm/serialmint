@@ -607,7 +607,7 @@ Show current runtime circuit breakers, MOTD override, and last change
 Usage:
   serialmint admin controls get [--json] [GLOBAL OPTIONS]
 
-Requires a signed-in session with a changed password and the GetOperationalControls permission.
+Requires a signed-in session with a changed password and the GetControls permission.
 
 Options:
   --json                      Emit a structured JSON response
@@ -623,7 +623,7 @@ Usage:
   serialmint admin controls set [--mint-disabled <true|false>] [--melt-disabled <true|false>] \
 [--motd <TEXT> | --clear-motd] [--json] [GLOBAL OPTIONS]
 
-Requires a signed-in session with a changed password and the SetOperationalControls permission.
+Requires a signed-in session with a changed password and the SetControls permission.
 At least one change flag must be supplied.
 
 Options:

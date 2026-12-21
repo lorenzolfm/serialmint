@@ -18,8 +18,8 @@ ALTER DOMAIN admin_permission_method
     '/cashu_mint.admin.v1.AdminService/ListAdmins',
     '/cashu_mint.admin.v1.AdminService/ResolvePendingMelt',
     '/cashu_mint.admin.v1.AdminService/GetSolvency',
-    '/cashu_mint.admin.v1.AdminService/GetOperationalControls',
-    '/cashu_mint.admin.v1.AdminService/SetOperationalControls',
+    '/cashu_mint.admin.v1.AdminService/GetControls',
+    '/cashu_mint.admin.v1.AdminService/SetControls',
     '/serialmint.admin.v1.AdminService/GrantPermission',
     '/serialmint.admin.v1.AdminService/RevokePermission',
     '/serialmint.admin.v1.AdminService/ListPermissions',
@@ -35,8 +35,8 @@ ALTER DOMAIN admin_permission_method
     '/serialmint.admin.v1.AdminService/ListAdmins',
     '/serialmint.admin.v1.AdminService/ResolvePendingMelt',
     '/serialmint.admin.v1.AdminService/GetSolvency',
-    '/serialmint.admin.v1.AdminService/GetOperationalControls',
-    '/serialmint.admin.v1.AdminService/SetOperationalControls'
+    '/serialmint.admin.v1.AdminService/GetControls',
+    '/serialmint.admin.v1.AdminService/SetControls'
   ));
 
 CREATE TABLE operational_controls (

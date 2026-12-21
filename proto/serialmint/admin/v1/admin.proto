@@ -35,10 +35,8 @@ service AdminService {
   rpc ListAdmins(ListAdminsRequest) returns (ListAdminsResponse);
   rpc ResolvePendingMelt(ResolvePendingMeltRequest) returns (ResolvePendingMeltResponse);
   rpc GetSolvency(GetSolvencyRequest) returns (GetSolvencyResponse);
-  rpc GetOperationalControls(GetOperationalControlsRequest)
-      returns (GetOperationalControlsResponse);
-  rpc SetOperationalControls(SetOperationalControlsRequest)
-      returns (SetOperationalControlsResponse);
+  rpc GetControls(GetControlsRequest) returns (GetControlsResponse);
+  rpc SetControls(SetControlsRequest) returns (SetControlsResponse);
 }
 
 message SignInRequest {
@@ -562,21 +560,21 @@ message GetSolvencyResponse {
   SolvencyEvaluation evaluation = 10;
 }
 
-message GetOperationalControlsRequest {}
+message GetControlsRequest {}
 
 message OperationalControlsChange {
   google.protobuf.Timestamp at = 1;
   string by_public_id = 2;
 }
 
-message GetOperationalControlsResponse {
+message GetControlsResponse {
   bool mint_disabled = 1;
   bool melt_disabled = 2;
   optional string motd = 3;
   OperationalControlsChange last_change = 4;
 }
 
-message SetOperationalControlsRequest {
+message SetControlsRequest {
   optional bool mint_disabled = 1;
   optional bool melt_disabled = 2;
   oneof motd_update {
@@ -586,7 +584,7 @@ message SetOperationalControlsRequest {
   }
 }
 
-message SetOperationalControlsResponse {
+message SetControlsResponse {
   bool mint_disabled = 1;
   bool melt_disabled = 2;
   optional string motd = 3;

@@ -2510,14 +2510,13 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         }))
     }
 
-    type GetOperationalControlsMode = SignedIn<{ logged_transactions(1) }>;
+    type GetControlsMode = SignedIn<{ logged_transactions(1) }>;
 
-    async fn get_operational_controls(
+    async fn get_controls(
         admin: std::sync::Arc<Admin<S>>,
         token: features::admin_sessions::Token,
-        _: tonic::Request<crate::grpc::whole::admin::GetOperationalControlsRequest>,
-    ) -> Result<tonic::Response<crate::proto::admin::GetOperationalControlsResponse>, tonic::Status>
-    {
+        _: tonic::Request<crate::grpc::whole::admin::GetControlsRequest>,
+    ) -> Result<tonic::Response<crate::proto::admin::GetControlsResponse>, tonic::Status> {
         let AdminState { database, .. } = &admin.0;
         let outcome = features::operational_controls::get(database, &token)
             .await
@@ -2537,7 +2536,7 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
                 at: Some(timestamp(change.at)),
                 by_public_id: change.by_public_id.to_string(),
             });
-        Ok(tonic::Response::new(crate::proto::admin::GetOperationalControlsResponse {
+        Ok(tonic::Response::new(crate::proto::admin::GetControlsResponse {
             mint_disabled: reported.snapshot.mint_disabled,
             melt_disabled: reported.snapshot.melt_disabled,
             motd: reported.snapshot.motd.map(|motd| motd.as_str().to_owned()),
@@ -2545,27 +2544,26 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         }))
     }
 
-    type SetOperationalControlsMode = SignedIn<{ logged_transactions(1) }>;
+    type SetControlsMode = SignedIn<{ logged_transactions(1) }>;
 
-    async fn set_operational_controls(
+    async fn set_controls(
         admin: std::sync::Arc<Admin<S>>,
         token: features::admin_sessions::Token,
-        request: tonic::Request<crate::grpc::whole::admin::SetOperationalControlsRequest>,
-    ) -> Result<tonic::Response<crate::proto::admin::SetOperationalControlsResponse>, tonic::Status>
-    {
-        let crate::grpc::whole::admin::SetOperationalControlsRequest {
+        request: tonic::Request<crate::grpc::whole::admin::SetControlsRequest>,
+    ) -> Result<tonic::Response<crate::proto::admin::SetControlsResponse>, tonic::Status> {
+        let crate::grpc::whole::admin::SetControlsRequest {
             mint_disabled,
             melt_disabled,
             motd_update,
         } = request.into_inner();
         let motd = match motd_update {
-            crate::grpc::whole::admin::set_operational_controls_request::MotdUpdate::Keep(()) => {
+            crate::grpc::whole::admin::set_controls_request::MotdUpdate::Keep(()) => {
                 features::operational_controls::MotdUpdate::Keep
             },
-            crate::grpc::whole::admin::set_operational_controls_request::MotdUpdate::Clear(()) => {
+            crate::grpc::whole::admin::set_controls_request::MotdUpdate::Clear(()) => {
                 features::operational_controls::MotdUpdate::Clear
             },
-            crate::grpc::whole::admin::set_operational_controls_request::MotdUpdate::Set(raw) => {
+            crate::grpc::whole::admin::set_controls_request::MotdUpdate::Set(raw) => {
                 let parsed = raw.parse().map_err(|error| invalid("set", &error))?;
                 features::operational_controls::MotdUpdate::Set(parsed)
             },
@@ -2586,7 +2584,7 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
             },
         };
         operational_controls.update(snapshot.clone());
-        Ok(tonic::Response::new(crate::proto::admin::SetOperationalControlsResponse {
+        Ok(tonic::Response::new(crate::proto::admin::SetControlsResponse {
             mint_disabled: snapshot.mint_disabled,
             melt_disabled: snapshot.melt_disabled,
             motd: snapshot.motd.map(|motd| motd.as_str().to_owned()),

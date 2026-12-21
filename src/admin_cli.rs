@@ -2422,8 +2422,8 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
             };
             decode_resolve_pending_melt(&mut parts, &req);
         },
-        features::admin_permissions::Rpc::SetOperationalControls => {
-            let Ok(req) = crate::proto::admin::SetOperationalControlsRequest::decode(body) else {
+        features::admin_permissions::Rpc::SetControls => {
+            let Ok(req) = crate::proto::admin::SetControlsRequest::decode(body) else {
                 return fallback();
             };
             if let Some(mint_disabled) = req.mint_disabled {
@@ -2433,20 +2433,13 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
                 parts.push(format!("melt_disabled={melt_disabled}"));
             }
             match req.motd_update {
-                Some(crate::proto::admin::set_operational_controls_request::MotdUpdate::Clear(
-                    (),
-                )) => {
+                Some(crate::proto::admin::set_controls_request::MotdUpdate::Clear(())) => {
                     parts.push("motd=clear".to_owned());
                 },
-                Some(crate::proto::admin::set_operational_controls_request::MotdUpdate::Set(
-                    motd,
-                )) => {
+                Some(crate::proto::admin::set_controls_request::MotdUpdate::Set(motd)) => {
                     parts.push(format!("motd={motd:?}"));
                 },
-                Some(crate::proto::admin::set_operational_controls_request::MotdUpdate::Keep(
-                    (),
-                ))
-                | None => {},
+                Some(crate::proto::admin::set_controls_request::MotdUpdate::Keep(())) | None => {},
             }
         },
         features::admin_permissions::Rpc::SignOut
@@ -2460,7 +2453,7 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
         | features::admin_permissions::Rpc::BeginPasskeyStepUp
         | features::admin_permissions::Rpc::ListKeysets
         | features::admin_permissions::Rpc::GetSolvency
-        | features::admin_permissions::Rpc::GetOperationalControls => return fallback(),
+        | features::admin_permissions::Rpc::GetControls => return fallback(),
     }
     let summary = parts.join(" ");
     if summary.is_empty() || summary.len() > LOG_SUMMARY_BYTES_MAX { fallback() } else { summary }
@@ -2990,10 +2983,9 @@ async fn run_with_io(
         },
         Action::ControlsGet { json } => {
             let token = read_session_token(session_file)?;
-            let request =
-                authorized(crate::proto::admin::GetOperationalControlsRequest {}, &token)?;
+            let request = authorized(crate::proto::admin::GetControlsRequest {}, &token)?;
             let response = client
-                .get_operational_controls(request)
+                .get_controls(request)
                 .await
                 .map_err(|status| format_status(&status))?
                 .into_inner();
@@ -3003,19 +2995,19 @@ async fn run_with_io(
             let token = read_session_token(session_file)?;
             let motd_update = match motd {
                 features::operational_controls::MotdUpdate::Keep => {
-                    crate::proto::admin::set_operational_controls_request::MotdUpdate::Keep(())
+                    crate::proto::admin::set_controls_request::MotdUpdate::Keep(())
                 },
                 features::operational_controls::MotdUpdate::Clear => {
-                    crate::proto::admin::set_operational_controls_request::MotdUpdate::Clear(())
+                    crate::proto::admin::set_controls_request::MotdUpdate::Clear(())
                 },
                 features::operational_controls::MotdUpdate::Set(motd) => {
-                    crate::proto::admin::set_operational_controls_request::MotdUpdate::Set(
+                    crate::proto::admin::set_controls_request::MotdUpdate::Set(
                         motd.as_str().to_owned(),
                     )
                 },
             };
             let request = authorized(
-                crate::proto::admin::SetOperationalControlsRequest {
+                crate::proto::admin::SetControlsRequest {
                     mint_disabled,
                     melt_disabled,
                     motd_update: Some(motd_update),
@@ -3023,11 +3015,11 @@ async fn run_with_io(
                 &token,
             )?;
             let response = client
-                .set_operational_controls(request)
+                .set_controls(request)
                 .await
                 .map_err(|status| format_status(&status))?
                 .into_inner();
-            write_set_operational_controls(io.out, &response, json)?;
+            write_set_controls(io.out, &response, json)?;
         },
     }
     Ok(std::process::ExitCode::SUCCESS)
@@ -3035,7 +3027,7 @@ async fn run_with_io(
 
 fn write_operational_controls(
     out: &mut dyn std::io::Write,
-    response: &crate::proto::admin::GetOperationalControlsResponse,
+    response: &crate::proto::admin::GetControlsResponse,
     json: bool,
 ) -> Result<(), String> {
     if json {
@@ -3082,9 +3074,9 @@ fn write_operational_controls(
         .map_err(|error| format!("stdout: {error}"))
 }
 
-fn write_set_operational_controls(
+fn write_set_controls(
     out: &mut dyn std::io::Write,
-    response: &crate::proto::admin::SetOperationalControlsResponse,
+    response: &crate::proto::admin::SetControlsResponse,
     json: bool,
 ) -> Result<(), String> {
     if json {
@@ -8757,7 +8749,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         }
 
         let mut plain = Vec::new();
-        let get_response = crate::proto::admin::GetOperationalControlsResponse {
+        let get_response = crate::proto::admin::GetControlsResponse {
             mint_disabled: true,
             melt_disabled: false,
             motd: Some("Paused".to_owned()),
@@ -8781,17 +8773,15 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         assert_eq!(parsed["motd"], "Paused");
         assert_eq!(parsed["last_change"]["by_public_id"], "01900000-0000-7000-8000-000000000000");
 
-        let clear_motd =
-            crate::proto::admin::set_operational_controls_request::MotdUpdate::Clear(());
-        let body =
-            prost::Message::encode_to_vec(&crate::proto::admin::SetOperationalControlsRequest {
-                mint_disabled: Some(true),
-                melt_disabled: None,
-                motd_update: Some(clear_motd),
-            });
+        let clear_motd = crate::proto::admin::set_controls_request::MotdUpdate::Clear(());
+        let body = prost::Message::encode_to_vec(&crate::proto::admin::SetControlsRequest {
+            mint_disabled: Some(true),
+            melt_disabled: None,
+            motd_update: Some(clear_motd),
+        });
         assert_eq!(
             crate::admin_cli::decode_request_body(
-                "/serialmint.admin.v1.AdminService/SetOperationalControls",
+                "/serialmint.admin.v1.AdminService/SetControls",
                 &body,
             ),
             "mint_disabled=true motd=clear",

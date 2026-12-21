@@ -77,12 +77,12 @@ impl Rpc {
             Self::GetSolvency => {
                 Some(database::queries::admin_user_permissions::PermissionMethod::GetSolvency)
             },
-            Self::GetOperationalControls => Some(
-                database::queries::admin_user_permissions::PermissionMethod::GetOperationalControls,
-            ),
-            Self::SetOperationalControls => Some(
-                database::queries::admin_user_permissions::PermissionMethod::SetOperationalControls,
-            ),
+            Self::GetControls => {
+                Some(database::queries::admin_user_permissions::PermissionMethod::GetControls)
+            },
+            Self::SetControls => {
+                Some(database::queries::admin_user_permissions::PermissionMethod::SetControls)
+            },
         }
     }
 
@@ -124,8 +124,8 @@ impl Rpc {
             | Self::ListAdmins
             | Self::ResolvePendingMelt
             | Self::GetSolvency
-            | Self::GetOperationalControls
-            | Self::SetOperationalControls => Session::Required,
+            | Self::GetControls
+            | Self::SetControls => Session::Required,
         }
     }
 
@@ -156,7 +156,7 @@ impl Rpc {
             | Self::ListKeysets
             | Self::ListAdmins
             | Self::GetSolvency
-            | Self::GetOperationalControls
+            | Self::GetControls
             | Self::ListAdminLogs => false,
             Self::SignIn
             | Self::SignOut
@@ -177,7 +177,7 @@ impl Rpc {
             | Self::ReconcileStuckMelt
             | Self::ResolvePendingMelt
             | Self::ReviveMessage
-            | Self::SetOperationalControls => true,
+            | Self::SetControls => true,
         }
     }
 
@@ -262,11 +262,11 @@ impl Permission {
     pub const GET_SOLVENCY: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::GetSolvency);
 
-    pub const GET_OPERATIONAL_CONTROLS: Self =
-        Self(database::queries::admin_user_permissions::PermissionMethod::GetOperationalControls);
+    pub const GET_CONTROLS: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::GetControls);
 
-    pub const SET_OPERATIONAL_CONTROLS: Self =
-        Self(database::queries::admin_user_permissions::PermissionMethod::SetOperationalControls);
+    pub const SET_CONTROLS: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::SetControls);
 
     #[must_use]
     pub const fn from_rpc(rpc: Rpc) -> Option<Self> {
@@ -986,8 +986,8 @@ pub(crate) mod tests {
             "ListAdmins",
             "ResolvePendingMelt",
             "GetSolvency",
-            "GetOperationalControls",
-            "SetOperationalControls",
+            "GetControls",
+            "SetControls",
         ];
 
         let names: Vec<&str> =
@@ -1039,14 +1039,8 @@ pub(crate) mod tests {
             permission("ResolvePendingMelt")
         );
         assert_eq!(crate::admin_permissions::Permission::GET_SOLVENCY, permission("GetSolvency"));
-        assert_eq!(
-            crate::admin_permissions::Permission::GET_OPERATIONAL_CONTROLS,
-            permission("GetOperationalControls")
-        );
-        assert_eq!(
-            crate::admin_permissions::Permission::SET_OPERATIONAL_CONTROLS,
-            permission("SetOperationalControls")
-        );
+        assert_eq!(crate::admin_permissions::Permission::GET_CONTROLS, permission("GetControls"));
+        assert_eq!(crate::admin_permissions::Permission::SET_CONTROLS, permission("SetControls"));
     }
 
     #[test]
@@ -1066,8 +1060,8 @@ pub(crate) mod tests {
             "ListAdminLogs",
             "ResolvePendingMelt",
             "GetSolvency",
-            "GetOperationalControls",
-            "SetOperationalControls",
+            "GetControls",
+            "SetControls",
         ] {
             let found = crate::admin_permissions::Permission::from_path(&path(name));
             assert_eq!(found, Ok(permission(name)), "{name}");

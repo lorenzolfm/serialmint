@@ -5414,7 +5414,7 @@ mod tests {
             })
             .await;
         assert!(matches!(sent_with_change, crate::melt::MeltOutcome::Sent { .. }));
-        assert_eq!(melt_with_change_statements, 13);
+        assert_eq!(melt_with_change_statements, 15);
 
         let (warm_settled, warm_settle_statements) =
             measure_statements(&test_database, |measure_pool| {
@@ -5479,7 +5479,7 @@ mod tests {
             })
             .await;
         assert!(matches!(sent_no_change, crate::melt::MeltOutcome::Sent { .. }));
-        assert_eq!(melt_no_change_statements, 10);
+        assert_eq!(melt_no_change_statements, 12);
 
         let preimage_cold = database::queries::melt_quotes::PaymentPreimage::new([0x93; 32]);
         let invoice_cold = signed_invoice(Some(8_000), preimage_cold, future_seconds, 3600);
@@ -5519,7 +5519,7 @@ mod tests {
             })
             .await;
         assert!(matches!(sent_cold, crate::melt::MeltOutcome::Sent { .. }));
-        assert_eq!(cold_melt_statements, 14);
+        assert_eq!(cold_melt_statements, 16);
         let (cached_after_melt, missing_after_melt) =
             cold_melt_keys.cached_metadata(&[keyset.keyset_id()]);
         assert_eq!(missing_after_melt, Vec::new());

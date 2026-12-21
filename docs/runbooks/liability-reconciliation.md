@@ -16,8 +16,8 @@ Treat every real shortfall or ledger anomaly as an incident until reconciled.
   throughout. Complete any required password change first.
 - Check permissions under `/serialmint.admin.v1.AdminService/`. Reconciliation needs `GetSolvency`
   and `ListCrons`. Checking in-flight melts needs `ListPendingMelts` and `ListDeadMessages`.
-  Pausing or resuming mint/melt traffic needs `GetOperationalControls` and
-  `SetOperationalControls`. Audit verification needs `ListAdminLogs`.
+  Pausing or resuming mint/melt traffic needs `GetControls` and
+  `SetControls`. Audit verification needs `ListAdminLogs`.
 - Ensure the LND macaroon grants `offchain:read` and either `onchain:read` or
   `uri:/lnrpc.Lightning/WalletBalance`. Without wallet access, on-chain reserves are unavailable
   and solvency status is reported as `unknown`.
@@ -178,7 +178,7 @@ encrypted admin audit log:
 
 ```sh
 serialmint admin logs list --method GetSolvency --method ListCrons \
-  --method SetOperationalControls --page-size 50
+  --method SetControls --page-size 50
 ```
 
 Match the session and timestamps of your commands and verify `code=OK`. Use `--before <next_before>`

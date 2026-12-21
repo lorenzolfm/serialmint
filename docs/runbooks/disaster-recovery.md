@@ -81,7 +81,7 @@ Three PostgreSQL tables track the incoming settlement stream. Each holds at most
 ### Planned Snapshot
 
 1. Pause new mints and melts across all pods using the admin circuit breakers (requires
-   `SetOperationalControls`), then verify with `serialmint admin controls get`:
+   `SetControls`), then verify with `serialmint admin controls get`:
 
    ```sh
    serialmint admin controls set --mint-disabled true --melt-disabled true \
