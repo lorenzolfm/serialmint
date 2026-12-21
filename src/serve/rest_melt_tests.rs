@@ -311,6 +311,18 @@ async fn melt_end_to_end_returns_nut08_change_with_dleq_that_swaps_cleanly() {
         "id": "not-hex",
         "B_": "not-hex",
     });
+    let (status, empty_inputs) = post_json(
+        &served,
+        "/v1/melt/bolt11",
+        &serde_json::json!({
+            "quote": quote_id,
+            "inputs": [],
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(empty_inputs["code"], 11005);
+
     let (status, too_many_inputs) = post_json(
         &served,
         "/v1/melt/bolt11",
