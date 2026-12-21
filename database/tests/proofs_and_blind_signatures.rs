@@ -873,6 +873,7 @@ async fn balance_deltas_stay_exact_under_concurrent_serializable_writes() {
             }
 
             let quote_id = quote.id();
+            let proofs = database::queries::NonEmptyBatch::try_from_vec(proofs).unwrap();
             let proof_count = proofs.len();
             barrier.wait().await;
             pool.write(async move |connection| {
@@ -1205,13 +1206,16 @@ async fn keyset_balance_deltas_guards_reject_illegal_mutations() {
     let pending_secret =
         database::queries::proofs::ProofSecret::try_from("guard-pending-proof".to_owned()).unwrap();
     let pending_hashed = database::queries::proofs::HashedProofSecret::new(pending_secret).unwrap();
-    let pending_proofs = [database::queries::proofs::NewSpentProof {
-        secret: pending_hashed,
-        keyset_row_id: keyset.id(),
-        amount: denomination,
-        signature: spent_sig,
-        witness: None,
-    }];
+    let pending_batch = database::queries::NonEmptyBatch::try_from_vec(vec![
+        database::queries::proofs::NewSpentProof {
+            secret: pending_hashed,
+            keyset_row_id: keyset.id(),
+            amount: denomination,
+            signature: spent_sig,
+            witness: None,
+        },
+    ])
+    .unwrap();
 
     pool.write(async |connection| {
         database::queries::blind_signatures::insert_batch(
@@ -1222,8 +1226,7 @@ async fn keyset_balance_deltas_guards_reject_illegal_mutations() {
         )
         .await?;
         database::queries::proofs::insert_spent(connection, &spent_batch, None).await?;
-        database::queries::proofs::insert_pending(connection, melt_quote.id(), &pending_proofs)
-            .await
+        database::queries::proofs::insert_pending(connection, melt_quote.id(), &pending_batch).await
     })
     .await
     .unwrap();
@@ -1449,18 +1452,21 @@ async fn find_states_by_hashed_secrets_covers_all_states_and_matches_full_lookup
         .await
         .unwrap();
 
-    let pending_proofs = [database::queries::proofs::NewSpentProof {
-        secret: pending_secret,
-        keyset_row_id: keyset.id(),
-        amount,
-        signature: make_sig(b"state-pending"),
-        witness: None,
-    }];
+    let pending_batch = database::queries::NonEmptyBatch::try_from_vec(vec![
+        database::queries::proofs::NewSpentProof {
+            secret: pending_secret,
+            keyset_row_id: keyset.id(),
+            amount,
+            signature: make_sig(b"state-pending"),
+            witness: None,
+        },
+    ])
+    .unwrap();
 
     database
         .write(async |connection| {
             database::queries::proofs::insert_spent(connection, &spent_batch, None).await?;
-            database::queries::proofs::insert_pending(connection, melt_quote.id(), &pending_proofs)
+            database::queries::proofs::insert_pending(connection, melt_quote.id(), &pending_batch)
                 .await
         })
         .await
