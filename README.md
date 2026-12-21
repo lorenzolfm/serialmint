@@ -558,8 +558,10 @@ histogram also has `_bucket`, `_sum` and `_count` series.
 | `serialmint_outstanding_satoshis_sat` | `keyset_id`, `keyset_unit` | Ecash owed, by keyset. |
 | `serialmint_total_liabilities_satoshis_sat` | | All that the mint owes. |
 | `serialmint_channel_balance_satoshis_sat` | | Local Lightning channel balance. |
+| `serialmint_channel_limbo_satoshis_sat` | | Timelocked closing channel balance. |
 | `serialmint_total_reserves_satoshis_sat` | | Channel and confirmed on-chain reserves. |
-| `serialmint_solvency_deficit_satoshis_sat` | | Shortfall of reserves below total liabilities. |
+| `serialmint_solvency_deficit_satoshis_sat` | | Shortfall of liquid reserves below liabilities. |
+| `serialmint_solvency_uncovered_deficit_satoshis_sat` | | Shortfall of liquid and limbo reserves. |
 | `serialmint_solvency_ledger_anomalies` | | Keysets where spent proofs exceed issued. |
 | `serialmint_solvency_solvent` | | 1 when solvent, 0 when insolvent. |
 | `serialmint_solvency_reserve_check_errors_total` | `reason` | Failed LND reserve checks. |
@@ -577,11 +579,14 @@ histogram also has `_bucket`, `_sum` and `_count` series.
   it needs only PostgreSQL. So does `serialmint_channel_balance_satoshis_sat` on
   `wallet_unavailable`. The other solvency gauges keep exporting their last values, so
   `serialmint_solvency_solvent` can read `1` throughout an LND outage.
-- Solvency alerting: alert on `serialmint_solvency_deficit_satoshis_sat > 0` or
+- Solvency alerting: alert on `serialmint_solvency_uncovered_deficit_satoshis_sat > 0` or
   `serialmint_solvency_solvent == 0` for 2+ cron intervals (10+ minutes) to filter transient
-  in-flight melt discrepancies, page immediately on `serialmint_solvency_ledger_anomalies > 0`
-  even when deficit is `0`, and alert on sustained increases in
-  `serialmint_solvency_reserve_check_errors_total` (`reason` is `unavailable` or
+  in-flight melt discrepancies. Force-closed channels covered by
+  `serialmint_channel_limbo_satoshis_sat` keep `serialmint_solvency_uncovered_deficit_satoshis_sat`
+  at `0` and `serialmint_solvency_solvent` at `1`, while `serialmint_solvency_deficit_satoshis_sat`
+  continues to track the liquid gap for liquidity planning. Page immediately on
+  `serialmint_solvency_ledger_anomalies > 0` even when deficit is `0`, and alert on sustained
+  increases in `serialmint_solvency_reserve_check_errors_total` (`reason` is `unavailable` or
   `wallet_unavailable`). For triage, see the
   [liability reconciliation runbook](docs/runbooks/liability-reconciliation.md).
 - `serialmint_quotes` is counted once a minute, for `mint` quotes `unpaid` or `paid` (and not yet

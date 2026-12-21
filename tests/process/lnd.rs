@@ -186,6 +186,14 @@ impl lnrpc::lightning_server::Lightning for Service {
         }))
     }
 
+    async fn pending_channels(
+        &self,
+        request: tonic::Request<lnrpc::PendingChannelsRequest>,
+    ) -> Result<tonic::Response<lnrpc::PendingChannelsResponse>, tonic::Status> {
+        self.check_auth(&request, "offchain", "read")?;
+        Ok(tonic::Response::new(lnrpc::PendingChannelsResponse { total_limbo_balance: 0 }))
+    }
+
     async fn check_macaroon_permissions(
         &self,
         request: tonic::Request<lnrpc::CheckMacPermRequest>,

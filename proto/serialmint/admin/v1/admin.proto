@@ -535,6 +535,11 @@ message KeysetLedgerAnomaly {
   uint64 excess_spent_satoshis = 5;
 }
 
+message SolvencyLimboCoverage {
+  uint64 channel_limbo_satoshis = 1;
+  uint64 uncovered_deficit_satoshis = 2;
+}
+
 message SolvencyEvaluation {
   optional uint64 channel_pending_open_satoshis = 1;
   optional uint64 channel_unsettled_satoshis = 2;
@@ -543,6 +548,7 @@ message SolvencyEvaluation {
   uint64 total_reserves_satoshis = 5;
   bool solvent = 6;
   uint64 deficit_satoshis = 7;
+  SolvencyLimboCoverage limbo = 8;
 }
 
 message GetSolvencyResponse {
