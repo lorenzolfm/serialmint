@@ -362,15 +362,24 @@ pub async fn find_by_hashed_secrets(
     Ok(rows.into_iter().map(Row::into_stored).collect())
 }
 
-pub async fn insert_spent(
+enum InsertProofState {
+    Spent { request_digest: Option<crate::queries::RequestDigest> },
+    Pending { melt_quote_id: crate::types::MeltQuoteId },
+}
+
+async fn insert_proofs(
     connection: &mut crate::WriteConnection<'_>,
     proofs: &crate::queries::NonEmptyBatch<NewSpentProof, BATCH_MAX_USIZE>,
-    request_digest: Option<crate::queries::RequestDigest>,
+    state: InsertProofState,
 ) -> Result<(), crate::Error> {
     let expected = proofs.len();
     assert!(expected >= 1);
     assert!(expected <= BATCH_MAX_USIZE);
     let now = connection.now();
+    let (spent_at, melt_quote_id, request_digest) = match state {
+        InsertProofState::Spent { request_digest } => (Some(now), None, request_digest),
+        InsertProofState::Pending { melt_quote_id } => (None, Some(melt_quote_id), None),
+    };
     let rows: Vec<_> = proofs
         .iter()
         .map(|proof| {
@@ -386,7 +395,8 @@ pub async fn insert_spent(
                     .eq(crate::queries::cashu_types::StoredPoint(proof.signature)),
                 crate::schema::proofs::witness.eq(proof.witness.as_ref()),
                 crate::schema::proofs::seen_at.eq(now),
-                crate::schema::proofs::spent_at.eq(Some(now)),
+                crate::schema::proofs::spent_at.eq(spent_at),
+                crate::schema::proofs::melt_quote_id.eq(melt_quote_id),
                 crate::schema::proofs::request_digest.eq(request_digest),
             )
         })
@@ -398,43 +408,20 @@ pub async fn insert_spent(
         .await
 }
 
+pub async fn insert_spent(
+    connection: &mut crate::WriteConnection<'_>,
+    proofs: &crate::queries::NonEmptyBatch<NewSpentProof, BATCH_MAX_USIZE>,
+    request_digest: Option<crate::queries::RequestDigest>,
+) -> Result<(), crate::Error> {
+    insert_proofs(connection, proofs, InsertProofState::Spent { request_digest }).await
+}
+
 pub async fn insert_pending(
     connection: &mut crate::WriteConnection<'_>,
     melt_quote_id: crate::types::MeltQuoteId,
-    proofs: &[NewSpentProof],
+    proofs: &crate::queries::NonEmptyBatch<NewSpentProof, BATCH_MAX_USIZE>,
 ) -> Result<(), crate::Error> {
-    assert!(!proofs.is_empty(), "insert_pending requires at least one proof");
-    assert!(
-        proofs.len() <= usize::from(BATCH_MAX.get()),
-        "proofs length {} exceeded BATCH_MAX",
-        proofs.len()
-    );
-    let expected = proofs.len();
-    let now = connection.now();
-    let rows: Vec<_> = proofs
-        .iter()
-        .map(|proof| {
-            let hashed_secret = proof.secret.hashed_secret();
-            assert_eq!(hashed_secret.to_compressed_bytes()[0], 0x02);
-            (
-                crate::schema::proofs::hashed_secret
-                    .eq(crate::queries::cashu_types::StoredPoint(hashed_secret)),
-                crate::schema::proofs::keyset_id.eq(proof.keyset_row_id),
-                crate::schema::proofs::amount.eq(proof.amount),
-                crate::schema::proofs::secret.eq(proof.secret.secret()),
-                crate::schema::proofs::signature
-                    .eq(crate::queries::cashu_types::StoredPoint(proof.signature)),
-                crate::schema::proofs::witness.eq(proof.witness.as_ref()),
-                crate::schema::proofs::seen_at.eq(now),
-                crate::schema::proofs::spent_at.eq(None::<crate::TransactionAt>),
-                crate::schema::proofs::melt_quote_id.eq(Some(melt_quote_id)),
-            )
-        })
-        .collect();
-    diesel::insert_into(crate::schema::proofs::table)
-        .values(rows)
-        .execute_exact(connection, expected)
-        .await
+    insert_proofs(connection, proofs, InsertProofState::Pending { melt_quote_id }).await
 }
 
 pub async fn find_by_melt_quote(
