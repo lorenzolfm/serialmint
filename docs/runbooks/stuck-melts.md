@@ -27,9 +27,10 @@ backlog warrants the inspection below.
 - Sign in with `serialmint admin sign-in <email>`. Use the same endpoint and session file
   throughout. Complete any required password change first.
 - Check permissions under `/serialmint.admin.v1.AdminService/`. Triage needs
-  `ListPendingMelts` and `ListDeadMessages`. Retrying needs `ReviveMessage`. Manual recovery
-  needs fresh authentication and either `ReconcileStuckMelt` for recovery by ID or
-  `ResolvePendingMelt` for recovery by digest. Audit verification needs `ListAdminLogs`.
+  `ListPendingMelts` and `ListDeadMessages`. Retrying needs `ReviveMessage`. Dismissing a
+  non-melt or historical dead message needs `DismissMessage`. Manual recovery needs fresh
+  authentication and either `ReconcileStuckMelt` for recovery by ID or `ResolvePendingMelt`
+  for recovery by digest. Audit verification needs `ListAdminLogs`.
 - Coordinate with other operators so nobody revives a message during recovery. Use the mint's
   own LND node and network. The recovery RPC relies on your verification of the payment.
 
@@ -157,6 +158,16 @@ serialmint admin melts resolve <quote_digest> \
 Enter any preimage only at the hidden prompt. If a check fails, repeat triage.
 
 ## 5. Verify the result
+
+Automatic and manual melt reconciliation delete any dead or expired `melt-pay-requested`
+outbox row in the same transaction as the quote update. For a historical or non-melt dead
+message that no longer needs retry, dismiss it through the audited admin command and type
+`yes` at the confirmation prompt (the server rejects dismissing a message still referenced
+by a pending melt):
+
+```sh
+serialmint admin messages dismiss <id> --reason "<ticket or incident summary>"
+```
 
 ```sh
 serialmint admin melts list-pending

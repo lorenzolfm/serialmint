@@ -2,6 +2,13 @@ pub const PURGE_BATCH_ROWS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new
 
 pub const EXPIRE_QUOTES_BATCHES_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(25).unwrap();
 
+pub const PRUNE_EXPIRED_OUTBOX_BATCHES_MAX: std::num::NonZeroU16 =
+    std::num::NonZeroU16::new(25).unwrap();
+
+pub const EXPIRED_OUTBOX_RETENTION: time::Duration = time::Duration::hours(24);
+
+const _: () = assert!(EXPIRED_OUTBOX_RETENTION.is_positive());
+
 pub const EXPIRE_ENROLMENTS: crate::cron::Cron = crate::cron::Cron::new(
     "expire-totp-enrolments",
     std::time::Duration::from_mins(1),
@@ -449,6 +456,54 @@ pub async fn expire_quotes_once(
     })
 }
 
+pub const PRUNE_EXPIRED_OUTBOX: crate::cron::Cron = crate::cron::Cron::new(
+    "prune-expired-outbox",
+    std::time::Duration::from_hours(1),
+    std::time::Duration::from_secs(60),
+    true,
+    database::Budget::of(PRUNE_EXPIRED_OUTBOX_BATCHES_MAX.get()),
+    |context, stop| {
+        Box::pin(async move {
+            let deleted = prune_expired_outbox_once(&context, &stop).await?;
+            match deleted.rows {
+                0 => {
+                    tracing::debug!("checked expired outbox messages");
+                },
+                rows => {
+                    tracing::info!(rows, "pruned expired outbox messages");
+                },
+            }
+            Ok(deleted.end)
+        })
+    },
+);
+
+pub async fn prune_expired_outbox_once(
+    context: &crate::cron::Context,
+    stop: &stop::Stop,
+) -> Result<crate::cron::Deleted, crate::cron::Error> {
+    let batch = || {
+        context.database.write(async |connection| {
+            let now = connection.now().get();
+            let cutoff = now - EXPIRED_OUTBOX_RETENTION;
+            assert!(cutoff < now, "expired outbox cutoff {cutoff} is not before {now}");
+            database::queries::outbox::delete_expired_before(
+                connection,
+                cutoff,
+                PURGE_BATCH_ROWS_MAX,
+            )
+            .await
+        })
+    };
+    Ok(crate::cron::delete_in_batches(
+        stop,
+        PURGE_BATCH_ROWS_MAX,
+        PRUNE_EXPIRED_OUTBOX_BATCHES_MAX,
+        batch,
+    )
+    .await?)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
 pub struct SolvencyChecked {
@@ -703,6 +758,7 @@ pub static CRONS: &[crate::cron::Cron] = &[
     SETTLE_MINT_INVOICES,
     SETTLE_PENDING_MELTS,
     EXPIRE_QUOTES,
+    PRUNE_EXPIRED_OUTBOX,
     CHECK_SOLVENCY,
 ];
 
@@ -736,6 +792,16 @@ mod tests {
         );
         assert_eq!(crate::crons::EXPIRE_QUOTES.timeout().get(), std::time::Duration::from_mins(1));
         assert_eq!(crate::crons::EXPIRE_QUOTES.transactions(), database::Budget::of(50));
+        assert_eq!(crate::crons::PRUNE_EXPIRED_OUTBOX.key().get(), "prune-expired-outbox");
+        assert_eq!(
+            crate::crons::PRUNE_EXPIRED_OUTBOX.interval().get(),
+            std::time::Duration::from_hours(1)
+        );
+        assert_eq!(
+            crate::crons::PRUNE_EXPIRED_OUTBOX.timeout().get(),
+            std::time::Duration::from_secs(60)
+        );
+        assert_eq!(crate::crons::PRUNE_EXPIRED_OUTBOX.transactions(), database::Budget::of(25));
         assert_eq!(crate::crons::CHECK_SOLVENCY.key().get(), "check-solvency");
         assert_eq!(
             crate::crons::CHECK_SOLVENCY.interval().get(),
@@ -747,7 +813,7 @@ mod tests {
         );
         assert_eq!(crate::crons::CHECK_SOLVENCY.transactions(), database::Budget::of(1));
         let schedule = crate::cron::Schedule::new(crate::crons::CRONS).unwrap();
-        assert_eq!(schedule.crons().len(), 7);
+        assert_eq!(schedule.crons().len(), 8);
         assert!(schedule.crons().iter().all(|cron| cron.default_enabled()));
     }
 
@@ -3070,5 +3136,159 @@ mod tests {
         assert_eq!(overflow_errors.len(), 1);
         assert_eq!(overflow_errors[0].0, 1);
         assert_eq!(overflow_errors[0].1.get("reason").map(String::as_str), Some("unavailable"));
+    }
+
+    #[tokio::test]
+    async fn prune_expired_outbox_deletes_old_expired_rows_and_keeps_recent_dead_and_live() {
+        let test_database = database::testing::test_database().await;
+        let wait = database::WaitTimeout::new(std::time::Duration::from_secs(5)).unwrap();
+        let options =
+            database_runtime::PoolOptions::new("test", std::num::NonZeroU16::new(2).unwrap(), wait);
+        let (database, _close) = database_runtime::Database::build_with_budgeting(
+            test_database.database_url(),
+            options,
+            database::Budgeting::WhenScoped,
+        );
+        let pool = database.pool();
+        let lightning: std::sync::Arc<dyn crate::lightning::Lightning> =
+            std::sync::Arc::new(crate::lightning::FakeLightning::new());
+        let context = crate::cron::Context {
+            database: database.clone(),
+            lightning,
+            mint_keys: std::sync::Arc::new(
+                features::keysets::MintKeys::new(cashu::testing::seed()).unwrap(),
+            ),
+        };
+        let (stop, _guard) = stop::new();
+
+        let address = database::queries::outbox::Address::new("mint-invoice-requested");
+        let payload =
+            database::queries::outbox::Payload::new(serde_json::json!({"ok": true})).unwrap();
+        let ttl = database::queries::outbox::TimeToLive::new(std::time::Duration::from_secs(5));
+        let (old_expired_1, old_expired_2, recent_expired, dead_id, live_id) = pool
+            .write(async move |connection| {
+                let old_1 = database::queries::outbox::send(
+                    connection,
+                    address,
+                    &payload,
+                    database::queries::outbox::Kind::Expiring(ttl),
+                    database::queries::outbox::Policy::DEFAULT,
+                    database::queries::outbox::Concurrency::Concurrent,
+                )
+                .await?;
+                let old_2 = database::queries::outbox::send(
+                    connection,
+                    address,
+                    &payload,
+                    database::queries::outbox::Kind::Expiring(ttl),
+                    database::queries::outbox::Policy::DEFAULT,
+                    database::queries::outbox::Concurrency::Concurrent,
+                )
+                .await?;
+                let recent = database::queries::outbox::send(
+                    connection,
+                    address,
+                    &payload,
+                    database::queries::outbox::Kind::Expiring(ttl),
+                    database::queries::outbox::Policy::DEFAULT,
+                    database::queries::outbox::Concurrency::Concurrent,
+                )
+                .await?;
+                let dead = database::queries::outbox::send(
+                    connection,
+                    address,
+                    &payload,
+                    database::queries::outbox::Kind::Lasting,
+                    database::queries::outbox::Policy::DEFAULT,
+                    database::queries::outbox::Concurrency::Concurrent,
+                )
+                .await?;
+                let live = database::queries::outbox::send(
+                    connection,
+                    address,
+                    &payload,
+                    database::queries::outbox::Kind::Lasting,
+                    database::queries::outbox::Policy::DEFAULT,
+                    database::queries::outbox::Concurrency::Concurrent,
+                )
+                .await?;
+                Ok((old_1, old_2, recent, dead, live))
+            })
+            .await
+            .unwrap();
+
+        let (pg, connection) =
+            tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+        let pg_task = tokio::spawn(connection);
+        pg.execute(
+            "UPDATE outbox \
+             SET created_at = now() - interval '30 hours', \
+                 available_at = now() - interval '30 hours', \
+                 expires_at = now() - interval '29 hours', \
+                 expired_at = now() - interval '25 hours' \
+             WHERE id = ANY($1)",
+            &[&vec![*old_expired_1, *old_expired_2]],
+        )
+        .await
+        .unwrap();
+        pg.execute(
+            "UPDATE outbox \
+             SET created_at = now() - interval '2 hours', \
+                 available_at = now() - interval '2 hours', \
+                 expires_at = now() - interval '1 hour', \
+                 expired_at = now() - interval '1 hour' \
+             WHERE id = $1",
+            &[&*recent_expired],
+        )
+        .await
+        .unwrap();
+        pg.execute(
+            "UPDATE outbox \
+             SET dead_at = now(), attempts = tries_max, last_error = 'boom' \
+             WHERE id = $1",
+            &[&*dead_id],
+        )
+        .await
+        .unwrap();
+
+        let deleted = database::within(
+            crate::crons::PRUNE_EXPIRED_OUTBOX.transactions(),
+            crate::crons::prune_expired_outbox_once(&context, &stop),
+        )
+        .await
+        .unwrap();
+        assert_eq!(deleted.rows, 2);
+        assert_eq!(deleted.end, crate::cron::JobEnd::Finished);
+
+        let states = pool
+            .read(async move |connection| {
+                database::queries::outbox::message_states(
+                    connection,
+                    &[old_expired_1, old_expired_2, recent_expired, dead_id, live_id],
+                )
+                .await
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            states.get(&old_expired_1),
+            Some(&database::queries::outbox::MessageState::Finished)
+        );
+        assert_eq!(
+            states.get(&old_expired_2),
+            Some(&database::queries::outbox::MessageState::Finished)
+        );
+        assert_eq!(
+            states.get(&recent_expired),
+            Some(&database::queries::outbox::MessageState::Expired)
+        );
+        assert_eq!(
+            states.get(&dead_id),
+            Some(&database::queries::outbox::MessageState::Dead { revivals: 0 })
+        );
+        assert_eq!(states.get(&live_id), Some(&database::queries::outbox::MessageState::Live));
+
+        drop(pg);
+        pg_task.await.unwrap().unwrap();
     }
 }

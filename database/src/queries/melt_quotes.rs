@@ -638,6 +638,20 @@ pub async fn delete_unpaid_expired_before(
     diesel::delete(targets).execute_at_most(connection, usize::from(batch.get())).await
 }
 
+pub async fn has_pending_by_pay_message_id(
+    connection: &mut crate::ReadConnection<'_>,
+    pay_message_id: crate::queries::outbox::MessageId,
+) -> Result<bool, crate::Error> {
+    let found: Option<crate::types::MeltQuoteId> = crate::schema::melt_quotes::table
+        .filter(crate::schema::melt_quotes::pay_message_id.eq(pay_message_id.as_positive_bigint()))
+        .filter(crate::schema::melt_quotes::pending_at.is_not_null())
+        .filter(crate::schema::melt_quotes::paid_at.is_null())
+        .select(crate::schema::melt_quotes::id)
+        .load_at_most_one(connection)
+        .await?;
+    Ok(found.is_some())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StoredChangeOutput {
     slot: u16,

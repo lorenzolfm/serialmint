@@ -84,6 +84,11 @@ pub const NO_DEAD_MESSAGE: &str = "id: no dead message of a handled address has 
 
 pub const DEAD_MESSAGE_EXPIRED: &str = "id: the dead message is past its expiry";
 
+pub const MESSAGE_NOT_DEAD: &str = "id: message is not dead";
+
+pub const MESSAGE_HAS_PENDING_MELT: &str =
+    "id: message is still referenced by a pending melt quote";
+
 pub const NO_MELT_QUOTE: &str = "no matching melt quote";
 
 pub const MELT_PAYMENT_HASH_MISMATCH: &str =
@@ -597,7 +602,7 @@ fn parse_reconciliation(
     let expected_payment_hash =
         database::queries::mint_quotes::PaymentHash::from_hex(&expected_payment_hash)
             .map_err(|error| invalid("expected_payment_hash", &error))?;
-    check_melt_reason(&reason)?;
+    check_audit_reason(&reason)?;
     let resolution = parse_resolution!(
         resolution,
         crate::grpc::whole::admin::reconcile_stuck_melt_request::Resolution
@@ -607,7 +612,7 @@ fn parse_reconciliation(
     Ok((features::melt::ReconcileStuckMelt { attempt, resolution }, proof))
 }
 
-fn check_melt_reason(reason: &str) -> Result<(), tonic::Status> {
+fn check_audit_reason(reason: &str) -> Result<(), tonic::Status> {
     if reason.trim().is_empty() {
         return Err(tonic::Status::invalid_argument("reason: must not be empty"));
     }
@@ -656,7 +661,7 @@ fn parse_melt_resolution(
         .map_err(|error| invalid("expected_state_version", &error))?;
     let expected_state_version = database::types::PositiveInteger::try_from(version)
         .map_err(|error| invalid("expected_state_version", &error))?;
-    check_melt_reason(&reason)?;
+    check_audit_reason(&reason)?;
     let resolution = parse_resolution!(
         resolution,
         crate::grpc::whole::admin::resolve_pending_melt_request::Resolution
@@ -2153,6 +2158,42 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
             },
             features::admin_outbox::ReviveMessageOutcome::Refused(refused) => {
                 Err(permission_recheck_status(refused))
+            },
+        }
+    }
+
+    type DismissMessageMode = SignedIn<{ logged_transactions(1) }>;
+
+    async fn dismiss_message(
+        admin: std::sync::Arc<Admin<S>>,
+        token: features::admin_sessions::Token,
+        request: tonic::Request<crate::grpc::whole::admin::DismissMessageRequest>,
+    ) -> Result<tonic::Response<crate::proto::admin::DismissMessageResponse>, tonic::Status> {
+        let AdminState { database, .. } = &admin.0;
+        let crate::grpc::whole::admin::DismissMessageRequest { id, reason } = request.into_inner();
+        let id = database::types::PositiveBigint::try_from(id)
+            .map(database::queries::outbox::MessageId::new)
+            .map_err(|error| invalid("id", &error))?;
+        check_audit_reason(&reason)?;
+        let outcome = features::admin_outbox::dismiss_message(database, &token, id)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+        match outcome {
+            features::admin_outbox::DismissMessageOutcome::Dismissed => {
+                Ok(tonic::Response::new(crate::proto::admin::DismissMessageResponse {}))
+            },
+            features::admin_outbox::DismissMessageOutcome::NotDead => {
+                Err(tonic::Status::failed_precondition(MESSAGE_NOT_DEAD))
+            },
+            features::admin_outbox::DismissMessageOutcome::PendingMelt => {
+                Err(tonic::Status::failed_precondition(MESSAGE_HAS_PENDING_MELT))
+            },
+            features::admin_outbox::DismissMessageOutcome::NoSession => Err(no_session()),
+            features::admin_outbox::DismissMessageOutcome::MustChangePassword => {
+                Err(tonic::Status::permission_denied(MUST_CHANGE))
+            },
+            features::admin_outbox::DismissMessageOutcome::Forbidden => {
+                Err(tonic::Status::permission_denied(FORBIDDEN))
             },
         }
     }

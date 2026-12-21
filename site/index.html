@@ -971,8 +971,9 @@ UNIQUE keysets(unit, active)</code></pre>
                 <strong>Stuck-melt &amp; outbox recovery</strong>
                 <span>
                   Inspect and recover with <code>ListPendingMelts</code>,
-                  <code>ListDeadMessages</code>, <code>ReviveMessage</code>, and step-up gated
-                  <code>ReconcileStuckMelt</code> and <code>ResolvePendingMelt</code>.
+                  <code>ListDeadMessages</code>, <code>ReviveMessage</code>,
+                  <code>DismissMessage</code>, and step-up gated <code>ReconcileStuckMelt</code>
+                  and <code>ResolvePendingMelt</code>.
                 </span>
               </li>
               <li>
@@ -1187,9 +1188,9 @@ nix run .#dev -- up</code></pre>
             <p class="bench-note">
               Initializes a checkout-local PostgreSQL 18 cluster under <code>.postgres/</code>.
               With <code>PODS_MAX=1</code>, startup requires <code>49</code> default connections,
-              or <code>39</code> minimum with <code>DB_POOL_PUBLIC_MAX=1</code>,
+              or <code>40</code> minimum with <code>DB_POOL_PUBLIC_MAX=1</code>,
               <code>DB_POOL_ADMIN_MAX=1</code>, <code>DB_POOL_OUTBOX_MAX=24</code>, and
-              <code>DB_POOL_CRONS_MAX=9</code>.
+              <code>DB_POOL_CRONS_MAX=10</code>.
             </p>
           </li>
 

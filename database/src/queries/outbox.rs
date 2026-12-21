@@ -1172,6 +1172,44 @@ pub async fn finish(
     diesel::delete(ours).execute_at_most_one(connection).await
 }
 
+pub async fn delete_dead(
+    connection: &mut crate::WriteConnection<'_>,
+    id: MessageId,
+) -> Result<bool, crate::Error> {
+    let target = crate::schema::outbox::table.find(id).filter(dead());
+    diesel::delete(target).execute_at_most_one(connection).await
+}
+
+pub async fn delete_inactive(
+    connection: &mut crate::WriteConnection<'_>,
+    id: MessageId,
+) -> Result<bool, crate::Error> {
+    let inactive = crate::schema::outbox::table
+        .find(id)
+        .filter(dead().or(crate::schema::outbox::expired_at.is_not_null()));
+    diesel::delete(inactive).execute_at_most_one(connection).await
+}
+
+pub async fn delete_expired_before(
+    connection: &mut crate::WriteConnection<'_>,
+    before: time::OffsetDateTime,
+    batch: std::num::NonZeroU16,
+) -> Result<usize, crate::Error> {
+    let expired_rows = diesel::alias!(crate::schema::outbox as expired_outbox_rows);
+    let expired_at = expired_rows.field(crate::schema::outbox::expired_at);
+    let oldest = expired_rows
+        .select(expired_rows.field(crate::schema::outbox::id))
+        .filter(expired_at.is_not_null())
+        .filter(expired_at.lt(before))
+        .order((expired_at, expired_rows.field(crate::schema::outbox::id)))
+        .limit(i64::from(batch.get()));
+    let targets = crate::schema::outbox::table
+        .filter(crate::schema::outbox::id.eq_any(oldest))
+        .filter(crate::schema::outbox::expired_at.is_not_null())
+        .filter(crate::schema::outbox::expired_at.lt(before));
+    diesel::delete(targets).execute_at_most(connection, usize::from(batch.get())).await
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PutBack {
     Retry { at: time::OffsetDateTime },
