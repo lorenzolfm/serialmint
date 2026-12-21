@@ -356,144 +356,133 @@ fn check_lnd_tls_certificate(
             "skipped: LND_TLS_CERT is missing or invalid".to_owned(),
         );
     };
-    let validities = match certificate.validities() {
-        Ok(validities) => validities,
+    let assessment = match certificate.assess_validity(now) {
+        Ok(assessment) => assessment,
         Err(error) => return result(crate::readiness::CheckStatus::Fail, error.to_string()),
     };
-    assert_ne!(validities, Vec::new());
-    if validities.len() == 1 {
-        let validity = validities[0];
-        if now.unix_timestamp() < validity.not_before.unix_timestamp() {
-            return result(
-                crate::readiness::CheckStatus::Fail,
-                format!("certificate is not valid until {}", format_utc(validity.not_before)),
-            );
-        }
-        if now.unix_timestamp() > validity.not_after.unix_timestamp() {
-            return result(
-                crate::readiness::CheckStatus::Fail,
-                format!("certificate expired at {}", format_utc(validity.not_after)),
-            );
-        }
-        let remaining = validity.not_after - now;
-        if remaining <= EXPIRY_WARNING_WINDOW {
-            return result(
-                crate::readiness::CheckStatus::Warn,
-                format!(
-                    "certificate expires soon at {} ({} days remaining)",
-                    format_utc(validity.not_after),
-                    remaining.whole_days(),
-                ),
-            );
-        }
-        return result(
-            crate::readiness::CheckStatus::Pass,
-            format!("certificate valid until {}", format_utc(validity.not_after)),
-        );
-    }
-
-    let now_seconds = now.unix_timestamp();
-    let total = validities.len();
-    let mut expired: Vec<time::OffsetDateTime> = Vec::new();
-    let mut not_yet_valid: Vec<time::OffsetDateTime> = Vec::new();
-    let mut valid: Vec<serialmint::lightning::CertificateValidity> = Vec::new();
-    for validity in validities {
-        if now_seconds < validity.not_before.unix_timestamp() {
-            not_yet_valid.push(validity.not_before);
-        } else if now_seconds > validity.not_after.unix_timestamp() {
-            expired.push(validity.not_after);
-        } else {
-            valid.push(validity);
-        }
-    }
-
-    if valid.is_empty() {
-        let mut parts = Vec::new();
-        if let Some(latest_expired) = expired.iter().copied().max() {
-            parts.push(format!(
-                "{} expired (latest at {})",
-                expired.len(),
-                format_utc(latest_expired),
-            ));
-        }
-        if let Some(earliest_start) = not_yet_valid.iter().copied().min() {
-            parts.push(format!(
-                "{} not valid until {}",
-                not_yet_valid.len(),
-                format_utc(earliest_start),
-            ));
-        }
-        return result(
+    match assessment {
+        serialmint::lightning::TlsBundleValidity::SingleNotYetValid { not_before } => result(
+            crate::readiness::CheckStatus::Fail,
+            format!("certificate is not valid until {}", format_utc(not_before)),
+        ),
+        serialmint::lightning::TlsBundleValidity::SingleExpired { expired_at } => result(
+            crate::readiness::CheckStatus::Fail,
+            format!("certificate expired at {}", format_utc(expired_at)),
+        ),
+        serialmint::lightning::TlsBundleValidity::SingleValid(active) => {
+            if active.expires_soon() {
+                result(
+                    crate::readiness::CheckStatus::Warn,
+                    format!(
+                        "certificate expires soon at {} ({} days remaining)",
+                        format_utc(active.not_after),
+                        active.remaining_days(),
+                    ),
+                )
+            } else {
+                result(
+                    crate::readiness::CheckStatus::Pass,
+                    format!("certificate valid until {}", format_utc(active.not_after)),
+                )
+            }
+        },
+        serialmint::lightning::TlsBundleValidity::DualBothExpired { latest_expired } => result(
             crate::readiness::CheckStatus::Fail,
             format!(
-                "no pinned certificate is currently valid ({total} pinned: {})",
-                parts.join("; "),
+                "no pinned certificate is currently valid (2 pinned: 2 expired (latest at {}))",
+                format_utc(latest_expired),
             ),
-        );
-    }
-
-    let soonest_valid = valid
-        .iter()
-        .copied()
-        .min_by_key(|validity| validity.not_after)
-        .unwrap_or_else(|| unreachable!("valid is non-empty"));
-    let latest_valid = valid
-        .iter()
-        .copied()
-        .max_by_key(|validity| validity.not_after)
-        .unwrap_or_else(|| unreachable!("valid is non-empty"));
-    let remaining = soonest_valid.not_after - now;
-    let expires_soon = remaining <= EXPIRY_WARNING_WINDOW;
-
-    if !expired.is_empty() || expires_soon {
-        let mut warnings = Vec::new();
-        if let Some(expired_at) = expired.iter().copied().max() {
-            warnings.push(format!(
-                "{} expired certificate still pinned (expired at {})",
-                expired.len(),
-                format_utc(expired_at),
-            ));
-        }
-        if expires_soon {
-            warnings.push(format!(
-                "valid certificate expires soon at {} ({} days remaining)",
-                format_utc(soonest_valid.not_after),
-                remaining.whole_days(),
-            ));
-        } else {
-            warnings.push(format!(
-                "{} valid until {}",
-                valid.len(),
-                format_utc(soonest_valid.not_after),
-            ));
-        }
-        return result(
-            crate::readiness::CheckStatus::Warn,
-            format!("{total} pinned certificates: {}", warnings.join("; ")),
-        );
-    }
-
-    if let Some(earliest_start) = not_yet_valid.iter().copied().min() {
-        return result(
-            crate::readiness::CheckStatus::Pass,
-            format!(
-                "{total} pinned certificates: {} valid until {}; {} not valid until {}",
-                valid.len(),
-                format_utc(soonest_valid.not_after),
-                not_yet_valid.len(),
-                format_utc(earliest_start),
-            ),
-        );
-    }
-
-    result(
-        crate::readiness::CheckStatus::Pass,
-        format!(
-            "{total} pinned certificates valid (soonest expires at {}, latest at {})",
-            format_utc(soonest_valid.not_after),
-            format_utc(latest_valid.not_after),
         ),
-    )
+        serialmint::lightning::TlsBundleValidity::DualBothNotYetValid { earliest_not_before } => {
+            result(
+                crate::readiness::CheckStatus::Fail,
+                format!(
+                    "no pinned certificate is currently valid (2 pinned: 2 not valid until {})",
+                    format_utc(earliest_not_before),
+                ),
+            )
+        },
+        serialmint::lightning::TlsBundleValidity::ExpiredAndNotYetValid {
+            expired_at,
+            not_before,
+        } => result(
+            crate::readiness::CheckStatus::Fail,
+            format!(
+                "no pinned certificate is currently valid (2 pinned: 1 expired (latest at {}); 1 \
+                 not valid until {})",
+                format_utc(expired_at),
+                format_utc(not_before),
+            ),
+        ),
+        serialmint::lightning::TlsBundleValidity::DualValidAndExpired { active, expired_at } => {
+            let active_detail = if active.expires_soon() {
+                format!(
+                    "valid certificate expires soon at {} ({} days remaining)",
+                    format_utc(active.not_after),
+                    active.remaining_days(),
+                )
+            } else {
+                format!("1 valid until {}", format_utc(active.not_after))
+            };
+            result(
+                crate::readiness::CheckStatus::Warn,
+                format!(
+                    "2 pinned certificates: 1 expired certificate still pinned (expired at {}); \
+                     {active_detail}",
+                    format_utc(expired_at),
+                ),
+            )
+        },
+        serialmint::lightning::TlsBundleValidity::DualValidAndNotYetValid {
+            active,
+            not_before,
+        } => {
+            if active.expires_soon() {
+                result(
+                    crate::readiness::CheckStatus::Warn,
+                    format!(
+                        "2 pinned certificates: valid certificate expires soon at {} ({} days \
+                         remaining); 1 not valid until {}",
+                        format_utc(active.not_after),
+                        active.remaining_days(),
+                        format_utc(not_before),
+                    ),
+                )
+            } else {
+                result(
+                    crate::readiness::CheckStatus::Pass,
+                    format!(
+                        "2 pinned certificates: 1 valid until {}; 1 not valid until {}",
+                        format_utc(active.not_after),
+                        format_utc(not_before),
+                    ),
+                )
+            }
+        },
+        serialmint::lightning::TlsBundleValidity::DualBothValid { soonest, latest_not_after } => {
+            if soonest.expires_soon() {
+                result(
+                    crate::readiness::CheckStatus::Warn,
+                    format!(
+                        "2 pinned certificates: valid certificate expires soon at {} ({} days \
+                         remaining); latest valid until {}",
+                        format_utc(soonest.not_after),
+                        soonest.remaining_days(),
+                        format_utc(latest_not_after),
+                    ),
+                )
+            } else {
+                result(
+                    crate::readiness::CheckStatus::Pass,
+                    format!(
+                        "2 pinned certificates valid (soonest expires at {}, latest at {})",
+                        format_utc(soonest.not_after),
+                        format_utc(latest_not_after),
+                    ),
+                )
+            }
+        },
+    }
 }
 
 async fn check_lnd_probe(
@@ -725,6 +714,68 @@ u7DF
         );
         assert_eq!(both_not_yet.status, crate::readiness::CheckStatus::Fail, "{both_not_yet:?}");
         assert!(both_not_yet.detail.contains("not valid until"), "{both_not_yet:?}");
+
+        let subsecond_warn = crate::doctor::check_lnd_tls_certificate(
+            Some(&cert),
+            validity.not_after - crate::doctor::EXPIRY_WARNING_WINDOW
+                + time::Duration::milliseconds(500),
+        );
+        assert_eq!(subsecond_warn.status, crate::readiness::CheckStatus::Warn);
+        assert!(subsecond_warn.detail.contains("30 days remaining"), "{subsecond_warn:?}");
+
+        let expired_2021_pem = "\
+-----BEGIN CERTIFICATE-----
+MIIBsDCCAVegAwIBAgICEAIwCgYIKoZIzj0EAwIwIDEeMBwGA1UEAwwVc2VyaWFs
+bWludC10ZXN0LXBnLWNhMB4XDTIwMDEwMTAwMDAwMFoXDTIxMDEwMTAwMDAwMFow
+FDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE
+10VQXyc2mOX7on6tSmKE55+ZiIKTu2mIO3sX2YuiWb8qtpBxgLz0Flqsy6XoQY7m
+RKzsZ7/1PYCkX/z45m5BdaOBjDCBiTAJBgNVHRMEAjAAMAsGA1UdDwQEAwIHgDAT
+BgNVHSUEDDAKBggrBgEFBQcDATAaBgNVHREEEzARgglsb2NhbGhvc3SHBH8AAAEw
+HQYDVR0OBBYEFNn+7cwv3ekV2O4aloFRvy1wTTAzMB8GA1UdIwQYMBaAFFuxgcbL
++ReVTmUzYvj6uxtXop9CMAoGCCqGSM49BAMCA0cAMEQCIAUsRUarMLJn9Bnrj80A
+bjEJnz2g0JbAcYojSmFmsj3fAiBRHBo+zBwQJDJDX2qpCe2xXq1aRfgU6HmTcv4r
+mx1J1A==
+-----END CERTIFICATE-----
+";
+        let gapped: serialmint::lightning::LndTlsCertificate =
+            base64::engine::general_purpose::STANDARD
+                .encode(format!("{expired_2021_pem}{earlier_cert_pem}"))
+                .parse()
+                .unwrap();
+        let gapped_validities = gapped.validities().unwrap();
+        let old_cert = gapped_validities[0];
+        let future_cert = gapped_validities[1];
+
+        let expiring_with_future = crate::doctor::check_lnd_tls_certificate(
+            Some(&gapped),
+            old_cert.not_after - time::Duration::days(10),
+        );
+        assert_eq!(
+            expiring_with_future.status,
+            crate::readiness::CheckStatus::Warn,
+            "{expiring_with_future:?}"
+        );
+        assert!(expiring_with_future.detail.contains("expires soon"), "{expiring_with_future:?}");
+        assert!(
+            expiring_with_future.detail.contains("not valid until 2026-12-19T23:43:41Z"),
+            "{expiring_with_future:?}"
+        );
+
+        let expired_and_future = crate::doctor::check_lnd_tls_certificate(
+            Some(&gapped),
+            old_cert.not_after + time::Duration::days(1),
+        );
+        assert_eq!(
+            expired_and_future.status,
+            crate::readiness::CheckStatus::Fail,
+            "{expired_and_future:?}"
+        );
+        assert!(expired_and_future.detail.contains("1 expired"), "{expired_and_future:?}");
+        assert!(
+            expired_and_future.detail.contains("1 not valid until 2026-12-19T23:43:41Z"),
+            "{expired_and_future:?}"
+        );
+        assert!(old_cert.not_after < future_cert.not_before);
     }
 
     #[test]

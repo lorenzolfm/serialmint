@@ -126,9 +126,9 @@ Diagnose the LND failure without modifying ledger state:
 
 Every running `serialmint serve` process exports the OpenTelemetry gauge
 `serialmint.lnd.tls_certificate_remaining_seconds` (unit `s`), reporting remaining validity until
-`not_after` for the soonest-expiring valid pinned certificate in `LND_TLS_CERT` (or `0` when
-expired). The server also runs a periodic expiry check that logs a `WARN` within 30 days of
-expiration and an `ERROR` once expired. Alert when
+`not_after` for the soonest-expiring valid pinned certificate in `LND_TLS_CERT` (or `0` when no
+pinned certificate is currently valid). The server also runs a periodic expiry check that logs a
+`WARN` within 30 days of expiration and an `ERROR` once expired. Alert when
 `serialmint.lnd.tls_certificate_remaining_seconds` drops below 30 days (`2592000` seconds) so
 rotation happens well before an outage.
 

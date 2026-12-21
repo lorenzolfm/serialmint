@@ -74,7 +74,11 @@ const TLS_CERTIFICATE_BASE64_BYTES_MAX: usize = TLS_CERTIFICATE_BYTES_MAX.div_ce
 
 const TLS_CERTIFICATES_MAX: usize = 2;
 
+const SECONDS_PER_DAY: u64 = 86_400;
+
 pub const TLS_CERTIFICATE_EXPIRY_WARNING_WINDOW: time::Duration = time::Duration::days(30);
+
+const TLS_CERTIFICATE_EXPIRY_WARNING_SECONDS: u64 = 30 * SECONDS_PER_DAY;
 
 const MACAROON_HEX_MAX: usize = 8192;
 
@@ -99,6 +103,9 @@ const _: () = assert!(LIST_SCAN_REVERSE_BUDGET.as_nanos() < LIST_SCAN_TIMEOUT.as
 const _: () = assert!(TLS_CERTIFICATE_BYTES_MAX == 32_768);
 const _: () = assert!(TLS_CERTIFICATE_BASE64_BYTES_MAX == 43_692);
 const _: () = assert!(TLS_CERTIFICATES_MAX == 2);
+const _: () = assert!(SECONDS_PER_DAY == 86_400);
+const _: () = assert!(TLS_CERTIFICATE_EXPIRY_WARNING_SECONDS == 2_592_000);
+const _: () = assert!(TLS_CERTIFICATE_EXPIRY_WARNING_WINDOW.whole_seconds() == 2_592_000);
 const _: () = assert!(HTTP2_KEEP_ALIVE_INTERVAL.as_nanos() >= LND_CLIENT_PING_MIN_WAIT.as_nanos());
 const _: () = assert!(!HTTP2_KEEP_ALIVE_TIMEOUT.is_zero());
 const _: () = assert!(HTTP2_KEEP_ALIVE_TIMEOUT.as_nanos() < HTTP2_KEEP_ALIVE_INTERVAL.as_nanos());
@@ -263,14 +270,67 @@ pub const REQUIRED_MACAROON_PERMISSIONS: [(&str, &str); 5] = [
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+enum PinnedCertificates {
+    One([rustls::pki_types::CertificateDer<'static>; 1]),
+    Two([rustls::pki_types::CertificateDer<'static>; 2]),
+}
+
+impl PinnedCertificates {
+    const fn as_slice(&self) -> &[rustls::pki_types::CertificateDer<'static>] {
+        match self {
+            Self::One(certificates) => certificates,
+            Self::Two(certificates) => certificates,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActiveCertificate {
+    pub not_after: time::OffsetDateTime,
+    pub remaining_seconds: u64,
+}
+
+impl ActiveCertificate {
+    #[must_use]
+    pub const fn expires_soon(self) -> bool {
+        self.remaining_seconds <= TLS_CERTIFICATE_EXPIRY_WARNING_SECONDS
+    }
+
+    #[must_use]
+    pub const fn remaining_days(self) -> u64 {
+        self.remaining_seconds / SECONDS_PER_DAY
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CertificateWindow {
+    NotYetValid { not_before: time::OffsetDateTime },
+    Valid(ActiveCertificate),
+    Expired { expired_at: time::OffsetDateTime },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TlsBundleValidity {
+    SingleValid(ActiveCertificate),
+    SingleExpired { expired_at: time::OffsetDateTime },
+    SingleNotYetValid { not_before: time::OffsetDateTime },
+    DualBothValid { soonest: ActiveCertificate, latest_not_after: time::OffsetDateTime },
+    DualValidAndExpired { active: ActiveCertificate, expired_at: time::OffsetDateTime },
+    DualValidAndNotYetValid { active: ActiveCertificate, not_before: time::OffsetDateTime },
+    DualBothExpired { latest_expired: time::OffsetDateTime },
+    DualBothNotYetValid { earliest_not_before: time::OffsetDateTime },
+    ExpiredAndNotYetValid { expired_at: time::OffsetDateTime, not_before: time::OffsetDateTime },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LndTlsCertificate {
-    certificates: Vec<rustls::pki_types::CertificateDer<'static>>,
+    certificates: PinnedCertificates,
 }
 
 impl LndTlsCertificate {
     #[must_use]
-    pub fn certificates(&self) -> &[rustls::pki_types::CertificateDer<'static>] {
-        &self.certificates
+    pub const fn certificates(&self) -> &[rustls::pki_types::CertificateDer<'static>] {
+        self.certificates.as_slice()
     }
 
     pub fn validities(
@@ -279,7 +339,33 @@ impl LndTlsCertificate {
         Vec<database_runtime::CertificateValidity>,
         database_runtime::CertificateValidityError,
     > {
-        self.certificates.iter().map(certificate_validity).collect()
+        self.certificates().iter().map(certificate_validity).collect()
+    }
+
+    pub fn assess_validity(
+        &self,
+        now: time::OffsetDateTime,
+    ) -> Result<TlsBundleValidity, database_runtime::CertificateValidityError> {
+        let now_seconds = now.unix_timestamp();
+        match &self.certificates {
+            PinnedCertificates::One([der]) => {
+                let validity = certificate_validity(der)?;
+                Ok(match classify_certificate(validity, now_seconds) {
+                    CertificateWindow::Valid(active) => TlsBundleValidity::SingleValid(active),
+                    CertificateWindow::Expired { expired_at } => {
+                        TlsBundleValidity::SingleExpired { expired_at }
+                    },
+                    CertificateWindow::NotYetValid { not_before } => {
+                        TlsBundleValidity::SingleNotYetValid { not_before }
+                    },
+                })
+            },
+            PinnedCertificates::Two([first, second]) => {
+                let first = classify_certificate(certificate_validity(first)?, now_seconds);
+                let second = classify_certificate(certificate_validity(second)?, now_seconds);
+                Ok(assess_pair(first, second))
+            },
+        }
     }
 }
 
@@ -289,7 +375,63 @@ fn certificate_validity(
     let parsed = rustls::server::ParsedCertificate::try_from(der)
         .map_err(|_| database_runtime::CertificateValidityError::InvalidDer)?;
     assert!(!parsed.subject_public_key_info().is_empty());
-    database_runtime::parse_certificate_validity(der.as_ref())
+    let validity = database_runtime::parse_certificate_validity(der.as_ref())?;
+    assert!(validity.not_before <= validity.not_after);
+    Ok(validity)
+}
+
+fn classify_certificate(
+    validity: database_runtime::CertificateValidity,
+    now_seconds: i64,
+) -> CertificateWindow {
+    assert!(validity.not_before <= validity.not_after);
+    if now_seconds < validity.not_before.unix_timestamp() {
+        return CertificateWindow::NotYetValid { not_before: validity.not_before };
+    }
+    if now_seconds > validity.not_after.unix_timestamp() {
+        return CertificateWindow::Expired { expired_at: validity.not_after };
+    }
+    let remaining_seconds = u64::try_from(validity.not_after.unix_timestamp() - now_seconds)
+        .unwrap_or_else(|_| unreachable!("valid certificate not_after >= now"));
+    CertificateWindow::Valid(ActiveCertificate { not_after: validity.not_after, remaining_seconds })
+}
+
+fn assess_pair(first: CertificateWindow, second: CertificateWindow) -> TlsBundleValidity {
+    match (first, second) {
+        (CertificateWindow::Valid(a), CertificateWindow::Valid(b)) => {
+            let (soonest, latest) = if a.not_after <= b.not_after { (a, b) } else { (b, a) };
+            assert!(soonest.not_after <= latest.not_after);
+            TlsBundleValidity::DualBothValid { soonest, latest_not_after: latest.not_after }
+        },
+        (CertificateWindow::Valid(active), CertificateWindow::Expired { expired_at })
+        | (CertificateWindow::Expired { expired_at }, CertificateWindow::Valid(active)) => {
+            TlsBundleValidity::DualValidAndExpired { active, expired_at }
+        },
+        (CertificateWindow::Valid(active), CertificateWindow::NotYetValid { not_before })
+        | (CertificateWindow::NotYetValid { not_before }, CertificateWindow::Valid(active)) => {
+            TlsBundleValidity::DualValidAndNotYetValid { active, not_before }
+        },
+        (
+            CertificateWindow::Expired { expired_at: first_expired },
+            CertificateWindow::Expired { expired_at: second_expired },
+        ) => {
+            TlsBundleValidity::DualBothExpired { latest_expired: first_expired.max(second_expired) }
+        },
+        (
+            CertificateWindow::NotYetValid { not_before: first_start },
+            CertificateWindow::NotYetValid { not_before: second_start },
+        ) => TlsBundleValidity::DualBothNotYetValid {
+            earliest_not_before: first_start.min(second_start),
+        },
+        (
+            CertificateWindow::Expired { expired_at },
+            CertificateWindow::NotYetValid { not_before },
+        )
+        | (
+            CertificateWindow::NotYetValid { not_before },
+            CertificateWindow::Expired { expired_at },
+        ) => TlsBundleValidity::ExpiredAndNotYetValid { expired_at, not_before },
+    }
 }
 
 impl std::str::FromStr for LndTlsCertificate {
@@ -309,41 +451,56 @@ impl std::str::FromStr for LndTlsCertificate {
             return Err(LndTlsCertificateError::TooLarge);
         }
         let pem = std::str::from_utf8(&bytes).map_err(|_| LndTlsCertificateError::NotUtf8)?;
-        let mut certificates: Vec<rustls::pki_types::CertificateDer<'static>> =
-            Vec::with_capacity(TLS_CERTIFICATES_MAX);
-        for section in
-            <(rustls::pki_types::pem::SectionKind, Vec<u8>)>::pem_slice_iter(pem.as_bytes())
-        {
+        let mut sections =
+            <(rustls::pki_types::pem::SectionKind, Vec<u8>)>::pem_slice_iter(pem.as_bytes());
+        let mut first: Option<rustls::pki_types::CertificateDer<'static>> = None;
+        let mut second: Option<rustls::pki_types::CertificateDer<'static>> = None;
+        for _ in 0..=TLS_CERTIFICATES_MAX {
+            let Some(section) = sections.next() else {
+                break;
+            };
             let (kind, der_bytes) =
                 section.map_err(|_| LndTlsCertificateError::NotPemCertificate)?;
             if kind != rustls::pki_types::pem::SectionKind::Certificate || der_bytes.is_empty() {
                 return Err(LndTlsCertificateError::NotPemCertificate);
             }
-            if certificates.len() >= TLS_CERTIFICATES_MAX {
-                return Err(LndTlsCertificateError::TooManyCertificates);
+            let der = rustls::pki_types::CertificateDer::from(der_bytes);
+            if let Some(existing) = &first {
+                if second.is_some() {
+                    return Err(LndTlsCertificateError::TooManyCertificates);
+                }
+                if existing.as_ref() == der.as_ref() {
+                    return Err(LndTlsCertificateError::DuplicateCertificate);
+                }
+                second = Some(der);
+            } else {
+                first = Some(der);
             }
-            if certificates.iter().any(|existing| existing.as_ref() == der_bytes.as_slice()) {
-                return Err(LndTlsCertificateError::DuplicateCertificate);
-            }
-            certificates.push(rustls::pki_types::CertificateDer::from(der_bytes));
         }
-        if certificates.is_empty() {
+        let Some(first) = first else {
             return Err(LndTlsCertificateError::NotPemCertificate);
-        }
+        };
+        let certificates = match second {
+            Some(second) => {
+                assert_ne!(first.as_ref(), second.as_ref());
+                PinnedCertificates::Two([first, second])
+            },
+            None => PinnedCertificates::One([first]),
+        };
+        let count = certificates.as_slice().len();
         let begin_count =
             pem.split(['\n', '\r']).filter(|line| line.starts_with("-----BEGIN ")).count();
         let end_count =
             pem.split(['\n', '\r']).filter(|line| line.starts_with("-----END ")).count();
-        if begin_count != certificates.len() || end_count != certificates.len() {
+        if begin_count != count || end_count != count {
             return Err(LndTlsCertificateError::NotPemCertificate);
         }
-        assert_ne!(certificates.as_slice(), []);
-        assert!(certificates.len() <= TLS_CERTIFICATES_MAX);
-        assert!(
-            certificates
-                .iter()
-                .all(|der| !der.is_empty() && der.len() <= TLS_CERTIFICATE_BYTES_MAX)
-        );
+        assert!(count >= 1);
+        assert!(count <= TLS_CERTIFICATES_MAX);
+        for der in certificates.as_slice() {
+            assert!(!der.is_empty());
+            assert!(der.len() <= TLS_CERTIFICATE_BYTES_MAX);
+        }
         Ok(Self { certificates })
     }
 }
@@ -867,13 +1024,17 @@ impl rustls::client::danger::ServerCertVerifier for PinnedCertificateVerifier {
         })?;
         let now_seconds = i64::try_from(now.as_secs())
             .map_err(|_| rustls::Error::InvalidCertificate(rustls::CertificateError::Expired))?;
-        if now_seconds < validity.not_before.unix_timestamp() {
-            return Err(rustls::Error::InvalidCertificate(rustls::CertificateError::NotValidYet));
+        match classify_certificate(validity, now_seconds) {
+            CertificateWindow::Valid(_) => {
+                Ok(rustls::client::danger::ServerCertVerified::assertion())
+            },
+            CertificateWindow::NotYetValid { .. } => {
+                Err(rustls::Error::InvalidCertificate(rustls::CertificateError::NotValidYet))
+            },
+            CertificateWindow::Expired { .. } => {
+                Err(rustls::Error::InvalidCertificate(rustls::CertificateError::Expired))
+            },
         }
-        if now_seconds > validity.not_after.unix_timestamp() {
-            return Err(rustls::Error::InvalidCertificate(rustls::CertificateError::Expired));
-        }
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
     }
 
     fn verify_tls12_signature(
@@ -5185,12 +5346,120 @@ u7DF
         let parsed = database_runtime::parse_certificate_validity(&v1_equal).unwrap();
         assert_eq!(parsed.not_before, parsed.not_after);
 
-        let incomplete =
-            crate::lightning::LndTlsCertificate { certificates: vec![v1_equal.into()] };
+        let incomplete = crate::lightning::LndTlsCertificate {
+            certificates: crate::lightning::PinnedCertificates::One([v1_equal.into()]),
+        };
         assert_eq!(
             incomplete.validities(),
             Err(crate::lightning::CertificateValidityError::InvalidDer)
         );
+        assert_eq!(
+            incomplete.assess_validity(parsed.not_before),
+            Err(crate::lightning::CertificateValidityError::InvalidDer)
+        );
+    }
+
+    #[test]
+    fn tls_bundle_validity_covers_all_single_and_dual_states_symmetrically() {
+        let t0 = time::OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let t1 = t0 + time::Duration::days(10);
+        let t2 = t0 + time::Duration::days(40);
+        let t3 = t0 + time::Duration::days(80);
+        let first_window = database_runtime::CertificateValidity { not_before: t0, not_after: t1 };
+        let second_window = database_runtime::CertificateValidity { not_before: t2, not_after: t3 };
+
+        let at_start = crate::lightning::classify_certificate(first_window, t0.unix_timestamp());
+        let expected_ten_days =
+            crate::lightning::ActiveCertificate { not_after: t1, remaining_seconds: 10 * 86_400 };
+        assert_eq!(at_start, crate::lightning::CertificateWindow::Valid(expected_ten_days));
+        assert!(expected_ten_days.expires_soon());
+        assert_eq!(expected_ten_days.remaining_days(), 10);
+
+        let boundary_soon =
+            crate::lightning::ActiveCertificate { not_after: t2, remaining_seconds: 30 * 86_400 };
+        assert!(boundary_soon.expires_soon());
+        assert_eq!(boundary_soon.remaining_days(), 30);
+        let boundary_healthy = crate::lightning::ActiveCertificate {
+            not_after: t2,
+            remaining_seconds: 30 * 86_400 + 1,
+        };
+        assert!(!boundary_healthy.expires_soon());
+        assert_eq!(boundary_healthy.remaining_days(), 30);
+        let under_one_day =
+            crate::lightning::ActiveCertificate { not_after: t2, remaining_seconds: 86_400 - 1 };
+        assert_eq!(under_one_day.remaining_days(), 0);
+
+        let expired_a = crate::lightning::classify_certificate(
+            first_window,
+            (t1 + time::Duration::seconds(1)).unix_timestamp(),
+        );
+        let expired_b = crate::lightning::classify_certificate(
+            second_window,
+            (t3 + time::Duration::seconds(1)).unix_timestamp(),
+        );
+        let not_yet_a = crate::lightning::classify_certificate(
+            first_window,
+            (t0 - time::Duration::seconds(1)).unix_timestamp(),
+        );
+        let not_yet_b = crate::lightning::classify_certificate(
+            second_window,
+            (t2 - time::Duration::seconds(1)).unix_timestamp(),
+        );
+        let valid_b = crate::lightning::classify_certificate(second_window, t2.unix_timestamp());
+        let expected_forty_days =
+            crate::lightning::ActiveCertificate { not_after: t3, remaining_seconds: 40 * 86_400 };
+        assert_eq!(valid_b, crate::lightning::CertificateWindow::Valid(expected_forty_days));
+
+        for (lhs, rhs) in [(at_start, valid_b), (valid_b, at_start)] {
+            assert_eq!(
+                crate::lightning::assess_pair(lhs, rhs),
+                crate::lightning::TlsBundleValidity::DualBothValid {
+                    soonest: expected_ten_days,
+                    latest_not_after: t3,
+                }
+            );
+        }
+        for (lhs, rhs) in [(at_start, expired_b), (expired_b, at_start)] {
+            assert_eq!(
+                crate::lightning::assess_pair(lhs, rhs),
+                crate::lightning::TlsBundleValidity::DualValidAndExpired {
+                    active: expected_ten_days,
+                    expired_at: t3,
+                }
+            );
+        }
+        for (lhs, rhs) in [(at_start, not_yet_b), (not_yet_b, at_start)] {
+            assert_eq!(
+                crate::lightning::assess_pair(lhs, rhs),
+                crate::lightning::TlsBundleValidity::DualValidAndNotYetValid {
+                    active: expected_ten_days,
+                    not_before: t2,
+                }
+            );
+        }
+        for (lhs, rhs) in [(expired_a, expired_b), (expired_b, expired_a)] {
+            assert_eq!(
+                crate::lightning::assess_pair(lhs, rhs),
+                crate::lightning::TlsBundleValidity::DualBothExpired { latest_expired: t3 }
+            );
+        }
+        for (lhs, rhs) in [(not_yet_a, not_yet_b), (not_yet_b, not_yet_a)] {
+            assert_eq!(
+                crate::lightning::assess_pair(lhs, rhs),
+                crate::lightning::TlsBundleValidity::DualBothNotYetValid {
+                    earliest_not_before: t0,
+                }
+            );
+        }
+        for (lhs, rhs) in [(expired_a, not_yet_b), (not_yet_b, expired_a)] {
+            assert_eq!(
+                crate::lightning::assess_pair(lhs, rhs),
+                crate::lightning::TlsBundleValidity::ExpiredAndNotYetValid {
+                    expired_at: t1,
+                    not_before: t2,
+                }
+            );
+        }
     }
 
     #[tokio::test]
