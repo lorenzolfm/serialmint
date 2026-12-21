@@ -459,6 +459,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn check_postgres_uses_the_supplied_migration_state_for_missing_tables() {
+        let test_database = database::testing::empty_test_database().await;
+        let (sessions, closer) = database_runtime::Sessions::new(test_database.database_url());
+        let sizes = crate::databases::PoolSizes::default();
+        let pending = crate::readiness::check_postgres(&sessions, &sizes).await;
+        assert_eq!(pending.status, crate::readiness::CheckStatus::Warn, "{pending:?}");
+
+        let current = crate::readiness::check_postgres_with_migrations(
+            &sessions,
+            &sizes,
+            Some(&crate::readiness::MigrationState::Current),
+        )
+        .await;
+        closer.close();
+        assert_eq!(current.status, crate::readiness::CheckStatus::Fail, "{current:?}");
+        assert!(
+            current.detail.contains("required tables missing despite current migrations"),
+            "{current:?}",
+        );
+    }
+
+    #[tokio::test]
     async fn check_postgres_passes_when_the_database_fits_and_refuses_when_it_doesnt() {
         let test_database = database::testing::test_database().await;
         let (sessions, closer) = database_runtime::Sessions::new(test_database.database_url());
