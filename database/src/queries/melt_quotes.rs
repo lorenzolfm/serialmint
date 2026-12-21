@@ -20,57 +20,16 @@ pub const MILLISATOSHIS_PER_SATOSHI: i64 = 1_000;
 const _: () = assert!(MILLISATOSHIS_PER_SATOSHI == 1_000);
 const _: () = assert!(size_of::<sha2::digest::Output<sha2::Sha256>>() == PREIMAGE_BYTES);
 
-#[derive(
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Hash,
-    diesel::expression::AsExpression,
-    diesel::deserialize::FromSqlRow,
-)]
-#[diesel(sql_type = crate::schema::sql_types::PaymentPreimage)]
-pub struct PaymentPreimage([u8; PREIMAGE_BYTES]);
-
-impl std::fmt::Debug for PaymentPreimage {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("PaymentPreimage(..)")
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct InvalidPaymentPreimage;
-
-impl std::fmt::Display for InvalidPaymentPreimage {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("is not 64 lowercase hexadecimal characters")
-    }
-}
-
-impl std::error::Error for InvalidPaymentPreimage {}
+crate::types::sql::sql_digest_32!(
+    PaymentPreimage as crate::schema::sql_types::PaymentPreimage,
+    label: "preimage",
+    sql_name: "payment_preimage",
+    debug: redacted,
+    accessors: bytes,
+    hex: InvalidPaymentPreimage,
+);
 
 impl PaymentPreimage {
-    #[must_use]
-    pub const fn new(bytes: [u8; PREIMAGE_BYTES]) -> Self {
-        Self(bytes)
-    }
-
-    #[must_use]
-    pub const fn as_bytes(&self) -> &[u8; PREIMAGE_BYTES] {
-        &self.0
-    }
-
-    #[must_use]
-    pub fn to_hex(self) -> String {
-        crate::queries::mint_quotes::encode_lower_hex(&self.0)
-    }
-
-    pub fn from_hex(text: &str) -> Result<Self, InvalidPaymentPreimage> {
-        crate::queries::mint_quotes::decode_lower_hex_32(text)
-            .map(Self)
-            .ok_or(InvalidPaymentPreimage)
-    }
-
     #[must_use]
     pub fn payment_hash(self) -> crate::queries::mint_quotes::PaymentHash {
         crate::queries::mint_quotes::PaymentHash::new(sha2::Sha256::digest(self.0).into())
@@ -81,21 +40,6 @@ impl PaymentPreimage {
         self.payment_hash() == payment_hash
     }
 }
-
-crate::types::sql::delegate_to_sql!(
-    PaymentPreimage as crate::schema::sql_types::PaymentPreimage => Binary,
-    |value| value.0.as_slice(),
-);
-
-crate::types::sql::delegate_from_sql!(
-    PaymentPreimage as crate::schema::sql_types::PaymentPreimage => Binary(Vec<u8>),
-    |raw| {
-        let array: [u8; PREIMAGE_BYTES] = raw.try_into().map_err(|raw: Vec<u8>| {
-            format!("a preimage of {} bytes, where payment_preimage is {PREIMAGE_BYTES}", raw.len())
-        })?;
-        Ok(Self(array))
-    },
-);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MeltQuoteState {

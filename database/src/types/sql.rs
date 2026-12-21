@@ -139,3 +139,107 @@ macro_rules! format_to_sql {
 }
 
 pub(crate) use format_to_sql;
+
+macro_rules! sql_digest_32 {
+    (
+        $name:ident as $sql:path,
+        label: $label:literal,
+        sql_name: $sql_name:literal,
+        debug: $debug:ident
+        $(, accessors: $accessors:ident)?
+        $(, hex: $hex_error:ident)?
+        $(,)?
+    ) => {
+        #[derive(
+            Clone,
+            Copy,
+            PartialEq,
+            Eq,
+            Hash,
+            diesel::expression::AsExpression,
+            diesel::deserialize::FromSqlRow,
+        )]
+        #[diesel(sql_type = $sql)]
+        pub struct $name([u8; 32]);
+
+        crate::types::sql::sql_digest_32!(@debug $debug, $name);
+        $(crate::types::sql::sql_digest_32!(@accessors $accessors, $name);)?
+        $(crate::types::sql::sql_digest_32!(@hex $name, $hex_error);)?
+
+        crate::types::sql::delegate_to_sql!(
+            $name as $sql => Binary,
+            |value| value.0.as_slice(),
+        );
+
+        crate::types::sql::delegate_from_sql!(
+            $name as $sql => Binary(Vec<u8>),
+            |raw| {
+                let array: [u8; 32] = raw.try_into().map_err(|raw: Vec<u8>| {
+                    format!(
+                        concat!("a ", $label, " of {} bytes, where ", $sql_name, " is 32"),
+                        raw.len(),
+                    )
+                })?;
+                Ok(Self(array))
+            },
+        );
+    };
+    (@debug redacted, $name:ident) => {
+        impl std::fmt::Debug for $name {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str(concat!(stringify!($name), "(..)"))
+            }
+        }
+    };
+    (@debug hex, $name:ident) => {
+        impl std::fmt::Debug for $name {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(
+                    formatter,
+                    concat!(stringify!($name), "({})"),
+                    cashu::hex::encode_lowercase(&self.0),
+                )
+            }
+        }
+    };
+    (@accessors bytes, $name:ident) => {
+        impl $name {
+            #[must_use]
+            pub const fn new(bytes: [u8; 32]) -> Self {
+                Self(bytes)
+            }
+
+            #[must_use]
+            pub const fn as_bytes(&self) -> &[u8; 32] {
+                &self.0
+            }
+        }
+    };
+    (@hex $name:ident, $hex_error:ident) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub struct $hex_error;
+
+        impl std::fmt::Display for $hex_error {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("is not 64 lowercase hexadecimal characters")
+            }
+        }
+
+        impl std::error::Error for $hex_error {}
+
+        impl $name {
+            #[must_use]
+            pub fn to_hex(self) -> String {
+                cashu::hex::encode_lowercase(&self.0)
+            }
+
+            pub fn from_hex(text: &str) -> Result<Self, $hex_error> {
+                cashu::hex::decode_lowercase_array::<32>(text)
+                    .map(Self)
+                    .map_err(|_| $hex_error)
+            }
+        }
+    };
+}
+
+pub(crate) use sql_digest_32;

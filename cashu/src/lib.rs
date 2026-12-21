@@ -3,7 +3,7 @@ mod dleq;
 #[cfg(doctest)]
 mod doctests;
 mod fees;
-mod hex;
+pub mod hex;
 mod keyset_id;
 mod nut20;
 mod point;
