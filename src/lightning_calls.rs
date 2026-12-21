@@ -129,11 +129,6 @@ impl<L: crate::lightning::Lightning> crate::lightning::Lightning for Measured<L>
         Box::pin(self.measure("subscribe_settled", never, call))
     }
 
-    fn channel_balance_satoshis(&self) -> Call<'_, u64> {
-        let call = self.inner.channel_balance_satoshis();
-        Box::pin(self.measure("channel_balance_satoshis", never, call))
-    }
-
     fn node_info(&self) -> Call<'_, features::melt::LightningNodeInfo> {
         Box::pin(self.measure("node_info", never, self.inner.node_info()))
     }
@@ -230,26 +225,24 @@ mod tests {
 
     async fn call_each(
         lightning: &crate::lightning_calls::Measured<crate::lightning::FakeLightning>,
-    ) -> [bool; 8] {
+    ) -> [bool; 7] {
         [
             lightning.add_invoice(invoice_request()).await.is_ok(),
             lightning.settled_invoices_after(0).await.is_ok(),
             lightning.track_payment(PAYMENT_HASH).await.is_ok(),
             lightning.pay_invoice(pay_request()).await.is_ok(),
             lightning.subscribe_settled(0).await.is_ok(),
-            lightning.channel_balance_satoshis().await.is_ok(),
             lightning.node_info().await.is_ok(),
             lightning.reserve_balances().await.is_ok(),
         ]
     }
 
-    const OPERATIONS: [(&str, &str); 8] = [
+    const OPERATIONS: [(&str, &str); 7] = [
         ("add_invoice", "rpc"),
         ("settled_invoices_after", "rpc"),
         ("track_payment", "rpc"),
         ("pay_invoice", "rpc"),
         ("subscribe_settled", "rpc"),
-        ("channel_balance_satoshis", "rpc"),
         ("node_info", "rpc"),
         ("reserve_balances", "unavailable"),
     ];
@@ -257,13 +250,13 @@ mod tests {
     #[tokio::test]
     async fn each_call_is_counted_once_under_its_operation_and_its_error() {
         let (lightning, recorded) = measured();
-        assert_eq!(call_each(&lightning).await, [true; 8]);
+        assert_eq!(call_each(&lightning).await, [true; 7]);
         let mut expected: std::collections::BTreeMap<_, _> =
             OPERATIONS.map(|(operation, _)| ((operation.to_owned(), None), 1)).into();
         assert_eq!(recorded.calls(), expected);
 
         lightning.inner.set_failure("LND is down");
-        assert_eq!(call_each(&lightning).await, [false; 8]);
+        assert_eq!(call_each(&lightning).await, [false; 7]);
         expected.extend(
             OPERATIONS
                 .map(|(operation, error)| ((operation.to_owned(), Some(error.to_owned())), 1)),
