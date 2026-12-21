@@ -192,21 +192,7 @@ pub struct ListRequest {
 #[must_use]
 pub enum ListOutcome {
     Listed(database::Page<DecryptedLog>),
-    NoSession,
-    MustChangePassword,
-    Forbidden,
-}
-
-impl From<crate::admin_permissions::PermissionRefused> for ListOutcome {
-    fn from(refused: crate::admin_permissions::PermissionRefused) -> Self {
-        match refused {
-            crate::admin_permissions::PermissionRefused::NoSession => Self::NoSession,
-            crate::admin_permissions::PermissionRefused::MustChangePassword => {
-                Self::MustChangePassword
-            },
-            crate::admin_permissions::PermissionRefused::Forbidden => Self::Forbidden,
-        }
-    }
+    Refused(crate::admin_permissions::PermissionRefused),
 }
 
 enum ReadOutcome {
@@ -302,7 +288,7 @@ pub async fn list(
         .map_err(ListError::Database)?;
     let (page, public_ids) = match read {
         ReadOutcome::Listed { page, public_ids } => (page, public_ids),
-        ReadOutcome::Refused(refused) => return Ok(refused.into()),
+        ReadOutcome::Refused(refused) => return Ok(ListOutcome::Refused(refused)),
     };
     let logs = page.try_map(|row| {
         let body = match row.body {
@@ -547,14 +533,24 @@ mod tests {
             crate::admin_logs::list(&setup.database, &cipher, &unauthed, list_request(None, 10))
                 .await
                 .unwrap();
-        assert!(matches!(outcome, crate::admin_logs::ListOutcome::NoSession));
+        assert!(matches!(
+            outcome,
+            crate::admin_logs::ListOutcome::Refused(
+                crate::admin_permissions::PermissionRefused::NoSession,
+            )
+        ));
 
         let token = setup.signed_in(setup.password.expose()).await.token;
         let must_change =
             crate::admin_logs::list(&setup.database, &cipher, &token, list_request(None, 10))
                 .await
                 .unwrap();
-        assert!(matches!(must_change, crate::admin_logs::ListOutcome::MustChangePassword));
+        assert!(matches!(
+            must_change,
+            crate::admin_logs::ListOutcome::Refused(
+                crate::admin_permissions::PermissionRefused::MustChangePassword,
+            )
+        ));
 
         *setup.clock.lock().unwrap() += time::Duration::seconds(1);
         let changed = setup
@@ -571,7 +567,12 @@ mod tests {
             crate::admin_logs::list(&setup.database, &cipher, &token, list_request(None, 10))
                 .await
                 .unwrap();
-        assert!(matches!(forbidden, crate::admin_logs::ListOutcome::Forbidden));
+        assert!(matches!(
+            forbidden,
+            crate::admin_logs::ListOutcome::Refused(
+                crate::admin_permissions::PermissionRefused::Forbidden,
+            )
+        ));
 
         setup
             .client

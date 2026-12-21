@@ -931,21 +931,7 @@ impl std::error::Error for BootError {}
 #[must_use]
 pub enum AdminListOutcome {
     Listed(Vec<database::queries::keysets::Keyset>),
-    NoSession,
-    MustChangePassword,
-    Forbidden,
-}
-
-impl From<crate::admin_permissions::PermissionRefused> for AdminListOutcome {
-    fn from(refused: crate::admin_permissions::PermissionRefused) -> Self {
-        match refused {
-            crate::admin_permissions::PermissionRefused::NoSession => Self::NoSession,
-            crate::admin_permissions::PermissionRefused::MustChangePassword => {
-                Self::MustChangePassword
-            },
-            crate::admin_permissions::PermissionRefused::Forbidden => Self::Forbidden,
-        }
-    }
+    Refused(crate::admin_permissions::PermissionRefused),
 }
 
 pub async fn list_for_admin(
@@ -959,7 +945,7 @@ pub async fn list_for_admin(
             if let std::ops::ControlFlow::Break(refused) =
                 crate::admin_permissions::permitted(connection, &digest, permission).await?
             {
-                return Ok(refused.into());
+                return Ok(AdminListOutcome::Refused(refused));
             }
             let keysets = database::queries::keysets::list(connection).await?;
             Ok(AdminListOutcome::Listed(keysets))
@@ -2301,13 +2287,17 @@ mod tests {
         let unauthed = crate::admin_sessions::Token::generate().unwrap();
         assert_eq!(
             crate::keysets::list_for_admin(&setup.database, &unauthed).await.unwrap(),
-            crate::keysets::AdminListOutcome::NoSession,
+            crate::keysets::AdminListOutcome::Refused(
+                crate::admin_permissions::PermissionRefused::NoSession,
+            ),
         );
 
         let token = setup.signed_in(setup.password.expose()).await.token;
         assert_eq!(
             crate::keysets::list_for_admin(&setup.database, &token).await.unwrap(),
-            crate::keysets::AdminListOutcome::MustChangePassword,
+            crate::keysets::AdminListOutcome::Refused(
+                crate::admin_permissions::PermissionRefused::MustChangePassword,
+            ),
         );
 
         *setup.clock.lock().unwrap() += time::Duration::seconds(1);
@@ -2323,7 +2313,9 @@ mod tests {
 
         assert_eq!(
             crate::keysets::list_for_admin(&setup.database, &token).await.unwrap(),
-            crate::keysets::AdminListOutcome::Forbidden,
+            crate::keysets::AdminListOutcome::Refused(
+                crate::admin_permissions::PermissionRefused::Forbidden,
+            ),
         );
 
         setup

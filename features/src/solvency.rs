@@ -122,21 +122,7 @@ pub struct AdminSolvencyReport {
 #[must_use]
 pub enum GetSolvencyOutcome {
     Reported(AdminSolvencyReport),
-    NoSession,
-    MustChangePassword,
-    Forbidden,
-}
-
-impl From<crate::admin_permissions::PermissionRefused> for GetSolvencyOutcome {
-    fn from(refused: crate::admin_permissions::PermissionRefused) -> Self {
-        match refused {
-            crate::admin_permissions::PermissionRefused::NoSession => Self::NoSession,
-            crate::admin_permissions::PermissionRefused::MustChangePassword => {
-                Self::MustChangePassword
-            },
-            crate::admin_permissions::PermissionRefused::Forbidden => Self::Forbidden,
-        }
-    }
+    Refused(crate::admin_permissions::PermissionRefused),
 }
 
 async fn report_in(
@@ -218,7 +204,7 @@ pub async fn get_solvency(
         .await?;
     let report = match queried {
         std::ops::ControlFlow::Continue(report) => report,
-        std::ops::ControlFlow::Break(refused) => return Ok(refused.into()),
+        std::ops::ControlFlow::Break(refused) => return Ok(GetSolvencyOutcome::Refused(refused)),
     };
     let balances = reserves.reserve_balances().await;
     let reserves = match balances.and_then(|balances| report.evaluate(balances)) {
@@ -506,7 +492,12 @@ mod tests {
             crate::solvency::get_solvency(&setup.database, &ForbiddenBalance, &unknown_token)
                 .await
                 .unwrap();
-        assert_eq!(no_session, crate::solvency::GetSolvencyOutcome::NoSession);
+        assert_eq!(
+            no_session,
+            crate::solvency::GetSolvencyOutcome::Refused(
+                crate::admin_permissions::PermissionRefused::NoSession,
+            ),
+        );
 
         let initial_signed = setup.signed_in(setup.password.expose()).await;
         let must_change = crate::solvency::get_solvency(
@@ -516,7 +507,12 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(must_change, crate::solvency::GetSolvencyOutcome::MustChangePassword);
+        assert_eq!(
+            must_change,
+            crate::solvency::GetSolvencyOutcome::Refused(
+                crate::admin_permissions::PermissionRefused::MustChangePassword,
+            ),
+        );
 
         let first = crate::admin_permissions::tests::first(&setup).await;
         let other = crate::admin_permissions::tests::other(&setup, "solv-other@example.com").await;
@@ -525,7 +521,12 @@ mod tests {
             crate::solvency::get_solvency(&setup.database, &ForbiddenBalance, &other.token)
                 .await
                 .unwrap();
-        assert_eq!(forbidden, crate::solvency::GetSolvencyOutcome::Forbidden);
+        assert_eq!(
+            forbidden,
+            crate::solvency::GetSolvencyOutcome::Refused(
+                crate::admin_permissions::PermissionRefused::Forbidden,
+            ),
+        );
 
         let (cipher, indexes) = (seal::testing::cipher(), blind_index::testing::indexes());
         let relying_party = crate::admin_step_up::tests::relying_party();

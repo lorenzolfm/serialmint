@@ -356,6 +356,20 @@ fn permission_refused_status(refused: features::admin_permissions::Refused) -> t
     }
 }
 
+fn permission_recheck_status(
+    refused: features::admin_permissions::PermissionRefused,
+) -> tonic::Status {
+    match refused {
+        features::admin_permissions::PermissionRefused::NoSession => no_session(),
+        features::admin_permissions::PermissionRefused::MustChangePassword => {
+            tonic::Status::permission_denied(MUST_CHANGE)
+        },
+        features::admin_permissions::PermissionRefused::Forbidden => {
+            tonic::Status::permission_denied(FORBIDDEN)
+        },
+    }
+}
+
 fn permission_of(method: &str) -> Result<features::admin_permissions::Permission, tonic::Status> {
     features::admin_permissions::Permission::from_path(method)
         .map_err(|error| invalid("method", &error))
@@ -1440,14 +1454,8 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
             .map_err(|error| crate::grpc::database_status(&error))?;
         let page = match listed {
             features::admin_permissions::ListOutcome::Listed(page) => page,
-            features::admin_permissions::ListOutcome::NoSession => {
-                return Err(no_session());
-            },
-            features::admin_permissions::ListOutcome::MustChangePassword => {
-                return Err(tonic::Status::permission_denied(MUST_CHANGE));
-            },
-            features::admin_permissions::ListOutcome::Forbidden => {
-                return Err(tonic::Status::permission_denied(FORBIDDEN));
+            features::admin_permissions::ListOutcome::Refused(refused) => {
+                return Err(permission_recheck_status(refused));
             },
             features::admin_permissions::ListOutcome::NoAdmin => {
                 return Err(tonic::Status::not_found(NO_ADMIN));
@@ -1531,12 +1539,8 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
             features::crons::SetOutcome::Set => {
                 Ok(tonic::Response::new(crate::proto::admin::SetCronEnabledResponse {}))
             },
-            features::crons::SetOutcome::NoSession => Err(no_session()),
-            features::crons::SetOutcome::MustChangePassword => {
-                Err(tonic::Status::permission_denied(MUST_CHANGE))
-            },
-            features::crons::SetOutcome::Forbidden => {
-                Err(tonic::Status::permission_denied(FORBIDDEN))
+            features::crons::SetOutcome::Refused(refused) => {
+                Err(permission_recheck_status(refused))
             },
         }
     }
@@ -1554,12 +1558,8 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
             .map_err(|error| crate::grpc::database_status(&error))?;
         let listed = match listed {
             features::crons::ListOutcome::Listed(listed) => listed,
-            features::crons::ListOutcome::NoSession => return Err(no_session()),
-            features::crons::ListOutcome::MustChangePassword => {
-                return Err(tonic::Status::permission_denied(MUST_CHANGE));
-            },
-            features::crons::ListOutcome::Forbidden => {
-                return Err(tonic::Status::permission_denied(FORBIDDEN));
+            features::crons::ListOutcome::Refused(refused) => {
+                return Err(permission_recheck_status(refused));
             },
         };
         let crons = listed
@@ -1994,12 +1994,8 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
             .map_err(|error| crate::grpc::database_status(&error))?;
         let page = match outcome {
             features::melt::ListPendingMeltsOutcome::Listed(page) => page,
-            features::melt::ListPendingMeltsOutcome::NoSession => return Err(no_session()),
-            features::melt::ListPendingMeltsOutcome::MustChangePassword => {
-                return Err(tonic::Status::permission_denied(MUST_CHANGE));
-            },
-            features::melt::ListPendingMeltsOutcome::Forbidden => {
-                return Err(tonic::Status::permission_denied(FORBIDDEN));
+            features::melt::ListPendingMeltsOutcome::Refused(refused) => {
+                return Err(permission_recheck_status(refused));
             },
         };
         let melts = page
@@ -2100,12 +2096,8 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
             .map_err(|error| crate::grpc::database_status(&error))?;
         let page = match outcome {
             features::admin_outbox::ListDeadMessagesOutcome::Listed(page) => page,
-            features::admin_outbox::ListDeadMessagesOutcome::NoSession => return Err(no_session()),
-            features::admin_outbox::ListDeadMessagesOutcome::MustChangePassword => {
-                return Err(tonic::Status::permission_denied(MUST_CHANGE));
-            },
-            features::admin_outbox::ListDeadMessagesOutcome::Forbidden => {
-                return Err(tonic::Status::permission_denied(FORBIDDEN));
+            features::admin_outbox::ListDeadMessagesOutcome::Refused(refused) => {
+                return Err(permission_recheck_status(refused));
             },
         };
         let messages = page.messages.into_iter().map(|dead| {
@@ -2159,12 +2151,8 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
             features::admin_outbox::ReviveMessageOutcome::NoneDead => {
                 Err(tonic::Status::not_found(NO_DEAD_MESSAGE))
             },
-            features::admin_outbox::ReviveMessageOutcome::NoSession => Err(no_session()),
-            features::admin_outbox::ReviveMessageOutcome::MustChangePassword => {
-                Err(tonic::Status::permission_denied(MUST_CHANGE))
-            },
-            features::admin_outbox::ReviveMessageOutcome::Forbidden => {
-                Err(tonic::Status::permission_denied(FORBIDDEN))
+            features::admin_outbox::ReviveMessageOutcome::Refused(refused) => {
+                Err(permission_recheck_status(refused))
             },
         }
     }
@@ -2182,12 +2170,8 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
             .map_err(|error| crate::grpc::database_status(&error))?;
         let keysets = match outcome {
             features::keysets::AdminListOutcome::Listed(keysets) => keysets,
-            features::keysets::AdminListOutcome::NoSession => return Err(no_session()),
-            features::keysets::AdminListOutcome::MustChangePassword => {
-                return Err(tonic::Status::permission_denied(MUST_CHANGE));
-            },
-            features::keysets::AdminListOutcome::Forbidden => {
-                return Err(tonic::Status::permission_denied(FORBIDDEN));
+            features::keysets::AdminListOutcome::Refused(refused) => {
+                return Err(permission_recheck_status(refused));
             },
         };
         let keysets = keysets
@@ -2329,12 +2313,8 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         })?;
         let page = match outcome {
             features::admin_logs::ListOutcome::Listed(page) => page,
-            features::admin_logs::ListOutcome::NoSession => return Err(no_session()),
-            features::admin_logs::ListOutcome::MustChangePassword => {
-                return Err(tonic::Status::permission_denied(MUST_CHANGE));
-            },
-            features::admin_logs::ListOutcome::Forbidden => {
-                return Err(tonic::Status::permission_denied(FORBIDDEN));
+            features::admin_logs::ListOutcome::Refused(refused) => {
+                return Err(permission_recheck_status(refused));
             },
         };
         let more = page.more_after().is_some();
@@ -2390,12 +2370,8 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
             })?;
         let page = match outcome {
             features::admins::ListOutcome::Listed(page) => page,
-            features::admins::ListOutcome::NoSession => return Err(no_session()),
-            features::admins::ListOutcome::MustChangePassword => {
-                return Err(tonic::Status::permission_denied(MUST_CHANGE));
-            },
-            features::admins::ListOutcome::Forbidden => {
-                return Err(tonic::Status::permission_denied(FORBIDDEN));
+            features::admins::ListOutcome::Refused(refused) => {
+                return Err(permission_recheck_status(refused));
             },
         };
         let admins = page
@@ -2440,12 +2416,8 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
             .map_err(|error| crate::grpc::database_status(&error))?;
         let reported = match outcome {
             features::solvency::GetSolvencyOutcome::Reported(reported) => reported,
-            features::solvency::GetSolvencyOutcome::NoSession => return Err(no_session()),
-            features::solvency::GetSolvencyOutcome::MustChangePassword => {
-                return Err(tonic::Status::permission_denied(MUST_CHANGE));
-            },
-            features::solvency::GetSolvencyOutcome::Forbidden => {
-                return Err(tonic::Status::permission_denied(FORBIDDEN));
+            features::solvency::GetSolvencyOutcome::Refused(refused) => {
+                return Err(permission_recheck_status(refused));
             },
         };
         let report = reported.report;
@@ -2538,6 +2510,32 @@ pub fn routes<S: features::cron::Schedule + 'static>(state: AdminState<S>) -> Ad
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn permission_recheck_preserves_each_refusal_code_and_message() {
+        let cases = [
+            (
+                features::admin_permissions::PermissionRefused::NoSession,
+                tonic::Code::Unauthenticated,
+                crate::grpc::admin::NO_SESSION,
+            ),
+            (
+                features::admin_permissions::PermissionRefused::MustChangePassword,
+                tonic::Code::PermissionDenied,
+                crate::grpc::admin::MUST_CHANGE,
+            ),
+            (
+                features::admin_permissions::PermissionRefused::Forbidden,
+                tonic::Code::PermissionDenied,
+                crate::grpc::admin::FORBIDDEN,
+            ),
+        ];
+        for (refused, code, message) in cases {
+            let status = crate::grpc::admin::permission_recheck_status(refused);
+            assert_eq!(status.code(), code);
+            assert_eq!(status.message(), message);
+        }
+    }
+
     #[test]
     fn log_bounds_preserve_the_fraction_that_stored_timestamps_drop() {
         let timestamp = prost_types::Timestamp { seconds: 1, nanos: 123_456_789 };

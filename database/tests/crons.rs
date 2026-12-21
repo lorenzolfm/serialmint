@@ -11,10 +11,10 @@ const OTHER: database::queries::cron_runs::Key =
     database::queries::cron_runs::Key::new("another-cron");
 
 const EVERY: database::queries::cron_runs::Interval =
-    database::queries::cron_runs::Interval::new(std::time::Duration::from_secs(60));
+    database::queries::cron_runs::Interval::new(std::time::Duration::from_mins(1));
 
 const TIMEOUT: database::queries::cron_runs::Timeout =
-    database::queries::cron_runs::Timeout::new(std::time::Duration::from_secs(60));
+    database::queries::cron_runs::Timeout::new(std::time::Duration::from_mins(1));
 
 fn at(seconds: i64) -> time::OffsetDateTime {
     time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_762_599_960 + seconds)

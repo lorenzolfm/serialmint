@@ -38,7 +38,7 @@ fn signed_invoice(
         .payment_secret(lightning_invoice::PaymentSecret([0x55; 32]))
         .amount_milli_satoshis(amount_satoshis * 1000)
         .timestamp(std::time::UNIX_EPOCH + std::time::Duration::from_secs(2_000_000_000))
-        .expiry_time(std::time::Duration::from_secs(3600))
+        .expiry_time(std::time::Duration::from_hours(1))
         .min_final_cltv_expiry_delta(18)
         .build_raw()
         .unwrap();
@@ -1639,7 +1639,7 @@ async fn nut17_websocket_100_filter_subscribe_uses_single_read_transaction_acros
             let mut melt_quote_ids = Vec::with_capacity(100);
             let amount = database::types::PositiveBigint::try_from(16_i64).unwrap();
             let fee_reserve = database::types::NonNegativeBigint::try_from(1_i64).unwrap();
-            let expires_in = std::time::Duration::from_secs(3600);
+            let expires_in = std::time::Duration::from_hours(1);
             let expires_at = connection.now().get() + time::Duration::hours(1);
             let bech32 = b"qpzry9x8gf2tvdw0";
             for index in 0..100_u8 {

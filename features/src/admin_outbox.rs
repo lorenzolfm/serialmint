@@ -8,21 +8,7 @@ pub struct DeadMessagesPage {
 #[must_use]
 pub enum ListDeadMessagesOutcome {
     Listed(DeadMessagesPage),
-    NoSession,
-    MustChangePassword,
-    Forbidden,
-}
-
-impl From<crate::admin_permissions::PermissionRefused> for ListDeadMessagesOutcome {
-    fn from(refused: crate::admin_permissions::PermissionRefused) -> Self {
-        match refused {
-            crate::admin_permissions::PermissionRefused::NoSession => Self::NoSession,
-            crate::admin_permissions::PermissionRefused::MustChangePassword => {
-                Self::MustChangePassword
-            },
-            crate::admin_permissions::PermissionRefused::Forbidden => Self::Forbidden,
-        }
-    }
+    Refused(crate::admin_permissions::PermissionRefused),
 }
 
 pub async fn list_dead_messages(
@@ -38,7 +24,7 @@ pub async fn list_dead_messages(
             if let std::ops::ControlFlow::Break(refused) =
                 crate::admin_permissions::permitted(connection, &digest, permission).await?
             {
-                return Ok(refused.into());
+                return Ok(ListDeadMessagesOutcome::Refused(refused));
             }
             let page = database::queries::outbox::list_dead(connection, address, after).await?;
             let next_after =
@@ -57,21 +43,7 @@ pub enum ReviveMessageOutcome {
     Revived,
     PastItsExpiry { expires_at: time::OffsetDateTime },
     NoneDead,
-    NoSession,
-    MustChangePassword,
-    Forbidden,
-}
-
-impl From<crate::admin_permissions::PermissionRefused> for ReviveMessageOutcome {
-    fn from(refused: crate::admin_permissions::PermissionRefused) -> Self {
-        match refused {
-            crate::admin_permissions::PermissionRefused::NoSession => Self::NoSession,
-            crate::admin_permissions::PermissionRefused::MustChangePassword => {
-                Self::MustChangePassword
-            },
-            crate::admin_permissions::PermissionRefused::Forbidden => Self::Forbidden,
-        }
-    }
+    Refused(crate::admin_permissions::PermissionRefused),
 }
 
 pub async fn revive_message(
@@ -88,7 +60,7 @@ pub async fn revive_message(
             if let std::ops::ControlFlow::Break(refused) =
                 crate::admin_permissions::permitted(connection, &digest, permission).await?
             {
-                return Ok(refused.into());
+                return Ok(ReviveMessageOutcome::Refused(refused));
             }
             let outcome =
                 match database::queries::outbox::revive(connection, id, &addresses).await? {
