@@ -946,6 +946,17 @@ enum PreflightOutcome {
     Refused(MintOutcome),
 }
 
+#[derive(Clone, Copy)]
+struct QuotePubkeyCheck {
+    pubkey: cashu::Point,
+    signature: cashu::SchnorrSignature,
+}
+
+enum SignOutcome {
+    Signed(SignedMint),
+    InvalidSignature,
+}
+
 struct MintCommit {
     new_signatures: crate::swap::SwapBatch<database::queries::blind_signatures::NewBlindSignature>,
     output_keyset: database::queries::keysets::ActiveKeyset,
@@ -1034,17 +1045,11 @@ fn stage_mint(
 }
 
 fn verify_quote_pubkey(
-    quote: &database::queries::mint_quotes::MintQuote,
+    pubkey: cashu::Point,
     quote_id_string: &str,
     outputs: &crate::swap::SwapBatch<crate::swap::BlindedMessageInput>,
-    signature: Option<cashu::SchnorrSignature>,
+    signature: cashu::SchnorrSignature,
 ) -> Result<(), ()> {
-    let Some(pubkey) = quote.core().pubkey() else {
-        return Ok(());
-    };
-    let Some(signature) = signature else {
-        return Err(());
-    };
     let nut20_outputs: Vec<cashu::MintQuoteOutput> = outputs
         .iter()
         .map(|output| cashu::MintQuoteOutput {
@@ -1054,6 +1059,27 @@ fn verify_quote_pubkey(
         .collect();
     cashu::verify_mint_quote_signature(&pubkey, quote_id_string, &nut20_outputs, &signature)
         .map_err(|_| ())
+}
+
+async fn verify_quote_pubkey_off_workers(
+    staged: &std::sync::Arc<StagedMint>,
+    pubkey_check: Option<QuotePubkeyCheck>,
+) -> Result<bool, MintError> {
+    let Some(QuotePubkeyCheck { pubkey, signature }) = pubkey_check else {
+        return Ok(true);
+    };
+    let staged_for_verify = std::sync::Arc::clone(staged);
+    let verified = crate::admins::off_the_workers(move || {
+        verify_quote_pubkey(
+            pubkey,
+            &staged_for_verify.quote_id_string,
+            &staged_for_verify.outputs,
+            signature,
+        )
+    })
+    .await
+    .map_err(|cancelled| MintError::CryptoCancelled(cancelled.0))?;
+    Ok(verified.is_ok())
 }
 
 fn mint_request_digest(
@@ -1143,18 +1169,20 @@ async fn mint_preflight(
     connection: &mut database::ReadConnection<'_>,
     mint_keys: &crate::keysets::MintKeys,
     staged: &StagedMint,
-) -> Result<PreflightOutcome, database::Error> {
+) -> Result<(PreflightOutcome, Option<QuotePubkeyCheck>), database::Error> {
     let Some(quote) =
         database::queries::mint_quotes::find_by_digest(connection, staged.quote_digest).await?
     else {
-        return Ok(PreflightOutcome::Refused(MintOutcome::NotFound));
+        return Ok((PreflightOutcome::Refused(MintOutcome::NotFound), None));
     };
     assert_eq!(quote.core().quote_digest(), staged.quote_digest);
-    if verify_quote_pubkey(&quote, &staged.quote_id_string, &staged.outputs, staged.signature)
-        .is_err()
-    {
-        return Ok(PreflightOutcome::Refused(MintOutcome::InvalidSignature));
-    }
+    let pubkey_check = match (quote.core().pubkey(), staged.signature) {
+        (Some(_), None) => {
+            return Ok((PreflightOutcome::Refused(MintOutcome::InvalidSignature), None));
+        },
+        (Some(pubkey), Some(signature)) => Some(QuotePubkeyCheck { pubkey, signature }),
+        (None, _) => None,
+    };
     let existing_signatures = if quote.amount_issued() > 0 {
         let signatures = database::queries::blind_signatures::find_by_blinded_messages(
             connection,
@@ -1167,7 +1195,7 @@ async fn mint_preflight(
             &staged.outputs,
             &signatures,
         ) {
-            return Ok(PreflightOutcome::Replayed(replayed));
+            return Ok((PreflightOutcome::Replayed(replayed), pubkey_check));
         }
         signatures
     } else {
@@ -1175,7 +1203,9 @@ async fn mint_preflight(
     };
     let paid = match check_mintable(&quote, connection.now().get(), staged.output_sum) {
         Ok(paid) => paid,
-        Err(refused) => return Ok(PreflightOutcome::Refused(refused.into_outcome())),
+        Err(refused) => {
+            return Ok((PreflightOutcome::Refused(refused.into_outcome()), pubkey_check));
+        },
     };
 
     let mut distinct_keyset_ids = Vec::new();
@@ -1183,7 +1213,7 @@ async fn mint_preflight(
     for output in staged.outputs.iter() {
         let Ok(keyset_id) = database::queries::keysets::KeysetIdV2::try_from(output.keyset_id)
         else {
-            return Ok(PreflightOutcome::Refused(MintOutcome::UnknownKeyset));
+            return Ok((PreflightOutcome::Refused(MintOutcome::UnknownKeyset), pubkey_check));
         };
         if seen_keyset_ids.insert(keyset_id) {
             distinct_keyset_ids.push(keyset_id);
@@ -1199,10 +1229,10 @@ async fn mint_preflight(
     let mut output_keyset: Option<database::queries::keysets::ActiveKeyset> = None;
     for &keyset_id in distinct_keyset_ids.iter() {
         let Some(keyset) = keysets.get(&keyset_id).copied() else {
-            return Ok(PreflightOutcome::Refused(MintOutcome::UnknownKeyset));
+            return Ok((PreflightOutcome::Refused(MintOutcome::UnknownKeyset), pubkey_check));
         };
         let crate::keysets::CachedKeyset::Active(active) = keyset else {
-            return Ok(PreflightOutcome::Refused(MintOutcome::InactiveKeyset));
+            return Ok((PreflightOutcome::Refused(MintOutcome::InactiveKeyset), pubkey_check));
         };
         if let Some(first) = output_keyset {
             assert_ne!(
@@ -1211,21 +1241,21 @@ async fn mint_preflight(
                 "keysets_one_active_per_unit: two active keysets share unit {}",
                 active.unit()
             );
-            return Ok(PreflightOutcome::Refused(MintOutcome::MultipleUnits));
+            return Ok((PreflightOutcome::Refused(MintOutcome::MultipleUnits), pubkey_check));
         }
         output_keyset = Some(active);
     }
     let output_keyset =
         output_keyset.unwrap_or_else(|| unreachable!("distinct_keyset_ids is non-empty"));
     if output_keyset.unit() != paid.core().unit() {
-        return Ok(PreflightOutcome::Refused(MintOutcome::UnitMismatch));
+        return Ok((PreflightOutcome::Refused(MintOutcome::UnitMismatch), pubkey_check));
     }
 
     if !existing_signatures.is_empty() {
-        return Ok(PreflightOutcome::Refused(MintOutcome::AlreadySigned));
+        return Ok((PreflightOutcome::Refused(MintOutcome::AlreadySigned), pubkey_check));
     }
 
-    Ok(PreflightOutcome::Ready(output_keyset))
+    Ok((PreflightOutcome::Ready(output_keyset), pubkey_check))
 }
 
 fn mint_sign(
@@ -1334,7 +1364,7 @@ pub async fn mint(
 
     let staged_for_preflight = std::sync::Arc::clone(&staged);
     let mint_keys_for_preflight = std::sync::Arc::clone(mint_keys);
-    let preflight = database
+    let (preflight, pubkey_check) = database
         .read(async move |connection| {
             mint_preflight(connection, &mint_keys_for_preflight, &staged_for_preflight).await
         })
@@ -1343,19 +1373,42 @@ pub async fn mint(
     let output_keyset = match preflight {
         PreflightOutcome::Ready(output_keyset) => output_keyset,
         PreflightOutcome::Replayed(signatures) => {
+            if !verify_quote_pubkey_off_workers(&staged, pubkey_check).await? {
+                return Ok(MintOutcome::InvalidSignature);
+            }
             assert_eq!(signatures.len(), outputs_count);
             return Ok(MintOutcome::Minted(signatures));
         },
-        PreflightOutcome::Refused(outcome) => return Ok(outcome),
+        PreflightOutcome::Refused(outcome) => {
+            if !verify_quote_pubkey_off_workers(&staged, pubkey_check).await? {
+                return Ok(MintOutcome::InvalidSignature);
+            }
+            return Ok(outcome);
+        },
     };
 
     let owned_mint_keys = std::sync::Arc::clone(mint_keys);
     let staged_for_sign = std::sync::Arc::clone(&staged);
-    let SignedMint { commit, issued } = crate::admins::off_the_workers(move || {
-        mint_sign(&owned_mint_keys, &staged_for_sign, output_keyset)
+    let signed = crate::admins::off_the_workers(move || {
+        if let Some(QuotePubkeyCheck { pubkey, signature }) = pubkey_check
+            && verify_quote_pubkey(
+                pubkey,
+                &staged_for_sign.quote_id_string,
+                &staged_for_sign.outputs,
+                signature,
+            )
+            .is_err()
+        {
+            return Ok(SignOutcome::InvalidSignature);
+        }
+        mint_sign(&owned_mint_keys, &staged_for_sign, output_keyset).map(SignOutcome::Signed)
     })
     .await
     .map_err(|cancelled| MintError::CryptoCancelled(cancelled.0))??;
+    let SignedMint { commit, issued } = match signed {
+        SignOutcome::Signed(signed) => signed,
+        SignOutcome::InvalidSignature => return Ok(MintOutcome::InvalidSignature),
+    };
 
     let output_keyset_id = commit.output_keyset.keyset_id();
     let staged_for_commit = std::sync::Arc::clone(&staged);
@@ -2424,9 +2477,18 @@ mod tests {
 
     #[tokio::test]
     async fn nut20_signature_enforcement_and_nut19_mint_replay() {
-        let (_test_database, database, mint_keys, keyset) = setup(2).await;
+        let current = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(START_UNIX));
+        let current_for_clock = std::sync::Arc::clone(&current);
+        let clock = std::sync::Arc::new(move || {
+            time::OffsetDateTime::from_unix_timestamp(
+                current_for_clock.load(std::sync::atomic::Ordering::SeqCst),
+            )
+            .unwrap()
+        });
+        let (_test_database, database, mint_keys, keyset) = setup_with_clock(2, clock).await;
         let wallet_secret = cashu::SecretKey::from_bytes(&[0x91; 32]).unwrap();
         let wallet_pubkey = wallet_secret.public_key();
+        let wrong_secret = cashu::SecretKey::from_bytes(&[0x92; 32]).unwrap();
         let crate::mint::QuoteOutcome::Quoted { quote_id, quote } = crate::mint::quote(
             &database,
             database::queries::keysets::MintUnit::Sat,
@@ -2440,6 +2502,31 @@ mod tests {
         };
         assert_eq!(quote.core().pubkey(), Some(wallet_pubkey));
 
+        let (output, _, _) = make_output(keyset.keyset_id().get(), 8, "nut20-out");
+        let nut20_outputs = [cashu::MintQuoteOutput {
+            amount: output.amount.get(),
+            blinded_message: output.blinded_message,
+        }];
+        let message =
+            cashu::mint_quote_signature_message(&quote_id.to_hyphenated_string(), &nut20_outputs);
+        let signature = cashu::sign_schnorr_message(&wallet_secret, &message);
+        let wrong_signature = cashu::sign_schnorr_message(&wrong_secret, &message);
+
+        let missing_quote_id =
+            crate::mint::QuoteId::parse("0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b").unwrap();
+        assert_eq!(
+            crate::mint::mint(
+                &database,
+                &mint_keys,
+                missing_quote_id,
+                batch(vec![output]),
+                Some(wrong_signature),
+            )
+            .await
+            .unwrap(),
+            crate::mint::MintOutcome::NotFound
+        );
+
         let invoice =
             database::queries::mint_quotes::Bolt11Invoice::new("lnbc80n1p0nut20".to_owned())
                 .unwrap();
@@ -2450,6 +2537,66 @@ mod tests {
                 .unwrap(),
             crate::mint::RecordInvoiceOutcome::Recorded(_)
         ));
+
+        assert_eq!(
+            crate::mint::mint(&database, &mint_keys, quote_id, batch(vec![output]), None)
+                .await
+                .unwrap(),
+            crate::mint::MintOutcome::InvalidSignature
+        );
+        assert_eq!(
+            crate::mint::mint(
+                &database,
+                &mint_keys,
+                quote_id,
+                batch(vec![output]),
+                Some(wrong_signature),
+            )
+            .await
+            .unwrap(),
+            crate::mint::MintOutcome::InvalidSignature
+        );
+        assert_eq!(
+            crate::mint::mint(
+                &database,
+                &mint_keys,
+                quote_id,
+                batch(vec![output]),
+                Some(signature),
+            )
+            .await
+            .unwrap(),
+            crate::mint::MintOutcome::NotPaid
+        );
+
+        let quote_life_secs = i64::try_from(crate::mint::QUOTE_LIFE.as_secs()).unwrap();
+        current.store(START_UNIX + quote_life_secs, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            crate::mint::mint(
+                &database,
+                &mint_keys,
+                quote_id,
+                batch(vec![output]),
+                Some(wrong_signature),
+            )
+            .await
+            .unwrap(),
+            crate::mint::MintOutcome::InvalidSignature
+        );
+        assert_eq!(
+            crate::mint::mint(
+                &database,
+                &mint_keys,
+                quote_id,
+                batch(vec![output]),
+                Some(signature),
+            )
+            .await
+            .unwrap(),
+            crate::mint::MintOutcome::Expired
+        );
+        current.store(START_UNIX, std::sync::atomic::Ordering::SeqCst);
+
         let index_one = database::types::PositiveBigint::try_from(1).unwrap();
         let settled = crate::mint::paid(
             &database,
@@ -2464,21 +2611,59 @@ mod tests {
         .unwrap();
         assert_eq!(settled.credited, 1);
 
-        let (output, _, _) = make_output(keyset.keyset_id().get(), 8, "nut20-out");
+        let (oversized_output, _, _) = make_output(keyset.keyset_id().get(), 16, "nut20-big");
+        let oversized_message = cashu::mint_quote_signature_message(
+            &quote_id.to_hyphenated_string(),
+            &[cashu::MintQuoteOutput {
+                amount: oversized_output.amount.get(),
+                blinded_message: oversized_output.blinded_message,
+            }],
+        );
+        let oversized_signature = cashu::sign_schnorr_message(&wallet_secret, &oversized_message);
+        let oversized_wrong = cashu::sign_schnorr_message(&wrong_secret, &oversized_message);
+        assert_eq!(
+            crate::mint::mint(
+                &database,
+                &mint_keys,
+                quote_id,
+                batch(vec![oversized_output]),
+                Some(oversized_wrong),
+            )
+            .await
+            .unwrap(),
+            crate::mint::MintOutcome::InvalidSignature
+        );
+        assert_eq!(
+            crate::mint::mint(
+                &database,
+                &mint_keys,
+                quote_id,
+                batch(vec![oversized_output]),
+                Some(oversized_signature),
+            )
+            .await
+            .unwrap(),
+            crate::mint::MintOutcome::Unbalanced
+        );
+
         assert_eq!(
             crate::mint::mint(&database, &mint_keys, quote_id, batch(vec![output]), None)
                 .await
                 .unwrap(),
             crate::mint::MintOutcome::InvalidSignature
         );
-
-        let nut20_outputs = [cashu::MintQuoteOutput {
-            amount: output.amount.get(),
-            blinded_message: output.blinded_message,
-        }];
-        let message =
-            cashu::mint_quote_signature_message(&quote_id.to_hyphenated_string(), &nut20_outputs);
-        let signature = cashu::sign_schnorr_message(&wallet_secret, &message);
+        assert_eq!(
+            crate::mint::mint(
+                &database,
+                &mint_keys,
+                quote_id,
+                batch(vec![output]),
+                Some(wrong_signature),
+            )
+            .await
+            .unwrap(),
+            crate::mint::MintOutcome::InvalidSignature
+        );
 
         let first = crate::mint::mint(
             &database,
@@ -2494,6 +2679,24 @@ mod tests {
         };
         assert_eq!(signatures.len(), 1);
 
+        assert_eq!(
+            crate::mint::mint(&database, &mint_keys, quote_id, batch(vec![output]), None)
+                .await
+                .unwrap(),
+            crate::mint::MintOutcome::InvalidSignature
+        );
+        assert_eq!(
+            crate::mint::mint(
+                &database,
+                &mint_keys,
+                quote_id,
+                batch(vec![output]),
+                Some(wrong_signature),
+            )
+            .await
+            .unwrap(),
+            crate::mint::MintOutcome::InvalidSignature
+        );
         let replayed = crate::mint::mint(
             &database,
             &mint_keys,
@@ -2514,6 +2717,19 @@ mod tests {
             }],
         );
         let other_signature = cashu::sign_schnorr_message(&wallet_secret, &other_message);
+        let other_wrong = cashu::sign_schnorr_message(&wrong_secret, &other_message);
+        assert_eq!(
+            crate::mint::mint(
+                &database,
+                &mint_keys,
+                quote_id,
+                batch(vec![other_output]),
+                Some(other_wrong),
+            )
+            .await
+            .unwrap(),
+            crate::mint::MintOutcome::InvalidSignature
+        );
         assert_eq!(
             crate::mint::mint(
                 &database,
@@ -2526,6 +2742,26 @@ mod tests {
             .unwrap(),
             crate::mint::MintOutcome::AlreadyIssued
         );
+
+        let unlocked_quote_id = create_paid_quote(&database, 8, 2).await;
+        let (unlocked_output, _, _) = make_output(keyset.keyset_id().get(), 8, "unlocked-out");
+        let crate::mint::StageOutcome::Staged(unlocked_staged) = crate::mint::stage_mint(
+            unlocked_quote_id,
+            batch(vec![unlocked_output]),
+            Some(wrong_signature),
+        ) else {
+            panic!("expected staged");
+        };
+        let mint_keys_for_preflight = std::sync::Arc::clone(&mint_keys);
+        let (unlocked_outcome, unlocked_check) = database
+            .read(async move |connection| {
+                crate::mint::mint_preflight(connection, &mint_keys_for_preflight, &unlocked_staged)
+                    .await
+            })
+            .await
+            .unwrap();
+        assert!(matches!(unlocked_outcome, crate::mint::PreflightOutcome::Ready(_)));
+        assert!(unlocked_check.is_none());
     }
 
     #[tokio::test]
