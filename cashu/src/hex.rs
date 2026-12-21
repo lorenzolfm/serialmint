@@ -1,6 +1,6 @@
 const LOWER_HEX: [u8; 16] = *b"0123456789abcdef";
 
-pub(crate) const ENCODE_BYTES_MAX: usize = crate::POINT_UNCOMPRESSED_BYTES;
+pub const ENCODE_BYTES_MAX: usize = crate::POINT_UNCOMPRESSED_BYTES;
 
 const _: () = assert!(ENCODE_BYTES_MAX <= usize::MAX / 2);
 
@@ -9,7 +9,7 @@ pub struct HexError;
 
 #[must_use]
 pub fn encode_lowercase(source: &[u8]) -> String {
-    assert!(source.len() <= ENCODE_BYTES_MAX);
+    assert!(source.len() <= ENCODE_BYTES_MAX, "use encode_lowercase_slice for longer inputs");
     encode_lowercase_slice(source)
 }
 
@@ -18,12 +18,12 @@ pub fn encode_lowercase_slice(source: &[u8]) -> String {
     assert!(source.len() <= usize::MAX / 2);
     let output_bytes = source.len() * 2;
     let mut target = String::with_capacity(output_bytes);
+    assert!(target.capacity() >= output_bytes);
     for &byte in source {
         target.push(char::from(LOWER_HEX[usize::from(byte >> 4)]));
         target.push(char::from(LOWER_HEX[usize::from(byte & 0x0f)]));
     }
     assert_eq!(target.len(), output_bytes);
-    assert_eq!(target.capacity(), output_bytes);
     target
 }
 
@@ -90,13 +90,26 @@ fn decode_lowercase_nibble(byte: u8) -> Result<u8, HexError> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn encode_lowercase_slice_supports_empty_and_unbounded_lengths() {
+    fn encode_lowercase_accepts_the_maximum_length() {
+        let bytes = [0xab; crate::hex::ENCODE_BYTES_MAX];
+        assert_eq!(crate::hex::encode_lowercase(&bytes), "ab".repeat(bytes.len()));
+    }
+
+    #[test]
+    #[should_panic = "use encode_lowercase_slice for longer inputs"]
+    fn encode_lowercase_rejects_one_byte_over_the_limit() {
+        let bytes = [0xab; crate::hex::ENCODE_BYTES_MAX + 1];
+        let _ = crate::hex::encode_lowercase(&bytes);
+    }
+
+    #[test]
+    fn encode_lowercase_slice_supports_empty_and_long_inputs() {
         assert_eq!(crate::hex::encode_lowercase_slice(&[]), "");
         assert_eq!(crate::hex::encode_lowercase_slice(&[0x00, 0x0a, 0xfe, 0xff]), "000afeff");
-        let long = [0xab_u8; crate::hex::ENCODE_BYTES_MAX + 15];
+        let long = [0xab_u8; crate::hex::ENCODE_BYTES_MAX + 1];
         assert_eq!(
             crate::hex::encode_lowercase_slice(&long),
-            "ab".repeat(crate::hex::ENCODE_BYTES_MAX + 15),
+            "ab".repeat(crate::hex::ENCODE_BYTES_MAX + 1),
         );
     }
 

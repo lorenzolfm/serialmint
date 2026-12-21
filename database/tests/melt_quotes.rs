@@ -49,6 +49,10 @@ async fn melt_quotes_lifecycle_pagination_change_outputs_and_expiry_batches() {
         database::queries::melt_quotes::PaymentPreimage::from_hex(&preimage.to_hex()),
         Ok(preimage)
     );
+    assert_eq!(
+        database::queries::melt_quotes::PaymentPreimage::from_hex(&"aB".repeat(32)),
+        Err(database::queries::melt_quotes::InvalidPaymentPreimage)
+    );
 
     let invoice =
         database::queries::mint_quotes::Bolt11Invoice::new("lnbc100n1p0testmelt".to_owned())

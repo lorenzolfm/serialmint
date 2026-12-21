@@ -20,6 +20,15 @@ async fn mint_quote_lifecycle_and_lightning_cursor_advance_monotonically() {
     let parsed_digest =
         database::queries::mint_quotes::QuoteDigest::from_hex(&digest.to_hex()).unwrap();
     assert_eq!(parsed_digest, digest);
+    let mixed_case = "aB".repeat(32);
+    assert_eq!(
+        database::queries::mint_quotes::QuoteDigest::from_hex(&mixed_case),
+        Err(database::queries::mint_quotes::InvalidQuoteDigestError)
+    );
+    assert_eq!(
+        database::queries::mint_quotes::PaymentHash::from_hex(&mixed_case),
+        Err(database::queries::mint_quotes::InvalidPaymentHash)
+    );
     let sample_hash = database::queries::mint_quotes::PaymentHash::new([0xab; 32]);
     assert_eq!(
         database::queries::mint_quotes::PaymentHash::from_hex(&sample_hash.to_hex()),
