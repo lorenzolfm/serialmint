@@ -272,19 +272,61 @@ pub(crate) enum Action {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GlobalFlag {
+    Endpoint,
+    SessionFile,
+    CaCert,
+}
+
+impl GlobalFlag {
+    pub(crate) fn parse(flag: &str) -> Option<Self> {
+        match flag {
+            "--endpoint" => Some(Self::Endpoint),
+            "--session-file" => Some(Self::SessionFile),
+            "--ca-cert" => Some(Self::CaCert),
+            _ => None,
+        }
+    }
+}
+
 fn contains_help(args: &[String]) -> bool {
     args.iter().any(|arg| crate::commands::is_help(arg))
 }
 
+fn take_path_flag(
+    iter: &mut std::slice::Iter<'_, String>,
+    flag: &str,
+    slot: &mut Option<std::path::PathBuf>,
+) -> Result<(), String> {
+    take_flag_value(iter, flag, slot, "a path", |value| {
+        if value.starts_with('-') {
+            return Err(format!("{flag} requires a path"));
+        }
+        if value.is_empty() {
+            return Err(format!("{flag} must not be empty"));
+        }
+        Ok(std::path::PathBuf::from(value))
+    })
+}
+
 pub(crate) fn parse(words: &[String]) -> Result<Parsed, String> {
+    if let Some(first) = words.first() {
+        assert!(
+            crate::commands::LocalAdminCommand::parse(first).is_none(),
+            "local admin command '{first}' must be parsed by Command::parse",
+        );
+    }
     let mut endpoint = None;
     let mut session_file = None;
     let mut ca_cert = None;
+    let mut has_remote_flags = false;
     let mut rest = Vec::with_capacity(words.len());
     let mut iter = words.iter();
     while let Some(word) = iter.next() {
-        match word.as_str() {
-            "--endpoint" => {
+        match GlobalFlag::parse(word) {
+            Some(GlobalFlag::Endpoint) => {
+                has_remote_flags = true;
                 take_flag_value(
                     &mut iter,
                     word,
@@ -293,22 +335,18 @@ pub(crate) fn parse(words: &[String]) -> Result<Parsed, String> {
                     str::parse::<AdminEndpoint>,
                 )?;
             },
-            "--session-file" | "--ca-cert" => {
-                let slot = if word == "--session-file" { &mut session_file } else { &mut ca_cert };
-                take_flag_value(&mut iter, word, slot, "a path", |value| {
-                    if value.starts_with('-') {
-                        return Err(format!("{word} requires a path"));
-                    }
-                    if value.is_empty() {
-                        return Err(format!("{word} must not be empty"));
-                    }
-                    Ok(std::path::PathBuf::from(value))
-                })?;
+            Some(GlobalFlag::SessionFile) => {
+                has_remote_flags = true;
+                take_path_flag(&mut iter, word, &mut session_file)?;
             },
-            _ => rest.push(word.clone()),
+            Some(GlobalFlag::CaCert) => {
+                has_remote_flags = true;
+                take_path_flag(&mut iter, word, &mut ca_cert)?;
+            },
+            None => rest.push(word.clone()),
         }
     }
-    let outcome = parse_action(&rest)?;
+    let outcome = parse_action(&rest, has_remote_flags)?;
     let action = match outcome {
         ParsedAction::Help(topic) => return Ok(Parsed::Help(topic)),
         ParsedAction::Action(action) => action,
@@ -322,11 +360,11 @@ pub(crate) fn parse(words: &[String]) -> Result<Parsed, String> {
     Ok(Parsed::Request(Box::new(Request { endpoint, session_file, action })))
 }
 
-fn parse_action(words: &[String]) -> Result<ParsedAction, String> {
+fn parse_action(words: &[String], has_remote_flags: bool) -> Result<ParsedAction, String> {
     let Some((first, tail)) = words.split_first() else {
         return Err(crate::commands::parse_error(
             "admin: missing subcommand",
-            "serialmint admin --help",
+            crate::commands::HelpTopic::Admin,
         ));
     };
     let first = first.as_str();
@@ -336,16 +374,27 @@ fn parse_action(words: &[String]) -> Result<ParsedAction, String> {
         }
         return Err(crate::commands::parse_error(
             format!("admin: {first} takes no extra arguments"),
-            "serialmint admin --help",
+            crate::commands::HelpTopic::Admin,
+        ));
+    }
+    if let Some(local) = crate::commands::LocalAdminCommand::parse(first) {
+        assert!(
+            has_remote_flags,
+            "local admin command '{}' reached remote parser without remote flags",
+            local.name(),
+        );
+        if contains_help(tail) {
+            return Ok(ParsedAction::Help(local.help_topic()));
+        }
+        return Err(crate::commands::parse_error(
+            format!(
+                "admin {}: direct-database commands do not accept remote gRPC flags",
+                local.name(),
+            ),
+            local.help_topic(),
         ));
     }
     match first {
-        "create" | "deactivate" | "remove-passkeys" | "sync-permissions" => {
-            Err(crate::commands::parse_error(
-                format!("admin {first}: direct-database commands do not accept remote gRPC flags"),
-                &format!("serialmint admin {first} --help"),
-            ))
-        },
         "sign-in" => parse_sign_in(tail),
         "sign-out" => expect_empty(
             "sign-out",
@@ -379,14 +428,20 @@ fn parse_action(words: &[String]) -> Result<ParsedAction, String> {
             |json| Action::Solvency { json },
             crate::commands::HelpTopic::AdminSolvency,
         ),
-        other if other.starts_with('-') => Err(crate::commands::parse_error(
-            format!("admin: unrecognized option '{other}'"),
-            "serialmint admin --help",
-        )),
-        other => Err(crate::commands::parse_error(
-            format!("admin: unknown subcommand '{other}'"),
-            "serialmint admin --help",
-        )),
+        other if other.starts_with('-') => {
+            let shown = crate::commands::escape_argument(other);
+            Err(crate::commands::parse_error(
+                format!("admin: unrecognized option '{shown}'"),
+                crate::commands::HelpTopic::Admin,
+            ))
+        },
+        other => {
+            let shown = crate::commands::escape_argument(other);
+            Err(crate::commands::parse_error(
+                format!("admin: unknown subcommand '{shown}'"),
+                crate::commands::HelpTopic::Admin,
+            ))
+        },
     }
 }
 
@@ -4001,7 +4056,12 @@ mod tests {
         let empty = crate::admin_cli::parse(&words(&[])).unwrap_err();
         assert!(empty.contains("admin: missing subcommand"), "{empty}");
         assert!(empty.contains("serialmint admin --help"), "{empty}");
-        for local in ["create", "deactivate", "remove-passkeys", "sync-permissions"] {
+        for (local, topic) in [
+            ("create", crate::commands::HelpTopic::AdminCreate),
+            ("deactivate", crate::commands::HelpTopic::AdminDeactivate),
+            ("remove-passkeys", crate::commands::HelpTopic::AdminRemovePasskeys),
+            ("sync-permissions", crate::commands::HelpTopic::AdminSyncPermissions),
+        ] {
             let error = crate::admin_cli::parse(&words(&["--endpoint", "127.0.0.1:50052", local]))
                 .unwrap_err();
             assert!(
@@ -4011,6 +4071,16 @@ mod tests {
             assert!(
                 error.contains(&format!("serialmint admin {local} --help")),
                 "{local}: {error}"
+            );
+            assert_eq!(
+                crate::admin_cli::parse(&words(&[
+                    "--endpoint",
+                    "127.0.0.1:50052",
+                    local,
+                    "--help"
+                ])),
+                Ok(crate::admin_cli::Parsed::Help(topic)),
+                "{local}",
             );
         }
 
