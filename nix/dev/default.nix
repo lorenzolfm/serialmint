@@ -20,9 +20,9 @@ let
   localPostgres = postgres.cluster { directory = ''"$PWD/.postgres"''; };
 
   localTestPostgres = testPostgres {
-    directory = ''"${
+    prefix = ''"${
       if pkgs.stdenv.hostPlatform.isDarwin then "/tmp" else "/dev/shm"
-    }/serialmint-test-$(id -u)-$(printf '%s' "$PWD" | cksum | cut --delimiter=' ' --fields=1)"'';
+    }/serialmint-test-$(id -u)"'';
   };
 
   records = map (

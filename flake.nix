@@ -93,16 +93,23 @@
           testPostgres = import ./nix/test-postgres.nix { inherit pkgs postgres; };
 
           sandboxTestPostgres = testPostgres {
-            directory = ''"$NIX_BUILD_TOP/test-postgres"'';
+            prefix = ''"$NIX_BUILD_TOP/pg"'';
           };
 
           onTestPostgres = command: ''
-            DATABASE_URL="$(test-postgres up)"
+            ${import ./nix/test-postgres-lock.nix {
+              inherit pkgs;
+              command = "test-postgres";
+              mode = "shared";
+            }}
+            DATABASE_URL="$(test-postgres up 8>&-)"
             export DATABASE_URL PGREQUIREAUTH=none
 
             status=0
             ${pkgs.lib.trim command} || status=$?
             test-postgres ssi-check || status=$?
+            touch "$directory/idle"
+            exec 8>&-
             if [ "$status" -ne 0 ]; then
               exit "$status"
             fi
@@ -153,7 +160,7 @@
               NEXTEST_SHOW_PROGRESS = "counter";
               buildPhaseCargoCommand = ''
                 (
-                  trap 'test-postgres remove' EXIT
+                  trap 'exec 8>&-; test-postgres remove' EXIT
 
                   ${onTestPostgres ''
                     cargo nextest run --cargo-profile "$CARGO_PROFILE" --profile ci \
@@ -842,7 +849,12 @@
               '';
 
           testPostgresCheck = import ./nix/test-postgres-check.nix {
-            inherit pkgs postgres sandboxTestPostgres;
+            inherit
+              pkgs
+              postgres
+              sandboxTestPostgres
+              onTestPostgres
+              ;
           };
 
           dev = import ./nix/dev {
