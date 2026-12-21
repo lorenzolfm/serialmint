@@ -1330,14 +1330,6 @@ impl crate::watch::Watch for ProofStateWatch {
     }
 }
 
-pub async fn watch_proof_state(
-    database: &database::Pool,
-    hub: &crate::watch::Hub<ProofStateWatch>,
-    hashed_secret: cashu::Point,
-) -> Result<crate::watch::Opened<ProofStateWatch>, database::Error> {
-    hub.open(database, hashed_secret).await
-}
-
 pub async fn watch_proof_states(
     database: &database::Pool,
     hub: &crate::watch::Hub<ProofStateWatch>,

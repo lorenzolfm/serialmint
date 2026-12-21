@@ -192,13 +192,23 @@ async fn admin_create_refuses_keys_other_than_the_databases() {
 #[tokio::test]
 async fn arguments_that_name_no_command_are_refused_with_the_usage() {
     let directory = crate::directory("arguments_that_name_no_command");
-    let arguments = [&["admin"][..], &["admin", "create", "admin@example.com"], &["serve"]];
-    for arguments in arguments {
+    let cases = [
+        (&["admin"][..], "admin: missing subcommand", "serialmint admin --help"),
+        (
+            &["admin", "create", "admin@example.com"],
+            "reads admin email from stdin",
+            "serialmint admin create --help",
+        ),
+        (&["serve"], "unknown command 'serve'", "serialmint --help"),
+    ];
+    for (arguments, reason, help_hint) in cases {
         let refused = crate::binary(&directory, &[]).args(arguments).output().await.unwrap();
 
         assert_eq!(refused.status.code(), Some(1), "{arguments:?}");
         let stderr = String::from_utf8(refused.stderr).unwrap();
-        assert!(stderr.contains("usage: serialmint"), "{arguments:?}: {stderr}");
+        assert!(stderr.contains(reason), "{arguments:?}: {stderr}");
+        assert!(stderr.contains(help_hint), "{arguments:?}: {stderr}");
+        assert!(!stderr.contains("admin@example.com"), "{arguments:?}: {stderr}");
     }
 }
 
