@@ -456,6 +456,11 @@ mod tests {
 
         assert_eq!(limiter.try_acquire_at(bob, start), Ok(()));
 
+        let partial = start + std::time::Duration::from_millis(500);
+        let rounded_up = limiter.try_acquire_at(alice, partial).unwrap_err();
+        assert_eq!(rounded_up.scope, super::LimitScope::PerIp);
+        assert_eq!(rounded_up.retry_after.get(), 2);
+
         let halfway = start + std::time::Duration::from_millis(1_100);
         let still_refused = limiter.try_acquire_at(alice, halfway).unwrap_err();
         assert_eq!(still_refused.scope, super::LimitScope::PerIp);
@@ -487,6 +492,20 @@ mod tests {
 
         let refilled = start + std::time::Duration::from_millis(2_000);
         assert_eq!(limiter.try_acquire_at(fourth, refilled), Ok(()));
+
+        let cleanup_limiter = super::QuoteLimiter::new(
+            super::QuoteEndpoint::MeltQuote,
+            endpoint_limits(1, 100, 2, 1_000, 16),
+        );
+        let first = ip("198.51.100.10");
+        let second = ip("198.51.100.11");
+        assert_eq!(cleanup_limiter.try_acquire_at(first, start), Ok(()));
+        let later = start + std::time::Duration::from_millis(200);
+        assert_eq!(cleanup_limiter.try_acquire_at(second, later), Ok(()));
+        assert_eq!(cleanup_limiter.tracked_ip_count(), 2);
+        let global_refused = cleanup_limiter.try_acquire_at(first, later).unwrap_err();
+        assert_eq!(global_refused.scope, super::LimitScope::Global);
+        assert_eq!(cleanup_limiter.tracked_ip_count(), 1);
     }
 
     #[test]
@@ -508,16 +527,67 @@ mod tests {
         );
         assert_eq!(limiter.tracked_ip_count(), 3);
 
-        let after_first_refilled = start + std::time::Duration::from_millis(1_050);
-        assert_eq!(limiter.try_acquire_at(ip("192.0.2.4"), after_first_refilled), Ok(()));
-        assert_eq!(limiter.tracked_ip_count(), 3);
+        let after_two_refilled = start + std::time::Duration::from_millis(1_150);
+        assert_eq!(limiter.try_acquire_at(ip("192.0.2.4"), after_two_refilled), Ok(()));
+        assert_eq!(limiter.tracked_ip_count(), 2);
 
-        let burst_time = start + std::time::Duration::from_millis(1_060);
+        let burst_time = start + std::time::Duration::from_millis(1_160);
         for host in 10_u8..30_u8 {
             let client = std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, host));
             assert_eq!(limiter.try_acquire_at(client, burst_time), Ok(()));
             assert!(limiter.tracked_ip_count() <= 3);
         }
+    }
+
+    #[test]
+    fn per_ip_map_evicts_stalest_entry_and_preserves_existing_ip_at_capacity() {
+        let start = tokio::time::Instant::now();
+        for host in 1_u8..=20_u8 {
+            let limiter = super::QuoteLimiter::new(
+                super::QuoteEndpoint::MintQuote,
+                endpoint_limits(1, 10_000, 100, 10, 2),
+            );
+            let oldest = std::net::IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, host));
+            let newer = std::net::IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, host + 50));
+            let incoming = std::net::IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, host + 100));
+
+            assert_eq!(limiter.try_acquire_at(oldest, start), Ok(()));
+            assert_eq!(
+                limiter.try_acquire_at(newer, start + std::time::Duration::from_millis(10)),
+                Ok(())
+            );
+            assert_eq!(
+                limiter.try_acquire_at(incoming, start + std::time::Duration::from_millis(20)),
+                Ok(())
+            );
+            assert_eq!(limiter.tracked_ip_count(), 2);
+            let newer_refused = limiter
+                .try_acquire_at(newer, start + std::time::Duration::from_millis(30))
+                .unwrap_err();
+            assert_eq!(newer_refused.scope, super::LimitScope::PerIp);
+            assert_eq!(
+                limiter.try_acquire_at(oldest, start + std::time::Duration::from_millis(40)),
+                Ok(())
+            );
+        }
+
+        let limiter = super::QuoteLimiter::new(
+            super::QuoteEndpoint::MintQuote,
+            endpoint_limits(2, 10_000, 10, 10, 2),
+        );
+        let alice = ip("203.0.113.1");
+        let bob = ip("203.0.113.2");
+        assert_eq!(limiter.try_acquire_at(alice, start), Ok(()));
+        assert_eq!(
+            limiter.try_acquire_at(bob, start + std::time::Duration::from_millis(10)),
+            Ok(())
+        );
+        assert_eq!(limiter.tracked_ip_count(), 2);
+        assert_eq!(
+            limiter.try_acquire_at(bob, start + std::time::Duration::from_millis(20)),
+            Ok(())
+        );
+        assert_eq!(limiter.tracked_ip_count(), 2);
     }
 
     #[tokio::test]
@@ -584,5 +654,13 @@ mod tests {
             super::EndpointQuoteLimits::try_new(big, small, std::num::NonZeroUsize::MIN),
             Err(super::QuoteLimitsError::PerIpBurstExceedsGlobal)
         );
+        assert_eq!(
+            super::EndpointQuoteLimits::try_new(small, small, std::num::NonZeroUsize::MIN),
+            Ok(super::EndpointQuoteLimits::new(small, small, std::num::NonZeroUsize::MIN))
+        );
+        assert_eq!(super::QuoteEndpoint::MintQuote.as_str(), "mint_quote");
+        assert_eq!(super::QuoteEndpoint::MeltQuote.as_str(), "melt_quote");
+        assert_eq!(super::LimitScope::PerIp.as_str(), "per_ip");
+        assert_eq!(super::LimitScope::Global.as_str(), "global");
     }
 }

@@ -679,4 +679,49 @@ mod tests {
         assert!(error.to_string().starts_with("logs: "), "{error}");
         assert!(!error.to_string().contains("traces"), "{error}");
     }
+
+    #[test]
+    fn quote_rate_limit_metrics_records_endpoint_and_scope() {
+        use opentelemetry::metrics::MeterProvider as _;
+
+        let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+        let reader = opentelemetry_sdk::metrics::PeriodicReader::builder(exporter.clone()).build();
+        let provider =
+            opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader).build();
+        let meter = provider.meter("test");
+        let metrics = crate::QuoteRateLimitMetrics::new(&meter);
+        metrics.record_rejection("mint_quote", "per_ip");
+        provider.force_flush().unwrap();
+
+        let finished = exporter.get_finished_metrics().unwrap();
+        let mut recorded = Vec::new();
+        for resource in &finished {
+            for scope in resource.scope_metrics() {
+                for metric in scope.metrics() {
+                    if metric.name() != crate::QUOTE_RATE_LIMITED_METRIC {
+                        continue;
+                    }
+                    let opentelemetry_sdk::metrics::data::AggregatedMetrics::U64(
+                        opentelemetry_sdk::metrics::data::MetricData::Sum(sum),
+                    ) = metric.data()
+                    else {
+                        panic!("quote rate-limit metric must be a u64 counter sum");
+                    };
+                    for point in sum.data_points() {
+                        let mut endpoint = String::new();
+                        let mut scope_label = String::new();
+                        for kv in point.attributes() {
+                            if kv.key.as_str() == "endpoint" {
+                                endpoint = kv.value.as_str().into_owned();
+                            } else if kv.key.as_str() == "scope" {
+                                scope_label = kv.value.as_str().into_owned();
+                            }
+                        }
+                        recorded.push((endpoint, scope_label, point.value()));
+                    }
+                }
+            }
+        }
+        assert_eq!(recorded, vec![("mint_quote".to_owned(), "per_ip".to_owned(), 1)]);
+    }
 }
