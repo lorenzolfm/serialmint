@@ -417,6 +417,76 @@ pub async fn verify_lightning_node(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum CursorBootstrapState {
+    AlreadySeeded { settle_index: std::num::NonZeroU64 },
+    EmptyWithoutUnpaidQuotes,
+    EmptyWithUnpaidQuotes,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum SeedCursorOutcome {
+    Seeded { settle_index: std::num::NonZeroU64, synced_at: time::OffsetDateTime },
+    SyncedEmptyHistory { synced_at: time::OffsetDateTime },
+    AlreadySeeded,
+    BlockedByUnpaidQuotes,
+}
+
+pub async fn inspect_cursor_bootstrap(
+    database: &database::Pool,
+) -> Result<CursorBootstrapState, database::Error> {
+    let state = database
+        .read(async |connection| {
+            database::queries::lightning_cursor::inspect_bootstrap(connection).await
+        })
+        .await?;
+    Ok(match state {
+        database::queries::lightning_cursor::CursorBootstrapState::AlreadySeeded(cursor) => {
+            CursorBootstrapState::AlreadySeeded { settle_index: cursor.settle_index() }
+        },
+        database::queries::lightning_cursor::CursorBootstrapState::EmptyWithoutUnpaidQuotes => {
+            CursorBootstrapState::EmptyWithoutUnpaidQuotes
+        },
+        database::queries::lightning_cursor::CursorBootstrapState::EmptyWithUnpaidQuotes => {
+            CursorBootstrapState::EmptyWithUnpaidQuotes
+        },
+    })
+}
+
+pub async fn seed_cursor_if_empty(
+    database: &database::Pool,
+    tip: Option<database::types::PositiveBigint>,
+) -> Result<SeedCursorOutcome, database::Error> {
+    let outcome = database
+        .write(async move |connection| {
+            database::queries::lightning_cursor::seed_if_empty(connection, tip).await
+        })
+        .await?;
+    Ok(match outcome {
+        database::queries::lightning_cursor::SeedCursorOutcome::Seeded { cursor, synced_at } => {
+            let Some(expected_tip) = tip else {
+                unreachable!("seed_if_empty returned Seeded without a tip");
+            };
+            assert_eq!(i64::try_from(cursor.settle_index().get()), Ok(*expected_tip));
+            SeedCursorOutcome::Seeded { settle_index: cursor.settle_index(), synced_at }
+        },
+        database::queries::lightning_cursor::SeedCursorOutcome::SyncedEmptyHistory {
+            synced_at,
+        } => {
+            assert!(tip.is_none());
+            SeedCursorOutcome::SyncedEmptyHistory { synced_at }
+        },
+        database::queries::lightning_cursor::SeedCursorOutcome::AlreadySeeded => {
+            SeedCursorOutcome::AlreadySeeded
+        },
+        database::queries::lightning_cursor::SeedCursorOutcome::BlockedByUnpaidQuotes => {
+            SeedCursorOutcome::BlockedByUnpaidQuotes
+        },
+    })
+}
+
 pub async fn read_cursor(database: &database::Pool) -> Result<CursorSnapshot, database::Error> {
     database
         .read(async |connection| {
@@ -3254,5 +3324,117 @@ mod tests {
             write!(&mut actual_hex, "{byte:02x}").unwrap();
         }
         assert_eq!(actual_hex, "2f52faa4193c273f4422e7c5d07030776faf87fe14b954c62bd286e5bbb3ff5e");
+    }
+
+    #[tokio::test]
+    async fn seed_cursor_if_empty_seeds_cursor_and_sync_only_without_unpaid_quotes() {
+        let (_test_database, database, _mint_keys, _keyset) = setup(2).await;
+
+        assert_eq!(
+            crate::mint::inspect_cursor_bootstrap(&database).await.unwrap(),
+            crate::mint::CursorBootstrapState::EmptyWithoutUnpaidQuotes
+        );
+
+        let tip = database::types::PositiveBigint::try_from(12_345).unwrap();
+        let seeded = crate::mint::seed_cursor_if_empty(&database, Some(tip)).await.unwrap();
+        let crate::mint::SeedCursorOutcome::Seeded { settle_index, synced_at } = seeded else {
+            panic!("expected Seeded: {seeded:?}");
+        };
+        assert_eq!(settle_index.get(), 12_345);
+        assert_eq!(crate::mint::read_cursor(&database).await.unwrap().settle_index, 12_345);
+        let stored_sync = database
+            .read(async |connection| {
+                database::queries::lightning_cursor::read_synced_at(connection).await
+            })
+            .await
+            .unwrap();
+        assert_eq!(stored_sync, Some(synced_at));
+        assert_eq!(
+            crate::mint::inspect_cursor_bootstrap(&database).await.unwrap(),
+            crate::mint::CursorBootstrapState::AlreadySeeded { settle_index }
+        );
+
+        let higher_tip = database::types::PositiveBigint::try_from(99_999).unwrap();
+        assert_eq!(
+            crate::mint::seed_cursor_if_empty(&database, Some(higher_tip)).await.unwrap(),
+            crate::mint::SeedCursorOutcome::AlreadySeeded
+        );
+        assert_eq!(crate::mint::read_cursor(&database).await.unwrap().settle_index, 12_345);
+    }
+
+    #[tokio::test]
+    async fn seed_cursor_if_empty_records_sync_for_empty_history_and_blocks_on_unpaid_quotes() {
+        let (_test_database, database, _mint_keys, _keyset) = setup(2).await;
+
+        let empty_outcome = crate::mint::seed_cursor_if_empty(&database, None).await.unwrap();
+        let crate::mint::SeedCursorOutcome::SyncedEmptyHistory { synced_at } = empty_outcome else {
+            panic!("expected SyncedEmptyHistory: {empty_outcome:?}");
+        };
+        assert_eq!(crate::mint::read_cursor(&database).await.unwrap().settle_index, 0);
+        let stored_sync = database
+            .read(async |connection| {
+                database::queries::lightning_cursor::read_synced_at(connection).await
+            })
+            .await
+            .unwrap();
+        assert_eq!(stored_sync, Some(synced_at));
+
+        let (_test_database_2, database_2, _mint_keys_2, _keyset_2) = setup(2).await;
+        let _quote = create_unpaid_quote(&database_2, 10, 0).await;
+        assert_eq!(
+            crate::mint::inspect_cursor_bootstrap(&database_2).await.unwrap(),
+            crate::mint::CursorBootstrapState::EmptyWithUnpaidQuotes
+        );
+        let tip = database::types::PositiveBigint::try_from(500).unwrap();
+        assert_eq!(
+            crate::mint::seed_cursor_if_empty(&database_2, Some(tip)).await.unwrap(),
+            crate::mint::SeedCursorOutcome::BlockedByUnpaidQuotes
+        );
+        assert_eq!(crate::mint::read_cursor(&database_2).await.unwrap().settle_index, 0);
+        let stored_sync_2 = database_2
+            .read(async |connection| {
+                database::queries::lightning_cursor::read_synced_at(connection).await
+            })
+            .await
+            .unwrap();
+        assert_eq!(stored_sync_2, None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn seed_cursor_if_empty_concurrent_pods_seed_once_without_error() {
+        let (_test_database, database, _mint_keys, _keyset) = setup(8).await;
+        let workers = 4;
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(workers));
+        let tip = database::types::PositiveBigint::try_from(7_777).unwrap();
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..workers {
+            let database = database.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            tasks.spawn(async move {
+                barrier.wait().await;
+                database::within(
+                    database::Budget::of(1),
+                    crate::mint::seed_cursor_if_empty(&database, Some(tip)),
+                )
+                .await
+            });
+        }
+        let mut seeded_count = 0_usize;
+        let mut already_seeded_count = 0_usize;
+        while let Some(joined) = tasks.join_next().await {
+            match joined.unwrap().unwrap() {
+                crate::mint::SeedCursorOutcome::Seeded { settle_index, .. } => {
+                    assert_eq!(settle_index.get(), 7_777);
+                    seeded_count += 1;
+                },
+                crate::mint::SeedCursorOutcome::AlreadySeeded => {
+                    already_seeded_count += 1;
+                },
+                other => panic!("unexpected concurrent bootstrap outcome: {other:?}"),
+            }
+        }
+        assert_eq!(seeded_count, 1);
+        assert_eq!(already_seeded_count, workers - 1);
+        assert_eq!(crate::mint::read_cursor(&database).await.unwrap().settle_index, 7_777);
     }
 }

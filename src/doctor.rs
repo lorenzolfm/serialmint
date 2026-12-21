@@ -545,21 +545,66 @@ async fn check_lnd_probe(
         features::mint::inspect_lightning_node(&pool, node.identity_pubkey),
     );
     match tokio::time::timeout(database::TRANSACTION_TIMEOUT, inspection).await {
-        Ok(Ok(features::mint::LightningNodeInspection::Matched)) => crate::readiness::CheckResult {
+        Ok(Ok(
+            binding @ (features::mint::LightningNodeInspection::Matched
+            | features::mint::LightningNodeInspection::Unbound),
+        )) => check_cursor_bootstrap(&pool, &client, binding, node.identity_pubkey).await,
+        Ok(Err(error)) => failed(error.to_string()),
+        Err(_) => failed("database LND identity inspection timed out".to_owned()),
+    }
+}
+
+async fn check_cursor_bootstrap(
+    pool: &database::Pool,
+    client: &serialmint::lightning::LndClient,
+    binding: features::mint::LightningNodeInspection,
+    identity_pubkey: features::melt::NodePubkey,
+) -> crate::readiness::CheckResult {
+    let failed = |detail| crate::readiness::CheckResult {
+        name: "lnd_probe",
+        status: crate::readiness::CheckStatus::Fail,
+        detail,
+    };
+    let cursor_state =
+        database::within(database::Budget::of(1), features::mint::inspect_cursor_bootstrap(pool));
+    let state = match tokio::time::timeout(database::TRANSACTION_TIMEOUT, cursor_state).await {
+        Ok(Ok(state)) => state,
+        Ok(Err(error)) => return failed(format!("settlement cursor inspection: {error}")),
+        Err(_) => return failed("database settlement cursor inspection timed out".to_owned()),
+    };
+    match state {
+        features::mint::CursorBootstrapState::AlreadySeeded { .. }
+        | features::mint::CursorBootstrapState::EmptyWithoutUnpaidQuotes => {},
+        features::mint::CursorBootstrapState::EmptyWithUnpaidQuotes => {
+            if let Err(error) = client.check_first_settled().await {
+                let prefix = match binding {
+                    features::mint::LightningNodeInspection::Matched => "LND identity matches",
+                    features::mint::LightningNodeInspection::Unbound => {
+                        "LND reachable and database unbound"
+                    },
+                };
+                return failed(format!(
+                    "{prefix}, but lightning_cursor is empty with unpaid mint_quotes \
+                     blocking automatic tip seeding and settle_index 1 is unreachable ({error}); \
+                     see docs/runbooks/disaster-recovery.md",
+                ));
+            }
+        },
+    }
+    match binding {
+        features::mint::LightningNodeInspection::Matched => crate::readiness::CheckResult {
             name: "lnd_probe",
             status: crate::readiness::CheckStatus::Pass,
             detail: "LND identity matches and macaroon has all required permissions".to_owned(),
         },
-        Ok(Ok(features::mint::LightningNodeInspection::Unbound)) => crate::readiness::CheckResult {
+        features::mint::LightningNodeInspection::Unbound => crate::readiness::CheckResult {
             name: "lnd_probe",
             status: crate::readiness::CheckStatus::Warn,
             detail: format!(
                 "LND reachable but database unbound. Verify identity_pubkey {} before first boot",
-                node.identity_pubkey.to_hex(),
+                identity_pubkey.to_hex(),
             ),
         },
-        Ok(Err(error)) => failed(error.to_string()),
-        Err(_) => failed("database LND identity inspection timed out".to_owned()),
     }
 }
 
