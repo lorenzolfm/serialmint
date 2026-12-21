@@ -1,14 +1,14 @@
+use rayon::iter::IntoParallelIterator as _;
+use rayon::iter::ParallelIterator as _;
 use sha2::Digest as _;
 
 const PARALLEL_ITEMS_PER_WORKER: usize = 16;
 const PARALLEL_WORKERS_MAX: usize = 4;
 const PARALLEL_HELPER_THREADS_MAX: usize = 64;
-const HELPER_SLOT_ACQUIRE_ATTEMPTS_MAX: usize = 64;
 
 const _: () = assert!(PARALLEL_ITEMS_PER_WORKER > 0);
 const _: () = assert!(PARALLEL_WORKERS_MAX >= 1);
 const _: () = assert!(PARALLEL_HELPER_THREADS_MAX >= PARALLEL_WORKERS_MAX);
-const _: () = assert!(HELPER_SLOT_ACQUIRE_ATTEMPTS_MAX > 0);
 const _: () = assert!(crate::keysets::ARRAY_LENGTH_MAX == 100);
 const _: () = assert!(crate::keysets::ARRAY_LENGTH_MAX_USIZE == 100);
 const _: () = assert!(database::queries::proofs::BATCH_MAX.get() == 100);
@@ -383,81 +383,40 @@ pub(crate) struct SignedOutputs {
 type SignedOutputChunk =
     (Vec<database::queries::blind_signatures::NewBlindSignature>, Vec<IssuedSignature>);
 
-struct HelperThreadBudget {
-    in_use: std::sync::atomic::AtomicUsize,
-}
-
-impl HelperThreadBudget {
-    const fn new() -> Self {
-        Self { in_use: std::sync::atomic::AtomicUsize::new(0) }
-    }
-
-    fn try_acquire(
-        &self,
-        workers: BatchWorkers,
-        parallelism: std::num::NonZeroUsize,
-    ) -> HelperSlots<'_> {
-        let requested = workers.get() - 1;
-        let cap = (parallelism.get() - 1).min(PARALLEL_HELPER_THREADS_MAX);
-        if requested == 0 {
-            return HelperSlots { budget: self, count: 0 };
-        }
-        let mut current = self.in_use.load(std::sync::atomic::Ordering::Acquire);
-        for _ in 0..HELPER_SLOT_ACQUIRE_ATTEMPTS_MAX {
-            let available = cap.saturating_sub(current);
-            let granted = requested.min(available);
-            if granted == 0 {
-                return HelperSlots { budget: self, count: 0 };
-            }
-            let next = current
-                .checked_add(granted)
-                .unwrap_or_else(|| unreachable!("granted <= cap <= PARALLEL_HELPER_THREADS_MAX"));
-            assert!(next <= cap);
-            match self.in_use.compare_exchange_weak(
-                current,
-                next,
-                std::sync::atomic::Ordering::AcqRel,
-                std::sync::atomic::Ordering::Acquire,
-            ) {
-                Ok(_) => return HelperSlots { budget: self, count: granted },
-                Err(observed) => current = observed,
-            }
-        }
-        HelperSlots { budget: self, count: 0 }
-    }
-
-    fn release(&self, count: usize) {
-        if count == 0 {
-            return;
-        }
-        let previous = self.in_use.fetch_sub(count, std::sync::atomic::Ordering::Release);
-        assert!(previous >= count, "released more helper slots than were acquired");
-    }
-}
-
-struct HelperSlots<'a> {
-    budget: &'a HelperThreadBudget,
-    count: usize,
-}
-
-impl HelperSlots<'_> {
-    const fn count(&self) -> usize {
-        self.count
-    }
-}
-
-impl Drop for HelperSlots<'_> {
-    fn drop(&mut self) {
-        self.budget.release(self.count);
-    }
-}
-
-static HELPER_THREAD_BUDGET: HelperThreadBudget = HelperThreadBudget::new();
-
 fn host_parallelism() -> std::num::NonZeroUsize {
     static PARALLELISM: std::sync::OnceLock<std::num::NonZeroUsize> = std::sync::OnceLock::new();
     *PARALLELISM
         .get_or_init(|| std::thread::available_parallelism().unwrap_or(std::num::NonZeroUsize::MIN))
+}
+
+fn batch_pool_thread_count(parallelism: std::num::NonZeroUsize) -> usize {
+    let count = parallelism.get().min(PARALLEL_HELPER_THREADS_MAX);
+    assert!(count >= 1);
+    assert!(count <= PARALLEL_HELPER_THREADS_MAX);
+    count
+}
+
+fn batch_thread_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let num_threads = batch_pool_thread_count(host_parallelism());
+        match rayon::ThreadPoolBuilder::new()
+            .num_threads(num_threads)
+            .thread_name(|index| format!("serialmint-crypto-{index}"))
+            .build()
+        {
+            Ok(pool) => Some(pool),
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    num_threads,
+                    "failed to initialize batch crypto thread pool; running chunks inline"
+                );
+                None
+            },
+        }
+    })
+    .as_ref()
 }
 
 pub(crate) fn batch_worker_count(item_count: usize, available_parallelism: usize) -> BatchWorkers {
@@ -596,9 +555,14 @@ pub(crate) fn prepare_sorted_spent_proofs<T>(
     new_proofs
 }
 
-enum ChunkOutcome<'scope, R> {
-    Spawned(std::thread::ScopedJoinHandle<'scope, R>),
-    Inline(R),
+fn run_batch_chunks_inline<C, I: Iterator<Item = C>, R>(
+    item_count: usize,
+    make_chunks: impl FnOnce(usize) -> I,
+    run_chunk: impl Fn(C) -> R,
+) -> Vec<R> {
+    let results: Vec<R> = make_chunks(item_count).map(run_chunk).collect();
+    assert_eq!(results.len(), 1);
+    results
 }
 
 fn run_batch_chunks<C: Copy + Send, I: Iterator<Item = C>, R: Send>(
@@ -610,50 +574,19 @@ fn run_batch_chunks<C: Copy + Send, I: Iterator<Item = C>, R: Send>(
     assert!(item_count > 0);
     assert!(item_count <= crate::keysets::ARRAY_LENGTH_MAX_USIZE);
     assert!(workers.get() <= PARALLEL_WORKERS_MAX);
-    let helper_slots = HELPER_THREAD_BUDGET.try_acquire(workers, host_parallelism());
-    let active_workers = 1 + helper_slots.count();
-    assert!(active_workers >= 1);
-    assert!(active_workers <= workers.get());
-    assert!(active_workers <= PARALLEL_WORKERS_MAX);
-    let chunk_size = item_count.div_ceil(active_workers);
-    let run_chunk = &run_chunk;
-
-    let results = std::thread::scope(|scope| {
-        let mut chunks = make_chunks(chunk_size);
-        let first_chunk = chunks.next().unwrap_or_else(|| unreachable!("SwapBatch is never empty"));
-
-        let mut outcomes = Vec::with_capacity(helper_slots.count());
-        for chunk in chunks {
-            let outcome =
-                match std::thread::Builder::new().spawn_scoped(scope, move || run_chunk(chunk)) {
-                    Ok(handle) => ChunkOutcome::Spawned(handle),
-                    Err(error) => {
-                        tracing::warn!(
-                            error = %error,
-                            "failed to spawn batch helper thread; running chunk inline"
-                        );
-                        ChunkOutcome::Inline(run_chunk(chunk))
-                    },
-                };
-            outcomes.push(outcome);
-        }
-
-        let mut results = Vec::with_capacity(active_workers);
-        results.push(run_chunk(first_chunk));
-        for outcome in outcomes {
-            let result = match outcome {
-                ChunkOutcome::Spawned(handle) => {
-                    handle.join().unwrap_or_else(|panicked| std::panic::resume_unwind(panicked))
-                },
-                ChunkOutcome::Inline(result) => result,
-            };
-            results.push(result);
-        }
-        results
-    });
-    drop(helper_slots);
+    if workers.get() == 1 {
+        return run_batch_chunks_inline(item_count, make_chunks, run_chunk);
+    }
+    let Some(pool) = batch_thread_pool() else {
+        return run_batch_chunks_inline(item_count, make_chunks, run_chunk);
+    };
+    let chunk_size = item_count.div_ceil(workers.get());
+    let chunks: Vec<C> = make_chunks(chunk_size).collect();
+    assert!(!chunks.is_empty());
+    assert!(chunks.len() <= workers.get());
+    let results: Vec<R> = pool.install(|| chunks.into_par_iter().map(&run_chunk).collect());
     assert!(!results.is_empty());
-    assert!(results.len() <= active_workers);
+    assert!(results.len() <= workers.get());
     results
 }
 
@@ -3018,55 +2951,114 @@ mod tests {
     }
 
     #[test]
-    fn helper_thread_budget_caps_grants_and_releases_on_drop() {
-        let workers_one = crate::swap::batch_worker_count(1, 16);
-        let workers_two = crate::swap::batch_worker_count(32, 16);
-        let workers_three = crate::swap::batch_worker_count(48, 16);
-        let workers_four = crate::swap::batch_worker_count(64, 16);
+    fn batch_thread_pool_reuses_bounded_workers_and_handles_concurrent_batches() {
         let parallelism_one = std::num::NonZeroUsize::MIN;
-        let parallelism_five = std::num::NonZeroUsize::new(5).unwrap();
+        let parallelism_four = std::num::NonZeroUsize::new(4).unwrap();
+        let parallelism_max =
+            std::num::NonZeroUsize::new(crate::swap::PARALLEL_HELPER_THREADS_MAX).unwrap();
         let parallelism_huge =
             std::num::NonZeroUsize::new(crate::swap::PARALLEL_HELPER_THREADS_MAX + 10).unwrap();
 
-        let budget = crate::swap::HelperThreadBudget::new();
-        assert_eq!(budget.try_acquire(workers_one, parallelism_five).count(), 0);
-        assert_eq!(budget.try_acquire(workers_four, parallelism_one).count(), 0);
+        assert_eq!(crate::swap::batch_pool_thread_count(parallelism_one), 1);
+        assert_eq!(crate::swap::batch_pool_thread_count(parallelism_four), 4);
+        assert_eq!(
+            crate::swap::batch_pool_thread_count(parallelism_max),
+            crate::swap::PARALLEL_HELPER_THREADS_MAX,
+        );
+        assert_eq!(
+            crate::swap::batch_pool_thread_count(parallelism_huge),
+            crate::swap::PARALLEL_HELPER_THREADS_MAX,
+        );
 
-        let first = budget.try_acquire(workers_four, parallelism_five);
-        assert_eq!(first.count(), 3);
-        let second = budget.try_acquire(workers_four, parallelism_five);
-        assert_eq!(second.count(), 1);
-        let third = budget.try_acquire(workers_three, parallelism_five);
-        assert_eq!(third.count(), 0);
+        let caller_id = std::thread::current().id();
+        let small_items: Vec<usize> = (0..31).collect();
+        let small_workers = crate::swap::batch_worker_count(small_items.len(), 16);
+        assert_eq!(small_workers.get(), 1);
+        let small_results = crate::swap::run_batch_chunks(
+            small_items.len(),
+            small_workers,
+            |chunk_size| small_items.chunks(chunk_size),
+            |chunk| (chunk.to_vec(), std::thread::current().id()),
+        );
+        assert_eq!(small_results.len(), 1);
+        assert_eq!(small_results[0].0, small_items);
+        assert_eq!(small_results[0].1, caller_id);
 
-        drop(second);
-        let fourth = budget.try_acquire(workers_three, parallelism_five);
-        assert_eq!(fourth.count(), 1);
+        let expected_pool_size =
+            crate::swap::batch_pool_thread_count(crate::swap::host_parallelism());
+        let large_items: Vec<usize> = (0..100).collect();
+        let large_workers = crate::swap::batch_worker_count(large_items.len(), 16);
+        assert_eq!(large_workers.get(), crate::swap::PARALLEL_WORKERS_MAX);
 
-        drop(fourth);
-        drop(first);
-        let after_drop_a = budget.try_acquire(workers_four, parallelism_five);
-        let after_drop_b = budget.try_acquire(workers_two, parallelism_five);
-        assert_eq!(after_drop_a.count(), 3);
-        assert_eq!(after_drop_b.count(), 1);
-        drop(after_drop_b);
-        drop(after_drop_a);
-
-        let mut held = Vec::new();
-        let mut total_granted = 0_usize;
-        for _ in 0..=crate::swap::PARALLEL_HELPER_THREADS_MAX {
-            let slots = budget.try_acquire(workers_four, parallelism_huge);
-            let granted = slots.count();
-            if granted == 0 {
-                break;
+        let mut observed_threads = std::collections::HashSet::new();
+        for _ in 0..40 {
+            let chunk_results = crate::swap::run_batch_chunks(
+                large_items.len(),
+                large_workers,
+                |chunk_size| large_items.chunks(chunk_size),
+                |chunk| (chunk.to_vec(), std::thread::current().id()),
+            );
+            assert_eq!(chunk_results.len(), large_workers.get());
+            let mut flattened = Vec::with_capacity(large_items.len());
+            for (chunk, thread_id) in chunk_results {
+                observed_threads.insert(thread_id);
+                flattened.extend(chunk);
             }
-            total_granted += granted;
-            held.push(slots);
+            assert_eq!(flattened, large_items);
         }
-        assert_eq!(total_granted, crate::swap::PARALLEL_HELPER_THREADS_MAX);
-        assert_eq!(budget.try_acquire(workers_two, parallelism_huge).count(), 0);
-        drop(held);
-        assert_eq!(budget.in_use.load(std::sync::atomic::Ordering::Acquire), 0);
+        assert!(!observed_threads.is_empty());
+        assert!(observed_threads.len() <= expected_pool_size);
+
+        let concurrent_threads = std::sync::Mutex::new(std::collections::HashSet::new());
+        std::thread::scope(|scope| {
+            for caller_index in 0..8_usize {
+                let items: Vec<usize> = if caller_index.is_multiple_of(2) {
+                    (0..64).collect()
+                } else {
+                    (0..100).collect()
+                };
+                let workers = crate::swap::batch_worker_count(items.len(), 16);
+                let concurrent_threads = &concurrent_threads;
+                scope.spawn(move || {
+                    let mut local_threads = std::collections::HashSet::new();
+                    for _ in 0..25 {
+                        let chunk_results = crate::swap::run_batch_chunks(
+                            items.len(),
+                            workers,
+                            |chunk_size| items.chunks(chunk_size),
+                            |chunk| (chunk.to_vec(), std::thread::current().id()),
+                        );
+                        let mut flattened = Vec::with_capacity(items.len());
+                        for (chunk, thread_id) in chunk_results {
+                            local_threads.insert(thread_id);
+                            flattened.extend(chunk);
+                        }
+                        assert_eq!(flattened, items);
+                    }
+                    concurrent_threads.lock().unwrap().extend(local_threads);
+                });
+            }
+        });
+        let all_concurrent_threads = concurrent_threads.into_inner().unwrap();
+        assert!(!all_concurrent_threads.is_empty());
+        assert!(all_concurrent_threads.len() <= expected_pool_size);
+        observed_threads.extend(all_concurrent_threads);
+        assert!(observed_threads.len() <= expected_pool_size);
+
+        let panic_items: Vec<usize> = (0..64).collect();
+        let panic_workers = crate::swap::batch_worker_count(panic_items.len(), 16);
+        let panicked = std::panic::catch_unwind(|| {
+            drop(crate::swap::run_batch_chunks(
+                panic_items.len(),
+                panic_workers,
+                |chunk_size| panic_items.chunks(chunk_size),
+                |chunk| {
+                    assert!(chunk[0] == 0, "simulated chunk panic");
+                    chunk.len()
+                },
+            ));
+        });
+        assert!(panicked.is_err());
     }
 
     #[tokio::test]

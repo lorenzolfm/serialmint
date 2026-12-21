@@ -194,6 +194,7 @@ pin-project-lite = { version = "0.2.17", default-features = false }
 prost = { version = "0.14.4", features = ["derive"], default-features = false }
 prost-types = { version = "0.14.4", default-features = false }
 proptest = { version = "1.12.0", features = ["std"], default-features = false }
+rayon = { version = "1.12.0", default-features = false }
 rustix = { version = "1.1.6", features = ["std", "termios"], default-features = false }
 rustls = { version = "0.23.46", features = ["ring", "std", "tls12"], default-features = false }
 rustls-native-certs = { version = "0.8.5", default-features = false }
