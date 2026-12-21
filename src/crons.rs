@@ -2615,8 +2615,71 @@ mod tests {
         (test_database, context, lightning, keyset, signature_point)
     }
 
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct CapturedEvent {
+        level: tracing::Level,
+        message: String,
+    }
+
+    #[derive(Clone)]
+    struct EventCapture {
+        events: std::sync::Arc<std::sync::Mutex<Vec<CapturedEvent>>>,
+    }
+
+    impl EventCapture {
+        fn new() -> Self {
+            Self { events: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())) }
+        }
+
+        fn subscriber(&self) -> impl tracing::Subscriber + Send + Sync {
+            use tracing_subscriber::layer::SubscriberExt as _;
+
+            tracing_subscriber::registry().with(self.clone())
+        }
+
+        fn events(&self) -> Vec<CapturedEvent> {
+            self.events.lock().unwrap().clone()
+        }
+    }
+
+    struct MessageRecorder(Option<String>);
+
+    impl tracing::field::Visit for MessageRecorder {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            if field.name() == "message" {
+                self.0 = Some(value.to_owned());
+            }
+        }
+
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.0 = Some(format!("{value:?}"));
+            }
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for EventCapture {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if event.metadata().target() != "serialmint::crons" {
+                return;
+            }
+            let mut recorder = MessageRecorder(None);
+            event.record(&mut recorder);
+            self.events.lock().unwrap().push(CapturedEvent {
+                level: *event.metadata().level(),
+                message: recorder.0.unwrap_or_default(),
+            });
+        }
+    }
+
     #[tokio::test]
     async fn check_solvency_emits_metrics_and_fails_cron_on_deficit_or_ledger_anomaly() {
+        use tracing::instrument::WithSubscriber as _;
+
         let solvent_reserves = features::solvency::LndBalances {
             channel_local_satoshis: 10,
             onchain_confirmed_satoshis: 10,
@@ -2627,10 +2690,12 @@ mod tests {
         let (stop, _guard) = stop::new();
 
         let harness = MetricHarness::new();
+        let solvent_events = EventCapture::new();
         let checked = database::within(
             database::Budget::of(1),
             crate::crons::check_solvency_once_with_metrics(&context, &harness.metrics),
         )
+        .with_subscriber(solvent_events.subscriber())
         .await
         .unwrap();
         assert!(checked.solvent);
@@ -2640,6 +2705,13 @@ mod tests {
         assert_eq!(checked.ledger_anomalies, 0);
         assert_eq!(checked.total_liabilities_satoshis, 16);
         assert_eq!(checked.total_reserves_satoshis, 20);
+        assert_eq!(
+            solvent_events.events(),
+            vec![CapturedEvent {
+                level: tracing::Level::DEBUG,
+                message: "mint solvency check passed".to_owned(),
+            }]
+        );
         let collected = harness.collect();
         let outstanding = gauge_points(&collected, "serialmint.outstanding_satoshis");
         assert_eq!(outstanding.len(), 1);
@@ -2677,10 +2749,12 @@ mod tests {
             ..features::solvency::LndBalances::default()
         }));
         let limbo_harness = MetricHarness::new();
+        let limbo_events = EventCapture::new();
         let limbo_checked = database::within(
             database::Budget::of(1),
             crate::crons::check_solvency_once_with_metrics(&context, &limbo_harness.metrics),
         )
+        .with_subscriber(limbo_events.subscriber())
         .await
         .unwrap();
         assert!(limbo_checked.solvent);
@@ -2688,6 +2762,14 @@ mod tests {
         assert_eq!(limbo_checked.channel_limbo_satoshis, 6);
         assert_eq!(limbo_checked.deficit_satoshis, 6);
         assert_eq!(limbo_checked.uncovered_deficit_satoshis, 0);
+        assert_eq!(
+            limbo_events.events(),
+            vec![CapturedEvent {
+                level: tracing::Level::WARN,
+                message: "mint liquid reserves below liabilities, covered by channel limbo balance"
+                    .to_owned(),
+            }]
+        );
         let limbo_collected = limbo_harness.collect();
         assert_eq!(gauge_points(&limbo_collected, "serialmint.channel_limbo_satoshis")[0].0, 6);
         assert_eq!(gauge_points(&limbo_collected, "serialmint.solvency.deficit_satoshis")[0].0, 6);
@@ -2708,10 +2790,12 @@ mod tests {
             ..features::solvency::LndBalances::default()
         }));
         let deficit_harness = MetricHarness::new();
+        let deficit_events = EventCapture::new();
         let deficit_checked = database::within(
             database::Budget::of(1),
             crate::crons::check_solvency_once_with_metrics(&context, &deficit_harness.metrics),
         )
+        .with_subscriber(deficit_events.subscriber())
         .await
         .unwrap();
         assert!(!deficit_checked.solvent);
@@ -2719,6 +2803,13 @@ mod tests {
         assert_eq!(deficit_checked.uncovered_deficit_satoshis, 4);
         assert_eq!(deficit_checked.channel_limbo_satoshis, 2);
         assert_eq!(deficit_checked.ledger_anomalies, 0);
+        assert_eq!(
+            deficit_events.events(),
+            vec![CapturedEvent {
+                level: tracing::Level::ERROR,
+                message: "mint solvency check failed".to_owned(),
+            }]
+        );
         let deficit_collected = deficit_harness.collect();
         assert_eq!(gauge_points(&deficit_collected, "serialmint.channel_limbo_satoshis")[0].0, 2);
         assert_eq!(
