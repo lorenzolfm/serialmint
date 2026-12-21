@@ -46,7 +46,16 @@ pkgs.writeText "test-postgres-cleanup.py" ''
       if pid.exists():
           if not small_file(pid):
               return
-          if not data.samefile(pid.read_text().splitlines()[1]):
+          fields = pid.read_text().splitlines()
+          if not data.samefile(fields[1]):
+              return
+          socket_lock = path / ".s.PGSQL.5432.lock"
+          if not small_file(socket_lock) or socket_lock.read_text().splitlines()[:3] != fields[:3]:
+              return
+          if subprocess.run(
+              ["pg_isready", "-h", path, "-p", "5432", "-U", "postgres", "-d", "postgres"],
+              timeout=5,
+          ).returncode != 0:
               return
           subprocess.run(
               ["pg_ctl", "stop", "-D", data, "-m", "fast", "-w", "-t", "4"],
@@ -74,36 +83,33 @@ pkgs.writeText "test-postgres-cleanup.py" ''
       info = path.lstat()
       if info.st_uid != os.getuid() or info.st_mode != stat.S_IFDIR | 0o700:
           return
-      if watcher is not None and not os.path.samestat(os.fstat(watcher), (path / "reaper").stat()):
-          return
       if not small_file(path / "lock"):
           return
       with (path / "lock").open("rb") as lock:
           fcntl.flock(lock, exclusive)
           if not os.path.samestat(info, path.lstat()):
               return
-          idle = path / "idle"
-          if not small_file(idle):
-              return
-          seconds = int(idle.read_text())
-          if not 0 <= seconds <= 999999999:
-              return
-          remaining = idle.stat().st_mtime + seconds - time.time()
-          if watcher is None:
-              if not sibling_due(path, seconds > 0 and remaining <= 0):
+          if watcher is not None:
+              if not os.path.samestat(os.fstat(watcher), (path / "reaper").stat()):
                   return
-          elif seconds == 0:
-              fcntl.flock(watcher, fcntl.LOCK_UN)
-              return
-          elif remaining > 0:
-              return min(remaining, 5)
           runs = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
           try:
-              try:
-                  fcntl.flock(runs, exclusive)
-              except BlockingIOError:
-                  idle.touch()
-                  return 1
+              fcntl.flock(runs, exclusive)
+              idle = path / "idle"
+              if not small_file(idle):
+                  return
+              seconds = int(idle.read_text())
+              if not 0 <= seconds <= 999999999:
+                  return
+              remaining = idle.stat().st_mtime + seconds - time.time()
+              if watcher is None:
+                  if not sibling_due(path, seconds > 0 and remaining <= 0):
+                      return
+              elif seconds == 0:
+                  fcntl.flock(watcher, fcntl.LOCK_UN)
+                  return
+              elif remaining > 0:
+                  return min(remaining, 5)
               stop(path)
           finally:
               os.close(runs)
@@ -116,21 +122,20 @@ pkgs.writeText "test-postgres-cleanup.py" ''
               delay = 1
           if delay is None:
               return
+          assert 0 < delay <= 5
           time.sleep(delay)
 
   def sweep():
       deadline = time.monotonic() + 10
       prefix = directory.name.rsplit("-", 1)[0] + "-"
-      budget = 64
       for entry in os.scandir(directory.parent):
-          if not budget or time.monotonic() >= deadline:
+          if time.monotonic() >= deadline:
               break
           if not entry.name.startswith(prefix) or not entry.name[len(prefix):].isdecimal():
               continue
           sibling = Path(entry.path)
           if sibling == directory:
               continue
-          budget -= 1
           try:
               inspect_cluster(sibling)
           except (OSError, ValueError, IndexError, subprocess.SubprocessError):
@@ -140,6 +145,8 @@ pkgs.writeText "test-postgres-cleanup.py" ''
       ensure(int(argument))
   elif action == "reap":
       reap(int(argument))
-  else:
+  elif action == "sweep":
       sweep()
+  else:
+      raise ValueError(action)
 ''
