@@ -1119,6 +1119,34 @@ mx1J1A==
             assert!(active_plus_expired.detail.contains("1 expired"), "{active_plus_expired:?}");
             assert!(active_plus_expired.detail.contains("1 active"), "{active_plus_expired:?}");
 
+            let expiring_two_active = crate::doctor::check_postgres_tls(
+                Some(&remote_require),
+                &valid_bundle,
+                earlier_validity.not_after - crate::doctor::EXPIRY_WARNING_WINDOW,
+            );
+            assert_eq!(expiring_two_active.status, crate::readiness::CheckStatus::Warn);
+            assert!(
+                expiring_two_active.detail.contains(
+                    "2 active (soonest expires soon at 2040-08-27T23:43:41Z (30 days remaining), \
+                     latest at 2049-12-31T23:59:59Z)"
+                ),
+                "{expiring_two_active:?}",
+            );
+
+            let expiring_one_active = crate::doctor::check_postgres_tls(
+                Some(&remote_require),
+                &valid_bundle,
+                validity.not_after - crate::doctor::EXPIRY_WARNING_WINDOW,
+            );
+            assert_eq!(expiring_one_active.status, crate::readiness::CheckStatus::Warn);
+            assert!(expiring_one_active.detail.contains("1 expired"), "{expiring_one_active:?}");
+            assert!(
+                expiring_one_active
+                    .detail
+                    .contains("1 active expires soon at 2049-12-31T23:59:59Z (30 days remaining)"),
+                "{expiring_one_active:?}",
+            );
+
             let all_expired = crate::doctor::check_postgres_tls(
                 Some(&remote_require),
                 &valid_bundle,
