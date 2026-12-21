@@ -1551,6 +1551,8 @@
     let currentProgress = 0;
     let targetProgress = 0;
     let manualChapter = 0;
+    let lastRenderedProgress = null;
+    let chamberVisible = true;
     let rafPending = false;
 
     function isTapDrivenLifecycle() {
@@ -1620,6 +1622,10 @@
 
     function renderChamber(p) {
       const clamped = clamp(p, 0, 1);
+      if (lastRenderedProgress === clamped) {
+        return;
+      }
+      lastRenderedProgress = clamped;
       const chapterIndex = Math.min(CHAPTER_COUNT - 1, Math.floor(clamped * CHAPTER_COUNT));
       setActiveChapter(chapterIndex);
 
@@ -1637,14 +1643,29 @@
     }
 
     function computeScrollTargets() {
-      const maxScroll = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
-      const docProgress = clamp(window.scrollY / maxScroll, 0, 1);
+      const innerHeight = window.innerHeight;
+      const scrollY = window.scrollY;
+      const scrollHeight = document.documentElement.scrollHeight;
+      const hasHero = hero instanceof HTMLElement && heroStage instanceof HTMLElement;
+      const heroRect = hasHero ? hero.getBoundingClientRect() : null;
+      const trackRect =
+        track instanceof HTMLElement && !isTapDrivenLifecycle()
+          ? track.getBoundingClientRect()
+          : null;
+
+      const maxScroll = Math.max(1, scrollHeight - innerHeight);
+      const docProgress = clamp(scrollY / maxScroll, 0, 1);
+
+      if (trackRect) {
+        const scrollable = Math.max(1, trackRect.height - innerHeight);
+        targetProgress = clamp(-trackRect.top / scrollable, 0, 1);
+      }
+
       if (meterFill) {
         meterFill.style.transform = `scaleX(${docProgress.toFixed(4)})`;
       }
 
-      if (hero instanceof HTMLElement && heroStage instanceof HTMLElement) {
-        const heroRect = hero.getBoundingClientRect();
+      if (heroRect) {
         const heroFade = clamp(-heroRect.top / Math.max(1, heroRect.height * 0.8), 0, 1);
         heroMedallion.setScrollRatio(heroFade);
         if (reducedMotionQuery.matches || heroHasVisibleFocus()) {
@@ -1659,12 +1680,6 @@
           heroStage.style.opacity = String(lerp(1, 0.35, heroFade));
         }
       }
-
-      if (track instanceof HTMLElement && !isTapDrivenLifecycle()) {
-        const rect = track.getBoundingClientRect();
-        const scrollable = Math.max(1, rect.height - window.innerHeight);
-        targetProgress = clamp(-rect.top / scrollable, 0, 1);
-      }
     }
 
     function stepAnimation() {
@@ -1675,7 +1690,14 @@
         const anchor = CHAPTER_META[manualChapter].anchorProgress;
         currentProgress = anchor;
         targetProgress = anchor;
-        renderChamber(anchor);
+        if (chamberVisible) {
+          renderChamber(anchor);
+        }
+        return;
+      }
+
+      if (!chamberVisible) {
+        currentProgress = targetProgress;
         return;
       }
 
@@ -1753,6 +1775,7 @@
     window.addEventListener("scroll", scheduleUpdate, { passive: true });
     window.addEventListener("resize", () => {
       chamber.syncSize();
+      lastRenderedProgress = null;
       scheduleUpdate();
     }, { passive: true });
 
@@ -1762,6 +1785,7 @@
       }
       syncCardAccessibility();
       chamber.syncSize();
+      lastRenderedProgress = null;
       scheduleUpdate();
     }
 
@@ -1772,6 +1796,21 @@
       compactLayoutQuery.addEventListener("change", handleLifecycleModeChange);
     }
 
+    const observeTarget = track || chamberCanvas;
+    if (typeof IntersectionObserver === "function" && observeTarget) {
+      const obs = new IntersectionObserver(
+        (entries) => {
+          const entry = entries[entries.length - 1];
+          chamberVisible = entry ? entry.isIntersecting : true;
+          if (chamberVisible) {
+            scheduleUpdate();
+          }
+        },
+        { rootMargin: "100px 0px" },
+      );
+      obs.observe(observeTarget);
+    }
+
     computeScrollTargets();
     currentProgress = isTapDrivenLifecycle()
       ? CHAPTER_META[manualChapter].anchorProgress
@@ -1780,11 +1819,14 @@
 
     return {
       redraw: () => {
-        renderChamber(
-          isTapDrivenLifecycle()
-            ? CHAPTER_META[manualChapter].anchorProgress
-            : currentProgress,
-        );
+        lastRenderedProgress = null;
+        if (chamberVisible) {
+          renderChamber(
+            isTapDrivenLifecycle()
+              ? CHAPTER_META[manualChapter].anchorProgress
+              : currentProgress,
+          );
+        }
       },
     };
   }
