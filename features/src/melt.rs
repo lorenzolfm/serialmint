@@ -141,9 +141,8 @@ impl MeltLimits {
     }
 
     #[must_use]
-    pub const fn fee_reserve(&self, amount: u64) -> u64 {
-        let proportional = amount.div_ceil(self.fee_reserve_percent_divisor.get());
-        if proportional > self.fee_reserve_min { proportional } else { self.fee_reserve_min }
+    pub fn fee_reserve(&self, amount: u64) -> u64 {
+        amount.div_ceil(self.fee_reserve_percent_divisor.get()).max(self.fee_reserve_min)
     }
 }
 

@@ -13,13 +13,33 @@ pub async fn run(
     sessions: database_runtime::Sessions,
     stop: stop::Stop,
 ) -> Result<(), stop::Error> {
+    run_with_intervals(
+        watches,
+        controls,
+        database,
+        sessions,
+        stop,
+        features::operational_controls::REFRESH_INTERVAL,
+        RETRY_AFTER,
+    )
+    .await
+}
+
+async fn run_with_intervals(
+    watches: features::watch::Watches,
+    controls: features::operational_controls::ControlsCache,
+    database: database_runtime::Database,
+    sessions: database_runtime::Sessions,
+    stop: stop::Stop,
+    controls_refresh_interval: std::time::Duration,
+    retry_after: std::time::Duration,
+) -> Result<(), stop::Error> {
     let session = crate::listen::ListenSession::new(database::listen::Channel::Watch);
     let mut listening = Listening { watches, controls, database, sessions, session };
     let mut read_at = tokio::time::Instant::now();
     let mut controls_dirty = false;
     let mut controls_read_at = tokio::time::Instant::now();
-    let mut controls_refresh_at =
-        tokio::time::Instant::now() + features::operational_controls::REFRESH_INTERVAL;
+    let mut controls_refresh_at = tokio::time::Instant::now();
     loop {
         if stop.is_closed() {
             return Ok(());
@@ -85,12 +105,12 @@ pub async fn run(
                 match read {
                     Read::Succeeded => {
                         controls_dirty = notified;
-                        controls_refresh_at = tokio::time::Instant::now()
-                            + features::operational_controls::REFRESH_INTERVAL;
+                        controls_refresh_at =
+                            tokio::time::Instant::now() + controls_refresh_interval;
                     },
                     Read::Failed => {
                         controls_dirty = true;
-                        controls_read_at = tokio::time::Instant::now() + RETRY_AFTER;
+                        controls_read_at = tokio::time::Instant::now() + retry_after;
                     },
                     Read::Stopped => return Ok(()),
                 }
@@ -138,7 +158,7 @@ pub async fn run(
                 }
                 match read {
                     Read::Succeeded => {},
-                    Read::Failed => read_at = tokio::time::Instant::now() + RETRY_AFTER,
+                    Read::Failed => read_at = tokio::time::Instant::now() + retry_after,
                     Read::Stopped => return Ok(()),
                 }
                 continue;

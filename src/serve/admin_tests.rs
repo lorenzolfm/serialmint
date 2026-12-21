@@ -2320,6 +2320,15 @@ async fn operational_controls_enforce_permissions_circuit_breakers_and_notify_pe
     assert!(!resumed.melt_disabled);
     assert_eq!(resumed.motd, None);
 
+    let after_resume = client
+        .get_controls(with_token(crate::proto::admin::GetControlsRequest {}, &token))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!after_resume.mint_disabled);
+    assert!(!after_resume.melt_disabled);
+    assert_eq!(after_resume.motd, None);
+
     let all_logs = logs(&served).await;
     assert!(all_logs.iter().any(|(_, path, code)| {
         path == "/serialmint.admin.v1.AdminService/SetControls" && *code == Some(0)

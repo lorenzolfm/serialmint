@@ -8738,6 +8738,24 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                 json: true,
             },
         );
+        assert_eq!(
+            parse_request(&["controls", "set", "--mint-disabled", "true"]).action,
+            crate::admin_cli::Action::ControlsSet {
+                mint_disabled: Some(true),
+                melt_disabled: None,
+                motd: features::operational_controls::MotdUpdate::Keep,
+                json: false,
+            },
+        );
+        assert_eq!(
+            parse_request(&["controls", "set", "--melt-disabled", "false"]).action,
+            crate::admin_cli::Action::ControlsSet {
+                mint_disabled: None,
+                melt_disabled: Some(false),
+                motd: features::operational_controls::MotdUpdate::Keep,
+                json: false,
+            },
+        );
         for bad in [
             &["controls"][..],
             &["controls", "set"][..],
@@ -8772,6 +8790,25 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         assert_eq!(parsed["melt_disabled"], false);
         assert_eq!(parsed["motd"], "Paused");
         assert_eq!(parsed["last_change"]["by_public_id"], "01900000-0000-7000-8000-000000000000");
+
+        let mut set_plain = Vec::new();
+        let set_response = crate::proto::admin::SetControlsResponse {
+            mint_disabled: false,
+            melt_disabled: true,
+            motd: None,
+        };
+        crate::admin_cli::write_set_controls(&mut set_plain, &set_response, false).unwrap();
+        let set_plain = String::from_utf8(set_plain).unwrap();
+        assert!(set_plain.contains("mint_disabled: false"), "{set_plain}");
+        assert!(set_plain.contains("melt_disabled: true"), "{set_plain}");
+        assert!(set_plain.contains("motd: <none>"), "{set_plain}");
+
+        let mut set_json = Vec::new();
+        crate::admin_cli::write_set_controls(&mut set_json, &set_response, true).unwrap();
+        let parsed_set: serde_json::Value = serde_json::from_slice(&set_json).unwrap();
+        assert_eq!(parsed_set["mint_disabled"], false);
+        assert_eq!(parsed_set["melt_disabled"], true);
+        assert!(parsed_set["motd"].is_null());
 
         let clear_motd = crate::proto::admin::set_controls_request::MotdUpdate::Clear(());
         let body = prost::Message::encode_to_vec(&crate::proto::admin::SetControlsRequest {

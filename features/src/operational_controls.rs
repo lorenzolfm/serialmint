@@ -46,14 +46,7 @@ impl ControlsCache {
     }
 
     pub fn update(&self, snapshot: Snapshot) {
-        if self.0.send_if_modified(|current| {
-            if *current == snapshot {
-                false
-            } else {
-                *current = snapshot;
-                true
-            }
-        }) {}
+        drop(self.0.send_replace(snapshot));
     }
 }
 
@@ -254,10 +247,79 @@ mod tests {
             crate::melt::MeltLimits::new(1, 100, std::time::Duration::from_secs(60), 2, 0),
             Err(crate::melt::MeltLimitsError::FeeReserveDivisorZero),
         );
+        let custom_mint =
+            crate::mint::MintLimits::new(10, 500, std::time::Duration::from_secs(90)).unwrap();
+        assert_eq!(custom_mint.min_amount(), 10);
+        assert_eq!(custom_mint.max_amount(), 500);
+        assert_eq!(custom_mint.quote_life(), std::time::Duration::from_secs(90));
+
         let custom =
             crate::melt::MeltLimits::new(10, 500, std::time::Duration::from_secs(60), 5, 50)
                 .unwrap();
+        assert_eq!(custom.min_amount(), 10);
+        assert_eq!(custom.max_amount(), 500);
+        assert_eq!(custom.min_milli_satoshis(), 10_000);
+        assert_eq!(custom.max_milli_satoshis(), 500_000);
+        assert_eq!(custom.quote_life(), std::time::Duration::from_secs(60));
+        assert_eq!(custom.fee_reserve_min(), 5);
+        assert_eq!(custom.fee_reserve_percent_divisor().get(), 50);
         assert_eq!(custom.fee_reserve(100), 5);
         assert_eq!(custom.fee_reserve(500), 10);
+    }
+
+    #[tokio::test]
+    async fn load_and_refresh_sync_cache_from_database() {
+        use seal::Seal as _;
+
+        let test_database = database::testing::test_database().await;
+        let now = time::OffsetDateTime::from_unix_timestamp(1_762_600_000).unwrap();
+        let pool = database::testing::pool_with_clock(
+            test_database.url(),
+            std::num::NonZeroU16::new(2).unwrap(),
+            database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap(),
+            std::sync::Arc::new(move || now),
+        )
+        .unwrap();
+
+        let sealed = seal::testing::cipher().seal("controls-test@example.com").unwrap();
+        let hasher = password::Hasher::new(std::num::NonZeroU8::MIN);
+        let hash = hasher.slot().unwrap().hash(&password::Password::generate().unwrap()).unwrap();
+        let tag = database::queries::admin_users::EmailBlindIndex::generate(
+            &blind_index::testing::indexes(),
+            "controls-test@example.com",
+        );
+        let host = database::queries::admin_users::Host::try_from("test-host".to_owned()).unwrap();
+        let admin = pool
+            .write(async move |connection| {
+                database::queries::admin_users::create(connection, &sealed, &tag, &hash, &host)
+                    .await
+            })
+            .await
+            .unwrap();
+
+        let state = database::queries::operational_controls::State {
+            mint_disabled: true,
+            melt_disabled: true,
+            motd: Some("Scheduled maintenance".to_owned()),
+        };
+        let wrote = pool
+            .write(async move |connection| {
+                database::queries::operational_controls::set(connection, &state, admin.id).await
+            })
+            .await
+            .unwrap();
+        assert!(wrote);
+
+        let expected = super::Snapshot {
+            mint_disabled: true,
+            melt_disabled: true,
+            motd: Some("Scheduled maintenance".parse().unwrap()),
+        };
+        assert_eq!(super::load(&pool).await.unwrap(), expected);
+
+        let cache = super::ControlsCache::default();
+        assert_eq!(cache.snapshot(), super::Snapshot::default());
+        super::refresh(&pool, &cache).await.unwrap();
+        assert_eq!(cache.snapshot(), expected);
     }
 }
