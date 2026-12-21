@@ -6323,7 +6323,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             .await
             .expect("session preflight must fail immediately without waiting for CONNECT_TIMEOUT")
             .unwrap_err();
-            assert!(error.contains("serialmint admin sign-in <email>"), "{args:?}: {error}",);
+            assert!(error.contains("serialmint admin sign-in <email>"), "{args:?}: {error}");
         }
 
         let empty_err = tokio::time::timeout(
