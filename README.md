@@ -439,9 +439,34 @@ DB_POOL_CRONS_MAX=10
 | `WEBAUTHN_ORIGIN` | Yes | `http://localhost` | WebAuthn expected origin URL. |
 
 `GET /v1/ws` holds at most 128 connections per pod, and 8 per client address. Past the first cap
-an upgrade gets HTTP 503, and past the second HTTP 429. The client address comes from
-`X-Forwarded-For` only when the peer is in `TRUSTED_PROXIES`. Behind a reverse proxy or ingress,
-list its networks there: with `none`, all of its clients share the proxy's 8 connections.
+an upgrade gets HTTP 503, and past the second HTTP 429. `POST /v1/mint/quote/bolt11` and
+`POST /v1/melt/quote/bolt11` also use `TRUSTED_PROXIES` to extract client addresses from
+`X-Forwarded-For` for per-IP quote rate limiting. Behind a reverse proxy or ingress, list its
+networks in `TRUSTED_PROXIES`: with `TRUSTED_PROXIES=none`, all wallet traffic collapses into a
+single per-IP bucket (sharing the proxy's 8 WebSocket connections and per-IP quote bucket) and
+returns HTTP 429 with a CORS-exposed `Retry-After` header.
+
+### Quote Rate Limiting
+
+`POST /v1/mint/quote/bolt11` and `POST /v1/melt/quote/bolt11` enforce per-IP and global token
+buckets per pod before JSON body deserialization, returning HTTP 429 with a CORS-exposed
+`Retry-After` header when exhausted. All nine variables are optional non-zero integers. Each
+per-IP burst must be `<=` its matching global burst (`MINT_QUOTE_RATE_LIMIT_PER_IP_BURST <=
+MINT_QUOTE_RATE_LIMIT_GLOBAL_BURST` and `MELT_QUOTE_RATE_LIMIT_PER_IP_BURST <=
+MELT_QUOTE_RATE_LIMIT_GLOBAL_BURST`), and the defaults keep hourly quote creation below the
+cleanup ceiling (25,000 rows/hour).
+
+| Variable | Required | Default (`.env`) | Description |
+| --- | --- | --- | --- |
+| `MINT_QUOTE_RATE_LIMIT_PER_IP_BURST` | No | `10` | Per-IP mint burst (`<=` global burst). |
+| `MINT_QUOTE_RATE_LIMIT_PER_IP_REFILL_MILLIS` | No | `2000` | Per-IP mint refill (0.5 req/s). |
+| `MINT_QUOTE_RATE_LIMIT_GLOBAL_BURST` | No | `20` | Global mint burst per pod. |
+| `MINT_QUOTE_RATE_LIMIT_GLOBAL_REFILL_MILLIS` | No | `500` | Global mint refill (2 req/s). |
+| `MELT_QUOTE_RATE_LIMIT_PER_IP_BURST` | No | `20` | Per-IP melt burst (`<=` global burst). |
+| `MELT_QUOTE_RATE_LIMIT_PER_IP_REFILL_MILLIS` | No | `1000` | Per-IP melt refill (1 req/s). |
+| `MELT_QUOTE_RATE_LIMIT_GLOBAL_BURST` | No | `40` | Global melt burst per pod. |
+| `MELT_QUOTE_RATE_LIMIT_GLOBAL_REFILL_MILLIS` | No | `250` | Global melt refill (4 req/s). |
+| `QUOTE_RATE_LIMIT_PER_IP_ENTRIES_MAX` | No | `4096` | Max tracked IPs per pod (`1..=65536`). |
 
 ### Database & Pool Sizing
 
@@ -568,6 +593,7 @@ histogram also has `_bucket`, `_sum` and `_count` series.
 | `serialmint_lnd_tls_certificate_remaining_seconds` | | Remaining LND TLS cert validity (s). |
 | `serialmint_settlement_listening` | | 1 while subscribed to LND's settled invoices, else 0. |
 | `serialmint_quotes` | `quote_kind`, `quote_state` | Quotes that have yet to finish. |
+| `serialmint_quote_rate_limited_total` | `endpoint`, `scope` | Rate-limited quote requests. |
 | `serialmint_cron_runs_total` | `cron_key`, `cron_outcome` | Cron runs that ended. |
 | `serialmint_cron_run_duration_seconds` | `cron_key`, `cron_outcome` | Claimed cron runs. |
 | `serialmint_cron_errors_total` | `cron_key`, `cron_stage` | Cron runner coordination errors. |
@@ -630,6 +656,10 @@ histogram also has `_bucket`, `_sum` and `_count` series.
   `settled_invoices_after` waits for the stream to go idle, so it takes 150 ms or more. LND says
   nothing on a new stream until it has an invoice to send, so with none `settled_invoices_after`
   and `subscribe_settled` take 2 s or more.
+- `serialmint_quote_rate_limited_total` counts rejected quote creation requests by `endpoint`
+  (`mint_quote`, `melt_quote`) and `scope` (`per_ip`, `global`). Sustained `scope="per_ip"` spikes
+  behind a reverse proxy or ingress usually indicate missing `TRUSTED_PROXIES` CIDRs; check proxy
+  forwarding before raising the quote rate-limit variables.
 
 ## Operations & Disaster Recovery
 
