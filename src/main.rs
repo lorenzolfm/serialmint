@@ -752,6 +752,11 @@ u7DF
                 .encode(format!("{EARLIER_CERT_PEM}{LATER_CERT_PEM}"))
                 .parse()
                 .unwrap();
+        let dual_reversed: serialmint::lightning::LndTlsCertificate =
+            base64::engine::general_purpose::STANDARD
+                .encode(format!("{LATER_CERT_PEM}{EARLIER_CERT_PEM}"))
+                .parse()
+                .unwrap();
         let validities = dual.validities().unwrap();
         let earlier = validities[0];
         let later = validities[1];
@@ -778,6 +783,31 @@ u7DF
             assert_eq!(last_lnd_tls_gauge_value(&exporter, &provider), expected_healthy);
             assert_eq!(buffer.0.lock().unwrap().as_slice(), b"");
 
+            crate::observe_lnd_tls_certificate(&gauge, &dual_reversed, healthy_now);
+            assert_eq!(last_lnd_tls_gauge_value(&exporter, &provider), expected_healthy);
+            assert_eq!(buffer.0.lock().unwrap().as_slice(), b"");
+
+            crate::observe_lnd_tls_certificate(&gauge, &dual, later.not_before);
+            let expected_at_start =
+                u64::try_from(later.not_after.unix_timestamp() - later.not_before.unix_timestamp())
+                    .unwrap();
+            assert_eq!(last_lnd_tls_gauge_value(&exporter, &provider), expected_at_start);
+            assert_eq!(buffer.0.lock().unwrap().as_slice(), b"");
+
+            crate::observe_lnd_tls_certificate(
+                &gauge,
+                &dual,
+                later.not_before - time::Duration::seconds(1),
+            );
+            assert_eq!(last_lnd_tls_gauge_value(&exporter, &provider), 0);
+            let not_yet_logged = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+            assert!(not_yet_logged.contains("ERROR"), "{not_yet_logged}");
+            assert!(
+                not_yet_logged.contains("LND TLS certificate is not yet valid"),
+                "{not_yet_logged}"
+            );
+
+            buffer.0.lock().unwrap().clear();
             let warning_now = earlier.not_after - time::Duration::days(10);
             crate::observe_lnd_tls_certificate(&gauge, &dual, warning_now);
             assert_eq!(last_lnd_tls_gauge_value(&exporter, &provider), 10 * 86_400);
@@ -798,6 +828,17 @@ u7DF
                 stale_logged.contains("expired LND TLS certificate remains pinned"),
                 "{stale_logged}"
             );
+
+            buffer.0.lock().unwrap().clear();
+            crate::observe_lnd_tls_certificate(&gauge, &dual, later.not_after);
+            assert_eq!(last_lnd_tls_gauge_value(&exporter, &provider), 0);
+            let boundary_logged = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+            assert!(boundary_logged.contains("WARN"), "{boundary_logged}");
+            assert!(
+                boundary_logged.contains("LND TLS certificate expires soon"),
+                "{boundary_logged}"
+            );
+            assert!(!boundary_logged.contains("ERROR"), "{boundary_logged}");
 
             buffer.0.lock().unwrap().clear();
             let expired_now = later.not_after + time::Duration::seconds(1);

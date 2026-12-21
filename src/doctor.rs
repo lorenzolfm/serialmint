@@ -393,6 +393,7 @@ fn check_lnd_tls_certificate(
     }
 
     let now_seconds = now.unix_timestamp();
+    let total = validities.len();
     let mut expired: Vec<time::OffsetDateTime> = Vec::new();
     let mut not_yet_valid: Vec<time::OffsetDateTime> = Vec::new();
     let mut valid: Vec<serialmint::lightning::CertificateValidity> = Vec::new();
@@ -406,7 +407,6 @@ fn check_lnd_tls_certificate(
         }
     }
 
-    let total = expired.len() + not_yet_valid.len() + valid.len();
     if valid.is_empty() {
         let mut parts = Vec::new();
         if let Some(latest_expired) = expired.iter().copied().max() {
@@ -702,11 +702,21 @@ u7DF
         );
         assert!(pre_staged_future.detail.contains("not valid until"), "{pre_staged_future:?}");
 
+        let at_expiry_boundary =
+            crate::doctor::check_lnd_tls_certificate(Some(&dual), later.not_after);
+        assert_eq!(
+            at_expiry_boundary.status,
+            crate::readiness::CheckStatus::Warn,
+            "{at_expiry_boundary:?}"
+        );
+        assert!(at_expiry_boundary.detail.contains("expires soon"), "{at_expiry_boundary:?}");
+
         let both_expired = crate::doctor::check_lnd_tls_certificate(
             Some(&dual),
             later.not_after + time::Duration::seconds(1),
         );
         assert_eq!(both_expired.status, crate::readiness::CheckStatus::Fail, "{both_expired:?}");
+        assert!(both_expired.detail.contains("2 pinned"), "{both_expired:?}");
         assert!(both_expired.detail.contains("expired"), "{both_expired:?}");
 
         let both_not_yet = crate::doctor::check_lnd_tls_certificate(
