@@ -1301,11 +1301,6 @@ pre code {
   background: var(--brass-soft);
 }
 
-.audit-row-btn.is-active .audit-r {
-  color: var(--brass-bright);
-  font-weight: 600;
-}
-
 .audit-active-badge {
   visibility: hidden;
   padding: 0.14rem 0.45rem;
@@ -1325,6 +1320,11 @@ pre code {
 
 .audit-r {
   color: var(--ink-3);
+}
+
+.audit-row-btn.is-active .audit-r {
+  color: var(--brass-bright);
+  font-weight: 600;
 }
 
 .audit-b {
