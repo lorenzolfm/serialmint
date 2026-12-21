@@ -307,11 +307,13 @@ pre code {
   color: var(--brass-ink);
 }
 
+.copy-btn:disabled,
 .btn-chip:disabled {
   opacity: 0.62;
   cursor: not-allowed;
 }
 
+.copy-btn:disabled:hover,
 .btn-chip:disabled:hover {
   border-color: var(--border-control);
   color: var(--ink);
@@ -1149,11 +1151,41 @@ pre code {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.45rem 0.85rem;
+  justify-content: space-between;
+  gap: 0.65rem 0.9rem;
   padding: 0.75rem 0.95rem;
   border-radius: var(--radius-sm);
   background: var(--mint-soft);
   border: 1px solid color-mix(in srgb, var(--mint) 42%, transparent);
+}
+
+.verdict-text {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 14rem;
+  gap: 0.2rem;
+  min-width: 0;
+}
+
+.lab-proof-copy-btn {
+  border-color: color-mix(in srgb, var(--mint) 48%, var(--border-control));
+  background: color-mix(in srgb, var(--bg-code) 82%, transparent);
+  color: var(--mint);
+  font-size: 0.72rem;
+  padding: 0.36rem 0.72rem;
+  min-height: 32px;
+}
+
+.lab-proof-copy-btn:hover {
+  border-color: var(--mint);
+  background: var(--mint-soft);
+  color: var(--mint);
+}
+
+.lab-verdict.is-pending .lab-proof-copy-btn,
+.lab-verdict.is-error .lab-proof-copy-btn {
+  border-color: var(--border-control);
+  color: var(--ink-2);
 }
 
 .lab-verdict.is-pending {
@@ -1194,12 +1226,16 @@ pre code {
   padding: 1rem 1.4rem;
 }
 
+.lab-audit-log.is-stale {
+  border-bottom-color: color-mix(in srgb, var(--brass) 40%, var(--border));
+}
+
 .audit-log-head {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 0.5rem;
+  gap: 0.5rem 0.85rem;
   margin-bottom: 0.75rem;
   font-family: var(--font-mono);
   font-size: 0.7rem;
@@ -1207,9 +1243,26 @@ pre code {
   color: var(--ink-3);
 }
 
+.audit-log-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.55rem 0.75rem;
+}
+
 .audit-log-ok {
   color: var(--mint);
   font-weight: 600;
+}
+
+.audit-log-ok.is-stale {
+  color: var(--brass-bright);
+}
+
+.audit-dismiss-btn {
+  font-size: 0.7rem;
+  padding: 0.24rem 0.62rem;
+  min-height: 28px;
 }
 
 .audit-rows {
@@ -1220,17 +1273,54 @@ pre code {
   gap: 0.45rem;
 }
 
-.audit-rows li {
+.audit-row-btn {
   display: grid;
-  grid-template-columns: 3.8rem minmax(0, 1fr) minmax(0, 1fr);
+  grid-template-columns: 3.4rem minmax(0, 1fr) minmax(0, 1fr) auto;
   gap: 0.5rem 0.9rem;
   align-items: center;
-  padding: 0.45rem 0.7rem;
+  width: 100%;
+  padding: 0.5rem 0.75rem;
   border-radius: 6px;
   border: 1px solid var(--border);
   background: var(--bg-elev);
+  color: inherit;
   font-family: var(--font-mono);
   font-size: 0.71rem;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 160ms ease, background-color 160ms ease;
+}
+
+.audit-row-btn:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-plate);
+}
+
+.audit-row-btn.is-active {
+  border-color: var(--brass);
+  background: var(--brass-soft);
+}
+
+.audit-row-btn.is-active .audit-r {
+  color: var(--brass-bright);
+  font-weight: 600;
+}
+
+.audit-active-badge {
+  visibility: hidden;
+  padding: 0.14rem 0.45rem;
+  border-radius: 4px;
+  border: 1px solid color-mix(in srgb, var(--brass) 52%, transparent);
+  background: color-mix(in srgb, var(--brass) 18%, transparent);
+  color: var(--brass-bright);
+  font-size: 0.62rem;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.audit-row-btn.is-active .audit-active-badge {
+  visibility: visible;
 }
 
 .audit-r {
@@ -1305,9 +1395,23 @@ pre code {
 }
 
 .hex-list dt {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
   font-size: 0.81rem;
   color: var(--ink-2);
-  margin-bottom: 0.28rem;
+  margin-bottom: 0.3rem;
+}
+
+.hex-term {
+  min-width: 0;
+}
+
+.hex-copy-btn {
+  font-size: 0.68rem;
+  padding: 0.2rem 0.55rem;
+  min-height: 26px;
 }
 
 .hex-list dd {
@@ -2196,9 +2300,18 @@ pre code {
     font-size: 0.7rem;
   }
 
-  .audit-rows li {
+  .audit-row-btn {
     grid-template-columns: minmax(0, 1fr);
     gap: 0.2rem;
+  }
+
+  .audit-active-badge {
+    display: none;
+    justify-self: start;
+  }
+
+  .audit-row-btn.is-active .audit-active-badge {
+    display: inline-block;
   }
 
   .audit-b,
@@ -2442,6 +2555,7 @@ pre code {
   .menu-toggle,
   .copy-btn,
   .btn-chip,
+  .audit-row-btn,
   .filter-pill,
   .vault-pill,
   .hero-motion-toggle,
