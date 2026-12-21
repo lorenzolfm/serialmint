@@ -130,6 +130,7 @@ in
   tools = [
     pkgs.actionlint
     pkgs.ast-grep
+    pkgs.bash
     pkgs.biome
     pkgs.buf
     pkgs.coreutils
@@ -579,6 +580,10 @@ in
       superhtml check "''${found[@]}"
     }
 
+    site_drift() {
+      bash .github/scripts/check-site-drift.sh
+    }
+
     quickstart() {
       gawk '
         BEGIN { guard = "(umask 077 && set -C && cat > .env.override <<EOF" }
@@ -669,6 +674,7 @@ in
     rule dockerfiles dockerfiles
     rule site-biome site_biome
     rule site-html site_html
+    rule site-drift site_drift
     rule quickstart quickstart
     rule runbooks runbooks
 

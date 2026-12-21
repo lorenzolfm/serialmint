@@ -41,8 +41,7 @@ jobs:
           case "$EVENT_NAME" in
             pull_request)
               changed="$(git diff --no-renames --name-only HEAD^1 HEAD \
-                -- site/ docs/runbooks/ proto/serialmint/admin/v1/admin.proto \
-                .github/workflows/site.yml .github/scripts/check-site-drift.sh)"
+                -- site/ .github/workflows/site.yml)"
               if [ -n "$changed" ]; then
                 echo "run_site=true" >> "$GITHUB_OUTPUT"
               else
@@ -71,9 +70,6 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 2
-
-      - name: Check site docs drift
-        run: bash .github/scripts/check-site-drift.sh
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
