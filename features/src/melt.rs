@@ -972,6 +972,16 @@ pub async fn melt(
         return Ok(MeltOutcome::MaxOutputsExceeded);
     };
 
+    melt_batched(database, mint_keys, quote_id, inputs, outputs).await
+}
+
+pub async fn melt_batched(
+    database: &database::Pool,
+    mint_keys: &std::sync::Arc<crate::keysets::MintKeys>,
+    quote_id: MeltQuoteId,
+    inputs: crate::swap::SwapBatch<crate::swap::ProofInput>,
+    outputs: crate::swap::QueryBatch<BlankOutputInput>,
+) -> Result<MeltOutcome, MeltError> {
     let staged = crate::admins::off_the_workers(move || stage_melt(quote_id, inputs, outputs))
         .await
         .map_err(|cancelled| MeltError::CryptoCancelled(cancelled.0))?
