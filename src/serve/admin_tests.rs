@@ -1769,17 +1769,19 @@ async fn raw_call(
 async fn every_admin_rpc_s_error_answers_no_sooner_than_the_floor_and_a_success_at_once() {
     let floor: handlers::grpc::admin::floor::ErrorFloor = "1000".parse().unwrap();
     let served = crate::testing::Served::start_held(floor).await.unwrap();
-    let channel = floor_channel(&served).await;
     let (service, methods) = admin_service();
-    let streams = handlers::grpc::admin::STREAMS_PER_CONNECTION_MAX.get();
-    assert!(methods.len() < usize::try_from(streams).unwrap(), "{}", methods.len());
+    let streams = usize::try_from(handlers::grpc::admin::STREAMS_PER_CONNECTION_MAX.get()).unwrap();
     let mut calls = tokio::task::JoinSet::new();
-    for method in &methods {
-        calls.spawn(raw_call(channel.clone(), service.clone(), method.clone()));
+    for batch in methods.chunks(streams) {
+        let channel = floor_channel(&served).await;
+        for method in batch {
+            calls.spawn(raw_call(channel.clone(), service.clone(), method.clone()));
+        }
     }
 
     let answers = calls.join_all().await;
-    let alone = raw_call(channel, service, BEGIN_PASSKEY_SIGN_IN.to_owned()).await;
+    let alone =
+        raw_call(floor_channel(&served).await, service, BEGIN_PASSKEY_SIGN_IN.to_owned()).await;
 
     let (answered, refused): (Vec<_>, Vec<_>) =
         answers.into_iter().partition(|(_, code, _)| *code == tonic::Code::Ok);
