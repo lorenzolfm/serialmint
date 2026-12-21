@@ -2082,6 +2082,73 @@ D=postgres://host/db?options=-c%20x=y
         assert!(!resolved.as_os_str().is_empty());
     }
 
+    const CHILD_ENV_MARKER: &str = "SERIALMINT_ENV_CHILD_TEST";
+
+    fn run_child_test(name: &str, set: Option<(&str, &str)>, remove: &str) {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", name, "--ignored", "--nocapture"])
+            .env(CHILD_ENV_MARKER, "1")
+            .env_remove(remove);
+        if let Some((key, value)) = set {
+            command.env(key, value);
+        }
+        let output = command.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "child test {name} failed (status: {}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status
+        );
+        assert!(
+            stdout.contains("1 passed"),
+            "child test {name} did not run:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
+
+    #[test]
+    #[ignore = "the child process of a test, which runs it with its environment"]
+    fn child_read_admin_endpoint_unset() {
+        if crate::environment::process_var_os(CHILD_ENV_MARKER).is_none() {
+            return;
+        }
+        assert_eq!(crate::environment::read_admin_endpoint(), Ok(None));
+    }
+
+    #[test]
+    #[ignore = "the child process of a test, which runs it with its environment"]
+    fn child_read_admin_endpoint_set() {
+        if crate::environment::process_var_os(CHILD_ENV_MARKER).is_none() {
+            return;
+        }
+        assert_eq!(
+            crate::environment::read_admin_endpoint(),
+            Ok(Some("https://mint.example.com:443".to_owned())),
+        );
+    }
+
+    #[test]
+    #[ignore = "the child process of a test, which runs it with its environment"]
+    fn child_default_admin_ca_cert_path_unset() {
+        if crate::environment::process_var_os(CHILD_ENV_MARKER).is_none() {
+            return;
+        }
+        assert_eq!(crate::environment::default_admin_ca_cert_path(), Ok(None));
+    }
+
+    #[test]
+    #[ignore = "the child process of a test, which runs it with its environment"]
+    fn child_default_admin_ca_cert_path_set() {
+        if crate::environment::process_var_os(CHILD_ENV_MARKER).is_none() {
+            return;
+        }
+        assert_eq!(
+            crate::environment::default_admin_ca_cert_path(),
+            Ok(Some(std::path::PathBuf::from("/etc/ssl/mint-ca.pem"))),
+        );
+    }
+
     #[test]
     fn read_admin_endpoint_reads_process_env_and_rejects_empty_or_non_utf8() {
         assert_eq!(
@@ -2104,7 +2171,16 @@ D=postgres://host/db?options=-c%20x=y
             ))),
             Err("SERIALMINT_ADMIN_ENDPOINT: not UTF-8".to_owned()),
         );
-        assert!(crate::environment::read_admin_endpoint().is_ok());
+        run_child_test(
+            "environment::tests::child_read_admin_endpoint_unset",
+            None,
+            "SERIALMINT_ADMIN_ENDPOINT",
+        );
+        run_child_test(
+            "environment::tests::child_read_admin_endpoint_set",
+            Some(("SERIALMINT_ADMIN_ENDPOINT", "https://mint.example.com:443")),
+            "SERIALMINT_ADMIN_ENDPOINT",
+        );
     }
 
     #[test]
@@ -2142,7 +2218,16 @@ D=postgres://host/db?options=-c%20x=y
                 Ok(Some(expected)),
             );
         }
-        assert!(crate::environment::default_admin_ca_cert_path().is_ok());
+        run_child_test(
+            "environment::tests::child_default_admin_ca_cert_path_unset",
+            None,
+            "SERIALMINT_ADMIN_CA_CERT",
+        );
+        run_child_test(
+            "environment::tests::child_default_admin_ca_cert_path_set",
+            Some(("SERIALMINT_ADMIN_CA_CERT", "/etc/ssl/mint-ca.pem")),
+            "SERIALMINT_ADMIN_CA_CERT",
+        );
     }
 
     #[test]
