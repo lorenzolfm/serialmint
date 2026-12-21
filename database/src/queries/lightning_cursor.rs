@@ -119,7 +119,7 @@ pub enum SeedCursorOutcome {
 async fn has_unpaid_mint_quotes(
     connection: &mut crate::ReadConnection<'_>,
 ) -> Result<bool, crate::Error> {
-    let found: Option<i64> = crate::schema::mint_quotes::table
+    let found: Option<crate::types::MintQuoteId> = crate::schema::mint_quotes::table
         .filter(crate::schema::mint_quotes::paid_at.is_null())
         .select(crate::schema::mint_quotes::id)
         .limit(1)
@@ -153,6 +153,7 @@ pub async fn seed_if_empty(
     let now = connection.now();
     let Some(settle_index) = tip else {
         let synced_at = record_synced_at(connection, now.get()).await?;
+        assert!(synced_at >= now.get());
         return Ok(SeedCursorOutcome::SyncedEmptyHistory { synced_at });
     };
     let inserted: Option<Row> = diesel::insert_into(crate::schema::lightning_cursor::table)
@@ -169,7 +170,9 @@ pub async fn seed_if_empty(
         return Ok(SeedCursorOutcome::AlreadySeeded);
     };
     assert_eq!(*row.settle_index, *settle_index);
+    assert_eq!(row.moved_at, now.get());
     let synced_at = record_synced_at(connection, now.get()).await?;
+    assert!(synced_at >= now.get());
     Ok(SeedCursorOutcome::Seeded { cursor: row.into_cursor(), synced_at })
 }
 

@@ -1428,10 +1428,11 @@ impl LndClient {
         }
     }
 
-    pub async fn check_first_settled(
-        &self,
-    ) -> Result<Option<features::mint::SettledInvoice>, LightningError> {
-        self.find_first_settled().await
+    pub async fn check_first_settled(&self) -> Result<(), LightningError> {
+        if let Some(first) = self.find_first_settled().await? {
+            assert_eq!(*first.settle_index, 1);
+        }
+        Ok(())
     }
 
     async fn find_any_settled(
@@ -1462,16 +1463,19 @@ impl LndClient {
             }
             return Ok(start_tip);
         }
+        assert!(!stream.is_silent());
         let start = tokio::time::Instant::now();
         let deadline = start + TIP_DRAIN_TIMEOUT;
         let mut idle_deadline = start + STREAM_IDLE_TIMEOUT;
         let mut tip = start_tip;
+        let mut reached_idle = false;
         for _ in 0..TIP_DRAIN_MESSAGES_MAX {
             let wait_until = idle_deadline.min(deadline);
             let waited_for_idle = idle_deadline <= deadline;
             if tokio::time::Instant::now() >= wait_until {
                 if waited_for_idle {
-                    return Ok(tip);
+                    reached_idle = true;
+                    break;
                 }
                 return Err(LightningError::Rpc(
                     "SubscribeInvoices timed out before reaching settled tip".to_owned(),
@@ -1500,7 +1504,8 @@ impl LndClient {
                 },
                 Err(_) => {
                     if waited_for_idle {
-                        return Ok(tip);
+                        reached_idle = true;
+                        break;
                     }
                     return Err(LightningError::Rpc(
                         "SubscribeInvoices timed out before reaching settled tip".to_owned(),
@@ -1509,9 +1514,13 @@ impl LndClient {
                 Ok(Err(status)) => return Err(LightningError::Rpc(status.to_string())),
             }
         }
-        Err(LightningError::Rpc(
-            "SubscribeInvoices exceeded message bound before reaching settled tip".to_owned(),
-        ))
+        if !reached_idle {
+            return Err(LightningError::Rpc(
+                "SubscribeInvoices exceeded message bound before reaching settled tip".to_owned(),
+            ));
+        }
+        assert!(*tip >= *start_tip);
+        Ok(tip)
     }
 
     pub async fn discover_settled_tip(
@@ -1699,6 +1708,7 @@ fn scan_page_for_first_settled(
     invoices: &[lnrpc::Invoice],
     saw_higher_settled: &mut bool,
 ) -> Result<Option<features::mint::SettledInvoice>, LightningError> {
+    assert!(invoices.len() <= LIST_PAGE_SIZE_USIZE);
     for invoice in invoices {
         if let Some(parsed) =
             parse_settled_invoice(invoice, 0).map_err(LightningError::InvalidResponse)?
@@ -1715,15 +1725,15 @@ fn scan_page_for_first_settled(
 fn scan_page_for_highest_settled(
     invoices: &[lnrpc::Invoice],
 ) -> Result<Option<database::types::PositiveBigint>, LightningError> {
+    assert!(invoices.len() <= LIST_PAGE_SIZE_USIZE);
     let mut highest: Option<database::types::PositiveBigint> = None;
     for invoice in invoices {
         if let Some(parsed) =
             parse_settled_invoice(invoice, 0).map_err(LightningError::InvalidResponse)?
         {
-            highest = Some(match highest {
-                Some(current) if *current >= *parsed.settle_index => current,
-                _ => parsed.settle_index,
-            });
+            highest = Some(
+                highest.map_or(parsed.settle_index, |current| current.max(parsed.settle_index)),
+            );
         }
     }
     Ok(highest)
@@ -5698,7 +5708,22 @@ u7DF
     async fn discover_settled_tip_handles_empty_history_silent_tip_and_errors() {
         let empty = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let (client, server) = start_mock_lnd(MockLnd::new(empty)).await;
+        client.check_first_settled().await.unwrap();
         assert_eq!(client.discover_settled_tip().await.unwrap(), None);
+        server.abort();
+
+        let with_first =
+            std::sync::Arc::new(std::sync::Mutex::new(vec![crate::lightning::lnrpc::Invoice {
+                r_hash: vec![0x21; 32],
+                payment_request: "lnbcrt100n1p0first".to_owned(),
+                value: 100,
+                amt_paid_sat: 100,
+                state: crate::lightning::lnrpc::invoice::InvoiceState::Settled.into(),
+                settle_index: 1,
+                ..Default::default()
+            }]));
+        let (client, server) = start_mock_lnd(MockLnd::new(with_first)).await;
+        client.check_first_settled().await.unwrap();
         server.abort();
 
         let silent_at_tip =

@@ -1489,7 +1489,9 @@ async fn startup_auto_seeds_cursor_from_lnd_tip_and_blocks_when_unpaid_quotes_ex
         .find(|item| item["name"] == "lnd_probe")
         .unwrap();
     assert_eq!(lnd_check["status"], "fail", "{lnd_check}");
-    assert!(lnd_check["detail"].as_str().unwrap().contains("unpaid mint_quotes"), "{lnd_check}");
+    let matched_detail = lnd_check["detail"].as_str().unwrap();
+    assert!(matched_detail.contains("LND identity matches"), "{lnd_check}");
+    assert!(matched_detail.contains("unpaid mint_quotes"), "{lnd_check}");
 
     let ended = booted::Booted::refused("unpaid_blocks_seed", test_database.url(), &env).await;
     assert_eq!(ended.stderr, "");
@@ -1501,6 +1503,28 @@ async fn startup_auto_seeds_cursor_from_lnd_tip_and_blocks_when_unpaid_quotes_ex
     let cursor_count: i64 =
         client.query_one("SELECT count(*) FROM lightning_cursor", &[]).await.unwrap().get(0);
     assert_eq!(cursor_count, 0);
+
+    client.batch_execute("DELETE FROM lightning_node;").await.unwrap();
+    let unbound_dir = directory("doctor_unbound_unpaid_cursor_blocked");
+    let unbound_output = tokio::time::timeout(
+        WAIT_MAX,
+        binary(&unbound_dir, &doctor_env).args(["doctor", "--json"]).output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(unbound_output.status.code(), Some(1));
+    let unbound_report: serde_json::Value = serde_json::from_slice(&unbound_output.stdout).unwrap();
+    let unbound_lnd_check = unbound_report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["name"] == "lnd_probe")
+        .unwrap();
+    assert_eq!(unbound_lnd_check["status"], "fail", "{unbound_lnd_check}");
+    let unbound_detail = unbound_lnd_check["detail"].as_str().unwrap();
+    assert!(unbound_detail.contains("database unbound"), "{unbound_lnd_check}");
+    assert!(unbound_detail.contains("unpaid mint_quotes"), "{unbound_lnd_check}");
 }
 
 #[tokio::test]

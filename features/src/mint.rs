@@ -466,11 +466,18 @@ pub async fn seed_cursor_if_empty(
         .await?;
     Ok(match outcome {
         database::queries::lightning_cursor::SeedCursorOutcome::Seeded { cursor, synced_at } => {
+            let Some(expected_tip) = tip else {
+                unreachable!("seed_if_empty returned Seeded without a tip");
+            };
+            assert_eq!(i64::try_from(cursor.settle_index().get()), Ok(*expected_tip));
             SeedCursorOutcome::Seeded { settle_index: cursor.settle_index(), synced_at }
         },
         database::queries::lightning_cursor::SeedCursorOutcome::SyncedEmptyHistory {
             synced_at,
-        } => SeedCursorOutcome::SyncedEmptyHistory { synced_at },
+        } => {
+            assert!(tip.is_none());
+            SeedCursorOutcome::SyncedEmptyHistory { synced_at }
+        },
         database::queries::lightning_cursor::SeedCursorOutcome::AlreadySeeded => {
             SeedCursorOutcome::AlreadySeeded
         },

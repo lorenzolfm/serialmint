@@ -526,7 +526,7 @@ async fn bootstrap_lightning_cursor(
             .map_err(|error| format!("the settlement cursor check: {error}"))?;
     match state {
         features::mint::CursorBootstrapState::AlreadySeeded { .. } => {
-            return Ok(CursorBootstrapOutcome::AlreadySeeded);
+            Ok(CursorBootstrapOutcome::AlreadySeeded)
         },
         features::mint::CursorBootstrapState::EmptyWithoutUnpaidQuotes => {
             let tip = lnd
@@ -541,19 +541,28 @@ async fn bootstrap_lightning_cursor(
             .map_err(|error| format!("the settlement cursor bootstrap: {error}"))?;
             match seeded {
                 features::mint::SeedCursorOutcome::Seeded { settle_index, .. } => {
-                    return Ok(CursorBootstrapOutcome::SeededTip(settle_index));
+                    Ok(CursorBootstrapOutcome::SeededTip(settle_index))
                 },
                 features::mint::SeedCursorOutcome::SyncedEmptyHistory { .. } => {
-                    return Ok(CursorBootstrapOutcome::SyncedEmptyHistory);
+                    Ok(CursorBootstrapOutcome::SyncedEmptyHistory)
                 },
                 features::mint::SeedCursorOutcome::AlreadySeeded => {
-                    return Ok(CursorBootstrapOutcome::AlreadySeeded);
+                    Ok(CursorBootstrapOutcome::AlreadySeeded)
                 },
-                features::mint::SeedCursorOutcome::BlockedByUnpaidQuotes => {},
+                features::mint::SeedCursorOutcome::BlockedByUnpaidQuotes => {
+                    verify_unpaid_replay_from_first(lnd).await
+                },
             }
         },
-        features::mint::CursorBootstrapState::EmptyWithUnpaidQuotes => {},
+        features::mint::CursorBootstrapState::EmptyWithUnpaidQuotes => {
+            verify_unpaid_replay_from_first(lnd).await
+        },
     }
+}
+
+async fn verify_unpaid_replay_from_first(
+    lnd: &serialmint::lightning::LndClient,
+) -> Result<CursorBootstrapOutcome, String> {
     lnd.check_first_settled().await.map_err(|error| {
         format!(
             "lightning_cursor is empty and unpaid mint_quotes block automatic tip seeding; \
