@@ -3514,12 +3514,7 @@ fn write_solvency(
         (Some(local), Some(total), Some(evaluation)) => {
             let reserves = evaluation.total_reserves_satoshis;
             let deficit = evaluation.deficit_satoshis;
-            let (channel_limbo, uncovered_deficit) =
-                match (evaluation.channel_limbo_satoshis, evaluation.uncovered_deficit_satoshis) {
-                    (Some(limbo), Some(uncovered)) => (limbo, uncovered),
-                    (None, None) => (0, deficit),
-                    _ => return Err(invalid("inconsistent solvency evaluation")),
-                };
+            let channel_limbo = evaluation.limbo.map_or(0, |limbo| limbo.channel_limbo_satoshis);
             let balances = features::solvency::LndBalances {
                 channel_local_satoshis: local,
                 channel_pending_open_satoshis: evaluation.channel_pending_open_satoshis,
@@ -3531,12 +3526,21 @@ fn write_solvency(
             let expected = balances
                 .evaluate(total, response.ledger_anomalies.len())
                 .map_err(|_| invalid("reserve total overflow"))?;
-            if reserves != expected.total_reserves_satoshis
-                || deficit != expected.deficit_satoshis
-                || uncovered_deficit != expected.uncovered_deficit_satoshis
-                || evaluation.solvent != expected.solvent
+            let uncovered_matches = evaluation.limbo.is_none_or(|limbo| {
+                limbo.uncovered_deficit_satoshis == expected.uncovered_deficit_satoshis()
+            });
+            if reserves != expected.total_reserves_satoshis()
+                || deficit != expected.deficit_satoshis()
+                || !uncovered_matches
+                || evaluation.solvent != expected.is_solvent()
             {
                 return Err(invalid("inconsistent solvency evaluation"));
+            }
+            if evaluation.limbo.is_none() {
+                assert!(!matches!(
+                    expected.status(),
+                    features::solvency::SolvencyStatus::LimboCovered { .. }
+                ));
             }
             Some((local, total, evaluation, expected))
         },
@@ -3615,7 +3619,7 @@ fn write_solvency(
             excluded: JsonExcludedReserves {
                 channel_pending_open_satoshis: evaluation.channel_pending_open_satoshis,
                 channel_unsettled_satoshis: evaluation.channel_unsettled_satoshis,
-                channel_limbo_satoshis: evaluation.channel_limbo_satoshis,
+                channel_limbo_satoshis: evaluation.limbo.map(|limbo| limbo.channel_limbo_satoshis),
                 onchain_unconfirmed_satoshis: evaluation.onchain_unconfirmed_satoshis,
             },
         });
@@ -3656,9 +3660,17 @@ fn write_solvency(
             liabilities: json_liabilities,
             reserves,
             deficit_satoshis: evaluated.map(|(_, _, evaluation, _)| evaluation.deficit_satoshis),
-            uncovered_deficit_satoshis: evaluated
-                .map(|(_, _, _, expected)| expected.uncovered_deficit_satoshis),
-            limbo_covered: evaluated.map(|(_, _, _, expected)| expected.limbo_covers_deficit()),
+            uncovered_deficit_satoshis: evaluated.and_then(|(_, _, evaluation, _)| {
+                evaluation.limbo.map(|limbo| limbo.uncovered_deficit_satoshis)
+            }),
+            limbo_covered: evaluated.and_then(|(_, _, evaluation, expected)| {
+                evaluation.limbo.map(|_| {
+                    matches!(
+                        expected.status(),
+                        features::solvency::SolvencyStatus::LimboCovered { .. }
+                    )
+                })
+            }),
             keysets,
             ledger_anomalies,
         };
@@ -3668,29 +3680,46 @@ fn write_solvency(
     match (evaluated, liabilities) {
         (Some((local, total, evaluation, expected)), _) => {
             let reserves = evaluation.total_reserves_satoshis;
-            let deficit = evaluation.deficit_satoshis;
-            let status = if evaluation.solvent { "solvent" } else { "insolvent" };
-            if evaluation.solvent && expected.limbo_covers_deficit() {
-                writeln!(
-                    out,
-                    "status: {status} (limbo-covered; reserves={reserves} sat, \
-                     limbo={} sat, liabilities={total} sat, deficit={deficit} sat, \
-                     uncovered_deficit=0 sat)",
-                    expected.reserves.channel_limbo_satoshis,
-                )?;
-            } else if expected.uncovered_deficit_satoshis != deficit {
-                writeln!(
-                    out,
-                    "status: {status} (reserves={reserves} sat, limbo={} sat, \
-                     liabilities={total} sat, deficit={deficit} sat, uncovered_deficit={} sat)",
-                    expected.reserves.channel_limbo_satoshis, expected.uncovered_deficit_satoshis,
-                )?;
-            } else {
-                writeln!(
-                    out,
-                    "status: {status} (reserves={reserves} sat, liabilities={total} sat, \
-                     deficit={deficit} sat)",
-                )?;
+            match expected.status() {
+                features::solvency::SolvencyStatus::LimboCovered { deficit_satoshis } => {
+                    assert!(evaluation.limbo.is_some());
+                    writeln!(
+                        out,
+                        "status: solvent (limbo-covered; reserves={reserves} sat, \
+                         limbo={} sat, liabilities={total} sat, deficit={} sat, \
+                         uncovered_deficit=0 sat)",
+                        expected.reserves().channel_limbo_satoshis,
+                        deficit_satoshis.get(),
+                    )?;
+                },
+                features::solvency::SolvencyStatus::Solvent => {
+                    writeln!(
+                        out,
+                        "status: solvent (reserves={reserves} sat, liabilities={total} sat, \
+                         deficit=0 sat)",
+                    )?;
+                },
+                features::solvency::SolvencyStatus::Insolvent {
+                    deficit_satoshis,
+                    uncovered_deficit_satoshis,
+                } => {
+                    assert!(uncovered_deficit_satoshis <= deficit_satoshis);
+                    if uncovered_deficit_satoshis < deficit_satoshis {
+                        writeln!(
+                            out,
+                            "status: insolvent (reserves={reserves} sat, limbo={} sat, \
+                             liabilities={total} sat, deficit={deficit_satoshis} sat, \
+                             uncovered_deficit={uncovered_deficit_satoshis} sat)",
+                            expected.reserves().channel_limbo_satoshis,
+                        )?;
+                    } else {
+                        writeln!(
+                            out,
+                            "status: insolvent (reserves={reserves} sat, liabilities={total} sat, \
+                             deficit={deficit_satoshis} sat)",
+                        )?;
+                    }
+                },
             }
             writeln!(out, "reserves:")?;
             writeln!(out, "  channel_local: {local} sat")?;
@@ -3702,7 +3731,7 @@ fn write_solvency(
             };
             let pending = optional_amount(evaluation.channel_pending_open_satoshis);
             let unsettled = optional_amount(evaluation.channel_unsettled_satoshis);
-            let limbo = optional_amount(evaluation.channel_limbo_satoshis);
+            let limbo = optional_amount(evaluation.limbo.map(|limbo| limbo.channel_limbo_satoshis));
             writeln!(out, "  channel_pending_open: {pending}")?;
             writeln!(out, "  channel_unsettled: {unsettled}")?;
             writeln!(out, "  channel_limbo: {limbo}")?;
@@ -6246,15 +6275,10 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         rejected(&response);
         response.evaluation = Some(crate::proto::admin::SolvencyEvaluation {
             solvent: true,
-            channel_limbo_satoshis: Some(0),
-            uncovered_deficit_satoshis: None,
-            ..evaluation
-        });
-        rejected(&response);
-        response.evaluation = Some(crate::proto::admin::SolvencyEvaluation {
-            solvent: true,
-            channel_limbo_satoshis: Some(0),
-            uncovered_deficit_satoshis: Some(1),
+            limbo: Some(crate::proto::admin::SolvencyLimboCoverage {
+                channel_limbo_satoshis: 0,
+                uncovered_deficit_satoshis: 1,
+            }),
             ..evaluation
         });
         rejected(&response);
@@ -6313,8 +6337,10 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                 total_reserves_satoshis: 180,
                 solvent: false,
                 deficit_satoshis: 70,
-                channel_limbo_satoshis: Some(0),
-                uncovered_deficit_satoshis: Some(70),
+                limbo: Some(crate::proto::admin::SolvencyLimboCoverage {
+                    channel_limbo_satoshis: 0,
+                    uncovered_deficit_satoshis: 70,
+                }),
             }),
         };
         let mut out = Vec::new();
@@ -6350,8 +6376,10 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                 total_reserves_satoshis: 150,
                 solvent: true,
                 deficit_satoshis: 50,
-                channel_limbo_satoshis: Some(60),
-                uncovered_deficit_satoshis: Some(0),
+                limbo: Some(crate::proto::admin::SolvencyLimboCoverage {
+                    channel_limbo_satoshis: 60,
+                    uncovered_deficit_satoshis: 0,
+                }),
                 ..Default::default()
             }),
             ..Default::default()
@@ -6384,6 +6412,140 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         assert_eq!(limbo_json["limbo_covered"], true);
         assert_eq!(limbo_json["reserves"]["excluded"]["channel_limbo_satoshis"], 60);
 
+        let partial_limbo_response = crate::proto::admin::GetSolvencyResponse {
+            channel_balance: Some(
+                crate::proto::admin::get_solvency_response::ChannelBalance::Satoshis(100),
+            ),
+            total_outstanding_satoshis: 200,
+            total_liabilities_satoshis: Some(200),
+            evaluation: Some(crate::proto::admin::SolvencyEvaluation {
+                onchain_confirmed_satoshis: 50,
+                total_reserves_satoshis: 150,
+                solvent: false,
+                deficit_satoshis: 50,
+                limbo: Some(crate::proto::admin::SolvencyLimboCoverage {
+                    channel_limbo_satoshis: 20,
+                    uncovered_deficit_satoshis: 30,
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut partial_out = Vec::new();
+        let partial_exit =
+            crate::admin_cli::write_solvency(&mut partial_out, &partial_limbo_response, false)
+                .unwrap();
+        assert_eq!(partial_exit, std::process::ExitCode::FAILURE);
+        let partial_text = String::from_utf8(partial_out).unwrap();
+        assert!(
+            partial_text.contains(
+                "status: insolvent (reserves=150 sat, limbo=20 sat, \
+                 liabilities=200 sat, deficit=50 sat, uncovered_deficit=30 sat)"
+            ),
+            "{partial_text}"
+        );
+        assert!(partial_text.contains("channel_limbo: 20 sat"), "{partial_text}");
+
+        let mut partial_json_out = Vec::new();
+        let partial_json_exit =
+            crate::admin_cli::write_solvency(&mut partial_json_out, &partial_limbo_response, true)
+                .unwrap();
+        assert_eq!(partial_json_exit, std::process::ExitCode::FAILURE);
+        let partial_json: serde_json::Value = serde_json::from_slice(&partial_json_out).unwrap();
+        assert_eq!(partial_json["ok"], false);
+        assert_eq!(partial_json["status"], "insolvent");
+        assert_eq!(partial_json["deficit_satoshis"], 50);
+        assert_eq!(partial_json["uncovered_deficit_satoshis"], 30);
+        assert_eq!(partial_json["limbo_covered"], false);
+        assert_eq!(partial_json["reserves"]["excluded"]["channel_limbo_satoshis"], 20);
+
+        let anomalous_limbo_response = crate::proto::admin::GetSolvencyResponse {
+            ledger_anomalies: vec![crate::proto::admin::KeysetLedgerAnomaly {
+                keyset_id: "01ef01".to_owned(),
+                unit: "sat".to_owned(),
+                issued_satoshis: 10,
+                spent_satoshis: 15,
+                excess_spent_satoshis: 5,
+            }],
+            evaluation: Some(crate::proto::admin::SolvencyEvaluation {
+                solvent: false,
+                ..limbo_covered_response.evaluation.unwrap()
+            }),
+            ..limbo_covered_response.clone()
+        };
+        let mut anomalous_out = Vec::new();
+        let anomalous_exit =
+            crate::admin_cli::write_solvency(&mut anomalous_out, &anomalous_limbo_response, false)
+                .unwrap();
+        assert_eq!(anomalous_exit, std::process::ExitCode::FAILURE);
+        let anomalous_text = String::from_utf8(anomalous_out).unwrap();
+        assert!(
+            anomalous_text.contains(
+                "status: insolvent (reserves=150 sat, limbo=60 sat, \
+                 liabilities=200 sat, deficit=50 sat, uncovered_deficit=0 sat)"
+            ),
+            "{anomalous_text}"
+        );
+        assert!(!anomalous_text.contains("limbo-covered"), "{anomalous_text}");
+
+        let mut anomalous_json_out = Vec::new();
+        let anomalous_json_exit = crate::admin_cli::write_solvency(
+            &mut anomalous_json_out,
+            &anomalous_limbo_response,
+            true,
+        )
+        .unwrap();
+        assert_eq!(anomalous_json_exit, std::process::ExitCode::FAILURE);
+        let anomalous_json: serde_json::Value =
+            serde_json::from_slice(&anomalous_json_out).unwrap();
+        assert_eq!(anomalous_json["ok"], false);
+        assert_eq!(anomalous_json["status"], "insolvent");
+        assert_eq!(anomalous_json["deficit_satoshis"], 50);
+        assert_eq!(anomalous_json["uncovered_deficit_satoshis"], 0);
+        assert_eq!(anomalous_json["limbo_covered"], false);
+
+        let legacy_insolvent = crate::proto::admin::GetSolvencyResponse {
+            channel_balance: Some(
+                crate::proto::admin::get_solvency_response::ChannelBalance::Satoshis(100),
+            ),
+            total_outstanding_satoshis: 200,
+            total_liabilities_satoshis: Some(200),
+            evaluation: Some(crate::proto::admin::SolvencyEvaluation {
+                onchain_confirmed_satoshis: 50,
+                total_reserves_satoshis: 150,
+                solvent: false,
+                deficit_satoshis: 50,
+                limbo: None,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut legacy_out = Vec::new();
+        let legacy_exit =
+            crate::admin_cli::write_solvency(&mut legacy_out, &legacy_insolvent, false).unwrap();
+        assert_eq!(legacy_exit, std::process::ExitCode::FAILURE);
+        let legacy_text = String::from_utf8(legacy_out).unwrap();
+        assert!(
+            legacy_text.contains(
+                "status: insolvent (reserves=150 sat, liabilities=200 sat, deficit=50 sat)"
+            ),
+            "{legacy_text}"
+        );
+        assert!(legacy_text.contains("channel_limbo: unavailable"), "{legacy_text}");
+
+        let mut legacy_json_out = Vec::new();
+        let legacy_json_exit =
+            crate::admin_cli::write_solvency(&mut legacy_json_out, &legacy_insolvent, true)
+                .unwrap();
+        assert_eq!(legacy_json_exit, std::process::ExitCode::FAILURE);
+        let legacy_json: serde_json::Value = serde_json::from_slice(&legacy_json_out).unwrap();
+        assert_eq!(legacy_json["ok"], false);
+        assert_eq!(legacy_json["status"], "insolvent");
+        assert_eq!(legacy_json["deficit_satoshis"], 50);
+        assert!(legacy_json["uncovered_deficit_satoshis"].is_null());
+        assert!(legacy_json["limbo_covered"].is_null());
+        assert!(legacy_json["reserves"]["excluded"]["channel_limbo_satoshis"].is_null());
+
         let empty_response = crate::proto::admin::GetSolvencyResponse {
             channel_balance: Some(
                 crate::proto::admin::get_solvency_response::ChannelBalance::Satoshis(0),
@@ -6400,7 +6562,12 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             crate::admin_cli::write_solvency(&mut empty_out, &empty_response, false).unwrap();
         assert_eq!(empty_exit, std::process::ExitCode::SUCCESS);
         let empty_text = String::from_utf8(empty_out).unwrap();
-        assert!(empty_text.contains("status: solvent"), "{empty_text}");
+        assert!(
+            empty_text
+                .contains("status: solvent (reserves=0 sat, liabilities=0 sat, deficit=0 sat)"),
+            "{empty_text}"
+        );
+        assert!(empty_text.contains("channel_limbo: unavailable"), "{empty_text}");
         assert!(empty_text.contains("keysets: none"), "{empty_text}");
         assert!(empty_text.contains("ledger_anomalies: none"), "{empty_text}");
     }
@@ -6589,6 +6756,9 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         assert_eq!(evaluation.total_reserves_satoshis, 170);
         assert!(evaluation.solvent);
         assert_eq!(evaluation.deficit_satoshis, 0);
+        let limbo = evaluation.limbo.unwrap();
+        assert_eq!(limbo.channel_limbo_satoshis, 0);
+        assert_eq!(limbo.uncovered_deficit_satoshis, 0);
         assert_eq!(
             rpc_response.total_liabilities_satoshis,
             Some(cron_checked.total_liabilities_satoshis)
@@ -6608,7 +6778,25 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         assert!(cli_out.contains("pending_melt_amount: 50 sat"), "{cli_out}");
         assert!(cli_out.contains("pending_melt_fee_reserve: 7 sat"), "{cli_out}");
         assert!(cli_out.contains("onchain_confirmed: 50 sat"), "{cli_out}");
+        assert!(cli_out.contains("channel_limbo: 0 sat"), "{cli_out}");
         assert!(cli_out.contains("ledger_anomalies: none"), "{cli_out}");
+
+        lightning.set_reserve_balances(features::solvency::LndBalances {
+            channel_local_satoshis: 100,
+            channel_limbo_satoshis: 70,
+            onchain_confirmed_satoshis: 0,
+            ..features::solvency::LndBalances::default()
+        });
+        let limbo_req =
+            crate::admin_cli::authorized(crate::proto::admin::GetSolvencyRequest {}, &solo_token)
+                .unwrap();
+        let limbo_rpc = raw_client.get_solvency(limbo_req).await.unwrap().into_inner();
+        let limbo_eval = limbo_rpc.evaluation.unwrap();
+        assert!(limbo_eval.solvent);
+        assert_eq!(limbo_eval.deficit_satoshis, 64);
+        let limbo_coverage = limbo_eval.limbo.unwrap();
+        assert_eq!(limbo_coverage.channel_limbo_satoshis, 70);
+        assert_eq!(limbo_coverage.uncovered_deficit_satoshis, 0);
 
         lightning.set_reserve_balances(features::solvency::LndBalances {
             channel_local_satoshis: 50,
@@ -6651,7 +6839,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                 .await
                 .unwrap();
         let method = "method=/serialmint.admin.v1.AdminService/GetSolvency";
-        assert_eq!(logs_out.matches(&format!("{method} code=OK")).count(), 4, "{logs_out}");
+        assert_eq!(logs_out.matches(&format!("{method} code=OK")).count(), 5, "{logs_out}");
         assert!(logs_out.contains(&format!("{method} code=PERMISSION_DENIED")), "{logs_out}");
         assert!(logs_out.contains(&format!("{method} code=UNAUTHENTICATED")), "{logs_out}");
 
@@ -7462,8 +7650,10 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                 total_reserves_satoshis: 300,
                 solvent: true,
                 deficit_satoshis: 0,
-                channel_limbo_satoshis: Some(0),
-                uncovered_deficit_satoshis: Some(0),
+                limbo: Some(crate::proto::admin::SolvencyLimboCoverage {
+                    channel_limbo_satoshis: 0,
+                    uncovered_deficit_satoshis: 0,
+                }),
             }),
         };
         let mut json_out = Vec::new();
@@ -7511,8 +7701,10 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             total_reserves_satoshis: 150,
             solvent: false,
             deficit_satoshis: 70,
-            channel_limbo_satoshis: Some(0),
-            uncovered_deficit_satoshis: Some(70),
+            limbo: Some(crate::proto::admin::SolvencyLimboCoverage {
+                channel_limbo_satoshis: 0,
+                uncovered_deficit_satoshis: 70,
+            }),
         });
         let mut insolvent_json = Vec::new();
         let exit = crate::admin_cli::write_solvency(&mut insolvent_json, &insolvent, true).unwrap();

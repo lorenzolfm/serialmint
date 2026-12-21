@@ -117,8 +117,8 @@ last values, so do not read them as current until the reserve check recovers. Th
 
 - `ChannelOnly` (`wallet_unavailable`): `WalletBalance` failed or the macaroon lacks
   `onchain:read` / `uri:/lnrpc.Lightning/WalletBalance`.
-- `Unavailable` (`unavailable`): LND is unreachable, TLS/cert validation failed, or
-  `ChannelBalance` RPC failed.
+- `Unavailable` (`unavailable`): LND is unreachable, TLS/cert validation failed, or the
+  `ChannelBalance` or `PendingChannels` RPC failed.
 
 Diagnose the LND failure without modifying ledger state:
 

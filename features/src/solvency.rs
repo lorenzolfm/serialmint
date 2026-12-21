@@ -53,20 +53,58 @@ pub trait ReserveBalance: Send + Sync + 'static {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SolvencyStatus {
+    Solvent,
+    LimboCovered { deficit_satoshis: std::num::NonZeroU64 },
+    Insolvent { deficit_satoshis: u64, uncovered_deficit_satoshis: u64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
-#[non_exhaustive]
 pub struct SolvencyEvaluation {
-    pub reserves: LndBalances,
-    pub total_reserves_satoshis: u64,
-    pub solvent: bool,
-    pub deficit_satoshis: u64,
-    pub uncovered_deficit_satoshis: u64,
+    reserves: LndBalances,
+    total_reserves_satoshis: u64,
+    status: SolvencyStatus,
 }
 
 impl SolvencyEvaluation {
     #[must_use]
-    pub const fn limbo_covers_deficit(&self) -> bool {
-        self.deficit_satoshis > 0 && self.uncovered_deficit_satoshis == 0
+    pub const fn reserves(&self) -> LndBalances {
+        self.reserves
+    }
+
+    #[must_use]
+    pub const fn total_reserves_satoshis(&self) -> u64 {
+        self.total_reserves_satoshis
+    }
+
+    #[must_use]
+    pub const fn status(&self) -> SolvencyStatus {
+        self.status
+    }
+
+    #[must_use]
+    pub const fn is_solvent(&self) -> bool {
+        matches!(self.status, SolvencyStatus::Solvent | SolvencyStatus::LimboCovered { .. })
+    }
+
+    #[must_use]
+    pub const fn deficit_satoshis(&self) -> u64 {
+        match self.status {
+            SolvencyStatus::Solvent => 0,
+            SolvencyStatus::LimboCovered { deficit_satoshis } => deficit_satoshis.get(),
+            SolvencyStatus::Insolvent { deficit_satoshis, .. } => deficit_satoshis,
+        }
+    }
+
+    #[must_use]
+    pub const fn uncovered_deficit_satoshis(&self) -> u64 {
+        match self.status {
+            SolvencyStatus::Solvent | SolvencyStatus::LimboCovered { .. } => 0,
+            SolvencyStatus::Insolvent { uncovered_deficit_satoshis, .. } => {
+                uncovered_deficit_satoshis
+            },
+        }
     }
 }
 
@@ -109,14 +147,24 @@ impl LndBalances {
         let deficit_satoshis = liabilities_satoshis.saturating_sub(total_reserves_satoshis);
         let uncovered_deficit_satoshis =
             liabilities_satoshis.saturating_sub(total_backing_satoshis);
-        let solvent = ledger_anomalies == 0 && uncovered_deficit_satoshis == 0;
-        Ok(SolvencyEvaluation {
-            reserves: self,
-            total_reserves_satoshis,
-            solvent,
-            deficit_satoshis,
+        assert!(uncovered_deficit_satoshis <= deficit_satoshis);
+        assert_eq!(
             uncovered_deficit_satoshis,
-        })
+            deficit_satoshis.saturating_sub(self.channel_limbo_satoshis),
+        );
+        let status = if ledger_anomalies > 0 || uncovered_deficit_satoshis > 0 {
+            SolvencyStatus::Insolvent { deficit_satoshis, uncovered_deficit_satoshis }
+        } else if let Some(deficit_satoshis) = std::num::NonZeroU64::new(deficit_satoshis) {
+            assert_eq!(ledger_anomalies, 0);
+            assert_eq!(uncovered_deficit_satoshis, 0);
+            assert!(self.channel_limbo_satoshis >= deficit_satoshis.get());
+            SolvencyStatus::LimboCovered { deficit_satoshis }
+        } else {
+            assert_eq!(ledger_anomalies, 0);
+            assert_eq!(deficit_satoshis, 0);
+            SolvencyStatus::Solvent
+        };
+        Ok(SolvencyEvaluation { reserves: self, total_reserves_satoshis, status })
     }
 }
 
@@ -437,11 +485,17 @@ mod tests {
         };
         let provisional = crate::solvency::LndBalances { channel_local_satoshis: 159, ..balances };
         let provisional_check = base_report.evaluate(provisional).unwrap();
-        assert!(!provisional_check.solvent);
-        assert!(!provisional_check.limbo_covers_deficit());
-        assert_eq!(provisional_check.total_reserves_satoshis, 199);
-        assert_eq!(provisional_check.deficit_satoshis, 1);
-        assert_eq!(provisional_check.uncovered_deficit_satoshis, 1);
+        assert!(!provisional_check.is_solvent());
+        assert_eq!(
+            provisional_check.status(),
+            crate::solvency::SolvencyStatus::Insolvent {
+                deficit_satoshis: 1,
+                uncovered_deficit_satoshis: 1,
+            },
+        );
+        assert_eq!(provisional_check.total_reserves_satoshis(), 199);
+        assert_eq!(provisional_check.deficit_satoshis(), 1);
+        assert_eq!(provisional_check.uncovered_deficit_satoshis(), 1);
         let overflow =
             crate::solvency::LndBalances { channel_local_satoshis: u64::MAX, ..balances };
         assert!(base_report.evaluate(overflow).is_err());
@@ -450,22 +504,22 @@ mod tests {
         assert!(base_report.evaluate(limbo_overflow).is_err());
 
         let solvent = base_report.evaluate(balances).unwrap();
-        assert!(solvent.solvent);
-        assert!(!solvent.limbo_covers_deficit());
-        assert_eq!(solvent.total_reserves_satoshis, 205);
-        assert_eq!(solvent.deficit_satoshis, 0);
-        assert_eq!(solvent.uncovered_deficit_satoshis, 0);
+        assert!(solvent.is_solvent());
+        assert_eq!(solvent.status(), crate::solvency::SolvencyStatus::Solvent);
+        assert_eq!(solvent.total_reserves_satoshis(), 205);
+        assert_eq!(solvent.deficit_satoshis(), 0);
+        assert_eq!(solvent.uncovered_deficit_satoshis(), 0);
 
         let exact = crate::solvency::LndBalances {
             channel_local_satoshis: 200,
             ..crate::solvency::LndBalances::default()
         };
         let exact_eval = base_report.evaluate(exact).unwrap();
-        assert!(exact_eval.solvent);
-        assert!(!exact_eval.limbo_covers_deficit());
-        assert_eq!(exact_eval.total_reserves_satoshis, 200);
-        assert_eq!(exact_eval.deficit_satoshis, 0);
-        assert_eq!(exact_eval.uncovered_deficit_satoshis, 0);
+        assert!(exact_eval.is_solvent());
+        assert_eq!(exact_eval.status(), crate::solvency::SolvencyStatus::Solvent);
+        assert_eq!(exact_eval.total_reserves_satoshis(), 200);
+        assert_eq!(exact_eval.deficit_satoshis(), 0);
+        assert_eq!(exact_eval.uncovered_deficit_satoshis(), 0);
 
         let limbo_covered = crate::solvency::LndBalances {
             channel_local_satoshis: 150,
@@ -473,11 +527,16 @@ mod tests {
             ..crate::solvency::LndBalances::default()
         };
         let limbo_eval = base_report.evaluate(limbo_covered).unwrap();
-        assert!(limbo_eval.solvent);
-        assert!(limbo_eval.limbo_covers_deficit());
-        assert_eq!(limbo_eval.total_reserves_satoshis, 150);
-        assert_eq!(limbo_eval.deficit_satoshis, 50);
-        assert_eq!(limbo_eval.uncovered_deficit_satoshis, 0);
+        assert!(limbo_eval.is_solvent());
+        assert_eq!(
+            limbo_eval.status(),
+            crate::solvency::SolvencyStatus::LimboCovered {
+                deficit_satoshis: std::num::NonZeroU64::new(50).unwrap(),
+            },
+        );
+        assert_eq!(limbo_eval.total_reserves_satoshis(), 150);
+        assert_eq!(limbo_eval.deficit_satoshis(), 50);
+        assert_eq!(limbo_eval.uncovered_deficit_satoshis(), 0);
 
         let partially_covered = crate::solvency::LndBalances {
             channel_local_satoshis: 150,
@@ -485,22 +544,34 @@ mod tests {
             ..crate::solvency::LndBalances::default()
         };
         let partial_eval = base_report.evaluate(partially_covered).unwrap();
-        assert!(!partial_eval.solvent);
-        assert!(!partial_eval.limbo_covers_deficit());
-        assert_eq!(partial_eval.total_reserves_satoshis, 150);
-        assert_eq!(partial_eval.deficit_satoshis, 50);
-        assert_eq!(partial_eval.uncovered_deficit_satoshis, 30);
+        assert!(!partial_eval.is_solvent());
+        assert_eq!(
+            partial_eval.status(),
+            crate::solvency::SolvencyStatus::Insolvent {
+                deficit_satoshis: 50,
+                uncovered_deficit_satoshis: 30,
+            },
+        );
+        assert_eq!(partial_eval.total_reserves_satoshis(), 150);
+        assert_eq!(partial_eval.deficit_satoshis(), 50);
+        assert_eq!(partial_eval.uncovered_deficit_satoshis(), 30);
 
         let short = crate::solvency::LndBalances {
             channel_local_satoshis: 150,
             ..crate::solvency::LndBalances::default()
         };
         let insolvent = base_report.evaluate(short).unwrap();
-        assert!(!insolvent.solvent);
-        assert!(!insolvent.limbo_covers_deficit());
-        assert_eq!(insolvent.total_reserves_satoshis, 150);
-        assert_eq!(insolvent.deficit_satoshis, 50);
-        assert_eq!(insolvent.uncovered_deficit_satoshis, 50);
+        assert!(!insolvent.is_solvent());
+        assert_eq!(
+            insolvent.status(),
+            crate::solvency::SolvencyStatus::Insolvent {
+                deficit_satoshis: 50,
+                uncovered_deficit_satoshis: 50,
+            },
+        );
+        assert_eq!(insolvent.total_reserves_satoshis(), 150);
+        assert_eq!(insolvent.deficit_satoshis(), 50);
+        assert_eq!(insolvent.uncovered_deficit_satoshis(), 50);
 
         let keyset_id = database::queries::keysets::KeysetIdV2::try_from(
             cashu::KeysetId::from_hex(
@@ -520,13 +591,27 @@ mod tests {
             ..base_report
         };
         let anomalous = anomalous_report.evaluate(balances).unwrap();
-        assert!(!anomalous.solvent);
-        assert_eq!(anomalous.deficit_satoshis, 0);
-        assert_eq!(anomalous.uncovered_deficit_satoshis, 0);
+        assert!(!anomalous.is_solvent());
+        assert_eq!(
+            anomalous.status(),
+            crate::solvency::SolvencyStatus::Insolvent {
+                deficit_satoshis: 0,
+                uncovered_deficit_satoshis: 0,
+            },
+        );
+        assert_eq!(anomalous.deficit_satoshis(), 0);
+        assert_eq!(anomalous.uncovered_deficit_satoshis(), 0);
         let anomalous_limbo = anomalous_report.evaluate(limbo_covered).unwrap();
-        assert!(!anomalous_limbo.solvent);
-        assert_eq!(anomalous_limbo.deficit_satoshis, 50);
-        assert_eq!(anomalous_limbo.uncovered_deficit_satoshis, 0);
+        assert!(!anomalous_limbo.is_solvent());
+        assert_eq!(
+            anomalous_limbo.status(),
+            crate::solvency::SolvencyStatus::Insolvent {
+                deficit_satoshis: 50,
+                uncovered_deficit_satoshis: 0,
+            },
+        );
+        assert_eq!(anomalous_limbo.deficit_satoshis(), 50);
+        assert_eq!(anomalous_limbo.uncovered_deficit_satoshis(), 0);
     }
 
     struct ForbiddenBalance;
