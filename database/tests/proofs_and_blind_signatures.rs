@@ -1528,6 +1528,168 @@ async fn find_states_by_hashed_secrets_covers_all_states_and_matches_full_lookup
     ));
 }
 
+#[tokio::test]
+async fn unused_keyset_indexes_are_absent_and_melt_settlement_uses_hot_updates() {
+    let (test_database, database) = setup().await;
+    let (client, connection) =
+        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+
+    let dropped_indexes: &[&str] = &[
+        "proofs_keyset_id",
+        "proofs_keyset_spent_amount",
+        "blind_signatures_keyset_id",
+        "blind_signatures_keyset_amount",
+        "melt_change_outputs_keyset_id",
+    ];
+    let present: Vec<String> = client
+        .query(
+            "SELECT indexname
+             FROM pg_indexes
+             WHERE schemaname = 'public' AND indexname = ANY($1)
+             ORDER BY indexname",
+            &[&dropped_indexes],
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.get::<_, String>(0))
+        .collect();
+    assert_eq!(present, Vec::<String>::new());
+
+    let seed = cashu::testing::seed();
+    let unit = cashu::Unit::parse("sat").unwrap();
+    let eight = std::num::NonZeroU64::new(8).unwrap();
+    let secret_key = seed.derive_secret_key(unit, 0, eight).unwrap();
+    let mut public_keys = std::collections::BTreeMap::new();
+    public_keys.insert(eight, secret_key.public_key());
+    let keyset_keys = cashu::KeysetKeys::new(public_keys).unwrap();
+    let keyset_id = cashu::KeysetId::derive_v2(&keyset_keys, unit, 0, None);
+    let keyset_id_v2 = database::queries::keysets::KeysetIdV2::try_from(keyset_id).unwrap();
+    let keyset = database
+        .write(async |connection| {
+            database::queries::keysets::create_initial(
+                connection,
+                keyset_id_v2,
+                database::queries::keysets::MintUnit::Sat,
+                database::queries::keysets::InputFeePartsPerThousand::ZERO,
+            )
+            .await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+    let quote_digest = database::queries::mint_quotes::QuoteDigest::from_uuidv7(
+        database::types::Uuidv7::new(database_runtime::testing::transaction_at(
+            time::OffsetDateTime::from_unix_timestamp(1_762_605_000).unwrap(),
+        )),
+    );
+    let database::queries::mint_quotes::Bolt11InvoiceKind::Fixed(invoice) =
+        database::queries::mint_quotes::Bolt11Invoice::new("lnbc80n1p0htupdq".to_owned())
+            .unwrap()
+            .into_kind()
+    else {
+        panic!("expected fixed invoice");
+    };
+    let melt_request = database::queries::melt_quotes::MeltRequest::Fixed(invoice);
+    let melt_quote = database
+        .write(async |connection| {
+            database::queries::melt_quotes::create(
+                connection,
+                quote_digest,
+                database::queries::keysets::MintUnit::Sat,
+                database::types::PositiveBigint::try_from(8).unwrap(),
+                database::types::NonNegativeBigint::try_from(0).unwrap(),
+                &melt_request,
+                database::queries::mint_quotes::PaymentHash::new([0xcd_u8; 32]),
+                connection.now().get() + std::time::Duration::from_mins(10),
+            )
+            .await
+        })
+        .await
+        .unwrap();
+
+    let blinding = cashu::Scalar::from_bytes(&[19_u8; cashu::SCALAR_BYTES]).unwrap();
+    let blinded = cashu::blind(b"hot-update-pending-secret", &blinding).unwrap();
+    let signed = cashu::sign_with_dleq(&secret_key, &blinded).unwrap();
+    let signature =
+        cashu::unblind(&signed.blinded_signature, &blinding, &secret_key.public_key()).unwrap();
+    let pending_secret = database::queries::proofs::HashedProofSecret::new(
+        database::queries::proofs::ProofSecret::try_from("hot-update-pending-secret".to_owned())
+            .unwrap(),
+    )
+    .unwrap();
+    let pending_batch = database::queries::NonEmptyBatch::try_from_vec(vec![
+        database::queries::proofs::NewSpentProof {
+            secret: pending_secret,
+            keyset_row_id: keyset.id(),
+            amount: database::queries::Denomination::new(8).unwrap(),
+            signature,
+            witness: None,
+        },
+    ])
+    .unwrap();
+
+    database
+        .write(async |connection| {
+            database::queries::proofs::insert_pending(connection, melt_quote.id(), &pending_batch)
+                .await
+        })
+        .await
+        .unwrap();
+
+    client.execute("SELECT pg_stat_clear_snapshot()", &[]).await.unwrap();
+    let before_hot_upd: i64 = client
+        .query_one(
+            "SELECT COALESCE(n_tup_hot_upd, 0) FROM pg_stat_user_tables WHERE relname = 'proofs'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+
+    database
+        .write(async |connection| {
+            let now = connection.now().get();
+            database::queries::proofs::mark_spent_by_melt_quote(connection, melt_quote.id(), now, 1)
+                .await
+        })
+        .await
+        .unwrap();
+    drop(database);
+
+    let after_hot_upd = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            client.execute("SELECT pg_stat_clear_snapshot()", &[]).await.unwrap();
+            let row = client
+                .query_one(
+                    "SELECT COALESCE(n_tup_upd, 0), COALESCE(n_tup_hot_upd, 0)
+                     FROM pg_stat_user_tables
+                     WHERE relname = 'proofs'",
+                    &[],
+                )
+                .await
+                .unwrap();
+            let upd: i64 = row.get(0);
+            let hot_upd: i64 = row.get(1);
+            if hot_upd > before_hot_upd {
+                return (upd, hot_upd);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("expected mark_spent_by_melt_quote to increment n_tup_hot_upd on proofs");
+
+    assert!(
+        after_hot_upd.1 > before_hot_upd,
+        "before={before_hot_upd}, after_upd={}, after_hot_upd={}",
+        after_hot_upd.0,
+        after_hot_upd.1
+    );
+}
+
 fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);

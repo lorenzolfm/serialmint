@@ -33,4 +33,5 @@ migrations = [
   "2026-12-15-140000-0000_admin_melt_resolution_and_solvency",
   "2026-12-16-120000-0000_outbox_cleanup",
   "2026-12-20-120000-0000_operational_controls",
+  "2026-12-21-120000-0000_drop_unused_keyset_indexes",
 ]
