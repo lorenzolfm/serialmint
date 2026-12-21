@@ -353,6 +353,24 @@ impl Kept for crate::proto::admin::GetSolvencyRequest {
     }
 }
 
+impl Kept for crate::proto::admin::GetOperationalControlsRequest {
+    fn kept(&self) -> Self {
+        let Self {} = self;
+        Self {}
+    }
+}
+
+impl Kept for crate::proto::admin::SetOperationalControlsRequest {
+    fn kept(&self) -> Self {
+        let Self { mint_disabled, melt_disabled, motd_update } = self;
+        Self {
+            mint_disabled: *mint_disabled,
+            melt_disabled: *melt_disabled,
+            motd_update: motd_update.clone(),
+        }
+    }
+}
+
 fn redact_message<M: Kept + Default>(body: &[u8]) -> Option<Vec<u8>> {
     M::decode(body).ok().map(|message| message.kept().encode_to_vec())
 }
@@ -427,6 +445,9 @@ pub(crate) fn redact_logged_body(
         features::admin_permissions::Rpc::ResolvePendingMelt => {
             redact_message::<crate::proto::admin::ResolvePendingMeltRequest>(body)
         },
+        features::admin_permissions::Rpc::SetOperationalControls => {
+            redact_message::<crate::proto::admin::SetOperationalControlsRequest>(body)
+        },
         features::admin_permissions::Rpc::SignOut
         | features::admin_permissions::Rpc::WhoAmI
         | features::admin_permissions::Rpc::EnrolTotp
@@ -437,7 +458,8 @@ pub(crate) fn redact_logged_body(
         | features::admin_permissions::Rpc::BeginPasskeySignIn
         | features::admin_permissions::Rpc::BeginPasskeyStepUp
         | features::admin_permissions::Rpc::ListKeysets
-        | features::admin_permissions::Rpc::GetSolvency => None,
+        | features::admin_permissions::Rpc::GetSolvency
+        | features::admin_permissions::Rpc::GetOperationalControls => None,
     };
     match redacted {
         Some(bytes) if !contains_bearer_token(&bytes) => bytes,
@@ -1034,6 +1056,22 @@ mod tests {
         let solvency = crate::proto::admin::GetSolvencyRequest {};
         assert!(solvency.kept() == solvency);
         holds_no_secret("GetSolvency", &solvency.kept().encode_to_vec());
+
+        let get_controls = crate::proto::admin::GetOperationalControlsRequest {};
+        assert!(get_controls.kept() == get_controls);
+        holds_no_secret("GetOperationalControls", &get_controls.kept().encode_to_vec());
+
+        let set_controls = crate::proto::admin::SetOperationalControlsRequest {
+            mint_disabled: Some(true),
+            melt_disabled: Some(false),
+            motd_update: Some(
+                crate::proto::admin::set_operational_controls_request::MotdUpdate::Set(
+                    "Maintenance".to_owned(),
+                ),
+            ),
+        };
+        assert!(set_controls.kept() == set_controls);
+        holds_no_secret("SetOperationalControls", &set_controls.kept().encode_to_vec());
     }
 
     #[test]
@@ -1415,6 +1453,18 @@ mod tests {
         check(
             "ListAdmins",
             &crate::proto::admin::ListAdminsRequest { after: Some(4), active_only: Some(true) },
+        );
+        check(
+            "SetOperationalControls",
+            &crate::proto::admin::SetOperationalControlsRequest {
+                mint_disabled: Some(true),
+                melt_disabled: Some(false),
+                motd_update: Some(
+                    crate::proto::admin::set_operational_controls_request::MotdUpdate::Set(
+                        "maintenance".to_owned(),
+                    ),
+                ),
+            },
         );
 
         assert_eq!(

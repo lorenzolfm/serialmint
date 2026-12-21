@@ -125,6 +125,8 @@ async fn serve(
         drain_window,
         migrate_wait,
         operator_info,
+        mint_limits,
+        melt_limits,
         telemetry,
     } = settings;
     let lnd = serialmint::lightning::LndClient::connect_lazy(
@@ -307,6 +309,23 @@ async fn serve(
                 "scheduled background crons are disabled"
             );
         }
+        let initial_controls = tokio::select! {
+            biased;
+            signal = signals.next() => {
+                break 'ran failed(&format!("{} during the boot", signal.name()))
+            },
+            controls = database::within(
+                database::Budget::of(1),
+                features::operational_controls::load(&public_pool),
+            )
+            .instrument(tracing::info_span!("operational controls")) => controls,
+        };
+        let initial_controls = match initial_controls {
+            Ok(controls) => controls,
+            Err(error) => break 'ran failed(&error),
+        };
+        let operational_controls =
+            features::operational_controls::ControlsCache::new(initial_controls);
         let trusted_proxies = std::sync::Arc::new(trusted_proxies);
         let admin = handlers::grpc::admin::AdminState {
             commit,
@@ -321,6 +340,7 @@ async fn serve(
             schedule: std::sync::Arc::clone(&schedule),
             outbox_addresses: serialmint::messages::ADDRESSES,
             reserves,
+            operational_controls: operational_controls.clone(),
         };
         let state = handlers::state::AppState {
             database: public_pool,
@@ -329,6 +349,9 @@ async fn serve(
             mint_keys: std::sync::Arc::clone(&mint_keys),
             mint_version: env!("CARGO_PKG_VERSION"),
             operator_info: std::sync::Arc::new(operator_info),
+            operational_controls: operational_controls.clone(),
+            mint_limits,
+            melt_limits,
             unix_seconds_now: serialmint::clock::unix_seconds,
             mint_quote_watch,
             melt_quote_watch,
@@ -390,7 +413,13 @@ async fn serve(
         let (watch_database, watch_sessions) =
             (databases.public.clone(), databases.sessions.clone());
         tasks.spawn("watch", |stop| {
-            serialmint::watch::run(watches, watch_database, watch_sessions, stop)
+            serialmint::watch::run(
+                watches,
+                operational_controls,
+                watch_database,
+                watch_sessions,
+                stop,
+            )
         });
         tasks.spawn("REST", |stop| serve::rest(rest, state, draining, stop.closed()));
         tasks.spawn("leader", |stop| {

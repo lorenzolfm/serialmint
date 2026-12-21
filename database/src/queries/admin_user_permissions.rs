@@ -48,10 +48,12 @@ pub enum PermissionMethod {
     ListAdmins,
     ResolvePendingMelt,
     GetSolvency,
+    GetOperationalControls,
+    SetOperationalControls,
 }
 
 impl PermissionMethod {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 17] = [
         Self::GrantPermission,
         Self::RevokePermission,
         Self::ListPermissions,
@@ -67,6 +69,8 @@ impl PermissionMethod {
         Self::ListAdmins,
         Self::ResolvePendingMelt,
         Self::GetSolvency,
+        Self::GetOperationalControls,
+        Self::SetOperationalControls,
     ];
 
     #[must_use]
@@ -87,6 +91,8 @@ impl PermissionMethod {
             Self::ListAdmins => "ListAdmins",
             Self::ResolvePendingMelt => "ResolvePendingMelt",
             Self::GetSolvency => "GetSolvency",
+            Self::GetOperationalControls => "GetOperationalControls",
+            Self::SetOperationalControls => "SetOperationalControls",
         }
     }
 

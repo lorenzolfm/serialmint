@@ -128,9 +128,16 @@ async fn post_melt_quote(
     let option = options.and_then(|value| value.amountless).map(|amountless| {
         features::melt::QuoteOption::Amountless { amount_milli_satoshis: amountless.amount_msat }
     });
-    match features::melt::quote(&state.database, unit, request, option, &state.lightning_node_info)
-        .await
-        .map_err(|error| crate::rest::cashu::CashuRefusal::database(&error))?
+    match features::melt::quote_with_limits(
+        &state.database,
+        unit,
+        request,
+        option,
+        &state.lightning_node_info,
+        &state.melt_limits,
+    )
+    .await
+    .map_err(|error| crate::rest::cashu::CashuRefusal::database(&error))?
     {
         features::melt::QuoteOutcome::Quoted { quote_id, quote } => {
             Ok(axum::Json(format_quote_response(quote_id, &quote, Vec::new())))
@@ -179,6 +186,11 @@ async fn post_melt_quote(
         features::melt::QuoteOutcome::AlreadyPaid => {
             Err(crate::rest::cashu::CashuRefusal::protocol(
                 crate::rest::cashu::CashuProtocolError::InvoiceAlreadyPaid,
+            ))
+        },
+        features::melt::QuoteOutcome::MeltDisabled => {
+            Err(crate::rest::cashu::CashuRefusal::protocol(
+                crate::rest::cashu::CashuProtocolError::MeltingDisabled,
             ))
         },
     }
@@ -299,6 +311,11 @@ async fn post_melt(
         features::melt::MeltOutcome::NotFound => {
             return Err(crate::rest::cashu::CashuRefusal::protocol(
                 crate::rest::cashu::CashuProtocolError::UnknownQuote,
+            ));
+        },
+        features::melt::MeltOutcome::MeltDisabled => {
+            return Err(crate::rest::cashu::CashuRefusal::protocol(
+                crate::rest::cashu::CashuProtocolError::MeltingDisabled,
             ));
         },
         features::melt::MeltOutcome::QuotePending => {

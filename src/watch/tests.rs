@@ -136,7 +136,13 @@ impl Running {
         let before = listeners(client).await;
         let sessions = sessions_on(url);
         let (stop, guard) = stop::new();
-        let task = tokio::spawn(crate::watch::run(watches, database, sessions, stop));
+        let task = tokio::spawn(crate::watch::run(
+            watches,
+            features::operational_controls::ControlsCache::default(),
+            database,
+            sessions,
+            stop,
+        ));
         until_listening(client, before + 1).await;
         Self { hub, guard, task }
     }
@@ -287,7 +293,13 @@ async fn a_listen_marks_each_watched_key_as_changed() {
     let (_, open_one) = open(&hub, &database, 1).await;
     let sessions = sessions_on(test_database.url());
     let session = crate::listen::ListenSession::new(database::listen::Channel::Watch);
-    let mut listening = crate::watch::Listening { watches, database, sessions, session };
+    let mut listening = crate::watch::Listening {
+        watches,
+        controls: features::operational_controls::ControlsCache::default(),
+        database,
+        sessions,
+        session,
+    };
     assert!(!listening.watches.has_changed());
 
     let (stop, guard) = stop::new();
@@ -311,7 +323,13 @@ async fn a_listen_that_fails_is_tried_again_after_a_pause() {
     let (sessions, _close_sessions) = database_runtime::Sessions::new(&nowhere);
     let watches = crate::watch::Builder::bounded(STREAMS, crate::watch::IDLE_MAX).build();
     let session = crate::listen::ListenSession::new(database::listen::Channel::Watch);
-    let mut listening = crate::watch::Listening { watches, database, sessions, session };
+    let mut listening = crate::watch::Listening {
+        watches,
+        controls: features::operational_controls::ControlsCache::default(),
+        database,
+        sessions,
+        session,
+    };
 
     let (stop, guard) = stop::new();
     let tried = tokio::time::Instant::now();
@@ -341,7 +359,9 @@ async fn a_drain_marks_the_key_of_each_notification_that_came_already() {
     }
     tokio::time::sleep(QUIET).await;
 
-    crate::watch::drain(&mut listener, &watches).unwrap();
+    let mut controls_dirty = false;
+    crate::watch::drain(&mut listener, &watches, &mut controls_dirty).unwrap();
+    assert!(!controls_dirty);
     assert!(watches.has_changed());
     assert!(listener.try_next().is_none());
     assert_eq!(watches.read_changed(&database.pool()).await, crate::watch::ReadOutcome::Succeeded);

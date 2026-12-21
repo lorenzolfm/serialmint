@@ -156,6 +156,7 @@ pub struct AdminState<S: features::cron::Schedule> {
     pub schedule: std::sync::Arc<S>,
     pub outbox_addresses: &'static [features::outbox::Address],
     pub reserves: std::sync::Arc<dyn features::solvency::ReserveBalance>,
+    pub operational_controls: features::operational_controls::ControlsCache,
 }
 
 impl<S: features::cron::Schedule> Clone for AdminState<S> {
@@ -173,6 +174,7 @@ impl<S: features::cron::Schedule> Clone for AdminState<S> {
             schedule: std::sync::Arc::clone(&self.schedule),
             outbox_addresses: self.outbox_addresses,
             reserves: std::sync::Arc::clone(&self.reserves),
+            operational_controls: self.operational_controls.clone(),
         }
     }
 }
@@ -2505,6 +2507,89 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
             pending_melt_fee_reserve_satoshis: report.pending_melt_fee_reserve_satoshis,
             total_liabilities_satoshis: Some(report.total_liabilities_satoshis),
             evaluation,
+        }))
+    }
+
+    type GetOperationalControlsMode = SignedIn<{ logged_transactions(1) }>;
+
+    async fn get_operational_controls(
+        admin: std::sync::Arc<Admin<S>>,
+        token: features::admin_sessions::Token,
+        _: tonic::Request<crate::grpc::whole::admin::GetOperationalControlsRequest>,
+    ) -> Result<tonic::Response<crate::proto::admin::GetOperationalControlsResponse>, tonic::Status>
+    {
+        let AdminState { database, .. } = &admin.0;
+        let outcome = features::operational_controls::get(database, &token)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+        let reported = match outcome {
+            features::operational_controls::GetOutcome::Reported(reported) => reported,
+            features::operational_controls::GetOutcome::NoSession => return Err(no_session()),
+            features::operational_controls::GetOutcome::MustChangePassword => {
+                return Err(tonic::Status::permission_denied(MUST_CHANGE));
+            },
+            features::operational_controls::GetOutcome::Forbidden => {
+                return Err(tonic::Status::permission_denied(FORBIDDEN));
+            },
+        };
+        let last_change =
+            reported.last_change.map(|change| crate::proto::admin::OperationalControlsChange {
+                at: Some(timestamp(change.at)),
+                by_public_id: change.by_public_id.to_string(),
+            });
+        Ok(tonic::Response::new(crate::proto::admin::GetOperationalControlsResponse {
+            mint_disabled: reported.snapshot.mint_disabled,
+            melt_disabled: reported.snapshot.melt_disabled,
+            motd: reported.snapshot.motd.map(|motd| motd.as_str().to_owned()),
+            last_change,
+        }))
+    }
+
+    type SetOperationalControlsMode = SignedIn<{ logged_transactions(1) }>;
+
+    async fn set_operational_controls(
+        admin: std::sync::Arc<Admin<S>>,
+        token: features::admin_sessions::Token,
+        request: tonic::Request<crate::grpc::whole::admin::SetOperationalControlsRequest>,
+    ) -> Result<tonic::Response<crate::proto::admin::SetOperationalControlsResponse>, tonic::Status>
+    {
+        let crate::grpc::whole::admin::SetOperationalControlsRequest {
+            mint_disabled,
+            melt_disabled,
+            motd_update,
+        } = request.into_inner();
+        let motd = match motd_update {
+            crate::grpc::whole::admin::set_operational_controls_request::MotdUpdate::Keep(()) => {
+                features::operational_controls::MotdUpdate::Keep
+            },
+            crate::grpc::whole::admin::set_operational_controls_request::MotdUpdate::Clear(()) => {
+                features::operational_controls::MotdUpdate::Clear
+            },
+            crate::grpc::whole::admin::set_operational_controls_request::MotdUpdate::Set(raw) => {
+                let parsed = raw.parse().map_err(|error| invalid("set", &error))?;
+                features::operational_controls::MotdUpdate::Set(parsed)
+            },
+        };
+        let update = features::operational_controls::Update { mint_disabled, melt_disabled, motd };
+        let AdminState { database, operational_controls, .. } = &admin.0;
+        let outcome = features::operational_controls::set(database, &token, update)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+        let snapshot = match outcome {
+            features::operational_controls::SetOutcome::Updated(snapshot) => snapshot,
+            features::operational_controls::SetOutcome::NoSession => return Err(no_session()),
+            features::operational_controls::SetOutcome::MustChangePassword => {
+                return Err(tonic::Status::permission_denied(MUST_CHANGE));
+            },
+            features::operational_controls::SetOutcome::Forbidden => {
+                return Err(tonic::Status::permission_denied(FORBIDDEN));
+            },
+        };
+        operational_controls.update(snapshot.clone());
+        Ok(tonic::Response::new(crate::proto::admin::SetOperationalControlsResponse {
+            mint_disabled: snapshot.mint_disabled,
+            melt_disabled: snapshot.melt_disabled,
+            motd: snapshot.motd.map(|motd| motd.as_str().to_owned()),
         }))
     }
 }

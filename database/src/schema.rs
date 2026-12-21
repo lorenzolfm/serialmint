@@ -647,6 +647,20 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::Tautology;
+
+    operational_controls (id) {
+        id -> Tautology,
+        mint_disabled -> Bool,
+        melt_disabled -> Bool,
+        motd -> Nullable<Text>,
+        changed_at -> Timestamptz,
+        changed_by_admin_user_id -> Int4,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     use super::sql_types::OutboxAddress;
     use super::sql_types::NonNegativeSmallint;
     use super::sql_types::Uuidv7;
@@ -731,5 +745,6 @@ diesel::joinable!(keyset_balance_deltas -> keysets (keyset_id));
 diesel::joinable!(melt_change_outputs -> blinded_messages (blinded_message));
 diesel::joinable!(melt_change_outputs -> keysets (keyset_id));
 diesel::joinable!(melt_change_outputs -> melt_quotes (melt_quote_id));
+diesel::joinable!(operational_controls -> admin_users (changed_by_admin_user_id));
 diesel::joinable!(proofs -> keysets (keyset_id));
 diesel::joinable!(proofs -> melt_quotes (melt_quote_id));

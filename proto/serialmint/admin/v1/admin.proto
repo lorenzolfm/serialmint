@@ -35,6 +35,10 @@ service AdminService {
   rpc ListAdmins(ListAdminsRequest) returns (ListAdminsResponse);
   rpc ResolvePendingMelt(ResolvePendingMeltRequest) returns (ResolvePendingMeltResponse);
   rpc GetSolvency(GetSolvencyRequest) returns (GetSolvencyResponse);
+  rpc GetOperationalControls(GetOperationalControlsRequest)
+      returns (GetOperationalControlsResponse);
+  rpc SetOperationalControls(SetOperationalControlsRequest)
+      returns (SetOperationalControlsResponse);
 }
 
 message SignInRequest {
@@ -556,4 +560,34 @@ message GetSolvencyResponse {
   uint64 pending_melt_fee_reserve_satoshis = 8;
   optional uint64 total_liabilities_satoshis = 9;
   SolvencyEvaluation evaluation = 10;
+}
+
+message GetOperationalControlsRequest {}
+
+message OperationalControlsChange {
+  google.protobuf.Timestamp at = 1;
+  string by_public_id = 2;
+}
+
+message GetOperationalControlsResponse {
+  bool mint_disabled = 1;
+  bool melt_disabled = 2;
+  optional string motd = 3;
+  OperationalControlsChange last_change = 4;
+}
+
+message SetOperationalControlsRequest {
+  optional bool mint_disabled = 1;
+  optional bool melt_disabled = 2;
+  oneof motd_update {
+    google.protobuf.Empty keep = 3;
+    google.protobuf.Empty clear = 4;
+    string set = 5;
+  }
+}
+
+message SetOperationalControlsResponse {
+  bool mint_disabled = 1;
+  bool melt_disabled = 2;
+  optional string motd = 3;
 }

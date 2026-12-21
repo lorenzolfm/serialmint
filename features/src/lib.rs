@@ -16,6 +16,7 @@ pub mod info;
 pub mod keysets;
 pub mod melt;
 pub mod mint;
+pub mod operational_controls;
 pub mod outbox;
 pub mod ping;
 pub mod solvency;

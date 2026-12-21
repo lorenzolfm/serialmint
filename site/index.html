@@ -978,7 +978,9 @@ UNIQUE keysets(unit, active)</code></pre>
               <li>
                 <strong>Solvency &amp; observability</strong>
                 <span>
-                  <code>GetSolvency</code> RPC, default-on <code>check-solvency</code> cron,
+                  <code>GetSolvency</code> RPC, runtime circuit breakers
+                  (<code>GetOperationalControls</code>, <code>SetOperationalControls</code>),
+                  default-on <code>check-solvency</code> cron,
                   <code>serialmint doctor</code> pre-flight checks, OTLP traces/metrics/logs,
                   <code>/healthz</code> &amp; <code>/readyz</code> graceful drain, and rootless
                   Nix OCI packaging.

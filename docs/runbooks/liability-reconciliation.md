@@ -16,7 +16,8 @@ Treat every real shortfall or ledger anomaly as an incident until reconciled.
   throughout. Complete any required password change first.
 - Check permissions under `/serialmint.admin.v1.AdminService/`. Reconciliation needs `GetSolvency`
   and `ListCrons`. Checking in-flight melts needs `ListPendingMelts` and `ListDeadMessages`.
-  Audit verification needs `ListAdminLogs`.
+  Pausing or resuming mint/melt traffic needs `GetOperationalControls` and
+  `SetOperationalControls`. Audit verification needs `ListAdminLogs`.
 - Ensure the LND macaroon grants `offchain:read` and either `onchain:read` or
   `uri:/lnrpc.Lightning/WalletBalance`. Without wallet access, on-chain reserves are unavailable
   and solvency status is reported as `unknown`.
@@ -141,22 +142,43 @@ recorded `spent` satoshis exceed its recorded `issued` satoshis (`excess_spent >
 
 ## 5. Escalate persistent shortfalls
 
-If a deficit remains unexplained after sections 2 and 3:
+If a deficit remains unexplained after sections 2 and 3, or if section 4 confirms a ledger anomaly:
 
-1. Preserve the full `serialmint admin solvency`, `serialmint admin crons list`,
+1. Immediately pause new minting and melting across all pods using the runtime circuit breakers
+   so liabilities cannot grow while investigating:
+
+   ```sh
+   serialmint admin controls set --mint-disabled true --melt-disabled true \
+     --motd "Mint and melt temporarily paused for maintenance"
+   serialmint admin controls get
+   ```
+
+   This rejects new mint quotes (`20003`), new melt quotes, and new melts (`20010`) and updates
+   `GET /v1/info` across all pods without restarting. Already-paid mint quotes, in-flight melt
+   replays, and NUT-03 swaps remain available.
+2. Preserve the full `serialmint admin solvency`, `serialmint admin crons list`,
    `serialmint admin melts list-pending`, and `lncli` outputs.
-2. Check LND routing fees, force-closed channels (`lncli pendingchannels`), and on-chain sweep
+3. Check LND routing fees, force-closed channels (`lncli pendingchannels`), and on-chain sweep
    transactions for unexpected fee drains.
-3. Compare `serialmint.total_reserves_satoshis`, `serialmint.total_liabilities_satoshis`, and
+4. Compare `serialmint.total_reserves_satoshis`, `serialmint.total_liabilities_satoshis`, and
    `serialmint.solvency.deficit_satoshis` over time to identify when the deficit started.
-4. Escalate with the timeline before taking any funding or operational mitigation.
+5. Escalate with the timeline before taking any funding or operational mitigation.
+6. After reconciliation confirms `serialmint admin solvency` exits `0` (`status=solvent` with
+   zero ledger anomalies), re-enable minting and melting and clear the maintenance MOTD:
+
+   ```sh
+   serialmint admin controls set --mint-disabled false --melt-disabled false --clear-motd
+   serialmint admin controls get
+   ```
 
 ## 6. Verify audit logs
 
-Confirm that your reconciliation queries were recorded in the encrypted admin audit log:
+Confirm that your reconciliation queries and any circuit breaker changes were recorded in the
+encrypted admin audit log:
 
 ```sh
-serialmint admin logs list --method GetSolvency --method ListCrons --page-size 50
+serialmint admin logs list --method GetSolvency --method ListCrons \
+  --method SetOperationalControls --page-size 50
 ```
 
 Match the session and timestamps of your commands and verify `code=OK`. Use `--before <next_before>`

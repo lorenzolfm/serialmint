@@ -7,7 +7,7 @@ const USAGE: &str = "usage: serialmint, to serve, serialmint doctor [--json], \
                      serialmint admin remove-passkeys [--yes], \
                      serialmint admin sync-permissions [--yes], or \
                      serialmint admin <sign-in|sign-out|change-password|whoami|list|totp|\
-                     permissions|crons|keysets|logs|melts|messages|solvency>";
+                     permissions|crons|keysets|logs|melts|messages|solvency|controls>";
 
 const ROOT_HELP: &str = "\
 serialmint - Bolt11 Cashu mint
@@ -41,6 +41,7 @@ Remote Admin gRPC Commands:
   admin melts             List pending melts, reconcile by ID, or resolve by digest
   admin messages          List dead outbox messages or revive one
   admin solvency          Show liabilities, reserves and ledger anomalies (requires GetSolvency)
+  admin controls          Get or update runtime mint/melt circuit breakers and MOTD
 
 Global Admin Options (for remote gRPC commands):
   --endpoint <URI|HOST:PORT>  Admin gRPC endpoint (http://, https://, or host:port)
@@ -93,6 +94,7 @@ Remote gRPC Commands:
   melts             List pending melts, reconcile by ID, or resolve by digest
   messages          List dead outbox messages or revive a message
   solvency          Show liabilities, reserves and ledger anomalies (requires GetSolvency)
+  controls          Get or update runtime mint/melt circuit breakers and MOTD
 
 Global Options (anywhere after admin for remote gRPC commands):
   --endpoint <URI|HOST:PORT>  Admin gRPC endpoint (defaults to ADMIN_GRPC_SOCKET)
@@ -582,6 +584,58 @@ Options:
 "
 );
 
+const ADMIN_CONTROLS_HELP: &str = remote_help!(
+    "\
+Inspect or update runtime mint/melt circuit breakers and MOTD
+
+Usage:
+  serialmint admin controls <get|set> [ARGS] [GLOBAL OPTIONS]
+
+Subcommands:
+  get   Show current runtime circuit breakers, MOTD override, and last change
+  set   Update mint/melt circuit breakers or runtime MOTD override
+
+Options:
+  -h, --help                  Print help
+"
+);
+
+const ADMIN_CONTROLS_GET_HELP: &str = remote_help!(
+    "\
+Show current runtime circuit breakers, MOTD override, and last change
+
+Usage:
+  serialmint admin controls get [--json] [GLOBAL OPTIONS]
+
+Requires a signed-in session with a changed password and the GetOperationalControls permission.
+
+Options:
+  --json                      Emit a structured JSON response
+  -h, --help                  Print help
+"
+);
+
+const ADMIN_CONTROLS_SET_HELP: &str = remote_help!(
+    "\
+Update runtime mint/melt circuit breakers or MOTD override
+
+Usage:
+  serialmint admin controls set [--mint-disabled <true|false>] [--melt-disabled <true|false>] \
+[--motd <TEXT> | --clear-motd] [--json] [GLOBAL OPTIONS]
+
+Requires a signed-in session with a changed password and the SetOperationalControls permission.
+At least one change flag must be supplied.
+
+Options:
+  --mint-disabled <true|false>  Disable or re-enable new mint quotes
+  --melt-disabled <true|false>  Disable or re-enable new melt quotes and new melts
+  --motd <TEXT>                 Set a runtime MOTD override (replaces startup MINT_MOTD)
+  --clear-motd                  Clear the runtime MOTD override (falls back to MINT_MOTD)
+  --json                        Emit a structured JSON response
+  -h, --help                    Print help
+"
+);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HelpTopic {
     Root,
@@ -615,6 +669,9 @@ pub(crate) enum HelpTopic {
     AdminMessagesListDead,
     AdminMessagesRevive,
     AdminSolvency,
+    AdminControls,
+    AdminControlsGet,
+    AdminControlsSet,
 }
 
 #[derive(Debug, PartialEq)]
@@ -756,6 +813,9 @@ pub(crate) fn help_text(topic: HelpTopic) -> &'static str {
         HelpTopic::AdminMessagesListDead => ADMIN_MESSAGES_LIST_DEAD_HELP,
         HelpTopic::AdminMessagesRevive => ADMIN_MESSAGES_REVIVE_HELP,
         HelpTopic::AdminSolvency => ADMIN_SOLVENCY_HELP,
+        HelpTopic::AdminControls => ADMIN_CONTROLS_HELP,
+        HelpTopic::AdminControlsGet => ADMIN_CONTROLS_GET_HELP,
+        HelpTopic::AdminControlsSet => ADMIN_CONTROLS_SET_HELP,
     }
 }
 
@@ -1839,6 +1899,9 @@ mod tests {
                     crate::commands::HelpTopic::AdminMessagesRevive,
                 ),
                 (&["admin", "solvency", flag], crate::commands::HelpTopic::AdminSolvency),
+                (&["admin", "controls", flag], crate::commands::HelpTopic::AdminControls),
+                (&["admin", "controls", "get", flag], crate::commands::HelpTopic::AdminControlsGet),
+                (&["admin", "controls", "set", flag], crate::commands::HelpTopic::AdminControlsSet),
                 (
                     &["admin", "--endpoint", "mint.internal:50052", "logs", flag],
                     crate::commands::HelpTopic::AdminLogs,
@@ -1889,6 +1952,9 @@ mod tests {
             crate::commands::HelpTopic::AdminMessagesListDead,
             crate::commands::HelpTopic::AdminMessagesRevive,
             crate::commands::HelpTopic::AdminSolvency,
+            crate::commands::HelpTopic::AdminControls,
+            crate::commands::HelpTopic::AdminControlsGet,
+            crate::commands::HelpTopic::AdminControlsSet,
         ] {
             assert!(crate::commands::help_text(topic).contains("Usage:"), "{topic:?}");
         }
@@ -1913,6 +1979,7 @@ mod tests {
                 "melts",
                 "messages",
                 "solvency",
+                "controls",
             ] {
                 assert!(text.contains(expected), "{topic:?} missing {expected}");
             }

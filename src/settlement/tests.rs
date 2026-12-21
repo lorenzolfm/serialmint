@@ -197,8 +197,13 @@ async fn settled_invoice_turns_quote_paid_and_notifies_mint_quote_watch_without_
     let mint_quote_watch = builder.hub::<features::mint::MintQuoteWatch>();
     let watches = builder.build();
     let (watch_stop, watch_guard) = stop::new();
-    let watch_task =
-        tokio::spawn(crate::watch::run(watches, database.clone(), sessions, watch_stop));
+    let watch_task = tokio::spawn(crate::watch::run(
+        watches,
+        features::operational_controls::ControlsCache::default(),
+        database.clone(),
+        sessions,
+        watch_stop,
+    ));
     wait_for_watch_listener(test_database.url()).await;
 
     let (quote_id, digest, payment_hash) = create_unpaid_quote(&database, &lightning, 42).await;

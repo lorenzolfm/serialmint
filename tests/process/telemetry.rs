@@ -42,6 +42,8 @@ const CRON_SWITCHES: &str = "cron switches";
 
 const LIGHTNING_NODE_CHECK: &str = "lightning node check";
 
+const OPERATIONAL_CONTROLS: &str = "operational controls";
+
 const CRON_SLOT: &str = "cron slot";
 
 const OUTBOX_CLAIM: &str = "outbox claim";
@@ -85,6 +87,7 @@ fn without_background(
     theirs.extend(traces_of(spans, KEYSET_BOOT));
     theirs.extend(traces_of(spans, CRON_SWITCHES));
     theirs.extend(traces_of(spans, LIGHTNING_NODE_CHECK));
+    theirs.extend(traces_of(spans, OPERATIONAL_CONTROLS));
     let others = spans.iter().filter(|(_, span)| !theirs.contains(&span.trace_id));
     others.cloned().collect()
 }

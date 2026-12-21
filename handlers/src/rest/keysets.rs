@@ -172,30 +172,31 @@ async fn get_keysets(
 async fn get_info(
     axum::extract::State(state): axum::extract::State<crate::state::AppState>,
 ) -> axum::Json<GetInfoResponse> {
+    let controls = state.operational_controls.snapshot();
     let supported = serde_json::json!({ "supported": true });
     let nut04 = serde_json::json!({
         "methods": [{
             "method": "bolt11",
             "unit": "sat",
-            "min_amount": features::mint::AMOUNT_MIN,
-            "max_amount": features::mint::AMOUNT_MAX,
+            "min_amount": state.mint_limits.min_amount(),
+            "max_amount": state.mint_limits.max_amount(),
             "options": {
                 "description": true,
             },
         }],
-        "disabled": false,
+        "disabled": controls.mint_disabled,
     });
     let nut05 = serde_json::json!({
         "methods": [{
             "method": "bolt11",
             "unit": "sat",
-            "min_amount": features::melt::AMOUNT_MIN,
-            "max_amount": features::melt::AMOUNT_MAX,
+            "min_amount": state.melt_limits.min_amount(),
+            "max_amount": state.melt_limits.max_amount(),
             "options": {
                 "amountless": true,
             },
         }],
-        "disabled": false,
+        "disabled": controls.melt_disabled,
     });
     let nut17 = serde_json::json!({
         "supported": [{
@@ -252,7 +253,11 @@ async fn get_info(
                 })
                 .collect()
         }),
-        motd: operator.motd.as_ref().map(|motd| motd.as_str().to_owned()),
+        motd: controls
+            .motd
+            .as_ref()
+            .or(operator.motd.as_ref())
+            .map(|motd| motd.as_str().to_owned()),
         icon_url: operator.icon_url.as_ref().map(|icon_url| icon_url.as_str().to_owned()),
         urls: operator
             .urls
@@ -290,6 +295,9 @@ mod tests {
             ),
             mint_version: env!("CARGO_PKG_VERSION"),
             operator_info: std::sync::Arc::new(operator_info),
+            operational_controls: features::operational_controls::ControlsCache::default(),
+            mint_limits: features::mint::MintLimits::default(),
+            melt_limits: features::melt::MeltLimits::default(),
             unix_seconds_now: || UNIX_SECONDS,
             mint_quote_watch: features::watch::Hub::stopped(),
             melt_quote_watch: features::watch::Hub::stopped(),
@@ -387,5 +395,89 @@ mod tests {
         );
         assert_eq!(info["tos_url"], "https://mint.example.com/tos");
         assert_eq!(info["time"], UNIX_SECONDS);
+    }
+
+    #[tokio::test]
+    async fn info_reflects_runtime_controls_motd_override_and_configured_limits() {
+        let wait = database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
+        let database = database::testing::pool(
+            "postgres://serialmint@127.0.0.1:1/serialmint",
+            std::num::NonZeroU16::MIN,
+            wait,
+        )
+        .unwrap();
+        let tasks = stop::Tasks::new();
+        let (draining, _drain) = stop::Draining::within(&tasks);
+        let controls = features::operational_controls::ControlsCache::default();
+        let operator_info = features::info::OperatorInfo {
+            motd: Some("Startup MOTD".parse().unwrap()),
+            ..Default::default()
+        };
+        let mint_limits =
+            features::mint::MintLimits::new(10, 50_000, std::time::Duration::from_secs(300))
+                .unwrap();
+        let melt_limits =
+            features::melt::MeltLimits::new(20, 25_000, std::time::Duration::from_secs(180), 5, 50)
+                .unwrap();
+        let state = crate::state::AppState {
+            database,
+            cipher: std::sync::Arc::new(seal::testing::cipher()),
+            indexes: std::sync::Arc::new(blind_index::testing::indexes()),
+            mint_keys: std::sync::Arc::new(
+                features::keysets::MintKeys::new(cashu::testing::seed()).unwrap(),
+            ),
+            mint_version: env!("CARGO_PKG_VERSION"),
+            operator_info: std::sync::Arc::new(operator_info),
+            operational_controls: controls.clone(),
+            mint_limits,
+            melt_limits,
+            unix_seconds_now: || UNIX_SECONDS,
+            mint_quote_watch: features::watch::Hub::stopped(),
+            melt_quote_watch: features::watch::Hub::stopped(),
+            proof_state_watch: features::watch::Hub::stopped(),
+            lightning_node_info: crate::state::test_node_info(),
+            trusted_proxies: std::sync::Arc::new(features::forwarded::TrustedProxies::none()),
+        };
+        let router = crate::rest::router(state, draining);
+        let fetch = || {
+            let router = router.clone();
+            async move {
+                let request =
+                    axum::http::Request::get("/v1/info").body(axum::body::Body::empty()).unwrap();
+                let response = router.oneshot(request).await.unwrap();
+                assert_eq!(response.status(), axum::http::StatusCode::OK);
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+            }
+        };
+
+        let initial = fetch().await;
+        assert_eq!(initial["motd"], "Startup MOTD");
+        assert_eq!(initial["nuts"]["4"]["disabled"], false);
+        assert_eq!(initial["nuts"]["5"]["disabled"], false);
+        assert_eq!(initial["nuts"]["4"]["methods"][0]["min_amount"], 10);
+        assert_eq!(initial["nuts"]["4"]["methods"][0]["max_amount"], 50_000);
+        assert_eq!(initial["nuts"]["5"]["methods"][0]["min_amount"], 20);
+        assert_eq!(initial["nuts"]["5"]["methods"][0]["max_amount"], 25_000);
+
+        controls.update(features::operational_controls::Snapshot {
+            mint_disabled: true,
+            melt_disabled: true,
+            motd: Some("Runtime override".parse().unwrap()),
+        });
+        let paused = fetch().await;
+        assert_eq!(paused["motd"], "Runtime override");
+        assert_eq!(paused["nuts"]["4"]["disabled"], true);
+        assert_eq!(paused["nuts"]["5"]["disabled"], true);
+
+        controls.update(features::operational_controls::Snapshot {
+            mint_disabled: false,
+            melt_disabled: false,
+            motd: None,
+        });
+        let resumed = fetch().await;
+        assert_eq!(resumed["motd"], "Startup MOTD");
+        assert_eq!(resumed["nuts"]["4"]["disabled"], false);
+        assert_eq!(resumed["nuts"]["5"]["disabled"], false);
     }
 }
