@@ -1,3 +1,5 @@
+DROP INDEX melt_quotes_pay_message_id;
+
 DROP INDEX outbox_expired;
 
 ALTER DOMAIN admin_permission_method

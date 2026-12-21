@@ -2637,3 +2637,106 @@ async fn message_states_returns_states_for_empty_live_dead_expired_and_finished_
     ]);
     assert_eq!(states, expected);
 }
+
+#[tokio::test]
+async fn delete_dead_delete_inactive_and_delete_expired_before_respect_state_and_bounds() {
+    let setup = Setup::new().await.unwrap();
+    let live_id = setup.send(ADDRESS, serde_json::json!("live")).await.unwrap();
+    let dead_a = setup.dead_after_one_try(ADDRESS, "failed-a").await.unwrap();
+    let dead_b = setup.dead_after_one_try(ADDRESS, "failed-b").await.unwrap();
+
+    let exp_1 =
+        setup.send_kind(OTHER, serde_json::json!("exp-1"), EXPIRING_IN_A_SECOND).await.unwrap();
+    let exp_2 =
+        setup.send_kind(OTHER, serde_json::json!("exp-2"), EXPIRING_IN_A_SECOND).await.unwrap();
+    setup.at(microseconds(SECOND.get()));
+    let expired_first = setup.claim(&[OTHER]).await.unwrap();
+    assert_eq!(expired_first.expired.len(), 2);
+
+    let exp_3 =
+        setup.send_kind(OTHER, serde_json::json!("exp-3"), EXPIRING_IN_A_SECOND).await.unwrap();
+    setup.at(microseconds(SECOND.get()) * 2);
+    let expired_second = setup.claim(&[OTHER]).await.unwrap();
+    assert_eq!(
+        expired_second.expired,
+        [database::queries::outbox::Expired { id: exp_3, address: OTHER }]
+    );
+
+    let exp_4 =
+        setup.send_kind(OTHER, serde_json::json!("exp-4"), EXPIRING_IN_A_SECOND).await.unwrap();
+    setup.at(microseconds(SECOND.get()) * 3);
+    let expired_third = setup.claim(&[OTHER]).await.unwrap();
+    assert_eq!(
+        expired_third.expired,
+        [database::queries::outbox::Expired { id: exp_4, address: OTHER }]
+    );
+
+    let dead_results = setup
+        .database
+        .write(async move |connection| {
+            let live = database::queries::outbox::delete_dead(connection, live_id).await?;
+            let expired = database::queries::outbox::delete_dead(connection, exp_4).await?;
+            let dead = database::queries::outbox::delete_dead(connection, dead_a).await?;
+            let again = database::queries::outbox::delete_dead(connection, dead_a).await?;
+            Ok((live, expired, dead, again))
+        })
+        .await
+        .unwrap();
+    assert_eq!(dead_results, (false, false, true, false));
+
+    let inactive_results = setup
+        .database
+        .write(async move |connection| {
+            let live = database::queries::outbox::delete_inactive(connection, live_id).await?;
+            let dead = database::queries::outbox::delete_inactive(connection, dead_b).await?;
+            let expired = database::queries::outbox::delete_inactive(connection, exp_4).await?;
+            Ok((live, dead, expired))
+        })
+        .await
+        .unwrap();
+    assert_eq!(inactive_results, (false, true, true));
+
+    let cutoff = at(microseconds(SECOND.get()) * 2);
+    let batch_one = std::num::NonZeroU16::new(1).unwrap();
+    let first_pruned = setup
+        .database
+        .write(async move |connection| {
+            database::queries::outbox::delete_expired_before(connection, cutoff, batch_one).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(first_pruned, 1);
+
+    let second_pruned = setup
+        .database
+        .write(async move |connection| {
+            database::queries::outbox::delete_expired_before(
+                connection,
+                cutoff,
+                std::num::NonZeroU16::new(10).unwrap(),
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(second_pruned, 1);
+
+    let states = setup
+        .database
+        .read(async move |connection| {
+            database::queries::outbox::message_states(
+                connection,
+                &[live_id, dead_a, dead_b, exp_1, exp_2, exp_3, exp_4],
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(states.get(&live_id), Some(&database::queries::outbox::MessageState::Live));
+    assert_eq!(states.get(&dead_a), Some(&database::queries::outbox::MessageState::Finished));
+    assert_eq!(states.get(&dead_b), Some(&database::queries::outbox::MessageState::Finished));
+    assert_eq!(states.get(&exp_1), Some(&database::queries::outbox::MessageState::Finished));
+    assert_eq!(states.get(&exp_2), Some(&database::queries::outbox::MessageState::Finished));
+    assert_eq!(states.get(&exp_3), Some(&database::queries::outbox::MessageState::Expired));
+    assert_eq!(states.get(&exp_4), Some(&database::queries::outbox::MessageState::Finished));
+}

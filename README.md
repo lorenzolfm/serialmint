@@ -299,7 +299,7 @@ an error on stderr. With `--json`, `ok` is true exactly when the exit code is 0.
 
 ### Background Crons
 
-`serialmint` schedules seven built-in background crons, all enabled by default:
+`serialmint` schedules eight built-in background crons, all enabled by default:
 
 | Key | Interval | Timeout | Purpose |
 | --- | --- | --- | --- |
@@ -309,6 +309,7 @@ an error on stderr. With `--json`, `ok` is true exactly when the exit code is 0.
 | `settle-mint-invoices` | 1m | 10s | Reconciles settled LND mint invoices. |
 | `settle-pending-melts` | 10s | 30s | Reconciles pending Lightning melt payments with LND. |
 | `expire-quotes` | 1h | 60s | Deletes expired unpaid mint and melt quotes. |
+| `prune-expired-outbox` | 1h | 60s | Prunes expired outbox messages older than 24h. |
 | `check-solvency` | 5m | 30s | Checks mint liabilities against LND reserves. |
 
 Sign in with `serialmint admin sign-in <email>`. Listing requires `ListCrons` and changing a
@@ -340,7 +341,7 @@ Startup logs a warning listing disabled scheduled crons. Disabling a cron requir
 
 Bounded attribute values:
 
-- `cron.key`: one of the seven static keys in the table above. An abandoned run keeps the key it
+- `cron.key`: one of the eight static keys in the table above. An abandoned run keeps the key it
   was claimed under, which can be that of a cron that a later release removed.
 - `cron.outcome`: `success`, `failure`, `interrupted`, or `abandoned` (`serialmint.cron.runs`);
   `success`, `failure`, or `interrupted` (`serialmint.cron.run.duration`).
@@ -390,18 +391,18 @@ Defaults:
 - `DB_POOL_PUBLIC_MAX=9` (minimum `1`)
 - `DB_POOL_ADMIN_MAX=2` (minimum `1`)
 - `DB_POOL_OUTBOX_MAX=24` (minimum `24`)
-- `DB_POOL_CRONS_MAX=10` (minimum `9`)
+- `DB_POOL_CRONS_MAX=10` (minimum `10`)
 
 With defaults and `PODS_MAX=1`, startup requires `49` usable PostgreSQL connections (compared to
 `97` with `PODS_MAX=2`). For tighter single-node databases (for example, a 40-connection limit),
-set the optional pool overrides down to their minimums (`39` required connections):
+set the optional pool overrides down to their minimums (`40` required connections):
 
 ```sh
 PODS_MAX=1
 DB_POOL_PUBLIC_MAX=1
 DB_POOL_ADMIN_MAX=1
 DB_POOL_OUTBOX_MAX=24
-DB_POOL_CRONS_MAX=9
+DB_POOL_CRONS_MAX=10
 ```
 
 ## Environment Variables
@@ -434,7 +435,7 @@ list its networks there: with `none`, all of its clients share the proxy's 8 con
 | `DB_POOL_PUBLIC_MAX` | No | `9` | Public pool max connections (`1..=1024`). |
 | `DB_POOL_ADMIN_MAX` | No | `2` | Admin pool max connections (`1..=1024`). |
 | `DB_POOL_OUTBOX_MAX` | No | `24` | Outbox pool max connections (`24..=1024`). |
-| `DB_POOL_CRONS_MAX` | No | `10` | Crons pool max connections (`9..=1024`). |
+| `DB_POOL_CRONS_MAX` | No | `10` | Crons pool max connections (`10..=1024`). |
 
 `DATABASE_URL` supports `sslmode=disable`, `sslmode=prefer` (default), and `sslmode=require`, plus
 `channel_binding=disable`, `channel_binding=prefer` (default), and `channel_binding=require`

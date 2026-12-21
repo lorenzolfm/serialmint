@@ -1413,6 +1413,13 @@ mod tests {
         );
         check("ReviveMessage", &crate::proto::admin::ReviveMessageRequest { id: 12 });
         check(
+            "DismissMessage",
+            &crate::proto::admin::DismissMessageRequest {
+                id: 12,
+                reason: "OPS-12 historical dead message".to_owned(),
+            },
+        );
+        check(
             "ListAdminLogs",
             &crate::proto::admin::ListAdminLogsRequest {
                 after: Some(5),

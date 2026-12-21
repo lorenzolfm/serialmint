@@ -1172,6 +1172,14 @@ pub async fn finish(
     diesel::delete(ours).execute_at_most_one(connection).await
 }
 
+pub async fn delete_dead(
+    connection: &mut crate::WriteConnection<'_>,
+    id: MessageId,
+) -> Result<bool, crate::Error> {
+    let target = crate::schema::outbox::table.find(id).filter(dead());
+    diesel::delete(target).execute_at_most_one(connection).await
+}
+
 pub async fn delete_inactive(
     connection: &mut crate::WriteConnection<'_>,
     id: MessageId,

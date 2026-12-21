@@ -602,7 +602,7 @@ fn parse_reconciliation(
     let expected_payment_hash =
         database::queries::mint_quotes::PaymentHash::from_hex(&expected_payment_hash)
             .map_err(|error| invalid("expected_payment_hash", &error))?;
-    check_melt_reason(&reason)?;
+    check_audit_reason(&reason)?;
     let resolution = parse_resolution!(
         resolution,
         crate::grpc::whole::admin::reconcile_stuck_melt_request::Resolution
@@ -612,7 +612,7 @@ fn parse_reconciliation(
     Ok((features::melt::ReconcileStuckMelt { attempt, resolution }, proof))
 }
 
-fn check_melt_reason(reason: &str) -> Result<(), tonic::Status> {
+fn check_audit_reason(reason: &str) -> Result<(), tonic::Status> {
     if reason.trim().is_empty() {
         return Err(tonic::Status::invalid_argument("reason: must not be empty"));
     }
@@ -661,7 +661,7 @@ fn parse_melt_resolution(
         .map_err(|error| invalid("expected_state_version", &error))?;
     let expected_state_version = database::types::PositiveInteger::try_from(version)
         .map_err(|error| invalid("expected_state_version", &error))?;
-    check_melt_reason(&reason)?;
+    check_audit_reason(&reason)?;
     let resolution = parse_resolution!(
         resolution,
         crate::grpc::whole::admin::resolve_pending_melt_request::Resolution
@@ -2174,7 +2174,7 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         let id = database::types::PositiveBigint::try_from(id)
             .map(database::queries::outbox::MessageId::new)
             .map_err(|error| invalid("id", &error))?;
-        check_melt_reason(&reason)?;
+        check_audit_reason(&reason)?;
         let outcome = features::admin_outbox::dismiss_message(database, &token, id)
             .await
             .map_err(|error| crate::grpc::database_status(&error))?;

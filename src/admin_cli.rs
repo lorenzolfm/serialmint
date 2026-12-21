@@ -268,7 +268,7 @@ pub(crate) enum Action {
         id: i64,
     },
     MessagesDismiss {
-        id: i64,
+        id: database::queries::outbox::MessageId,
         reason: String,
     },
     Solvency {
@@ -1371,10 +1371,10 @@ fn parse_messages(tail: &[String]) -> Result<ParsedAction, String> {
                     "usage: serialmint admin messages dismiss <id> --reason <text>".to_owned()
                 );
             };
-            let id = parse_i64("id", raw_id)?;
-            if id <= 0 {
-                return Err(format!("id {raw_id}: must be positive"));
-            }
+            let parsed = parse_i64("id", raw_id)?;
+            let id = database::types::PositiveBigint::try_from(parsed)
+                .map(database::queries::outbox::MessageId::new)
+                .map_err(|_| format!("id {raw_id}: must be positive"))?;
             let mut iter = rest.iter();
             let mut reason = None;
             while let Some(flag) = iter.next() {
@@ -2965,19 +2965,22 @@ async fn run_with_io(
         },
         Action::MessagesDismiss { id, reason } => {
             let token = read_session_token(session_file)?;
+            let message_id = *id;
             let confirmation = io
                 .prompt_line(&format!(
-                    "Dismiss dead outbox message {id}? This permanently deletes the message. \
-                     Type yes to confirm",
+                    "Dismiss dead outbox message {message_id}? This permanently deletes the \
+                     message. Type yes to confirm",
                 ))
                 .await?;
             if confirmation.as_str() != "yes" {
                 return Err("message dismissal aborted".to_owned());
             }
-            let request =
-                authorized(crate::proto::admin::DismissMessageRequest { id, reason }, &token)?;
+            let request = authorized(
+                crate::proto::admin::DismissMessageRequest { id: message_id, reason },
+                &token,
+            )?;
             client.dismiss_message(request).await.map_err(|status| format_status(&status))?;
-            writeln!(io.out, "message {id} dismissed")
+            writeln!(io.out, "message {message_id} dismissed")
                 .and_then(|()| io.out.flush())
                 .map_err(|error| format!("stdout: {error}"))?;
         },
@@ -4700,14 +4703,15 @@ mod tests {
             parse_request(&["messages", "revive", "9"]).action,
             crate::admin_cli::Action::MessagesRevive { id: 9 }
         );
+        let nine = database::queries::outbox::MessageId::parse("9").unwrap();
         assert_eq!(
             parse_request(&["messages", "dismiss", "9", "--reason", "OPS-9"]).action,
-            crate::admin_cli::Action::MessagesDismiss { id: 9, reason: "OPS-9".to_owned() }
+            crate::admin_cli::Action::MessagesDismiss { id: nine, reason: "OPS-9".to_owned() }
         );
         let max_reason = "x".repeat(handlers::grpc::admin::RECONCILE_REASON_BYTES_MAX);
         assert_eq!(
             parse_request(&["messages", "dismiss", "9", "--reason", &max_reason]).action,
-            crate::admin_cli::Action::MessagesDismiss { id: 9, reason: max_reason }
+            crate::admin_cli::Action::MessagesDismiss { id: nine, reason: max_reason }
         );
         assert_eq!(
             crate::admin_cli::parse(&words(&["messages", "dismiss", "--help"])),

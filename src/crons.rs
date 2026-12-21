@@ -7,6 +7,8 @@ pub const PRUNE_EXPIRED_OUTBOX_BATCHES_MAX: std::num::NonZeroU16 =
 
 pub const EXPIRED_OUTBOX_RETENTION: time::Duration = time::Duration::hours(24);
 
+const _: () = assert!(EXPIRED_OUTBOX_RETENTION.is_positive());
+
 pub const EXPIRE_ENROLMENTS: crate::cron::Cron = crate::cron::Cron::new(
     "expire-totp-enrolments",
     std::time::Duration::from_mins(1),
@@ -482,7 +484,9 @@ pub async fn prune_expired_outbox_once(
 ) -> Result<crate::cron::Deleted, crate::cron::Error> {
     let batch = || {
         context.database.write(async |connection| {
-            let cutoff = connection.now().get() - EXPIRED_OUTBOX_RETENTION;
+            let now = connection.now().get();
+            let cutoff = now - EXPIRED_OUTBOX_RETENTION;
+            assert!(cutoff < now, "expired outbox cutoff {cutoff} is not before {now}");
             database::queries::outbox::delete_expired_before(
                 connection,
                 cutoff,

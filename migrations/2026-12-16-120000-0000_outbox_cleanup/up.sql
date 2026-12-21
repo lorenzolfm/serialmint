@@ -37,4 +37,8 @@ ALTER DOMAIN admin_permission_method
     '/serialmint.admin.v1.AdminService/GetSolvency'
   ));
 
-CREATE INDEX outbox_expired ON outbox (expired_at) WHERE expired_at IS NOT NULL;
+CREATE INDEX outbox_expired ON outbox (expired_at, id) WHERE expired_at IS NOT NULL;
+
+CREATE UNIQUE INDEX melt_quotes_pay_message_id
+  ON melt_quotes (pay_message_id)
+  WHERE pay_message_id IS NOT NULL;

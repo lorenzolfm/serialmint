@@ -680,3 +680,127 @@ async fn delete_change_outputs_and_after_slot_release_blinded_messages() {
         assert_eq!(actual.blinded_message(), expected.blinded_message);
     }
 }
+
+#[tokio::test]
+async fn has_pending_by_pay_message_id_tracks_pending_state_transitions() {
+    let test_database = database::testing::test_database().await;
+    let pool = database::testing::pool(
+        test_database.url(),
+        std::num::NonZeroU16::MIN,
+        CONNECTION_WAIT_MAX,
+    )
+    .unwrap();
+    let digest_a = database::queries::mint_quotes::QuoteDigest::from_hex(&"61".repeat(32)).unwrap();
+    let digest_b = database::queries::mint_quotes::QuoteDigest::from_hex(&"62".repeat(32)).unwrap();
+    let payment_hash_a = database::queries::mint_quotes::PaymentHash::new([0x71; 32]);
+    let payment_hash_b = database::queries::mint_quotes::PaymentHash::new([0x72; 32]);
+    let preimage = database::queries::melt_quotes::PaymentPreimage::new([0x81; 32]);
+    let amount = database::types::PositiveBigint::try_from(100).unwrap();
+    let fee_reserve = database::types::NonNegativeBigint::try_from(2).unwrap();
+    let invoice =
+        database::queries::mint_quotes::Bolt11Invoice::new("lnbc100n1p0testpend".to_owned())
+            .unwrap();
+    let database::queries::mint_quotes::Bolt11InvoiceKind::Fixed(fixed_invoice) =
+        invoice.into_kind()
+    else {
+        panic!("expected fixed invoice");
+    };
+    let request = database::queries::melt_quotes::MeltRequest::Fixed(fixed_invoice);
+    let message_a = database::queries::outbox::MessageId::new(
+        database::types::PositiveBigint::try_from(501).unwrap(),
+    );
+    let message_b = database::queries::outbox::MessageId::new(
+        database::types::PositiveBigint::try_from(502).unwrap(),
+    );
+    let unknown_message = database::queries::outbox::MessageId::new(
+        database::types::PositiveBigint::try_from(999).unwrap(),
+    );
+
+    let (pending_a, pending_b) = pool
+        .write(async move |connection| {
+            let now = connection.now().get();
+            let quote_a = database::queries::melt_quotes::create(
+                connection,
+                digest_a,
+                database::queries::keysets::MintUnit::Sat,
+                amount,
+                fee_reserve,
+                &request,
+                payment_hash_a,
+                now + time::Duration::minutes(10),
+            )
+            .await?;
+            let quote_b = database::queries::melt_quotes::create(
+                connection,
+                digest_b,
+                database::queries::keysets::MintUnit::Sat,
+                amount,
+                fee_reserve,
+                &request,
+                payment_hash_b,
+                now + time::Duration::minutes(10),
+            )
+            .await?;
+            let pending_a =
+                database::queries::melt_quotes::mark_pending(connection, &quote_a, message_a, None)
+                    .await?
+                    .unwrap();
+            let pending_b =
+                database::queries::melt_quotes::mark_pending(connection, &quote_b, message_b, None)
+                    .await?
+                    .unwrap();
+            Ok((pending_a, pending_b))
+        })
+        .await
+        .unwrap();
+
+    let before = pool
+        .read(async move |connection| {
+            let a = database::queries::melt_quotes::has_pending_by_pay_message_id(
+                connection, message_a,
+            )
+            .await?;
+            let b = database::queries::melt_quotes::has_pending_by_pay_message_id(
+                connection, message_b,
+            )
+            .await?;
+            let missing = database::queries::melt_quotes::has_pending_by_pay_message_id(
+                connection,
+                unknown_message,
+            )
+            .await?;
+            Ok((a, b, missing))
+        })
+        .await
+        .unwrap();
+    assert_eq!(before, (true, true, false));
+
+    pool.write(async move |connection| {
+        let fee_paid = database::types::NonNegativeBigint::try_from(1).unwrap();
+        let paid =
+            database::queries::melt_quotes::mark_paid(connection, &pending_a, fee_paid, preimage)
+                .await?;
+        assert!(paid.is_some());
+        let cleared = database::queries::melt_quotes::clear_pending(connection, &pending_b).await?;
+        assert!(cleared.is_some());
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    let after = pool
+        .read(async move |connection| {
+            let a = database::queries::melt_quotes::has_pending_by_pay_message_id(
+                connection, message_a,
+            )
+            .await?;
+            let b = database::queries::melt_quotes::has_pending_by_pay_message_id(
+                connection, message_b,
+            )
+            .await?;
+            Ok((a, b))
+        })
+        .await
+        .unwrap();
+    assert_eq!(after, (false, false));
+}

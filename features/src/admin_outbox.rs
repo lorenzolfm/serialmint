@@ -113,14 +113,19 @@ pub async fn dismiss_message(
                 return Ok(refused.into());
             }
             let state = database::queries::outbox::message_state_for_update(connection, id).await?;
-            if !matches!(state, database::queries::outbox::MessageState::Dead { .. }) {
-                return Ok(DismissMessageOutcome::NotDead);
+            match state {
+                database::queries::outbox::MessageState::Dead { .. } => {},
+                database::queries::outbox::MessageState::Live
+                | database::queries::outbox::MessageState::Expired
+                | database::queries::outbox::MessageState::Finished => {
+                    return Ok(DismissMessageOutcome::NotDead);
+                },
             }
             if database::queries::melt_quotes::has_pending_by_pay_message_id(connection, id).await?
             {
                 return Ok(DismissMessageOutcome::PendingMelt);
             }
-            let deleted = database::queries::outbox::delete_inactive(connection, id).await?;
+            let deleted = database::queries::outbox::delete_dead(connection, id).await?;
             assert!(deleted, "{id:?}: locked dead outbox row was deleted");
             Ok(DismissMessageOutcome::Dismissed)
         })
