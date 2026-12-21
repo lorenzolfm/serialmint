@@ -654,7 +654,11 @@ mod tests {
     async fn router_with_inherits_cors_layer() {
         let tasks = stop::Tasks::new();
         let (draining, _drain) = stop::Draining::within(&tasks);
-        let served = crate::rest::router_with::<DummyConnection>(test_state(), draining);
+        let served = crate::rest::router_with::<DummyConnection>(
+            test_state(),
+            draining,
+            crate::rest::QuoteLimits::DEFAULT,
+        );
         let request = axum::http::Request::builder()
             .method(axum::http::Method::OPTIONS)
             .uri("/v1/swap")

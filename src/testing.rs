@@ -241,6 +241,7 @@ impl Served {
         let serve_rest = crate::serve::rest(
             rest_listener,
             state.clone(),
+            handlers::rest::QuoteLimits::DEFAULT,
             draining.clone(),
             std::future::pending(),
         );

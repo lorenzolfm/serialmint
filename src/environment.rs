@@ -34,6 +34,7 @@ pub(crate) struct Settings {
     pub(crate) admin_hasher_slots: std::num::NonZeroU8,
     pub(crate) admin_error_floor: handlers::grpc::admin::floor::ErrorFloor,
     pub(crate) trusted_proxies: features::forwarded::TrustedProxies,
+    pub(crate) quote_limits: handlers::rest::QuoteLimits,
     pub(crate) relying_party: webauthn::RelyingParty,
     pub(crate) database_url: Secret<database_runtime::Url>,
     pub(crate) database_pools: crate::databases::PoolSizes,
@@ -179,7 +180,8 @@ impl Settings {
         else {
             unreachable!("errors was empty, so every setting parsed");
         };
-        let (Some(operator_info), Some(telemetry)) = (parsed.operator_info, parsed.telemetry)
+        let (Some(quote_limits), Some(operator_info), Some(telemetry)) =
+            (parsed.quote_limits, parsed.operator_info, parsed.telemetry)
         else {
             unreachable!("errors was empty, so every optional and telemetry setting parsed");
         };
@@ -193,6 +195,7 @@ impl Settings {
             admin_hasher_slots,
             admin_error_floor,
             trusted_proxies,
+            quote_limits,
             relying_party,
             database_url,
             database_pools,
@@ -260,6 +263,7 @@ struct ParsedServerSources {
     admin_hasher_slots: Option<std::num::NonZeroU8>,
     admin_error_floor: Option<handlers::grpc::admin::floor::ErrorFloor>,
     trusted_proxies: Option<features::forwarded::TrustedProxies>,
+    quote_limits: Option<handlers::rest::QuoteLimits>,
     relying_party: Option<webauthn::RelyingParty>,
     database_url: Option<Secret<database_runtime::Url>>,
     database_tls_certificate: OptionalTlsCertificate,
@@ -286,6 +290,7 @@ fn parse_server_sources<P: Process>(mut sources: Sources<P>) -> ParsedServerSour
     let admin_hasher_slots = errors.collect(sources.parse("ADMIN_HASHER_SLOTS"));
     let admin_error_floor = errors.collect(sources.parse("ADMIN_ERROR_FLOOR_MILLIS"));
     let trusted_proxies = errors.collect(sources.parse("TRUSTED_PROXIES"));
+    let quote_limits = sources.quote_limits(&mut errors);
     let relying_party = sources.relying_party(&mut errors);
     let (database_url, database_tls_certificate) = sources.database_url(&mut errors);
     let database_pools = sources.database_pools(&mut errors);
@@ -408,6 +413,7 @@ fn parse_server_sources<P: Process>(mut sources: Sources<P>) -> ParsedServerSour
         admin_hasher_slots,
         admin_error_floor,
         trusted_proxies,
+        quote_limits,
         relying_party,
         database_url,
         database_tls_certificate,
@@ -533,6 +539,7 @@ const _: fn(&Settings, &AdminCreateSettings, &AdminSettings, &DoctorSettings, &E
             admin_hasher_slots: _,
             admin_error_floor: _,
             trusted_proxies: _,
+            quote_limits: _,
             relying_party: _,
             database_url,
             database_pools: _,
@@ -779,6 +786,67 @@ impl<P: Process> Sources<P> {
             .map_err(|error @ seal::SameKeys(first, second)| {
                 format!("{}, {}: {error}", key_setting(first), key_setting(second))
             }),
+        )
+    }
+
+    fn quote_limits(&mut self, errors: &mut Errors) -> Option<handlers::rest::QuoteLimits> {
+        let default = handlers::rest::QuoteLimits::DEFAULT;
+        let per_ip_entries_max = errors
+            .collect(
+                self.parse_if_set::<std::num::NonZeroUsize>("QUOTE_RATE_LIMIT_PER_IP_ENTRIES_MAX"),
+            )
+            .map(|value| value.unwrap_or(default.mint.per_ip_entries_max()));
+        let mint = self.quote_endpoint_limits(
+            "MINT_QUOTE_RATE_LIMIT",
+            default.mint,
+            per_ip_entries_max,
+            errors,
+        );
+        let melt = self.quote_endpoint_limits(
+            "MELT_QUOTE_RATE_LIMIT",
+            default.melt,
+            per_ip_entries_max,
+            errors,
+        );
+        Some(handlers::rest::QuoteLimits { mint: mint?, melt: melt? })
+    }
+
+    fn quote_endpoint_limits(
+        &mut self,
+        prefix: &str,
+        default: handlers::rest::EndpointQuoteLimits,
+        per_ip_entries_max: Option<std::num::NonZeroUsize>,
+        errors: &mut Errors,
+    ) -> Option<handlers::rest::EndpointQuoteLimits> {
+        let per_ip_burst_key = format!("{prefix}_PER_IP_BURST");
+        let per_ip_refill_key = format!("{prefix}_PER_IP_REFILL_MILLIS");
+        let global_burst_key = format!("{prefix}_GLOBAL_BURST");
+        let global_refill_key = format!("{prefix}_GLOBAL_REFILL_MILLIS");
+        let per_ip_burst = errors
+            .collect(self.parse_if_set::<std::num::NonZeroU32>(&per_ip_burst_key))
+            .map(|value| value.unwrap_or(default.per_ip().burst()));
+        let per_ip_refill = errors
+            .collect(self.parse_if_set::<std::num::NonZeroU64>(&per_ip_refill_key))
+            .map(|value| {
+                value.map_or(default.per_ip().refill_interval(), |millis| {
+                    std::time::Duration::from_millis(millis.get())
+                })
+            });
+        let global_burst = errors
+            .collect(self.parse_if_set::<std::num::NonZeroU32>(&global_burst_key))
+            .map(|value| value.unwrap_or(default.global().burst()));
+        let global_refill = errors
+            .collect(self.parse_if_set::<std::num::NonZeroU64>(&global_refill_key))
+            .map(|value| {
+                value.map_or(default.global().refill_interval(), |millis| {
+                    std::time::Duration::from_millis(millis.get())
+                })
+            });
+        let per_ip = handlers::rest::BucketConfig::new(per_ip_burst?, per_ip_refill?);
+        let global = handlers::rest::BucketConfig::new(global_burst?, global_refill?);
+        errors.collect(
+            handlers::rest::EndpointQuoteLimits::try_new(per_ip, global, per_ip_entries_max?)
+                .map_err(|error| format!("{per_ip_burst_key}, {global_burst_key}: {error}")),
         )
     }
 
@@ -1949,5 +2017,73 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
             doctor.database_tls_certificate,
             crate::environment::OptionalTlsCertificate::Invalid
         ));
+    }
+
+    #[test]
+    fn quote_rate_limits_use_defaults_accept_overrides_and_reject_invalid_values() {
+        let base = [
+            ("DATABASE_URL", "postgres://localhost/serialmint"),
+            ("ALLOW_TRACKED_DEV_KEYS", "true"),
+        ];
+        let defaults = crate::environment::Settings::from_sources(
+            crate::environment::Sources::new(files(include_str!("../.env")), process(&base)),
+        )
+        .unwrap();
+        assert_eq!(defaults.quote_limits, handlers::rest::QuoteLimits::DEFAULT);
+
+        let overrides = [
+            ("DATABASE_URL", "postgres://localhost/serialmint"),
+            ("ALLOW_TRACKED_DEV_KEYS", "true"),
+            ("MINT_QUOTE_RATE_LIMIT_PER_IP_BURST", "3"),
+            ("MINT_QUOTE_RATE_LIMIT_PER_IP_REFILL_MILLIS", "1500"),
+            ("MINT_QUOTE_RATE_LIMIT_GLOBAL_BURST", "9"),
+            ("MINT_QUOTE_RATE_LIMIT_GLOBAL_REFILL_MILLIS", "400"),
+            ("MELT_QUOTE_RATE_LIMIT_PER_IP_BURST", "4"),
+            ("MELT_QUOTE_RATE_LIMIT_PER_IP_REFILL_MILLIS", "800"),
+            ("MELT_QUOTE_RATE_LIMIT_GLOBAL_BURST", "12"),
+            ("MELT_QUOTE_RATE_LIMIT_GLOBAL_REFILL_MILLIS", "200"),
+            ("QUOTE_RATE_LIMIT_PER_IP_ENTRIES_MAX", "256"),
+        ];
+        let custom = crate::environment::Settings::from_sources(crate::environment::Sources::new(
+            files(include_str!("../.env")),
+            process(&overrides),
+        ))
+        .unwrap();
+        assert_eq!(custom.quote_limits.mint.per_ip().burst().get(), 3);
+        assert_eq!(
+            custom.quote_limits.mint.per_ip().refill_interval(),
+            std::time::Duration::from_millis(1_500)
+        );
+        assert_eq!(custom.quote_limits.mint.global().burst().get(), 9);
+        assert_eq!(
+            custom.quote_limits.mint.global().refill_interval(),
+            std::time::Duration::from_millis(400)
+        );
+        assert_eq!(custom.quote_limits.melt.per_ip().burst().get(), 4);
+        assert_eq!(
+            custom.quote_limits.melt.per_ip().refill_interval(),
+            std::time::Duration::from_millis(800)
+        );
+        assert_eq!(custom.quote_limits.melt.global().burst().get(), 12);
+        assert_eq!(
+            custom.quote_limits.melt.global().refill_interval(),
+            std::time::Duration::from_millis(200)
+        );
+        assert_eq!(custom.quote_limits.mint.per_ip_entries_max().get(), 256);
+        assert_eq!(custom.quote_limits.melt.per_ip_entries_max().get(), 256);
+
+        let invalid = [
+            ("DATABASE_URL", "postgres://localhost/serialmint"),
+            ("ALLOW_TRACKED_DEV_KEYS", "true"),
+            ("MINT_QUOTE_RATE_LIMIT_PER_IP_BURST", "30"),
+            ("MINT_QUOTE_RATE_LIMIT_GLOBAL_BURST", "10"),
+        ];
+        let err = crate::environment::Settings::from_sources(crate::environment::Sources::new(
+            files(include_str!("../.env")),
+            process(&invalid),
+        ))
+        .err()
+        .unwrap();
+        assert!(err.contains("MINT_QUOTE_RATE_LIMIT_PER_IP_BURST"), "{err}");
     }
 }

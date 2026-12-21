@@ -113,6 +113,7 @@ async fn serve(
         commit,
         admin_error_floor,
         trusted_proxies,
+        quote_limits,
         relying_party,
         database_url,
         database_pools,
@@ -392,7 +393,7 @@ async fn serve(
         tasks.spawn("watch", |stop| {
             serialmint::watch::run(watches, watch_database, watch_sessions, stop)
         });
-        tasks.spawn("REST", |stop| serve::rest(rest, state, draining, stop.closed()));
+        tasks.spawn("REST", |stop| serve::rest(rest, state, quote_limits, draining, stop.closed()));
         tasks.spawn("leader", |stop| {
             leader::lead(
                 leader_outbox,

@@ -147,6 +147,35 @@ pub fn init(settings: Settings) -> Result<Telemetry, InitError> {
     Ok(Telemetry { traces, logs, metrics })
 }
 
+pub const QUOTE_RATE_LIMITED_METRIC: &str = "serialmint.quote.rate_limited";
+
+#[derive(Clone)]
+pub struct QuoteRateLimitMetrics {
+    rejected: opentelemetry::metrics::Counter<u64>,
+}
+
+impl QuoteRateLimitMetrics {
+    #[must_use]
+    pub fn new(meter: &opentelemetry::metrics::Meter) -> Self {
+        let rejected = meter
+            .u64_counter(QUOTE_RATE_LIMITED_METRIC)
+            .with_description("Quote creation requests rejected by rate limiting")
+            .with_unit("{request}")
+            .build();
+        Self { rejected }
+    }
+
+    pub fn record_rejection(&self, endpoint: &'static str, scope: &'static str) {
+        self.rejected.add(
+            1,
+            &[
+                opentelemetry::KeyValue::new("endpoint", endpoint),
+                opentelemetry::KeyValue::new("scope", scope),
+            ],
+        );
+    }
+}
+
 #[must_use]
 pub fn meter() -> opentelemetry::metrics::Meter {
     opentelemetry::global::meter("telemetry")

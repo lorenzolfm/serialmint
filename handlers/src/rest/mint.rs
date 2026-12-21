@@ -8,14 +8,30 @@ const WATCH_UPDATES_MAX: usize = 8;
 
 const PAYMENT_METHOD_BOLT11: &str = "bolt11";
 
-pub(crate) fn routes() -> crate::rest::budgeted::BudgetedRouter<crate::state::AppState> {
+pub(crate) fn routes(
+    quote_limiter: crate::rest::quote_limit::QuoteLimiter,
+) -> crate::rest::budgeted::BudgetedRouter<crate::state::AppState> {
     let mint_route = crate::rest::budgeted::BudgetedRouter::new(
         database::Budget::of(3),
         axum::Router::new().route("/v1/mint/bolt11", axum::routing::post(post_mint)),
     );
     let quote_creation = crate::rest::budgeted::BudgetedRouter::new(
         database::Budget::of(2),
-        axum::Router::new().route("/v1/mint/quote/bolt11", axum::routing::post(post_mint_quote)),
+        axum::Router::new().route(
+            "/v1/mint/quote/bolt11",
+            axum::routing::post(
+                move |state: axum::extract::State<crate::state::AppState>,
+                      headers: axum::http::HeaderMap,
+                      peer: Option<axum::extract::Extension<crate::rest::PeerAddress>>,
+                      body: Result<
+                    axum::Json<PostMintQuoteBolt11Request>,
+                    axum::extract::rejection::JsonRejection,
+                >| {
+                    let quote_limiter = quote_limiter.clone();
+                    async move { post_mint_quote(state, headers, peer, &quote_limiter, body).await }
+                },
+            ),
+        ),
     );
     let quote_lookup = crate::rest::budgeted::BudgetedRouter::new(
         database::Budget::of(1),
@@ -92,8 +108,12 @@ pub(crate) fn format_quote_response(
 
 async fn post_mint_quote(
     axum::extract::State(state): axum::extract::State<crate::state::AppState>,
+    headers: axum::http::HeaderMap,
+    peer: Option<axum::extract::Extension<crate::rest::PeerAddress>>,
+    quote_limiter: &crate::rest::quote_limit::QuoteLimiter,
     body: Result<axum::Json<PostMintQuoteBolt11Request>, axum::extract::rejection::JsonRejection>,
 ) -> Result<axum::Json<PostMintQuoteBolt11Response>, crate::rest::cashu::CashuRefusal> {
+    quote_limiter.check(&headers, peer, &state.trusted_proxies)?;
     let axum::Json(body) = body.map_err(crate::rest::cashu::CashuRefusal::from)?;
     let Ok(unit) = body.unit.parse::<database::queries::keysets::MintUnit>() else {
         return Err(crate::rest::cashu::CashuRefusal::protocol(

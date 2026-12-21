@@ -2,13 +2,32 @@ const MELT_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(15);
 
 const WATCH_UPDATES_MAX: usize = 32;
 
-pub(crate) fn routes() -> crate::rest::budgeted::BudgetedRouter<crate::state::AppState> {
-    let single_transaction = crate::rest::budgeted::BudgetedRouter::new(
-        database::Budget::of(1),
-        axum::Router::new()
-            .route("/v1/melt/quote/bolt11", axum::routing::post(post_melt_quote))
-            .route("/v1/melt/quote/bolt11/{quote}", axum::routing::get(get_melt_quote)),
-    );
+pub(crate) fn routes(
+    quote_limiter: crate::rest::quote_limit::QuoteLimiter,
+) -> crate::rest::budgeted::BudgetedRouter<crate::state::AppState> {
+    let single_transaction =
+        crate::rest::budgeted::BudgetedRouter::new(
+            database::Budget::of(1),
+            axum::Router::new()
+                .route(
+                    "/v1/melt/quote/bolt11",
+                    axum::routing::post(
+                        move |state: axum::extract::State<crate::state::AppState>,
+                              headers: axum::http::HeaderMap,
+                              peer: Option<axum::extract::Extension<crate::rest::PeerAddress>>,
+                              body: Result<
+                            axum::Json<PostMeltQuoteBolt11Body>,
+                            axum::extract::rejection::JsonRejection,
+                        >| {
+                            let quote_limiter = quote_limiter.clone();
+                            async move {
+                                post_melt_quote(state, headers, peer, &quote_limiter, body).await
+                            }
+                        },
+                    ),
+                )
+                .route("/v1/melt/quote/bolt11/{quote}", axum::routing::get(get_melt_quote)),
+        );
     let melt_route = crate::rest::budgeted::BudgetedRouter::with_body_limit(
         database::Budget::of(4),
         crate::rest::PROOF_BATCH_BODY_MAX,
@@ -116,8 +135,12 @@ pub(crate) fn format_quote_response(
 
 async fn post_melt_quote(
     axum::extract::State(state): axum::extract::State<crate::state::AppState>,
+    headers: axum::http::HeaderMap,
+    peer: Option<axum::extract::Extension<crate::rest::PeerAddress>>,
+    quote_limiter: &crate::rest::quote_limit::QuoteLimiter,
     body: Result<axum::Json<PostMeltQuoteBolt11Body>, axum::extract::rejection::JsonRejection>,
 ) -> Result<axum::Json<PostMeltQuoteBolt11Response>, crate::rest::cashu::CashuRefusal> {
+    quote_limiter.check(&headers, peer, &state.trusted_proxies)?;
     let axum::Json(PostMeltQuoteBolt11Body { request, unit, options }) =
         body.map_err(crate::rest::cashu::CashuRefusal::from)?;
     let Ok(unit) = unit.parse::<database::queries::keysets::MintUnit>() else {
