@@ -25,6 +25,7 @@ pub mod keysets;
 pub mod lightning_cursor;
 pub mod melt_quotes;
 pub mod mint_quotes;
+pub mod operational_controls;
 pub mod outbox;
 pub mod proofs;
 pub mod quotes;

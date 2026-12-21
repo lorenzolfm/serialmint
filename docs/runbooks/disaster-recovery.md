@@ -80,13 +80,29 @@ Three PostgreSQL tables track the incoming settlement stream. Each holds at most
 
 ### Planned Snapshot
 
-1. Block traffic, suspend automatic restarts and send `SIGTERM` to every mint pod. Wait for clean
+1. Pause new mints and melts across all pods using the admin circuit breakers (requires
+   `SetControls`), then verify with `serialmint admin controls get`:
+
+   ```sh
+   serialmint admin controls set --mint-disabled true --melt-disabled true \
+     --motd "Scheduled maintenance in progress"
+   serialmint admin controls get
+   ```
+
+   Pausing blocks new mint quotes (`20003`), new melt quotes, and new melts (`20010`) while
+   allowing wallets to claim already-paid mint quotes and replay in-flight melts.
+2. Block traffic, suspend automatic restarts and send `SIGTERM` to every mint pod. Wait for clean
    exits. Check for unresolved payments even after the requests have drained.
-2. Take a PostgreSQL base backup and verify the required WAL is archived.
-3. Preserve the latest SCB. Stopping the mint does not stop Lightning payments. Keep the original
+3. Take a PostgreSQL base backup and verify the required WAL is archived.
+4. Preserve the latest SCB. Stopping the mint does not stop Lightning payments. Keep the original
    LND state current and retain the payment records across the snapshot interval.
-4. Confirm LND reports `synced_to_chain`, which startup requires, then restart the mint. Keep the
-   cursor when resuming the same history.
+5. Confirm LND reports `synced_to_chain`, which startup requires, then restart the mint. Keep the
+   cursor when resuming the same history. Once healthy, re-enable minting and melting and clear
+   the maintenance MOTD:
+
+   ```sh
+   serialmint admin controls set --mint-disabled false --melt-disabled false --clear-motd
+   ```
 
 ### Disaster Restore Order
 
@@ -127,9 +143,10 @@ connections cannot enforce a new binding.
 For a planned move, follow steps 1–3. For host loss, use the queries in step 2 and follow
 step 4 with every mint pod stopped.
 
-1. Block all external writes, including execution of existing melt quotes. Drain in-flight
-   requests and pause operator retries. Keep the old node, mint workers and settlement and
-   expiry jobs running. Block new requests throughout the cutover.
+1. Pause new mints and melts with `serialmint admin controls set --mint-disabled true
+   --melt-disabled true`, then block external writes at the ingress, drain in-flight requests and
+   pause operator retries. Keep the old node, mint workers and settlement and expiry jobs running.
+   Block new requests throughout the cutover.
 2. Inspect the following counts. Include mint quotes awaiting an invoice and expired quotes
    still inside the settlement grace period. Also wait out unused melt quotes because the old
    node's identity was used to validate their payees.
@@ -215,7 +232,9 @@ COMMIT;
    pre-outage records and available funds. `serialmint admin solvency` exits `0` only when the
    mint is solvent with zero ledger anomalies and exits `1` when insolvent, unknown (reserves
    unavailable or legacy server) or anomalous. `/healthz` alone only confirms HTTP liveness.
-   Start the remaining pods and restore traffic once the checks pass.
+   Start the remaining pods, re-enable minting and melting with
+   `serialmint admin controls set --mint-disabled false --melt-disabled false --clear-motd`,
+   verify `serialmint admin controls get`, and restore traffic once the checks pass.
 
 ## 4. Admin Lockout Recovery
 

@@ -161,6 +161,7 @@ pub struct AdminState<S: features::cron::Schedule> {
     pub schedule: std::sync::Arc<S>,
     pub outbox_addresses: &'static [features::outbox::Address],
     pub reserves: std::sync::Arc<dyn features::solvency::ReserveBalance>,
+    pub operational_controls: features::operational_controls::ControlsCache,
 }
 
 impl<S: features::cron::Schedule> Clone for AdminState<S> {
@@ -178,6 +179,7 @@ impl<S: features::cron::Schedule> Clone for AdminState<S> {
             schedule: std::sync::Arc::clone(&self.schedule),
             outbox_addresses: self.outbox_addresses,
             reserves: std::sync::Arc::clone(&self.reserves),
+            operational_controls: self.operational_controls.clone(),
         }
     }
 }
@@ -2522,6 +2524,81 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
             pending_melt_fee_reserve_satoshis: report.pending_melt_fee_reserve_satoshis,
             total_liabilities_satoshis: Some(report.total_liabilities_satoshis),
             evaluation,
+        }))
+    }
+
+    type GetControlsMode = SignedIn<{ logged_transactions(1) }>;
+
+    async fn get_controls(
+        admin: std::sync::Arc<Admin<S>>,
+        token: features::admin_sessions::Token,
+        _: tonic::Request<crate::grpc::whole::admin::GetControlsRequest>,
+    ) -> Result<tonic::Response<crate::proto::admin::GetControlsResponse>, tonic::Status> {
+        let AdminState { database, .. } = &admin.0;
+        let outcome = features::operational_controls::get(database, &token)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+        let reported = match outcome {
+            features::operational_controls::GetOutcome::Reported(reported) => reported,
+            features::operational_controls::GetOutcome::Refused(refused) => {
+                return Err(permission_recheck_status(refused));
+            },
+        };
+        let last_change =
+            reported.last_change.map(|change| crate::proto::admin::OperationalControlsChange {
+                at: Some(timestamp(change.at)),
+                by_public_id: change.by_public_id.to_string(),
+            });
+        Ok(tonic::Response::new(crate::proto::admin::GetControlsResponse {
+            mint_disabled: reported.snapshot.mint_disabled,
+            melt_disabled: reported.snapshot.melt_disabled,
+            motd: reported.snapshot.motd.map(|motd| motd.as_str().to_owned()),
+            last_change,
+        }))
+    }
+
+    type SetControlsMode = SignedIn<{ logged_transactions(1) }>;
+
+    async fn set_controls(
+        admin: std::sync::Arc<Admin<S>>,
+        token: features::admin_sessions::Token,
+        request: tonic::Request<crate::grpc::whole::admin::SetControlsRequest>,
+    ) -> Result<tonic::Response<crate::proto::admin::SetControlsResponse>, tonic::Status> {
+        let crate::grpc::whole::admin::SetControlsRequest {
+            mint_disabled,
+            melt_disabled,
+            motd_update,
+        } = request.into_inner();
+        let motd = match motd_update {
+            crate::grpc::whole::admin::set_controls_request::MotdUpdate::Keep(()) => {
+                features::operational_controls::MotdUpdate::Keep
+            },
+            crate::grpc::whole::admin::set_controls_request::MotdUpdate::Clear(()) => {
+                features::operational_controls::MotdUpdate::Clear
+            },
+            crate::grpc::whole::admin::set_controls_request::MotdUpdate::Set(raw) => {
+                let parsed = raw.parse().map_err(|error| invalid("set", &error))?;
+                features::operational_controls::MotdUpdate::Set(parsed)
+            },
+        };
+        let update =
+            features::operational_controls::Update::new(mint_disabled, melt_disabled, motd)
+                .map_err(|error| tonic::Status::invalid_argument(error.to_string()))?;
+        let AdminState { database, operational_controls, .. } = &admin.0;
+        let outcome = features::operational_controls::set(database, &token, update)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+        let versioned = match outcome {
+            features::operational_controls::SetOutcome::Updated(versioned) => versioned,
+            features::operational_controls::SetOutcome::Refused(refused) => {
+                return Err(permission_recheck_status(refused));
+            },
+        };
+        operational_controls.update(versioned.clone());
+        Ok(tonic::Response::new(crate::proto::admin::SetControlsResponse {
+            mint_disabled: versioned.snapshot.mint_disabled,
+            melt_disabled: versioned.snapshot.melt_disabled,
+            motd: versioned.snapshot.motd.map(|motd| motd.as_str().to_owned()),
         }))
     }
 }

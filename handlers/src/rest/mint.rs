@@ -151,18 +151,29 @@ async fn post_mint_quote(
         ));
     };
 
-    let (quote_id, created) =
-        match features::mint::quote(&state.database, unit, body.amount, description, pubkey)
-            .await
-            .map_err(|error| crate::rest::cashu::CashuRefusal::database(&error))?
-        {
-            features::mint::QuoteOutcome::Quoted { quote_id, quote } => (quote_id, quote),
-            features::mint::QuoteOutcome::AmountOutOfRange => {
-                return Err(crate::rest::cashu::CashuRefusal::protocol(
-                    crate::rest::cashu::CashuProtocolError::AmountOutOfRange,
-                ));
-            },
-        };
+    let (quote_id, created) = match features::mint::quote_with_limits(
+        &state.database,
+        unit,
+        body.amount,
+        description,
+        pubkey,
+        &state.mint_limits,
+    )
+    .await
+    .map_err(|error| crate::rest::cashu::CashuRefusal::database(&error))?
+    {
+        features::mint::QuoteOutcome::Quoted { quote_id, quote } => (quote_id, quote),
+        features::mint::QuoteOutcome::AmountOutOfRange => {
+            return Err(crate::rest::cashu::CashuRefusal::protocol(
+                crate::rest::cashu::CashuProtocolError::AmountOutOfRange,
+            ));
+        },
+        features::mint::QuoteOutcome::MintDisabled => {
+            return Err(crate::rest::cashu::CashuRefusal::protocol(
+                crate::rest::cashu::CashuProtocolError::MintingDisabled,
+            ));
+        },
+    };
 
     let opened = permit
         .open(&state.database, created.core().quote_digest())

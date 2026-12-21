@@ -136,7 +136,13 @@ impl Running {
         let before = listeners(client).await;
         let sessions = sessions_on(url);
         let (stop, guard) = stop::new();
-        let task = tokio::spawn(crate::watch::run(watches, database, sessions, stop));
+        let task = tokio::spawn(crate::watch::run(
+            watches,
+            features::operational_controls::ControlsCache::default(),
+            database,
+            sessions,
+            stop,
+        ));
         until_listening(client, before + 1).await;
         Self { hub, guard, task }
     }
@@ -287,7 +293,13 @@ async fn a_listen_marks_each_watched_key_as_changed() {
     let (_, open_one) = open(&hub, &database, 1).await;
     let sessions = sessions_on(test_database.url());
     let session = crate::listen::ListenSession::new(database::listen::Channel::Watch);
-    let mut listening = crate::watch::Listening { watches, database, sessions, session };
+    let mut listening = crate::watch::Listening {
+        watches,
+        controls: features::operational_controls::ControlsCache::default(),
+        database,
+        sessions,
+        session,
+    };
     assert!(!listening.watches.has_changed());
 
     let (stop, guard) = stop::new();
@@ -311,7 +323,13 @@ async fn a_listen_that_fails_is_tried_again_after_a_pause() {
     let (sessions, _close_sessions) = database_runtime::Sessions::new(&nowhere);
     let watches = crate::watch::Builder::bounded(STREAMS, crate::watch::IDLE_MAX).build();
     let session = crate::listen::ListenSession::new(database::listen::Channel::Watch);
-    let mut listening = crate::watch::Listening { watches, database, sessions, session };
+    let mut listening = crate::watch::Listening {
+        watches,
+        controls: features::operational_controls::ControlsCache::default(),
+        database,
+        sessions,
+        session,
+    };
 
     let (stop, guard) = stop::new();
     let tried = tokio::time::Instant::now();
@@ -341,7 +359,9 @@ async fn a_drain_marks_the_key_of_each_notification_that_came_already() {
     }
     tokio::time::sleep(QUIET).await;
 
-    crate::watch::drain(&mut listener, &watches).unwrap();
+    let mut controls_dirty = false;
+    crate::watch::drain(&mut listener, &watches, &mut controls_dirty).unwrap();
+    assert!(!controls_dirty);
     assert!(watches.has_changed());
     assert!(listener.try_next().is_none());
     assert_eq!(watches.read_changed(&database.pool()).await, crate::watch::ReadOutcome::Succeeded);
@@ -638,4 +658,107 @@ async fn the_keys_that_changed_are_read_in_batches_until_none_is_left() {
     let read = READS.load(std::sync::atomic::Ordering::SeqCst) - reads;
     assert!((3..=count.try_into().unwrap()).contains(&read), "{read} reads");
     running.stop().await;
+}
+
+#[tokio::test]
+async fn operational_controls_refresh_periodically_and_back_off_after_failure() {
+    use seal::Seal as _;
+
+    let (test_database, client) = setup(1).await;
+    let database = database_on(test_database.url());
+    let pool = database.pool();
+
+    let sealed = seal::testing::cipher().seal("watch-controls@example.com").unwrap();
+    let hasher = password::Hasher::new(std::num::NonZeroU8::MIN);
+    let hash = hasher.slot().unwrap().hash(&password::Password::generate().unwrap()).unwrap();
+    let tag = database::queries::admin_users::EmailBlindIndex::generate(
+        &blind_index::testing::indexes(),
+        "watch-controls@example.com",
+    );
+    let host = database::queries::admin_users::Host::try_from("test-host".to_owned()).unwrap();
+    let admin = pool
+        .write(async move |connection| {
+            database::queries::admin_users::create(connection, &sealed, &tag, &hash, &host).await
+        })
+        .await
+        .unwrap();
+
+    let watches = crate::watch::Builder::bounded(STREAMS, crate::watch::IDLE_MAX).build();
+    let controls = features::operational_controls::ControlsCache::default();
+    let before = listeners(&client).await;
+    let sessions = sessions_on(test_database.url());
+    let (stop, guard) = stop::new();
+    let refresh_interval = std::time::Duration::from_millis(600);
+    let retry_after = std::time::Duration::from_millis(600);
+    let task = tokio::spawn(crate::watch::run_with_intervals(
+        watches,
+        controls.clone(),
+        database.clone(),
+        sessions,
+        stop,
+        refresh_interval,
+        retry_after,
+    ));
+    until_listening(&client, before + 1).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    let first_state = database::queries::operational_controls::State {
+        mint_disabled: true,
+        melt_disabled: false,
+        motd: Some("Periodic refresh".parse().unwrap()),
+    };
+    let written = pool
+        .write(async move |connection| {
+            database::queries::operational_controls::set(connection, &first_state, admin.id).await
+        })
+        .await
+        .unwrap();
+    assert!(written.is_changed());
+    let wrote_at = tokio::time::Instant::now();
+    tokio::time::timeout(WAIT_MAX, async {
+        while !controls.snapshot().mint_disabled {
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        wrote_at.elapsed() >= std::time::Duration::from_millis(150),
+        "{:?}",
+        wrote_at.elapsed()
+    );
+
+    client
+        .batch_execute("ALTER TABLE operational_controls RENAME TO operational_controls_hidden")
+        .await
+        .unwrap();
+    tokio::time::sleep(refresh_interval + std::time::Duration::from_millis(150)).await;
+
+    let restored_at = tokio::time::Instant::now();
+    client
+        .batch_execute(
+            "BEGIN;
+             ALTER TABLE operational_controls_hidden RENAME TO operational_controls;
+             UPDATE operational_controls
+             SET mint_disabled = false, melt_disabled = true, motd = NULL,
+                 state_version = state_version + 1;
+             COMMIT",
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(WAIT_MAX, async {
+        while !controls.snapshot().melt_disabled {
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        restored_at.elapsed() >= std::time::Duration::from_millis(200),
+        "{:?}",
+        restored_at.elapsed(),
+    );
+
+    drop(guard);
+    tokio::time::timeout(WAIT_MAX, task).await.unwrap().unwrap().unwrap();
 }

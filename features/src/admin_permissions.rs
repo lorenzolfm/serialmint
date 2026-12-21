@@ -80,6 +80,12 @@ impl Rpc {
             Self::GetSolvency => {
                 Some(database::queries::admin_user_permissions::PermissionMethod::GetSolvency)
             },
+            Self::GetControls => {
+                Some(database::queries::admin_user_permissions::PermissionMethod::GetControls)
+            },
+            Self::SetControls => {
+                Some(database::queries::admin_user_permissions::PermissionMethod::SetControls)
+            },
         }
     }
 
@@ -121,7 +127,9 @@ impl Rpc {
             | Self::ListAdminLogs
             | Self::ListAdmins
             | Self::ResolvePendingMelt
-            | Self::GetSolvency => Session::Required,
+            | Self::GetSolvency
+            | Self::GetControls
+            | Self::SetControls => Session::Required,
         }
     }
 
@@ -152,6 +160,7 @@ impl Rpc {
             | Self::ListKeysets
             | Self::ListAdmins
             | Self::GetSolvency
+            | Self::GetControls
             | Self::ListAdminLogs => false,
             Self::SignIn
             | Self::SignOut
@@ -172,7 +181,8 @@ impl Rpc {
             | Self::ReconcileStuckMelt
             | Self::ResolvePendingMelt
             | Self::ReviveMessage
-            | Self::DismissMessage => true,
+            | Self::DismissMessage
+            | Self::SetControls => true,
         }
     }
 
@@ -259,6 +269,12 @@ impl Permission {
 
     pub const GET_SOLVENCY: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::GetSolvency);
+
+    pub const GET_CONTROLS: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::GetControls);
+
+    pub const SET_CONTROLS: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::SetControls);
 
     #[must_use]
     pub const fn from_rpc(rpc: Rpc) -> Option<Self> {
@@ -967,6 +983,8 @@ pub(crate) mod tests {
             "ListAdmins",
             "ResolvePendingMelt",
             "GetSolvency",
+            "GetControls",
+            "SetControls",
         ];
 
         let names: Vec<&str> =
@@ -1022,6 +1040,8 @@ pub(crate) mod tests {
             permission("ResolvePendingMelt")
         );
         assert_eq!(crate::admin_permissions::Permission::GET_SOLVENCY, permission("GetSolvency"));
+        assert_eq!(crate::admin_permissions::Permission::GET_CONTROLS, permission("GetControls"));
+        assert_eq!(crate::admin_permissions::Permission::SET_CONTROLS, permission("SetControls"));
     }
 
     #[test]
@@ -1042,6 +1062,8 @@ pub(crate) mod tests {
             "ListAdminLogs",
             "ResolvePendingMelt",
             "GetSolvency",
+            "GetControls",
+            "SetControls",
         ] {
             let found = crate::admin_permissions::Permission::from_path(&path(name));
             assert_eq!(found, Ok(permission(name)), "{name}");

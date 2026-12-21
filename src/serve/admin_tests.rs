@@ -854,7 +854,7 @@ async fn each_method_of_the_service_writes_one_log_answered_with_its_code() {
         answered.push((None, format!("/{method}"), Some(code_of(&result))));
     }
 
-    assert_eq!(methods.len(), 30, "{methods:?}");
+    assert_eq!(methods.len(), 32, "{methods:?}");
     assert_eq!(logs(&served).await, answered);
     assert!(answered.iter().any(|(_, _, code)| *code != Some(0)), "{answered:?}");
 }
@@ -890,7 +890,7 @@ async fn each_method_that_takes_a_session_logs_the_session_of_its_token() {
         logged.push((named, path, Some(code_of(&result))));
     }
 
-    assert_eq!(methods.len(), 30, "{methods:?}");
+    assert_eq!(methods.len(), 32, "{methods:?}");
     assert_eq!(logs(&served).await, logged);
 }
 
@@ -1769,17 +1769,19 @@ async fn raw_call(
 async fn every_admin_rpc_s_error_answers_no_sooner_than_the_floor_and_a_success_at_once() {
     let floor: handlers::grpc::admin::floor::ErrorFloor = "1000".parse().unwrap();
     let served = crate::testing::Served::start_held(floor).await.unwrap();
-    let channel = floor_channel(&served).await;
     let (service, methods) = admin_service();
-    let streams = handlers::grpc::admin::STREAMS_PER_CONNECTION_MAX.get();
-    assert!(methods.len() < usize::try_from(streams).unwrap(), "{}", methods.len());
+    let streams = usize::try_from(handlers::grpc::admin::STREAMS_PER_CONNECTION_MAX.get()).unwrap();
     let mut calls = tokio::task::JoinSet::new();
-    for method in &methods {
-        calls.spawn(raw_call(channel.clone(), service.clone(), method.clone()));
+    for batch in methods.chunks(streams) {
+        let channel = floor_channel(&served).await;
+        for method in batch {
+            calls.spawn(raw_call(channel.clone(), service.clone(), method.clone()));
+        }
     }
 
     let answers = calls.join_all().await;
-    let alone = raw_call(channel, service, BEGIN_PASSKEY_SIGN_IN.to_owned()).await;
+    let alone =
+        raw_call(floor_channel(&served).await, service, BEGIN_PASSKEY_SIGN_IN.to_owned()).await;
 
     let (answered, refused): (Vec<_>, Vec<_>) =
         answers.into_iter().partition(|(_, code, _)| *code == tonic::Code::Ok);
@@ -2037,6 +2039,391 @@ async fn list_admins_enforces_permission_decrypts_emails_and_filters_active_only
     assert_eq!(active.admins.len(), 1);
     assert_eq!(active.admins[0].public_id, first_id);
     assert_eq!(active.admins[0].email, "First@Example.com");
+}
+
+#[tokio::test]
+async fn operational_controls_enforce_permissions_circuit_breakers_and_notify_peers() {
+    let lightning = std::sync::Arc::new(serialmint::lightning::FakeLightning::new());
+    let served = crate::testing::Served::start_with_lightning(std::sync::Arc::clone(&lightning))
+        .await
+        .unwrap();
+    let mut client = client(&served.admin_url).await;
+    let token = changed_as(&served, &mut client, EMAIL).await;
+
+    let forbidden_get =
+        client.get_controls(with_token(crate::proto::admin::GetControlsRequest {}, &token)).await;
+    assert_status(
+        forbidden_get,
+        tonic::Code::PermissionDenied,
+        handlers::grpc::admin::FORBIDDEN,
+        &[&token],
+    );
+    let forbidden_set = client
+        .set_controls(with_token(
+            crate::proto::admin::SetControlsRequest {
+                mint_disabled: Some(true),
+                melt_disabled: None,
+                motd_update: Some(crate::proto::admin::set_controls_request::MotdUpdate::Keep(())),
+            },
+            &token,
+        ))
+        .await;
+    assert_status(
+        forbidden_set,
+        tonic::Code::PermissionDenied,
+        handlers::grpc::admin::FORBIDDEN,
+        &[&token],
+    );
+
+    let (database, close_pool) = database_runtime::Database::build(
+        served.test_database.database_url(),
+        crate::databases::COMMAND,
+    );
+    let email = features::admins::Email::try_from(EMAIL.to_owned()).unwrap();
+    let synced = database::within(
+        database::Budget::of(1),
+        features::admins::sync_permissions(
+            &database.pool(),
+            &blind_index::testing::indexes(),
+            &email,
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(synced, features::admins::SyncPermissionsOutcome::Synced { .. }));
+
+    let peer_cache = features::operational_controls::ControlsCache::default();
+    let (peer_sessions, _close_peer_sessions) =
+        database_runtime::Sessions::new(served.test_database.database_url());
+    let peer_watches = serialmint::watch::Builder::new().build();
+    let (peer_stop, peer_guard) = stop::new();
+    let peer_task = tokio::spawn(serialmint::watch::run(
+        peer_watches,
+        peer_cache.clone(),
+        database.clone(),
+        peer_sessions,
+        peer_stop,
+    ));
+
+    let initial = client
+        .get_controls(with_token(crate::proto::admin::GetControlsRequest {}, &token))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!initial.mint_disabled);
+    assert!(!initial.melt_disabled);
+    assert_eq!(initial.motd, None);
+    assert!(initial.last_change.is_none());
+
+    let empty_update = client
+        .set_controls(with_token(
+            crate::proto::admin::SetControlsRequest {
+                mint_disabled: None,
+                melt_disabled: None,
+                motd_update: Some(crate::proto::admin::set_controls_request::MotdUpdate::Keep(())),
+            },
+            &token,
+        ))
+        .await;
+    assert_eq!(empty_update.err().unwrap().code(), tonic::Code::InvalidArgument);
+
+    let bad_motd = client
+        .set_controls(with_token(
+            crate::proto::admin::SetControlsRequest {
+                mint_disabled: None,
+                melt_disabled: None,
+                motd_update: Some(crate::proto::admin::set_controls_request::MotdUpdate::Set(
+                    String::new(),
+                )),
+            },
+            &token,
+        ))
+        .await;
+    assert_eq!(bad_motd.err().unwrap().code(), tonic::Code::InvalidArgument);
+
+    let post_json = |uri: &str, body: serde_json::Value| {
+        axum::http::Request::post(uri)
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap()
+    };
+    let get_json =
+        |uri: &str| axum::http::Request::get(uri).body(axum::body::Body::empty()).unwrap();
+
+    let quote_response = served
+        .rest(post_json("/v1/mint/quote/bolt11", serde_json::json!({ "amount": 8, "unit": "sat" })))
+        .await;
+    assert_eq!(quote_response.status(), axum::http::StatusCode::OK);
+    let quote_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(quote_response.into_body(), usize::MAX).await.unwrap(),
+    )
+    .unwrap();
+    let quote_id = quote_body["quote"].as_str().unwrap().to_owned();
+    let (payment_hash, _, _) = lightning.last_invoice().unwrap();
+    lightning.settle(payment_hash);
+    let settled = served.settle_mint_invoices().await.unwrap();
+    assert_eq!(settled.credited, 1);
+
+    let secp = bitcoin::secp256k1::Secp256k1::new();
+    let external_key = bitcoin::secp256k1::SecretKey::from_slice(&[0x33; 32]).unwrap();
+    let make_external_invoice = |seed: u8| {
+        let hash = bitcoin::hashes::sha256::Hash::const_hash(&[seed; 32]);
+        lightning_invoice::InvoiceBuilder::new(lightning_invoice::Currency::Regtest)
+            .description("melt pause test".to_owned())
+            .payment_hash(hash)
+            .payment_secret(lightning_invoice::PaymentSecret([seed; 32]))
+            .duration_since_epoch(std::time::Duration::from_secs(serialmint::clock::unix_seconds()))
+            .expiry_time(std::time::Duration::from_secs(3600))
+            .min_final_cltv_expiry_delta(144)
+            .amount_milli_satoshis(4_000)
+            .build_signed(|hash| secp.sign_ecdsa_recoverable(hash, &external_key))
+            .unwrap()
+            .to_string()
+    };
+    let pre_pause_melt_quote_resp = served
+        .rest(post_json(
+            "/v1/melt/quote/bolt11",
+            serde_json::json!({ "request": make_external_invoice(0x41), "unit": "sat" }),
+        ))
+        .await;
+    assert_eq!(pre_pause_melt_quote_resp.status(), axum::http::StatusCode::OK);
+    let pre_pause_melt_quote_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(pre_pause_melt_quote_resp.into_body(), usize::MAX).await.unwrap(),
+    )
+    .unwrap();
+    let pre_pause_melt_quote_id = pre_pause_melt_quote_body["quote"].as_str().unwrap().to_owned();
+
+    let paused = client
+        .set_controls(with_token(
+            crate::proto::admin::SetControlsRequest {
+                mint_disabled: Some(true),
+                melt_disabled: Some(true),
+                motd_update: Some(crate::proto::admin::set_controls_request::MotdUpdate::Set(
+                    "Maintenance pause".to_owned(),
+                )),
+            },
+            &token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(paused.mint_disabled);
+    assert!(paused.melt_disabled);
+    assert_eq!(paused.motd.as_deref(), Some("Maintenance pause"));
+
+    let reported = client
+        .get_controls(with_token(crate::proto::admin::GetControlsRequest {}, &token))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(reported.mint_disabled);
+    assert!(reported.melt_disabled);
+    assert_eq!(reported.motd.as_deref(), Some("Maintenance pause"));
+    assert!(reported.last_change.is_some());
+
+    let info_response = served.rest(get_json("/v1/info")).await;
+    assert_eq!(info_response.status(), axum::http::StatusCode::OK);
+    let info_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(info_response.into_body(), usize::MAX).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(info_body["nuts"]["4"]["disabled"], true);
+    assert_eq!(info_body["nuts"]["5"]["disabled"], true);
+    assert_eq!(info_body["motd"], "Maintenance pause");
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let snap = peer_cache.snapshot();
+        if snap.mint_disabled
+            && snap.melt_disabled
+            && snap.motd.as_ref().map(features::info::Motd::as_str) == Some("Maintenance pause")
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "peer cache did not update: {snap:?}");
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    let blocked_mint = served
+        .rest(post_json("/v1/mint/quote/bolt11", serde_json::json!({ "amount": 8, "unit": "sat" })))
+        .await;
+    assert_eq!(blocked_mint.status(), axum::http::StatusCode::BAD_REQUEST);
+    let blocked_mint_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(blocked_mint.into_body(), usize::MAX).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(blocked_mint_body["code"], 20003);
+
+    let existing_quote = served.rest(get_json(&format!("/v1/mint/quote/bolt11/{quote_id}"))).await;
+    assert_eq!(existing_quote.status(), axum::http::StatusCode::OK);
+
+    let keysets_resp = served.rest(get_json("/v1/keysets")).await;
+    let keysets_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(keysets_resp.into_body(), usize::MAX).await.unwrap(),
+    )
+    .unwrap();
+    let keyset_id = keysets_body["keysets"][0]["id"].as_str().unwrap().to_owned();
+    let keys_resp = served.rest(get_json(&format!("/v1/keys/{keyset_id}"))).await;
+    let keys_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(keys_resp.into_body(), usize::MAX).await.unwrap(),
+    )
+    .unwrap();
+    let mint_pub_8 = keys_body["keysets"][0]["keys"]["8"].as_str().unwrap();
+    let mint_pub_8 = cashu::Point::from_hex(mint_pub_8).unwrap();
+
+    let secret = "paid-before-pause-secret-01";
+    let blinding = cashu::Scalar::from_bytes(&[7; 32]).unwrap();
+    let blinded = cashu::blind(secret.as_bytes(), &blinding).unwrap();
+    let mint_resp = served
+        .rest(post_json(
+            "/v1/mint/bolt11",
+            serde_json::json!({
+                "quote": quote_id,
+                "outputs": [{
+                    "amount": 8,
+                    "id": keyset_id,
+                    "B_": blinded.to_hex(),
+                }],
+            }),
+        ))
+        .await;
+    assert_eq!(mint_resp.status(), axum::http::StatusCode::OK);
+    let mint_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(mint_resp.into_body(), usize::MAX).await.unwrap(),
+    )
+    .unwrap();
+    let c_blind =
+        cashu::Point::from_hex(mint_body["signatures"][0]["C_"].as_str().unwrap()).unwrap();
+    let c_unblind = cashu::unblind(&c_blind, &blinding, &mint_pub_8).unwrap();
+
+    let swap_secret = "swap-during-pause-secret-01";
+    let swap_blinding = cashu::Scalar::from_bytes(&[9; 32]).unwrap();
+    let swap_blinded = cashu::blind(swap_secret.as_bytes(), &swap_blinding).unwrap();
+    let swap_resp = served
+        .rest(post_json(
+            "/v1/swap",
+            serde_json::json!({
+                "inputs": [{
+                    "amount": 8,
+                    "id": keyset_id,
+                    "secret": secret,
+                    "C": c_unblind.to_hex(),
+                }],
+                "outputs": [{
+                    "amount": 8,
+                    "id": keyset_id,
+                    "B_": swap_blinded.to_hex(),
+                }],
+            }),
+        ))
+        .await;
+    assert_eq!(swap_resp.status(), axum::http::StatusCode::OK);
+    let swap_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(swap_resp.into_body(), usize::MAX).await.unwrap(),
+    )
+    .unwrap();
+    let swap_c_blind =
+        cashu::Point::from_hex(swap_body["signatures"][0]["C_"].as_str().unwrap()).unwrap();
+    let swap_c_unblind = cashu::unblind(&swap_c_blind, &swap_blinding, &mint_pub_8).unwrap();
+
+    let melt_request_body = serde_json::json!({
+        "quote": pre_pause_melt_quote_id,
+        "inputs": [{
+            "amount": 8,
+            "id": keyset_id,
+            "secret": swap_secret,
+            "C": swap_c_unblind.to_hex(),
+        }],
+    });
+    let blocked_melt_exec =
+        served.rest(post_json("/v1/melt/bolt11", melt_request_body.clone())).await;
+    assert_eq!(blocked_melt_exec.status(), axum::http::StatusCode::BAD_REQUEST);
+    let blocked_melt_exec_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(blocked_melt_exec.into_body(), usize::MAX).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(blocked_melt_exec_body["code"], 20010);
+
+    let blocked_melt = served
+        .rest(post_json(
+            "/v1/melt/quote/bolt11",
+            serde_json::json!({ "request": make_external_invoice(0x44), "unit": "sat" }),
+        ))
+        .await;
+    assert_eq!(blocked_melt.status(), axum::http::StatusCode::BAD_REQUEST);
+    let blocked_melt_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(blocked_melt.into_body(), usize::MAX).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(blocked_melt_body["code"], 20010);
+
+    let resumed = client
+        .set_controls(with_token(
+            crate::proto::admin::SetControlsRequest {
+                mint_disabled: Some(false),
+                melt_disabled: Some(false),
+                motd_update: Some(crate::proto::admin::set_controls_request::MotdUpdate::Clear(())),
+            },
+            &token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!resumed.mint_disabled);
+    assert!(!resumed.melt_disabled);
+    assert_eq!(resumed.motd, None);
+
+    let executed_melt = served.rest(post_json("/v1/melt/bolt11", melt_request_body.clone())).await;
+    assert_eq!(executed_melt.status(), axum::http::StatusCode::OK);
+
+    let repaused = client
+        .set_controls(with_token(
+            crate::proto::admin::SetControlsRequest {
+                mint_disabled: None,
+                melt_disabled: Some(true),
+                motd_update: Some(crate::proto::admin::set_controls_request::MotdUpdate::Keep(())),
+            },
+            &token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(repaused.melt_disabled);
+
+    let replayed_melt = served.rest(post_json("/v1/melt/bolt11", melt_request_body)).await;
+    assert_eq!(replayed_melt.status(), axum::http::StatusCode::OK);
+
+    let final_resume = client
+        .set_controls(with_token(
+            crate::proto::admin::SetControlsRequest {
+                mint_disabled: None,
+                melt_disabled: Some(false),
+                motd_update: Some(crate::proto::admin::set_controls_request::MotdUpdate::Keep(())),
+            },
+            &token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!final_resume.melt_disabled);
+
+    let after_resume = client
+        .get_controls(with_token(crate::proto::admin::GetControlsRequest {}, &token))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!after_resume.mint_disabled);
+    assert!(!after_resume.melt_disabled);
+    assert_eq!(after_resume.motd, None);
+
+    let all_logs = logs(&served).await;
+    assert!(all_logs.iter().any(|(_, path, code)| {
+        path == "/serialmint.admin.v1.AdminService/SetControls" && *code == Some(0)
+    }));
+
+    drop(peer_guard);
+    peer_task.await.unwrap().unwrap();
+    close_pool.close();
 }
 
 #[tokio::test]

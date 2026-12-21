@@ -30,12 +30,14 @@ pub(crate) enum CashuProtocolError {
     InactiveKeyset,
     QuoteNotPaid,
     QuoteAlreadyIssued,
+    MintingDisabled,
     LightningPaymentFailed,
     QuotePending,
     InvoiceAlreadyPaid,
     QuoteExpired,
     InvalidMintSignature,
     InvalidMintPubkey,
+    MeltingDisabled,
     UnknownQuote,
 }
 
@@ -66,12 +68,14 @@ impl CashuProtocolError {
             Self::InactiveKeyset => 12002,
             Self::QuoteNotPaid => 20001,
             Self::QuoteAlreadyIssued => 20002,
+            Self::MintingDisabled => 20003,
             Self::LightningPaymentFailed => 20004,
             Self::QuotePending => 20005,
             Self::InvoiceAlreadyPaid => 20006,
             Self::QuoteExpired => 20007,
             Self::InvalidMintSignature => 20008,
             Self::InvalidMintPubkey => 20009,
+            Self::MeltingDisabled => 20010,
             Self::UnknownQuote => 50000,
         }
     }
@@ -102,12 +106,14 @@ impl CashuProtocolError {
             Self::InactiveKeyset => "keyset is inactive, cannot sign messages",
             Self::QuoteNotPaid => "quote request is not paid",
             Self::QuoteAlreadyIssued => "quote has already been issued",
+            Self::MintingDisabled => "minting is disabled",
             Self::LightningPaymentFailed => "lightning payment failed",
             Self::QuotePending => "quote is pending",
             Self::InvoiceAlreadyPaid => "invoice already paid",
             Self::QuoteExpired => "quote is expired",
             Self::InvalidMintSignature => "signature for mint request invalid",
             Self::InvalidMintPubkey => "invalid public key for mint quote",
+            Self::MeltingDisabled => "melting is disabled",
             Self::UnknownQuote => "unknown quote",
         }
     }
@@ -694,12 +700,14 @@ mod tests {
             super::CashuProtocolError::InactiveKeyset,
             super::CashuProtocolError::QuoteNotPaid,
             super::CashuProtocolError::QuoteAlreadyIssued,
+            super::CashuProtocolError::MintingDisabled,
             super::CashuProtocolError::LightningPaymentFailed,
             super::CashuProtocolError::QuotePending,
             super::CashuProtocolError::InvoiceAlreadyPaid,
             super::CashuProtocolError::QuoteExpired,
             super::CashuProtocolError::InvalidMintSignature,
             super::CashuProtocolError::InvalidMintPubkey,
+            super::CashuProtocolError::MeltingDisabled,
             super::CashuProtocolError::UnknownQuote,
         ];
         let mut codes = std::collections::BTreeSet::new();

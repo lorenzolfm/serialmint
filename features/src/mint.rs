@@ -2,7 +2,110 @@ pub const AMOUNT_MIN: u64 = 1;
 
 pub const AMOUNT_MAX: u64 = 1_000_000;
 
+pub const AMOUNT_CAP: u64 = 100 * database::queries::DENOMINATION_MAX;
+
 pub const QUOTE_LIFE: std::time::Duration = std::time::Duration::from_mins(10);
+
+pub const QUOTE_LIFE_MIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+pub const QUOTE_LIFE_MAX: std::time::Duration = std::time::Duration::from_hours(720);
+
+const MILLISATOSHIS_PER_SATOSHI: u64 = 1_000;
+
+const _: () = assert!(AMOUNT_MIN >= 1);
+const _: () = assert!(AMOUNT_MIN <= AMOUNT_MAX);
+const _: () = assert!(AMOUNT_MAX <= AMOUNT_CAP);
+const _: () = assert!(AMOUNT_CAP.checked_mul(MILLISATOSHIS_PER_SATOSHI).is_some());
+const _: () = assert!(AMOUNT_CAP * MILLISATOSHIS_PER_SATOSHI <= i64::MAX.cast_unsigned());
+const _: () = assert!(QUOTE_LIFE_MIN.as_secs() > INVOICE_REQUEST_TIME_TO_LIVE.get().as_secs());
+const _: () = assert!(QUOTE_LIFE_MIN.as_secs() <= QUOTE_LIFE.as_secs());
+const _: () = assert!(QUOTE_LIFE.as_secs() <= QUOTE_LIFE_MAX.as_secs());
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MintLimitsError {
+    MinAmountZero,
+    MinExceedsMax,
+    MaxAmountOverflow,
+    QuoteLifeOutOfRange,
+}
+
+impl std::fmt::Display for MintLimitsError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MinAmountZero => formatter.write_str("min_amount must be at least 1"),
+            Self::MinExceedsMax => formatter.write_str("min_amount must not exceed max_amount"),
+            Self::MaxAmountOverflow => {
+                write!(formatter, "max_amount must not exceed {AMOUNT_CAP}")
+            },
+            Self::QuoteLifeOutOfRange => write!(
+                formatter,
+                "quote lifetime must be between {}s and {}s",
+                QUOTE_LIFE_MIN.as_secs(),
+                QUOTE_LIFE_MAX.as_secs(),
+            ),
+        }
+    }
+}
+
+impl std::error::Error for MintLimitsError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MintLimits {
+    min_amount: u64,
+    max_amount: u64,
+    quote_life: std::time::Duration,
+}
+
+impl MintLimits {
+    pub const DEFAULT: Self =
+        Self { min_amount: AMOUNT_MIN, max_amount: AMOUNT_MAX, quote_life: QUOTE_LIFE };
+
+    pub fn new(
+        min_amount: u64,
+        max_amount: u64,
+        quote_life: std::time::Duration,
+    ) -> Result<Self, MintLimitsError> {
+        if min_amount < 1 {
+            return Err(MintLimitsError::MinAmountZero);
+        }
+        if min_amount > max_amount {
+            return Err(MintLimitsError::MinExceedsMax);
+        }
+        if max_amount > AMOUNT_CAP {
+            return Err(MintLimitsError::MaxAmountOverflow);
+        }
+        if !(QUOTE_LIFE_MIN..=QUOTE_LIFE_MAX).contains(&quote_life) {
+            return Err(MintLimitsError::QuoteLifeOutOfRange);
+        }
+        let limits = Self { min_amount, max_amount, quote_life };
+        assert!(limits.min_amount >= 1);
+        assert!(limits.min_amount <= limits.max_amount);
+        assert!(limits.max_amount <= AMOUNT_CAP);
+        assert!((QUOTE_LIFE_MIN..=QUOTE_LIFE_MAX).contains(&limits.quote_life));
+        Ok(limits)
+    }
+
+    #[must_use]
+    pub const fn min_amount(&self) -> u64 {
+        self.min_amount
+    }
+
+    #[must_use]
+    pub const fn max_amount(&self) -> u64 {
+        self.max_amount
+    }
+
+    #[must_use]
+    pub const fn quote_life(&self) -> std::time::Duration {
+        self.quote_life
+    }
+}
+
+impl Default for MintLimits {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
 
 pub const QUOTE_PURGE_GRACE: std::time::Duration = std::time::Duration::from_mins(5);
 
@@ -177,6 +280,7 @@ impl crate::outbox::Message for InvoiceRequested {
 pub enum QuoteOutcome {
     Quoted { quote_id: QuoteId, quote: Box<database::queries::mint_quotes::AwaitingInvoiceQuote> },
     AmountOutOfRange,
+    MintDisabled,
 }
 
 pub async fn quote(
@@ -186,16 +290,34 @@ pub async fn quote(
     description: Option<database::queries::mint_quotes::QuoteDescription>,
     pubkey: Option<cashu::Point>,
 ) -> Result<QuoteOutcome, database::Error> {
-    if !(AMOUNT_MIN..=AMOUNT_MAX).contains(&amount) {
+    quote_with_limits(database, unit, amount, description, pubkey, &MintLimits::DEFAULT).await
+}
+
+pub async fn quote_with_limits(
+    database: &database::Pool,
+    unit: database::queries::keysets::MintUnit,
+    amount: u64,
+    description: Option<database::queries::mint_quotes::QuoteDescription>,
+    pubkey: Option<cashu::Point>,
+    limits: &MintLimits,
+) -> Result<QuoteOutcome, database::Error> {
+    assert!(limits.min_amount >= 1);
+    assert!(limits.min_amount <= limits.max_amount);
+    if !(limits.min_amount..=limits.max_amount).contains(&amount) {
         return Ok(QuoteOutcome::AmountOutOfRange);
     }
     let amount_i64 =
-        i64::try_from(amount).unwrap_or_else(|_| unreachable!("AMOUNT_MAX fits in i64"));
+        i64::try_from(amount).unwrap_or_else(|_| unreachable!("MintLimits max_amount fits in i64"));
     let positive = database::types::PositiveBigint::try_from(amount_i64)
-        .unwrap_or_else(|_| unreachable!("AMOUNT_MIN is positive"));
+        .unwrap_or_else(|_| unreachable!("MintLimits min_amount is positive"));
+    let quote_life = limits.quote_life;
 
-    let (quote_id, stored) = database
+    database
         .write(async move |connection| {
+            let controls = database::queries::operational_controls::current(connection).await?;
+            if controls.state.mint_disabled {
+                return Ok(QuoteOutcome::MintDisabled);
+            }
             let quote_id = QuoteId(database::types::Uuidv7::new(connection.now()));
             let digest = quote_id.digest();
             let stored = database::queries::mint_quotes::create(
@@ -205,7 +327,7 @@ pub async fn quote(
                 positive,
                 description.as_ref(),
                 pubkey,
-                QUOTE_LIFE,
+                quote_life,
             )
             .await?;
             assert_eq!(stored.core().amount().get(), amount);
@@ -215,11 +337,9 @@ pub async fn quote(
                     unreachable!("InvoiceRequested is small valid JSON: {error}")
                 });
             crate::outbox::send(connection, &outgoing).await?;
-            Ok((quote_id, stored))
+            Ok(QuoteOutcome::Quoted { quote_id, quote: Box::new(stored) })
         })
-        .await?;
-
-    Ok(QuoteOutcome::Quoted { quote_id, quote: Box::new(stored) })
+        .await
 }
 
 #[derive(Debug, Clone, PartialEq)]

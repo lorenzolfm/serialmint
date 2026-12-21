@@ -156,6 +156,11 @@ impl Served {
             std::sync::Arc::new(serialmint::cron::Schedule::new(serialmint::crons::CRONS)?);
         let reserves = std::sync::Arc::clone(&lightning);
         let reserves: std::sync::Arc<dyn features::solvency::ReserveBalance> = reserves;
+        let initial_controls =
+            database::within(database::Budget::of(1), features::operational_controls::load(&pool))
+                .await?;
+        let operational_controls =
+            features::operational_controls::ControlsCache::new(initial_controls);
         let trusted_proxies = std::sync::Arc::new(trusted_proxies);
         let admin = handlers::grpc::admin::AdminState {
             commit: None,
@@ -170,6 +175,7 @@ impl Served {
             schedule,
             outbox_addresses: serialmint::messages::ADDRESSES,
             reserves,
+            operational_controls: operational_controls.clone(),
         };
         let state = handlers::state::AppState {
             database: pool,
@@ -178,6 +184,9 @@ impl Served {
             mint_keys: std::sync::Arc::clone(&mint_keys),
             mint_version: env!("CARGO_PKG_VERSION"),
             operator_info: std::sync::Arc::default(),
+            operational_controls: operational_controls.clone(),
+            mint_limits: features::mint::MintLimits::default(),
+            melt_limits: features::melt::MeltLimits::default(),
             unix_seconds_now: serialmint::clock::unix_seconds,
             mint_quote_watch: mint_quote_watch.clone(),
             melt_quote_watch,
@@ -192,7 +201,13 @@ impl Served {
         let watch_database = database.clone();
         let watch_sessions = sessions.clone();
         tasks.spawn("watch", |stop| {
-            serialmint::watch::run(watches, watch_database, watch_sessions, stop)
+            serialmint::watch::run(
+                watches,
+                operational_controls,
+                watch_database,
+                watch_sessions,
+                stop,
+            )
         });
         if run_outbox {
             let outbox = serialmint::outbox::Outbox::new(serialmint::messages::HANDLERS)?

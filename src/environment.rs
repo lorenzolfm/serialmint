@@ -47,6 +47,8 @@ pub(crate) struct Settings {
     pub(crate) drain_window: crate::shutdown::DrainWindow,
     pub(crate) migrate_wait: crate::migrate::MigrateWait,
     pub(crate) operator_info: features::info::OperatorInfo,
+    pub(crate) mint_limits: features::mint::MintLimits,
+    pub(crate) melt_limits: features::melt::MeltLimits,
     pub(crate) telemetry: telemetry::Settings,
 }
 
@@ -180,8 +182,19 @@ impl Settings {
         else {
             unreachable!("errors was empty, so every setting parsed");
         };
-        let (Some(quote_limits), Some(operator_info), Some(telemetry)) =
-            (parsed.quote_limits, parsed.operator_info, parsed.telemetry)
+        let (
+            Some(quote_limits),
+            Some(operator_info),
+            Some(mint_limits),
+            Some(melt_limits),
+            Some(telemetry),
+        ) = (
+            parsed.quote_limits,
+            parsed.operator_info,
+            parsed.mint_limits,
+            parsed.melt_limits,
+            parsed.telemetry,
+        )
         else {
             unreachable!("errors was empty, so every optional and telemetry setting parsed");
         };
@@ -208,6 +221,8 @@ impl Settings {
             drain_window,
             migrate_wait,
             operator_info,
+            mint_limits,
+            melt_limits,
             telemetry,
         })
     }
@@ -277,6 +292,8 @@ struct ParsedServerSources {
     drain_window: Option<crate::shutdown::DrainWindow>,
     migrate_wait: Option<crate::migrate::MigrateWait>,
     operator_info: Option<features::info::OperatorInfo>,
+    mint_limits: Option<features::mint::MintLimits>,
+    melt_limits: Option<features::melt::MeltLimits>,
     telemetry: Option<telemetry::Settings>,
 }
 
@@ -319,6 +336,8 @@ fn parse_server_sources<P: Process>(mut sources: Sources<P>) -> ParsedServerSour
     let icon_url = errors.collect(sources.parse_if_set("MINT_ICON_URL"));
     let urls = errors.collect(sources.parse_if_set("MINT_URLS"));
     let tos_url = errors.collect(sources.parse_if_set("MINT_TOS_URL"));
+    let mint_limits = sources.mint_limits(&mut errors);
+    let melt_limits = sources.melt_limits(&mut errors);
     let service_version =
         errors.collect(sources.take("SERVICE_VERSION")).map(|value| value.as_str().to_owned());
     let commit = errors.collect(sources.commit(service_version.as_deref())).flatten();
@@ -427,6 +446,8 @@ fn parse_server_sources<P: Process>(mut sources: Sources<P>) -> ParsedServerSour
         drain_window,
         migrate_wait,
         operator_info,
+        mint_limits,
+        melt_limits,
         telemetry,
     }
 }
@@ -552,6 +573,8 @@ const _: fn(&Settings, &AdminCreateSettings, &AdminSettings, &DoctorSettings, &E
             drain_window: _,
             migrate_wait: _,
             operator_info: _,
+            mint_limits: _,
+            melt_limits: _,
             telemetry:
                 telemetry::Settings {
                     service_name: _,
@@ -729,6 +752,75 @@ impl<P: Process> Sources<P> {
     fn optional_endpoint(&mut self, key: &str) -> Result<Option<telemetry::Endpoint>, String> {
         let endpoint = self.optional_secret::<telemetry::Endpoint>(key)?;
         Ok(endpoint.map(Secret::into_exposed))
+    }
+
+    fn mint_limits(&mut self, errors: &mut Errors) -> Option<features::mint::MintLimits> {
+        let min_amount = errors.collect(self.parse_if_set::<u64>("MINT_MIN_AMOUNT"));
+        let max_amount = errors.collect(self.parse_if_set::<u64>("MINT_MAX_AMOUNT"));
+        let quote_life_seconds =
+            errors.collect(self.parse_if_set::<u64>("MINT_QUOTE_LIFE_SECONDS"));
+        let (Some(min_amount), Some(max_amount), Some(quote_life_seconds)) =
+            (min_amount, max_amount, quote_life_seconds)
+        else {
+            return None;
+        };
+        let min_amount = min_amount.unwrap_or(features::mint::AMOUNT_MIN);
+        let max_amount = max_amount.unwrap_or(features::mint::AMOUNT_MAX);
+        let quote_life = std::time::Duration::from_secs(
+            quote_life_seconds.unwrap_or_else(|| features::mint::QUOTE_LIFE.as_secs()),
+        );
+        errors.collect(features::mint::MintLimits::new(min_amount, max_amount, quote_life).map_err(
+            |error| format!("MINT_MIN_AMOUNT, MINT_MAX_AMOUNT, MINT_QUOTE_LIFE_SECONDS: {error}"),
+        ))
+    }
+
+    fn melt_limits(&mut self, errors: &mut Errors) -> Option<features::melt::MeltLimits> {
+        let min_amount = errors.collect(self.parse_if_set::<u64>("MELT_MIN_AMOUNT"));
+        let max_amount = errors.collect(self.parse_if_set::<u64>("MELT_MAX_AMOUNT"));
+        let quote_life_seconds =
+            errors.collect(self.parse_if_set::<u64>("MELT_QUOTE_LIFE_SECONDS"));
+        let fee_reserve_min = errors.collect(self.parse_if_set::<u64>("MELT_FEE_RESERVE_MIN"));
+        let fee_reserve_percent_divisor =
+            errors.collect(self.parse_if_set::<u64>("MELT_FEE_RESERVE_PERCENT_DIVISOR"));
+        let (
+            Some(min_amount),
+            Some(max_amount),
+            Some(quote_life_seconds),
+            Some(fee_reserve_min),
+            Some(fee_reserve_percent_divisor),
+        ) = (
+            min_amount,
+            max_amount,
+            quote_life_seconds,
+            fee_reserve_min,
+            fee_reserve_percent_divisor,
+        )
+        else {
+            return None;
+        };
+        let min_amount = min_amount.unwrap_or(features::melt::AMOUNT_MIN);
+        let max_amount = max_amount.unwrap_or(features::melt::AMOUNT_MAX);
+        let quote_life = std::time::Duration::from_secs(
+            quote_life_seconds.unwrap_or_else(|| features::melt::QUOTE_LIFE.as_secs()),
+        );
+        let fee_reserve_min = fee_reserve_min.unwrap_or(features::melt::FEE_RESERVE_MIN);
+        let fee_reserve_percent_divisor =
+            fee_reserve_percent_divisor.unwrap_or(features::melt::FEE_RESERVE_PERCENT_DIVISOR);
+        errors.collect(
+            features::melt::MeltLimits::new(
+                min_amount,
+                max_amount,
+                quote_life,
+                fee_reserve_min,
+                fee_reserve_percent_divisor,
+            )
+            .map_err(|error| {
+                format!(
+                    "MELT_MIN_AMOUNT, MELT_MAX_AMOUNT, MELT_QUOTE_LIFE_SECONDS, \
+                     MELT_FEE_RESERVE_MIN, MELT_FEE_RESERVE_PERCENT_DIVISOR: {error}"
+                )
+            }),
+        )
     }
 
     fn logs(&mut self, errors: &mut Errors) -> Option<telemetry::Logs> {
@@ -2019,6 +2111,73 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
             doctor.database_tls_certificate,
             crate::environment::OptionalTlsCertificate::Invalid
         ));
+    }
+
+    #[test]
+    fn mint_and_melt_limits_default_and_validate_from_env() {
+        let base = [
+            ("DATABASE_URL", "postgres://localhost/serialmint?sslmode=require"),
+            ("ALLOW_TRACKED_DEV_KEYS", "true"),
+        ];
+        let defaults = crate::environment::Settings::from_sources(
+            crate::environment::Sources::new(files(include_str!("../.env")), process(&base)),
+        )
+        .unwrap();
+        assert_eq!(defaults.mint_limits, features::mint::MintLimits::DEFAULT);
+        assert_eq!(defaults.melt_limits, features::melt::MeltLimits::DEFAULT);
+
+        let custom = [
+            ("DATABASE_URL", "postgres://localhost/serialmint?sslmode=require"),
+            ("ALLOW_TRACKED_DEV_KEYS", "true"),
+            ("MINT_MIN_AMOUNT", "5"),
+            ("MINT_MAX_AMOUNT", "50000"),
+            ("MINT_QUOTE_LIFE_SECONDS", "120"),
+            ("MELT_MIN_AMOUNT", "10"),
+            ("MELT_MAX_AMOUNT", "25000"),
+            ("MELT_QUOTE_LIFE_SECONDS", "240"),
+            ("MELT_FEE_RESERVE_MIN", "7"),
+            ("MELT_FEE_RESERVE_PERCENT_DIVISOR", "50"),
+        ];
+        let settings = crate::environment::Settings::from_sources(
+            crate::environment::Sources::new(files(include_str!("../.env")), process(&custom)),
+        )
+        .unwrap();
+        assert_eq!(settings.mint_limits.min_amount(), 5);
+        assert_eq!(settings.mint_limits.max_amount(), 50_000);
+        assert_eq!(settings.mint_limits.quote_life(), std::time::Duration::from_secs(120));
+        assert_eq!(settings.melt_limits.min_amount(), 10);
+        assert_eq!(settings.melt_limits.max_amount(), 25_000);
+        assert_eq!(settings.melt_limits.quote_life(), std::time::Duration::from_secs(240));
+        assert_eq!(settings.melt_limits.fee_reserve(100), 7);
+        assert_eq!(settings.melt_limits.fee_reserve(1_000), 20);
+
+        for (key, value) in [
+            ("MINT_MIN_AMOUNT", "0"),
+            ("MINT_MIN_AMOUNT", "2000000"),
+            ("MINT_MAX_AMOUNT", "214748364801"),
+            ("MINT_QUOTE_LIFE_SECONDS", "0"),
+            ("MINT_QUOTE_LIFE_SECONDS", "9"),
+            ("MINT_QUOTE_LIFE_SECONDS", "18446744073709551615"),
+            ("MELT_MIN_AMOUNT", "0"),
+            ("MELT_MAX_AMOUNT", "214748364801"),
+            ("MELT_QUOTE_LIFE_SECONDS", "0"),
+            ("MELT_QUOTE_LIFE_SECONDS", "18446744073709551615"),
+            ("MELT_FEE_RESERVE_MIN", "214748364800"),
+            ("MELT_FEE_RESERVE_PERCENT_DIVISOR", "0"),
+        ] {
+            let invalid = [
+                ("DATABASE_URL", "postgres://localhost/serialmint?sslmode=require"),
+                ("ALLOW_TRACKED_DEV_KEYS", "true"),
+                (key, value),
+            ];
+            let err = crate::environment::Settings::from_sources(crate::environment::Sources::new(
+                files(include_str!("../.env")),
+                process(&invalid),
+            ))
+            .err()
+            .unwrap();
+            assert!(!err.contains("DATABASE_URL"), "{key}={value}: {err}");
+        }
     }
 
     #[test]
