@@ -1,3 +1,5 @@
+use axum::handler::Handler as _;
+
 const INVOICE_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(9);
 
 const _: () = assert!(
@@ -8,14 +10,22 @@ const WATCH_UPDATES_MAX: usize = 8;
 
 const PAYMENT_METHOD_BOLT11: &str = "bolt11";
 
-pub(crate) fn routes() -> crate::rest::budgeted::BudgetedRouter<crate::state::AppState> {
+pub(crate) fn routes(
+    quote_limiter: crate::rest::quote_limit::QuoteLimiter,
+) -> crate::rest::budgeted::BudgetedRouter<crate::state::AppState> {
     let mint_route = crate::rest::budgeted::BudgetedRouter::new(
         database::Budget::of(3),
         axum::Router::new().route("/v1/mint/bolt11", axum::routing::post(post_mint)),
     );
     let quote_creation = crate::rest::budgeted::BudgetedRouter::new(
         database::Budget::of(2),
-        axum::Router::new().route("/v1/mint/quote/bolt11", axum::routing::post(post_mint_quote)),
+        axum::Router::new().route(
+            "/v1/mint/quote/bolt11",
+            axum::routing::post(post_mint_quote.layer(axum::middleware::from_fn_with_state(
+                quote_limiter,
+                crate::rest::quote_limit::enforce,
+            ))),
+        ),
     );
     let quote_lookup = crate::rest::budgeted::BudgetedRouter::new(
         database::Budget::of(1),

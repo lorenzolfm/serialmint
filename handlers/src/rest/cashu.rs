@@ -129,6 +129,7 @@ pub(crate) struct OperationalRefusal(OperationalKind);
 enum OperationalKind {
     Failed { status: axum::http::StatusCode, detail: &'static str },
     ServiceUnavailable { detail: &'static str },
+    TooManyRequests { detail: &'static str, retry_after: std::num::NonZeroU64 },
 }
 
 impl CashuRefusal {
@@ -139,6 +140,7 @@ impl CashuRefusal {
     fn operational(status: axum::http::StatusCode, detail: &'static str) -> Self {
         assert!(status.is_client_error() || status.is_server_error());
         assert_ne!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_ne!(status, axum::http::StatusCode::TOO_MANY_REQUESTS);
         assert_ne!(detail, "");
         Self::Operational(OperationalRefusal(OperationalKind::Failed { status, detail }))
     }
@@ -170,7 +172,18 @@ impl CashuRefusal {
     }
 
     pub(crate) fn too_many_requests(detail: &'static str) -> Self {
-        Self::operational(axum::http::StatusCode::TOO_MANY_REQUESTS, detail)
+        Self::too_many_requests_after(detail, RETRY_AFTER_SECONDS)
+    }
+
+    pub(crate) fn too_many_requests_after(
+        detail: &'static str,
+        retry_after: std::num::NonZeroU64,
+    ) -> Self {
+        assert_ne!(detail, "");
+        Self::Operational(OperationalRefusal(OperationalKind::TooManyRequests {
+            detail,
+            retry_after,
+        }))
     }
 
     pub(crate) fn unprocessable(detail: &'static str) -> Self {
@@ -265,6 +278,7 @@ impl axum::response::IntoResponse for CashuRefusal {
             Self::Operational(OperationalRefusal(OperationalKind::Failed { status, detail })) => {
                 assert!(status.is_client_error() || status.is_server_error());
                 assert_ne!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+                assert_ne!(status, axum::http::StatusCode::TOO_MANY_REQUESTS);
                 assert_ne!(detail, "");
                 (status, axum::Json(CashuErrorBody { detail, code: GENERIC_ERROR_CODE }))
                     .into_response()
@@ -279,6 +293,22 @@ impl axum::response::IntoResponse for CashuRefusal {
                 )
                     .into_response();
                 let value = axum::http::HeaderValue::from(RETRY_AFTER_SECONDS.get());
+                assert!(
+                    response.headers_mut().insert(axum::http::header::RETRY_AFTER, value).is_none()
+                );
+                response
+            },
+            Self::Operational(OperationalRefusal(OperationalKind::TooManyRequests {
+                detail,
+                retry_after,
+            })) => {
+                assert_ne!(detail, "");
+                let mut response = (
+                    axum::http::StatusCode::TOO_MANY_REQUESTS,
+                    axum::Json(CashuErrorBody { detail, code: GENERIC_ERROR_CODE }),
+                )
+                    .into_response();
+                let value = axum::http::HeaderValue::from(retry_after.get());
                 assert!(
                     response.headers_mut().insert(axum::http::header::RETRY_AFTER, value).is_none()
                 );
@@ -402,13 +432,19 @@ pub(crate) fn swap_batch<T>(
     })
 }
 
+pub(crate) fn query_batch<T>(
+    items: Vec<T>,
+    too_large: CashuProtocolError,
+) -> Result<features::swap::QueryBatch<T>, CashuRefusal> {
+    features::swap::QueryBatch::try_from_vec(items).map_err(|_| CashuRefusal::protocol(too_large))
+}
+
 pub(crate) async fn parse_point_query_batch<T: Send + 'static>(
     items: Vec<T>,
     too_large: CashuProtocolError,
     hex: impl Fn(&T) -> &str + Send + 'static,
 ) -> Result<features::swap::QueryBatch<cashu::Point>, CashuRefusal> {
-    let batch = features::swap::QueryBatch::try_from_vec(items)
-        .map_err(|_| CashuRefusal::protocol(too_large))?;
+    let batch = query_batch(items, too_large)?;
     if batch.is_empty() {
         return Ok(features::swap::QueryBatch::try_from_vec(Vec::new())
             .unwrap_or_else(|_| unreachable!("empty batch stays within ARRAY_LENGTH_MAX")));
@@ -854,6 +890,49 @@ mod tests {
             super::CashuProtocolError::MaxOutputsExceeded,
         ) else {
             panic!("expected oversized output batch to fail with protocol error");
+        };
+        assert_eq!(error, super::CashuProtocolError::MaxOutputsExceeded);
+    }
+
+    #[test]
+    fn query_batch_validates_bounds_and_maps_protocol_errors() {
+        let max_items = features::keysets::ARRAY_LENGTH_MAX_USIZE;
+
+        let Ok(empty) =
+            super::query_batch(Vec::<u8>::new(), super::CashuProtocolError::MaxOutputsExceeded)
+        else {
+            panic!("expected empty query batch to succeed");
+        };
+        assert!(empty.is_empty());
+
+        let Ok(single) =
+            super::query_batch(vec![1_u8], super::CashuProtocolError::MaxOutputsExceeded)
+        else {
+            panic!("expected single-item query batch to succeed");
+        };
+        assert_eq!(single.len(), 1);
+
+        let Ok(at_limit) = super::query_batch(
+            vec![0_u8; max_items],
+            super::CashuProtocolError::MaxOutputsExceeded,
+        ) else {
+            panic!("expected query batch at max limit to succeed");
+        };
+        assert_eq!(at_limit.len(), max_items);
+
+        let Err(super::CashuRefusal::Protocol(error)) = super::query_batch(
+            vec![0_u8; max_items + 1],
+            super::CashuProtocolError::MaxInputsExceeded,
+        ) else {
+            panic!("expected oversized input query batch to fail with protocol error");
+        };
+        assert_eq!(error, super::CashuProtocolError::MaxInputsExceeded);
+
+        let Err(super::CashuRefusal::Protocol(error)) = super::query_batch(
+            vec![0_u8; max_items + 1],
+            super::CashuProtocolError::MaxOutputsExceeded,
+        ) else {
+            panic!("expected oversized output query batch to fail with protocol error");
         };
         assert_eq!(error, super::CashuProtocolError::MaxOutputsExceeded);
     }

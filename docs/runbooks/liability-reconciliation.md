@@ -123,6 +123,30 @@ Diagnose the LND failure without modifying ledger state:
 4. Once `serialmint doctor` passes, rerun `serialmint admin solvency` and confirm `status` is no
    longer `unknown` and `check-solvency` returns `last_run=success` on its next run.
 
+### Proactive LND TLS certificate monitoring and zero-downtime rotation
+
+Every running `serialmint serve` process exports the OpenTelemetry gauge
+`serialmint.lnd.tls_certificate_remaining_seconds` (unit `s`), reporting remaining validity until
+`not_after` for the soonest-expiring valid pinned certificate in `LND_TLS_CERT` (or `0` when no
+pinned certificate is currently valid). The server also runs a periodic expiry check that logs a
+`WARN` within 30 days of expiration and an `ERROR` once expired. Alert when
+`serialmint.lnd.tls_certificate_remaining_seconds` drops below 30 days (`2592000` seconds) so
+rotation happens well before an outage.
+
+`LND_TLS_CERT` accepts one or two distinct base64-encoded PEM `CERTIFICATE` blocks. To rotate the
+LND TLS certificate without downtime:
+
+1. **Pin both certificates and roll `serialmint`**: Concatenate the current and next LND PEM
+   certificates, base64-encode the two-cert bundle into `LND_TLS_CERT`, validate the configuration
+   with `serialmint doctor`, and roll `serialmint` pods. New pods pass `lnd.probe()` against the
+   current LND certificate.
+2. **Rotate LND to the next certificate**: Replace the TLS certificate and key on LND and restart
+   or reload LND. Live `serialmint` pods authenticate the next certificate seamlessly because it is
+   already pinned in the bundle.
+3. **Remove the old certificate and roll `serialmint`**: Replace `LND_TLS_CERT` with only the new
+   base64-encoded PEM certificate, confirm `serialmint doctor` passes without stale-pin warnings,
+   and roll `serialmint` pods again.
+
 ## 4. Investigate spent-exceeds-issued ledger anomalies
 
 `features::solvency` marks the mint `insolvent` whenever `ledger_anomalies > 0`, even if

@@ -8,7 +8,7 @@ const AMOUNT_MILLI_SATOSHIS_MIN: u64 = AMOUNT_MIN * MILLISATOSHIS_PER_SATOSHI;
 
 const AMOUNT_MILLI_SATOSHIS_MAX: u64 = AMOUNT_MAX * MILLISATOSHIS_PER_SATOSHI;
 
-pub const QUOTE_LIFE: std::time::Duration = std::time::Duration::from_secs(600);
+pub const QUOTE_LIFE: std::time::Duration = std::time::Duration::from_mins(10);
 
 pub const PENDING_SETTLE_AGE: std::time::Duration = std::time::Duration::from_secs(15);
 
@@ -1128,6 +1128,16 @@ pub async fn melt(
         return Ok(MeltOutcome::MaxOutputsExceeded);
     };
 
+    melt_batched(database, mint_keys, quote_id, inputs, outputs).await
+}
+
+pub async fn melt_batched(
+    database: &database::Pool,
+    mint_keys: &std::sync::Arc<crate::keysets::MintKeys>,
+    quote_id: MeltQuoteId,
+    inputs: crate::swap::SwapBatch<crate::swap::ProofInput>,
+    outputs: crate::swap::QueryBatch<BlankOutputInput>,
+) -> Result<MeltOutcome, MeltError> {
     let staged = crate::admins::off_the_workers(move || stage_melt(quote_id, inputs, outputs))
         .await
         .map_err(|cancelled| MeltError::CryptoCancelled(cancelled.0))?
@@ -2190,21 +2200,7 @@ pub struct PendingMeltsPage {
 #[must_use]
 pub enum ListPendingMeltsOutcome {
     Listed(PendingMeltsPage),
-    NoSession,
-    MustChangePassword,
-    Forbidden,
-}
-
-impl From<crate::admin_permissions::PermissionRefused> for ListPendingMeltsOutcome {
-    fn from(refused: crate::admin_permissions::PermissionRefused) -> Self {
-        match refused {
-            crate::admin_permissions::PermissionRefused::NoSession => Self::NoSession,
-            crate::admin_permissions::PermissionRefused::MustChangePassword => {
-                Self::MustChangePassword
-            },
-            crate::admin_permissions::PermissionRefused::Forbidden => Self::Forbidden,
-        }
-    }
+    Refused(crate::admin_permissions::PermissionRefused),
 }
 
 pub async fn list_pending_melts(
@@ -2219,7 +2215,7 @@ pub async fn list_pending_melts(
             if let std::ops::ControlFlow::Break(refused) =
                 crate::admin_permissions::permitted(connection, &digest, permission).await?
             {
-                return Ok(refused.into());
+                return Ok(ListPendingMeltsOutcome::Refused(refused));
             }
             let page = database::queries::melt_quotes::list_pending_page(connection, after).await?;
             Ok(ListPendingMeltsOutcome::Listed(pending_melts_page(connection, page).await?))

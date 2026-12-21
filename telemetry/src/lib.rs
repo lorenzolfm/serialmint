@@ -147,6 +147,67 @@ pub fn init(settings: Settings) -> Result<Telemetry, InitError> {
     Ok(Telemetry { traces, logs, metrics })
 }
 
+pub const QUOTE_RATE_LIMITED_METRIC: &str = "serialmint.quote.rate_limited";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuoteEndpoint {
+    MintQuote,
+    MeltQuote,
+}
+
+impl QuoteEndpoint {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MintQuote => "mint_quote",
+            Self::MeltQuote => "melt_quote",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuoteRateLimitScope {
+    PerIp,
+    Global,
+}
+
+impl QuoteRateLimitScope {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PerIp => "per_ip",
+            Self::Global => "global",
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct QuoteRateLimitMetrics {
+    rejected: opentelemetry::metrics::Counter<u64>,
+}
+
+impl QuoteRateLimitMetrics {
+    #[must_use]
+    pub fn new(meter: &opentelemetry::metrics::Meter) -> Self {
+        let rejected = meter
+            .u64_counter(QUOTE_RATE_LIMITED_METRIC)
+            .with_description("Quote creation requests rejected by rate limiting")
+            .with_unit("{request}")
+            .build();
+        Self { rejected }
+    }
+
+    pub fn record_rejection(&self, endpoint: QuoteEndpoint, scope: QuoteRateLimitScope) {
+        self.rejected.add(
+            1,
+            &[
+                opentelemetry::KeyValue::new("endpoint", endpoint.as_str()),
+                opentelemetry::KeyValue::new("scope", scope.as_str()),
+            ],
+        );
+    }
+}
+
 #[must_use]
 pub fn meter() -> opentelemetry::metrics::Meter {
     opentelemetry::global::meter("telemetry")
@@ -649,5 +710,59 @@ mod tests {
         let error = telemetry.shutdown(std::time::Duration::from_secs(10)).unwrap_err();
         assert!(error.to_string().starts_with("logs: "), "{error}");
         assert!(!error.to_string().contains("traces"), "{error}");
+    }
+
+    #[test]
+    fn quote_rate_limit_metrics_records_endpoint_and_scope() {
+        use opentelemetry::metrics::MeterProvider as _;
+
+        let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+        let reader = opentelemetry_sdk::metrics::PeriodicReader::builder(exporter.clone()).build();
+        let provider =
+            opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader).build();
+        let meter = provider.meter("test");
+        let metrics = crate::QuoteRateLimitMetrics::new(&meter);
+        metrics
+            .record_rejection(crate::QuoteEndpoint::MintQuote, crate::QuoteRateLimitScope::PerIp);
+        metrics
+            .record_rejection(crate::QuoteEndpoint::MeltQuote, crate::QuoteRateLimitScope::Global);
+        provider.force_flush().unwrap();
+
+        let finished = exporter.get_finished_metrics().unwrap();
+        let mut recorded = std::collections::BTreeMap::new();
+        for resource in &finished {
+            for scope in resource.scope_metrics() {
+                for metric in scope.metrics() {
+                    if metric.name() != crate::QUOTE_RATE_LIMITED_METRIC {
+                        continue;
+                    }
+                    let opentelemetry_sdk::metrics::data::AggregatedMetrics::U64(
+                        opentelemetry_sdk::metrics::data::MetricData::Sum(sum),
+                    ) = metric.data()
+                    else {
+                        panic!("quote rate-limit metric must be a u64 counter sum");
+                    };
+                    for point in sum.data_points() {
+                        let mut endpoint = String::new();
+                        let mut scope_label = String::new();
+                        for kv in point.attributes() {
+                            if kv.key.as_str() == "endpoint" {
+                                endpoint = kv.value.as_str().into_owned();
+                            } else if kv.key.as_str() == "scope" {
+                                scope_label = kv.value.as_str().into_owned();
+                            }
+                        }
+                        recorded.insert((endpoint, scope_label), point.value());
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            recorded,
+            std::collections::BTreeMap::from([
+                (("mint_quote".to_owned(), "per_ip".to_owned()), 1),
+                (("melt_quote".to_owned(), "global".to_owned()), 1),
+            ])
+        );
     }
 }

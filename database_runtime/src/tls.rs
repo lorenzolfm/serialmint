@@ -92,6 +92,27 @@ pub struct CertificateValidity {
     pub not_after: time::OffsetDateTime,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CertificateValidityError {
+    InvalidDer,
+    InvalidTime,
+}
+
+impl std::fmt::Display for CertificateValidityError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidDer => {
+                formatter.write_str("certificate DER does not contain a valid X.509 Validity")
+            },
+            Self::InvalidTime => {
+                formatter.write_str("certificate X.509 Validity contains an invalid timestamp")
+            },
+        }
+    }
+}
+
+impl std::error::Error for CertificateValidityError {}
+
 impl CertificateValidity {
     fn intersection(self, other: Self) -> Self {
         Self {
@@ -159,7 +180,7 @@ impl TlsCertificate {
                 return Err(TlsCertificateError::NotPemCertificate);
             }
             let validity = parse_certificate_validity(&der_bytes)
-                .ok_or(TlsCertificateError::InvalidCertificate)?;
+                .map_err(|_| TlsCertificateError::InvalidCertificate)?;
             let der = rustls::pki_types::CertificateDer::from(der_bytes);
             roots.add(der.clone()).map_err(|_| TlsCertificateError::InvalidCertificate)?;
             certificates.push(der);
@@ -439,64 +460,72 @@ fn tls_server_end_point_hash(der: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn parse_signature_algorithm_oid(der: &[u8]) -> Option<&[u8]> {
-    let (cert_tag, cert_seq, cert_trailing) = read_der_tlv(der)?;
+    let (cert_tag, cert_seq, cert_trailing) = read_der_tlv(der).ok()?;
     if cert_tag != 0x30 || !cert_trailing.is_empty() {
         return None;
     }
-    let (tbs_tag, _, after_tbs) = read_der_tlv(cert_seq)?;
+    let (tbs_tag, _, after_tbs) = read_der_tlv(cert_seq).ok()?;
     if tbs_tag != 0x30 {
         return None;
     }
-    let (sig_alg_tag, sig_alg_seq, _) = read_der_tlv(after_tbs)?;
+    let (sig_alg_tag, sig_alg_seq, _) = read_der_tlv(after_tbs).ok()?;
     if sig_alg_tag != 0x30 {
         return None;
     }
-    let (oid_tag, oid_bytes, _) = read_der_tlv(sig_alg_seq)?;
+    let (oid_tag, oid_bytes, _) = read_der_tlv(sig_alg_seq).ok()?;
     if oid_tag != 0x06 {
         return None;
     }
     Some(oid_bytes)
 }
 
-fn read_der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
-    let (&tag, rest) = input.split_first()?;
-    let (&first_len, rest) = rest.split_first()?;
+fn read_der_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8]), CertificateValidityError> {
+    let (&tag, rest) = input.split_first().ok_or(CertificateValidityError::InvalidDer)?;
+    let (&first_len, rest) = rest.split_first().ok_or(CertificateValidityError::InvalidDer)?;
     let (len, rest) = if first_len & 0x80 == 0 {
         (usize::from(first_len), rest)
     } else {
         let count = usize::from(first_len & 0x7f);
         if count == 0 {
-            return None;
+            return Err(CertificateValidityError::InvalidDer);
         }
-        let (len_bytes, rest) = rest.split_at_checked(count)?;
+        let (len_bytes, rest) =
+            rest.split_at_checked(count).ok_or(CertificateValidityError::InvalidDer)?;
         if len_bytes[0] == 0 {
-            return None;
+            return Err(CertificateValidityError::InvalidDer);
         }
         let mut len: usize = 0;
         for &byte in len_bytes {
-            len = len.checked_mul(256)?.checked_add(usize::from(byte))?;
+            len = len
+                .checked_mul(256)
+                .and_then(|shifted| shifted.checked_add(usize::from(byte)))
+                .ok_or(CertificateValidityError::InvalidDer)?;
         }
         if len < 0x80 {
-            return None;
+            return Err(CertificateValidityError::InvalidDer);
         }
         (len, rest)
     };
-    let (value, remaining) = rest.split_at_checked(len)?;
-    Some((tag, value, remaining))
+    let (value, remaining) =
+        rest.split_at_checked(len).ok_or(CertificateValidityError::InvalidDer)?;
+    Ok((tag, value, remaining))
 }
 
-fn parse_two_digits(tens: u8, ones: u8) -> Option<u8> {
+fn parse_two_digits(tens: u8, ones: u8) -> Result<u8, CertificateValidityError> {
     if !tens.is_ascii_digit() || !ones.is_ascii_digit() {
-        return None;
+        return Err(CertificateValidityError::InvalidTime);
     }
-    Some((tens - b'0') * 10 + (ones - b'0'))
+    Ok((tens - b'0') * 10 + (ones - b'0'))
 }
 
-fn parse_x509_time(tag: u8, bytes: &[u8]) -> Option<time::OffsetDateTime> {
+fn parse_x509_time(
+    tag: u8,
+    bytes: &[u8],
+) -> Result<time::OffsetDateTime, CertificateValidityError> {
     let (year, rest) = match tag {
         0x17 => {
             if bytes.len() != 13 || bytes[12] != b'Z' {
-                return None;
+                return Err(CertificateValidityError::InvalidTime);
             }
             let yy = i32::from(parse_two_digits(bytes[0], bytes[1])?);
             let year = if yy >= 50 { 1900 + yy } else { 2000 + yy };
@@ -504,67 +533,71 @@ fn parse_x509_time(tag: u8, bytes: &[u8]) -> Option<time::OffsetDateTime> {
         },
         0x18 => {
             if bytes.len() != 15 || bytes[14] != b'Z' {
-                return None;
+                return Err(CertificateValidityError::InvalidTime);
             }
             let century = i32::from(parse_two_digits(bytes[0], bytes[1])?);
             let yy = i32::from(parse_two_digits(bytes[2], bytes[3])?);
             (century * 100 + yy, &bytes[4..14])
         },
-        _ => return None,
+        _ => return Err(CertificateValidityError::InvalidDer),
     };
     let month = parse_two_digits(rest[0], rest[1])?;
     let day = parse_two_digits(rest[2], rest[3])?;
     let hour = parse_two_digits(rest[4], rest[5])?;
     let minute = parse_two_digits(rest[6], rest[7])?;
     let second = parse_two_digits(rest[8], rest[9])?;
-    let month = time::Month::try_from(month).ok()?;
-    let date = time::Date::from_calendar_date(year, month, day).ok()?;
-    let clock = time::Time::from_hms(hour, minute, second).ok()?;
-    Some(time::PrimitiveDateTime::new(date, clock).assume_utc())
+    let month = time::Month::try_from(month).map_err(|_| CertificateValidityError::InvalidTime)?;
+    let date = time::Date::from_calendar_date(year, month, day)
+        .map_err(|_| CertificateValidityError::InvalidTime)?;
+    let clock = time::Time::from_hms(hour, minute, second)
+        .map_err(|_| CertificateValidityError::InvalidTime)?;
+    Ok(time::PrimitiveDateTime::new(date, clock).assume_utc())
 }
 
-fn parse_certificate_validity(der: &[u8]) -> Option<CertificateValidity> {
+pub fn parse_certificate_validity(
+    der: &[u8],
+) -> Result<CertificateValidity, CertificateValidityError> {
     let (cert_tag, cert_seq, cert_trailing) = read_der_tlv(der)?;
     if cert_tag != 0x30 || !cert_trailing.is_empty() {
-        return None;
+        return Err(CertificateValidityError::InvalidDer);
     }
     let (tbs_tag, tbs_seq, _) = read_der_tlv(cert_seq)?;
     if tbs_tag != 0x30 {
-        return None;
+        return Err(CertificateValidityError::InvalidDer);
     }
     let (first_tag, _, mut cursor) = read_der_tlv(tbs_seq)?;
     if first_tag == 0xa0 {
         let (serial_tag, _, after_serial) = read_der_tlv(cursor)?;
         if serial_tag != 0x02 {
-            return None;
+            return Err(CertificateValidityError::InvalidDer);
         }
         cursor = after_serial;
     } else if first_tag != 0x02 {
-        return None;
+        return Err(CertificateValidityError::InvalidDer);
     }
     let (sig_tag, _, after_sig) = read_der_tlv(cursor)?;
     if sig_tag != 0x30 {
-        return None;
+        return Err(CertificateValidityError::InvalidDer);
     }
     let (issuer_tag, _, after_issuer) = read_der_tlv(after_sig)?;
     if issuer_tag != 0x30 {
-        return None;
+        return Err(CertificateValidityError::InvalidDer);
     }
     let (validity_tag, validity_seq, _) = read_der_tlv(after_issuer)?;
     if validity_tag != 0x30 {
-        return None;
+        return Err(CertificateValidityError::InvalidDer);
     }
     let (start_tag, start_bytes, after_start) = read_der_tlv(validity_seq)?;
     let (end_tag, end_bytes, validity_trailing) = read_der_tlv(after_start)?;
     if !validity_trailing.is_empty() {
-        return None;
+        return Err(CertificateValidityError::InvalidDer);
     }
     let not_before = parse_x509_time(start_tag, start_bytes)?;
     let not_after = parse_x509_time(end_tag, end_bytes)?;
     if not_before > not_after {
-        return None;
+        return Err(CertificateValidityError::InvalidTime);
     }
-    Some(CertificateValidity { not_before, not_after })
+    Ok(CertificateValidity { not_before, not_after })
 }
 
 #[cfg(test)]
@@ -1054,63 +1087,154 @@ mx1J1A==
     }
 
     #[test]
-    fn der_and_x509_time_and_tls_helpers_enforce_boundaries() {
+    fn tcp_target_accounts_for_configured_host_address() {
         let unix_cfg = crate::Url::parse("postgres://u@%2Ftmp/db").unwrap().config();
         assert!(!crate::tls::is_tcp_target("", &unix_cfg));
         assert!(crate::tls::is_tcp_target("localhost", &unix_cfg));
         let hostaddr_cfg =
             crate::Url::parse("postgres://u@%2Ftmp/db?hostaddr=127.0.0.1").unwrap().config();
         assert!(crate::tls::is_tcp_target("", &hostaddr_cfg));
+    }
 
+    #[test]
+    fn der_lengths_must_be_canonical_and_fit_in_memory() {
         let exact_128 = der_tlv(0x04, &[0xaa; 128]);
         assert_eq!(
             crate::tls::read_der_tlv(&exact_128),
-            Some((0x04, [0xaa; 128].as_slice(), [].as_slice())),
+            Ok((0x04, [0xaa; 128].as_slice(), [].as_slice())),
         );
         let mut non_canonical_127 = vec![0x04, 0x81, 0x7f];
         non_canonical_127.extend_from_slice(&[0xaa; 127]);
-        assert_eq!(crate::tls::read_der_tlv(&non_canonical_127), None);
-        assert_eq!(crate::tls::read_der_tlv(&[0x04, 0x80]), None);
+        assert_eq!(
+            crate::tls::read_der_tlv(&non_canonical_127),
+            Err(crate::tls::CertificateValidityError::InvalidDer),
+        );
+        assert_eq!(
+            crate::tls::read_der_tlv(&[0x04, 0x80]),
+            Err(crate::tls::CertificateValidityError::InvalidDer),
+        );
         let mut leading_zero = vec![0x04, 0x82, 0x00, 0x80];
         leading_zero.extend_from_slice(&[0xaa; 128]);
-        assert_eq!(crate::tls::read_der_tlv(&leading_zero), None);
+        assert_eq!(
+            crate::tls::read_der_tlv(&leading_zero),
+            Err(crate::tls::CertificateValidityError::InvalidDer),
+        );
+        let mut overflow = vec![0x04, 0x89, 1];
+        overflow.extend([0; 7]);
+        overflow.push(128);
+        overflow.extend([0; 128]);
+        assert_eq!(
+            crate::tls::read_der_tlv(&overflow),
+            Err(crate::tls::CertificateValidityError::InvalidDer),
+        );
+    }
 
-        assert_eq!(crate::tls::parse_two_digits(b'1', b'a'), None);
-        assert_eq!(crate::tls::parse_two_digits(b'a', b'1'), None);
-        assert_eq!(crate::tls::parse_two_digits(b'4', b'2'), Some(42));
+    #[test]
+    fn x509_time_checks_digits_year_cutoff_and_encoding() {
+        assert_eq!(
+            crate::tls::parse_two_digits(b'1', b'a'),
+            Err(crate::tls::CertificateValidityError::InvalidTime),
+        );
+        assert_eq!(
+            crate::tls::parse_two_digits(b'a', b'1'),
+            Err(crate::tls::CertificateValidityError::InvalidTime),
+        );
+        assert_eq!(crate::tls::parse_two_digits(b'4', b'2'), Ok(42));
 
+        let utc_1950 = crate::tls::parse_x509_time(0x17, b"500101000000Z").unwrap();
+        assert_eq!(utc_1950.year(), 1950);
         let utc_1999 = crate::tls::parse_x509_time(0x17, b"991231235959Z").unwrap();
         assert_eq!(utc_1999.year(), 1999);
         let utc_2049 = crate::tls::parse_x509_time(0x17, b"491231235959Z").unwrap();
         assert_eq!(utc_2049.year(), 2049);
-        assert_eq!(crate::tls::parse_x509_time(0x17, b"2001010000000Z"), None);
-        assert_eq!(crate::tls::parse_x509_time(0x17, b"200101000000X"), None);
+        assert_eq!(
+            crate::tls::parse_x509_time(0x17, b"20010100000Z"),
+            Err(crate::tls::CertificateValidityError::InvalidTime),
+        );
+        assert_eq!(
+            crate::tls::parse_x509_time(0x17, b"2001010000000Z"),
+            Err(crate::tls::CertificateValidityError::InvalidTime),
+        );
+        assert_eq!(
+            crate::tls::parse_x509_time(0x17, b"200101000000X"),
+            Err(crate::tls::CertificateValidityError::InvalidTime),
+        );
 
-        let gen_2050 = crate::tls::parse_x509_time(0x18, b"20500615123456Z").unwrap();
+        let gen_2050 = crate::tls::parse_x509_time(0x18, b"20500102030405Z").unwrap();
         assert_eq!(gen_2050.year(), 2050);
-        assert_eq!(crate::tls::parse_x509_time(0x18, b"205006151234560Z"), None);
-        assert_eq!(crate::tls::parse_x509_time(0x18, b"20500615123456X"), None);
-        assert_eq!(crate::tls::parse_x509_time(0x19, b"20500615123456Z"), None);
+        assert_eq!(gen_2050.month(), time::Month::January);
+        assert_eq!(gen_2050.day(), 2);
+        assert_eq!(gen_2050.hour(), 3);
+        assert_eq!(gen_2050.minute(), 4);
+        assert_eq!(gen_2050.second(), 5);
+        assert_eq!(
+            crate::tls::parse_x509_time(0x18, b"2050061512345Z"),
+            Err(crate::tls::CertificateValidityError::InvalidTime),
+        );
+        assert_eq!(
+            crate::tls::parse_x509_time(0x18, b"205006151234560Z"),
+            Err(crate::tls::CertificateValidityError::InvalidTime),
+        );
+        assert_eq!(
+            crate::tls::parse_x509_time(0x18, b"20500615123456X"),
+            Err(crate::tls::CertificateValidityError::InvalidTime),
+        );
+        assert_eq!(
+            crate::tls::parse_x509_time(0x19, b"20500615123456Z"),
+            Err(crate::tls::CertificateValidityError::InvalidDer),
+        );
+    }
 
-        let build_validity_cert = |start: &[u8], end: &[u8]| {
-            let validity = der_tlv(0x30, &[der_tlv(0x17, start), der_tlv(0x17, end)].concat());
-            let tbs = der_tlv(
-                0x30,
-                &[der_tlv(0x02, &[0x01]), der_tlv(0x30, &[]), der_tlv(0x30, &[]), validity]
-                    .concat(),
-            );
-            der_tlv(0x30, &tbs)
+    #[test]
+    fn certificate_validity_distinguishes_invalid_der_from_inverted_dates() {
+        let build_validity_cert = |include_version: bool, start: (u8, &[u8]), end: (u8, &[u8])| {
+            let mut tbs = Vec::new();
+            if include_version {
+                tbs.extend_from_slice(&der_tlv(0xa0, &der_tlv(0x02, &[0x02])));
+            }
+            tbs.extend_from_slice(&der_tlv(0x02, &[0x01]));
+            tbs.extend_from_slice(&der_tlv(0x30, &[]));
+            tbs.extend_from_slice(&der_tlv(0x30, &[]));
+            let validity =
+                der_tlv(0x30, &[der_tlv(start.0, start.1), der_tlv(end.0, end.1)].concat());
+            tbs.extend_from_slice(&validity);
+            der_tlv(0x30, &der_tlv(0x30, &tbs))
         };
-        let equal_dates = build_validity_cert(b"250101000000Z", b"250101000000Z");
-        assert!(crate::tls::parse_certificate_validity(&equal_dates).is_some());
-        let mut with_trailing = equal_dates.clone();
+        let v1_equal =
+            build_validity_cert(false, (0x17, b"250101000000Z"), (0x18, b"20250101000000Z"));
+        let parsed_v1 = crate::tls::parse_certificate_validity(&v1_equal).unwrap();
+        assert_eq!(parsed_v1.not_before, parsed_v1.not_after);
+        let mut with_trailing = v1_equal.clone();
         with_trailing.push(0x00);
-        assert!(crate::tls::parse_certificate_validity(&with_trailing).is_none());
-        let mut wrong_outer_tag = equal_dates;
+        assert_eq!(
+            crate::tls::parse_certificate_validity(&with_trailing),
+            Err(crate::tls::CertificateValidityError::InvalidDer),
+        );
+        let mut wrong_outer_tag = v1_equal;
         wrong_outer_tag[0] = 0x31;
-        assert!(crate::tls::parse_certificate_validity(&wrong_outer_tag).is_none());
-        let inverted_dates = build_validity_cert(b"260101000000Z", b"250101000000Z");
-        assert!(crate::tls::parse_certificate_validity(&inverted_dates).is_none());
+        assert_eq!(
+            crate::tls::parse_certificate_validity(&wrong_outer_tag),
+            Err(crate::tls::CertificateValidityError::InvalidDer),
+        );
+        let inverted_dates =
+            build_validity_cert(true, (0x17, b"260101000000Z"), (0x17, b"250101000000Z"));
+        assert_eq!(
+            crate::tls::parse_certificate_validity(&inverted_dates),
+            Err(crate::tls::CertificateValidityError::InvalidTime),
+        );
+        let bad_v1_first_field = der_tlv(0x30, &der_tlv(0x30, &der_tlv(0x05, &[])));
+        assert_eq!(
+            crate::tls::parse_certificate_validity(&bad_v1_first_field),
+            Err(crate::tls::CertificateValidityError::InvalidDer),
+        );
+        assert_eq!(
+            crate::tls::CertificateValidityError::InvalidDer.to_string(),
+            "certificate DER does not contain a valid X.509 Validity",
+        );
+        assert_eq!(
+            crate::tls::CertificateValidityError::InvalidTime.to_string(),
+            "certificate X.509 Validity contains an invalid timestamp",
+        );
     }
 
     #[tokio::test]

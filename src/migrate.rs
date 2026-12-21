@@ -1,4 +1,4 @@
-pub(crate) const MIGRATE_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(600);
+pub(crate) const MIGRATE_WAIT_MAX: std::time::Duration = std::time::Duration::from_mins(10);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct MigrateWait(std::time::Duration);
