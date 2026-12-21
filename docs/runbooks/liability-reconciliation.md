@@ -1,7 +1,8 @@
 # Liability Reconciliation Runbook
 
 Use this procedure when `check-solvency` fails, `serialmint.solvency.solvent` reports `0`,
-`serialmint.solvency.deficit_satoshis` or `serialmint.solvency.ledger_anomalies` is nonzero, or
+`serialmint.solvency.uncovered_deficit_satoshis` or `serialmint.solvency.ledger_anomalies` is
+nonzero, `serialmint.solvency.deficit_satoshis` stays elevated during a channel force-close, or
 `serialmint.solvency.reserve_check_errors` increases.
 
 Never edit `blind_signatures`, `proofs`, `keyset_balance_deltas`, `mint_quotes`, `melt_quotes`,
@@ -33,18 +34,21 @@ serialmint admin solvency
 
 In `serialmint admin crons list`, inspect the `check-solvency` line:
 
-- `last_run=failure` with `error=mint is insolvent: deficit_satoshis=..., ledger_anomalies=...`
-  confirms the scheduled check recorded an insolvency failure.
+- `last_run=failure` with `error=mint is insolvent: deficit_satoshis=..., ledger_anomalies=...,`
+  `uncovered_deficit_satoshis=...` confirms the scheduled check recorded an insolvency failure.
 - `last_run=failure` with an LND RPC or permission error indicates a degraded reserve lookup
   rather than a confirmed shortfall. It does not rule out a ledger anomaly, so still check
   `ledger_anomalies` in `serialmint admin solvency`, which is reported without LND.
 
 In `serialmint admin solvency`, inspect each section:
 
-- `status`: `solvent`, `insolvent` (with `reserves`, `liabilities`, and `deficit`), or `unknown`.
+- `status`: `solvent` (including `limbo-covered` when timelocked closing channels cover the liquid
+  deficit), `insolvent` (with `reserves`, `liabilities`, `deficit`, and `uncovered_deficit` when
+  limbo funds partially cover the gap), or `unknown`.
 - `reserves`: `channel_local` plus `onchain_confirmed` equals `total`.
-- `excluded from reserves`: `channel_pending_open`, `channel_unsettled`, and
-  `onchain_unconfirmed`. These are informational and excluded from `reserves.total`.
+- `excluded from reserves`: `channel_pending_open`, `channel_unsettled`, `channel_limbo`, and
+  `onchain_unconfirmed`. These are excluded from liquid `reserves.total`; `channel_limbo` counts
+  only toward `uncovered_deficit` coverage while force-closed channels wait out their timelock.
 - `liabilities`: `outstanding_ecash` plus `paid_unminted_quotes` equals `total`.
 - `pending melts backed by outstanding ecash`: `pending_melt_amount` and
   `pending_melt_fee_reserve`. Pending melts lock proofs that remain in `outstanding_ecash`, so
@@ -65,10 +69,16 @@ funds are in motion between states:
   serialmint admin melts list-pending
   ```
 
+- **Force-closed channels in limbo**: Inspect `channel_limbo` in `serialmint admin solvency` and
+  `serialmint.channel_limbo_satoshis` first. When `channel_limbo` covers the liquid gap, `status`
+  reports `solvent (limbo-covered; ...)` and `check-solvency` succeeds with a warning log while
+  `deficit` continues to reflect the liquid shortfall. If `uncovered_deficit` is still nonzero or
+  you need per-channel timelock maturities, fall back to `lncli pendingchannels`.
+
 - **Pending channel openings and unconfirmed on-chain funds**: Funds locked in opening channels
-  (`channel_pending_open`) or unconfirmed UTXOs (`onchain_unconfirmed`) are excluded from
-  `reserves.total` until confirmed. Compare `deficit` against these excluded balances and verify
-  on LND:
+  (`channel_pending_open`) or unconfirmed UTXOs (`onchain_unconfirmed`) are excluded from both
+  liquid `reserves.total` and limbo coverage until confirmed. Compare `uncovered_deficit` against
+  these excluded balances and verify on LND:
 
   ```sh
   lncli channelbalance
@@ -147,8 +157,10 @@ If a deficit remains unexplained after sections 2 and 3:
    `serialmint admin melts list-pending`, and `lncli` outputs.
 2. Check LND routing fees, force-closed channels (`lncli pendingchannels`), and on-chain sweep
    transactions for unexpected fee drains.
-3. Compare `serialmint.total_reserves_satoshis`, `serialmint.total_liabilities_satoshis`, and
-   `serialmint.solvency.deficit_satoshis` over time to identify when the deficit started.
+3. Compare `serialmint.total_reserves_satoshis`, `serialmint.channel_limbo_satoshis`,
+   `serialmint.total_liabilities_satoshis`, `serialmint.solvency.deficit_satoshis`, and
+   `serialmint.solvency.uncovered_deficit_satoshis` over time to identify when the deficit
+   started.
 4. Escalate with the timeline before taking any funding or operational mitigation.
 
 ## 6. Verify audit logs

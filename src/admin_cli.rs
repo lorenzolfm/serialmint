@@ -3514,10 +3514,17 @@ fn write_solvency(
         (Some(local), Some(total), Some(evaluation)) => {
             let reserves = evaluation.total_reserves_satoshis;
             let deficit = evaluation.deficit_satoshis;
+            let (channel_limbo, uncovered_deficit) =
+                match (evaluation.channel_limbo_satoshis, evaluation.uncovered_deficit_satoshis) {
+                    (Some(limbo), Some(uncovered)) => (limbo, uncovered),
+                    (None, None) => (0, deficit),
+                    _ => return Err(invalid("inconsistent solvency evaluation")),
+                };
             let balances = features::solvency::LndBalances {
                 channel_local_satoshis: local,
                 channel_pending_open_satoshis: evaluation.channel_pending_open_satoshis,
                 channel_unsettled_satoshis: evaluation.channel_unsettled_satoshis,
+                channel_limbo_satoshis: channel_limbo,
                 onchain_confirmed_satoshis: evaluation.onchain_confirmed_satoshis,
                 onchain_unconfirmed_satoshis: evaluation.onchain_unconfirmed_satoshis,
             };
@@ -3526,16 +3533,17 @@ fn write_solvency(
                 .map_err(|_| invalid("reserve total overflow"))?;
             if reserves != expected.total_reserves_satoshis
                 || deficit != expected.deficit_satoshis
+                || uncovered_deficit != expected.uncovered_deficit_satoshis
                 || evaluation.solvent != expected.solvent
             {
                 return Err(invalid("inconsistent solvency evaluation"));
             }
-            Some((local, total, evaluation))
+            Some((local, total, evaluation, expected))
         },
         (_, None | Some(_), None) => None,
         _ => return Err(invalid("incomplete solvency evaluation")),
     };
-    let healthy = evaluated.is_some_and(|(_, _, evaluation)| {
+    let healthy = evaluated.is_some_and(|(_, _, evaluation, _)| {
         evaluation.solvent && response.ledger_anomalies.is_empty()
     });
     let exit_code =
@@ -3546,6 +3554,7 @@ fn write_solvency(
         struct JsonExcludedReserves {
             channel_pending_open_satoshis: Option<u64>,
             channel_unsettled_satoshis: Option<u64>,
+            channel_limbo_satoshis: Option<u64>,
             onchain_unconfirmed_satoshis: u64,
         }
         #[derive(serde::Serialize)]
@@ -3589,21 +3598,24 @@ fn write_solvency(
             liabilities: Option<JsonLiabilities>,
             reserves: Option<JsonReserves>,
             deficit_satoshis: Option<u64>,
+            uncovered_deficit_satoshis: Option<u64>,
+            limbo_covered: Option<bool>,
             keysets: Vec<JsonKeysetSolvency<'a>>,
             ledger_anomalies: Vec<JsonLedgerAnomaly<'a>>,
         }
         let status = match evaluated {
-            Some((_, _, evaluation)) if evaluation.solvent => "solvent",
+            Some((_, _, evaluation, _)) if evaluation.solvent => "solvent",
             Some(_) => "insolvent",
             None => "unknown",
         };
-        let reserves = evaluated.map(|(local, _, evaluation)| JsonReserves {
+        let reserves = evaluated.map(|(local, _, evaluation, _)| JsonReserves {
             channel_local_satoshis: local,
             onchain_confirmed_satoshis: evaluation.onchain_confirmed_satoshis,
             total_satoshis: evaluation.total_reserves_satoshis,
             excluded: JsonExcludedReserves {
                 channel_pending_open_satoshis: evaluation.channel_pending_open_satoshis,
                 channel_unsettled_satoshis: evaluation.channel_unsettled_satoshis,
+                channel_limbo_satoshis: evaluation.channel_limbo_satoshis,
                 onchain_unconfirmed_satoshis: evaluation.onchain_unconfirmed_satoshis,
             },
         });
@@ -3643,7 +3655,10 @@ fn write_solvency(
             total_outstanding_satoshis: response.total_outstanding_satoshis,
             liabilities: json_liabilities,
             reserves,
-            deficit_satoshis: evaluated.map(|(_, _, evaluation)| evaluation.deficit_satoshis),
+            deficit_satoshis: evaluated.map(|(_, _, evaluation, _)| evaluation.deficit_satoshis),
+            uncovered_deficit_satoshis: evaluated
+                .map(|(_, _, _, expected)| expected.uncovered_deficit_satoshis),
+            limbo_covered: evaluated.map(|(_, _, _, expected)| expected.limbo_covers_deficit()),
             keysets,
             ledger_anomalies,
         };
@@ -3651,15 +3666,32 @@ fn write_solvency(
         return Ok(exit_code);
     }
     match (evaluated, liabilities) {
-        (Some((local, total, evaluation)), _) => {
+        (Some((local, total, evaluation, expected)), _) => {
             let reserves = evaluation.total_reserves_satoshis;
             let deficit = evaluation.deficit_satoshis;
             let status = if evaluation.solvent { "solvent" } else { "insolvent" };
-            writeln!(
-                out,
-                "status: {status} (reserves={reserves} sat, liabilities={total} sat, \
-                 deficit={deficit} sat)",
-            )?;
+            if evaluation.solvent && expected.limbo_covers_deficit() {
+                writeln!(
+                    out,
+                    "status: {status} (limbo-covered; reserves={reserves} sat, \
+                     limbo={} sat, liabilities={total} sat, deficit={deficit} sat, \
+                     uncovered_deficit=0 sat)",
+                    expected.reserves.channel_limbo_satoshis,
+                )?;
+            } else if expected.uncovered_deficit_satoshis != deficit {
+                writeln!(
+                    out,
+                    "status: {status} (reserves={reserves} sat, limbo={} sat, \
+                     liabilities={total} sat, deficit={deficit} sat, uncovered_deficit={} sat)",
+                    expected.reserves.channel_limbo_satoshis, expected.uncovered_deficit_satoshis,
+                )?;
+            } else {
+                writeln!(
+                    out,
+                    "status: {status} (reserves={reserves} sat, liabilities={total} sat, \
+                     deficit={deficit} sat)",
+                )?;
+            }
             writeln!(out, "reserves:")?;
             writeln!(out, "  channel_local: {local} sat")?;
             writeln!(out, "  onchain_confirmed: {} sat", evaluation.onchain_confirmed_satoshis)?;
@@ -3670,8 +3702,10 @@ fn write_solvency(
             };
             let pending = optional_amount(evaluation.channel_pending_open_satoshis);
             let unsettled = optional_amount(evaluation.channel_unsettled_satoshis);
+            let limbo = optional_amount(evaluation.channel_limbo_satoshis);
             writeln!(out, "  channel_pending_open: {pending}")?;
             writeln!(out, "  channel_unsettled: {unsettled}")?;
+            writeln!(out, "  channel_limbo: {limbo}")?;
             writeln!(
                 out,
                 "  onchain_unconfirmed: {} sat",
@@ -6210,6 +6244,20 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             ..evaluation
         });
         rejected(&response);
+        response.evaluation = Some(crate::proto::admin::SolvencyEvaluation {
+            solvent: true,
+            channel_limbo_satoshis: Some(0),
+            uncovered_deficit_satoshis: None,
+            ..evaluation
+        });
+        rejected(&response);
+        response.evaluation = Some(crate::proto::admin::SolvencyEvaluation {
+            solvent: true,
+            channel_limbo_satoshis: Some(0),
+            uncovered_deficit_satoshis: Some(1),
+            ..evaluation
+        });
+        rejected(&response);
         response.channel_balance =
             Some(crate::proto::admin::get_solvency_response::ChannelBalance::Unavailable(()));
         rejected(&response);
@@ -6265,6 +6313,8 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                 total_reserves_satoshis: 180,
                 solvent: false,
                 deficit_satoshis: 70,
+                channel_limbo_satoshis: Some(0),
+                uncovered_deficit_satoshis: Some(70),
             }),
         };
         let mut out = Vec::new();
@@ -6283,10 +6333,56 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         assert!(text.contains("channel_local: 100 sat"), "{text}");
         assert!(text.contains("channel_pending_open: 20 sat"), "{text}");
         assert!(text.contains("channel_unsettled: 5 sat"), "{text}");
+        assert!(text.contains("channel_limbo: 0 sat"), "{text}");
         assert!(text.contains("onchain_confirmed: 80 sat"), "{text}");
         assert!(text.contains("onchain_unconfirmed: 15 sat"), "{text}");
         assert!(text.contains("01abcd unit=sat issued=300 spent=100 outstanding=200"), "{text}");
         assert!(text.contains("01ef01 unit=sat issued=10 spent=15 excess_spent=5"), "{text}");
+
+        let limbo_covered_response = crate::proto::admin::GetSolvencyResponse {
+            channel_balance: Some(
+                crate::proto::admin::get_solvency_response::ChannelBalance::Satoshis(100),
+            ),
+            total_outstanding_satoshis: 200,
+            total_liabilities_satoshis: Some(200),
+            evaluation: Some(crate::proto::admin::SolvencyEvaluation {
+                onchain_confirmed_satoshis: 50,
+                total_reserves_satoshis: 150,
+                solvent: true,
+                deficit_satoshis: 50,
+                channel_limbo_satoshis: Some(60),
+                uncovered_deficit_satoshis: Some(0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut limbo_out = Vec::new();
+        let limbo_exit =
+            crate::admin_cli::write_solvency(&mut limbo_out, &limbo_covered_response, false)
+                .unwrap();
+        assert_eq!(limbo_exit, std::process::ExitCode::SUCCESS);
+        let limbo_text = String::from_utf8(limbo_out).unwrap();
+        assert!(
+            limbo_text.contains(
+                "status: solvent (limbo-covered; reserves=150 sat, limbo=60 sat, \
+                 liabilities=200 sat, deficit=50 sat, uncovered_deficit=0 sat)"
+            ),
+            "{limbo_text}"
+        );
+        assert!(limbo_text.contains("channel_limbo: 60 sat"), "{limbo_text}");
+
+        let mut limbo_json_out = Vec::new();
+        let limbo_json_exit =
+            crate::admin_cli::write_solvency(&mut limbo_json_out, &limbo_covered_response, true)
+                .unwrap();
+        assert_eq!(limbo_json_exit, std::process::ExitCode::SUCCESS);
+        let limbo_json: serde_json::Value = serde_json::from_slice(&limbo_json_out).unwrap();
+        assert_eq!(limbo_json["ok"], true);
+        assert_eq!(limbo_json["status"], "solvent");
+        assert_eq!(limbo_json["deficit_satoshis"], 50);
+        assert_eq!(limbo_json["uncovered_deficit_satoshis"], 0);
+        assert_eq!(limbo_json["limbo_covered"], true);
+        assert_eq!(limbo_json["reserves"]["excluded"]["channel_limbo_satoshis"], 60);
 
         let empty_response = crate::proto::admin::GetSolvencyResponse {
             channel_balance: Some(
@@ -6471,6 +6567,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             channel_local_satoshis: 120,
             channel_pending_open_satoshis: Some(30),
             channel_unsettled_satoshis: Some(10),
+            channel_limbo_satoshis: 0,
             onchain_confirmed_satoshis: 50,
             onchain_unconfirmed_satoshis: 10,
         };
@@ -7365,6 +7462,8 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                 total_reserves_satoshis: 300,
                 solvent: true,
                 deficit_satoshis: 0,
+                channel_limbo_satoshis: Some(0),
+                uncovered_deficit_satoshis: Some(0),
             }),
         };
         let mut json_out = Vec::new();
@@ -7412,6 +7511,8 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             total_reserves_satoshis: 150,
             solvent: false,
             deficit_satoshis: 70,
+            channel_limbo_satoshis: Some(0),
+            uncovered_deficit_satoshis: Some(70),
         });
         let mut insolvent_json = Vec::new();
         let exit = crate::admin_cli::write_solvency(&mut insolvent_json, &insolvent, true).unwrap();

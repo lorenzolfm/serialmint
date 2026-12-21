@@ -2485,6 +2485,8 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
                     total_reserves_satoshis: evaluation.total_reserves_satoshis,
                     solvent: evaluation.solvent,
                     deficit_satoshis: evaluation.deficit_satoshis,
+                    channel_limbo_satoshis: Some(balances.channel_limbo_satoshis),
+                    uncovered_deficit_satoshis: Some(evaluation.uncovered_deficit_satoshis),
                 };
                 (channel, Some(summary))
             },

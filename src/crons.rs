@@ -455,8 +455,10 @@ pub struct SolvencyChecked {
     pub total_outstanding_satoshis: u64,
     pub total_liabilities_satoshis: u64,
     pub channel_balance_satoshis: u64,
+    pub channel_limbo_satoshis: u64,
     pub total_reserves_satoshis: u64,
     pub deficit_satoshis: u64,
+    pub uncovered_deficit_satoshis: u64,
     pub ledger_anomalies: u64,
     pub solvent: bool,
     pub end: crate::cron::JobEnd,
@@ -473,8 +475,11 @@ pub const CHECK_SOLVENCY: crate::cron::Cron = crate::cron::Cron::new(
             let checked = check_solvency_once(&context).await?;
             if !checked.solvent {
                 return Err(format!(
-                    "mint is insolvent: deficit_satoshis={}, ledger_anomalies={}",
-                    checked.deficit_satoshis, checked.ledger_anomalies,
+                    "mint is insolvent: deficit_satoshis={}, ledger_anomalies={}, \
+                     uncovered_deficit_satoshis={}",
+                    checked.deficit_satoshis,
+                    checked.ledger_anomalies,
+                    checked.uncovered_deficit_satoshis,
                 )
                 .into());
             }
@@ -487,8 +492,10 @@ struct SolvencyMetrics {
     outstanding: opentelemetry::metrics::Gauge<u64>,
     total_liabilities: opentelemetry::metrics::Gauge<u64>,
     channel_balance: opentelemetry::metrics::Gauge<u64>,
+    channel_limbo: opentelemetry::metrics::Gauge<u64>,
     total_reserves: opentelemetry::metrics::Gauge<u64>,
     deficit: opentelemetry::metrics::Gauge<u64>,
+    uncovered_deficit: opentelemetry::metrics::Gauge<u64>,
     ledger_anomalies: opentelemetry::metrics::Gauge<u64>,
     solvent: opentelemetry::metrics::Gauge<u64>,
     reserve_check_errors: opentelemetry::metrics::Counter<u64>,
@@ -512,6 +519,11 @@ impl SolvencyMetrics {
                 .with_unit("sat")
                 .with_description("Local Lightning channel balance reported by LND")
                 .build(),
+            channel_limbo: meter
+                .u64_gauge("serialmint.channel_limbo_satoshis")
+                .with_unit("sat")
+                .with_description("Timelocked closing channel balance reported by LND")
+                .build(),
             total_reserves: meter
                 .u64_gauge("serialmint.total_reserves_satoshis")
                 .with_unit("sat")
@@ -520,7 +532,14 @@ impl SolvencyMetrics {
             deficit: meter
                 .u64_gauge("serialmint.solvency.deficit_satoshis")
                 .with_unit("sat")
-                .with_description("Shortfall of reserves below total mint liabilities")
+                .with_description("Shortfall of liquid reserves below total mint liabilities")
+                .build(),
+            uncovered_deficit: meter
+                .u64_gauge("serialmint.solvency.uncovered_deficit_satoshis")
+                .with_unit("sat")
+                .with_description(
+                    "Shortfall of liquid and limbo reserves below total mint liabilities",
+                )
                 .build(),
             ledger_anomalies: meter
                 .u64_gauge("serialmint.solvency.ledger_anomalies")
@@ -603,11 +622,26 @@ async fn check_solvency_once_with_metrics(
     }
     metrics.total_liabilities.record(report.total_liabilities_satoshis, &[]);
     metrics.channel_balance.record(evaluation.reserves.channel_local_satoshis, &[]);
+    metrics.channel_limbo.record(evaluation.reserves.channel_limbo_satoshis, &[]);
     metrics.total_reserves.record(evaluation.total_reserves_satoshis, &[]);
     metrics.deficit.record(evaluation.deficit_satoshis, &[]);
+    metrics.uncovered_deficit.record(evaluation.uncovered_deficit_satoshis, &[]);
     metrics.solvent.record(u64::from(evaluation.solvent), &[]);
 
-    if evaluation.solvent {
+    if evaluation.solvent && evaluation.limbo_covers_deficit() {
+        tracing::warn!(
+            total_outstanding_satoshis = report.total_outstanding_satoshis,
+            paid_unminted_satoshis = report.paid_unminted_satoshis,
+            pending_melt_amount_satoshis = report.pending_melt_amount_satoshis,
+            pending_melt_fee_reserve_satoshis = report.pending_melt_fee_reserve_satoshis,
+            total_liabilities_satoshis = report.total_liabilities_satoshis,
+            total_reserves_satoshis = evaluation.total_reserves_satoshis,
+            channel_limbo_satoshis = evaluation.reserves.channel_limbo_satoshis,
+            deficit_satoshis = evaluation.deficit_satoshis,
+            uncovered_deficit_satoshis = evaluation.uncovered_deficit_satoshis,
+            "mint liquid reserves below liabilities, covered by channel limbo balance"
+        );
+    } else if evaluation.solvent {
         tracing::debug!(
             total_outstanding_satoshis = report.total_outstanding_satoshis,
             paid_unminted_satoshis = report.paid_unminted_satoshis,
@@ -615,6 +649,7 @@ async fn check_solvency_once_with_metrics(
             pending_melt_fee_reserve_satoshis = report.pending_melt_fee_reserve_satoshis,
             total_liabilities_satoshis = report.total_liabilities_satoshis,
             total_reserves_satoshis = evaluation.total_reserves_satoshis,
+            channel_limbo_satoshis = evaluation.reserves.channel_limbo_satoshis,
             "mint solvency check passed"
         );
     } else {
@@ -625,7 +660,9 @@ async fn check_solvency_once_with_metrics(
             pending_melt_fee_reserve_satoshis = report.pending_melt_fee_reserve_satoshis,
             total_liabilities_satoshis = report.total_liabilities_satoshis,
             total_reserves_satoshis = evaluation.total_reserves_satoshis,
+            channel_limbo_satoshis = evaluation.reserves.channel_limbo_satoshis,
             deficit_satoshis = evaluation.deficit_satoshis,
+            uncovered_deficit_satoshis = evaluation.uncovered_deficit_satoshis,
             ledger_anomalies,
             "mint solvency check failed"
         );
@@ -634,8 +671,10 @@ async fn check_solvency_once_with_metrics(
         total_outstanding_satoshis: report.total_outstanding_satoshis,
         total_liabilities_satoshis: report.total_liabilities_satoshis,
         channel_balance_satoshis: evaluation.reserves.channel_local_satoshis,
+        channel_limbo_satoshis: evaluation.reserves.channel_limbo_satoshis,
         total_reserves_satoshis: evaluation.total_reserves_satoshis,
         deficit_satoshis: evaluation.deficit_satoshis,
+        uncovered_deficit_satoshis: evaluation.uncovered_deficit_satoshis,
         ledger_anomalies,
         solvent: evaluation.solvent,
         end: crate::cron::JobEnd::Finished,
@@ -2596,6 +2635,8 @@ mod tests {
         .unwrap();
         assert!(checked.solvent);
         assert_eq!(checked.deficit_satoshis, 0);
+        assert_eq!(checked.uncovered_deficit_satoshis, 0);
+        assert_eq!(checked.channel_limbo_satoshis, 0);
         assert_eq!(checked.ledger_anomalies, 0);
         assert_eq!(checked.total_liabilities_satoshis, 16);
         assert_eq!(checked.total_reserves_satoshis, 20);
@@ -2610,8 +2651,13 @@ mod tests {
         assert_eq!(outstanding[0].1.get("keyset.unit").map(String::as_str), Some("sat"));
         assert_eq!(gauge_points(&collected, "serialmint.total_liabilities_satoshis")[0].0, 16);
         assert_eq!(gauge_points(&collected, "serialmint.channel_balance_satoshis")[0].0, 10);
+        assert_eq!(gauge_points(&collected, "serialmint.channel_limbo_satoshis")[0].0, 0);
         assert_eq!(gauge_points(&collected, "serialmint.total_reserves_satoshis")[0].0, 20);
         assert_eq!(gauge_points(&collected, "serialmint.solvency.deficit_satoshis")[0].0, 0);
+        assert_eq!(
+            gauge_points(&collected, "serialmint.solvency.uncovered_deficit_satoshis")[0].0,
+            0
+        );
         assert_eq!(gauge_points(&collected, "serialmint.solvency.ledger_anomalies")[0].0, 0);
         assert_eq!(gauge_points(&collected, "serialmint.solvency.solvent")[0].0, 1);
         assert_eq!(
@@ -2626,6 +2672,38 @@ mod tests {
 
         lightning.set_reserves(Ok(features::solvency::LndBalances {
             channel_local_satoshis: 10,
+            channel_limbo_satoshis: 6,
+            onchain_confirmed_satoshis: 0,
+            ..features::solvency::LndBalances::default()
+        }));
+        let limbo_harness = MetricHarness::new();
+        let limbo_checked = database::within(
+            database::Budget::of(1),
+            crate::crons::check_solvency_once_with_metrics(&context, &limbo_harness.metrics),
+        )
+        .await
+        .unwrap();
+        assert!(limbo_checked.solvent);
+        assert_eq!(limbo_checked.total_reserves_satoshis, 10);
+        assert_eq!(limbo_checked.channel_limbo_satoshis, 6);
+        assert_eq!(limbo_checked.deficit_satoshis, 6);
+        assert_eq!(limbo_checked.uncovered_deficit_satoshis, 0);
+        let limbo_collected = limbo_harness.collect();
+        assert_eq!(gauge_points(&limbo_collected, "serialmint.channel_limbo_satoshis")[0].0, 6);
+        assert_eq!(gauge_points(&limbo_collected, "serialmint.solvency.deficit_satoshis")[0].0, 6);
+        assert_eq!(
+            gauge_points(&limbo_collected, "serialmint.solvency.uncovered_deficit_satoshis")[0].0,
+            0
+        );
+        assert_eq!(gauge_points(&limbo_collected, "serialmint.solvency.solvent")[0].0, 1);
+        assert_eq!(
+            crate::crons::CHECK_SOLVENCY.run_caught(context.clone(), stop.clone()).await,
+            database::queries::cron_runs::Ended::Success
+        );
+
+        lightning.set_reserves(Ok(features::solvency::LndBalances {
+            channel_local_satoshis: 10,
+            channel_limbo_satoshis: 2,
             onchain_confirmed_satoshis: 0,
             ..features::solvency::LndBalances::default()
         }));
@@ -2638,11 +2716,18 @@ mod tests {
         .unwrap();
         assert!(!deficit_checked.solvent);
         assert_eq!(deficit_checked.deficit_satoshis, 6);
+        assert_eq!(deficit_checked.uncovered_deficit_satoshis, 4);
+        assert_eq!(deficit_checked.channel_limbo_satoshis, 2);
         assert_eq!(deficit_checked.ledger_anomalies, 0);
         let deficit_collected = deficit_harness.collect();
+        assert_eq!(gauge_points(&deficit_collected, "serialmint.channel_limbo_satoshis")[0].0, 2);
         assert_eq!(
             gauge_points(&deficit_collected, "serialmint.solvency.deficit_satoshis")[0].0,
             6
+        );
+        assert_eq!(
+            gauge_points(&deficit_collected, "serialmint.solvency.uncovered_deficit_satoshis")[0].0,
+            4
         );
         assert_eq!(
             gauge_points(&deficit_collected, "serialmint.solvency.ledger_anomalies")[0].0,
@@ -2654,7 +2739,8 @@ mod tests {
             crate::crons::CHECK_SOLVENCY.run_caught(context.clone(), stop.clone()).await,
             database::queries::cron_runs::Ended::Failure(
                 database::queries::cron_runs::CronError::cut(
-                    "mint is insolvent: deficit_satoshis=6, ledger_anomalies=0"
+                    "mint is insolvent: deficit_satoshis=6, ledger_anomalies=0, \
+                     uncovered_deficit_satoshis=4"
                 )
             )
         );
@@ -2708,7 +2794,8 @@ mod tests {
             crate::crons::CHECK_SOLVENCY.run_caught(context.clone(), stop).await,
             database::queries::cron_runs::Ended::Failure(
                 database::queries::cron_runs::CronError::cut(
-                    "mint is insolvent: deficit_satoshis=0, ledger_anomalies=1"
+                    "mint is insolvent: deficit_satoshis=0, ledger_anomalies=1, \
+                     uncovered_deficit_satoshis=0"
                 )
             )
         );
@@ -2757,8 +2844,10 @@ mod tests {
             "serialmint.outstanding_satoshis",
             "serialmint.total_liabilities_satoshis",
             "serialmint.channel_balance_satoshis",
+            "serialmint.channel_limbo_satoshis",
             "serialmint.total_reserves_satoshis",
             "serialmint.solvency.deficit_satoshis",
+            "serialmint.solvency.uncovered_deficit_satoshis",
             "serialmint.solvency.solvent",
         ] {
             assert_eq!(gauge_points(&unavailable_collected, gauge), Vec::new(), "{gauge}");
@@ -2793,8 +2882,10 @@ mod tests {
         for gauge in [
             "serialmint.outstanding_satoshis",
             "serialmint.total_liabilities_satoshis",
+            "serialmint.channel_limbo_satoshis",
             "serialmint.total_reserves_satoshis",
             "serialmint.solvency.deficit_satoshis",
+            "serialmint.solvency.uncovered_deficit_satoshis",
             "serialmint.solvency.solvent",
         ] {
             assert_eq!(gauge_points(&wallet_collected, gauge), Vec::new(), "{gauge}");
