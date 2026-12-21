@@ -199,10 +199,17 @@ COMMIT;
 ### Restart Checks
 
 1. Run `serialmint doctor` (or `serialmint doctor --json` in automation) on each pod. Require a
-   matching `lnd_probe`. Check any warnings.
+   matching `lnd_probe`. Check any warnings. If unpaid `mint_quotes` remain while
+   `lightning_cursor` is empty and `settle_index` 1 is unreachable, `lnd_probe` fails because
+   unpaid quotes block automatic tip seeding.
 2. Start one pod with external traffic blocked. Expect `binding=Matched` and `LND is reachable`.
-   After a reset, replay starts at zero. If the node has prior settlements, the initial scan
-   must find index 1. Investigate scan failures or gaps before continuing.
+   When `mint_quotes` has zero unpaid rows (such as a drained planned move or fresh deployment),
+   startup automatically discovers LND's current settled tip and seeds `lightning_cursor` and
+   `lightning_settlement_sync` atomically, or records `lightning_settlement_sync` and streams
+   live from zero if the node has no settled history. When unpaid `mint_quotes` remain (such as
+   after host loss), startup refuses to skip LND settlement history automatically to preserve
+   solvency; replay starts at zero and the initial scan must reach `settle_index` 1. Investigate
+   scan failures or gaps before continuing.
 3. Verify a fresh `lightning_settlement_sync.synced_at`, check for settlement or outbox errors
    and compare `serialmint admin solvency` (or `serialmint admin solvency --json`) with the
    pre-outage records and available funds. `serialmint admin solvency` exits `0` only when the

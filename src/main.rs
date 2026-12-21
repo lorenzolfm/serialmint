@@ -256,31 +256,42 @@ async fn serve(
         if let Err(error) = wallet_probed {
             tracing::warn!(%error, "LND wallet balance probe failed");
         }
+        let node_checked = tokio::select! {
+            biased;
+            signal = signals.next() => {
+                break 'ran failed(&format!("{} during the boot", signal.name()))
+            },
+            checked = async {
+                let binding = database::within(
+                    database::Budget::of(1),
+                    features::mint::verify_lightning_node(
+                        &public_pool,
+                        lightning_node_info.identity_pubkey,
+                    ),
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+                let cursor_bootstrap = bootstrap_lightning_cursor(&public_pool, &lnd).await?;
+                Ok::<_, String>((binding, cursor_bootstrap))
+            }
+            .instrument(tracing::info_span!("lightning node check")) => checked,
+        };
+        let (binding, cursor_bootstrap) = match node_checked {
+            Ok(checked) => checked,
+            Err(error) => break 'ran failed(&error),
+        };
         let meter = opentelemetry::global::meter(env!("CARGO_PKG_NAME"));
         let lnd = serialmint::lightning_calls::Measured::new(lnd, &meter);
         let lnd = std::sync::Arc::new(lnd);
         let lnd_for_solvency = std::sync::Arc::clone(&lnd);
         let reserves: std::sync::Arc<dyn features::solvency::ReserveBalance> = lnd_for_solvency;
         let lightning: std::sync::Arc<dyn serialmint::lightning::Lightning> = lnd;
-        let node_bound = tokio::select! {
-            biased;
-            signal = signals.next() => {
-                break 'ran failed(&format!("{} during the boot", signal.name()))
-            },
-            bound = database::within(
-                database::Budget::of(1),
-                features::mint::verify_lightning_node(
-                    &public_pool,
-                    lightning_node_info.identity_pubkey,
-                ),
-            )
-            .instrument(tracing::info_span!("lightning node check")) => bound,
-        };
-        let binding = match node_bound {
-            Ok(binding) => binding,
-            Err(error) => break 'ran failed(&error),
-        };
-        tracing::info!(network = ?lightning_node_info.network, ?binding, "LND is reachable");
+        tracing::info!(
+            network = ?lightning_node_info.network,
+            ?binding,
+            ?cursor_bootstrap,
+            "LND is reachable"
+        );
         let cron_switches = tokio::select! {
             biased;
             signal = signals.next() => {
@@ -457,6 +468,66 @@ async fn serve(
         },
     }
     Ok(code)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CursorBootstrapOutcome {
+    AlreadySeeded,
+    SeededTip(std::num::NonZeroU64),
+    SyncedEmptyHistory,
+    DeferredToFirstSettled,
+}
+
+async fn bootstrap_lightning_cursor(
+    pool: &database::Pool,
+    lnd: &serialmint::lightning::LndClient,
+) -> Result<CursorBootstrapOutcome, String> {
+    let state =
+        database::within(database::Budget::of(1), features::mint::inspect_cursor_bootstrap(pool))
+            .await
+            .map_err(|error| format!("the settlement cursor check: {error}"))?;
+    match state {
+        features::mint::CursorBootstrapState::AlreadySeeded { .. } => {
+            return Ok(CursorBootstrapOutcome::AlreadySeeded);
+        },
+        features::mint::CursorBootstrapState::EmptyWithoutUnpaidQuotes => {
+            let tip = lnd
+                .discover_settled_tip()
+                .await
+                .map_err(|error| format!("LND tip discovery: {error}"))?;
+            let seeded = database::within(
+                database::Budget::of(1),
+                features::mint::seed_cursor_if_empty(pool, tip),
+            )
+            .await
+            .map_err(|error| format!("the settlement cursor bootstrap: {error}"))?;
+            match seeded {
+                features::mint::SeedCursorOutcome::Seeded { settle_index, .. } => {
+                    return Ok(CursorBootstrapOutcome::SeededTip(settle_index));
+                },
+                features::mint::SeedCursorOutcome::SyncedEmptyHistory { .. } => {
+                    return Ok(CursorBootstrapOutcome::SyncedEmptyHistory);
+                },
+                features::mint::SeedCursorOutcome::AlreadySeeded => {
+                    return Ok(CursorBootstrapOutcome::AlreadySeeded);
+                },
+                features::mint::SeedCursorOutcome::BlockedByUnpaidQuotes => {},
+            }
+        },
+        features::mint::CursorBootstrapState::EmptyWithUnpaidQuotes => {},
+    }
+    lnd.check_first_settled().await.map_err(|error| {
+        format!(
+            "lightning_cursor is empty and unpaid mint_quotes block automatic tip seeding; \
+             settle_index 1 is unreachable ({error}); resolve or verify unpaid mint quotes \
+             before restarting (see docs/runbooks/disaster-recovery.md)",
+        )
+    })?;
+    tracing::warn!(
+        "lightning_cursor is empty with unpaid mint_quotes; skipping automatic tip seeding so \
+         settlement replays from settle_index 1"
+    );
+    Ok(CursorBootstrapOutcome::DeferredToFirstSettled)
 }
 
 enum Ran {

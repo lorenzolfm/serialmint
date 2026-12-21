@@ -93,6 +93,7 @@ struct Service {
     synced_to_chain: bool,
     subscribe_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     granted_permissions: Vec<(String, String)>,
+    settled_tip_index: Option<u64>,
 }
 
 impl Service {
@@ -148,7 +149,22 @@ impl lnrpc::lightning_server::Lightning for Service {
         request: tonic::Request<lnrpc::ListInvoiceRequest>,
     ) -> Result<tonic::Response<lnrpc::ListInvoiceResponse>, tonic::Status> {
         self.check_auth(&request, "invoices", "read")?;
-        Ok(tonic::Response::new(lnrpc::ListInvoiceResponse::default()))
+        let Some(tip) = self.settled_tip_index else {
+            return Ok(tonic::Response::new(lnrpc::ListInvoiceResponse::default()));
+        };
+        Ok(tonic::Response::new(lnrpc::ListInvoiceResponse {
+            invoices: vec![lnrpc::Invoice {
+                r_hash: vec![0xaa; 32],
+                payment_request: "lnbcrt100n1p0mocktip".to_owned(),
+                value: 100,
+                amt_paid_sat: 100,
+                state: lnrpc::invoice::InvoiceState::Settled.into(),
+                settle_index: tip,
+                ..Default::default()
+            }],
+            last_index_offset: 1,
+            first_index_offset: 1,
+        }))
     }
 
     type SubscribeInvoicesStream =
@@ -218,6 +234,7 @@ impl MockLnd {
             ALL_PERMISSIONS,
             SELF_SIGNED_CERT_PEM,
             SELF_SIGNED_KEY_PEM,
+            None,
         )
         .await
     }
@@ -230,6 +247,7 @@ impl MockLnd {
             ALL_PERMISSIONS,
             SELF_SIGNED_CERT_PEM,
             SELF_SIGNED_KEY_PEM,
+            None,
         )
         .await
     }
@@ -242,6 +260,7 @@ impl MockLnd {
             ALL_PERMISSIONS,
             SELF_SIGNED_CERT_PEM,
             SELF_SIGNED_KEY_PEM,
+            None,
         )
         .await
     }
@@ -257,6 +276,20 @@ impl MockLnd {
             permissions,
             SELF_SIGNED_CERT_PEM,
             SELF_SIGNED_KEY_PEM,
+            None,
+        )
+        .await
+    }
+
+    pub async fn start_with_settled_tip(expected_macaroon: &str, tip_settle_index: u64) -> Self {
+        Self::start_with_config(
+            expected_macaroon,
+            DEFAULT_IDENTITY_PUBKEY,
+            true,
+            ALL_PERMISSIONS,
+            SELF_SIGNED_CERT_PEM,
+            SELF_SIGNED_KEY_PEM,
+            Some(tip_settle_index),
         )
         .await
     }
@@ -269,6 +302,7 @@ impl MockLnd {
             ALL_PERMISSIONS,
             EXPIRED_CERT_PEM,
             EXPIRED_KEY_PEM,
+            None,
         )
         .await
     }
@@ -280,6 +314,7 @@ impl MockLnd {
         permissions: &[(&str, &str)],
         cert_pem: &'static str,
         key_pem: &'static str,
+        settled_tip_index: Option<u64>,
     ) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -296,6 +331,7 @@ impl MockLnd {
                 .iter()
                 .map(|(entity, action)| ((*entity).to_owned(), (*action).to_owned()))
                 .collect(),
+            settled_tip_index,
         };
         let task = tokio::spawn(async move {
             let _served = tonic::transport::Server::builder()

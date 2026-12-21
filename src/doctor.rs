@@ -439,10 +439,8 @@ async fn check_lnd_probe(
         features::mint::inspect_lightning_node(&pool, node.identity_pubkey),
     );
     match tokio::time::timeout(database::TRANSACTION_TIMEOUT, inspection).await {
-        Ok(Ok(features::mint::LightningNodeInspection::Matched)) => crate::readiness::CheckResult {
-            name: "lnd_probe",
-            status: crate::readiness::CheckStatus::Pass,
-            detail: "LND identity matches and macaroon has all required permissions".to_owned(),
+        Ok(Ok(features::mint::LightningNodeInspection::Matched)) => {
+            check_bound_cursor_bootstrap(&pool, &client).await
         },
         Ok(Ok(features::mint::LightningNodeInspection::Unbound)) => crate::readiness::CheckResult {
             name: "lnd_probe",
@@ -454,6 +452,38 @@ async fn check_lnd_probe(
         },
         Ok(Err(error)) => failed(error.to_string()),
         Err(_) => failed("database LND identity inspection timed out".to_owned()),
+    }
+}
+
+async fn check_bound_cursor_bootstrap(
+    pool: &database::Pool,
+    client: &serialmint::lightning::LndClient,
+) -> crate::readiness::CheckResult {
+    let failed = |detail| crate::readiness::CheckResult {
+        name: "lnd_probe",
+        status: crate::readiness::CheckStatus::Fail,
+        detail,
+    };
+    let cursor_state =
+        database::within(database::Budget::of(1), features::mint::inspect_cursor_bootstrap(pool));
+    let state = match tokio::time::timeout(database::TRANSACTION_TIMEOUT, cursor_state).await {
+        Ok(Ok(state)) => state,
+        Ok(Err(error)) => return failed(format!("settlement cursor inspection: {error}")),
+        Err(_) => return failed("database settlement cursor inspection timed out".to_owned()),
+    };
+    if state == features::mint::CursorBootstrapState::EmptyWithUnpaidQuotes
+        && let Err(error) = client.check_first_settled().await
+    {
+        return failed(format!(
+            "LND identity matches, but lightning_cursor is empty with unpaid mint_quotes \
+             blocking automatic tip seeding and settle_index 1 is unreachable ({error}); \
+             see docs/runbooks/disaster-recovery.md",
+        ));
+    }
+    crate::readiness::CheckResult {
+        name: "lnd_probe",
+        status: crate::readiness::CheckStatus::Pass,
+        detail: "LND identity matches and macaroon has all required permissions".to_owned(),
     }
 }
 

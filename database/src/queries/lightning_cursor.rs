@@ -99,6 +99,80 @@ pub async fn bind_node(
     Ok(NodeBinding::Recorded)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum CursorBootstrapState {
+    AlreadySeeded(LightningCursor),
+    EmptyWithoutUnpaidQuotes,
+    EmptyWithUnpaidQuotes,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum SeedCursorOutcome {
+    Seeded { cursor: LightningCursor, synced_at: time::OffsetDateTime },
+    SyncedEmptyHistory { synced_at: time::OffsetDateTime },
+    AlreadySeeded,
+    BlockedByUnpaidQuotes,
+}
+
+async fn has_unpaid_mint_quotes(
+    connection: &mut crate::ReadConnection<'_>,
+) -> Result<bool, crate::Error> {
+    let found: Option<i64> = crate::schema::mint_quotes::table
+        .filter(crate::schema::mint_quotes::paid_at.is_null())
+        .select(crate::schema::mint_quotes::id)
+        .limit(1)
+        .load_at_most_one(connection)
+        .await?;
+    Ok(found.is_some())
+}
+
+pub async fn inspect_bootstrap(
+    connection: &mut crate::ReadConnection<'_>,
+) -> Result<CursorBootstrapState, crate::Error> {
+    if let Some(cursor) = read(connection).await? {
+        return Ok(CursorBootstrapState::AlreadySeeded(cursor));
+    }
+    if has_unpaid_mint_quotes(connection).await? {
+        return Ok(CursorBootstrapState::EmptyWithUnpaidQuotes);
+    }
+    Ok(CursorBootstrapState::EmptyWithoutUnpaidQuotes)
+}
+
+pub async fn seed_if_empty(
+    connection: &mut crate::WriteConnection<'_>,
+    tip: Option<crate::types::PositiveBigint>,
+) -> Result<SeedCursorOutcome, crate::Error> {
+    if read(connection).await?.is_some() {
+        return Ok(SeedCursorOutcome::AlreadySeeded);
+    }
+    if has_unpaid_mint_quotes(connection).await? {
+        return Ok(SeedCursorOutcome::BlockedByUnpaidQuotes);
+    }
+    let now = connection.now();
+    let Some(settle_index) = tip else {
+        let synced_at = record_synced_at(connection, now.get()).await?;
+        return Ok(SeedCursorOutcome::SyncedEmptyHistory { synced_at });
+    };
+    let inserted: Option<Row> = diesel::insert_into(crate::schema::lightning_cursor::table)
+        .values((
+            crate::schema::lightning_cursor::id.eq(crate::types::Tautology),
+            crate::schema::lightning_cursor::settle_index.eq(settle_index),
+            crate::schema::lightning_cursor::moved_at.eq(now),
+        ))
+        .on_conflict_do_nothing()
+        .returning(Row::as_select())
+        .get_at_most_one(connection)
+        .await?;
+    let Some(row) = inserted else {
+        return Ok(SeedCursorOutcome::AlreadySeeded);
+    };
+    assert_eq!(*row.settle_index, *settle_index);
+    let synced_at = record_synced_at(connection, now.get()).await?;
+    Ok(SeedCursorOutcome::Seeded { cursor: row.into_cursor(), synced_at })
+}
+
 pub async fn read(
     connection: &mut crate::ReadConnection<'_>,
 ) -> Result<Option<LightningCursor>, crate::Error> {

@@ -1428,6 +1428,81 @@ async fn doctor_and_serve_reject_postgres_role_without_write_privileges() {
         .unwrap();
 }
 
+#[tokio::test]
+async fn startup_auto_seeds_cursor_from_lnd_tip_and_blocks_when_unpaid_quotes_exist() {
+    let test_database = database::testing::test_database().await;
+    let lnd = lnd::MockLnd::start_with_settled_tip(LND_MACAROON.1, 15_000).await;
+    let env = [("LND_ENDPOINT", lnd.endpoint()), ("LND_TLS_CERT", lnd.tls_cert_base64())];
+
+    let booted = booted::Booted::start("auto_seed_tip", test_database.url(), &env).await;
+    booted.terminate().await.well();
+
+    let (client, connection) =
+        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    let _driver = tokio::spawn(connection);
+    let cursor: i64 =
+        client.query_one("SELECT settle_index FROM lightning_cursor", &[]).await.unwrap().get(0);
+    assert_eq!(cursor, 15_000);
+    let sync_count: i64 = client
+        .query_one("SELECT count(*) FROM lightning_settlement_sync", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(sync_count, 1);
+
+    client
+        .batch_execute(
+            "DELETE FROM lightning_cursor; \
+             DELETE FROM lightning_settlement_sync; \
+             INSERT INTO mint_quotes ( \
+               quote_sha256, unit, amount, created_at, expires_at, updated_at, \
+               amount_paid, amount_issued \
+             ) VALUES ( \
+               decode('0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20', 'hex'), \
+               'sat', 100, now(), now() + interval '10 minutes', now(), 0, 0 \
+             );",
+        )
+        .await
+        .unwrap();
+
+    let dir = directory("doctor_unpaid_cursor_blocked");
+    let doctor_env = [
+        ("DATABASE_URL", test_database.url()),
+        ("LND_ENDPOINT", lnd.endpoint()),
+        ("LND_TLS_CERT", lnd.tls_cert_base64()),
+        LND_MACAROON,
+        ("ALLOW_TRACKED_DEV_KEYS", "yes"),
+    ];
+    let output = tokio::time::timeout(
+        WAIT_MAX,
+        binary(&dir, &doctor_env).args(["doctor", "--json"]).output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let lnd_check = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["name"] == "lnd_probe")
+        .unwrap();
+    assert_eq!(lnd_check["status"], "fail", "{lnd_check}");
+    assert!(lnd_check["detail"].as_str().unwrap().contains("unpaid mint_quotes"), "{lnd_check}");
+
+    let ended = booted::Booted::refused("unpaid_blocks_seed", test_database.url(), &env).await;
+    assert_eq!(ended.stderr, "");
+    assert!(
+        ended.stdout.contains("unpaid mint_quotes block automatic tip seeding"),
+        "{}",
+        ended.stdout
+    );
+    let cursor_count: i64 =
+        client.query_one("SELECT count(*) FROM lightning_cursor", &[]).await.unwrap().get(0);
+    assert_eq!(cursor_count, 0);
+}
+
 fn line_of<'text>(text: &'text str, part: &str) -> &'text str {
     let lines: Vec<_> = text.lines().filter(|line| line.contains(part)).collect();
     assert_eq!(lines.len(), 1, "{part}: {text}");
