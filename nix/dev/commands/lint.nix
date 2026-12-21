@@ -659,6 +659,27 @@ in
       return "$status"
     }
 
+    docs_drift() {
+      local runbook_files=() docs=() status=0
+      files runbook_files 'docs/runbooks/*.md'
+      docs=(README.md "''${runbook_files[@]}" site/index.html)
+      if grep --line-number --fixed-strings --word-regexp -- 'serialmint serve' \
+        "''${docs[@]}" >&2; then
+        echo "docs_drift: use bare 'serialmint' instead of 'serialmint serve'" >&2
+        status=1
+      fi
+      if ! grep --quiet --fixed-strings -- 'serialmint_lnd_tls_certificate_remaining_seconds' \
+        README.md; then
+        echo "README.md: missing serialmint_lnd_tls_certificate_remaining_seconds" >&2
+        status=1
+      fi
+      if ! grep --quiet --fixed-strings -- 'postgres_tls' README.md; then
+        echo "README.md: missing postgres_tls" >&2
+        status=1
+      fi
+      return "$status"
+    }
+
     rule nix nix_files
     rule proto proto
     rule breaking breaking
@@ -677,6 +698,7 @@ in
     rule site-drift site_drift
     rule quickstart quickstart
     rule runbooks runbooks
+    rule docs-drift docs_drift
 
     if [ "''${#failed[@]}" -ne 0 ]; then
       echo "dev lint: these rules failed: ''${failed[*]}" >&2
