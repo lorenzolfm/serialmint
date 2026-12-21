@@ -485,6 +485,15 @@ mod tests {
         assert_eq!(custom.fee_reserve_percent_divisor().get(), 50);
         assert_eq!(custom.fee_reserve(100), 5);
         assert_eq!(custom.fee_reserve(500), 10);
+
+        let zero_min =
+            crate::melt::MeltLimits::new(1, 500, std::time::Duration::from_secs(60), 0, 50)
+                .unwrap();
+        assert_eq!(zero_min.fee_reserve_min(), 0);
+        assert_eq!(zero_min.fee_reserve(0), 0);
+        assert_eq!(zero_min.fee_reserve(1), 1);
+        assert_eq!(zero_min.fee_reserve(50), 1);
+        assert_eq!(zero_min.fee_reserve(51), 2);
     }
 
     #[tokio::test]
