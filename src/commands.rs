@@ -90,20 +90,23 @@ Remote gRPC Commands:
   controls          Get or update runtime mint/melt circuit breakers and MOTD
 
 Global Options (anywhere after admin for remote gRPC commands):
-  --endpoint <URI|HOST:PORT>  Admin gRPC endpoint (defaults to ADMIN_GRPC_SOCKET)
+  --endpoint <URI|HOST:PORT>  Admin gRPC endpoint
   --session-file <PATH>       Session token file path
   --ca-cert <PATH>            PEM CA bundle for https:// (defaults to system roots)
 
-Use https:// for remote servers. Bare host:port and http:// send credentials in plaintext.
+Use https:// through a trusted TLS proxy with gRPC support for remote servers.
+Bare host:port and http:// send credentials in plaintext.
 Use plaintext only on trusted loopback or through an encrypted tunnel.
 
 Options:
   -h, --help                  Print help
 
-Session file defaults, in order of preference:
-  SERIALMINT_ADMIN_SESSION
-  $XDG_RUNTIME_DIR/serialmint-admin.token
-  $HOME/.config/serialmint/admin.token
+Environment defaults (process environment only, unless noted):
+  SERIALMINT_ADMIN_ENDPOINT   Fallback for --endpoint (before ADMIN_GRPC_SOCKET)
+  SERIALMINT_ADMIN_CA_CERT    Fallback for --ca-cert (requires https://)
+  SERIALMINT_ADMIN_SESSION    Fallback for --session-file, before:
+                                $XDG_RUNTIME_DIR/serialmint-admin.token
+                                $HOME/.config/serialmint/admin.token
 ";
 
 const ADMIN_CREATE_HELP: &str = "\
@@ -177,9 +180,9 @@ macro_rules! remote_help {
             $usage,
             "
 Global Options:
-  --endpoint <URI|HOST:PORT>  Admin gRPC endpoint (defaults to ADMIN_GRPC_SOCKET)
-  --session-file <PATH>       Session token file path
-  --ca-cert <PATH>            PEM CA bundle for https:// (defaults to system roots)
+  --endpoint <URI|HOST:PORT>  Endpoint (env: SERIALMINT_ADMIN_ENDPOINT, then ADMIN_GRPC_SOCKET)
+  --session-file <PATH>       Session token file path (env: SERIALMINT_ADMIN_SESSION)
+  --ca-cert <PATH>            PEM CA bundle for https:// (env: SERIALMINT_ADMIN_CA_CERT)
 
 Use https:// for remote servers. Bare host:port and http:// send credentials in plaintext.
 Use plaintext only on trusted loopback or through an encrypted tunnel.

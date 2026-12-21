@@ -247,9 +247,11 @@ recovery codes and session tokens out of logs. The host commands below require a
 database, `DATABASE_URL` and `BLIND_INDEX_KEY`. Both forms of `admin create` also require all
 four `CIPHER_KEY_*` values and check the database keys. None requires `MINT_SEED` or `LND_*`.
 
-The sign-in and TOTP commands use the running admin service. Set `ADMIN_GRPC_SOCKET` to trusted
-loopback or use an encrypted tunnel because admin gRPC is plaintext. Keep the same endpoint
-and session file throughout.
+The sign-in and TOTP commands use the running admin service. The default `ADMIN_GRPC_SOCKET` uses
+plaintext gRPC; use trusted loopback, an encrypted tunnel, or a trusted HTTPS proxy with gRPC
+support (`--endpoint` / `SERIALMINT_ADMIN_ENDPOINT`, `--ca-cert` / `SERIALMINT_ADMIN_CA_CERT`).
+See [gRPC operator options](../../README.md#grpc-operator-subcommands) for TLS and environment
+settings. Keep the same endpoint and session file throughout.
 
 ### Lost Passkey or TOTP Device
 

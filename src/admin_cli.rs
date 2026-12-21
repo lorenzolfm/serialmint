@@ -30,48 +30,25 @@ enum AdminEndpoint {
 }
 
 impl AdminEndpoint {
-    fn uri(&self) -> tonic::transport::Uri {
-        let (scheme, authority) = match self {
-            Self::Http(authority) => ("http", authority),
-            Self::Https { authority, .. } => ("https", authority),
-        };
-        tonic::transport::Uri::builder()
-            .scheme(scheme)
-            .authority(authority.clone())
-            .path_and_query("/")
-            .build()
-            .unwrap_or_else(|error| unreachable!("validated admin authority: {error}"))
-    }
-}
-
-impl std::fmt::Display for AdminEndpoint {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(&self.uri(), formatter)
-    }
-}
-
-impl std::str::FromStr for AdminEndpoint {
-    type Err = String;
-
-    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+    fn parse(source: &str, raw: &str) -> Result<Self, String> {
         let (scheme, address) = match raw.split_once("://") {
             Some((scheme, address)) => {
                 if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-                    return Err("--endpoint: scheme must be http or https".to_owned());
+                    return Err(format!("{source}: scheme must be http or https"));
                 }
                 (Some(scheme), address.strip_suffix('/').unwrap_or(address))
             },
             None => (None, raw),
         };
         if address.contains('@') {
-            return Err("--endpoint: expected host:port without userinfo".to_owned());
+            return Err(format!("{source}: expected host:port without userinfo"));
         }
         if address.contains(['/', '?', '#']) {
-            return Err("--endpoint: paths, queries and fragments are not supported".to_owned());
+            return Err(format!("{source}: paths, queries and fragments are not supported"));
         }
         let invalid = || match scheme {
-            Some(_) => "--endpoint: invalid HTTP or HTTPS authority".to_owned(),
-            None => format!("--endpoint {raw}: expected http:// or https:// URI or host:port"),
+            Some(_) => format!("{source}: invalid HTTP or HTTPS authority"),
+            None => format!("{source} {raw}: expected http:// or https:// URI or host:port"),
         };
         let authority = address
             .parse::<axum::http::uri::Authority>()
@@ -99,6 +76,33 @@ impl std::str::FromStr for AdminEndpoint {
         } else {
             Ok(Self::Http(authority))
         }
+    }
+
+    fn uri(&self) -> tonic::transport::Uri {
+        let (scheme, authority) = match self {
+            Self::Http(authority) => ("http", authority),
+            Self::Https { authority, .. } => ("https", authority),
+        };
+        tonic::transport::Uri::builder()
+            .scheme(scheme)
+            .authority(authority.clone())
+            .path_and_query("/")
+            .build()
+            .unwrap_or_else(|error| unreachable!("validated admin authority: {error}"))
+    }
+}
+
+impl std::fmt::Display for AdminEndpoint {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.uri(), formatter)
+    }
+}
+
+impl std::str::FromStr for AdminEndpoint {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::parse("--endpoint", raw)
     }
 }
 
@@ -182,6 +186,7 @@ impl From<MeltCursor> for crate::proto::admin::PendingMeltCursor {
 #[derive(Debug, PartialEq)]
 pub(crate) struct Request {
     endpoint: Option<AdminEndpoint>,
+    ca_cert: Option<std::path::PathBuf>,
     pub(crate) session_file: Option<std::path::PathBuf>,
     pub(crate) action: Action,
 }
@@ -362,13 +367,7 @@ pub(crate) fn parse(words: &[String]) -> Result<Parsed, String> {
         ParsedAction::Help(topic) => return Ok(Parsed::Help(topic)),
         ParsedAction::Action(action) => action,
     };
-    if let Some(path) = ca_cert {
-        let Some(AdminEndpoint::Https { ca_cert, .. }) = &mut endpoint else {
-            return Err("--ca-cert requires an https:// endpoint".to_owned());
-        };
-        *ca_cert = Some(path);
-    }
-    Ok(Parsed::Request(Box::new(Request { endpoint, session_file, action })))
+    Ok(Parsed::Request(Box::new(Request { endpoint, ca_cert, session_file, action })))
 }
 
 fn parse_action(words: &[String], has_remote_flags: bool) -> Result<ParsedAction, String> {
@@ -1617,13 +1616,94 @@ fn dial_socket_addr(address: std::net::SocketAddr) -> std::net::SocketAddr {
     }
 }
 
-pub(crate) async fn run(request: Request) -> Result<std::process::ExitCode, String> {
-    let endpoint = match request.endpoint {
-        Some(endpoint) => endpoint,
-        None => {
-            dial_socket_addr(crate::environment::read_admin_grpc_socket()?).to_string().parse()?
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EndpointSource {
+    Flag,
+    EnvVar,
+    AdminGrpcSocket,
+}
+
+impl EndpointSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Flag => "--endpoint",
+            Self::EnvVar => "SERIALMINT_ADMIN_ENDPOINT",
+            Self::AdminGrpcSocket => "ADMIN_GRPC_SOCKET",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaCertSource {
+    Flag,
+    EnvVar,
+}
+
+impl CaCertSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Flag => "--ca-cert",
+            Self::EnvVar => "SERIALMINT_ADMIN_CA_CERT",
+        }
+    }
+}
+
+fn resolve_endpoint(
+    cli_endpoint: Option<AdminEndpoint>,
+    cli_ca_cert: Option<std::path::PathBuf>,
+) -> Result<AdminEndpoint, String> {
+    resolve_endpoint_with(
+        cli_endpoint,
+        cli_ca_cert,
+        crate::environment::read_admin_endpoint,
+        crate::environment::default_admin_ca_cert_path,
+        crate::environment::read_admin_grpc_socket,
+    )
+}
+
+fn resolve_endpoint_with(
+    cli_endpoint: Option<AdminEndpoint>,
+    cli_ca_cert: Option<std::path::PathBuf>,
+    read_env_endpoint: impl FnOnce() -> Result<Option<String>, String>,
+    read_env_ca_cert: impl FnOnce() -> Result<Option<std::path::PathBuf>, String>,
+    read_admin_socket: impl FnOnce() -> Result<std::net::SocketAddr, String>,
+) -> Result<AdminEndpoint, String> {
+    let (mut endpoint, endpoint_source) = match cli_endpoint {
+        Some(endpoint) => (endpoint, EndpointSource::Flag),
+        None => match read_env_endpoint()? {
+            Some(raw) => {
+                (AdminEndpoint::parse("SERIALMINT_ADMIN_ENDPOINT", &raw)?, EndpointSource::EnvVar)
+            },
+            None => (
+                AdminEndpoint::parse(
+                    "ADMIN_GRPC_SOCKET",
+                    &dial_socket_addr(read_admin_socket()?).to_string(),
+                )?,
+                EndpointSource::AdminGrpcSocket,
+            ),
         },
     };
+    let ca_cert = match cli_ca_cert {
+        Some(path) => Some((path, CaCertSource::Flag)),
+        None => read_env_ca_cert()?.map(|path| (path, CaCertSource::EnvVar)),
+    };
+    if let Some((path, ca_source)) = ca_cert {
+        match &mut endpoint {
+            AdminEndpoint::Https { ca_cert: slot, .. } => *slot = Some(path),
+            AdminEndpoint::Http(_) => {
+                return Err(format!(
+                    "{} requires an https:// endpoint (resolved endpoint from {} uses http://)",
+                    ca_source.as_str(),
+                    endpoint_source.as_str(),
+                ));
+            },
+        }
+    }
+    Ok(endpoint)
+}
+
+pub(crate) async fn run(request: Request) -> Result<std::process::ExitCode, String> {
+    let endpoint = resolve_endpoint(request.endpoint, request.ca_cert)?;
     let session_file = match request.session_file {
         Some(path) => path,
         None => crate::environment::default_admin_session_path()?,
@@ -1972,15 +2052,20 @@ fn remove_session_token(path: &std::path::Path) -> Result<(), String> {
     }
 }
 
+fn bearer_metadata(
+    token: &zeroize::Zeroizing<String>,
+) -> Result<tonic::metadata::MetadataValue<tonic::metadata::Ascii>, String> {
+    let header = zeroize::Zeroizing::new(format!("Bearer {}", token.as_str()));
+    tonic::metadata::MetadataValue::try_from(header.as_str())
+        .map_err(|_| "stored session token is not valid ASCII metadata".to_owned())
+}
+
 fn authorized<T>(
     message: T,
     token: &zeroize::Zeroizing<String>,
 ) -> Result<tonic::Request<T>, String> {
     let mut request = tonic::Request::new(message);
-    let header = zeroize::Zeroizing::new(format!("Bearer {}", token.as_str()));
-    let value = tonic::metadata::MetadataValue::try_from(header.as_str())
-        .map_err(|_| "stored session token is not valid ASCII metadata".to_owned())?;
-    request.metadata_mut().insert("authorization", value);
+    request.metadata_mut().insert("authorization", bearer_metadata(token)?);
     Ok(request)
 }
 
@@ -2582,19 +2667,28 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
     if summary.is_empty() || summary.len() > LOG_SUMMARY_BYTES_MAX { fallback() } else { summary }
 }
 
+async fn connect_admin_client(
+    endpoint: &AdminEndpoint,
+) -> Result<
+    crate::proto::admin::admin_service_client::AdminServiceClient<tonic::transport::Channel>,
+    String,
+> {
+    let channel = build_endpoint(endpoint)?
+        .connect()
+        .await
+        .map_err(|error| format!("connect {endpoint}: {error}"))?;
+    Ok(crate::proto::admin::admin_service_client::AdminServiceClient::new(channel))
+}
+
 async fn run_with_io(
     endpoint: &AdminEndpoint,
     session_file: &std::path::Path,
     action: Action,
     io: &mut Io<'_>,
 ) -> Result<std::process::ExitCode, String> {
-    let channel = build_endpoint(endpoint)?
-        .connect()
-        .await
-        .map_err(|error| format!("connect {endpoint}: {error}"))?;
-    let mut client = crate::proto::admin::admin_service_client::AdminServiceClient::new(channel);
-    match action {
+    let (action, token) = match action {
         Action::SignIn { email } => {
+            let mut client = connect_admin_client(endpoint).await?;
             let password = io.prompt_secret("Password").await?;
             let second_factor = prompt_second_factor(io).await?.into();
             let response = client
@@ -2618,9 +2712,18 @@ async fn run_with_io(
                 .map_err(|error| format!("stdout: {error}"))?;
             }
             io.out.flush().map_err(|error| format!("stdout: {error}"))?;
+            return Ok(std::process::ExitCode::SUCCESS);
         },
-        Action::SignOut => {
+        other => {
             let token = read_session_token(session_file)?;
+            bearer_metadata(&token)?;
+            (other, token)
+        },
+    };
+    let mut client = connect_admin_client(endpoint).await?;
+    match action {
+        Action::SignIn { .. } => unreachable!("handled before session preflight"),
+        Action::SignOut => {
             client
                 .sign_out(authorized(crate::proto::admin::SignOutRequest {}, &token)?)
                 .await
@@ -2631,7 +2734,6 @@ async fn run_with_io(
                 .map_err(|error| format!("stdout: {error}"))?;
         },
         Action::ChangePassword => {
-            let token = read_session_token(session_file)?;
             let current_password = io.prompt_secret("Current password").await?;
             let new_password = io.prompt_secret("New password").await?;
             let confirm_password = io.prompt_secret("Confirm new password").await?;
@@ -2653,7 +2755,6 @@ async fn run_with_io(
                 .map_err(|error| format!("stdout: {error}"))?;
         },
         Action::WhoAmI { json } => {
-            let token = read_session_token(session_file)?;
             let response = client
                 .who_am_i(authorized(crate::proto::admin::WhoAmIRequest {}, &token)?)
                 .await
@@ -2662,7 +2763,6 @@ async fn run_with_io(
             write_whoami(io.out, &response, json)?;
         },
         Action::AdminsList { after, active_only, json } => {
-            let token = read_session_token(session_file)?;
             let request = authorized(
                 crate::proto::admin::ListAdminsRequest {
                     after: after.map(|id| i64::from(*id)),
@@ -2678,7 +2778,6 @@ async fn run_with_io(
             write_admins_list(io.out, &response, json)?;
         },
         Action::TotpEnrol => {
-            let token = read_session_token(session_file)?;
             let response = client
                 .enrol_totp(authorized(crate::proto::admin::EnrolTotpRequest {}, &token)?)
                 .await
@@ -2690,7 +2789,6 @@ async fn run_with_io(
                 .map_err(|error| format!("stdout: {error}"))?;
         },
         Action::TotpConfirm => {
-            let token = read_session_token(session_file)?;
             let password = io.prompt_secret("Password").await?;
             let totp_code = io.prompt_secret("TOTP code").await?;
             let request = authorized(
@@ -2714,7 +2812,6 @@ async fn run_with_io(
             io.out.flush().map_err(|error| format!("stdout: {error}"))?;
         },
         Action::TotpRemove => {
-            let token = read_session_token(session_file)?;
             let proof = prompt_step_up(io).await?;
             let request =
                 authorized(crate::proto::admin::RemoveTotpRequest { proof: Some(proof) }, &token)?;
@@ -2724,7 +2821,6 @@ async fn run_with_io(
                 .map_err(|error| format!("stdout: {error}"))?;
         },
         Action::PermissionsList { public_id, after, json } => {
-            let token = read_session_token(session_file)?;
             let request = authorized(
                 crate::proto::admin::ListPermissionsRequest { public_id, after },
                 &token,
@@ -2737,7 +2833,6 @@ async fn run_with_io(
             write_permissions_list(io.out, &response, json)?;
         },
         Action::PermissionsGrant { public_id, method, expires_at } => {
-            let token = read_session_token(session_file)?;
             let proof = prompt_step_up(io).await?;
             let expiry = match expires_at {
                 Some(ts) => crate::proto::admin::grant_permission_request::Expiry::ExpiresAt(ts),
@@ -2758,7 +2853,6 @@ async fn run_with_io(
                 .map_err(|error| format!("stdout: {error}"))?;
         },
         Action::PermissionsRevoke { public_id, method } => {
-            let token = read_session_token(session_file)?;
             let proof = prompt_step_up(io).await?;
             let request = authorized(
                 crate::proto::admin::RevokePermissionRequest {
@@ -2774,7 +2868,6 @@ async fn run_with_io(
                 .map_err(|error| format!("stdout: {error}"))?;
         },
         Action::CronsList { json } => {
-            let token = read_session_token(session_file)?;
             let response = client
                 .list_crons(authorized(crate::proto::admin::ListCronsRequest {}, &token)?)
                 .await
@@ -2783,7 +2876,6 @@ async fn run_with_io(
             write_crons_list(io.out, &response, json)?;
         },
         Action::CronsSet { key, enabled } => {
-            let token = read_session_token(session_file)?;
             let (switch, label) = if enabled {
                 (crate::proto::admin::set_cron_enabled_request::Switch::On(()), "enabled")
             } else {
@@ -2811,7 +2903,6 @@ async fn run_with_io(
                 .map_err(|error| format!("stdout: {error}"))?;
         },
         Action::KeysetsList { json } => {
-            let token = read_session_token(session_file)?;
             let response = client
                 .list_keysets(authorized(crate::proto::admin::ListKeysetsRequest {}, &token)?)
                 .await
@@ -2820,7 +2911,6 @@ async fn run_with_io(
             write_keysets_list(io.out, &response, json)?;
         },
         Action::KeysetsRotate { input_fee_ppk, expected_active_keyset_id } => {
-            let token = read_session_token(session_file)?;
             let (keyset_id, details) = if let Some(id) = expected_active_keyset_id {
                 (id, String::new())
             } else {
@@ -2898,7 +2988,6 @@ async fn run_with_io(
                 mutations_only,
                 json,
             } = *logs_list;
-            let token = read_session_token(session_file)?;
             let (direction, after, before) = match order {
                 database::queries::admin_logs::Order::Asc { after } => {
                     (crate::proto::admin::admin_log_order::Direction::Asc(()), after, None)
@@ -2933,7 +3022,6 @@ async fn run_with_io(
             write_logs_list(io.out, &response, json)?;
         },
         Action::MeltsListPending { after, json } => {
-            let token = read_session_token(session_file)?;
             let after = after.map(crate::proto::admin::PendingMeltCursor::from);
             let request =
                 authorized(crate::proto::admin::ListPendingMeltsRequest { after }, &token)?;
@@ -2945,7 +3033,6 @@ async fn run_with_io(
             write_melts_list_pending(io.out, &response, json)?;
         },
         Action::MeltsReconcile { attempt, reason, resolution } => {
-            let token = read_session_token(session_file)?;
             let summary = match &resolution {
                 MeltReconcileResolution::Settle { fee_paid_satoshis } => {
                     format!("SETTLE (fee_paid={} sats)", **fee_paid_satoshis)
@@ -3064,7 +3151,6 @@ async fn run_with_io(
             .map_err(|error| format!("stdout: {error}"))?;
         },
         Action::MessagesListDead { address, after, json } => {
-            let token = read_session_token(session_file)?;
             let request = authorized(
                 crate::proto::admin::ListDeadMessagesRequest { address, after },
                 &token,
@@ -3077,7 +3163,6 @@ async fn run_with_io(
             write_messages_list_dead(io.out, &response, json)?;
         },
         Action::MessagesRevive { id } => {
-            let token = read_session_token(session_file)?;
             let confirmation = io
                 .prompt_line(&format!(
                     "Revive dead outbox message {id}? Revival can dispatch another Lightning \
@@ -3094,7 +3179,6 @@ async fn run_with_io(
                 .map_err(|error| format!("stdout: {error}"))?;
         },
         Action::MessagesDismiss { id, reason } => {
-            let token = read_session_token(session_file)?;
             let message_id = *id;
             let confirmation = io
                 .prompt_line(&format!(
@@ -3115,7 +3199,6 @@ async fn run_with_io(
                 .map_err(|error| format!("stdout: {error}"))?;
         },
         Action::Solvency { json } => {
-            let token = read_session_token(session_file)?;
             let request = authorized(crate::proto::admin::GetSolvencyRequest {}, &token)?;
             let response = client
                 .get_solvency(request)
@@ -3126,7 +3209,6 @@ async fn run_with_io(
                 .map_err(|error| format!("solvency: {error}"));
         },
         Action::ControlsGet { json } => {
-            let token = read_session_token(session_file)?;
             let request = authorized(crate::proto::admin::GetControlsRequest {}, &token)?;
             let response = client
                 .get_controls(request)
@@ -3136,7 +3218,6 @@ async fn run_with_io(
             write_operational_controls(io.out, &response, json)?;
         },
         Action::ControlsSet { update, json } => {
-            let token = read_session_token(session_file)?;
             let motd_update = match update.motd() {
                 features::operational_controls::MotdUpdate::Keep => {
                     crate::proto::admin::set_controls_request::MotdUpdate::Keep(())
@@ -4454,6 +4535,7 @@ mod tests {
             parsed,
             crate::admin_cli::Request {
                 endpoint: Some("127.0.0.1:50052".parse().unwrap()),
+                ca_cert: None,
                 session_file: Some(std::path::PathBuf::from("/tmp/tok")),
                 action: crate::admin_cli::Action::LogsList(Box::new(crate::admin_cli::LogsList {
                     order: database::queries::admin_logs::Order::Asc {
@@ -4520,9 +4602,13 @@ mod tests {
             with_tls_before.endpoint,
             Some(crate::admin_cli::AdminEndpoint::Https {
                 authority: "mint.example.com:443".parse().unwrap(),
-                ca_cert: Some("/tmp/ca.pem".into()),
+                ca_cert: None,
             })
         );
+        assert_eq!(with_tls_before.ca_cert, Some(std::path::PathBuf::from("/tmp/ca.pem")));
+        let ca_only = parse_request(&["whoami", "--ca-cert", "/tmp/ca.pem"]);
+        assert_eq!(ca_only.endpoint, None);
+        assert_eq!(ca_only.ca_cert, Some(std::path::PathBuf::from("/tmp/ca.pem")));
 
         assert!(crate::admin_cli::parse(&words(&["--endpoint"])).is_err());
         assert!(crate::admin_cli::parse(&words(&["--endpoint", "bad"])).is_err());
@@ -5170,6 +5256,7 @@ mod tests {
             trailing,
             crate::admin_cli::Request {
                 endpoint: Some("mint.internal:50052".parse().unwrap()),
+                ca_cert: None,
                 session_file: Some(std::path::PathBuf::from("/tmp/tok")),
                 action: crate::admin_cli::Action::LogsList(Box::new(crate::admin_cli::LogsList {
                     order: database::queries::admin_logs::Order::Asc {
@@ -5545,10 +5632,12 @@ mod tests {
         let _ = std::fs::remove_file(&missing);
         let request = crate::admin_cli::Request {
             endpoint: Some("127.0.0.1:1".parse().unwrap()),
+            ca_cert: None,
             session_file: Some(missing),
             action: crate::admin_cli::Action::WhoAmI { json: false },
         };
-        assert!(crate::admin_cli::run(request).await.is_err());
+        let error = crate::admin_cli::run(request).await.unwrap_err();
+        assert!(error.contains("serialmint admin sign-in <email>"), "{error}");
     }
 
     #[test]
@@ -5631,24 +5720,180 @@ mod tests {
             &["whoami", "--ca-cert", "ca.pem", "--endpoint", "http://localhost"],
             &["--endpoint", "localhost:443", "whoami", "--ca-cert", "ca.pem"],
         ] {
-            let error = crate::admin_cli::parse(&words(args)).unwrap_err();
+            let parsed = parse_request(args);
+            let error = crate::admin_cli::resolve_endpoint_with(
+                parsed.endpoint,
+                parsed.ca_cert,
+                || Ok(None),
+                || Ok(None),
+                || Ok("127.0.0.1:50052".parse().unwrap()),
+            )
+            .unwrap_err();
             assert!(error.contains("https://"), "{error}");
+            assert!(error.contains("--ca-cert"), "{error}");
         }
+    }
+
+    fn resolve_cli_endpoint(request: crate::admin_cli::Request) -> crate::admin_cli::AdminEndpoint {
+        crate::admin_cli::resolve_endpoint_with(
+            request.endpoint,
+            request.ca_cert,
+            || Ok(None),
+            || Ok(None),
+            || panic!("ADMIN_GRPC_SOCKET should not be read"),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn resolve_endpoint_enforces_precedence_and_ca_cert_scheme_validation() {
+        let cli_https = "https://cli.example.com:443".parse().unwrap();
+        let resolved = crate::admin_cli::resolve_endpoint_with(
+            Some(cli_https),
+            Some(std::path::PathBuf::from("/cli/ca.pem")),
+            || panic!("SERIALMINT_ADMIN_ENDPOINT should not be read when --endpoint is set"),
+            || panic!("SERIALMINT_ADMIN_CA_CERT should not be read when --ca-cert is set"),
+            || panic!("ADMIN_GRPC_SOCKET should not be read when --endpoint is set"),
+        )
+        .unwrap();
+        assert_eq!(
+            resolved,
+            crate::admin_cli::AdminEndpoint::Https {
+                authority: "cli.example.com:443".parse().unwrap(),
+                ca_cert: Some(std::path::PathBuf::from("/cli/ca.pem")),
+            }
+        );
+
+        let from_env = crate::admin_cli::resolve_endpoint_with(
+            None,
+            None,
+            || Ok(Some("https://env.example.com:443".to_owned())),
+            || Ok(Some(std::path::PathBuf::from("/env/ca.pem"))),
+            || panic!("ADMIN_GRPC_SOCKET should not be read when SERIALMINT_ADMIN_ENDPOINT is set"),
+        )
+        .unwrap();
+        assert_eq!(
+            from_env,
+            crate::admin_cli::AdminEndpoint::Https {
+                authority: "env.example.com:443".parse().unwrap(),
+                ca_cert: Some(std::path::PathBuf::from("/env/ca.pem")),
+            }
+        );
+
+        let cli_ca_with_env_endpoint = crate::admin_cli::resolve_endpoint_with(
+            None,
+            Some(std::path::PathBuf::from("/cli/ca.pem")),
+            || Ok(Some("https://env.example.com:443".to_owned())),
+            || panic!("SERIALMINT_ADMIN_CA_CERT should not be read when --ca-cert is set"),
+            || panic!("ADMIN_GRPC_SOCKET should not be read"),
+        )
+        .unwrap();
+        assert_eq!(
+            cli_ca_with_env_endpoint,
+            crate::admin_cli::AdminEndpoint::Https {
+                authority: "env.example.com:443".parse().unwrap(),
+                ca_cert: Some(std::path::PathBuf::from("/cli/ca.pem")),
+            }
+        );
+
+        let env_ca_with_cli_endpoint = crate::admin_cli::resolve_endpoint_with(
+            Some("https://cli.example.com:443".parse().unwrap()),
+            None,
+            || panic!("SERIALMINT_ADMIN_ENDPOINT should not be read"),
+            || Ok(Some(std::path::PathBuf::from("/env/ca.pem"))),
+            || panic!("ADMIN_GRPC_SOCKET should not be read"),
+        )
+        .unwrap();
+        assert_eq!(
+            env_ca_with_cli_endpoint,
+            crate::admin_cli::AdminEndpoint::Https {
+                authority: "cli.example.com:443".parse().unwrap(),
+                ca_cert: Some(std::path::PathBuf::from("/env/ca.pem")),
+            }
+        );
+
+        let env_https_system_roots = crate::admin_cli::resolve_endpoint_with(
+            None,
+            None,
+            || Ok(Some("https://env.example.com:443".to_owned())),
+            || Ok(None),
+            || panic!("ADMIN_GRPC_SOCKET should not be read"),
+        )
+        .unwrap();
+        assert_eq!(
+            env_https_system_roots,
+            crate::admin_cli::AdminEndpoint::Https {
+                authority: "env.example.com:443".parse().unwrap(),
+                ca_cert: None,
+            }
+        );
+
+        let fallback_socket = crate::admin_cli::resolve_endpoint_with(
+            None,
+            None,
+            || Ok(None),
+            || Ok(None),
+            || Ok("0.0.0.0:50052".parse().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(fallback_socket.to_string(), "http://127.0.0.1:50052/");
+
+        let env_ca_on_socket = crate::admin_cli::resolve_endpoint_with(
+            None,
+            None,
+            || Ok(None),
+            || Ok(Some(std::path::PathBuf::from("/env/ca.pem"))),
+            || Ok("127.0.0.1:50052".parse().unwrap()),
+        )
+        .unwrap_err();
+        assert!(env_ca_on_socket.contains("SERIALMINT_ADMIN_CA_CERT"), "{env_ca_on_socket}");
+        assert!(env_ca_on_socket.contains("ADMIN_GRPC_SOCKET"), "{env_ca_on_socket}");
+        assert!(env_ca_on_socket.contains("https://"), "{env_ca_on_socket}");
+
+        let cli_ca_on_env_http = crate::admin_cli::resolve_endpoint_with(
+            None,
+            Some(std::path::PathBuf::from("/cli/ca.pem")),
+            || Ok(Some("http://mint.internal:50052".to_owned())),
+            || Ok(None),
+            || panic!("ADMIN_GRPC_SOCKET should not be read"),
+        )
+        .unwrap_err();
+        assert!(cli_ca_on_env_http.contains("--ca-cert"), "{cli_ca_on_env_http}");
+        assert!(cli_ca_on_env_http.contains("SERIALMINT_ADMIN_ENDPOINT"), "{cli_ca_on_env_http}");
+
+        let env_ca_on_cli_http = crate::admin_cli::resolve_endpoint_with(
+            Some("http://127.0.0.1:50052".parse().unwrap()),
+            None,
+            || Ok(None),
+            || Ok(Some(std::path::PathBuf::from("/env/ca.pem"))),
+            || panic!("ADMIN_GRPC_SOCKET should not be read"),
+        )
+        .unwrap_err();
+        assert!(env_ca_on_cli_http.contains("SERIALMINT_ADMIN_CA_CERT"), "{env_ca_on_cli_http}");
+        assert!(env_ca_on_cli_http.contains("--endpoint"), "{env_ca_on_cli_http}");
+
+        let bad_env_endpoint = crate::admin_cli::resolve_endpoint_with(
+            None,
+            None,
+            || Ok(Some("ftp://mint.example.com".to_owned())),
+            || Ok(None),
+            || panic!("ADMIN_GRPC_SOCKET should not be read"),
+        )
+        .unwrap_err();
+        assert!(bad_env_endpoint.contains("SERIALMINT_ADMIN_ENDPOINT"), "{bad_env_endpoint}");
     }
 
     #[test]
     fn ca_cert_must_contain_valid_certificates_and_fit_within_one_mib() {
         let dir = test_directory("ca-cert");
         let path = dir.join("ca.pem");
-        let endpoint = parse_request(&[
+        let endpoint = resolve_cli_endpoint(parse_request(&[
             "whoami",
             "--endpoint",
             "https://localhost",
             "--ca-cert",
             path.to_str().unwrap(),
-        ])
-        .endpoint
-        .unwrap();
+        ]));
         let missing_ca = crate::admin_cli::build_endpoint(&endpoint).unwrap_err();
         assert!(missing_ca.contains("ca-cert"), "{missing_ca}");
         for invalid in [
@@ -5876,12 +6121,26 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         let url = format!("https://{addr}");
         let untrusted = url.parse().unwrap();
         assert!(run_cli(&untrusted, &token_path, &["whoami"], "").await.is_err());
-        let trusted =
-            parse_request(&["whoami", "--endpoint", &url, "--ca-cert", ca_path.to_str().unwrap()])
-                .endpoint
-                .unwrap();
+        let trusted = resolve_cli_endpoint(parse_request(&[
+            "whoami",
+            "--endpoint",
+            &url,
+            "--ca-cert",
+            ca_path.to_str().unwrap(),
+        ]));
         let (whoami, _) = run_cli(&trusted, &token_path, &["whoami"], "").await.unwrap();
         assert!(whoami.contains("01955555-5555-7555-8555-555555555555"), "{whoami}");
+
+        let from_env = crate::admin_cli::resolve_endpoint_with(
+            None,
+            None,
+            || Ok(Some(url.clone())),
+            || Ok(Some(ca_path.clone())),
+            || panic!("ADMIN_GRPC_SOCKET should not be read"),
+        )
+        .unwrap();
+        let (env_whoami, _) = run_cli(&from_env, &token_path, &["whoami"], "").await.unwrap();
+        assert!(env_whoami.contains("01955555-5555-7555-8555-555555555555"), "{env_whoami}");
 
         let rotate = [
             "keysets",
@@ -5963,10 +6222,13 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         let dir = test_directory("tls-timeout");
         let path = dir.join("ca.pem");
         std::fs::write(&path, TEST_CA_PEM).unwrap();
-        let endpoint =
-            parse_request(&["whoami", "--endpoint", &url, "--ca-cert", path.to_str().unwrap()])
-                .endpoint
-                .unwrap();
+        let endpoint = resolve_cli_endpoint(parse_request(&[
+            "whoami",
+            "--endpoint",
+            &url,
+            "--ca-cert",
+            path.to_str().unwrap(),
+        ]));
         let builder = crate::admin_cli::build_endpoint(&endpoint).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         let client = tokio::spawn(async move { builder.connect().await });
@@ -5982,6 +6244,127 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         let result = tokio::time::timeout(crate::admin_cli::REQUEST_TIMEOUT, client).await;
         assert!(result.unwrap().unwrap().is_err());
         drop(peer);
+    }
+
+    #[tokio::test]
+    async fn authenticated_actions_fail_session_preflight_before_dialing_while_sign_in_connects() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("https://{}", listener.local_addr().unwrap());
+        let dir = test_directory("session-preflight");
+        let ca_path = dir.join("ca.pem");
+        std::fs::write(&ca_path, TEST_CA_PEM).unwrap();
+        let endpoint = resolve_cli_endpoint(parse_request(&[
+            "whoami",
+            "--endpoint",
+            &url,
+            "--ca-cert",
+            ca_path.to_str().unwrap(),
+        ]));
+        let missing = dir.join("missing.token");
+        let empty = dir.join("empty.token");
+        std::fs::write(&empty, "\n").unwrap();
+        let invalid_metadata = dir.join("invalid-metadata.token");
+        std::fs::write(&invalid_metadata, "tok-\x07\n").unwrap();
+
+        let authenticated_commands: &[&[&str]] = &[
+            &["sign-out"],
+            &["change-password"],
+            &["whoami"],
+            &["list"],
+            &["totp", "enrol"],
+            &["totp", "confirm"],
+            &["totp", "remove"],
+            &["permissions", "list", "01955555-5555-7555-8555-555555555555"],
+            &[
+                "permissions",
+                "grant",
+                "01955555-5555-7555-8555-555555555555",
+                "/serialmint.admin.v1.AdminService/ListKeysets",
+            ],
+            &[
+                "permissions",
+                "revoke",
+                "01955555-5555-7555-8555-555555555555",
+                "/serialmint.admin.v1.AdminService/ListKeysets",
+            ],
+            &["crons", "list"],
+            &["crons", "enable", "settle-pending-melts"],
+            &["keysets", "list"],
+            &["keysets", "rotate", "--input-fee", "0"],
+            &["logs", "list"],
+            &["melts", "list-pending"],
+            &[
+                "melts",
+                "reconcile",
+                "--id",
+                "1",
+                "--pay-message-id",
+                "2",
+                "--payment-hash",
+                "0000000000000000000000000000000000000000000000000000000000000000",
+                "--fail",
+                "expired",
+                "--reason",
+                "OPS-1",
+            ],
+            &["messages", "list-dead"],
+            &["messages", "revive", "1"],
+            &["messages", "dismiss", "1", "--reason", "OPS-1"],
+            &["solvency"],
+            &["controls", "get"],
+            &["controls", "set", "--mint-disabled", "true"],
+        ];
+
+        for args in authenticated_commands {
+            let error = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                run_cli(&endpoint, &missing, args, ""),
+            )
+            .await
+            .expect("session preflight must fail immediately without waiting for CONNECT_TIMEOUT")
+            .unwrap_err();
+            assert!(error.contains("serialmint admin sign-in <email>"), "{args:?}: {error}",);
+        }
+
+        let empty_err = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            run_cli(&endpoint, &empty, &["solvency"], ""),
+        )
+        .await
+        .expect("empty session file must fail immediately")
+        .unwrap_err();
+        assert!(empty_err.contains("is empty"), "{empty_err}");
+
+        let invalid_metadata_err = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            run_cli(&endpoint, &invalid_metadata, &["solvency"], ""),
+        )
+        .await
+        .expect("invalid metadata session token must fail immediately")
+        .unwrap_err();
+        assert!(
+            invalid_metadata_err.contains("stored session token is not valid ASCII metadata"),
+            "{invalid_metadata_err}",
+        );
+
+        let no_dial =
+            tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept()).await;
+        assert!(no_dial.is_err(), "authenticated preflight failures must not dial");
+
+        let accept_task = tokio::spawn(async move {
+            let (peer, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(1), listener.accept())
+                    .await
+                    .expect("sign-in must bypass session preflight and dial the endpoint")
+                    .unwrap();
+            drop(peer);
+        });
+        let sign_in_err =
+            run_cli(&endpoint, &missing, &["sign-in", "admin@example.com"], "").await.unwrap_err();
+        accept_task.await.unwrap();
+        assert!(sign_in_err.contains("connect"), "{sign_in_err}");
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     async fn run_cli_with_exit_code(

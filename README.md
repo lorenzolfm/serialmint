@@ -230,12 +230,14 @@ to a gRPC subcommand.
 
 - `--endpoint <uri|host:port>` accepts an `http://` or `https://` URI with a hostname, IPv4
   address or bracketed IPv6 address. Omit credentials, paths, queries and fragments.
-  Bare `host:port` uses plaintext HTTP. Without this flag, the CLI reads `ADMIN_GRPC_SOCKET`
-  (an IP address and port) from the process environment, then `.env.override`, then `.env`,
-  rewriting `0.0.0.0` to `127.0.0.1` and `::` to `::1`. Use `https://` for remote servers, or a
-  trusted loopback address / encrypted tunnel for plaintext HTTP.
+  Bare `host:port` uses plaintext HTTP. Without this flag, the CLI checks
+  `SERIALMINT_ADMIN_ENDPOINT` in the process environment only, then falls back to
+  `ADMIN_GRPC_SOCKET` (an IP address and port) from the process environment, `.env.override`, then
+  `.env`, rewriting `0.0.0.0` to `127.0.0.1` and `::` to `::1`. Use `https://` for remote servers,
+  or a trusted loopback address / encrypted tunnel for plaintext HTTP.
 - `--ca-cert <path>` replaces the system trust roots with a PEM CA bundle of up to 1 MiB.
-  It requires an explicit `https://` endpoint.
+  Without this flag, the CLI checks `SERIALMINT_ADMIN_CA_CERT` in the process environment only,
+  otherwise using the system trust roots. Any configured CA bundle requires an `https://` endpoint.
 - `--session-file <path>` selects the token file, written with mode `0600` on Unix. Prefix a
   filename starting with a dash with `./`. By default the CLI uses the first non-empty setting
   in this order, with the paths shown below.
@@ -243,14 +245,17 @@ to a gRPC subcommand.
   2. `$XDG_RUNTIME_DIR/serialmint-admin.token`
   3. `$HOME/.config/serialmint/admin.token`
 
-Repeat the endpoint and any CA option on each command. The token file stores only the token.
-Use a separate session file for each mint. This example uses a private CA.
+Export the `SERIALMINT_ADMIN_*` variables once per shell to avoid repeating flags on each command;
+passing `--endpoint`, `--ca-cert`, or `--session-file` overrides the corresponding environment
+variable. The token file stores only the token. Use a separate session file for each mint. This
+example uses a private CA.
 
 ```sh
-endpoint=https://mint.example.com:443
+export SERIALMINT_ADMIN_ENDPOINT=https://mint.example.com:443
+export SERIALMINT_ADMIN_CA_CERT=/path/to/ca.pem
 export SERIALMINT_ADMIN_SESSION="$HOME/.config/serialmint/mint-example.token"
-serialmint admin sign-in admin@example.com --endpoint "$endpoint" --ca-cert /path/to/ca.pem
-serialmint admin --endpoint "$endpoint" --ca-cert /path/to/ca.pem whoami
+serialmint admin sign-in admin@example.com
+serialmint admin whoami
 ```
 
 `admin logs list` includes decoded request summaries by default. When a summary is unavailable,
