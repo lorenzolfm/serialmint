@@ -302,6 +302,7 @@ async fn proofs_and_blind_signatures_round_trip_and_reject_duplicate_primary_key
                 &melt_request,
                 database::queries::mint_quotes::PaymentHash::new([0xcd; 32]),
                 connection.now().get() + std::time::Duration::from_mins(10),
+                connection.now().get() + std::time::Duration::from_mins(10),
             )
             .await
         })
@@ -809,6 +810,7 @@ async fn balance_deltas_stay_exact_under_concurrent_serializable_writes() {
                         &request,
                         database::queries::mint_quotes::PaymentHash::new(payment_hash),
                         connection.now().get() + std::time::Duration::from_mins(10),
+                        connection.now().get() + std::time::Duration::from_mins(10),
                     )
                     .await
                 })
@@ -1197,6 +1199,7 @@ async fn keyset_balance_deltas_guards_reject_illegal_mutations() {
                 &melt_request,
                 database::queries::mint_quotes::PaymentHash::new([0xbb_u8; 32]),
                 connection.now().get() + std::time::Duration::from_mins(10),
+                connection.now().get() + std::time::Duration::from_mins(10),
             )
             .await
         })
@@ -1446,6 +1449,7 @@ async fn find_states_by_hashed_secrets_covers_all_states_and_matches_full_lookup
                 &melt_request,
                 database::queries::mint_quotes::PaymentHash::new([0xbc_u8; 32]),
                 connection.now().get() + std::time::Duration::from_mins(10),
+                connection.now().get() + std::time::Duration::from_mins(10),
             )
             .await
         })
@@ -1595,6 +1599,7 @@ async fn unused_keyset_indexes_are_absent_and_melt_settlement_uses_hot_updates()
     let melt_request = database::queries::melt_quotes::MeltRequest::Fixed(invoice);
     let melt_quote = database
         .write(async |connection| {
+            let expires_at = connection.now().get() + std::time::Duration::from_mins(10);
             database::queries::melt_quotes::create(
                 connection,
                 quote_digest,
@@ -1603,7 +1608,8 @@ async fn unused_keyset_indexes_are_absent_and_melt_settlement_uses_hot_updates()
                 database::types::NonNegativeBigint::try_from(0).unwrap(),
                 &melt_request,
                 database::queries::mint_quotes::PaymentHash::new([0xcd_u8; 32]),
-                connection.now().get() + std::time::Duration::from_mins(10),
+                expires_at,
+                expires_at,
             )
             .await
         })

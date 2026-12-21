@@ -453,38 +453,55 @@ pub enum QuoteOutcome {
     MeltDisabled,
 }
 
-pub async fn quote(
-    database: &database::Pool,
-    unit: database::queries::keysets::MintUnit,
-    raw_request: String,
-    option: Option<QuoteOption>,
-    node_info: &LightningNodeInfo,
-) -> Result<QuoteOutcome, database::Error> {
-    quote_with_limits(database, unit, raw_request, option, node_info, &MeltLimits::DEFAULT).await
+#[derive(Debug)]
+pub enum QuoteError {
+    Database(database::Error),
+    ParseCancelled(tokio::task::JoinError),
 }
 
-pub async fn quote_with_limits(
-    database: &database::Pool,
+impl std::fmt::Display for QuoteError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Database(error) => write!(formatter, "creating melt quote: {error}"),
+            Self::ParseCancelled(error) => {
+                write!(formatter, "bolt11 invoice parsing was cancelled: {error}")
+            },
+        }
+    }
+}
+
+impl std::error::Error for QuoteError {}
+
+struct PreparedMeltQuote {
+    amount_positive: database::types::PositiveBigint,
+    reserve_non_negative: database::types::NonNegativeBigint,
+    melt_request: database::queries::melt_quotes::MeltRequest,
+    payment_hash: database::queries::mint_quotes::PaymentHash,
+    invoice_expires_at: time::OffsetDateTime,
+}
+
+enum PrepareQuoteOutcome {
+    Prepared(PreparedMeltQuote),
+    Refused(QuoteOutcome),
+}
+
+fn prepare_melt_quote(
     unit: database::queries::keysets::MintUnit,
-    raw_request: String,
+    stored_request: database::queries::mint_quotes::Bolt11Invoice,
     option: Option<QuoteOption>,
-    node_info: &LightningNodeInfo,
-    limits: &MeltLimits,
-) -> Result<QuoteOutcome, database::Error> {
-    let canonical = raw_request.trim().to_ascii_lowercase();
-    let Ok(stored_request) = database::queries::mint_quotes::Bolt11Invoice::new(canonical) else {
-        return Ok(QuoteOutcome::InvoiceUnreadable);
-    };
+    node_info: LightningNodeInfo,
+    limits: MeltLimits,
+) -> PrepareQuoteOutcome {
     let parsed: lightning_invoice::Bolt11Invoice = match stored_request.as_str().parse() {
         Ok(invoice) => invoice,
-        Err(_) => return Ok(QuoteOutcome::InvoiceUnreadable),
+        Err(_) => return PrepareQuoteOutcome::Refused(QuoteOutcome::InvoiceUnreadable),
     };
     if LightningNetwork::from(parsed.currency()) != node_info.network {
-        return Ok(QuoteOutcome::WrongNetwork);
+        return PrepareQuoteOutcome::Refused(QuoteOutcome::WrongNetwork);
     }
     let payee = parsed.payee_pub_key().copied().unwrap_or_else(|| parsed.recover_payee_pub_key());
     if payee.serialize() == node_info.identity_pubkey.to_compressed_bytes() {
-        return Ok(QuoteOutcome::SelfPayment);
+        return PrepareQuoteOutcome::Refused(QuoteOutcome::SelfPayment);
     }
     let (amount_satoshis, melt_request) =
         match (stored_request.into_kind(), parsed.amount_milli_satoshis(), option) {
@@ -495,19 +512,19 @@ pub async fn quote_with_limits(
             ) => {
                 let amount_satoshis = amount_milli_satoshis.div_ceil(MILLISATOSHIS_PER_SATOSHI);
                 if !(limits.min_amount..=limits.max_amount).contains(&amount_satoshis) {
-                    return Ok(QuoteOutcome::AmountOutOfRange);
+                    return PrepareQuoteOutcome::Refused(QuoteOutcome::AmountOutOfRange);
                 }
                 (amount_satoshis, database::queries::melt_quotes::MeltRequest::Fixed(invoice))
             },
             (database::queries::mint_quotes::Bolt11InvoiceKind::Amountless(_), None, None) => {
-                return Ok(QuoteOutcome::AmountlessNotSupported);
+                return PrepareQuoteOutcome::Refused(QuoteOutcome::AmountlessNotSupported);
             },
             (
                 database::queries::mint_quotes::Bolt11InvoiceKind::Fixed(_),
                 Some(_),
                 Some(QuoteOption::Amountless { .. }),
             ) => {
-                return Ok(QuoteOutcome::InvoiceAmountMismatch);
+                return PrepareQuoteOutcome::Refused(QuoteOutcome::InvoiceAmountMismatch);
             },
             (
                 database::queries::mint_quotes::Bolt11InvoiceKind::Amountless(invoice),
@@ -518,10 +535,10 @@ pub async fn quote_with_limits(
                     if !(limits.min_milli_satoshis()..=limits.max_milli_satoshis())
                         .contains(&amount_milli_satoshis)
                     {
-                        return Ok(QuoteOutcome::AmountOutOfRange);
+                        return PrepareQuoteOutcome::Refused(QuoteOutcome::AmountOutOfRange);
                     }
                     if !amount_milli_satoshis.is_multiple_of(MILLISATOSHIS_PER_SATOSHI) {
-                        return Ok(QuoteOutcome::AmountNotRepresentable);
+                        return PrepareQuoteOutcome::Refused(QuoteOutcome::AmountNotRepresentable);
                     }
                     let amount_satoshis = amount_milli_satoshis / MILLISATOSHIS_PER_SATOSHI;
                     assert_eq!(amount_satoshis * MILLISATOSHIS_PER_SATOSHI, amount_milli_satoshis);
@@ -558,14 +575,62 @@ pub async fn quote_with_limits(
         .and_then(|value| database::types::NonNegativeBigint::try_from(value).ok())
         .unwrap_or_else(|| unreachable!("MeltLimits fee_reserve fits in NonNegativeBigint"));
     let Some(invoice_expires_at) = parse_invoice_expires_at(&parsed) else {
-        return Ok(QuoteOutcome::InvoiceUnreadable);
+        return PrepareQuoteOutcome::Refused(QuoteOutcome::InvoiceUnreadable);
     };
     let hash_slice: &[u8] = parsed.payment_hash().as_ref();
     let Ok(hash_bytes) = <[u8; database::queries::mint_quotes::DIGEST_BYTES]>::try_from(hash_slice)
     else {
-        return Ok(QuoteOutcome::InvoiceUnreadable);
+        return PrepareQuoteOutcome::Refused(QuoteOutcome::InvoiceUnreadable);
     };
     let payment_hash = database::queries::mint_quotes::PaymentHash::new(hash_bytes);
+    PrepareQuoteOutcome::Prepared(PreparedMeltQuote {
+        amount_positive,
+        reserve_non_negative,
+        melt_request,
+        payment_hash,
+        invoice_expires_at,
+    })
+}
+
+pub async fn quote(
+    database: &database::Pool,
+    unit: database::queries::keysets::MintUnit,
+    raw_request: String,
+    option: Option<QuoteOption>,
+    node_info: &LightningNodeInfo,
+) -> Result<QuoteOutcome, QuoteError> {
+    quote_with_limits(database, unit, raw_request, option, node_info, &MeltLimits::DEFAULT).await
+}
+
+pub async fn quote_with_limits(
+    database: &database::Pool,
+    unit: database::queries::keysets::MintUnit,
+    raw_request: String,
+    option: Option<QuoteOption>,
+    node_info: &LightningNodeInfo,
+    limits: &MeltLimits,
+) -> Result<QuoteOutcome, QuoteError> {
+    let canonical = raw_request.trim().to_ascii_lowercase();
+    let Ok(stored_request) = database::queries::mint_quotes::Bolt11Invoice::new(canonical) else {
+        return Ok(QuoteOutcome::InvoiceUnreadable);
+    };
+    let node_info = *node_info;
+    let limits = *limits;
+    let prepared = crate::admins::off_the_workers(move || {
+        prepare_melt_quote(unit, stored_request, option, node_info, limits)
+    })
+    .await
+    .map_err(|cancelled| QuoteError::ParseCancelled(cancelled.0))?;
+    let PreparedMeltQuote {
+        amount_positive,
+        reserve_non_negative,
+        melt_request,
+        payment_hash,
+        invoice_expires_at,
+    } = match prepared {
+        PrepareQuoteOutcome::Prepared(prepared) => prepared,
+        PrepareQuoteOutcome::Refused(outcome) => return Ok(outcome),
+    };
     let quote_life = limits.quote_life;
 
     database
@@ -603,11 +668,13 @@ pub async fn quote_with_limits(
                 &melt_request,
                 payment_hash,
                 expires_at,
+                invoice_expires_at,
             )
             .await?;
             Ok(QuoteOutcome::Quoted { quote_id, quote: Box::new(stored) })
         })
         .await
+        .map_err(QuoteError::Database)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1447,8 +1514,31 @@ pub enum PendingPaymentOutcome {
     NotFound,
 }
 
+#[derive(Debug)]
+pub enum PendingPaymentError {
+    Database(database::Error),
+    ParseCancelled(tokio::task::JoinError),
+}
+
+impl std::fmt::Display for PendingPaymentError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Database(error) => write!(formatter, "reading pending melt payment: {error}"),
+            Self::ParseCancelled(error) => {
+                write!(formatter, "bolt11 invoice parsing was cancelled: {error}")
+            },
+        }
+    }
+}
+
+impl std::error::Error for PendingPaymentError {}
+
 enum PendingPaymentLookup {
-    Pending { payment: PendingPayment, now: time::OffsetDateTime },
+    Pending {
+        payment: PendingPayment,
+        invoice_expires_at: Option<time::OffsetDateTime>,
+        now: time::OffsetDateTime,
+    },
     NotPending,
     NotFound,
 }
@@ -1457,7 +1547,7 @@ pub async fn pending_payment(
     database: &database::Pool,
     quote_digest: database::queries::mint_quotes::QuoteDigest,
     expected_state_version: u32,
-) -> Result<PendingPaymentOutcome, database::Error> {
+) -> Result<PendingPaymentOutcome, PendingPaymentError> {
     let lookup = database
         .read(async move |connection| {
             let now = connection.now().get();
@@ -1480,13 +1570,23 @@ pub async fn pending_payment(
                     fee_reserve: quote.fee_reserve(),
                     state_version: quote.state_version(),
                 },
+                invoice_expires_at: quote.invoice_expires_at(),
                 now,
             })
         })
-        .await?;
+        .await
+        .map_err(PendingPaymentError::Database)?;
     Ok(match lookup {
-        PendingPaymentLookup::Pending { payment, now } => {
-            let invoice_expired_for = invoice_expires_at(&payment.request)
+        PendingPaymentLookup::Pending { payment, invoice_expires_at: Some(expires_at), now } => {
+            let invoice_expired_for = std::time::Duration::try_from(now - expires_at).ok();
+            PendingPaymentOutcome::Pending { payment, invoice_expired_for }
+        },
+        PendingPaymentLookup::Pending { payment, invoice_expires_at: None, now } => {
+            let request = payment.request.clone();
+            let expires_at = crate::admins::off_the_workers(move || invoice_expires_at(&request))
+                .await
+                .map_err(|cancelled| PendingPaymentError::ParseCancelled(cancelled.0))?;
+            let invoice_expired_for = expires_at
                 .and_then(|expires_at| std::time::Duration::try_from(now - expires_at).ok());
             PendingPaymentOutcome::Pending { payment, invoice_expired_for }
         },
@@ -6254,5 +6354,165 @@ mod tests {
             actual_no_outputs_hex,
             "91533a8473612facd67f6e417df0b64f51c7a92b8104ce4cca386b8dc510e32b"
         );
+    }
+
+    #[tokio::test]
+    async fn pending_payment_uses_stored_invoice_expiry_and_falls_back_when_null() {
+        let test_database = database::testing::test_database().await;
+        let start_unix = 1_900_000_000_i64;
+        let current = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(start_unix));
+        let clock = std::sync::Arc::clone(&current);
+        let pool = database::testing::pool_with_clock(
+            test_database.url(),
+            std::num::NonZeroU16::new(2).unwrap(),
+            database::WaitTimeout::new(WAIT_MAX).unwrap(),
+            std::sync::Arc::new(move || {
+                time::OffsetDateTime::from_unix_timestamp(
+                    clock.load(std::sync::atomic::Ordering::SeqCst),
+                )
+                .unwrap()
+            }),
+        )
+        .unwrap();
+        let mint_keys =
+            std::sync::Arc::new(crate::keysets::MintKeys::new(cashu::testing::seed()).unwrap());
+        let crate::keysets::BootOutcome::CreatedInitial(keyset) =
+            database::within(database::Budget::of(1), crate::keysets::boot(&pool, &mint_keys))
+                .await
+                .unwrap()
+        else {
+            panic!("expected CreatedInitial");
+        };
+
+        let node_info = test_node_info();
+        let preimage = database::queries::melt_quotes::PaymentPreimage::new([0x5a; 32]);
+        let invoice_expiry_seconds = 3600_u64;
+        let invoice = signed_invoice(
+            Some(10_000),
+            preimage,
+            u64::try_from(start_unix).unwrap(),
+            invoice_expiry_seconds,
+        );
+        let expected_invoice_expires_at = time::OffsetDateTime::from_unix_timestamp(
+            start_unix + i64::try_from(invoice_expiry_seconds).unwrap(),
+        )
+        .unwrap();
+
+        let crate::melt::QuoteOutcome::Quoted { quote_id, quote } = database::within(
+            database::Budget::of(1),
+            crate::melt::quote(
+                &pool,
+                database::queries::keysets::MintUnit::Sat,
+                invoice,
+                None,
+                &node_info,
+            ),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Quoted");
+        };
+        assert_eq!(quote.expires_at(), quote.created_at() + crate::melt::QUOTE_LIFE);
+        assert_eq!(quote.invoice_expires_at(), Some(expected_invoice_expires_at));
+
+        let proof_16 = make_proof(&mint_keys, &keyset, 16, "stored-expiry-16");
+        let crate::melt::MeltOutcome::Sent { quote: pending_quote } = database::within(
+            database::Budget::of(2),
+            crate::melt::melt(&pool, &mint_keys, quote_id, vec![proof_16], Vec::new()),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Sent");
+        };
+        let state_version = pending_quote.state_version();
+
+        current.store(start_unix + 3599, std::sync::atomic::Ordering::SeqCst);
+        let crate::melt::PendingPaymentOutcome::Pending { invoice_expired_for, .. } =
+            database::within(
+                database::Budget::of(1),
+                crate::melt::pending_payment(&pool, quote_id.digest(), state_version),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected Pending");
+        };
+        assert_eq!(invoice_expired_for, None);
+
+        current.store(start_unix + 3600, std::sync::atomic::Ordering::SeqCst);
+        let crate::melt::PendingPaymentOutcome::Pending { invoice_expired_for, .. } =
+            database::within(
+                database::Budget::of(1),
+                crate::melt::pending_payment(&pool, quote_id.digest(), state_version),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected Pending");
+        };
+        assert_eq!(invoice_expired_for, Some(std::time::Duration::ZERO));
+
+        let (client, connection) =
+            tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(connection);
+
+        let override_expiry = std::time::UNIX_EPOCH
+            + std::time::Duration::from_secs(u64::try_from(start_unix + 100).unwrap());
+        let updated = client
+            .execute(
+                "UPDATE melt_quotes SET invoice_expires_at = $1 WHERE id = $2",
+                &[&override_expiry, &*quote.id()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated, 1);
+
+        current.store(start_unix + 105, std::sync::atomic::Ordering::SeqCst);
+        let crate::melt::PendingPaymentOutcome::Pending { invoice_expired_for, .. } =
+            database::within(
+                database::Budget::of(1),
+                crate::melt::pending_payment(&pool, quote_id.digest(), state_version),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected Pending");
+        };
+        assert_eq!(invoice_expired_for, Some(std::time::Duration::from_secs(5)));
+
+        let cleared = client
+            .execute(
+                "UPDATE melt_quotes SET invoice_expires_at = NULL WHERE id = $1",
+                &[&*quote.id()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(cleared, 1);
+
+        current.store(start_unix + 3599, std::sync::atomic::Ordering::SeqCst);
+        let crate::melt::PendingPaymentOutcome::Pending { invoice_expired_for, .. } =
+            database::within(
+                database::Budget::of(1),
+                crate::melt::pending_payment(&pool, quote_id.digest(), state_version),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected Pending");
+        };
+        assert_eq!(invoice_expired_for, None);
+
+        current.store(start_unix + 3605, std::sync::atomic::Ordering::SeqCst);
+        let crate::melt::PendingPaymentOutcome::Pending { invoice_expired_for, .. } =
+            database::within(
+                database::Budget::of(1),
+                crate::melt::pending_payment(&pool, quote_id.digest(), state_version),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected Pending");
+        };
+        assert_eq!(invoice_expired_for, Some(std::time::Duration::from_secs(5)));
     }
 }

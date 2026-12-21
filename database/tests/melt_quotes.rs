@@ -82,6 +82,7 @@ async fn melt_quotes_lifecycle_pagination_change_outputs_and_expiry_batches() {
                 &request_a,
                 payment_hash,
                 now + time::Duration::minutes(10),
+                now + time::Duration::hours(1),
             )
             .await
         })
@@ -100,6 +101,7 @@ async fn melt_quotes_lifecycle_pagination_change_outputs_and_expiry_batches() {
                 &request_b,
                 database::queries::mint_quotes::PaymentHash::new([0x77; 32]),
                 now + time::Duration::minutes(10),
+                now + time::Duration::hours(1),
             )
             .await
         })
@@ -117,6 +119,7 @@ async fn melt_quotes_lifecycle_pagination_change_outputs_and_expiry_batches() {
                 &fixed_request,
                 database::queries::mint_quotes::PaymentHash::new([0x88; 32]),
                 now + time::Duration::seconds(30),
+                now + time::Duration::seconds(30),
             )
             .await
         })
@@ -125,6 +128,8 @@ async fn melt_quotes_lifecycle_pagination_change_outputs_and_expiry_batches() {
     assert_eq!(quote_a.state(), database::queries::melt_quotes::MeltQuoteState::Unpaid);
     assert_eq!(quote_a.state_version(), 0);
     assert_eq!(quote_a.request(), "lnbc100n1p0testmelt");
+    assert_eq!(quote_a.invoice_expires_at(), Some(base + time::Duration::hours(1)));
+    assert_eq!(quote_c.invoice_expires_at(), Some(base + time::Duration::seconds(30)));
     let active_while_unpaid = pool
         .read(async move |connection| {
             database::queries::melt_quotes::find_active_by_payment_hash(connection, payment_hash)
@@ -423,6 +428,7 @@ async fn melt_quotes_lifecycle_pagination_change_outputs_and_expiry_batches() {
                 &amountless_request,
                 database::queries::mint_quotes::PaymentHash::new([0x99; 32]),
                 now + time::Duration::minutes(10),
+                now + time::Duration::hours(1),
             )
             .await
         })
@@ -495,6 +501,7 @@ async fn delete_change_outputs_and_after_slot_release_blinded_messages() {
                 &request_one,
                 database::queries::mint_quotes::PaymentHash::new([0xa1; 32]),
                 now + time::Duration::minutes(10),
+                now + time::Duration::hours(1),
             )
             .await
         })
@@ -512,6 +519,7 @@ async fn delete_change_outputs_and_after_slot_release_blinded_messages() {
                 &fixed_request,
                 database::queries::mint_quotes::PaymentHash::new([0xb2; 32]),
                 now + time::Duration::minutes(10),
+                now + time::Duration::hours(1),
             )
             .await
         })
@@ -728,6 +736,7 @@ async fn has_pending_by_pay_message_id_tracks_pending_state_transitions() {
                 &request,
                 payment_hash_a,
                 now + time::Duration::minutes(10),
+                now + time::Duration::hours(1),
             )
             .await?;
             let quote_b = database::queries::melt_quotes::create(
@@ -739,6 +748,7 @@ async fn has_pending_by_pay_message_id_tracks_pending_state_transitions() {
                 &request,
                 payment_hash_b,
                 now + time::Duration::minutes(10),
+                now + time::Duration::hours(1),
             )
             .await?;
             let pending_a =

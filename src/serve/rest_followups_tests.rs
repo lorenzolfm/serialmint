@@ -1696,6 +1696,7 @@ async fn nut17_websocket_100_filter_subscribe_uses_single_read_transaction_acros
                     &database::queries::melt_quotes::MeltRequest::Fixed(melt_invoice),
                     melt_hash,
                     expires_at,
+                    expires_at,
                 )
                 .await?;
                 melt_quote_ids.push(melt_id.to_string());
