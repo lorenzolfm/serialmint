@@ -70,6 +70,10 @@ const TLS_CERTIFICATE_BYTES_MAX: usize = 32 * 1024;
 
 const TLS_CERTIFICATE_BASE64_BYTES_MAX: usize = TLS_CERTIFICATE_BYTES_MAX.div_ceil(3) * 4;
 
+const TLS_CERTIFICATES_MAX: usize = 2;
+
+pub const TLS_CERTIFICATE_EXPIRY_WARNING_WINDOW: time::Duration = time::Duration::days(30);
+
 const MACAROON_HEX_MAX: usize = 8192;
 
 const NODE_CHAINS_MAX: usize = 16;
@@ -92,6 +96,7 @@ const _: () = assert!(LIST_PAGES_PER_DIRECTION_MAX * 2 == LIST_PAGES_MAX);
 const _: () = assert!(LIST_SCAN_REVERSE_BUDGET.as_nanos() < LIST_SCAN_TIMEOUT.as_nanos());
 const _: () = assert!(TLS_CERTIFICATE_BYTES_MAX == 32_768);
 const _: () = assert!(TLS_CERTIFICATE_BASE64_BYTES_MAX == 43_692);
+const _: () = assert!(TLS_CERTIFICATES_MAX == 2);
 const _: () = assert!(HTTP2_KEEP_ALIVE_INTERVAL.as_nanos() >= LND_CLIENT_PING_MIN_WAIT.as_nanos());
 const _: () = assert!(!HTTP2_KEEP_ALIVE_TIMEOUT.is_zero());
 const _: () = assert!(HTTP2_KEEP_ALIVE_TIMEOUT.as_nanos() < HTTP2_KEEP_ALIVE_INTERVAL.as_nanos());
@@ -213,7 +218,8 @@ pub enum LndTlsCertificateError {
     TooLarge,
     NotUtf8,
     NotPemCertificate,
-    MultipleCertificates,
+    TooManyCertificates,
+    DuplicateCertificate,
 }
 
 impl std::fmt::Display for LndTlsCertificateError {
@@ -231,8 +237,14 @@ impl std::fmt::Display for LndTlsCertificateError {
             Self::NotPemCertificate => {
                 formatter.write_str("decoded certificate is not a valid PEM CERTIFICATE block")
             },
-            Self::MultipleCertificates => {
-                formatter.write_str("decoded PEM must contain exactly one CERTIFICATE block")
+            Self::TooManyCertificates => {
+                write!(
+                    formatter,
+                    "decoded PEM must contain at most {TLS_CERTIFICATES_MAX} CERTIFICATE blocks"
+                )
+            },
+            Self::DuplicateCertificate => {
+                formatter.write_str("decoded PEM contains duplicate CERTIFICATE blocks")
             },
         }
     }
@@ -277,21 +289,27 @@ impl std::error::Error for CertificateValidityError {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LndTlsCertificate {
-    der: rustls::pki_types::CertificateDer<'static>,
+    certificates: Vec<rustls::pki_types::CertificateDer<'static>>,
 }
 
 impl LndTlsCertificate {
     #[must_use]
-    pub const fn der(&self) -> &rustls::pki_types::CertificateDer<'static> {
-        &self.der
+    pub fn certificates(&self) -> &[rustls::pki_types::CertificateDer<'static>] {
+        &self.certificates
     }
 
-    pub fn validity(&self) -> Result<CertificateValidity, CertificateValidityError> {
-        let parsed = rustls::server::ParsedCertificate::try_from(self.der())
-            .map_err(|_| CertificateValidityError::InvalidDer)?;
-        assert!(!parsed.subject_public_key_info().is_empty());
-        parse_certificate_validity(self.der.as_ref())
+    pub fn validities(&self) -> Result<Vec<CertificateValidity>, CertificateValidityError> {
+        self.certificates.iter().map(certificate_validity).collect()
     }
+}
+
+fn certificate_validity(
+    der: &rustls::pki_types::CertificateDer<'_>,
+) -> Result<CertificateValidity, CertificateValidityError> {
+    let parsed = rustls::server::ParsedCertificate::try_from(der)
+        .map_err(|_| CertificateValidityError::InvalidDer)?;
+    assert!(!parsed.subject_public_key_info().is_empty());
+    parse_certificate_validity(der.as_ref())
 }
 
 fn read_der_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8]), CertificateValidityError> {
@@ -430,33 +448,42 @@ impl std::str::FromStr for LndTlsCertificate {
             return Err(LndTlsCertificateError::TooLarge);
         }
         let pem = std::str::from_utf8(&bytes).map_err(|_| LndTlsCertificateError::NotUtf8)?;
-        let mut sections =
-            <(rustls::pki_types::pem::SectionKind, Vec<u8>)>::pem_slice_iter(pem.as_bytes());
-        let Some(first) = sections.next() else {
-            return Err(LndTlsCertificateError::NotPemCertificate);
-        };
-        let (kind, der_bytes) = first.map_err(|_| LndTlsCertificateError::NotPemCertificate)?;
-        if kind != rustls::pki_types::pem::SectionKind::Certificate || der_bytes.is_empty() {
-            return Err(LndTlsCertificateError::NotPemCertificate);
+        let mut certificates: Vec<rustls::pki_types::CertificateDer<'static>> =
+            Vec::with_capacity(TLS_CERTIFICATES_MAX);
+        for section in
+            <(rustls::pki_types::pem::SectionKind, Vec<u8>)>::pem_slice_iter(pem.as_bytes())
+        {
+            let (kind, der_bytes) =
+                section.map_err(|_| LndTlsCertificateError::NotPemCertificate)?;
+            if kind != rustls::pki_types::pem::SectionKind::Certificate || der_bytes.is_empty() {
+                return Err(LndTlsCertificateError::NotPemCertificate);
+            }
+            if certificates.len() >= TLS_CERTIFICATES_MAX {
+                return Err(LndTlsCertificateError::TooManyCertificates);
+            }
+            if certificates.iter().any(|existing| existing.as_ref() == der_bytes.as_slice()) {
+                return Err(LndTlsCertificateError::DuplicateCertificate);
+            }
+            certificates.push(rustls::pki_types::CertificateDer::from(der_bytes));
         }
-        match sections.next() {
-            None => {},
-            Some(Ok((rustls::pki_types::pem::SectionKind::Certificate, _))) => {
-                return Err(LndTlsCertificateError::MultipleCertificates);
-            },
-            Some(Ok(_) | Err(_)) => return Err(LndTlsCertificateError::NotPemCertificate),
+        if certificates.is_empty() {
+            return Err(LndTlsCertificateError::NotPemCertificate);
         }
         let begin_count =
             pem.split(['\n', '\r']).filter(|line| line.starts_with("-----BEGIN ")).count();
         let end_count =
             pem.split(['\n', '\r']).filter(|line| line.starts_with("-----END ")).count();
-        if begin_count != 1 || end_count != 1 {
+        if begin_count != certificates.len() || end_count != certificates.len() {
             return Err(LndTlsCertificateError::NotPemCertificate);
         }
-        let der = rustls::pki_types::CertificateDer::from(der_bytes);
-        assert!(!der.is_empty());
-        assert!(der.len() <= TLS_CERTIFICATE_BYTES_MAX);
-        Ok(Self { der })
+        assert_ne!(certificates.as_slice(), []);
+        assert!(certificates.len() <= TLS_CERTIFICATES_MAX);
+        assert!(
+            certificates
+                .iter()
+                .all(|der| !der.is_empty() && der.len() <= TLS_CERTIFICATE_BYTES_MAX)
+        );
+        Ok(Self { certificates })
     }
 }
 
@@ -935,7 +962,19 @@ struct PinnedCertificateVerifier {
 
 impl PinnedCertificateVerifier {
     fn new(pinned: LndTlsCertificate) -> Self {
-        assert!(!pinned.der().is_empty(), "pinned LND TLS certificate DER must not be empty");
+        assert_ne!(
+            pinned.certificates(),
+            [],
+            "pinned LND TLS certificate bundle must not be empty"
+        );
+        assert!(
+            pinned.certificates().len() <= TLS_CERTIFICATES_MAX,
+            "pinned LND TLS certificate bundle exceeds maximum size"
+        );
+        assert!(
+            pinned.certificates().iter().all(|der| !der.is_empty()),
+            "pinned LND TLS certificate DER must not be empty"
+        );
         let supported_algorithms =
             rustls::crypto::ring::default_provider().signature_verification_algorithms;
         assert!(
@@ -943,6 +982,13 @@ impl PinnedCertificateVerifier {
             "TLS signature verification algorithms must not be empty"
         );
         Self { pinned, supported_algorithms }
+    }
+
+    fn find_pinned(
+        &self,
+        certificate: &rustls::pki_types::CertificateDer<'_>,
+    ) -> Option<&rustls::pki_types::CertificateDer<'static>> {
+        self.pinned.certificates().iter().find(|pinned| pinned.as_ref() == certificate.as_ref())
     }
 }
 
@@ -955,26 +1001,22 @@ impl rustls::client::danger::ServerCertVerifier for PinnedCertificateVerifier {
         _ocsp_response: &[u8],
         now: rustls::pki_types::UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        assert!(!self.pinned.der().is_empty());
-        if end_entity.as_ref() == self.pinned.der().as_ref() {
-            let validity = self.pinned.validity().map_err(|_| {
-                rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
-            })?;
-            let now_seconds = i64::try_from(now.as_secs()).map_err(|_| {
-                rustls::Error::InvalidCertificate(rustls::CertificateError::Expired)
-            })?;
-            if now_seconds < validity.not_before.unix_timestamp() {
-                return Err(rustls::Error::InvalidCertificate(
-                    rustls::CertificateError::NotValidYet,
-                ));
-            }
-            if now_seconds > validity.not_after.unix_timestamp() {
-                return Err(rustls::Error::InvalidCertificate(rustls::CertificateError::Expired));
-            }
-            Ok(rustls::client::danger::ServerCertVerified::assertion())
-        } else {
-            Err(rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer))
+        assert_ne!(self.pinned.certificates(), []);
+        let Some(matched) = self.find_pinned(end_entity) else {
+            return Err(rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer));
+        };
+        let validity = certificate_validity(matched).map_err(|_| {
+            rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
+        })?;
+        let now_seconds = i64::try_from(now.as_secs())
+            .map_err(|_| rustls::Error::InvalidCertificate(rustls::CertificateError::Expired))?;
+        if now_seconds < validity.not_before.unix_timestamp() {
+            return Err(rustls::Error::InvalidCertificate(rustls::CertificateError::NotValidYet));
         }
+        if now_seconds > validity.not_after.unix_timestamp() {
+            return Err(rustls::Error::InvalidCertificate(rustls::CertificateError::Expired));
+        }
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
     }
 
     fn verify_tls12_signature(
@@ -984,10 +1026,12 @@ impl rustls::client::danger::ServerCertVerifier for PinnedCertificateVerifier {
         signature: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
         assert_ne!(message, b"");
-        assert_eq!(certificate.as_ref(), self.pinned.der().as_ref());
+        let Some(matched) = self.find_pinned(certificate) else {
+            return Err(rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer));
+        };
         rustls::crypto::verify_tls12_signature(
             message,
-            self.pinned.der(),
+            matched,
             signature,
             &self.supported_algorithms,
         )
@@ -1000,10 +1044,12 @@ impl rustls::client::danger::ServerCertVerifier for PinnedCertificateVerifier {
         signature: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
         assert_ne!(message, b"");
-        assert_eq!(certificate.as_ref(), self.pinned.der().as_ref());
+        let Some(matched) = self.find_pinned(certificate) else {
+            return Err(rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer));
+        };
         rustls::crypto::verify_tls13_signature(
             message,
-            self.pinned.der(),
+            matched,
             signature,
             &self.supported_algorithms,
         )
@@ -1029,7 +1075,8 @@ impl LndClient {
     ) -> Result<Self, LightningError> {
         assert_eq!(endpoint.uri().scheme_str(), Some("https"));
         assert!(endpoint.uri().authority().is_some());
-        assert!(!tls_certificate.der().is_empty());
+        assert_ne!(tls_certificate.certificates(), []);
+        assert!(tls_certificate.certificates().iter().all(|der| !der.is_empty()));
         let verifier = std::sync::Arc::new(PinnedCertificateVerifier::new(tls_certificate.clone()));
         let tls = tonic::transport::ClientTlsConfig::new().timeout(CONNECT_TIMEOUT);
         let builder = tonic::transport::Endpoint::from(endpoint.uri().clone())
@@ -2848,9 +2895,17 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
         );
 
         let pem = "-----BEGIN CERTIFICATE-----\nZmFrZQ==\n-----END CERTIFICATE-----\n";
+        let pem_two = "-----BEGIN CERTIFICATE-----\nbmV4dA==\n-----END CERTIFICATE-----\n";
+        let pem_three = "-----BEGIN CERTIFICATE-----\ndGhpcmQ=\n-----END CERTIFICATE-----\n";
         let encoded = base64::engine::general_purpose::STANDARD.encode(pem);
         let parsed: crate::lightning::LndTlsCertificate = encoded.parse().unwrap();
-        assert_eq!(parsed.der().as_ref(), b"fake");
+        assert_eq!(parsed.certificates().len(), 1);
+        assert_eq!(parsed.certificates()[0].as_ref(), b"fake");
+        let two_pem = base64::engine::general_purpose::STANDARD.encode(format!("{pem}{pem_two}"));
+        let two_parsed: crate::lightning::LndTlsCertificate = two_pem.parse().unwrap();
+        assert_eq!(two_parsed.certificates().len(), 2);
+        assert_eq!(two_parsed.certificates()[0].as_ref(), b"fake");
+        assert_eq!(two_parsed.certificates()[1].as_ref(), b"next");
         assert_eq!(
             "not-base64!".parse::<crate::lightning::LndTlsCertificate>(),
             Err(crate::lightning::LndTlsCertificateError::NotBase64)
@@ -2887,10 +2942,16 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
             bad_pem_body.parse::<crate::lightning::LndTlsCertificate>(),
             Err(crate::lightning::LndTlsCertificateError::NotPemCertificate)
         );
-        let multiple_pem = base64::engine::general_purpose::STANDARD.encode(format!("{pem}{pem}"));
+        let duplicate_pem = base64::engine::general_purpose::STANDARD.encode(format!("{pem}{pem}"));
         assert_eq!(
-            multiple_pem.parse::<crate::lightning::LndTlsCertificate>(),
-            Err(crate::lightning::LndTlsCertificateError::MultipleCertificates)
+            duplicate_pem.parse::<crate::lightning::LndTlsCertificate>(),
+            Err(crate::lightning::LndTlsCertificateError::DuplicateCertificate)
+        );
+        let three_pem =
+            base64::engine::general_purpose::STANDARD.encode(format!("{pem}{pem_two}{pem_three}"));
+        assert_eq!(
+            three_pem.parse::<crate::lightning::LndTlsCertificate>(),
+            Err(crate::lightning::LndTlsCertificateError::TooManyCertificates)
         );
         let trailing_bad_pem = base64::engine::general_purpose::STANDARD
             .encode(format!("{pem}-----BEGIN CERTIFICATE-----\n"));
@@ -2910,6 +2971,12 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
             base64::engine::general_purpose::STANDARD.encode(format!("{pem}{private_key_pem}"));
         assert_eq!(
             cert_then_key.parse::<crate::lightning::LndTlsCertificate>(),
+            Err(crate::lightning::LndTlsCertificateError::NotPemCertificate)
+        );
+        let two_certs_then_key = base64::engine::general_purpose::STANDARD
+            .encode(format!("{pem}{pem_two}{private_key_pem}"));
+        assert_eq!(
+            two_certs_then_key.parse::<crate::lightning::LndTlsCertificate>(),
             Err(crate::lightning::LndTlsCertificateError::NotPemCertificate)
         );
         let encrypted_key_pem = "-----BEGIN ENCRYPTED PRIVATE KEY-----\nZmFrZQ==\n\
@@ -2935,7 +3002,7 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
         let crlf_pem = "-----BEGIN CERTIFICATE-----\r\nZmFrZQ==\r\n-----END CERTIFICATE-----\r\n";
         let crlf_encoded = base64::engine::general_purpose::STANDARD.encode(crlf_pem);
         let crlf_parsed: crate::lightning::LndTlsCertificate = crlf_encoded.parse().unwrap();
-        assert_eq!(crlf_parsed.der().as_ref(), b"fake");
+        assert_eq!(crlf_parsed.certificates()[0].as_ref(), b"fake");
         let header = "-----BEGIN CERTIFICATE-----\n";
         let footer = "\n-----END CERTIFICATE-----\n";
         let max_body = format!("{}\n", "A".repeat(32_768 - header.len() - footer.len() - 1));
@@ -2944,7 +3011,8 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
         let max_encoded = base64::engine::general_purpose::STANDARD.encode(&max_pem);
         assert_eq!(max_encoded.len(), 43_692);
         assert_eq!(
-            max_encoded.parse::<crate::lightning::LndTlsCertificate>().unwrap().der().len(),
+            max_encoded.parse::<crate::lightning::LndTlsCertificate>().unwrap().certificates()[0]
+                .len(),
             24_534
         );
         let too_large_pem = format!("{header}{max_body}A{footer}");
@@ -4934,10 +5002,31 @@ AwEHoUQDQgAEdoiNJIOwyB1JK2w/hc4W75Pv9Vf5YWEmJM2jeOw4q1LwP8ifCQNa
 -----END EC PRIVATE KEY-----
 ";
 
+        const THIRD_CERT_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBfzCCASWgAwIBAgIUNOpuSKIG1YxlHxg44JEDtPCQaZUwCgYIKoZIzj0EAwIw
+FTETMBEGA1UEAwwKZWFybGllci1jYTAeFw0yNjEyMTkyMzQzNDFaFw00MDA4Mjcy
+MzQzNDFaMBUxEzARBgNVBAMMCmVhcmxpZXItY2EwWTATBgcqhkjOPQIBBggqhkjO
+PQMBBwNCAATUz3CZreSewgZEJZzjcCfDMwfvaKaEGCTZkf5lzhaYdPdL3hb6Rpqy
+K62dBMsTxj1jblpGGrhV/p9xbF+G3w2eo1MwUTAdBgNVHQ4EFgQURbfQDE1HUsoU
+gp8NimZRSBJYMWEwHwYDVR0jBBgwFoAURbfQDE1HUsoUgp8NimZRSBJYMWEwDwYD
+VR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNIADBFAiBpKxCk3Lvpl3yi93wjVu3N
+LCu0OeLaok7rDdDKYpUvlQIhAPX7SF+pNKTJqps9+S3BZee/TVRuiQoai3D8+41T
+u7DF
+-----END CERTIFICATE-----
+";
+
         let pinned_cert: crate::lightning::LndTlsCertificate =
             base64::engine::general_purpose::STANDARD.encode(PINNED_CERT_PEM).parse().unwrap();
         let other_cert: crate::lightning::LndTlsCertificate =
             base64::engine::general_purpose::STANDARD.encode(OTHER_CERT_PEM).parse().unwrap();
+        let third_cert: crate::lightning::LndTlsCertificate =
+            base64::engine::general_purpose::STANDARD.encode(THIRD_CERT_PEM).parse().unwrap();
+        let dual_cert: crate::lightning::LndTlsCertificate =
+            base64::engine::general_purpose::STANDARD
+                .encode(format!("{PINNED_CERT_PEM}{OTHER_CERT_PEM}"))
+                .parse()
+                .unwrap();
 
         let invalid_der_cert: crate::lightning::LndTlsCertificate =
             base64::engine::general_purpose::STANDARD
@@ -4949,7 +5038,7 @@ AwEHoUQDQgAEdoiNJIOwyB1JK2w/hc4W75Pv9Vf5YWEmJM2jeOw4q1LwP8ifCQNa
         let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
         let bad_encoding = invalid_der_verifier
             .verify_server_cert(
-                invalid_der_cert.der(),
+                &invalid_der_cert.certificates()[0],
                 &[],
                 &server_name,
                 &[],
@@ -4964,22 +5053,61 @@ AwEHoUQDQgAEdoiNJIOwyB1JK2w/hc4W75Pv9Vf5YWEmJM2jeOw4q1LwP8ifCQNa
         );
 
         for version in [&rustls::version::TLS13, &rustls::version::TLS12] {
-            run_tls_handshake(version, pinned_cert.der().clone(), PINNED_KEY_PEM, &pinned_cert)
-                .unwrap();
+            run_tls_handshake(
+                version,
+                pinned_cert.certificates()[0].clone(),
+                PINNED_KEY_PEM,
+                &pinned_cert,
+            )
+            .unwrap();
 
-            let wrong_cert =
-                run_tls_handshake(version, other_cert.der().clone(), OTHER_KEY_PEM, &pinned_cert)
-                    .unwrap_err();
+            let wrong_cert = run_tls_handshake(
+                version,
+                other_cert.certificates()[0].clone(),
+                OTHER_KEY_PEM,
+                &pinned_cert,
+            )
+            .unwrap_err();
             assert_eq!(
                 wrong_cert,
                 rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer)
             );
 
-            let forged_sig =
-                run_tls_handshake(version, pinned_cert.der().clone(), OTHER_KEY_PEM, &pinned_cert)
-                    .unwrap_err();
+            let forged_sig = run_tls_handshake(
+                version,
+                pinned_cert.certificates()[0].clone(),
+                OTHER_KEY_PEM,
+                &pinned_cert,
+            )
+            .unwrap_err();
             assert_eq!(
                 forged_sig,
+                rustls::Error::InvalidCertificate(rustls::CertificateError::BadSignature)
+            );
+
+            run_tls_handshake(
+                version,
+                pinned_cert.certificates()[0].clone(),
+                PINNED_KEY_PEM,
+                &dual_cert,
+            )
+            .unwrap();
+            run_tls_handshake(
+                version,
+                other_cert.certificates()[0].clone(),
+                OTHER_KEY_PEM,
+                &dual_cert,
+            )
+            .unwrap();
+            let dual_forged = run_tls_handshake(
+                version,
+                other_cert.certificates()[0].clone(),
+                PINNED_KEY_PEM,
+                &dual_cert,
+            )
+            .unwrap_err();
+            assert_eq!(
+                dual_forged,
                 rustls::Error::InvalidCertificate(rustls::CertificateError::BadSignature)
             );
         }
@@ -4990,12 +5118,15 @@ AwEHoUQDQgAEdoiNJIOwyB1JK2w/hc4W75Pv9Vf5YWEmJM2jeOw4q1LwP8ifCQNa
         let identity = tonic::transport::Identity::from_pem(PINNED_CERT_PEM, PINNED_KEY_PEM);
         let server_tls = tonic::transport::ServerTlsConfig::new().identity(identity);
         let mock = MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
         let server = tokio::spawn(async move {
             let _served = tonic::transport::Server::builder()
                 .tls_config(server_tls)
                 .unwrap()
                 .add_service(crate::lightning::lnrpc::lightning_server::LightningServer::new(mock))
-                .serve_with_incoming(incoming)
+                .serve_with_incoming_shutdown(incoming, async move {
+                    let _ = shutdown_rx.await;
+                })
                 .await;
         });
 
@@ -5027,6 +5158,12 @@ AwEHoUQDQgAEdoiNJIOwyB1JK2w/hc4W75Pv9Vf5YWEmJM2jeOw4q1LwP8ifCQNa
             crate::lightning::LndClient::connect_lazy(&endpoint, &pinned_cert, macaroon).unwrap();
         pinned_client.probe().await.unwrap();
 
+        let dual_macaroon: crate::lightning::LndMacaroon = "deadbeef".parse().unwrap();
+        let dual_client =
+            crate::lightning::LndClient::connect_lazy(&endpoint, &dual_cert, dual_macaroon)
+                .unwrap();
+        dual_client.probe().await.unwrap();
+
         let other_macaroon: crate::lightning::LndMacaroon = "deadbeef".parse().unwrap();
         let wrong_client =
             crate::lightning::LndClient::connect_lazy(&endpoint, &other_cert, other_macaroon)
@@ -5034,7 +5171,33 @@ AwEHoUQDQgAEdoiNJIOwyB1JK2w/hc4W75Pv9Vf5YWEmJM2jeOw4q1LwP8ifCQNa
         let error = wrong_client.probe().await.unwrap_err();
         assert!(matches!(error, crate::lightning::LightningError::Rpc(_)), "{error}");
 
-        let validity = pinned_cert.validity().unwrap();
+        let _ = shutdown_tx.send(());
+        server.await.unwrap();
+
+        let rotated_listener = tokio::net::TcpListener::bind(address).await.unwrap();
+        let rotated_incoming = tokio_stream::wrappers::TcpListenerStream::new(rotated_listener);
+        let rotated_identity = tonic::transport::Identity::from_pem(OTHER_CERT_PEM, OTHER_KEY_PEM);
+        let rotated_tls = tonic::transport::ServerTlsConfig::new().identity(rotated_identity);
+        let rotated_mock = MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+        let rotated_server = tokio::spawn(async move {
+            let _served = tonic::transport::Server::builder()
+                .tls_config(rotated_tls)
+                .unwrap()
+                .add_service(crate::lightning::lnrpc::lightning_server::LightningServer::new(
+                    rotated_mock,
+                ))
+                .serve_with_incoming(rotated_incoming)
+                .await;
+        });
+
+        dual_client.probe().await.unwrap();
+        let stale_error = pinned_client.probe().await.unwrap_err();
+        assert!(matches!(stale_error, crate::lightning::LightningError::Rpc(_)), "{stale_error}");
+        rotated_server.abort();
+
+        let validities = pinned_cert.validities().unwrap();
+        assert_eq!(validities.len(), 1);
+        let validity = validities[0];
         assert_eq!(validity.not_before.year(), 2020);
         assert_eq!(validity.not_after.year(), 2049);
 
@@ -5044,13 +5207,13 @@ AwEHoUQDQgAEdoiNJIOwyB1JK2w/hc4W75Pv9Vf5YWEmJM2jeOw4q1LwP8ifCQNa
                 u64::try_from(validity.not_before.unix_timestamp()).unwrap(),
             ));
         pinned_verifier
-            .verify_server_cert(pinned_cert.der(), &[], &server_name, &[], at_start)
+            .verify_server_cert(&pinned_cert.certificates()[0], &[], &server_name, &[], at_start)
             .unwrap();
         let at_end = rustls::pki_types::UnixTime::since_unix_epoch(std::time::Duration::from_secs(
             u64::try_from(validity.not_after.unix_timestamp()).unwrap(),
         ));
         pinned_verifier
-            .verify_server_cert(pinned_cert.der(), &[], &server_name, &[], at_end)
+            .verify_server_cert(&pinned_cert.certificates()[0], &[], &server_name, &[], at_end)
             .unwrap();
         let before_valid =
             rustls::pki_types::UnixTime::since_unix_epoch(std::time::Duration::from_secs(
@@ -5058,7 +5221,13 @@ AwEHoUQDQgAEdoiNJIOwyB1JK2w/hc4W75Pv9Vf5YWEmJM2jeOw4q1LwP8ifCQNa
             ));
         assert_eq!(
             pinned_verifier
-                .verify_server_cert(pinned_cert.der(), &[], &server_name, &[], before_valid)
+                .verify_server_cert(
+                    &pinned_cert.certificates()[0],
+                    &[],
+                    &server_name,
+                    &[],
+                    before_valid,
+                )
                 .unwrap_err(),
             rustls::Error::InvalidCertificate(rustls::CertificateError::NotValidYet)
         );
@@ -5068,12 +5237,81 @@ AwEHoUQDQgAEdoiNJIOwyB1JK2w/hc4W75Pv9Vf5YWEmJM2jeOw4q1LwP8ifCQNa
             ));
         assert_eq!(
             pinned_verifier
-                .verify_server_cert(pinned_cert.der(), &[], &server_name, &[], after_valid)
+                .verify_server_cert(
+                    &pinned_cert.certificates()[0],
+                    &[],
+                    &server_name,
+                    &[],
+                    after_valid,
+                )
                 .unwrap_err(),
             rustls::Error::InvalidCertificate(rustls::CertificateError::Expired)
         );
 
-        server.abort();
+        let staggered_bundle: crate::lightning::LndTlsCertificate =
+            base64::engine::general_purpose::STANDARD
+                .encode(format!("{PINNED_CERT_PEM}{THIRD_CERT_PEM}"))
+                .parse()
+                .unwrap();
+        let staggered_verifier =
+            crate::lightning::PinnedCertificateVerifier::new(staggered_bundle.clone());
+        let third_validity = third_cert.validities().unwrap()[0];
+        let before_third =
+            rustls::pki_types::UnixTime::since_unix_epoch(std::time::Duration::from_secs(
+                u64::try_from(third_validity.not_before.unix_timestamp()).unwrap() - 1,
+            ));
+        staggered_verifier
+            .verify_server_cert(
+                &pinned_cert.certificates()[0],
+                &[],
+                &server_name,
+                &[],
+                before_third,
+            )
+            .unwrap();
+        assert_eq!(
+            staggered_verifier
+                .verify_server_cert(
+                    &third_cert.certificates()[0],
+                    &[],
+                    &server_name,
+                    &[],
+                    before_third,
+                )
+                .unwrap_err(),
+            rustls::Error::InvalidCertificate(rustls::CertificateError::NotValidYet)
+        );
+        let after_third =
+            rustls::pki_types::UnixTime::since_unix_epoch(std::time::Duration::from_secs(
+                u64::try_from(third_validity.not_after.unix_timestamp()).unwrap() + 1,
+            ));
+        staggered_verifier
+            .verify_server_cert(&pinned_cert.certificates()[0], &[], &server_name, &[], after_third)
+            .unwrap();
+        assert_eq!(
+            staggered_verifier
+                .verify_server_cert(
+                    &third_cert.certificates()[0],
+                    &[],
+                    &server_name,
+                    &[],
+                    after_third,
+                )
+                .unwrap_err(),
+            rustls::Error::InvalidCertificate(rustls::CertificateError::Expired)
+        );
+        assert_eq!(
+            staggered_verifier
+                .verify_server_cert(
+                    &other_cert.certificates()[0],
+                    &[],
+                    &server_name,
+                    &[],
+                    at_start,
+                )
+                .unwrap_err(),
+            rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer)
+        );
     }
 
     fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
@@ -5182,9 +5420,10 @@ AwEHoUQDQgAEdoiNJIOwyB1JK2w/hc4W75Pv9Vf5YWEmJM2jeOw4q1LwP8ifCQNa
         );
 
         let v1_equal = build_der_cert(false, (0x17, b"250101000000Z"), (0x18, b"20250101000000Z"));
-        let incomplete = crate::lightning::LndTlsCertificate { der: v1_equal.clone().into() };
+        let incomplete =
+            crate::lightning::LndTlsCertificate { certificates: vec![v1_equal.clone().into()] };
         assert_eq!(
-            incomplete.validity(),
+            incomplete.validities(),
             Err(crate::lightning::CertificateValidityError::InvalidDer)
         );
         let parsed_v1 = crate::lightning::parse_certificate_validity(&v1_equal).unwrap();

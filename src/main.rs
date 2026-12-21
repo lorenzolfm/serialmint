@@ -39,6 +39,13 @@ const _: () =
 
 const _: () = assert!(telemetry::EXPORT_TIMEOUT.as_nanos() < crate::shutdown::FLUSH_MAX.as_nanos());
 
+const LND_TLS_EXPIRY_METRIC: &str = "serialmint.lnd.tls_certificate_remaining_seconds";
+
+const LND_TLS_EXPIRY_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3600);
+
+const _: () =
+    assert!(LND_TLS_EXPIRY_CHECK_INTERVAL.as_nanos() >= telemetry::METRICS_INTERVAL.as_nanos());
+
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
     match run().await {
@@ -145,6 +152,13 @@ async fn serve(
     drop(database_url);
 
     let telemetry = telemetry::init(telemetry)?;
+    let meter = opentelemetry::global::meter(env!("CARGO_PKG_NAME"));
+    let lnd_tls_expiry_gauge = build_lnd_tls_expiry_gauge(&meter);
+    observe_lnd_tls_certificate(
+        &lnd_tls_expiry_gauge,
+        &lnd_tls_certificate,
+        serialmint::clock::now_utc(),
+    );
     for warning in
         crate::readiness::environment_warnings(allow_tracked_dev_keys, Some(&relying_party))
     {
@@ -256,7 +270,6 @@ async fn serve(
         if let Err(error) = wallet_probed {
             tracing::warn!(%error, "LND wallet balance probe failed");
         }
-        let meter = opentelemetry::global::meter(env!("CARGO_PKG_NAME"));
         let lnd = serialmint::lightning_calls::Measured::new(lnd, &meter);
         let lnd = std::sync::Arc::new(lnd);
         let lnd_for_solvency = std::sync::Arc::clone(&lnd);
@@ -404,6 +417,16 @@ async fn serve(
                 stop,
             )
         });
+        tasks.spawn("LND TLS expiry", |stop| async move {
+            watch_lnd_tls_certificate(
+                lnd_tls_certificate,
+                lnd_tls_expiry_gauge,
+                LND_TLS_EXPIRY_CHECK_INTERVAL,
+                stop,
+            )
+            .await;
+            Ok(())
+        });
 
         let signal = tokio::select! {
             signal = signals.next() => signal,
@@ -494,6 +517,117 @@ fn stopped(error: &dyn std::fmt::Display) {
     tracing::error!(%error, "stopped");
 }
 
+fn build_lnd_tls_expiry_gauge(
+    meter: &opentelemetry::metrics::Meter,
+) -> opentelemetry::metrics::Gauge<u64> {
+    meter
+        .u64_gauge(LND_TLS_EXPIRY_METRIC)
+        .with_unit("s")
+        .with_description(
+            "Remaining validity in seconds until not_after for the soonest-expiring valid pinned \
+             LND TLS certificate, or 0 when expired",
+        )
+        .build()
+}
+
+fn observe_lnd_tls_certificate(
+    gauge: &opentelemetry::metrics::Gauge<u64>,
+    certificate: &serialmint::lightning::LndTlsCertificate,
+    now: time::OffsetDateTime,
+) {
+    let validities = match certificate.validities() {
+        Ok(validities) => validities,
+        Err(error) => {
+            gauge.record(0, &[]);
+            tracing::error!(%error, "LND TLS certificate validity could not be parsed");
+            return;
+        },
+    };
+    let now_seconds = now.unix_timestamp();
+    let mut soonest_valid: Option<serialmint::lightning::CertificateValidity> = None;
+    let mut expired_count: usize = 0;
+    let mut latest_expired: Option<time::OffsetDateTime> = None;
+    let mut earliest_not_before: Option<time::OffsetDateTime> = None;
+    for validity in validities {
+        if now_seconds < validity.not_before.unix_timestamp() {
+            earliest_not_before = Some(match earliest_not_before {
+                Some(current) => current.min(validity.not_before),
+                None => validity.not_before,
+            });
+        } else if now_seconds > validity.not_after.unix_timestamp() {
+            expired_count += 1;
+            latest_expired = Some(match latest_expired {
+                Some(current) => current.max(validity.not_after),
+                None => validity.not_after,
+            });
+        } else {
+            soonest_valid = Some(match soonest_valid {
+                Some(current) if current.not_after <= validity.not_after => current,
+                _ => validity,
+            });
+        }
+    }
+    let Some(soonest) = soonest_valid else {
+        gauge.record(0, &[]);
+        if let Some(expired_at) = latest_expired {
+            tracing::error!(
+                remaining_seconds = 0_u64,
+                expired_at = %expired_at,
+                pinned_certificates = certificate.certificates().len(),
+                "LND TLS certificate has expired"
+            );
+        } else if let Some(not_before) = earliest_not_before {
+            tracing::error!(
+                remaining_seconds = 0_u64,
+                not_before = %not_before,
+                pinned_certificates = certificate.certificates().len(),
+                "LND TLS certificate is not yet valid"
+            );
+        }
+        return;
+    };
+    let remaining_seconds = u64::try_from(soonest.not_after.unix_timestamp() - now_seconds)
+        .unwrap_or_else(|_| unreachable!("valid certificate not_after >= now"));
+    gauge.record(remaining_seconds, &[]);
+    let remaining = soonest.not_after - now;
+    if remaining <= serialmint::lightning::TLS_CERTIFICATE_EXPIRY_WARNING_WINDOW {
+        tracing::warn!(
+            remaining_seconds,
+            remaining_days = remaining.whole_days(),
+            not_after = %soonest.not_after,
+            pinned_certificates = certificate.certificates().len(),
+            "LND TLS certificate expires soon"
+        );
+    }
+    if expired_count > 0 {
+        let expired_at =
+            latest_expired.unwrap_or_else(|| unreachable!("expired_count > 0 implies timestamp"));
+        tracing::warn!(
+            expired_count,
+            expired_at = %expired_at,
+            remaining_seconds,
+            not_after = %soonest.not_after,
+            "expired LND TLS certificate remains pinned alongside a valid certificate"
+        );
+    }
+}
+
+async fn watch_lnd_tls_certificate(
+    certificate: serialmint::lightning::LndTlsCertificate,
+    gauge: opentelemetry::metrics::Gauge<u64>,
+    interval: std::time::Duration,
+    stop: stop::Stop,
+) {
+    assert!(!interval.is_zero(), "LND TLS expiry check interval must be positive");
+    loop {
+        tokio::select! {
+            () = stop.closed() => return,
+            () = tokio::time::sleep(interval) => {},
+        }
+        observe_lnd_tls_certificate(&gauge, &certificate, serialmint::clock::now_utc());
+    }
+}
+
 async fn bind(
     server: &str,
     variable: &str,
@@ -528,5 +662,179 @@ mod tests {
                 "{window:?}"
             );
         }
+    }
+
+    const LATER_CERT_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIB2jCCAYCgAwIBAgICEAEwCgYIKoZIzj0EAwIwRjEfMB0GA1UECgwWbG5kIGF1
+dG9nZW5lcmF0ZWQgY2VydDEjMCEGA1UEAwwac2VyaWFsbWludC10ZXN0LWxuZC1w
+aW5uZWQwHhcNMjAwMTAxMDAwMDAwWhcNNDkxMjMxMjM1OTU5WjBGMR8wHQYDVQQK
+DBZsbmQgYXV0b2dlbmVyYXRlZCBjZXJ0MSMwIQYDVQQDDBpzZXJpYWxtaW50LXRl
+c3QtbG5kLXBpbm5lZDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABBIqqQU6jLpB
+2YSueBNRjDE+Q7XV1DNIjtkT3pFRXjU96sKix4aJfCY+xE9i+nfs2gqbV4mIkcxt
+reTXqEoeMSGjXjBcMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgKkMBoG
+A1UdEQQTMBGCCWxvY2FsaG9zdIcEfwAAATAdBgNVHQ4EFgQU/Ii7IkCg+TJDZHvo
+Btzl19Pa8F8wCgYIKoZIzj0EAwIDSAAwRQIgOhkh5637I01w0UDiw8lElwsqvbgi
+olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
+-----END CERTIFICATE-----
+";
+
+    const EARLIER_CERT_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBfzCCASWgAwIBAgIUNOpuSKIG1YxlHxg44JEDtPCQaZUwCgYIKoZIzj0EAwIw
+FTETMBEGA1UEAwwKZWFybGllci1jYTAeFw0yNjEyMTkyMzQzNDFaFw00MDA4Mjcy
+MzQzNDFaMBUxEzARBgNVBAMMCmVhcmxpZXItY2EwWTATBgcqhkjOPQIBBggqhkjO
+PQMBBwNCAATUz3CZreSewgZEJZzjcCfDMwfvaKaEGCTZkf5lzhaYdPdL3hb6Rpqy
+K62dBMsTxj1jblpGGrhV/p9xbF+G3w2eo1MwUTAdBgNVHQ4EFgQURbfQDE1HUsoU
+gp8NimZRSBJYMWEwHwYDVR0jBBgwFoAURbfQDE1HUsoUgp8NimZRSBJYMWEwDwYD
+VR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNIADBFAiBpKxCk3Lvpl3yi93wjVu3N
+LCu0OeLaok7rDdDKYpUvlQIhAPX7SF+pNKTJqps9+S3BZee/TVRuiQoai3D8+41T
+u7DF
+-----END CERTIFICATE-----
+";
+
+    #[derive(Clone, Default)]
+    struct SharedLogBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for SharedLogBuffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn last_lnd_tls_gauge_value(
+        exporter: &opentelemetry_sdk::metrics::InMemoryMetricExporter,
+        provider: &opentelemetry_sdk::metrics::SdkMeterProvider,
+    ) -> u64 {
+        provider.force_flush().unwrap();
+        let finished = exporter.get_finished_metrics().unwrap();
+        let values: Vec<u64> = finished
+            .iter()
+            .flat_map(opentelemetry_sdk::metrics::data::ResourceMetrics::scope_metrics)
+            .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
+            .filter(|metric| metric.name() == crate::LND_TLS_EXPIRY_METRIC)
+            .flat_map(|metric| {
+                assert_eq!(metric.unit(), "s");
+                let opentelemetry_sdk::metrics::data::AggregatedMetrics::U64(
+                    opentelemetry_sdk::metrics::data::MetricData::Gauge(gauge),
+                ) = metric.data()
+                else {
+                    panic!("expected u64 gauge for {}", crate::LND_TLS_EXPIRY_METRIC);
+                };
+                gauge
+                    .data_points()
+                    .map(opentelemetry_sdk::metrics::data::GaugeDataPoint::value)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        *values.last().expect("gauge value recorded")
+    }
+
+    #[test]
+    fn lnd_tls_expiry_gauge_and_logs_report_remaining_seconds_warnings_and_expiry() {
+        use base64::Engine as _;
+        use opentelemetry::metrics::MeterProvider as _;
+
+        let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+        let provider = opentelemetry_sdk::metrics::SdkMeterProvider::builder()
+            .with_periodic_exporter(exporter.clone())
+            .build();
+        let meter = provider.meter("test");
+        let gauge = crate::build_lnd_tls_expiry_gauge(&meter);
+
+        let dual: serialmint::lightning::LndTlsCertificate =
+            base64::engine::general_purpose::STANDARD
+                .encode(format!("{EARLIER_CERT_PEM}{LATER_CERT_PEM}"))
+                .parse()
+                .unwrap();
+        let validities = dual.validities().unwrap();
+        let earlier = validities[0];
+        let later = validities[1];
+
+        let buffer = SharedLogBuffer::default();
+        let make_writer = {
+            let buffer = buffer.clone();
+            move || buffer.clone()
+        };
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(make_writer)
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            let healthy_now = earlier.not_after
+                - serialmint::lightning::TLS_CERTIFICATE_EXPIRY_WARNING_WINDOW
+                - time::Duration::seconds(10);
+            crate::observe_lnd_tls_certificate(&gauge, &dual, healthy_now);
+            let expected_healthy =
+                u64::try_from(earlier.not_after.unix_timestamp() - healthy_now.unix_timestamp())
+                    .unwrap();
+            assert_eq!(last_lnd_tls_gauge_value(&exporter, &provider), expected_healthy);
+            assert_eq!(buffer.0.lock().unwrap().as_slice(), b"");
+
+            let warning_now = earlier.not_after - time::Duration::days(10);
+            crate::observe_lnd_tls_certificate(&gauge, &dual, warning_now);
+            assert_eq!(last_lnd_tls_gauge_value(&exporter, &provider), 10 * 86_400);
+            let logged = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+            assert!(logged.contains("WARN"), "{logged}");
+            assert!(logged.contains("LND TLS certificate expires soon"), "{logged}");
+
+            buffer.0.lock().unwrap().clear();
+            let stale_now = earlier.not_after + time::Duration::seconds(5);
+            crate::observe_lnd_tls_certificate(&gauge, &dual, stale_now);
+            let expected_later =
+                u64::try_from(later.not_after.unix_timestamp() - stale_now.unix_timestamp())
+                    .unwrap();
+            assert_eq!(last_lnd_tls_gauge_value(&exporter, &provider), expected_later);
+            let stale_logged = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+            assert!(stale_logged.contains("WARN"), "{stale_logged}");
+            assert!(
+                stale_logged.contains("expired LND TLS certificate remains pinned"),
+                "{stale_logged}"
+            );
+
+            buffer.0.lock().unwrap().clear();
+            let expired_now = later.not_after + time::Duration::seconds(1);
+            crate::observe_lnd_tls_certificate(&gauge, &dual, expired_now);
+            assert_eq!(last_lnd_tls_gauge_value(&exporter, &provider), 0);
+            let expired_logged = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+            assert!(expired_logged.contains("ERROR"), "{expired_logged}");
+            assert!(expired_logged.contains("LND TLS certificate has expired"), "{expired_logged}");
+        });
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn watch_lnd_tls_certificate_ticks_periodically_and_stops_cleanly() {
+        use base64::Engine as _;
+        use opentelemetry::metrics::MeterProvider as _;
+
+        let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+        let provider = opentelemetry_sdk::metrics::SdkMeterProvider::builder()
+            .with_periodic_exporter(exporter.clone())
+            .build();
+        let meter = provider.meter("test");
+        let gauge = crate::build_lnd_tls_expiry_gauge(&meter);
+
+        let cert: serialmint::lightning::LndTlsCertificate =
+            base64::engine::general_purpose::STANDARD.encode(LATER_CERT_PEM).parse().unwrap();
+        let (stop, guard) = stop::new();
+        let handle = tokio::spawn(crate::watch_lnd_tls_certificate(
+            cert,
+            gauge,
+            std::time::Duration::from_secs(60),
+            stop,
+        ));
+        tokio::task::yield_now().await;
+        tokio::time::advance(std::time::Duration::from_secs(61)).await;
+        tokio::task::yield_now().await;
+        assert!(last_lnd_tls_gauge_value(&exporter, &provider) > 0);
+        drop(guard);
+        handle.await.unwrap();
     }
 }
