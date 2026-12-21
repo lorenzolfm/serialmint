@@ -1190,18 +1190,6 @@ mod tests {
             })
         }
 
-        fn channel_balance_satoshis<'client>(
-            &'client self,
-        ) -> std::pin::Pin<
-            Box<
-                dyn Future<Output = Result<u64, crate::lightning::LightningError>> + Send + 'client,
-            >,
-        > {
-            Box::pin(async {
-                Err(crate::lightning::LightningError::Rpc("unused in melt test".to_owned()))
-            })
-        }
-
         fn node_info<'client>(
             &'client self,
         ) -> std::pin::Pin<

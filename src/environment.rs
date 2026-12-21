@@ -636,9 +636,9 @@ impl<T> std::fmt::Debug for Secret<T> {
     }
 }
 
-trait Process: Fn(&str) -> Result<String, std::env::VarError> {}
+trait Process: FnMut(&str) -> Result<String, std::env::VarError> {}
 
-impl<P: Fn(&str) -> Result<String, std::env::VarError>> Process for P {}
+impl<P: FnMut(&str) -> Result<String, std::env::VarError>> Process for P {}
 
 struct Sources<P> {
     files: std::collections::BTreeMap<String, Entry>,
@@ -1050,42 +1050,20 @@ fn layer(
 }
 
 pub(crate) fn read_admin_grpc_socket() -> Result<std::net::SocketAddr, String> {
-    #[expect(clippy::disallowed_methods, reason = "this is the one reader of the environment")]
-    let process = std::env::var("ADMIN_GRPC_SOCKET");
-    read_admin_grpc_socket_with(process, || {
-        let base = read_entries(SettingsFile::Base)?;
-        let over = read_entries(SettingsFile::Override)?;
-        Ok(layer(base, over))
-    })
+    read_admin_grpc_socket_with(process_var("ADMIN_GRPC_SOCKET"), read_files)
 }
 
 fn read_admin_grpc_socket_with(
     process: Result<String, std::env::VarError>,
     load_files: impl FnOnce() -> Result<std::collections::BTreeMap<String, Entry>, String>,
 ) -> Result<std::net::SocketAddr, String> {
-    match process {
-        Ok(value) => {
-            if value.is_empty() {
-                return Err("ADMIN_GRPC_SOCKET: empty".to_owned());
-            }
-            return value.parse().map_err(|error| format!("ADMIN_GRPC_SOCKET={value}: {error}"));
-        },
-        Err(std::env::VarError::NotPresent) => {},
-        Err(std::env::VarError::NotUnicode(_)) => {
-            return Err("ADMIN_GRPC_SOCKET: not UTF-8".to_owned());
-        },
-    }
-    let files = load_files()?;
-    let Some(entry) = files.get("ADMIN_GRPC_SOCKET") else {
-        return Err("ADMIN_GRPC_SOCKET: not set".to_owned());
+    let files = match &process {
+        Err(std::env::VarError::NotPresent) => load_files()?,
+        Ok(_) | Err(std::env::VarError::NotUnicode(_)) => std::collections::BTreeMap::new(),
     };
-    if entry.value.is_empty() {
-        return Err("ADMIN_GRPC_SOCKET: empty".to_owned());
-    }
-    entry
-        .value
-        .parse()
-        .map_err(|error| format!("ADMIN_GRPC_SOCKET={}: {error}", entry.value.as_str()))
+    let mut process = Some(process);
+    Sources::new(files, |_: &str| process.take().unwrap_or(Err(std::env::VarError::NotPresent)))
+        .parse("ADMIN_GRPC_SOCKET")
 }
 
 pub(crate) fn default_admin_session_path() -> Result<std::path::PathBuf, String> {
@@ -1883,36 +1861,45 @@ D=postgres://host/db?options=-c%20x=y
     #[test]
     fn read_admin_grpc_socket_prefers_process_env_and_falls_back_to_files() {
         let addr: std::net::SocketAddr = "127.0.0.1:50052".parse().unwrap();
+        let parse_error = "not-a-socket".parse::<std::net::SocketAddr>().unwrap_err();
+        let expected_parse_error = format!("ADMIN_GRPC_SOCKET=not-a-socket: {parse_error}");
         let from_env = crate::environment::read_admin_grpc_socket_with(
             Ok("127.0.0.1:50052".to_owned()),
             || panic!("files should not be read when env is set"),
         );
         assert_eq!(from_env, Ok(addr));
         assert_eq!(
-            crate::environment::read_admin_grpc_socket_with(Ok(String::new()), || Ok(
-                std::collections::BTreeMap::new()
-            )),
+            crate::environment::read_admin_grpc_socket_with(Ok(String::new()), || {
+                panic!("files should not be read when env is empty")
+            }),
             Err("ADMIN_GRPC_SOCKET: empty".to_owned()),
         );
-        assert!(
+        assert_eq!(
             crate::environment::read_admin_grpc_socket_with(Ok("not-a-socket".to_owned()), || {
-                Ok(std::collections::BTreeMap::new())
-            })
-            .is_err()
+                panic!("files should not be read when env is invalid")
+            }),
+            Err(expected_parse_error.clone()),
         );
         assert_eq!(
             crate::environment::read_admin_grpc_socket_with(
                 Err(std::env::VarError::NotUnicode(std::ffi::OsString::from("bad"))),
-                || Ok(std::collections::BTreeMap::new()),
+                || panic!("files should not be read when env is not UTF-8"),
             ),
             Err("ADMIN_GRPC_SOCKET: not UTF-8".to_owned()),
         );
         assert_eq!(
             crate::environment::read_admin_grpc_socket_with(
                 Err(std::env::VarError::NotPresent),
-                || Ok(files("ADMIN_GRPC_SOCKET=127.0.0.1:50052")),
+                || Ok(files("GRPC_SOCKET=127.0.0.1:50051\nADMIN_GRPC_SOCKET=127.0.0.1:50052")),
             ),
             Ok(addr),
+        );
+        assert_eq!(
+            crate::environment::read_admin_grpc_socket_with(
+                Err(std::env::VarError::NotPresent),
+                || Ok(files("ADMIN_GRPC_SOCKET=not-a-socket")),
+            ),
+            Err(expected_parse_error),
         );
         assert_eq!(
             crate::environment::read_admin_grpc_socket_with(

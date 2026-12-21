@@ -281,103 +281,177 @@ pub(crate) enum Action {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GlobalFlag {
+    Endpoint,
+    SessionFile,
+    CaCert,
+}
+
+impl GlobalFlag {
+    pub(crate) fn parse(flag: &str) -> Option<Self> {
+        match flag {
+            "--endpoint" => Some(Self::Endpoint),
+            "--session-file" => Some(Self::SessionFile),
+            "--ca-cert" => Some(Self::CaCert),
+            _ => None,
+        }
+    }
+}
+
 fn contains_help(args: &[String]) -> bool {
     args.iter().any(|arg| crate::commands::is_help(arg))
 }
 
-pub(crate) fn parse(words: &[String]) -> Option<Result<Parsed, String>> {
+fn take_path_flag(
+    iter: &mut std::slice::Iter<'_, String>,
+    flag: &str,
+    slot: &mut Option<std::path::PathBuf>,
+) -> Result<(), String> {
+    take_flag_value(iter, flag, slot, "a path", |value| {
+        if value.starts_with('-') {
+            return Err(format!("{flag} requires a path"));
+        }
+        if value.is_empty() {
+            return Err(format!("{flag} must not be empty"));
+        }
+        Ok(std::path::PathBuf::from(value))
+    })
+}
+
+pub(crate) fn parse(words: &[String]) -> Result<Parsed, String> {
+    if let Some(first) = words.first() {
+        assert!(
+            crate::commands::LocalAdminCommand::parse(first).is_none(),
+            "local admin command '{first}' must be parsed by Command::parse",
+        );
+    }
     let mut endpoint = None;
     let mut session_file = None;
     let mut ca_cert = None;
+    let mut has_remote_flags = false;
     let mut rest = Vec::with_capacity(words.len());
     let mut iter = words.iter();
     while let Some(word) = iter.next() {
-        match word.as_str() {
-            "--endpoint" => {
-                if let Err(error) = take_flag_value(
+        match GlobalFlag::parse(word) {
+            Some(GlobalFlag::Endpoint) => {
+                has_remote_flags = true;
+                take_flag_value(
                     &mut iter,
                     word,
                     &mut endpoint,
                     "a URI or host:port address",
                     str::parse::<AdminEndpoint>,
-                ) {
-                    return Some(Err(error));
-                }
+                )?;
             },
-            "--session-file" | "--ca-cert" => {
-                let slot = if word == "--session-file" { &mut session_file } else { &mut ca_cert };
-                if let Err(error) = take_flag_value(&mut iter, word, slot, "a path", |value| {
-                    if value.starts_with('-') {
-                        return Err(format!("{word} requires a path"));
-                    }
-                    if value.is_empty() {
-                        return Err(format!("{word} must not be empty"));
-                    }
-                    Ok(std::path::PathBuf::from(value))
-                }) {
-                    return Some(Err(error));
-                }
+            Some(GlobalFlag::SessionFile) => {
+                has_remote_flags = true;
+                take_path_flag(&mut iter, word, &mut session_file)?;
             },
-            _ => rest.push(word.clone()),
+            Some(GlobalFlag::CaCert) => {
+                has_remote_flags = true;
+                take_path_flag(&mut iter, word, &mut ca_cert)?;
+            },
+            None => rest.push(word.clone()),
         }
     }
-    Some(parse_action(&rest)?.and_then(|outcome| {
-        let action = match outcome {
-            ParsedAction::Help(topic) => return Ok(Parsed::Help(topic)),
-            ParsedAction::Action(action) => action,
+    let outcome = parse_action(&rest, has_remote_flags)?;
+    let action = match outcome {
+        ParsedAction::Help(topic) => return Ok(Parsed::Help(topic)),
+        ParsedAction::Action(action) => action,
+    };
+    if let Some(path) = ca_cert {
+        let Some(AdminEndpoint::Https { ca_cert, .. }) = &mut endpoint else {
+            return Err("--ca-cert requires an https:// endpoint".to_owned());
         };
-        if let Some(path) = ca_cert {
-            let Some(AdminEndpoint::Https { ca_cert, .. }) = &mut endpoint else {
-                return Err("--ca-cert requires an https:// endpoint".to_owned());
-            };
-            *ca_cert = Some(path);
-        }
-        Ok(Parsed::Request(Box::new(Request { endpoint, session_file, action })))
-    }))
+        *ca_cert = Some(path);
+    }
+    Ok(Parsed::Request(Box::new(Request { endpoint, session_file, action })))
 }
 
-fn parse_action(words: &[String]) -> Option<Result<ParsedAction, String>> {
-    let (first, tail) = words.split_first()?;
+fn parse_action(words: &[String], has_remote_flags: bool) -> Result<ParsedAction, String> {
+    let Some((first, tail)) = words.split_first() else {
+        return Err(crate::commands::parse_error(
+            "admin: missing subcommand",
+            crate::commands::HelpTopic::Admin,
+        ));
+    };
     let first = first.as_str();
-    if crate::commands::is_help(first) && tail.is_empty() {
-        return Some(Ok(ParsedAction::Help(crate::commands::HelpTopic::Admin)));
+    if crate::commands::is_help(first) {
+        if tail.is_empty() {
+            return Ok(ParsedAction::Help(crate::commands::HelpTopic::Admin));
+        }
+        return Err(crate::commands::parse_error(
+            format!("admin: {first} takes no extra arguments"),
+            crate::commands::HelpTopic::Admin,
+        ));
+    }
+    if let Some(local) = crate::commands::LocalAdminCommand::parse(first) {
+        assert!(
+            has_remote_flags,
+            "local admin command '{}' reached remote parser without remote flags",
+            local.name(),
+        );
+        if contains_help(tail) {
+            return Ok(ParsedAction::Help(local.help_topic()));
+        }
+        return Err(crate::commands::parse_error(
+            format!(
+                "admin {}: direct-database commands do not accept remote gRPC flags",
+                local.name(),
+            ),
+            local.help_topic(),
+        ));
     }
     match first {
-        "sign-in" => Some(parse_sign_in(tail)),
-        "sign-out" => Some(expect_empty(
+        "sign-in" => parse_sign_in(tail),
+        "sign-out" => expect_empty(
             "sign-out",
             tail,
             Action::SignOut,
             crate::commands::HelpTopic::AdminSignOut,
-        )),
-        "change-password" => Some(expect_empty(
+        ),
+        "change-password" => expect_empty(
             "change-password",
             tail,
             Action::ChangePassword,
             crate::commands::HelpTopic::AdminChangePassword,
-        )),
-        "whoami" => Some(parse_json_only(
+        ),
+        "whoami" => parse_json_only(
             "whoami",
             tail,
             |json| Action::WhoAmI { json },
             crate::commands::HelpTopic::AdminWhoAmI,
-        )),
-        "list" => Some(parse_list_admins(tail)),
-        "totp" => Some(parse_totp(tail)),
-        "permissions" => Some(parse_permissions(tail)),
-        "crons" => Some(parse_crons(tail)),
-        "keysets" => Some(parse_keysets(tail)),
-        "logs" => Some(parse_logs(tail)),
-        "melts" => Some(parse_melts(tail)),
-        "messages" => Some(parse_messages(tail)),
-        "solvency" => Some(parse_json_only(
+        ),
+        "list" => parse_list_admins(tail),
+        "totp" => parse_totp(tail),
+        "permissions" => parse_permissions(tail),
+        "crons" => parse_crons(tail),
+        "keysets" => parse_keysets(tail),
+        "logs" => parse_logs(tail),
+        "melts" => parse_melts(tail),
+        "messages" => parse_messages(tail),
+        "solvency" => parse_json_only(
             "solvency",
             tail,
             |json| Action::Solvency { json },
             crate::commands::HelpTopic::AdminSolvency,
-        )),
-        "controls" => Some(parse_controls(tail)),
-        _ => None,
+        ),
+        "controls" => parse_controls(tail),
+        other if other.starts_with('-') => {
+            let shown = crate::commands::escape_argument(other);
+            Err(crate::commands::parse_error(
+                format!("admin: unrecognized option '{shown}'"),
+                crate::commands::HelpTopic::Admin,
+            ))
+        },
+        other => {
+            let shown = crate::commands::escape_argument(other);
+            Err(crate::commands::parse_error(
+                format!("admin: unknown subcommand '{shown}'"),
+                crate::commands::HelpTopic::Admin,
+            ))
+        },
     }
 }
 
@@ -4011,7 +4085,7 @@ mod tests {
     }
 
     fn parse_request(items: &[&str]) -> crate::admin_cli::Request {
-        match crate::admin_cli::parse(&words(items)).unwrap().unwrap() {
+        match crate::admin_cli::parse(&words(items)).unwrap() {
             crate::admin_cli::Parsed::Request(request) => *request,
             crate::admin_cli::Parsed::Help(topic) => {
                 panic!("expected Request for {items:?}, got Help({topic:?})")
@@ -4035,7 +4109,7 @@ mod tests {
             "--reason",
             "verified on LND",
         ];
-        let parse = |args: &[&str]| crate::admin_cli::parse(&words(args)).unwrap();
+        let parse = |args: &[&str]| crate::admin_cli::parse(&words(args));
         for (tail, resolution) in [
             (
                 &["--fail", "dead:2"][..],
@@ -4201,8 +4275,8 @@ mod tests {
             })
         );
 
-        assert!(crate::admin_cli::parse(&words(&["--endpoint"])).unwrap().is_err());
-        assert!(crate::admin_cli::parse(&words(&["--endpoint", "bad"])).unwrap().is_err());
+        assert!(crate::admin_cli::parse(&words(&["--endpoint"])).is_err());
+        assert!(crate::admin_cli::parse(&words(&["--endpoint", "bad"])).is_err());
         assert!(
             crate::admin_cli::parse(&words(&[
                 "--endpoint",
@@ -4211,13 +4285,10 @@ mod tests {
                 "127.0.0.1:50053",
                 "whoami",
             ]))
-            .unwrap()
             .is_err()
         );
-        assert!(crate::admin_cli::parse(&words(&["--session-file"])).unwrap().is_err());
-        assert!(
-            crate::admin_cli::parse(&words(&["--session-file", "", "whoami"])).unwrap().is_err()
-        );
+        assert!(crate::admin_cli::parse(&words(&["--session-file"])).is_err());
+        assert!(crate::admin_cli::parse(&words(&["--session-file", "", "whoami"])).is_err());
         assert!(
             crate::admin_cli::parse(&words(&[
                 "--session-file",
@@ -4226,11 +4297,10 @@ mod tests {
                 "/tmp/b",
                 "whoami",
             ]))
-            .unwrap()
             .is_err()
         );
-        assert!(crate::admin_cli::parse(&words(&["--ca-cert"])).unwrap().is_err());
-        assert!(crate::admin_cli::parse(&words(&["--ca-cert", "", "whoami"])).unwrap().is_err());
+        assert!(crate::admin_cli::parse(&words(&["--ca-cert"])).is_err());
+        assert!(crate::admin_cli::parse(&words(&["--ca-cert", "", "whoami"])).is_err());
         assert!(
             crate::admin_cli::parse(&words(&[
                 "--ca-cert",
@@ -4239,11 +4309,41 @@ mod tests {
                 "/tmp/b.pem",
                 "whoami",
             ]))
-            .unwrap()
             .is_err()
         );
-        assert!(crate::admin_cli::parse(&words(&["unknown"])).is_none());
-        assert!(crate::admin_cli::parse(&words(&[])).is_none());
+        let unknown = crate::admin_cli::parse(&words(&["unknown"])).unwrap_err();
+        assert!(unknown.contains("admin: unknown subcommand 'unknown'"), "{unknown}");
+        assert!(unknown.contains("serialmint admin --help"), "{unknown}");
+        let empty = crate::admin_cli::parse(&words(&[])).unwrap_err();
+        assert!(empty.contains("admin: missing subcommand"), "{empty}");
+        assert!(empty.contains("serialmint admin --help"), "{empty}");
+        for (local, topic) in [
+            ("create", crate::commands::HelpTopic::AdminCreate),
+            ("deactivate", crate::commands::HelpTopic::AdminDeactivate),
+            ("remove-passkeys", crate::commands::HelpTopic::AdminRemovePasskeys),
+            ("sync-permissions", crate::commands::HelpTopic::AdminSyncPermissions),
+        ] {
+            let error = crate::admin_cli::parse(&words(&["--endpoint", "127.0.0.1:50052", local]))
+                .unwrap_err();
+            assert!(
+                error.contains("direct-database commands do not accept remote gRPC flags"),
+                "{local}: {error}"
+            );
+            assert!(
+                error.contains(&format!("serialmint admin {local} --help")),
+                "{local}: {error}"
+            );
+            assert_eq!(
+                crate::admin_cli::parse(&words(&[
+                    "--endpoint",
+                    "127.0.0.1:50052",
+                    local,
+                    "--help"
+                ])),
+                Ok(crate::admin_cli::Parsed::Help(topic)),
+                "{local}",
+            );
+        }
 
         assert_eq!(
             parse_request(&["sign-in", "a@b.c"]).action,
@@ -4265,20 +4365,16 @@ mod tests {
                 json: false,
             }
         );
-        assert!(crate::admin_cli::parse(&words(&["list", "--after"])).unwrap().is_err());
+        assert!(crate::admin_cli::parse(&words(&["list", "--after"])).is_err());
         assert!(
-            crate::admin_cli::parse(&words(&["list", "--after", "1", "--after", "2"]))
-                .unwrap()
-                .is_err()
+            crate::admin_cli::parse(&words(&["list", "--after", "1", "--after", "2"])).is_err()
         );
         assert!(
-            crate::admin_cli::parse(&words(&["list", "--active-only", "--active-only"]))
-                .unwrap()
-                .is_err()
+            crate::admin_cli::parse(&words(&["list", "--active-only", "--active-only"])).is_err()
         );
-        assert!(crate::admin_cli::parse(&words(&["list", "extra"])).unwrap().is_err());
-        assert!(crate::admin_cli::parse(&words(&["sign-in", "-x"])).unwrap().is_err());
-        assert!(crate::admin_cli::parse(&words(&["sign-in"])).unwrap().is_err());
+        assert!(crate::admin_cli::parse(&words(&["list", "extra"])).is_err());
+        assert!(crate::admin_cli::parse(&words(&["sign-in", "-x"])).is_err());
+        assert!(crate::admin_cli::parse(&words(&["sign-in"])).is_err());
 
         for (cmd, expected) in [
             ("sign-out", crate::admin_cli::Action::SignOut),
@@ -4286,7 +4382,7 @@ mod tests {
             ("whoami", crate::admin_cli::Action::WhoAmI { json: false }),
         ] {
             assert_eq!(parse_request(&[cmd]).action, expected);
-            assert!(crate::admin_cli::parse(&words(&[cmd, "extra"])).unwrap().is_err());
+            assert!(crate::admin_cli::parse(&words(&[cmd, "extra"])).is_err());
         }
 
         assert_eq!(parse_request(&["totp", "enrol"]).action, crate::admin_cli::Action::TotpEnrol);
@@ -4295,7 +4391,7 @@ mod tests {
             crate::admin_cli::Action::TotpConfirm
         );
         assert_eq!(parse_request(&["totp", "remove"]).action, crate::admin_cli::Action::TotpRemove);
-        assert!(crate::admin_cli::parse(&words(&["totp", "bad"])).unwrap().is_err());
+        assert!(crate::admin_cli::parse(&words(&["totp", "bad"])).is_err());
 
         let uid = "01955555-5555-7555-8555-555555555555";
         let method = "/serialmint.admin.v1.AdminService/ListKeysets";
@@ -4315,12 +4411,10 @@ mod tests {
                 json: false,
             }
         );
-        assert!(crate::admin_cli::parse(&words(&["permissions"])).unwrap().is_err());
-        assert!(crate::admin_cli::parse(&words(&["permissions", "list"])).unwrap().is_err());
+        assert!(crate::admin_cli::parse(&words(&["permissions"])).is_err());
+        assert!(crate::admin_cli::parse(&words(&["permissions", "list"])).is_err());
         assert!(
-            crate::admin_cli::parse(&words(&["permissions", "list", uid, "--bad", "1"]))
-                .unwrap()
-                .is_err()
+            crate::admin_cli::parse(&words(&["permissions", "list", uid, "--bad", "1"])).is_err()
         );
         assert_eq!(
             parse_request(&["permissions", "grant", uid, method]).action,
@@ -4364,10 +4458,9 @@ mod tests {
                 expires_at: Some(prost_types::Timestamp { seconds: 1_800_000_000, nanos: 0 }),
             }
         );
-        assert!(crate::admin_cli::parse(&words(&["permissions", "grant", uid])).unwrap().is_err());
+        assert!(crate::admin_cli::parse(&words(&["permissions", "grant", uid])).is_err());
         assert!(
             crate::admin_cli::parse(&words(&["permissions", "grant", uid, method, "--bad"]))
-                .unwrap()
                 .is_err()
         );
         assert!(
@@ -4379,7 +4472,6 @@ mod tests {
                 "--bad",
                 "1800000000",
             ]))
-            .unwrap()
             .is_err()
         );
         assert_eq!(
@@ -4389,8 +4481,8 @@ mod tests {
                 method: method.to_owned(),
             }
         );
-        assert!(crate::admin_cli::parse(&words(&["permissions", "revoke", uid])).unwrap().is_err());
-        assert!(crate::admin_cli::parse(&words(&["permissions", "bad"])).unwrap().is_err());
+        assert!(crate::admin_cli::parse(&words(&["permissions", "revoke", uid])).is_err());
+        assert!(crate::admin_cli::parse(&words(&["permissions", "bad"])).is_err());
 
         assert_eq!(
             parse_request(&["crons", "list"]).action,
@@ -4408,12 +4500,12 @@ mod tests {
         for sub in ["enable", "disable"] {
             parse_request(&["crons", sub, &longest]);
             for key in ["", "a\nb", "a\x1b[2J", "--yes", &format!("{longest}a")] {
-                let result = crate::admin_cli::parse(&words(&["crons", sub, key])).unwrap();
+                let result = crate::admin_cli::parse(&words(&["crons", sub, key]));
                 assert_eq!(result.unwrap_err(), handlers::grpc::admin::NOT_A_CRON_KEY);
             }
         }
-        assert!(crate::admin_cli::parse(&words(&["crons", "bad"])).unwrap().is_err());
-        assert!(crate::admin_cli::parse(&words(&["crons", "bad", "k"])).unwrap().is_err());
+        assert!(crate::admin_cli::parse(&words(&["crons", "bad"])).is_err());
+        assert!(crate::admin_cli::parse(&words(&["crons", "bad", "k"])).is_err());
 
         assert_eq!(
             parse_request(&["keysets", "list"]).action,
@@ -4468,22 +4560,19 @@ mod tests {
             &[ACTIVE_KEYSET_ID, "--expected-active-keyset-id", ROTATED_KEYSET_ID],
         ] {
             let args = [&rotate_args[..], tail].concat();
-            let error = crate::admin_cli::parse(&words(&args)).unwrap().unwrap_err();
+            let error = crate::admin_cli::parse(&words(&args)).unwrap_err();
             assert!(error.contains("--expected-active-keyset-id"), "{error}");
             assert!(!error.contains('\x1b'));
         }
-        let missing_fee =
-            crate::admin_cli::parse(&words(&["keysets", "rotate"])).unwrap().unwrap_err();
+        let missing_fee = crate::admin_cli::parse(&words(&["keysets", "rotate"])).unwrap_err();
         assert!(missing_fee.contains("--input-fee"), "{missing_fee}");
         assert!(missing_fee.contains("0..=100000"), "{missing_fee}");
         let missing_fee_with_unit =
-            crate::admin_cli::parse(&words(&["keysets", "rotate", "--unit", "sat"]))
-                .unwrap()
-                .unwrap_err();
+            crate::admin_cli::parse(&words(&["keysets", "rotate", "--unit", "sat"])).unwrap_err();
         assert!(missing_fee_with_unit.contains("--input-fee"), "{missing_fee_with_unit}");
         assert!(missing_fee_with_unit.contains("0..=100000"), "{missing_fee_with_unit}");
-        assert!(crate::admin_cli::parse(&words(&["keysets"])).unwrap().is_err());
-        assert!(crate::admin_cli::parse(&words(&["keysets", "bad"])).unwrap().is_err());
+        assert!(crate::admin_cli::parse(&words(&["keysets"])).is_err());
+        assert!(crate::admin_cli::parse(&words(&["keysets", "bad"])).is_err());
         for (args, expected) in [
             (&["--input-fee", "0", "--unit", "usd"][..], "only sat is supported"),
             (
@@ -4498,21 +4587,18 @@ mod tests {
             (&["--input-fee", "10", "--input-fee", "20"], "--input-fee specified more than once"),
         ] {
             let args = [&["keysets", "rotate"][..], args].concat();
-            let error = crate::admin_cli::parse(&words(&args)).unwrap().unwrap_err();
+            let error = crate::admin_cli::parse(&words(&args)).unwrap_err();
             assert!(error.contains(expected), "{args:?}: {error}");
         }
 
-        assert!(crate::admin_cli::parse(&words(&["logs"])).unwrap().is_err());
-        assert!(crate::admin_cli::parse(&words(&["logs", "bad"])).unwrap().is_err());
-        assert!(crate::admin_cli::parse(&words(&["logs", "list", "--after"])).unwrap().is_err());
+        assert!(crate::admin_cli::parse(&words(&["logs"])).is_err());
+        assert!(crate::admin_cli::parse(&words(&["logs", "bad"])).is_err());
+        assert!(crate::admin_cli::parse(&words(&["logs", "list", "--after"])).is_err());
         assert!(
             crate::admin_cli::parse(&words(&["logs", "list", "--after", "1", "--after", "2"]))
-                .unwrap()
                 .is_err()
         );
-        assert!(
-            crate::admin_cli::parse(&words(&["logs", "list", "--page-size"])).unwrap().is_err()
-        );
+        assert!(crate::admin_cli::parse(&words(&["logs", "list", "--page-size"])).is_err());
         assert!(
             crate::admin_cli::parse(&words(&[
                 "logs",
@@ -4522,10 +4608,9 @@ mod tests {
                 "--page-size",
                 "6",
             ]))
-            .unwrap()
             .is_err()
         );
-        assert!(crate::admin_cli::parse(&words(&["logs", "list", "--bad"])).unwrap().is_err());
+        assert!(crate::admin_cli::parse(&words(&["logs", "list", "--bad"])).is_err());
 
         assert_eq!(
             parse_request(&["melts", "list-pending"]).action,
@@ -4581,11 +4666,10 @@ mod tests {
                 json: false,
             }
         );
-        assert!(crate::admin_cli::parse(&words(&["melts"])).unwrap().is_err());
-        assert!(crate::admin_cli::parse(&words(&["melts", "bad"])).unwrap().is_err());
+        assert!(crate::admin_cli::parse(&words(&["melts"])).is_err());
+        assert!(crate::admin_cli::parse(&words(&["melts", "bad"])).is_err());
         assert!(
             crate::admin_cli::parse(&words(&["melts", "list-pending", "--after-seconds", "-1"]))
-                .unwrap()
                 .is_err()
         );
         assert!(
@@ -4599,12 +4683,10 @@ mod tests {
                 "--after-id",
                 "3",
             ]))
-            .unwrap()
             .is_err()
         );
         assert!(
             crate::admin_cli::parse(&words(&["melts", "list-pending", "--after-nanos", "-1"]))
-                .unwrap()
                 .is_err()
         );
         assert!(
@@ -4614,7 +4696,6 @@ mod tests {
                 "--after-nanos",
                 "1000000000",
             ]))
-            .unwrap()
             .is_err()
         );
         assert!(
@@ -4630,13 +4711,10 @@ mod tests {
                 "--after-id",
                 "3",
             ]))
-            .unwrap()
             .is_err()
         );
         assert!(
-            crate::admin_cli::parse(&words(&["melts", "list-pending", "--after-id", "0"]))
-                .unwrap()
-                .is_err()
+            crate::admin_cli::parse(&words(&["melts", "list-pending", "--after-id", "0"])).is_err()
         );
         assert!(
             crate::admin_cli::parse(&words(&[
@@ -4649,40 +4727,24 @@ mod tests {
                 "--after-id",
                 "3",
             ]))
-            .unwrap()
             .is_err()
         );
         assert!(
             crate::admin_cli::parse(&words(&["melts", "list-pending", "--after-seconds", "10"]))
-                .unwrap()
                 .is_err()
         );
         assert!(
-            crate::admin_cli::parse(&words(&["melts", "list-pending", "--after-seconds"]))
-                .unwrap()
-                .is_err()
+            crate::admin_cli::parse(&words(&["melts", "list-pending", "--after-seconds"])).is_err()
         );
         assert!(
-            crate::admin_cli::parse(&words(&["melts", "list-pending", "--after-nanos"]))
-                .unwrap()
-                .is_err()
+            crate::admin_cli::parse(&words(&["melts", "list-pending", "--after-nanos"])).is_err()
         );
-        assert!(
-            crate::admin_cli::parse(&words(&["melts", "list-pending", "--after-id"]))
-                .unwrap()
-                .is_err()
-        );
-        assert!(
-            crate::admin_cli::parse(&words(&["melts", "list-pending", "--extra"]))
-                .unwrap()
-                .is_err()
-        );
+        assert!(crate::admin_cli::parse(&words(&["melts", "list-pending", "--after-id"])).is_err());
+        assert!(crate::admin_cli::parse(&words(&["melts", "list-pending", "--extra"])).is_err());
 
         let digest = "a".repeat(64);
         let resolve = ["melts", "resolve", &digest, "--reason", "verified on LND"];
-        let parse = |tail: &[&str]| {
-            crate::admin_cli::parse(&words(&[&resolve[..], tail].concat())).unwrap()
-        };
+        let parse = |tail: &[&str]| crate::admin_cli::parse(&words(&[&resolve[..], tail].concat()));
         let attempt = features::melt::MeltAttempt::ByDigest {
             quote_digest: database::queries::mint_quotes::QuoteDigest::from_hex(&digest).unwrap(),
             expected_state_version: database::types::PositiveInteger::try_from(2).unwrap(),
@@ -4728,13 +4790,13 @@ mod tests {
         ] {
             assert!(parse(invalid).is_err(), "{invalid:?}");
         }
-        assert!(crate::admin_cli::parse(&words(&["melts", "resolve"])).unwrap().is_err());
-        assert!(crate::admin_cli::parse(&words(&["melts", "resolve", "bad"])).unwrap().is_err());
+        assert!(crate::admin_cli::parse(&words(&["melts", "resolve"])).is_err());
+        assert!(crate::admin_cli::parse(&words(&["melts", "resolve", "bad"])).is_err());
         assert_eq!(
             parse_request(&["solvency"]).action,
             crate::admin_cli::Action::Solvency { json: false }
         );
-        assert!(crate::admin_cli::parse(&words(&["solvency", "extra"])).unwrap().is_err());
+        assert!(crate::admin_cli::parse(&words(&["solvency", "extra"])).is_err());
 
         assert_eq!(
             parse_request(&["messages", "list-dead", "--address", "melt", "--after", "7"]).action,
@@ -4756,23 +4818,11 @@ mod tests {
             parse_request(&["messages", "revive", "9"]).action,
             crate::admin_cli::Action::MessagesRevive { id: 9 }
         );
-        assert!(crate::admin_cli::parse(&words(&["messages"])).unwrap().is_err());
-        assert!(crate::admin_cli::parse(&words(&["messages", "bad"])).unwrap().is_err());
-        assert!(
-            crate::admin_cli::parse(&words(&["messages", "list-dead", "--address"]))
-                .unwrap()
-                .is_err()
-        );
-        assert!(
-            crate::admin_cli::parse(&words(&["messages", "list-dead", "--after"]))
-                .unwrap()
-                .is_err()
-        );
-        assert!(
-            crate::admin_cli::parse(&words(&["messages", "list-dead", "--extra"]))
-                .unwrap()
-                .is_err()
-        );
+        assert!(crate::admin_cli::parse(&words(&["messages"])).is_err());
+        assert!(crate::admin_cli::parse(&words(&["messages", "bad"])).is_err());
+        assert!(crate::admin_cli::parse(&words(&["messages", "list-dead", "--address"])).is_err());
+        assert!(crate::admin_cli::parse(&words(&["messages", "list-dead", "--after"])).is_err());
+        assert!(crate::admin_cli::parse(&words(&["messages", "list-dead", "--extra"])).is_err());
         assert!(
             crate::admin_cli::parse(&words(&[
                 "messages",
@@ -4782,13 +4832,10 @@ mod tests {
                 "--address",
                 "b",
             ]))
-            .unwrap()
             .is_err()
         );
         assert!(
-            crate::admin_cli::parse(&words(&["messages", "list-dead", "--after", "0"]))
-                .unwrap()
-                .is_err()
+            crate::admin_cli::parse(&words(&["messages", "list-dead", "--after", "0"])).is_err()
         );
         assert!(
             crate::admin_cli::parse(&words(&[
@@ -4799,19 +4846,18 @@ mod tests {
                 "--after",
                 "2",
             ]))
-            .unwrap()
             .is_err()
         );
-        assert!(crate::admin_cli::parse(&words(&["messages", "revive"])).unwrap().is_err());
-        assert!(crate::admin_cli::parse(&words(&["messages", "revive", "0"])).unwrap().is_err());
-        assert!(crate::admin_cli::parse(&words(&["messages", "revive", "-1"])).unwrap().is_err());
+        assert!(crate::admin_cli::parse(&words(&["messages", "revive"])).is_err());
+        assert!(crate::admin_cli::parse(&words(&["messages", "revive", "0"])).is_err());
+        assert!(crate::admin_cli::parse(&words(&["messages", "revive", "-1"])).is_err());
     }
 
     #[test]
     fn session_file_requires_a_path_before_another_flag() {
         for flag in ["--session-file", "--endpoint", "--help", "-h", "--expires-at"] {
             let args = words(&["sign-in", "admin@example.com", "--session-file", flag]);
-            let error = crate::admin_cli::parse(&args).unwrap().unwrap_err();
+            let error = crate::admin_cli::parse(&args).unwrap_err();
             assert_eq!(error, "--session-file requires a path");
         }
         let parsed = parse_request(&["whoami", "--session-file", "./--help"]);
@@ -4875,11 +4921,10 @@ mod tests {
                 "--endpoint",
                 "localhost:50053",
             ]))
-            .unwrap()
             .is_err()
         );
-        assert!(crate::admin_cli::parse(&words(&["whoami", "--endpoint"])).unwrap().is_err());
-        assert!(crate::admin_cli::parse(&words(&["whoami", "--session-file"])).unwrap().is_err());
+        assert!(crate::admin_cli::parse(&words(&["whoami", "--endpoint"])).is_err());
+        assert!(crate::admin_cli::parse(&words(&["whoami", "--session-file"])).is_err());
 
         for valid in [
             "127.0.0.1:50052",
@@ -4918,9 +4963,7 @@ mod tests {
             "localhost:50052\n",
         ] {
             assert!(
-                crate::admin_cli::parse(&words(&["whoami", "--endpoint", invalid]))
-                    .unwrap()
-                    .is_err(),
+                crate::admin_cli::parse(&words(&["whoami", "--endpoint", invalid])).is_err(),
                 "should reject endpoint {invalid:?}"
             );
         }
@@ -4928,13 +4971,13 @@ mod tests {
         for flag in ["-h", "--help"] {
             assert_eq!(
                 crate::admin_cli::parse(&words(&["permissions", "grant", flag])),
-                Some(Ok(crate::admin_cli::Parsed::Help(
+                Ok(crate::admin_cli::Parsed::Help(
                     crate::commands::HelpTopic::AdminPermissionsGrant
-                )))
+                ))
             );
             assert_eq!(
                 crate::admin_cli::parse(&words(&[flag])),
-                Some(Ok(crate::admin_cli::Parsed::Help(crate::commands::HelpTopic::Admin)))
+                Ok(crate::admin_cli::Parsed::Help(crate::commands::HelpTopic::Admin))
             );
         }
     }
@@ -5300,7 +5343,7 @@ mod tests {
             &["whoami", "--ca-cert", "ca.pem", "--endpoint", "http://localhost"],
             &["--endpoint", "localhost:443", "whoami", "--ca-cert", "ca.pem"],
         ] {
-            let error = crate::admin_cli::parse(&words(args)).unwrap().unwrap_err();
+            let error = crate::admin_cli::parse(&words(args)).unwrap_err();
             assert!(error.contains("https://"), "{error}");
         }
     }
@@ -5634,7 +5677,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         args: &[&str],
         stdin_text: &str,
     ) -> Result<(String, String, std::process::ExitCode), String> {
-        let parsed = match crate::admin_cli::parse(&words(args)).unwrap()? {
+        let parsed = match crate::admin_cli::parse(&words(args))? {
             crate::admin_cli::Parsed::Request(request) => request,
             crate::admin_cli::Parsed::Help(topic) => {
                 return Err(format!("unexpected help topic: {topic:?}"));
@@ -6493,7 +6536,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
     fn parses_and_formats_solvency_subcommand() {
         let parsed = parse_request(&["solvency"]);
         assert_eq!(parsed.action, crate::admin_cli::Action::Solvency { json: false });
-        assert!(crate::admin_cli::parse(&words(&["solvency", "extra"])).unwrap().is_err());
+        assert!(crate::admin_cli::parse(&words(&["solvency", "extra"])).is_err());
 
         let response = crate::proto::admin::GetSolvencyResponse {
             keysets: vec![crate::proto::admin::KeysetSolvency {
@@ -6836,12 +6879,12 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         ] {
             let missing = words(&["logs", "list", flag]);
             assert_eq!(
-                crate::admin_cli::parse(&missing).unwrap().unwrap_err(),
+                crate::admin_cli::parse(&missing).unwrap_err(),
                 format!("{flag} requires {expected}")
             );
             let duplicate = words(&["logs", "list", flag, value, flag]);
             assert_eq!(
-                crate::admin_cli::parse(&duplicate).unwrap().unwrap_err(),
+                crate::admin_cli::parse(&duplicate).unwrap_err(),
                 format!("{flag} specified more than once")
             );
         }
@@ -6952,7 +6995,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             &["logs", "list", "--since", "200", "--until", "100"][..],
             &["logs", "list", "--mutations-only", "--mutations-only"][..],
         ] {
-            assert!(crate::admin_cli::parse(&words(bad)).unwrap().is_err(), "{bad:?}");
+            assert!(crate::admin_cli::parse(&words(bad)).is_err(), "{bad:?}");
         }
     }
 
@@ -7496,7 +7539,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             &["messages", "list-dead", "--json", "--json"],
             &["solvency", "--json", "--json"],
         ] {
-            let error = crate::admin_cli::parse(&words(duplicate)).unwrap().unwrap_err();
+            let error = crate::admin_cli::parse(&words(duplicate)).unwrap_err();
             assert_eq!(error, "--json specified more than once", "{duplicate:?}");
         }
 
@@ -7531,7 +7574,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             &["melts", "resolve", "1", "--state-version", "2", "--fail", "finished", "--json"],
             &["messages", "revive", "9", "--json"],
         ] {
-            assert!(crate::admin_cli::parse(&words(mutation)).unwrap().is_err(), "{mutation:?}");
+            assert!(crate::admin_cli::parse(&words(mutation)).is_err(), "{mutation:?}");
         }
     }
 
@@ -7583,7 +7626,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             &["melts", "list-pending", "--after", "10:0:abc"],
             &["melts", "list-pending", "--after", "10:0:1", "--after", "11:0:2"],
         ] {
-            assert!(crate::admin_cli::parse(&words(invalid)).unwrap().is_err(), "{invalid:?}");
+            assert!(crate::admin_cli::parse(&words(invalid)).is_err(), "{invalid:?}");
         }
 
         for mixed in [
@@ -7594,7 +7637,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             &["melts", "list-pending", "--after-nanos", "0", "--after", "10:0:1"],
             &["melts", "list-pending", "--after-id", "1", "--after", "10:0:1"],
         ] {
-            let error = crate::admin_cli::parse(&words(mixed)).unwrap().unwrap_err();
+            let error = crate::admin_cli::parse(&words(mixed)).unwrap_err();
             assert!(error.contains("cannot be combined"), "{mixed:?}: {error}");
         }
     }
@@ -8113,7 +8156,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         ] {
             let mut command = vec!["melts", "list-pending"];
             command.extend(args);
-            assert!(crate::admin_cli::parse(&words(&command)).unwrap().is_err(), "{args:?}");
+            assert!(crate::admin_cli::parse(&words(&command)).is_err(), "{args:?}");
         }
     }
 
@@ -8763,7 +8806,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             &["controls", "set", "--mint-disabled", "yes"][..],
             &["controls", "get", "extra"][..],
         ] {
-            assert!(crate::admin_cli::parse(&words(bad)).unwrap().is_err(), "{bad:?}");
+            assert!(crate::admin_cli::parse(&words(bad)).is_err(), "{bad:?}");
         }
 
         let mut plain = Vec::new();
