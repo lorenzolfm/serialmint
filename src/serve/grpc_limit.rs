@@ -1,58 +1,6 @@
 const HTTP2_PREFACE_BYTES: std::num::NonZeroUsize =
     std::num::NonZeroUsize::new(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".len()).unwrap();
 
-#[derive(Clone, Default)]
-pub(super) struct Serving(std::sync::Arc<Counts>);
-
-#[derive(Default)]
-struct Counts {
-    in_service: std::sync::atomic::AtomicUsize,
-    left: std::sync::atomic::AtomicU64,
-    waker: std::sync::Mutex<Option<std::task::Waker>>,
-}
-
-impl Serving {
-    pub(super) fn enter(&self) -> InService {
-        self.0.in_service.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        InService(self.clone())
-    }
-
-    fn register_waker(&self, waker: &std::task::Waker) {
-        let mut slot = self.0.waker.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        match &mut *slot {
-            Some(existing) => existing.clone_from(waker),
-            None => *slot = Some(waker.clone()),
-        }
-    }
-
-    fn wake(&self) {
-        let waker = self.0.waker.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-        if let Some(waker) = waker {
-            waker.wake();
-        }
-    }
-}
-
-pub(super) struct InService(Serving);
-
-impl InService {
-    fn enter_again(&self) -> Self {
-        self.0.enter()
-    }
-}
-
-impl Drop for InService {
-    fn drop(&mut self) {
-        let counts = &(self.0).0;
-        counts.left.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let in_service = counts.in_service.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-        assert!(in_service > 0);
-        if in_service == 1 {
-            self.0.wake();
-        }
-    }
-}
-
 struct PeerConnections {
     connections_per_ip_max: std::num::NonZeroUsize,
     active: std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>,
@@ -187,7 +135,7 @@ impl tonic::codegen::tokio_stream::Stream for LimitedIncoming {
 #[derive(Clone)]
 pub(super) struct GrpcConnectInfo {
     tcp: tonic::transport::server::TcpConnectInfo,
-    serving: Serving,
+    serving: crate::serve::idle::Serving,
 }
 
 impl GrpcConnectInfo {
@@ -200,7 +148,7 @@ impl GrpcConnectInfo {
         self.tcp.local_addr()
     }
 
-    pub(super) fn serving(&self) -> &Serving {
+    pub(super) fn serving(&self) -> &crate::serve::idle::Serving {
         &self.serving
     }
 }
@@ -213,10 +161,7 @@ enum Handshake {
 pub(super) struct GrpcStream {
     stream: tokio::net::TcpStream,
     handshake: Handshake,
-    serving: Serving,
-    left: u64,
-    idle_timeout: std::time::Duration,
-    deadline: std::pin::Pin<Box<tokio::time::Sleep>>,
+    idle: crate::serve::idle::IdleTimer,
     _peer_permit: PeerPermit,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
@@ -229,33 +174,13 @@ impl GrpcStream {
         handshake_timeout: std::time::Duration,
         idle_timeout: std::time::Duration,
     ) -> Self {
-        assert!(!handshake_timeout.is_zero());
-        assert!(!idle_timeout.is_zero());
         Self {
             stream,
             handshake: Handshake::Waiting { remaining: HTTP2_PREFACE_BYTES },
-            serving: Serving::default(),
-            left: 0,
-            idle_timeout,
-            deadline: Box::pin(tokio::time::sleep(handshake_timeout)),
+            idle: crate::serve::idle::IdleTimer::with_initial(handshake_timeout, idle_timeout),
             _peer_permit: peer_permit,
             _permit: permit,
         }
-    }
-
-    fn poll_idle(&mut self, context: &mut std::task::Context<'_>) -> std::task::Poll<()> {
-        if self.serving.0.in_service.load(std::sync::atomic::Ordering::SeqCst) != 0 {
-            self.serving.register_waker(context.waker());
-            if self.serving.0.in_service.load(std::sync::atomic::Ordering::SeqCst) != 0 {
-                return std::task::Poll::Pending;
-            }
-        }
-        let left = self.serving.0.left.load(std::sync::atomic::Ordering::SeqCst);
-        if left != self.left {
-            self.left = left;
-            self.deadline.as_mut().reset(tokio::time::Instant::now() + self.idle_timeout);
-        }
-        self.deadline.as_mut().poll(context)
     }
 }
 
@@ -263,7 +188,7 @@ impl tonic::transport::server::Connected for GrpcStream {
     type ConnectInfo = GrpcConnectInfo;
 
     fn connect_info(&self) -> Self::ConnectInfo {
-        GrpcConnectInfo { tcp: self.stream.connect_info(), serving: self.serving.clone() }
+        GrpcConnectInfo { tcp: self.stream.connect_info(), serving: self.idle.serving() }
     }
 }
 
@@ -290,14 +215,14 @@ impl tokio::io::AsyncRead for GrpcStream {
         let this = self.get_mut();
         match &mut this.handshake {
             Handshake::Done => {
-                if this.poll_idle(context).is_ready() {
+                if this.idle.poll_idle(context).is_ready() {
                     return std::task::Poll::Ready(Err(idle_timed_out()));
                 }
                 std::pin::Pin::new(&mut this.stream).poll_read(context, buffer)
             },
             Handshake::Waiting { remaining } => {
                 assert!(remaining.get() <= HTTP2_PREFACE_BYTES.get());
-                if this.deadline.as_mut().poll(context).is_ready() {
+                if this.idle.poll_deadline(context).is_ready() {
                     return std::task::Poll::Ready(Err(handshake_timed_out()));
                 }
                 let before = buffer.filled().len();
@@ -312,9 +237,7 @@ impl tokio::io::AsyncRead for GrpcStream {
                         *remaining = left;
                     } else {
                         this.handshake = Handshake::Done;
-                        this.deadline
-                            .as_mut()
-                            .reset(tokio::time::Instant::now() + this.idle_timeout);
+                        this.idle.reset();
                     }
                 }
                 read
@@ -332,12 +255,12 @@ impl tokio::io::AsyncWrite for GrpcStream {
         let this = self.get_mut();
         match &this.handshake {
             Handshake::Waiting { .. } => {
-                if this.deadline.as_mut().poll(context).is_ready() {
+                if this.idle.poll_deadline(context).is_ready() {
                     return std::task::Poll::Ready(Err(handshake_timed_out()));
                 }
             },
             Handshake::Done => {
-                if this.poll_idle(context).is_ready() {
+                if this.idle.poll_idle(context).is_ready() {
                     return std::task::Poll::Ready(Err(idle_timed_out()));
                 }
             },
@@ -408,7 +331,7 @@ where
 
 pub(super) struct TrackedFuture<F> {
     inner: std::pin::Pin<Box<F>>,
-    in_service: InService,
+    in_service: crate::serve::idle::InService,
 }
 
 impl<F, B, E> Future for TrackedFuture<F>
@@ -431,7 +354,7 @@ where
 
 pub(super) struct TrackedBody<B> {
     inner: std::pin::Pin<Box<B>>,
-    in_service: InService,
+    in_service: crate::serve::idle::InService,
 }
 
 impl<B: http_body::Body<Data = axum::body::Bytes>> http_body::Body for TrackedBody<B> {
@@ -465,7 +388,7 @@ impl<B: http_body::Body<Data = axum::body::Bytes>> http_body::Body for TrackedBo
 
 struct UnsentData {
     data: axum::body::Bytes,
-    _in_service: InService,
+    _in_service: crate::serve::idle::InService,
 }
 
 impl AsRef<[u8]> for UnsentData {
@@ -776,14 +699,14 @@ mod tests {
     fn tracked_body_forwards_end_stream_and_size_hint() {
         let empty = crate::serve::grpc_limit::TrackedBody {
             inner: Box::pin(StubBody { remaining: 0 }),
-            in_service: crate::serve::grpc_limit::Serving::default().enter(),
+            in_service: crate::serve::idle::Serving::default().enter(),
         };
         assert!(http_body::Body::is_end_stream(&empty));
         assert_eq!(http_body::Body::size_hint(&empty).exact(), Some(0));
 
         let non_empty = crate::serve::grpc_limit::TrackedBody {
             inner: Box::pin(StubBody { remaining: 5 }),
-            in_service: crate::serve::grpc_limit::Serving::default().enter(),
+            in_service: crate::serve::idle::Serving::default().enter(),
         };
         assert!(!http_body::Body::is_end_stream(&non_empty));
         assert_eq!(http_body::Body::size_hint(&non_empty).exact(), Some(5));

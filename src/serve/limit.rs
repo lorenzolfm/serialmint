@@ -36,10 +36,7 @@ impl axum::serve::Listener for Limited {
         }
         let held = Held {
             stream,
-            serving: Serving::default(),
-            left: 0,
-            client_wait_max: self.client_wait_max,
-            deadline: Box::pin(tokio::time::sleep(self.client_wait_max)),
+            idle: crate::serve::idle::IdleTimer::new(self.client_wait_max),
             _permit: permit,
         };
         (held, address)
@@ -50,69 +47,15 @@ impl axum::serve::Listener for Limited {
     }
 }
 
-#[derive(Clone, Default)]
-pub(super) struct Serving(std::sync::Arc<Counts>);
-
-#[derive(Default)]
-struct Counts {
-    in_service: std::sync::atomic::AtomicUsize,
-    left: std::sync::atomic::AtomicU64,
-}
-
-impl Serving {
-    pub(super) fn enter(&self) -> InService {
-        self.0.in_service.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        InService(self.clone())
-    }
-}
-
-impl handlers::rest::InService for Serving {
-    type Guard = InService;
-
-    fn enter(&self) -> Self::Guard {
-        Self::enter(self)
-    }
-}
-
-pub(super) struct InService(Serving);
-
-impl Drop for InService {
-    fn drop(&mut self) {
-        let counts = &(self.0).0;
-        counts.left.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let in_service = counts.in_service.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-        assert!(in_service > 0);
-    }
-}
-
 pub(super) struct Held {
     stream: tokio::net::TcpStream,
-    serving: Serving,
-    left: u64,
-    client_wait_max: std::time::Duration,
-    deadline: std::pin::Pin<Box<tokio::time::Sleep>>,
+    idle: crate::serve::idle::IdleTimer,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
 impl Held {
-    pub(super) fn serving(&self) -> Serving {
-        self.serving.clone()
-    }
-
-    fn poll_waited_out(&mut self, context: &mut std::task::Context<'_>) -> std::task::Poll<()> {
-        if self.serving.0.in_service.load(std::sync::atomic::Ordering::SeqCst) > 0 {
-            return std::task::Poll::Pending;
-        }
-        let left = self.serving.0.left.load(std::sync::atomic::Ordering::SeqCst);
-        if left != self.left {
-            self.left = left;
-            self.wait_again();
-        }
-        self.deadline.as_mut().poll(context)
-    }
-
-    fn wait_again(&mut self) {
-        self.deadline.as_mut().reset(tokio::time::Instant::now() + self.client_wait_max);
+    pub(super) fn serving(&self) -> crate::serve::idle::Serving {
+        self.idle.serving()
     }
 }
 
@@ -130,7 +73,7 @@ impl tokio::io::AsyncRead for Held {
         buffer: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         let this = self.get_mut();
-        if this.poll_waited_out(context).is_ready() {
+        if this.idle.poll_idle(context).is_ready() {
             return std::task::Poll::Ready(Err(waited_out()));
         }
         std::pin::Pin::new(&mut this.stream).poll_read(context, buffer)
@@ -144,12 +87,12 @@ impl tokio::io::AsyncWrite for Held {
         buffer: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
         let this = self.get_mut();
-        if this.poll_waited_out(context).is_ready() {
+        if this.idle.poll_idle(context).is_ready() {
             return std::task::Poll::Ready(Err(waited_out()));
         }
         let written = std::pin::Pin::new(&mut this.stream).poll_write(context, buffer);
         if let std::task::Poll::Ready(Ok(1..)) = written {
-            this.wait_again();
+            this.idle.reset();
         }
         written
     }
@@ -250,7 +193,7 @@ mod tests {
     async fn a_request_in_the_service_isnt_cut_off_and_the_wait_starts_when_it_leaves() {
         let (_client, mut held) = connected().await;
 
-        let in_service = held.serving.enter();
+        let in_service = held.serving().enter();
         assert!(tokio::time::timeout(CLIENT_WAIT * 3, held.read(&mut [0; 1])).await.is_err());
 
         drop(in_service);
