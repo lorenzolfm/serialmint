@@ -213,13 +213,17 @@ Keep the plaintext connection to the mint private.
 | `whoami` | `serialmint admin whoami` |
 | `list` | `serialmint admin list [--after <id>] [--active-only]` |
 | `totp` | `serialmint admin totp <enrol\|confirm\|remove>` |
-| `permissions` | `serialmint admin permissions <list\|grant\|revoke> ...` |
+| `permissions` | `serialmint admin permissions <list\|grant\|revoke\|methods> ...` |
 | `crons` | `serialmint admin crons <list\|enable <key>\|disable <key>>` |
 | `keysets` | `serialmint admin keysets <list\|rotate --input-fee <ppk> [--unit sat] ...>` |
 | `logs` | `serialmint admin logs list [--before <id>\|--after <id>] [--order <asc\|desc>] ...` |
 | `melts` | `serialmint admin melts <list-pending\|reconcile\|resolve> ...` |
 | `messages` | `serialmint admin messages <list-dead [--address <a>] [--after <id>]\|revive <id>>` |
 | `solvency` | `serialmint admin solvency` |
+
+`admin permissions grant` and `revoke` accept either a short RPC name (such as `ListKeysets`) or a
+full gRPC path (`/serialmint.admin.v1.AdminService/ListKeysets`). Run
+`serialmint admin permissions methods` to list all grantable permission names offline.
 
 Add `--json` to `whoami`, `list`, `permissions list`, `crons list`, `keysets list`, `logs list`,
 `melts list-pending`, `messages list-dead` or `solvency` for structured output. Errors still go

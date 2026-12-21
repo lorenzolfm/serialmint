@@ -110,6 +110,10 @@ async fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             crate::commands::admin_sync_permissions(settings, yes).await?;
             Ok(std::process::ExitCode::SUCCESS)
         },
+        crate::commands::Command::AdminPermissionsMethods => {
+            crate::commands::print_permission_methods()?;
+            Ok(std::process::ExitCode::SUCCESS)
+        },
         crate::commands::Command::AdminClient(request) => {
             Ok(crate::admin_cli::run(*request).await?)
         },

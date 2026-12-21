@@ -196,11 +196,13 @@ pub(crate) struct Request {
 pub(crate) enum Parsed {
     Request(Box<Request>),
     Help(crate::commands::HelpTopic),
+    PermissionsMethods,
 }
 
 enum ParsedAction {
     Operation(Operation),
     Help(crate::commands::HelpTopic),
+    PermissionsMethods,
 }
 
 impl ParsedAction {
@@ -237,18 +239,18 @@ pub(crate) enum Action {
     TotpConfirm,
     TotpRemove,
     PermissionsList {
-        public_id: String,
+        public_id: database::types::Uuidv7,
         after: Option<i64>,
         json: bool,
     },
     PermissionsGrant {
-        public_id: String,
-        method: String,
+        public_id: database::types::Uuidv7,
+        method: features::admin_permissions::Permission,
         expires_at: Option<prost_types::Timestamp>,
     },
     PermissionsRevoke {
-        public_id: String,
-        method: String,
+        public_id: database::types::Uuidv7,
+        method: features::admin_permissions::Permission,
     },
     CronsList {
         json: bool,
@@ -375,6 +377,7 @@ pub(crate) fn parse(words: &[String]) -> Result<Parsed, String> {
     let outcome = parse_action(&rest, has_remote_flags)?;
     let operation = match outcome {
         ParsedAction::Help(topic) => return Ok(Parsed::Help(topic)),
+        ParsedAction::PermissionsMethods => return Ok(Parsed::PermissionsMethods),
         ParsedAction::Operation(operation) => operation,
     };
     Ok(Parsed::Request(Box::new(Request { endpoint, ca_cert, session_file, operation })))
@@ -566,9 +569,42 @@ fn parse_totp(tail: &[String]) -> Result<ParsedAction, String> {
     }
 }
 
+fn parse_admin_public_id(label: &str, value: &str) -> Result<database::types::Uuidv7, String> {
+    let uuid =
+        uuid::Uuid::try_parse(value).map_err(|_| format!("{label} {value}: is not a uuid"))?;
+    database::types::Uuidv7::try_from(uuid).map_err(|error| format!("{label} {value}: {error}"))
+}
+
+fn parse_permission_method(input: &str) -> Result<features::admin_permissions::Permission, String> {
+    let result = if input.starts_with('/') {
+        features::admin_permissions::Permission::from_path(input)
+    } else {
+        match features::admin_permissions::Rpc::named(input) {
+            Some(rpc) => features::admin_permissions::Permission::from_rpc(rpc)
+                .ok_or(features::admin_permissions::NotAPermission::SelfService),
+            None => Err(features::admin_permissions::NotAPermission::NoRpc),
+        }
+    };
+    result.map_err(|error| {
+        let shown = crate::commands::escape_argument(input);
+        match error {
+            features::admin_permissions::NotAPermission::NoRpc => format!(
+                "unknown permission method '{shown}'; run `serialmint admin permissions methods` \
+                 to list grantable methods",
+            ),
+            features::admin_permissions::NotAPermission::SelfService => format!(
+                "'{shown}' is a self-service RPC and cannot be granted or revoked; run \
+                 `serialmint admin permissions methods` to list grantable methods",
+            ),
+        }
+    })
+}
+
 fn parse_permissions(tail: &[String]) -> Result<ParsedAction, String> {
     let Some((sub, args)) = tail.split_first() else {
-        return Err("usage: serialmint admin permissions <list|grant|revoke> ...".to_owned());
+        return Err(
+            "usage: serialmint admin permissions <list|grant|revoke|methods> ...".to_owned()
+        );
     };
     if crate::commands::is_help(sub) {
         return Ok(ParsedAction::Help(crate::commands::HelpTopic::AdminPermissions));
@@ -590,6 +626,7 @@ fn parse_permissions(tail: &[String]) -> Result<ParsedAction, String> {
                         .to_owned(),
                 );
             }
+            let public_id = parse_admin_public_id("public_id", public_id)?;
             let mut iter = rest.iter();
             let mut after = None;
             let mut json = false;
@@ -610,11 +647,7 @@ fn parse_permissions(tail: &[String]) -> Result<ParsedAction, String> {
                     },
                 }
             }
-            Ok(ParsedAction::authenticated(Action::PermissionsList {
-                public_id: public_id.clone(),
-                after,
-                json,
-            }))
+            Ok(ParsedAction::authenticated(Action::PermissionsList { public_id, after, json }))
         },
         "grant" => {
             if contains_help(args) {
@@ -625,6 +658,8 @@ fn parse_permissions(tail: &[String]) -> Result<ParsedAction, String> {
                      [--expires-at <rfc3339-utc|unix-seconds> | --never]"
                     .to_owned());
             };
+            let public_id = parse_admin_public_id("public_id", public_id)?;
+            let method = parse_permission_method(method)?;
             let expires_at = match rest {
                 [] => None,
                 [flag] if flag == "--never" => None,
@@ -638,8 +673,8 @@ fn parse_permissions(tail: &[String]) -> Result<ParsedAction, String> {
                 },
             };
             Ok(ParsedAction::authenticated(Action::PermissionsGrant {
-                public_id: public_id.clone(),
-                method: method.clone(),
+                public_id,
+                method,
                 expires_at,
             }))
         },
@@ -648,17 +683,28 @@ fn parse_permissions(tail: &[String]) -> Result<ParsedAction, String> {
                 return Ok(ParsedAction::Help(crate::commands::HelpTopic::AdminPermissionsRevoke));
             }
             match args {
-                [public_id, method] => Ok(ParsedAction::authenticated(Action::PermissionsRevoke {
-                    public_id: public_id.clone(),
-                    method: method.clone(),
-                })),
+                [public_id, method] => {
+                    let public_id = parse_admin_public_id("public_id", public_id)?;
+                    let method = parse_permission_method(method)?;
+                    Ok(ParsedAction::authenticated(Action::PermissionsRevoke { public_id, method }))
+                },
                 _ => {
                     Err("usage: serialmint admin permissions revoke <public_id> <method>"
                         .to_owned())
                 },
             }
         },
-        _ => Err("usage: serialmint admin permissions <list|grant|revoke> ...".to_owned()),
+        "methods" => {
+            if contains_help(args) {
+                return Ok(ParsedAction::Help(crate::commands::HelpTopic::AdminPermissionsMethods));
+            }
+            if args.is_empty() {
+                Ok(ParsedAction::PermissionsMethods)
+            } else {
+                Err("admin permissions methods: takes no extra arguments".to_owned())
+            }
+        },
+        _ => Err("usage: serialmint admin permissions <list|grant|revoke|methods> ...".to_owned()),
     }
 }
 
@@ -966,10 +1012,7 @@ fn parse_logs(tail: &[String]) -> Result<ParsedAction, String> {
             },
             "--admin" => {
                 take_flag_value(&mut iter, flag, &mut admin, "an admin public id", |value| {
-                    let uuid = uuid::Uuid::try_parse(value)
-                        .map_err(|_| format!("{flag} {value}: is not a uuid"))?;
-                    database::types::Uuidv7::try_from(uuid)
-                        .map_err(|error| format!("{flag} {value}: {error}"))
+                    parse_admin_public_id(flag, value)
                 })?;
             },
             "--code" => {
@@ -2840,7 +2883,10 @@ async fn run_authenticated(
         },
         Action::PermissionsList { public_id, after, json } => {
             let request = authorized(
-                crate::proto::admin::ListPermissionsRequest { public_id, after },
+                crate::proto::admin::ListPermissionsRequest {
+                    public_id: public_id.to_string(),
+                    after,
+                },
                 bearer,
             );
             let response = client
@@ -2858,8 +2904,8 @@ async fn run_authenticated(
             };
             let request = authorized(
                 crate::proto::admin::GrantPermissionRequest {
-                    public_id,
-                    method,
+                    public_id: public_id.to_string(),
+                    method: method.path(),
                     expiry: Some(expiry),
                     proof: Some(proof),
                 },
@@ -2874,8 +2920,8 @@ async fn run_authenticated(
             let proof = prompt_step_up(io).await?;
             let request = authorized(
                 crate::proto::admin::RevokePermissionRequest {
-                    public_id,
-                    method,
+                    public_id: public_id.to_string(),
+                    method: method.path(),
                     proof: Some(proof),
                 },
                 bearer,
@@ -4436,6 +4482,9 @@ mod tests {
             crate::admin_cli::Parsed::Help(topic) => {
                 panic!("expected Request for {items:?}, got Help({topic:?})")
             },
+            crate::admin_cli::Parsed::PermissionsMethods => {
+                panic!("expected Request for {items:?}, got PermissionsMethods")
+            },
         }
     }
 
@@ -4760,11 +4809,14 @@ mod tests {
         assert!(crate::admin_cli::parse(&words(&["totp", "bad"])).is_err());
 
         let uid = "01955555-5555-7555-8555-555555555555";
+        let uid_v7 =
+            database::types::Uuidv7::try_from(uuid::Uuid::try_parse(uid).unwrap()).unwrap();
         let method = "/serialmint.admin.v1.AdminService/ListKeysets";
+        let expected_permission = features::admin_permissions::Permission::LIST_KEYSETS;
         assert_eq!(
             parse_authenticated(&["permissions", "list", uid]),
             crate::admin_cli::Action::PermissionsList {
-                public_id: uid.to_owned(),
+                public_id: uid_v7,
                 after: None,
                 json: false,
             }
@@ -4772,7 +4824,7 @@ mod tests {
         assert_eq!(
             parse_authenticated(&["permissions", "list", uid, "--after", "9"]),
             crate::admin_cli::Action::PermissionsList {
-                public_id: uid.to_owned(),
+                public_id: uid_v7,
                 after: Some(9),
                 json: false,
             }
@@ -4785,16 +4837,24 @@ mod tests {
         assert_eq!(
             parse_authenticated(&["permissions", "grant", uid, method]),
             crate::admin_cli::Action::PermissionsGrant {
-                public_id: uid.to_owned(),
-                method: method.to_owned(),
+                public_id: uid_v7,
+                method: expected_permission,
+                expires_at: None,
+            }
+        );
+        assert_eq!(
+            parse_authenticated(&["permissions", "grant", uid, "ListKeysets"]),
+            crate::admin_cli::Action::PermissionsGrant {
+                public_id: uid_v7,
+                method: expected_permission,
                 expires_at: None,
             }
         );
         assert_eq!(
             parse_authenticated(&["permissions", "grant", uid, method, "--never"]),
             crate::admin_cli::Action::PermissionsGrant {
-                public_id: uid.to_owned(),
-                method: method.to_owned(),
+                public_id: uid_v7,
+                method: expected_permission,
                 expires_at: None,
             }
         );
@@ -4809,8 +4869,8 @@ mod tests {
         assert_eq!(
             authenticated(grant.operation),
             crate::admin_cli::Action::PermissionsGrant {
-                public_id: uid.to_owned(),
-                method: method.to_owned(),
+                public_id: uid_v7,
+                method: expected_permission,
                 expires_at: Some(prost_types::Timestamp { seconds: 1_798_761_600, nanos: 0 }),
             }
         );
@@ -4819,8 +4879,8 @@ mod tests {
         assert_eq!(
             authenticated(grant_unix.operation),
             crate::admin_cli::Action::PermissionsGrant {
-                public_id: uid.to_owned(),
-                method: method.to_owned(),
+                public_id: uid_v7,
+                method: expected_permission,
                 expires_at: Some(prost_types::Timestamp { seconds: 1_800_000_000, nanos: 0 }),
             }
         );
@@ -4843,11 +4903,27 @@ mod tests {
         assert_eq!(
             parse_authenticated(&["permissions", "revoke", uid, method]),
             crate::admin_cli::Action::PermissionsRevoke {
-                public_id: uid.to_owned(),
-                method: method.to_owned(),
+                public_id: uid_v7,
+                method: expected_permission,
+            }
+        );
+        assert_eq!(
+            parse_authenticated(&["permissions", "revoke", uid, "ListKeysets"]),
+            crate::admin_cli::Action::PermissionsRevoke {
+                public_id: uid_v7,
+                method: expected_permission,
             }
         );
         assert!(crate::admin_cli::parse(&words(&["permissions", "revoke", uid])).is_err());
+        assert_eq!(
+            crate::admin_cli::parse(&words(&["permissions", "methods"])),
+            Ok(crate::admin_cli::Parsed::PermissionsMethods)
+        );
+        assert_eq!(
+            crate::admin_cli::parse(&words(&["permissions", "methods", "--help"])),
+            Ok(crate::admin_cli::Parsed::Help(crate::commands::HelpTopic::AdminPermissionsMethods))
+        );
+        assert!(crate::admin_cli::parse(&words(&["permissions", "methods", "extra"])).is_err());
         assert!(crate::admin_cli::parse(&words(&["permissions", "bad"])).is_err());
 
         assert_eq!(
@@ -6425,6 +6501,9 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             crate::admin_cli::Parsed::Request(request) => request,
             crate::admin_cli::Parsed::Help(topic) => {
                 return Err(format!("unexpected help topic: {topic:?}"));
+            },
+            crate::admin_cli::Parsed::PermissionsMethods => {
+                return Err("unexpected offline permissions methods command".to_owned());
             },
         };
         let mut input = std::io::Cursor::new(stdin_text.as_bytes());
@@ -8448,6 +8527,8 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
     #[test]
     fn parses_json_flag_for_read_subcommands_and_rejects_duplicates_and_mutations() {
         let uid = "01955555-5555-7555-8555-555555555555";
+        let uid_v7 =
+            database::types::Uuidv7::try_from(uuid::Uuid::try_parse(uid).unwrap()).unwrap();
         let method = "/serialmint.admin.v1.AdminService/ListKeysets";
 
         assert_eq!(
@@ -8465,7 +8546,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         assert_eq!(
             parse_authenticated(&["permissions", "list", uid, "--json", "--after", "9"]),
             crate::admin_cli::Action::PermissionsList {
-                public_id: uid.to_owned(),
+                public_id: uid_v7,
                 after: Some(9),
                 json: true,
             }
@@ -10143,5 +10224,116 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             &spaced_body,
         );
         assert_eq!(spaced_summary, "motd=pause\\u{20}x\\u{3d}1");
+    }
+
+    #[test]
+    fn permissions_validates_uuidv7_normalizes_methods_and_distinguishes_self_service() {
+        let uid = "01955555-5555-7555-8555-555555555555";
+        let uid_v7 =
+            database::types::Uuidv7::try_from(uuid::Uuid::try_parse(uid).unwrap()).unwrap();
+        let uuidv4 = "550e8400-e29b-41d4-a716-446655440000";
+
+        for bad_uid in ["not-a-uuid", uuidv4, ""] {
+            let list_err =
+                crate::admin_cli::parse(&words(&["permissions", "list", bad_uid])).unwrap_err();
+            assert!(list_err.contains("public_id"), "{bad_uid}: {list_err}");
+
+            let grant_err =
+                crate::admin_cli::parse(&words(&["permissions", "grant", bad_uid, "ListKeysets"]))
+                    .unwrap_err();
+            assert!(grant_err.contains("public_id"), "{bad_uid}: {grant_err}");
+
+            let revoke_err =
+                crate::admin_cli::parse(&words(&["permissions", "revoke", bad_uid, "ListKeysets"]))
+                    .unwrap_err();
+            assert!(revoke_err.contains("public_id"), "{bad_uid}: {revoke_err}");
+        }
+
+        for rpc in features::admin_permissions::Rpc::ALL {
+            let short_name = rpc.name();
+            let full_path = format!("/{}/{short_name}", database::queries::admin_logs::SERVICE);
+            match features::admin_permissions::Permission::from_rpc(rpc) {
+                Some(expected) => {
+                    assert_eq!(expected.path(), full_path);
+                    for input in [short_name, full_path.as_str()] {
+                        assert_eq!(
+                            parse_authenticated(&["permissions", "grant", uid, input]),
+                            crate::admin_cli::Action::PermissionsGrant {
+                                public_id: uid_v7,
+                                method: expected,
+                                expires_at: None,
+                            },
+                        );
+                        assert_eq!(
+                            parse_authenticated(&["permissions", "revoke", uid, input]),
+                            crate::admin_cli::Action::PermissionsRevoke {
+                                public_id: uid_v7,
+                                method: expected,
+                            },
+                        );
+                    }
+                },
+                None => {
+                    for input in [short_name, full_path.as_str()] {
+                        for sub in ["grant", "revoke"] {
+                            let err =
+                                crate::admin_cli::parse(&words(&["permissions", sub, uid, input]))
+                                    .unwrap_err();
+                            assert!(err.contains("self-service RPC"), "{sub} {input}: {err}");
+                            assert!(
+                                err.contains("serialmint admin permissions methods"),
+                                "{sub} {input}: {err}",
+                            );
+                        }
+                    }
+                },
+            }
+        }
+
+        for unknown in [
+            "ListKeyset",
+            "",
+            "/serialmint.admin.v1.AdminService/ListKeyset",
+            "/cashu_mint.admin.v1.AdminService/ListKeysets",
+            "/other.Service/ListKeysets",
+        ] {
+            for sub in ["grant", "revoke"] {
+                let err = crate::admin_cli::parse(&words(&["permissions", sub, uid, unknown]))
+                    .unwrap_err();
+                assert!(err.contains("unknown permission method"), "{sub} {unknown}: {err}");
+                assert!(
+                    err.contains("serialmint admin permissions methods"),
+                    "{sub} {unknown}: {err}",
+                );
+            }
+        }
+
+        let escaped_err =
+            crate::admin_cli::parse(&words(&["permissions", "grant", uid, "Bad\x1b[2J"]))
+                .unwrap_err();
+        assert!(!escaped_err.contains('\x1b'), "{escaped_err:?}");
+
+        assert_eq!(
+            crate::admin_cli::parse(&words(&["permissions", "methods"])),
+            Ok(crate::admin_cli::Parsed::PermissionsMethods),
+        );
+        assert_eq!(
+            crate::admin_cli::parse(&words(&[
+                "--endpoint",
+                "127.0.0.1:50052",
+                "permissions",
+                "methods",
+            ])),
+            Ok(crate::admin_cli::Parsed::PermissionsMethods),
+        );
+        for flag in ["-h", "--help"] {
+            assert_eq!(
+                crate::admin_cli::parse(&words(&["permissions", "methods", flag])),
+                Ok(crate::admin_cli::Parsed::Help(
+                    crate::commands::HelpTopic::AdminPermissionsMethods,
+                )),
+            );
+        }
+        assert!(crate::admin_cli::parse(&words(&["permissions", "methods", "extra"])).is_err());
     }
 }

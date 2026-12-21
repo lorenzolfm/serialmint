@@ -266,12 +266,13 @@ const ADMIN_PERMISSIONS_HELP: &str = remote_help!(
 List, grant, or revoke admin gRPC permissions
 
 Usage:
-  serialmint admin permissions <list|grant|revoke> [ARGS] [GLOBAL OPTIONS]
+  serialmint admin permissions <list|grant|revoke|methods> [ARGS] [GLOBAL OPTIONS]
 
 Subcommands:
-  list    List permissions for an admin user
-  grant   Grant a permission method to an admin user (requires step-up proof)
-  revoke  Revoke a permission method from an admin user (requires step-up proof)
+  list     List permissions for an admin user
+  grant    Grant a permission method to an admin user (requires step-up proof)
+  revoke   Revoke a permission method from an admin user (requires step-up proof)
+  methods  List all grantable permission method names (offline)
 
 Options:
   -h, --help                Print help
@@ -299,8 +300,14 @@ Grant an admin gRPC permission to an admin user
 Usage:
   serialmint admin permissions grant <public_id> <method> [OPTIONS] [GLOBAL OPTIONS]
 
-Use the full RPC path for <method>, such as /serialmint.admin.v1.AdminService/ListKeysets.
+Pass a short RPC name (ListKeysets) or full path (/serialmint.admin.v1.AdminService/ListKeysets).
 An expiry must be in the future and at most 8760 hours after the grant.
+
+Grantable methods (run `serialmint admin permissions methods` to list):
+  GrantPermission, RevokePermission, ListPermissions, SetCronEnabled, ListCrons,
+  RotateKeyset, ListPendingMelts, ReconcileStuckMelt, ListDeadMessages, ReviveMessage,
+  DismissMessage, ListKeysets, ListAdminLogs, ListAdmins, ResolvePendingMelt,
+  GetSolvency, GetControls, SetControls
 
 Options:
   --expires-at <TIMESTAMP>  Expiry as RFC3339 UTC (YYYY-MM-DDTHH:MM:SSZ) or unix seconds
@@ -316,12 +323,28 @@ Revoke an admin gRPC permission from an admin user
 Usage:
   serialmint admin permissions revoke <public_id> <method> [GLOBAL OPTIONS]
 
-Use the full RPC path for <method>, such as /serialmint.admin.v1.AdminService/ListKeysets.
+Pass a short RPC name (ListKeysets) or full path (/serialmint.admin.v1.AdminService/ListKeysets).
+
+Grantable methods (run `serialmint admin permissions methods` to list):
+  GrantPermission, RevokePermission, ListPermissions, SetCronEnabled, ListCrons,
+  RotateKeyset, ListPendingMelts, ReconcileStuckMelt, ListDeadMessages, ReviveMessage,
+  DismissMessage, ListKeysets, ListAdminLogs, ListAdmins, ResolvePendingMelt,
+  GetSolvency, GetControls, SetControls
 
 Options:
   -h, --help                Print help
 "
 );
+
+const ADMIN_PERMISSIONS_METHODS_HELP: &str = "\
+List all grantable admin gRPC permission method names without connecting to a server
+
+Usage:
+  serialmint admin permissions methods
+
+Options:
+  -h, --help                Print help
+";
 
 const ADMIN_CRONS_HELP: &str = remote_help!(
     "\
@@ -668,6 +691,7 @@ pub(crate) enum HelpTopic {
     AdminPermissionsList,
     AdminPermissionsGrant,
     AdminPermissionsRevoke,
+    AdminPermissionsMethods,
     AdminCrons,
     AdminKeysets,
     AdminKeysetsList,
@@ -690,7 +714,7 @@ pub(crate) enum HelpTopic {
 
 impl HelpTopic {
     #[cfg(test)]
-    const ALL: [Self; 35] = [
+    const ALL: [Self; 36] = [
         Self::Root,
         Self::Doctor,
         Self::Admin,
@@ -708,6 +732,7 @@ impl HelpTopic {
         Self::AdminPermissionsList,
         Self::AdminPermissionsGrant,
         Self::AdminPermissionsRevoke,
+        Self::AdminPermissionsMethods,
         Self::AdminCrons,
         Self::AdminKeysets,
         Self::AdminKeysetsList,
@@ -747,6 +772,7 @@ impl HelpTopic {
             Self::AdminPermissionsList => "serialmint admin permissions list --help",
             Self::AdminPermissionsGrant => "serialmint admin permissions grant --help",
             Self::AdminPermissionsRevoke => "serialmint admin permissions revoke --help",
+            Self::AdminPermissionsMethods => "serialmint admin permissions methods --help",
             Self::AdminCrons => "serialmint admin crons --help",
             Self::AdminKeysets => "serialmint admin keysets --help",
             Self::AdminKeysetsList => "serialmint admin keysets list --help",
@@ -833,6 +859,7 @@ pub(crate) enum Command {
     AdminDeactivate { yes: bool },
     AdminRemovePasskeys { yes: bool },
     AdminSyncPermissions { yes: bool },
+    AdminPermissionsMethods,
     AdminClient(Box<crate::admin_cli::Request>),
 }
 
@@ -972,6 +999,9 @@ impl Command {
                 match crate::admin_cli::parse(rest)? {
                     crate::admin_cli::Parsed::Request(request) => Ok(Self::AdminClient(request)),
                     crate::admin_cli::Parsed::Help(topic) => Ok(Self::Help(topic)),
+                    crate::admin_cli::Parsed::PermissionsMethods => {
+                        Ok(Self::AdminPermissionsMethods)
+                    },
                 }
             },
             [first, ..] if is_help(first) || is_version(first) => {
@@ -1008,6 +1038,7 @@ pub(crate) fn help_text(topic: HelpTopic) -> &'static str {
         HelpTopic::AdminPermissionsList => ADMIN_PERMISSIONS_LIST_HELP,
         HelpTopic::AdminPermissionsGrant => ADMIN_PERMISSIONS_GRANT_HELP,
         HelpTopic::AdminPermissionsRevoke => ADMIN_PERMISSIONS_REVOKE_HELP,
+        HelpTopic::AdminPermissionsMethods => ADMIN_PERMISSIONS_METHODS_HELP,
         HelpTopic::AdminCrons => ADMIN_CRONS_HELP,
         HelpTopic::AdminKeysets => ADMIN_KEYSETS_HELP,
         HelpTopic::AdminKeysetsList => ADMIN_KEYSETS_LIST_HELP,
@@ -1048,6 +1079,19 @@ pub(crate) fn print_help(topic: HelpTopic) -> Result<(), String> {
 
 pub(crate) fn print_version() -> Result<(), String> {
     write_stdout(version_text())
+}
+
+pub(crate) fn permission_methods_text() -> String {
+    let mut text = String::new();
+    for method in database::queries::admin_user_permissions::PermissionMethod::ALL {
+        text.push_str(method.name());
+        text.push('\n');
+    }
+    text
+}
+
+pub(crate) fn print_permission_methods() -> Result<(), String> {
+    write_stdout(&permission_methods_text())
 }
 
 #[derive(Clone, Copy)]
@@ -2104,6 +2148,10 @@ mod tests {
                     &["admin", "permissions", "revoke", flag],
                     crate::commands::HelpTopic::AdminPermissionsRevoke,
                 ),
+                (
+                    &["admin", "permissions", "methods", flag],
+                    crate::commands::HelpTopic::AdminPermissionsMethods,
+                ),
                 (&["admin", "crons", flag], crate::commands::HelpTopic::AdminCrons),
                 (&["admin", "crons", "list", flag], crate::commands::HelpTopic::AdminCrons),
                 (&["admin", "keysets", flag], crate::commands::HelpTopic::AdminKeysets),
@@ -2282,6 +2330,45 @@ mod tests {
         assert!(
             solvency_help.contains("Exits 0 only when solvent with zero ledger anomalies"),
             "missing exit code note in:\n{solvency_help}"
+        );
+        let permissions_help =
+            crate::commands::help_text(crate::commands::HelpTopic::AdminPermissions);
+        assert!(
+            permissions_help.contains("methods"),
+            "missing methods subcommand in:\n{permissions_help}"
+        );
+        for topic in [
+            crate::commands::HelpTopic::AdminPermissionsGrant,
+            crate::commands::HelpTopic::AdminPermissionsRevoke,
+        ] {
+            let text = crate::commands::help_text(topic);
+            assert!(text.contains("ListKeysets"), "{topic:?} missing short example:\n{text}");
+            assert!(
+                text.contains("/serialmint.admin.v1.AdminService/ListKeysets"),
+                "{topic:?} missing full path example:\n{text}"
+            );
+            assert!(
+                text.contains("serialmint admin permissions methods"),
+                "{topic:?} missing methods command hint:\n{text}"
+            );
+            for method in database::queries::admin_user_permissions::PermissionMethod::ALL {
+                assert!(
+                    text.contains(method.name()),
+                    "{topic:?} missing {}:\n{text}",
+                    method.name()
+                );
+            }
+        }
+        let methods_text = crate::commands::permission_methods_text();
+        let listed: Vec<&str> = methods_text.lines().collect();
+        let expected: Vec<&str> = database::queries::admin_user_permissions::PermissionMethod::ALL
+            .into_iter()
+            .map(database::queries::admin_user_permissions::PermissionMethod::name)
+            .collect();
+        assert_eq!(listed, expected);
+        assert_eq!(
+            parse(&["admin", "permissions", "methods"]),
+            Ok(crate::commands::Command::AdminPermissionsMethods)
         );
     }
 
