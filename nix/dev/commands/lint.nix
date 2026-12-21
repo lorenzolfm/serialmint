@@ -553,6 +553,36 @@ in
       actionlint -config-file ${actionlintConfig} -- "''${found[@]}"
     }
 
+    shell_scripts() {
+      local found=() scripts=() file first_line
+      files found '*.sh' '.githooks/*'
+      for file in "''${found[@]}"; do
+        if [ ! -f "$file" ]; then
+          continue
+        fi
+        first_line=""
+        IFS= read -r first_line < "$file" || true
+        case "$first_line" in
+          '#!/bin/sh' | '#!/bin/sh '*)
+            scripts+=("$file")
+            ;;
+          '#!/bin/bash' | '#!/bin/bash '*)
+            scripts+=("$file")
+            ;;
+          '#!/usr/bin/env sh' | '#!/usr/bin/env sh '*)
+            scripts+=("$file")
+            ;;
+          '#!/usr/bin/env bash' | '#!/usr/bin/env bash '*)
+            scripts+=("$file")
+            ;;
+        esac
+      done
+      if [ "''${#scripts[@]}" -eq 0 ]; then
+        return 0
+      fi
+      shellcheck -- "''${scripts[@]}"
+    }
+
     dockerfiles() {
       local found=()
       files found Dockerfile '*/Dockerfile'
@@ -701,6 +731,7 @@ in
     rule migrations migrations
     rule one-migration one_migration
     rule workflows workflows
+    rule shell-scripts shell_scripts
     rule dockerfiles dockerfiles
     rule site-biome site_biome
     rule site-html site_html
