@@ -701,13 +701,15 @@ async fn idle_listening_subscriber_periodically_advances_synced_at_via_liveness_
     let (_test_database, database, _sessions) = setup().await;
     let lightning = std::sync::Arc::new(crate::lightning::FakeLightning::new());
     let pool = database.pool();
+    let heartbeat = std::time::Duration::from_millis(400);
+    let quiet_window = std::time::Duration::from_millis(100);
 
     let (stop, guard) = stop::new();
     let task = tokio::spawn(crate::settlement::run(
         crate::settlement::Subscriber::new()
             .retry_after(FAST_RETRY)
             .open_wait_max(FAST_OPEN_WAIT)
-            .sync_heartbeat(FAST_HEARTBEAT),
+            .sync_heartbeat(heartbeat),
         database.clone(),
         as_lightning(&lightning),
         stop,
@@ -729,7 +731,10 @@ async fn idle_listening_subscriber_periodically_advances_synced_at_via_liveness_
     .await
     .unwrap();
 
-    let advanced_sync = tokio::time::timeout(WAIT_MAX, async {
+    tokio::time::sleep(quiet_window).await;
+    assert_eq!(lightning.node_info_calls(), 0);
+
+    let second_sync = tokio::time::timeout(WAIT_MAX, async {
         loop {
             let snapshot =
                 database::within(database::Budget::of(1), features::mint::read_cursor(&pool))
@@ -746,8 +751,29 @@ async fn idle_listening_subscriber_periodically_advances_synced_at_via_liveness_
     .await
     .unwrap();
 
-    assert!(advanced_sync > first_sync);
-    assert!(lightning.node_info_calls() >= 1);
+    tokio::time::sleep(quiet_window).await;
+    assert_eq!(lightning.node_info_calls(), 1);
+
+    let third_sync = tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let snapshot =
+                database::within(database::Budget::of(1), features::mint::read_cursor(&pool))
+                    .await
+                    .unwrap();
+            if let Some(synced_at) = snapshot.synced_at
+                && synced_at > second_sync
+            {
+                return synced_at;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    assert!(second_sync > first_sync);
+    assert!(third_sync > second_sync);
+    assert!(lightning.node_info_calls() >= 2);
     assert_eq!(read_cursor(&database).await, 0);
     assert_eq!(lightning.subscribe_cursors(), vec![0]);
 

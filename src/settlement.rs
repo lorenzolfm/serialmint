@@ -119,81 +119,93 @@ pub async fn run(
                 }
                 subscribing.subscribe(&stop).await;
             },
-            Session::Listening { stream, sync_pending, next_heartbeat, .. } => {
-                let first = if let Some(at) = *sync_pending {
-                    enum NextEvent {
-                        Stopped,
-                        Idle,
-                        Message(
-                            Result<features::mint::SettledInvoice, crate::lightning::StreamEnded>,
-                        ),
-                    }
-                    let event = tokio::select! {
-                        biased;
-                        () = stop.closed() => NextEvent::Stopped,
-                        first = stream.next() => NextEvent::Message(first),
-                        () = tokio::time::sleep(IDLE_SYNC_DELAY) => NextEvent::Idle,
-                    };
-                    match event {
-                        NextEvent::Stopped => return Ok(()),
-                        NextEvent::Idle => {
-                            match subscribing.record_sync(at, &stop).await {
-                                SyncRecorded::Recorded => {
+            Session::Listening { stream, sync, .. } => {
+                let first = match *sync {
+                    ListeningSync::Pending(at) => {
+                        enum NextEvent {
+                            Stopped,
+                            Idle,
+                            Message(
+                                Result<
+                                    features::mint::SettledInvoice,
+                                    crate::lightning::StreamEnded,
+                                >,
+                            ),
+                        }
+                        let event = tokio::select! {
+                            biased;
+                            () = stop.closed() => NextEvent::Stopped,
+                            first = stream.next() => NextEvent::Message(first),
+                            () = tokio::time::sleep(IDLE_SYNC_DELAY) => NextEvent::Idle,
+                        };
+                        match event {
+                            NextEvent::Stopped => return Ok(()),
+                            NextEvent::Idle => {
+                                match subscribing.record_sync(at, &stop).await {
+                                    SyncRecorded::Recorded => {
+                                        let heartbeat = subscribing.subscriber.sync_heartbeat;
+                                        let Session::Listening { sync, .. } =
+                                            &mut subscribing.session
+                                        else {
+                                            unreachable!(
+                                                "record_sync leaves the listening session active"
+                                            );
+                                        };
+                                        *sync = ListeningSync::Idle {
+                                            next_heartbeat: tokio::time::Instant::now() + heartbeat,
+                                        };
+                                    },
+                                    SyncRecorded::Failed => subscribing.pause(),
+                                    SyncRecorded::Stopped => return Ok(()),
+                                }
+                                continue;
+                            },
+                            NextEvent::Message(first) => first,
+                        }
+                    },
+                    ListeningSync::Idle { next_heartbeat } => {
+                        enum IdleEvent {
+                            Stopped,
+                            Heartbeat,
+                            Message(
+                                Result<
+                                    features::mint::SettledInvoice,
+                                    crate::lightning::StreamEnded,
+                                >,
+                            ),
+                        }
+                        let event = tokio::select! {
+                            biased;
+                            () = stop.closed() => IdleEvent::Stopped,
+                            first = stream.next() => IdleEvent::Message(first),
+                            () = tokio::time::sleep_until(next_heartbeat) => IdleEvent::Heartbeat,
+                        };
+                        match event {
+                            IdleEvent::Stopped => return Ok(()),
+                            IdleEvent::Heartbeat => match subscribing.heartbeat(&stop).await {
+                                Heartbeat::Recorded => {
                                     let heartbeat = subscribing.subscriber.sync_heartbeat;
-                                    let Session::Listening { sync_pending, next_heartbeat, .. } =
-                                        &mut subscribing.session
+                                    let Session::Listening { sync, .. } = &mut subscribing.session
                                     else {
                                         unreachable!(
-                                            "record_sync leaves the listening session active"
+                                            "heartbeat leaves the listening session active"
                                         );
                                     };
-                                    *sync_pending = None;
-                                    *next_heartbeat = tokio::time::Instant::now() + heartbeat;
+                                    *sync = ListeningSync::Idle {
+                                        next_heartbeat: tokio::time::Instant::now() + heartbeat,
+                                    };
+                                    continue;
                                 },
-                                SyncRecorded::Failed => subscribing.pause(),
-                                SyncRecorded::Stopped => return Ok(()),
-                            }
-                            continue;
-                        },
-                        NextEvent::Message(first) => first,
-                    }
-                } else {
-                    enum IdleEvent {
-                        Stopped,
-                        Heartbeat,
-                        Message(
-                            Result<features::mint::SettledInvoice, crate::lightning::StreamEnded>,
-                        ),
-                    }
-                    let deadline = *next_heartbeat;
-                    let event = tokio::select! {
-                        biased;
-                        () = stop.closed() => IdleEvent::Stopped,
-                        first = stream.next() => IdleEvent::Message(first),
-                        () = tokio::time::sleep_until(deadline) => IdleEvent::Heartbeat,
-                    };
-                    match event {
-                        IdleEvent::Stopped => return Ok(()),
-                        IdleEvent::Heartbeat => match subscribing.heartbeat(&stop).await {
-                            Heartbeat::Recorded => {
-                                let heartbeat = subscribing.subscriber.sync_heartbeat;
-                                let Session::Listening { next_heartbeat, .. } =
-                                    &mut subscribing.session
-                                else {
-                                    unreachable!("heartbeat leaves the listening session active");
-                                };
-                                *next_heartbeat = tokio::time::Instant::now() + heartbeat;
-                                continue;
+                                Heartbeat::Message(first) => first,
+                                Heartbeat::Failed => {
+                                    subscribing.pause();
+                                    continue;
+                                },
+                                Heartbeat::Stopped => return Ok(()),
                             },
-                            Heartbeat::Message(first) => first,
-                            Heartbeat::Failed => {
-                                subscribing.pause();
-                                continue;
-                            },
-                            Heartbeat::Stopped => return Ok(()),
-                        },
-                        IdleEvent::Message(first) => first,
-                    }
+                            IdleEvent::Message(first) => first,
+                        }
+                    },
                 };
                 let invoice = match first {
                     Ok(invoice) => invoice,
@@ -216,11 +228,10 @@ pub async fn run(
                         if let Some(ended) = ended {
                             subscribing.listen_again(&ended);
                         } else {
-                            let Session::Listening { sync_pending, .. } = &mut subscribing.session
-                            else {
+                            let Session::Listening { sync, .. } = &mut subscribing.session else {
                                 unreachable!("credit leaves the listening session active");
                             };
-                            *sync_pending = Some(committed_at);
+                            *sync = ListeningSync::Pending(committed_at);
                         }
                     },
                     Credit::Failed => match ended {
@@ -315,11 +326,15 @@ impl Drop for Listening {
     }
 }
 
+enum ListeningSync {
+    Pending(time::OffsetDateTime),
+    Idle { next_heartbeat: tokio::time::Instant },
+}
+
 enum Session {
     Listening {
         stream: crate::lightning::SettledStream,
-        sync_pending: Option<time::OffsetDateTime>,
-        next_heartbeat: tokio::time::Instant,
+        sync: ListeningSync,
         _listening: Listening,
     },
     Paused {
@@ -387,9 +402,7 @@ impl Subscribing {
                     assert_eq!(stream.last_settle_index(), cursor);
                     self.session = Session::Listening {
                         stream,
-                        sync_pending: Some(snapshot.read_at),
-                        next_heartbeat: tokio::time::Instant::now()
-                            + self.subscriber.sync_heartbeat,
+                        sync: ListeningSync::Pending(snapshot.read_at),
                         _listening: self.gauge.listening(),
                     };
                     return;
