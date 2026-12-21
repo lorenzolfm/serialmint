@@ -8,6 +8,12 @@ const TLS_CERTIFICATE_BASE64_BYTES_MAX: usize = TLS_CERTIFICATE_BYTES_MAX.div_ce
 
 const ALPN_POSTGRESQL: &[u8] = b"postgresql";
 
+const SECONDS_PER_DAY: u64 = 86_400;
+
+pub const TLS_CERTIFICATE_EXPIRY_WARNING_SECONDS: u64 = 30 * SECONDS_PER_DAY;
+
+const _: () = assert!(TLS_CERTIFICATE_EXPIRY_WARNING_SECONDS == 2_592_000);
+
 const OID_SHA256_WITH_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b];
 const OID_SHA384_WITH_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0c];
 const OID_SHA512_WITH_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0d];
@@ -113,11 +119,42 @@ impl std::fmt::Display for CertificateValidityError {
 
 impl std::error::Error for CertificateValidityError {}
 
-impl CertificateValidity {
-    fn intersection(self, other: Self) -> Self {
-        Self {
-            not_before: self.not_before.max(other.not_before),
-            not_after: self.not_after.min(other.not_after),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActiveCertificate {
+    pub not_after: time::OffsetDateTime,
+    pub remaining_seconds: u64,
+}
+
+impl ActiveCertificate {
+    #[must_use]
+    pub const fn expires_soon(self) -> bool {
+        self.remaining_seconds <= TLS_CERTIFICATE_EXPIRY_WARNING_SECONDS
+    }
+
+    #[must_use]
+    pub const fn remaining_days(self) -> u64 {
+        self.remaining_seconds / SECONDS_PER_DAY
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TlsBundleValidity {
+    pub total: usize,
+    pub active_count: usize,
+    pub expired_count: usize,
+    pub not_yet_valid_count: usize,
+    pub soonest_active: Option<ActiveCertificate>,
+    pub latest_active_not_after: Option<time::OffsetDateTime>,
+    pub latest_expired: Option<time::OffsetDateTime>,
+    pub earliest_not_before: Option<time::OffsetDateTime>,
+}
+
+impl TlsBundleValidity {
+    #[must_use]
+    pub const fn remaining_seconds(&self) -> u64 {
+        match self.soonest_active {
+            Some(active) => active.remaining_seconds,
+            None => 0,
         }
     }
 }
@@ -157,7 +194,7 @@ impl std::error::Error for TlsCertificateError {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TlsCertificate {
     certificates: Vec<rustls::pki_types::CertificateDer<'static>>,
-    validity: CertificateValidity,
+    validities: Vec<CertificateValidity>,
 }
 
 impl TlsCertificate {
@@ -169,7 +206,7 @@ impl TlsCertificate {
             return Err(TlsCertificateError::TooLarge);
         }
         let mut certificates = Vec::new();
-        let mut bundle_validity: Option<CertificateValidity> = None;
+        let mut validities = Vec::new();
         let mut roots = rustls::RootCertStore::empty();
 
         for section in
@@ -184,15 +221,12 @@ impl TlsCertificate {
             let der = rustls::pki_types::CertificateDer::from(der_bytes);
             roots.add(der.clone()).map_err(|_| TlsCertificateError::InvalidCertificate)?;
             certificates.push(der);
-            bundle_validity = Some(match bundle_validity {
-                Some(bundle) => bundle.intersection(validity),
-                None => validity,
-            });
+            validities.push(validity);
         }
 
-        let Some(validity) = bundle_validity else {
+        if certificates.is_empty() {
             return Err(TlsCertificateError::NotPemCertificate);
-        };
+        }
         let begin_count =
             pem.split(['\n', '\r']).filter(|line| line.starts_with("-----BEGIN ")).count();
         let end_count =
@@ -200,8 +234,9 @@ impl TlsCertificate {
         if begin_count != certificates.len() || end_count != certificates.len() {
             return Err(TlsCertificateError::NotPemCertificate);
         }
+        assert_eq!(certificates.len(), validities.len());
 
-        Ok(Self { certificates, validity })
+        Ok(Self { certificates, validities })
     }
 
     #[must_use]
@@ -210,8 +245,65 @@ impl TlsCertificate {
     }
 
     #[must_use]
-    pub const fn validity(&self) -> CertificateValidity {
-        self.validity
+    pub fn validities(&self) -> &[CertificateValidity] {
+        &self.validities
+    }
+
+    #[must_use]
+    pub fn assess_validity(&self, now: time::OffsetDateTime) -> TlsBundleValidity {
+        let now_seconds = now.unix_timestamp();
+        let mut active_count: usize = 0;
+        let mut expired_count: usize = 0;
+        let mut not_yet_valid_count: usize = 0;
+        let mut soonest_active: Option<ActiveCertificate> = None;
+        let mut latest_active_not_after: Option<time::OffsetDateTime> = None;
+        let mut latest_expired: Option<time::OffsetDateTime> = None;
+        let mut earliest_not_before: Option<time::OffsetDateTime> = None;
+
+        for &validity in &self.validities {
+            assert!(validity.not_before <= validity.not_after);
+            if now_seconds < validity.not_before.unix_timestamp() {
+                not_yet_valid_count += 1;
+                earliest_not_before = Some(match earliest_not_before {
+                    Some(earliest) => earliest.min(validity.not_before),
+                    None => validity.not_before,
+                });
+            } else if now_seconds > validity.not_after.unix_timestamp() {
+                expired_count += 1;
+                latest_expired = Some(match latest_expired {
+                    Some(latest) => latest.max(validity.not_after),
+                    None => validity.not_after,
+                });
+            } else {
+                let remaining_seconds =
+                    u64::try_from(validity.not_after.unix_timestamp() - now_seconds)
+                        .unwrap_or_else(|_| unreachable!("valid certificate not_after >= now"));
+                let active = ActiveCertificate { not_after: validity.not_after, remaining_seconds };
+                active_count += 1;
+                soonest_active = Some(match soonest_active {
+                    Some(current) if current.not_after <= active.not_after => current,
+                    _ => active,
+                });
+                latest_active_not_after = Some(match latest_active_not_after {
+                    Some(latest) => latest.max(active.not_after),
+                    None => active.not_after,
+                });
+            }
+        }
+
+        assert_eq!(active_count + expired_count + not_yet_valid_count, self.validities.len());
+        assert_ne!(self.validities.len(), 0);
+
+        TlsBundleValidity {
+            total: self.validities.len(),
+            active_count,
+            expired_count,
+            not_yet_valid_count,
+            soonest_active,
+            latest_active_not_after,
+            latest_expired,
+            earliest_not_before,
+        }
     }
 }
 
@@ -675,6 +767,20 @@ mx1J1A==
 -----END CERTIFICATE-----
 ";
 
+    const FUTURE_CA_CERT_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBfzCCASWgAwIBAgIUNOpuSKIG1YxlHxg44JEDtPCQaZUwCgYIKoZIzj0EAwIw
+FTETMBEGA1UEAwwKZWFybGllci1jYTAeFw0yNjEyMTkyMzQzNDFaFw00MDA4Mjcy
+MzQzNDFaMBUxEzARBgNVBAMMCmVhcmxpZXItY2EwWTATBgcqhkjOPQIBBggqhkjO
+PQMBBwNCAATUz3CZreSewgZEJZzjcCfDMwfvaKaEGCTZkf5lzhaYdPdL3hb6Rpqy
+K62dBMsTxj1jblpGGrhV/p9xbF+G3w2eo1MwUTAdBgNVHQ4EFgQURbfQDE1HUsoU
+gp8NimZRSBJYMWEwHwYDVR0jBBgwFoAURbfQDE1HUsoUgp8NimZRSBJYMWEwDwYD
+VR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNIADBFAiBpKxCk3Lvpl3yi93wjVu3N
+LCu0OeLaok7rDdDKYpUvlQIhAPX7SF+pNKTJqps9+S3BZee/TVRuiQoai3D8+41T
+u7DF
+-----END CERTIFICATE-----
+";
+
     fn encode_b64(pem: &str) -> String {
         base64::engine::general_purpose::STANDARD.encode(pem)
     }
@@ -910,34 +1016,44 @@ mx1J1A==
 
         let single: crate::tls::TlsCertificate = encode_b64(CA_CERT_PEM).parse().unwrap();
         assert_eq!(single.certificates().len(), 1);
-        assert_eq!(single.validity().not_before.year(), 2020);
-        assert_eq!(single.validity().not_after.year(), 2049);
+        assert_eq!(single.validities().len(), 1);
+        assert_eq!(single.validities()[0].not_before.year(), 2020);
+        assert_eq!(single.validities()[0].not_after.year(), 2049);
 
         let base_url = crate::Url::parse("postgres://u@localhost/db?sslmode=require").unwrap();
         assert!(base_url.tls_certificate().is_none());
         let with_ca = base_url.with_tls_certificate(single.clone());
         assert_eq!(with_ca.tls_certificate(), Some(&single));
 
-        for bundle_pem in [
-            format!("{CA_CERT_PEM}\n{SERVER_EXPIRED_CERT_PEM}"),
-            format!("{SERVER_EXPIRED_CERT_PEM}\n{CA_CERT_PEM}"),
-        ] {
-            let bundle: crate::tls::TlsCertificate = encode_b64(&bundle_pem).parse().unwrap();
-            assert_eq!(bundle.certificates().len(), 2);
-            assert_eq!(bundle.validity().not_before.year(), 2020);
-            assert_eq!(bundle.validity().not_after.year(), 2021);
+        let forward: crate::tls::TlsCertificate =
+            encode_b64(&format!("{CA_CERT_PEM}\n{SERVER_EXPIRED_CERT_PEM}")).parse().unwrap();
+        assert_eq!(forward.certificates().len(), 2);
+        assert_eq!(forward.validities().len(), 2);
+        assert_eq!(forward.validities()[0].not_before.year(), 2020);
+        assert_eq!(forward.validities()[0].not_after.year(), 2049);
+        assert_eq!(forward.validities()[1].not_before.year(), 2020);
+        assert_eq!(forward.validities()[1].not_after.year(), 2021);
+
+        let reversed: crate::tls::TlsCertificate =
+            encode_b64(&format!("{SERVER_EXPIRED_CERT_PEM}\n{CA_CERT_PEM}")).parse().unwrap();
+        assert_eq!(reversed.certificates().len(), 2);
+        assert_eq!(reversed.validities().len(), 2);
+        assert_eq!(reversed.validities()[0].not_before.year(), 2020);
+        assert_eq!(reversed.validities()[0].not_after.year(), 2021);
+        assert_eq!(reversed.validities()[1].not_before.year(), 2020);
+        assert_eq!(reversed.validities()[1].not_after.year(), 2049);
+
+        let disjoint_forward: crate::tls::TlsCertificate =
+            encode_b64(&format!("{SERVER_EXPIRED_CERT_PEM}\n{FUTURE_CA_CERT_PEM}"))
+                .parse()
+                .unwrap();
+        let disjoint_reversed: crate::tls::TlsCertificate =
+            encode_b64(&format!("{FUTURE_CA_CERT_PEM}\n{SERVER_EXPIRED_CERT_PEM}"))
+                .parse()
+                .unwrap();
+        for validity in disjoint_forward.validities().iter().chain(disjoint_reversed.validities()) {
+            assert!(validity.not_before <= validity.not_after);
         }
-        let early = single.validity();
-        let late = crate::tls::CertificateValidity {
-            not_before: early.not_before + time::Duration::days(1),
-            not_after: early.not_after + time::Duration::days(1),
-        };
-        let both = crate::tls::CertificateValidity {
-            not_before: late.not_before,
-            not_after: early.not_after,
-        };
-        assert_eq!(early.intersection(late), both);
-        assert_eq!(late.intersection(early), both);
 
         let mut max_pem = String::from(CA_CERT_PEM);
         max_pem.extend(std::iter::repeat_n(
@@ -1008,6 +1124,146 @@ mx1J1A==
             encode_b64(bad_der).parse::<crate::tls::TlsCertificate>(),
             Err(crate::tls::TlsCertificateError::InvalidCertificate),
         );
+    }
+
+    #[test]
+    fn tls_certificate_assesses_single_and_multi_cert_bundles_independently_of_order() {
+        let ca: crate::tls::TlsCertificate = encode_b64(CA_CERT_PEM).parse().unwrap();
+        let expired: crate::tls::TlsCertificate =
+            encode_b64(SERVER_EXPIRED_CERT_PEM).parse().unwrap();
+        let future: crate::tls::TlsCertificate = encode_b64(FUTURE_CA_CERT_PEM).parse().unwrap();
+        let ca_validity = ca.validities()[0];
+        let expired_validity = expired.validities()[0];
+        let future_validity = future.validities()[0];
+
+        let single_active = ca.assess_validity(ca_validity.not_before);
+        assert_eq!(single_active.total, 1);
+        assert_eq!(single_active.active_count, 1);
+        assert_eq!(single_active.expired_count, 0);
+        assert_eq!(single_active.not_yet_valid_count, 0);
+        assert_eq!(single_active.latest_active_not_after, Some(ca_validity.not_after));
+        assert_eq!(single_active.latest_expired, None);
+        assert_eq!(single_active.earliest_not_before, None);
+        let soonest = single_active.soonest_active.unwrap();
+        assert_eq!(soonest.not_after, ca_validity.not_after);
+        assert!(!soonest.expires_soon());
+        assert_eq!(single_active.remaining_seconds(), soonest.remaining_seconds);
+
+        let single_soon = ca.assess_validity(
+            ca_validity.not_after
+                - time::Duration::seconds(
+                    i64::try_from(crate::tls::TLS_CERTIFICATE_EXPIRY_WARNING_SECONDS).unwrap(),
+                ),
+        );
+        let soon_active = single_soon.soonest_active.unwrap();
+        assert!(soon_active.expires_soon());
+        assert_eq!(soon_active.remaining_days(), 30);
+
+        let single_at_expiry = ca.assess_validity(ca_validity.not_after);
+        assert_eq!(single_at_expiry.active_count, 1);
+        assert_eq!(single_at_expiry.remaining_seconds(), 0);
+        assert!(single_at_expiry.soonest_active.unwrap().expires_soon());
+
+        let single_expired = ca.assess_validity(ca_validity.not_after + time::Duration::seconds(1));
+        assert_eq!(single_expired.active_count, 0);
+        assert_eq!(single_expired.expired_count, 1);
+        assert_eq!(single_expired.soonest_active, None);
+        assert_eq!(single_expired.latest_expired, Some(ca_validity.not_after));
+        assert_eq!(single_expired.remaining_seconds(), 0);
+
+        let single_future = ca.assess_validity(ca_validity.not_before - time::Duration::seconds(1));
+        assert_eq!(single_future.active_count, 0);
+        assert_eq!(single_future.not_yet_valid_count, 1);
+        assert_eq!(single_future.soonest_active, None);
+        assert_eq!(single_future.earliest_not_before, Some(ca_validity.not_before));
+        assert_eq!(single_future.remaining_seconds(), 0);
+
+        let disjoint_a: crate::tls::TlsCertificate =
+            encode_b64(&format!("{SERVER_EXPIRED_CERT_PEM}{FUTURE_CA_CERT_PEM}")).parse().unwrap();
+        let disjoint_b: crate::tls::TlsCertificate =
+            encode_b64(&format!("{FUTURE_CA_CERT_PEM}{SERVER_EXPIRED_CERT_PEM}")).parse().unwrap();
+
+        let active_plus_future_now = expired_validity.not_before + time::Duration::days(10);
+        let active_plus_future = disjoint_a.assess_validity(active_plus_future_now);
+        assert_eq!(active_plus_future, disjoint_b.assess_validity(active_plus_future_now));
+        assert_eq!(active_plus_future.total, 2);
+        assert_eq!(active_plus_future.active_count, 1);
+        assert_eq!(active_plus_future.expired_count, 0);
+        assert_eq!(active_plus_future.not_yet_valid_count, 1);
+        assert_eq!(
+            active_plus_future.soonest_active.unwrap().not_after,
+            expired_validity.not_after,
+        );
+        assert_eq!(active_plus_future.latest_active_not_after, Some(expired_validity.not_after));
+        assert_eq!(active_plus_future.earliest_not_before, Some(future_validity.not_before));
+        assert_eq!(active_plus_future.latest_expired, None);
+
+        let gap_now = expired_validity.not_after + time::Duration::days(1);
+        let expired_plus_future = disjoint_a.assess_validity(gap_now);
+        assert_eq!(expired_plus_future, disjoint_b.assess_validity(gap_now));
+        assert_eq!(expired_plus_future.active_count, 0);
+        assert_eq!(expired_plus_future.expired_count, 1);
+        assert_eq!(expired_plus_future.not_yet_valid_count, 1);
+        assert_eq!(expired_plus_future.soonest_active, None);
+        assert_eq!(expired_plus_future.latest_expired, Some(expired_validity.not_after));
+        assert_eq!(expired_plus_future.earliest_not_before, Some(future_validity.not_before));
+        assert_eq!(expired_plus_future.remaining_seconds(), 0);
+
+        let active_plus_expired_now = future_validity.not_before + time::Duration::days(1);
+        let active_plus_expired = disjoint_a.assess_validity(active_plus_expired_now);
+        assert_eq!(active_plus_expired, disjoint_b.assess_validity(active_plus_expired_now));
+        assert_eq!(active_plus_expired.active_count, 1);
+        assert_eq!(active_plus_expired.expired_count, 1);
+        assert_eq!(active_plus_expired.not_yet_valid_count, 0);
+        assert_eq!(
+            active_plus_expired.soonest_active.unwrap().not_after,
+            future_validity.not_after,
+        );
+        assert_eq!(active_plus_expired.latest_expired, Some(expired_validity.not_after));
+
+        let triple_a: crate::tls::TlsCertificate =
+            encode_b64(&format!("{SERVER_EXPIRED_CERT_PEM}{FUTURE_CA_CERT_PEM}{CA_CERT_PEM}"))
+                .parse()
+                .unwrap();
+        let triple_b: crate::tls::TlsCertificate =
+            encode_b64(&format!("{CA_CERT_PEM}{SERVER_EXPIRED_CERT_PEM}{FUTURE_CA_CERT_PEM}"))
+                .parse()
+                .unwrap();
+
+        let triple_mixed = triple_a.assess_validity(gap_now);
+        assert_eq!(triple_mixed, triple_b.assess_validity(gap_now));
+        assert_eq!(triple_mixed.total, 3);
+        assert_eq!(triple_mixed.active_count, 1);
+        assert_eq!(triple_mixed.expired_count, 1);
+        assert_eq!(triple_mixed.not_yet_valid_count, 1);
+        assert_eq!(triple_mixed.soonest_active.unwrap().not_after, ca_validity.not_after);
+        assert_eq!(triple_mixed.latest_expired, Some(expired_validity.not_after));
+        assert_eq!(triple_mixed.earliest_not_before, Some(future_validity.not_before));
+
+        let triple_two_active = triple_a.assess_validity(active_plus_expired_now);
+        assert_eq!(triple_two_active, triple_b.assess_validity(active_plus_expired_now));
+        assert_eq!(triple_two_active.active_count, 2);
+        assert_eq!(triple_two_active.expired_count, 1);
+        assert_eq!(triple_two_active.not_yet_valid_count, 0);
+        assert_eq!(triple_two_active.soonest_active.unwrap().not_after, future_validity.not_after);
+        assert_eq!(triple_two_active.latest_active_not_after, Some(ca_validity.not_after));
+        assert_eq!(triple_two_active.latest_expired, Some(expired_validity.not_after));
+
+        let all_expired_now = ca_validity.not_after + time::Duration::seconds(1);
+        let all_expired = triple_a.assess_validity(all_expired_now);
+        assert_eq!(all_expired, triple_b.assess_validity(all_expired_now));
+        assert_eq!(all_expired.active_count, 0);
+        assert_eq!(all_expired.expired_count, 3);
+        assert_eq!(all_expired.latest_expired, Some(ca_validity.not_after));
+        assert_eq!(all_expired.remaining_seconds(), 0);
+
+        let all_future_now = ca_validity.not_before - time::Duration::seconds(1);
+        let all_future = triple_a.assess_validity(all_future_now);
+        assert_eq!(all_future, triple_b.assess_validity(all_future_now));
+        assert_eq!(all_future.active_count, 0);
+        assert_eq!(all_future.not_yet_valid_count, 3);
+        assert_eq!(all_future.earliest_not_before, Some(ca_validity.not_before));
+        assert_eq!(all_future.remaining_seconds(), 0);
     }
 
     fn der_tlv(tag: u8, value: &[u8]) -> Vec<u8> {

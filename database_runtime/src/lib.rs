@@ -27,7 +27,8 @@ pub use crate::{
     connection::{Page, ReadConnection, Run, TransactionAt, WriteConnection, sealed::Shape},
     error::{BuildError, Error, Found, PoolError, PoolOptionsError},
     tls::{
-        CertificateValidity, CertificateValidityError, SslMode, TLS_CERTIFICATE_BYTES_MAX,
+        ActiveCertificate, CertificateValidity, CertificateValidityError, SslMode,
+        TLS_CERTIFICATE_BYTES_MAX, TLS_CERTIFICATE_EXPIRY_WARNING_SECONDS, TlsBundleValidity,
         TlsCertificate, TlsCertificateError, TlsPosture, parse_certificate_validity,
     },
     transaction::{ATTEMPTS_END_WITHIN, ATTEMPTS_MAX, Clock},

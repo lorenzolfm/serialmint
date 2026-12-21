@@ -157,6 +157,35 @@ LND TLS certificate without downtime:
    base64-encoded PEM certificate, confirm `serialmint doctor` passes without stale-pin warnings,
    and roll `serialmint` pods again.
 
+### Proactive PostgreSQL TLS CA monitoring and zero-downtime rotation
+
+When `DATABASE_TLS_CERT` is configured, every running `serialmint serve` process exports the
+OpenTelemetry gauge `serialmint.database.tls_certificate_remaining_seconds` (unit `s`), reporting
+remaining validity until `not_after` for the soonest-expiring currently valid certificate in
+`DATABASE_TLS_CERT` (or `0` when zero certificates are currently valid). When `DATABASE_TLS_CERT`
+is unset, system native roots are used and this gauge is not emitted. The server observes the CA
+bundle at startup and on an hourly interval, logging a `WARN` when the soonest active certificate
+expires within 30 days or when expired certificates remain in the bundle alongside active ones,
+and an `ERROR` when zero certificates are currently valid. Alert when
+`serialmint.database.tls_certificate_remaining_seconds` drops below 30 days (`2592000` seconds)
+so rotation happens well before connections fail.
+
+`DATABASE_TLS_CERT` accepts an arbitrary N-certificate base64-encoded PEM `CERTIFICATE` bundle up
+to 256 KiB. `serialmint doctor` assesses each certificate individually, passing when an active CA
+is paired with a pre-staged future CA, warning when expired legacy CAs remain or an active CA
+expires within 30 days, and failing only when zero certificates are currently valid or the bundle
+is malformed. To rotate the PostgreSQL CA without downtime:
+
+1. **Bundle the active and next CAs and roll `serialmint`**: Concatenate the active and next
+   PostgreSQL CA PEM certificates, base64-encode the bundle into `DATABASE_TLS_CERT`, validate
+   with `serialmint doctor` (confirming `postgres_tls` passes), and roll `serialmint` pods.
+2. **Rotate PostgreSQL to certificates signed by the next CA**: Update the PostgreSQL server
+   certificate and reload or restart PostgreSQL. Live `serialmint` pods trust both CAs in the
+   bundle and reconnect without interruption.
+3. **Remove the retired CA and roll `serialmint`**: Replace `DATABASE_TLS_CERT` with only the
+   active CA bundle, confirm `serialmint doctor` passes without expired-certificate warnings, and
+   roll `serialmint` pods again.
+
 ## 4. Investigate spent-exceeds-issued ledger anomalies
 
 `features::solvency` marks the mint `insolvent` whenever `ledger_anomalies > 0`, even if
