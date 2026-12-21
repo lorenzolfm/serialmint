@@ -889,10 +889,6 @@ pub trait Lightning: features::solvency::ReserveBalance {
         Box<dyn Future<Output = Result<SettledStream, LightningError>> + Send + 'client>,
     >;
 
-    fn channel_balance_satoshis<'client>(
-        &'client self,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<u64, LightningError>> + Send + 'client>>;
-
     fn node_info<'client>(
         &'client self,
     ) -> std::pin::Pin<
@@ -1765,12 +1761,6 @@ impl Lightning for LndClient {
         })
     }
 
-    fn channel_balance_satoshis<'client>(
-        &'client self,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<u64, LightningError>> + Send + 'client>> {
-        Box::pin(async move { Ok(self.channel_balances().await?.local) })
-    }
-
     fn node_info<'client>(
         &'client self,
     ) -> std::pin::Pin<
@@ -2394,16 +2384,6 @@ impl Lightning for FakeLightning {
         })
     }
 
-    fn channel_balance_satoshis<'client>(
-        &'client self,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<u64, LightningError>> + Send + 'client>> {
-        Box::pin(async move {
-            let state = self.lock_state();
-            state.check_failure()?;
-            Ok(state.reserve_balances.channel_local_satoshis)
-        })
-    }
-
     fn node_info<'client>(
         &'client self,
     ) -> std::pin::Pin<
@@ -3014,7 +2994,6 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
     async fn lnd_client_speaks_add_list_and_subscribe_with_macaroon() {
         let invoices = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let mock = MockLnd::new(std::sync::Arc::clone(&invoices));
-        let channel_balance = std::sync::Arc::clone(&mock.channel_balance_satoshis);
         let (client, server) = start_mock_lnd(mock).await;
 
         let expires_at = crate::clock::now_utc() + time::Duration::minutes(10);
@@ -3104,12 +3083,6 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
             }
         );
 
-        assert_eq!(client.channel_balance_satoshis().await.unwrap(), 123_456);
-        *channel_balance.lock().unwrap() = None;
-        assert!(matches!(
-            client.channel_balance_satoshis().await,
-            Err(crate::lightning::LightningError::InvalidResponse(_))
-        ));
         server.abort();
     }
 
