@@ -69,19 +69,82 @@ pub const SETTLE_MINT_INVOICES: crate::cron::Cron = crate::cron::Cron::new(
     },
 );
 
+pub const SETTLE_SYNC_FRESH_MAX: std::time::Duration = std::time::Duration::from_secs(90);
+
+pub const SETTLE_FULL_RECONCILE_INTERVAL: std::time::Duration = std::time::Duration::from_mins(15);
+
+const _: () = assert!(!SETTLE_SYNC_FRESH_MAX.is_zero());
+const _: () =
+    assert!(crate::settlement::SYNC_HEARTBEAT.as_nanos() < SETTLE_SYNC_FRESH_MAX.as_nanos());
+const _: () = assert!(
+    SETTLE_MINT_INVOICES.interval().get().as_secs() < SETTLE_FULL_RECONCILE_INTERVAL.as_secs()
+);
+const _: () = assert!(
+    SETTLE_FULL_RECONCILE_INTERVAL
+        .as_secs()
+        .is_multiple_of(SETTLE_MINT_INVOICES.interval().get().as_secs())
+);
+
+fn settlement_sync_is_fresh(
+    read_at: time::OffsetDateTime,
+    synced_at: Option<time::OffsetDateTime>,
+) -> bool {
+    let Some(synced_at) = synced_at else {
+        return false;
+    };
+    let fresh_max = time::Duration::try_from(SETTLE_SYNC_FRESH_MAX)
+        .unwrap_or_else(|_| unreachable!("SETTLE_SYNC_FRESH_MAX fits in time::Duration"));
+    synced_at.checked_add(fresh_max).is_some_and(|fresh_until| read_at <= fresh_until)
+}
+
+fn is_full_reconcile_slot(read_at: time::OffsetDateTime) -> bool {
+    let window_secs = i64::try_from(SETTLE_FULL_RECONCILE_INTERVAL.as_secs())
+        .unwrap_or_else(|_| unreachable!("SETTLE_FULL_RECONCILE_INTERVAL fits in i64"));
+    let slot_secs = i64::try_from(SETTLE_MINT_INVOICES.interval().get().as_secs())
+        .unwrap_or_else(|_| unreachable!("SETTLE_MINT_INVOICES interval fits in i64"));
+    read_at.unix_timestamp().rem_euclid(window_secs) < slot_secs
+}
+
 pub async fn settle_mint_invoices_once(
     context: &crate::cron::Context,
 ) -> Result<features::mint::PaidOutcome, crate::cron::Error> {
     let pool = context.database.pool();
     let snapshot = features::mint::read_cursor(&pool).await?;
-    let sync = context.lightning.settled_invoices_after(snapshot.settle_index).await?;
+    if settlement_sync_is_fresh(snapshot.read_at, snapshot.synced_at)
+        && !is_full_reconcile_slot(snapshot.read_at)
+    {
+        tracing::debug!(
+            cursor = snapshot.settle_index,
+            synced_at = ?snapshot.synced_at,
+            "skipping LND settlement poll while subscriber sync is fresh"
+        );
+        return Ok(features::mint::PaidOutcome { credited: 0, unmatched: 0, cursor: None });
+    }
+    reconcile_mint_invoices_from(&pool, &context.lightning, snapshot).await
+}
+
+#[cfg(feature = "testing")]
+pub async fn reconcile_mint_invoices_once(
+    context: &crate::cron::Context,
+) -> Result<features::mint::PaidOutcome, crate::cron::Error> {
+    let pool = context.database.pool();
+    let snapshot = features::mint::read_cursor(&pool).await?;
+    reconcile_mint_invoices_from(&pool, &context.lightning, snapshot).await
+}
+
+async fn reconcile_mint_invoices_from(
+    pool: &database::Pool,
+    lightning: &std::sync::Arc<dyn crate::lightning::Lightning>,
+    snapshot: features::mint::CursorSnapshot,
+) -> Result<features::mint::PaidOutcome, crate::cron::Error> {
+    let sync = lightning.settled_invoices_after(snapshot.settle_index).await?;
     assert!(
         sync.invoices.len() <= features::mint::SETTLED_BATCH_MAX,
         "lightning backend returned {} settled invoices, exceeding SETTLED_BATCH_MAX",
         sync.invoices.len()
     );
     let synced_at = sync.caught_up.then_some(snapshot.read_at);
-    let outcome = features::mint::paid(&pool, sync.invoices, synced_at).await?;
+    let outcome = features::mint::paid(pool, sync.invoices, synced_at).await?;
     if let Some(new_cursor) = outcome.cursor {
         assert!(new_cursor >= snapshot.settle_index, "lightning cursor moved backwards");
     }
@@ -1084,6 +1147,220 @@ mod tests {
                 .await
                 .unwrap(),
             features::mint::FindQuoteOutcome::NotFound
+        ));
+    }
+
+    #[test]
+    fn settlement_sync_freshness_and_full_reconcile_slots_match_boundaries() {
+        let base = time::OffsetDateTime::from_unix_timestamp(1_762_600_500).unwrap();
+        let fresh_secs = i64::try_from(crate::crons::SETTLE_SYNC_FRESH_MAX.as_secs()).unwrap();
+        assert!(!crate::crons::settlement_sync_is_fresh(base, None));
+        assert!(crate::crons::settlement_sync_is_fresh(base, Some(base)));
+        assert!(crate::crons::settlement_sync_is_fresh(
+            base,
+            Some(base + time::Duration::seconds(5)),
+        ));
+        assert!(crate::crons::settlement_sync_is_fresh(
+            base,
+            Some(base - time::Duration::seconds(fresh_secs)),
+        ));
+        assert!(!crate::crons::settlement_sync_is_fresh(
+            base,
+            Some(base - time::Duration::seconds(fresh_secs + 1)),
+        ));
+
+        let window_secs =
+            i64::try_from(crate::crons::SETTLE_FULL_RECONCILE_INTERVAL.as_secs()).unwrap();
+        let slot_secs =
+            i64::try_from(crate::crons::SETTLE_MINT_INVOICES.interval().get().as_secs()).unwrap();
+        let aligned = time::OffsetDateTime::from_unix_timestamp(1_762_600_500).unwrap();
+        assert_eq!(aligned.unix_timestamp().rem_euclid(window_secs), 0);
+        assert!(crate::crons::is_full_reconcile_slot(aligned));
+        assert!(crate::crons::is_full_reconcile_slot(
+            aligned + time::Duration::seconds(slot_secs - 1),
+        ));
+        assert!(!crate::crons::is_full_reconcile_slot(
+            aligned + time::Duration::seconds(slot_secs),
+        ));
+        assert!(!crate::crons::is_full_reconcile_slot(
+            aligned + time::Duration::seconds(window_secs - 1),
+        ));
+        assert!(crate::crons::is_full_reconcile_slot(
+            aligned + time::Duration::seconds(window_secs),
+        ));
+    }
+
+    #[tokio::test]
+    async fn settle_mint_invoices_skips_when_fresh_falls_back_when_stale_and_reconciles_on_slot() {
+        use crate::lightning::Lightning as _;
+
+        let window_secs =
+            i64::try_from(crate::crons::SETTLE_FULL_RECONCILE_INTERVAL.as_secs()).unwrap();
+        let aligned_unix = 1_762_600_500_i64;
+        assert_eq!(aligned_unix.rem_euclid(window_secs), 0);
+        let non_slot_unix = aligned_unix + 120;
+
+        let test_database = database::testing::test_database().await;
+        let current = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(non_slot_unix));
+        let current_for_clock = std::sync::Arc::clone(&current);
+        let clock = std::sync::Arc::new(move || {
+            time::OffsetDateTime::from_unix_timestamp(
+                current_for_clock.load(std::sync::atomic::Ordering::SeqCst),
+            )
+            .unwrap()
+        });
+        let (database, _close) = database_runtime::Database::build_with_clock(
+            test_database.database_url(),
+            database_runtime::PoolOptions::new(
+                "crons-short-circuit-test",
+                std::num::NonZeroU16::new(4).unwrap(),
+                database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap(),
+            ),
+            clock,
+            database::Budgeting::Required,
+        );
+        let pool = database.pool();
+        let lightning = std::sync::Arc::new(crate::lightning::FakeLightning::new());
+        lightning.set_now(Some(time::OffsetDateTime::from_unix_timestamp(non_slot_unix).unwrap()));
+        let cloned_lightning = std::sync::Arc::clone(&lightning);
+        let lightning_client: std::sync::Arc<dyn crate::lightning::Lightning> = cloned_lightning;
+        let context = crate::cron::Context {
+            database: database.clone(),
+            lightning: std::sync::Arc::clone(&lightning_client),
+            mint_keys: std::sync::Arc::new(
+                features::keysets::MintKeys::new(cashu::testing::seed()).unwrap(),
+            ),
+        };
+
+        let (sub_stop, sub_guard) = stop::new();
+        let sub_task = tokio::spawn(crate::settlement::run(
+            crate::settlement::Subscriber::new()
+                .retry_after(std::time::Duration::from_millis(60))
+                .open_wait_max(std::time::Duration::from_millis(120))
+                .sync_heartbeat(std::time::Duration::from_millis(80)),
+            database.clone(),
+            lightning_client,
+            sub_stop,
+        ));
+
+        let synced = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let snapshot =
+                    database::within(database::Budget::of(1), features::mint::read_cursor(&pool))
+                        .await
+                        .unwrap();
+                if let Some(synced_at) = snapshot.synced_at {
+                    return synced_at;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(synced.unix_timestamp(), non_slot_unix);
+
+        let started = tokio::time::Instant::now();
+        let skipped = database::within(
+            database::Budget::of(2),
+            crate::crons::settle_mint_invoices_once(&context),
+        )
+        .await
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!((skipped.credited, skipped.unmatched, skipped.cursor), (0, 0, None));
+        assert_eq!(lightning.settled_poll_calls(), 0);
+        assert!(
+            elapsed < std::time::Duration::from_millis(50),
+            "fresh short-circuit took {elapsed:?}, expected < 50ms"
+        );
+
+        let next_slot_unix = aligned_unix + window_secs;
+        current.store(next_slot_unix, std::sync::atomic::Ordering::SeqCst);
+        let fresh_in_slot = time::OffsetDateTime::from_unix_timestamp(next_slot_unix - 10).unwrap();
+        let _ = database::within(
+            database::Budget::of(1),
+            features::mint::record_settlement_sync(&pool, fresh_in_slot),
+        )
+        .await
+        .unwrap();
+
+        let backstop = database::within(
+            database::Budget::of(2),
+            crate::crons::settle_mint_invoices_once(&context),
+        )
+        .await
+        .unwrap();
+        assert_eq!((backstop.credited, backstop.unmatched, backstop.cursor), (0, 0, None));
+        assert_eq!(lightning.settled_poll_calls(), 1);
+
+        drop(sub_guard);
+        tokio::time::timeout(std::time::Duration::from_secs(5), sub_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        let quote_unix = next_slot_unix + 120;
+        current.store(quote_unix, std::sync::atomic::Ordering::SeqCst);
+        lightning.set_now(Some(time::OffsetDateTime::from_unix_timestamp(quote_unix).unwrap()));
+
+        let features::mint::QuoteOutcome::Quoted { quote_id, quote } = database::within(
+            database::Budget::of(1),
+            features::mint::quote(&pool, database::queries::keysets::MintUnit::Sat, 33, None, None),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected quoted outcome");
+        };
+        let crate::lightning::AddInvoiceOutcome::Created(created) = lightning
+            .add_invoice(crate::lightning::InvoiceRequest {
+                amount_satoshis: database::types::PositiveBigint::try_from(33).unwrap(),
+                memo: None,
+                expires_at: quote.core().expires_at(),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected created invoice");
+        };
+        let recorded = database::within(
+            database::Budget::of(1),
+            features::mint::record_invoice(
+                &pool,
+                quote.core().quote_digest(),
+                created.request,
+                created.payment_hash,
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(recorded, features::mint::RecordInvoiceOutcome::Recorded(_)));
+        assert_eq!(lightning.settle(created.payment_hash), 1);
+
+        let fallback = database::within(
+            database::Budget::of(2),
+            crate::crons::settle_mint_invoices_once(&context),
+        )
+        .await
+        .unwrap();
+        assert_eq!((fallback.credited, fallback.unmatched, fallback.cursor), (1, 0, Some(1)));
+        assert_eq!(lightning.settled_poll_calls(), 2);
+
+        let after_fallback =
+            database::within(database::Budget::of(1), features::mint::read_cursor(&pool))
+                .await
+                .unwrap();
+        assert_eq!(after_fallback.settle_index, 1);
+        assert_eq!(
+            after_fallback.synced_at,
+            Some(time::OffsetDateTime::from_unix_timestamp(quote_unix).unwrap())
+        );
+        assert!(matches!(
+            database::within(database::Budget::of(1), features::mint::find_quote(&pool, quote_id))
+                .await
+                .unwrap(),
+            features::mint::FindQuoteOutcome::Found(found)
+                if matches!(*found, database::queries::mint_quotes::MintQuote::Paid(_))
         ));
     }
 

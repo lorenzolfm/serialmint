@@ -9,6 +9,8 @@ const FAST_RETRY: std::time::Duration = std::time::Duration::from_millis(60);
 
 const FAST_OPEN_WAIT: std::time::Duration = std::time::Duration::from_millis(120);
 
+const FAST_HEARTBEAT: std::time::Duration = std::time::Duration::from_millis(80);
+
 async fn setup()
 -> (database::testing::TestDatabase, database_runtime::Database, database_runtime::Sessions) {
     let test_database = database::testing::test_database().await;
@@ -160,9 +162,14 @@ fn subscriber_defaults_and_bounds_match_contract() {
     assert_eq!(default, crate::settlement::Subscriber::new());
     assert_eq!(default.retry_after, crate::settlement::RETRY_AFTER);
     assert_eq!(default.open_wait_max, crate::settlement::OPEN_WAIT_MAX);
-    let custom = default.retry_after(FAST_RETRY).open_wait_max(FAST_OPEN_WAIT);
+    assert_eq!(default.sync_heartbeat, crate::settlement::SYNC_HEARTBEAT);
+    let custom = default
+        .retry_after(FAST_RETRY)
+        .open_wait_max(FAST_OPEN_WAIT)
+        .sync_heartbeat(FAST_HEARTBEAT);
     assert_eq!(custom.retry_after, FAST_RETRY);
     assert_eq!(custom.open_wait_max, FAST_OPEN_WAIT);
+    assert_eq!(custom.sync_heartbeat, FAST_HEARTBEAT);
 
     let now = tokio::time::Instant::now();
     assert!(crate::settlement::pause_ended(now, now));
@@ -687,4 +694,135 @@ async fn the_listening_gauge_is_one_on_a_stream_and_zero_paused_or_stopped() {
     drop(guard);
     tokio::time::timeout(WAIT_MAX, task).await.unwrap().unwrap().unwrap();
     assert_eq!(listening(), [0]);
+}
+
+#[tokio::test]
+async fn idle_listening_subscriber_periodically_advances_synced_at_via_liveness_heartbeat() {
+    let (_test_database, database, _sessions) = setup().await;
+    let lightning = std::sync::Arc::new(crate::lightning::FakeLightning::new());
+    let pool = database.pool();
+
+    let (stop, guard) = stop::new();
+    let task = tokio::spawn(crate::settlement::run(
+        crate::settlement::Subscriber::new()
+            .retry_after(FAST_RETRY)
+            .open_wait_max(FAST_OPEN_WAIT)
+            .sync_heartbeat(FAST_HEARTBEAT),
+        database.clone(),
+        as_lightning(&lightning),
+        stop,
+    ));
+    wait_for_subscribers(&lightning, 1).await;
+
+    let first_sync = tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let snapshot =
+                database::within(database::Budget::of(1), features::mint::read_cursor(&pool))
+                    .await
+                    .unwrap();
+            if let Some(synced_at) = snapshot.synced_at {
+                return synced_at;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let advanced_sync = tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let snapshot =
+                database::within(database::Budget::of(1), features::mint::read_cursor(&pool))
+                    .await
+                    .unwrap();
+            if let Some(synced_at) = snapshot.synced_at
+                && synced_at > first_sync
+            {
+                return synced_at;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    assert!(advanced_sync > first_sync);
+    assert!(lightning.node_info_calls() >= 1);
+    assert_eq!(read_cursor(&database).await, 0);
+    assert_eq!(lightning.subscribe_cursors(), vec![0]);
+
+    drop(guard);
+    tokio::time::timeout(WAIT_MAX, task).await.unwrap().unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn failed_liveness_probe_does_not_advance_synced_at_and_pauses_subscriber() {
+    let test_database = database::testing::test_database().await;
+    let current = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(1_762_600_000));
+    let current_for_clock = std::sync::Arc::clone(&current);
+    let clock = std::sync::Arc::new(move || {
+        time::OffsetDateTime::from_unix_timestamp(
+            current_for_clock.load(std::sync::atomic::Ordering::SeqCst),
+        )
+        .unwrap()
+    });
+    let (database, _close_pool) = database_runtime::Database::build_with_clock(
+        test_database.database_url(),
+        database_runtime::PoolOptions::new(
+            "settlement-liveness-test",
+            std::num::NonZeroU16::new(4).unwrap(),
+            CONNECTION_WAIT_MAX,
+        ),
+        clock,
+        database::Budgeting::Required,
+    );
+    let pool = database.pool();
+    let lightning = std::sync::Arc::new(crate::lightning::FakeLightning::new());
+
+    let (stop, guard) = stop::new();
+    let task = tokio::spawn(crate::settlement::run(
+        crate::settlement::Subscriber::new()
+            .retry_after(std::time::Duration::from_secs(10))
+            .open_wait_max(FAST_OPEN_WAIT)
+            .sync_heartbeat(FAST_HEARTBEAT),
+        database.clone(),
+        as_lightning(&lightning),
+        stop,
+    ));
+    wait_for_subscribers(&lightning, 1).await;
+
+    let initial_sync = tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let snapshot =
+                database::within(database::Budget::of(1), features::mint::read_cursor(&pool))
+                    .await
+                    .unwrap();
+            if let Some(synced_at) = snapshot.synced_at {
+                return synced_at;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    lightning.set_node_info_error(Some("transport dead".to_owned()));
+    current.fetch_add(120, std::sync::atomic::Ordering::SeqCst);
+
+    let paused = tokio::time::timeout(WAIT_MAX, async {
+        while lightning.subscriber_count() != 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(paused.is_ok(), "subscriber did not pause after failed GetInfo liveness check");
+    assert!(lightning.node_info_calls() >= 1);
+
+    let after = database::within(database::Budget::of(1), features::mint::read_cursor(&pool))
+        .await
+        .unwrap();
+    assert_eq!(after.synced_at, Some(initial_sync));
+
+    drop(guard);
+    tokio::time::timeout(WAIT_MAX, task).await.unwrap().unwrap().unwrap();
 }

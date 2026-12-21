@@ -10,6 +10,12 @@ pub const OPEN_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(10
 
 pub const OPEN_WAIT_MIN: std::time::Duration = std::time::Duration::from_millis(1);
 
+pub const SYNC_HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(45);
+
+pub const SYNC_HEARTBEAT_MIN: std::time::Duration = std::time::Duration::from_millis(1);
+
+pub const SYNC_HEARTBEAT_MAX: std::time::Duration = std::time::Duration::from_mins(5);
+
 const IDLE_SYNC_DELAY: std::time::Duration = crate::lightning::STREAM_IDLE_TIMEOUT;
 
 const _: () = assert!(!RETRY_AFTER_MIN.is_zero());
@@ -20,11 +26,16 @@ const _: () = assert!(!OPEN_WAIT_MIN.is_zero());
 const _: () = assert!(OPEN_WAIT_MIN.as_nanos() <= OPEN_WAIT_MAX.as_nanos());
 const _: () =
     assert!(crate::lightning::SUBSCRIBE_OPEN_TIMEOUT_MAX.as_nanos() < OPEN_WAIT_MAX.as_nanos());
+const _: () = assert!(!SYNC_HEARTBEAT_MIN.is_zero());
+const _: () = assert!(!SYNC_HEARTBEAT.is_zero());
+const _: () = assert!(SYNC_HEARTBEAT_MIN.as_nanos() <= SYNC_HEARTBEAT.as_nanos());
+const _: () = assert!(SYNC_HEARTBEAT.as_nanos() <= SYNC_HEARTBEAT_MAX.as_nanos());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Subscriber {
     retry_after: std::time::Duration,
     open_wait_max: std::time::Duration,
+    sync_heartbeat: std::time::Duration,
 }
 
 impl Default for Subscriber {
@@ -36,7 +47,11 @@ impl Default for Subscriber {
 impl Subscriber {
     #[must_use]
     pub const fn new() -> Self {
-        Self { retry_after: RETRY_AFTER, open_wait_max: OPEN_WAIT_MAX }
+        Self {
+            retry_after: RETRY_AFTER,
+            open_wait_max: OPEN_WAIT_MAX,
+            sync_heartbeat: SYNC_HEARTBEAT,
+        }
     }
 
     #[must_use]
@@ -60,6 +75,19 @@ impl Subscriber {
             "a stream-open timeout of OPEN_WAIT_MAX at most"
         );
         Self { open_wait_max: wait, ..self }
+    }
+
+    #[must_use]
+    pub const fn sync_heartbeat(self, interval: std::time::Duration) -> Self {
+        assert!(
+            interval.as_nanos() >= SYNC_HEARTBEAT_MIN.as_nanos(),
+            "a sync heartbeat of 1ms at least"
+        );
+        assert!(
+            interval.as_nanos() <= SYNC_HEARTBEAT_MAX.as_nanos(),
+            "a sync heartbeat of 5 minutes at most"
+        );
+        Self { sync_heartbeat: interval, ..self }
     }
 }
 
@@ -91,7 +119,7 @@ pub async fn run(
                 }
                 subscribing.subscribe(&stop).await;
             },
-            Session::Listening { stream, sync_pending, .. } => {
+            Session::Listening { stream, sync_pending, next_heartbeat, .. } => {
                 let first = if let Some(at) = *sync_pending {
                     enum NextEvent {
                         Stopped,
@@ -111,7 +139,8 @@ pub async fn run(
                         NextEvent::Idle => {
                             match subscribing.record_sync(at, &stop).await {
                                 SyncRecorded::Recorded => {
-                                    let Session::Listening { sync_pending, .. } =
+                                    let heartbeat = subscribing.subscriber.sync_heartbeat;
+                                    let Session::Listening { sync_pending, next_heartbeat, .. } =
                                         &mut subscribing.session
                                     else {
                                         unreachable!(
@@ -119,6 +148,7 @@ pub async fn run(
                                         );
                                     };
                                     *sync_pending = None;
+                                    *next_heartbeat = tokio::time::Instant::now() + heartbeat;
                                 },
                                 SyncRecorded::Failed => subscribing.pause(),
                                 SyncRecorded::Stopped => return Ok(()),
@@ -128,10 +158,41 @@ pub async fn run(
                         NextEvent::Message(first) => first,
                     }
                 } else {
-                    tokio::select! {
+                    enum IdleEvent {
+                        Stopped,
+                        Heartbeat,
+                        Message(
+                            Result<features::mint::SettledInvoice, crate::lightning::StreamEnded>,
+                        ),
+                    }
+                    let deadline = *next_heartbeat;
+                    let event = tokio::select! {
                         biased;
-                        () = stop.closed() => return Ok(()),
-                        first = stream.next() => first,
+                        () = stop.closed() => IdleEvent::Stopped,
+                        first = stream.next() => IdleEvent::Message(first),
+                        () = tokio::time::sleep_until(deadline) => IdleEvent::Heartbeat,
+                    };
+                    match event {
+                        IdleEvent::Stopped => return Ok(()),
+                        IdleEvent::Heartbeat => match subscribing.heartbeat(&stop).await {
+                            Heartbeat::Recorded => {
+                                let heartbeat = subscribing.subscriber.sync_heartbeat;
+                                let Session::Listening { next_heartbeat, .. } =
+                                    &mut subscribing.session
+                                else {
+                                    unreachable!("heartbeat leaves the listening session active");
+                                };
+                                *next_heartbeat = tokio::time::Instant::now() + heartbeat;
+                                continue;
+                            },
+                            Heartbeat::Message(first) => first,
+                            Heartbeat::Failed => {
+                                subscribing.pause();
+                                continue;
+                            },
+                            Heartbeat::Stopped => return Ok(()),
+                        },
+                        IdleEvent::Message(first) => first,
                     }
                 };
                 let invoice = match first {
@@ -142,6 +203,9 @@ pub async fn run(
                     },
                 };
                 let mut batch = SettledBatch::new(invoice);
+                let Session::Listening { stream, .. } = &mut subscribing.session else {
+                    unreachable!("listening session active while draining settled batch");
+                };
                 let ended = drain(stream, &mut batch);
                 if let Some(ended @ crate::lightning::StreamEnded::InvalidResponse(_)) = ended {
                     subscribing.listen_again(&ended);
@@ -255,6 +319,7 @@ enum Session {
     Listening {
         stream: crate::lightning::SettledStream,
         sync_pending: Option<time::OffsetDateTime>,
+        next_heartbeat: tokio::time::Instant,
         _listening: Listening,
     },
     Paused {
@@ -272,6 +337,13 @@ enum Credit {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SyncRecorded {
     Recorded,
+    Failed,
+    Stopped,
+}
+
+enum Heartbeat {
+    Recorded,
+    Message(Result<features::mint::SettledInvoice, crate::lightning::StreamEnded>),
     Failed,
     Stopped,
 }
@@ -316,6 +388,8 @@ impl Subscribing {
                     self.session = Session::Listening {
                         stream,
                         sync_pending: Some(snapshot.read_at),
+                        next_heartbeat: tokio::time::Instant::now()
+                            + self.subscriber.sync_heartbeat,
                         _listening: self.gauge.listening(),
                     };
                     return;
@@ -363,6 +437,64 @@ impl Subscribing {
                          again"
                     );
                     SyncRecorded::Failed
+                },
+            }
+        }
+        .instrument(span)
+        .await
+    }
+
+    async fn heartbeat(&mut self, stop: &stop::Stop) -> Heartbeat {
+        assert!(matches!(self.session, Session::Listening { .. }));
+        let span = tracing::info_span!("mint settlement");
+        async {
+            let liveness = tokio::select! {
+                biased;
+                () = stop.closed() => return Heartbeat::Stopped,
+                info = tokio::time::timeout(
+                    self.subscriber.open_wait_max,
+                    self.lightning.node_info(),
+                ) => info,
+            };
+            let error = match liveness {
+                Ok(Ok(_info)) => None,
+                Ok(Err(error)) => Some(error.to_string()),
+                Err(_elapsed) => Some(format!(
+                    "GetInfo did not respond within {:?}",
+                    self.subscriber.open_wait_max
+                )),
+            };
+            if let Some(error) = error {
+                tracing::warn!(
+                    error,
+                    "the settlement subscriber couldn't confirm LND is alive, and tries again"
+                );
+                return Heartbeat::Failed;
+            }
+            let Session::Listening { stream, .. } = &mut self.session else {
+                unreachable!("heartbeat runs only while listening");
+            };
+            if let Some(first) = stream.try_next() {
+                return Heartbeat::Message(first);
+            }
+            let pool = self.database.pool();
+            let recorded = tokio::select! {
+                biased;
+                () = stop.closed() => return Heartbeat::Stopped,
+                recorded = database::within(
+                    database::Budget::of(1),
+                    features::mint::record_settlement_sync_now(&pool),
+                ) => recorded,
+            };
+            match recorded {
+                Ok(_recorded_at) => Heartbeat::Recorded,
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "the settlement subscriber couldn't refresh its sync watermark, and tries \
+                         again"
+                    );
+                    Heartbeat::Failed
                 },
             }
         }
