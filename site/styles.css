@@ -1879,6 +1879,13 @@ pre code {
   background: var(--bg-plate);
 }
 
+.resource-strip a:focus-visible {
+  outline-offset: -2px;
+  position: relative;
+  z-index: 1;
+  border-radius: 0;
+}
+
 .resource-strip strong {
   font-size: 0.94rem;
   color: var(--ink);
