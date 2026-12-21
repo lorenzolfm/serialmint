@@ -108,7 +108,7 @@ async fn a_connection_waits_on_its_client_and_not_on_the_service() {
         tokio::time::sleep(CLIENT_WAIT * 3).await;
         axum::http::StatusCode::NO_CONTENT
     };
-    let router = handlers::rest::served::<_, crate::serve::limit::Serving>(
+    let router = handlers::rest::served::<_, crate::serve::idle::Serving>(
         handlers::rest::budgeted::BudgetedRouter::new(
             database::Budget::of(0),
             axum::Router::new().route("/slow", axum::routing::any(slow)),
@@ -143,7 +143,7 @@ async fn a_websocket_connection_stays_alive_past_client_wait_max_and_releases_pe
     let (draining, _drain) = stop::Draining::within(&tasks);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let router = handlers::rest::router_with::<crate::serve::limit::Serving>(state, draining);
+    let router = handlers::rest::router_with::<crate::serve::idle::Serving>(state, draining);
     let listener = crate::serve::limit::Limited::new(listener, 1, CLIENT_WAIT);
     tokio::spawn(crate::serve::serve_on(listener, router, std::future::pending()));
 
@@ -249,7 +249,7 @@ async fn ws_global_cap_rejects_excess_with_503_while_probes_and_info_succeed() {
         std::num::NonZeroUsize::new(2).unwrap(),
         std::num::NonZeroUsize::new(2).unwrap(),
     );
-    let router = handlers::rest::router_with_ws_limits::<crate::serve::limit::Serving>(
+    let router = handlers::rest::router_with_ws_limits::<crate::serve::idle::Serving>(
         state, draining, ws_limits,
     );
     let listener =
@@ -321,7 +321,7 @@ async fn ws_per_ip_cap_rejects_single_source_with_429_and_honors_trusted_proxies
         std::num::NonZeroUsize::new(3).unwrap(),
         std::num::NonZeroUsize::new(2).unwrap(),
     );
-    let router = handlers::rest::router_with_ws_limits::<crate::serve::limit::Serving>(
+    let router = handlers::rest::router_with_ws_limits::<crate::serve::idle::Serving>(
         state, draining, ws_limits,
     );
     let listener =

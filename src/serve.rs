@@ -1,6 +1,7 @@
 use prost::Message as _;
 
 mod grpc_limit;
+mod idle;
 mod limit;
 
 const CLIENT_CONNECTIONS_MAX: usize = 512;
@@ -259,18 +260,18 @@ pub(crate) async fn rest(
 ) -> Result<(), stop::Error> {
     let listener =
         crate::serve::limit::Limited::new(listener, CLIENT_CONNECTIONS_MAX, CLIENT_WAIT_MAX);
-    let router = handlers::rest::router_with::<crate::serve::limit::Serving>(state, draining);
+    let router = handlers::rest::router_with::<crate::serve::idle::Serving>(state, draining);
     serve_on(listener, router, shutdown).await
 }
 
 struct PerConnection {
-    router: handlers::rest::Served<crate::serve::limit::Serving>,
+    router: handlers::rest::Served<crate::serve::idle::Serving>,
 }
 
 impl tower::Service<axum::serve::IncomingStream<'_, crate::serve::limit::Limited>>
     for PerConnection
 {
-    type Response = handlers::rest::Connection<crate::serve::limit::Serving>;
+    type Response = handlers::rest::Connection<crate::serve::idle::Serving>;
     type Error = std::convert::Infallible;
     type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
 
@@ -293,7 +294,7 @@ impl tower::Service<axum::serve::IncomingStream<'_, crate::serve::limit::Limited
 
 async fn serve_on(
     listener: crate::serve::limit::Limited,
-    router: handlers::rest::Served<crate::serve::limit::Serving>,
+    router: handlers::rest::Served<crate::serve::idle::Serving>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), stop::Error> {
     axum::serve(listener, PerConnection { router }).with_graceful_shutdown(shutdown).await?;
