@@ -5553,4 +5553,34 @@ AwEHoUQDQgAEdoiNJIOwyB1JK2w/hc4W75Pv9Vf5YWEmJM2jeOw4q1LwP8ifCQNa
         assert!(error.to_string().contains("reached bound"), "{error}");
         server.abort();
     }
+
+    #[test]
+    fn scan_page_for_highest_settled_picks_maximum_regardless_of_order() {
+        let invoice = |byte: u8, state: crate::lightning::lnrpc::invoice::InvoiceState, settle| {
+            crate::lightning::lnrpc::Invoice {
+                r_hash: vec![byte; 32],
+                payment_request: format!("lnbcrt100n1p0scan{byte}"),
+                value: 100,
+                amt_paid_sat: 100,
+                state: state.into(),
+                settle_index: settle,
+                ..Default::default()
+            }
+        };
+        let settled = crate::lightning::lnrpc::invoice::InvoiceState::Settled;
+        let open = crate::lightning::lnrpc::invoice::InvoiceState::Open;
+
+        let empty = crate::lightning::scan_page_for_highest_settled(&[]).unwrap();
+        assert_eq!(empty, None);
+
+        let page = vec![
+            invoice(0x01, open, 0),
+            invoice(0x02, settled, 10),
+            invoice(0x03, settled, 40),
+            invoice(0x04, settled, 25),
+            invoice(0x05, open, 0),
+        ];
+        let highest = crate::lightning::scan_page_for_highest_settled(&page).unwrap().unwrap();
+        assert_eq!(*highest, 40);
+    }
 }
