@@ -65,21 +65,21 @@ pub async fn list<S: crate::cron::Schedule + ?Sized>(
 ) -> Result<ListOutcome, database::Error> {
     let crons = schedule.specs();
     let keys = schedule.keys().clone();
-    let digest = token.digest();
-    let read = database.write(async move |connection| {
-        let permission = crate::admin_permissions::Permission::LIST_CRONS;
-        if let std::ops::ControlFlow::Break(refused) =
-            crate::admin_permissions::permitted(connection, &digest, permission).await?
-        {
-            return Ok(ListOutcome::Refused(refused));
-        }
-        let switches = database::queries::crons::switches(connection, &keys).await?;
-        let latest_runs = database::queries::cron_runs::latest(connection, &keys).await?;
-        Ok(ListOutcome::Listed((switches, latest_runs)))
-    });
-    let (switches, latest_runs) = match read.await? {
-        ListOutcome::Listed(listed) => listed,
-        ListOutcome::Refused(refused) => return Ok(ListOutcome::Refused(refused)),
+    let permission = crate::admin_permissions::Permission::LIST_CRONS;
+    let read = crate::admin_permissions::permitted_read(
+        database,
+        token,
+        permission,
+        async move |connection| {
+            let switches = database::queries::crons::switches(connection, &keys).await?;
+            let latest_runs = database::queries::cron_runs::latest(connection, &keys).await?;
+            Ok((switches, latest_runs))
+        },
+    )
+    .await?;
+    let (switches, latest_runs) = match read {
+        std::ops::ControlFlow::Continue(listed) => listed,
+        std::ops::ControlFlow::Break(refused) => return Ok(ListOutcome::Refused(refused)),
     };
     assert_eq!(switches.len(), crons.len(), "a switch for each cron");
     assert_eq!(latest_runs.len(), crons.len(), "a latest run slot for each cron");

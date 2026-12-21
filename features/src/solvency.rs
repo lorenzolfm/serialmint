@@ -253,19 +253,14 @@ pub async fn get_solvency(
     reserves: &dyn ReserveBalance,
     token: &crate::admin_sessions::Token,
 ) -> Result<GetSolvencyOutcome, database::Error> {
-    let digest = token.digest();
-    let queried = database
-        .write(async move |connection| {
-            let permission = crate::admin_permissions::Permission::GET_SOLVENCY;
-            if let std::ops::ControlFlow::Break(refused) =
-                crate::admin_permissions::permitted(connection, &digest, permission).await?
-            {
-                return Ok(std::ops::ControlFlow::Break(refused));
-            }
-            let report = report_in(connection).await?;
-            Ok(std::ops::ControlFlow::Continue(report))
-        })
-        .await?;
+    let permission = crate::admin_permissions::Permission::GET_SOLVENCY;
+    let queried = crate::admin_permissions::permitted_read(
+        database,
+        token,
+        permission,
+        async move |connection| report_in(connection).await,
+    )
+    .await?;
     let report = match queried {
         std::ops::ControlFlow::Continue(report) => report,
         std::ops::ControlFlow::Break(refused) => return Ok(GetSolvencyOutcome::Refused(refused)),

@@ -405,36 +405,37 @@ pub async fn list(
     database: &database::Pool,
     token: &crate::admin_sessions::Token,
 ) -> Result<ListOutcome, crate::admin_sessions::Error> {
-    let digest = token.digest();
-    let listed = database.write(async move |connection| {
-        let admin = match crate::admin_sessions::fresh_session(connection, &digest).await? {
-            std::ops::ControlFlow::Continue(admin) => admin,
-            std::ops::ControlFlow::Break(crate::admin_sessions::FreshRefused::NoSession) => {
-                return Ok(ListOutcome::NoSession);
-            },
-            std::ops::ControlFlow::Break(
-                crate::admin_sessions::FreshRefused::MustChangePassword,
-            ) => {
-                return Ok(ListOutcome::MustChangePassword);
-            },
-        };
-        let live =
-            database::queries::admin_user_passkeys::list_live(connection, admin.id()).await?;
-        let listed = live
-            .into_iter()
-            .map(|passkey| {
-                let database::queries::admin_user_passkeys::Passkey {
-                    id: _,
-                    name,
-                    credential_id,
-                    added_at,
-                } = passkey;
-                Listed { name, credential_id, added_at }
-            })
-            .collect();
-        Ok(ListOutcome::Listed(listed))
-    });
-    Ok(listed.await?)
+    let listed = crate::admin_sessions::fresh_session_read(
+        database,
+        token,
+        async move |connection, admin| {
+            let live =
+                database::queries::admin_user_passkeys::list_live(connection, admin.id()).await?;
+            let listed = live
+                .into_iter()
+                .map(|passkey| {
+                    let database::queries::admin_user_passkeys::Passkey {
+                        id: _,
+                        name,
+                        credential_id,
+                        added_at,
+                    } = passkey;
+                    Listed { name, credential_id, added_at }
+                })
+                .collect();
+            Ok(listed)
+        },
+    )
+    .await?;
+    Ok(match listed {
+        std::ops::ControlFlow::Continue(listed) => ListOutcome::Listed(listed),
+        std::ops::ControlFlow::Break(crate::admin_sessions::FreshRefused::NoSession) => {
+            ListOutcome::NoSession
+        },
+        std::ops::ControlFlow::Break(crate::admin_sessions::FreshRefused::MustChangePassword) => {
+            ListOutcome::MustChangePassword
+        },
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
