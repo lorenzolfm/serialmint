@@ -45,11 +45,16 @@ CREATE TABLE operational_controls (
   id tautology PRIMARY KEY,
   mint_disabled BOOLEAN NOT NULL,
   melt_disabled BOOLEAN NOT NULL,
-  motd TEXT NULL,
+  motd non_empty_text NULL,
+  state_version positive_bigint NOT NULL,
   changed_at TIMESTAMPTZ NOT NULL,
   changed_by_admin_user_id INT NOT NULL REFERENCES admin_users (id) ON DELETE RESTRICT,
   CONSTRAINT operational_controls_motd_bounds CHECK (
-    motd IS NULL OR octet_length(motd) BETWEEN 1 AND 1024
+    motd IS NULL
+    OR (
+      octet_length(motd) <= 1024
+      AND motd !~ E'[\\x01-\\x09\\x0b-\\x1f\\x7f\\u0080-\\u009f]'
+    )
   ),
   CONSTRAINT operational_controls_changed_at_finite CHECK (isfinite(changed_at))
 );

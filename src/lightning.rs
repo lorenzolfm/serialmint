@@ -91,6 +91,7 @@ const NODE_CHAINS_MAX: usize = 16;
 const _: () = assert!(NODE_CHAINS_MAX >= 1);
 
 const _: () = assert!(!UNARY_RPC_TIMEOUT.is_zero());
+const _: () = assert!(features::mint::QUOTE_LIFE_MIN.as_secs() > UNARY_RPC_TIMEOUT.as_secs());
 const _: () = assert!(!PROBE_TIMEOUT.is_zero());
 const _: () =
     assert!(PROBE_TIMEOUT.as_nanos() == CONNECT_TIMEOUT.as_nanos() + UNARY_RPC_TIMEOUT.as_nanos());

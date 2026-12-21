@@ -278,9 +278,7 @@ pub(crate) enum Action {
         json: bool,
     },
     ControlsSet {
-        mint_disabled: Option<bool>,
-        melt_disabled: Option<bool>,
-        motd: features::operational_controls::MotdUpdate,
+        update: features::operational_controls::Update,
         json: bool,
     },
 }
@@ -727,7 +725,8 @@ fn parse_controls(tail: &[String]) -> Result<ParsedAction, String> {
                         set_switch("--json", &mut json)?;
                     },
                     other => {
-                        return Err(format!("controls set: unexpected argument {other}"));
+                        let shown = crate::commands::escape_argument(other);
+                        return Err(format!("controls set: unexpected argument {shown}"));
                     },
                 }
             }
@@ -743,22 +742,16 @@ fn parse_controls(tail: &[String]) -> Result<ParsedAction, String> {
             } else {
                 features::operational_controls::MotdUpdate::Keep
             };
-            if mint_disabled.is_none()
-                && melt_disabled.is_none()
-                && matches!(motd, features::operational_controls::MotdUpdate::Keep)
-            {
+            let Ok(update) =
+                features::operational_controls::Update::new(mint_disabled, melt_disabled, motd)
+            else {
                 return Err(
                     "controls set: pass at least one of --mint-disabled, --melt-disabled, \
                      --motd, or --clear-motd"
                         .to_owned(),
                 );
-            }
-            Ok(ParsedAction::Action(Action::ControlsSet {
-                mint_disabled,
-                melt_disabled,
-                motd,
-                json,
-            }))
+            };
+            Ok(ParsedAction::Action(Action::ControlsSet { update, json }))
         },
         _ => Err("usage: serialmint admin controls <get|set> ...".to_owned()),
     }
@@ -2191,8 +2184,8 @@ fn log_value_bounded(value: &str, max_bytes: usize) -> Option<String> {
     Some(escaped)
 }
 
-fn push_reason(parts: &mut Vec<String>, reason: &str) {
-    if reason.is_empty() {
+fn push_bounded_field(parts: &mut Vec<String>, key: &str, value: &str) {
+    if value.is_empty() {
         return;
     }
     let structured_len =
@@ -2200,13 +2193,17 @@ fn push_reason(parts: &mut Vec<String>, reason: &str) {
     let separator = usize::from(!parts.is_empty());
     let Some(budget) = LOG_SUMMARY_BYTES_MAX
         .checked_sub(structured_len)
-        .and_then(|remaining| remaining.checked_sub(separator + "reason=".len()))
+        .and_then(|remaining| remaining.checked_sub(separator + key.len() + 1))
     else {
         return;
     };
-    if let Some(bounded) = log_value_bounded(reason, budget) {
-        parts.push(format!("reason={bounded}"));
+    if let Some(bounded) = log_value_bounded(value, budget) {
+        parts.push(format!("{key}={bounded}"));
     }
+}
+
+fn push_reason(parts: &mut Vec<String>, reason: &str) {
+    push_bounded_field(parts, "reason", reason);
 }
 
 fn push_settle_resolution(parts: &mut Vec<String>, settle: &crate::proto::admin::SettleStuckMelt) {
@@ -2570,7 +2567,7 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
                     parts.push("motd=clear".to_owned());
                 },
                 Some(crate::proto::admin::set_controls_request::MotdUpdate::Set(motd)) => {
-                    parts.push(format!("motd={motd:?}"));
+                    push_bounded_field(&mut parts, "motd", &motd);
                 },
                 Some(crate::proto::admin::set_controls_request::MotdUpdate::Keep(())) | None => {},
             }
@@ -3145,9 +3142,9 @@ async fn run_with_io(
                 .into_inner();
             write_operational_controls(io.out, &response, json)?;
         },
-        Action::ControlsSet { mint_disabled, melt_disabled, motd, json } => {
+        Action::ControlsSet { update, json } => {
             let token = read_session_token(session_file)?;
-            let motd_update = match motd {
+            let motd_update = match update.motd() {
                 features::operational_controls::MotdUpdate::Keep => {
                     crate::proto::admin::set_controls_request::MotdUpdate::Keep(())
                 },
@@ -3162,8 +3159,8 @@ async fn run_with_io(
             };
             let request = authorized(
                 crate::proto::admin::SetControlsRequest {
-                    mint_disabled,
-                    melt_disabled,
+                    mint_disabled: update.mint_disabled(),
+                    melt_disabled: update.melt_disabled(),
                     motd_update: Some(motd_update),
                 },
                 &token,
@@ -3177,6 +3174,20 @@ async fn run_with_io(
         },
     }
     Ok(std::process::ExitCode::SUCCESS)
+}
+
+fn write_controls_fields(
+    out: &mut dyn std::io::Write,
+    mint_disabled: bool,
+    melt_disabled: bool,
+    motd: Option<&str>,
+) -> std::io::Result<()> {
+    writeln!(out, "mint_disabled: {mint_disabled}")?;
+    writeln!(out, "melt_disabled: {melt_disabled}")?;
+    match motd {
+        Some(motd) => writeln!(out, "motd: {motd}"),
+        None => writeln!(out, "motd: <none>"),
+    }
 }
 
 fn write_operational_controls(
@@ -3207,25 +3218,22 @@ fn write_operational_controls(
             motd: response.motd.as_deref(),
             last_change,
         };
-        serde_json::to_writer_pretty(&mut *out, &report)
-            .map_err(|error| format!("json: {error}"))?;
-        writeln!(out).and_then(|()| out.flush()).map_err(|error| format!("stdout: {error}"))?;
-        return Ok(());
+        return write_json(out, &report);
     }
-    writeln!(out, "mint_disabled: {}", response.mint_disabled)
-        .and_then(|()| writeln!(out, "melt_disabled: {}", response.melt_disabled))
-        .and_then(|()| match response.motd.as_deref() {
-            Some(motd) => writeln!(out, "motd: {motd}"),
-            None => writeln!(out, "motd: <none>"),
-        })
-        .and_then(|()| {
-            if let Some(change) = response.last_change.as_ref() {
-                writeln!(out, "changed_at: {}", format_timestamp(change.at.as_ref()))?;
-                writeln!(out, "changed_by: {}", change.by_public_id)?;
-            }
-            out.flush()
-        })
-        .map_err(|error| format!("stdout: {error}"))
+    write_controls_fields(
+        out,
+        response.mint_disabled,
+        response.melt_disabled,
+        response.motd.as_deref(),
+    )
+    .and_then(|()| {
+        if let Some(change) = response.last_change.as_ref() {
+            writeln!(out, "changed_at: {}", format_timestamp(change.at.as_ref()))?;
+            writeln!(out, "changed_by: {}", change.by_public_id)?;
+        }
+        out.flush()
+    })
+    .map_err(|error| format!("stdout: {error}"))
 }
 
 fn write_set_controls(
@@ -3245,19 +3253,16 @@ fn write_set_controls(
             melt_disabled: response.melt_disabled,
             motd: response.motd.as_deref(),
         };
-        serde_json::to_writer_pretty(&mut *out, &report)
-            .map_err(|error| format!("json: {error}"))?;
-        writeln!(out).and_then(|()| out.flush()).map_err(|error| format!("stdout: {error}"))?;
-        return Ok(());
+        return write_json(out, &report);
     }
-    writeln!(out, "mint_disabled: {}", response.mint_disabled)
-        .and_then(|()| writeln!(out, "melt_disabled: {}", response.melt_disabled))
-        .and_then(|()| match response.motd.as_deref() {
-            Some(motd) => writeln!(out, "motd: {motd}"),
-            None => writeln!(out, "motd: <none>"),
-        })
-        .and_then(|()| out.flush())
-        .map_err(|error| format!("stdout: {error}"))
+    write_controls_fields(
+        out,
+        response.mint_disabled,
+        response.melt_disabled,
+        response.motd.as_deref(),
+    )
+    .and_then(|()| out.flush())
+    .map_err(|error| format!("stdout: {error}"))
 }
 
 fn write_whoami(
@@ -9217,38 +9222,50 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             ])
             .action,
             crate::admin_cli::Action::ControlsSet {
-                mint_disabled: Some(true),
-                melt_disabled: Some(false),
-                motd: features::operational_controls::MotdUpdate::Set(
-                    "Maintenance window".parse().unwrap(),
-                ),
+                update: features::operational_controls::Update::new(
+                    Some(true),
+                    Some(false),
+                    features::operational_controls::MotdUpdate::Set(
+                        "Maintenance window".parse().unwrap(),
+                    ),
+                )
+                .unwrap(),
                 json: false,
             },
         );
         assert_eq!(
             parse_request(&["controls", "set", "--clear-motd", "--json"]).action,
             crate::admin_cli::Action::ControlsSet {
-                mint_disabled: None,
-                melt_disabled: None,
-                motd: features::operational_controls::MotdUpdate::Clear,
+                update: features::operational_controls::Update::new(
+                    None,
+                    None,
+                    features::operational_controls::MotdUpdate::Clear,
+                )
+                .unwrap(),
                 json: true,
             },
         );
         assert_eq!(
             parse_request(&["controls", "set", "--mint-disabled", "true"]).action,
             crate::admin_cli::Action::ControlsSet {
-                mint_disabled: Some(true),
-                melt_disabled: None,
-                motd: features::operational_controls::MotdUpdate::Keep,
+                update: features::operational_controls::Update::new(
+                    Some(true),
+                    None,
+                    features::operational_controls::MotdUpdate::Keep,
+                )
+                .unwrap(),
                 json: false,
             },
         );
         assert_eq!(
             parse_request(&["controls", "set", "--melt-disabled", "false"]).action,
             crate::admin_cli::Action::ControlsSet {
-                mint_disabled: None,
-                melt_disabled: Some(false),
-                motd: features::operational_controls::MotdUpdate::Keep,
+                update: features::operational_controls::Update::new(
+                    None,
+                    Some(false),
+                    features::operational_controls::MotdUpdate::Keep,
+                )
+                .unwrap(),
                 json: false,
             },
         );
@@ -9261,6 +9278,9 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         ] {
             assert!(crate::admin_cli::parse(&words(bad)).is_err(), "{bad:?}");
         }
+        let escaped_err =
+            crate::admin_cli::parse(&words(&["controls", "set", "bad\x1barg"])).unwrap_err();
+        assert!(!escaped_err.contains('\x1b'), "{escaped_err:?}");
 
         let mut plain = Vec::new();
         let get_response = crate::proto::admin::GetControlsResponse {
@@ -9319,5 +9339,34 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             ),
             "mint_disabled=true motd=clear",
         );
+
+        let long_motd = "m".repeat(features::info::MOTD_BYTES_MAX);
+        let long_body = prost::Message::encode_to_vec(&crate::proto::admin::SetControlsRequest {
+            mint_disabled: Some(true),
+            melt_disabled: Some(true),
+            motd_update: Some(crate::proto::admin::set_controls_request::MotdUpdate::Set(
+                long_motd,
+            )),
+        });
+        let long_summary = crate::admin_cli::decode_request_body(
+            "/serialmint.admin.v1.AdminService/SetControls",
+            &long_body,
+        );
+        assert!(long_summary.starts_with("mint_disabled=true melt_disabled=true motd="));
+        assert!(long_summary.ends_with("..."), "{long_summary}");
+        assert!(long_summary.len() <= crate::admin_cli::LOG_SUMMARY_BYTES_MAX);
+
+        let spaced_body = prost::Message::encode_to_vec(&crate::proto::admin::SetControlsRequest {
+            mint_disabled: None,
+            melt_disabled: None,
+            motd_update: Some(crate::proto::admin::set_controls_request::MotdUpdate::Set(
+                "pause x=1".to_owned(),
+            )),
+        });
+        let spaced_summary = crate::admin_cli::decode_request_body(
+            "/serialmint.admin.v1.AdminService/SetControls",
+            &spaced_body,
+        );
+        assert_eq!(spaced_summary, "motd=pause\\u{20}x\\u{3d}1");
     }
 }

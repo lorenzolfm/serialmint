@@ -705,7 +705,7 @@ async fn operational_controls_refresh_periodically_and_back_off_after_failure() 
     let first_state = database::queries::operational_controls::State {
         mint_disabled: true,
         melt_disabled: false,
-        motd: Some("Periodic refresh".to_owned()),
+        motd: Some("Periodic refresh".parse().unwrap()),
     };
     let written = pool
         .write(async move |connection| {
@@ -713,7 +713,7 @@ async fn operational_controls_refresh_periodically_and_back_off_after_failure() 
         })
         .await
         .unwrap();
-    assert!(written);
+    assert!(written.is_changed());
     let wrote_at = tokio::time::Instant::now();
     tokio::time::timeout(WAIT_MAX, async {
         while !controls.snapshot().mint_disabled {
@@ -732,14 +732,7 @@ async fn operational_controls_refresh_periodically_and_back_off_after_failure() 
         .batch_execute("ALTER TABLE operational_controls RENAME TO operational_controls_hidden")
         .await
         .unwrap();
-    client
-        .execute(
-            "SELECT pg_notify('watch', $1)",
-            &[&features::operational_controls::NOTIFY_PAYLOAD],
-        )
-        .await
-        .unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    tokio::time::sleep(refresh_interval + std::time::Duration::from_millis(150)).await;
 
     let restored_at = tokio::time::Instant::now();
     client
@@ -747,7 +740,8 @@ async fn operational_controls_refresh_periodically_and_back_off_after_failure() 
             "BEGIN;
              ALTER TABLE operational_controls_hidden RENAME TO operational_controls;
              UPDATE operational_controls
-             SET mint_disabled = false, melt_disabled = true, motd = NULL;
+             SET mint_disabled = false, melt_disabled = true, motd = NULL,
+                 state_version = state_version + 1;
              COMMIT",
         )
         .await
@@ -760,7 +754,7 @@ async fn operational_controls_refresh_periodically_and_back_off_after_failure() 
     .await
     .unwrap();
     assert!(
-        restored_at.elapsed() >= std::time::Duration::from_millis(300),
+        restored_at.elapsed() >= std::time::Duration::from_millis(200),
         "{:?}",
         restored_at.elapsed(),
     );

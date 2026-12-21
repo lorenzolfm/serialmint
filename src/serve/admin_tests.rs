@@ -2115,6 +2115,18 @@ async fn operational_controls_enforce_permissions_circuit_breakers_and_notify_pe
     assert_eq!(initial.motd, None);
     assert!(initial.last_change.is_none());
 
+    let empty_update = client
+        .set_controls(with_token(
+            crate::proto::admin::SetControlsRequest {
+                mint_disabled: None,
+                melt_disabled: None,
+                motd_update: Some(crate::proto::admin::set_controls_request::MotdUpdate::Keep(())),
+            },
+            &token,
+        ))
+        .await;
+    assert_eq!(empty_update.err().unwrap().code(), tonic::Code::InvalidArgument);
+
     let bad_motd = client
         .set_controls(with_token(
             crate::proto::admin::SetControlsRequest {
@@ -2151,6 +2163,35 @@ async fn operational_controls_enforce_permissions_circuit_breakers_and_notify_pe
     lightning.settle(payment_hash);
     let settled = served.settle_mint_invoices().await.unwrap();
     assert_eq!(settled.credited, 1);
+
+    let secp = bitcoin::secp256k1::Secp256k1::new();
+    let external_key = bitcoin::secp256k1::SecretKey::from_slice(&[0x33; 32]).unwrap();
+    let make_external_invoice = |seed: u8| {
+        let hash = bitcoin::hashes::sha256::Hash::const_hash(&[seed; 32]);
+        lightning_invoice::InvoiceBuilder::new(lightning_invoice::Currency::Regtest)
+            .description("melt pause test".to_owned())
+            .payment_hash(hash)
+            .payment_secret(lightning_invoice::PaymentSecret([seed; 32]))
+            .duration_since_epoch(std::time::Duration::from_secs(serialmint::clock::unix_seconds()))
+            .expiry_time(std::time::Duration::from_secs(3600))
+            .min_final_cltv_expiry_delta(144)
+            .amount_milli_satoshis(4_000)
+            .build_signed(|hash| secp.sign_ecdsa_recoverable(hash, &external_key))
+            .unwrap()
+            .to_string()
+    };
+    let pre_pause_melt_quote_resp = served
+        .rest(post_json(
+            "/v1/melt/quote/bolt11",
+            serde_json::json!({ "request": make_external_invoice(0x41), "unit": "sat" }),
+        ))
+        .await;
+    assert_eq!(pre_pause_melt_quote_resp.status(), axum::http::StatusCode::OK);
+    let pre_pause_melt_quote_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(pre_pause_melt_quote_resp.into_body(), usize::MAX).await.unwrap(),
+    )
+    .unwrap();
+    let pre_pause_melt_quote_id = pre_pause_melt_quote_body["quote"].as_str().unwrap().to_owned();
 
     let paused = client
         .set_controls(with_token(
@@ -2277,26 +2318,36 @@ async fn operational_controls_enforce_permissions_circuit_breakers_and_notify_pe
         ))
         .await;
     assert_eq!(swap_resp.status(), axum::http::StatusCode::OK);
+    let swap_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(swap_resp.into_body(), usize::MAX).await.unwrap(),
+    )
+    .unwrap();
+    let swap_c_blind =
+        cashu::Point::from_hex(swap_body["signatures"][0]["C_"].as_str().unwrap()).unwrap();
+    let swap_c_unblind = cashu::unblind(&swap_c_blind, &swap_blinding, &mint_pub_8).unwrap();
 
-    let secp = bitcoin::secp256k1::Secp256k1::new();
-    let external_key = bitcoin::secp256k1::SecretKey::from_slice(&[0x33; 32]).unwrap();
-    let external_hash = bitcoin::hashes::sha256::Hash::const_hash(&[0x44; 32]);
-    let external_invoice =
-        lightning_invoice::InvoiceBuilder::new(lightning_invoice::Currency::Regtest)
-            .description("melt pause test".to_owned())
-            .payment_hash(external_hash)
-            .payment_secret(lightning_invoice::PaymentSecret([0x55; 32]))
-            .duration_since_epoch(std::time::Duration::from_secs(serialmint::clock::unix_seconds()))
-            .expiry_time(std::time::Duration::from_secs(3600))
-            .min_final_cltv_expiry_delta(144)
-            .amount_milli_satoshis(4_000)
-            .build_signed(|hash| secp.sign_ecdsa_recoverable(hash, &external_key))
-            .unwrap()
-            .to_string();
+    let melt_request_body = serde_json::json!({
+        "quote": pre_pause_melt_quote_id,
+        "inputs": [{
+            "amount": 8,
+            "id": keyset_id,
+            "secret": swap_secret,
+            "C": swap_c_unblind.to_hex(),
+        }],
+    });
+    let blocked_melt_exec =
+        served.rest(post_json("/v1/melt/bolt11", melt_request_body.clone())).await;
+    assert_eq!(blocked_melt_exec.status(), axum::http::StatusCode::BAD_REQUEST);
+    let blocked_melt_exec_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(blocked_melt_exec.into_body(), usize::MAX).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(blocked_melt_exec_body["code"], 20010);
+
     let blocked_melt = served
         .rest(post_json(
             "/v1/melt/quote/bolt11",
-            serde_json::json!({ "request": external_invoice, "unit": "sat" }),
+            serde_json::json!({ "request": make_external_invoice(0x44), "unit": "sat" }),
         ))
         .await;
     assert_eq!(blocked_melt.status(), axum::http::StatusCode::BAD_REQUEST);
@@ -2321,6 +2372,40 @@ async fn operational_controls_enforce_permissions_circuit_breakers_and_notify_pe
     assert!(!resumed.mint_disabled);
     assert!(!resumed.melt_disabled);
     assert_eq!(resumed.motd, None);
+
+    let executed_melt = served.rest(post_json("/v1/melt/bolt11", melt_request_body.clone())).await;
+    assert_eq!(executed_melt.status(), axum::http::StatusCode::OK);
+
+    let repaused = client
+        .set_controls(with_token(
+            crate::proto::admin::SetControlsRequest {
+                mint_disabled: None,
+                melt_disabled: Some(true),
+                motd_update: Some(crate::proto::admin::set_controls_request::MotdUpdate::Keep(())),
+            },
+            &token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(repaused.melt_disabled);
+
+    let replayed_melt = served.rest(post_json("/v1/melt/bolt11", melt_request_body)).await;
+    assert_eq!(replayed_melt.status(), axum::http::StatusCode::OK);
+
+    let final_resume = client
+        .set_controls(with_token(
+            crate::proto::admin::SetControlsRequest {
+                mint_disabled: None,
+                melt_disabled: Some(false),
+                motd_update: Some(crate::proto::admin::set_controls_request::MotdUpdate::Keep(())),
+            },
+            &token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!final_resume.melt_disabled);
 
     let after_resume = client
         .get_controls(with_token(crate::proto::admin::GetControlsRequest {}, &token))

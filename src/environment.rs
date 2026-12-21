@@ -2154,9 +2154,15 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
         for (key, value) in [
             ("MINT_MIN_AMOUNT", "0"),
             ("MINT_MIN_AMOUNT", "2000000"),
+            ("MINT_MAX_AMOUNT", "214748364801"),
             ("MINT_QUOTE_LIFE_SECONDS", "0"),
+            ("MINT_QUOTE_LIFE_SECONDS", "9"),
+            ("MINT_QUOTE_LIFE_SECONDS", "18446744073709551615"),
             ("MELT_MIN_AMOUNT", "0"),
+            ("MELT_MAX_AMOUNT", "214748364801"),
             ("MELT_QUOTE_LIFE_SECONDS", "0"),
+            ("MELT_QUOTE_LIFE_SECONDS", "18446744073709551615"),
+            ("MELT_FEE_RESERVE_MIN", "214748364800"),
             ("MELT_FEE_RESERVE_PERCENT_DIVISOR", "0"),
         ] {
             let invalid = [

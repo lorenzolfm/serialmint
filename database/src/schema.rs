@@ -648,12 +648,15 @@ diesel::table! {
 diesel::table! {
     use diesel::sql_types::*;
     use super::sql_types::Tautology;
+    use super::sql_types::NonEmptyText;
+    use super::sql_types::PositiveBigint;
 
     operational_controls (id) {
         id -> Tautology,
         mint_disabled -> Bool,
         melt_disabled -> Bool,
-        motd -> Nullable<Text>,
+        motd -> Nullable<NonEmptyText>,
+        state_version -> PositiveBigint,
         changed_at -> Timestamptz,
         changed_by_admin_user_id -> Int4,
     }

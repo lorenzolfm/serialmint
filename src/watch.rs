@@ -34,6 +34,8 @@ async fn run_with_intervals(
     controls_refresh_interval: std::time::Duration,
     retry_after: std::time::Duration,
 ) -> Result<(), stop::Error> {
+    assert!(!controls_refresh_interval.is_zero());
+    assert!(!retry_after.is_zero());
     let session = crate::listen::ListenSession::new(database::listen::Channel::Watch);
     let mut listening = Listening { watches, controls, database, sessions, session };
     let mut read_at = tokio::time::Instant::now();
@@ -50,9 +52,8 @@ async fn run_with_intervals(
         if stop.is_closed() {
             return Ok(());
         }
-        let mut wake: Option<tokio::time::Instant> = None;
         let now = tokio::time::Instant::now();
-        if controls_dirty || now >= controls_refresh_at {
+        let mut wake = if controls_dirty || now >= controls_refresh_at {
             if controls_read_at <= now {
                 let mut ended = None;
                 let mut notified = false;
@@ -116,8 +117,10 @@ async fn run_with_intervals(
                 }
                 continue;
             }
-            wake = Some(controls_read_at);
-        }
+            controls_read_at
+        } else {
+            controls_refresh_at
+        };
         if listening.watches.has_changed() {
             if read_at <= tokio::time::Instant::now() {
                 let mut ended = None;
@@ -163,11 +166,10 @@ async fn run_with_intervals(
                 }
                 continue;
             }
-            wake = Some(wake.map_or(read_at, |wake| wake.min(read_at)));
+            wake = wake.min(read_at);
         }
-        wake = Some(wake.map_or(controls_refresh_at, |wake| wake.min(controls_refresh_at)));
         if let Some(until) = listening.session.paused_until() {
-            wake = Some(wake.map_or(until, |wake| wake.min(until)));
+            wake = wake.min(until);
         }
         let next = async {
             match listening.session.listener_mut() {
@@ -175,17 +177,11 @@ async fn run_with_intervals(
                 None => std::future::pending().await,
             }
         };
-        let woken = async {
-            match wake {
-                Some(wake) => tokio::time::sleep_until(wake).await,
-                None => std::future::pending().await,
-            }
-        };
         let next = tokio::select! {
             biased;
             () = stop.closed() => return Ok(()),
             next = next => next,
-            () = woken => continue,
+            () = tokio::time::sleep_until(wake) => continue,
         };
         let ended = match next {
             Ok(payload) => {

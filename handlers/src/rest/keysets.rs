@@ -460,20 +460,26 @@ mod tests {
         assert_eq!(initial["nuts"]["5"]["methods"][0]["min_amount"], 20);
         assert_eq!(initial["nuts"]["5"]["methods"][0]["max_amount"], 25_000);
 
-        controls.update(features::operational_controls::Snapshot {
-            mint_disabled: true,
-            melt_disabled: true,
-            motd: Some("Runtime override".parse().unwrap()),
+        controls.update(features::operational_controls::VersionedSnapshot {
+            state_version: 1,
+            snapshot: features::operational_controls::Snapshot {
+                mint_disabled: true,
+                melt_disabled: true,
+                motd: Some("Runtime override".parse().unwrap()),
+            },
         });
         let paused = fetch().await;
         assert_eq!(paused["motd"], "Runtime override");
         assert_eq!(paused["nuts"]["4"]["disabled"], true);
         assert_eq!(paused["nuts"]["5"]["disabled"], true);
 
-        controls.update(features::operational_controls::Snapshot {
-            mint_disabled: false,
-            melt_disabled: false,
-            motd: None,
+        controls.update(features::operational_controls::VersionedSnapshot {
+            state_version: 2,
+            snapshot: features::operational_controls::Snapshot {
+                mint_disabled: false,
+                melt_disabled: false,
+                motd: None,
+            },
         });
         let resumed = fetch().await;
         assert_eq!(resumed["motd"], "Startup MOTD");

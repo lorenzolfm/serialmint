@@ -2,6 +2,8 @@ pub const AMOUNT_MIN: u64 = 1;
 
 pub const AMOUNT_MAX: u64 = 1_000_000;
 
+pub const AMOUNT_CAP: u64 = 100 * database::queries::DENOMINATION_MAX;
+
 pub const MILLISATOSHIS_PER_SATOSHI: u64 = 1_000;
 
 const AMOUNT_MILLI_SATOSHIS_MIN: u64 = AMOUNT_MIN * MILLISATOSHIS_PER_SATOSHI;
@@ -9,6 +11,10 @@ const AMOUNT_MILLI_SATOSHIS_MIN: u64 = AMOUNT_MIN * MILLISATOSHIS_PER_SATOSHI;
 const AMOUNT_MILLI_SATOSHIS_MAX: u64 = AMOUNT_MAX * MILLISATOSHIS_PER_SATOSHI;
 
 pub const QUOTE_LIFE: std::time::Duration = std::time::Duration::from_mins(10);
+
+pub const QUOTE_LIFE_MIN: std::time::Duration = std::time::Duration::from_secs(1);
+
+pub const QUOTE_LIFE_MAX: std::time::Duration = std::time::Duration::from_hours(720);
 
 pub const PENDING_SETTLE_AGE: std::time::Duration = std::time::Duration::from_secs(15);
 
@@ -23,7 +29,7 @@ pub enum MeltLimitsError {
     MinAmountZero,
     MinExceedsMax,
     MaxAmountOverflow,
-    QuoteLifeZero,
+    QuoteLifeOutOfRange,
     FeeReserveDivisorZero,
     FeeReserveOverflow,
 }
@@ -33,12 +39,21 @@ impl std::fmt::Display for MeltLimitsError {
         match self {
             Self::MinAmountZero => formatter.write_str("min_amount must be at least 1"),
             Self::MinExceedsMax => formatter.write_str("min_amount must not exceed max_amount"),
-            Self::MaxAmountOverflow => formatter.write_str("max_amount * 1000 must fit in i64"),
-            Self::QuoteLifeZero => formatter.write_str("quote lifetime must be positive"),
+            Self::MaxAmountOverflow => {
+                write!(formatter, "max_amount must not exceed {AMOUNT_CAP}")
+            },
+            Self::QuoteLifeOutOfRange => write!(
+                formatter,
+                "quote lifetime must be between {}s and {}s",
+                QUOTE_LIFE_MIN.as_secs(),
+                QUOTE_LIFE_MAX.as_secs(),
+            ),
             Self::FeeReserveDivisorZero => {
                 formatter.write_str("fee_reserve_percent_divisor must be non-zero")
             },
-            Self::FeeReserveOverflow => formatter.write_str("fee reserve must fit in i64"),
+            Self::FeeReserveOverflow => {
+                write!(formatter, "max_amount + fee_reserve must not exceed {AMOUNT_CAP}")
+            },
         }
     }
 }
@@ -77,15 +92,11 @@ impl MeltLimits {
         if min_amount > max_amount {
             return Err(MeltLimitsError::MinExceedsMax);
         }
-        let fits_msat = max_amount
-            .checked_mul(MILLISATOSHIS_PER_SATOSHI)
-            .and_then(|value| i64::try_from(value).ok())
-            .is_some();
-        if !fits_msat {
+        if max_amount > AMOUNT_CAP {
             return Err(MeltLimitsError::MaxAmountOverflow);
         }
-        if quote_life.is_zero() {
-            return Err(MeltLimitsError::QuoteLifeZero);
+        if !(QUOTE_LIFE_MIN..=QUOTE_LIFE_MAX).contains(&quote_life) {
+            return Err(MeltLimitsError::QuoteLifeOutOfRange);
         }
         let Some(fee_reserve_percent_divisor) =
             std::num::NonZeroU64::new(fee_reserve_percent_divisor)
@@ -99,9 +110,14 @@ impl MeltLimits {
             fee_reserve_min,
             fee_reserve_percent_divisor,
         };
-        if i64::try_from(limits.fee_reserve(max_amount)).is_err() {
+        let total_max = max_amount.checked_add(limits.fee_reserve(max_amount));
+        if total_max.is_none_or(|total| total > AMOUNT_CAP) {
             return Err(MeltLimitsError::FeeReserveOverflow);
         }
+        assert!(limits.min_amount >= 1);
+        assert!(limits.min_amount <= limits.max_amount);
+        assert!(limits.fee_reserve(limits.min_amount) >= 1);
+        assert!((QUOTE_LIFE_MIN..=QUOTE_LIFE_MAX).contains(&limits.quote_life));
         Ok(limits)
     }
 
@@ -142,7 +158,13 @@ impl MeltLimits {
 
     #[must_use]
     pub fn fee_reserve(&self, amount: u64) -> u64 {
-        amount.div_ceil(self.fee_reserve_percent_divisor.get()).max(self.fee_reserve_min)
+        let reserve =
+            amount.div_ceil(self.fee_reserve_percent_divisor.get()).max(self.fee_reserve_min);
+        assert!(reserve >= self.fee_reserve_min);
+        if amount >= 1 {
+            assert!(reserve >= 1);
+        }
+        reserve
     }
 }
 
@@ -154,9 +176,15 @@ impl Default for MeltLimits {
 
 const _: () = assert!(AMOUNT_MIN >= 1);
 const _: () = assert!(AMOUNT_MIN <= AMOUNT_MAX);
+const _: () = assert!(AMOUNT_MAX <= AMOUNT_CAP);
+const _: () = assert!(AMOUNT_CAP.checked_mul(MILLISATOSHIS_PER_SATOSHI).is_some());
+const _: () = assert!(AMOUNT_CAP * MILLISATOSHIS_PER_SATOSHI <= i64::MAX.cast_unsigned());
 const _: () = assert!(AMOUNT_MILLI_SATOSHIS_MIN == 1_000);
 const _: () = assert!(AMOUNT_MILLI_SATOSHIS_MAX == 1_000_000_000);
 const _: () = assert!(AMOUNT_MILLI_SATOSHIS_MAX <= i64::MAX.cast_unsigned());
+const _: () = assert!(QUOTE_LIFE_MIN.as_secs() >= 1);
+const _: () = assert!(QUOTE_LIFE_MIN.as_secs() <= QUOTE_LIFE.as_secs());
+const _: () = assert!(QUOTE_LIFE.as_secs() <= QUOTE_LIFE_MAX.as_secs());
 const _: () = assert!(
     crate::keysets::ARRAY_LENGTH_MAX == 100
         && crate::keysets::ARRAY_LENGTH_MAX_USIZE == 100
@@ -180,7 +208,7 @@ type KeysetRowLookupBatch = database::queries::NonEmptyBatch<
 
 #[must_use]
 pub fn fee_reserve(amount: u64) -> u64 {
-    amount.div_ceil(FEE_RESERVE_PERCENT_DIVISOR).max(FEE_RESERVE_MIN)
+    MeltLimits::DEFAULT.fee_reserve(amount)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -543,7 +571,7 @@ pub async fn quote_with_limits(
     database
         .write(async move |connection| {
             let controls = database::queries::operational_controls::current(connection).await?;
-            if controls.melt_disabled {
+            if controls.state.melt_disabled {
                 return Ok(QuoteOutcome::MeltDisabled);
             }
             let now = connection.now().get();
@@ -877,7 +905,7 @@ async fn melt_preflight(
         QuoteCheck::Finished(outcome) => return Ok(PreflightOutcome::Finished(outcome)),
     };
     let controls = database::queries::operational_controls::current(connection).await?;
-    if controls.melt_disabled {
+    if controls.state.melt_disabled {
         return Ok(PreflightOutcome::Finished(MeltOutcome::MeltDisabled));
     }
     if let Some(active) = database::queries::melt_quotes::find_active_by_payment_hash(
@@ -1335,7 +1363,7 @@ async fn melt_commit(
         QuoteCheck::Finished(outcome) => return Ok(CommitOutcome::Outcome(outcome)),
     };
     let controls = database::queries::operational_controls::current(connection).await?;
-    if controls.melt_disabled {
+    if controls.state.melt_disabled {
         return Ok(CommitOutcome::Outcome(MeltOutcome::MeltDisabled));
     }
     assert_eq!(quote.unit(), commit.quote_unit);

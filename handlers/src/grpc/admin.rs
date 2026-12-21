@@ -2540,12 +2540,8 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
             .map_err(|error| crate::grpc::database_status(&error))?;
         let reported = match outcome {
             features::operational_controls::GetOutcome::Reported(reported) => reported,
-            features::operational_controls::GetOutcome::NoSession => return Err(no_session()),
-            features::operational_controls::GetOutcome::MustChangePassword => {
-                return Err(tonic::Status::permission_denied(MUST_CHANGE));
-            },
-            features::operational_controls::GetOutcome::Forbidden => {
-                return Err(tonic::Status::permission_denied(FORBIDDEN));
+            features::operational_controls::GetOutcome::Refused(refused) => {
+                return Err(permission_recheck_status(refused));
             },
         };
         let last_change =
@@ -2585,26 +2581,24 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
                 features::operational_controls::MotdUpdate::Set(parsed)
             },
         };
-        let update = features::operational_controls::Update { mint_disabled, melt_disabled, motd };
+        let update =
+            features::operational_controls::Update::new(mint_disabled, melt_disabled, motd)
+                .map_err(|error| tonic::Status::invalid_argument(error.to_string()))?;
         let AdminState { database, operational_controls, .. } = &admin.0;
         let outcome = features::operational_controls::set(database, &token, update)
             .await
             .map_err(|error| crate::grpc::database_status(&error))?;
-        let snapshot = match outcome {
-            features::operational_controls::SetOutcome::Updated(snapshot) => snapshot,
-            features::operational_controls::SetOutcome::NoSession => return Err(no_session()),
-            features::operational_controls::SetOutcome::MustChangePassword => {
-                return Err(tonic::Status::permission_denied(MUST_CHANGE));
-            },
-            features::operational_controls::SetOutcome::Forbidden => {
-                return Err(tonic::Status::permission_denied(FORBIDDEN));
+        let versioned = match outcome {
+            features::operational_controls::SetOutcome::Updated(versioned) => versioned,
+            features::operational_controls::SetOutcome::Refused(refused) => {
+                return Err(permission_recheck_status(refused));
             },
         };
-        operational_controls.update(snapshot.clone());
+        operational_controls.update(versioned.clone());
         Ok(tonic::Response::new(crate::proto::admin::SetControlsResponse {
-            mint_disabled: snapshot.mint_disabled,
-            melt_disabled: snapshot.melt_disabled,
-            motd: snapshot.motd.map(|motd| motd.as_str().to_owned()),
+            mint_disabled: versioned.snapshot.mint_disabled,
+            melt_disabled: versioned.snapshot.melt_disabled,
+            motd: versioned.snapshot.motd.map(|motd| motd.as_str().to_owned()),
         }))
     }
 }
