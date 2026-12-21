@@ -1197,52 +1197,31 @@ pub(crate) mod tests {
         let id = database::queries::outbox::MessageId::parse("1").unwrap();
         let addresses = [database::queries::outbox::Address::new("a-message")];
         let cases = [
-            (
-                &unknown,
-                crate::melt::ListPendingMeltsOutcome::Refused(
-                    crate::admin_permissions::PermissionRefused::NoSession,
-                ),
-                crate::admin_outbox::ListDeadMessagesOutcome::Refused(
-                    crate::admin_permissions::PermissionRefused::NoSession,
-                ),
-                crate::admin_outbox::ReviveMessageOutcome::Refused(
-                    crate::admin_permissions::PermissionRefused::NoSession,
-                ),
-            ),
+            (&unknown, crate::admin_permissions::PermissionRefused::NoSession),
             (
                 &issued.signed_in.token,
-                crate::melt::ListPendingMeltsOutcome::Refused(
-                    crate::admin_permissions::PermissionRefused::MustChangePassword,
-                ),
-                crate::admin_outbox::ListDeadMessagesOutcome::Refused(
-                    crate::admin_permissions::PermissionRefused::MustChangePassword,
-                ),
-                crate::admin_outbox::ReviveMessageOutcome::Refused(
-                    crate::admin_permissions::PermissionRefused::MustChangePassword,
-                ),
+                crate::admin_permissions::PermissionRefused::MustChangePassword,
             ),
-            (
-                &first.token,
-                crate::melt::ListPendingMeltsOutcome::Refused(
-                    crate::admin_permissions::PermissionRefused::Forbidden,
-                ),
-                crate::admin_outbox::ListDeadMessagesOutcome::Refused(
-                    crate::admin_permissions::PermissionRefused::Forbidden,
-                ),
-                crate::admin_outbox::ReviveMessageOutcome::Refused(
-                    crate::admin_permissions::PermissionRefused::Forbidden,
-                ),
-            ),
+            (&first.token, crate::admin_permissions::PermissionRefused::Forbidden),
         ];
-        for (token, pending, dead, revival) in cases {
+        for (token, refused) in cases {
             let melts = crate::melt::list_pending_melts(&setup.database, token, None);
-            assert_eq!(melts.await.unwrap(), pending);
+            assert_eq!(
+                melts.await.unwrap(),
+                crate::melt::ListPendingMeltsOutcome::Refused(refused)
+            );
             let messages =
                 crate::admin_outbox::list_dead_messages(&setup.database, token, None, None);
-            assert_eq!(messages.await.unwrap(), dead);
+            assert_eq!(
+                messages.await.unwrap(),
+                crate::admin_outbox::ListDeadMessagesOutcome::Refused(refused)
+            );
             let revive =
                 crate::admin_outbox::revive_message(&setup.database, token, id, &addresses);
-            assert_eq!(revive.await.unwrap(), revival);
+            assert_eq!(
+                revive.await.unwrap(),
+                crate::admin_outbox::ReviveMessageOutcome::Refused(refused)
+            );
         }
 
         let reader = other(&setup, READER).await;

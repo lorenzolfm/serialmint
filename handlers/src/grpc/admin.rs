@@ -356,7 +356,7 @@ fn permission_refused_status(refused: features::admin_permissions::Refused) -> t
     }
 }
 
-fn permitted_refused_status(
+fn permission_recheck_status(
     refused: features::admin_permissions::PermissionRefused,
 ) -> tonic::Status {
     match refused {
@@ -1455,7 +1455,7 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         let page = match listed {
             features::admin_permissions::ListOutcome::Listed(page) => page,
             features::admin_permissions::ListOutcome::Refused(refused) => {
-                return Err(permitted_refused_status(refused));
+                return Err(permission_recheck_status(refused));
             },
             features::admin_permissions::ListOutcome::NoAdmin => {
                 return Err(tonic::Status::not_found(NO_ADMIN));
@@ -1539,7 +1539,9 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
             features::crons::SetOutcome::Set => {
                 Ok(tonic::Response::new(crate::proto::admin::SetCronEnabledResponse {}))
             },
-            features::crons::SetOutcome::Refused(refused) => Err(permitted_refused_status(refused)),
+            features::crons::SetOutcome::Refused(refused) => {
+                Err(permission_recheck_status(refused))
+            },
         }
     }
 
@@ -1557,7 +1559,7 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         let listed = match listed {
             features::crons::ListOutcome::Listed(listed) => listed,
             features::crons::ListOutcome::Refused(refused) => {
-                return Err(permitted_refused_status(refused));
+                return Err(permission_recheck_status(refused));
             },
         };
         let crons = listed
@@ -1993,7 +1995,7 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         let page = match outcome {
             features::melt::ListPendingMeltsOutcome::Listed(page) => page,
             features::melt::ListPendingMeltsOutcome::Refused(refused) => {
-                return Err(permitted_refused_status(refused));
+                return Err(permission_recheck_status(refused));
             },
         };
         let melts = page
@@ -2095,7 +2097,7 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         let page = match outcome {
             features::admin_outbox::ListDeadMessagesOutcome::Listed(page) => page,
             features::admin_outbox::ListDeadMessagesOutcome::Refused(refused) => {
-                return Err(permitted_refused_status(refused));
+                return Err(permission_recheck_status(refused));
             },
         };
         let messages = page.messages.into_iter().map(|dead| {
@@ -2150,7 +2152,7 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
                 Err(tonic::Status::not_found(NO_DEAD_MESSAGE))
             },
             features::admin_outbox::ReviveMessageOutcome::Refused(refused) => {
-                Err(permitted_refused_status(refused))
+                Err(permission_recheck_status(refused))
             },
         }
     }
@@ -2169,7 +2171,7 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         let keysets = match outcome {
             features::keysets::AdminListOutcome::Listed(keysets) => keysets,
             features::keysets::AdminListOutcome::Refused(refused) => {
-                return Err(permitted_refused_status(refused));
+                return Err(permission_recheck_status(refused));
             },
         };
         let keysets = keysets
@@ -2312,7 +2314,7 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         let page = match outcome {
             features::admin_logs::ListOutcome::Listed(page) => page,
             features::admin_logs::ListOutcome::Refused(refused) => {
-                return Err(permitted_refused_status(refused));
+                return Err(permission_recheck_status(refused));
             },
         };
         let more = page.more_after().is_some();
@@ -2369,7 +2371,7 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         let page = match outcome {
             features::admins::ListOutcome::Listed(page) => page,
             features::admins::ListOutcome::Refused(refused) => {
-                return Err(permitted_refused_status(refused));
+                return Err(permission_recheck_status(refused));
             },
         };
         let admins = page
@@ -2415,7 +2417,7 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         let reported = match outcome {
             features::solvency::GetSolvencyOutcome::Reported(reported) => reported,
             features::solvency::GetSolvencyOutcome::Refused(refused) => {
-                return Err(permitted_refused_status(refused));
+                return Err(permission_recheck_status(refused));
             },
         };
         let report = reported.report;
@@ -2508,6 +2510,32 @@ pub fn routes<S: features::cron::Schedule + 'static>(state: AdminState<S>) -> Ad
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn permission_recheck_preserves_each_refusal_code_and_message() {
+        let cases = [
+            (
+                features::admin_permissions::PermissionRefused::NoSession,
+                tonic::Code::Unauthenticated,
+                crate::grpc::admin::NO_SESSION,
+            ),
+            (
+                features::admin_permissions::PermissionRefused::MustChangePassword,
+                tonic::Code::PermissionDenied,
+                crate::grpc::admin::MUST_CHANGE,
+            ),
+            (
+                features::admin_permissions::PermissionRefused::Forbidden,
+                tonic::Code::PermissionDenied,
+                crate::grpc::admin::FORBIDDEN,
+            ),
+        ];
+        for (refused, code, message) in cases {
+            let status = crate::grpc::admin::permission_recheck_status(refused);
+            assert_eq!(status.code(), code);
+            assert_eq!(status.message(), message);
+        }
+    }
+
     #[test]
     fn log_bounds_preserve_the_fraction_that_stored_timestamps_drop() {
         let timestamp = prost_types::Timestamp { seconds: 1, nanos: 123_456_789 };
