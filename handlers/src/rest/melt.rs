@@ -249,23 +249,17 @@ async fn post_melt(
             crate::rest::cashu::CashuProtocolError::UnknownQuote,
         ));
     };
-    let max_items = usize::try_from(features::keysets::ARRAY_LENGTH_MAX)
-        .unwrap_or_else(|_| unreachable!("ARRAY_LENGTH_MAX fits in usize"));
-    if inputs.len() > max_items {
-        return Err(crate::rest::cashu::CashuRefusal::protocol(
-            crate::rest::cashu::CashuProtocolError::MaxInputsExceeded,
-        ));
-    }
-    if outputs.len() > max_items {
-        return Err(crate::rest::cashu::CashuRefusal::protocol(
-            crate::rest::cashu::CashuProtocolError::MaxOutputsExceeded,
-        ));
-    }
+    let inputs = crate::rest::cashu::swap_batch(
+        inputs,
+        crate::rest::cashu::CashuProtocolError::MaxInputsExceeded,
+    )?;
+    let outputs = crate::rest::cashu::query_batch(
+        outputs,
+        crate::rest::cashu::CashuProtocolError::MaxOutputsExceeded,
+    )?;
     let (inputs, outputs) = crate::rest::cashu::off_the_workers(move || {
-        let inputs: Vec<features::swap::ProofInput> =
-            inputs.into_iter().map(crate::rest::cashu::parse_proof).collect::<Result<_, _>>()?;
-        let outputs: Vec<features::melt::BlankOutputInput> =
-            outputs.into_iter().map(parse_blank_output).collect::<Result<_, _>>()?;
+        let inputs = inputs.try_map_into(crate::rest::cashu::parse_proof)?.into_vec();
+        let outputs = outputs.try_map_into(parse_blank_output)?.into_vec();
         Ok::<_, crate::rest::cashu::CashuRefusal>((inputs, outputs))
     })
     .await??;
