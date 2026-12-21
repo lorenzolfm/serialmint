@@ -2445,7 +2445,7 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
             .collect();
         let (channel_balance, evaluation) = match reported.reserves {
             features::solvency::ReserveBalanceStatus::Available(evaluation) => {
-                let balances = evaluation.reserves;
+                let balances = evaluation.reserves();
                 let channel = crate::proto::admin::get_solvency_response::ChannelBalance::Satoshis(
                     balances.channel_local_satoshis,
                 );
@@ -2454,9 +2454,13 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
                     channel_unsettled_satoshis: balances.channel_unsettled_satoshis,
                     onchain_confirmed_satoshis: balances.onchain_confirmed_satoshis,
                     onchain_unconfirmed_satoshis: balances.onchain_unconfirmed_satoshis,
-                    total_reserves_satoshis: evaluation.total_reserves_satoshis,
-                    solvent: evaluation.solvent,
-                    deficit_satoshis: evaluation.deficit_satoshis,
+                    total_reserves_satoshis: evaluation.total_reserves_satoshis(),
+                    solvent: evaluation.is_solvent(),
+                    deficit_satoshis: evaluation.deficit_satoshis(),
+                    limbo: Some(crate::proto::admin::SolvencyLimboCoverage {
+                        channel_limbo_satoshis: balances.channel_limbo_satoshis,
+                        uncovered_deficit_satoshis: evaluation.uncovered_deficit_satoshis(),
+                    }),
                 };
                 (channel, Some(summary))
             },

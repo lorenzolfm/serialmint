@@ -1178,6 +1178,19 @@ impl LndClient {
         })
     }
 
+    async fn pending_channels_limbo_balance(&self) -> Result<u64, LightningError> {
+        let mut client = lnrpc::lightning_client::LightningClient::new(self.channel.clone());
+        let request = self.unary_request(lnrpc::PendingChannelsRequest {}, UNARY_RPC_TIMEOUT);
+        let pending =
+            balance_rpc("PendingChannels", "offchain:read", client.pending_channels(request))
+                .await?;
+        u64::try_from(pending.total_limbo_balance).map_err(|_| {
+            LightningError::InvalidResponse(
+                "pending channels total_limbo_balance is negative".to_owned(),
+            )
+        })
+    }
+
     async fn check_permissions(
         &self,
         client: &mut lnrpc::lightning_client::LightningClient<tonic::transport::Channel>,
@@ -1855,8 +1868,15 @@ impl Lightning for LndClient {
 impl features::solvency::ReserveBalance for LndClient {
     fn reserve_balances(&self) -> features::solvency::ReserveBalanceFuture<'_> {
         Box::pin(async move {
-            let (channel, wallet) = tokio::join!(self.channel_balances(), self.wallet_balances());
+            let (channel, wallet, limbo) = tokio::join!(
+                self.channel_balances(),
+                self.wallet_balances(),
+                self.pending_channels_limbo_balance(),
+            );
             let channel = channel.map_err(|error| {
+                features::solvency::ReserveBalanceError::Unavailable(error.to_string())
+            })?;
+            let limbo = limbo.map_err(|error| {
                 features::solvency::ReserveBalanceError::Unavailable(error.to_string())
             })?;
             let wallet = wallet.map_err(|error| {
@@ -1869,6 +1889,7 @@ impl features::solvency::ReserveBalance for LndClient {
                 channel_local_satoshis: channel.local,
                 channel_pending_open_satoshis: channel.pending_open,
                 channel_unsettled_satoshis: channel.unsettled,
+                channel_limbo_satoshis: limbo,
                 onchain_confirmed_satoshis: wallet.confirmed,
                 onchain_unconfirmed_satoshis: wallet.unconfirmed,
             })
@@ -2556,6 +2577,7 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
         channel_balance_satoshis: std::sync::Arc<std::sync::Mutex<Option<u64>>>,
         channel_pending_open_satoshis: std::sync::Arc<std::sync::Mutex<Option<u64>>>,
         channel_unsettled_satoshis: std::sync::Arc<std::sync::Mutex<Option<u64>>>,
+        pending_channels_limbo_balance: std::sync::Arc<std::sync::Mutex<i64>>,
         wallet_confirmed_balance: std::sync::Arc<std::sync::Mutex<i64>>,
         wallet_unconfirmed_balance: std::sync::Arc<std::sync::Mutex<i64>>,
         granted_permissions: Vec<(String, String)>,
@@ -2584,6 +2606,7 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
                 channel_balance_satoshis: std::sync::Arc::new(std::sync::Mutex::new(Some(123_456))),
                 channel_pending_open_satoshis: std::sync::Arc::new(std::sync::Mutex::new(Some(0))),
                 channel_unsettled_satoshis: std::sync::Arc::new(std::sync::Mutex::new(Some(0))),
+                pending_channels_limbo_balance: std::sync::Arc::new(std::sync::Mutex::new(0)),
                 wallet_confirmed_balance: std::sync::Arc::new(std::sync::Mutex::new(0)),
                 wallet_unconfirmed_balance: std::sync::Arc::new(std::sync::Mutex::new(0)),
                 granted_permissions,
@@ -2839,6 +2862,23 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
             Ok(tonic::Response::new(crate::lightning::lnrpc::WalletBalanceResponse {
                 confirmed_balance,
                 unconfirmed_balance,
+            }))
+        }
+
+        async fn pending_channels(
+            &self,
+            request: tonic::Request<super::lnrpc::PendingChannelsRequest>,
+        ) -> Result<tonic::Response<super::lnrpc::PendingChannelsResponse>, tonic::Status> {
+            self.check_macaroon(&request)?;
+            if !self.has_permission("offchain", "read") {
+                return Err(tonic::Status::permission_denied("missing offchain:read"));
+            }
+            let total_limbo_balance = *self
+                .pending_channels_limbo_balance
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Ok(tonic::Response::new(crate::lightning::lnrpc::PendingChannelsResponse {
+                total_limbo_balance,
             }))
         }
 
@@ -3203,11 +3243,13 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
         let local = std::sync::Arc::clone(&mock.channel_balance_satoshis);
         let pending_open = std::sync::Arc::clone(&mock.channel_pending_open_satoshis);
         let unsettled = std::sync::Arc::clone(&mock.channel_unsettled_satoshis);
+        let limbo = std::sync::Arc::clone(&mock.pending_channels_limbo_balance);
         let confirmed = std::sync::Arc::clone(&mock.wallet_confirmed_balance);
         let unconfirmed = std::sync::Arc::clone(&mock.wallet_unconfirmed_balance);
         *local.lock().unwrap() = Some(100_000);
         *pending_open.lock().unwrap() = Some(25_000);
         *unsettled.lock().unwrap() = Some(5_000);
+        *limbo.lock().unwrap() = 15_000;
         *confirmed.lock().unwrap() = 40_000;
         *unconfirmed.lock().unwrap() = 10_000;
 
@@ -3220,6 +3262,7 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
                 channel_local_satoshis: 100_000,
                 channel_pending_open_satoshis: Some(25_000),
                 channel_unsettled_satoshis: Some(5_000),
+                channel_limbo_satoshis: 15_000,
                 onchain_confirmed_satoshis: 40_000,
                 onchain_unconfirmed_satoshis: 10_000,
             }
@@ -3230,6 +3273,13 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
             features::solvency::ReserveBalance::reserve_balances(&client).await.unwrap();
         assert_eq!(optional_absent.channel_pending_open_satoshis, None);
         assert_eq!(optional_absent.channel_unsettled_satoshis, None);
+
+        *limbo.lock().unwrap() = -1;
+        assert!(matches!(
+            features::solvency::ReserveBalance::reserve_balances(&client).await,
+            Err(features::solvency::ReserveBalanceError::Unavailable(_))
+        ));
+        *limbo.lock().unwrap() = 0;
 
         *confirmed.lock().unwrap() = -1;
         assert!(matches!(
