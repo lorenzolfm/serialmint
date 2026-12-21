@@ -312,6 +312,18 @@ mod tests {
         };
         cache.update(manual_same_version.clone());
         assert_eq!(cache.snapshot(), manual_same_version.snapshot);
+
+        let v3_same_snapshot = super::VersionedSnapshot {
+            state_version: 3,
+            snapshot: manual_same_version.snapshot.clone(),
+        };
+        cache.update(v3_same_snapshot);
+        assert_eq!(cache.state_version(), 3);
+        assert_eq!(cache.snapshot(), manual_same_version.snapshot);
+
+        cache.update(v2);
+        assert_eq!(cache.state_version(), 3);
+        assert_eq!(cache.snapshot(), manual_same_version.snapshot);
     }
 
     #[test]
@@ -344,6 +356,8 @@ mod tests {
 
     #[test]
     fn mint_and_melt_limits_reject_invalid_bounds() {
+        const EXPECTED_AMOUNT_CAP: u64 = 214_748_364_800;
+
         assert_eq!(
             crate::mint::MintLimits::new(0, 100, std::time::Duration::from_secs(60)),
             Err(crate::mint::MintLimitsError::MinAmountZero),
@@ -355,7 +369,7 @@ mod tests {
         assert_eq!(
             crate::mint::MintLimits::new(
                 1,
-                crate::mint::AMOUNT_CAP + 1,
+                EXPECTED_AMOUNT_CAP + 1,
                 std::time::Duration::from_secs(60),
             ),
             Err(crate::mint::MintLimitsError::MaxAmountOverflow),
@@ -379,11 +393,11 @@ mod tests {
         assert_eq!(crate::mint::QUOTE_LIFE_MAX.as_secs(), 2_592_000);
         assert_eq!(crate::melt::QUOTE_LIFE_MAX.as_secs(), 2_592_000);
         assert!(
-            crate::mint::MintLimits::new(1, crate::mint::AMOUNT_CAP, crate::mint::QUOTE_LIFE_MIN)
+            crate::mint::MintLimits::new(1, EXPECTED_AMOUNT_CAP, crate::mint::QUOTE_LIFE_MIN)
                 .is_ok()
         );
         assert!(
-            crate::mint::MintLimits::new(1, crate::mint::AMOUNT_CAP, crate::mint::QUOTE_LIFE_MAX)
+            crate::mint::MintLimits::new(1, EXPECTED_AMOUNT_CAP, crate::mint::QUOTE_LIFE_MAX)
                 .is_ok()
         );
 
@@ -398,7 +412,7 @@ mod tests {
         assert_eq!(
             crate::melt::MeltLimits::new(
                 1,
-                crate::melt::AMOUNT_CAP + 1,
+                EXPECTED_AMOUNT_CAP + 1,
                 std::time::Duration::from_secs(60),
                 2,
                 100,
@@ -426,7 +440,7 @@ mod tests {
         assert_eq!(
             crate::melt::MeltLimits::new(
                 1,
-                crate::melt::AMOUNT_CAP,
+                EXPECTED_AMOUNT_CAP,
                 std::time::Duration::from_secs(60),
                 2,
                 100,
@@ -438,7 +452,7 @@ mod tests {
                 1,
                 100,
                 std::time::Duration::from_secs(60),
-                crate::melt::AMOUNT_CAP,
+                EXPECTED_AMOUNT_CAP,
                 100,
             ),
             Err(crate::melt::MeltLimitsError::FeeReserveOverflow),
@@ -448,7 +462,7 @@ mod tests {
                 1,
                 100,
                 crate::melt::QUOTE_LIFE_MIN,
-                crate::melt::AMOUNT_CAP - 100,
+                EXPECTED_AMOUNT_CAP - 100,
                 100,
             )
             .is_ok()
