@@ -1897,7 +1897,7 @@ impl Lightning for LndClient {
                 fee_limit_sat: 0,
                 amt_msat,
                 fee_limit_msat: fee_limit_milli_satoshis,
-                no_inflight_updates: true,
+                no_inflight_updates: false,
             });
             let deadline = tokio::time::Instant::now() + request.timeout;
             let opened =
@@ -1918,14 +1918,21 @@ impl Lightning for LndClient {
                         return Ok(PaymentOutcome::Failed);
                     },
                     Ok(Err(status)) => return Err(LightningError::Rpc(status.to_string())),
-                    Err(_) => return Ok(PaymentOutcome::InFlight),
+                    Err(_) => {
+                        return Err(LightningError::Rpc(
+                            "SendPaymentV2 timed out opening stream".to_owned(),
+                        ));
+                    },
                 };
             let mut stream = opened;
             let mut saw_payment = false;
             for _ in 0..STREAM_MESSAGES_MAX {
                 let now = tokio::time::Instant::now();
                 if now >= deadline {
-                    return Ok(PaymentOutcome::InFlight);
+                    return payment_stream_incomplete(
+                        saw_payment,
+                        "SendPaymentV2 timed out before confirming payment",
+                    );
                 }
                 let remaining = deadline.saturating_duration_since(now);
                 match tokio::time::timeout(remaining, stream.message()).await {
@@ -1942,7 +1949,18 @@ impl Lightning for LndClient {
                             PaymentState::InFlight | PaymentState::NotFound => {},
                         }
                     },
-                    Ok(Ok(None)) | Err(_) => return Ok(PaymentOutcome::InFlight),
+                    Ok(Ok(None)) => {
+                        return payment_stream_incomplete(
+                            saw_payment,
+                            "SendPaymentV2 stream ended before confirming payment",
+                        );
+                    },
+                    Err(_) => {
+                        return payment_stream_incomplete(
+                            saw_payment,
+                            "SendPaymentV2 timed out before confirming payment",
+                        );
+                    },
                     Ok(Err(status)) if status.code() == tonic::Code::AlreadyExists => {
                         return Ok(PaymentOutcome::InFlight);
                     },
@@ -2095,6 +2113,17 @@ fn parse_node_info(
         return Err(LightningError::Rpc("LND is not synced to chain".to_owned()));
     }
     Ok(features::melt::LightningNodeInfo { network, identity_pubkey })
+}
+
+fn payment_stream_incomplete(
+    saw_payment: bool,
+    unconfirmed_reason: &str,
+) -> Result<PaymentOutcome, LightningError> {
+    if saw_payment {
+        Ok(PaymentOutcome::InFlight)
+    } else {
+        Err(LightningError::Rpc(unconfirmed_reason.to_owned()))
+    }
 }
 
 fn parse_payment_state(payment: &lnrpc::Payment) -> Result<PaymentState, LightningError> {
@@ -3859,8 +3888,10 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
     #[derive(Clone)]
     enum MockPayOutcome {
         OpenErr(tonic::Status),
+        OpenStall,
         StreamItem(Result<crate::lightning::lnrpc::Payment, tonic::Status>),
         StreamItems(Vec<Result<crate::lightning::lnrpc::Payment, tonic::Status>>),
+        InFlightThenStall(crate::lightning::lnrpc::payment::PaymentStatus),
         Stall,
     }
 
@@ -3868,11 +3899,13 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
 
     type PayResponses = std::collections::HashMap<String, MockPayOutcome>;
 
+    type RecordedPayRequest = (String, i64, i64, bool);
+
     struct MockRouter {
         expected_macaroon: String,
         track_responses: std::sync::Arc<std::sync::Mutex<TrackResponses>>,
         pay_responses: std::sync::Arc<std::sync::Mutex<PayResponses>>,
-        pay_requests: std::sync::Arc<std::sync::Mutex<Vec<(String, i64, i64)>>>,
+        pay_requests: std::sync::Arc<std::sync::Mutex<Vec<RecordedPayRequest>>>,
     }
 
     #[tonic::async_trait]
@@ -3897,10 +3930,15 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
                 body.payment_request.clone(),
                 body.amt_msat,
                 body.fee_limit_msat,
+                body.no_inflight_updates,
             ));
             let outcome = self.pay_responses.lock().unwrap().get(&body.payment_request).cloned();
             let (sender, receiver) = tokio::sync::mpsc::channel(4);
             match outcome {
+                Some(MockPayOutcome::OpenStall) => {
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    return Err(tonic::Status::deadline_exceeded("open stalled"));
+                },
                 Some(MockPayOutcome::StreamItem(item)) => {
                     sender.send(item).await.unwrap();
                 },
@@ -3908,6 +3946,19 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
                     for item in items {
                         sender.send(item).await.unwrap();
                     }
+                },
+                Some(MockPayOutcome::InFlightThenStall(status)) => {
+                    sender
+                        .send(Ok(crate::lightning::lnrpc::Payment {
+                            status: status.into(),
+                            ..Default::default()
+                        }))
+                        .await
+                        .unwrap();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                        drop(sender);
+                    });
                 },
                 Some(MockPayOutcome::Stall) => {
                     tokio::spawn(async move {
@@ -4033,6 +4084,29 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
             })),
         ));
         drop(pay_map.insert("lnbc100n1p0stall".to_owned(), MockPayOutcome::Stall));
+        drop(pay_map.insert("lnbc100n1p0penstall".to_owned(), MockPayOutcome::OpenStall));
+        drop(
+            pay_map.insert("lnbc100n1p0empty".to_owned(), MockPayOutcome::StreamItems(Vec::new())),
+        );
+        drop(pay_map.insert(
+            "lnbc100n1p0ntstall".to_owned(),
+            MockPayOutcome::InFlightThenStall(
+                crate::lightning::lnrpc::payment::PaymentStatus::Initiated,
+            ),
+        ));
+        drop(pay_map.insert(
+            "lnbc100n1p0flghtstall".to_owned(),
+            MockPayOutcome::InFlightThenStall(
+                crate::lightning::lnrpc::payment::PaymentStatus::InFlight,
+            ),
+        ));
+        drop(pay_map.insert(
+            "lnbc100n1p0flghtef".to_owned(),
+            MockPayOutcome::StreamItems(vec![Ok(crate::lightning::lnrpc::Payment {
+                status: crate::lightning::lnrpc::payment::PaymentStatus::InFlight.into(),
+                ..Default::default()
+            })]),
+        ));
         drop(pay_map.insert(
             "lnbc100n1p0dup".to_owned(),
             MockPayOutcome::OpenErr(tonic::Status::already_exists("payment is in transition")),
@@ -4164,8 +4238,8 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
         assert_eq!(
             *pay_requests.lock().unwrap(),
             vec![
-                ("lnbc100n1p0succeed".to_owned(), 0, 2_000),
-                ("lnbc1p0amtless".to_owned(), 25_000, 2_000),
+                ("lnbc100n1p0succeed".to_owned(), 0, 2_000, false),
+                ("lnbc1p0amtless".to_owned(), 25_000, 2_000, false),
             ]
         );
         assert_eq!(
@@ -4180,18 +4254,37 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
                 .unwrap(),
             crate::lightning::PaymentOutcome::Failed
         );
-        assert_eq!(
-            client
-                .pay_invoice(crate::lightning::PayInvoiceRequest {
-                    request: fixed_request("lnbc100n1p0stall"),
-                    payment_hash: hash_flight,
-                    fee_limit_satoshis: 2,
-                    timeout: std::time::Duration::from_millis(200),
-                })
-                .await
-                .unwrap(),
-            crate::lightning::PaymentOutcome::InFlight
-        );
+        for unconfirmed in ["lnbc100n1p0stall", "lnbc100n1p0penstall", "lnbc100n1p0empty"] {
+            assert!(
+                matches!(
+                    client
+                        .pay_invoice(crate::lightning::PayInvoiceRequest {
+                            request: fixed_request(unconfirmed),
+                            payment_hash: hash_flight,
+                            fee_limit_satoshis: 2,
+                            timeout: std::time::Duration::from_millis(200),
+                        })
+                        .await,
+                    Err(crate::lightning::LightningError::Rpc(_))
+                ),
+                "expected Rpc error for {unconfirmed}"
+            );
+        }
+        for confirmed in ["lnbc100n1p0ntstall", "lnbc100n1p0flghtstall", "lnbc100n1p0flghtef"] {
+            assert_eq!(
+                client
+                    .pay_invoice(crate::lightning::PayInvoiceRequest {
+                        request: fixed_request(confirmed),
+                        payment_hash: hash_flight,
+                        fee_limit_satoshis: 2,
+                        timeout: std::time::Duration::from_millis(200),
+                    })
+                    .await
+                    .unwrap(),
+                crate::lightning::PaymentOutcome::InFlight,
+                "expected InFlight for {confirmed}"
+            );
+        }
         assert_eq!(
             client
                 .pay_invoice(crate::lightning::PayInvoiceRequest {
