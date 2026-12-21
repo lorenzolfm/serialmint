@@ -13,6 +13,7 @@
   const COPY_BUTTONS_MAX = 32;
   const TABLE_WRAPS_MAX = 16;
   const NAV_LINKS_MAX = 32;
+  const MOBILE_DRAWER_SCROLL_CLOSE_PX = 24;
   const NUT_ITEMS_MAX = 64;
   const CHAPTER_COUNT = 5;
   const VAULT_COUNT = 4;
@@ -467,18 +468,35 @@
   }
 
   function initMobileMenu() {
+    const header = document.getElementById("site-header");
     const toggle = document.getElementById("menu-toggle");
     const drawer = document.getElementById("mobile-drawer");
-    if (!(toggle instanceof HTMLButtonElement) || !(drawer instanceof HTMLElement)) {
+    if (
+      !(header instanceof HTMLElement) ||
+      !(toggle instanceof HTMLButtonElement) ||
+      !(drawer instanceof HTMLElement)
+    ) {
       return;
     }
 
+    let openScrollY = 0;
+
     function setOpen(open) {
       assert(typeof open === "boolean", "mobile drawer state must be boolean");
+      const restoreFocus =
+        !open &&
+        document.activeElement instanceof Node &&
+        drawer.contains(document.activeElement);
+      if (open) {
+        openScrollY = window.scrollY;
+      }
       drawer.hidden = !open;
       toggle.setAttribute("aria-expanded", open ? "true" : "false");
       toggle.setAttribute("aria-label", open ? "Close navigation menu" : "Open navigation menu");
       toggle.textContent = open ? "Close" : "Menu";
+      if (restoreFocus) {
+        toggle.focus({ preventScroll: true });
+      }
     }
 
     toggle.addEventListener("click", () => {
@@ -492,6 +510,29 @@
         setOpen(false);
       });
     }
+
+    document.addEventListener("pointerdown", (event) => {
+      if (drawer.hidden) {
+        return;
+      }
+      if (event.target instanceof Node && header.contains(event.target)) {
+        return;
+      }
+      setOpen(false);
+    });
+
+    window.addEventListener(
+      "scroll",
+      () => {
+        if (drawer.hidden) {
+          return;
+        }
+        if (Math.abs(window.scrollY - openScrollY) >= MOBILE_DRAWER_SCROLL_CLOSE_PX) {
+          setOpen(false);
+        }
+      },
+      { passive: true },
+    );
 
     document.addEventListener("keydown", (event) => {
       if (event.key === "Escape" && !drawer.hidden) {
