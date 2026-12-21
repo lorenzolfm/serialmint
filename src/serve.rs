@@ -94,10 +94,32 @@ impl GrpcLimits {
     );
 }
 
-fn methods(reflected: &[&'static [u8]]) -> Vec<String> {
+struct UnaryHealth {
+    inner: tonic_health::server::HealthService,
+}
+
+#[tonic::async_trait]
+impl tonic_health::pb::health_server::Health for UnaryHealth {
+    type WatchStream = tonic_health::server::WatchStream;
+
+    async fn check(
+        &self,
+        request: tonic::Request<tonic_health::pb::HealthCheckRequest>,
+    ) -> Result<tonic::Response<tonic_health::pb::HealthCheckResponse>, tonic::Status> {
+        self.inner.check(request).await
+    }
+
+    async fn watch(
+        &self,
+        _request: tonic::Request<tonic_health::pb::HealthCheckRequest>,
+    ) -> Result<tonic::Response<Self::WatchStream>, tonic::Status> {
+        Err(tonic::Status::unimplemented("health watch is disabled"))
+    }
+}
+
+fn methods(descriptors: &[&'static [u8]]) -> Vec<String> {
     let mut methods = Vec::new();
-    let all = reflected.iter().copied().chain([tonic_reflection::pb::v1::FILE_DESCRIPTOR_SET]);
-    for descriptors in all {
+    for descriptors in descriptors {
         for (service_name, service) in services(descriptors) {
             let named =
                 service.method.iter().map(|method| format!("{service_name}/{}", method.name()));
@@ -165,16 +187,16 @@ async fn serve_routes(
     draining: stop::Draining,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), stop::Error> {
-    let reflected = [descriptors, tonic_health::pb::FILE_DESCRIPTOR_SET];
+    let served = [descriptors, tonic_health::pb::FILE_DESCRIPTOR_SET];
     let service_names: Vec<_> = services(descriptors).into_iter().map(|(name, _)| name).collect();
     assert!(!service_names.is_empty(), "the protos define this project's services");
     let mut reporter = tonic_health::server::HealthReporter::new();
     for name in &service_names {
         reporter.set_service_status(name, tonic_health::ServingStatus::Serving).await;
     }
-    let health_service = tonic_health::pb::health_server::HealthServer::new(
-        tonic_health::server::HealthService::from_health_reporter(reporter.clone()),
-    )
+    let health_service = tonic_health::pb::health_server::HealthServer::new(UnaryHealth {
+        inner: tonic_health::server::HealthService::from_health_reporter(reporter.clone()),
+    })
     .max_decoding_message_size(handlers::grpc::MESSAGE_BYTES_MAX.get());
     let shutdown = async move {
         draining.begun().await;
@@ -187,13 +209,7 @@ async fn serve_routes(
         }
     };
 
-    let mut reflection = tonic_reflection::server::Builder::configure();
-    for descriptors in reflected {
-        reflection = reflection.register_encoded_file_descriptor_set(descriptors);
-    }
-    let reflection =
-        reflection.build_v1()?.max_decoding_message_size(handlers::grpc::MESSAGE_BYTES_MAX.get());
-    let routes = routes.add_service(health_service).add_service(reflection);
+    let routes = routes.add_service(health_service);
 
     assert!(!limits.http2_keepalive_interval.is_zero());
     assert!(!limits.http2_keepalive_timeout.is_zero());
@@ -204,7 +220,7 @@ async fn serve_routes(
         .http2_keepalive_timeout(Some(limits.http2_keepalive_timeout))
         .max_concurrent_streams(Some(limits.streams_per_connection_max.get()))
         .layer(crate::serve::grpc_limit::TrackInService)
-        .layer(telemetry::Requests::grpc(&telemetry::meter(), methods(&reflected)))
+        .layer(telemetry::Requests::grpc(&telemetry::meter(), methods(&served)))
         .layer(AttachPeerAddress)
         .add_routes(routes)
         .serve_with_incoming_shutdown(incoming, shutdown)

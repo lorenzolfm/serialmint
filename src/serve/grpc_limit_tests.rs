@@ -312,33 +312,111 @@ async fn single_client_cannot_exceed_max_concurrent_streams_and_peer_address_is_
     assert_eq!(state.peer_matched.load(std::sync::atomic::Ordering::SeqCst), 3);
 }
 
+type StreamItem = Result<u32, tonic::Status>;
+type StreamReceiver =
+    std::sync::Arc<std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<StreamItem>>>>;
+
+struct ChannelStream {
+    receiver: tokio::sync::mpsc::UnboundedReceiver<StreamItem>,
+}
+
+impl tokio_stream::Stream for ChannelStream {
+    type Item = StreamItem;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        self.receiver.poll_recv(context)
+    }
+}
+
+#[derive(Clone)]
+struct StreamService {
+    receiver: StreamReceiver,
+}
+
+impl StreamService {
+    fn new() -> (Self, tokio::sync::mpsc::UnboundedSender<StreamItem>) {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        (Self { receiver: std::sync::Arc::new(std::sync::Mutex::new(Some(receiver))) }, sender)
+    }
+}
+
+impl tonic::server::NamedService for StreamService {
+    const NAME: &'static str = "test.Stream";
+}
+
+struct WatchStream {
+    receiver: StreamReceiver,
+}
+
+impl tonic::server::ServerStreamingService<()> for WatchStream {
+    type Response = u32;
+    type ResponseStream = ChannelStream;
+    type Future = std::future::Ready<Result<tonic::Response<Self::ResponseStream>, tonic::Status>>;
+
+    fn call(&mut self, _request: tonic::Request<()>) -> Self::Future {
+        let receiver = self.receiver.lock().unwrap().take().unwrap();
+        std::future::ready(Ok(tonic::Response::new(ChannelStream { receiver })))
+    }
+}
+
+impl tower::Service<axum::http::Request<tonic::body::Body>> for StreamService {
+    type Response = axum::http::Response<tonic::body::Body>;
+    type Error = std::convert::Infallible;
+    type Future =
+        std::pin::Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(
+        &mut self,
+        _context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: axum::http::Request<tonic::body::Body>) -> Self::Future {
+        let receiver = std::sync::Arc::clone(&self.receiver);
+        Box::pin(async move {
+            let codec = tonic_prost::ProstCodec::<u32, ()>::default();
+            let mut grpc = tonic::server::Grpc::new(codec);
+            Ok(grpc.server_streaming(WatchStream { receiver }, request).await)
+        })
+    }
+}
+
+async fn open_test_stream(
+    address: std::net::SocketAddr,
+) -> (tonic::transport::Channel, tonic::Streaming<u32>) {
+    let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{address}")).unwrap();
+    let channel = endpoint.connect().await.unwrap();
+    let mut grpc = tonic::client::Grpc::new(channel.clone());
+    grpc.ready().await.unwrap();
+    let path = axum::http::uri::PathAndQuery::from_static("/test.Stream/Watch");
+    let codec = tonic_prost::ProstCodec::<(), u32>::default();
+    let stream = grpc.server_streaming(tonic::Request::new(()), path, codec).await.unwrap();
+    (channel, stream.into_inner())
+}
+
 #[tokio::test]
 async fn active_streaming_rpc_stays_open_past_handshake_and_keepalive_waits() {
+    let (service, sender) = StreamService::new();
+    let routes = tonic::service::Routes::new(service);
     let limits = test_limits(4, HANDSHAKE_WAIT, 8);
-    let (address, drain, _tasks) = start_server(tonic::service::Routes::default(), limits).await;
+    let (address, _drain, _tasks) = start_server(routes, limits).await;
 
-    let mut client = health_client(address).await;
-    let mut stream = client
-        .watch(tonic_health::pb::HealthCheckRequest { service: String::new() })
-        .await
-        .unwrap()
-        .into_inner();
+    sender.send(Ok(1)).unwrap();
+    let (_channel, mut stream) = open_test_stream(address).await;
 
     let first = tokio::time::timeout(WAIT_MAX, stream.next()).await.unwrap().unwrap().unwrap();
-    assert_eq!(
-        first.status,
-        i32::from(tonic_health::pb::health_check_response::ServingStatus::Serving)
-    );
+    assert_eq!(first, 1);
 
     tokio::time::sleep(HANDSHAKE_WAIT * 3).await;
 
-    drop(drain);
+    sender.send(Ok(2)).unwrap();
 
     let next = tokio::time::timeout(WAIT_MAX, stream.next()).await.unwrap().unwrap().unwrap();
-    assert_eq!(
-        next.status,
-        i32::from(tonic_health::pb::health_check_response::ServingStatus::NotServing)
-    );
+    assert_eq!(next, 2);
 }
 
 const MESSAGE_BYTES_MAX: usize = 64 * 1024;
@@ -490,27 +568,23 @@ async fn per_ip_cap_rejects_excess_connections_without_blocking_a_second_ip() {
 #[tokio::test]
 async fn active_streaming_rpc_stays_open_past_idle_timeout_then_closes_after_stream_ends() {
     let idle_timeout = std::time::Duration::from_millis(400);
+    let (service, sender) = StreamService::new();
+    let routes = tonic::service::Routes::new(service);
     let limits = test_limits_with(1, 1, HANDSHAKE_WAIT, idle_timeout, 8);
-    let (address, drain, tasks) = start_server(tonic::service::Routes::default(), limits).await;
+    let (address, drain, tasks) = start_server(routes, limits).await;
 
-    let mut client = health_client(address).await;
-    let mut stream = client
-        .watch(tonic_health::pb::HealthCheckRequest { service: String::new() })
-        .await
-        .unwrap()
-        .into_inner();
+    sender.send(Ok(1)).unwrap();
+    let (_channel, mut stream) = open_test_stream(address).await;
 
     let first = tokio::time::timeout(WAIT_MAX, stream.next()).await.unwrap().unwrap().unwrap();
-    assert_eq!(
-        first.status,
-        i32::from(tonic_health::pb::health_check_response::ServingStatus::Serving)
-    );
+    assert_eq!(first, 1);
 
     tokio::time::sleep(idle_timeout * 3).await;
     assert!(tokio::time::timeout(WAIT_BLOCKED, stream.next()).await.is_err());
 
     let ended = tokio::time::Instant::now();
     drop(stream);
+    drop(sender);
 
     let mut next_client = tokio::time::timeout(WAIT_MAX, async {
         let mut next = health_client(address).await;
@@ -525,7 +599,110 @@ async fn active_streaming_rpc_stays_open_past_idle_timeout_then_closes_after_str
         .await
         .unwrap();
 
-    drop(client);
+    drop(drain);
+    drop(tasks);
+}
+
+#[tokio::test]
+async fn unary_health_check_transitions_to_not_serving_on_drain() {
+    let limits = test_limits(4, std::time::Duration::from_secs(5), 8);
+    let (address, drain, tasks) = start_server(tonic::service::Routes::default(), limits).await;
+    let mut client = health_client(address).await;
+
+    for service in ["", "serialmint.v1.SerialmintService"] {
+        let response = client
+            .check(tonic_health::pb::HealthCheckRequest { service: service.to_owned() })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            response.status(),
+            tonic_health::pb::health_check_response::ServingStatus::Serving
+        );
+    }
+
+    drop(drain);
+
+    tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let response = client
+                .check(tonic_health::pb::HealthCheckRequest { service: String::new() })
+                .await
+                .unwrap()
+                .into_inner();
+            if response.status()
+                == tonic_health::pb::health_check_response::ServingStatus::NotServing
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    for service in ["", "serialmint.v1.SerialmintService"] {
+        let response = client
+            .check(tonic_health::pb::HealthCheckRequest { service: service.to_owned() })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            response.status(),
+            tonic_health::pb::health_check_response::ServingStatus::NotServing
+        );
+    }
+
+    drop(tasks);
+}
+
+#[tokio::test]
+async fn health_watch_and_reflection_cannot_pin_permits_past_idle_timeout() {
+    let idle_timeout = std::time::Duration::from_millis(400);
+    let limits = test_limits_with(1, 1, HANDSHAKE_WAIT, idle_timeout, 8);
+    let (address, drain, tasks) = start_server(tonic::service::Routes::default(), limits).await;
+
+    let mut watch_client = health_client(address).await;
+    let watch_status = watch_client
+        .watch(tonic_health::pb::HealthCheckRequest { service: String::new() })
+        .await
+        .unwrap_err();
+    assert_eq!(watch_status.code(), tonic::Code::Unimplemented, "{watch_status:?}");
+
+    let next_after_watch = tokio::time::timeout(WAIT_MAX, async {
+        let mut next = health_client(address).await;
+        next.check(tonic_health::pb::HealthCheckRequest { service: String::new() }).await.unwrap();
+        next
+    })
+    .await
+    .unwrap();
+    drop(watch_client);
+    drop(next_after_watch);
+
+    let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{address}")).unwrap();
+    let reflection_channel = endpoint.connect().await.unwrap();
+    let mut reflection_client =
+        tonic_reflection::pb::v1::server_reflection_client::ServerReflectionClient::new(
+            reflection_channel,
+        );
+    let reflection_status =
+        reflection_client.server_reflection_info(tokio_stream::pending()).await.unwrap_err();
+    assert_eq!(reflection_status.code(), tonic::Code::Unimplemented, "{reflection_status:?}");
+
+    let mut next_after_reflection = tokio::time::timeout(WAIT_MAX, async {
+        let mut next = health_client(address).await;
+        next.check(tonic_health::pb::HealthCheckRequest { service: String::new() }).await.unwrap();
+        next
+    })
+    .await
+    .unwrap();
+    next_after_reflection
+        .check(tonic_health::pb::HealthCheckRequest { service: String::new() })
+        .await
+        .unwrap();
+
+    drop(reflection_client);
+    drop(next_after_reflection);
     drop(drain);
     drop(tasks);
 }

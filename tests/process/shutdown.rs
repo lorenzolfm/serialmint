@@ -2,7 +2,7 @@ const DRAIN: std::time::Duration = std::time::Duration::from_secs(3);
 
 const MARGIN: std::time::Duration = std::time::Duration::from_secs(2);
 
-const UNREPORTED: [&str; 2] = ["grpc.health.v1.Health", "grpc.reflection.v1.ServerReflection"];
+const PUBLIC_SERVICES: [&str; 2] = ["", "serialmint.v1.SerialmintService"];
 
 async fn until(what: &str, mut condition: impl AsyncFnMut() -> bool) {
     let held = tokio::time::timeout(crate::WAIT_MAX, async {
@@ -21,11 +21,9 @@ async fn readyz(rest_address: std::net::SocketAddr) -> String {
 async fn health(
     channel: tonic::transport::Channel,
 ) -> Vec<tonic_health::pb::health_check_response::ServingStatus> {
-    let mut services = crate::list_services(channel.clone()).await;
-    services.retain(|service| !UNREPORTED.contains(&service.as_str()));
     let mut statuses = Vec::new();
-    for service in [String::new()].into_iter().chain(services) {
-        let request = tonic_health::pb::HealthCheckRequest { service };
+    for service in PUBLIC_SERVICES {
+        let request = tonic_health::pb::HealthCheckRequest { service: service.to_owned() };
         let response = tonic_health::pb::health_client::HealthClient::new(channel.clone())
             .check(request)
             .await
@@ -55,14 +53,22 @@ async fn refuses(address: std::net::SocketAddr) -> bool {
     tokio::net::TcpStream::connect(address).await.is_err()
 }
 
-async fn open_reflection(
-    channel: tonic::transport::Channel,
-) -> tonic::Streaming<tonic_reflection::pb::v1::ServerReflectionResponse> {
-    tonic_reflection::pb::v1::server_reflection_client::ServerReflectionClient::new(channel)
-        .server_reflection_info(tokio_stream::pending())
-        .await
-        .unwrap()
-        .into_inner()
+async fn hold_grpc_request(channel: tonic::transport::Channel) -> tokio::task::JoinHandle<()> {
+    let mut client = tonic::client::Grpc::new(channel);
+    client.ready().await.unwrap();
+    let handle = tokio::spawn(async move {
+        let path = tonic::codegen::http::uri::PathAndQuery::from_static(
+            "/serialmint.v1.SerialmintService/Ping",
+        );
+        let codec = tonic_prost::ProstCodec::<(), ()>::default();
+        drop(
+            client
+                .client_streaming(tonic::Request::new(tokio_stream::pending()), path, codec)
+                .await,
+        );
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    handle
 }
 
 #[tokio::test]
@@ -112,49 +118,26 @@ async fn after_the_signal_health_and_readyz_say_not_ready_before_the_listeners_c
 }
 
 #[tokio::test]
-async fn each_watch_of_the_health_ends_at_the_stop_and_the_exit_is_0() {
+async fn health_watch_is_unimplemented_and_sigterm_exits_0() {
     let window = std::time::Duration::from_secs(1);
     let environment = [("DRAIN_SECONDS", "1")];
     let mut booted =
-        crate::booted::Booted::start_on_its_own("each_watch_of_the_health", &environment).await;
+        crate::booted::Booted::start_on_its_own("health_watch_is_unimplemented", &environment)
+            .await;
     let channel = booted.channel().await;
-    let mut services = crate::list_services(channel.clone()).await;
-    services.retain(|service| !UNREPORTED.contains(&service.as_str()));
-    let mut watches = Vec::new();
-    for service in [String::new()].into_iter().chain(services) {
-        let request = tonic_health::pb::HealthCheckRequest { service: service.clone() };
-        let watch = tonic_health::pb::health_client::HealthClient::new(channel.clone())
+    for service in PUBLIC_SERVICES {
+        let request = tonic_health::pb::HealthCheckRequest { service: service.to_owned() };
+        let status = tonic_health::pb::health_client::HealthClient::new(channel.clone())
             .watch(request)
             .await
-            .unwrap();
-        let mut watch = watch.into_inner();
-        let first = watch.message().await.unwrap().unwrap();
-        assert_eq!(
-            first.status(),
-            tonic_health::pb::health_check_response::ServingStatus::Serving,
-            "{service:?}"
-        );
-        watches.push((service, watch));
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::Unimplemented, "{service:?}: {status:?}");
     }
-    assert_eq!(watches.len(), 2);
 
     let signalled = booted.signal("TERM").await;
-    for (service, watch) in &mut watches {
-        let next = tokio::time::timeout(crate::WAIT_MAX, watch.message()).await.unwrap().unwrap();
-        assert_eq!(
-            next.unwrap().status(),
-            tonic_health::pb::health_check_response::ServingStatus::NotServing,
-            "{service:?}"
-        );
-    }
-    for (service, watch) in &mut watches {
-        let last = tokio::time::timeout(crate::WAIT_MAX, watch.message()).await.unwrap();
-        assert!(matches!(last, Ok(None)), "{service:?}: {last:?}");
-    }
-    assert!(signalled.elapsed() >= window, "{:?}", signalled.elapsed());
-
     let ended = booted.ended(signalled).await;
     ended.well();
+    assert!(ended.took >= window, "{:?}", ended.took);
     assert!(ended.took < window + MARGIN, "{:?}", ended.took);
 }
 
@@ -188,7 +171,7 @@ async fn a_second_signal_during_the_wait_exits_non_zero_at_once() {
     let mut booted =
         crate::booted::Booted::start_on_its_own("a_second_signal_during_the_wait", &[]).await;
     let (grpc_address, rest_address) = (booted.grpc_address, booted.rest_address);
-    let _stream = open_reflection(booted.channel().await).await;
+    let _held = hold_grpc_request(booted.channel().await).await;
 
     let signalled = booted.signal("TERM").await;
     until("gRPC's listener closed", async || refuses(grpc_address).await).await;
@@ -277,7 +260,7 @@ async fn a_task_stuck_past_the_deadline_is_named_and_the_exit_is_non_zero() {
     let mut booted =
         crate::booted::Booted::start_on_its_own("a_task_stuck_past_the_deadline", &environment)
             .await;
-    let _stream = open_reflection(booted.channel().await).await;
+    let _held = hold_grpc_request(booted.channel().await).await;
     let statuses = health(booted.channel().await).await;
     assert!(
         statuses.iter().all(
