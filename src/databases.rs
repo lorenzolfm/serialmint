@@ -392,7 +392,7 @@ mod tests {
                 std::num::NonZeroU16::new(crate::databases::CRONS_MIN).unwrap(),
             ),
         };
-        assert_eq!(minimal.connections_required(), 39);
+        assert_eq!(minimal.connections_required(), 40);
         assert_eq!(
             crate::databases::PoolSize::<{ crate::databases::OUTBOX_MIN }>::try_new(
                 std::num::NonZeroU16::new(crate::databases::OUTBOX_MIN - 1).unwrap(),

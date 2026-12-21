@@ -432,7 +432,7 @@ mod tests {
 
         let schedule = serialmint::cron::Schedule::new(serialmint::crons::CRONS).unwrap();
         let count = schedule.crons().len();
-        assert_eq!(count, 7);
+        assert_eq!(count, 8);
 
         let all_default = vec![database::queries::crons::Switch::NeverChanged; count];
         assert_eq!(

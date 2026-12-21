@@ -854,7 +854,7 @@ async fn each_method_of_the_service_writes_one_log_answered_with_its_code() {
         answered.push((None, format!("/{method}"), Some(code_of(&result))));
     }
 
-    assert_eq!(methods.len(), 29, "{methods:?}");
+    assert_eq!(methods.len(), 30, "{methods:?}");
     assert_eq!(logs(&served).await, answered);
     assert!(answered.iter().any(|(_, _, code)| *code != Some(0)), "{answered:?}");
 }
@@ -890,7 +890,7 @@ async fn each_method_that_takes_a_session_logs_the_session_of_its_token() {
         logged.push((named, path, Some(code_of(&result))));
     }
 
-    assert_eq!(methods.len(), 29, "{methods:?}");
+    assert_eq!(methods.len(), 30, "{methods:?}");
     assert_eq!(logs(&served).await, logged);
 }
 

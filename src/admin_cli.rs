@@ -4704,6 +4704,11 @@ mod tests {
             parse_request(&["messages", "dismiss", "9", "--reason", "OPS-9"]).action,
             crate::admin_cli::Action::MessagesDismiss { id: 9, reason: "OPS-9".to_owned() }
         );
+        let max_reason = "x".repeat(handlers::grpc::admin::RECONCILE_REASON_BYTES_MAX);
+        assert_eq!(
+            parse_request(&["messages", "dismiss", "9", "--reason", &max_reason]).action,
+            crate::admin_cli::Action::MessagesDismiss { id: 9, reason: max_reason }
+        );
         assert_eq!(
             crate::admin_cli::parse(&words(&["messages", "dismiss", "--help"])),
             Ok(crate::admin_cli::Parsed::Help(crate::commands::HelpTopic::AdminMessagesDismiss))
@@ -7385,7 +7390,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                 "/serialmint.admin.v1.AdminService/DismissMessage",
                 &dismiss_bytes,
             ),
-            "message_id=88 reason=\"OPS-88 orphaned dead row\"",
+            "message_id=88 reason=OPS-88\\u{20}orphaned\\u{20}dead\\u{20}row",
         );
 
         let sign_in_bytes = crate::proto::admin::SignInRequest {
