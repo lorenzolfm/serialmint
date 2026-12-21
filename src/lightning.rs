@@ -4935,29 +4935,43 @@ AwEHoUQDQgAEdoiNJIOwyB1JK2w/hc4W75Pv9Vf5YWEmJM2jeOw4q1LwP8ifCQNa
         server.abort();
     }
 
-    fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
-        let mut out = vec![tag, u8::try_from(content.len()).unwrap()];
-        out.extend_from_slice(content);
-        out
-    }
-
     #[test]
-    fn macaroon_bytes_and_incomplete_der_validity_are_checked() {
+    fn macaroon_decodes_mixed_case_hex() {
         let mac: crate::lightning::LndMacaroon = "0123456789abcdefABCDEF".parse().unwrap();
         assert_eq!(
             mac.to_bytes().as_slice(),
             &[0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xab, 0xcd, 0xef]
         );
+    }
 
-        let validity = der_tlv(
+    #[test]
+    fn lnd_rejects_incomplete_certificate_even_with_parseable_validity() {
+        fn short_der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+            assert!(content.len() < 0x80);
+            let mut out = vec![tag, u8::try_from(content.len()).unwrap()];
+            out.extend_from_slice(content);
+            out
+        }
+
+        let validity = short_der_tlv(
             0x30,
-            &[der_tlv(0x17, b"250101000000Z"), der_tlv(0x18, b"20250101000000Z")].concat(),
+            &[short_der_tlv(0x17, b"250101000000Z"), short_der_tlv(0x18, b"20250101000000Z")]
+                .concat(),
         );
-        let tbs = der_tlv(
+        let tbs = short_der_tlv(
             0x30,
-            &[der_tlv(0x02, &[0x01]), der_tlv(0x30, &[]), der_tlv(0x30, &[]), validity].concat(),
+            &[
+                short_der_tlv(0x02, &[0x01]),
+                short_der_tlv(0x30, &[]),
+                short_der_tlv(0x30, &[]),
+                validity,
+            ]
+            .concat(),
         );
-        let v1_equal = der_tlv(0x30, &tbs);
+        let v1_equal = short_der_tlv(0x30, &tbs);
+        let parsed = database_runtime::parse_certificate_validity(&v1_equal).unwrap();
+        assert_eq!(parsed.not_before, parsed.not_after);
+
         let incomplete = crate::lightning::LndTlsCertificate { der: v1_equal.into() };
         assert_eq!(
             incomplete.validity(),

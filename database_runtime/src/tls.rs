@@ -1087,14 +1087,17 @@ mx1J1A==
     }
 
     #[test]
-    fn der_and_x509_time_and_tls_helpers_enforce_boundaries() {
+    fn tcp_target_accounts_for_configured_host_address() {
         let unix_cfg = crate::Url::parse("postgres://u@%2Ftmp/db").unwrap().config();
         assert!(!crate::tls::is_tcp_target("", &unix_cfg));
         assert!(crate::tls::is_tcp_target("localhost", &unix_cfg));
         let hostaddr_cfg =
             crate::Url::parse("postgres://u@%2Ftmp/db?hostaddr=127.0.0.1").unwrap().config();
         assert!(crate::tls::is_tcp_target("", &hostaddr_cfg));
+    }
 
+    #[test]
+    fn der_lengths_must_be_canonical_and_fit_in_memory() {
         let exact_128 = der_tlv(0x04, &[0xaa; 128]);
         assert_eq!(
             crate::tls::read_der_tlv(&exact_128),
@@ -1124,7 +1127,10 @@ mx1J1A==
             crate::tls::read_der_tlv(&overflow),
             Err(crate::tls::CertificateValidityError::InvalidDer),
         );
+    }
 
+    #[test]
+    fn x509_time_checks_digits_year_cutoff_and_encoding() {
         assert_eq!(
             crate::tls::parse_two_digits(b'1', b'a'),
             Err(crate::tls::CertificateValidityError::InvalidTime),
@@ -1142,6 +1148,10 @@ mx1J1A==
         let utc_2049 = crate::tls::parse_x509_time(0x17, b"491231235959Z").unwrap();
         assert_eq!(utc_2049.year(), 2049);
         assert_eq!(
+            crate::tls::parse_x509_time(0x17, b"20010100000Z"),
+            Err(crate::tls::CertificateValidityError::InvalidTime),
+        );
+        assert_eq!(
             crate::tls::parse_x509_time(0x17, b"2001010000000Z"),
             Err(crate::tls::CertificateValidityError::InvalidTime),
         );
@@ -1158,6 +1168,10 @@ mx1J1A==
         assert_eq!(gen_2050.minute(), 4);
         assert_eq!(gen_2050.second(), 5);
         assert_eq!(
+            crate::tls::parse_x509_time(0x18, b"2050061512345Z"),
+            Err(crate::tls::CertificateValidityError::InvalidTime),
+        );
+        assert_eq!(
             crate::tls::parse_x509_time(0x18, b"205006151234560Z"),
             Err(crate::tls::CertificateValidityError::InvalidTime),
         );
@@ -1169,7 +1183,10 @@ mx1J1A==
             crate::tls::parse_x509_time(0x19, b"20500615123456Z"),
             Err(crate::tls::CertificateValidityError::InvalidDer),
         );
+    }
 
+    #[test]
+    fn certificate_validity_distinguishes_invalid_der_from_inverted_dates() {
         let build_validity_cert = |include_version: bool, start: (u8, &[u8]), end: (u8, &[u8])| {
             let mut tbs = Vec::new();
             if include_version {
