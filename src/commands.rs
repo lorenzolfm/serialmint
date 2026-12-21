@@ -2,13 +2,6 @@ use std::io::BufRead as _;
 use std::io::IsTerminal as _;
 use std::io::Write as _;
 
-const USAGE: &str = "usage: serialmint, to serve, serialmint doctor [--json], \
-                     serialmint admin create [--solo], serialmint admin deactivate [--yes], \
-                     serialmint admin remove-passkeys [--yes], \
-                     serialmint admin sync-permissions [--yes], or \
-                     serialmint admin <sign-in|sign-out|change-password|whoami|list|totp|\
-                     permissions|crons|keysets|logs|melts|messages|solvency>";
-
 const ROOT_HELP: &str = "\
 serialmint - Bolt11 Cashu mint
 
@@ -638,22 +631,87 @@ fn is_version(flag: &str) -> bool {
     matches!(flag, "-V" | "--version")
 }
 
-fn parse_local_admin_with_yes(
+pub(crate) fn parse_error(message: impl std::fmt::Display, help_command: &str) -> String {
+    format!("{message}\nrun '{help_command}' for usage")
+}
+
+fn parse_doctor(rest: &[String]) -> Result<Command, String> {
+    if rest.iter().any(|arg| is_help(arg)) {
+        return Ok(Command::Help(HelpTopic::Doctor));
+    }
+    let mut json = false;
+    for arg in rest {
+        match arg.as_str() {
+            "--json" => {
+                if json {
+                    return Err(parse_error(
+                        "doctor: --json specified more than once",
+                        "serialmint doctor --help",
+                    ));
+                }
+                json = true;
+            },
+            other if other.starts_with('-') => {
+                return Err(parse_error(
+                    format!("doctor: unrecognized option '{other}'"),
+                    "serialmint doctor --help",
+                ));
+            },
+            other => {
+                return Err(parse_error(
+                    format!("doctor: unexpected argument '{other}'"),
+                    "serialmint doctor --help",
+                ));
+            },
+        }
+    }
+    Ok(Command::Doctor { json })
+}
+
+fn parse_local_admin(
+    subcommand: &str,
+    allowed_flag: &str,
     rest: &[String],
     help: HelpTopic,
     build: fn(bool) -> Command,
 ) -> Result<Command, String> {
-    match rest {
-        [] => Ok(build(false)),
-        [flag] if flag == "--yes" => Ok(build(true)),
-        [flag] if is_help(flag) => Ok(Command::Help(help)),
-        [first, second]
-            if (first == "--yes" && is_help(second)) || (is_help(first) && second == "--yes") =>
-        {
-            Ok(Command::Help(help))
-        },
-        _ => Err(USAGE.to_owned()),
+    if rest.iter().any(|arg| is_help(arg)) {
+        return Ok(Command::Help(help));
     }
+    let help_command = format!("serialmint admin {subcommand} --help");
+    let mut flag_set = false;
+    for arg in rest {
+        if arg == allowed_flag {
+            if flag_set {
+                return Err(parse_error(
+                    format!("admin {subcommand}: {allowed_flag} specified more than once"),
+                    &help_command,
+                ));
+            }
+            flag_set = true;
+        } else if matches!(arg.as_str(), "--endpoint" | "--session-file" | "--ca-cert") {
+            return Err(parse_error(
+                format!(
+                    "admin {subcommand}: direct-database commands do not accept remote gRPC flags"
+                ),
+                &help_command,
+            ));
+        } else if arg.starts_with('-') {
+            return Err(parse_error(
+                format!("admin {subcommand}: unrecognized option '{arg}'"),
+                &help_command,
+            ));
+        } else {
+            return Err(parse_error(
+                format!(
+                    "admin {subcommand}: unexpected positional argument \
+                     (reads admin email from stdin)"
+                ),
+                &help_command,
+            ));
+        }
+    }
+    Ok(build(flag_set))
 }
 
 impl Command {
@@ -663,62 +721,57 @@ impl Command {
         let arguments: Vec<std::ffi::OsString> = arguments.into_iter().collect();
         let mut words = Vec::with_capacity(arguments.len());
         for argument in arguments {
-            let word = argument.into_string().map_err(|_| format!("not UTF-8: {USAGE}"))?;
+            let word = argument
+                .into_string()
+                .map_err(|_| parse_error("argument is not valid UTF-8", "serialmint --help"))?;
             words.push(word);
         }
         match words.as_slice() {
             [] => Ok(Self::Serve),
             [flag] if is_help(flag) => Ok(Self::Help(HelpTopic::Root)),
             [flag] if is_version(flag) => Ok(Self::Version),
-            [doctor] if doctor == "doctor" => Ok(Self::Doctor { json: false }),
-            [doctor, flag] if doctor == "doctor" && flag == "--json" => {
-                Ok(Self::Doctor { json: true })
-            },
-            [doctor, flag] if doctor == "doctor" && is_help(flag) => {
-                Ok(Self::Help(HelpTopic::Doctor))
-            },
-            [admin, flag] if admin == "admin" && is_help(flag) => Ok(Self::Help(HelpTopic::Admin)),
-            [admin, create] if admin == "admin" && create == "create" => {
-                Ok(Self::AdminCreate { solo: false })
-            },
-            [admin, create, solo] if admin == "admin" && create == "create" && solo == "--solo" => {
-                Ok(Self::AdminCreate { solo: true })
-            },
-            [admin, create, flag] if admin == "admin" && create == "create" && is_help(flag) => {
-                Ok(Self::Help(HelpTopic::AdminCreate))
-            },
-            [admin, create, first, second]
-                if admin == "admin"
-                    && create == "create"
-                    && ((first == "--solo" && is_help(second))
-                        || (is_help(first) && second == "--solo")) =>
-            {
-                Ok(Self::Help(HelpTopic::AdminCreate))
+            [doctor, rest @ ..] if doctor == "doctor" => parse_doctor(rest),
+            [admin, sub, rest @ ..] if admin == "admin" && sub == "create" => {
+                parse_local_admin("create", "--solo", rest, HelpTopic::AdminCreate, |solo| {
+                    Self::AdminCreate { solo }
+                })
             },
             [admin, sub, rest @ ..] if admin == "admin" && sub == "deactivate" => {
-                parse_local_admin_with_yes(rest, HelpTopic::AdminDeactivate, |yes| {
+                parse_local_admin("deactivate", "--yes", rest, HelpTopic::AdminDeactivate, |yes| {
                     Self::AdminDeactivate { yes }
                 })
             },
             [admin, sub, rest @ ..] if admin == "admin" && sub == "remove-passkeys" => {
-                parse_local_admin_with_yes(rest, HelpTopic::AdminRemovePasskeys, |yes| {
-                    Self::AdminRemovePasskeys { yes }
-                })
+                parse_local_admin(
+                    "remove-passkeys",
+                    "--yes",
+                    rest,
+                    HelpTopic::AdminRemovePasskeys,
+                    |yes| Self::AdminRemovePasskeys { yes },
+                )
             },
             [admin, sub, rest @ ..] if admin == "admin" && sub == "sync-permissions" => {
-                parse_local_admin_with_yes(rest, HelpTopic::AdminSyncPermissions, |yes| {
-                    Self::AdminSyncPermissions { yes }
-                })
+                parse_local_admin(
+                    "sync-permissions",
+                    "--yes",
+                    rest,
+                    HelpTopic::AdminSyncPermissions,
+                    |yes| Self::AdminSyncPermissions { yes },
+                )
             },
-            [admin, rest @ ..] if admin == "admin" => match crate::admin_cli::parse(rest) {
-                Some(Ok(crate::admin_cli::Parsed::Request(request))) => {
-                    Ok(Self::AdminClient(request))
-                },
-                Some(Ok(crate::admin_cli::Parsed::Help(topic))) => Ok(Self::Help(topic)),
-                Some(Err(error)) => Err(error),
-                None => Err(USAGE.to_owned()),
+            [admin, rest @ ..] if admin == "admin" => match crate::admin_cli::parse(rest)? {
+                crate::admin_cli::Parsed::Request(request) => Ok(Self::AdminClient(request)),
+                crate::admin_cli::Parsed::Help(topic) => Ok(Self::Help(topic)),
             },
-            _ => Err(USAGE.to_owned()),
+            [first, ..] if is_help(first) || is_version(first) => {
+                Err(parse_error(format!("{first}: takes no extra arguments"), "serialmint --help"))
+            },
+            [first, ..] if first.starts_with('-') => {
+                Err(parse_error(format!("unrecognized option '{first}'"), "serialmint --help"))
+            },
+            [first, ..] => {
+                Err(parse_error(format!("unknown command '{first}'"), "serialmint --help"))
+            },
         }
     }
 }
@@ -1720,6 +1773,18 @@ mod tests {
                 Ok(crate::commands::Command::Help(crate::commands::HelpTopic::Root))
             );
             assert_eq!(
+                parse(&["doctor", flag]),
+                Ok(crate::commands::Command::Help(crate::commands::HelpTopic::Doctor))
+            );
+            assert_eq!(
+                parse(&["doctor", "--json", flag]),
+                Ok(crate::commands::Command::Help(crate::commands::HelpTopic::Doctor))
+            );
+            assert_eq!(
+                parse(&["doctor", flag, "--json"]),
+                Ok(crate::commands::Command::Help(crate::commands::HelpTopic::Doctor))
+            );
+            assert_eq!(
                 parse(&["admin", flag]),
                 Ok(crate::commands::Command::Help(crate::commands::HelpTopic::Admin))
             );
@@ -1740,6 +1805,14 @@ mod tests {
                 Ok(crate::commands::Command::Help(crate::commands::HelpTopic::AdminCreate))
             );
             assert_eq!(
+                parse(&["admin", "create", "--extra", flag]),
+                Ok(crate::commands::Command::Help(crate::commands::HelpTopic::AdminCreate))
+            );
+            assert_eq!(
+                parse(&["admin", "create", flag, "--extra"]),
+                Ok(crate::commands::Command::Help(crate::commands::HelpTopic::AdminCreate))
+            );
+            assert_eq!(
                 parse(&["admin", "deactivate", flag]),
                 Ok(crate::commands::Command::Help(crate::commands::HelpTopic::AdminDeactivate))
             );
@@ -1749,6 +1822,14 @@ mod tests {
             );
             assert_eq!(
                 parse(&["admin", "deactivate", flag, "--yes"]),
+                Ok(crate::commands::Command::Help(crate::commands::HelpTopic::AdminDeactivate))
+            );
+            assert_eq!(
+                parse(&["admin", "deactivate", "--extra", flag]),
+                Ok(crate::commands::Command::Help(crate::commands::HelpTopic::AdminDeactivate))
+            );
+            assert_eq!(
+                parse(&["admin", "deactivate", flag, "--extra"]),
                 Ok(crate::commands::Command::Help(crate::commands::HelpTopic::AdminDeactivate))
             );
             assert_eq!(
@@ -1978,42 +2059,243 @@ mod tests {
     }
 
     #[test]
-    fn any_other_arguments_are_refused_with_the_usage() {
-        let refused = [
-            &["serve"][..],
-            &["admin"],
-            &["other", "whoami"],
-            &["other", "list", "--help"],
-            &["admin", "other", "--help"],
-            &["admin", "create", "admin@example.com"],
-            &["admin", "create", "a@b", "c@d"],
-            &["admin", "delete"],
-            &["admin", "deactivate", "admin@example.com"],
-            &["admin", "deactivate", "--yes", "--extra"],
-            &["admin", "deactivate", "--extra", "--help"],
-            &["admin", "deactivate", "--help", "--extra"],
-            &["admin", "deactivate", "--extra", "--yes"],
-            &["admin", "remove-passkeys", "admin@example.com"],
-            &["admin", "remove-passkeys", "--yes", "--extra"],
-            &["admin", "sync-permissions", "admin@example.com"],
-            &["admin", "sync-permissions", "--yes", "--extra"],
-            &["admin", "remove_passkeys"],
-            &["Admin", "create"],
-            &["admin", "Deactivate"],
-            &["admin", "--version"],
-            &["admin", "create", "--version"],
-            &["admin", "create", "--solo", "--extra"],
-            &["admin", "create", "--extra", "--help"],
-            &["admin", "create", "--help", "--extra"],
-            &["admin", "create", "--extra", "--solo"],
-            &["admin", "--help", "extra"],
-            &["other", "create", "--solo", "--help"],
-            &["admin", "other", "--solo", "--help"],
-            &["admin", "create", "--other", "--help"],
-            &["admin", "create", "--solo", "--version"],
+    fn invalid_arguments_are_refused_with_targeted_errors_and_scoped_help_hints() {
+        let cases: &[(&[&str], &[&str], &[&str])] = &[
+            (&["serve"], &["unknown command 'serve'", "serialmint --help"], &[]),
+            (&["Admin", "create"], &["unknown command 'Admin'", "serialmint --help"], &[]),
+            (&["other", "whoami"], &["unknown command 'other'", "serialmint --help"], &[]),
+            (&["other", "list", "--help"], &["unknown command 'other'", "serialmint --help"], &[]),
+            (
+                &["other", "create", "--solo", "--help"],
+                &["unknown command 'other'", "serialmint --help"],
+                &[],
+            ),
+            (&["--unknown"], &["unrecognized option '--unknown'", "serialmint --help"], &[]),
+            (&["--help", "extra"], &["--help: takes no extra arguments", "serialmint --help"], &[]),
+            (
+                &["--version", "extra"],
+                &["--version: takes no extra arguments", "serialmint --help"],
+                &[],
+            ),
+            (
+                &["doctor", "--verbose"],
+                &["doctor: unrecognized option '--verbose'", "serialmint doctor --help"],
+                &[],
+            ),
+            (
+                &["doctor", "extra"],
+                &["doctor: unexpected argument 'extra'", "serialmint doctor --help"],
+                &[],
+            ),
+            (
+                &["doctor", "--json", "--json"],
+                &["doctor: --json specified more than once", "serialmint doctor --help"],
+                &[],
+            ),
+            (&["admin"], &["admin: missing subcommand", "serialmint admin --help"], &[]),
+            (
+                &["admin", "--endpoint", "127.0.0.1:50052"],
+                &["admin: missing subcommand", "serialmint admin --help"],
+                &[],
+            ),
+            (
+                &["admin", "--help", "extra"],
+                &["admin: --help takes no extra arguments", "serialmint admin --help"],
+                &[],
+            ),
+            (
+                &["admin", "-h", "extra"],
+                &["admin: -h takes no extra arguments", "serialmint admin --help"],
+                &[],
+            ),
+            (
+                &["admin", "--version"],
+                &["admin: unrecognized option '--version'", "serialmint admin --help"],
+                &[],
+            ),
+            (
+                &["admin", "delete"],
+                &["admin: unknown subcommand 'delete'", "serialmint admin --help"],
+                &[],
+            ),
+            (
+                &["admin", "melt"],
+                &["admin: unknown subcommand 'melt'", "serialmint admin --help"],
+                &[],
+            ),
+            (
+                &["admin", "Deactivate"],
+                &["admin: unknown subcommand 'Deactivate'", "serialmint admin --help"],
+                &[],
+            ),
+            (
+                &["admin", "remove_passkeys"],
+                &["admin: unknown subcommand 'remove_passkeys'", "serialmint admin --help"],
+                &[],
+            ),
+            (
+                &["admin", "other", "--help"],
+                &["admin: unknown subcommand 'other'", "serialmint admin --help"],
+                &[],
+            ),
+            (
+                &["admin", "other", "--solo", "--help"],
+                &["admin: unknown subcommand 'other'", "serialmint admin --help"],
+                &[],
+            ),
+            (
+                &["admin", "create", "admin@example.com"],
+                &["admin create", "stdin", "serialmint admin create --help"],
+                &["admin@example.com"],
+            ),
+            (
+                &["admin", "create", "a@b", "c@d"],
+                &["admin create", "stdin", "serialmint admin create --help"],
+                &["a@b", "c@d"],
+            ),
+            (
+                &["admin", "create", "--solo", "--solo"],
+                &[
+                    "admin create: --solo specified more than once",
+                    "serialmint admin create --help",
+                ],
+                &[],
+            ),
+            (
+                &["admin", "create", "--version"],
+                &[
+                    "admin create: unrecognized option '--version'",
+                    "serialmint admin create --help",
+                ],
+                &[],
+            ),
+            (
+                &["admin", "create", "--solo", "--extra"],
+                &["admin create: unrecognized option '--extra'", "serialmint admin create --help"],
+                &[],
+            ),
+            (
+                &["admin", "create", "--extra", "--solo"],
+                &["admin create: unrecognized option '--extra'", "serialmint admin create --help"],
+                &[],
+            ),
+            (
+                &["admin", "create", "--solo", "--version"],
+                &[
+                    "admin create: unrecognized option '--version'",
+                    "serialmint admin create --help",
+                ],
+                &[],
+            ),
+            (
+                &["admin", "deactivate", "admin@example.com"],
+                &["admin deactivate", "stdin", "serialmint admin deactivate --help"],
+                &["admin@example.com"],
+            ),
+            (
+                &["admin", "deactivate", "--yes", "--yes"],
+                &[
+                    "admin deactivate: --yes specified more than once",
+                    "serialmint admin deactivate --help",
+                ],
+                &[],
+            ),
+            (
+                &["admin", "deactivate", "--yes", "--extra"],
+                &[
+                    "admin deactivate: unrecognized option '--extra'",
+                    "serialmint admin deactivate --help",
+                ],
+                &[],
+            ),
+            (
+                &["admin", "deactivate", "--extra", "--yes"],
+                &[
+                    "admin deactivate: unrecognized option '--extra'",
+                    "serialmint admin deactivate --help",
+                ],
+                &[],
+            ),
+            (
+                &["admin", "remove-passkeys", "admin@example.com"],
+                &["admin remove-passkeys", "stdin", "serialmint admin remove-passkeys --help"],
+                &["admin@example.com"],
+            ),
+            (
+                &["admin", "remove-passkeys", "--yes", "--extra"],
+                &[
+                    "admin remove-passkeys: unrecognized option '--extra'",
+                    "serialmint admin remove-passkeys --help",
+                ],
+                &[],
+            ),
+            (
+                &["admin", "sync-permissions", "admin@example.com"],
+                &["admin sync-permissions", "stdin", "serialmint admin sync-permissions --help"],
+                &["admin@example.com"],
+            ),
+            (
+                &["admin", "sync-permissions", "--yes", "--extra"],
+                &[
+                    "admin sync-permissions: unrecognized option '--extra'",
+                    "serialmint admin sync-permissions --help",
+                ],
+                &[],
+            ),
+            (
+                &["admin", "--endpoint", "127.0.0.1:50052", "create"],
+                &[
+                    "admin create: direct-database commands do not accept remote gRPC flags",
+                    "serialmint admin create --help",
+                ],
+                &[],
+            ),
+            (
+                &["admin", "--session-file", "/tmp/session.token", "deactivate"],
+                &[
+                    "admin deactivate: direct-database commands do not accept remote gRPC flags",
+                    "serialmint admin deactivate --help",
+                ],
+                &[],
+            ),
+            (
+                &["admin", "--ca-cert", "/tmp/ca.pem", "remove-passkeys"],
+                &[
+                    "admin remove-passkeys: direct-database commands do not accept \
+                     remote gRPC flags",
+                    "serialmint admin remove-passkeys --help",
+                ],
+                &[],
+            ),
+            (
+                &["admin", "--endpoint", "127.0.0.1:50052", "sync-permissions"],
+                &[
+                    "admin sync-permissions: direct-database commands do not accept \
+                     remote gRPC flags",
+                    "serialmint admin sync-permissions --help",
+                ],
+                &[],
+            ),
+            (
+                &["admin", "create", "--endpoint", "127.0.0.1:50052"],
+                &[
+                    "admin create: direct-database commands do not accept remote gRPC flags",
+                    "serialmint admin create --help",
+                ],
+                &[],
+            ),
         ];
-        for arguments in refused {
-            assert_eq!(parse(arguments), Err(crate::commands::USAGE.to_owned()), "{arguments:?}");
+        for (arguments, expected_parts, forbidden_parts) in cases {
+            let error = parse(arguments).unwrap_err();
+            for part in *expected_parts {
+                assert!(error.contains(part), "{arguments:?}: missing {part:?} in:\n{error}");
+            }
+            for part in *forbidden_parts {
+                assert!(
+                    !error.contains(part),
+                    "{arguments:?}: unexpectedly contained {part:?} in:\n{error}"
+                );
+            }
         }
     }
 
@@ -2070,7 +2352,7 @@ mod tests {
             [std::ffi::OsString::from("admin"), std::ffi::OsString::from_vec(vec![0xff])];
         assert_eq!(
             crate::commands::Command::parse(arguments),
-            Err(format!("not UTF-8: {}", crate::commands::USAGE))
+            Err(crate::commands::parse_error("argument is not valid UTF-8", "serialmint --help"))
         );
     }
 
