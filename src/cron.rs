@@ -112,7 +112,7 @@ impl Cron {
 static PRUNE: Cron = Cron::new(
     "prune-cron-runs",
     PRUNE_INTERVAL,
-    std::time::Duration::from_secs(60),
+    std::time::Duration::from_mins(1),
     true,
     database::Budget::of(1 + PRUNE_BATCHES_MAX.get()),
     |context, stop| {
@@ -1241,7 +1241,7 @@ mod tests {
         timeout: std::time::Duration,
         job: crate::cron::Job,
     ) -> crate::cron::Cron {
-        let every = std::time::Duration::from_secs(60);
+        let every = std::time::Duration::from_mins(1);
         crate::cron::Cron::new(key, every, timeout, true, database::Budget::of(0), job)
     }
 

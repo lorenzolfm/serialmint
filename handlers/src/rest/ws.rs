@@ -2349,7 +2349,7 @@ mod tests {
                 let mut issued_mint_quote_id = None;
                 let amount = database::types::PositiveBigint::try_from(16_i64).unwrap();
                 let fee_reserve = database::types::NonNegativeBigint::try_from(1_i64).unwrap();
-                let expires_in = std::time::Duration::from_secs(3600);
+                let expires_in = std::time::Duration::from_hours(1);
                 let expires_at = connection.now().get() + time::Duration::hours(1);
                 for index in 0..100_u8 {
                     let bech32 = b"qpzry9x8gf2tvdw0";
@@ -3189,7 +3189,7 @@ mod tests {
                     amount,
                     None,
                     None,
-                    std::time::Duration::from_secs(600),
+                    std::time::Duration::from_mins(10),
                 )
                 .await?;
                 let unpaid = database::queries::mint_quotes::record_invoice(
@@ -3199,7 +3199,7 @@ mod tests {
                     mint_payment_hash,
                 )
                 .await?;
-                let expires_at = connection.now().get() + std::time::Duration::from_secs(600);
+                let expires_at = connection.now().get() + std::time::Duration::from_mins(10);
                 let melt_quote = database::queries::melt_quotes::create(
                     connection,
                     melt_quote_id.digest(),
@@ -3743,7 +3743,7 @@ mod tests {
         let started = tokio::time::Instant::now();
         let serve =
             tokio::spawn(super::serve_socket_with_timeouts(socket, state, draining, timeouts));
-        let wait_limit = std::time::Duration::from_secs(60);
+        let wait_limit = std::time::Duration::from_mins(1);
 
         let close_frame = loop {
             let frame = tokio::time::timeout(wait_limit, out_rx.recv()).await.unwrap().unwrap();
@@ -3989,7 +3989,7 @@ mod tests {
                     amount,
                     None,
                     None,
-                    std::time::Duration::from_secs(3600),
+                    std::time::Duration::from_hours(1),
                 )
                 .await?;
                 let invoice = database::queries::mint_quotes::Bolt11Invoice::new(

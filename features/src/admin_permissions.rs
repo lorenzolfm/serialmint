@@ -1121,7 +1121,7 @@ pub(crate) mod tests {
         let new = crate::admin_sessions::tests::NEW;
         let revoked = revoke_with(&setup, &third, new, other.public_id, "GrantPermission").await;
         assert_eq!(revoked, crate::admin_permissions::RevokeOutcome::Revoked);
-        setup.pass(std::time::Duration::from_secs(3600));
+        setup.pass(std::time::Duration::from_hours(1));
         let lapsed = made(&setup, "fourth@example.com").await;
         assert!(lapsed, "the one live grant expired");
     }
@@ -1187,7 +1187,7 @@ pub(crate) mod tests {
             check(&setup, &full, "GrantPermission").await,
             crate::admin_permissions::Check::Permitted
         );
-        setup.pass(std::time::Duration::from_secs(60));
+        setup.pass(std::time::Duration::from_mins(1));
         assert_eq!(
             check(&setup, &full, "GrantPermission").await,
             crate::admin_permissions::Check::Permitted
@@ -1448,7 +1448,7 @@ pub(crate) mod tests {
         ));
         assert_eq!(setup.attempts().await, expected);
         assert_eq!(grants(&setup).await.len(), 3);
-        setup.pass(std::time::Duration::from_secs(60));
+        setup.pass(std::time::Duration::from_mins(1));
         let granted = grant(&setup, &first, other.public_id, "ListPermissions", NEVER).await;
         assert_eq!(granted, crate::admin_permissions::GrantOutcome::Granted);
     }

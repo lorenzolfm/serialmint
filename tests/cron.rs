@@ -591,7 +591,7 @@ static STOPPING: [serialmint::cron::Cron; 3] = [
     serialmint::cron::Cron::new(
         "sees-the-stop",
         std::time::Duration::from_hours(1),
-        std::time::Duration::from_secs(60),
+        std::time::Duration::from_mins(1),
         false,
         database::Budget::of(0),
         |_, stop| {
@@ -605,7 +605,7 @@ static STOPPING: [serialmint::cron::Cron; 3] = [
     serialmint::cron::Cron::new(
         "ignores-the-stop",
         std::time::Duration::from_hours(1),
-        std::time::Duration::from_secs(60),
+        std::time::Duration::from_mins(1),
         false,
         database::Budget::of(0),
         |_, _| {
@@ -672,7 +672,7 @@ static DRAINING: [serialmint::cron::Cron; 2] = [
     serialmint::cron::Cron::new(
         "runs-through-the-drain",
         std::time::Duration::from_hours(1),
-        std::time::Duration::from_secs(60),
+        std::time::Duration::from_mins(1),
         false,
         database::Budget::of(0),
         |_, stop| {

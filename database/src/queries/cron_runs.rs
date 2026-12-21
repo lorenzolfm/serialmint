@@ -16,7 +16,7 @@ pub const TIMEOUT_MIN: std::time::Duration = std::time::Duration::from_millis(1)
 
 pub const TIMEOUT_MAX: std::time::Duration = std::time::Duration::from_hours(24);
 
-pub const OVERDUE_AFTER: std::time::Duration = std::time::Duration::from_secs(120);
+pub const OVERDUE_AFTER: std::time::Duration = std::time::Duration::from_mins(2);
 
 const _: () =
     assert!(OVERDUE_AFTER.as_micros() > database_runtime::ATTEMPTS_END_WITHIN.as_micros());
@@ -438,7 +438,7 @@ mod tests {
 
     #[test]
     fn a_slot_starts_where_the_interval_that_the_time_is_in_does_counted_from_the_epoch() {
-        let minute = crate::queries::cron_runs::Interval::new(std::time::Duration::from_secs(60));
+        let minute = crate::queries::cron_runs::Interval::new(std::time::Duration::from_mins(1));
         assert_eq!(minute.slot_of(at(1_762_600_000, 0)), at(1_762_599_960, 0));
         assert_eq!(minute.slot_of(at(1_762_599_960, 0)), at(1_762_599_960, 0));
         assert_eq!(minute.slot_of(at(1_762_600_019, 999)), at(1_762_599_960, 0));

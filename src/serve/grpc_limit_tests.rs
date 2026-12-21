@@ -36,7 +36,7 @@ fn test_limits_with(
         idle_timeout,
         KEEPALIVE_INTERVAL,
         KEEPALIVE_TIMEOUT,
-        std::time::Duration::from_secs(60),
+        std::time::Duration::from_mins(1),
         std::num::NonZeroU32::new(streams_per_connection_max).unwrap(),
     )
 }
