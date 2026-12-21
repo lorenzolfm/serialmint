@@ -2222,12 +2222,12 @@ pre code {
   }
 
   .data-table td {
-    padding: 0.3rem 0;
+    position: relative;
+    padding: 0.3rem 0 0.3rem 5.25rem;
+    min-height: 1.8rem;
     border-bottom: 0;
-    display: grid;
-    grid-template-columns: 5.75rem minmax(0, 1fr);
-    gap: 0.6rem;
     white-space: normal;
+    overflow-wrap: break-word;
   }
 
   .data-table td:nth-child(2),
@@ -2238,10 +2238,20 @@ pre code {
   .data-table td::before {
     content: attr(data-label);
     content: attr(data-label) / "";
+    position: absolute;
+    left: 0;
+    top: 0.35rem;
+    width: 4.75rem;
+    white-space: nowrap;
     font-family: var(--font-mono);
     font-size: 0.72rem;
     font-weight: 600;
     color: var(--ink-3);
+  }
+
+  .data-table td code {
+    display: inline;
+    line-height: 1.55;
   }
 }
 
