@@ -255,12 +255,14 @@ where
 pub(crate) async fn rest(
     listener: tokio::net::TcpListener,
     state: handlers::state::AppState,
+    quote_limits: handlers::rest::QuoteLimits,
     draining: stop::Draining,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), stop::Error> {
     let listener =
         crate::serve::limit::Limited::new(listener, CLIENT_CONNECTIONS_MAX, CLIENT_WAIT_MAX);
-    let router = handlers::rest::router_with::<crate::serve::idle::Serving>(state, draining);
+    let router =
+        handlers::rest::router_with::<crate::serve::idle::Serving>(state, draining, quote_limits);
     serve_on(listener, router, shutdown).await
 }
 

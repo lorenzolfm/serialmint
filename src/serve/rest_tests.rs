@@ -143,7 +143,11 @@ async fn a_websocket_connection_stays_alive_past_client_wait_max_and_releases_pe
     let (draining, _drain) = stop::Draining::within(&tasks);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let router = handlers::rest::router_with::<crate::serve::idle::Serving>(state, draining);
+    let router = handlers::rest::router_with::<crate::serve::idle::Serving>(
+        state,
+        draining,
+        handlers::rest::QuoteLimits::DEFAULT,
+    );
     let listener = crate::serve::limit::Limited::new(listener, 1, CLIENT_WAIT);
     tokio::spawn(crate::serve::serve_on(listener, router, std::future::pending()));
 
@@ -363,4 +367,202 @@ async fn ws_per_ip_cap_rejects_single_source_with_429_and_honors_trusted_proxies
     alice_first.close(None).await.unwrap();
     alice_second.close(None).await.unwrap();
     bob_first.close(None).await.unwrap();
+}
+
+async fn http_post_json_raw(
+    address: std::net::SocketAddr,
+    path: &str,
+    body: &str,
+    forwarded_for: Option<&str>,
+) -> String {
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    let forwarded =
+        forwarded_for.map_or_else(String::new, |ip| format!("X-Forwarded-For: {ip}\r\n"));
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nHost: serialmint\r\nContent-Type: application/json\r\n\
+         {forwarded}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len(),
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(WAIT_MAX, stream.read_to_end(&mut response)).await.unwrap().unwrap();
+    String::from_utf8(response).unwrap()
+}
+
+fn parse_http_json_response(raw: &str) -> (&str, serde_json::Value) {
+    let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+    (head, serde_json::from_str(body).unwrap())
+}
+
+#[tokio::test]
+async fn quote_rate_limits_enforce_per_ip_and_global_budgets_and_honor_trusted_proxies() {
+    let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+    let reader = opentelemetry_sdk::metrics::PeriodicReader::builder(exporter.clone()).build();
+    let meters =
+        opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader).build();
+    opentelemetry::global::set_meter_provider(meters.clone());
+
+    let trusted_proxies: features::forwarded::TrustedProxies = "127.0.0.1/32".parse().unwrap();
+    let state = ws_test_state(trusted_proxies);
+    let tasks = stop::Tasks::new();
+    let (draining, _drain) = stop::Draining::within(&tasks);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let endpoint = handlers::rest::EndpointQuoteLimits::new(
+        handlers::rest::BucketConfig::new(
+            std::num::NonZeroU32::new(1).unwrap(),
+            std::time::Duration::from_secs(30),
+        ),
+        handlers::rest::BucketConfig::new(
+            std::num::NonZeroU32::new(2).unwrap(),
+            std::time::Duration::from_secs(30),
+        ),
+        handlers::rest::PerIpEntriesMax::new(std::num::NonZeroUsize::new(8).unwrap()),
+    );
+    let quote_limits = handlers::rest::QuoteLimits { mint: endpoint, melt: endpoint };
+    let router =
+        handlers::rest::router_with::<crate::serve::idle::Serving>(state, draining, quote_limits);
+    let listener =
+        crate::serve::limit::Limited::new(listener, 16, std::time::Duration::from_secs(5));
+    tokio::spawn(crate::serve::serve_on(listener, router, std::future::pending()));
+
+    for (path, payload, per_ip_detail, global_detail) in [
+        (
+            "/v1/mint/quote/bolt11",
+            r#"{"amount":10,"unit":"usd"}"#,
+            "too many mint quote requests from this address, try again",
+            "too many mint quote requests, try again",
+        ),
+        (
+            "/v1/melt/quote/bolt11",
+            r#"{"request":"lnbc1","unit":"usd"}"#,
+            "too many melt quote requests from this address, try again",
+            "too many melt quote requests, try again",
+        ),
+    ] {
+        let wrong_method = http_get_raw(address, path).await;
+        assert!(wrong_method.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"), "{wrong_method}");
+
+        let first = http_post_json_raw(address, path, payload, Some("198.51.100.10")).await;
+        let (head, _) = parse_http_json_response(&first);
+        assert!(head.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{first}");
+
+        let per_ip_limited =
+            http_post_json_raw(address, path, "{not-json", Some("198.51.100.10")).await;
+        let (head, body) = parse_http_json_response(&per_ip_limited);
+        assert!(head.starts_with("HTTP/1.1 429 Too Many Requests\r\n"), "{per_ip_limited}");
+        assert!(head.to_ascii_lowercase().contains("retry-after:"), "{per_ip_limited}");
+        assert_eq!(body, serde_json::json!({ "detail": per_ip_detail, "code": 0 }));
+
+        let second_ip = http_post_json_raw(address, path, payload, Some("198.51.100.11")).await;
+        let (head, _) = parse_http_json_response(&second_ip);
+        assert!(head.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{second_ip}");
+
+        let global_limited =
+            http_post_json_raw(address, path, payload, Some("198.51.100.12")).await;
+        let (head, body) = parse_http_json_response(&global_limited);
+        assert!(head.starts_with("HTTP/1.1 429 Too Many Requests\r\n"), "{global_limited}");
+        assert!(head.to_ascii_lowercase().contains("retry-after:"), "{global_limited}");
+        assert_eq!(body, serde_json::json!({ "detail": global_detail, "code": 0 }));
+    }
+
+    meters.force_flush().unwrap();
+    let finished = exporter.get_finished_metrics().unwrap();
+    let mut counts = std::collections::BTreeMap::new();
+    for resource in &finished {
+        for scope in resource.scope_metrics() {
+            for metric in scope.metrics() {
+                if metric.name() != handlers::rest::RATE_LIMITED_METRIC {
+                    continue;
+                }
+                let opentelemetry_sdk::metrics::data::AggregatedMetrics::U64(
+                    opentelemetry_sdk::metrics::data::MetricData::Sum(sum),
+                ) = metric.data()
+                else {
+                    panic!("quote rate-limit metric must be a u64 counter sum");
+                };
+                for point in sum.data_points() {
+                    let mut endpoint = String::new();
+                    let mut scope_label = String::new();
+                    for kv in point.attributes() {
+                        if kv.key.as_str() == "endpoint" {
+                            endpoint = kv.value.as_str().into_owned();
+                        } else if kv.key.as_str() == "scope" {
+                            scope_label = kv.value.as_str().into_owned();
+                        }
+                    }
+                    counts.insert((endpoint, scope_label), point.value());
+                }
+            }
+        }
+    }
+    assert!(
+        counts.get(&("mint_quote".to_owned(), "per_ip".to_owned())).copied().unwrap_or(0) >= 1,
+        "{counts:?}"
+    );
+    assert!(
+        counts.get(&("mint_quote".to_owned(), "global".to_owned())).copied().unwrap_or(0) >= 1,
+        "{counts:?}"
+    );
+    assert!(
+        counts.get(&("melt_quote".to_owned(), "per_ip".to_owned())).copied().unwrap_or(0) >= 1,
+        "{counts:?}"
+    );
+    assert!(
+        counts.get(&("melt_quote".to_owned(), "global".to_owned())).copied().unwrap_or(0) >= 1,
+        "{counts:?}"
+    );
+
+    let healthz = http_get_raw(address, "/healthz").await;
+    assert!(healthz.starts_with("HTTP/1.1 204 No Content\r\n"), "{healthz}");
+    let readyz = http_get_raw(address, "/readyz").await;
+    assert!(readyz.starts_with("HTTP/1.1 200 OK\r\n"), "{readyz}");
+    let mint_lookup = http_get_raw(address, "/v1/mint/quote/bolt11/not-a-uuid").await;
+    assert!(mint_lookup.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{mint_lookup}");
+    let melt_lookup = http_get_raw(address, "/v1/melt/quote/bolt11/not-a-uuid").await;
+    assert!(melt_lookup.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{melt_lookup}");
+}
+
+#[tokio::test]
+async fn quote_rate_limits_ignore_untrusted_forwarded_for_header() {
+    let state = ws_test_state(features::forwarded::TrustedProxies::none());
+    let tasks = stop::Tasks::new();
+    let (draining, _drain) = stop::Draining::within(&tasks);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let endpoint = handlers::rest::EndpointQuoteLimits::new(
+        handlers::rest::BucketConfig::new(
+            std::num::NonZeroU32::new(1).unwrap(),
+            std::time::Duration::from_secs(30),
+        ),
+        handlers::rest::BucketConfig::new(
+            std::num::NonZeroU32::new(10).unwrap(),
+            std::time::Duration::from_secs(30),
+        ),
+        handlers::rest::PerIpEntriesMax::new(std::num::NonZeroUsize::new(8).unwrap()),
+    );
+    let quote_limits = handlers::rest::QuoteLimits { mint: endpoint, melt: endpoint };
+    let router =
+        handlers::rest::router_with::<crate::serve::idle::Serving>(state, draining, quote_limits);
+    let listener =
+        crate::serve::limit::Limited::new(listener, 8, std::time::Duration::from_secs(5));
+    tokio::spawn(crate::serve::serve_on(listener, router, std::future::pending()));
+
+    let payload = r#"{"amount":10,"unit":"usd"}"#;
+    let first =
+        http_post_json_raw(address, "/v1/mint/quote/bolt11", payload, Some("203.0.113.1")).await;
+    let (head, _) = parse_http_json_response(&first);
+    assert!(head.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{first}");
+
+    let spoofed =
+        http_post_json_raw(address, "/v1/mint/quote/bolt11", payload, Some("203.0.113.2")).await;
+    let (head, body) = parse_http_json_response(&spoofed);
+    assert!(head.starts_with("HTTP/1.1 429 Too Many Requests\r\n"), "{spoofed}");
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "detail": "too many mint quote requests from this address, try again",
+            "code": 0,
+        })
+    );
 }

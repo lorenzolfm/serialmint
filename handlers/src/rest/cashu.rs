@@ -123,6 +123,7 @@ pub(crate) struct OperationalRefusal(OperationalKind);
 enum OperationalKind {
     Failed { status: axum::http::StatusCode, detail: &'static str },
     ServiceUnavailable { detail: &'static str },
+    TooManyRequests { detail: &'static str, retry_after: std::num::NonZeroU64 },
 }
 
 impl CashuRefusal {
@@ -133,6 +134,7 @@ impl CashuRefusal {
     fn operational(status: axum::http::StatusCode, detail: &'static str) -> Self {
         assert!(status.is_client_error() || status.is_server_error());
         assert_ne!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_ne!(status, axum::http::StatusCode::TOO_MANY_REQUESTS);
         assert_ne!(detail, "");
         Self::Operational(OperationalRefusal(OperationalKind::Failed { status, detail }))
     }
@@ -164,7 +166,18 @@ impl CashuRefusal {
     }
 
     pub(crate) fn too_many_requests(detail: &'static str) -> Self {
-        Self::operational(axum::http::StatusCode::TOO_MANY_REQUESTS, detail)
+        Self::too_many_requests_after(detail, RETRY_AFTER_SECONDS)
+    }
+
+    pub(crate) fn too_many_requests_after(
+        detail: &'static str,
+        retry_after: std::num::NonZeroU64,
+    ) -> Self {
+        assert_ne!(detail, "");
+        Self::Operational(OperationalRefusal(OperationalKind::TooManyRequests {
+            detail,
+            retry_after,
+        }))
     }
 
     pub(crate) fn unprocessable(detail: &'static str) -> Self {
@@ -259,6 +272,7 @@ impl axum::response::IntoResponse for CashuRefusal {
             Self::Operational(OperationalRefusal(OperationalKind::Failed { status, detail })) => {
                 assert!(status.is_client_error() || status.is_server_error());
                 assert_ne!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+                assert_ne!(status, axum::http::StatusCode::TOO_MANY_REQUESTS);
                 assert_ne!(detail, "");
                 (status, axum::Json(CashuErrorBody { detail, code: GENERIC_ERROR_CODE }))
                     .into_response()
@@ -273,6 +287,22 @@ impl axum::response::IntoResponse for CashuRefusal {
                 )
                     .into_response();
                 let value = axum::http::HeaderValue::from(RETRY_AFTER_SECONDS.get());
+                assert!(
+                    response.headers_mut().insert(axum::http::header::RETRY_AFTER, value).is_none()
+                );
+                response
+            },
+            Self::Operational(OperationalRefusal(OperationalKind::TooManyRequests {
+                detail,
+                retry_after,
+            })) => {
+                assert_ne!(detail, "");
+                let mut response = (
+                    axum::http::StatusCode::TOO_MANY_REQUESTS,
+                    axum::Json(CashuErrorBody { detail, code: GENERIC_ERROR_CODE }),
+                )
+                    .into_response();
+                let value = axum::http::HeaderValue::from(retry_after.get());
                 assert!(
                     response.headers_mut().insert(axum::http::header::RETRY_AFTER, value).is_none()
                 );

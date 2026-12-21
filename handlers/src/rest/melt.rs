@@ -1,12 +1,22 @@
+use axum::handler::Handler as _;
+
 const MELT_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(15);
 
 const WATCH_UPDATES_MAX: usize = 32;
 
-pub(crate) fn routes() -> crate::rest::budgeted::BudgetedRouter<crate::state::AppState> {
+pub(crate) fn routes(
+    quote_limiter: crate::rest::quote_limit::QuoteLimiter,
+) -> crate::rest::budgeted::BudgetedRouter<crate::state::AppState> {
     let single_transaction = crate::rest::budgeted::BudgetedRouter::new(
         database::Budget::of(1),
         axum::Router::new()
-            .route("/v1/melt/quote/bolt11", axum::routing::post(post_melt_quote))
+            .route(
+                "/v1/melt/quote/bolt11",
+                axum::routing::post(post_melt_quote.layer(axum::middleware::from_fn_with_state(
+                    quote_limiter,
+                    crate::rest::quote_limit::enforce,
+                ))),
+            )
             .route("/v1/melt/quote/bolt11/{quote}", axum::routing::get(get_melt_quote)),
     );
     let melt_route = crate::rest::budgeted::BudgetedRouter::with_body_limit(
