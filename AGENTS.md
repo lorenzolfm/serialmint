@@ -256,8 +256,6 @@ On a push to `main`, after every gate passes, the `deploy` step pushes `.#image`
   that failed it.
 - The step has 90 minutes (`timeout_secs`), not garimpo's default 30: the worker that deploys has
   its own Nix store and may have to build the image and its dependencies from nothing.
-- It builds on one core (`--cores 1`): that worker has 6 GiB of memory, and a cold Rust build on two
-  can run out.
 - That worker cleans its store. Once homelab pins the commit, the script links the image under
   `/nix/var/nix/gcroots/deploy`, so the next deploy doesn't start from nothing.
 - A push that changes only `site/` or `.github/workflows/site.yml` deploys nothing.
