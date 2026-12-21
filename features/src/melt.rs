@@ -8,7 +8,7 @@ const AMOUNT_MILLI_SATOSHIS_MIN: u64 = AMOUNT_MIN * MILLISATOSHIS_PER_SATOSHI;
 
 const AMOUNT_MILLI_SATOSHIS_MAX: u64 = AMOUNT_MAX * MILLISATOSHIS_PER_SATOSHI;
 
-pub const QUOTE_LIFE: std::time::Duration = std::time::Duration::from_secs(600);
+pub const QUOTE_LIFE: std::time::Duration = std::time::Duration::from_mins(10);
 
 pub const PENDING_SETTLE_AGE: std::time::Duration = std::time::Duration::from_secs(15);
 

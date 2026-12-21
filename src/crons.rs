@@ -382,7 +382,7 @@ pub struct ExpiredQuotesDeleted {
 pub const EXPIRE_QUOTES: crate::cron::Cron = crate::cron::Cron::new(
     "expire-quotes",
     std::time::Duration::from_hours(1),
-    std::time::Duration::from_secs(60),
+    std::time::Duration::from_mins(1),
     true,
     database::Budget::of(EXPIRE_QUOTES_BATCHES_MAX.get() * 2),
     |context, stop| {
@@ -679,7 +679,7 @@ mod tests {
             crate::crons::EXPIRE_QUOTES.interval().get(),
             std::time::Duration::from_hours(1)
         );
-        assert_eq!(crate::crons::EXPIRE_QUOTES.timeout().get(), std::time::Duration::from_secs(60));
+        assert_eq!(crate::crons::EXPIRE_QUOTES.timeout().get(), std::time::Duration::from_mins(1));
         assert_eq!(crate::crons::EXPIRE_QUOTES.transactions(), database::Budget::of(50));
         assert_eq!(crate::crons::CHECK_SOLVENCY.key().get(), "check-solvency");
         assert_eq!(
@@ -1224,7 +1224,7 @@ mod tests {
             .payment_hash(payment_hash)
             .payment_secret(lightning_invoice::PaymentSecret([0x55; 32]))
             .duration_since_epoch(std::time::Duration::from_secs(timestamp_seconds))
-            .expiry_time(std::time::Duration::from_secs(3600))
+            .expiry_time(std::time::Duration::from_hours(1))
             .min_final_cltv_expiry_delta(144)
             .amount_milli_satoshis(10_000)
             .build_signed(|hash| secp.sign_ecdsa_recoverable(hash, &secret_key))

@@ -41,7 +41,7 @@ fn signed_invoice_with_optional_amount(
         .payment_hash(payment_hash)
         .payment_secret(lightning_invoice::PaymentSecret([0x66; 32]))
         .duration_since_epoch(std::time::Duration::from_secs(2_000_000_000))
-        .expiry_time(std::time::Duration::from_secs(3600))
+        .expiry_time(std::time::Duration::from_hours(1))
         .min_final_cltv_expiry_delta(144);
     if let Some(amount) = amount_satoshis {
         builder = builder.amount_milli_satoshis(amount * 1000);
@@ -1441,7 +1441,7 @@ async fn melt_quote_rejects_wrong_network_and_self_payment_at_intake() {
             .payment_hash(payment_hash)
             .payment_secret(lightning_invoice::PaymentSecret([0x66; 32]))
             .duration_since_epoch(std::time::Duration::from_secs(2_000_000_000))
-            .expiry_time(std::time::Duration::from_secs(3600))
+            .expiry_time(std::time::Duration::from_hours(1))
             .min_final_cltv_expiry_delta(144)
             .build_signed(|hash| secp.sign_ecdsa_recoverable(hash, &other_secret))
             .unwrap()
@@ -1463,7 +1463,7 @@ async fn melt_quote_rejects_wrong_network_and_self_payment_at_intake() {
         .payment_hash(payment_hash)
         .payment_secret(lightning_invoice::PaymentSecret([0x66; 32]))
         .duration_since_epoch(std::time::Duration::from_secs(2_000_000_000))
-        .expiry_time(std::time::Duration::from_secs(3600))
+        .expiry_time(std::time::Duration::from_hours(1))
         .min_final_cltv_expiry_delta(144)
         .build_signed(|hash| secp.sign_ecdsa_recoverable(hash, &mint_secret))
         .unwrap()

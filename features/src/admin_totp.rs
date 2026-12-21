@@ -830,7 +830,7 @@ pub(crate) mod tests {
 
         assert!(!signs_in(&setup, code_at(&secret, now + 1)).await);
         assert!(!signs_in(&setup, code_at(&secret, now)).await);
-        setup.pass(std::time::Duration::from_secs(60));
+        setup.pass(std::time::Duration::from_mins(1));
         assert!(!signs_in(&setup, code_at(&secret, now + 1)).await);
         assert!(signs_in(&setup, code_at(&secret, now + 2)).await);
         let (cipher, indexes) = (seal::testing::cipher(), blind_index::testing::indexes());

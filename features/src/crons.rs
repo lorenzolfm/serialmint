@@ -109,7 +109,7 @@ mod tests {
 
     const HOUR: std::time::Duration = std::time::Duration::from_hours(1);
 
-    const MINUTE: std::time::Duration = std::time::Duration::from_secs(60);
+    const MINUTE: std::time::Duration = std::time::Duration::from_mins(1);
 
     const fn spec(
         key: &'static str,

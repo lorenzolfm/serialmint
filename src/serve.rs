@@ -15,7 +15,7 @@ const HTTP2_KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_
 
 const HTTP2_KEEPALIVE_TIMEOUT: std::time::Duration = CLIENT_WAIT_MAX;
 
-const TCP_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(60);
+const TCP_KEEPALIVE: std::time::Duration = std::time::Duration::from_mins(1);
 
 const PUBLIC_STREAMS_PER_CONNECTION_MAX: std::num::NonZeroU32 =
     std::num::NonZeroU32::new(128).unwrap();
