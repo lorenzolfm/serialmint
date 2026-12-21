@@ -102,7 +102,11 @@ pub(crate) async fn lead(
                         std::iter::once(lost.to_string()).chain(failures).collect();
                     return Err(errors.join("; ").into());
                 }
-                if draining.has_begun() || stop.is_closed() {
+                if stop.is_closed() {
+                    tracing::warn!(error = %lost, "the leader's lock was lost");
+                    return Ok(());
+                }
+                if draining.has_begun() {
                     tracing::warn!(error = %lost, "the leader's lock was lost");
                     stop.closed().await;
                     return Ok(());
