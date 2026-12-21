@@ -2030,21 +2030,7 @@ pub struct PendingMeltsPage {
 #[must_use]
 pub enum ListPendingMeltsOutcome {
     Listed(PendingMeltsPage),
-    NoSession,
-    MustChangePassword,
-    Forbidden,
-}
-
-impl From<crate::admin_permissions::PermissionRefused> for ListPendingMeltsOutcome {
-    fn from(refused: crate::admin_permissions::PermissionRefused) -> Self {
-        match refused {
-            crate::admin_permissions::PermissionRefused::NoSession => Self::NoSession,
-            crate::admin_permissions::PermissionRefused::MustChangePassword => {
-                Self::MustChangePassword
-            },
-            crate::admin_permissions::PermissionRefused::Forbidden => Self::Forbidden,
-        }
-    }
+    Refused(crate::admin_permissions::PermissionRefused),
 }
 
 pub async fn list_pending_melts(
@@ -2059,7 +2045,7 @@ pub async fn list_pending_melts(
             if let std::ops::ControlFlow::Break(refused) =
                 crate::admin_permissions::permitted(connection, &digest, permission).await?
             {
-                return Ok(refused.into());
+                return Ok(ListPendingMeltsOutcome::Refused(refused));
             }
             let page = database::queries::melt_quotes::list_pending_page(connection, after).await?;
             Ok(ListPendingMeltsOutcome::Listed(pending_melts_page(connection, page).await?))
