@@ -162,6 +162,11 @@ impl TrustedProxies {
         Self(Vec::new())
     }
 
+    #[must_use]
+    pub fn trusts(&self, address: std::net::IpAddr) -> bool {
+        self.trust(address.to_canonical())
+    }
+
     fn trust(&self, address: std::net::IpAddr) -> bool {
         assert!(self.0.len() <= NETWORKS_MAX, "{} networks", self.0.len());
         self.0.iter().any(|network| network.contains(address))
@@ -365,5 +370,20 @@ mod tests {
         let over = vec!["10.0.0.0/8"; crate::forwarded::NETWORKS_MAX + 1].join(",");
         let refused = over.parse::<crate::forwarded::TrustedProxies>().unwrap_err();
         assert_eq!(refused.to_string(), "65 networks, and at most 64 are trusted");
+    }
+
+    #[test]
+    fn trusts_canonicalizes_ipv4_mapped_addresses() {
+        let proxies = trusted("127.0.0.1/32,10.0.0.0/8");
+        assert!(proxies.trusts(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)));
+        assert!(
+            proxies.trusts(std::net::IpAddr::V6(std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped()))
+        );
+        assert!(proxies.trusts(std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 1, 2, 3))));
+        assert!(!proxies.trusts(std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 2))));
+        assert!(
+            !crate::forwarded::TrustedProxies::none()
+                .trusts(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+        );
     }
 }

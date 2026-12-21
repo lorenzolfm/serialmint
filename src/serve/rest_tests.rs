@@ -114,7 +114,14 @@ async fn a_connection_waits_on_its_client_and_not_on_the_service() {
             axum::Router::new().route("/slow", axum::routing::any(slow)),
         ),
     );
-    let listener = crate::serve::limit::Limited::new(listener, 2, CLIENT_WAIT);
+    let listener = crate::serve::limit::Limited::new(
+        listener,
+        2,
+        std::num::NonZeroUsize::new(2).unwrap(),
+        CLIENT_WAIT,
+        WAIT_MAX,
+        std::sync::Arc::new(features::forwarded::TrustedProxies::none()),
+    );
     tokio::spawn(crate::serve::serve_on(listener, router, std::future::pending()));
 
     let started = tokio::time::Instant::now();
@@ -148,7 +155,14 @@ async fn a_websocket_connection_stays_alive_past_client_wait_max_and_releases_pe
         draining,
         handlers::rest::QuoteLimits::DEFAULT,
     );
-    let listener = crate::serve::limit::Limited::new(listener, 1, CLIENT_WAIT);
+    let listener = crate::serve::limit::Limited::new(
+        listener,
+        1,
+        std::num::NonZeroUsize::new(1).unwrap(),
+        CLIENT_WAIT,
+        WAIT_MAX,
+        std::sync::Arc::new(features::forwarded::TrustedProxies::none()),
+    );
     tokio::spawn(crate::serve::serve_on(listener, router, std::future::pending()));
 
     let url = format!("ws://{address}/v1/ws");
@@ -256,11 +270,18 @@ async fn ws_global_cap_rejects_excess_with_503_while_probes_and_info_succeed() {
         std::num::NonZeroUsize::new(2).unwrap(),
         std::num::NonZeroUsize::new(2).unwrap(),
     );
+    let trusted_proxies = std::sync::Arc::clone(&state.trusted_proxies);
     let router = handlers::rest::router_with_ws_limits::<crate::serve::idle::Serving>(
         state, draining, ws_limits,
     );
-    let listener =
-        crate::serve::limit::Limited::new(listener, 4, std::time::Duration::from_secs(5));
+    let listener = crate::serve::limit::Limited::new(
+        listener,
+        4,
+        std::num::NonZeroUsize::new(4).unwrap(),
+        std::time::Duration::from_secs(5),
+        WAIT_MAX,
+        trusted_proxies,
+    );
     tokio::spawn(crate::serve::serve_on(listener, router, std::future::pending()));
 
     let url = format!("ws://{address}/v1/ws");
@@ -328,11 +349,18 @@ async fn ws_per_ip_cap_rejects_single_source_with_429_and_honors_trusted_proxies
         std::num::NonZeroUsize::new(3).unwrap(),
         std::num::NonZeroUsize::new(2).unwrap(),
     );
+    let trusted_proxies = std::sync::Arc::clone(&state.trusted_proxies);
     let router = handlers::rest::router_with_ws_limits::<crate::serve::idle::Serving>(
         state, draining, ws_limits,
     );
-    let listener =
-        crate::serve::limit::Limited::new(listener, 6, std::time::Duration::from_secs(5));
+    let listener = crate::serve::limit::Limited::new(
+        listener,
+        6,
+        std::num::NonZeroUsize::new(6).unwrap(),
+        std::time::Duration::from_secs(5),
+        WAIT_MAX,
+        trusted_proxies,
+    );
     tokio::spawn(crate::serve::serve_on(listener, router, std::future::pending()));
 
     let url = format!("ws://{address}/v1/ws");
@@ -423,10 +451,17 @@ async fn quote_rate_limits_enforce_per_ip_and_global_budgets_and_honor_trusted_p
         handlers::rest::PerIpEntriesMax::new(std::num::NonZeroUsize::new(8).unwrap()),
     );
     let quote_limits = handlers::rest::QuoteLimits { mint: endpoint, melt: endpoint };
+    let trusted_proxies = std::sync::Arc::clone(&state.trusted_proxies);
     let router =
         handlers::rest::router_with::<crate::serve::idle::Serving>(state, draining, quote_limits);
-    let listener =
-        crate::serve::limit::Limited::new(listener, 16, std::time::Duration::from_secs(5));
+    let listener = crate::serve::limit::Limited::new(
+        listener,
+        16,
+        std::num::NonZeroUsize::new(16).unwrap(),
+        std::time::Duration::from_secs(5),
+        WAIT_MAX,
+        trusted_proxies,
+    );
     tokio::spawn(crate::serve::serve_on(listener, router, std::future::pending()));
 
     for (path, payload, per_ip_detail, global_detail) in [
@@ -545,10 +580,17 @@ async fn quote_rate_limits_ignore_untrusted_forwarded_for_header() {
         handlers::rest::PerIpEntriesMax::new(std::num::NonZeroUsize::new(8).unwrap()),
     );
     let quote_limits = handlers::rest::QuoteLimits { mint: endpoint, melt: endpoint };
+    let trusted_proxies = std::sync::Arc::clone(&state.trusted_proxies);
     let router =
         handlers::rest::router_with::<crate::serve::idle::Serving>(state, draining, quote_limits);
-    let listener =
-        crate::serve::limit::Limited::new(listener, 8, std::time::Duration::from_secs(5));
+    let listener = crate::serve::limit::Limited::new(
+        listener,
+        8,
+        std::num::NonZeroUsize::new(8).unwrap(),
+        std::time::Duration::from_secs(5),
+        WAIT_MAX,
+        trusted_proxies,
+    );
     tokio::spawn(crate::serve::serve_on(listener, router, std::future::pending()));
 
     let payload = r#"{"amount":10,"unit":"usd"}"#;

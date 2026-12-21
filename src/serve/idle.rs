@@ -85,6 +85,10 @@ impl IdleTimer {
         self.serving.clone()
     }
 
+    pub(super) fn is_in_service(&self) -> bool {
+        self.serving.0.in_service.load(std::sync::atomic::Ordering::SeqCst) != 0
+    }
+
     pub(super) fn poll_idle(
         &mut self,
         context: &mut std::task::Context<'_>,

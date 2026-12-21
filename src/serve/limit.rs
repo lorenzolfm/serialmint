@@ -1,22 +1,86 @@
+const WRITE_RESET_BYTES_MIN: usize = 4096;
+
+struct PeerConnections {
+    connections_per_ip_max: std::num::NonZeroUsize,
+    active: std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>,
+}
+
+impl PeerConnections {
+    fn new(connections_per_ip_max: std::num::NonZeroUsize) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            connections_per_ip_max,
+            active: std::sync::Mutex::new(std::collections::HashMap::new()),
+        })
+    }
+
+    fn try_acquire(self: &std::sync::Arc<Self>, ip: std::net::IpAddr) -> Option<PeerPermit> {
+        let ip = ip.to_canonical();
+        let mut active = self.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let count = active.entry(ip).or_insert(0);
+        if *count >= self.connections_per_ip_max.get() {
+            return None;
+        }
+        *count += 1;
+        Some(PeerPermit { peers: std::sync::Arc::clone(self), ip })
+    }
+}
+
+struct PeerPermit {
+    peers: std::sync::Arc<PeerConnections>,
+    ip: std::net::IpAddr,
+}
+
+impl Drop for PeerPermit {
+    fn drop(&mut self) {
+        let mut active =
+            self.peers.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match active.entry(self.ip) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                let count = entry.get_mut();
+                assert!(*count > 0);
+                *count -= 1;
+                if *count == 0 {
+                    let removed = entry.remove();
+                    assert_eq!(removed, 0);
+                }
+            },
+            std::collections::hash_map::Entry::Vacant(_) => {
+                unreachable!("an active peer permit always has a map entry")
+            },
+        }
+    }
+}
+
 pub(super) struct Limited {
     listener: tokio::net::TcpListener,
     permits: std::sync::Arc<tokio::sync::Semaphore>,
+    peers: std::sync::Arc<PeerConnections>,
+    trusted_proxies: std::sync::Arc<features::forwarded::TrustedProxies>,
     client_wait_max: std::time::Duration,
+    connection_lifetime_max: std::time::Duration,
 }
 
 impl Limited {
     pub(super) fn new(
         listener: tokio::net::TcpListener,
         connections_max: usize,
+        connections_per_ip_max: std::num::NonZeroUsize,
         client_wait_max: std::time::Duration,
+        connection_lifetime_max: std::time::Duration,
+        trusted_proxies: std::sync::Arc<features::forwarded::TrustedProxies>,
     ) -> Self {
         assert!(connections_max > 0);
         assert!(connections_max <= tokio::sync::Semaphore::MAX_PERMITS);
+        assert!(connections_per_ip_max.get() <= connections_max);
         assert!(!client_wait_max.is_zero());
+        assert!(connection_lifetime_max >= client_wait_max);
         Self {
             listener,
             permits: std::sync::Arc::new(tokio::sync::Semaphore::new(connections_max)),
+            peers: PeerConnections::new(connections_per_ip_max),
+            trusted_proxies,
             client_wait_max,
+            connection_lifetime_max,
         }
     }
 }
@@ -30,16 +94,30 @@ impl axum::serve::Listener for Limited {
             Ok(permit) => permit,
             Err(_closed) => unreachable!("nothing closes the permits"),
         };
-        let (stream, address) = axum::serve::Listener::accept(&mut self.listener).await;
-        if let Err(error) = stream.set_nodelay(true) {
-            tracing::warn!(%error, "REST: TCP_NODELAY");
+        loop {
+            let (stream, address) = axum::serve::Listener::accept(&mut self.listener).await;
+            let peer_permit = if self.trusted_proxies.trusts(address.ip()) {
+                None
+            } else {
+                let Some(peer_permit) = self.peers.try_acquire(address.ip()) else {
+                    drop(stream);
+                    continue;
+                };
+                Some(peer_permit)
+            };
+            if let Err(error) = stream.set_nodelay(true) {
+                tracing::warn!(%error, "REST: TCP_NODELAY");
+            }
+            let held = Held {
+                stream,
+                idle: crate::serve::idle::IdleTimer::new(self.client_wait_max),
+                lifetime: Box::pin(tokio::time::sleep(self.connection_lifetime_max)),
+                written_since_reset: 0,
+                _peer_permit: peer_permit,
+                _permit: permit,
+            };
+            return (held, address);
         }
-        let held = Held {
-            stream,
-            idle: crate::serve::idle::IdleTimer::new(self.client_wait_max),
-            _permit: permit,
-        };
-        (held, address)
     }
 
     fn local_addr(&self) -> std::io::Result<Self::Addr> {
@@ -50,6 +128,9 @@ impl axum::serve::Listener for Limited {
 pub(super) struct Held {
     stream: tokio::net::TcpStream,
     idle: crate::serve::idle::IdleTimer,
+    lifetime: std::pin::Pin<Box<tokio::time::Sleep>>,
+    written_since_reset: usize,
+    _peer_permit: Option<PeerPermit>,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
@@ -76,6 +157,9 @@ impl tokio::io::AsyncRead for Held {
         if this.idle.poll_idle(context).is_ready() {
             return std::task::Poll::Ready(Err(waited_out()));
         }
+        if !this.idle.is_in_service() && this.lifetime.as_mut().poll(context).is_ready() {
+            return std::task::Poll::Ready(Err(waited_out()));
+        }
         std::pin::Pin::new(&mut this.stream).poll_read(context, buffer)
     }
 }
@@ -91,8 +175,12 @@ impl tokio::io::AsyncWrite for Held {
             return std::task::Poll::Ready(Err(waited_out()));
         }
         let written = std::pin::Pin::new(&mut this.stream).poll_write(context, buffer);
-        if let std::task::Poll::Ready(Ok(1..)) = written {
-            this.idle.reset();
+        if let std::task::Poll::Ready(Ok(bytes)) = written {
+            this.written_since_reset = this.written_since_reset.saturating_add(bytes);
+            if this.written_since_reset >= WRITE_RESET_BYTES_MIN {
+                this.written_since_reset = 0;
+                this.idle.reset();
+            }
         }
         written
     }
@@ -124,10 +212,35 @@ mod tests {
 
     const CLIENT_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 
-    async fn limited(permits: usize) -> (crate::serve::limit::Limited, std::net::SocketAddr) {
+    async fn limited_with(
+        permits: usize,
+        per_ip: usize,
+        client_wait: std::time::Duration,
+        connection_lifetime: std::time::Duration,
+        trusted_proxies: features::forwarded::TrustedProxies,
+    ) -> (crate::serve::limit::Limited, std::net::SocketAddr) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        (crate::serve::limit::Limited::new(listener, permits, CLIENT_WAIT), address)
+        let limited = crate::serve::limit::Limited::new(
+            listener,
+            permits,
+            std::num::NonZeroUsize::new(per_ip).unwrap(),
+            client_wait,
+            connection_lifetime,
+            std::sync::Arc::new(trusted_proxies),
+        );
+        (limited, address)
+    }
+
+    async fn limited(permits: usize) -> (crate::serve::limit::Limited, std::net::SocketAddr) {
+        limited_with(
+            permits,
+            permits,
+            CLIENT_WAIT,
+            WAIT_MAX,
+            features::forwarded::TrustedProxies::none(),
+        )
+        .await
     }
 
     async fn connected() -> (tokio::net::TcpStream, crate::serve::limit::Held) {
@@ -135,6 +248,15 @@ mod tests {
         let client = tokio::net::TcpStream::connect(address).await.unwrap();
         let (held, _) = tokio::time::timeout(WAIT_MAX, limited.accept()).await.unwrap();
         (client, held)
+    }
+
+    async fn connect_from(
+        source: std::net::Ipv4Addr,
+        destination: std::net::SocketAddr,
+    ) -> tokio::net::TcpStream {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind(std::net::SocketAddr::from((source, 0))).unwrap();
+        socket.connect(destination).await.unwrap()
     }
 
     async fn read_error(held: &mut crate::serve::limit::Held) -> std::io::ErrorKind {
@@ -154,6 +276,107 @@ mod tests {
 
         drop(held);
         tokio::time::timeout(WAIT_MAX, limited.accept()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn per_ip_cap_drops_excess_while_serving_other_ip_and_releases_on_drop() {
+        let (mut limited, address) =
+            limited_with(3, 1, CLIENT_WAIT, WAIT_MAX, features::forwarded::TrustedProxies::none())
+                .await;
+
+        let _first_client = connect_from(std::net::Ipv4Addr::LOCALHOST, address).await;
+        let (first_held, first_addr) =
+            tokio::time::timeout(WAIT_MAX, limited.accept()).await.unwrap();
+        assert_eq!(first_addr.ip(), std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+
+        let mut excess_client = connect_from(std::net::Ipv4Addr::LOCALHOST, address).await;
+        let mut other_ip_client =
+            connect_from(std::net::Ipv4Addr::new(127, 0, 0, 2), address).await;
+
+        let (mut second_held, second_addr) =
+            tokio::time::timeout(WAIT_MAX, limited.accept()).await.unwrap();
+        assert_eq!(second_addr.ip(), std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 2)));
+
+        second_held.write_all(b"ok").await.unwrap();
+        let mut reply = [0; 2];
+        other_ip_client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"ok");
+
+        let mut drained = Vec::new();
+        let excess_read =
+            tokio::time::timeout(WAIT_MAX, excess_client.read_to_end(&mut drained)).await.unwrap();
+        match excess_read {
+            Ok(0) => {},
+            Err(error) => assert!(
+                matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                ),
+                "{error}"
+            ),
+            Ok(bytes) => panic!("expected excess connection to close, read {bytes} bytes"),
+        }
+
+        assert_eq!(limited.peers.active.lock().unwrap().len(), 2);
+        assert_eq!(limited.permits.available_permits(), 1);
+
+        drop(first_held);
+        drop(second_held);
+        assert!(limited.peers.active.lock().unwrap().is_empty());
+        assert_eq!(limited.permits.available_permits(), 3);
+    }
+
+    #[tokio::test]
+    async fn ipv4_and_ipv4_mapped_ipv6_share_the_same_per_ip_counter() {
+        let (mut limited, address) =
+            limited_with(3, 1, CLIENT_WAIT, WAIT_MAX, features::forwarded::TrustedProxies::none())
+                .await;
+
+        let _client = connect_from(std::net::Ipv4Addr::LOCALHOST, address).await;
+        let (held, _) = tokio::time::timeout(WAIT_MAX, limited.accept()).await.unwrap();
+
+        let mapped_v6 = std::net::IpAddr::V6(std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped());
+        assert!(limited.peers.try_acquire(mapped_v6).is_none());
+
+        drop(held);
+        assert!(limited.peers.active.lock().unwrap().is_empty());
+
+        let mapped_permit = limited.peers.try_acquire(mapped_v6);
+        assert!(mapped_permit.is_some());
+        assert!(
+            limited
+                .peers
+                .try_acquire(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+                .is_none()
+        );
+        drop(mapped_permit);
+        assert!(limited.peers.active.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn trusted_proxy_bypasses_per_ip_cap_but_remains_bounded_by_connections_max() {
+        let trusted: features::forwarded::TrustedProxies = "127.0.0.1/32".parse().unwrap();
+        let (mut limited, address) = limited_with(3, 1, CLIENT_WAIT, WAIT_MAX, trusted).await;
+
+        let _first = connect_from(std::net::Ipv4Addr::LOCALHOST, address).await;
+        let (held_first, _) = tokio::time::timeout(WAIT_MAX, limited.accept()).await.unwrap();
+        let _second = connect_from(std::net::Ipv4Addr::LOCALHOST, address).await;
+        let (held_second, _) = tokio::time::timeout(WAIT_MAX, limited.accept()).await.unwrap();
+        let _third = connect_from(std::net::Ipv4Addr::LOCALHOST, address).await;
+        let (held_third, _) = tokio::time::timeout(WAIT_MAX, limited.accept()).await.unwrap();
+
+        assert!(limited.peers.active.lock().unwrap().is_empty());
+        assert_eq!(limited.permits.available_permits(), 0);
+
+        let _fourth = connect_from(std::net::Ipv4Addr::LOCALHOST, address).await;
+        assert!(tokio::time::timeout(WAIT_REFUSED, limited.accept()).await.is_err());
+
+        drop(held_first);
+        let (held_fourth, _) = tokio::time::timeout(WAIT_MAX, limited.accept()).await.unwrap();
+        drop(held_second);
+        drop(held_third);
+        drop(held_fourth);
+        assert_eq!(limited.permits.available_permits(), 3);
     }
 
     #[tokio::test]
@@ -224,5 +447,52 @@ mod tests {
 
         tokio::time::timeout(WAIT_MAX, write).await.unwrap().unwrap().unwrap();
         assert!(started.elapsed() > CLIENT_WAIT * 2, "{:?}", started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn trivial_writes_do_not_reset_the_idle_deadline() {
+        let started = tokio::time::Instant::now();
+        let (_client, mut held) = connected().await;
+
+        let failed = tokio::time::timeout(WAIT_MAX, async {
+            loop {
+                match held.write(b"a").await {
+                    Ok(_) => tokio::time::sleep(CLIENT_WAIT / 4).await,
+                    Err(error) => return error.kind(),
+                }
+            }
+        });
+        assert_eq!(failed.await.unwrap(), std::io::ErrorKind::TimedOut);
+        assert!(started.elapsed() >= CLIENT_WAIT, "{:?}", started.elapsed());
+        assert!(started.elapsed() < CLIENT_WAIT * 2, "{:?}", started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn connection_lifetime_caps_keep_alive_squatting_without_cutting_active_requests() {
+        const SHORT_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+        const SHORT_LIFETIME: std::time::Duration = std::time::Duration::from_millis(400);
+        let (mut limited, address) = limited_with(
+            1,
+            1,
+            SHORT_WAIT,
+            SHORT_LIFETIME,
+            features::forwarded::TrustedProxies::none(),
+        )
+        .await;
+        let _client = tokio::net::TcpStream::connect(address).await.unwrap();
+        let (mut held, _) = tokio::time::timeout(WAIT_MAX, limited.accept()).await.unwrap();
+
+        let started = tokio::time::Instant::now();
+        let in_service = held.serving().enter();
+        assert!(
+            tokio::time::timeout(SHORT_LIFETIME + SHORT_WAIT, held.read(&mut [0; 1]))
+                .await
+                .is_err()
+        );
+
+        drop(in_service);
+        assert_eq!(read_error(&mut held).await, std::io::ErrorKind::TimedOut);
+        assert!(started.elapsed() >= SHORT_LIFETIME, "{:?}", started.elapsed());
+        assert!(started.elapsed() < SHORT_LIFETIME + SHORT_WAIT * 2, "{:?}", started.elapsed());
     }
 }
