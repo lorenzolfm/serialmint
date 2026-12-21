@@ -30,6 +30,7 @@ service AdminService {
   rpc ReconcileStuckMelt(ReconcileStuckMeltRequest) returns (ReconcileStuckMeltResponse);
   rpc ListDeadMessages(ListDeadMessagesRequest) returns (ListDeadMessagesResponse);
   rpc ReviveMessage(ReviveMessageRequest) returns (ReviveMessageResponse);
+  rpc DismissMessage(DismissMessageRequest) returns (DismissMessageResponse);
   rpc ListKeysets(ListKeysetsRequest) returns (ListKeysetsResponse);
   rpc ListAdminLogs(ListAdminLogsRequest) returns (ListAdminLogsResponse);
   rpc ListAdmins(ListAdminsRequest) returns (ListAdminsResponse);
@@ -412,6 +413,13 @@ message ReviveMessageRequest {
 }
 
 message ReviveMessageResponse {}
+
+message DismissMessageRequest {
+  int64 id = 1;
+  string reason = 2;
+}
+
+message DismissMessageResponse {}
 
 message ListKeysetsRequest {}
 

@@ -62,6 +62,9 @@ impl Rpc {
             Self::ReviveMessage => {
                 Some(database::queries::admin_user_permissions::PermissionMethod::ReviveMessage)
             },
+            Self::DismissMessage => {
+                Some(database::queries::admin_user_permissions::PermissionMethod::DismissMessage)
+            },
             Self::ListKeysets => {
                 Some(database::queries::admin_user_permissions::PermissionMethod::ListKeysets)
             },
@@ -119,6 +122,7 @@ impl Rpc {
             | Self::ReconcileStuckMelt
             | Self::ListDeadMessages
             | Self::ReviveMessage
+            | Self::DismissMessage
             | Self::ListKeysets
             | Self::ListAdminLogs
             | Self::ListAdmins
@@ -177,6 +181,7 @@ impl Rpc {
             | Self::ReconcileStuckMelt
             | Self::ResolvePendingMelt
             | Self::ReviveMessage
+            | Self::DismissMessage
             | Self::SetControls => true,
         }
     }
@@ -246,6 +251,9 @@ impl Permission {
 
     pub const REVIVE_MESSAGE: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::ReviveMessage);
+
+    pub const DISMISS_MESSAGE: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::DismissMessage);
 
     pub const LIST_KEYSETS: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::ListKeysets);
@@ -969,6 +977,7 @@ pub(crate) mod tests {
             "ReconcileStuckMelt",
             "ListDeadMessages",
             "ReviveMessage",
+            "DismissMessage",
             "ListKeysets",
             "ListAdminLogs",
             "ListAdmins",
@@ -1023,6 +1032,10 @@ pub(crate) mod tests {
             permission("ReviveMessage")
         );
         assert_eq!(
+            crate::admin_permissions::Permission::DISMISS_MESSAGE,
+            permission("DismissMessage")
+        );
+        assert_eq!(
             crate::admin_permissions::Permission::RESOLVE_PENDING_MELT,
             permission("ResolvePendingMelt")
         );
@@ -1044,6 +1057,7 @@ pub(crate) mod tests {
             "ReconcileStuckMelt",
             "ListDeadMessages",
             "ReviveMessage",
+            "DismissMessage",
             "ListKeysets",
             "ListAdminLogs",
             "ResolvePendingMelt",

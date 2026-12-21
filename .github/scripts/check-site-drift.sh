@@ -88,6 +88,7 @@ tracked_rpcs=(
   ReconcileStuckMelt
   ListDeadMessages
   ReviveMessage
+  DismissMessage
   ListAdminLogs
   ListAdmins
   ResolvePendingMelt

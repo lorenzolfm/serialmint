@@ -267,6 +267,10 @@ pub(crate) enum Action {
     MessagesRevive {
         id: i64,
     },
+    MessagesDismiss {
+        id: database::queries::outbox::MessageId,
+        reason: String,
+    },
     Solvency {
         json: bool,
     },
@@ -1413,7 +1417,10 @@ fn fail_resolution(
 
 fn parse_messages(tail: &[String]) -> Result<ParsedAction, String> {
     let Some((sub, args)) = tail.split_first() else {
-        return Err("usage: serialmint admin messages <list-dead|revive <id>>".to_owned());
+        return Err(
+            "usage: serialmint admin messages <list-dead|revive <id>|dismiss <id> --reason <text>>"
+                .to_owned(),
+        );
     };
     if crate::commands::is_help(sub) {
         return Ok(ParsedAction::Help(crate::commands::HelpTopic::AdminMessages));
@@ -1474,7 +1481,54 @@ fn parse_messages(tail: &[String]) -> Result<ParsedAction, String> {
                 _ => Err("usage: serialmint admin messages revive <id>".to_owned()),
             }
         },
-        _ => Err("usage: serialmint admin messages <list-dead|revive <id>>".to_owned()),
+        "dismiss" => {
+            if contains_help(args) {
+                return Ok(ParsedAction::Help(crate::commands::HelpTopic::AdminMessagesDismiss));
+            }
+            let Some((raw_id, rest)) = args.split_first() else {
+                return Err(
+                    "usage: serialmint admin messages dismiss <id> --reason <text>".to_owned()
+                );
+            };
+            let parsed = parse_i64("id", raw_id)?;
+            let id = database::types::PositiveBigint::try_from(parsed)
+                .map(database::queries::outbox::MessageId::new)
+                .map_err(|_| format!("id {raw_id}: must be positive"))?;
+            let mut iter = rest.iter();
+            let mut reason = None;
+            while let Some(flag) = iter.next() {
+                match flag.as_str() {
+                    "--reason" => {
+                        take_flag_value(
+                            &mut iter,
+                            flag,
+                            &mut reason,
+                            "a non-empty reason",
+                            |value| {
+                                let limit = handlers::grpc::admin::RECONCILE_REASON_BYTES_MAX;
+                                if value.trim().is_empty() {
+                                    return Err("--reason: must not be empty".to_owned());
+                                }
+                                if value.len() > limit {
+                                    return Err(format!("--reason: must be at most {limit} bytes"));
+                                }
+                                Ok(value.to_owned())
+                            },
+                        )?;
+                    },
+                    other => {
+                        return Err(format!("admin messages dismiss: unexpected argument {other}"));
+                    },
+                }
+            }
+            let reason =
+                reason.ok_or_else(|| "admin messages dismiss: --reason is required".to_owned())?;
+            Ok(ParsedAction::Action(Action::MessagesDismiss { id, reason }))
+        },
+        _ => Err(
+            "usage: serialmint admin messages <list-dead|revive <id>|dismiss <id> --reason <text>>"
+                .to_owned(),
+        ),
     }
 }
 
@@ -2040,16 +2094,6 @@ fn format_cron_switch(cron: &crate::proto::admin::Cron, server_default: bool) ->
     }
 }
 
-fn encode_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        out.push(char::from(HEX[usize::from(byte >> 4)]));
-        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
-    }
-    out
-}
-
 fn read_ca_cert_pem(path: &std::path::Path) -> Result<Vec<u8>, String> {
     let file = std::fs::File::open(path)
         .map_err(|error| format!("ca-cert {}: {error}", path.display()))?;
@@ -2305,7 +2349,10 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
                 return fallback();
             };
             if !req.credential_id.is_empty() {
-                parts.push(format!("credential_id={}", encode_hex(&req.credential_id)));
+                parts.push(format!(
+                    "credential_id={}",
+                    cashu::hex::encode_lowercase_slice(&req.credential_id)
+                ));
             }
             if let Some(kind) = step_up_kind(req.proof.as_ref()) {
                 parts.push(format!("proof={kind}"));
@@ -2318,7 +2365,10 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
             if let Some(assertion) = req.assertion
                 && !assertion.credential_id.is_empty()
             {
-                parts.push(format!("credential_id={}", encode_hex(&assertion.credential_id)));
+                parts.push(format!(
+                    "credential_id={}",
+                    cashu::hex::encode_lowercase_slice(&assertion.credential_id)
+                ));
             }
         },
         features::admin_permissions::Rpc::GrantPermission => {
@@ -2431,6 +2481,15 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
                 return fallback();
             };
             parts.push(format!("message_id={}", req.id));
+        },
+        features::admin_permissions::Rpc::DismissMessage => {
+            let Ok(req) = crate::proto::admin::DismissMessageRequest::decode(body) else {
+                return fallback();
+            };
+            parts.push(format!("message_id={}", req.id));
+            if !req.reason.is_empty() {
+                parts.push(format!("reason={}", log_value(&req.reason)));
+            }
         },
         features::admin_permissions::Rpc::ListAdminLogs => {
             let Ok(req) = crate::proto::admin::ListAdminLogsRequest::decode(body) else {
@@ -3044,6 +3103,27 @@ async fn run_with_io(
                 .and_then(|()| io.out.flush())
                 .map_err(|error| format!("stdout: {error}"))?;
         },
+        Action::MessagesDismiss { id, reason } => {
+            let token = read_session_token(session_file)?;
+            let message_id = *id;
+            let confirmation = io
+                .prompt_line(&format!(
+                    "Dismiss dead outbox message {message_id}? This permanently deletes the \
+                     message. Type yes to confirm",
+                ))
+                .await?;
+            if confirmation.as_str() != "yes" {
+                return Err("message dismissal aborted".to_owned());
+            }
+            let request = authorized(
+                crate::proto::admin::DismissMessageRequest { id: message_id, reason },
+                &token,
+            )?;
+            client.dismiss_message(request).await.map_err(|status| format_status(&status))?;
+            writeln!(io.out, "message {message_id} dismissed")
+                .and_then(|()| io.out.flush())
+                .map_err(|error| format!("stdout: {error}"))?;
+        },
         Action::Solvency { json } => {
             let token = read_session_token(session_file)?;
             let request = authorized(crate::proto::admin::GetSolvencyRequest {}, &token)?;
@@ -3614,7 +3694,7 @@ fn write_logs_list(
                     .map(|session| session.admin_public_id.as_str()),
                 session_id: log.session.as_ref().map(|session| session.id),
                 commit: log.commit.as_deref(),
-                trace_id: log.trace_id.as_deref().map(encode_hex),
+                trace_id: log.trace_id.as_deref().map(cashu::hex::encode_lowercase_slice),
                 request_summary: decode_request_body(&log.method, &log.request_body),
             })
             .collect();
@@ -3638,7 +3718,10 @@ fn write_logs_list(
                 None => ("-", "-".to_owned()),
             };
             let commit = log.commit.as_deref().unwrap_or("-");
-            let trace = log.trace_id.as_deref().map_or_else(|| "-".to_owned(), encode_hex);
+            let trace = log
+                .trace_id
+                .as_deref()
+                .map_or_else(|| "-".to_owned(), cashu::hex::encode_lowercase_slice);
             let body = decode_request_body(&log.method, &log.request_body);
             writeln!(
                 out,
@@ -4881,6 +4964,20 @@ mod tests {
             parse_request(&["messages", "revive", "9"]).action,
             crate::admin_cli::Action::MessagesRevive { id: 9 }
         );
+        let nine = database::queries::outbox::MessageId::parse("9").unwrap();
+        assert_eq!(
+            parse_request(&["messages", "dismiss", "9", "--reason", "OPS-9"]).action,
+            crate::admin_cli::Action::MessagesDismiss { id: nine, reason: "OPS-9".to_owned() }
+        );
+        let max_reason = "x".repeat(handlers::grpc::admin::RECONCILE_REASON_BYTES_MAX);
+        assert_eq!(
+            parse_request(&["messages", "dismiss", "9", "--reason", &max_reason]).action,
+            crate::admin_cli::Action::MessagesDismiss { id: nine, reason: max_reason }
+        );
+        assert_eq!(
+            crate::admin_cli::parse(&words(&["messages", "dismiss", "--help"])),
+            Ok(crate::admin_cli::Parsed::Help(crate::commands::HelpTopic::AdminMessagesDismiss))
+        );
         assert!(crate::admin_cli::parse(&words(&["messages"])).is_err());
         assert!(crate::admin_cli::parse(&words(&["messages", "bad"])).is_err());
         assert!(crate::admin_cli::parse(&words(&["messages", "list-dead", "--address"])).is_err());
@@ -4914,6 +5011,31 @@ mod tests {
         assert!(crate::admin_cli::parse(&words(&["messages", "revive"])).is_err());
         assert!(crate::admin_cli::parse(&words(&["messages", "revive", "0"])).is_err());
         assert!(crate::admin_cli::parse(&words(&["messages", "revive", "-1"])).is_err());
+        assert!(crate::admin_cli::parse(&words(&["messages", "dismiss"])).is_err());
+        assert!(crate::admin_cli::parse(&words(&["messages", "dismiss", "9"])).is_err());
+        assert!(
+            crate::admin_cli::parse(&words(&["messages", "dismiss", "0", "--reason", "OPS-1"]))
+                .is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&["messages", "dismiss", "-1", "--reason", "OPS-1"]))
+                .is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&["messages", "dismiss", "9", "--reason", "   "]))
+                .is_err()
+        );
+        let too_long = "x".repeat(1025);
+        assert!(
+            crate::admin_cli::parse(&words(&["messages", "dismiss", "9", "--reason", &too_long]))
+                .is_err()
+        );
+        assert!(
+            crate::admin_cli::parse(&words(&[
+                "messages", "dismiss", "9", "--reason", "a", "--reason", "b",
+            ]))
+            .is_err()
+        );
     }
 
     #[test]
@@ -5094,8 +5216,8 @@ mod tests {
         crate::admin_cli::trim_line_ending(&mut lf);
         assert_eq!(lf, "world");
 
-        assert_eq!(crate::admin_cli::encode_hex(&[]), "");
-        assert_eq!(crate::admin_cli::encode_hex(&[0x00, 0x0a, 0xfe, 0xff]), "000afeff");
+        assert_eq!(cashu::hex::encode_lowercase_slice(&[]), "");
+        assert_eq!(cashu::hex::encode_lowercase_slice(&[0x00, 0x0a, 0xfe, 0xff]), "000afeff");
 
         assert_eq!(crate::admin_cli::format_timestamp(None), "-");
         assert_eq!(
@@ -5504,6 +5626,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         rotated_expected_ids: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         cron_switches: std::sync::Arc<std::sync::Mutex<Vec<(String, bool)>>>,
         revived_ids: std::sync::Arc<std::sync::Mutex<Vec<i64>>>,
+        dismissed: std::sync::Arc<std::sync::Mutex<Vec<(i64, String)>>>,
     }
 
     impl tonic::server::NamedService for MockAdminGrpc {
@@ -5529,6 +5652,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             let rotated_ids = std::sync::Arc::clone(&self.rotated_expected_ids);
             let cron_switches = std::sync::Arc::clone(&self.cron_switches);
             let revived_ids = std::sync::Arc::clone(&self.revived_ids);
+            let dismissed = std::sync::Arc::clone(&self.dismissed);
             Box::pin(async move {
                 let path = req.uri().path().to_owned();
                 let body_bytes =
@@ -5582,6 +5706,14 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                             &crate::proto::admin::ReviveMessageResponse {},
                         )
                     },
+                    "/serialmint.admin.v1.AdminService/DismissMessage" => {
+                        let decoded: crate::proto::admin::DismissMessageRequest =
+                            prost::Message::decode(payload).unwrap();
+                        dismissed.lock().unwrap().push((decoded.id, decoded.reason));
+                        prost::Message::encode_to_vec(
+                            &crate::proto::admin::DismissMessageResponse {},
+                        )
+                    },
                     other => {
                         let response = tonic::Status::unimplemented(other).into_http();
                         return Ok(response);
@@ -5614,11 +5746,13 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         let rotated_ids = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let cron_switches = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let revived_ids = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let dismissed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let mock = MockAdminGrpc {
             list_keysets_calls: std::sync::Arc::clone(&list_calls),
             rotated_expected_ids: std::sync::Arc::clone(&rotated_ids),
             cron_switches: std::sync::Arc::clone(&cron_switches),
             revived_ids: std::sync::Arc::clone(&revived_ids),
+            dismissed: std::sync::Arc::clone(&dismissed),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -5700,6 +5834,19 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         assert!(prompt.contains("Type yes to confirm"), "{prompt}");
         assert_eq!(out, "message 42 revived\n");
         assert_eq!(*revived_ids.lock().unwrap(), [42]);
+
+        let dismiss_args = ["messages", "dismiss", "42", "--reason", "OPS-42"];
+        for bad in ["no\n", "YES\n", "y\n"] {
+            let aborted = run_cli(&trusted, &token_path, &dismiss_args, bad).await.unwrap_err();
+            assert_eq!(aborted, "message dismissal aborted", "{bad:?}");
+        }
+        assert!(dismissed.lock().unwrap().is_empty());
+        let (out, prompt) = run_cli(&trusted, &token_path, &dismiss_args, "yes\n").await.unwrap();
+        assert!(prompt.contains("42"), "{prompt}");
+        assert!(prompt.contains("permanently deletes"), "{prompt}");
+        assert!(prompt.contains("Type yes to confirm"), "{prompt}");
+        assert_eq!(out, "message 42 dismissed\n");
+        assert_eq!(*dismissed.lock().unwrap(), [(42, "OPS-42".to_owned())]);
 
         shutdown.send(()).unwrap();
         server.await.unwrap().unwrap();
@@ -7496,6 +7643,19 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                 &revive_bytes,
             ),
             "message_id=77",
+        );
+
+        let dismiss_bytes = crate::proto::admin::DismissMessageRequest {
+            id: 88,
+            reason: "OPS-88 orphaned dead row".to_owned(),
+        }
+        .encode_to_vec();
+        assert_eq!(
+            crate::admin_cli::decode_request_body(
+                "/serialmint.admin.v1.AdminService/DismissMessage",
+                &dismiss_bytes,
+            ),
+            "message_id=88 reason=OPS-88\\u{20}orphaned\\u{20}dead\\u{20}row",
         );
 
         let sign_in_bytes = crate::proto::admin::SignInRequest {

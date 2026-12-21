@@ -2490,6 +2490,32 @@ async fn melt_quotes_and_change_outputs_refuse_every_illegal_state() {
             Some("melt_quotes_active_payment_hash"),
         ),
         (
+            "two pending melt quotes for same pay_message_id",
+            "UPDATE melt_quotes SET pending_at = created_at, pay_message_id = 1;
+             INSERT INTO melt_quotes (
+               quote_sha256, unit, amount, fee_reserve, request, payment_hash,
+               created_at, expires_at, pending_at, pay_message_id, paid_at, fee_paid,
+               preimage, state_version
+             ) VALUES (
+               decode(repeat('68', 32), 'hex'),
+               'sat',
+               100,
+               2,
+               'lnbc100n1p0testmelt',
+               decode(repeat('57', 32), 'hex'),
+               '2026-11-29 12:00:00+00',
+               '2026-11-29 12:10:00+00',
+               '2026-11-29 12:00:01+00',
+               1,
+               NULL,
+               NULL,
+               NULL,
+               1
+             )",
+            tokio_postgres::error::SqlState::UNIQUE_VIOLATION,
+            Some("melt_quotes_pay_message_id"),
+        ),
+        (
             "amountless bolt11 without amountless_amount_msat",
             "INSERT INTO melt_quotes (
                quote_sha256, unit, amount, fee_reserve, request, payment_hash,

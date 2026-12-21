@@ -353,6 +353,13 @@ impl Kept for crate::proto::admin::GetSolvencyRequest {
     }
 }
 
+impl Kept for crate::proto::admin::DismissMessageRequest {
+    fn kept(&self) -> Self {
+        let Self { id, reason } = self;
+        Self { id: *id, reason: reason.clone() }
+    }
+}
+
 impl Kept for crate::proto::admin::GetControlsRequest {
     fn kept(&self) -> Self {
         let Self {} = self;
@@ -435,6 +442,9 @@ pub(crate) fn redact_logged_body(
         },
         features::admin_permissions::Rpc::ReviveMessage => {
             redact_message::<crate::proto::admin::ReviveMessageRequest>(body)
+        },
+        features::admin_permissions::Rpc::DismissMessage => {
+            redact_message::<crate::proto::admin::DismissMessageRequest>(body)
         },
         features::admin_permissions::Rpc::ListAdminLogs => {
             redact_message::<crate::proto::admin::ListAdminLogsRequest>(body)
@@ -1032,6 +1042,13 @@ mod tests {
         assert!(revive_request.kept() == revive_request);
         holds_no_secret("ReviveMessage", &revive_request.kept().encode_to_vec());
 
+        let dismiss_request = crate::proto::admin::DismissMessageRequest {
+            id: 42,
+            reason: "OPS-42 historical dead message".to_owned(),
+        };
+        assert!(dismiss_request.kept() == dismiss_request);
+        holds_no_secret("DismissMessage", &dismiss_request.kept().encode_to_vec());
+
         let list_keysets = crate::proto::admin::ListKeysetsRequest {};
         assert!(list_keysets.kept() == list_keysets);
         holds_no_secret("ListKeysets", &list_keysets.kept().encode_to_vec());
@@ -1431,6 +1448,13 @@ mod tests {
             },
         );
         check("ReviveMessage", &crate::proto::admin::ReviveMessageRequest { id: 12 });
+        check(
+            "DismissMessage",
+            &crate::proto::admin::DismissMessageRequest {
+                id: 12,
+                reason: "OPS-12 historical dead message".to_owned(),
+            },
+        );
         check(
             "ListAdminLogs",
             &crate::proto::admin::ListAdminLogsRequest {

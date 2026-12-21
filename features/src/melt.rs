@@ -1995,6 +1995,9 @@ async fn settle_commit_loaded(
     assert_eq!(quote.quote_digest(), commit.quote_digest);
     assert_eq!(quote.state_version(), commit.expected_state_version);
     assert!(commit.preimage.matches(quote.payment_hash()));
+    let pay_message_id = quote
+        .pay_message_id()
+        .unwrap_or_else(|| unreachable!("pending melt quote holds pay_message_id"));
 
     let change_count = match &commit.change {
         ChangeCommit::None => 0,
@@ -2073,6 +2076,13 @@ async fn settle_commit_loaded(
             .unwrap_or_else(|| unreachable!("state_version fits in u32"))
     );
     crate::watch::changed::<MeltQuoteWatch>(connection, &commit.quote_digest).await?;
+    if database::queries::outbox::delete_inactive(connection, pay_message_id).await? {
+        tracing::debug!(
+            melt_quote_id = *paid_quote.id(),
+            pay_message_id = *pay_message_id,
+            "deleted inactive melt payment outbox message on settlement"
+        );
+    }
 
     Ok((Box::new(paid_quote), change_count))
 }
@@ -2157,7 +2167,9 @@ async fn fail_commit_loaded(
     quote: database::queries::melt_quotes::MeltQuote,
 ) -> Result<Box<database::queries::melt_quotes::MeltQuote>, database::Error> {
     let quote_digest = quote.quote_digest();
-    assert!(quote.pay_message_id().is_some());
+    let pay_message_id = quote
+        .pay_message_id()
+        .unwrap_or_else(|| unreachable!("pending melt quote holds pay_message_id"));
     let pending_proofs =
         database::queries::proofs::find_by_melt_quote(connection, quote.id()).await?;
     let deleted_proofs =
@@ -2176,6 +2188,13 @@ async fn fail_commit_loaded(
         .await?
         .unwrap_or_else(|| unreachable!("FOR UPDATE lock holds pending quote at state_version"));
     crate::watch::changed::<MeltQuoteWatch>(connection, &quote_digest).await?;
+    if database::queries::outbox::delete_inactive(connection, pay_message_id).await? {
+        tracing::debug!(
+            melt_quote_id = *unpaid_quote.id(),
+            pay_message_id = *pay_message_id,
+            "deleted inactive melt payment outbox message on failure"
+        );
+    }
     Ok(Box::new(unpaid_quote))
 }
 
@@ -5276,6 +5295,158 @@ mod tests {
         assert!(matches!(reconcile(&melt).await, crate::melt::FailOutcome::Failed { .. }));
     }
 
+    #[tokio::test]
+    async fn settle_and_fail_delete_inactive_outbox_rows_and_leave_live_rows_untouched() {
+        let (test_database, pool, mint_keys, keyset) = setup(2).await;
+        let node_info = test_node_info();
+        let future_seconds: u64 = 2_000_000_000;
+        let (pg, connection) =
+            tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+        let pg_task = tokio::spawn(connection);
+
+        let make_pending = |tag: u8, secret_label: &str| {
+            let pool = pool.clone();
+            let mint_keys = std::sync::Arc::clone(&mint_keys);
+            let secret_label = secret_label.to_owned();
+            async move {
+                let preimage = database::queries::melt_quotes::PaymentPreimage::new([tag; 32]);
+                let invoice = signed_invoice(Some(10_000), preimage, future_seconds, 3600);
+                let crate::melt::QuoteOutcome::Quoted { quote_id, .. } = crate::melt::quote(
+                    &pool,
+                    database::queries::keysets::MintUnit::Sat,
+                    invoice,
+                    None,
+                    &node_info,
+                )
+                .await
+                .unwrap() else {
+                    panic!("expected Quoted");
+                };
+                let input = make_proof(&mint_keys, &keyset, 16, &secret_label);
+                let crate::melt::MeltOutcome::Sent { quote } =
+                    crate::melt::melt(&pool, &mint_keys, quote_id, vec![input], Vec::new())
+                        .await
+                        .unwrap()
+                else {
+                    panic!("expected Sent");
+                };
+                let database::queries::melt_quotes::MeltQuoteState::Pending {
+                    pay_message_id, ..
+                } = quote.state()
+                else {
+                    panic!("expected Pending");
+                };
+                (*quote, pay_message_id, preimage)
+            }
+        };
+
+        let (quote_dead_fail, dead_fail_id, _) = make_pending(0xa1, "dead-fail").await;
+        pg.execute(
+            "UPDATE outbox SET dead_at = now(), attempts = tries_max, last_error = 'boom' \
+             WHERE id = $1",
+            &[&*dead_fail_id],
+        )
+        .await
+        .unwrap();
+        let pending = crate::melt::PendingMelt {
+            quote: quote_dead_fail,
+            outbox_state: database::queries::outbox::MessageState::Dead { revivals: 0 },
+        };
+        assert!(matches!(
+            crate::melt::reconcile_failed(&pool, &pending).await.unwrap(),
+            crate::melt::FailOutcome::Failed { .. }
+        ));
+        let state = pool
+            .read(async move |connection| {
+                database::queries::outbox::message_states(connection, &[dead_fail_id]).await
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            state.get(&dead_fail_id),
+            Some(&database::queries::outbox::MessageState::Finished)
+        );
+
+        let (quote_dead_settle, dead_settle_id, preimage_dead_settle) =
+            make_pending(0xa2, "dead-settle").await;
+        pg.execute(
+            "UPDATE outbox SET dead_at = now(), attempts = tries_max, last_error = 'boom' \
+             WHERE id = $1",
+            &[&*dead_settle_id],
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            crate::melt::settled(
+                &pool,
+                &mint_keys,
+                quote_dead_settle.quote_digest(),
+                preimage_dead_settle,
+                0,
+            )
+            .await
+            .unwrap(),
+            crate::melt::SettleOutcome::Settled { .. }
+        ));
+        let state = pool
+            .read(async move |connection| {
+                database::queries::outbox::message_states(connection, &[dead_settle_id]).await
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            state.get(&dead_settle_id),
+            Some(&database::queries::outbox::MessageState::Finished)
+        );
+
+        let (quote_live_settle, live_settle_id, preimage_live_settle) =
+            make_pending(0xa3, "live-settle").await;
+        assert!(matches!(
+            crate::melt::settled(
+                &pool,
+                &mint_keys,
+                quote_live_settle.quote_digest(),
+                preimage_live_settle,
+                0,
+            )
+            .await
+            .unwrap(),
+            crate::melt::SettleOutcome::Settled { .. }
+        ));
+        let state = pool
+            .read(async move |connection| {
+                database::queries::outbox::message_states(connection, &[live_settle_id]).await
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            state.get(&live_settle_id),
+            Some(&database::queries::outbox::MessageState::Live)
+        );
+
+        let (quote_live_fail, live_fail_id, _) = make_pending(0xa4, "live-fail").await;
+        assert!(matches!(
+            crate::melt::failed(
+                &pool,
+                quote_live_fail.quote_digest(),
+                quote_live_fail.state_version(),
+            )
+            .await
+            .unwrap(),
+            crate::melt::FailOutcome::Failed { .. }
+        ));
+        let state = pool
+            .read(async move |connection| {
+                database::queries::outbox::message_states(connection, &[live_fail_id]).await
+            })
+            .await
+            .unwrap();
+        assert_eq!(state.get(&live_fail_id), Some(&database::queries::outbox::MessageState::Live));
+
+        drop(pg);
+        pg_task.await.unwrap().unwrap();
+    }
+
     async fn measure_statements<T, Fut>(
         test_database: &database::testing::TestDatabase,
         run: impl FnOnce(database::Pool) -> Fut,
@@ -5434,7 +5605,7 @@ mod tests {
             warm_settled,
             crate::melt::SettleOutcome::Settled { change_count: 1, .. }
         ));
-        assert_eq!(warm_settle_statements, 11);
+        assert_eq!(warm_settle_statements, 12);
 
         let preimage_no_change = database::queries::melt_quotes::PaymentPreimage::new([0x92; 32]);
         let invoice_no_change =

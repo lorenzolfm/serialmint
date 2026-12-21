@@ -22,129 +22,28 @@ const _: () = assert!(BATCH_MAX.get() == 100);
 
 const _: () = assert!(size_of::<sha2::digest::Output<sha2::Sha256>>() == DIGEST_BYTES);
 
-#[derive(
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Hash,
-    diesel::expression::AsExpression,
-    diesel::deserialize::FromSqlRow,
-)]
-#[diesel(sql_type = crate::schema::sql_types::Sha256)]
-pub struct QuoteDigest([u8; DIGEST_BYTES]);
-
-impl std::fmt::Debug for QuoteDigest {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("QuoteDigest(..)")
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct InvalidQuoteDigestError;
-
-impl std::fmt::Display for InvalidQuoteDigestError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("is not 64 lowercase hexadecimal characters")
-    }
-}
-
-impl std::error::Error for InvalidQuoteDigestError {}
+crate::types::sql::sql_digest_32!(
+    QuoteDigest as crate::schema::sql_types::Sha256,
+    label: "quote_sha256",
+    sql_name: "sha256",
+    debug: redacted,
+    hex: InvalidQuoteDigestError,
+);
 
 impl QuoteDigest {
     #[must_use]
     pub fn from_uuidv7(quote_id: crate::types::Uuidv7) -> Self {
         Self(sha2::Sha256::digest(quote_id.as_bytes()).into())
     }
-
-    #[must_use]
-    pub fn to_hex(self) -> String {
-        encode_lower_hex(&self.0)
-    }
-
-    pub fn from_hex(text: &str) -> Result<Self, InvalidQuoteDigestError> {
-        decode_lower_hex_32(text).map(Self).ok_or(InvalidQuoteDigestError)
-    }
 }
 
-crate::types::sql::delegate_to_sql!(
-    QuoteDigest as crate::schema::sql_types::Sha256 => Binary,
-    |value| value.0.as_slice(),
-);
-
-crate::types::sql::delegate_from_sql!(
-    QuoteDigest as crate::schema::sql_types::Sha256 => Binary(Vec<u8>),
-    |raw| {
-        let array: [u8; DIGEST_BYTES] = raw.try_into().map_err(|raw: Vec<u8>| {
-            format!("a quote_sha256 of {} bytes, where sha256 is {DIGEST_BYTES}", raw.len())
-        })?;
-        Ok(Self(array))
-    },
-);
-
-#[derive(
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Hash,
-    diesel::expression::AsExpression,
-    diesel::deserialize::FromSqlRow,
-)]
-#[diesel(sql_type = crate::schema::sql_types::Sha256)]
-pub struct PaymentHash([u8; DIGEST_BYTES]);
-
-impl std::fmt::Debug for PaymentHash {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "PaymentHash({})", encode_lower_hex(&self.0))
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct InvalidPaymentHash;
-
-impl std::fmt::Display for InvalidPaymentHash {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("is not 64 lowercase hexadecimal characters")
-    }
-}
-
-impl std::error::Error for InvalidPaymentHash {}
-
-impl PaymentHash {
-    #[must_use]
-    pub const fn new(bytes: [u8; DIGEST_BYTES]) -> Self {
-        Self(bytes)
-    }
-
-    #[must_use]
-    pub const fn as_bytes(&self) -> &[u8; DIGEST_BYTES] {
-        &self.0
-    }
-
-    #[must_use]
-    pub fn to_hex(self) -> String {
-        encode_lower_hex(&self.0)
-    }
-
-    pub fn from_hex(text: &str) -> Result<Self, InvalidPaymentHash> {
-        decode_lower_hex_32(text).map(Self).ok_or(InvalidPaymentHash)
-    }
-}
-
-crate::types::sql::delegate_to_sql!(
-    PaymentHash as crate::schema::sql_types::Sha256 => Binary,
-    |value| value.0.as_slice(),
-);
-
-crate::types::sql::delegate_from_sql!(
-    PaymentHash as crate::schema::sql_types::Sha256 => Binary(Vec<u8>),
-    |raw| {
-        let array: [u8; DIGEST_BYTES] = raw.try_into().map_err(|raw: Vec<u8>| {
-            format!("a payment_hash of {} bytes, where sha256 is {DIGEST_BYTES}", raw.len())
-        })?;
-        Ok(Self(array))
-    },
+crate::types::sql::sql_digest_32!(
+    PaymentHash as crate::schema::sql_types::Sha256,
+    label: "payment_hash",
+    sql_name: "sha256",
+    debug: hex,
+    accessors: bytes,
+    hex: InvalidPaymentHash,
 );
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1025,40 +924,6 @@ pub async fn delete_unpaid_expired_before(
         .filter(crate::schema::mint_quotes::paid_at.is_null())
         .filter(crate::schema::mint_quotes::expires_at.le(before));
     diesel::delete(targets).execute_at_most(connection, usize::from(batch.get())).await
-}
-
-pub(crate) fn encode_lower_hex(bytes: &[u8; DIGEST_BYTES]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut output = String::with_capacity(DIGEST_BYTES * 2);
-    for &byte in bytes {
-        output.push(char::from(DIGITS[usize::from(byte >> 4)]));
-        output.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
-    }
-    output
-}
-
-pub(crate) fn decode_lower_hex_32(text: &str) -> Option<[u8; DIGEST_BYTES]> {
-    let raw = text.as_bytes();
-    if raw.len() != DIGEST_BYTES * 2 {
-        return None;
-    }
-    let mut bytes = [0_u8; DIGEST_BYTES];
-    let (pairs, remainder) = raw.as_chunks::<2>();
-    assert_eq!(remainder, b"");
-    for (slot, pair) in bytes.iter_mut().zip(pairs) {
-        let high = decode_lower_hex_nibble(pair[0])?;
-        let low = decode_lower_hex_nibble(pair[1])?;
-        *slot = (high << 4) + low;
-    }
-    Some(bytes)
-}
-
-const fn decode_lower_hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        _ => None,
-    }
 }
 
 #[diesel::declare_sql_function]
