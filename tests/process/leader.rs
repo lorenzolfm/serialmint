@@ -252,7 +252,7 @@ async fn at_sigterm_to_a_standby_it_exits_within_the_drain_window_and_never_take
 }
 
 #[tokio::test]
-async fn a_leader_whose_session_ends_stops_its_tasks_and_exits_1() {
+async fn a_leader_whose_session_ends_stops_its_tasks_stays_ready_and_waits_again() {
     let test_database = database::testing::test_database().await;
     let look = look(test_database.url()).await;
     let (leader, standby) =
@@ -260,14 +260,27 @@ async fn a_leader_whose_session_ends_stops_its_tasks_and_exits_1() {
 
     end_the_session(&look, true).await;
     standby.line(LEADING).await;
-    let ended = leader.ended(tokio::time::Instant::now()).await;
-    assert_eq!(ended.status.code(), Some(1), "{}: {}", ended.status, ended.stdout);
-    crate::line_of(&ended.stdout, STOPPED);
-    let stopped = crate::line_of(&ended.stdout, "stopped error=leader: the session that held");
-    assert!(stopped.contains(" ERROR "), "{stopped}");
-    until_advisory(&look, (1, 0)).await;
+    leader.line(STOPPED).await;
+    let lost = leader.line("the leader's lock was lost, and it tries again").await;
+    assert!(lost.contains(" WARN ") && lost.contains(" retry_seconds=5"), "{lost}");
+    until_advisory(&look, (1, 1)).await;
+    let ready = crate::booted::rest(leader.rest_address, "GET", "/readyz", &[], "").await;
+    assert!(ready.starts_with("HTTP/1.1 200 OK\r\n"), "{ready}");
 
     standby.terminate().await.well();
+    until_advisory(&look, (1, 0)).await;
+    let waited = tokio::time::timeout(crate::WAIT_MAX, async {
+        while leader.lines().iter().filter(|line| line.contains(LEADING)).count() < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    });
+    assert!(
+        waited.await.is_ok(),
+        "leader did not re-acquire leadership:\n{}",
+        leader.lines().join("\n")
+    );
+
+    leader.terminate().await.well();
 }
 
 #[tokio::test]

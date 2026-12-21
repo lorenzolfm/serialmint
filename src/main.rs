@@ -510,32 +510,7 @@ async fn serve(
             });
         }
 
-        let signal = tokio::select! {
-            signal = signals.next() => signal,
-            failure = tasks.failure() => break 'ran failed(&failure),
-        };
-        let signalled = tokio::time::Instant::now();
-        let flush_by = signalled + crate::shutdown::SHUTDOWN_MAX;
-        let drain_seconds = drain_window.get().as_secs();
-        tracing::info!(signal = signal.name(), drain_seconds, "draining");
-        drop(drain);
-        assert!(drain_window.get() <= crate::shutdown::DRAIN_MAX, "{:?}", drain_window.get());
-        let window = tokio::select! {
-            () = tokio::time::sleep(drain_window.get()) => Window::RanItsCourse,
-            signal = signals.next() => break 'ran Ran::Interrupted(signal),
-            failure = tasks.failure() => {
-                stopped(&failure);
-                Window::CutShort
-            },
-        };
-
-        let stopping = tasks.stop();
-
-        let waited = tokio::select! {
-            waited = stopping.wait(signalled + crate::shutdown::FINISHED_BY) => waited,
-            signal = signals.next() => break 'ran Ran::Interrupted(signal),
-        };
-        ended(window, waited, flush_by)
+        wait_for_stop(tasks, drain, drain_window, &mut signals).await
     };
     let (code, flush_by) = match ran {
         Ran::Stopped { flush_by } => (std::process::ExitCode::SUCCESS, flush_by),
@@ -631,6 +606,64 @@ async fn verify_unpaid_replay_from_first(
          settlement replays from settle_index 1"
     );
     Ok(CursorBootstrapOutcome::DeferredToFirstSettled)
+}
+
+trait SignalStream {
+    async fn next(&mut self) -> crate::shutdown::Signal;
+}
+
+impl SignalStream for crate::shutdown::Signals {
+    async fn next(&mut self) -> crate::shutdown::Signal {
+        Self::next(self).await
+    }
+}
+
+enum Trigger {
+    Signal(crate::shutdown::Signal),
+    Failure(stop::Failure),
+}
+
+async fn wait_for_stop(
+    mut tasks: stop::Tasks,
+    drain: stop::Drain,
+    drain_window: crate::shutdown::DrainWindow,
+    signals: &mut impl SignalStream,
+) -> Ran {
+    let trigger = tokio::select! {
+        signal = signals.next() => Trigger::Signal(signal),
+        failure = tasks.failure() => Trigger::Failure(failure),
+    };
+    let signalled = tokio::time::Instant::now();
+    let flush_by = signalled + crate::shutdown::SHUTDOWN_MAX;
+    let window = match trigger {
+        Trigger::Signal(signal) => {
+            let drain_seconds = drain_window.get().as_secs();
+            tracing::info!(signal = signal.name(), drain_seconds, "draining");
+            drop(drain);
+            assert!(drain_window.get() <= crate::shutdown::DRAIN_MAX, "{:?}", drain_window.get());
+            tokio::select! {
+                () = tokio::time::sleep(drain_window.get()) => Window::RanItsCourse,
+                signal = signals.next() => return Ran::Interrupted(signal),
+                failure = tasks.failure() => {
+                    stopped(&failure);
+                    Window::CutShort
+                },
+            }
+        },
+        Trigger::Failure(failure) => {
+            stopped(&failure);
+            drop(drain);
+            Window::CutShort
+        },
+    };
+
+    let stopping = tasks.stop();
+
+    let waited = tokio::select! {
+        waited = stopping.wait(signalled + crate::shutdown::FINISHED_BY) => waited,
+        signal = signals.next() => return Ran::Interrupted(signal),
+    };
+    ended(window, waited, flush_by)
 }
 
 enum Ran {
@@ -1486,5 +1519,75 @@ mx1J1A==
         assert!(last_gauge_value(&exporter, &provider, crate::DATABASE_TLS_EXPIRY_METRIC) > 0);
         drop(guard);
         handle.await.unwrap();
+    }
+
+    struct ChannelSignals(tokio::sync::mpsc::UnboundedReceiver<crate::shutdown::Signal>);
+
+    impl crate::SignalStream for ChannelSignals {
+        async fn next(&mut self) -> crate::shutdown::Signal {
+            match self.0.recv().await {
+                Some(signal) => signal,
+                None => std::future::pending().await,
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_top_level_task_failure_drops_drain_and_waits_for_siblings_before_failing() {
+        let mut tasks = stop::Tasks::new();
+        let (draining, drain) = stop::Draining::within(&tasks);
+        let sibling_finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sibling_saw_drain = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        tasks.spawn("failing", |_stop| async {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            Err("boom".into())
+        });
+        let sibling_draining = draining.clone();
+        let finished_flag = std::sync::Arc::clone(&sibling_finished);
+        let drain_flag = std::sync::Arc::clone(&sibling_saw_drain);
+        tasks.spawn("sibling", |stop| async move {
+            stop.closed().await;
+            drain_flag.store(sibling_draining.has_begun(), std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            finished_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        });
+
+        let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut signals = ChannelSignals(rx);
+        let drain_window: crate::shutdown::DrainWindow = "2".parse().unwrap();
+        let started = tokio::time::Instant::now();
+        let ran = crate::wait_for_stop(tasks, drain, drain_window, &mut signals).await;
+
+        assert!(draining.has_begun());
+        assert!(sibling_saw_drain.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(sibling_finished.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(started.elapsed() >= std::time::Duration::from_secs(2));
+        assert!(started.elapsed() < crate::shutdown::FINISHED_BY);
+        assert!(matches!(ran, crate::Ran::Failed { .. }));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_signal_during_failure_shutdown_interrupts_the_wait() {
+        let mut tasks = stop::Tasks::new();
+        let (_draining, drain) = stop::Draining::within(&tasks);
+
+        tasks.spawn("failing", |_stop| async { Err("boom".into()) });
+        tasks.spawn("slow", |stop| async move {
+            stop.closed().await;
+            tokio::time::sleep(crate::shutdown::FINISHED_BY).await;
+            Ok(())
+        });
+
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut signals = ChannelSignals(rx);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            let _sent = tx.send(crate::shutdown::Signal::Interrupt);
+        });
+        let drain_window: crate::shutdown::DrainWindow = "2".parse().unwrap();
+        let ran = crate::wait_for_stop(tasks, drain, drain_window, &mut signals).await;
+        assert!(matches!(ran, crate::Ran::Interrupted(crate::shutdown::Signal::Interrupt)));
     }
 }

@@ -1,5 +1,11 @@
 const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
 
+enum Ended {
+    Stopped,
+    Failed(String),
+    Lost(database_runtime::lock::Lost),
+}
+
 pub(crate) async fn lead(
     outbox_database: database_runtime::Database,
     settlement_database: database_runtime::Database,
@@ -9,71 +15,116 @@ pub(crate) async fn lead(
     draining: stop::Draining,
     stop: stop::Stop,
 ) -> Result<(), stop::Error> {
-    let acquired = 'acquire: loop {
-        let acquired = tokio::select! {
-            biased;
-            () = draining.begun() => break 'acquire std::ops::ControlFlow::Break(()),
-            acquired = sessions.acquire(database_runtime::lock::Lock::Leader) => acquired,
+    loop {
+        let acquired = 'acquire: loop {
+            let acquired = tokio::select! {
+                biased;
+                () = draining.begun() => break 'acquire std::ops::ControlFlow::Break(()),
+                () = stop.closed() => return Ok(()),
+                acquired = sessions.acquire(database_runtime::lock::Lock::Leader) => acquired,
+            };
+            match acquired {
+                Ok(held) => break 'acquire std::ops::ControlFlow::Continue(held),
+                Err(error) => {
+                    let retry_seconds = RETRY_AFTER.as_secs();
+                    tracing::warn!(%error, retry_seconds, "no wait for the leader's lock");
+                },
+            }
+            tokio::select! {
+                biased;
+                () = draining.begun() => break 'acquire std::ops::ControlFlow::Break(()),
+                () = stop.closed() => return Ok(()),
+                () = tokio::time::sleep(RETRY_AFTER) => {},
+            }
         };
-        match acquired {
-            Ok(held) => break 'acquire std::ops::ControlFlow::Continue(held),
-            Err(error) => {
+        let std::ops::ControlFlow::Continue(mut held) = acquired else {
+            assert!(draining.has_begun(), "the wait for the leader's lock ends at the drain alone");
+            stop.closed().await;
+            return Ok(());
+        };
+        tracing::info!("leading");
+
+        let mut tasks = stop::Tasks::new();
+        let quotes_database = outbox_database.clone();
+        tasks.spawn("quotes gauge", |stop| async move {
+            serialmint::quotes::gauge(quotes_database, stop).await;
+            Ok(())
+        });
+        let gauge_database = outbox_database.clone();
+        let gauge_addresses = outbox_addresses.clone();
+        tasks.spawn("outbox gauge", |stop| async move {
+            serialmint::outbox::gauge(gauge_database, gauge_addresses, stop).await;
+            Ok(())
+        });
+        let term_settlement_database = settlement_database.clone();
+        let term_lightning = std::sync::Arc::clone(&lightning);
+        tasks.spawn("mint settlement", |stop| {
+            serialmint::settlement::run(
+                serialmint::settlement::Subscriber::new(),
+                term_settlement_database,
+                term_lightning,
+                stop,
+            )
+        });
+        let ended = tokio::select! {
+            () = stop.closed() => Ended::Stopped,
+            failure = tasks.failure() => Ended::Failed(failure.to_string()),
+            lost = held.lost() => Ended::Lost(lost),
+        };
+        let waited =
+            tasks.stop().wait(tokio::time::Instant::now() + crate::shutdown::LEADER_WAIT).await;
+        let failures: Vec<String> = match waited {
+            Ok(()) => {
+                tracing::info!("the leader's tasks stopped, so its lock goes");
+                Vec::new()
+            },
+            Err(failures) => {
+                tracing::warn!("not every task of the leader's stopped well, and its lock goes");
+                failures.iter().map(ToString::to_string).collect()
+            },
+        };
+        drop(held);
+
+        match ended {
+            Ended::Stopped => {
+                if failures.is_empty() {
+                    return Ok(());
+                }
+                return Err(failures.join("; ").into());
+            },
+            Ended::Failed(failure) => {
+                let errors: Vec<String> = std::iter::once(failure).chain(failures).collect();
+                return Err(errors.join("; ").into());
+            },
+            Ended::Lost(lost) => {
+                if !failures.is_empty() {
+                    let errors: Vec<String> =
+                        std::iter::once(lost.to_string()).chain(failures).collect();
+                    return Err(errors.join("; ").into());
+                }
+                if draining.has_begun() || stop.is_closed() {
+                    tracing::warn!(error = %lost, "the leader's lock was lost");
+                    stop.closed().await;
+                    return Ok(());
+                }
                 let retry_seconds = RETRY_AFTER.as_secs();
-                tracing::warn!(%error, retry_seconds, "no wait for the leader's lock");
+                tracing::warn!(
+                    error = %lost,
+                    retry_seconds,
+                    "the leader's lock was lost, and it tries again"
+                );
+                tokio::select! {
+                    biased;
+                    () = draining.begun() => {
+                        stop.closed().await;
+                        return Ok(());
+                    },
+                    () = stop.closed() => return Ok(()),
+                    () = tokio::time::sleep(RETRY_AFTER) => {},
+                }
             },
         }
-        tokio::select! {
-            biased;
-            () = draining.begun() => break 'acquire std::ops::ControlFlow::Break(()),
-            () = tokio::time::sleep(RETRY_AFTER) => {},
-        }
-    };
-    let std::ops::ControlFlow::Continue(mut held) = acquired else {
-        assert!(draining.has_begun(), "the wait for the leader's lock ends at the drain alone");
-        stop.closed().await;
-        return Ok(());
-    };
-    tracing::info!("leading");
-
-    let mut tasks = stop::Tasks::new();
-    let quotes_database = outbox_database.clone();
-    tasks.spawn("quotes gauge", |stop| async move {
-        serialmint::quotes::gauge(quotes_database, stop).await;
-        Ok(())
-    });
-    tasks.spawn("outbox gauge", |stop| async move {
-        serialmint::outbox::gauge(outbox_database, outbox_addresses, stop).await;
-        Ok(())
-    });
-    tasks.spawn("mint settlement", |stop| {
-        serialmint::settlement::run(
-            serialmint::settlement::Subscriber::new(),
-            settlement_database,
-            lightning,
-            stop,
-        )
-    });
-    let cut_short = tokio::select! {
-        () = stop.closed() => None,
-        failure = tasks.failure() => Some(failure.to_string()),
-        lost = held.lost() => Some(lost.to_string()),
-    };
-    let waited =
-        tasks.stop().wait(tokio::time::Instant::now() + crate::shutdown::LEADER_WAIT).await;
-    let failures: Vec<String> = match waited {
-        Ok(()) => {
-            tracing::info!("the leader's tasks stopped, so its lock goes");
-            Vec::new()
-        },
-        Err(failures) => {
-            tracing::warn!("not every task of the leader's stopped well, and its lock goes");
-            failures.iter().map(ToString::to_string).collect()
-        },
-    };
-    drop(held);
-
-    let errors: Vec<String> = cut_short.into_iter().chain(failures).collect();
-    if errors.is_empty() { Ok(()) } else { Err(errors.join("; ").into()) }
+    }
 }
 
 #[cfg(test)]
@@ -238,5 +289,128 @@ mod tests {
         assert!(stopped_at.elapsed() < std::time::Duration::from_secs(2));
         assert_eq!(lightning_b.subscriber_count(), 0);
         drop(tasks_b.stop());
+    }
+
+    async fn terminate_leader_lock_session(database_url: &str) {
+        let (client, connection) =
+            tokio_postgres::connect(database_url, tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(connection);
+        let row = client
+            .query_one(
+                "SELECT pg_terminate_backend(pid) FROM pg_locks
+                 WHERE locktype = 'advisory' AND classid = 1396916550 AND objid = 2
+                   AND objsubid = 1 AND granted
+                   AND database = (
+                     SELECT oid FROM pg_database WHERE datname = current_database()
+                   )",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert!(row.get::<_, bool>(0));
+    }
+
+    #[tokio::test]
+    async fn reacquires_leader_lock_and_restarts_settlement_after_session_loss() {
+        let test_database = database::testing::test_database().await;
+        let (database, _close_pool) = database_runtime::Database::build(
+            test_database.database_url(),
+            database_runtime::PoolOptions::new(
+                "leader-reacquire-test",
+                std::num::NonZeroU16::new(6).unwrap(),
+                CONNECTION_WAIT_MAX,
+            ),
+        );
+        let (sessions, _close_sessions) =
+            database_runtime::Sessions::new(test_database.database_url());
+        let lightning = std::sync::Arc::new(serialmint::lightning::FakeLightning::new());
+        let tasks = stop::Tasks::new();
+        let (draining, drain) = stop::Draining::within(&tasks);
+        let (stop, guard) = stop::new();
+        let cloned = std::sync::Arc::clone(&lightning);
+        let trait_lightning: std::sync::Arc<dyn serialmint::lightning::Lightning> = cloned;
+        let leader = tokio::spawn(crate::leader::lead(
+            database.clone(),
+            database,
+            trait_lightning,
+            sessions,
+            Vec::new(),
+            draining,
+            stop,
+        ));
+        wait_for_subscribers(&lightning, 1).await;
+
+        terminate_leader_lock_session(test_database.url()).await;
+        wait_for_subscribers(&lightning, 0).await;
+        assert!(!leader.is_finished(), "leader exited instead of re-acquiring the lock");
+
+        wait_for_subscribers(&lightning, 1).await;
+        assert!(
+            lightning.subscribe_cursors().len() >= 2,
+            "expected settlement subscription to restart: {:?}",
+            lightning.subscribe_cursors(),
+        );
+        assert!(!leader.is_finished());
+
+        let stopped_at = tokio::time::Instant::now();
+        drop(drain);
+        drop(guard);
+        tokio::time::timeout(std::time::Duration::from_secs(2), leader)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(stopped_at.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(lightning.subscriber_count(), 0);
+        drop(tasks.stop());
+    }
+
+    #[tokio::test]
+    async fn exits_cleanly_without_reacquiring_when_lock_is_lost_during_drain() {
+        let test_database = database::testing::test_database().await;
+        let (database, _close_pool) = database_runtime::Database::build(
+            test_database.database_url(),
+            database_runtime::PoolOptions::new(
+                "leader-drain-loss-test",
+                std::num::NonZeroU16::new(6).unwrap(),
+                CONNECTION_WAIT_MAX,
+            ),
+        );
+        let (sessions, _close_sessions) =
+            database_runtime::Sessions::new(test_database.database_url());
+        let lightning = std::sync::Arc::new(serialmint::lightning::FakeLightning::new());
+        let tasks = stop::Tasks::new();
+        let (draining, drain) = stop::Draining::within(&tasks);
+        let (stop, guard) = stop::new();
+        let cloned = std::sync::Arc::clone(&lightning);
+        let trait_lightning: std::sync::Arc<dyn serialmint::lightning::Lightning> = cloned;
+        let leader = tokio::spawn(crate::leader::lead(
+            database.clone(),
+            database,
+            trait_lightning,
+            sessions,
+            Vec::new(),
+            draining,
+            stop,
+        ));
+        wait_for_subscribers(&lightning, 1).await;
+
+        drop(drain);
+        terminate_leader_lock_session(test_database.url()).await;
+        wait_for_subscribers(&lightning, 0).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!leader.is_finished(), "leader exited before stop closed");
+
+        let stopped_at = tokio::time::Instant::now();
+        drop(guard);
+        tokio::time::timeout(std::time::Duration::from_secs(2), leader)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(stopped_at.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(lightning.subscribe_cursors().len(), 1);
+        assert_eq!(lightning.subscriber_count(), 0);
+        drop(tasks.stop());
     }
 }
