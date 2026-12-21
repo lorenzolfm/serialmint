@@ -1806,7 +1806,7 @@ D=postgres://host/db?options=-c%20x=y
                 ("DB_POOL_PUBLIC_MAX", "1"),
                 ("DB_POOL_ADMIN_MAX", "1"),
                 ("DB_POOL_OUTBOX_MAX", "24"),
-                ("DB_POOL_CRONS_MAX", "9"),
+                ("DB_POOL_CRONS_MAX", "10"),
             ]),
         ))
         .unwrap();
@@ -1814,7 +1814,7 @@ D=postgres://host/db?options=-c%20x=y
         assert_eq!(custom.database_pools.public.get().get(), 1);
         assert_eq!(custom.database_pools.admin.get().get(), 1);
         assert_eq!(custom.database_pools.outbox.get().get(), 24);
-        assert_eq!(custom.database_pools.crons.get().get(), 9);
+        assert_eq!(custom.database_pools.crons.get().get(), 10);
 
         let max = database_runtime::CONNECTIONS_MAX.to_string();
         let at_max = crate::environment::Settings::from_sources(crate::environment::Sources::new(

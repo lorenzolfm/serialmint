@@ -43,6 +43,7 @@ pub enum PermissionMethod {
     ReconcileStuckMelt,
     ListDeadMessages,
     ReviveMessage,
+    DismissMessage,
     ListKeysets,
     ListAdminLogs,
     ListAdmins,
@@ -51,7 +52,7 @@ pub enum PermissionMethod {
 }
 
 impl PermissionMethod {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::GrantPermission,
         Self::RevokePermission,
         Self::ListPermissions,
@@ -62,6 +63,7 @@ impl PermissionMethod {
         Self::ReconcileStuckMelt,
         Self::ListDeadMessages,
         Self::ReviveMessage,
+        Self::DismissMessage,
         Self::ListKeysets,
         Self::ListAdminLogs,
         Self::ListAdmins,
@@ -82,6 +84,7 @@ impl PermissionMethod {
             Self::ReconcileStuckMelt => "ReconcileStuckMelt",
             Self::ListDeadMessages => "ListDeadMessages",
             Self::ReviveMessage => "ReviveMessage",
+            Self::DismissMessage => "DismissMessage",
             Self::ListKeysets => "ListKeysets",
             Self::ListAdminLogs => "ListAdminLogs",
             Self::ListAdmins => "ListAdmins",

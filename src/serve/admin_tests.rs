@@ -2038,3 +2038,147 @@ async fn list_admins_enforces_permission_decrypts_emails_and_filters_active_only
     assert_eq!(active.admins[0].public_id, first_id);
     assert_eq!(active.admins[0].email, "First@Example.com");
 }
+
+#[tokio::test]
+async fn dismiss_message_enforces_permission_preconditions_and_logs_encrypted_reason() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let mut client = client(&served.admin_url).await;
+    let first = changed_as(&served, &mut client, EMAIL).await;
+    let other = changed_as(&served, &mut client, OTHER).await;
+    let other_id = who_am_i(&mut client, &other).await.unwrap();
+
+    let (pg, connection) =
+        tokio_postgres::connect(served.test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    let pg_task = tokio::spawn(connection);
+    let dead_id: i64 = pg
+        .query_one(
+            "INSERT INTO outbox \
+             (address, payload, created_at, available_at, kind, concurrency, tries_max, \
+              pause_first_ms, pause_max_ms, attempts, revivals, dead_at, last_error) \
+             VALUES ('test-dismiss-rpc', '{}'::jsonb, now(), now(), 'lasting', 'concurrent', \
+                     1, 1000, 1000, 1, 0, now(), 'boom') \
+             RETURNING id",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let live_id: i64 = pg
+        .query_one(
+            "INSERT INTO outbox \
+             (address, payload, created_at, available_at, kind, concurrency, tries_max, \
+              pause_first_ms, pause_max_ms, attempts, revivals) \
+             VALUES ('test-dismiss-rpc', '{}'::jsonb, now(), now(), 'lasting', 'concurrent', \
+                     1, 1000, 1000, 0, 0) \
+             RETURNING id",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+
+    let forbidden = client
+        .dismiss_message(with_token(
+            crate::proto::admin::DismissMessageRequest {
+                id: dead_id,
+                reason: "OPS-100 cleanup".to_owned(),
+            },
+            &other,
+        ))
+        .await;
+    assert_status(forbidden, tonic::Code::PermissionDenied, handlers::grpc::admin::FORBIDDEN, &[]);
+
+    let grant = crate::proto::admin::GrantPermissionRequest {
+        public_id: other_id,
+        method: "/serialmint.admin.v1.AdminService/DismissMessage".to_owned(),
+        expiry: Some(crate::proto::admin::grant_permission_request::Expiry::Never(())),
+        proof: Some(crate::proto::admin::StepUpProof {
+            by: Some(crate::proto::admin::step_up_proof::By::Password(
+                crate::proto::admin::PasswordProof {
+                    password: NEW.to_owned(),
+                    second_factor: NO_FACTOR_TO_STEP_UP,
+                },
+            )),
+        }),
+    };
+    client.grant_permission(with_token(grant, &first)).await.unwrap();
+
+    let blank = client
+        .dismiss_message(with_token(
+            crate::proto::admin::DismissMessageRequest { id: dead_id, reason: "   ".to_owned() },
+            &other,
+        ))
+        .await;
+    assert_status(blank, tonic::Code::InvalidArgument, "reason: must not be empty", &[]);
+
+    let too_long = client
+        .dismiss_message(with_token(
+            crate::proto::admin::DismissMessageRequest {
+                id: dead_id,
+                reason: "a".repeat(handlers::grpc::admin::RECONCILE_REASON_BYTES_MAX + 1),
+            },
+            &other,
+        ))
+        .await;
+    assert_status(
+        too_long,
+        tonic::Code::InvalidArgument,
+        "reason: must be at most 1024 bytes",
+        &[],
+    );
+
+    let not_dead = client
+        .dismiss_message(with_token(
+            crate::proto::admin::DismissMessageRequest {
+                id: live_id,
+                reason: "OPS-101 live".to_owned(),
+            },
+            &other,
+        ))
+        .await;
+    assert_status(
+        not_dead,
+        tonic::Code::FailedPrecondition,
+        handlers::grpc::admin::MESSAGE_NOT_DEAD,
+        &[],
+    );
+
+    client
+        .dismiss_message(with_token(
+            crate::proto::admin::DismissMessageRequest {
+                id: dead_id,
+                reason: "OPS-102 historical".to_owned(),
+            },
+            &other,
+        ))
+        .await
+        .unwrap();
+
+    let remaining: i64 = pg
+        .query_one("SELECT count(*) FROM outbox WHERE id = $1", &[&dead_id])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(remaining, 0);
+
+    let entries = logs(&served).await;
+    let dismiss_log = entries
+        .iter()
+        .rev()
+        .find(|entry| entry.1 == "/serialmint.admin.v1.AdminService/DismissMessage")
+        .expect("DismissMessage audit log entry");
+    assert_eq!(dismiss_log.2, Some(0));
+    let opened = bodies(&served)
+        .await
+        .into_iter()
+        .rev()
+        .find(|(method, _)| method == "/serialmint.admin.v1.AdminService/DismissMessage")
+        .expect("DismissMessage audit log body")
+        .1;
+    let decoded = crate::proto::admin::DismissMessageRequest::decode(opened.as_slice()).unwrap();
+    assert_eq!(decoded.id, dead_id);
+    assert_eq!(decoded.reason, "OPS-102 historical");
+
+    drop(pg);
+    pg_task.await.unwrap().unwrap();
+}

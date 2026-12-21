@@ -497,14 +497,15 @@ Options:
 
 const ADMIN_MESSAGES_HELP: &str = remote_help!(
     "\
-Inspect dead outbox messages and revive them
+Inspect dead outbox messages, revive them, or dismiss them
 
 Usage:
-  serialmint admin messages <list-dead|revive <id>> [ARGS] [GLOBAL OPTIONS]
+  serialmint admin messages <list-dead|revive <id>|dismiss <id>> [ARGS] [GLOBAL OPTIONS]
 
 Subcommands:
-  list-dead    List dead outbox messages
-  revive <id>  Revive a dead outbox message by ID (requires confirmation)
+  list-dead     List dead outbox messages
+  revive <id>   Revive a dead outbox message by ID (requires confirmation)
+  dismiss <id>  Dismiss a dead outbox message by ID (requires confirmation)
 
 Options:
   -h, --help                Print help
@@ -537,6 +538,22 @@ Usage:
   serialmint admin messages revive <id> [GLOBAL OPTIONS]
 
 Options:
+  -h, --help                Print help
+"
+);
+
+const ADMIN_MESSAGES_DISMISS_HELP: &str = remote_help!(
+    "\
+Dismiss a dead outbox message by ID
+
+Prompts for yes before sending the request. Permanently deletes a dead outbox
+message that is not referenced by a pending melt quote.
+
+Usage:
+  serialmint admin messages dismiss <id> --reason <text> [GLOBAL OPTIONS]
+
+Options:
+  --reason <text>           Non-empty audit explanation (at most 1024 bytes)
   -h, --help                Print help
 "
 );
@@ -607,12 +624,13 @@ pub(crate) enum HelpTopic {
     AdminMessages,
     AdminMessagesListDead,
     AdminMessagesRevive,
+    AdminMessagesDismiss,
     AdminSolvency,
 }
 
 impl HelpTopic {
     #[cfg(test)]
-    const ALL: [Self; 31] = [
+    const ALL: [Self; 32] = [
         Self::Root,
         Self::Doctor,
         Self::Admin,
@@ -643,6 +661,7 @@ impl HelpTopic {
         Self::AdminMessages,
         Self::AdminMessagesListDead,
         Self::AdminMessagesRevive,
+        Self::AdminMessagesDismiss,
         Self::AdminSolvency,
     ];
 
@@ -678,6 +697,7 @@ impl HelpTopic {
             Self::AdminMessages => "serialmint admin messages --help",
             Self::AdminMessagesListDead => "serialmint admin messages list-dead --help",
             Self::AdminMessagesRevive => "serialmint admin messages revive --help",
+            Self::AdminMessagesDismiss => "serialmint admin messages dismiss --help",
             Self::AdminSolvency => "serialmint admin solvency --help",
         }
     }
@@ -935,6 +955,7 @@ pub(crate) fn help_text(topic: HelpTopic) -> &'static str {
         HelpTopic::AdminMessages => ADMIN_MESSAGES_HELP,
         HelpTopic::AdminMessagesListDead => ADMIN_MESSAGES_LIST_DEAD_HELP,
         HelpTopic::AdminMessagesRevive => ADMIN_MESSAGES_REVIVE_HELP,
+        HelpTopic::AdminMessagesDismiss => ADMIN_MESSAGES_DISMISS_HELP,
         HelpTopic::AdminSolvency => ADMIN_SOLVENCY_HELP,
     }
 }
@@ -2046,6 +2067,10 @@ mod tests {
                     &["admin", "messages", "revive", flag],
                     crate::commands::HelpTopic::AdminMessagesRevive,
                 ),
+                (
+                    &["admin", "messages", "dismiss", flag],
+                    crate::commands::HelpTopic::AdminMessagesDismiss,
+                ),
                 (&["admin", "solvency", flag], crate::commands::HelpTopic::AdminSolvency),
                 (
                     &["admin", "--endpoint", "mint.internal:50052", "logs", flag],
@@ -2146,6 +2171,10 @@ mod tests {
         assert!(
             crate::commands::help_text(crate::commands::HelpTopic::AdminMessagesRevive)
                 .contains("payment attempt")
+        );
+        assert!(
+            crate::commands::help_text(crate::commands::HelpTopic::AdminMessagesDismiss)
+                .contains("--reason")
         );
         assert!(
             crate::commands::help_text(crate::commands::HelpTopic::AdminKeysetsRotate)

@@ -818,7 +818,7 @@ async fn single_node_starts_with_forty_usable_connections_and_rejects_fewer() {
         ("DB_POOL_PUBLIC_MAX", "1"),
         ("DB_POOL_ADMIN_MAX", "1"),
         ("DB_POOL_OUTBOX_MAX", "24"),
-        ("DB_POOL_CRONS_MAX", "9"),
+        ("DB_POOL_CRONS_MAX", "10"),
     ];
     let started = booted::Booted::start("single_node_40_ok", test_database.url(), &minimal).await;
     started.terminate().await.well();
