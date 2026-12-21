@@ -244,52 +244,10 @@ crate::types::sql::delegate_from_sql!(
     },
 );
 
-pub const REQUEST_DIGEST_BYTES: usize = 32;
-
-#[derive(
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Hash,
-    diesel::expression::AsExpression,
-    diesel::deserialize::FromSqlRow,
-)]
-#[diesel(sql_type = crate::schema::sql_types::Sha256)]
-pub struct RequestDigest([u8; REQUEST_DIGEST_BYTES]);
-
-impl std::fmt::Debug for RequestDigest {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("RequestDigest(..)")
-    }
-}
-
-impl RequestDigest {
-    #[must_use]
-    pub const fn new(bytes: [u8; REQUEST_DIGEST_BYTES]) -> Self {
-        Self(bytes)
-    }
-
-    #[must_use]
-    pub const fn as_bytes(&self) -> &[u8; REQUEST_DIGEST_BYTES] {
-        &self.0
-    }
-}
-
-crate::types::sql::delegate_to_sql!(
-    RequestDigest as crate::schema::sql_types::Sha256 => Binary,
-    |value| value.0.as_slice(),
-);
-
-crate::types::sql::delegate_from_sql!(
-    RequestDigest as crate::schema::sql_types::Sha256 => Binary(Vec<u8>),
-    |raw| {
-        let array: [u8; REQUEST_DIGEST_BYTES] = raw.try_into().map_err(|raw: Vec<u8>| {
-            format!(
-                "a request_digest of {} bytes, where sha256 is {REQUEST_DIGEST_BYTES}",
-                raw.len()
-            )
-        })?;
-        Ok(Self(array))
-    },
+crate::types::sql::sql_digest_32!(
+    RequestDigest as crate::schema::sql_types::Sha256,
+    label: "request_digest",
+    sql_name: "sha256",
+    debug: redacted,
+    accessors: bytes,
 );

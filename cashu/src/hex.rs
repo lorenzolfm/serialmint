@@ -5,10 +5,17 @@ pub(crate) const ENCODE_BYTES_MAX: usize = crate::POINT_UNCOMPRESSED_BYTES;
 const _: () = assert!(ENCODE_BYTES_MAX <= usize::MAX / 2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct HexError;
+pub struct HexError;
 
-pub(crate) fn encode_lowercase(source: &[u8]) -> String {
+#[must_use]
+pub fn encode_lowercase(source: &[u8]) -> String {
     assert!(source.len() <= ENCODE_BYTES_MAX);
+    encode_lowercase_slice(source)
+}
+
+#[must_use]
+pub fn encode_lowercase_slice(source: &[u8]) -> String {
+    assert!(source.len() <= usize::MAX / 2);
     let output_bytes = source.len() * 2;
     let mut target = String::with_capacity(output_bytes);
     for &byte in source {
@@ -29,7 +36,18 @@ pub(crate) fn encode_lowercase_into(source: &[u8], target: &mut [u8]) {
     }
 }
 
-pub(crate) fn decode_array<const N: usize>(text: &str) -> Result<[u8; N], HexError> {
+pub fn decode_array<const N: usize>(text: &str) -> Result<[u8; N], HexError> {
+    decode_array_with(text, decode_mixed_nibble)
+}
+
+pub fn decode_lowercase_array<const N: usize>(text: &str) -> Result<[u8; N], HexError> {
+    decode_array_with(text, decode_lowercase_nibble)
+}
+
+fn decode_array_with<const N: usize>(
+    text: &str,
+    decode_nibble: fn(u8) -> Result<u8, HexError>,
+) -> Result<[u8; N], HexError> {
     const {
         assert!(N <= usize::MAX / 2);
     }
@@ -39,8 +57,8 @@ pub(crate) fn decode_array<const N: usize>(text: &str) -> Result<[u8; N], HexErr
     }
     let mut bytes = [0_u8; N];
     for index in 0..N {
-        let high = decode_array_nibble(raw[index * 2])?;
-        let low = decode_array_nibble(raw[index * 2 + 1])?;
+        let high = decode_nibble(raw[index * 2])?;
+        let low = decode_nibble(raw[index * 2 + 1])?;
         assert!(high < 16);
         assert!(low < 16);
         bytes[index] = high * 16 + low;
@@ -48,7 +66,7 @@ pub(crate) fn decode_array<const N: usize>(text: &str) -> Result<[u8; N], HexErr
     Ok(bytes)
 }
 
-fn decode_array_nibble(byte: u8) -> Result<u8, HexError> {
+fn decode_mixed_nibble(byte: u8) -> Result<u8, HexError> {
     let nibble = match byte {
         b'0'..=b'9' => byte - b'0',
         b'a'..=b'f' => byte - b'a' + 10,
@@ -57,4 +75,49 @@ fn decode_array_nibble(byte: u8) -> Result<u8, HexError> {
     };
     assert!(nibble < 16);
     Ok(nibble)
+}
+
+fn decode_lowercase_nibble(byte: u8) -> Result<u8, HexError> {
+    let nibble = match byte {
+        b'0'..=b'9' => byte - b'0',
+        b'a'..=b'f' => byte - b'a' + 10,
+        _ => return Err(HexError),
+    };
+    assert!(nibble < 16);
+    Ok(nibble)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn encode_lowercase_slice_supports_empty_and_unbounded_lengths() {
+        assert_eq!(crate::hex::encode_lowercase_slice(&[]), "");
+        assert_eq!(crate::hex::encode_lowercase_slice(&[0x00, 0x0a, 0xfe, 0xff]), "000afeff");
+        let long = [0xab_u8; crate::hex::ENCODE_BYTES_MAX + 15];
+        assert_eq!(
+            crate::hex::encode_lowercase_slice(&long),
+            "ab".repeat(crate::hex::ENCODE_BYTES_MAX + 15),
+        );
+    }
+
+    #[test]
+    fn decode_lowercase_array_rejects_uppercase_hex() {
+        assert_eq!(
+            crate::hex::decode_lowercase_array::<4>("000afeff"),
+            Ok([0x00, 0x0a, 0xfe, 0xff]),
+        );
+        assert_eq!(crate::hex::decode_lowercase_array::<4>("000Afeff"), Err(crate::hex::HexError),);
+        assert_eq!(crate::hex::decode_lowercase_array::<4>("000aFEFF"), Err(crate::hex::HexError),);
+        assert_eq!(crate::hex::decode_lowercase_array::<4>("000afe"), Err(crate::hex::HexError));
+        assert_eq!(crate::hex::decode_lowercase_array::<4>("000afeg0"), Err(crate::hex::HexError),);
+    }
+
+    #[test]
+    fn decode_array_accepts_uppercase_and_lowercase_hex() {
+        assert_eq!(crate::hex::decode_array::<4>("000afeff"), Ok([0x00, 0x0a, 0xfe, 0xff]));
+        assert_eq!(crate::hex::decode_array::<4>("000AFEFF"), Ok([0x00, 0x0a, 0xfe, 0xff]));
+        assert_eq!(crate::hex::decode_array::<4>("000aFeFf"), Ok([0x00, 0x0a, 0xfe, 0xff]));
+        assert_eq!(crate::hex::decode_array::<4>("000afe"), Err(crate::hex::HexError));
+        assert_eq!(crate::hex::decode_array::<4>("000afeg0"), Err(crate::hex::HexError));
+    }
 }

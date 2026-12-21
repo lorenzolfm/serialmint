@@ -1847,16 +1847,6 @@ fn format_cron_switch(cron: &crate::proto::admin::Cron, server_default: bool) ->
     }
 }
 
-fn encode_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        out.push(char::from(HEX[usize::from(byte >> 4)]));
-        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
-    }
-    out
-}
-
 fn read_ca_cert_pem(path: &std::path::Path) -> Result<Vec<u8>, String> {
     let file = std::fs::File::open(path)
         .map_err(|error| format!("ca-cert {}: {error}", path.display()))?;
@@ -2112,7 +2102,10 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
                 return fallback();
             };
             if !req.credential_id.is_empty() {
-                parts.push(format!("credential_id={}", encode_hex(&req.credential_id)));
+                parts.push(format!(
+                    "credential_id={}",
+                    cashu::hex::encode_lowercase_slice(&req.credential_id)
+                ));
             }
             if let Some(kind) = step_up_kind(req.proof.as_ref()) {
                 parts.push(format!("proof={kind}"));
@@ -2125,7 +2118,10 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
             if let Some(assertion) = req.assertion
                 && !assertion.credential_id.is_empty()
             {
-                parts.push(format!("credential_id={}", encode_hex(&assertion.credential_id)));
+                parts.push(format!(
+                    "credential_id={}",
+                    cashu::hex::encode_lowercase_slice(&assertion.credential_id)
+                ));
             }
         },
         features::admin_permissions::Rpc::GrantPermission => {
@@ -3279,7 +3275,7 @@ fn write_logs_list(
                     .map(|session| session.admin_public_id.as_str()),
                 session_id: log.session.as_ref().map(|session| session.id),
                 commit: log.commit.as_deref(),
-                trace_id: log.trace_id.as_deref().map(encode_hex),
+                trace_id: log.trace_id.as_deref().map(cashu::hex::encode_lowercase_slice),
                 request_summary: decode_request_body(&log.method, &log.request_body),
             })
             .collect();
@@ -3303,7 +3299,10 @@ fn write_logs_list(
                 None => ("-", "-".to_owned()),
             };
             let commit = log.commit.as_deref().unwrap_or("-");
-            let trace = log.trace_id.as_deref().map_or_else(|| "-".to_owned(), encode_hex);
+            let trace = log
+                .trace_id
+                .as_deref()
+                .map_or_else(|| "-".to_owned(), cashu::hex::encode_lowercase_slice);
             let body = decode_request_body(&log.method, &log.request_body);
             writeln!(
                 out,
@@ -4727,8 +4726,8 @@ mod tests {
         crate::admin_cli::trim_line_ending(&mut lf);
         assert_eq!(lf, "world");
 
-        assert_eq!(crate::admin_cli::encode_hex(&[]), "");
-        assert_eq!(crate::admin_cli::encode_hex(&[0x00, 0x0a, 0xfe, 0xff]), "000afeff");
+        assert_eq!(cashu::hex::encode_lowercase_slice(&[]), "");
+        assert_eq!(cashu::hex::encode_lowercase_slice(&[0x00, 0x0a, 0xfe, 0xff]), "000afeff");
 
         assert_eq!(crate::admin_cli::format_timestamp(None), "-");
         assert_eq!(
