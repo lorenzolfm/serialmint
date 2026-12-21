@@ -396,13 +396,19 @@ pub(crate) fn swap_batch<T>(
     })
 }
 
+pub(crate) fn query_batch<T>(
+    items: Vec<T>,
+    too_large: CashuProtocolError,
+) -> Result<features::swap::QueryBatch<T>, CashuRefusal> {
+    features::swap::QueryBatch::try_from_vec(items).map_err(|_| CashuRefusal::protocol(too_large))
+}
+
 pub(crate) async fn parse_point_query_batch<T: Send + 'static>(
     items: Vec<T>,
     too_large: CashuProtocolError,
     hex: impl Fn(&T) -> &str + Send + 'static,
 ) -> Result<features::swap::QueryBatch<cashu::Point>, CashuRefusal> {
-    let batch = features::swap::QueryBatch::try_from_vec(items)
-        .map_err(|_| CashuRefusal::protocol(too_large))?;
+    let batch = query_batch(items, too_large)?;
     if batch.is_empty() {
         return Ok(features::swap::QueryBatch::try_from_vec(Vec::new())
             .unwrap_or_else(|_| unreachable!("empty batch stays within ARRAY_LENGTH_MAX")));
@@ -846,6 +852,49 @@ mod tests {
             super::CashuProtocolError::MaxOutputsExceeded,
         ) else {
             panic!("expected oversized output batch to fail with protocol error");
+        };
+        assert_eq!(error, super::CashuProtocolError::MaxOutputsExceeded);
+    }
+
+    #[test]
+    fn query_batch_validates_bounds_and_maps_protocol_errors() {
+        let max_items = features::keysets::ARRAY_LENGTH_MAX_USIZE;
+
+        let Ok(empty) =
+            super::query_batch(Vec::<u8>::new(), super::CashuProtocolError::MaxOutputsExceeded)
+        else {
+            panic!("expected empty query batch to succeed");
+        };
+        assert!(empty.is_empty());
+
+        let Ok(single) =
+            super::query_batch(vec![1_u8], super::CashuProtocolError::MaxOutputsExceeded)
+        else {
+            panic!("expected single-item query batch to succeed");
+        };
+        assert_eq!(single.len(), 1);
+
+        let Ok(at_limit) = super::query_batch(
+            vec![0_u8; max_items],
+            super::CashuProtocolError::MaxOutputsExceeded,
+        ) else {
+            panic!("expected query batch at max limit to succeed");
+        };
+        assert_eq!(at_limit.len(), max_items);
+
+        let Err(super::CashuRefusal::Protocol(error)) = super::query_batch(
+            vec![0_u8; max_items + 1],
+            super::CashuProtocolError::MaxInputsExceeded,
+        ) else {
+            panic!("expected oversized input query batch to fail with protocol error");
+        };
+        assert_eq!(error, super::CashuProtocolError::MaxInputsExceeded);
+
+        let Err(super::CashuRefusal::Protocol(error)) = super::query_batch(
+            vec![0_u8; max_items + 1],
+            super::CashuProtocolError::MaxOutputsExceeded,
+        ) else {
+            panic!("expected oversized output query batch to fail with protocol error");
         };
         assert_eq!(error, super::CashuProtocolError::MaxOutputsExceeded);
     }

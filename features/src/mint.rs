@@ -135,14 +135,6 @@ pub fn reserve_watch(
     hub.reserve()
 }
 
-pub async fn watch(
-    database: &database::Pool,
-    hub: &crate::watch::Hub<MintQuoteWatch>,
-    quote_digest: database::queries::mint_quotes::QuoteDigest,
-) -> Result<crate::watch::Opened<MintQuoteWatch>, database::Error> {
-    hub.open(database, quote_digest).await
-}
-
 pub async fn watch_many(
     database: &database::Pool,
     hub: &crate::watch::Hub<MintQuoteWatch>,

@@ -101,6 +101,10 @@ async fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     }
 }
 
+fn should_recheck_postgres(status: crate::readiness::CheckStatus, ran: &[String]) -> bool {
+    !ran.is_empty() && status == crate::readiness::CheckStatus::Warn
+}
+
 async fn serve(
     settings: crate::environment::Settings,
 ) -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
@@ -208,6 +212,17 @@ async fn serve(
             tracing::info!(%version, "migration run");
         }
         tracing::info!(count = ran.len(), "migrated");
+        if should_recheck_postgres(postgres.status, &ran) {
+            let migrated = crate::readiness::check_postgres_with_migrations(
+                &databases.sessions,
+                &database_pools,
+                Some(&crate::readiness::MigrationState::Current),
+            )
+            .await;
+            if migrated.status == crate::readiness::CheckStatus::Fail {
+                break 'ran failed(&migrated.detail);
+            }
+        }
         let checked = tokio::select! {
             biased;
             signal = signals.next() => {
@@ -580,6 +595,15 @@ async fn bind(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn recheck_postgres_only_after_a_warning_and_applied_migrations() {
+        let ran = ["001".to_owned()];
+        assert!(crate::should_recheck_postgres(crate::readiness::CheckStatus::Warn, &ran));
+        assert!(!crate::should_recheck_postgres(crate::readiness::CheckStatus::Warn, &[]));
+        assert!(!crate::should_recheck_postgres(crate::readiness::CheckStatus::Pass, &ran));
+        assert!(!crate::should_recheck_postgres(crate::readiness::CheckStatus::Pass, &[]));
+    }
+
     #[tokio::test]
     async fn the_run_stops_well_only_if_the_window_ran_its_course_and_every_task_finished() {
         let flush_by = tokio::time::Instant::now();

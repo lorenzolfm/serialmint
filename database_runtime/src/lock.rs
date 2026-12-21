@@ -107,6 +107,8 @@ pub struct PostgresProbe {
     pub max_pred_locks_per_transaction: u32,
     pub in_recovery: bool,
     pub missing_write_privileges: Vec<String>,
+    pub missing_write_tables: Vec<String>,
+    pub can_create_in_schema: bool,
 }
 
 #[derive(diesel::deserialize::QueryableByName)]
@@ -119,6 +121,10 @@ struct PostgresProbeRow {
     in_recovery: bool,
     #[diesel(sql_type = diesel::sql_types::Array<diesel::sql_types::Text>)]
     missing_write_privileges: Vec<String>,
+    #[diesel(sql_type = diesel::sql_types::Array<diesel::sql_types::Text>)]
+    missing_write_tables: Vec<String>,
+    #[diesel(sql_type = diesel::sql_types::Bool)]
+    can_create_in_schema: bool,
 }
 
 const POSTGRES_PROBE: &str = "
@@ -149,7 +155,14 @@ const POSTGRES_PROBE: &str = "
       WHERE to_regclass(tbl) IS NOT NULL
         AND NOT has_table_privilege(to_regclass(tbl), priv)
       ORDER BY tbl, priv
-    ) AS missing_write_privileges";
+    ) AS missing_write_privileges,
+    ARRAY(
+      SELECT DISTINCT tbl
+      FROM unnest($1::text[]) AS required(tbl)
+      WHERE to_regclass(tbl) IS NULL
+      ORDER BY tbl
+    ) AS missing_write_tables,
+    COALESCE(has_schema_privilege(current_schema(), 'CREATE'), false) AS can_create_in_schema";
 
 pub(crate) async fn probe_postgres(
     config: &tokio_postgres::Config,
@@ -184,6 +197,8 @@ pub(crate) async fn probe_postgres(
         max_pred_locks_per_transaction,
         in_recovery: row.in_recovery,
         missing_write_privileges: row.missing_write_privileges,
+        missing_write_tables: row.missing_write_tables,
+        can_create_in_schema: row.can_create_in_schema,
     })
 }
 
