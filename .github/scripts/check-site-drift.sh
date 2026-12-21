@@ -81,6 +81,44 @@ if ! grep --quiet --fixed-strings 'serialmint doctor' "$site_html"; then
   fail "${site_html} must mention serialmint doctor"
 fi
 
+mapfile -t head_issues < <(
+  awk '
+    BEGIN {
+      RS = "<"
+      app_scripts = 0
+      font_links = 0
+    }
+    {
+      tag = $0
+      sub(/>.*/, "", tag)
+      lower = tolower(tag)
+      if (lower ~ /^script[[:space:]]/ && tag ~ /src=["'\''](\.\/)?app\.js["'\'']/) {
+        app_scripts += 1
+        if (lower !~ /[[:space:]](defer|async)([[:space:]=]|$)/) {
+          print "synchronous app.js script tag"
+        }
+      }
+      is_stylesheet = (lower ~ /^link[[:space:]]/ && lower ~ /rel=["'\'']stylesheet["'\'']/)
+      if (is_stylesheet && tag ~ /fonts\.googleapis\.com\/css/) {
+        font_links += 1
+      }
+    }
+    END {
+      if (app_scripts == 0) {
+        print "missing app.js script tag"
+      }
+      if (font_links > 1) {
+        printf "multiple Google Fonts stylesheet links (%d)\n", font_links
+      }
+    }
+  ' "$site_html"
+)
+wait "$!"
+
+for issue in "${head_issues[@]}"; do
+  fail "${site_html} has ${issue}"
+done
+
 tracked_rpcs=(
   RotateKeyset
   ListKeysets
