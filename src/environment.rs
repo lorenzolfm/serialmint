@@ -791,11 +791,8 @@ impl<P: Process> Sources<P> {
 
     fn quote_limits(&mut self, errors: &mut Errors) -> Option<handlers::rest::QuoteLimits> {
         let default = handlers::rest::QuoteLimits::DEFAULT;
-        let per_ip_entries_max = errors
-            .collect(
-                self.parse_if_set::<std::num::NonZeroUsize>("QUOTE_RATE_LIMIT_PER_IP_ENTRIES_MAX"),
-            )
-            .map(|value| value.unwrap_or(default.mint.per_ip_entries_max()));
+        let per_ip_entries_max =
+            errors.collect(self.per_ip_entries_max(default.mint.per_ip_entries_max()));
         let mint = self.quote_endpoint_limits(
             "MINT_QUOTE_RATE_LIMIT",
             default.mint,
@@ -811,11 +808,23 @@ impl<P: Process> Sources<P> {
         Some(handlers::rest::QuoteLimits { mint: mint?, melt: melt? })
     }
 
+    fn per_ip_entries_max(
+        &mut self,
+        default: handlers::rest::PerIpEntriesMax,
+    ) -> Result<handlers::rest::PerIpEntriesMax, String> {
+        let key = "QUOTE_RATE_LIMIT_PER_IP_ENTRIES_MAX";
+        let Some(value) = self.parse_if_set::<std::num::NonZeroUsize>(key)? else {
+            return Ok(default);
+        };
+        handlers::rest::PerIpEntriesMax::try_new(value)
+            .map_err(|error| format!("{key}={value}: {error}"))
+    }
+
     fn quote_endpoint_limits(
         &mut self,
         prefix: &str,
         default: handlers::rest::EndpointQuoteLimits,
-        per_ip_entries_max: Option<std::num::NonZeroUsize>,
+        per_ip_entries_max: Option<handlers::rest::PerIpEntriesMax>,
         errors: &mut Errors,
     ) -> Option<handlers::rest::EndpointQuoteLimits> {
         let per_ip_burst_key = format!("{prefix}_PER_IP_BURST");
@@ -844,10 +853,16 @@ impl<P: Process> Sources<P> {
             });
         let per_ip = handlers::rest::BucketConfig::new(per_ip_burst?, per_ip_refill?);
         let global = handlers::rest::BucketConfig::new(global_burst?, global_refill?);
-        errors.collect(
-            handlers::rest::EndpointQuoteLimits::try_new(per_ip, global, per_ip_entries_max?)
-                .map_err(|error| format!("{per_ip_burst_key}, {global_burst_key}: {error}")),
-        )
+        let checked = errors.collect(
+            handlers::rest::EndpointQuoteLimits::try_new(
+                per_ip,
+                global,
+                per_ip_entries_max.unwrap_or(default.per_ip_entries_max()),
+            )
+            .map_err(|error| format!("{per_ip_burst_key}, {global_burst_key}: {error}")),
+        );
+        per_ip_entries_max?;
+        checked
     }
 
     fn database_pools(&mut self, errors: &mut Errors) -> Option<crate::databases::PoolSizes> {
@@ -2059,11 +2074,13 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
         assert_eq!(custom.quote_limits.mint.per_ip_entries_max().get(), 256);
         assert_eq!(custom.quote_limits.melt.per_ip_entries_max().get(), 256);
 
+        let over_entries = (handlers::rest::PER_IP_ENTRIES_LIMIT_MAX.get() + 1).to_string();
         let invalid = [
             ("DATABASE_URL", "postgres://localhost/serialmint"),
             ("ALLOW_TRACKED_DEV_KEYS", "true"),
             ("MINT_QUOTE_RATE_LIMIT_PER_IP_BURST", "30"),
             ("MINT_QUOTE_RATE_LIMIT_GLOBAL_BURST", "10"),
+            ("QUOTE_RATE_LIMIT_PER_IP_ENTRIES_MAX", over_entries.as_str()),
         ];
         let err = crate::environment::Settings::from_sources(crate::environment::Sources::new(
             files(include_str!("../.env")),
@@ -2072,5 +2089,12 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
         .err()
         .unwrap();
         assert!(err.contains("MINT_QUOTE_RATE_LIMIT_PER_IP_BURST"), "{err}");
+        assert!(
+            err.contains(&format!(
+                "QUOTE_RATE_LIMIT_PER_IP_ENTRIES_MAX={over_entries}: at most {}",
+                handlers::rest::PER_IP_ENTRIES_LIMIT_MAX
+            )),
+            "{err}"
+        );
     }
 }

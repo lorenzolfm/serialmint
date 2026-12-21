@@ -14,9 +14,13 @@ mod ws;
 pub const WS_CONNECTIONS_MAX: std::num::NonZeroUsize = ws::CONNECTIONS_MAX;
 
 pub use crate::rest::quote_limit::BucketConfig;
+pub use crate::rest::quote_limit::BucketConfigError;
 pub use crate::rest::quote_limit::EndpointQuoteLimits;
+pub use crate::rest::quote_limit::EndpointQuoteLimitsError;
+pub use crate::rest::quote_limit::PER_IP_ENTRIES_LIMIT_MAX;
+pub use crate::rest::quote_limit::PerIpEntriesError;
+pub use crate::rest::quote_limit::PerIpEntriesMax;
 pub use crate::rest::quote_limit::QuoteLimits;
-pub use crate::rest::quote_limit::QuoteLimitsError;
 pub use crate::rest::quote_limit::RATE_LIMITED_METRIC;
 pub use crate::rest::ws::WsLimits;
 
@@ -170,12 +174,19 @@ fn app_routes(
     draining: stop::Draining,
     ws_limits: ws::WsLimits,
     quote_limits: quote_limit::QuoteLimits,
+    trusted_proxies: &std::sync::Arc<features::forwarded::TrustedProxies>,
 ) -> budgeted::BudgetedRouter<crate::state::AppState> {
     let ws_draining = draining.clone();
-    let mint_quote_limiter =
-        quote_limit::QuoteLimiter::new(quote_limit::QuoteEndpoint::MintQuote, quote_limits.mint);
-    let melt_quote_limiter =
-        quote_limit::QuoteLimiter::new(quote_limit::QuoteEndpoint::MeltQuote, quote_limits.melt);
+    let mint_quote_limiter = quote_limit::QuoteLimiter::new(
+        telemetry::QuoteEndpoint::MintQuote,
+        quote_limits.mint,
+        std::sync::Arc::clone(trusted_proxies),
+    );
+    let melt_quote_limiter = quote_limit::QuoteLimiter::new(
+        telemetry::QuoteEndpoint::MeltQuote,
+        quote_limits.melt,
+        std::sync::Arc::clone(trusted_proxies),
+    );
     let readyz = move || {
         std::future::ready(if draining.has_begun() {
             Err(Refusal::new(axum::http::StatusCode::SERVICE_UNAVAILABLE, "the server is stopping"))
@@ -298,6 +309,7 @@ pub fn router(state: crate::state::AppState, draining: stop::Draining) -> axum::
         draining,
         ws::WsLimits::DEFAULT,
         quote_limit::QuoteLimits::DEFAULT,
+        &state.trusted_proxies,
     )))
     .with_state(state)
 }
@@ -307,7 +319,13 @@ pub fn router_with<C: InService + Clone>(
     draining: stop::Draining,
     quote_limits: quote_limit::QuoteLimits,
 ) -> Served<C> {
-    served::<_, C>(app_routes(draining, ws::WsLimits::DEFAULT, quote_limits)).with_state(state)
+    served::<_, C>(app_routes(
+        draining,
+        ws::WsLimits::DEFAULT,
+        quote_limits,
+        &state.trusted_proxies,
+    ))
+    .with_state(state)
 }
 
 #[cfg(feature = "testing")]
@@ -316,8 +334,13 @@ pub fn router_with_ws_limits<C: InService + Clone>(
     draining: stop::Draining,
     ws_limits: ws::WsLimits,
 ) -> Served<C> {
-    served::<_, C>(app_routes(draining, ws_limits, quote_limit::QuoteLimits::DEFAULT))
-        .with_state(state)
+    served::<_, C>(app_routes(
+        draining,
+        ws_limits,
+        quote_limit::QuoteLimits::DEFAULT,
+        &state.trusted_proxies,
+    ))
+    .with_state(state)
 }
 
 pub fn served<S: Clone + Send + Sync + 'static, C: InService + Clone>(

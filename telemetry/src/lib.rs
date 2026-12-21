@@ -149,6 +149,38 @@ pub fn init(settings: Settings) -> Result<Telemetry, InitError> {
 
 pub const QUOTE_RATE_LIMITED_METRIC: &str = "serialmint.quote.rate_limited";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuoteEndpoint {
+    MintQuote,
+    MeltQuote,
+}
+
+impl QuoteEndpoint {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MintQuote => "mint_quote",
+            Self::MeltQuote => "melt_quote",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuoteRateLimitScope {
+    PerIp,
+    Global,
+}
+
+impl QuoteRateLimitScope {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PerIp => "per_ip",
+            Self::Global => "global",
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct QuoteRateLimitMetrics {
     rejected: opentelemetry::metrics::Counter<u64>,
@@ -165,12 +197,12 @@ impl QuoteRateLimitMetrics {
         Self { rejected }
     }
 
-    pub fn record_rejection(&self, endpoint: &'static str, scope: &'static str) {
+    pub fn record_rejection(&self, endpoint: QuoteEndpoint, scope: QuoteRateLimitScope) {
         self.rejected.add(
             1,
             &[
-                opentelemetry::KeyValue::new("endpoint", endpoint),
-                opentelemetry::KeyValue::new("scope", scope),
+                opentelemetry::KeyValue::new("endpoint", endpoint.as_str()),
+                opentelemetry::KeyValue::new("scope", scope.as_str()),
             ],
         );
     }
@@ -690,11 +722,14 @@ mod tests {
             opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader).build();
         let meter = provider.meter("test");
         let metrics = crate::QuoteRateLimitMetrics::new(&meter);
-        metrics.record_rejection("mint_quote", "per_ip");
+        metrics
+            .record_rejection(crate::QuoteEndpoint::MintQuote, crate::QuoteRateLimitScope::PerIp);
+        metrics
+            .record_rejection(crate::QuoteEndpoint::MeltQuote, crate::QuoteRateLimitScope::Global);
         provider.force_flush().unwrap();
 
         let finished = exporter.get_finished_metrics().unwrap();
-        let mut recorded = Vec::new();
+        let mut recorded = std::collections::BTreeMap::new();
         for resource in &finished {
             for scope in resource.scope_metrics() {
                 for metric in scope.metrics() {
@@ -717,11 +752,17 @@ mod tests {
                                 scope_label = kv.value.as_str().into_owned();
                             }
                         }
-                        recorded.push((endpoint, scope_label, point.value()));
+                        recorded.insert((endpoint, scope_label), point.value());
                     }
                 }
             }
         }
-        assert_eq!(recorded, vec![("mint_quote".to_owned(), "per_ip".to_owned(), 1)]);
+        assert_eq!(
+            recorded,
+            std::collections::BTreeMap::from([
+                (("mint_quote".to_owned(), "per_ip".to_owned()), 1),
+                (("melt_quote".to_owned(), "global".to_owned()), 1),
+            ])
+        );
     }
 }

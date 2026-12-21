@@ -417,7 +417,7 @@ async fn quote_rate_limits_enforce_per_ip_and_global_budgets_and_honor_trusted_p
             std::num::NonZeroU32::new(2).unwrap(),
             std::time::Duration::from_secs(30),
         ),
-        std::num::NonZeroUsize::new(8).unwrap(),
+        handlers::rest::PerIpEntriesMax::new(std::num::NonZeroUsize::new(8).unwrap()),
     );
     let quote_limits = handlers::rest::QuoteLimits { mint: endpoint, melt: endpoint };
     let router =
@@ -440,12 +440,15 @@ async fn quote_rate_limits_enforce_per_ip_and_global_budgets_and_honor_trusted_p
             "too many melt quote requests, try again",
         ),
     ] {
+        let wrong_method = http_get_raw(address, path).await;
+        assert!(wrong_method.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"), "{wrong_method}");
+
         let first = http_post_json_raw(address, path, payload, Some("198.51.100.10")).await;
         let (head, _) = parse_http_json_response(&first);
         assert!(head.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{first}");
 
         let per_ip_limited =
-            http_post_json_raw(address, path, payload, Some("198.51.100.10")).await;
+            http_post_json_raw(address, path, "{not-json", Some("198.51.100.10")).await;
         let (head, body) = parse_http_json_response(&per_ip_limited);
         assert!(head.starts_with("HTTP/1.1 429 Too Many Requests\r\n"), "{per_ip_limited}");
         assert!(head.to_ascii_lowercase().contains("retry-after:"), "{per_ip_limited}");
@@ -536,7 +539,7 @@ async fn quote_rate_limits_ignore_untrusted_forwarded_for_header() {
             std::num::NonZeroU32::new(10).unwrap(),
             std::time::Duration::from_secs(30),
         ),
-        std::num::NonZeroUsize::new(8).unwrap(),
+        handlers::rest::PerIpEntriesMax::new(std::num::NonZeroUsize::new(8).unwrap()),
     );
     let quote_limits = handlers::rest::QuoteLimits { mint: endpoint, melt: endpoint };
     let router =
