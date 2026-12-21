@@ -385,21 +385,7 @@ pub struct ListPage {
 #[must_use]
 pub enum ListOutcome {
     Listed(ListPage),
-    NoSession,
-    MustChangePassword,
-    Forbidden,
-}
-
-impl From<crate::admin_permissions::PermissionRefused> for ListOutcome {
-    fn from(refused: crate::admin_permissions::PermissionRefused) -> Self {
-        match refused {
-            crate::admin_permissions::PermissionRefused::NoSession => Self::NoSession,
-            crate::admin_permissions::PermissionRefused::MustChangePassword => {
-                Self::MustChangePassword
-            },
-            crate::admin_permissions::PermissionRefused::Forbidden => Self::Forbidden,
-        }
-    }
+    Refused(crate::admin_permissions::PermissionRefused),
 }
 
 pub async fn list(
@@ -425,7 +411,7 @@ pub async fn list(
         .map_err(ListError::Database)?;
     let page = match read {
         std::ops::ControlFlow::Continue(page) => page,
-        std::ops::ControlFlow::Break(refused) => return Ok(refused.into()),
+        std::ops::ControlFlow::Break(refused) => return Ok(ListOutcome::Refused(refused)),
     };
     let next_after = page.more_after().map(|row| row.id);
     let admins = page.try_map(|row| {
@@ -901,7 +887,12 @@ mod tests {
         let token = signed_in.token;
 
         let must_change = crate::admins::list(&setup.database, &cipher, &token, None, false).await;
-        assert_eq!(must_change.unwrap(), crate::admins::ListOutcome::MustChangePassword);
+        assert_eq!(
+            must_change.unwrap(),
+            crate::admins::ListOutcome::Refused(
+                crate::admin_permissions::PermissionRefused::MustChangePassword,
+            ),
+        );
 
         setup.pass(std::time::Duration::from_secs(1));
         let changed = setup
@@ -916,7 +907,12 @@ mod tests {
 
         let forbidden =
             crate::admins::list(&setup.database, &cipher, &token, None, false).await.unwrap();
-        assert_eq!(forbidden, crate::admins::ListOutcome::Forbidden);
+        assert_eq!(
+            forbidden,
+            crate::admins::ListOutcome::Refused(
+                crate::admin_permissions::PermissionRefused::Forbidden,
+            ),
+        );
 
         let first_email =
             crate::admins::Email::try_from(crate::admin_sessions::tests::EMAIL.to_owned()).unwrap();

@@ -15,21 +15,7 @@ impl<S: ?Sized> Copy for SetEnabled<S> {}
 #[must_use]
 pub enum SetOutcome {
     Set,
-    NoSession,
-    MustChangePassword,
-    Forbidden,
-}
-
-impl From<crate::admin_permissions::PermissionRefused> for SetOutcome {
-    fn from(refused: crate::admin_permissions::PermissionRefused) -> Self {
-        match refused {
-            crate::admin_permissions::PermissionRefused::NoSession => Self::NoSession,
-            crate::admin_permissions::PermissionRefused::MustChangePassword => {
-                Self::MustChangePassword
-            },
-            crate::admin_permissions::PermissionRefused::Forbidden => Self::Forbidden,
-        }
-    }
+    Refused(crate::admin_permissions::PermissionRefused),
 }
 
 pub async fn set<S: ?Sized>(
@@ -47,7 +33,7 @@ pub async fn set<S: ?Sized>(
         let admin =
             match crate::admin_permissions::permitted(connection, &digest, permission).await? {
                 std::ops::ControlFlow::Continue(admin) => admin,
-                std::ops::ControlFlow::Break(refused) => return Ok(refused.into()),
+                std::ops::ControlFlow::Break(refused) => return Ok(SetOutcome::Refused(refused)),
             };
         database::queries::crons::set(connection, key, setting, admin.id()).await?;
         Ok(SetOutcome::Set)
@@ -69,21 +55,7 @@ pub struct Listed {
 #[must_use]
 pub enum ListOutcome<L = Vec<Listed>> {
     Listed(L),
-    NoSession,
-    MustChangePassword,
-    Forbidden,
-}
-
-impl<L> From<crate::admin_permissions::PermissionRefused> for ListOutcome<L> {
-    fn from(refused: crate::admin_permissions::PermissionRefused) -> Self {
-        match refused {
-            crate::admin_permissions::PermissionRefused::NoSession => Self::NoSession,
-            crate::admin_permissions::PermissionRefused::MustChangePassword => {
-                Self::MustChangePassword
-            },
-            crate::admin_permissions::PermissionRefused::Forbidden => Self::Forbidden,
-        }
-    }
+    Refused(crate::admin_permissions::PermissionRefused),
 }
 
 pub async fn list<S: crate::cron::Schedule + ?Sized>(
@@ -99,7 +71,7 @@ pub async fn list<S: crate::cron::Schedule + ?Sized>(
         if let std::ops::ControlFlow::Break(refused) =
             crate::admin_permissions::permitted(connection, &digest, permission).await?
         {
-            return Ok(refused.into());
+            return Ok(ListOutcome::Refused(refused));
         }
         let switches = database::queries::crons::switches(connection, &keys).await?;
         let latest_runs = database::queries::cron_runs::latest(connection, &keys).await?;
@@ -107,9 +79,7 @@ pub async fn list<S: crate::cron::Schedule + ?Sized>(
     });
     let (switches, latest_runs) = match read.await? {
         ListOutcome::Listed(listed) => listed,
-        ListOutcome::NoSession => return Ok(ListOutcome::NoSession),
-        ListOutcome::MustChangePassword => return Ok(ListOutcome::MustChangePassword),
-        ListOutcome::Forbidden => return Ok(ListOutcome::Forbidden),
+        ListOutcome::Refused(refused) => return Ok(ListOutcome::Refused(refused)),
     };
     assert_eq!(switches.len(), crons.len(), "a switch for each cron");
     assert_eq!(latest_runs.len(), crons.len(), "a latest run slot for each cron");
@@ -348,9 +318,15 @@ mod tests {
         }
 
         let refused = [
-            crate::crons::SetOutcome::Forbidden,
-            crate::crons::SetOutcome::NoSession,
-            crate::crons::SetOutcome::MustChangePassword,
+            crate::crons::SetOutcome::Refused(
+                crate::admin_permissions::PermissionRefused::Forbidden,
+            ),
+            crate::crons::SetOutcome::Refused(
+                crate::admin_permissions::PermissionRefused::NoSession,
+            ),
+            crate::crons::SetOutcome::Refused(
+                crate::admin_permissions::PermissionRefused::MustChangePassword,
+            ),
         ];
         assert_eq!(outcomes, refused);
         assert_eq!(rows(&setup).await, Vec::<String>::new());
@@ -377,9 +353,15 @@ mod tests {
         }
 
         let refused = [
-            crate::crons::ListOutcome::Forbidden,
-            crate::crons::ListOutcome::NoSession,
-            crate::crons::ListOutcome::MustChangePassword,
+            crate::crons::ListOutcome::Refused(
+                crate::admin_permissions::PermissionRefused::Forbidden,
+            ),
+            crate::crons::ListOutcome::Refused(
+                crate::admin_permissions::PermissionRefused::NoSession,
+            ),
+            crate::crons::ListOutcome::Refused(
+                crate::admin_permissions::PermissionRefused::MustChangePassword,
+            ),
         ];
         assert_eq!(outcomes, refused);
     }

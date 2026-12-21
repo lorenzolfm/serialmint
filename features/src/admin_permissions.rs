@@ -360,8 +360,8 @@ async fn checked(
     Ok(if live.await?.is_some() { Checked::Permitted } else { Checked::Forbidden })
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum PermissionRefused {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionRefused {
     NoSession,
     MustChangePassword,
     Forbidden,
@@ -606,20 +606,8 @@ pub struct Page {
 #[must_use]
 pub enum ListOutcome {
     Listed(Page),
-    NoSession,
-    MustChangePassword,
-    Forbidden,
+    Refused(PermissionRefused),
     NoAdmin,
-}
-
-impl From<PermissionRefused> for ListOutcome {
-    fn from(refused: PermissionRefused) -> Self {
-        match refused {
-            PermissionRefused::NoSession => Self::NoSession,
-            PermissionRefused::MustChangePassword => Self::MustChangePassword,
-            PermissionRefused::Forbidden => Self::Forbidden,
-        }
-    }
 }
 
 pub async fn list(
@@ -633,7 +621,7 @@ pub async fn list(
         if let std::ops::ControlFlow::Break(refused) =
             permitted(connection, &digest, Permission::LIST).await?
         {
-            return Ok(refused.into());
+            return Ok(ListOutcome::Refused(refused));
         }
         let found = database::queries::admin_users::find_by_public_id(connection, admin).await?;
         let Some(holder) = found else {
@@ -1209,34 +1197,31 @@ pub(crate) mod tests {
         let id = database::queries::outbox::MessageId::parse("1").unwrap();
         let addresses = [database::queries::outbox::Address::new("a-message")];
         let cases = [
-            (
-                &unknown,
-                crate::melt::ListPendingMeltsOutcome::NoSession,
-                crate::admin_outbox::ListDeadMessagesOutcome::NoSession,
-                crate::admin_outbox::ReviveMessageOutcome::NoSession,
-            ),
+            (&unknown, crate::admin_permissions::PermissionRefused::NoSession),
             (
                 &issued.signed_in.token,
-                crate::melt::ListPendingMeltsOutcome::MustChangePassword,
-                crate::admin_outbox::ListDeadMessagesOutcome::MustChangePassword,
-                crate::admin_outbox::ReviveMessageOutcome::MustChangePassword,
+                crate::admin_permissions::PermissionRefused::MustChangePassword,
             ),
-            (
-                &first.token,
-                crate::melt::ListPendingMeltsOutcome::Forbidden,
-                crate::admin_outbox::ListDeadMessagesOutcome::Forbidden,
-                crate::admin_outbox::ReviveMessageOutcome::Forbidden,
-            ),
+            (&first.token, crate::admin_permissions::PermissionRefused::Forbidden),
         ];
-        for (token, pending, dead, revival) in cases {
+        for (token, refused) in cases {
             let melts = crate::melt::list_pending_melts(&setup.database, token, None);
-            assert_eq!(melts.await.unwrap(), pending);
+            assert_eq!(
+                melts.await.unwrap(),
+                crate::melt::ListPendingMeltsOutcome::Refused(refused)
+            );
             let messages =
                 crate::admin_outbox::list_dead_messages(&setup.database, token, None, None);
-            assert_eq!(messages.await.unwrap(), dead);
+            assert_eq!(
+                messages.await.unwrap(),
+                crate::admin_outbox::ListDeadMessagesOutcome::Refused(refused)
+            );
             let revive =
                 crate::admin_outbox::revive_message(&setup.database, token, id, &addresses);
-            assert_eq!(revive.await.unwrap(), revival);
+            assert_eq!(
+                revive.await.unwrap(),
+                crate::admin_outbox::ReviveMessageOutcome::Refused(refused)
+            );
         }
 
         let reader = other(&setup, READER).await;
@@ -1260,7 +1245,12 @@ pub(crate) mod tests {
 
         setup.pass(std::time::Duration::from_mins(30));
         let expired = crate::admins::list(&setup.database, &cipher, &reader.token, None, false);
-        assert_eq!(expired.await.unwrap(), crate::admins::ListOutcome::NoSession);
+        assert_eq!(
+            expired.await.unwrap(),
+            crate::admins::ListOutcome::Refused(
+                crate::admin_permissions::PermissionRefused::NoSession,
+            ),
+        );
     }
 
     #[tokio::test]
@@ -1297,7 +1287,12 @@ pub(crate) mod tests {
                 &addresses,
             )
         };
-        assert_eq!(revive().await.unwrap(), crate::admin_outbox::ReviveMessageOutcome::Forbidden);
+        assert_eq!(
+            revive().await.unwrap(),
+            crate::admin_outbox::ReviveMessageOutcome::Refused(
+                crate::admin_permissions::PermissionRefused::Forbidden,
+            ),
+        );
 
         let expires_at = now + time::Duration::seconds(1);
         let expiry = database::queries::admin_user_permissions::Expiry::At(expires_at);
@@ -1307,7 +1302,12 @@ pub(crate) mod tests {
         assert_eq!(checked, crate::admin_permissions::Check::Permitted);
         setup.pass(std::time::Duration::from_secs(1));
 
-        assert_eq!(revive().await.unwrap(), crate::admin_outbox::ReviveMessageOutcome::Forbidden);
+        assert_eq!(
+            revive().await.unwrap(),
+            crate::admin_outbox::ReviveMessageOutcome::Refused(
+                crate::admin_permissions::PermissionRefused::Forbidden,
+            ),
+        );
         assert_eq!(list().await.unwrap(), listed);
 
         let granted = grant(&setup, &first, reader.public_id, "ReviveMessage", NEVER).await;
@@ -1643,9 +1643,15 @@ pub(crate) mod tests {
         }
 
         let refused = [
-            crate::admin_permissions::ListOutcome::Forbidden,
-            crate::admin_permissions::ListOutcome::NoSession,
-            crate::admin_permissions::ListOutcome::MustChangePassword,
+            crate::admin_permissions::ListOutcome::Refused(
+                crate::admin_permissions::PermissionRefused::Forbidden,
+            ),
+            crate::admin_permissions::ListOutcome::Refused(
+                crate::admin_permissions::PermissionRefused::NoSession,
+            ),
+            crate::admin_permissions::ListOutcome::Refused(
+                crate::admin_permissions::PermissionRefused::MustChangePassword,
+            ),
         ];
         assert_eq!(outcomes, refused);
     }
