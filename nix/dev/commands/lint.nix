@@ -39,6 +39,7 @@ let
     extensions = [
       "lock"
       "md"
+      "pub"
       "svg"
     ];
     names = [

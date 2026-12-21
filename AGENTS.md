@@ -266,8 +266,24 @@ On a push to `main`, after every gate passes, the `deploy` step pushes `.#image`
 - That worker cleans its store. Once homelab pins the commit, the script links the image under
   `/nix/var/nix/gcroots/deploy`, so the next deploy doesn't start from nothing.
 - A push that changes only `site/` or `.github/workflows/site.yml` deploys nothing.
-- garimpo publishes app images without build provenance attestations. Older images keep the
-  attestations GitHub issued for them.
+- After `skopeo` pushes `.#image` and captures its immutable `sha256` digest, `nix/deploy.sh`
+  generates an in-toto SLSA v1 provenance predicate (`https://slsa.dev/provenance/v1`) recording
+  the verified commit SHA, repository URI, `garimpo` builder identity, and
+  `org.opencontainers.image.revision` check, then signs and uploads the OCI attestation to GHCR
+  with `cosign attest` using the `COSIGN_PRIVATE_KEY` and `COSIGN_PASSWORD` secrets before
+  `image_deploy.py` pins the digest in homelab. If signing or upload fails, the deploy stops
+  before pinning. Older GitHub-published images keep the attestations GitHub issued for them.
+- Verify any `garimpo`-published digest against the committed `cosign.pub` public key:
+  ```sh
+  cosign verify-attestation --key cosign.pub --type slsaprovenance1 \
+    ghcr.io/lorenzolfm/serialmint@sha256:<digest>
+  ```
+  To inspect the verified SLSA v1 predicate (including the commit SHA and builder identity), pipe
+  the output to `jq -r '.payload | @base64d | fromjson'`.
+- Key rotation: generate a new key pair with `cosign generate-key-pair`, update the
+  `COSIGN_PRIVATE_KEY` and `COSIGN_PASSWORD` secrets in `garimpo`, and commit the matching
+  `cosign.pub` to `main`. Never commit private key material. Digests signed with a prior key
+  remain verifiable against the `cosign.pub` from their release commit in Git history.
 
 To restore app deployment from GitHub Actions, revert the change that removed the `publish` and
 `deploy` jobs (#208) and the change that added deployment from garimpo (#207) in one pull request.
@@ -333,8 +349,8 @@ open a pull request when either input advances.
   `.config/ast-grep/comments/rules/` and rejects comments (and Rust `#[doc = ...]`) in all
   scanned extensions (`awk`, `css`, `html`, `js`, `nix`, `proto`, `rs`, `sh`, `sql`, `toml`,
   `yaml`, `yml`, plus `.env`, `.envrc`, `.gitignore`, `pre-commit`, `Dockerfile`). Only files
-  in `unscanned` (`*.lock`, `*.md`, `*.svg`, `.gitkeep`, `LICENSE`) are skipped; any other
-  unrecognized file fails `dev lint`.
+  in `unscanned` (`*.lock`, `*.md`, `*.pub`, `*.svg`, `.gitkeep`, `LICENSE`) are skipped; any
+  other unrecognized file fails `dev lint`.
 - **100-character maximum line width**: Every non-binary file in the repository is checked by
   `nix/line-width.nix` (and `rustfmt.toml` sets `max_width = 100` with
   `error_on_line_overflow = true`). Break long lines and commands with `\` or place long
