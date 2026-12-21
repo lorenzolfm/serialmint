@@ -180,6 +180,8 @@ async fn postgres_probe_reports_capacity_recovery_pred_locks_and_privileges() {
     assert!(probe.usable_connections > 0);
     assert!(probe.max_pred_locks_per_transaction >= 64);
     assert!(probe.missing_write_privileges.is_empty(), "{:?}", probe.missing_write_privileges);
+    assert!(probe.missing_write_tables.is_empty(), "{:?}", probe.missing_write_tables);
+    assert!(probe.can_create_in_schema);
 
     let db_name: String = client.query_one("SELECT current_database()", &[]).await.unwrap().get(0);
     let role = format!("{db_name}_ro");
@@ -200,6 +202,8 @@ async fn postgres_probe_reports_capacity_recovery_pred_locks_and_privileges() {
     .unwrap();
     let (ro_sessions, _ro_close) = crate::Sessions::new(&ro_url);
     let ro_probe = ro_sessions.probe_postgres().await.unwrap();
+    assert!(ro_probe.missing_write_tables.is_empty(), "{:?}", ro_probe.missing_write_tables);
+    assert!(!ro_probe.can_create_in_schema);
     let mut missing = ro_probe.missing_write_privileges;
     missing.sort_unstable();
     let mut required =
@@ -212,11 +216,66 @@ async fn postgres_probe_reports_capacity_recovery_pred_locks_and_privileges() {
     }
     let granted = ro_sessions.probe_postgres().await.unwrap();
     assert_eq!(granted.missing_write_privileges, Vec::<String>::new());
+    assert!(granted.missing_write_tables.is_empty(), "{:?}", granted.missing_write_tables);
+    assert!(!granted.can_create_in_schema);
 
     client
         .batch_execute(&format!(
             "REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {role}; \
              REVOKE USAGE ON SCHEMA public FROM {role}; \
+             DROP ROLE {role};"
+        ))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn postgres_probe_reports_missing_tables_and_schema_create_on_unmigrated_database() {
+    let test_database = crate::testing::empty_test_database().await;
+    let (client, connection) =
+        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+
+    let mut expected_tables: Vec<String> =
+        crate::lock::CORE_WRITES.into_iter().map(|(table, _)| table.to_owned()).collect();
+    expected_tables.sort_unstable();
+    expected_tables.dedup();
+
+    let (sessions, _close) = crate::Sessions::new(test_database.database_url());
+    let probe = sessions.probe_postgres().await.unwrap();
+    assert!(probe.missing_write_privileges.is_empty(), "{:?}", probe.missing_write_privileges);
+    assert_eq!(probe.missing_write_tables, expected_tables);
+    assert!(probe.can_create_in_schema);
+
+    let db_name: String = client.query_one("SELECT current_database()", &[]).await.unwrap().get(0);
+    let role = format!("{db_name}_ro");
+    client
+        .batch_execute(&format!(
+            "CREATE ROLE {role} LOGIN; \
+             GRANT USAGE ON SCHEMA public TO {role};"
+        ))
+        .await
+        .unwrap();
+    let rest = test_database.url().strip_prefix("postgres://").unwrap();
+    let ro_url: crate::Url = match rest.split_once('@') {
+        Some((_, after)) => format!("postgres://{role}@{after}"),
+        None => format!("postgres://{role}@{rest}"),
+    }
+    .parse()
+    .unwrap();
+    let (ro_sessions, _ro_close) = crate::Sessions::new(&ro_url);
+    let ro_probe = ro_sessions.probe_postgres().await.unwrap();
+    assert!(
+        ro_probe.missing_write_privileges.is_empty(),
+        "{:?}",
+        ro_probe.missing_write_privileges,
+    );
+    assert_eq!(ro_probe.missing_write_tables, expected_tables);
+    assert!(!ro_probe.can_create_in_schema);
+
+    client
+        .batch_execute(&format!(
+            "REVOKE USAGE ON SCHEMA public FROM {role}; \
              DROP ROLE {role};"
         ))
         .await

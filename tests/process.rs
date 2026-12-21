@@ -1428,6 +1428,99 @@ async fn doctor_and_serve_reject_postgres_role_without_write_privileges() {
         .unwrap();
 }
 
+#[tokio::test]
+async fn doctor_unmigrated_database_reports_preflight_diagnostics_and_schema_create_privilege() {
+    let test_database = database::testing::empty_test_database().await;
+    let pubkey = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+    let lnd = lnd::MockLnd::start_with_pubkey(LND_MACAROON.1, pubkey).await;
+
+    let output = tokio::time::timeout(
+        WAIT_MAX,
+        booted::command("doctor_unmigrated_owner", test_database.url(), Some(&lnd), &[])
+            .args(["doctor", "--json"])
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(String::from_utf8(output.stderr).unwrap(), "");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["ok"], false, "{report}");
+    let checks = report["checks"].as_array().unwrap();
+    let find = |name: &str| {
+        checks.iter().find(|item| item["name"] == name).unwrap_or_else(|| panic!("missing {name}"))
+    };
+
+    let migrations = find("migrations");
+    assert_eq!(migrations["status"], "fail", "{migrations}");
+    assert!(migrations["detail"].as_str().unwrap().contains("pending migrations"), "{migrations}");
+
+    let keys = find("encryption_keys");
+    assert_eq!(keys["status"], "warn", "{keys}");
+    let keys_detail = keys["detail"].as_str().unwrap();
+    assert!(!keys_detail.contains("does not exist"), "{keys}");
+    assert!(!keys_detail.contains("relation"), "{keys}");
+
+    let lnd_probe = find("lnd_probe");
+    assert_eq!(lnd_probe["status"], "warn", "{lnd_probe}");
+    let lnd_detail = lnd_probe["detail"].as_str().unwrap();
+    assert!(lnd_detail.contains(pubkey), "{lnd_probe}");
+    assert!(!lnd_detail.contains("does not exist"), "{lnd_probe}");
+    assert!(!lnd_detail.contains("relation"), "{lnd_probe}");
+
+    let pg = find("postgres_capacity");
+    assert_eq!(pg["status"], "warn", "{pg}");
+    assert!(pg["detail"].as_str().unwrap().contains("skipped until migrations run"), "{pg}");
+
+    let (client, connection) =
+        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    let db_name: String = client.query_one("SELECT current_database()", &[]).await.unwrap().get(0);
+    let role = format!("{db_name}_ro");
+    client
+        .batch_execute(&format!(
+            "CREATE ROLE {role} LOGIN; \
+             GRANT USAGE ON SCHEMA public TO {role};"
+        ))
+        .await
+        .unwrap();
+    let rest = test_database.url().strip_prefix("postgres://").unwrap();
+    let ro_url = match rest.split_once('@') {
+        Some((_, after)) => format!("postgres://{role}@{after}"),
+        None => format!("postgres://{role}@{rest}"),
+    };
+
+    let ro_output = tokio::time::timeout(
+        WAIT_MAX,
+        booted::command("doctor_unmigrated_ro", &ro_url, Some(&lnd), &[])
+            .args(["doctor", "--json"])
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(ro_output.status.code(), Some(1));
+    assert_eq!(String::from_utf8(ro_output.stderr).unwrap(), "");
+    let ro_report: serde_json::Value = serde_json::from_slice(&ro_output.stdout).unwrap();
+    let ro_pg = ro_report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["name"] == "postgres_capacity")
+        .unwrap();
+    assert_eq!(ro_pg["status"], "fail", "{ro_pg}");
+    assert!(ro_pg["detail"].as_str().unwrap().contains("schema CREATE privilege"), "{ro_pg}");
+
+    client
+        .batch_execute(&format!(
+            "REVOKE USAGE ON SCHEMA public FROM {role}; \
+             DROP ROLE {role};"
+        ))
+        .await
+        .unwrap();
+}
+
 fn line_of<'text>(text: &'text str, part: &str) -> &'text str {
     let lines: Vec<_> = text.lines().filter(|line| line.contains(part)).collect();
     assert_eq!(lines.len(), 1, "{part}: {text}");

@@ -85,6 +85,11 @@ pub(crate) fn evaluate_postgres_probe(
             probe.missing_write_privileges.join(", "),
         ));
     }
+    if !probe.missing_write_tables.is_empty() && !probe.can_create_in_schema {
+        failures.push(
+            "the database role lacks schema CREATE privilege required to run migrations".to_owned(),
+        );
+    }
     let required = sizes.connections_required();
     if probe.usable_connections < required {
         let pods = sizes.pods_max.get();
@@ -102,23 +107,26 @@ pub(crate) fn evaluate_postgres_probe(
             detail: failures.join("; "),
         };
     }
+    let mut warnings = Vec::new();
     if probe.max_pred_locks_per_transaction < PRED_LOCKS_PER_TRANSACTION_MIN {
+        warnings.push(format!(
+            "max_pred_locks_per_transaction is {} (recommended >= \
+             {PRED_LOCKS_PER_TRANSACTION_MIN} for SERIALIZABLE)",
+            probe.max_pred_locks_per_transaction,
+        ));
+    }
+    if !probe.missing_write_tables.is_empty() {
+        warnings.push("table write-privilege checks were skipped until migrations run".to_owned());
+    }
+    let capacity_detail = format!("usable connections meet requirement ({required} required)");
+    if !warnings.is_empty() {
         return CheckResult {
             name: "postgres_capacity",
             status: CheckStatus::Warn,
-            detail: format!(
-                "max_pred_locks_per_transaction is {} (recommended >= \
-                 {PRED_LOCKS_PER_TRANSACTION_MIN} for SERIALIZABLE); usable connections meet \
-                 requirement ({required} required)",
-                probe.max_pred_locks_per_transaction,
-            ),
+            detail: format!("{}; {capacity_detail}", warnings.join("; ")),
         };
     }
-    CheckResult {
-        name: "postgres_capacity",
-        status: CheckStatus::Pass,
-        detail: format!("usable connections meet requirement ({required} required)"),
-    }
+    CheckResult { name: "postgres_capacity", status: CheckStatus::Pass, detail: capacity_detail }
 }
 
 pub(crate) async fn check_postgres(
@@ -241,9 +249,23 @@ mod tests {
             max_pred_locks_per_transaction: crate::readiness::PRED_LOCKS_PER_TRANSACTION_MIN,
             in_recovery: false,
             missing_write_privileges: Vec::new(),
+            missing_write_tables: Vec::new(),
+            can_create_in_schema: true,
         };
         let pass = crate::readiness::evaluate_postgres_probe(&healthy, &sizes);
         assert_eq!(pass.status, crate::readiness::CheckStatus::Pass, "{pass:?}");
+
+        let migrated_least_priv = database_runtime::lock::PostgresProbe {
+            can_create_in_schema: false,
+            ..healthy.clone()
+        };
+        let pass_least_priv =
+            crate::readiness::evaluate_postgres_probe(&migrated_least_priv, &sizes);
+        assert_eq!(
+            pass_least_priv.status,
+            crate::readiness::CheckStatus::Pass,
+            "{pass_least_priv:?}",
+        );
 
         let low_pred = database_runtime::lock::PostgresProbe {
             max_pred_locks_per_transaction: crate::readiness::PRED_LOCKS_PER_TRANSACTION_MIN - 1,
@@ -252,6 +274,47 @@ mod tests {
         let warn = crate::readiness::evaluate_postgres_probe(&low_pred, &sizes);
         assert_eq!(warn.status, crate::readiness::CheckStatus::Warn, "{warn:?}");
         assert!(warn.detail.contains("max_pred_locks_per_transaction"), "{warn:?}");
+
+        let unmigrated_creatable = database_runtime::lock::PostgresProbe {
+            missing_write_tables: vec!["keysets".to_owned(), "proofs".to_owned()],
+            can_create_in_schema: true,
+            ..healthy.clone()
+        };
+        let warn_unmigrated =
+            crate::readiness::evaluate_postgres_probe(&unmigrated_creatable, &sizes);
+        assert_eq!(
+            warn_unmigrated.status,
+            crate::readiness::CheckStatus::Warn,
+            "{warn_unmigrated:?}",
+        );
+        assert!(
+            warn_unmigrated
+                .detail
+                .contains("table write-privilege checks were skipped until migrations run"),
+            "{warn_unmigrated:?}",
+        );
+
+        let unmigrated_low_pred = database_runtime::lock::PostgresProbe {
+            max_pred_locks_per_transaction: crate::readiness::PRED_LOCKS_PER_TRANSACTION_MIN - 1,
+            ..unmigrated_creatable.clone()
+        };
+        let warn_both = crate::readiness::evaluate_postgres_probe(&unmigrated_low_pred, &sizes);
+        assert_eq!(warn_both.status, crate::readiness::CheckStatus::Warn, "{warn_both:?}");
+        assert!(warn_both.detail.contains("max_pred_locks_per_transaction"), "{warn_both:?}");
+        assert!(
+            warn_both
+                .detail
+                .contains("table write-privilege checks were skipped until migrations run"),
+            "{warn_both:?}",
+        );
+
+        let unmigrated_no_create = database_runtime::lock::PostgresProbe {
+            can_create_in_schema: false,
+            ..unmigrated_creatable
+        };
+        let fail_create = crate::readiness::evaluate_postgres_probe(&unmigrated_no_create, &sizes);
+        assert_eq!(fail_create.status, crate::readiness::CheckStatus::Fail, "{fail_create:?}");
+        assert!(fail_create.detail.contains("schema CREATE privilege"), "{fail_create:?}");
 
         let recovery =
             database_runtime::lock::PostgresProbe { in_recovery: true, ..healthy.clone() };

@@ -2,6 +2,20 @@ const EXPIRY_WARNING_WINDOW: time::Duration = time::Duration::days(30);
 
 const MIGRATIONS_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(5);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MigrationState {
+    Current,
+    Pending,
+    Unavailable,
+}
+
+#[derive(Clone, Copy)]
+enum DatabaseState<'a> {
+    Migrated(&'a database_runtime::Database),
+    PendingMigrations,
+    Unavailable,
+}
+
 struct DoctorReport {
     checks: [crate::readiness::CheckResult; 8],
 }
@@ -87,7 +101,7 @@ async fn evaluate(settings: crate::environment::DoctorSettings) -> DoctorReport 
     );
     let certificate = lnd_tls_certificate.as_ref();
     let tls = check_lnd_tls_certificate(certificate, now);
-    let probe = async |database: Option<&database_runtime::Database>| {
+    let probe = async |database: DatabaseState<'_>| {
         check_lnd_probe(lnd_endpoint.as_ref(), certificate, lnd_macaroon, database).await
     };
     let [registrations, capacity, migrations, keys, lnd] = if let Some(database_url) = database_url
@@ -98,15 +112,25 @@ async fn evaluate(settings: crate::environment::DoctorSettings) -> DoctorReport 
         drop(database_url);
 
         let capacity = check_postgres_capacity(&sessions, database_pools.as_ref()).await;
-        let migrations = check_migrations(&sessions).await;
-        let registrations = check_cron_and_outbox(
-            (migrations.status == crate::readiness::CheckStatus::Pass).then_some(&database),
+        let (migrations, migration_state) = check_migrations(&sessions).await;
+        let database_state = match migration_state {
+            MigrationState::Current => DatabaseState::Migrated(&database),
+            MigrationState::Pending => DatabaseState::PendingMigrations,
+            MigrationState::Unavailable => DatabaseState::Unavailable,
+        };
+        let registrations = check_cron_and_outbox(match database_state {
+            DatabaseState::Migrated(database) => Some(database),
+            DatabaseState::PendingMigrations | DatabaseState::Unavailable => None,
+        })
+        .await;
+        let keys = check_encryption_keys(
+            database_state,
+            cipher.as_ref(),
+            indexes.as_ref(),
+            mint_keys.as_ref(),
         )
         .await;
-        let keys =
-            check_encryption_keys(&database, cipher.as_ref(), indexes.as_ref(), mint_keys.as_ref())
-                .await;
-        let lnd = probe(Some(&database)).await;
+        let lnd = probe(database_state).await;
         close_pool.close();
         close_sessions.close();
         [registrations, capacity, migrations, keys, lnd]
@@ -118,7 +142,7 @@ async fn evaluate(settings: crate::environment::DoctorSettings) -> DoctorReport 
                 status: crate::readiness::CheckStatus::Fail,
                 detail: "skipped: DATABASE_URL is missing or invalid".to_owned(),
             });
-        [registrations, capacity, migrations, keys, probe(None).await]
+        [registrations, capacity, migrations, keys, probe(DatabaseState::Unavailable).await]
     };
 
     DoctorReport {
@@ -259,42 +283,56 @@ async fn check_postgres_capacity(
     crate::readiness::check_postgres(sessions, pools).await
 }
 
-async fn check_migrations(sessions: &database_runtime::Sessions) -> crate::readiness::CheckResult {
+async fn check_migrations(
+    sessions: &database_runtime::Sessions,
+) -> (crate::readiness::CheckResult, MigrationState) {
     let pending = tokio::time::timeout(MIGRATIONS_WAIT_MAX, sessions.pending_migrations()).await;
     let Ok(pending) = pending else {
-        return crate::readiness::CheckResult {
-            name: "migrations",
-            status: crate::readiness::CheckStatus::Fail,
-            detail: format!("migrations check timed out after {MIGRATIONS_WAIT_MAX:?}"),
-        };
+        return (
+            crate::readiness::CheckResult {
+                name: "migrations",
+                status: crate::readiness::CheckStatus::Fail,
+                detail: format!("migrations check timed out after {MIGRATIONS_WAIT_MAX:?}"),
+            },
+            MigrationState::Unavailable,
+        );
     };
     migrations_check_result(pending)
 }
 
 fn migrations_check_result(
     pending: Result<Vec<String>, impl std::fmt::Display>,
-) -> crate::readiness::CheckResult {
+) -> (crate::readiness::CheckResult, MigrationState) {
     match pending {
-        Ok(pending) if pending.is_empty() => crate::readiness::CheckResult {
-            name: "migrations",
-            status: crate::readiness::CheckStatus::Pass,
-            detail: "no pending migrations".to_owned(),
-        },
-        Ok(pending) => crate::readiness::CheckResult {
-            name: "migrations",
-            status: crate::readiness::CheckStatus::Fail,
-            detail: format!("pending migrations: {}", pending.join(", ")),
-        },
-        Err(error) => crate::readiness::CheckResult {
-            name: "migrations",
-            status: crate::readiness::CheckStatus::Fail,
-            detail: error.to_string(),
-        },
+        Ok(pending) if pending.is_empty() => (
+            crate::readiness::CheckResult {
+                name: "migrations",
+                status: crate::readiness::CheckStatus::Pass,
+                detail: "no pending migrations".to_owned(),
+            },
+            MigrationState::Current,
+        ),
+        Ok(pending) => (
+            crate::readiness::CheckResult {
+                name: "migrations",
+                status: crate::readiness::CheckStatus::Fail,
+                detail: format!("pending migrations: {}", pending.join(", ")),
+            },
+            MigrationState::Pending,
+        ),
+        Err(error) => (
+            crate::readiness::CheckResult {
+                name: "migrations",
+                status: crate::readiness::CheckStatus::Fail,
+                detail: error.to_string(),
+            },
+            MigrationState::Unavailable,
+        ),
     }
 }
 
 async fn check_encryption_keys(
-    database: &database_runtime::Database,
+    database: DatabaseState<'_>,
     cipher: Option<&seal::Cipher>,
     indexes: Option<&blind_index::Indexes>,
     mint_keys: Option<&features::keysets::MintKeys>,
@@ -306,6 +344,23 @@ async fn check_encryption_keys(
             detail: "skipped: missing or invalid CIPHER_KEY_*, BLIND_INDEX_KEY or MINT_SEED"
                 .to_owned(),
         };
+    };
+    let database = match database {
+        DatabaseState::Migrated(database) => database,
+        DatabaseState::PendingMigrations => {
+            return crate::readiness::CheckResult {
+                name: "encryption_keys",
+                status: crate::readiness::CheckStatus::Warn,
+                detail: "secrets are valid; stored key checks wait for migrations".to_owned(),
+            };
+        },
+        DatabaseState::Unavailable => {
+            return crate::readiness::CheckResult {
+                name: "encryption_keys",
+                status: crate::readiness::CheckStatus::Fail,
+                detail: "skipped: database is unavailable to inspect stored keys".to_owned(),
+            };
+        },
     };
     let inspection = crate::keys::inspect(database, cipher, indexes, mint_keys);
     let Ok(result) = tokio::time::timeout(database_runtime::TRANSACTION_TIMEOUT, inspection).await
@@ -398,7 +453,7 @@ async fn check_lnd_probe(
     endpoint: Option<&serialmint::lightning::LndEndpoint>,
     certificate: Option<&serialmint::lightning::LndTlsCertificate>,
     macaroon: Option<crate::environment::Secret<serialmint::lightning::LndMacaroon>>,
-    database: Option<&database_runtime::Database>,
+    database: DatabaseState<'_>,
 ) -> crate::readiness::CheckResult {
     let failed = |detail| crate::readiness::CheckResult {
         name: "lnd_probe",
@@ -426,12 +481,26 @@ async fn check_lnd_probe(
     if let Err(error) = client.probe_wallet_balance().await {
         return failed(error.to_string());
     }
-    let Some(database) = database else {
-        return crate::readiness::CheckResult {
-            name: "lnd_probe",
-            status: crate::readiness::CheckStatus::Warn,
-            detail: "LND reachable but no database to check the node identity".to_owned(),
-        };
+    let database = match database {
+        DatabaseState::Migrated(database) => database,
+        DatabaseState::PendingMigrations => {
+            return crate::readiness::CheckResult {
+                name: "lnd_probe",
+                status: crate::readiness::CheckStatus::Warn,
+                detail: format!(
+                    "LND reachable, synced, and macaroon has all required permissions; \
+                     node identity binding waits for migrations (identity_pubkey {})",
+                    node.identity_pubkey.to_hex(),
+                ),
+            };
+        },
+        DatabaseState::Unavailable => {
+            return crate::readiness::CheckResult {
+                name: "lnd_probe",
+                status: crate::readiness::CheckStatus::Warn,
+                detail: "LND reachable but no database to check the node identity".to_owned(),
+            };
+        },
     };
     let pool = database.pool();
     let inspection = database::within(
@@ -686,16 +755,59 @@ u7DF
 
     #[test]
     fn migration_results_distinguish_pending_from_unavailable() {
-        let pass_mig = crate::doctor::migrations_check_result(Ok::<_, &str>(Vec::new()));
+        let (pass_mig, pass_state) =
+            crate::doctor::migrations_check_result(Ok::<_, &str>(Vec::new()));
         assert_eq!(pass_mig.status, crate::readiness::CheckStatus::Pass);
-        let pending_mig = crate::doctor::migrations_check_result(Ok::<_, &str>(vec![
-            "2026_add_table".to_owned(),
-        ]));
+        assert_eq!(pass_state, crate::doctor::MigrationState::Current);
+        let (pending_mig, pending_state) =
+            crate::doctor::migrations_check_result(Ok::<_, &str>(vec![
+                "2026_add_table".to_owned(),
+            ]));
         assert_eq!(pending_mig.status, crate::readiness::CheckStatus::Fail);
+        assert_eq!(pending_state, crate::doctor::MigrationState::Pending);
         assert!(pending_mig.detail.contains("2026_add_table"), "{pending_mig:?}");
-        let err_mig = crate::doctor::migrations_check_result(Err("connection refused"));
+        let (err_mig, err_state) =
+            crate::doctor::migrations_check_result(Err("connection refused"));
         assert_eq!(err_mig.status, crate::readiness::CheckStatus::Fail);
+        assert_eq!(err_state, crate::doctor::MigrationState::Unavailable);
         assert!(err_mig.detail.contains("connection refused"), "{err_mig:?}");
+    }
+
+    #[tokio::test]
+    async fn encryption_keys_check_validates_secrets_and_gates_on_database_state() {
+        let missing = crate::doctor::check_encryption_keys(
+            crate::doctor::DatabaseState::PendingMigrations,
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(missing.status, crate::readiness::CheckStatus::Fail, "{missing:?}");
+        assert!(missing.detail.contains("missing or invalid"), "{missing:?}");
+
+        let cipher = seal::testing::cipher();
+        let indexes = blind_index::testing::indexes();
+        let mint_keys = features::keysets::MintKeys::new(cashu::testing::seed()).unwrap();
+
+        let pending = crate::doctor::check_encryption_keys(
+            crate::doctor::DatabaseState::PendingMigrations,
+            Some(&cipher),
+            Some(&indexes),
+            Some(&mint_keys),
+        )
+        .await;
+        assert_eq!(pending.status, crate::readiness::CheckStatus::Warn, "{pending:?}");
+        assert!(pending.detail.contains("wait for migrations"), "{pending:?}");
+
+        let unavailable = crate::doctor::check_encryption_keys(
+            crate::doctor::DatabaseState::Unavailable,
+            Some(&cipher),
+            Some(&indexes),
+            Some(&mint_keys),
+        )
+        .await;
+        assert_eq!(unavailable.status, crate::readiness::CheckStatus::Fail, "{unavailable:?}");
+        assert!(unavailable.detail.contains("unavailable"), "{unavailable:?}");
     }
 
     #[test]
