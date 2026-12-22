@@ -25,7 +25,8 @@
   --canvas-mint-glow: rgba(95, 212, 174, 0.22);
   --header-bg: rgba(7, 7, 6, 0.80);
   --shadow-plate: 0 28px 64px rgba(0, 0, 0, 0.58);
-  --header-h: 3.75rem;
+  --header-h-min: 3.75rem;
+  --header-h: var(--header-h-min);
   --container-max-width: 1220px;
   --radius: 14px;
   --radius-sm: 8px;
@@ -187,10 +188,12 @@ pre code {
 
 .header-inner {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 0.75rem 1.25rem;
-  min-height: var(--header-h);
+  min-height: var(--header-h-min);
+  padding-block: 0.45rem;
 }
 
 .brand {
@@ -200,6 +203,7 @@ pre code {
   color: var(--ink);
   text-decoration: none;
   flex-shrink: 0;
+  max-width: 100%;
 }
 
 .brand-word {
@@ -235,8 +239,10 @@ pre code {
 
 .header-controls {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 0.5rem;
+  max-width: 100%;
 }
 
 .theme-toggle,
@@ -2109,8 +2115,16 @@ pre code {
 
   .menu-toggle {
     display: inline-flex;
+    flex-direction: column;
     align-items: center;
     justify-content: center;
+  }
+
+  .menu-toggle::after {
+    content: "Close";
+    height: 0;
+    overflow: hidden;
+    visibility: hidden;
   }
 
   .spec-strip {
@@ -2257,6 +2271,15 @@ pre code {
 }
 
 @media (max-width: 440px) {
+  .header-inner {
+    gap: 0.45rem 0.65rem;
+  }
+
+  .theme-toggle,
+  .menu-toggle {
+    padding: 0.35rem 0.6rem;
+  }
+
   .chamber-bar {
     font-size: 0.65rem;
     padding: 0.5rem 0.7rem;

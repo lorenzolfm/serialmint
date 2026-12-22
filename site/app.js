@@ -3720,6 +3720,40 @@
     });
   }
 
+  function initHeaderHeightSync(root) {
+    assert(root instanceof HTMLElement, "document root must be an element");
+    const headerInner = document.querySelector("#site-header .header-inner");
+    if (!(headerInner instanceof HTMLElement)) {
+      return;
+    }
+
+    function syncHeaderHeight() {
+      const height = headerInner.getBoundingClientRect().height;
+      if (height > 0) {
+        root.style.setProperty("--header-h", `${Math.ceil(height)}px`);
+      }
+    }
+
+    syncHeaderHeight();
+    if (document.readyState !== "complete") {
+      window.addEventListener("load", syncHeaderHeight, { once: true });
+    }
+    if (
+      document.fonts &&
+      document.fonts.ready &&
+      typeof document.fonts.ready.then === "function"
+    ) {
+      document.fonts.ready.then(syncHeaderHeight).catch(() => {});
+    }
+
+    if (typeof ResizeObserver === "function") {
+      const observer = new ResizeObserver(syncHeaderHeight);
+      observer.observe(headerInner);
+    } else {
+      window.addEventListener("resize", syncHeaderHeight, { passive: true });
+    }
+  }
+
   function boot() {
     const root = document.documentElement;
     const reducedMotionQuery = typeof window.matchMedia === "function"
@@ -3747,6 +3781,7 @@
 
     initTheme(root, redrawAllCanvases);
     initMobileMenu();
+    initHeaderHeightSync(root);
     initNutFilters();
     initSectionObserver();
     initCopyButtons();
