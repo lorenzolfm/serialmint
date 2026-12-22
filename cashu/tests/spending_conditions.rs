@@ -900,6 +900,55 @@ mod tests {
         let proof_c = cashu::hash_to_curve(b"nut10-proof-c").unwrap();
         let now: i64 = 1_900_000_000;
 
+        let (p2pk_secret_key, p2pk_public_key) = keypair(71);
+        let p2pk_pubkey_hex = p2pk_public_key.to_hex();
+        let leading_ws_p2pk =
+            format!(" \t\r\n[\"P2PK\",{{\"nonce\":\"ws-p2pk\",\"data\":\"{p2pk_pubkey_hex}\"}}]");
+        let leading_ws_p2pk_witness = witness_json(&[cashu::sign_schnorr_message(
+            &p2pk_secret_key,
+            leading_ws_p2pk.as_bytes(),
+        )]);
+        cashu::verify_spending_conditions(
+            &[cashu::SpendingConditionProofInput {
+                secret: &leading_ws_p2pk,
+                signature: proof_c,
+                witness: Some(&leading_ws_p2pk_witness),
+            }],
+            cashu::SpendingConditionOperation::Swap { outputs: &[] },
+            now,
+        )
+        .unwrap();
+        assert_eq!(
+            cashu::verify_spending_conditions(
+                &[cashu::SpendingConditionProofInput {
+                    secret: &leading_ws_p2pk,
+                    signature: proof_c,
+                    witness: None,
+                }],
+                cashu::SpendingConditionOperation::Swap { outputs: &[] },
+                now,
+            ),
+            Err(cashu::SpendingConditionError::InsufficientSignatures),
+        );
+
+        let null_tags_p2pk = format!(
+            "[\"P2PK\",{{\"nonce\":\"null-tags\",\"data\":\"{p2pk_pubkey_hex}\",\"tags\":null}}]"
+        );
+        let null_tags_witness = witness_json(&[cashu::sign_schnorr_message(
+            &p2pk_secret_key,
+            null_tags_p2pk.as_bytes(),
+        )]);
+        cashu::verify_spending_conditions(
+            &[cashu::SpendingConditionProofInput {
+                secret: &null_tags_p2pk,
+                signature: proof_c,
+                witness: Some(&null_tags_witness),
+            }],
+            cashu::SpendingConditionOperation::Swap { outputs: &[] },
+            now,
+        )
+        .unwrap();
+
         for unknown_kind_secret in [
             serde_json::json!(["UNKNOWN", { "nonce": "n1", "data": "d1" }]).to_string(),
             serde_json::json!([
@@ -912,6 +961,8 @@ mod tests {
             serde_json::json!(["", { "nonce": "n5", "data": "d5" }]).to_string(),
             serde_json::json!(["FUTURE", { "nonce": "n6", "data": "d6", "tags": null }])
                 .to_string(),
+            " \t\r\n[\"UNKNOWN\",{\"nonce\":\"n7\",\"data\":\"d7\"}]".to_owned(),
+            r#"["UNKNOWN",{"nonce":123,"nonce":"n8","data":"d8"}]"#.to_owned(),
         ] {
             assert_eq!(
                 cashu::verify_spending_conditions(
@@ -928,17 +979,108 @@ mod tests {
             );
         }
 
+        for malformed_secret in [
+            r#"["P2PK",123]"#.to_owned(),
+            r#"["P2PK",{"nonce":123,"data":"d"}]"#.to_owned(),
+            r#"["P2PK",{"nonce":"n"}]"#.to_owned(),
+            r#"["P2PK",{"data":"d"}]"#.to_owned(),
+            format!(r#"["P2PK",{{"nonce":"n","data":"{p2pk_pubkey_hex}","tags":"not-an-array"}}]"#),
+            format!(r#"["P2PK",{{"nonce":"n","data":"{p2pk_pubkey_hex}","tags":[[123]]}}]"#),
+            r#"["HTLC",null]"#.to_owned(),
+            r#"["HTLC",{"nonce":"n","data":true}]"#.to_owned(),
+        ] {
+            assert_eq!(
+                cashu::verify_spending_conditions(
+                    &[cashu::SpendingConditionProofInput {
+                        secret: &malformed_secret,
+                        signature: proof_c,
+                        witness: None,
+                    }],
+                    cashu::SpendingConditionOperation::Swap { outputs: &[] },
+                    now,
+                ),
+                Err(cashu::SpendingConditionError::MalformedSecret),
+                "{malformed_secret}"
+            );
+        }
+
+        let nested_past_value_limit = format!("{}{}", "[".repeat(200), "]".repeat(200));
+        for extra in ["1e999", r#""\ud800""#, &nested_past_value_limit] {
+            for (secret, expected) in [
+                (
+                    format!(
+                        r#"["P2PK",{{"nonce":"n","data":"{p2pk_pubkey_hex}","extra":{extra}}}]"#
+                    ),
+                    cashu::SpendingConditionError::InsufficientSignatures,
+                ),
+                (
+                    format!(r#"["P2PK",{{"nonce":"n","data":{extra}}}]"#),
+                    cashu::SpendingConditionError::MalformedSecret,
+                ),
+                (
+                    format!(r#"["UNKNOWN",{{"nonce":"n","data":"d","extra":{extra}}}]"#),
+                    cashu::SpendingConditionError::UnsupportedKind,
+                ),
+            ] {
+                assert_eq!(
+                    cashu::verify_spending_conditions(
+                        &[cashu::SpendingConditionProofInput {
+                            secret: &secret,
+                            signature: proof_c,
+                            witness: None,
+                        }],
+                        cashu::SpendingConditionOperation::Swap { outputs: &[] },
+                        now,
+                    ),
+                    Err(expected),
+                    "{secret}"
+                );
+            }
+        }
+
+        let unicode_ws_p2pk =
+            format!("\u{00A0}[\"P2PK\",{{\"nonce\":\"nbsp\",\"data\":\"{p2pk_pubkey_hex}\"}}]");
+        let bom_ws_p2pk =
+            format!("\u{FEFF}[\"P2PK\",{{\"nonce\":\"bom\",\"data\":\"{p2pk_pubkey_hex}\"}}]");
+        let three_elem_valid_p2pk =
+            format!("[\"P2PK\",{{\"nonce\":\"three\",\"data\":\"{p2pk_pubkey_hex}\"}},\"x\"]");
+        let trailing_valid_p2pk =
+            format!("[\"P2PK\",{{\"nonce\":\"trail\",\"data\":\"{p2pk_pubkey_hex}\"}}] trailing");
+        let truncated_valid_p2pk =
+            format!("[\"P2PK\",{{\"nonce\":\"trunc\",\"data\":\"{p2pk_pubkey_hex}\"}}");
+
         for plain_secret in [
             "plain-secret",
             "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
             "42",
             r#"{"nonce":"n","data":"d"}"#,
+            "[]",
             "[1, 2]",
             r#"["only-one"]"#,
+            r#"["P2PK"]"#,
+            r#"["UNKNOWN"]"#,
             r#"["a", "b", "c"]"#,
             r#"["hello", "world"]"#,
             r#"["UNKNOWN", {"other": "value"}]"#,
             r#"["UNKNOWN", {"nonce": "n", "data": 123}]"#,
+            r#"["UNKNOWN", {"nonce": "n", "data": -1}]"#,
+            r#"["UNKNOWN", {"nonce": "n", "data": 1.5}]"#,
+            r#"["UNKNOWN", {"nonce": "n", "data": true}]"#,
+            r#"["UNKNOWN", {"nonce": "n", "data": null}]"#,
+            r#"["UNKNOWN", {"nonce": "n", "data": [1]}]"#,
+            r#"["UNKNOWN", {"nonce": "n", "data": {"k": "v"}}]"#,
+            r#"["UNKNOWN", {"nonce": "n", "data": "d"}, "x"]"#,
+            r#"["UNKNOWN", {"nonce": "n", "data": "d"}] trailing"#,
+            r#"["P2PK", {"nonce": 123}, "x"]"#,
+            r#"["P2PK", {"nonce": 123}] trailing"#,
+            r#"["P2PK", {"nonce": 123}"#,
+            r#"["P2PK","#,
+            r#"["P2PK",]"#,
+            &unicode_ws_p2pk,
+            &bom_ws_p2pk,
+            &three_elem_valid_p2pk,
+            &trailing_valid_p2pk,
+            &truncated_valid_p2pk,
         ] {
             cashu::verify_spending_conditions(
                 &[cashu::SpendingConditionProofInput {
