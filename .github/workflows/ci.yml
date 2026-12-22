@@ -257,7 +257,7 @@ jobs:
             --env LND_TLS_CERT="$lnd_tls_cert" \
             --env LND_MACAROON="$lnd_macaroon" \
             "$image")
-          timeout 10 docker wait "$container" || true
+          timeout 60 docker wait "$container" || true
           logs=$(docker logs "$container" 2>&1)
           echo "$logs"
           state=$(docker inspect \
