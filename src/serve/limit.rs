@@ -179,6 +179,7 @@ impl tokio::io::AsyncWrite for Held {
 #[cfg(test)]
 mod tests {
     use axum::serve::Listener as _;
+    use futures_util::FutureExt as _;
     use tokio::io::AsyncReadExt as _;
     use tokio::io::AsyncWriteExt as _;
 
@@ -488,5 +489,46 @@ mod tests {
         let mut request = [0; 1];
         tokio::time::timeout(WAIT_MAX, held.read_exact(&mut request)).await.unwrap().unwrap();
         assert_eq!(&request, b"a");
+    }
+
+    async fn past_its_lifetime_after_a_write_of(
+        length: usize,
+    ) -> (tokio::net::TcpStream, crate::serve::limit::Held, usize) {
+        assert!(length >= crate::serve::limit::WRITE_RESET_BYTES_MIN);
+        let (mut limited, address) = limited_with(
+            1,
+            1,
+            CLIENT_WAIT,
+            CLIENT_WAIT,
+            features::forwarded::TrustedProxies::none(),
+        )
+        .await;
+        let client = tokio::net::TcpStream::connect(address).await.unwrap();
+        let (mut held, _) = tokio::time::timeout(WAIT_MAX, limited.accept()).await.unwrap();
+        tokio::time::pause();
+        tokio::time::advance(CLIENT_WAIT * 3 / 5).await;
+        let written = held.write(&vec![0; length]).await.unwrap();
+        tokio::time::advance(CLIENT_WAIT * 3 / 5).await;
+        (client, held, written)
+    }
+
+    #[tokio::test]
+    async fn a_connection_past_its_lifetime_is_cut_off_once_its_response_is_written() {
+        const LENGTH: usize = crate::serve::limit::WRITE_RESET_BYTES_MIN;
+        let (_client, mut held, written) = past_its_lifetime_after_a_write_of(LENGTH).await;
+        assert_eq!(written, LENGTH);
+
+        let read = held.read(&mut [0; 1]).now_or_never().expect("the lifetime has passed");
+        assert_eq!(read.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn a_connection_past_its_lifetime_isnt_cut_off_after_a_short_write() {
+        const LENGTH: usize = 64 << 20;
+        let (_client, mut held, written) = past_its_lifetime_after_a_write_of(LENGTH).await;
+        assert!(written >= crate::serve::limit::WRITE_RESET_BYTES_MIN, "{written}");
+        assert!(written < LENGTH, "{written}");
+
+        assert!(held.read(&mut [0; 1]).now_or_never().is_none());
     }
 }
