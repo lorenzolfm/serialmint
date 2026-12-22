@@ -1639,16 +1639,6 @@ async fn unused_keyset_indexes_are_absent_and_melt_settlement_uses_hot_updates()
         .await
         .unwrap();
 
-    client.execute("SELECT pg_stat_clear_snapshot()", &[]).await.unwrap();
-    let before_hot_upd: i64 = client
-        .query_one(
-            "SELECT COALESCE(n_tup_hot_upd, 0) FROM pg_stat_user_tables WHERE relname = 'proofs'",
-            &[],
-        )
-        .await
-        .unwrap()
-        .get(0);
-
     database
         .write(async |connection| {
             let now = connection.now().get();
@@ -1659,35 +1649,29 @@ async fn unused_keyset_indexes_are_absent_and_melt_settlement_uses_hot_updates()
         .unwrap();
     drop(database);
 
-    let after_hot_upd = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    let (updates, hot_updates) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
-            client.execute("SELECT pg_stat_clear_snapshot()", &[]).await.unwrap();
             let row = client
                 .query_one(
-                    "SELECT COALESCE(n_tup_upd, 0), COALESCE(n_tup_hot_upd, 0)
+                    "SELECT n_tup_upd, n_tup_hot_upd
                      FROM pg_stat_user_tables
                      WHERE relname = 'proofs'",
                     &[],
                 )
                 .await
                 .unwrap();
-            let upd: i64 = row.get(0);
-            let hot_upd: i64 = row.get(1);
-            if hot_upd > before_hot_upd {
-                return (upd, hot_upd);
+            let updates: i64 = row.get(0);
+            let hot_updates: i64 = row.get(1);
+            if updates > 0 {
+                return (updates, hot_updates);
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("expected mark_spent_by_melt_quote to increment n_tup_hot_upd on proofs");
-
-    assert!(
-        after_hot_upd.1 > before_hot_upd,
-        "before={before_hot_upd}, after_upd={}, after_hot_upd={}",
-        after_hot_upd.0,
-        after_hot_upd.1
-    );
+    .expect("the closed pool reports its updates of proofs");
+    assert_eq!(updates, 1);
+    assert_eq!(hot_updates, 1, "an index on proofs covers spent_at, so settlement is not HOT");
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
