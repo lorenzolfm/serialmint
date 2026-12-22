@@ -91,18 +91,14 @@ async fn serves_on_each_socket_until_sigterm() {
     let mut booted = booted::Booted::start_on_its_own(name, &[]).await;
 
     let channel = booted.channel().await;
-    let mut services = list_services(channel.clone()).await;
-    services.sort_unstable();
-    assert_eq!(
-        services,
-        [
-            "grpc.health.v1.Health",
-            "grpc.reflection.v1.ServerReflection",
-            "serialmint.v1.SerialmintService",
-        ],
-    );
+    let pong = proto::serialmint_service_client::SerialmintServiceClient::new(channel.clone())
+        .ping(proto::PingRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(pong.message, "pong");
 
-    let health = tonic_health::pb::health_client::HealthClient::new(channel)
+    let health = tonic_health::pb::health_client::HealthClient::new(channel.clone())
         .check(tonic_health::pb::HealthCheckRequest {
             service: "serialmint.v1.SerialmintService".to_owned(),
         })
@@ -111,21 +107,24 @@ async fn serves_on_each_socket_until_sigterm() {
         .into_inner();
     assert_eq!(health.status(), tonic_health::pb::health_check_response::ServingStatus::Serving);
 
+    let watch = tonic_health::pb::health_client::HealthClient::new(channel.clone())
+        .watch(tonic_health::pb::HealthCheckRequest { service: String::new() })
+        .await
+        .unwrap_err();
+    assert_eq!(watch.code(), tonic::Code::Unimplemented, "{watch:?}");
+
+    let reflection =
+        tonic_reflection::pb::v1::server_reflection_client::ServerReflectionClient::new(channel)
+            .server_reflection_info(tokio_stream::pending())
+            .await
+            .unwrap_err();
+    assert_eq!(reflection.code(), tonic::Code::Unimplemented, "{reflection:?}");
+
     let response = booted::rest(booted.rest_address, "GET", "/healthz", &[], "").await;
     assert!(response.starts_with("HTTP/1.1 204 No Content\r\n"), "{response}");
 
     let admin = booted.admin_channel().await;
-    let mut services = list_services(admin.clone()).await;
-    services.sort_unstable();
-    assert_eq!(
-        services,
-        [
-            "grpc.health.v1.Health",
-            "grpc.reflection.v1.ServerReflection",
-            "serialmint.admin.v1.AdminService",
-        ],
-    );
-    let health = tonic_health::pb::health_client::HealthClient::new(admin)
+    let health = tonic_health::pb::health_client::HealthClient::new(admin.clone())
         .check(tonic_health::pb::HealthCheckRequest {
             service: "serialmint.admin.v1.AdminService".to_owned(),
         })
@@ -133,6 +132,19 @@ async fn serves_on_each_socket_until_sigterm() {
         .unwrap()
         .into_inner();
     assert_eq!(health.status(), tonic_health::pb::health_check_response::ServingStatus::Serving);
+
+    let watch = tonic_health::pb::health_client::HealthClient::new(admin.clone())
+        .watch(tonic_health::pb::HealthCheckRequest { service: String::new() })
+        .await
+        .unwrap_err();
+    assert_eq!(watch.code(), tonic::Code::Unimplemented, "{watch:?}");
+
+    let reflection =
+        tonic_reflection::pb::v1::server_reflection_client::ServerReflectionClient::new(admin)
+            .server_reflection_info(tokio_stream::pending())
+            .await
+            .unwrap_err();
+    assert_eq!(reflection.code(), tonic::Code::Unimplemented, "{reflection:?}");
 
     booted.terminate().await.well();
 }
@@ -1710,34 +1722,4 @@ async fn connect(
         }
     });
     connected.await.unwrap()
-}
-
-async fn list_services(channel: tonic::transport::Channel) -> Vec<String> {
-    let request = tonic_reflection::pb::v1::ServerReflectionRequest {
-        host: String::new(),
-        message_request: Some(
-            tonic_reflection::pb::v1::server_reflection_request::MessageRequest::ListServices(
-                String::new(),
-            ),
-        ),
-    };
-    let response =
-        tonic_reflection::pb::v1::server_reflection_client::ServerReflectionClient::new(channel)
-            .server_reflection_info(tokio_stream::once(request))
-            .await
-            .unwrap()
-            .into_inner()
-            .message()
-            .await
-            .unwrap()
-            .unwrap();
-    let Some(
-        tonic_reflection::pb::v1::server_reflection_response::MessageResponse::ListServicesResponse(
-            list,
-        ),
-    ) = response.message_response
-    else {
-        panic!("{:?}", response.message_response);
-    };
-    list.service.into_iter().map(|service| service.name).collect()
 }
