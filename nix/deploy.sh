@@ -1,10 +1,9 @@
 shopt -s inherit_errexit
-: "${GHCR_USERNAME:?}" "${GHCR_TOKEN:?}" "${HOMELAB_REPO_TOKEN:?}" \
-  "${COSIGN_PRIVATE_KEY:?}" "${COSIGN_PASSWORD:?}"
+: "${GHCR_USERNAME:?}" "${GHCR_TOKEN:?}" "${HOMELAB_REPO_TOKEN:?}"
 ghcr_login="$GHCR_USERNAME:$GHCR_TOKEN"
 homelab_token="$HOMELAB_REPO_TOKEN"
-cosign_private_key="$COSIGN_PRIVATE_KEY"
-cosign_password="$COSIGN_PASSWORD"
+cosign_private_key="${COSIGN_PRIVATE_KEY:-}"
+cosign_password="${COSIGN_PASSWORD:-}"
 unset GHCR_USERNAME GHCR_TOKEN HOMELAB_REPO_TOKEN COSIGN_PRIVATE_KEY COSIGN_PASSWORD
 
 repository=ghcr.io/lorenzolfm/serialmint
@@ -22,6 +21,13 @@ stop() {
   echo "not deploying $sha: $*" >&2
   exit 1
 }
+
+if [ -n "$cosign_password" ] && [ -z "$cosign_private_key" ]; then
+  stop "COSIGN_PASSWORD is set, but COSIGN_PRIVATE_KEY is missing"
+fi
+if [ -n "$cosign_private_key" ] && [ -z "$cosign_password" ]; then
+  stop "COSIGN_PRIVATE_KEY is set, but COSIGN_PASSWORD is missing"
+fi
 
 with_homelab_token() {
   GH_TOKEN="$homelab_token" \
@@ -92,7 +98,11 @@ publish_image() {
     echo "skopeo gave no digest for $repository:$sha: $digest" >&2
     return 1
   fi
-  attest_image "$repository@$digest"
+  if [ -n "$cosign_private_key" ]; then
+    attest_image "$repository@$digest"
+  else
+    echo "no COSIGN_PRIVATE_KEY: not signing or attesting $repository@$digest" >&2
+  fi
   copy_image "docker://$repository@$digest" "docker://$repository:sha-$sha"
 
   tip="$(main_tip)"
@@ -158,11 +168,13 @@ revision="$(
 if [ "$revision" != "$sha" ]; then
   stop "the image is of $revision"
 fi
-if ! public_key="$(with_cosign_key cosign public-key --key env://COSIGN_PRIVATE_KEY)"; then
-  stop "invalid cosign signing key"
-fi
-if [ "$public_key" != "$(<cosign.pub)" ]; then
-  stop "the cosign signing key does not match cosign.pub"
+if [ -n "$cosign_private_key" ]; then
+  if ! public_key="$(with_cosign_key cosign public-key --key env://COSIGN_PRIVATE_KEY)"; then
+    stop "invalid cosign signing key"
+  fi
+  if [ "$public_key" != "$(<cosign.pub)" ]; then
+    stop "the cosign signing key does not match cosign.pub"
+  fi
 fi
 
 image_ref=""

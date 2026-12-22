@@ -266,18 +266,29 @@ On a push to `main`, after every gate passes, the `deploy` step pushes `.#image`
 - That worker cleans its store. Once homelab pins the commit, the script links the image under
   `/nix/var/nix/gcroots/deploy`, so the next deploy doesn't start from nothing.
 - A push that changes only `site/` or `.github/workflows/site.yml` deploys nothing.
-- Before it pushes, `nix/deploy.sh` stops unless the public half of `COSIGN_PRIVATE_KEY` is the
-  committed `cosign.pub`.
-- After `skopeo` pushes `.#image` under its commit tag and captures its immutable `sha256` digest,
-  `nix/deploy.sh` generates a SLSA v1 provenance predicate (`https://slsa.dev/provenance/v1`)
-  recording the verified commit SHA, repository URI, garimpo's repository URI as the builder
-  identity, and the `org.opencontainers.image.revision` check. `cosign attest` signs it with the
-  `COSIGN_PRIVATE_KEY` and `COSIGN_PASSWORD` secrets, records the signature in the public Rekor
-  log, and uploads the attestation to GHCR. Only then does the script move the `sha-<commit>` and
-  `main` tags and let `image_deploy.py` pin the digest in homelab. If signing or upload fails, the
-  deploy stops before both. Older GitHub-published images keep the attestations GitHub issued for
-  them. Images garimpo published before it signed provenance have none.
-- Verify a digest garimpo deployed since then against the committed `cosign.pub` public key:
+- Signing is optional, and off until the step gets `COSIGN_PRIVATE_KEY` and `COSIGN_PASSWORD`.
+  Without them the script deploys the image unsigned and logs one line that says so. With only one
+  of the two, it stops and names the missing one. garimpo has no optional secrets: it fails a step
+  before it starts if the project lacks any secret that the step lists. So `ci.toml` must not list
+  these two until both exist. To turn signing on:
+  1. In a private directory outside the checkout, run `cosign generate-key-pair` with a non-empty
+     password.
+  2. In garimpo, add the contents of `cosign.key` as the secret `COSIGN_PRIVATE_KEY` and the
+     password as `COSIGN_PASSWORD`, both for `refs/heads/main`.
+  3. Then, in one pull request, commit the matching `cosign.pub` and add both names to the deploy
+     step's `secrets` in `ci.toml`. From then on, garimpo refuses to deploy if either is missing.
+- With a key, `nix/deploy.sh` stops before it pushes unless the key's public half is the committed
+  `cosign.pub`.
+- With a key, after `skopeo` pushes `.#image` under its commit tag and captures its immutable
+  `sha256` digest, `nix/deploy.sh` generates a SLSA v1 provenance predicate
+  (`https://slsa.dev/provenance/v1`) recording the verified commit SHA, repository URI, garimpo's
+  repository URI as the builder identity, and the `org.opencontainers.image.revision` check.
+  `cosign attest` signs it with the `COSIGN_PRIVATE_KEY` and `COSIGN_PASSWORD` secrets, records
+  the signature in the public Rekor log, and uploads the attestation to GHCR. Only then does the
+  script move the `sha-<commit>` and `main` tags and let `image_deploy.py` pin the digest in
+  homelab. If signing or upload fails, the deploy stops before both. Older GitHub-published images
+  keep the attestations GitHub issued for them. Images garimpo published without a key have none.
+- Verify a digest garimpo deployed with a key against the committed `cosign.pub` public key:
   ```sh
   cosign verify-attestation --key cosign.pub --type slsaprovenance1 \
     ghcr.io/lorenzolfm/serialmint@sha256:<digest>
