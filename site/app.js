@@ -511,7 +511,7 @@
       });
     }
 
-    document.addEventListener("pointerdown", (event) => {
+    function closeFromOutside(event) {
       if (drawer.hidden) {
         return;
       }
@@ -519,7 +519,10 @@
         return;
       }
       setOpen(false);
-    });
+    }
+
+    document.addEventListener("pointerdown", closeFromOutside);
+    document.addEventListener("focusin", closeFromOutside);
 
     window.addEventListener(
       "scroll",
