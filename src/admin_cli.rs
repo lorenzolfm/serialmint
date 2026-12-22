@@ -1769,8 +1769,8 @@ pub(crate) async fn run(request: Request) -> Result<std::process::ExitCode, Stri
     if stdin.is_terminal() {
         let mut signals =
             crate::shutdown::Signals::new().map_err(|error| format!("signals: {error}"))?;
-        let interactive = prompt.is_terminal();
-        let mut io = Io { input: Input::Terminal, interactive, out: &mut out, prompt: &mut prompt };
+        let input = Input::Terminal { prompt_is_terminal: prompt.is_terminal() };
+        let mut io = Io { input, out: &mut out, prompt: &mut prompt };
         tokio::select! {
             biased;
             _ = signals.next() => {},
@@ -1785,24 +1785,18 @@ pub(crate) async fn run(request: Request) -> Result<std::process::ExitCode, Stri
         Err("interrupted".to_owned())
     } else {
         let mut input = stdin.lock();
-        let mut io = Io {
-            input: Input::Buffered(&mut input),
-            interactive: false,
-            out: &mut out,
-            prompt: &mut prompt,
-        };
+        let mut io = Io { input: Input::Buffered(&mut input), out: &mut out, prompt: &mut prompt };
         run_with_io(&endpoint, &session_file, request.operation, &mut io).await
     }
 }
 
 enum Input<'io> {
-    Terminal,
+    Terminal { prompt_is_terminal: bool },
     Buffered(&'io mut dyn std::io::BufRead),
 }
 
 struct Io<'io> {
     input: Input<'io>,
-    interactive: bool,
     out: &'io mut dyn std::io::Write,
     prompt: &'io mut dyn std::io::Write,
 }
@@ -1882,7 +1876,7 @@ impl Io<'_> {
     async fn prompt_secret(&mut self, label: &str) -> Result<zeroize::Zeroizing<String>, String> {
         let stdin = std::io::stdin();
         let mut guard = match self.input {
-            Input::Terminal => EchoGuard::disable_on(stdin.as_fd())?,
+            Input::Terminal { .. } => EchoGuard::disable_on(stdin.as_fd())?,
             Input::Buffered(_) => return self.prompt_line(label).await,
         };
         let result = self.prompt_line(label).await;
@@ -1907,7 +1901,7 @@ impl Io<'_> {
             .map_err(|error| format!("prompt: {error}"))?;
         match &mut self.input {
             Input::Buffered(input) => read_bounded_line(input, label),
-            Input::Terminal => {
+            Input::Terminal { .. } => {
                 let (sender, receiver) = tokio::sync::oneshot::channel();
                 let reader_label = label.to_owned();
                 std::thread::Builder::new()
@@ -3355,21 +3349,22 @@ async fn confirm_controls_stop(
         return Ok(());
     }
     let request = authorized(crate::proto::admin::GetControlsRequest {}, bearer);
-    let current = match client.get_controls(request).await {
-        Ok(response) => Some(response.into_inner()),
-        Err(status) if status.code() == tonic::Code::PermissionDenied => None,
+    let (current, unread) = match client.get_controls(request).await {
+        Ok(response) => (Some(response.into_inner()), String::new()),
+        Err(status) if status.code() == tonic::Code::PermissionDenied => {
+            let refused = format_status(&status);
+            let unread = format!(
+                " The current controls can't be read (GetControls: {refused}), so this may \
+                 already be stopped."
+            );
+            (None, unread)
+        },
         Err(status) => return Err(format_status(&status)),
     };
     let Some(stopped) = controls_stop(update, current.as_ref()) else {
         return Ok(());
     };
-    let unread = if current.is_some() {
-        ""
-    } else {
-        " The current controls can't be read without the GetControls permission, so this may \
-         already be stopped."
-    };
-    if !io.interactive {
+    if !matches!(io.input, Input::Terminal { prompt_is_terminal: true }) {
         return Err(format!(
             "controls set: this would stop {stopped} for the whole mint.{unread} Confirmation \
              requires terminal stdin and stderr; pass --yes for non-interactive use"
@@ -5752,7 +5747,6 @@ mod tests {
         let mut prompt = Vec::new();
         let mut io = crate::admin_cli::Io {
             input: crate::admin_cli::Input::Buffered(&mut empty_in),
-            interactive: false,
             out: &mut out,
             prompt: &mut prompt,
         };
@@ -5768,7 +5762,6 @@ mod tests {
             let mut input = std::io::Cursor::new(raw);
             let mut io_factor = crate::admin_cli::Io {
                 input: crate::admin_cli::Input::Buffered(&mut input),
-                interactive: false,
                 out: &mut out,
                 prompt: &mut prompt,
             };
@@ -6587,7 +6580,6 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         let mut prompt = Vec::new();
         let mut io = crate::admin_cli::Io {
             input: crate::admin_cli::Input::Buffered(&mut input),
-            interactive: false,
             out: &mut out,
             prompt: &mut prompt,
         };
@@ -6921,7 +6913,6 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         let mut abort_prompt = Vec::new();
         let mut abort_io = crate::admin_cli::Io {
             input: crate::admin_cli::Input::Buffered(&mut abort_stdin),
-            interactive: false,
             out: &mut abort_out,
             prompt: &mut abort_prompt,
         };

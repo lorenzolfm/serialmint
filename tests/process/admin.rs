@@ -622,15 +622,17 @@ async fn controls_set_asks_before_it_stops_minting_or_melting() {
         endpoint: booted.admin_address.to_string(),
     };
     let new_password = "correct horse battery staple 42!";
-    for (args, stdin) in [
-        (&["sign-in", "admin@example.com"][..], format!("{password}\n\n")),
-        (&["change-password"][..], format!("{password}\n{new_password}\n{new_password}\n\n")),
-    ] {
-        let output = cli.piped(args, &stdin).await;
-        assert!(output.status.success(), "{output:?}");
-    }
-
     let stop_both = ["controls", "set", "--mint-disabled", "true", "--melt-disabled", "true"];
+    let signed_in = cli.piped(&["sign-in", "admin@example.com"], &format!("{password}\n\n")).await;
+    assert!(signed_in.status.success(), "{signed_in:?}");
+    let early = cli.piped(&stop_both, "").await;
+    assert_eq!(early.status.code(), Some(1));
+    let stderr = String::from_utf8(early.stderr).unwrap();
+    assert!(stderr.contains(handlers::grpc::admin::MUST_CHANGE), "{stderr}");
+    let change = format!("{password}\n{new_password}\n{new_password}\n\n");
+    let changed = cli.piped(&["change-password"], &change).await;
+    assert!(changed.status.success(), "{changed:?}");
+
     let stop_both_json = [&stop_both[..], &["--json"]].concat();
     let stop_both_yes = [&stop_both_json[..], &["--yes"]].concat();
     let resume = ["controls", "set", "--mint-disabled", "false", "--melt-disabled", "false"];
@@ -700,7 +702,7 @@ async fn controls_set_asks_before_it_stops_minting_or_melting() {
     let unread = cli.piped(&stop_both, "").await;
     assert_eq!(unread.status.code(), Some(1));
     let stderr = String::from_utf8(unread.stderr).unwrap();
-    assert!(stderr.contains("GetControls permission"), "{stderr}");
+    assert!(stderr.contains(handlers::grpc::admin::FORBIDDEN), "{stderr}");
     assert!(stderr.contains("pass --yes"), "{stderr}");
     let (status, _, shown) = cli.on_a_terminal(&stop_both, "yes\n").await;
     assert!(status.success(), "{shown}");
