@@ -162,9 +162,10 @@ identity (`lnd_probe`). It opens no listeners, runs no migrations, writes no key
 invoices or payments.
 
 A failed check returns exit code 1. Pending migrations fail the `migrations` check even on a new
-database; while migrations are pending, `postgres_capacity` warns that table write-privilege checks
-are skipped (requiring schema `CREATE` privilege), `encryption_keys` warns that stored key checks
-wait for migrations, and `lnd_probe` warns that node identity binding waits for migrations.
+database. While they are pending, `encryption_keys` warns that stored key checks wait for
+migrations, and `lnd_probe` warns that node identity binding waits for them. If mint tables are
+also missing, `postgres_capacity` warns that their write-privilege checks are skipped, or fails
+when the role lacks the schema `CREATE` privilege needed to create them.
 A warning alone returns 0. Warnings include development keys being allowed, a `localhost` relying
 party, an `http://` origin, `postgres_tls` allowing plaintext (`sslmode=prefer` or
 `sslmode=disable`) on a remote host or a `DATABASE_TLS_CERT` expiring within 30 days,
