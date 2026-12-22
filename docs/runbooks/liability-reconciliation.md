@@ -159,7 +159,7 @@ LND TLS certificate without downtime:
 
 ### Proactive PostgreSQL TLS CA monitoring and zero-downtime rotation
 
-When `DATABASE_TLS_CERT` is configured, every running `serialmint serve` process exports the
+When `DATABASE_TLS_CERT` is configured, every running `serialmint` process exports the
 OpenTelemetry gauge `serialmint.database.tls_certificate_remaining_seconds` (unit `s`), reporting
 remaining validity until `not_after` for the soonest-expiring currently valid certificate in
 `DATABASE_TLS_CERT` (or `0` when zero certificates are currently valid). When `DATABASE_TLS_CERT`
