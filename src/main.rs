@@ -820,63 +820,63 @@ fn observe_database_tls_certificate(
 ) {
     let assessment = certificate.assess_validity(now);
     gauge.record(assessment.remaining_seconds(), &[]);
-    if let Some(soonest) = assessment.soonest_active {
-        if soonest.expires_soon() {
-            tracing::warn!(
-                remaining_seconds = soonest.remaining_seconds,
-                remaining_days = soonest.remaining_days(),
-                not_after = %soonest.not_after,
-                active_certificates = assessment.active_count,
-                total_certificates = assessment.total,
-                "PostgreSQL TLS CA certificate expires soon"
-            );
-        }
-        if let Some(latest_expired) = assessment.latest_expired {
-            tracing::warn!(
-                expired_count = assessment.expired_count,
-                expired_at = %latest_expired,
-                remaining_seconds = soonest.remaining_seconds,
-                not_after = %soonest.not_after,
-                active_certificates = assessment.active_count,
-                total_certificates = assessment.total,
-                "expired PostgreSQL TLS CA certificate remains configured alongside active \
-                 certificates"
-            );
-        }
-        return;
-    }
-    match (assessment.latest_expired, assessment.earliest_not_before) {
-        (Some(expired_at), Some(not_before)) => {
+    let total_certificates = assessment.total();
+    match assessment {
+        database_runtime::TlsBundleValidity::Active { active, expired, .. } => {
+            let soonest = active.soonest;
+            if soonest.expires_soon() {
+                tracing::warn!(
+                    remaining_seconds = soonest.remaining_seconds,
+                    remaining_days = soonest.remaining_days(),
+                    not_after = %soonest.not_after,
+                    active_certificates = active.count,
+                    total_certificates,
+                    "PostgreSQL TLS CA certificate expires soon"
+                );
+            }
+            if let Some(expired) = expired {
+                tracing::warn!(
+                    expired_count = expired.count,
+                    expired_at = %expired.latest_not_after,
+                    remaining_seconds = soonest.remaining_seconds,
+                    not_after = %soonest.not_after,
+                    active_certificates = active.count,
+                    total_certificates,
+                    "expired PostgreSQL TLS CA certificate remains configured alongside active \
+                     certificates"
+                );
+            }
+        },
+        database_runtime::TlsBundleValidity::ExpiredAndNotYetValid { expired, not_yet_valid } => {
             tracing::error!(
                 remaining_seconds = 0_u64,
-                expired_count = assessment.expired_count,
-                expired_at = %expired_at,
-                not_yet_valid_count = assessment.not_yet_valid_count,
-                not_before = %not_before,
-                total_certificates = assessment.total,
+                expired_count = expired.count,
+                expired_at = %expired.latest_not_after,
+                not_yet_valid_count = not_yet_valid.count,
+                not_before = %not_yet_valid.earliest_not_before,
+                total_certificates,
                 "PostgreSQL TLS CA bundle has no valid certificate: configured certificates are \
                  expired or not yet valid"
             );
         },
-        (Some(expired_at), None) => {
+        database_runtime::TlsBundleValidity::Expired(expired) => {
             tracing::error!(
                 remaining_seconds = 0_u64,
-                expired_count = assessment.expired_count,
-                expired_at = %expired_at,
-                total_certificates = assessment.total,
+                expired_count = expired.count,
+                expired_at = %expired.latest_not_after,
+                total_certificates,
                 "PostgreSQL TLS CA certificate has expired"
             );
         },
-        (None, Some(not_before)) => {
+        database_runtime::TlsBundleValidity::NotYetValid(not_yet_valid) => {
             tracing::error!(
                 remaining_seconds = 0_u64,
-                not_yet_valid_count = assessment.not_yet_valid_count,
-                not_before = %not_before,
-                total_certificates = assessment.total,
+                not_yet_valid_count = not_yet_valid.count,
+                not_before = %not_yet_valid.earliest_not_before,
+                total_certificates,
                 "PostgreSQL TLS CA certificate is not yet valid"
             );
         },
-        (None, None) => unreachable!("TlsCertificate contains at least one certificate"),
     }
 }
 

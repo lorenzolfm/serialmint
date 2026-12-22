@@ -168,7 +168,9 @@ bundle at startup and on an hourly interval, logging a `WARN` when the soonest a
 expires within 30 days or when expired certificates remain in the bundle alongside active ones,
 and an `ERROR` when zero certificates are currently valid. Alert when
 `serialmint.database.tls_certificate_remaining_seconds` drops below 30 days (`2592000` seconds)
-so rotation happens well before connections fail.
+so rotation happens before the CA expires. PostgreSQL connections check the server certificate's
+dates but not the dates of the CAs in `DATABASE_TLS_CERT`: a CA in the bundle stays trusted after
+it expires, until you remove it.
 
 `DATABASE_TLS_CERT` accepts an arbitrary N-certificate base64-encoded PEM `CERTIFICATE` bundle up
 to 256 KiB. `serialmint doctor` assesses each certificate individually, passing when an active CA
@@ -178,7 +180,8 @@ is malformed. To rotate the PostgreSQL CA without downtime:
 
 1. **Bundle the active and next CAs and roll `serialmint`**: Concatenate the active and next
    PostgreSQL CA PEM certificates, base64-encode the bundle into `DATABASE_TLS_CERT`, validate
-   with `serialmint doctor` (confirming `postgres_tls` passes), and roll `serialmint` pods.
+   with `serialmint doctor`, and roll `serialmint` pods. `postgres_tls` must not fail. It still
+   warns when the active CA expires within 30 days, and the gauge follows that CA until step 3.
 2. **Rotate PostgreSQL to certificates signed by the next CA**: Update the PostgreSQL server
    certificate and reload or restart PostgreSQL. Live `serialmint` pods trust both CAs in the
    bundle and reconnect without interruption.
