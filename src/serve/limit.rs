@@ -489,4 +489,48 @@ mod tests {
         tokio::time::timeout(WAIT_MAX, held.read_exact(&mut request)).await.unwrap().unwrap();
         assert_eq!(&request, b"a");
     }
+
+    #[tokio::test]
+    async fn a_complete_write_lets_the_lifetime_cut_off_the_connection() {
+        const LIFETIME: std::time::Duration = std::time::Duration::from_millis(500);
+        let (mut limited, address) =
+            limited_with(1, 1, LIFETIME, LIFETIME, features::forwarded::TrustedProxies::none())
+                .await;
+        let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+        let (mut held, _) = tokio::time::timeout(WAIT_MAX, limited.accept()).await.unwrap();
+
+        let in_service = held.serving().enter();
+        tokio::time::sleep(LIFETIME + std::time::Duration::from_millis(50)).await;
+        drop(in_service);
+
+        let written = tokio::time::timeout(WAIT_MAX, held.write(b"ok")).await.unwrap().unwrap();
+        assert_eq!(written, 2);
+
+        client.write_all(b"a").await.unwrap();
+        assert_eq!(read_error(&mut held).await, std::io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn a_partial_write_keeps_the_lifetime_from_cutting_off_the_connection() {
+        const LIFETIME: std::time::Duration = std::time::Duration::from_millis(500);
+        const LENGTH: usize = 64 << 20;
+        let (mut limited, address) =
+            limited_with(1, 1, LIFETIME, LIFETIME, features::forwarded::TrustedProxies::none())
+                .await;
+        let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+        let (mut held, _) = tokio::time::timeout(WAIT_MAX, limited.accept()).await.unwrap();
+
+        let in_service = held.serving().enter();
+        tokio::time::sleep(LIFETIME + std::time::Duration::from_millis(50)).await;
+        drop(in_service);
+
+        let payload = vec![0; LENGTH];
+        let written = tokio::time::timeout(WAIT_MAX, held.write(&payload)).await.unwrap().unwrap();
+        assert!(written > 0 && written < payload.len(), "{written}");
+
+        client.write_all(b"a").await.unwrap();
+        let mut request = [0; 1];
+        tokio::time::timeout(WAIT_MAX, held.read_exact(&mut request)).await.unwrap().unwrap();
+        assert_eq!(&request, b"a");
+    }
 }
