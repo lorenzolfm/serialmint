@@ -3,6 +3,7 @@ use prost::Message as _;
 mod grpc_limit;
 mod idle;
 mod limit;
+mod peers;
 
 const CLIENT_CONNECTIONS_MAX: usize = 512;
 

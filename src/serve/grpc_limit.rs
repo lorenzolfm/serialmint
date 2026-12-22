@@ -1,62 +1,11 @@
 const HTTP2_PREFACE_BYTES: std::num::NonZeroUsize =
     std::num::NonZeroUsize::new(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".len()).unwrap();
 
-struct PeerConnections {
-    connections_per_ip_max: std::num::NonZeroUsize,
-    active: std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>,
-}
-
-impl PeerConnections {
-    fn new(connections_per_ip_max: std::num::NonZeroUsize) -> std::sync::Arc<Self> {
-        std::sync::Arc::new(Self {
-            connections_per_ip_max,
-            active: std::sync::Mutex::new(std::collections::HashMap::new()),
-        })
-    }
-
-    fn try_acquire(self: &std::sync::Arc<Self>, ip: std::net::IpAddr) -> Option<PeerPermit> {
-        let ip = ip.to_canonical();
-        let mut active = self.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let count = active.entry(ip).or_insert(0);
-        if *count >= self.connections_per_ip_max.get() {
-            return None;
-        }
-        *count += 1;
-        Some(PeerPermit { peers: std::sync::Arc::clone(self), ip })
-    }
-}
-
-struct PeerPermit {
-    peers: std::sync::Arc<PeerConnections>,
-    ip: std::net::IpAddr,
-}
-
-impl Drop for PeerPermit {
-    fn drop(&mut self) {
-        let mut active =
-            self.peers.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        match active.entry(self.ip) {
-            std::collections::hash_map::Entry::Occupied(mut entry) => {
-                let count = entry.get_mut();
-                assert!(*count > 0);
-                *count -= 1;
-                if *count == 0 {
-                    let removed = entry.remove();
-                    assert_eq!(removed, 0);
-                }
-            },
-            std::collections::hash_map::Entry::Vacant(_) => {
-                unreachable!("an active peer permit always has a map entry")
-            },
-        }
-    }
-}
-
 pub(super) struct LimitedIncoming {
     inner: tonic::transport::server::TcpIncoming,
     permits: tokio_util::sync::PollSemaphore,
     pending_permit: Option<tokio::sync::OwnedSemaphorePermit>,
-    peers: std::sync::Arc<PeerConnections>,
+    peers: std::sync::Arc<crate::serve::peers::PeerConnections>,
     handshake_timeout: std::time::Duration,
     idle_timeout: std::time::Duration,
 }
@@ -69,7 +18,7 @@ impl LimitedIncoming {
         let permits = tokio_util::sync::PollSemaphore::new(std::sync::Arc::new(
             tokio::sync::Semaphore::new(limits.connections_max.get()),
         ));
-        let peers = PeerConnections::new(limits.connections_per_ip_max);
+        let peers = crate::serve::peers::PeerConnections::new(limits.connections_per_ip_max);
         Self {
             inner,
             permits,
@@ -162,7 +111,7 @@ pub(super) struct GrpcStream {
     stream: tokio::net::TcpStream,
     handshake: Handshake,
     idle: crate::serve::idle::IdleTimer,
-    _peer_permit: PeerPermit,
+    _peer_permit: crate::serve::peers::PeerPermit,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
@@ -170,7 +119,7 @@ impl GrpcStream {
     fn new(
         stream: tokio::net::TcpStream,
         permit: tokio::sync::OwnedSemaphorePermit,
-        peer_permit: PeerPermit,
+        peer_permit: crate::serve::peers::PeerPermit,
         handshake_timeout: std::time::Duration,
         idle_timeout: std::time::Duration,
     ) -> Self {

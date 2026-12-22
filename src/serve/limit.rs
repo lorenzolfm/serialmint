@@ -1,60 +1,9 @@
 const WRITE_RESET_BYTES_MIN: usize = 4096;
 
-struct PeerConnections {
-    connections_per_ip_max: std::num::NonZeroUsize,
-    active: std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>,
-}
-
-impl PeerConnections {
-    fn new(connections_per_ip_max: std::num::NonZeroUsize) -> std::sync::Arc<Self> {
-        std::sync::Arc::new(Self {
-            connections_per_ip_max,
-            active: std::sync::Mutex::new(std::collections::HashMap::new()),
-        })
-    }
-
-    fn try_acquire(self: &std::sync::Arc<Self>, ip: std::net::IpAddr) -> Option<PeerPermit> {
-        let ip = ip.to_canonical();
-        let mut active = self.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let count = active.entry(ip).or_insert(0);
-        if *count >= self.connections_per_ip_max.get() {
-            return None;
-        }
-        *count += 1;
-        Some(PeerPermit { peers: std::sync::Arc::clone(self), ip })
-    }
-}
-
-struct PeerPermit {
-    peers: std::sync::Arc<PeerConnections>,
-    ip: std::net::IpAddr,
-}
-
-impl Drop for PeerPermit {
-    fn drop(&mut self) {
-        let mut active =
-            self.peers.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        match active.entry(self.ip) {
-            std::collections::hash_map::Entry::Occupied(mut entry) => {
-                let count = entry.get_mut();
-                assert!(*count > 0);
-                *count -= 1;
-                if *count == 0 {
-                    let removed = entry.remove();
-                    assert_eq!(removed, 0);
-                }
-            },
-            std::collections::hash_map::Entry::Vacant(_) => {
-                unreachable!("an active peer permit always has a map entry")
-            },
-        }
-    }
-}
-
 pub(super) struct Limited {
     listener: tokio::net::TcpListener,
     permits: std::sync::Arc<tokio::sync::Semaphore>,
-    peers: std::sync::Arc<PeerConnections>,
+    peers: std::sync::Arc<crate::serve::peers::PeerConnections>,
     trusted_proxies: std::sync::Arc<features::forwarded::TrustedProxies>,
     client_wait_max: std::time::Duration,
     connection_lifetime_max: std::time::Duration,
@@ -77,7 +26,7 @@ impl Limited {
         Self {
             listener,
             permits: std::sync::Arc::new(tokio::sync::Semaphore::new(connections_max)),
-            peers: PeerConnections::new(connections_per_ip_max),
+            peers: crate::serve::peers::PeerConnections::new(connections_per_ip_max),
             trusted_proxies,
             client_wait_max,
             connection_lifetime_max,
@@ -96,14 +45,15 @@ impl axum::serve::Listener for Limited {
         };
         loop {
             let (stream, address) = axum::serve::Listener::accept(&mut self.listener).await;
-            let peer_permit = if self.trusted_proxies.trusts(address.ip()) {
-                None
+            let peer = if self.trusted_proxies.trusts(address.ip()) {
+                Peer::TrustedProxy
             } else {
-                let Some(peer_permit) = self.peers.try_acquire(address.ip()) else {
+                let Some(permit) = self.peers.try_acquire(address.ip()) else {
                     drop(stream);
                     continue;
                 };
-                Some(peer_permit)
+                let lifetime = Box::pin(tokio::time::sleep(self.connection_lifetime_max));
+                Peer::Client { lifetime, _permit: permit }
             };
             if let Err(error) = stream.set_nodelay(true) {
                 tracing::warn!(%error, "REST: TCP_NODELAY");
@@ -111,9 +61,9 @@ impl axum::serve::Listener for Limited {
             let held = Held {
                 stream,
                 idle: crate::serve::idle::IdleTimer::new(self.client_wait_max),
-                lifetime: Box::pin(tokio::time::sleep(self.connection_lifetime_max)),
+                peer,
+                unsent: false,
                 written_since_reset: 0,
-                _peer_permit: peer_permit,
                 _permit: permit,
             };
             return (held, address);
@@ -125,12 +75,29 @@ impl axum::serve::Listener for Limited {
     }
 }
 
+enum Peer {
+    TrustedProxy,
+    Client {
+        lifetime: std::pin::Pin<Box<tokio::time::Sleep>>,
+        _permit: crate::serve::peers::PeerPermit,
+    },
+}
+
+impl Peer {
+    fn poll_lifetime(&mut self, context: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        match self {
+            Self::TrustedProxy => std::task::Poll::Pending,
+            Self::Client { lifetime, .. } => lifetime.as_mut().poll(context),
+        }
+    }
+}
+
 pub(super) struct Held {
     stream: tokio::net::TcpStream,
     idle: crate::serve::idle::IdleTimer,
-    lifetime: std::pin::Pin<Box<tokio::time::Sleep>>,
+    peer: Peer,
+    unsent: bool,
     written_since_reset: usize,
-    _peer_permit: Option<PeerPermit>,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
@@ -157,7 +124,8 @@ impl tokio::io::AsyncRead for Held {
         if this.idle.poll_idle(context).is_ready() {
             return std::task::Poll::Ready(Err(waited_out()));
         }
-        if !this.idle.is_in_service() && this.lifetime.as_mut().poll(context).is_ready() {
+        let between_requests = !this.idle.is_in_service() && !this.unsent;
+        if between_requests && this.peer.poll_lifetime(context).is_ready() {
             return std::task::Poll::Ready(Err(waited_out()));
         }
         std::pin::Pin::new(&mut this.stream).poll_read(context, buffer)
@@ -175,6 +143,14 @@ impl tokio::io::AsyncWrite for Held {
             return std::task::Poll::Ready(Err(waited_out()));
         }
         let written = std::pin::Pin::new(&mut this.stream).poll_write(context, buffer);
+        this.unsent = match &written {
+            std::task::Poll::Pending => true,
+            std::task::Poll::Ready(Ok(bytes)) => {
+                assert!(*bytes <= buffer.len());
+                *bytes < buffer.len()
+            },
+            std::task::Poll::Ready(Err(_)) => false,
+        };
         if let std::task::Poll::Ready(Ok(bytes)) = written {
             this.written_since_reset = this.written_since_reset.saturating_add(bytes);
             if this.written_since_reset >= WRITE_RESET_BYTES_MIN {
@@ -494,5 +470,23 @@ mod tests {
         assert_eq!(read_error(&mut held).await, std::io::ErrorKind::TimedOut);
         assert!(started.elapsed() >= SHORT_LIFETIME, "{:?}", started.elapsed());
         assert!(started.elapsed() < SHORT_LIFETIME + SHORT_WAIT * 2, "{:?}", started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn a_trusted_proxy_s_connection_outlives_the_lifetime() {
+        const LIFETIME: std::time::Duration = std::time::Duration::from_millis(500);
+        let trusted: features::forwarded::TrustedProxies = "127.0.0.1/32".parse().unwrap();
+        let (mut limited, address) = limited_with(1, 1, LIFETIME, LIFETIME, trusted).await;
+        let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+        let (mut held, _) = tokio::time::timeout(WAIT_MAX, limited.accept()).await.unwrap();
+
+        let in_service = held.serving().enter();
+        tokio::time::sleep(LIFETIME * 2).await;
+        drop(in_service);
+
+        client.write_all(b"a").await.unwrap();
+        let mut request = [0; 1];
+        tokio::time::timeout(WAIT_MAX, held.read_exact(&mut request)).await.unwrap().unwrap();
+        assert_eq!(&request, b"a");
     }
 }

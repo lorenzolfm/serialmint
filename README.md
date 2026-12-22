@@ -438,6 +438,11 @@ DB_POOL_CRONS_MAX=10
 | `WEBAUTHN_RELYING_PARTY_ID` | Yes | `localhost` | WebAuthn relying party domain ID. |
 | `WEBAUTHN_ORIGIN` | Yes | `http://localhost` | WebAuthn expected origin URL. |
 
+The REST listener holds at most 512 connections per pod, and 64 per peer address. It closes a
+connection past the second cap without a response, and closes a connection between requests once
+it is 5 minutes old. Peers in `TRUSTED_PROXIES` are exempt from both of those limits. Behind a
+reverse proxy or ingress that isn't listed there, all of its clients share the proxy's 64.
+
 `GET /v1/ws` holds at most 128 connections per pod, and 8 per client address. Past the first cap
 an upgrade gets HTTP 503, and past the second HTTP 429. `POST /v1/mint/quote/bolt11` and
 `POST /v1/melt/quote/bolt11` also use `TRUSTED_PROXIES` to extract client addresses from
