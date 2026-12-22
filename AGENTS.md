@@ -283,7 +283,9 @@ deploy the site, only when `site/` or `.github/workflows/site.yml` changed.
 
 - **Site docs drift** (`site/index.html` links every file in `docs/runbooks/` and no missing
   one, mentions `serialmint doctor` and the wallet balance permission, and names each tracked
-  admin RPC; every RPC in `admin.proto` must be listed in the script as tracked or untracked):
+  admin RPC; every RPC in `admin.proto` must be listed in the script as tracked or untracked;
+  `site/index.html` loads `app.js` with `defer` or `async`, has at most one Google Fonts
+  stylesheet link, and its inline theme script uses the storage key and colors in `app.js`):
   ```sh
   bash .github/scripts/check-site-drift.sh
   ```
