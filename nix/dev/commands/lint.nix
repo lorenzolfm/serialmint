@@ -659,6 +659,36 @@ in
       return "$status"
     }
 
+    docs_drift() {
+      local runbook_files=() docs=() entry source name documented matched=0 status=0
+      files runbook_files 'docs/runbooks/*.md'
+      docs=(README.md "''${runbook_files[@]}" site/index.html)
+      grep --line-number --fixed-strings --word-regexp -- 'serialmint serve' \
+        "''${docs[@]}" >&2 || matched=$?
+      if [ "$matched" -eq 0 ]; then
+        echo "each line above names 'serialmint serve': the server runs as bare 'serialmint'" >&2
+        status=1
+      elif [ "$matched" -ne 1 ]; then
+        echo "docs-drift: grep could not read every doc" >&2
+        status=1
+      fi
+      for entry in \
+        'src/doctor.rs postgres_tls' \
+        'src/main.rs serialmint.lnd.tls_certificate_remaining_seconds'; do
+        read -r source name <<< "$entry"
+        documented="''${name//./_}"
+        if ! grep --quiet --fixed-strings -- "\"$name\"" "$source"; then
+          echo "$source: no \"$name\": if it was renamed, update README.md and docs-drift" >&2
+          status=1
+        fi
+        if ! grep --quiet --fixed-strings --word-regexp -- "$documented" README.md; then
+          echo "README.md: missing $documented, which $source defines" >&2
+          status=1
+        fi
+      done
+      return "$status"
+    }
+
     rule nix nix_files
     rule proto proto
     rule breaking breaking
@@ -677,6 +707,7 @@ in
     rule site-drift site_drift
     rule quickstart quickstart
     rule runbooks runbooks
+    rule docs-drift docs_drift
 
     if [ "''${#failed[@]}" -ne 0 ]; then
       echo "dev lint: these rules failed: ''${failed[*]}" >&2

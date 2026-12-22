@@ -135,7 +135,7 @@ Diagnose the LND failure without modifying ledger state:
 
 ### Proactive LND TLS certificate monitoring and zero-downtime rotation
 
-Every running `serialmint serve` process exports the OpenTelemetry gauge
+Every running `serialmint` process exports the OpenTelemetry gauge
 `serialmint.lnd.tls_certificate_remaining_seconds` (unit `s`), reporting remaining validity until
 `not_after` for the soonest-expiring valid pinned certificate in `LND_TLS_CERT` (or `0` when no
 pinned certificate is currently valid). The server also runs a periodic expiry check that logs a

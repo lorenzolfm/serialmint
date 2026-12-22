@@ -85,8 +85,8 @@ site-only pull requests; always `true` on pushes to `main`). Downstream `clippy`
   doctests, migrations, module layout, layer boundaries, `clippy.toml` parity, `actionlint`
   with `shellcheck` for workflows, `hadolint` for Dockerfiles, `biome` for `site/` JS and CSS,
   `superhtml` for `site/` HTML, `site-drift` (`.github/scripts/check-site-drift.sh`), the
-  guarded `.env.override` snippet in `README.md` and `site/index.html`, and the
-  `Day-2 Runbooks` index in `README.md`):
+  guarded `.env.override` snippet in `README.md` and `site/index.html`, the
+  `Day-2 Runbooks` index in `README.md`, and `docs-drift` checks):
   ```sh
   dev lint
   ```

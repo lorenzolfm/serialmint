@@ -728,7 +728,8 @@ UNIQUE keysets(unit, active)</code></pre>
                   crate-local <code>clippy.toml</code> bans, and <code>ast-grep</code> rules. LND
                   gRPC lives solely in the root crate’s outbox, leader
                   <code>SubscribeInvoices</code> subscriber, and 60-second backstop cron, with
-                  <code>LND_TLS_CERT</code> enforcing exact end-entity DER byte pinning.
+                  <code>LND_TLS_CERT</code> enforcing exact end-entity DER byte pinning (1&ndash;2
+                  pinned certificates for zero-downtime rotation).
                 </p>
               </div>
               <div class="stratum-specimen">
@@ -792,7 +793,7 @@ UNIQUE keysets(unit, active)</code></pre>
                   </div>
                   <div>
                     <dt>LND_TLS_CERT</dt>
-                    <dd>DER byte pin</dd>
+                    <dd>1&ndash;2 DER pins</dd>
                   </div>
                   <div>
                     <dt>Keyset custody</dt>
