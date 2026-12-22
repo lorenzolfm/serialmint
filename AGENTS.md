@@ -39,9 +39,8 @@ pass `--no-verify` to bypass it). It compares against `git merge-base HEAD origi
 - `dev deny` when staged changes touch `Cargo.toml`, `*/Cargo.toml`, `Cargo.lock`, or
   `deny.toml`.
 - The migration growth check when staged changes touch `migrations/*`: rejects edits,
-  deletions, or renames of existing files under `migrations/` (excluding the three historical
-  migration directories also excluded in CI) and checks that each newly added migration
-  directory sorts lexicographically after the newest one on the base commit.
+  deletions, or renames of any existing file under `migrations/` and checks that each newly
+  added migration directory sorts lexicographically after the newest one on the base commit.
 
 ## CI Checks (`.github/workflows/ci.yml`)
 
@@ -338,8 +337,8 @@ open a pull request when either input advances.
   `.config/ast-grep/comments/rules/` and rejects comments (and Rust `#[doc = ...]`) in all
   scanned extensions (`awk`, `css`, `html`, `js`, `nix`, `proto`, `rs`, `sh`, `sql`, `toml`,
   `yaml`, `yml`, plus `.env`, `.envrc`, `.gitignore`, `pre-commit`, `Dockerfile`). Only files
-  in `unscanned` (`*.lock`, `*.md`, `*.svg`, `.gitkeep`) are skipped; any other unrecognized
-  file fails `dev lint`.
+  in `unscanned` (`*.lock`, `*.md`, `*.svg`, `.gitkeep`, `LICENSE`) are skipped; any other
+  unrecognized file fails `dev lint`.
 - **100-character maximum line width**: Every non-binary file in the repository is checked by
   `nix/line-width.nix` (and `rustfmt.toml` sets `max_width = 100` with
   `error_on_line_overflow = true`). Break long lines and commands with `\` or place long
