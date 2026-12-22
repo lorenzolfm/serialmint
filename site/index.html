@@ -34,23 +34,28 @@
   >
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link
-    rel="stylesheet"
-    referrerpolicy="no-referrer"
-    href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&display=swap"
-  >
-  <link
-    rel="stylesheet"
-    referrerpolicy="no-referrer"
-    href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&display=swap"
-  >
-  <link
-    rel="stylesheet"
-    referrerpolicy="no-referrer"
-    href="https://fonts.googleapis.com/css2?family=Geist+Mono:wght@400;500;600&display=swap"
-  >
-  <script src="app.js"></script>
+  <script>
+    (() => {
+      try {
+        const stored = window.localStorage.getItem("serialmint-theme");
+        if (stored === "dark" || stored === "light") {
+          document.documentElement.setAttribute("data-theme", stored);
+          const meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) {
+            meta.setAttribute("content", stored === "light" ? "#f6f1e7" : "#070706");
+          }
+        }
+      } catch {}
+    })();
+  </script>
   <link rel="stylesheet" href="styles.css">
+  <link
+    rel="stylesheet"
+    referrerpolicy="no-referrer"
+    href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&
+family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&display=swap"
+  >
+  <script src="app.js" defer></script>
 </head>
 <body id="top">
   <a class="skip-link" href="#main">Skip to main content</a>
