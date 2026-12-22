@@ -6457,7 +6457,7 @@ mod tests {
         tokio::spawn(connection);
 
         let override_expiry = std::time::UNIX_EPOCH
-            + std::time::Duration::from_secs(u64::try_from(start_unix + 100).unwrap());
+            + std::time::Duration::from_secs(u64::try_from(start_unix + 700).unwrap());
         let updated = client
             .execute(
                 "UPDATE melt_quotes SET invoice_expires_at = $1 WHERE id = $2",
@@ -6467,7 +6467,7 @@ mod tests {
             .unwrap();
         assert_eq!(updated, 1);
 
-        current.store(start_unix + 105, std::sync::atomic::Ordering::SeqCst);
+        current.store(start_unix + 705, std::sync::atomic::Ordering::SeqCst);
         let crate::melt::PendingPaymentOutcome::Pending { invoice_expired_for, .. } =
             database::within(
                 database::Budget::of(1),

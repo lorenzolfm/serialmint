@@ -2429,6 +2429,19 @@ async fn melt_quotes_and_change_outputs_refuse_every_illegal_state() {
             Some("melt_quotes_expires_after_created"),
         ),
         (
+            "melt invoice expires before its quote",
+            "UPDATE melt_quotes
+               SET invoice_expires_at = expires_at - INTERVAL '1 microsecond'",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("melt_quotes_invoice_expires_at_or_after_quote"),
+        ),
+        (
+            "melt invoice expiry not finite",
+            "UPDATE melt_quotes SET invoice_expires_at = 'infinity'",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("melt_quotes_invoice_expires_at_finite"),
+        ),
+        (
             "melt quote pending before created_at",
             "UPDATE melt_quotes
                SET pending_at = created_at - INTERVAL '1 second',

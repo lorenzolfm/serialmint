@@ -308,6 +308,12 @@ impl Row {
             _ => unreachable!("SQL enforces melt_quotes_amountless_invoice"),
         };
         assert!(expires_at > created_at, "SQL enforces expires_at > created_at");
+        if let Some(invoice_expires_at) = invoice_expires_at {
+            assert!(
+                invoice_expires_at >= expires_at,
+                "SQL enforces invoice_expires_at >= expires_at"
+            );
+        }
         let state = match (pending_at, pay_message_id, paid_at, fee_paid, preimage) {
             (None, None, None, None, None) => MeltQuoteState::Unpaid,
             (Some(pending_at), Some(pay_message_id), None, None, None) => {
