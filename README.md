@@ -238,6 +238,7 @@ to a gRPC subcommand.
 - `--ca-cert <path>` replaces the system trust roots with a PEM CA bundle of up to 1 MiB.
   Without this flag, the CLI checks `SERIALMINT_ADMIN_CA_CERT` in the process environment only,
   otherwise using the system trust roots. Any configured CA bundle requires an `https://` endpoint.
+  Setting either variable to an empty value is an error; unset it to use the fallback.
 - `--session-file <path>` selects the token file, written with mode `0600` on Unix. Prefix a
   filename starting with a dash with `./`. By default the CLI uses the first non-empty setting
   in this order, with the paths shown below.

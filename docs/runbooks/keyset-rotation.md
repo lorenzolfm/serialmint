@@ -8,9 +8,10 @@ See [Fee Updates](fee-updates.md) for first boot and fee calculations.
 - To run every step in this procedure, your active admin account needs both permissions.
   - `/serialmint.admin.v1.AdminService/ListKeysets`
   - `/serialmint.admin.v1.AdminService/RotateKeyset`
-- Check the destination before signing in. The default `ADMIN_GRPC_SOCKET` uses plaintext
-  gRPC. Use trusted loopback, an encrypted tunnel or a trusted HTTPS proxy with gRPC support.
-  See [gRPC operator options](../../README.md#grpc-operator-subcommands) for TLS settings.
+- Check the destination before signing in. The CLI chooses the endpoint from `--endpoint`,
+  `SERIALMINT_ADMIN_ENDPOINT`, or `ADMIN_GRPC_SOCKET`, in that order. `ADMIN_GRPC_SOCKET` uses
+  plaintext gRPC. Use trusted loopback, an encrypted tunnel or a trusted HTTPS proxy with gRPC
+  support. See [gRPC operator options](../../README.md#grpc-operator-subcommands) for TLS settings.
 - Sign in with `serialmint admin sign-in <email>`. If the CLI prints `password_must_change: true`,
   run `serialmint admin change-password` before continuing.
 - Use the same endpoint and session file for every command. The CLI chooses the session path
