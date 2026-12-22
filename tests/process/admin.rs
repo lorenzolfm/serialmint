@@ -524,3 +524,195 @@ async fn tty_sign_in_hides_secrets_and_remains_interruptible_until_the_reply() {
         .unwrap();
     }
 }
+
+struct ControlsCli {
+    directory: std::path::PathBuf,
+    endpoint: String,
+}
+
+impl ControlsCli {
+    fn command(&self, args: &[&str]) -> tokio::process::Command {
+        let mut command = crate::binary(&self.directory, &[]);
+        command
+            .args(["admin", "--endpoint", &self.endpoint, "--session-file", "token"])
+            .args(args)
+            .stdout(std::process::Stdio::piped());
+        command
+    }
+
+    async fn piped(&self, args: &[&str], stdin: &str) -> std::process::Output {
+        let mut child = self
+            .command(args)
+            .stdin(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        input.write_all(stdin.as_bytes()).await.unwrap();
+        drop(input);
+        tokio::time::timeout(crate::WAIT_MAX, child.wait_with_output()).await.unwrap().unwrap()
+    }
+
+    async fn on_a_terminal(
+        &self,
+        args: &[&str],
+        reply: &str,
+    ) -> (std::process::ExitStatus, String, String) {
+        use std::io::Write as _;
+
+        let (mut master, slave) = open_pty();
+        let mut modes = rustix::termios::tcgetattr(&slave).unwrap();
+        modes.local_modes.remove(rustix::termios::LocalModes::ECHO);
+        rustix::termios::tcsetattr(&slave, rustix::termios::OptionalActions::Now, &modes).unwrap();
+        master.write_all(reply.as_bytes()).unwrap();
+        let mut command = self.command(args);
+        command.stdin(slave.try_clone().unwrap()).stderr(slave.try_clone().unwrap());
+        let child = command.spawn().unwrap();
+        drop(command);
+        let output =
+            tokio::time::timeout(crate::WAIT_MAX, child.wait_with_output()).await.unwrap().unwrap();
+        (&slave).write_all(b"\x04").unwrap();
+        let mut shown = Vec::new();
+        let mut byte = [0];
+        loop {
+            std::io::Read::read_exact(&mut master, &mut byte).unwrap();
+            if byte == *b"\x04" {
+                break;
+            }
+            shown.extend(byte);
+        }
+        drop(slave);
+        (
+            output.status,
+            String::from_utf8(output.stdout).unwrap(),
+            String::from_utf8(shown).unwrap(),
+        )
+    }
+
+    async fn disabled(&self) -> (bool, bool) {
+        let output = self.piped(&["controls", "get", "--json"], "").await;
+        assert!(output.status.success(), "{output:?}");
+        disabled_in(&output.stdout)
+    }
+}
+
+fn disabled_in(json: &[u8]) -> (bool, bool) {
+    let controls: serde_json::Value = serde_json::from_slice(json).unwrap();
+    (controls["mint_disabled"].as_bool().unwrap(), controls["melt_disabled"].as_bool().unwrap())
+}
+
+#[tokio::test]
+async fn controls_set_asks_before_it_stops_minting_or_melting() {
+    let test_database = database::testing::test_database().await;
+    let name = "controls_set_asks";
+    let made = run_command_args(
+        name,
+        &["create", "--solo"],
+        test_database.url(),
+        KEYS,
+        "admin@example.com\n",
+    )
+    .await;
+    assert!(made.status.success(), "{made:?}");
+    let made = String::from_utf8(made.stdout).unwrap();
+    let password = shown(&made, "password");
+    let booted = crate::booted::Booted::start(name, test_database.url(), &[]).await;
+    let cli = ControlsCli {
+        directory: crate::directory("controls_set_asks_cli"),
+        endpoint: booted.admin_address.to_string(),
+    };
+    let new_password = "correct horse battery staple 42!";
+    let stop_both = ["controls", "set", "--mint-disabled", "true", "--melt-disabled", "true"];
+    let signed_in = cli.piped(&["sign-in", "admin@example.com"], &format!("{password}\n\n")).await;
+    assert!(signed_in.status.success(), "{signed_in:?}");
+    let early = cli.piped(&stop_both, "").await;
+    assert_eq!(early.status.code(), Some(1));
+    let stderr = String::from_utf8(early.stderr).unwrap();
+    assert!(stderr.contains(handlers::grpc::admin::MUST_CHANGE), "{stderr}");
+    let change = format!("{password}\n{new_password}\n{new_password}\n\n");
+    let changed = cli.piped(&["change-password"], &change).await;
+    assert!(changed.status.success(), "{changed:?}");
+
+    let stop_both_json = [&stop_both[..], &["--json"]].concat();
+    let stop_both_yes = [&stop_both_json[..], &["--yes"]].concat();
+    let resume = ["controls", "set", "--mint-disabled", "false", "--melt-disabled", "false"];
+
+    let refused = cli.piped(&stop_both_json, "yes\n").await;
+    assert_eq!(refused.status.code(), Some(1));
+    assert_eq!(refused.stdout, b"");
+    let stderr = String::from_utf8(refused.stderr).unwrap();
+    assert!(stderr.contains("would stop minting"), "{stderr}");
+    assert!(stderr.contains("pass --yes"), "{stderr}");
+    assert_eq!(cli.disabled().await, (false, false));
+
+    let (mut master, slave) = open_pty();
+    std::io::Write::write_all(&mut master, b"yes\n").unwrap();
+    let redirected = cli
+        .command(&stop_both)
+        .stdin(slave)
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(redirected.status.code(), Some(1));
+    let stderr = String::from_utf8(redirected.stderr).unwrap();
+    assert!(stderr.contains("pass --yes"), "{stderr}");
+    assert_eq!(cli.disabled().await, (false, false));
+
+    for reply in ["no\n", "\n", "y\n"] {
+        let (status, stdout, shown) = cli.on_a_terminal(&stop_both_json, reply).await;
+        assert_eq!(status.code(), Some(1), "{reply:?}: {shown}");
+        assert_eq!(stdout, "", "{reply:?}");
+        assert!(shown.contains("aborted"), "{reply:?}: {shown}");
+        assert_eq!(cli.disabled().await, (false, false), "{reply:?}");
+    }
+
+    let (status, stdout, shown) = cli.on_a_terminal(&stop_both_json, "yes\n").await;
+    assert!(status.success(), "{shown}");
+    assert!(shown.contains("stop minting (new mint quotes) and melting"), "{shown}");
+    assert!(shown.contains("Type yes to confirm"), "{shown}");
+    assert_eq!(disabled_in(stdout.as_bytes()), (true, true));
+    assert_eq!(cli.disabled().await, (true, true));
+
+    for (args, expected) in [
+        (&stop_both[..], (true, true)),
+        (&["controls", "set", "--motd", "Paused"][..], (true, true)),
+        (&resume[..], (false, false)),
+        (&["controls", "set", "--clear-motd"][..], (false, false)),
+        (&stop_both_yes[..], (true, true)),
+        (&resume[..], (false, false)),
+    ] {
+        let output = cli.piped(args, "").await;
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert_eq!(output.stderr, b"", "{args:?}");
+        assert_eq!(cli.disabled().await, expected, "{args:?}");
+    }
+
+    let look = client(test_database.url()).await;
+    let revoked = look
+        .execute(
+            "UPDATE admin_user_permissions
+             SET revoked_at = now(), revoked_by_admin_user_id = admin_user_id
+             WHERE method::text LIKE '%/GetControls'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(revoked, 1);
+    let unread = cli.piped(&stop_both, "").await;
+    assert_eq!(unread.status.code(), Some(1));
+    let stderr = String::from_utf8(unread.stderr).unwrap();
+    assert!(stderr.contains(handlers::grpc::admin::FORBIDDEN), "{stderr}");
+    assert!(stderr.contains("pass --yes"), "{stderr}");
+    let (status, _, shown) = cli.on_a_terminal(&stop_both, "yes\n").await;
+    assert!(status.success(), "{shown}");
+    assert!(shown.contains("may already be stopped"), "{shown}");
+
+    std::fs::write(cli.directory.join("token"), "not-a-session").unwrap();
+    let signed_out = cli.piped(&stop_both, "").await;
+    assert_eq!(signed_out.status.code(), Some(1));
+    let stderr = String::from_utf8(signed_out.stderr).unwrap();
+    assert!(!stderr.contains("--yes"), "{stderr}");
+
+    booted.terminate().await.well();
+}

@@ -296,6 +296,7 @@ pub(crate) enum Action {
     },
     ControlsSet {
         update: features::operational_controls::Update,
+        yes: bool,
         json: bool,
     },
 }
@@ -739,6 +740,7 @@ fn parse_controls(tail: &[String]) -> Result<ParsedAction, String> {
             let mut melt_disabled = None;
             let mut set_motd = None;
             let mut clear_motd = false;
+            let mut yes = false;
             let mut json = false;
             while let Some(flag) = iter.next() {
                 match flag.as_str() {
@@ -776,6 +778,9 @@ fn parse_controls(tail: &[String]) -> Result<ParsedAction, String> {
                     "--clear-motd" => {
                         set_switch("--clear-motd", &mut clear_motd)?;
                     },
+                    "--yes" => {
+                        set_switch("--yes", &mut yes)?;
+                    },
                     "--json" => {
                         set_switch("--json", &mut json)?;
                     },
@@ -806,7 +811,7 @@ fn parse_controls(tail: &[String]) -> Result<ParsedAction, String> {
                         .to_owned(),
                 );
             };
-            Ok(ParsedAction::authenticated(Action::ControlsSet { update, json }))
+            Ok(ParsedAction::authenticated(Action::ControlsSet { update, yes, json }))
         },
         _ => Err("usage: serialmint admin controls <get|set> ...".to_owned()),
     }
@@ -1764,7 +1769,8 @@ pub(crate) async fn run(request: Request) -> Result<std::process::ExitCode, Stri
     if stdin.is_terminal() {
         let mut signals =
             crate::shutdown::Signals::new().map_err(|error| format!("signals: {error}"))?;
-        let mut io = Io { input: Input::Terminal, out: &mut out, prompt: &mut prompt };
+        let input = Input::Terminal { prompt_is_terminal: prompt.is_terminal() };
+        let mut io = Io { input, out: &mut out, prompt: &mut prompt };
         tokio::select! {
             biased;
             _ = signals.next() => {},
@@ -1785,7 +1791,7 @@ pub(crate) async fn run(request: Request) -> Result<std::process::ExitCode, Stri
 }
 
 enum Input<'io> {
-    Terminal,
+    Terminal { prompt_is_terminal: bool },
     Buffered(&'io mut dyn std::io::BufRead),
 }
 
@@ -1870,7 +1876,7 @@ impl Io<'_> {
     async fn prompt_secret(&mut self, label: &str) -> Result<zeroize::Zeroizing<String>, String> {
         let stdin = std::io::stdin();
         let mut guard = match self.input {
-            Input::Terminal => EchoGuard::disable_on(stdin.as_fd())?,
+            Input::Terminal { .. } => EchoGuard::disable_on(stdin.as_fd())?,
             Input::Buffered(_) => return self.prompt_line(label).await,
         };
         let result = self.prompt_line(label).await;
@@ -1895,7 +1901,7 @@ impl Io<'_> {
             .map_err(|error| format!("prompt: {error}"))?;
         match &mut self.input {
             Input::Buffered(input) => read_bounded_line(input, label),
-            Input::Terminal => {
+            Input::Terminal { .. } => {
                 let (sender, receiver) = tokio::sync::oneshot::channel();
                 let reader_label = label.to_owned();
                 std::thread::Builder::new()
@@ -3279,7 +3285,10 @@ async fn run_authenticated(
                 .into_inner();
             write_operational_controls(io.out, &response, json)?;
         },
-        Action::ControlsSet { update, json } => {
+        Action::ControlsSet { update, yes, json } => {
+            if !yes {
+                confirm_controls_stop(&mut client, bearer, &update, io).await?;
+            }
             let motd_update = match update.motd() {
                 features::operational_controls::MotdUpdate::Keep => {
                     crate::proto::admin::set_controls_request::MotdUpdate::Keep(())
@@ -3310,6 +3319,66 @@ async fn run_authenticated(
         },
     }
     Ok(std::process::ExitCode::SUCCESS)
+}
+
+fn controls_stop(
+    update: &features::operational_controls::Update,
+    current: Option<&crate::proto::admin::GetControlsResponse>,
+) -> Option<&'static str> {
+    let stops_mint = update.mint_disabled() == Some(true)
+        && current.is_none_or(|controls| !controls.mint_disabled);
+    let stops_melt = update.melt_disabled() == Some(true)
+        && current.is_none_or(|controls| !controls.melt_disabled);
+    match (stops_mint, stops_melt) {
+        (true, true) => {
+            Some("minting (new mint quotes) and melting (new melt quotes and new melts)")
+        },
+        (true, false) => Some("minting (new mint quotes)"),
+        (false, true) => Some("melting (new melt quotes and new melts)"),
+        (false, false) => None,
+    }
+}
+
+async fn confirm_controls_stop(
+    client: &mut AdminClient,
+    bearer: &tonic::metadata::MetadataValue<tonic::metadata::Ascii>,
+    update: &features::operational_controls::Update,
+    io: &mut Io<'_>,
+) -> Result<(), String> {
+    if controls_stop(update, None).is_none() {
+        return Ok(());
+    }
+    let request = authorized(crate::proto::admin::GetControlsRequest {}, bearer);
+    let (current, unread) = match client.get_controls(request).await {
+        Ok(response) => (Some(response.into_inner()), String::new()),
+        Err(status) if status.code() == tonic::Code::PermissionDenied => {
+            let refused = format_status(&status);
+            let unread = format!(
+                " The current controls can't be read (GetControls: {refused}), so this may \
+                 already be stopped."
+            );
+            (None, unread)
+        },
+        Err(status) => return Err(format_status(&status)),
+    };
+    let Some(stopped) = controls_stop(update, current.as_ref()) else {
+        return Ok(());
+    };
+    if !matches!(io.input, Input::Terminal { prompt_is_terminal: true }) {
+        return Err(format!(
+            "controls set: this would stop {stopped} for the whole mint.{unread} Confirmation \
+             requires terminal stdin and stderr; pass --yes for non-interactive use"
+        ));
+    }
+    let confirmation = io
+        .prompt_line(&format!(
+            "This will immediately stop {stopped} for the whole mint.{unread} Type yes to confirm"
+        ))
+        .await?;
+    if confirmation.as_str() != "yes" {
+        return Err("controls set: aborted; nothing was changed".to_owned());
+    }
+    Ok(())
 }
 
 fn write_controls_fields(
@@ -10086,6 +10155,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                     ),
                 )
                 .unwrap(),
+                yes: false,
                 json: false,
             },
         );
@@ -10098,6 +10168,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                     features::operational_controls::MotdUpdate::Clear,
                 )
                 .unwrap(),
+                yes: false,
                 json: true,
             },
         );
@@ -10110,6 +10181,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                     features::operational_controls::MotdUpdate::Keep,
                 )
                 .unwrap(),
+                yes: false,
                 json: false,
             },
         );
@@ -10122,12 +10194,25 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                     features::operational_controls::MotdUpdate::Keep,
                 )
                 .unwrap(),
+                yes: false,
                 json: false,
             },
         );
+        for bare in [&["--mint-disabled", "true"][..], &["--clear-motd"][..]] {
+            let args = [&["controls", "set"][..], bare, &["--yes"][..]].concat();
+            let crate::admin_cli::Action::ControlsSet { yes, json, .. } =
+                parse_authenticated(&args)
+            else {
+                panic!("{args:?} is not controls set");
+            };
+            assert!(yes, "{args:?}");
+            assert!(!json, "{args:?}");
+        }
         for bad in [
             &["controls"][..],
             &["controls", "set"][..],
+            &["controls", "set", "--yes"][..],
+            &["controls", "set", "--mint-disabled", "true", "--yes", "--yes"][..],
             &["controls", "set", "--motd", "hi", "--clear-motd"][..],
             &["controls", "set", "--mint-disabled", "yes"][..],
             &["controls", "get", "extra"][..],
@@ -10224,6 +10309,44 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             &spaced_body,
         );
         assert_eq!(spaced_summary, "motd=pause\\u{20}x\\u{3d}1");
+    }
+
+    #[test]
+    fn controls_set_stops_only_what_is_enabled_now_or_may_be() {
+        let controls = |mint_disabled, melt_disabled| crate::proto::admin::GetControlsResponse {
+            mint_disabled,
+            melt_disabled,
+            motd: None,
+            last_change: None,
+        };
+        let mint = Some("minting (new mint quotes)");
+        let melt = Some("melting (new melt quotes and new melts)");
+        let both = Some("minting (new mint quotes) and melting (new melt quotes and new melts)");
+        for (mint_disabled, melt_disabled, current, expected) in [
+            (Some(true), Some(true), Some(controls(false, false)), both),
+            (Some(true), Some(true), Some(controls(true, false)), melt),
+            (Some(true), Some(true), Some(controls(false, true)), mint),
+            (Some(true), Some(true), Some(controls(true, true)), None),
+            (Some(true), Some(false), Some(controls(false, false)), mint),
+            (Some(false), Some(true), Some(controls(false, false)), melt),
+            (Some(false), Some(false), Some(controls(false, false)), None),
+            (None, None, Some(controls(false, false)), None),
+            (Some(true), None, None, mint),
+            (None, Some(true), None, melt),
+            (Some(false), Some(false), None, None),
+        ] {
+            let update = features::operational_controls::Update::new(
+                mint_disabled,
+                melt_disabled,
+                features::operational_controls::MotdUpdate::Clear,
+            )
+            .unwrap();
+            assert_eq!(
+                crate::admin_cli::controls_stop(&update, current.as_ref()),
+                expected,
+                "{update:?}, expected {expected:?}",
+            );
+        }
     }
 
     #[test]
