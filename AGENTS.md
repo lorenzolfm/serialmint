@@ -84,8 +84,9 @@ site-only pull requests; always `true` on pushes to `main`). Downstream `clippy`
 - **Repository lint** (`statix`, `deadnix`, `buf lint`, `buf breaking`, `ast-grep`, comments,
   doctests, migrations, module layout, layer boundaries, `clippy.toml` parity, `actionlint`
   with `shellcheck` for workflows, `hadolint` for Dockerfiles, `biome` for `site/` JS and CSS,
-  `superhtml` for `site/` HTML, the guarded `.env.override` snippet in `README.md` and
-  `site/index.html`, and the `Day-2 Runbooks` index in `README.md`):
+  `superhtml` for `site/` HTML, `site-drift` (`.github/scripts/check-site-drift.sh`), the
+  guarded `.env.override` snippet in `README.md` and `site/index.html`, and the
+  `Day-2 Runbooks` index in `README.md`):
   ```sh
   dev lint
   ```
@@ -271,21 +272,14 @@ To restore app deployment from GitHub Actions, revert the change that removed th
 
 ## Site Checks (`.github/workflows/site.yml`)
 
-Pull requests run a `changes` job that inspects `site/`, `docs/runbooks/`,
-`proto/serialmint/admin/v1/admin.proto`, `.github/scripts/check-site-drift.sh`, and
-`.github/workflows/site.yml` to decide whether to run `check`. The `site-gate` job is the
-required status check on every non-draft pull request: it requires `check` to succeed when any
-of those files changed and to be skipped otherwise. Pushes to `main` run the workflow, and
-deploy the site, only when `site/` or `.github/workflows/site.yml` changed.
+Pull requests run a `changes` job that inspects `site/` and `.github/workflows/site.yml` to
+decide whether to run `check`. The `site-gate` job is the required status check on every
+non-draft pull request: it requires `check` to succeed when any of those files changed and to
+be skipped otherwise. Pushes to `main` run the workflow, and deploy the site, only when `site/`
+or `.github/workflows/site.yml` changed.
 
 ### `check` job
 
-- **Site docs drift** (`site/index.html` links every file in `docs/runbooks/` and no missing
-  one, mentions `serialmint doctor` and the wallet balance permission, and names each tracked
-  admin RPC; every RPC in `admin.proto` must be listed in the script as tracked or untracked):
-  ```sh
-  bash .github/scripts/check-site-drift.sh
-  ```
 - **Verify site container image builds**:
   ```sh
   docker buildx build --platform linux/arm64 -f site/Dockerfile site
