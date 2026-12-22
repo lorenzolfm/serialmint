@@ -8,6 +8,12 @@ const TLS_CERTIFICATE_BASE64_BYTES_MAX: usize = TLS_CERTIFICATE_BYTES_MAX.div_ce
 
 const ALPN_POSTGRESQL: &[u8] = b"postgresql";
 
+const SECONDS_PER_DAY: u64 = 86_400;
+
+pub const TLS_CERTIFICATE_EXPIRY_WARNING_SECONDS: u64 = 30 * SECONDS_PER_DAY;
+
+const _: () = assert!(TLS_CERTIFICATE_EXPIRY_WARNING_SECONDS == 2_592_000);
+
 const OID_SHA256_WITH_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b];
 const OID_SHA384_WITH_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0c];
 const OID_SHA512_WITH_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0d];
@@ -113,11 +119,128 @@ impl std::fmt::Display for CertificateValidityError {
 
 impl std::error::Error for CertificateValidityError {}
 
-impl CertificateValidity {
-    fn intersection(self, other: Self) -> Self {
-        Self {
-            not_before: self.not_before.max(other.not_before),
-            not_after: self.not_after.min(other.not_after),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActiveCertificate {
+    pub not_after: time::OffsetDateTime,
+    pub remaining_seconds: u64,
+}
+
+impl ActiveCertificate {
+    #[must_use]
+    pub const fn expires_soon(self) -> bool {
+        self.remaining_seconds <= TLS_CERTIFICATE_EXPIRY_WARNING_SECONDS
+    }
+
+    #[must_use]
+    pub const fn remaining_days(self) -> u64 {
+        self.remaining_seconds / SECONDS_PER_DAY
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActiveCertificates {
+    pub count: std::num::NonZeroUsize,
+    pub soonest: ActiveCertificate,
+    pub latest_not_after: time::OffsetDateTime,
+}
+
+impl ActiveCertificates {
+    fn including(group: Option<Self>, certificate: ActiveCertificate) -> Self {
+        let Some(group) = group else {
+            return Self {
+                count: std::num::NonZeroUsize::MIN,
+                soonest: certificate,
+                latest_not_after: certificate.not_after,
+            };
+        };
+        let soonest = if group.soonest.not_after <= certificate.not_after {
+            group.soonest
+        } else {
+            certificate
+        };
+        let latest_not_after = group.latest_not_after.max(certificate.not_after);
+        assert!(soonest.not_after <= latest_not_after);
+        Self { count: count_next(group.count), soonest, latest_not_after }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpiredCertificates {
+    pub count: std::num::NonZeroUsize,
+    pub latest_not_after: time::OffsetDateTime,
+}
+
+impl ExpiredCertificates {
+    fn including(group: Option<Self>, not_after: time::OffsetDateTime) -> Self {
+        match group {
+            Some(group) => Self {
+                count: count_next(group.count),
+                latest_not_after: group.latest_not_after.max(not_after),
+            },
+            None => Self { count: std::num::NonZeroUsize::MIN, latest_not_after: not_after },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotYetValidCertificates {
+    pub count: std::num::NonZeroUsize,
+    pub earliest_not_before: time::OffsetDateTime,
+}
+
+impl NotYetValidCertificates {
+    fn including(group: Option<Self>, not_before: time::OffsetDateTime) -> Self {
+        match group {
+            Some(group) => Self {
+                count: count_next(group.count),
+                earliest_not_before: group.earliest_not_before.min(not_before),
+            },
+            None => Self { count: std::num::NonZeroUsize::MIN, earliest_not_before: not_before },
+        }
+    }
+}
+
+fn count_next(count: std::num::NonZeroUsize) -> std::num::NonZeroUsize {
+    count.checked_add(1).unwrap_or_else(|| unreachable!("bundle size bounds the count"))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TlsBundleValidity {
+    Active {
+        active: ActiveCertificates,
+        expired: Option<ExpiredCertificates>,
+        not_yet_valid: Option<NotYetValidCertificates>,
+    },
+    Expired(ExpiredCertificates),
+    NotYetValid(NotYetValidCertificates),
+    ExpiredAndNotYetValid {
+        expired: ExpiredCertificates,
+        not_yet_valid: NotYetValidCertificates,
+    },
+}
+
+impl TlsBundleValidity {
+    #[must_use]
+    pub const fn remaining_seconds(&self) -> u64 {
+        match self {
+            Self::Active { active, .. } => active.soonest.remaining_seconds,
+            Self::Expired(_) | Self::NotYetValid(_) | Self::ExpiredAndNotYetValid { .. } => 0,
+        }
+    }
+
+    #[must_use]
+    pub fn total(&self) -> usize {
+        match self {
+            Self::Active { active, expired, not_yet_valid } => {
+                active.count.get()
+                    + expired.map_or(0, |group| group.count.get())
+                    + not_yet_valid.map_or(0, |group| group.count.get())
+            },
+            Self::Expired(expired) => expired.count.get(),
+            Self::NotYetValid(not_yet_valid) => not_yet_valid.count.get(),
+            Self::ExpiredAndNotYetValid { expired, not_yet_valid } => {
+                expired.count.get() + not_yet_valid.count.get()
+            },
         }
     }
 }
@@ -157,7 +280,7 @@ impl std::error::Error for TlsCertificateError {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TlsCertificate {
     certificates: Vec<rustls::pki_types::CertificateDer<'static>>,
-    validity: CertificateValidity,
+    validities: Vec<CertificateValidity>,
 }
 
 impl TlsCertificate {
@@ -169,7 +292,7 @@ impl TlsCertificate {
             return Err(TlsCertificateError::TooLarge);
         }
         let mut certificates = Vec::new();
-        let mut bundle_validity: Option<CertificateValidity> = None;
+        let mut validities = Vec::new();
         let mut roots = rustls::RootCertStore::empty();
 
         for section in
@@ -184,15 +307,12 @@ impl TlsCertificate {
             let der = rustls::pki_types::CertificateDer::from(der_bytes);
             roots.add(der.clone()).map_err(|_| TlsCertificateError::InvalidCertificate)?;
             certificates.push(der);
-            bundle_validity = Some(match bundle_validity {
-                Some(bundle) => bundle.intersection(validity),
-                None => validity,
-            });
+            validities.push(validity);
         }
 
-        let Some(validity) = bundle_validity else {
+        if certificates.is_empty() {
             return Err(TlsCertificateError::NotPemCertificate);
-        };
+        }
         let begin_count =
             pem.split(['\n', '\r']).filter(|line| line.starts_with("-----BEGIN ")).count();
         let end_count =
@@ -200,8 +320,9 @@ impl TlsCertificate {
         if begin_count != certificates.len() || end_count != certificates.len() {
             return Err(TlsCertificateError::NotPemCertificate);
         }
+        assert_eq!(certificates.len(), validities.len());
 
-        Ok(Self { certificates, validity })
+        Ok(Self { certificates, validities })
     }
 
     #[must_use]
@@ -210,8 +331,44 @@ impl TlsCertificate {
     }
 
     #[must_use]
-    pub const fn validity(&self) -> CertificateValidity {
-        self.validity
+    pub fn validities(&self) -> &[CertificateValidity] {
+        &self.validities
+    }
+
+    #[must_use]
+    pub fn assess_validity(&self, now: time::OffsetDateTime) -> TlsBundleValidity {
+        let now_seconds = now.unix_timestamp();
+        let mut active: Option<ActiveCertificates> = None;
+        let mut expired: Option<ExpiredCertificates> = None;
+        let mut not_yet_valid: Option<NotYetValidCertificates> = None;
+
+        for &CertificateValidity { not_before, not_after } in &self.validities {
+            assert!(not_before <= not_after);
+            if now_seconds < not_before.unix_timestamp() {
+                not_yet_valid = Some(NotYetValidCertificates::including(not_yet_valid, not_before));
+            } else if now_seconds > not_after.unix_timestamp() {
+                expired = Some(ExpiredCertificates::including(expired, not_after));
+            } else {
+                let remaining_seconds = u64::try_from(not_after.unix_timestamp() - now_seconds)
+                    .unwrap_or_else(|_| unreachable!("valid certificate not_after >= now"));
+                let certificate = ActiveCertificate { not_after, remaining_seconds };
+                active = Some(ActiveCertificates::including(active, certificate));
+            }
+        }
+
+        let assessment = match (active, expired, not_yet_valid) {
+            (Some(active), expired, not_yet_valid) => {
+                TlsBundleValidity::Active { active, expired, not_yet_valid }
+            },
+            (None, Some(expired), Some(not_yet_valid)) => {
+                TlsBundleValidity::ExpiredAndNotYetValid { expired, not_yet_valid }
+            },
+            (None, Some(expired), None) => TlsBundleValidity::Expired(expired),
+            (None, None, Some(not_yet_valid)) => TlsBundleValidity::NotYetValid(not_yet_valid),
+            (None, None, None) => unreachable!("from_pem rejects a bundle with no certificate"),
+        };
+        assert_eq!(assessment.total(), self.validities.len());
+        assessment
     }
 }
 
@@ -675,6 +832,20 @@ mx1J1A==
 -----END CERTIFICATE-----
 ";
 
+    const FUTURE_CA_CERT_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBfzCCASWgAwIBAgIUNOpuSKIG1YxlHxg44JEDtPCQaZUwCgYIKoZIzj0EAwIw
+FTETMBEGA1UEAwwKZWFybGllci1jYTAeFw0yNjEyMTkyMzQzNDFaFw00MDA4Mjcy
+MzQzNDFaMBUxEzARBgNVBAMMCmVhcmxpZXItY2EwWTATBgcqhkjOPQIBBggqhkjO
+PQMBBwNCAATUz3CZreSewgZEJZzjcCfDMwfvaKaEGCTZkf5lzhaYdPdL3hb6Rpqy
+K62dBMsTxj1jblpGGrhV/p9xbF+G3w2eo1MwUTAdBgNVHQ4EFgQURbfQDE1HUsoU
+gp8NimZRSBJYMWEwHwYDVR0jBBgwFoAURbfQDE1HUsoUgp8NimZRSBJYMWEwDwYD
+VR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNIADBFAiBpKxCk3Lvpl3yi93wjVu3N
+LCu0OeLaok7rDdDKYpUvlQIhAPX7SF+pNKTJqps9+S3BZee/TVRuiQoai3D8+41T
+u7DF
+-----END CERTIFICATE-----
+";
+
     fn encode_b64(pem: &str) -> String {
         base64::engine::general_purpose::STANDARD.encode(pem)
     }
@@ -910,34 +1081,44 @@ mx1J1A==
 
         let single: crate::tls::TlsCertificate = encode_b64(CA_CERT_PEM).parse().unwrap();
         assert_eq!(single.certificates().len(), 1);
-        assert_eq!(single.validity().not_before.year(), 2020);
-        assert_eq!(single.validity().not_after.year(), 2049);
+        assert_eq!(single.validities().len(), 1);
+        assert_eq!(single.validities()[0].not_before.year(), 2020);
+        assert_eq!(single.validities()[0].not_after.year(), 2049);
 
         let base_url = crate::Url::parse("postgres://u@localhost/db?sslmode=require").unwrap();
         assert!(base_url.tls_certificate().is_none());
         let with_ca = base_url.with_tls_certificate(single.clone());
         assert_eq!(with_ca.tls_certificate(), Some(&single));
 
-        for bundle_pem in [
-            format!("{CA_CERT_PEM}\n{SERVER_EXPIRED_CERT_PEM}"),
-            format!("{SERVER_EXPIRED_CERT_PEM}\n{CA_CERT_PEM}"),
-        ] {
-            let bundle: crate::tls::TlsCertificate = encode_b64(&bundle_pem).parse().unwrap();
-            assert_eq!(bundle.certificates().len(), 2);
-            assert_eq!(bundle.validity().not_before.year(), 2020);
-            assert_eq!(bundle.validity().not_after.year(), 2021);
+        let forward: crate::tls::TlsCertificate =
+            encode_b64(&format!("{CA_CERT_PEM}\n{SERVER_EXPIRED_CERT_PEM}")).parse().unwrap();
+        assert_eq!(forward.certificates().len(), 2);
+        assert_eq!(forward.validities().len(), 2);
+        assert_eq!(forward.validities()[0].not_before.year(), 2020);
+        assert_eq!(forward.validities()[0].not_after.year(), 2049);
+        assert_eq!(forward.validities()[1].not_before.year(), 2020);
+        assert_eq!(forward.validities()[1].not_after.year(), 2021);
+
+        let reversed: crate::tls::TlsCertificate =
+            encode_b64(&format!("{SERVER_EXPIRED_CERT_PEM}\n{CA_CERT_PEM}")).parse().unwrap();
+        assert_eq!(reversed.certificates().len(), 2);
+        assert_eq!(reversed.validities().len(), 2);
+        assert_eq!(reversed.validities()[0].not_before.year(), 2020);
+        assert_eq!(reversed.validities()[0].not_after.year(), 2021);
+        assert_eq!(reversed.validities()[1].not_before.year(), 2020);
+        assert_eq!(reversed.validities()[1].not_after.year(), 2049);
+
+        let disjoint_forward: crate::tls::TlsCertificate =
+            encode_b64(&format!("{SERVER_EXPIRED_CERT_PEM}\n{FUTURE_CA_CERT_PEM}"))
+                .parse()
+                .unwrap();
+        let disjoint_reversed: crate::tls::TlsCertificate =
+            encode_b64(&format!("{FUTURE_CA_CERT_PEM}\n{SERVER_EXPIRED_CERT_PEM}"))
+                .parse()
+                .unwrap();
+        for validity in disjoint_forward.validities().iter().chain(disjoint_reversed.validities()) {
+            assert!(validity.not_before <= validity.not_after);
         }
-        let early = single.validity();
-        let late = crate::tls::CertificateValidity {
-            not_before: early.not_before + time::Duration::days(1),
-            not_after: early.not_after + time::Duration::days(1),
-        };
-        let both = crate::tls::CertificateValidity {
-            not_before: late.not_before,
-            not_after: early.not_after,
-        };
-        assert_eq!(early.intersection(late), both);
-        assert_eq!(late.intersection(early), both);
 
         let mut max_pem = String::from(CA_CERT_PEM);
         max_pem.extend(std::iter::repeat_n(
@@ -1008,6 +1189,177 @@ mx1J1A==
             encode_b64(bad_der).parse::<crate::tls::TlsCertificate>(),
             Err(crate::tls::TlsCertificateError::InvalidCertificate),
         );
+    }
+
+    #[test]
+    fn tls_certificate_assesses_single_and_multi_cert_bundles_independently_of_order() {
+        let ca: crate::tls::TlsCertificate = encode_b64(CA_CERT_PEM).parse().unwrap();
+        let expired: crate::tls::TlsCertificate =
+            encode_b64(SERVER_EXPIRED_CERT_PEM).parse().unwrap();
+        let future: crate::tls::TlsCertificate = encode_b64(FUTURE_CA_CERT_PEM).parse().unwrap();
+        let ca_validity = ca.validities()[0];
+        let expired_validity = expired.validities()[0];
+        let future_validity = future.validities()[0];
+
+        let count = |count: usize| std::num::NonZeroUsize::new(count).unwrap();
+        let active_at = |validity: crate::tls::CertificateValidity, now: time::OffsetDateTime| {
+            crate::tls::ActiveCertificate {
+                not_after: validity.not_after,
+                remaining_seconds: u64::try_from((validity.not_after - now).whole_seconds())
+                    .unwrap(),
+            }
+        };
+        let one_active = |validity: crate::tls::CertificateValidity, now: time::OffsetDateTime| {
+            crate::tls::ActiveCertificates {
+                count: count(1),
+                soonest: active_at(validity, now),
+                latest_not_after: validity.not_after,
+            }
+        };
+        let expired_group = |total: usize, latest: crate::tls::CertificateValidity| {
+            crate::tls::ExpiredCertificates {
+                count: count(total),
+                latest_not_after: latest.not_after,
+            }
+        };
+        let future_group = |total: usize, earliest: crate::tls::CertificateValidity| {
+            crate::tls::NotYetValidCertificates {
+                count: count(total),
+                earliest_not_before: earliest.not_before,
+            }
+        };
+        let second = time::Duration::seconds(1);
+
+        let at_start = ca.assess_validity(ca_validity.not_before);
+        let at_start_active = one_active(ca_validity, ca_validity.not_before);
+        assert_eq!(
+            at_start,
+            crate::tls::TlsBundleValidity::Active {
+                active: at_start_active,
+                expired: None,
+                not_yet_valid: None,
+            },
+        );
+        assert!(!at_start_active.soonest.expires_soon());
+        assert_eq!(at_start.remaining_seconds(), at_start_active.soonest.remaining_seconds);
+        assert_eq!(at_start.total(), 1);
+
+        let warning_window = time::Duration::seconds(
+            i64::try_from(crate::tls::TLS_CERTIFICATE_EXPIRY_WARNING_SECONDS).unwrap(),
+        );
+        let soon = active_at(ca_validity, ca_validity.not_after - warning_window);
+        assert!(soon.expires_soon());
+        assert_eq!(soon.remaining_days(), 30);
+        assert!(
+            !active_at(ca_validity, ca_validity.not_after - warning_window - second).expires_soon()
+        );
+
+        let at_expiry = ca.assess_validity(ca_validity.not_after);
+        assert_eq!(
+            at_expiry,
+            crate::tls::TlsBundleValidity::Active {
+                active: one_active(ca_validity, ca_validity.not_after),
+                expired: None,
+                not_yet_valid: None,
+            },
+        );
+        assert_eq!(at_expiry.remaining_seconds(), 0);
+
+        let single_expired = ca.assess_validity(ca_validity.not_after + second);
+        assert_eq!(
+            single_expired,
+            crate::tls::TlsBundleValidity::Expired(expired_group(1, ca_validity)),
+        );
+        assert_eq!(single_expired.remaining_seconds(), 0);
+
+        let single_future = ca.assess_validity(ca_validity.not_before - second);
+        assert_eq!(
+            single_future,
+            crate::tls::TlsBundleValidity::NotYetValid(future_group(1, ca_validity)),
+        );
+        assert_eq!(single_future.remaining_seconds(), 0);
+
+        let assess_both = |pems: [&str; 3], now: time::OffsetDateTime| {
+            let [first, middle, last] = pems;
+            let forward: crate::tls::TlsCertificate =
+                encode_b64(&format!("{first}{middle}{last}")).parse().unwrap();
+            let rotated: crate::tls::TlsCertificate =
+                encode_b64(&format!("{last}{first}{middle}")).parse().unwrap();
+            let reversed: crate::tls::TlsCertificate =
+                encode_b64(&format!("{last}{middle}{first}")).parse().unwrap();
+            let assessment = forward.assess_validity(now);
+            assert_eq!(assessment, rotated.assess_validity(now));
+            assert_eq!(assessment, reversed.assess_validity(now));
+            assert_eq!(assessment.total(), forward.certificates().len());
+            assessment
+        };
+        let pair = [SERVER_EXPIRED_CERT_PEM, FUTURE_CA_CERT_PEM, ""];
+        let triple = [SERVER_EXPIRED_CERT_PEM, FUTURE_CA_CERT_PEM, CA_CERT_PEM];
+
+        let early_now = expired_validity.not_before + time::Duration::days(10);
+        assert_eq!(
+            assess_both(pair, early_now),
+            crate::tls::TlsBundleValidity::Active {
+                active: one_active(expired_validity, early_now),
+                expired: None,
+                not_yet_valid: Some(future_group(1, future_validity)),
+            },
+        );
+
+        let gap_now = expired_validity.not_after + time::Duration::days(1);
+        let gapped = assess_both(pair, gap_now);
+        assert_eq!(
+            gapped,
+            crate::tls::TlsBundleValidity::ExpiredAndNotYetValid {
+                expired: expired_group(1, expired_validity),
+                not_yet_valid: future_group(1, future_validity),
+            },
+        );
+        assert_eq!(gapped.remaining_seconds(), 0);
+        assert_eq!(
+            assess_both(triple, gap_now),
+            crate::tls::TlsBundleValidity::Active {
+                active: one_active(ca_validity, gap_now),
+                expired: Some(expired_group(1, expired_validity)),
+                not_yet_valid: Some(future_group(1, future_validity)),
+            },
+        );
+
+        let late_now = future_validity.not_before + time::Duration::days(1);
+        assert_eq!(
+            assess_both(pair, late_now),
+            crate::tls::TlsBundleValidity::Active {
+                active: one_active(future_validity, late_now),
+                expired: Some(expired_group(1, expired_validity)),
+                not_yet_valid: None,
+            },
+        );
+        assert_eq!(
+            assess_both(triple, late_now),
+            crate::tls::TlsBundleValidity::Active {
+                active: crate::tls::ActiveCertificates {
+                    count: count(2),
+                    soonest: active_at(future_validity, late_now),
+                    latest_not_after: ca_validity.not_after,
+                },
+                expired: Some(expired_group(1, expired_validity)),
+                not_yet_valid: None,
+            },
+        );
+
+        let all_expired = assess_both(triple, ca_validity.not_after + second);
+        assert_eq!(
+            all_expired,
+            crate::tls::TlsBundleValidity::Expired(expired_group(3, ca_validity)),
+        );
+        assert_eq!(all_expired.remaining_seconds(), 0);
+
+        let all_future = assess_both(triple, ca_validity.not_before - second);
+        assert_eq!(
+            all_future,
+            crate::tls::TlsBundleValidity::NotYetValid(future_group(3, ca_validity)),
+        );
+        assert_eq!(all_future.remaining_seconds(), 0);
     }
 
     fn der_tlv(tag: u8, value: &[u8]) -> Vec<u8> {

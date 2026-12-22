@@ -46,6 +46,14 @@ const LND_TLS_EXPIRY_CHECK_INTERVAL: std::time::Duration = std::time::Duration::
 const _: () =
     assert!(LND_TLS_EXPIRY_CHECK_INTERVAL.as_nanos() >= telemetry::METRICS_INTERVAL.as_nanos());
 
+const DATABASE_TLS_EXPIRY_METRIC: &str = "serialmint.database.tls_certificate_remaining_seconds";
+
+const DATABASE_TLS_EXPIRY_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_hours(1);
+
+const _: () = assert!(
+    DATABASE_TLS_EXPIRY_CHECK_INTERVAL.as_nanos() >= telemetry::METRICS_INTERVAL.as_nanos()
+);
+
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
     match run().await {
@@ -155,6 +163,7 @@ async fn serve(
     let outbox = serialmint::outbox::Outbox::new(serialmint::messages::HANDLERS)
         .map_err(|error| format!("outbox: {error}"))?;
 
+    let database_tls_certificate = database_url.expose().tls_certificate().cloned();
     let databases = crate::databases::Databases::build(database_url.expose(), &database_pools);
     drop(database_url);
 
@@ -166,6 +175,11 @@ async fn serve(
         &lnd_tls_certificate,
         serialmint::clock::now_utc(),
     );
+    let database_tls_watcher = database_tls_certificate.map(|certificate| {
+        let gauge = build_database_tls_expiry_gauge(&meter);
+        observe_database_tls_certificate(&gauge, &certificate, serialmint::clock::now_utc());
+        (certificate, gauge)
+    });
     for warning in
         crate::readiness::environment_warnings(allow_tracked_dev_keys, Some(&relying_party))
     {
@@ -483,6 +497,18 @@ async fn serve(
             .await;
             Ok(())
         });
+        if let Some((database_tls_certificate, database_tls_expiry_gauge)) = database_tls_watcher {
+            tasks.spawn("database TLS expiry", |stop| async move {
+                watch_database_tls_certificate(
+                    database_tls_certificate,
+                    database_tls_expiry_gauge,
+                    DATABASE_TLS_EXPIRY_CHECK_INTERVAL,
+                    stop,
+                )
+                .await;
+                Ok(())
+            });
+        }
 
         let signal = tokio::select! {
             signal = signals.next() => signal,
@@ -770,6 +796,104 @@ async fn watch_lnd_tls_certificate(
             () = tokio::time::sleep(interval) => {},
         }
         observe_lnd_tls_certificate(&gauge, &certificate, serialmint::clock::now_utc());
+    }
+}
+
+fn build_database_tls_expiry_gauge(
+    meter: &opentelemetry::metrics::Meter,
+) -> opentelemetry::metrics::Gauge<u64> {
+    meter
+        .u64_gauge(DATABASE_TLS_EXPIRY_METRIC)
+        .with_unit("s")
+        .with_description(
+            "Remaining validity in seconds until not_after for the soonest-expiring valid \
+             configured PostgreSQL TLS CA certificate, or 0 when no configured certificate is \
+             currently valid",
+        )
+        .build()
+}
+
+fn observe_database_tls_certificate(
+    gauge: &opentelemetry::metrics::Gauge<u64>,
+    certificate: &database_runtime::TlsCertificate,
+    now: time::OffsetDateTime,
+) {
+    let assessment = certificate.assess_validity(now);
+    gauge.record(assessment.remaining_seconds(), &[]);
+    let total_certificates = assessment.total();
+    match assessment {
+        database_runtime::TlsBundleValidity::Active { active, expired, .. } => {
+            let soonest = active.soonest;
+            if soonest.expires_soon() {
+                tracing::warn!(
+                    remaining_seconds = soonest.remaining_seconds,
+                    remaining_days = soonest.remaining_days(),
+                    not_after = %soonest.not_after,
+                    active_certificates = active.count,
+                    total_certificates,
+                    "PostgreSQL TLS CA certificate expires soon"
+                );
+            }
+            if let Some(expired) = expired {
+                tracing::warn!(
+                    expired_count = expired.count,
+                    expired_at = %expired.latest_not_after,
+                    remaining_seconds = soonest.remaining_seconds,
+                    not_after = %soonest.not_after,
+                    active_certificates = active.count,
+                    total_certificates,
+                    "expired PostgreSQL TLS CA certificate remains configured alongside active \
+                     certificates"
+                );
+            }
+        },
+        database_runtime::TlsBundleValidity::ExpiredAndNotYetValid { expired, not_yet_valid } => {
+            tracing::error!(
+                remaining_seconds = 0_u64,
+                expired_count = expired.count,
+                expired_at = %expired.latest_not_after,
+                not_yet_valid_count = not_yet_valid.count,
+                not_before = %not_yet_valid.earliest_not_before,
+                total_certificates,
+                "PostgreSQL TLS CA bundle has no valid certificate: configured certificates are \
+                 expired or not yet valid"
+            );
+        },
+        database_runtime::TlsBundleValidity::Expired(expired) => {
+            tracing::error!(
+                remaining_seconds = 0_u64,
+                expired_count = expired.count,
+                expired_at = %expired.latest_not_after,
+                total_certificates,
+                "PostgreSQL TLS CA certificate has expired"
+            );
+        },
+        database_runtime::TlsBundleValidity::NotYetValid(not_yet_valid) => {
+            tracing::error!(
+                remaining_seconds = 0_u64,
+                not_yet_valid_count = not_yet_valid.count,
+                not_before = %not_yet_valid.earliest_not_before,
+                total_certificates,
+                "PostgreSQL TLS CA certificate is not yet valid"
+            );
+        },
+    }
+}
+
+async fn watch_database_tls_certificate(
+    certificate: database_runtime::TlsCertificate,
+    gauge: opentelemetry::metrics::Gauge<u64>,
+    interval: std::time::Duration,
+    stop: stop::Stop,
+) {
+    assert!(!interval.is_zero(), "database TLS expiry check interval must be positive");
+    loop {
+        tokio::select! {
+            biased;
+            () = stop.closed() => return,
+            () = tokio::time::sleep(interval) => {},
+        }
+        observe_database_tls_certificate(&gauge, &certificate, serialmint::clock::now_utc());
     }
 }
 
@@ -1131,6 +1255,235 @@ mx1J1A==
         tokio::time::advance(std::time::Duration::from_secs(61)).await;
         tokio::task::yield_now().await;
         assert!(last_lnd_tls_gauge_value(&exporter, &provider) > 0);
+        drop(guard);
+        handle.await.unwrap();
+    }
+
+    fn last_gauge_value(
+        exporter: &opentelemetry_sdk::metrics::InMemoryMetricExporter,
+        provider: &opentelemetry_sdk::metrics::SdkMeterProvider,
+        metric_name: &str,
+    ) -> u64 {
+        provider.force_flush().unwrap();
+        let finished = exporter.get_finished_metrics().unwrap();
+        let values: Vec<u64> = finished
+            .iter()
+            .flat_map(opentelemetry_sdk::metrics::data::ResourceMetrics::scope_metrics)
+            .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
+            .filter(|metric| metric.name() == metric_name)
+            .flat_map(|metric| {
+                assert_eq!(metric.unit(), "s");
+                let opentelemetry_sdk::metrics::data::AggregatedMetrics::U64(
+                    opentelemetry_sdk::metrics::data::MetricData::Gauge(gauge),
+                ) = metric.data()
+                else {
+                    panic!("expected u64 gauge for {metric_name}");
+                };
+                gauge
+                    .data_points()
+                    .map(opentelemetry_sdk::metrics::data::GaugeDataPoint::value)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        *values.last().expect("gauge value recorded")
+    }
+
+    #[test]
+    fn database_tls_expiry_gauge_and_logs_report_remaining_seconds_warnings_and_expiry() {
+        use opentelemetry::metrics::MeterProvider as _;
+
+        let expired_2021_pem = "\
+-----BEGIN CERTIFICATE-----
+MIIBsDCCAVegAwIBAgICEAIwCgYIKoZIzj0EAwIwIDEeMBwGA1UEAwwVc2VyaWFs
+bWludC10ZXN0LXBnLWNhMB4XDTIwMDEwMTAwMDAwMFoXDTIxMDEwMTAwMDAwMFow
+FDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE
+10VQXyc2mOX7on6tSmKE55+ZiIKTu2mIO3sX2YuiWb8qtpBxgLz0Flqsy6XoQY7m
+RKzsZ7/1PYCkX/z45m5BdaOBjDCBiTAJBgNVHRMEAjAAMAsGA1UdDwQEAwIHgDAT
+BgNVHSUEDDAKBggrBgEFBQcDATAaBgNVHREEEzARgglsb2NhbGhvc3SHBH8AAAEw
+HQYDVR0OBBYEFNn+7cwv3ekV2O4aloFRvy1wTTAzMB8GA1UdIwQYMBaAFFuxgcbL
++ReVTmUzYvj6uxtXop9CMAoGCCqGSM49BAMCA0cAMEQCIAUsRUarMLJn9Bnrj80A
+bjEJnz2g0JbAcYojSmFmsj3fAiBRHBo+zBwQJDJDX2qpCe2xXq1aRfgU6HmTcv4r
+mx1J1A==
+-----END CERTIFICATE-----
+";
+        let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+        let provider = opentelemetry_sdk::metrics::SdkMeterProvider::builder()
+            .with_periodic_exporter(exporter.clone())
+            .build();
+        let meter = provider.meter("test");
+        let gauge = crate::build_database_tls_expiry_gauge(&meter);
+
+        let single = database_runtime::TlsCertificate::from_pem(EARLIER_CERT_PEM).unwrap();
+        let bundle = database_runtime::TlsCertificate::from_pem(&format!(
+            "{expired_2021_pem}{EARLIER_CERT_PEM}{LATER_CERT_PEM}"
+        ))
+        .unwrap();
+        let bundle_reversed = database_runtime::TlsCertificate::from_pem(&format!(
+            "{LATER_CERT_PEM}{EARLIER_CERT_PEM}{expired_2021_pem}"
+        ))
+        .unwrap();
+        let gapped = database_runtime::TlsCertificate::from_pem(&format!(
+            "{expired_2021_pem}{EARLIER_CERT_PEM}"
+        ))
+        .unwrap();
+        let old = bundle.validities()[0];
+        let earlier = bundle.validities()[1];
+        let later = bundle.validities()[2];
+
+        let buffer = SharedLogBuffer::default();
+        let make_writer = {
+            let buffer = buffer.clone();
+            move || buffer.clone()
+        };
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(make_writer)
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            let healthy_now = earlier.not_after
+                - time::Duration::seconds(
+                    i64::try_from(database_runtime::TLS_CERTIFICATE_EXPIRY_WARNING_SECONDS)
+                        .unwrap(),
+                )
+                - time::Duration::seconds(10);
+            crate::observe_database_tls_certificate(&gauge, &single, healthy_now);
+            let expected_single =
+                u64::try_from(earlier.not_after.unix_timestamp() - healthy_now.unix_timestamp())
+                    .unwrap();
+            assert_eq!(
+                last_gauge_value(&exporter, &provider, crate::DATABASE_TLS_EXPIRY_METRIC),
+                expected_single,
+            );
+            assert_eq!(buffer.0.lock().unwrap().as_slice(), b"");
+
+            let active_plus_future_now = old.not_before + time::Duration::days(10);
+            crate::observe_database_tls_certificate(&gauge, &gapped, active_plus_future_now);
+            let expected_old = u64::try_from(
+                old.not_after.unix_timestamp() - active_plus_future_now.unix_timestamp(),
+            )
+            .unwrap();
+            assert_eq!(
+                last_gauge_value(&exporter, &provider, crate::DATABASE_TLS_EXPIRY_METRIC),
+                expected_old,
+            );
+            assert_eq!(buffer.0.lock().unwrap().as_slice(), b"");
+
+            crate::observe_database_tls_certificate(&gauge, &bundle, healthy_now);
+            assert_eq!(
+                last_gauge_value(&exporter, &provider, crate::DATABASE_TLS_EXPIRY_METRIC),
+                expected_single,
+            );
+            let stale_logged = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+            assert!(stale_logged.contains("WARN"), "{stale_logged}");
+            assert!(
+                stale_logged.contains("expired PostgreSQL TLS CA certificate remains configured"),
+                "{stale_logged}",
+            );
+            assert!(!stale_logged.contains("expires soon"), "{stale_logged}");
+
+            buffer.0.lock().unwrap().clear();
+            crate::observe_database_tls_certificate(&gauge, &bundle_reversed, healthy_now);
+            assert_eq!(
+                last_gauge_value(&exporter, &provider, crate::DATABASE_TLS_EXPIRY_METRIC),
+                expected_single,
+            );
+
+            buffer.0.lock().unwrap().clear();
+            let warning_now = earlier.not_after - time::Duration::days(10);
+            crate::observe_database_tls_certificate(&gauge, &bundle, warning_now);
+            assert_eq!(
+                last_gauge_value(&exporter, &provider, crate::DATABASE_TLS_EXPIRY_METRIC),
+                10 * 86_400,
+            );
+            let warn_logged = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+            assert!(warn_logged.contains("WARN"), "{warn_logged}");
+            assert!(
+                warn_logged.contains("PostgreSQL TLS CA certificate expires soon"),
+                "{warn_logged}",
+            );
+            assert!(
+                warn_logged.contains("expired PostgreSQL TLS CA certificate remains configured"),
+                "{warn_logged}",
+            );
+
+            buffer.0.lock().unwrap().clear();
+            crate::observe_database_tls_certificate(
+                &gauge,
+                &gapped,
+                old.not_after + time::Duration::days(1),
+            );
+            assert_eq!(
+                last_gauge_value(&exporter, &provider, crate::DATABASE_TLS_EXPIRY_METRIC),
+                0,
+            );
+            let gapped_logged = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+            assert!(gapped_logged.contains("ERROR"), "{gapped_logged}");
+            assert!(
+                gapped_logged.contains("PostgreSQL TLS CA bundle has no valid certificate"),
+                "{gapped_logged}",
+            );
+
+            buffer.0.lock().unwrap().clear();
+            crate::observe_database_tls_certificate(
+                &gauge,
+                &bundle,
+                later.not_after + time::Duration::seconds(1),
+            );
+            assert_eq!(
+                last_gauge_value(&exporter, &provider, crate::DATABASE_TLS_EXPIRY_METRIC),
+                0,
+            );
+            let all_expired_logged = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+            assert!(all_expired_logged.contains("ERROR"), "{all_expired_logged}");
+            assert!(
+                all_expired_logged.contains("PostgreSQL TLS CA certificate has expired"),
+                "{all_expired_logged}",
+            );
+
+            buffer.0.lock().unwrap().clear();
+            crate::observe_database_tls_certificate(
+                &gauge,
+                &bundle,
+                later.not_before - time::Duration::seconds(1),
+            );
+            assert_eq!(
+                last_gauge_value(&exporter, &provider, crate::DATABASE_TLS_EXPIRY_METRIC),
+                0,
+            );
+            let all_future_logged = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+            assert!(all_future_logged.contains("ERROR"), "{all_future_logged}");
+            assert!(
+                all_future_logged.contains("PostgreSQL TLS CA certificate is not yet valid"),
+                "{all_future_logged}",
+            );
+        });
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn watch_database_tls_certificate_ticks_periodically_and_stops_cleanly() {
+        use opentelemetry::metrics::MeterProvider as _;
+
+        let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+        let provider = opentelemetry_sdk::metrics::SdkMeterProvider::builder()
+            .with_periodic_exporter(exporter.clone())
+            .build();
+        let meter = provider.meter("test");
+        let gauge = crate::build_database_tls_expiry_gauge(&meter);
+
+        let cert = database_runtime::TlsCertificate::from_pem(LATER_CERT_PEM).unwrap();
+        let (stop, guard) = stop::new();
+        let handle = tokio::spawn(crate::watch_database_tls_certificate(
+            cert,
+            gauge,
+            std::time::Duration::from_mins(1),
+            stop,
+        ));
+        tokio::task::yield_now().await;
+        tokio::time::advance(std::time::Duration::from_secs(61)).await;
+        tokio::task::yield_now().await;
+        assert!(last_gauge_value(&exporter, &provider, crate::DATABASE_TLS_EXPIRY_METRIC) > 0);
         drop(guard);
         handle.await.unwrap();
     }

@@ -1,6 +1,3 @@
-const EXPIRY_WARNING_WINDOW: time::Duration =
-    serialmint::lightning::TLS_CERTIFICATE_EXPIRY_WARNING_WINDOW;
-
 #[derive(Clone, Copy)]
 enum DatabaseState<'a> {
     Migrated(&'a database_runtime::Database),
@@ -198,35 +195,11 @@ fn check_postgres_tls(
         },
         crate::environment::OptionalTlsCertificate::Unset => None,
         crate::environment::OptionalTlsCertificate::Valid(bundle) => {
-            let validity = bundle.validity();
-            if now.unix_timestamp() < validity.not_before.unix_timestamp() {
-                return fail(format!(
-                    "DATABASE_TLS_CERT is not valid until {}",
-                    format_utc(validity.not_before),
-                ));
+            let (status, detail) = describe_postgres_ca_bundle(bundle.assess_validity(now));
+            if status == crate::readiness::CheckStatus::Fail {
+                return fail(detail);
             }
-            if now.unix_timestamp() > validity.not_after.unix_timestamp() {
-                return fail(format!(
-                    "DATABASE_TLS_CERT expired at {}",
-                    format_utc(validity.not_after),
-                ));
-            }
-            let remaining = validity.not_after - now;
-            Some(if remaining <= EXPIRY_WARNING_WINDOW {
-                (
-                    crate::readiness::CheckStatus::Warn,
-                    format!(
-                        "custom CA expires soon at {} ({} days remaining)",
-                        format_utc(validity.not_after),
-                        remaining.whole_days(),
-                    ),
-                )
-            } else {
-                (
-                    crate::readiness::CheckStatus::Pass,
-                    format!("custom CA valid until {}", format_utc(validity.not_after)),
-                )
-            })
+            Some((status, detail))
         },
     };
 
@@ -261,6 +234,106 @@ fn check_postgres_tls(
         },
         None => result(status, detail),
     }
+}
+
+fn describe_postgres_ca_bundle(
+    assessment: database_runtime::TlsBundleValidity,
+) -> (crate::readiness::CheckStatus, String) {
+    let total = assessment.total();
+    let unusable = |detail: &str| {
+        let detail = format!(
+            "DATABASE_TLS_CERT has no currently valid certificate ({total} in bundle: {detail})"
+        );
+        (crate::readiness::CheckStatus::Fail, detail)
+    };
+    match assessment {
+        database_runtime::TlsBundleValidity::Active { active, expired, not_yet_valid } => {
+            let status = if expired.is_some() || active.soonest.expires_soon() {
+                crate::readiness::CheckStatus::Warn
+            } else {
+                crate::readiness::CheckStatus::Pass
+            };
+            if total == 1 {
+                return (
+                    status,
+                    format!("custom CA {}", format_active_certificate(active.soonest)),
+                );
+            }
+            let parts: Vec<String> = expired
+                .map(format_expired_certificates)
+                .into_iter()
+                .chain([format_active_certificates(active)])
+                .chain(not_yet_valid.map(format_not_yet_valid_certificates))
+                .collect();
+            (status, format!("custom CA bundle ({total} certificates): {}", parts.join("; ")))
+        },
+        database_runtime::TlsBundleValidity::Expired(expired) if total == 1 => (
+            crate::readiness::CheckStatus::Fail,
+            format!("DATABASE_TLS_CERT expired at {}", format_utc(expired.latest_not_after)),
+        ),
+        database_runtime::TlsBundleValidity::Expired(expired) => {
+            unusable(&format_expired_certificates(expired))
+        },
+        database_runtime::TlsBundleValidity::NotYetValid(not_yet_valid) if total == 1 => (
+            crate::readiness::CheckStatus::Fail,
+            format!(
+                "DATABASE_TLS_CERT is not valid until {}",
+                format_utc(not_yet_valid.earliest_not_before),
+            ),
+        ),
+        database_runtime::TlsBundleValidity::NotYetValid(not_yet_valid) => {
+            unusable(&format_not_yet_valid_certificates(not_yet_valid))
+        },
+        database_runtime::TlsBundleValidity::ExpiredAndNotYetValid { expired, not_yet_valid } => {
+            unusable(&format!(
+                "{}; {}",
+                format_expired_certificates(expired),
+                format_not_yet_valid_certificates(not_yet_valid),
+            ))
+        },
+    }
+}
+
+fn format_active_certificate(certificate: database_runtime::ActiveCertificate) -> String {
+    let not_after = format_utc(certificate.not_after);
+    if certificate.expires_soon() {
+        format!("expires soon at {not_after} ({} days remaining)", certificate.remaining_days())
+    } else {
+        format!("valid until {not_after}")
+    }
+}
+
+fn format_active_certificates(active: database_runtime::ActiveCertificates) -> String {
+    let count = active.count.get();
+    if count == 1 {
+        return format!("1 active {}", format_active_certificate(active.soonest));
+    }
+    let latest = format_utc(active.latest_not_after);
+    if active.soonest.expires_soon() {
+        format!(
+            "{count} active (soonest {}, latest at {latest})",
+            format_active_certificate(active.soonest),
+        )
+    } else {
+        format!(
+            "{count} active valid (soonest expires at {}, latest at {latest})",
+            format_utc(active.soonest.not_after),
+        )
+    }
+}
+
+fn format_expired_certificates(expired: database_runtime::ExpiredCertificates) -> String {
+    format!("{} expired (latest at {})", expired.count, format_utc(expired.latest_not_after))
+}
+
+fn format_not_yet_valid_certificates(
+    not_yet_valid: database_runtime::NotYetValidCertificates,
+) -> String {
+    format!(
+        "{} not valid until {}",
+        not_yet_valid.count,
+        format_utc(not_yet_valid.earliest_not_before),
+    )
 }
 
 async fn check_postgres_capacity(
@@ -618,6 +691,9 @@ fn format_utc(timestamp: time::OffsetDateTime) -> String {
 mod tests {
     use base64::Engine as _;
 
+    const EXPIRY_WARNING_WINDOW: time::Duration =
+        serialmint::lightning::TLS_CERTIFICATE_EXPIRY_WARNING_WINDOW;
+
     const SAMPLE_CERT_PEM: &str = "\
 -----BEGIN CERTIFICATE-----
 MIIB2jCCAYCgAwIBAgICEAEwCgYIKoZIzj0EAwIwRjEfMB0GA1UECgwWbG5kIGF1
@@ -645,13 +721,13 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
 
         let before_warn = crate::doctor::check_lnd_tls_certificate(
             Some(&cert),
-            validity.not_after - crate::doctor::EXPIRY_WARNING_WINDOW - time::Duration::seconds(1),
+            validity.not_after - EXPIRY_WARNING_WINDOW - time::Duration::seconds(1),
         );
         assert_eq!(before_warn.status, crate::readiness::CheckStatus::Pass, "{before_warn:?}");
 
         let at_warn = crate::doctor::check_lnd_tls_certificate(
             Some(&cert),
-            validity.not_after - crate::doctor::EXPIRY_WARNING_WINDOW,
+            validity.not_after - EXPIRY_WARNING_WINDOW,
         );
         assert_eq!(at_warn.status, crate::readiness::CheckStatus::Warn, "{at_warn:?}");
         assert!(at_warn.detail.contains("expires soon at 2049-12-31T23:59:59Z"), "{at_warn:?}");
@@ -710,7 +786,7 @@ u7DF
 
         let one_expiring = crate::doctor::check_lnd_tls_certificate(
             Some(&dual),
-            earlier.not_after - crate::doctor::EXPIRY_WARNING_WINDOW,
+            earlier.not_after - EXPIRY_WARNING_WINDOW,
         );
         assert_eq!(one_expiring.status, crate::readiness::CheckStatus::Warn, "{one_expiring:?}");
         assert!(one_expiring.detail.contains("expires soon"), "{one_expiring:?}");
@@ -727,7 +803,7 @@ u7DF
 
         let stale_and_expiring = crate::doctor::check_lnd_tls_certificate(
             Some(&dual),
-            later.not_after - crate::doctor::EXPIRY_WARNING_WINDOW,
+            later.not_after - EXPIRY_WARNING_WINDOW,
         );
         assert_eq!(
             stale_and_expiring.status,
@@ -777,8 +853,7 @@ u7DF
 
         let subsecond_warn = crate::doctor::check_lnd_tls_certificate(
             Some(&cert),
-            validity.not_after - crate::doctor::EXPIRY_WARNING_WINDOW
-                + time::Duration::milliseconds(500),
+            validity.not_after - EXPIRY_WARNING_WINDOW + time::Duration::milliseconds(500),
         );
         assert_eq!(subsecond_warn.status, crate::readiness::CheckStatus::Warn);
         assert!(subsecond_warn.detail.contains("30 days remaining"), "{subsecond_warn:?}");
@@ -842,7 +917,7 @@ mx1J1A==
     fn postgres_tls_check_validates_modes_hosts_and_custom_ca_expiry() {
         let cert: database_runtime::TlsCertificate =
             base64::engine::general_purpose::STANDARD.encode(SAMPLE_CERT_PEM).parse().unwrap();
-        let validity = cert.validity();
+        let validity = cert.validities()[0];
         let remote_require =
             database_runtime::Url::parse("postgres://u@db.example.com/db?sslmode=require").unwrap();
         let remote_prefer =
@@ -878,7 +953,7 @@ mx1J1A==
         let soon = crate::doctor::check_postgres_tls(
             Some(&remote_require),
             &valid,
-            validity.not_after - crate::doctor::EXPIRY_WARNING_WINDOW,
+            validity.not_after - EXPIRY_WARNING_WINDOW,
         );
         assert_eq!(soon.status, crate::readiness::CheckStatus::Warn);
         assert!(soon.detail.contains("expires soon"));
@@ -886,7 +961,7 @@ mx1J1A==
         let not_soon = crate::doctor::check_postgres_tls(
             Some(&remote_require),
             &valid,
-            validity.not_after - crate::doctor::EXPIRY_WARNING_WINDOW - time::Duration::seconds(1),
+            validity.not_after - EXPIRY_WARNING_WINDOW - time::Duration::seconds(1),
         );
         assert_eq!(not_soon.status, crate::readiness::CheckStatus::Pass);
 
@@ -900,7 +975,7 @@ mx1J1A==
             validity.not_after + time::Duration::seconds(1),
         );
         assert_eq!(expired.status, crate::readiness::CheckStatus::Fail);
-        assert!(expired.detail.contains("expired"));
+        assert_eq!(expired.detail, "DATABASE_TLS_CERT expired at 2049-12-31T23:59:59Z");
 
         let not_yet = crate::doctor::check_postgres_tls(
             Some(&remote_require),
@@ -908,7 +983,7 @@ mx1J1A==
             validity.not_before - time::Duration::seconds(1),
         );
         assert_eq!(not_yet.status, crate::readiness::CheckStatus::Fail);
-        assert!(not_yet.detail.contains("not valid until"));
+        assert_eq!(not_yet.detail, "DATABASE_TLS_CERT is not valid until 2020-01-01T00:00:00Z");
 
         let rem_pref =
             crate::doctor::check_postgres_tls(Some(&remote_prefer), &unset, validity.not_before);
@@ -917,7 +992,7 @@ mx1J1A==
         let rem_pref_soon = crate::doctor::check_postgres_tls(
             Some(&remote_prefer),
             &valid,
-            validity.not_after - crate::doctor::EXPIRY_WARNING_WINDOW,
+            validity.not_after - EXPIRY_WARNING_WINDOW,
         );
         assert_eq!(rem_pref_soon.status, crate::readiness::CheckStatus::Warn);
         assert!(rem_pref_soon.detail.contains("expires soon"));
@@ -929,7 +1004,7 @@ mx1J1A==
         let rem_dis_soon = crate::doctor::check_postgres_tls(
             Some(&remote_disable),
             &valid,
-            validity.not_after - crate::doctor::EXPIRY_WARNING_WINDOW,
+            validity.not_after - EXPIRY_WARNING_WINDOW,
         );
         assert_eq!(rem_dis_soon.status, crate::readiness::CheckStatus::Warn);
         assert!(rem_dis_soon.detail.contains("expires soon"));
@@ -946,7 +1021,7 @@ mx1J1A==
         let loop_pref_soon = crate::doctor::check_postgres_tls(
             Some(&loopback_prefer),
             &valid,
-            validity.not_after - crate::doctor::EXPIRY_WARNING_WINDOW,
+            validity.not_after - EXPIRY_WARNING_WINDOW,
         );
         assert_eq!(loop_pref_soon.status, crate::readiness::CheckStatus::Warn);
         assert!(loop_pref_soon.detail.contains("expires soon"));
@@ -970,7 +1045,25 @@ u7DF
 ";
         let earlier_cert: database_runtime::TlsCertificate =
             base64::engine::general_purpose::STANDARD.encode(earlier_cert_pem).parse().unwrap();
-        let earlier_validity = earlier_cert.validity();
+        let earlier_validity = earlier_cert.validities()[0];
+        let expired_2021_pem = "\
+-----BEGIN CERTIFICATE-----
+MIIBsDCCAVegAwIBAgICEAIwCgYIKoZIzj0EAwIwIDEeMBwGA1UEAwwVc2VyaWFs
+bWludC10ZXN0LXBnLWNhMB4XDTIwMDEwMTAwMDAwMFoXDTIxMDEwMTAwMDAwMFow
+FDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE
+10VQXyc2mOX7on6tSmKE55+ZiIKTu2mIO3sX2YuiWb8qtpBxgLz0Flqsy6XoQY7m
+RKzsZ7/1PYCkX/z45m5BdaOBjDCBiTAJBgNVHRMEAjAAMAsGA1UdDwQEAwIHgDAT
+BgNVHSUEDDAKBggrBgEFBQcDATAaBgNVHREEEzARgglsb2NhbGhvc3SHBH8AAAEw
+HQYDVR0OBBYEFNn+7cwv3ekV2O4aloFRvy1wTTAzMB8GA1UdIwQYMBaAFFuxgcbL
++ReVTmUzYvj6uxtXop9CMAoGCCqGSM49BAMCA0cAMEQCIAUsRUarMLJn9Bnrj80A
+bjEJnz2g0JbAcYojSmFmsj3fAiBRHBo+zBwQJDJDX2qpCe2xXq1aRfgU6HmTcv4r
+mx1J1A==
+-----END CERTIFICATE-----
+";
+        let expired_2021_cert: database_runtime::TlsCertificate =
+            base64::engine::general_purpose::STANDARD.encode(expired_2021_pem).parse().unwrap();
+        let old_validity = expired_2021_cert.validities()[0];
+
         for combined in [
             format!("{earlier_cert_pem}{SAMPLE_CERT_PEM}"),
             format!("{SAMPLE_CERT_PEM}{earlier_cert_pem}"),
@@ -989,7 +1082,110 @@ u7DF
                 "expected earliest expiry, got: {}",
                 checked.detail,
             );
+
+            let active_plus_future = crate::doctor::check_postgres_tls(
+                Some(&remote_require),
+                &valid_bundle,
+                validity.not_before + time::Duration::days(1),
+            );
+            assert_eq!(active_plus_future.status, crate::readiness::CheckStatus::Pass);
+            assert!(
+                active_plus_future.detail.contains("2049-12-31T23:59:59Z"),
+                "{active_plus_future:?}",
+            );
+            assert!(
+                active_plus_future.detail.contains("2026-12-19T23:43:41Z"),
+                "{active_plus_future:?}",
+            );
+
+            let active_plus_expired = crate::doctor::check_postgres_tls(
+                Some(&remote_require),
+                &valid_bundle,
+                earlier_validity.not_after + time::Duration::seconds(1),
+            );
+            assert_eq!(active_plus_expired.status, crate::readiness::CheckStatus::Warn);
+            assert!(active_plus_expired.detail.contains("1 expired"), "{active_plus_expired:?}");
+            assert!(active_plus_expired.detail.contains("1 active"), "{active_plus_expired:?}");
+
+            let expiring_two_active = crate::doctor::check_postgres_tls(
+                Some(&remote_require),
+                &valid_bundle,
+                earlier_validity.not_after - EXPIRY_WARNING_WINDOW,
+            );
+            assert_eq!(expiring_two_active.status, crate::readiness::CheckStatus::Warn);
+            assert!(
+                expiring_two_active.detail.contains(
+                    "2 active (soonest expires soon at 2040-08-27T23:43:41Z (30 days remaining), \
+                     latest at 2049-12-31T23:59:59Z)"
+                ),
+                "{expiring_two_active:?}",
+            );
+
+            let expiring_one_active = crate::doctor::check_postgres_tls(
+                Some(&remote_require),
+                &valid_bundle,
+                validity.not_after - EXPIRY_WARNING_WINDOW,
+            );
+            assert_eq!(expiring_one_active.status, crate::readiness::CheckStatus::Warn);
+            assert!(expiring_one_active.detail.contains("1 expired"), "{expiring_one_active:?}");
+            assert!(
+                expiring_one_active
+                    .detail
+                    .contains("1 active expires soon at 2049-12-31T23:59:59Z (30 days remaining)"),
+                "{expiring_one_active:?}",
+            );
+
+            let all_expired = crate::doctor::check_postgres_tls(
+                Some(&remote_require),
+                &valid_bundle,
+                validity.not_after + time::Duration::seconds(1),
+            );
+            assert_eq!(all_expired.status, crate::readiness::CheckStatus::Fail);
+            assert!(all_expired.detail.contains("2 expired"), "{all_expired:?}");
+
+            let all_future = crate::doctor::check_postgres_tls(
+                Some(&remote_require),
+                &valid_bundle,
+                validity.not_before - time::Duration::seconds(1),
+            );
+            assert_eq!(all_future.status, crate::readiness::CheckStatus::Fail);
+            assert!(all_future.detail.contains("2 not valid until"), "{all_future:?}");
         }
+
+        for gapped_pem in [
+            format!("{expired_2021_pem}{earlier_cert_pem}"),
+            format!("{earlier_cert_pem}{expired_2021_pem}"),
+        ] {
+            let gapped: database_runtime::TlsCertificate =
+                base64::engine::general_purpose::STANDARD.encode(gapped_pem).parse().unwrap();
+            let gapped_bundle = crate::environment::OptionalTlsCertificate::Valid(gapped);
+            let expired_and_future = crate::doctor::check_postgres_tls(
+                Some(&remote_require),
+                &gapped_bundle,
+                old_validity.not_after + time::Duration::days(1),
+            );
+            assert_eq!(expired_and_future.status, crate::readiness::CheckStatus::Fail);
+            assert!(expired_and_future.detail.contains("1 expired"), "{expired_and_future:?}");
+            assert!(
+                expired_and_future.detail.contains("1 not valid until 2026-12-19T23:43:41Z"),
+                "{expired_and_future:?}",
+            );
+        }
+
+        let triple: database_runtime::TlsCertificate = base64::engine::general_purpose::STANDARD
+            .encode(format!("{expired_2021_pem}{earlier_cert_pem}{SAMPLE_CERT_PEM}"))
+            .parse()
+            .unwrap();
+        let triple_bundle = crate::environment::OptionalTlsCertificate::Valid(triple);
+        let triple_warn = crate::doctor::check_postgres_tls(
+            Some(&remote_require),
+            &triple_bundle,
+            earlier_validity.not_before + time::Duration::days(1),
+        );
+        assert_eq!(triple_warn.status, crate::readiness::CheckStatus::Warn);
+        assert!(triple_warn.detail.contains("3 certificates"), "{triple_warn:?}");
+        assert!(triple_warn.detail.contains("1 expired"), "{triple_warn:?}");
+        assert!(triple_warn.detail.contains("2 active"), "{triple_warn:?}");
     }
 
     #[tokio::test]
