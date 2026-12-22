@@ -636,8 +636,9 @@ histogram also has `_bucket`, `_sum` and `_count` series.
   Whoever can read the whole job can read them, so decide that before you share it with a third
   party.
 - Only the leader exports `serialmint_settlement_listening`, `serialmint_quotes` and
-  `serialmint_outbox`. A former leader's last points linger for a few minutes after a deploy, so
-  take the `max` across pods.
+  `serialmint_outbox`. A leader that loses its lock keeps running as a standby and sets them to
+  `0`. After a deploy, a former leader's last points linger for a few minutes. So take the `max`
+  across pods.
 - The solvency gauges come from whichever pod last ran `check-solvency`. Any other pod that ran it
   before keeps exporting what it saw then, so with several pods their series can disagree.
 - When the LND reserve check fails, `serialmint_solvency_ledger_anomalies` still updates, because

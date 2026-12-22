@@ -633,8 +633,8 @@ async fn wait_for_stop(
         signal = signals.next() => Trigger::Signal(signal),
         failure = tasks.failure() => Trigger::Failure(failure),
     };
-    let signalled = tokio::time::Instant::now();
-    let flush_by = signalled + crate::shutdown::SHUTDOWN_MAX;
+    let triggered_at = tokio::time::Instant::now();
+    let flush_by = triggered_at + crate::shutdown::SHUTDOWN_MAX;
     let window = match trigger {
         Trigger::Signal(signal) => {
             let drain_seconds = drain_window.get().as_secs();
@@ -660,7 +660,7 @@ async fn wait_for_stop(
     let stopping = tasks.stop();
 
     let waited = tokio::select! {
-        waited = stopping.wait(signalled + crate::shutdown::FINISHED_BY) => waited,
+        waited = stopping.wait(triggered_at + crate::shutdown::FINISHED_BY) => waited,
         signal = signals.next() => return Ran::Interrupted(signal),
     };
     ended(window, waited, flush_by)

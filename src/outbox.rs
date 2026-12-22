@@ -1061,6 +1061,7 @@ impl Drop for Caught {
 pub async fn gauge(
     database: database_runtime::Database,
     addresses: Vec<database::queries::outbox::Address>,
+    draining: stop::Draining,
     stop: stop::Stop,
 ) {
     let gauge = opentelemetry::global::meter(env!("CARGO_PKG_NAME"))
@@ -1080,7 +1081,7 @@ pub async fn gauge(
             }),
         );
         let counted = tokio::select! {
-            () = stop.closed() => return,
+            () = stop.closed() => break,
             counted = count => counted,
         };
         match counted {
@@ -1089,22 +1090,31 @@ pub async fn gauge(
                     tracing::warn!("the outbox holds messages of more addresses than it counts");
                 }
                 let points = points(&addresses, counts, &shown);
-                for ((state, address), count) in &points {
-                    let attributes = [
-                        opentelemetry::KeyValue::new("message.state", *state),
-                        opentelemetry::KeyValue::new("message.address", address.clone()),
-                    ];
-                    gauge.record(*count, &attributes);
+                for (point, count) in &points {
+                    record(&gauge, point, *count);
                 }
                 shown = held(points, &shown);
             },
             Err(error) => tracing::warn!(%error, "the outbox's messages weren't counted"),
         }
         tokio::select! {
-            () = stop.closed() => return,
+            () = stop.closed() => break,
             () = tokio::time::sleep(telemetry::METRICS_INTERVAL) => {},
         }
     }
+    if !draining.has_begun() {
+        for point in &shown {
+            record(&gauge, point, 0);
+        }
+    }
+}
+
+fn record(gauge: &opentelemetry::metrics::Gauge<u64>, (state, address): &Point, count: u64) {
+    let attributes = [
+        opentelemetry::KeyValue::new("message.state", *state),
+        opentelemetry::KeyValue::new("message.address", address.clone()),
+    ];
+    gauge.record(count, &attributes);
 }
 
 type Point = (&'static str, String);
