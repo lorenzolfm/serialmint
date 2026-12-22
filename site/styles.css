@@ -327,6 +327,11 @@ pre code {
 .mobile-drawer {
   border-top: 1px solid var(--border);
   background: var(--bg-elev);
+  max-height: calc(100vh - var(--header-h));
+  max-height: calc(100dvh - var(--header-h));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  box-shadow: var(--shadow-plate);
 }
 
 .mobile-drawer-inner {
