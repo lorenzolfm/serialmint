@@ -590,6 +590,78 @@ async fn list_filter_indexes_are_used_and_preserve_paginated_results() {
     assert_eq!(indexed_snapshots, unindexed_snapshots);
 }
 
+#[tokio::test]
+async fn list_uses_the_filter_indexes_each_time_a_connection_runs_it() {
+    const RUNS: i64 = 12;
+    const POLLS_MAX: usize = 1000;
+
+    let setup = setup().await.unwrap();
+    let client = setup.client().await.unwrap();
+    client.batch_execute(SEED_FILTER_LOGS).await.unwrap();
+    let rotate = database::queries::admin_logs::MethodName::parse("RotateKeyset").unwrap();
+    let base = time::OffsetDateTime::from_unix_timestamp(1_793_491_200).unwrap();
+    let window = database::queries::admin_logs::TimeRange::new(
+        Some(base + time::Duration::seconds(3600)),
+        Some(base + time::Duration::seconds(3660)),
+    )
+    .unwrap();
+    let every_time = database::queries::admin_logs::TimeRange::default();
+    let denied = vec![database::queries::admin_logs::Code::PermissionDenied];
+    let page_size = database::queries::admin_logs::PageSize::new(25).unwrap();
+    for (methods, codes, time_range, listed) in [
+        (Some(rotate.stored_pair().to_vec()), Vec::new(), every_time, 25),
+        (None, Vec::new(), window, 25),
+        (None, denied, every_time, 19),
+    ] {
+        for _ in 0..RUNS {
+            let (rows, _more_after) = list_snapshot(
+                &setup.database,
+                database::queries::admin_logs::Order::Desc { before: None },
+                page_size,
+                methods.clone(),
+                codes.clone(),
+                time_range,
+            )
+            .await
+            .unwrap();
+            assert_eq!(rows.len(), listed);
+        }
+    }
+
+    let Setup { test_database: _test_database, database } = setup;
+    drop(database);
+    let mut closed = false;
+    for _ in 0..POLLS_MAX {
+        let active: i64 = client
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity
+                 WHERE datname = current_database() AND application_name = 'test'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        if active == 0 {
+            closed = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(closed, "expected the pool's connection to close and flush its statistics");
+
+    for index in ["admin_logs_by_method", "admin_logs_by_at", "admin_log_answers_by_code"] {
+        let scans: i64 = client
+            .query_one(
+                "SELECT idx_scan FROM pg_stat_user_indexes WHERE indexrelname = $1::text",
+                &[&index],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(scans, RUNS, "{index}");
+    }
+}
+
 #[test]
 fn a_commit_s_text_is_its_digits() {
     let commit = database::queries::admin_logs::Commit::new(COMMIT).unwrap();
