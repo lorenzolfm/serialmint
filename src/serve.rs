@@ -117,9 +117,9 @@ impl tonic_health::pb::health_server::Health for UnaryHealth {
     }
 }
 
-fn methods(descriptors: &[&'static [u8]]) -> Vec<String> {
+fn methods(descriptor_sets: &[&'static [u8]]) -> Vec<String> {
     let mut methods = Vec::new();
-    for descriptors in descriptors {
+    for descriptors in descriptor_sets {
         for (service_name, service) in services(descriptors) {
             let named =
                 service.method.iter().map(|method| format!("{service_name}/{}", method.name()));

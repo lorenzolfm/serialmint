@@ -53,22 +53,27 @@ async fn refuses(address: std::net::SocketAddr) -> bool {
     tokio::net::TcpStream::connect(address).await.is_err()
 }
 
-async fn hold_grpc_request(channel: tonic::transport::Channel) -> tokio::task::JoinHandle<()> {
-    let mut client = tonic::client::Grpc::new(channel);
+async fn hold_grpc_request(channel: tonic::transport::Channel) {
+    let mut client = tonic::client::Grpc::new(channel.clone());
     client.ready().await.unwrap();
-    let handle = tokio::spawn(async move {
+    let mut held = Box::pin(async move {
         let path = tonic::codegen::http::uri::PathAndQuery::from_static(
             "/serialmint.v1.SerialmintService/Ping",
         );
         let codec = tonic_prost::ProstCodec::<(), ()>::default();
-        drop(
-            client
-                .client_streaming(tonic::Request::new(tokio_stream::pending()), path, codec)
-                .await,
-        );
+        let request = tonic::Request::new(tokio_stream::pending());
+        client.client_streaming(request, path, codec).await.map(drop)
     });
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    handle
+    let mut later = crate::proto::serialmint_service_client::SerialmintServiceClient::new(channel);
+    let answered = tokio::time::timeout(crate::WAIT_MAX, async {
+        tokio::select! {
+            biased;
+            ended = &mut held => panic!("the held request ended: {ended:?}"),
+            pong = later.ping(crate::proto::PingRequest {}) => pong,
+        }
+    });
+    answered.await.unwrap().unwrap();
+    tokio::spawn(held);
 }
 
 #[tokio::test]
@@ -171,7 +176,7 @@ async fn a_second_signal_during_the_wait_exits_non_zero_at_once() {
     let mut booted =
         crate::booted::Booted::start_on_its_own("a_second_signal_during_the_wait", &[]).await;
     let (grpc_address, rest_address) = (booted.grpc_address, booted.rest_address);
-    let _held = hold_grpc_request(booted.channel().await).await;
+    hold_grpc_request(booted.channel().await).await;
 
     let signalled = booted.signal("TERM").await;
     until("gRPC's listener closed", async || refuses(grpc_address).await).await;
@@ -260,7 +265,7 @@ async fn a_task_stuck_past_the_deadline_is_named_and_the_exit_is_non_zero() {
     let mut booted =
         crate::booted::Booted::start_on_its_own("a_task_stuck_past_the_deadline", &environment)
             .await;
-    let _held = hold_grpc_request(booted.channel().await).await;
+    hold_grpc_request(booted.channel().await).await;
     let statuses = health(booted.channel().await).await;
     assert!(
         statuses.iter().all(

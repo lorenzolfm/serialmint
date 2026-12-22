@@ -314,22 +314,9 @@ async fn single_client_cannot_exceed_max_concurrent_streams_and_peer_address_is_
 
 type StreamItem = Result<u32, tonic::Status>;
 type StreamReceiver =
-    std::sync::Arc<std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<StreamItem>>>>;
+    std::sync::Arc<std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<StreamItem>>>>;
 
-struct ChannelStream {
-    receiver: tokio::sync::mpsc::UnboundedReceiver<StreamItem>,
-}
-
-impl tokio_stream::Stream for ChannelStream {
-    type Item = StreamItem;
-
-    fn poll_next(
-        mut self: std::pin::Pin<&mut Self>,
-        context: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Self::Item>> {
-        self.receiver.poll_recv(context)
-    }
-}
+const STREAM_ITEMS_MAX: usize = 1;
 
 #[derive(Clone)]
 struct StreamService {
@@ -337,8 +324,8 @@ struct StreamService {
 }
 
 impl StreamService {
-    fn new() -> (Self, tokio::sync::mpsc::UnboundedSender<StreamItem>) {
-        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    fn new() -> (Self, tokio::sync::mpsc::Sender<StreamItem>) {
+        let (sender, receiver) = tokio::sync::mpsc::channel(STREAM_ITEMS_MAX);
         (Self { receiver: std::sync::Arc::new(std::sync::Mutex::new(Some(receiver))) }, sender)
     }
 }
@@ -353,12 +340,13 @@ struct WatchStream {
 
 impl tonic::server::ServerStreamingService<()> for WatchStream {
     type Response = u32;
-    type ResponseStream = ChannelStream;
+    type ResponseStream = tokio_stream::wrappers::ReceiverStream<StreamItem>;
     type Future = std::future::Ready<Result<tonic::Response<Self::ResponseStream>, tonic::Status>>;
 
     fn call(&mut self, _request: tonic::Request<()>) -> Self::Future {
         let receiver = self.receiver.lock().unwrap().take().unwrap();
-        std::future::ready(Ok(tonic::Response::new(ChannelStream { receiver })))
+        let stream = tokio_stream::wrappers::ReceiverStream::new(receiver);
+        std::future::ready(Ok(tonic::Response::new(stream)))
     }
 }
 
@@ -405,7 +393,7 @@ async fn active_streaming_rpc_stays_open_past_handshake_and_keepalive_waits() {
     let limits = test_limits(4, HANDSHAKE_WAIT, 8);
     let (address, _drain, _tasks) = start_server(routes, limits).await;
 
-    sender.send(Ok(1)).unwrap();
+    sender.try_send(Ok(1)).unwrap();
     let (_channel, mut stream) = open_test_stream(address).await;
 
     let first = tokio::time::timeout(WAIT_MAX, stream.next()).await.unwrap().unwrap().unwrap();
@@ -413,7 +401,7 @@ async fn active_streaming_rpc_stays_open_past_handshake_and_keepalive_waits() {
 
     tokio::time::sleep(HANDSHAKE_WAIT * 3).await;
 
-    sender.send(Ok(2)).unwrap();
+    sender.try_send(Ok(2)).unwrap();
 
     let next = tokio::time::timeout(WAIT_MAX, stream.next()).await.unwrap().unwrap().unwrap();
     assert_eq!(next, 2);
@@ -573,7 +561,7 @@ async fn active_streaming_rpc_stays_open_past_idle_timeout_then_closes_after_str
     let limits = test_limits_with(1, 1, HANDSHAKE_WAIT, idle_timeout, 8);
     let (address, drain, tasks) = start_server(routes, limits).await;
 
-    sender.send(Ok(1)).unwrap();
+    sender.try_send(Ok(1)).unwrap();
     let (_channel, mut stream) = open_test_stream(address).await;
 
     let first = tokio::time::timeout(WAIT_MAX, stream.next()).await.unwrap().unwrap().unwrap();
