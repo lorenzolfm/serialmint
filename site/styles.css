@@ -1991,10 +1991,6 @@ pre code {
     white-space: normal;
   }
 
-  .hero-medallion-wrap {
-    order: -1;
-  }
-
   .medallion-frame {
     max-width: 264px;
     padding: 0.55rem 0.7rem;
@@ -2006,8 +2002,8 @@ pre code {
   }
 
   .medallion-meta-bot {
-    flex-direction: column;
-    gap: 0;
+    justify-content: center;
+    gap: 0.35rem 0.55rem;
     letter-spacing: normal;
   }
 
