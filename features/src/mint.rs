@@ -107,7 +107,7 @@ impl Default for MintLimits {
     }
 }
 
-pub const QUOTE_PURGE_GRACE: std::time::Duration = std::time::Duration::from_mins(5);
+pub const QUOTE_PURGE_GRACE: std::time::Duration = std::time::Duration::from_mins(20);
 
 pub const INVOICE_REQUEST_TIME_TO_LIVE: crate::outbox::TimeToLive =
     crate::outbox::TimeToLive::new(std::time::Duration::from_secs(5));

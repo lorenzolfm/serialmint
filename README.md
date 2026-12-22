@@ -340,6 +340,9 @@ code is 0.
 | `prune-expired-outbox` | 1h | 60s | Prunes expired outbox messages older than 24h. |
 | `check-solvency` | 5m | 30s | Checks mint liabilities against LND reserves. |
 
+`settle-mint-invoices` skips its LND poll while the settlement sync watermark is under a minute
+old. It still polls in one slot every 15 minutes, in case the subscriber's stream has stalled.
+
 Sign in with `serialmint admin sign-in <email>`. Listing requires `ListCrons` and changing a
 switch requires `SetCronEnabled`.
 

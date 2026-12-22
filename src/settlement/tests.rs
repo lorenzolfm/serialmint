@@ -512,12 +512,14 @@ async fn backstop_cron_credits_settlements_while_subscriber_is_down_and_reconnec
             features::keysets::MintKeys::new(cashu::testing::seed()).unwrap(),
         ),
     };
-    let outcome = database::within(
+    let crate::crons::MintInvoicesSettled::Reconciled(outcome) = database::within(
         database::Budget::of(2),
         crate::crons::settle_mint_invoices_once(&cron_context),
     )
     .await
-    .unwrap();
+    .unwrap() else {
+        panic!("expected a reconcile");
+    };
     assert_eq!((outcome.credited, outcome.unmatched, outcome.cursor), (2, 0, Some(2)));
     assert!(matches!(
         find_quote(&database, quote_one).await,
