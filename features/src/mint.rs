@@ -107,7 +107,7 @@ impl Default for MintLimits {
     }
 }
 
-pub const QUOTE_PURGE_GRACE: std::time::Duration = std::time::Duration::from_mins(5);
+pub const QUOTE_PURGE_GRACE: std::time::Duration = std::time::Duration::from_mins(20);
 
 pub const INVOICE_REQUEST_TIME_TO_LIVE: crate::outbox::TimeToLive =
     crate::outbox::TimeToLive::new(std::time::Duration::from_secs(5));
@@ -452,6 +452,7 @@ pub async fn record_invoice(
 pub struct CursorSnapshot {
     pub settle_index: u64,
     pub read_at: time::OffsetDateTime,
+    pub synced_at: Option<time::OffsetDateTime>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -611,9 +612,11 @@ pub async fn read_cursor(database: &database::Pool) -> Result<CursorSnapshot, da
     database
         .read(async |connection| {
             let cursor = database::queries::lightning_cursor::read(connection).await?;
+            let synced_at = database::queries::lightning_cursor::read_synced_at(connection).await?;
             Ok(CursorSnapshot {
                 settle_index: cursor.map_or(0, |cursor| cursor.settle_index().get()),
                 read_at: connection.now().get(),
+                synced_at,
             })
         })
         .await
@@ -626,6 +629,17 @@ pub async fn record_settlement_sync(
     database
         .write(async move |connection| {
             database::queries::lightning_cursor::record_synced_at(connection, synced_at).await
+        })
+        .await
+}
+
+pub async fn record_settlement_sync_now(
+    database: &database::Pool,
+) -> Result<time::OffsetDateTime, database::Error> {
+    database
+        .write(async |connection| {
+            let now = connection.now().get();
+            database::queries::lightning_cursor::record_synced_at(connection, now).await
         })
         .await
 }
@@ -3783,5 +3797,20 @@ mod tests {
         assert_eq!(seeded_count, 1);
         assert_eq!(already_seeded_count, workers - 1);
         assert_eq!(crate::mint::read_cursor(&database).await.unwrap().settle_index, 7_777);
+    }
+
+    #[tokio::test]
+    async fn read_cursor_returns_synced_at_and_record_settlement_sync_now_advances_it() {
+        let (_test_database, database, _mint_keys, _keyset) = setup(2).await;
+
+        let initial = crate::mint::read_cursor(&database).await.unwrap();
+        assert_eq!(initial.settle_index, 0);
+        assert_eq!(initial.synced_at, None);
+
+        let recorded = crate::mint::record_settlement_sync_now(&database).await.unwrap();
+        let after = crate::mint::read_cursor(&database).await.unwrap();
+        assert_eq!(after.settle_index, 0);
+        assert_eq!(after.synced_at, Some(recorded));
+        assert!(after.read_at >= recorded);
     }
 }

@@ -306,7 +306,7 @@ impl Served {
         };
         database::within(
             database::Budget::of(2),
-            serialmint::crons::settle_mint_invoices_once(&context),
+            serialmint::crons::reconcile_mint_invoices_once(&context),
         )
         .await
     }

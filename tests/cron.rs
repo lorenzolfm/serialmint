@@ -1033,7 +1033,7 @@ async fn expire_quotes_deletes_the_unpaid_quotes_past_their_life_and_no_other() 
     let (test_database, client, _switcher) = setup().await;
     let at = |minutes| database_ahead(test_database.url(), time::Duration::minutes(minutes));
     let mut quoted = Vec::new();
-    for minutes in [0, 15, 30] {
+    for minutes in [0, 15, 45] {
         let pool = at(minutes).pool();
         let unit = database::queries::keysets::MintUnit::Sat;
         let outcome = database::within(
@@ -1049,25 +1049,27 @@ async fn expire_quotes_deletes_the_unpaid_quotes_past_their_life_and_no_other() 
     }
 
     let settle_context = serialmint::cron::Context {
-        database: at(35),
+        database: at(50),
         lightning: std::sync::Arc::new(serialmint::lightning::FakeLightning::new()),
         mint_keys: std::sync::Arc::new(
             features::keysets::MintKeys::new(cashu::testing::seed()).unwrap(),
         ),
     };
-    let synced = database::within(
+    let serialmint::crons::MintInvoicesSettled::Reconciled(synced) = database::within(
         database::Budget::of(2),
         serialmint::crons::settle_mint_invoices_once(&settle_context),
     )
     .await
-    .unwrap();
+    .unwrap() else {
+        panic!("expected a reconcile");
+    };
     assert_eq!((synced.credited, synced.unmatched, synced.cursor), (0, 0, None));
 
-    let scheduler = Scheduler::start(serialmint::crons::CRONS, at(35));
+    let scheduler = Scheduler::start(serialmint::crons::CRONS, at(50));
     until_finished(&client, "expire-quotes", 1).await;
     scheduler.stop().await;
 
-    let pool = at(35).pool();
+    let pool = at(50).pool();
     let mut left = Vec::new();
     for quote_id in quoted {
         let found =

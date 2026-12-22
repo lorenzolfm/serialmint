@@ -2234,6 +2234,9 @@ struct FakeState {
     reserve_balances: features::solvency::LndBalances,
     now_override: Option<time::OffsetDateTime>,
     node_info: Option<features::melt::LightningNodeInfo>,
+    node_info_error: Option<String>,
+    settled_poll_calls: usize,
+    node_info_calls: usize,
 }
 
 #[cfg(feature = "testing")]
@@ -2417,6 +2420,21 @@ impl FakeLightning {
         state.node_info = Some(info);
     }
 
+    pub fn set_node_info_error(&self, error: Option<String>) {
+        let mut state = self.lock_state();
+        state.node_info_error = error;
+    }
+
+    #[must_use]
+    pub fn settled_poll_calls(&self) -> usize {
+        self.lock_state().settled_poll_calls
+    }
+
+    #[must_use]
+    pub fn node_info_calls(&self) -> usize {
+        self.lock_state().node_info_calls
+    }
+
     #[must_use]
     pub fn node_info_snapshot(&self) -> features::melt::LightningNodeInfo {
         let state = self.lock_state();
@@ -2540,7 +2558,8 @@ impl Lightning for FakeLightning {
         Box<dyn Future<Output = Result<SettledInvoices, LightningError>> + Send + 'client>,
     > {
         Box::pin(async move {
-            let state = self.lock_state();
+            let mut state = self.lock_state();
+            state.settled_poll_calls += 1;
             state.check_failure()?;
             let mut settled = state.settled_after(settle_index);
             settled.sort_unstable_by_key(|invoice| *invoice.settle_index);
@@ -2669,8 +2688,12 @@ impl Lightning for FakeLightning {
         >,
     > {
         Box::pin(async move {
-            let state = self.lock_state();
+            let mut state = self.lock_state();
+            state.node_info_calls += 1;
             state.check_failure()?;
+            if let Some(message) = &state.node_info_error {
+                return Err(LightningError::Rpc(message.clone()));
+            }
             Ok(state.node_info.unwrap_or_else(default_fake_node_info))
         })
     }

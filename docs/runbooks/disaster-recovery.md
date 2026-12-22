@@ -61,9 +61,10 @@ Three PostgreSQL tables track the incoming settlement stream. Each holds at most
 - `lightning_node` records the LND node's compressed public key and the time it was bound.
 - `lightning_cursor` records the highest processed `settle_index`, including unmatched invoices.
   No row means replay from the beginning.
-- `lightning_settlement_sync` records the last catch-up watermark. Without it, `expire-quotes`
-  skips unpaid mint quotes. With it, the cutoff is five minutes before the earlier of
-  `synced_at` and the current time. Melt quote expiry is independent.
+- `lightning_settlement_sync` records the last catch-up watermark. The settlement subscriber
+  refreshes it about every 45 seconds while LND answers. Without it, `expire-quotes` skips unpaid
+  mint quotes. With it, the cutoff is 20 minutes before the earlier of `synced_at` and the
+  current time. Melt quote expiry is independent.
 
 ### What to Back Up
 
@@ -200,7 +201,7 @@ WITH rebound AS (
     AND (SELECT count(*) FROM mint_quotes WHERE paid_at IS NULL) = :'verified_unpaid'::bigint
     AND NOT EXISTS (
       SELECT FROM mint_quotes
-      WHERE paid_at IS NULL AND expires_at > now() - interval '5 minutes'
+      WHERE paid_at IS NULL AND expires_at > now() - interval '20 minutes'
     )
     AND NOT EXISTS (
       SELECT FROM melt_quotes
