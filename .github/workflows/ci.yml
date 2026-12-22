@@ -342,52 +342,85 @@ jobs:
         run: nix build -L --no-update-lock-file --out-link result-deps-test .#depsTest
 
   prune-nix-caches:
-    if: github.ref == 'refs/heads/main'
-    needs: [checks, deps-cache, test-deps-cache]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+    needs: [checks, deps-cache, test-deps-cache, mutants-cache]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
       actions: write
     steps:
-      - name: Delete superseded Nix caches
+      - name: Delete superseded caches
         env:
           GH_TOKEN: ${{ github.token }}
-          CHECKS_KEY: ${{ needs.checks.outputs.cache-key }}
-          DEPS_KEY: ${{ needs.deps-cache.outputs.cache-key }}
-          TEST_DEPS_KEY: ${{ needs.test-deps-cache.outputs.cache-key }}
+          CHECKS_KEY: >-
+            ${{ needs.checks.result == 'success' &&
+            needs.checks.outputs.cache-key || '' }}
+          DEPS_KEY: >-
+            ${{ needs.deps-cache.result == 'success' &&
+            needs.deps-cache.outputs.cache-key || '' }}
+          TEST_DEPS_KEY: >-
+            ${{ needs.test-deps-cache.result == 'success' &&
+            needs.test-deps-cache.outputs.cache-key || '' }}
+          CARGO_KEY: >-
+            ${{ needs.mutants-cache.result == 'success' &&
+            needs.mutants-cache.outputs.cargo-cache-key || '' }}
+          SCCACHE_KEY: >-
+            ${{ needs.mutants-cache.result == 'success' &&
+            needs.mutants-cache.outputs.sccache-cache-key || '' }}
         run: |
-          caches=$(gh cache list --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF" \
-            --key nix- --limit 100 --json id,key)
+          pattern="^(nix-(checks|deps|test-deps)|cargo-registry|mutants-sccache)"
+          pattern+="-${RUNNER_OS}-${RUNNER_ARCH}-[0-9a-f]{64}$"
+          superseded_ids=""
+          for key in "$CHECKS_KEY" "$DEPS_KEY" "$TEST_DEPS_KEY" "$CARGO_KEY" "$SCCACHE_KEY"; do
+            if [[ ! "$key" =~ $pattern ]]; then
+              echo "Skipping cleanup for missing or invalid cache key" >&2
+              continue
+            fi
+            prefix="${key%-*}-"
+            caches=$(gh cache list --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF" \
+              --key "$prefix" --limit 100 --json id,key)
+            superseded_ids+=$(jq --raw-output --arg key "$key" --arg prefix "$prefix" '
+              select(any(.[]; .key == $key))
+              | .[] | select(.key != $key and (.key | startswith($prefix))) | .id
+            ' <<< "$caches")$'\n'
+          done
+
           tip=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
           if [ "$tip" != "$GITHUB_SHA" ]; then
             echo "main has moved, leaving its caches alone"
             exit 0
           fi
 
-          pattern="^nix-(checks|deps|test-deps)-${RUNNER_OS}-${RUNNER_ARCH}-[0-9a-f]{64}$"
-          for key in "$CHECKS_KEY" "$DEPS_KEY" "$TEST_DEPS_KEY"; do
-            if [[ ! "$key" =~ $pattern ]]; then
-              echo "Skipping cleanup for missing or invalid cache key" >&2
-              continue
-            fi
-            ids=$(jq --raw-output --arg key "$key" --arg prefix "${key%-*}-" '
-              select(any(.[]; .key == $key))
-              | .[] | select(.key != $key and (.key | startswith($prefix))) | .id
-            ' <<< "$caches")
-            for id in $ids; do
-              gh cache delete "$id" --repo "$GITHUB_REPOSITORY"
-            done
+          for id in $superseded_ids; do
+            gh cache delete "$id" --repo "$GITHUB_REPOSITORY"
           done
 
   mutants-cache:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      cargo-cache-key: ${{ steps.cache-keys.outputs.cargo-key }}
+      sccache-cache-key: ${{ steps.cache-keys.outputs.sccache-key }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+
+      - name: Compute cache keys
+        id: cache-keys
+        env:
+          CARGO_KEY: >-
+            cargo-registry-${{ runner.os }}-${{ runner.arch }}-${{
+            hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          SCCACHE_KEY: >-
+            mutants-sccache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix',
+            'flake.lock', 'rust-toolchain.toml', 'Cargo.lock', '**/Cargo.toml',
+            'nix/dev/commands/mutants.nix') }}
+        run: |
+          printf 'cargo-key=%s\n' "$CARGO_KEY" >> "$GITHUB_OUTPUT"
+          printf 'sccache-key=%s\n' "$SCCACHE_KEY" >> "$GITHUB_OUTPUT"
 
       - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
         with:
@@ -410,9 +443,7 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git
-          key: >-
-            cargo-registry-${{ runner.os }}-${{ runner.arch }}-${{
-            hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          key: ${{ steps.cache-keys.outputs.cargo-key }}
           restore-keys: |
             cargo-registry-${{ runner.os }}-${{ runner.arch }}-
 
@@ -421,10 +452,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/sccache
-          key: >-
-            mutants-sccache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix',
-            'flake.lock', 'rust-toolchain.toml', 'Cargo.lock', '**/Cargo.toml',
-            'nix/dev/commands/mutants.nix') }}
+          key: ${{ steps.cache-keys.outputs.sccache-key }}
           restore-keys: |
             mutants-sccache-${{ runner.os }}-${{ runner.arch }}-
 
