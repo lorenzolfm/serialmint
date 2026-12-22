@@ -376,12 +376,21 @@ async fn checked(
     if crate::admin_sessions::password_must_change(admin.password()) {
         return Ok(Checked::MustChangePassword);
     }
+    let holds = holds(connection, admin, permission).await?;
+    Ok(if holds { Checked::Permitted } else { Checked::Forbidden })
+}
+
+async fn holds(
+    connection: &mut database::ReadConnection<'_>,
+    admin: &database::queries::admin_users::ActiveAdmin,
+    permission: Permission,
+) -> Result<bool, database::Error> {
     let live = database::queries::admin_user_permissions::live(
         connection,
         admin.id(),
         permission.method(),
     );
-    Ok(if live.await?.is_some() { Checked::Permitted } else { Checked::Forbidden })
+    Ok(live.await?.is_some())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -389,6 +398,15 @@ pub enum PermissionRefused {
     NoSession,
     MustChangePassword,
     Forbidden,
+}
+
+impl From<crate::admin_sessions::FreshRefused> for PermissionRefused {
+    fn from(refused: crate::admin_sessions::FreshRefused) -> Self {
+        match refused {
+            crate::admin_sessions::FreshRefused::NoSession => Self::NoSession,
+            crate::admin_sessions::FreshRefused::MustChangePassword => Self::MustChangePassword,
+        }
+    }
 }
 
 pub(crate) async fn permitted(
@@ -401,19 +419,11 @@ pub(crate) async fn permitted(
 > {
     let admin = match crate::admin_sessions::fresh_session(connection, digest).await? {
         std::ops::ControlFlow::Continue(admin) => admin,
-        std::ops::ControlFlow::Break(crate::admin_sessions::FreshRefused::NoSession) => {
-            return Ok(std::ops::ControlFlow::Break(PermissionRefused::NoSession));
-        },
-        std::ops::ControlFlow::Break(crate::admin_sessions::FreshRefused::MustChangePassword) => {
-            return Ok(std::ops::ControlFlow::Break(PermissionRefused::MustChangePassword));
+        std::ops::ControlFlow::Break(refused) => {
+            return Ok(std::ops::ControlFlow::Break(refused.into()));
         },
     };
-    let live = database::queries::admin_user_permissions::live(
-        connection,
-        admin.id(),
-        permission.method(),
-    );
-    if live.await?.is_none() {
+    if !holds(connection, &admin, permission).await? {
         return Ok(std::ops::ControlFlow::Break(PermissionRefused::Forbidden));
     }
     Ok(std::ops::ControlFlow::Continue(admin))
@@ -432,12 +442,7 @@ where
         database,
         token,
         async move |connection, admin| {
-            let live = database::queries::admin_user_permissions::live(
-                connection,
-                admin.id(),
-                permission.method(),
-            );
-            if live.await?.is_none() {
+            if !holds(connection, &admin, permission).await? {
                 return Ok(std::ops::ControlFlow::Break(PermissionRefused::Forbidden));
             }
             Ok(std::ops::ControlFlow::Continue(query(connection).await?))
@@ -445,18 +450,8 @@ where
     )
     .await?;
     Ok(match read {
-        std::ops::ControlFlow::Continue(std::ops::ControlFlow::Continue(value)) => {
-            std::ops::ControlFlow::Continue(value)
-        },
-        std::ops::ControlFlow::Continue(std::ops::ControlFlow::Break(refused)) => {
-            std::ops::ControlFlow::Break(refused)
-        },
-        std::ops::ControlFlow::Break(crate::admin_sessions::FreshRefused::NoSession) => {
-            std::ops::ControlFlow::Break(PermissionRefused::NoSession)
-        },
-        std::ops::ControlFlow::Break(crate::admin_sessions::FreshRefused::MustChangePassword) => {
-            std::ops::ControlFlow::Break(PermissionRefused::MustChangePassword)
-        },
+        std::ops::ControlFlow::Continue(permitted) => permitted,
+        std::ops::ControlFlow::Break(refused) => std::ops::ControlFlow::Break(refused.into()),
     })
 }
 

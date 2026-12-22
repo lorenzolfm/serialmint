@@ -491,10 +491,17 @@ pub(crate) async fn fresh_session(
     let Some(admin) = authenticated(connection, digest).await? else {
         return Ok(std::ops::ControlFlow::Break(FreshRefused::NoSession));
     };
+    Ok(password_settled(admin))
+}
+
+fn password_settled(
+    admin: database::queries::admin_users::ActiveAdmin,
+) -> std::ops::ControlFlow<FreshRefused, database::queries::admin_users::ActiveAdmin> {
     if password_must_change(admin.password()) {
-        return Ok(std::ops::ControlFlow::Break(FreshRefused::MustChangePassword));
+        std::ops::ControlFlow::Break(FreshRefused::MustChangePassword)
+    } else {
+        std::ops::ControlFlow::Continue(admin)
     }
-    Ok(std::ops::ControlFlow::Continue(admin))
 }
 
 enum ReadFirst<T> {
@@ -526,12 +533,12 @@ where
                 if open.last_seen_due() {
                     return Ok(ReadFirst::Write);
                 }
-                let admin = open.into_admin();
-                if password_must_change(admin.password()) {
-                    return Ok(ReadFirst::Done(std::ops::ControlFlow::Break(
-                        FreshRefused::MustChangePassword,
-                    )));
-                }
+                let admin = match password_settled(open.into_admin()) {
+                    std::ops::ControlFlow::Continue(admin) => admin,
+                    std::ops::ControlFlow::Break(refused) => {
+                        return Ok(ReadFirst::Done(std::ops::ControlFlow::Break(refused)));
+                    },
+                };
                 let value = query_read(connection, admin).await?;
                 Ok(ReadFirst::Done(std::ops::ControlFlow::Continue(value)))
             },
@@ -590,30 +597,25 @@ pub(crate) async fn verify<T: Send + 'static>(
     Ok((found, verified.map_err(Error::Verify)?))
 }
 
-enum Answer {
-    Read(IdentifyOutcome),
-    Write,
-}
-
 pub async fn identify(database: &database::Pool, token: &Token) -> Result<IdentifyOutcome, Error> {
     let digest = token.digest();
     let answer = database.read(async move |connection| {
         let answer = match look_up(connection, &digest).await? {
-            Lookup::NoSession => Answer::Read(IdentifyOutcome::NoSession),
-            Lookup::Ends(..) => Answer::Write,
+            Lookup::NoSession => ReadFirst::Done(IdentifyOutcome::NoSession),
+            Lookup::Ends(..) => ReadFirst::Write,
             Lookup::Open(open) => {
                 if open.last_seen_due() {
-                    Answer::Write
+                    ReadFirst::Write
                 } else {
-                    Answer::Read(IdentifyOutcome::from_admin(open.admin()))
+                    ReadFirst::Done(IdentifyOutcome::from_admin(open.admin()))
                 }
             },
         };
         Ok(answer)
     });
     match answer.await? {
-        Answer::Read(outcome) => Ok(outcome),
-        Answer::Write => {
+        ReadFirst::Done(outcome) => Ok(outcome),
+        ReadFirst::Write => {
             let digest = token.digest();
             let written = database.write(async move |connection| {
                 let Some(admin) = authenticated(connection, &digest).await? else {
@@ -1724,18 +1726,22 @@ pub(crate) mod tests {
         pub(crate) writes: usize,
     }
 
-    struct ModeVisitor {
-        mode: Option<&'static str>,
+    #[derive(Clone, Copy)]
+    enum TransactionMode {
+        Read,
+        Write,
     }
+
+    struct ModeVisitor(Option<TransactionMode>);
 
     impl tracing::field::Visit for ModeVisitor {
         fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
             if field.name() == "db.transaction.mode" {
-                self.mode = match value {
-                    "read" => Some("read"),
-                    "write" => Some("write"),
-                    _ => None,
-                };
+                self.0 = Some(match value {
+                    "read" => TransactionMode::Read,
+                    "write" => TransactionMode::Write,
+                    unknown => panic!("a transaction of mode {unknown:?}"),
+                });
             }
         }
 
@@ -1754,19 +1760,14 @@ pub(crate) mod tests {
         }
 
         fn new_span(&self, attrs: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            if attrs.metadata().name() == "transaction" {
-                let mut visitor = ModeVisitor { mode: None };
-                attrs.record(&mut visitor);
-                match visitor.mode {
-                    Some("read") => {
-                        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    },
-                    Some("write") => {
-                        self.writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    },
-                    _ => {},
-                }
-            }
+            assert_eq!(attrs.metadata().name(), "transaction");
+            let mut visitor = ModeVisitor(None);
+            attrs.record(&mut visitor);
+            let count = match visitor.0.expect("a transaction span names its mode") {
+                TransactionMode::Read => &self.reads,
+                TransactionMode::Write => &self.writes,
+            };
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let id = self.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             tracing::span::Id::from_u64(id)
         }
