@@ -85,10 +85,13 @@ Three PostgreSQL tables track the incoming settlement stream. Each holds at most
    `SetControls`), then verify with `serialmint admin controls get`:
 
    ```sh
-   serialmint admin controls set --mint-disabled true --melt-disabled true \
+   serialmint admin controls set --mint-disabled true --melt-disabled true --yes \
      --motd "Scheduled maintenance in progress"
    serialmint admin controls get
    ```
+
+   `--yes` skips the confirmation that `controls set` asks for before it stops minting or
+   melting. Without a terminal, the command refuses to stop them unless you pass it.
 
    Pausing blocks new mint quotes (`20003`), new melt quotes, and new melts (`20010`) while
    allowing wallets to claim already-paid mint quotes and replay in-flight melts.
@@ -145,9 +148,9 @@ For a planned move, follow steps 1–3. For host loss, use the queries in step 2
 step 4 with every mint pod stopped.
 
 1. Pause new mints and melts with `serialmint admin controls set --mint-disabled true
-   --melt-disabled true`, then block external writes at the ingress, drain in-flight requests and
-   pause operator retries. Keep the old node, mint workers and settlement and expiry jobs running.
-   Block new requests throughout the cutover.
+   --melt-disabled true --yes`, then block external writes at the ingress, drain in-flight
+   requests and pause operator retries. Keep the old node, mint workers and settlement and
+   expiry jobs running. Block new requests throughout the cutover.
 2. Inspect the following counts. Include mint quotes awaiting an invoice and expired quotes
    still inside the settlement grace period. Also wait out unused melt quotes because the old
    node's identity was used to validate their payees.

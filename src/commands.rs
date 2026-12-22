@@ -657,16 +657,22 @@ Update runtime mint/melt circuit breakers or MOTD override
 
 Usage:
   serialmint admin controls set [--mint-disabled <true|false>] [--melt-disabled <true|false>] \
-[--motd <TEXT> | --clear-motd] [--json] [GLOBAL OPTIONS]
+[--motd <TEXT> | --clear-motd] [--yes] [--json] [GLOBAL OPTIONS]
 
 Requires a signed-in session with a changed password and the SetControls permission.
 At least one change flag must be supplied.
+
+Prompts for yes before it disables minting or melting that is enabled now, when stdin
+and stderr are terminals. Otherwise --yes is required. Reading what is enabled now needs
+the GetControls permission; without it, any --mint-disabled true or --melt-disabled true
+needs confirmation.
 
 Options:
   --mint-disabled <true|false>  Disable or re-enable new mint quotes
   --melt-disabled <true|false>  Disable or re-enable new melt quotes and new melts
   --motd <TEXT>                 Set a runtime MOTD override (replaces startup MINT_MOTD)
   --clear-motd                  Clear the runtime MOTD override (falls back to MINT_MOTD)
+  --yes                         Skip interactive confirmation
   --json                        Emit a structured JSON response
   -h, --help                    Print help
 "
@@ -2273,6 +2279,7 @@ mod tests {
             crate::commands::HelpTopic::AdminDeactivate,
             crate::commands::HelpTopic::AdminRemovePasskeys,
             crate::commands::HelpTopic::AdminSyncPermissions,
+            crate::commands::HelpTopic::AdminControlsSet,
         ] {
             let text = crate::commands::help_text(topic);
             assert!(text.contains("--yes"), "{topic:?} missing --yes");

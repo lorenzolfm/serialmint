@@ -214,14 +214,17 @@ If a deficit remains unexplained after sections 2 and 3, or if section 4 confirm
    so liabilities cannot grow while investigating:
 
    ```sh
-   serialmint admin controls set --mint-disabled true --melt-disabled true \
+   serialmint admin controls set --mint-disabled true --melt-disabled true --yes \
      --motd "Mint and melt temporarily paused for maintenance"
    serialmint admin controls get
    ```
 
-   This rejects new mint quotes (`20003`), new melt quotes, and new melts (`20010`) and updates
-   `GET /v1/info` across all pods without restarting. Already-paid mint quotes, in-flight melt
-   replays, and NUT-03 swaps remain available.
+   `--yes` skips the confirmation that `controls set` asks for before it stops minting or
+   melting. Without a terminal, the command refuses to stop them unless you pass it.
+
+   Pausing rejects new mint quotes (`20003`), new melt quotes, and new melts (`20010`) and
+   updates `GET /v1/info` across all pods without restarting. Already-paid mint quotes, in-flight
+   melt replays, and NUT-03 swaps remain available.
 2. Preserve the full `serialmint admin solvency`, `serialmint admin crons list`,
    `serialmint admin melts list-pending`, and `lncli` outputs.
 3. Check LND routing fees, force-closed channels (`lncli pendingchannels`), and on-chain sweep
