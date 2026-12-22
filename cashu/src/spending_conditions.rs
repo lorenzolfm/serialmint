@@ -262,22 +262,15 @@ enum SecretEnvelope {
     Condition(ConditionKind, SecretBody),
 }
 
-struct SecretEnvelopeSeed<'flag> {
-    known_kind: &'flag mut bool,
-}
+struct SecretEnvelopeVisitor;
 
-impl<'de> serde::de::DeserializeSeed<'de> for SecretEnvelopeSeed<'_> {
-    type Value = SecretEnvelope;
-
-    fn deserialize<D: serde::Deserializer<'de>>(
-        self,
-        deserializer: D,
-    ) -> Result<Self::Value, D::Error> {
-        deserializer.deserialize_seq(self)
+impl<'de> serde::Deserialize<'de> for SecretEnvelope {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_seq(SecretEnvelopeVisitor)
     }
 }
 
-impl<'de> serde::de::Visitor<'de> for SecretEnvelopeSeed<'_> {
+impl<'de> serde::de::Visitor<'de> for SecretEnvelopeVisitor {
     type Value = SecretEnvelope;
 
     fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -290,7 +283,6 @@ impl<'de> serde::de::Visitor<'de> for SecretEnvelopeSeed<'_> {
         };
         let envelope = match kind {
             RawKind::Known(condition_kind) => {
-                *self.known_kind = true;
                 let Some(body) = seq.next_element::<SecretBody>()? else {
                     return Ok(SecretEnvelope::Plain);
                 };
@@ -379,34 +371,13 @@ impl<'de> serde::de::Visitor<'de> for UnknownBodyProbeVisitor {
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(field_identifier, rename_all = "lowercase")]
 enum UnknownBodyKey {
     Nonce,
     Data,
+    #[serde(other)]
     Other,
-}
-
-struct UnknownBodyKeyVisitor;
-
-impl<'de> serde::Deserialize<'de> for UnknownBodyKey {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_str(UnknownBodyKeyVisitor)
-    }
-}
-
-impl serde::de::Visitor<'_> for UnknownBodyKeyVisitor {
-    type Value = UnknownBodyKey;
-
-    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("a JSON object key")
-    }
-
-    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
-        Ok(match value {
-            "nonce" => UnknownBodyKey::Nonce,
-            "data" => UnknownBodyKey::Data,
-            _ => UnknownBodyKey::Other,
-        })
-    }
 }
 
 enum JsonValueKind {
@@ -469,27 +440,13 @@ struct RawTags(Vec<Vec<String>>);
 fn deserialize_raw_tags<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<Vec<String>>, D::Error> {
-    deserializer.deserialize_option(OptionalRawTagsVisitor).map(|tags| tags.0)
+    let tags = <Option<RawTags> as serde::Deserialize>::deserialize(deserializer)?;
+    Ok(tags.map_or_else(Vec::new, |tags| tags.0))
 }
 
-struct OptionalRawTagsVisitor;
-
-impl<'de> serde::de::Visitor<'de> for OptionalRawTagsVisitor {
-    type Value = RawTags;
-
-    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("null or an array of spending condition tags")
-    }
-
-    fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-        Ok(RawTags(Vec::new()))
-    }
-
-    fn visit_some<D: serde::Deserializer<'de>>(
-        self,
-        deserializer: D,
-    ) -> Result<Self::Value, D::Error> {
-        deserializer.deserialize_seq(RawTagsVisitor).map(RawTags)
+impl<'de> serde::Deserialize<'de> for RawTags {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_seq(RawTagsVisitor).map(Self)
     }
 }
 
@@ -701,28 +658,16 @@ fn parse_secret(secret: &str) -> Result<ParsedSecret, SpendingConditionError> {
     if !trimmed.starts_with('[') {
         return Ok(ParsedSecret::Plain);
     }
-    let mut known_kind = false;
-    let mut deserializer = serde_json::Deserializer::from_str(trimmed);
-    let envelope = match serde::de::DeserializeSeed::deserialize(
-        SecretEnvelopeSeed { known_kind: &mut known_kind },
-        &mut deserializer,
-    ) {
-        Ok(envelope) if deserializer.end().is_ok() => envelope,
-        Ok(_) => return Ok(ParsedSecret::Plain),
+    let (condition_kind, body) = match serde_json::from_str::<SecretEnvelope>(trimmed) {
+        Ok(SecretEnvelope::Plain) => return Ok(ParsedSecret::Plain),
+        Ok(SecretEnvelope::UnsupportedKind) => return Err(SpendingConditionError::UnsupportedKind),
+        Ok(SecretEnvelope::Condition(condition_kind, body)) => (condition_kind, body),
         Err(_) => {
-            if known_kind
-                && serde_json::from_str::<(serde::de::IgnoredAny, serde::de::IgnoredAny)>(trimmed)
-                    .is_ok()
-            {
-                return Err(SpendingConditionError::MalformedSecret);
-            }
-            return Ok(ParsedSecret::Plain);
+            return match serde_json::from_str::<(RawKind, serde::de::IgnoredAny)>(trimmed) {
+                Ok((RawKind::Known(_), _)) => Err(SpendingConditionError::MalformedSecret),
+                Ok((RawKind::Unknown, _)) | Err(_) => Ok(ParsedSecret::Plain),
+            };
         },
-    };
-    let (condition_kind, body) = match envelope {
-        SecretEnvelope::Plain => return Ok(ParsedSecret::Plain),
-        SecretEnvelope::UnsupportedKind => return Err(SpendingConditionError::UnsupportedKind),
-        SecretEnvelope::Condition(condition_kind, body) => (condition_kind, body),
     };
     if body.nonce.is_empty() || body.nonce.len() > NONCE_BYTES_MAX {
         return Err(SpendingConditionError::MalformedSecret);
@@ -1561,14 +1506,10 @@ mod tests {
             }
         }
 
-        let mut known_kind = false;
-        let seed = super::SecretEnvelopeSeed { known_kind: &mut known_kind };
-        assert_ne!(Expecting(&seed).to_string(), "");
+        assert_ne!(Expecting(&super::SecretEnvelopeVisitor).to_string(), "");
         assert_ne!(Expecting(&super::RawKindVisitor).to_string(), "");
         assert_ne!(Expecting(&super::UnknownBodyProbeVisitor).to_string(), "");
-        assert_ne!(Expecting(&super::UnknownBodyKeyVisitor).to_string(), "");
         assert_ne!(Expecting(&super::JsonValueKindVisitor).to_string(), "");
-        assert_ne!(Expecting(&super::OptionalRawTagsVisitor).to_string(), "");
         assert_ne!(Expecting(&super::RawTagsVisitor).to_string(), "");
         assert_ne!(Expecting(&super::RawTagVisitor).to_string(), "");
         assert_ne!(Expecting(&super::RawTagItemVisitor).to_string(), "");

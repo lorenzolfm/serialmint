@@ -1004,6 +1004,40 @@ mod tests {
             );
         }
 
+        let nested_past_value_limit = format!("{}{}", "[".repeat(200), "]".repeat(200));
+        for extra in ["1e999", r#""\ud800""#, &nested_past_value_limit] {
+            for (secret, expected) in [
+                (
+                    format!(
+                        r#"["P2PK",{{"nonce":"n","data":"{p2pk_pubkey_hex}","extra":{extra}}}]"#
+                    ),
+                    cashu::SpendingConditionError::InsufficientSignatures,
+                ),
+                (
+                    format!(r#"["P2PK",{{"nonce":"n","data":{extra}}}]"#),
+                    cashu::SpendingConditionError::MalformedSecret,
+                ),
+                (
+                    format!(r#"["UNKNOWN",{{"nonce":"n","data":"d","extra":{extra}}}]"#),
+                    cashu::SpendingConditionError::UnsupportedKind,
+                ),
+            ] {
+                assert_eq!(
+                    cashu::verify_spending_conditions(
+                        &[cashu::SpendingConditionProofInput {
+                            secret: &secret,
+                            signature: proof_c,
+                            witness: None,
+                        }],
+                        cashu::SpendingConditionOperation::Swap { outputs: &[] },
+                        now,
+                    ),
+                    Err(expected),
+                    "{secret}"
+                );
+            }
+        }
+
         let unicode_ws_p2pk =
             format!("\u{00A0}[\"P2PK\",{{\"nonce\":\"nbsp\",\"data\":\"{p2pk_pubkey_hex}\"}}]");
         let bom_ws_p2pk =
