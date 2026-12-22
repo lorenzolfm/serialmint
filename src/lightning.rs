@@ -11,6 +11,12 @@ const HTTP2_KEEP_ALIVE_TIMEOUT: std::time::Duration = std::time::Duration::from_
 
 const TCP_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(30);
 
+pub const CONNECTION_SILENCE_MAX: std::time::Duration =
+    match HTTP2_KEEP_ALIVE_INTERVAL.checked_add(HTTP2_KEEP_ALIVE_TIMEOUT) {
+        Some(total) => total,
+        None => panic!("connection silence timeout overflowed"),
+    };
+
 const LND_CLIENT_PING_MIN_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub const UNARY_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);

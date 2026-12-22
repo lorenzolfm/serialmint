@@ -806,7 +806,7 @@ async fn rejected_payment_releases_proof_only_after_outbox_retries_run_out() {
         assert_eq!(body["states"][0]["state"], proof);
     };
     let pg = served.look().await.unwrap();
-    let tries = u32::from(features::melt::PayRequested::RETRY.tries_max());
+    let payments = u32::from(features::melt::PayRequested::RETRY.tries_max()) - 1;
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         while lightning.payment_attempts(hash) == 0 {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -815,7 +815,15 @@ async fn rejected_payment_releases_proof_only_after_outbox_retries_run_out() {
         assert_eq!(live.still_pending, 1);
         assert_eq!(live.failed, 0);
         check_states("PENDING", "PENDING").await;
-        while lightning.payment_attempts(hash) < tries {
+        while pg
+            .query_opt(
+                "SELECT 1 FROM outbox WHERE address = 'melt-pay-requested' AND dead_at IS NULL",
+                &[],
+            )
+            .await
+            .unwrap()
+            .is_some()
+        {
             pg.execute(
                 "UPDATE outbox SET available_at = now()
                   WHERE address = 'melt-pay-requested' AND claim IS NULL AND dead_at IS NULL
@@ -829,9 +837,7 @@ async fn rejected_payment_releases_proof_only_after_outbox_retries_run_out() {
     })
     .await
     .unwrap();
-    crate::serve::rest_followups_tests::wait_for_pay_outbox_idle(&served, &lightning, hash, tries)
-        .await;
-    assert_eq!(lightning.payment_attempts(hash), tries);
+    assert_eq!(lightning.payment_attempts(hash), payments);
     let dead = pg
         .query_one(
             "SELECT last_error::text FROM outbox WHERE address = 'melt-pay-requested'
@@ -840,7 +846,7 @@ async fn rejected_payment_releases_proof_only_after_outbox_retries_run_out() {
         )
         .await
         .unwrap();
-    assert!(dead.get::<_, String>(0).contains("SendPaymentV2 rejected"));
+    assert!(dead.get::<_, String>(0).contains("may still reach the lightning node"));
     check_states("PENDING", "PENDING").await;
 
     let recovered = served.settle_pending_melts(std::time::Duration::ZERO).await.unwrap();

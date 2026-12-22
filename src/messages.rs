@@ -2,8 +2,18 @@ use features::outbox::Message as _;
 
 const PAY_REQUEST_CAP: std::time::Duration = std::time::Duration::from_secs(4);
 
-const _: () =
-    assert!(PAY_REQUEST_CAP.as_secs() < database::queries::outbox::HANDLING_MAX.as_secs());
+const DISPATCH_SETTLE_AGE: std::time::Duration = std::time::Duration::from_mins(1);
+
+const _: () = assert!(
+    crate::lightning::TRACK_PAYMENT_TIMEOUT_MAX.as_nanos() + PAY_REQUEST_CAP.as_nanos()
+        < database::queries::outbox::HANDLING_MAX.as_nanos()
+);
+const _: () = assert!(
+    DISPATCH_SETTLE_AGE.as_nanos()
+        > database::queries::outbox::HANDLING_MAX.as_nanos()
+            + crate::lightning::CONNECTION_SILENCE_MAX.as_nanos()
+);
+const _: () = assert!(features::melt::PayRequested::RETRY.tries_max() > 1);
 
 #[derive(Debug)]
 struct PreimageMismatchError;
@@ -15,6 +25,17 @@ impl std::fmt::Display for PreimageMismatchError {
 }
 
 impl std::error::Error for PreimageMismatchError {}
+
+#[derive(Debug)]
+struct DispatchUnconfirmedError;
+
+impl std::fmt::Display for DispatchUnconfirmedError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("an earlier melt payment dispatch may still reach the lightning node")
+    }
+}
+
+impl std::error::Error for DispatchUnconfirmedError {}
 
 impl crate::outbox::Outside for features::mint::InvoiceRequested {
     const TRANSACTIONS: database::Budget = database::Budget::of(2);
@@ -99,17 +120,17 @@ impl crate::outbox::Outside for features::melt::PayRequested {
         let quote_digest =
             database::queries::mint_quotes::QuoteDigest::from_hex(&requested.quote_digest_hex)?;
         let pool = context.database.pool();
-        let (payment, invoice_expired) =
+        let (payment, invoice_expired_for) =
             match features::melt::pending_payment(&pool, quote_digest, requested.state_version)
                 .await?
             {
-                features::melt::PendingPaymentOutcome::Pending { payment, invoice_expired } => {
-                    (payment, invoice_expired)
+                features::melt::PendingPaymentOutcome::Pending { payment, invoice_expired_for } => {
+                    (payment, invoice_expired_for)
                 },
                 features::melt::PendingPaymentOutcome::NotPending
                 | features::melt::PendingPaymentOutcome::NotFound => return Ok(()),
             };
-        if invoice_expired || !delivery.is_first_delivery() {
+        if invoice_expired_for.is_some() || !delivery.is_first_delivery() {
             match context.lightning.track_payment(payment.payment_hash).await? {
                 crate::lightning::PaymentState::Succeeded { preimage, fee_paid_satoshis } => {
                     let outcome = features::melt::settled(
@@ -131,7 +152,10 @@ impl crate::outbox::Outside for features::melt::PayRequested {
                 },
                 crate::lightning::PaymentState::NotFound
                 | crate::lightning::PaymentState::Failed { .. } => {
-                    if invoice_expired {
+                    if let Some(expired_for) = invoice_expired_for {
+                        if !delivery.is_first_delivery() && expired_for < DISPATCH_SETTLE_AGE {
+                            return Err(Box::new(DispatchUnconfirmedError));
+                        }
                         let outcome =
                             features::melt::failed(&pool, quote_digest, payment.state_version)
                                 .await?;
@@ -143,6 +167,9 @@ impl crate::outbox::Outside for features::melt::PayRequested {
                             "melt payment failed before dispatch"
                         );
                         return Ok(());
+                    }
+                    if delivery.tries.pause().is_none() {
+                        return Err(Box::new(DispatchUnconfirmedError));
                     }
                 },
             }
@@ -232,6 +259,16 @@ mod tests {
         let tries = database::queries::outbox::Try::new(tries, features::melt::PayRequested::RETRY)
             .unwrap();
         crate::outbox::Delivery { id, tries, revivals }
+    }
+
+    #[test]
+    fn pay_requested_settles_the_last_dispatch_before_the_last_try() {
+        use features::outbox::Message as _;
+
+        let last = features::melt::PayRequested::RETRY.tries_max().cast_signed();
+        assert_eq!(test_delivery(1, last, 0).tries.pause(), None);
+        let pause = test_delivery(1, last - 1, 0).tries.pause().unwrap();
+        assert!(pause >= crate::messages::DISPATCH_SETTLE_AGE);
     }
 
     #[test]
@@ -475,10 +512,18 @@ mod tests {
         };
 
         let node_info = lightning.node_info_snapshot();
-        for (index, tracked_state) in [
-            (0_u8, crate::lightning::PaymentState::NotFound),
-            (1_u8, crate::lightning::PaymentState::Failed { created_at: None }),
-        ] {
+        let settle_age = i64::try_from(crate::messages::DISPATCH_SETTLE_AGE.as_secs()).unwrap();
+        let not_found = crate::lightning::PaymentState::NotFound;
+        let failed = crate::lightning::PaymentState::Failed { created_at: None };
+        for (index, (tracked_state, tries, expired_seconds, unlocked)) in (0_u8..).zip([
+            (not_found, 1, 0, true),
+            (failed, 1, 0, true),
+            (not_found, 2, 0, false),
+            (failed, 2, 0, false),
+            (not_found, 2, settle_age - 1, false),
+            (not_found, 2, settle_age, true),
+            (failed, 2, settle_age, true),
+        ]) {
             current.store(START_UNIX, std::sync::atomic::Ordering::SeqCst);
             let preimage = database::queries::melt_quotes::PaymentPreimage::new([0x71 + index; 32]);
             let invoice = signed_melt_invoice(preimage, u64::try_from(START_UNIX).unwrap(), 120);
@@ -515,9 +560,9 @@ mod tests {
             assert_eq!(pending.state_version(), 1);
             lightning.set_tracked_payment(preimage.payment_hash(), tracked_state);
 
-            current.store(START_UNIX + 121, std::sync::atomic::Ordering::SeqCst);
-            let delivery = test_delivery(i64::from(index) + 1, 1, 0);
-            database::within(
+            current.store(START_UNIX + 120 + expired_seconds, std::sync::atomic::Ordering::SeqCst);
+            let delivery = test_delivery(i64::from(index) + 1, tries, 0);
+            let handled = database::within(
                 features::melt::PayRequested::TRANSACTIONS,
                 features::melt::PayRequested::handle(
                     context.clone(),
@@ -528,8 +573,8 @@ mod tests {
                     },
                 ),
             )
-            .await
-            .unwrap();
+            .await;
+            assert_eq!(handled.is_ok(), unlocked, "case {index}");
 
             assert_eq!(lightning.track_attempts(preimage.payment_hash()), 1);
             assert_eq!(lightning.payment_attempts(preimage.payment_hash()), 0);
@@ -541,6 +586,14 @@ mod tests {
             .unwrap() else {
                 panic!("expected Found");
             };
+            if !unlocked {
+                assert!(matches!(
+                    found.quote.state(),
+                    database::queries::melt_quotes::MeltQuoteState::Pending { .. }
+                ));
+                assert_eq!(found.quote.state_version(), 1);
+                continue;
+            }
             assert!(matches!(
                 found.quote.state(),
                 database::queries::melt_quotes::MeltQuoteState::Unpaid
@@ -1096,10 +1149,11 @@ mod tests {
         })
         .await;
         let mut expected_dead_calls = vec!["pay"];
-        for _ in 1..max_tries {
+        for _ in 2..max_tries {
             expected_dead_calls.push("track");
             expected_dead_calls.push("pay");
         }
+        expected_dead_calls.push("track");
         assert_eq!(lightning.calls_for(dead_hash), expected_dead_calls);
 
         drop(guard);

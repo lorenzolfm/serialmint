@@ -1442,7 +1442,7 @@ fn invoice_expires_at(
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
 pub enum PendingPaymentOutcome {
-    Pending { payment: PendingPayment, invoice_expired: bool },
+    Pending { payment: PendingPayment, invoice_expired_for: Option<std::time::Duration> },
     NotPending,
     NotFound,
 }
@@ -1486,9 +1486,9 @@ pub async fn pending_payment(
         .await?;
     Ok(match lookup {
         PendingPaymentLookup::Pending { payment, now } => {
-            let invoice_expired =
-                invoice_expires_at(&payment.request).is_some_and(|expires_at| expires_at <= now);
-            PendingPaymentOutcome::Pending { payment, invoice_expired }
+            let invoice_expired_for = invoice_expires_at(&payment.request)
+                .and_then(|expires_at| std::time::Duration::try_from(now - expires_at).ok());
+            PendingPaymentOutcome::Pending { payment, invoice_expired_for }
         },
         PendingPaymentLookup::NotPending => PendingPaymentOutcome::NotPending,
         PendingPaymentLookup::NotFound => PendingPaymentOutcome::NotFound,
@@ -3274,24 +3274,25 @@ mod tests {
         assert_eq!(after_first.melts, Vec::new());
         assert_eq!(after_first.next_after, None);
 
-        let crate::melt::PendingPaymentOutcome::Pending { invoice_expired: not_expired, .. } =
-            crate::melt::pending_payment(&pool, quote_id.digest(), stale[0].quote.state_version())
-                .await
-                .unwrap()
+        let crate::melt::PendingPaymentOutcome::Pending {
+            invoice_expired_for: not_expired, ..
+        } = crate::melt::pending_payment(&pool, quote_id.digest(), stale[0].quote.state_version())
+            .await
+            .unwrap()
         else {
             panic!("expected PendingPayment");
         };
-        assert!(!not_expired);
+        assert_eq!(not_expired, None);
 
         now.store(1_900_001_000, std::sync::atomic::Ordering::SeqCst);
-        let crate::melt::PendingPaymentOutcome::Pending { invoice_expired: expired, .. } =
+        let crate::melt::PendingPaymentOutcome::Pending { invoice_expired_for: expired, .. } =
             crate::melt::pending_payment(&pool, quote_id.digest(), stale[0].quote.state_version())
                 .await
                 .unwrap()
         else {
             panic!("expected PendingPayment");
         };
-        assert!(expired);
+        assert!(expired.is_some());
 
         now.store(1_900_000_020, std::sync::atomic::Ordering::SeqCst);
 
