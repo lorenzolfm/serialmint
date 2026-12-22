@@ -517,16 +517,23 @@ family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&display=swap"
                 </span>
               </div>
 
-              <div
-                class="lab-verdict is-pending"
-                id="lab-verdict"
-                role="status"
-                aria-live="polite"
-              >
-                <span class="verdict-badge" id="lab-verdict-badge">PENDING VERIFICATION</span>
-                <span class="verdict-copy" id="lab-verdict-copy">
-                  Computing secp256k1 blind signature and DLEQ proof in browser&hellip;
-                </span>
+              <div class="lab-verdict is-pending" id="lab-verdict">
+                <div class="verdict-text" role="status" aria-live="polite">
+                  <span class="verdict-badge" id="lab-verdict-badge">PENDING VERIFICATION</span>
+                  <span class="verdict-copy" id="lab-verdict-copy">
+                    Computing secp256k1 blind signature and DLEQ proof in browser&hellip;
+                  </span>
+                </div>
+                <button
+                  class="copy-btn lab-proof-copy-btn"
+                  id="lab-copy-proof"
+                  type="button"
+                  data-copy="lab-proof-json"
+                  data-copy-subject="Proof JSON"
+                  hidden
+                  disabled
+                >Copy proof JSON</button>
+                <span id="lab-proof-json" hidden></span>
               </div>
             </div>
           </div>
@@ -534,7 +541,14 @@ family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&display=swap"
           <div class="lab-audit-log" id="lab-audit-log" hidden aria-live="polite">
             <div class="audit-log-head">
               <span>MINT AUDIT LOG (5 INDEPENDENT BLINDINGS OF THE SAME SECRET)</span>
-              <span class="audit-log-ok" id="lab-audit-status">PENDING AUDIT</span>
+              <div class="audit-log-actions">
+                <span class="audit-log-ok" id="lab-audit-status">PENDING AUDIT</span>
+                <button
+                  type="button"
+                  class="btn-chip audit-dismiss-btn"
+                  id="lab-audit-dismiss"
+                >Dismiss</button>
+              </div>
             </div>
             <ol class="audit-rows" id="lab-audit-rows"></ol>
           </div>
@@ -543,20 +557,93 @@ family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&display=swap"
             <div class="lab-pane lab-pane-mint">
               <div class="pane-head">
                 <span class="pane-tag pane-tag-brass">What serialmint sees</span>
-                <span class="pane-sub">Scrambles completely when r moves</span>
+                <span class="pane-sub">B_, C_, e and s scramble when r moves</span>
               </div>
               <dl class="hex-list">
                 <div>
-                  <dt>Blinded message <code>B_ = Y + r&middot;G</code></dt>
+                  <dt>
+                    <span class="hex-term">
+                      Blinded message <code>B_ = Y + r&middot;G</code>
+                    </span>
+                    <button
+                      class="copy-btn hex-copy-btn"
+                      type="button"
+                      data-copy="lab-b-blind"
+                      data-copy-subject="Blinded message B_"
+                      hidden
+                      disabled
+                      aria-label="Copy blinded message B_"
+                    >Copy</button>
+                  </dt>
                   <dd><code id="lab-b-blind" class="hex-val">Computing…</code></dd>
                 </div>
                 <div>
-                  <dt>Blind signature <code>C_ = k&middot;B_</code></dt>
+                  <dt>
+                    <span class="hex-term">
+                      Blind signature <code>C_ = k&middot;B_</code>
+                    </span>
+                    <button
+                      class="copy-btn hex-copy-btn"
+                      type="button"
+                      data-copy="lab-c-blind"
+                      data-copy-subject="Blind signature C_"
+                      hidden
+                      disabled
+                      aria-label="Copy blind signature C_"
+                    >Copy</button>
+                  </dt>
                   <dd><code id="lab-c-blind" class="hex-val">Computing…</code></dd>
                 </div>
                 <div>
-                  <dt>DLEQ challenge <code>e = H(R1, R2, K, C_)</code></dt>
+                  <dt>
+                    <span class="hex-term">
+                      DLEQ challenge <code>e = H(R1, R2, K, C_)</code>
+                    </span>
+                    <button
+                      class="copy-btn hex-copy-btn"
+                      type="button"
+                      data-copy="lab-dleq-e"
+                      data-copy-subject="DLEQ challenge e"
+                      hidden
+                      disabled
+                      aria-label="Copy DLEQ challenge e"
+                    >Copy</button>
+                  </dt>
                   <dd><code id="lab-dleq-e" class="hex-val">Computing…</code></dd>
+                </div>
+                <div>
+                  <dt>
+                    <span class="hex-term">
+                      DLEQ response <code>s = v + e&middot;k</code>
+                    </span>
+                    <button
+                      class="copy-btn hex-copy-btn"
+                      type="button"
+                      data-copy="lab-dleq-s"
+                      data-copy-subject="DLEQ response s"
+                      hidden
+                      disabled
+                      aria-label="Copy DLEQ response s"
+                    >Copy</button>
+                  </dt>
+                  <dd><code id="lab-dleq-s" class="hex-val">Computing…</code></dd>
+                </div>
+                <div>
+                  <dt>
+                    <span class="hex-term">
+                      Mint public key <code>K = k&middot;G</code>
+                    </span>
+                    <button
+                      class="copy-btn hex-copy-btn"
+                      type="button"
+                      data-copy="lab-mint-k"
+                      data-copy-subject="Mint public key K"
+                      hidden
+                      disabled
+                      aria-label="Copy mint public key K"
+                    >Copy</button>
+                  </dt>
+                  <dd><code id="lab-mint-k" class="hex-val">Computing…</code></dd>
                 </div>
               </dl>
             </div>
@@ -564,24 +651,80 @@ family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&display=swap"
             <div class="lab-pane lab-pane-wallet">
               <div class="pane-head">
                 <span class="pane-tag pane-tag-mint">What your wallet holds</span>
-                <span class="pane-sub">Bit-for-bit invariant for every r</span>
+                <span class="pane-sub">Y and C are identical for every r</span>
               </div>
               <dl class="hex-list">
                 <div>
-                  <dt>Curve point <code>Y = hash_to_curve(x)</code></dt>
+                  <dt>
+                    <span class="hex-term">
+                      Curve point <code>Y = hash_to_curve(x)</code>
+                    </span>
+                    <button
+                      class="copy-btn hex-copy-btn"
+                      type="button"
+                      data-copy="lab-y"
+                      data-copy-subject="Curve point Y"
+                      hidden
+                      disabled
+                      aria-label="Copy curve point Y"
+                    >Copy</button>
+                  </dt>
                   <dd><code id="lab-y" class="hex-val">Computing…</code></dd>
                 </div>
                 <div>
-                  <dt>Unblinded signature <code>C = C_ &minus; r&middot;K</code></dt>
+                  <dt>
+                    <span class="hex-term">
+                      Unblinded signature <code>C = C_ &minus; r&middot;K</code>
+                    </span>
+                    <button
+                      class="copy-btn hex-copy-btn"
+                      type="button"
+                      data-copy="lab-c-unblind"
+                      data-copy-subject="Unblinded signature C"
+                      hidden
+                      disabled
+                      aria-label="Copy unblinded signature C"
+                    >Copy</button>
+                  </dt>
                   <dd>
                     <code id="lab-c-unblind" class="hex-val hex-locked">Computing…</code>
                   </dd>
                 </div>
                 <div>
-                  <dt>Direct oracle check <code>k&middot;Y</code> (must equal <code>C</code>)</dt>
+                  <dt>
+                    <span class="hex-term">
+                      Direct oracle check <code>k&middot;Y</code> (must equal <code>C</code>)
+                    </span>
+                    <button
+                      class="copy-btn hex-copy-btn"
+                      type="button"
+                      data-copy="lab-c-direct"
+                      data-copy-subject="Direct oracle check k·Y"
+                      hidden
+                      disabled
+                      aria-label="Copy direct oracle check k·Y"
+                    >Copy</button>
+                  </dt>
                   <dd>
                     <code id="lab-c-direct" class="hex-val hex-locked">Computing…</code>
                   </dd>
+                </div>
+                <div>
+                  <dt>
+                    <span class="hex-term">
+                      Blinding factor <code>r</code>
+                    </span>
+                    <button
+                      class="copy-btn hex-copy-btn"
+                      type="button"
+                      data-copy="lab-r-full"
+                      data-copy-subject="Blinding factor r"
+                      hidden
+                      disabled
+                      aria-label="Copy blinding factor r"
+                    >Copy</button>
+                  </dt>
+                  <dd><code id="lab-r-full" class="hex-val">Computing…</code></dd>
                 </div>
               </dl>
             </div>
