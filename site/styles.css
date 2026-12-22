@@ -1176,7 +1176,7 @@ pre code {
   min-height: 32px;
 }
 
-.lab-proof-copy-btn:hover {
+.lab-proof-copy-btn:hover:not(:disabled) {
   border-color: var(--mint);
   background: var(--mint-soft);
   color: var(--mint);

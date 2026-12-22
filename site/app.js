@@ -2651,7 +2651,6 @@
       return Object.freeze({
         ok: true,
         secret,
-        rScalar,
         rHex: rScalarHex,
         hexK,
         hexY,
@@ -2755,64 +2754,54 @@
 
     let auditSnapshot = null;
 
-    function syncAuditRowSelection(activeIndex) {
-      if (!(auditRows instanceof HTMLElement)) {
-        return;
-      }
-      const buttons = auditRows.querySelectorAll(".audit-row-btn");
-      for (let i = 0; i < buttons.length; i += 1) {
-        const btn = buttons[i];
-        if (btn instanceof HTMLButtonElement) {
-          const isActive = i === activeIndex;
-          btn.classList.toggle("is-active", isActive);
-          btn.setAttribute("aria-pressed", isActive ? "true" : "false");
-        }
-      }
+    function findActiveAuditIndex() {
+      assert(auditSnapshot !== null, "audit selection requires a snapshot");
+      const liveSeed = Number(rSlider.value);
+      return auditSnapshot.entries.findIndex((entry) => entry.seed === liveSeed);
     }
 
-    function syncAuditStatusDisplay() {
-      if (auditLog instanceof HTMLElement) {
-        auditLog.classList.toggle("is-stale", auditSnapshot !== null && auditSnapshot.isStale);
-      }
+    function renderAuditStatus(isStale) {
       if (!(auditStatus instanceof HTMLElement)) {
         return;
       }
-      if (auditSnapshot === null) {
-        auditStatus.classList.remove("is-error", "is-stale");
-        auditStatus.textContent = AUDIT_PENDING_STATUS;
-        return;
+      let nextText = AUDIT_PENDING_STATUS;
+      if (auditSnapshot !== null) {
+        nextText = auditSnapshot.passed ? AUDIT_PASS_STATUS : AUDIT_FAIL_STATUS;
       }
-      if (auditSnapshot.isStale) {
-        auditStatus.classList.remove("is-error");
-        auditStatus.classList.add("is-stale");
-        auditStatus.textContent = AUDIT_STALE_STATUS;
-        return;
+      if (isStale) {
+        nextText = AUDIT_STALE_STATUS;
       }
-      auditStatus.classList.remove("is-stale");
-      auditStatus.classList.toggle("is-error", !auditSnapshot.passed);
-      auditStatus.textContent = auditSnapshot.passed ? AUDIT_PASS_STATUS : AUDIT_FAIL_STATUS;
+      auditStatus.classList.toggle("is-stale", isStale);
+      auditStatus.classList.toggle("is-error", nextText === AUDIT_FAIL_STATUS);
+      if (auditStatus.textContent !== nextText) {
+        auditStatus.textContent = nextText;
+      }
     }
 
-    function markAuditLogStale() {
-      if (auditSnapshot === null || !(auditLog instanceof HTMLElement) || auditLog.hidden) {
-        return;
+    function syncAuditView() {
+      const activeIndex = auditSnapshot === null ? -1 : findActiveAuditIndex();
+      const isStale = auditSnapshot !== null && activeIndex === -1;
+      if (auditRows instanceof HTMLElement) {
+        const buttons = auditRows.querySelectorAll(".audit-row-btn");
+        for (let i = 0; i < buttons.length; i += 1) {
+          const isActive = i === activeIndex;
+          buttons[i].classList.toggle("is-active", isActive);
+          buttons[i].setAttribute("aria-pressed", isActive ? "true" : "false");
+        }
       }
-      auditSnapshot.activeIndex = -1;
-      auditSnapshot.isStale = true;
-      syncAuditRowSelection(-1);
-      syncAuditStatusDisplay();
+      renderAuditStatus(isStale);
+      if (auditLog instanceof HTMLElement) {
+        auditLog.classList.toggle("is-stale", isStale);
+        auditLog.hidden = auditSnapshot === null;
+      }
     }
 
     function resetAuditLog() {
       auditSnapshot = null;
-      if (auditLog instanceof HTMLElement) {
-        auditLog.classList.remove("is-stale");
-        auditLog.hidden = true;
-      }
       if (auditRows instanceof HTMLElement) {
         auditRows.textContent = "";
       }
-      syncAuditStatusDisplay();
+      syncAuditView();
     }
 
     function renderLabState(nextState) {
@@ -3090,7 +3079,7 @@
 
     rSlider.addEventListener("input", () => {
       cancelActiveAudit();
-      markAuditLogStale();
+      syncAuditView();
       scheduleRecompute();
     });
 
@@ -3114,7 +3103,7 @@
         }
         assert(next >= R_SLIDER_MIN && next <= R_SLIDER_MAX, "random r out of slider bounds");
         rSlider.value = String(next);
-        markAuditLogStale();
+        syncAuditView();
         runRecompute();
       });
     }
@@ -3125,6 +3114,9 @@
           && document.activeElement instanceof Node
           && auditLog.contains(document.activeElement);
         resetAuditLog();
+        if (activeAuditGeneration !== null) {
+          runRecompute();
+        }
         if (focusWasInside && btnAudit instanceof HTMLButtonElement) {
           btnAudit.focus();
         }
@@ -3133,6 +3125,7 @@
 
     if (auditRows instanceof HTMLElement) {
       auditRows.addEventListener("click", (event) => {
+        syncActiveSecret();
         if (auditSnapshot === null || !(event.target instanceof Element)) {
           return;
         }
@@ -3153,10 +3146,7 @@
         runGeneration += 1;
         const entry = auditSnapshot.entries[index];
         rSlider.value = String(entry.seed);
-        auditSnapshot.activeIndex = index;
-        auditSnapshot.isStale = false;
-        syncAuditRowSelection(index);
-        syncAuditStatusDisplay();
+        syncAuditView();
         const flipped = prevBHex ? bitDiff(prevBHex, entry.result.hexB) : 0;
         prevBHex = entry.result.hexB;
         applyLabResult(entry.result, flipped);
@@ -3239,7 +3229,6 @@
               rowBtn.type = "button";
               rowBtn.className = "audit-row-btn";
               rowBtn.dataset.auditIndex = String(i);
-              rowBtn.dataset.rSeed = String(seed);
               rowBtn.setAttribute("aria-pressed", "false");
               const sR = document.createElement("span");
               sR.className = "audit-r";
@@ -3262,18 +3251,12 @@
             const auditPassed = uniqueB.size === AUDIT_RUNS_COUNT
               && allIdenticalC
               && allVerified;
-            const lastIndex = results.length - 1;
-            auditSnapshot = {
+            auditSnapshot = Object.freeze({
               passed: auditPassed,
-              entries: auditEntries,
-              activeIndex: lastIndex,
-              isStale: false,
-            };
+              entries: Object.freeze(auditEntries),
+            });
             auditRows.textContent = "";
             auditRows.appendChild(fragment);
-            syncAuditRowSelection(lastIndex);
-            syncAuditStatusDisplay();
-            auditLog.hidden = false;
 
             trailB.length = 0;
             for (let i = 0; i < nextTrail.length; i += 1) {
@@ -3285,6 +3268,7 @@
               "audit slider value out of bounds",
             );
             rSlider.value = String(lastSliderValue);
+            syncAuditView();
             const last = results[results.length - 1];
             const flipped = prevBHex ? bitDiff(prevBHex, last.hexB) : 0;
             prevBHex = last.hexB;
