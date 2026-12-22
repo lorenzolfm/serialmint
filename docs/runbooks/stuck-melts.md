@@ -80,6 +80,11 @@ lncli trackpayment --json <payment_hash>
 - If `TrackPaymentV2` returns gRPC `NotFound`, the cron releases proofs and resets the quote
   to `UNPAID` only if the message was already dead before the lookup and is still dead with
   the same revival count. A retry or revival during lookup requires a fresh check.
+- A dispatch that LND did not confirm within four seconds is retried, and each retry looks the
+  payment up first. The last try only looks it up, so a message never dies right after a dispatch.
+  Once the invoice expires, retries stop paying and release the proofs one minute after expiry
+  if LND reports `NotFound` or `FAILED`. Both waits record the error `an earlier melt payment
+  dispatch may still reach the lightning node`. Find the original LND error in the logs.
 - A payment with status `UNKNOWN` stays pending even when the message is dead. Investigate
   missing history, lookup errors, mismatched preimages and stale failures on the node.
   Absence from a payment list cannot establish failure. Escalate unresolved discrepancies.

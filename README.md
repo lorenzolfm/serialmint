@@ -672,7 +672,8 @@ histogram also has `_bucket`, `_sum` and `_count` series.
   unpaid quotes are, until `expire-quotes` deletes them.
 - A Lightning call that succeeds has no `error_type`. `payment_failed` is a payment that LND gave
   up on, and `cancelled` is a call that its caller stopped waiting for, on a timeout or a shutdown.
-  A payment still in flight when `pay_invoice` stops waiting has no `error_type` either.
+  A payment that LND confirmed and that is still in flight when `pay_invoice` stops waiting has no
+  `error_type` either. One that LND did not confirm in time is `rpc`, and the outbox retries it.
   `settled_invoices_after` waits for the stream to go idle, so it takes 150 ms or more. LND says
   nothing on a new stream until it has an invoice to send, so with none `settled_invoices_after`
   and `subscribe_settled` take 2 s or more.
