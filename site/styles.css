@@ -401,7 +401,7 @@ pre code {
   width: 6px;
   height: 6px;
   border-radius: 999px;
-  background: var(--border-strong);
+  background: var(--border-control);
   order: 2;
   transition: transform 200ms ease, background-color 200ms ease;
 }
