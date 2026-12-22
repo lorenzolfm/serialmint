@@ -30,48 +30,26 @@ enum AdminEndpoint {
 }
 
 impl AdminEndpoint {
-    fn uri(&self) -> tonic::transport::Uri {
-        let (scheme, authority) = match self {
-            Self::Http(authority) => ("http", authority),
-            Self::Https { authority, .. } => ("https", authority),
-        };
-        tonic::transport::Uri::builder()
-            .scheme(scheme)
-            .authority(authority.clone())
-            .path_and_query("/")
-            .build()
-            .unwrap_or_else(|error| unreachable!("validated admin authority: {error}"))
-    }
-}
-
-impl std::fmt::Display for AdminEndpoint {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(&self.uri(), formatter)
-    }
-}
-
-impl std::str::FromStr for AdminEndpoint {
-    type Err = String;
-
-    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+    fn parse(source: EndpointSource, raw: &str) -> Result<Self, String> {
+        let source = source.as_str();
         let (scheme, address) = match raw.split_once("://") {
             Some((scheme, address)) => {
                 if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-                    return Err("--endpoint: scheme must be http or https".to_owned());
+                    return Err(format!("{source}: scheme must be http or https"));
                 }
                 (Some(scheme), address.strip_suffix('/').unwrap_or(address))
             },
             None => (None, raw),
         };
         if address.contains('@') {
-            return Err("--endpoint: expected host:port without userinfo".to_owned());
+            return Err(format!("{source}: expected host:port without userinfo"));
         }
         if address.contains(['/', '?', '#']) {
-            return Err("--endpoint: paths, queries and fragments are not supported".to_owned());
+            return Err(format!("{source}: paths, queries and fragments are not supported"));
         }
         let invalid = || match scheme {
-            Some(_) => "--endpoint: invalid HTTP or HTTPS authority".to_owned(),
-            None => format!("--endpoint {raw}: expected http:// or https:// URI or host:port"),
+            Some(_) => format!("{source}: invalid HTTP or HTTPS authority"),
+            None => format!("{source} {raw}: expected http:// or https:// URI or host:port"),
         };
         let authority = address
             .parse::<axum::http::uri::Authority>()
@@ -99,6 +77,33 @@ impl std::str::FromStr for AdminEndpoint {
         } else {
             Ok(Self::Http(authority))
         }
+    }
+
+    fn uri(&self) -> tonic::transport::Uri {
+        let (scheme, authority) = match self {
+            Self::Http(authority) => ("http", authority),
+            Self::Https { authority, .. } => ("https", authority),
+        };
+        tonic::transport::Uri::builder()
+            .scheme(scheme)
+            .authority(authority.clone())
+            .path_and_query("/")
+            .build()
+            .unwrap_or_else(|error| unreachable!("validated admin authority: {error}"))
+    }
+}
+
+impl std::fmt::Display for AdminEndpoint {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.uri(), formatter)
+    }
+}
+
+impl std::str::FromStr for AdminEndpoint {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::parse(EndpointSource::Flag, raw)
     }
 }
 
@@ -182,8 +187,9 @@ impl From<MeltCursor> for crate::proto::admin::PendingMeltCursor {
 #[derive(Debug, PartialEq)]
 pub(crate) struct Request {
     endpoint: Option<AdminEndpoint>,
+    ca_cert: Option<std::path::PathBuf>,
     pub(crate) session_file: Option<std::path::PathBuf>,
-    pub(crate) action: Action,
+    pub(crate) operation: Operation,
 }
 
 #[derive(Debug, PartialEq)]
@@ -193,8 +199,14 @@ pub(crate) enum Parsed {
 }
 
 enum ParsedAction {
-    Action(Action),
+    Operation(Operation),
     Help(crate::commands::HelpTopic),
+}
+
+impl ParsedAction {
+    fn authenticated(action: Action) -> Self {
+        Self::Operation(Operation::Authenticated(action))
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -204,10 +216,13 @@ pub(crate) enum MeltReconcileResolution {
 }
 
 #[derive(Debug, PartialEq)]
+pub(crate) enum Operation {
+    SignIn { email: String },
+    Authenticated(Action),
+}
+
+#[derive(Debug, PartialEq)]
 pub(crate) enum Action {
-    SignIn {
-        email: String,
-    },
     SignOut,
     ChangePassword,
     WhoAmI {
@@ -358,17 +373,11 @@ pub(crate) fn parse(words: &[String]) -> Result<Parsed, String> {
         }
     }
     let outcome = parse_action(&rest, has_remote_flags)?;
-    let action = match outcome {
+    let operation = match outcome {
         ParsedAction::Help(topic) => return Ok(Parsed::Help(topic)),
-        ParsedAction::Action(action) => action,
+        ParsedAction::Operation(operation) => operation,
     };
-    if let Some(path) = ca_cert {
-        let Some(AdminEndpoint::Https { ca_cert, .. }) = &mut endpoint else {
-            return Err("--ca-cert requires an https:// endpoint".to_owned());
-        };
-        *ca_cert = Some(path);
-    }
-    Ok(Parsed::Request(Box::new(Request { endpoint, session_file, action })))
+    Ok(Parsed::Request(Box::new(Request { endpoint, ca_cert, session_file, operation })))
 }
 
 fn parse_action(words: &[String], has_remote_flags: bool) -> Result<ParsedAction, String> {
@@ -475,7 +484,7 @@ fn parse_json_only(
             other => return Err(format!("admin {name}: unexpected argument {other}")),
         }
     }
-    Ok(ParsedAction::Action(build(json)))
+    Ok(ParsedAction::authenticated(build(json)))
 }
 
 fn expect_empty(
@@ -488,7 +497,7 @@ fn expect_empty(
         return Ok(ParsedAction::Help(help));
     }
     if tail.is_empty() {
-        Ok(ParsedAction::Action(action))
+        Ok(ParsedAction::authenticated(action))
     } else {
         Err(format!("admin {name}: takes no extra arguments"))
     }
@@ -500,7 +509,7 @@ fn parse_sign_in(tail: &[String]) -> Result<ParsedAction, String> {
     }
     match tail {
         [email] if !email.starts_with('-') => {
-            Ok(ParsedAction::Action(Action::SignIn { email: email.clone() }))
+            Ok(ParsedAction::Operation(Operation::SignIn { email: email.clone() }))
         },
         _ => Err("usage: serialmint admin sign-in <email>".to_owned()),
     }
@@ -542,7 +551,7 @@ fn parse_list_admins(tail: &[String]) -> Result<ParsedAction, String> {
             },
         }
     }
-    Ok(ParsedAction::Action(Action::AdminsList { after, active_only, json }))
+    Ok(ParsedAction::authenticated(Action::AdminsList { after, active_only, json }))
 }
 
 fn parse_totp(tail: &[String]) -> Result<ParsedAction, String> {
@@ -550,9 +559,9 @@ fn parse_totp(tail: &[String]) -> Result<ParsedAction, String> {
         return Ok(ParsedAction::Help(crate::commands::HelpTopic::AdminTotp));
     }
     match tail {
-        [sub] if sub == "enrol" => Ok(ParsedAction::Action(Action::TotpEnrol)),
-        [sub] if sub == "confirm" => Ok(ParsedAction::Action(Action::TotpConfirm)),
-        [sub] if sub == "remove" => Ok(ParsedAction::Action(Action::TotpRemove)),
+        [sub] if sub == "enrol" => Ok(ParsedAction::authenticated(Action::TotpEnrol)),
+        [sub] if sub == "confirm" => Ok(ParsedAction::authenticated(Action::TotpConfirm)),
+        [sub] if sub == "remove" => Ok(ParsedAction::authenticated(Action::TotpRemove)),
         _ => Err("usage: serialmint admin totp <enrol|confirm|remove>".to_owned()),
     }
 }
@@ -601,7 +610,7 @@ fn parse_permissions(tail: &[String]) -> Result<ParsedAction, String> {
                     },
                 }
             }
-            Ok(ParsedAction::Action(Action::PermissionsList {
+            Ok(ParsedAction::authenticated(Action::PermissionsList {
                 public_id: public_id.clone(),
                 after,
                 json,
@@ -628,7 +637,7 @@ fn parse_permissions(tail: &[String]) -> Result<ParsedAction, String> {
                         .to_owned());
                 },
             };
-            Ok(ParsedAction::Action(Action::PermissionsGrant {
+            Ok(ParsedAction::authenticated(Action::PermissionsGrant {
                 public_id: public_id.clone(),
                 method: method.clone(),
                 expires_at,
@@ -639,7 +648,7 @@ fn parse_permissions(tail: &[String]) -> Result<ParsedAction, String> {
                 return Ok(ParsedAction::Help(crate::commands::HelpTopic::AdminPermissionsRevoke));
             }
             match args {
-                [public_id, method] => Ok(ParsedAction::Action(Action::PermissionsRevoke {
+                [public_id, method] => Ok(ParsedAction::authenticated(Action::PermissionsRevoke {
                     public_id: public_id.clone(),
                     method: method.clone(),
                 })),
@@ -751,7 +760,7 @@ fn parse_controls(tail: &[String]) -> Result<ParsedAction, String> {
                         .to_owned(),
                 );
             };
-            Ok(ParsedAction::Action(Action::ControlsSet { update, json }))
+            Ok(ParsedAction::authenticated(Action::ControlsSet { update, json }))
         },
         _ => Err("usage: serialmint admin controls <get|set> ...".to_owned()),
     }
@@ -777,7 +786,7 @@ fn parse_crons(tail: &[String]) -> Result<ParsedAction, String> {
             [key] => {
                 let key = database::queries::cron_runs::KeyName::parse(key)
                     .ok_or_else(|| handlers::grpc::admin::NOT_A_CRON_KEY.to_owned())?;
-                Ok(ParsedAction::Action(Action::CronsSet {
+                Ok(ParsedAction::authenticated(Action::CronsSet {
                     key: key.as_str().to_owned(),
                     enabled: sub == "enable",
                 }))
@@ -875,7 +884,7 @@ fn parse_keysets(tail: &[String]) -> Result<ParsedAction, String> {
                     database::queries::keysets::INPUT_FEE_PARTS_PER_THOUSAND_MAX,
                 ));
             };
-            Ok(ParsedAction::Action(Action::KeysetsRotate {
+            Ok(ParsedAction::authenticated(Action::KeysetsRotate {
                 input_fee_ppk,
                 expected_active_keyset_id,
             }))
@@ -1025,7 +1034,7 @@ fn parse_logs(tail: &[String]) -> Result<ParsedAction, String> {
     {
         return Err("--since must not be after --until".to_owned());
     }
-    Ok(ParsedAction::Action(Action::LogsList(Box::new(LogsList {
+    Ok(ParsedAction::authenticated(Action::LogsList(Box::new(LogsList {
         order,
         page_size,
         methods,
@@ -1212,7 +1221,7 @@ fn parse_melts_list_pending(args: &[String]) -> Result<ParsedAction, String> {
             },
         }
     };
-    Ok(ParsedAction::Action(Action::MeltsListPending { after, json }))
+    Ok(ParsedAction::authenticated(Action::MeltsListPending { after, json }))
 }
 
 fn parse_melts_reconcile(
@@ -1368,7 +1377,7 @@ fn parse_melts_reconcile(
             return Err("admin melts: specify exactly one of --settle or --fail".to_owned());
         },
     };
-    Ok(ParsedAction::Action(Action::MeltsReconcile { attempt, reason, resolution }))
+    Ok(ParsedAction::authenticated(Action::MeltsReconcile { attempt, reason, resolution }))
 }
 
 fn pending_melt_resolution(
@@ -1457,7 +1466,7 @@ fn parse_messages(tail: &[String]) -> Result<ParsedAction, String> {
                     },
                 }
             }
-            Ok(ParsedAction::Action(Action::MessagesListDead { address, after, json }))
+            Ok(ParsedAction::authenticated(Action::MessagesListDead { address, after, json }))
         },
         "revive" => {
             if contains_help(args) {
@@ -1469,7 +1478,7 @@ fn parse_messages(tail: &[String]) -> Result<ParsedAction, String> {
                     if parsed <= 0 {
                         return Err(format!("id {id}: must be positive"));
                     }
-                    Ok(ParsedAction::Action(Action::MessagesRevive { id: parsed }))
+                    Ok(ParsedAction::authenticated(Action::MessagesRevive { id: parsed }))
                 },
                 _ => Err("usage: serialmint admin messages revive <id>".to_owned()),
             }
@@ -1516,7 +1525,7 @@ fn parse_messages(tail: &[String]) -> Result<ParsedAction, String> {
             }
             let reason =
                 reason.ok_or_else(|| "admin messages dismiss: --reason is required".to_owned())?;
-            Ok(ParsedAction::Action(Action::MessagesDismiss { id, reason }))
+            Ok(ParsedAction::authenticated(Action::MessagesDismiss { id, reason }))
         },
         _ => Err(
             "usage: serialmint admin messages <list-dead|revive <id>|dismiss <id> --reason <text>>"
@@ -1617,13 +1626,91 @@ fn dial_socket_addr(address: std::net::SocketAddr) -> std::net::SocketAddr {
     }
 }
 
-pub(crate) async fn run(request: Request) -> Result<std::process::ExitCode, String> {
-    let endpoint = match request.endpoint {
-        Some(endpoint) => endpoint,
-        None => {
-            dial_socket_addr(crate::environment::read_admin_grpc_socket()?).to_string().parse()?
-        },
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EndpointSource {
+    Flag,
+    EnvVar,
+    AdminGrpcSocket,
+}
+
+impl EndpointSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Flag => "--endpoint",
+            Self::EnvVar => "SERIALMINT_ADMIN_ENDPOINT",
+            Self::AdminGrpcSocket => "ADMIN_GRPC_SOCKET",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaCertSource {
+    Flag,
+    EnvVar,
+}
+
+impl CaCertSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Flag => "--ca-cert",
+            Self::EnvVar => "SERIALMINT_ADMIN_CA_CERT",
+        }
+    }
+}
+
+fn resolve_endpoint(
+    cli_endpoint: Option<AdminEndpoint>,
+    cli_ca_cert: Option<std::path::PathBuf>,
+) -> Result<AdminEndpoint, String> {
+    resolve_endpoint_with(
+        cli_endpoint,
+        cli_ca_cert,
+        crate::environment::read_admin_endpoint,
+        crate::environment::default_admin_ca_cert_path,
+        crate::environment::read_admin_grpc_socket,
+    )
+}
+
+fn resolve_endpoint_with(
+    cli_endpoint: Option<AdminEndpoint>,
+    cli_ca_cert: Option<std::path::PathBuf>,
+    read_env_endpoint: impl FnOnce() -> Result<Option<String>, String>,
+    read_env_ca_cert: impl FnOnce() -> Result<Option<std::path::PathBuf>, String>,
+    read_admin_socket: impl FnOnce() -> Result<std::net::SocketAddr, String>,
+) -> Result<AdminEndpoint, String> {
+    let (mut endpoint, endpoint_source) = if let Some(endpoint) = cli_endpoint {
+        (endpoint, EndpointSource::Flag)
+    } else {
+        let (raw, source) = match read_env_endpoint()? {
+            Some(raw) => (raw, EndpointSource::EnvVar),
+            None => (
+                dial_socket_addr(read_admin_socket()?).to_string(),
+                EndpointSource::AdminGrpcSocket,
+            ),
+        };
+        (AdminEndpoint::parse(source, &raw)?, source)
     };
+    let ca_cert = match cli_ca_cert {
+        Some(path) => Some((path, CaCertSource::Flag)),
+        None => read_env_ca_cert()?.map(|path| (path, CaCertSource::EnvVar)),
+    };
+    if let Some((path, ca_source)) = ca_cert {
+        match &mut endpoint {
+            AdminEndpoint::Https { ca_cert: slot, .. } => *slot = Some(path),
+            AdminEndpoint::Http(_) => {
+                return Err(format!(
+                    "{} requires an https:// endpoint (resolved endpoint from {} uses http://)",
+                    ca_source.as_str(),
+                    endpoint_source.as_str(),
+                ));
+            },
+        }
+    }
+    Ok(endpoint)
+}
+
+pub(crate) async fn run(request: Request) -> Result<std::process::ExitCode, String> {
+    let endpoint = resolve_endpoint(request.endpoint, request.ca_cert)?;
     let session_file = match request.session_file {
         Some(path) => path,
         None => crate::environment::default_admin_session_path()?,
@@ -1641,7 +1728,7 @@ pub(crate) async fn run(request: Request) -> Result<std::process::ExitCode, Stri
             result = run_with_io(
                 &endpoint,
                 &session_file,
-                request.action,
+                request.operation,
                 &mut io,
             ) => return result,
         }
@@ -1650,7 +1737,7 @@ pub(crate) async fn run(request: Request) -> Result<std::process::ExitCode, Stri
     } else {
         let mut input = stdin.lock();
         let mut io = Io { input: Input::Buffered(&mut input), out: &mut out, prompt: &mut prompt };
-        run_with_io(&endpoint, &session_file, request.action, &mut io).await
+        run_with_io(&endpoint, &session_file, request.operation, &mut io).await
     }
 }
 
@@ -1972,16 +2059,21 @@ fn remove_session_token(path: &std::path::Path) -> Result<(), String> {
     }
 }
 
+fn bearer_metadata(
+    token: &zeroize::Zeroizing<String>,
+) -> Result<tonic::metadata::MetadataValue<tonic::metadata::Ascii>, String> {
+    let header = zeroize::Zeroizing::new(format!("Bearer {}", token.as_str()));
+    tonic::metadata::MetadataValue::try_from(header.as_str())
+        .map_err(|_| "stored session token is not valid ASCII metadata".to_owned())
+}
+
 fn authorized<T>(
     message: T,
-    token: &zeroize::Zeroizing<String>,
-) -> Result<tonic::Request<T>, String> {
+    bearer: &tonic::metadata::MetadataValue<tonic::metadata::Ascii>,
+) -> tonic::Request<T> {
     let mut request = tonic::Request::new(message);
-    let header = zeroize::Zeroizing::new(format!("Bearer {}", token.as_str()));
-    let value = tonic::metadata::MetadataValue::try_from(header.as_str())
-        .map_err(|_| "stored session token is not valid ASCII metadata".to_owned())?;
-    request.metadata_mut().insert("authorization", value);
-    Ok(request)
+    request.metadata_mut().insert("authorization", bearer.clone());
+    request
 }
 
 fn format_status(status: &tonic::Status) -> String {
@@ -2582,47 +2674,76 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
     if summary.is_empty() || summary.len() > LOG_SUMMARY_BYTES_MAX { fallback() } else { summary }
 }
 
-async fn run_with_io(
-    endpoint: &AdminEndpoint,
-    session_file: &std::path::Path,
-    action: Action,
-    io: &mut Io<'_>,
-) -> Result<std::process::ExitCode, String> {
+type AdminClient =
+    crate::proto::admin::admin_service_client::AdminServiceClient<tonic::transport::Channel>;
+
+async fn connect_admin_client(endpoint: &AdminEndpoint) -> Result<AdminClient, String> {
     let channel = build_endpoint(endpoint)?
         .connect()
         .await
         .map_err(|error| format!("connect {endpoint}: {error}"))?;
-    let mut client = crate::proto::admin::admin_service_client::AdminServiceClient::new(channel);
-    match action {
-        Action::SignIn { email } => {
-            let password = io.prompt_secret("Password").await?;
-            let second_factor = prompt_second_factor(io).await?.into();
-            let response = client
-                .sign_in(crate::proto::admin::SignInRequest {
-                    email,
-                    password: (*password).clone(),
-                    second_factor: Some(second_factor),
-                })
-                .await
-                .map_err(|status| format_status(&status))?
-                .into_inner();
-            let token = zeroize::Zeroizing::new(response.session_token);
-            write_session_token(session_file, &token)?;
-            writeln!(io.out, "signed in; session saved to {}", session_file.display())
-                .map_err(|error| format!("stdout: {error}"))?;
-            if response.password_must_change {
-                writeln!(
-                    io.out,
-                    "password_must_change: true (run `serialmint admin change-password`)"
-                )
-                .map_err(|error| format!("stdout: {error}"))?;
-            }
-            io.out.flush().map_err(|error| format!("stdout: {error}"))?;
+    Ok(crate::proto::admin::admin_service_client::AdminServiceClient::new(channel))
+}
+
+async fn run_with_io(
+    endpoint: &AdminEndpoint,
+    session_file: &std::path::Path,
+    operation: Operation,
+    io: &mut Io<'_>,
+) -> Result<std::process::ExitCode, String> {
+    match operation {
+        Operation::SignIn { email } => {
+            let client = connect_admin_client(endpoint).await?;
+            sign_in(client, session_file, email, io).await?;
+            Ok(std::process::ExitCode::SUCCESS)
         },
+        Operation::Authenticated(action) => {
+            let bearer = bearer_metadata(&read_session_token(session_file)?)?;
+            let client = connect_admin_client(endpoint).await?;
+            run_authenticated(client, &bearer, session_file, action, io).await
+        },
+    }
+}
+
+async fn sign_in(
+    mut client: AdminClient,
+    session_file: &std::path::Path,
+    email: String,
+    io: &mut Io<'_>,
+) -> Result<(), String> {
+    let password = io.prompt_secret("Password").await?;
+    let second_factor = prompt_second_factor(io).await?.into();
+    let response = client
+        .sign_in(crate::proto::admin::SignInRequest {
+            email,
+            password: (*password).clone(),
+            second_factor: Some(second_factor),
+        })
+        .await
+        .map_err(|status| format_status(&status))?
+        .into_inner();
+    let token = zeroize::Zeroizing::new(response.session_token);
+    write_session_token(session_file, &token)?;
+    writeln!(io.out, "signed in; session saved to {}", session_file.display())
+        .map_err(|error| format!("stdout: {error}"))?;
+    if response.password_must_change {
+        writeln!(io.out, "password_must_change: true (run `serialmint admin change-password`)")
+            .map_err(|error| format!("stdout: {error}"))?;
+    }
+    io.out.flush().map_err(|error| format!("stdout: {error}"))
+}
+
+async fn run_authenticated(
+    mut client: AdminClient,
+    bearer: &tonic::metadata::MetadataValue<tonic::metadata::Ascii>,
+    session_file: &std::path::Path,
+    action: Action,
+    io: &mut Io<'_>,
+) -> Result<std::process::ExitCode, String> {
+    match action {
         Action::SignOut => {
-            let token = read_session_token(session_file)?;
             client
-                .sign_out(authorized(crate::proto::admin::SignOutRequest {}, &token)?)
+                .sign_out(authorized(crate::proto::admin::SignOutRequest {}, bearer))
                 .await
                 .map_err(|status| format_status(&status))?;
             remove_session_token(session_file)?;
@@ -2631,7 +2752,6 @@ async fn run_with_io(
                 .map_err(|error| format!("stdout: {error}"))?;
         },
         Action::ChangePassword => {
-            let token = read_session_token(session_file)?;
             let current_password = io.prompt_secret("Current password").await?;
             let new_password = io.prompt_secret("New password").await?;
             let confirm_password = io.prompt_secret("Confirm new password").await?;
@@ -2645,31 +2765,29 @@ async fn run_with_io(
                     new_password: (*new_password).clone(),
                     second_factor: Some(second_factor),
                 },
-                &token,
-            )?;
+                bearer,
+            );
             client.change_password(request).await.map_err(|status| format_status(&status))?;
             writeln!(io.out, "password changed")
                 .and_then(|()| io.out.flush())
                 .map_err(|error| format!("stdout: {error}"))?;
         },
         Action::WhoAmI { json } => {
-            let token = read_session_token(session_file)?;
             let response = client
-                .who_am_i(authorized(crate::proto::admin::WhoAmIRequest {}, &token)?)
+                .who_am_i(authorized(crate::proto::admin::WhoAmIRequest {}, bearer))
                 .await
                 .map_err(|status| format_status(&status))?
                 .into_inner();
             write_whoami(io.out, &response, json)?;
         },
         Action::AdminsList { after, active_only, json } => {
-            let token = read_session_token(session_file)?;
             let request = authorized(
                 crate::proto::admin::ListAdminsRequest {
                     after: after.map(|id| i64::from(*id)),
                     active_only: active_only.then_some(true),
                 },
-                &token,
-            )?;
+                bearer,
+            );
             let response = client
                 .list_admins(request)
                 .await
@@ -2678,9 +2796,8 @@ async fn run_with_io(
             write_admins_list(io.out, &response, json)?;
         },
         Action::TotpEnrol => {
-            let token = read_session_token(session_file)?;
             let response = client
-                .enrol_totp(authorized(crate::proto::admin::EnrolTotpRequest {}, &token)?)
+                .enrol_totp(authorized(crate::proto::admin::EnrolTotpRequest {}, bearer))
                 .await
                 .map_err(|status| format_status(&status))?
                 .into_inner();
@@ -2690,7 +2807,6 @@ async fn run_with_io(
                 .map_err(|error| format!("stdout: {error}"))?;
         },
         Action::TotpConfirm => {
-            let token = read_session_token(session_file)?;
             let password = io.prompt_secret("Password").await?;
             let totp_code = io.prompt_secret("TOTP code").await?;
             let request = authorized(
@@ -2698,8 +2814,8 @@ async fn run_with_io(
                     password: (*password).clone(),
                     totp_code: (*totp_code).clone(),
                 },
-                &token,
-            )?;
+                bearer,
+            );
             let response = client
                 .confirm_totp(request)
                 .await
@@ -2714,21 +2830,19 @@ async fn run_with_io(
             io.out.flush().map_err(|error| format!("stdout: {error}"))?;
         },
         Action::TotpRemove => {
-            let token = read_session_token(session_file)?;
             let proof = prompt_step_up(io).await?;
             let request =
-                authorized(crate::proto::admin::RemoveTotpRequest { proof: Some(proof) }, &token)?;
+                authorized(crate::proto::admin::RemoveTotpRequest { proof: Some(proof) }, bearer);
             client.remove_totp(request).await.map_err(|status| format_status(&status))?;
             writeln!(io.out, "totp removed")
                 .and_then(|()| io.out.flush())
                 .map_err(|error| format!("stdout: {error}"))?;
         },
         Action::PermissionsList { public_id, after, json } => {
-            let token = read_session_token(session_file)?;
             let request = authorized(
                 crate::proto::admin::ListPermissionsRequest { public_id, after },
-                &token,
-            )?;
+                bearer,
+            );
             let response = client
                 .list_permissions(request)
                 .await
@@ -2737,7 +2851,6 @@ async fn run_with_io(
             write_permissions_list(io.out, &response, json)?;
         },
         Action::PermissionsGrant { public_id, method, expires_at } => {
-            let token = read_session_token(session_file)?;
             let proof = prompt_step_up(io).await?;
             let expiry = match expires_at {
                 Some(ts) => crate::proto::admin::grant_permission_request::Expiry::ExpiresAt(ts),
@@ -2750,15 +2863,14 @@ async fn run_with_io(
                     expiry: Some(expiry),
                     proof: Some(proof),
                 },
-                &token,
-            )?;
+                bearer,
+            );
             client.grant_permission(request).await.map_err(|status| format_status(&status))?;
             writeln!(io.out, "permission granted")
                 .and_then(|()| io.out.flush())
                 .map_err(|error| format!("stdout: {error}"))?;
         },
         Action::PermissionsRevoke { public_id, method } => {
-            let token = read_session_token(session_file)?;
             let proof = prompt_step_up(io).await?;
             let request = authorized(
                 crate::proto::admin::RevokePermissionRequest {
@@ -2766,24 +2878,22 @@ async fn run_with_io(
                     method,
                     proof: Some(proof),
                 },
-                &token,
-            )?;
+                bearer,
+            );
             client.revoke_permission(request).await.map_err(|status| format_status(&status))?;
             writeln!(io.out, "permission revoked")
                 .and_then(|()| io.out.flush())
                 .map_err(|error| format!("stdout: {error}"))?;
         },
         Action::CronsList { json } => {
-            let token = read_session_token(session_file)?;
             let response = client
-                .list_crons(authorized(crate::proto::admin::ListCronsRequest {}, &token)?)
+                .list_crons(authorized(crate::proto::admin::ListCronsRequest {}, bearer))
                 .await
                 .map_err(|status| format_status(&status))?
                 .into_inner();
             write_crons_list(io.out, &response, json)?;
         },
         Action::CronsSet { key, enabled } => {
-            let token = read_session_token(session_file)?;
             let (switch, label) = if enabled {
                 (crate::proto::admin::set_cron_enabled_request::Switch::On(()), "enabled")
             } else {
@@ -2803,29 +2913,27 @@ async fn run_with_io(
                     key: key.clone(),
                     switch: Some(switch),
                 },
-                &token,
-            )?;
+                bearer,
+            );
             client.set_cron_enabled(request).await.map_err(|status| format_status(&status))?;
             writeln!(io.out, "cron {key}: {label}")
                 .and_then(|()| io.out.flush())
                 .map_err(|error| format!("stdout: {error}"))?;
         },
         Action::KeysetsList { json } => {
-            let token = read_session_token(session_file)?;
             let response = client
-                .list_keysets(authorized(crate::proto::admin::ListKeysetsRequest {}, &token)?)
+                .list_keysets(authorized(crate::proto::admin::ListKeysetsRequest {}, bearer))
                 .await
                 .map_err(|status| format_status(&status))?
                 .into_inner();
             write_keysets_list(io.out, &response, json)?;
         },
         Action::KeysetsRotate { input_fee_ppk, expected_active_keyset_id } => {
-            let token = read_session_token(session_file)?;
             let (keyset_id, details) = if let Some(id) = expected_active_keyset_id {
                 (id, String::new())
             } else {
                 let listed = client
-                    .list_keysets(authorized(crate::proto::admin::ListKeysetsRequest {}, &token)?)
+                    .list_keysets(authorized(crate::proto::admin::ListKeysetsRequest {}, bearer))
                     .await
                     .map_err(|status| format_status(&status))?
                     .into_inner();
@@ -2871,8 +2979,8 @@ async fn run_with_io(
                     expected_active_keyset_id: keyset_id.to_hex(),
                     proof: Some(proof),
                 },
-                &token,
-            )?;
+                bearer,
+            );
             let rotated = client
                 .rotate_keyset(request)
                 .await
@@ -2898,7 +3006,6 @@ async fn run_with_io(
                 mutations_only,
                 json,
             } = *logs_list;
-            let token = read_session_token(session_file)?;
             let (direction, after, before) = match order {
                 database::queries::admin_logs::Order::Asc { after } => {
                     (crate::proto::admin::admin_log_order::Direction::Asc(()), after, None)
@@ -2923,8 +3030,8 @@ async fn run_with_io(
                     to: until,
                     mutations_only: mutations_only.then_some(true),
                 },
-                &token,
-            )?;
+                bearer,
+            );
             let response = client
                 .list_admin_logs(request)
                 .await
@@ -2933,10 +3040,9 @@ async fn run_with_io(
             write_logs_list(io.out, &response, json)?;
         },
         Action::MeltsListPending { after, json } => {
-            let token = read_session_token(session_file)?;
             let after = after.map(crate::proto::admin::PendingMeltCursor::from);
             let request =
-                authorized(crate::proto::admin::ListPendingMeltsRequest { after }, &token)?;
+                authorized(crate::proto::admin::ListPendingMeltsRequest { after }, bearer);
             let response = client
                 .list_pending_melts(request)
                 .await
@@ -2945,7 +3051,6 @@ async fn run_with_io(
             write_melts_list_pending(io.out, &response, json)?;
         },
         Action::MeltsReconcile { attempt, reason, resolution } => {
-            let token = read_session_token(session_file)?;
             let summary = match &resolution {
                 MeltReconcileResolution::Settle { fee_paid_satoshis } => {
                     format!("SETTLE (fee_paid={} sats)", **fee_paid_satoshis)
@@ -3021,8 +3126,8 @@ async fn run_with_io(
                             resolution: Some(proto_resolution),
                             proof: Some(proof),
                         },
-                        &token,
-                    )?;
+                        bearer,
+                    );
                     client
                         .reconcile_stuck_melt(request)
                         .await
@@ -3039,8 +3144,8 @@ async fn run_with_io(
                             resolution: Some(pending_melt_resolution(proto_resolution)),
                             proof: Some(proof),
                         },
-                        &token,
-                    )?;
+                        bearer,
+                    );
                     let response = client
                         .resolve_pending_melt(request)
                         .await
@@ -3064,11 +3169,8 @@ async fn run_with_io(
             .map_err(|error| format!("stdout: {error}"))?;
         },
         Action::MessagesListDead { address, after, json } => {
-            let token = read_session_token(session_file)?;
-            let request = authorized(
-                crate::proto::admin::ListDeadMessagesRequest { address, after },
-                &token,
-            )?;
+            let request =
+                authorized(crate::proto::admin::ListDeadMessagesRequest { address, after }, bearer);
             let response = client
                 .list_dead_messages(request)
                 .await
@@ -3077,7 +3179,6 @@ async fn run_with_io(
             write_messages_list_dead(io.out, &response, json)?;
         },
         Action::MessagesRevive { id } => {
-            let token = read_session_token(session_file)?;
             let confirmation = io
                 .prompt_line(&format!(
                     "Revive dead outbox message {id}? Revival can dispatch another Lightning \
@@ -3087,14 +3188,13 @@ async fn run_with_io(
             if confirmation.as_str() != "yes" {
                 return Err("message revival aborted".to_owned());
             }
-            let request = authorized(crate::proto::admin::ReviveMessageRequest { id }, &token)?;
+            let request = authorized(crate::proto::admin::ReviveMessageRequest { id }, bearer);
             client.revive_message(request).await.map_err(|status| format_status(&status))?;
             writeln!(io.out, "message {id} revived")
                 .and_then(|()| io.out.flush())
                 .map_err(|error| format!("stdout: {error}"))?;
         },
         Action::MessagesDismiss { id, reason } => {
-            let token = read_session_token(session_file)?;
             let message_id = *id;
             let confirmation = io
                 .prompt_line(&format!(
@@ -3107,16 +3207,15 @@ async fn run_with_io(
             }
             let request = authorized(
                 crate::proto::admin::DismissMessageRequest { id: message_id, reason },
-                &token,
-            )?;
+                bearer,
+            );
             client.dismiss_message(request).await.map_err(|status| format_status(&status))?;
             writeln!(io.out, "message {message_id} dismissed")
                 .and_then(|()| io.out.flush())
                 .map_err(|error| format!("stdout: {error}"))?;
         },
         Action::Solvency { json } => {
-            let token = read_session_token(session_file)?;
-            let request = authorized(crate::proto::admin::GetSolvencyRequest {}, &token)?;
+            let request = authorized(crate::proto::admin::GetSolvencyRequest {}, bearer);
             let response = client
                 .get_solvency(request)
                 .await
@@ -3126,8 +3225,7 @@ async fn run_with_io(
                 .map_err(|error| format!("solvency: {error}"));
         },
         Action::ControlsGet { json } => {
-            let token = read_session_token(session_file)?;
-            let request = authorized(crate::proto::admin::GetControlsRequest {}, &token)?;
+            let request = authorized(crate::proto::admin::GetControlsRequest {}, bearer);
             let response = client
                 .get_controls(request)
                 .await
@@ -3136,7 +3234,6 @@ async fn run_with_io(
             write_operational_controls(io.out, &response, json)?;
         },
         Action::ControlsSet { update, json } => {
-            let token = read_session_token(session_file)?;
             let motd_update = match update.motd() {
                 features::operational_controls::MotdUpdate::Keep => {
                     crate::proto::admin::set_controls_request::MotdUpdate::Keep(())
@@ -3156,8 +3253,8 @@ async fn run_with_io(
                     melt_disabled: update.melt_disabled(),
                     motd_update: Some(motd_update),
                 },
-                &token,
-            )?;
+                bearer,
+            );
             let response = client
                 .set_controls(request)
                 .await
@@ -4342,6 +4439,19 @@ mod tests {
         }
     }
 
+    fn authenticated(operation: crate::admin_cli::Operation) -> crate::admin_cli::Action {
+        match operation {
+            crate::admin_cli::Operation::Authenticated(action) => action,
+            crate::admin_cli::Operation::SignIn { email } => {
+                panic!("expected an authenticated action, got sign-in for {email}")
+            },
+        }
+    }
+
+    fn parse_authenticated(items: &[&str]) -> crate::admin_cli::Action {
+        authenticated(parse_request(items).operation)
+    }
+
     #[test]
     fn reconcile_requires_an_attempt_and_an_explicit_fee_or_inactive_dispatch() {
         let hash = database::queries::mint_quotes::PaymentHash::new([0xaa; 32]);
@@ -4386,7 +4496,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                parse_request(&[&args[..], tail].concat()).action,
+                parse_authenticated(&[&args[..], tail].concat()),
                 crate::admin_cli::Action::MeltsReconcile {
                     attempt: features::melt::MeltAttempt::ById {
                         id: database::types::MeltQuoteId::from_positive(42).unwrap(),
@@ -4454,20 +4564,23 @@ mod tests {
             parsed,
             crate::admin_cli::Request {
                 endpoint: Some("127.0.0.1:50052".parse().unwrap()),
+                ca_cert: None,
                 session_file: Some(std::path::PathBuf::from("/tmp/tok")),
-                action: crate::admin_cli::Action::LogsList(Box::new(crate::admin_cli::LogsList {
-                    order: database::queries::admin_logs::Order::Asc {
-                        after: Some(database::types::AdminLogId::from_positive(42).unwrap()),
-                    },
-                    page_size: Some(database::queries::admin_logs::PageSize::new(25).unwrap()),
-                    methods: Vec::new(),
-                    admin: None,
-                    codes: Vec::new(),
-                    since: None,
-                    until: None,
-                    mutations_only: false,
-                    json: false,
-                })),
+                operation: crate::admin_cli::Operation::Authenticated(
+                    crate::admin_cli::Action::LogsList(Box::new(crate::admin_cli::LogsList {
+                        order: database::queries::admin_logs::Order::Asc {
+                            after: Some(database::types::AdminLogId::from_positive(42).unwrap()),
+                        },
+                        page_size: Some(database::queries::admin_logs::PageSize::new(25).unwrap()),
+                        methods: Vec::new(),
+                        admin: None,
+                        codes: Vec::new(),
+                        since: None,
+                        until: None,
+                        mutations_only: false,
+                        json: false,
+                    }))
+                ),
             }
         );
         let swapped = parse_request(&[
@@ -4520,9 +4633,13 @@ mod tests {
             with_tls_before.endpoint,
             Some(crate::admin_cli::AdminEndpoint::Https {
                 authority: "mint.example.com:443".parse().unwrap(),
-                ca_cert: Some("/tmp/ca.pem".into()),
+                ca_cert: None,
             })
         );
+        assert_eq!(with_tls_before.ca_cert, Some(std::path::PathBuf::from("/tmp/ca.pem")));
+        let ca_only = parse_request(&["whoami", "--ca-cert", "/tmp/ca.pem"]);
+        assert_eq!(ca_only.endpoint, None);
+        assert_eq!(ca_only.ca_cert, Some(std::path::PathBuf::from("/tmp/ca.pem")));
 
         assert!(crate::admin_cli::parse(&words(&["--endpoint"])).is_err());
         assert!(crate::admin_cli::parse(&words(&["--endpoint", "bad"])).is_err());
@@ -4595,11 +4712,11 @@ mod tests {
         }
 
         assert_eq!(
-            parse_request(&["sign-in", "a@b.c"]).action,
-            crate::admin_cli::Action::SignIn { email: "a@b.c".to_owned() }
+            parse_request(&["sign-in", "a@b.c"]).operation,
+            crate::admin_cli::Operation::SignIn { email: "a@b.c".to_owned() }
         );
         assert_eq!(
-            parse_request(&["list", "--after", "42", "--active-only"]).action,
+            parse_authenticated(&["list", "--after", "42", "--active-only"]),
             crate::admin_cli::Action::AdminsList {
                 after: Some(database::types::AdminUserId::from_positive(42).unwrap()),
                 active_only: true,
@@ -4607,7 +4724,7 @@ mod tests {
             }
         );
         assert_eq!(
-            parse_request(&["list", "--active-only", "--after", "42"]).action,
+            parse_authenticated(&["list", "--active-only", "--after", "42"]),
             crate::admin_cli::Action::AdminsList {
                 after: Some(database::types::AdminUserId::from_positive(42).unwrap()),
                 active_only: true,
@@ -4630,22 +4747,22 @@ mod tests {
             ("change-password", crate::admin_cli::Action::ChangePassword),
             ("whoami", crate::admin_cli::Action::WhoAmI { json: false }),
         ] {
-            assert_eq!(parse_request(&[cmd]).action, expected);
+            assert_eq!(parse_authenticated(&[cmd]), expected);
             assert!(crate::admin_cli::parse(&words(&[cmd, "extra"])).is_err());
         }
 
-        assert_eq!(parse_request(&["totp", "enrol"]).action, crate::admin_cli::Action::TotpEnrol);
+        assert_eq!(parse_authenticated(&["totp", "enrol"]), crate::admin_cli::Action::TotpEnrol);
         assert_eq!(
-            parse_request(&["totp", "confirm"]).action,
+            parse_authenticated(&["totp", "confirm"]),
             crate::admin_cli::Action::TotpConfirm
         );
-        assert_eq!(parse_request(&["totp", "remove"]).action, crate::admin_cli::Action::TotpRemove);
+        assert_eq!(parse_authenticated(&["totp", "remove"]), crate::admin_cli::Action::TotpRemove);
         assert!(crate::admin_cli::parse(&words(&["totp", "bad"])).is_err());
 
         let uid = "01955555-5555-7555-8555-555555555555";
         let method = "/serialmint.admin.v1.AdminService/ListKeysets";
         assert_eq!(
-            parse_request(&["permissions", "list", uid]).action,
+            parse_authenticated(&["permissions", "list", uid]),
             crate::admin_cli::Action::PermissionsList {
                 public_id: uid.to_owned(),
                 after: None,
@@ -4653,7 +4770,7 @@ mod tests {
             }
         );
         assert_eq!(
-            parse_request(&["permissions", "list", uid, "--after", "9"]).action,
+            parse_authenticated(&["permissions", "list", uid, "--after", "9"]),
             crate::admin_cli::Action::PermissionsList {
                 public_id: uid.to_owned(),
                 after: Some(9),
@@ -4666,7 +4783,7 @@ mod tests {
             crate::admin_cli::parse(&words(&["permissions", "list", uid, "--bad", "1"])).is_err()
         );
         assert_eq!(
-            parse_request(&["permissions", "grant", uid, method]).action,
+            parse_authenticated(&["permissions", "grant", uid, method]),
             crate::admin_cli::Action::PermissionsGrant {
                 public_id: uid.to_owned(),
                 method: method.to_owned(),
@@ -4674,7 +4791,7 @@ mod tests {
             }
         );
         assert_eq!(
-            parse_request(&["permissions", "grant", uid, method, "--never"]).action,
+            parse_authenticated(&["permissions", "grant", uid, method, "--never"]),
             crate::admin_cli::Action::PermissionsGrant {
                 public_id: uid.to_owned(),
                 method: method.to_owned(),
@@ -4690,7 +4807,7 @@ mod tests {
             "2027-01-01T00:00:00Z",
         ]);
         assert_eq!(
-            grant.action,
+            authenticated(grant.operation),
             crate::admin_cli::Action::PermissionsGrant {
                 public_id: uid.to_owned(),
                 method: method.to_owned(),
@@ -4700,7 +4817,7 @@ mod tests {
         let grant_unix =
             parse_request(&["permissions", "grant", uid, method, "--expires-at", "1800000000"]);
         assert_eq!(
-            grant_unix.action,
+            authenticated(grant_unix.operation),
             crate::admin_cli::Action::PermissionsGrant {
                 public_id: uid.to_owned(),
                 method: method.to_owned(),
@@ -4724,7 +4841,7 @@ mod tests {
             .is_err()
         );
         assert_eq!(
-            parse_request(&["permissions", "revoke", uid, method]).action,
+            parse_authenticated(&["permissions", "revoke", uid, method]),
             crate::admin_cli::Action::PermissionsRevoke {
                 public_id: uid.to_owned(),
                 method: method.to_owned(),
@@ -4734,15 +4851,15 @@ mod tests {
         assert!(crate::admin_cli::parse(&words(&["permissions", "bad"])).is_err());
 
         assert_eq!(
-            parse_request(&["crons", "list"]).action,
+            parse_authenticated(&["crons", "list"]),
             crate::admin_cli::Action::CronsList { json: false }
         );
         assert_eq!(
-            parse_request(&["crons", "enable", "k"]).action,
+            parse_authenticated(&["crons", "enable", "k"]),
             crate::admin_cli::Action::CronsSet { key: "k".to_owned(), enabled: true }
         );
         assert_eq!(
-            parse_request(&["crons", "disable", "k"]).action,
+            parse_authenticated(&["crons", "disable", "k"]),
             crate::admin_cli::Action::CronsSet { key: "k".to_owned(), enabled: false }
         );
         let longest = "a".repeat(database::queries::cron_runs::KEY_SIZE_MAX);
@@ -4757,13 +4874,16 @@ mod tests {
         assert!(crate::admin_cli::parse(&words(&["crons", "bad", "k"])).is_err());
 
         assert_eq!(
-            parse_request(&["keysets", "list"]).action,
+            parse_authenticated(&["keysets", "list"]),
             crate::admin_cli::Action::KeysetsList { json: false }
         );
         let rotate =
             parse_request(&["keysets", "rotate", "--unit", "sat", "--input-fee", "100000"]);
+        let rotate_swapped =
+            parse_request(&["keysets", "rotate", "--input-fee", "100000", "--unit", "sat"]);
+        assert_eq!(rotate_swapped.operation, rotate.operation);
         assert_eq!(
-            rotate.action,
+            authenticated(rotate.operation),
             crate::admin_cli::Action::KeysetsRotate {
                 input_fee_ppk: database::queries::keysets::InputFeePartsPerThousand::new(100_000)
                     .unwrap(),
@@ -4772,15 +4892,12 @@ mod tests {
         );
         let rotate_zero = parse_request(&["keysets", "rotate", "--input-fee", "0"]);
         assert_eq!(
-            rotate_zero.action,
+            authenticated(rotate_zero.operation),
             crate::admin_cli::Action::KeysetsRotate {
                 input_fee_ppk: database::queries::keysets::InputFeePartsPerThousand::ZERO,
                 expected_active_keyset_id: None,
             }
         );
-        let rotate_swapped =
-            parse_request(&["keysets", "rotate", "--input-fee", "100000", "--unit", "sat"]);
-        assert_eq!(rotate_swapped.action, rotate.action);
         let rotate_expected = parse_request(&[
             "keysets",
             "rotate",
@@ -4790,7 +4907,7 @@ mod tests {
             "25",
         ]);
         assert_eq!(
-            rotate_expected.action,
+            authenticated(rotate_expected.operation),
             crate::admin_cli::Action::KeysetsRotate {
                 input_fee_ppk: database::queries::keysets::InputFeePartsPerThousand::new(25)
                     .unwrap(),
@@ -4862,11 +4979,11 @@ mod tests {
         assert!(crate::admin_cli::parse(&words(&["logs", "list", "--bad"])).is_err());
 
         assert_eq!(
-            parse_request(&["melts", "list-pending"]).action,
+            parse_authenticated(&["melts", "list-pending"]),
             crate::admin_cli::Action::MeltsListPending { after: None, json: false }
         );
         assert_eq!(
-            parse_request(&[
+            parse_authenticated(&[
                 "melts",
                 "list-pending",
                 "--after-seconds",
@@ -4875,15 +4992,14 @@ mod tests {
                 "5",
                 "--after-id",
                 "3",
-            ])
-            .action,
+            ]),
             crate::admin_cli::Action::MeltsListPending {
                 after: Some(crate::admin_cli::MeltCursor { seconds: 10, nanos: 5, id: 3 }),
                 json: false,
             }
         );
         assert_eq!(
-            parse_request(&[
+            parse_authenticated(&[
                 "melts",
                 "list-pending",
                 "--after-nanos",
@@ -4892,24 +5008,35 @@ mod tests {
                 "3",
                 "--after-seconds",
                 "10",
-            ])
-            .action,
+            ]),
             crate::admin_cli::Action::MeltsListPending {
                 after: Some(crate::admin_cli::MeltCursor { seconds: 10, nanos: 5, id: 3 }),
                 json: false,
             }
         );
         assert_eq!(
-            parse_request(&["melts", "list-pending", "--after-id", "3", "--after-seconds", "10"])
-                .action,
+            parse_authenticated(&[
+                "melts",
+                "list-pending",
+                "--after-id",
+                "3",
+                "--after-seconds",
+                "10"
+            ]),
             crate::admin_cli::Action::MeltsListPending {
                 after: Some(crate::admin_cli::MeltCursor { seconds: 10, nanos: 0, id: 3 }),
                 json: false,
             }
         );
         assert_eq!(
-            parse_request(&["melts", "list-pending", "--after-id", "3", "--after-seconds", "0"])
-                .action,
+            parse_authenticated(&[
+                "melts",
+                "list-pending",
+                "--after-id",
+                "3",
+                "--after-seconds",
+                "0"
+            ]),
             crate::admin_cli::Action::MeltsListPending {
                 after: Some(crate::admin_cli::MeltCursor { seconds: 0, nanos: 0, id: 3 }),
                 json: false,
@@ -5017,7 +5144,7 @@ mod tests {
                 panic!("expected request, got {parsed:?}");
             };
             assert_eq!(
-                request.action,
+                authenticated(request.operation),
                 crate::admin_cli::Action::MeltsReconcile {
                     attempt,
                     reason: "verified on LND".to_owned(),
@@ -5042,13 +5169,13 @@ mod tests {
         assert!(crate::admin_cli::parse(&words(&["melts", "resolve"])).is_err());
         assert!(crate::admin_cli::parse(&words(&["melts", "resolve", "bad"])).is_err());
         assert_eq!(
-            parse_request(&["solvency"]).action,
+            parse_authenticated(&["solvency"]),
             crate::admin_cli::Action::Solvency { json: false }
         );
         assert!(crate::admin_cli::parse(&words(&["solvency", "extra"])).is_err());
 
         assert_eq!(
-            parse_request(&["messages", "list-dead", "--address", "melt", "--after", "7"]).action,
+            parse_authenticated(&["messages", "list-dead", "--address", "melt", "--after", "7"]),
             crate::admin_cli::Action::MessagesListDead {
                 address: Some("melt".to_owned()),
                 after: Some(7),
@@ -5056,7 +5183,7 @@ mod tests {
             }
         );
         assert_eq!(
-            parse_request(&["messages", "list-dead", "--after", "7", "--address", "melt"]).action,
+            parse_authenticated(&["messages", "list-dead", "--after", "7", "--address", "melt"]),
             crate::admin_cli::Action::MessagesListDead {
                 address: Some("melt".to_owned()),
                 after: Some(7),
@@ -5064,17 +5191,17 @@ mod tests {
             }
         );
         assert_eq!(
-            parse_request(&["messages", "revive", "9"]).action,
+            parse_authenticated(&["messages", "revive", "9"]),
             crate::admin_cli::Action::MessagesRevive { id: 9 }
         );
         let nine = database::queries::outbox::MessageId::parse("9").unwrap();
         assert_eq!(
-            parse_request(&["messages", "dismiss", "9", "--reason", "OPS-9"]).action,
+            parse_authenticated(&["messages", "dismiss", "9", "--reason", "OPS-9"]),
             crate::admin_cli::Action::MessagesDismiss { id: nine, reason: "OPS-9".to_owned() }
         );
         let max_reason = "x".repeat(handlers::grpc::admin::RECONCILE_REASON_BYTES_MAX);
         assert_eq!(
-            parse_request(&["messages", "dismiss", "9", "--reason", &max_reason]).action,
+            parse_authenticated(&["messages", "dismiss", "9", "--reason", &max_reason]),
             crate::admin_cli::Action::MessagesDismiss { id: nine, reason: max_reason }
         );
         assert_eq!(
@@ -5150,7 +5277,10 @@ mod tests {
         }
         let parsed = parse_request(&["whoami", "--session-file", "./--help"]);
         assert_eq!(parsed.session_file.unwrap(), std::path::Path::new("./--help"));
-        assert_eq!(parsed.action, crate::admin_cli::Action::WhoAmI { json: false });
+        assert_eq!(
+            authenticated(parsed.operation),
+            crate::admin_cli::Action::WhoAmI { json: false }
+        );
     }
 
     #[test]
@@ -5170,20 +5300,23 @@ mod tests {
             trailing,
             crate::admin_cli::Request {
                 endpoint: Some("mint.internal:50052".parse().unwrap()),
+                ca_cert: None,
                 session_file: Some(std::path::PathBuf::from("/tmp/tok")),
-                action: crate::admin_cli::Action::LogsList(Box::new(crate::admin_cli::LogsList {
-                    order: database::queries::admin_logs::Order::Asc {
-                        after: Some(database::types::AdminLogId::from_positive(42).unwrap()),
-                    },
-                    page_size: None,
-                    methods: Vec::new(),
-                    admin: None,
-                    codes: Vec::new(),
-                    since: None,
-                    until: None,
-                    mutations_only: true,
-                    json: false,
-                })),
+                operation: crate::admin_cli::Operation::Authenticated(
+                    crate::admin_cli::Action::LogsList(Box::new(crate::admin_cli::LogsList {
+                        order: database::queries::admin_logs::Order::Asc {
+                            after: Some(database::types::AdminLogId::from_positive(42).unwrap()),
+                        },
+                        page_size: None,
+                        methods: Vec::new(),
+                        admin: None,
+                        codes: Vec::new(),
+                        since: None,
+                        until: None,
+                        mutations_only: true,
+                        json: false,
+                    }))
+                ),
             }
         );
         let interleaved = parse_request(&[
@@ -5199,7 +5332,7 @@ mod tests {
         ]);
         assert_eq!(interleaved.endpoint, Some("[::1]:50052".parse().unwrap()));
         assert_eq!(interleaved.session_file, Some(std::path::PathBuf::from("/tmp/tok")));
-        assert_eq!(interleaved.action, trailing.action);
+        assert_eq!(interleaved.operation, trailing.operation);
 
         assert!(
             crate::admin_cli::parse(&words(&[
@@ -5545,10 +5678,14 @@ mod tests {
         let _ = std::fs::remove_file(&missing);
         let request = crate::admin_cli::Request {
             endpoint: Some("127.0.0.1:1".parse().unwrap()),
+            ca_cert: None,
             session_file: Some(missing),
-            action: crate::admin_cli::Action::WhoAmI { json: false },
+            operation: crate::admin_cli::Operation::Authenticated(
+                crate::admin_cli::Action::WhoAmI { json: false },
+            ),
         };
-        assert!(crate::admin_cli::run(request).await.is_err());
+        let error = crate::admin_cli::run(request).await.unwrap_err();
+        assert!(error.contains("serialmint admin sign-in <email>"), "{error}");
     }
 
     #[test]
@@ -5631,24 +5768,180 @@ mod tests {
             &["whoami", "--ca-cert", "ca.pem", "--endpoint", "http://localhost"],
             &["--endpoint", "localhost:443", "whoami", "--ca-cert", "ca.pem"],
         ] {
-            let error = crate::admin_cli::parse(&words(args)).unwrap_err();
+            let parsed = parse_request(args);
+            let error = crate::admin_cli::resolve_endpoint_with(
+                parsed.endpoint,
+                parsed.ca_cert,
+                || Ok(None),
+                || Ok(None),
+                || Ok("127.0.0.1:50052".parse().unwrap()),
+            )
+            .unwrap_err();
             assert!(error.contains("https://"), "{error}");
+            assert!(error.contains("--ca-cert"), "{error}");
         }
+    }
+
+    fn resolve_cli_endpoint(request: crate::admin_cli::Request) -> crate::admin_cli::AdminEndpoint {
+        crate::admin_cli::resolve_endpoint_with(
+            request.endpoint,
+            request.ca_cert,
+            || Ok(None),
+            || Ok(None),
+            || panic!("ADMIN_GRPC_SOCKET should not be read"),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn resolve_endpoint_enforces_precedence_and_ca_cert_scheme_validation() {
+        let cli_https = "https://cli.example.com:443".parse().unwrap();
+        let resolved = crate::admin_cli::resolve_endpoint_with(
+            Some(cli_https),
+            Some(std::path::PathBuf::from("/cli/ca.pem")),
+            || panic!("SERIALMINT_ADMIN_ENDPOINT should not be read when --endpoint is set"),
+            || panic!("SERIALMINT_ADMIN_CA_CERT should not be read when --ca-cert is set"),
+            || panic!("ADMIN_GRPC_SOCKET should not be read when --endpoint is set"),
+        )
+        .unwrap();
+        assert_eq!(
+            resolved,
+            crate::admin_cli::AdminEndpoint::Https {
+                authority: "cli.example.com:443".parse().unwrap(),
+                ca_cert: Some(std::path::PathBuf::from("/cli/ca.pem")),
+            }
+        );
+
+        let from_env = crate::admin_cli::resolve_endpoint_with(
+            None,
+            None,
+            || Ok(Some("https://env.example.com:443".to_owned())),
+            || Ok(Some(std::path::PathBuf::from("/env/ca.pem"))),
+            || panic!("ADMIN_GRPC_SOCKET should not be read when SERIALMINT_ADMIN_ENDPOINT is set"),
+        )
+        .unwrap();
+        assert_eq!(
+            from_env,
+            crate::admin_cli::AdminEndpoint::Https {
+                authority: "env.example.com:443".parse().unwrap(),
+                ca_cert: Some(std::path::PathBuf::from("/env/ca.pem")),
+            }
+        );
+
+        let cli_ca_with_env_endpoint = crate::admin_cli::resolve_endpoint_with(
+            None,
+            Some(std::path::PathBuf::from("/cli/ca.pem")),
+            || Ok(Some("https://env.example.com:443".to_owned())),
+            || panic!("SERIALMINT_ADMIN_CA_CERT should not be read when --ca-cert is set"),
+            || panic!("ADMIN_GRPC_SOCKET should not be read"),
+        )
+        .unwrap();
+        assert_eq!(
+            cli_ca_with_env_endpoint,
+            crate::admin_cli::AdminEndpoint::Https {
+                authority: "env.example.com:443".parse().unwrap(),
+                ca_cert: Some(std::path::PathBuf::from("/cli/ca.pem")),
+            }
+        );
+
+        let env_ca_with_cli_endpoint = crate::admin_cli::resolve_endpoint_with(
+            Some("https://cli.example.com:443".parse().unwrap()),
+            None,
+            || panic!("SERIALMINT_ADMIN_ENDPOINT should not be read"),
+            || Ok(Some(std::path::PathBuf::from("/env/ca.pem"))),
+            || panic!("ADMIN_GRPC_SOCKET should not be read"),
+        )
+        .unwrap();
+        assert_eq!(
+            env_ca_with_cli_endpoint,
+            crate::admin_cli::AdminEndpoint::Https {
+                authority: "cli.example.com:443".parse().unwrap(),
+                ca_cert: Some(std::path::PathBuf::from("/env/ca.pem")),
+            }
+        );
+
+        let env_https_system_roots = crate::admin_cli::resolve_endpoint_with(
+            None,
+            None,
+            || Ok(Some("https://env.example.com:443".to_owned())),
+            || Ok(None),
+            || panic!("ADMIN_GRPC_SOCKET should not be read"),
+        )
+        .unwrap();
+        assert_eq!(
+            env_https_system_roots,
+            crate::admin_cli::AdminEndpoint::Https {
+                authority: "env.example.com:443".parse().unwrap(),
+                ca_cert: None,
+            }
+        );
+
+        let fallback_socket = crate::admin_cli::resolve_endpoint_with(
+            None,
+            None,
+            || Ok(None),
+            || Ok(None),
+            || Ok("0.0.0.0:50052".parse().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(fallback_socket.to_string(), "http://127.0.0.1:50052/");
+
+        let env_ca_on_socket = crate::admin_cli::resolve_endpoint_with(
+            None,
+            None,
+            || Ok(None),
+            || Ok(Some(std::path::PathBuf::from("/env/ca.pem"))),
+            || Ok("127.0.0.1:50052".parse().unwrap()),
+        )
+        .unwrap_err();
+        assert!(env_ca_on_socket.contains("SERIALMINT_ADMIN_CA_CERT"), "{env_ca_on_socket}");
+        assert!(env_ca_on_socket.contains("ADMIN_GRPC_SOCKET"), "{env_ca_on_socket}");
+        assert!(env_ca_on_socket.contains("https://"), "{env_ca_on_socket}");
+
+        let cli_ca_on_env_http = crate::admin_cli::resolve_endpoint_with(
+            None,
+            Some(std::path::PathBuf::from("/cli/ca.pem")),
+            || Ok(Some("http://mint.internal:50052".to_owned())),
+            || Ok(None),
+            || panic!("ADMIN_GRPC_SOCKET should not be read"),
+        )
+        .unwrap_err();
+        assert!(cli_ca_on_env_http.contains("--ca-cert"), "{cli_ca_on_env_http}");
+        assert!(cli_ca_on_env_http.contains("SERIALMINT_ADMIN_ENDPOINT"), "{cli_ca_on_env_http}");
+
+        let env_ca_on_cli_http = crate::admin_cli::resolve_endpoint_with(
+            Some("http://127.0.0.1:50052".parse().unwrap()),
+            None,
+            || Ok(None),
+            || Ok(Some(std::path::PathBuf::from("/env/ca.pem"))),
+            || panic!("ADMIN_GRPC_SOCKET should not be read"),
+        )
+        .unwrap_err();
+        assert!(env_ca_on_cli_http.contains("SERIALMINT_ADMIN_CA_CERT"), "{env_ca_on_cli_http}");
+        assert!(env_ca_on_cli_http.contains("--endpoint"), "{env_ca_on_cli_http}");
+
+        let bad_env_endpoint = crate::admin_cli::resolve_endpoint_with(
+            None,
+            None,
+            || Ok(Some("ftp://mint.example.com".to_owned())),
+            || Ok(None),
+            || panic!("ADMIN_GRPC_SOCKET should not be read"),
+        )
+        .unwrap_err();
+        assert!(bad_env_endpoint.contains("SERIALMINT_ADMIN_ENDPOINT"), "{bad_env_endpoint}");
     }
 
     #[test]
     fn ca_cert_must_contain_valid_certificates_and_fit_within_one_mib() {
         let dir = test_directory("ca-cert");
         let path = dir.join("ca.pem");
-        let endpoint = parse_request(&[
+        let endpoint = resolve_cli_endpoint(parse_request(&[
             "whoami",
             "--endpoint",
             "https://localhost",
             "--ca-cert",
             path.to_str().unwrap(),
-        ])
-        .endpoint
-        .unwrap();
+        ]));
         let missing_ca = crate::admin_cli::build_endpoint(&endpoint).unwrap_err();
         assert!(missing_ca.contains("ca-cert"), "{missing_ca}");
         for invalid in [
@@ -5876,12 +6169,26 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         let url = format!("https://{addr}");
         let untrusted = url.parse().unwrap();
         assert!(run_cli(&untrusted, &token_path, &["whoami"], "").await.is_err());
-        let trusted =
-            parse_request(&["whoami", "--endpoint", &url, "--ca-cert", ca_path.to_str().unwrap()])
-                .endpoint
-                .unwrap();
+        let trusted = resolve_cli_endpoint(parse_request(&[
+            "whoami",
+            "--endpoint",
+            &url,
+            "--ca-cert",
+            ca_path.to_str().unwrap(),
+        ]));
         let (whoami, _) = run_cli(&trusted, &token_path, &["whoami"], "").await.unwrap();
         assert!(whoami.contains("01955555-5555-7555-8555-555555555555"), "{whoami}");
+
+        let from_env = crate::admin_cli::resolve_endpoint_with(
+            None,
+            None,
+            || Ok(Some(url.clone())),
+            || Ok(Some(ca_path.clone())),
+            || panic!("ADMIN_GRPC_SOCKET should not be read"),
+        )
+        .unwrap();
+        let (env_whoami, _) = run_cli(&from_env, &token_path, &["whoami"], "").await.unwrap();
+        assert!(env_whoami.contains("01955555-5555-7555-8555-555555555555"), "{env_whoami}");
 
         let rotate = [
             "keysets",
@@ -5963,10 +6270,13 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         let dir = test_directory("tls-timeout");
         let path = dir.join("ca.pem");
         std::fs::write(&path, TEST_CA_PEM).unwrap();
-        let endpoint =
-            parse_request(&["whoami", "--endpoint", &url, "--ca-cert", path.to_str().unwrap()])
-                .endpoint
-                .unwrap();
+        let endpoint = resolve_cli_endpoint(parse_request(&[
+            "whoami",
+            "--endpoint",
+            &url,
+            "--ca-cert",
+            path.to_str().unwrap(),
+        ]));
         let builder = crate::admin_cli::build_endpoint(&endpoint).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         let client = tokio::spawn(async move { builder.connect().await });
@@ -5982,6 +6292,127 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         let result = tokio::time::timeout(crate::admin_cli::REQUEST_TIMEOUT, client).await;
         assert!(result.unwrap().unwrap().is_err());
         drop(peer);
+    }
+
+    #[tokio::test]
+    async fn authenticated_actions_fail_session_preflight_before_dialing_while_sign_in_connects() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("https://{}", listener.local_addr().unwrap());
+        let dir = test_directory("session-preflight");
+        let ca_path = dir.join("ca.pem");
+        std::fs::write(&ca_path, TEST_CA_PEM).unwrap();
+        let endpoint = resolve_cli_endpoint(parse_request(&[
+            "whoami",
+            "--endpoint",
+            &url,
+            "--ca-cert",
+            ca_path.to_str().unwrap(),
+        ]));
+        let missing = dir.join("missing.token");
+        let empty = dir.join("empty.token");
+        std::fs::write(&empty, "\n").unwrap();
+        let invalid_metadata = dir.join("invalid-metadata.token");
+        std::fs::write(&invalid_metadata, "tok-\x07\n").unwrap();
+
+        let authenticated_commands: &[&[&str]] = &[
+            &["sign-out"],
+            &["change-password"],
+            &["whoami"],
+            &["list"],
+            &["totp", "enrol"],
+            &["totp", "confirm"],
+            &["totp", "remove"],
+            &["permissions", "list", "01955555-5555-7555-8555-555555555555"],
+            &[
+                "permissions",
+                "grant",
+                "01955555-5555-7555-8555-555555555555",
+                "/serialmint.admin.v1.AdminService/ListKeysets",
+            ],
+            &[
+                "permissions",
+                "revoke",
+                "01955555-5555-7555-8555-555555555555",
+                "/serialmint.admin.v1.AdminService/ListKeysets",
+            ],
+            &["crons", "list"],
+            &["crons", "enable", "settle-pending-melts"],
+            &["keysets", "list"],
+            &["keysets", "rotate", "--input-fee", "0"],
+            &["logs", "list"],
+            &["melts", "list-pending"],
+            &[
+                "melts",
+                "reconcile",
+                "--id",
+                "1",
+                "--pay-message-id",
+                "2",
+                "--payment-hash",
+                "0000000000000000000000000000000000000000000000000000000000000000",
+                "--fail",
+                "expired",
+                "--reason",
+                "OPS-1",
+            ],
+            &["messages", "list-dead"],
+            &["messages", "revive", "1"],
+            &["messages", "dismiss", "1", "--reason", "OPS-1"],
+            &["solvency"],
+            &["controls", "get"],
+            &["controls", "set", "--mint-disabled", "true"],
+        ];
+
+        for args in authenticated_commands {
+            let error = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                run_cli(&endpoint, &missing, args, ""),
+            )
+            .await
+            .expect("session preflight must fail immediately without waiting for CONNECT_TIMEOUT")
+            .unwrap_err();
+            assert!(error.contains("serialmint admin sign-in <email>"), "{args:?}: {error}");
+        }
+
+        let empty_err = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            run_cli(&endpoint, &empty, &["solvency"], ""),
+        )
+        .await
+        .expect("empty session file must fail immediately")
+        .unwrap_err();
+        assert!(empty_err.contains("is empty"), "{empty_err}");
+
+        let invalid_metadata_err = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            run_cli(&endpoint, &invalid_metadata, &["solvency"], ""),
+        )
+        .await
+        .expect("invalid metadata session token must fail immediately")
+        .unwrap_err();
+        assert!(
+            invalid_metadata_err.contains("stored session token is not valid ASCII metadata"),
+            "{invalid_metadata_err}",
+        );
+
+        let no_dial =
+            tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept()).await;
+        assert!(no_dial.is_err(), "authenticated preflight failures must not dial");
+
+        let accept_task = tokio::spawn(async move {
+            let (peer, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(1), listener.accept())
+                    .await
+                    .expect("sign-in must bypass session preflight and dial the endpoint")
+                    .unwrap();
+            drop(peer);
+        });
+        let sign_in_err =
+            run_cli(&endpoint, &missing, &["sign-in", "admin@example.com"], "").await.unwrap_err();
+        accept_task.await.unwrap();
+        assert!(sign_in_err.contains("connect"), "{sign_in_err}");
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     async fn run_cli_with_exit_code(
@@ -6005,7 +6436,8 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             prompt: &mut prompt,
         };
         let exit_code =
-            crate::admin_cli::run_with_io(endpoint, session_file, parsed.action, &mut io).await?;
+            crate::admin_cli::run_with_io(endpoint, session_file, parsed.operation, &mut io)
+                .await?;
         Ok((String::from_utf8(out).unwrap(), String::from_utf8(prompt).unwrap(), exit_code))
     }
 
@@ -6337,9 +6769,14 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             prompt: &mut abort_prompt,
         };
         assert!(
-            crate::admin_cli::run_with_io(&endpoint, &session_path, parsed.action, &mut abort_io)
-                .await
-                .is_err()
+            crate::admin_cli::run_with_io(
+                &endpoint,
+                &session_path,
+                parsed.operation,
+                &mut abort_io
+            )
+            .await
+            .is_err()
         );
         let abort_prompt = String::from_utf8(abort_prompt).unwrap();
         assert!(abort_prompt.contains(&rotated_keyset_id), "{abort_prompt}");
@@ -6386,9 +6823,8 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                     to: None,
                     mutations_only: None,
                 },
-                &raw_token,
-            )
-            .unwrap();
+                &crate::admin_cli::bearer_metadata(&raw_token).unwrap(),
+            );
             let err = raw_client.list_admin_logs(req).await.map(drop).unwrap_err();
             assert_eq!(err.code(), tonic::Code::InvalidArgument);
             assert!(err.message().contains(expected_field), "{}", err.message());
@@ -6556,7 +6992,10 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             ),
         ];
         for (request, expected) in invalid_requests {
-            let req = crate::admin_cli::authorized(request, &raw_token).unwrap();
+            let req = crate::admin_cli::authorized(
+                request,
+                &crate::admin_cli::bearer_metadata(&raw_token).unwrap(),
+            );
             let err = raw_client.list_admin_logs(req).await.map(drop).unwrap_err();
             assert_eq!(err.code(), tonic::Code::InvalidArgument);
             assert!(err.message().contains(expected), "{}", err.message());
@@ -6568,9 +7007,8 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                 to: Some(prost_types::Timestamp { seconds: -62_135_596_800, nanos: 0 }),
                 ..Default::default()
             },
-            &raw_token,
-        )
-        .unwrap();
+            &crate::admin_cli::bearer_metadata(&raw_token).unwrap(),
+        );
         assert!(raw_client.list_admin_logs(equal_bounds_req).await.is_ok());
 
         let (filtered_rotate, _) = run_cli(
@@ -6857,7 +7295,10 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
     #[test]
     fn parses_and_formats_solvency_subcommand() {
         let parsed = parse_request(&["solvency"]);
-        assert_eq!(parsed.action, crate::admin_cli::Action::Solvency { json: false });
+        assert_eq!(
+            authenticated(parsed.operation),
+            crate::admin_cli::Action::Solvency { json: false }
+        );
         assert!(crate::admin_cli::parse(&words(&["solvency", "extra"])).is_err());
 
         let response = crate::proto::admin::GetSolvencyResponse {
@@ -7237,9 +7678,10 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         assert_eq!(unauth_err.code(), tonic::Code::Unauthenticated);
 
         let unpriv_token = crate::admin_cli::read_session_token(&unpriv_session).unwrap();
-        let unpriv_req =
-            crate::admin_cli::authorized(crate::proto::admin::GetSolvencyRequest {}, &unpriv_token)
-                .unwrap();
+        let unpriv_req = crate::admin_cli::authorized(
+            crate::proto::admin::GetSolvencyRequest {},
+            &crate::admin_cli::bearer_metadata(&unpriv_token).unwrap(),
+        );
         let forbidden_err = raw_client.get_solvency(unpriv_req).await.map(drop).unwrap_err();
         assert_eq!(forbidden_err.code(), tonic::Code::PermissionDenied);
 
@@ -7295,9 +7737,10 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         lightning.set_reserve_balances(balances);
 
         let solo_token = crate::admin_cli::read_session_token(&solo_session).unwrap();
-        let req =
-            crate::admin_cli::authorized(crate::proto::admin::GetSolvencyRequest {}, &solo_token)
-                .unwrap();
+        let req = crate::admin_cli::authorized(
+            crate::proto::admin::GetSolvencyRequest {},
+            &crate::admin_cli::bearer_metadata(&solo_token).unwrap(),
+        );
         let rpc_response = raw_client.get_solvency(req).await.unwrap().into_inner();
         let cron_checked = served.check_solvency().await.unwrap();
 
@@ -7341,9 +7784,10 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             onchain_confirmed_satoshis: 0,
             ..features::solvency::LndBalances::default()
         });
-        let limbo_req =
-            crate::admin_cli::authorized(crate::proto::admin::GetSolvencyRequest {}, &solo_token)
-                .unwrap();
+        let limbo_req = crate::admin_cli::authorized(
+            crate::proto::admin::GetSolvencyRequest {},
+            &crate::admin_cli::bearer_metadata(&solo_token).unwrap(),
+        );
         let limbo_rpc = raw_client.get_solvency(limbo_req).await.unwrap().into_inner();
         let limbo_eval = limbo_rpc.evaluation.unwrap();
         assert!(limbo_eval.solvent);
@@ -7372,9 +7816,10 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         );
 
         lightning.set_failure("lnd down");
-        let fail_req =
-            crate::admin_cli::authorized(crate::proto::admin::GetSolvencyRequest {}, &solo_token)
-                .unwrap();
+        let fail_req = crate::admin_cli::authorized(
+            crate::proto::admin::GetSolvencyRequest {},
+            &crate::admin_cli::bearer_metadata(&solo_token).unwrap(),
+        );
         let degraded = raw_client.get_solvency(fail_req).await.unwrap().into_inner();
         assert!(matches!(
             degraded.channel_balance,
@@ -7429,7 +7874,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
     fn parses_logs_list_filters_order_and_rejects_contradictions() {
         let default_req = parse_request(&["logs", "list"]);
         assert_eq!(
-            default_req.action,
+            authenticated(default_req.operation),
             crate::admin_cli::Action::LogsList(Box::new(crate::admin_cli::LogsList {
                 order: database::queries::admin_logs::Order::Desc { before: None },
                 page_size: None,
@@ -7470,7 +7915,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             "--mutations-only",
         ]);
         assert_eq!(
-            full.action,
+            authenticated(full.operation),
             crate::admin_cli::Action::LogsList(Box::new(crate::admin_cli::LogsList {
                 order: database::queries::admin_logs::Order::Desc {
                     before: Some(database::types::AdminLogId::from_positive(99).unwrap()),
@@ -7503,7 +7948,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             "2026-01-01T00:00:00Z",
         ]);
         assert_eq!(
-            equal_window.action,
+            authenticated(equal_window.operation),
             crate::admin_cli::Action::LogsList(Box::new(crate::admin_cli::LogsList {
                 order: database::queries::admin_logs::Order::Desc { before: None },
                 page_size: None,
@@ -8006,11 +8451,11 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         let method = "/serialmint.admin.v1.AdminService/ListKeysets";
 
         assert_eq!(
-            parse_request(&["whoami", "--json"]).action,
+            parse_authenticated(&["whoami", "--json"]),
             crate::admin_cli::Action::WhoAmI { json: true }
         );
         assert_eq!(
-            parse_request(&["list", "--json", "--active-only", "--after", "5"]).action,
+            parse_authenticated(&["list", "--json", "--active-only", "--after", "5"]),
             crate::admin_cli::Action::AdminsList {
                 after: Some(database::types::AdminUserId::from_positive(5).unwrap()),
                 active_only: true,
@@ -8018,7 +8463,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             }
         );
         assert_eq!(
-            parse_request(&["permissions", "list", uid, "--json", "--after", "9"]).action,
+            parse_authenticated(&["permissions", "list", uid, "--json", "--after", "9"]),
             crate::admin_cli::Action::PermissionsList {
                 public_id: uid.to_owned(),
                 after: Some(9),
@@ -8026,15 +8471,15 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             }
         );
         assert_eq!(
-            parse_request(&["crons", "list", "--json"]).action,
+            parse_authenticated(&["crons", "list", "--json"]),
             crate::admin_cli::Action::CronsList { json: true }
         );
         assert_eq!(
-            parse_request(&["keysets", "list", "--json"]).action,
+            parse_authenticated(&["keysets", "list", "--json"]),
             crate::admin_cli::Action::KeysetsList { json: true }
         );
         assert_eq!(
-            parse_request(&["logs", "list", "--json", "--page-size", "10"]).action,
+            parse_authenticated(&["logs", "list", "--json", "--page-size", "10"]),
             crate::admin_cli::Action::LogsList(Box::new(crate::admin_cli::LogsList {
                 order: database::queries::admin_logs::Order::Desc { before: None },
                 page_size: Some(database::queries::admin_logs::PageSize::new(10).unwrap()),
@@ -8048,14 +8493,14 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             }))
         );
         assert_eq!(
-            parse_request(&["melts", "list-pending", "--json", "--after", "10:5:3"]).action,
+            parse_authenticated(&["melts", "list-pending", "--json", "--after", "10:5:3"]),
             crate::admin_cli::Action::MeltsListPending {
                 after: Some(crate::admin_cli::MeltCursor { seconds: 10, nanos: 5, id: 3 }),
                 json: true,
             }
         );
         assert_eq!(
-            parse_request(&[
+            parse_authenticated(&[
                 "messages",
                 "list-dead",
                 "--json",
@@ -8063,8 +8508,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                 "melt",
                 "--after",
                 "7"
-            ])
-            .action,
+            ]),
             crate::admin_cli::Action::MessagesListDead {
                 address: Some("melt".to_owned()),
                 after: Some(7),
@@ -8072,7 +8516,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             }
         );
         assert_eq!(
-            parse_request(&["solvency", "--json"]).action,
+            parse_authenticated(&["solvency", "--json"]),
             crate::admin_cli::Action::Solvency { json: true }
         );
 
@@ -8129,7 +8573,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
     #[test]
     fn melts_list_pending_after_token_parses_and_rejects_invalid_and_mixed_flags() {
         assert_eq!(
-            parse_request(&["melts", "list-pending", "--after", "1700000000:123456789:42"]).action,
+            parse_authenticated(&["melts", "list-pending", "--after", "1700000000:123456789:42"]),
             crate::admin_cli::Action::MeltsListPending {
                 after: Some(crate::admin_cli::MeltCursor {
                     seconds: 1_700_000_000,
@@ -8140,14 +8584,14 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             }
         );
         assert_eq!(
-            parse_request(&["melts", "list-pending", "--after", "0:0:1"]).action,
+            parse_authenticated(&["melts", "list-pending", "--after", "0:0:1"]),
             crate::admin_cli::Action::MeltsListPending {
                 after: Some(crate::admin_cli::MeltCursor { seconds: 0, nanos: 0, id: 1 }),
                 json: false,
             }
         );
         assert_eq!(
-            parse_request(&["melts", "list-pending", "--after", "10:999999999:9"]).action,
+            parse_authenticated(&["melts", "list-pending", "--after", "10:999999999:9"]),
             crate::admin_cli::Action::MeltsListPending {
                 after: Some(crate::admin_cli::MeltCursor {
                     seconds: 10,
@@ -9534,15 +9978,15 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
     #[test]
     fn controls_cli_parses_formats_and_decodes_audit_log() {
         assert_eq!(
-            parse_request(&["controls", "get"]).action,
+            parse_authenticated(&["controls", "get"]),
             crate::admin_cli::Action::ControlsGet { json: false },
         );
         assert_eq!(
-            parse_request(&["controls", "get", "--json"]).action,
+            parse_authenticated(&["controls", "get", "--json"]),
             crate::admin_cli::Action::ControlsGet { json: true },
         );
         assert_eq!(
-            parse_request(&[
+            parse_authenticated(&[
                 "controls",
                 "set",
                 "--mint-disabled",
@@ -9551,8 +9995,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                 "false",
                 "--motd",
                 "Maintenance window",
-            ])
-            .action,
+            ]),
             crate::admin_cli::Action::ControlsSet {
                 update: features::operational_controls::Update::new(
                     Some(true),
@@ -9566,7 +10009,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             },
         );
         assert_eq!(
-            parse_request(&["controls", "set", "--clear-motd", "--json"]).action,
+            parse_authenticated(&["controls", "set", "--clear-motd", "--json"]),
             crate::admin_cli::Action::ControlsSet {
                 update: features::operational_controls::Update::new(
                     None,
@@ -9578,7 +10021,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             },
         );
         assert_eq!(
-            parse_request(&["controls", "set", "--mint-disabled", "true"]).action,
+            parse_authenticated(&["controls", "set", "--mint-disabled", "true"]),
             crate::admin_cli::Action::ControlsSet {
                 update: features::operational_controls::Update::new(
                     Some(true),
@@ -9590,7 +10033,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             },
         );
         assert_eq!(
-            parse_request(&["controls", "set", "--melt-disabled", "false"]).action,
+            parse_authenticated(&["controls", "set", "--melt-disabled", "false"]),
             crate::admin_cli::Action::ControlsSet {
                 update: features::operational_controls::Update::new(
                     None,

@@ -110,6 +110,11 @@ fn process_var(key: &str) -> Result<String, std::env::VarError> {
     std::env::var(key)
 }
 
+#[expect(clippy::disallowed_methods, reason = "this is the one reader of the environment")]
+fn process_var_os(key: &str) -> Option<std::ffi::OsString> {
+    std::env::var_os(key)
+}
+
 #[derive(Default)]
 struct Errors(Vec<String>);
 
@@ -1159,11 +1164,39 @@ fn read_admin_grpc_socket_with(
         .parse("ADMIN_GRPC_SOCKET")
 }
 
+pub(crate) fn read_admin_endpoint() -> Result<Option<String>, String> {
+    read_admin_endpoint_with(process_var("SERIALMINT_ADMIN_ENDPOINT"))
+}
+
+fn read_admin_endpoint_with(
+    process: Result<String, std::env::VarError>,
+) -> Result<Option<String>, String> {
+    match process {
+        Ok(value) if value.is_empty() => Err("SERIALMINT_ADMIN_ENDPOINT: empty".to_owned()),
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err("SERIALMINT_ADMIN_ENDPOINT: not UTF-8".to_owned())
+        },
+    }
+}
+
+pub(crate) fn default_admin_ca_cert_path() -> Result<Option<std::path::PathBuf>, String> {
+    default_admin_ca_cert_path_with(process_var_os)
+}
+
+fn default_admin_ca_cert_path_with(
+    read: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<Option<std::path::PathBuf>, String> {
+    match read("SERIALMINT_ADMIN_CA_CERT") {
+        Some(path) if path.is_empty() => Err("SERIALMINT_ADMIN_CA_CERT: empty".to_owned()),
+        Some(path) => Ok(Some(std::path::PathBuf::from(path))),
+        None => Ok(None),
+    }
+}
+
 pub(crate) fn default_admin_session_path() -> Result<std::path::PathBuf, String> {
-    default_admin_session_path_with(|key| {
-        #[expect(clippy::disallowed_methods, reason = "this is the one reader of the environment")]
-        std::env::var_os(key)
-    })
+    default_admin_session_path_with(process_var_os)
 }
 
 fn default_admin_session_path_with(
@@ -2047,6 +2080,154 @@ D=postgres://host/db?options=-c%20x=y
         );
         let resolved = crate::environment::default_admin_session_path().unwrap();
         assert!(!resolved.as_os_str().is_empty());
+    }
+
+    const CHILD_ENV_MARKER: &str = "SERIALMINT_ENV_CHILD_TEST";
+
+    fn run_child_test(name: &str, set: Option<(&str, &str)>, remove: &str) {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", name, "--ignored", "--nocapture"])
+            .env(CHILD_ENV_MARKER, "1")
+            .env_remove(remove);
+        if let Some((key, value)) = set {
+            command.env(key, value);
+        }
+        let output = command.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "child test {name} failed (status: {}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status
+        );
+        assert!(
+            stdout.contains("1 passed"),
+            "child test {name} did not run:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
+
+    #[test]
+    #[ignore = "the child process of a test, which runs it with its environment"]
+    fn child_read_admin_endpoint_unset() {
+        if crate::environment::process_var_os(CHILD_ENV_MARKER).is_none() {
+            return;
+        }
+        assert_eq!(crate::environment::read_admin_endpoint(), Ok(None));
+    }
+
+    #[test]
+    #[ignore = "the child process of a test, which runs it with its environment"]
+    fn child_read_admin_endpoint_set() {
+        if crate::environment::process_var_os(CHILD_ENV_MARKER).is_none() {
+            return;
+        }
+        assert_eq!(
+            crate::environment::read_admin_endpoint(),
+            Ok(Some("https://mint.example.com:443".to_owned())),
+        );
+    }
+
+    #[test]
+    #[ignore = "the child process of a test, which runs it with its environment"]
+    fn child_default_admin_ca_cert_path_unset() {
+        if crate::environment::process_var_os(CHILD_ENV_MARKER).is_none() {
+            return;
+        }
+        assert_eq!(crate::environment::default_admin_ca_cert_path(), Ok(None));
+    }
+
+    #[test]
+    #[ignore = "the child process of a test, which runs it with its environment"]
+    fn child_default_admin_ca_cert_path_set() {
+        if crate::environment::process_var_os(CHILD_ENV_MARKER).is_none() {
+            return;
+        }
+        assert_eq!(
+            crate::environment::default_admin_ca_cert_path(),
+            Ok(Some(std::path::PathBuf::from("/etc/ssl/mint-ca.pem"))),
+        );
+    }
+
+    #[test]
+    fn read_admin_endpoint_reads_process_env_and_rejects_empty_or_non_utf8() {
+        assert_eq!(
+            crate::environment::read_admin_endpoint_with(Ok(
+                "https://mint.example.com:443".to_owned()
+            )),
+            Ok(Some("https://mint.example.com:443".to_owned())),
+        );
+        assert_eq!(
+            crate::environment::read_admin_endpoint_with(Err(std::env::VarError::NotPresent)),
+            Ok(None),
+        );
+        assert_eq!(
+            crate::environment::read_admin_endpoint_with(Ok(String::new())),
+            Err("SERIALMINT_ADMIN_ENDPOINT: empty".to_owned()),
+        );
+        assert_eq!(
+            crate::environment::read_admin_endpoint_with(Err(std::env::VarError::NotUnicode(
+                std::ffi::OsString::from("bad"),
+            ))),
+            Err("SERIALMINT_ADMIN_ENDPOINT: not UTF-8".to_owned()),
+        );
+        run_child_test(
+            "environment::tests::child_read_admin_endpoint_unset",
+            None,
+            "SERIALMINT_ADMIN_ENDPOINT",
+        );
+        run_child_test(
+            "environment::tests::child_read_admin_endpoint_set",
+            Some(("SERIALMINT_ADMIN_ENDPOINT", "https://mint.example.com:443")),
+            "SERIALMINT_ADMIN_ENDPOINT",
+        );
+    }
+
+    #[test]
+    fn default_admin_ca_cert_path_reads_process_env_and_rejects_empty() {
+        let read = |pairs: &'static [(&'static str, &'static str)]| {
+            move |key: &str| {
+                pairs.iter().find_map(|(k, v)| (*k == key).then(|| std::ffi::OsString::from(*v)))
+            }
+        };
+        assert_eq!(
+            crate::environment::default_admin_ca_cert_path_with(read(&[(
+                "SERIALMINT_ADMIN_CA_CERT",
+                "/etc/ssl/mint-ca.pem",
+            )])),
+            Ok(Some(std::path::PathBuf::from("/etc/ssl/mint-ca.pem"))),
+        );
+        assert_eq!(crate::environment::default_admin_ca_cert_path_with(read(&[])), Ok(None));
+        assert_eq!(
+            crate::environment::default_admin_ca_cert_path_with(read(&[(
+                "SERIALMINT_ADMIN_CA_CERT",
+                "",
+            )])),
+            Err("SERIALMINT_ADMIN_CA_CERT: empty".to_owned()),
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt as _;
+
+            let raw = std::ffi::OsString::from_vec(vec![b'/', b't', b'm', b'p', b'/', 0xff]);
+            let expected = std::path::PathBuf::from(raw.clone());
+            assert_eq!(
+                crate::environment::default_admin_ca_cert_path_with(|key| {
+                    (key == "SERIALMINT_ADMIN_CA_CERT").then(|| raw.clone())
+                }),
+                Ok(Some(expected)),
+            );
+        }
+        run_child_test(
+            "environment::tests::child_default_admin_ca_cert_path_unset",
+            None,
+            "SERIALMINT_ADMIN_CA_CERT",
+        );
+        run_child_test(
+            "environment::tests::child_default_admin_ca_cert_path_set",
+            Some(("SERIALMINT_ADMIN_CA_CERT", "/etc/ssl/mint-ca.pem")),
+            "SERIALMINT_ADMIN_CA_CERT",
+        );
     }
 
     #[test]
