@@ -61,7 +61,7 @@ not already provided by the image).
 ```sh
 LND_TLS_CERT_PATH=/path/to/lnd/tls.cert
 LND_MACAROON_PATH=/path/to/lnd/mint.macaroon
-test -r "$LND_TLS_CERT_PATH" && test -r "$LND_MACAROON_PATH" &&
+cat "$LND_TLS_CERT_PATH" "$LND_MACAROON_PATH" > /dev/null &&
 (umask 077 && set -C && cat > .env.override <<EOF
 DATABASE_URL=postgres://serialmint:change-me@127.0.0.1:5432/serialmint
 CIPHER_KEY_SENSITIVE=$(openssl rand -base64 32)
@@ -72,7 +72,7 @@ BLIND_INDEX_KEY=$(openssl rand -base64 64 | tr -d '\n')
 MINT_SEED=$(openssl rand -base64 64 | tr -d '\n')
 LND_ENDPOINT=https://127.0.0.1:10009
 LND_TLS_CERT=$(base64 < "$LND_TLS_CERT_PATH" | tr -d '\n')
-LND_MACAROON=$(xxd -p -c 0 "$LND_MACAROON_PATH")
+LND_MACAROON=$(od -An -v -tx1 < "$LND_MACAROON_PATH" | tr -d ' \n')
 EOF
 )
 ```

@@ -1160,8 +1160,8 @@ UNIQUE keysets(unit, active)</code></pre>
           <div class="deploy-prereq-item">
             <p class="deploy-prereq-title">Live local mint (requires LND)</p>
             <p class="deploy-prereq-body">
-              In Step 02, set <code>LND_ENDPOINT</code> and replace the sample paths for
-              <code>LND_TLS_CERT</code> and <code>LND_MACAROON</code> before creating
+              In Step 02, set <code>LND_ENDPOINT</code> and replace the sample paths in
+              <code>LND_TLS_CERT_PATH</code> and <code>LND_MACAROON_PATH</code> before creating
               <code>.env.override</code>. If the file exists, skip the command and edit it
               in place to preserve your keys.
             </p>
@@ -1217,7 +1217,7 @@ nix run .#dev -- up</code></pre>
               id="cmd-env"
             >LND_TLS_CERT_PATH=/path/to/lnd/tls.cert
 LND_MACAROON_PATH=/path/to/lnd/mint.macaroon
-test -r "$LND_TLS_CERT_PATH" &amp;&amp; test -r "$LND_MACAROON_PATH" &amp;&amp;
+cat "$LND_TLS_CERT_PATH" "$LND_MACAROON_PATH" &gt; /dev/null &amp;&amp;
 (umask 077 &amp;&amp; set -C &amp;&amp; cat &gt; .env.override &lt;&lt;EOF
 DATABASE_URL=$(nix run .#dev -- database-url)
 CIPHER_KEY_SENSITIVE=$(openssl rand -base64 32)
@@ -1228,7 +1228,7 @@ BLIND_INDEX_KEY=$(openssl rand -base64 64 | tr -d '\n')
 MINT_SEED=$(openssl rand -base64 64 | tr -d '\n')
 LND_ENDPOINT=https://127.0.0.1:10009
 LND_TLS_CERT=$(base64 &lt; "$LND_TLS_CERT_PATH" | tr -d '\n')
-LND_MACAROON=$(xxd -p -c 0 "$LND_MACAROON_PATH")
+LND_MACAROON=$(od -An -v -tx1 &lt; "$LND_MACAROON_PATH" | tr -d ' \n')
 EOF
 )</code></pre>
             <p class="bench-note">
@@ -1359,8 +1359,9 @@ curl -s http://127.0.0.1:8080/v1/keys | jq</code></pre>
             </div>
             <p class="bench-note">
               <code>serialmint doctor</code> runs read-only checks including LND wallet balance
-              permissions without starting listeners, applying migrations, or writing keys. The
-              live API commands require a running mint; offline tests run workspace
+              permissions without starting listeners, applying migrations, or writing keys. It
+              fails while migrations are pending, so boot the mint once first. Run the live API
+              commands in another terminal while the mint is up; offline tests run workspace
               <code>nextest</code> and doctests on isolated Postgres without live LND; the rootless
               (<code>uid 65532</code>) OCI container image builds on <code>x86_64-linux</code> /
               <code>aarch64-linux</code>.

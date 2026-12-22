@@ -597,11 +597,11 @@ in
     quickstart() {
       gawk '
         BEGIN {
-          read_guard = "test -r \"$LND_TLS_CERT_PATH\" && test -r \"$LND_MACAROON_PATH\" &&"
+          read_guard = "cat \"$LND_TLS_CERT_PATH\" \"$LND_MACAROON_PATH\" > /dev/null &&"
           guard = "(umask 077 && set -C && cat > .env.override <<EOF"
         }
-        FNR == 1 { prev = "" }
         {
+          previous = FNR == 1 ? "" : line
           line = $0
           if (FILENAME ~ /\.html$/) {
             gsub(/<[^>]*>/, "", line)
@@ -611,27 +611,22 @@ in
           }
         }
         index(line, guard) {
-          if (index(prev, read_guard)) {
+          if (previous == read_guard) {
             guarded[FILENAME] = 1
           } else {
-            printf "%s:%d: writes .env.override without LND path readability guard\n",
+            printf "%s:%d: writes .env.override without the LND path guard\n",
               FILENAME, FNR > "/dev/stderr"
             status = 1
           }
-          prev = line
           next
         }
-        line ~ /process environment +> +\.env\.override/ {
-          prev = line
-          next
-        }
+        line ~ /process environment +> +\.env\.override/ { next }
         line ~ /(^|[^>])>\|?[[:space:]]*(\.\/)?\.env\.override/ ||
         line ~ /(^|[^[:alnum:]_])(tee|install)[[:space:]].*\.env\.override/ {
           printf "%s:%d: writes .env.override without the guard\n",
             FILENAME, FNR > "/dev/stderr"
           status = 1
         }
-        { prev = line }
         END {
           for (i = 1; i < ARGC; i++) {
             if (!(ARGV[i] in guarded)) {
