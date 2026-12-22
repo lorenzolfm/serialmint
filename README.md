@@ -442,19 +442,23 @@ DB_POOL_CRONS_MAX=10
 an upgrade gets HTTP 503, and past the second HTTP 429. `POST /v1/mint/quote/bolt11` and
 `POST /v1/melt/quote/bolt11` also use `TRUSTED_PROXIES` to extract client addresses from
 `X-Forwarded-For` for per-IP quote rate limiting. Behind a reverse proxy or ingress, list its
-networks in `TRUSTED_PROXIES`: with `TRUSTED_PROXIES=none`, all wallet traffic collapses into a
-single per-IP bucket (sharing the proxy's 8 WebSocket connections and per-IP quote bucket) and
-returns HTTP 429 with a CORS-exposed `Retry-After` header.
+networks in `TRUSTED_PROXIES`: with `TRUSTED_PROXIES=none`, all of its clients share the proxy's 8
+WebSocket connections and one per-IP bucket for each quote endpoint. Once those run out, every
+client gets HTTP 429 with a CORS-exposed `Retry-After` header.
 
 ### Quote Rate Limiting
 
 `POST /v1/mint/quote/bolt11` and `POST /v1/melt/quote/bolt11` enforce per-IP and global token
 buckets per pod before JSON body deserialization, returning HTTP 429 with a CORS-exposed
-`Retry-After` header when exhausted. All nine variables are optional non-zero integers. Each
-per-IP burst must be `<=` its matching global burst (`MINT_QUOTE_RATE_LIMIT_PER_IP_BURST <=
-MINT_QUOTE_RATE_LIMIT_GLOBAL_BURST` and `MELT_QUOTE_RATE_LIMIT_PER_IP_BURST <=
-MELT_QUOTE_RATE_LIMIT_GLOBAL_BURST`), and the defaults keep hourly quote creation below the
-cleanup ceiling (25,000 rows/hour).
+`Retry-After` header when exhausted. Each request takes one token, and each `*_REFILL_MILLIS` is the
+time to regain one token. All nine variables are optional non-zero integers. Startup fails if a
+per-IP burst exceeds its endpoint's global burst.
+
+`expire-quotes` deletes at most 25,000 expired mint quotes and 25,000 expired melt quotes per hourly
+run, for all pods together. The defaults stay below that with one pod (about 7,200 mint and 14,400
+melt quotes per hour). The global limits are per pod, so two pods can create up to 28,800 melt
+quotes per hour. Startup doesn't check this ceiling: when you raise `PODS_MAX` or lower a global
+refill interval, keep `PODS_MAX * 3600000 / *_GLOBAL_REFILL_MILLIS` below 25,000 for each endpoint.
 
 | Variable | Required | Default (`.env`) | Description |
 | --- | --- | --- | --- |
@@ -466,7 +470,7 @@ cleanup ceiling (25,000 rows/hour).
 | `MELT_QUOTE_RATE_LIMIT_PER_IP_REFILL_MILLIS` | No | `1000` | Per-IP melt refill (1 req/s). |
 | `MELT_QUOTE_RATE_LIMIT_GLOBAL_BURST` | No | `40` | Global melt burst per pod. |
 | `MELT_QUOTE_RATE_LIMIT_GLOBAL_REFILL_MILLIS` | No | `250` | Global melt refill (4 req/s). |
-| `QUOTE_RATE_LIMIT_PER_IP_ENTRIES_MAX` | No | `4096` | Max tracked IPs per pod (`1..=65536`). |
+| `QUOTE_RATE_LIMIT_PER_IP_ENTRIES_MAX` | No | `4096` | IPs per endpoint per pod (`1..=65536`). |
 
 ### Database & Pool Sizing
 

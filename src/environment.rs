@@ -2192,6 +2192,17 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
         .unwrap();
         assert_eq!(defaults.quote_limits, handlers::rest::QuoteLimits::DEFAULT);
 
+        let mut unset_files = files(include_str!("../.env"));
+        let tracked_count = unset_files.len();
+        unset_files.retain(|key, _| !key.contains("QUOTE_RATE_LIMIT_"));
+        assert_eq!(tracked_count - unset_files.len(), 9);
+        let unset = crate::environment::Settings::from_sources(crate::environment::Sources::new(
+            unset_files,
+            process(&base),
+        ))
+        .unwrap();
+        assert_eq!(unset.quote_limits, handlers::rest::QuoteLimits::DEFAULT);
+
         let overrides = [
             ("DATABASE_URL", "postgres://localhost/serialmint"),
             ("ALLOW_TRACKED_DEV_KEYS", "true"),
