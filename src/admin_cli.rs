@@ -3539,7 +3539,7 @@ fn decode_cron_latest_run(cron: &crate::proto::admin::Cron) -> DecodedCronLatest
         };
     };
     let (Some(outcome), Some(slot), Some(started_at), Some(deadline)) = (
-        cron_latest_run_label(run),
+        cron_run_outcome_label(run),
         run.slot.as_ref(),
         run.started_at.as_ref(),
         run.deadline.as_ref(),
@@ -3556,10 +3556,7 @@ fn decode_cron_latest_run(cron: &crate::proto::admin::Cron) -> DecodedCronLatest
     })
 }
 
-fn cron_latest_run_label(run: &crate::proto::admin::CronRun) -> Option<&'static str> {
-    let (Some(_), Some(_), Some(_)) = (run.slot, run.started_at, run.deadline) else {
-        return None;
-    };
+fn cron_run_outcome_label(run: &crate::proto::admin::CronRun) -> Option<&'static str> {
     let outcome = crate::proto::admin::CronRunOutcome::try_from(run.outcome);
     match (outcome, run.finished_at, run.error.as_deref()) {
         (Ok(crate::proto::admin::CronRunOutcome::Running), None, None) => Some("running"),
