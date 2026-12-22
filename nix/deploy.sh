@@ -1,10 +1,15 @@
 shopt -s inherit_errexit
-: "${GHCR_USERNAME:?}" "${GHCR_TOKEN:?}" "${HOMELAB_REPO_TOKEN:?}"
+: "${GHCR_USERNAME:?}" "${GHCR_TOKEN:?}" "${HOMELAB_REPO_TOKEN:?}" \
+  "${COSIGN_PRIVATE_KEY:?}" "${COSIGN_PASSWORD:?}"
 ghcr_login="$GHCR_USERNAME:$GHCR_TOKEN"
 homelab_token="$HOMELAB_REPO_TOKEN"
-unset GHCR_USERNAME GHCR_TOKEN HOMELAB_REPO_TOKEN
+cosign_private_key="$COSIGN_PRIVATE_KEY"
+cosign_password="$COSIGN_PASSWORD"
+unset GHCR_USERNAME GHCR_TOKEN HOMELAB_REPO_TOKEN COSIGN_PRIVATE_KEY COSIGN_PASSWORD
 
 repository=ghcr.io/lorenzolfm/serialmint
+repository_uri=https://github.com/lorenzolfm/serialmint
+builder_uri=https://github.com/lorenzolfm/garimpo
 manifest=apps/serialmint/app.yaml
 export GIT_TERMINAL_PROMPT=0
 
@@ -23,6 +28,12 @@ with_homelab_token() {
     GIT_CONFIG_COUNT=1 \
     GIT_CONFIG_KEY_0=credential.https://github.com.helper \
     GIT_CONFIG_VALUE_0='!gh auth git-credential' \
+    "$@"
+}
+
+with_cosign_key() {
+  COSIGN_PRIVATE_KEY="$cosign_private_key" \
+    COSIGN_PASSWORD="$cosign_password" \
     "$@"
 }
 
@@ -73,7 +84,7 @@ copy_image() {
   skopeo --tmpdir "$work" copy --quiet --insecure-policy "$@" >&2
 }
 
-push_image() {
+publish_image() {
   local digest tip newer
   copy_image --digestfile "$work/digest" "docker-archive:$IMAGE" "docker://$repository:$sha"
   digest="$(<"$work/digest")"
@@ -81,6 +92,7 @@ push_image() {
     echo "skopeo gave no digest for $repository:$sha: $digest" >&2
     return 1
   fi
+  attest_image "$repository@$digest"
   copy_image "docker://$repository@$digest" "docker://$repository:sha-$sha"
 
   tip="$(main_tip)"
@@ -93,12 +105,64 @@ push_image() {
   echo "$repository@$digest"
 }
 
+write_provenance_predicate() {
+  jq --null-input \
+    --arg sha "$sha" \
+    --arg revision "$revision" \
+    --arg repository_uri "$repository_uri" \
+    --arg builder_uri "$builder_uri" \
+    '{
+      buildDefinition: {
+        buildType: ($repository_uri + "/blob/main/nix/deploy.sh"),
+        externalParameters: {
+          repository: $repository_uri,
+          commit: $sha,
+          imageRevisionLabel: $revision
+        },
+        internalParameters: {
+          builder: "garimpo",
+          imageRevisionVerified: true
+        },
+        resolvedDependencies: [
+          {
+            uri: ("git+" + $repository_uri),
+            digest: {
+              gitCommit: $sha
+            }
+          }
+        ]
+      },
+      runDetails: {
+        builder: {
+          id: $builder_uri
+        }
+      }
+    }' >"$1"
+}
+
+attest_image() {
+  local predicate="$work/slsa-provenance.json"
+  write_provenance_predicate "$predicate"
+  with_cosign_key cosign attest \
+    --yes \
+    --key env://COSIGN_PRIVATE_KEY \
+    --type slsaprovenance1 \
+    --predicate "$predicate" \
+    "$1" >&2
+}
+
 revision="$(
   skopeo --tmpdir "$work" inspect --config "docker-archive:$IMAGE" |
     jq --raw-output '.config.Labels["org.opencontainers.image.revision"]'
 )"
 if [ "$revision" != "$sha" ]; then
   stop "the image is of $revision"
+fi
+if ! public_key="$(with_cosign_key cosign public-key --key env://COSIGN_PRIVATE_KEY)"; then
+  stop "invalid cosign signing key"
+fi
+if [ "$public_key" != "$(<cosign.pub)" ]; then
+  stop "the cosign signing key does not match cosign.pub"
 fi
 
 image_ref=""
@@ -140,10 +204,15 @@ for attempt in 1 2 3; do
   fi
 
   if [ -z "$image_ref" ]; then
-    export REGISTRY_AUTH_FILE="$work/auth.json"
-    printf '{"auths":{"ghcr.io":{"auth":"%s"}}}\n' \
-      "$(printf '%s' "$ghcr_login" | base64 --wrap=0)" >"$REGISTRY_AUTH_FILE"
-    image_ref="$(push_image)"
+    export DOCKER_CONFIG="$work/docker"
+    install -d -m 700 "$DOCKER_CONFIG"
+    export REGISTRY_AUTH_FILE="$DOCKER_CONFIG/config.json"
+    (
+      umask 077
+      printf '{"auths":{"ghcr.io":{"auth":"%s"}}}\n' \
+        "$(printf '%s' "$ghcr_login" | base64 --wrap=0)" >"$REGISTRY_AUTH_FILE"
+    )
+    image_ref="$(publish_image)"
   fi
 
   (

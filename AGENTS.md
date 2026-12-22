@@ -266,8 +266,30 @@ On a push to `main`, after every gate passes, the `deploy` step pushes `.#image`
 - That worker cleans its store. Once homelab pins the commit, the script links the image under
   `/nix/var/nix/gcroots/deploy`, so the next deploy doesn't start from nothing.
 - A push that changes only `site/` or `.github/workflows/site.yml` deploys nothing.
-- garimpo publishes app images without build provenance attestations. Older images keep the
-  attestations GitHub issued for them.
+- Before it pushes, `nix/deploy.sh` stops unless the public half of `COSIGN_PRIVATE_KEY` is the
+  committed `cosign.pub`.
+- After `skopeo` pushes `.#image` under its commit tag and captures its immutable `sha256` digest,
+  `nix/deploy.sh` generates a SLSA v1 provenance predicate (`https://slsa.dev/provenance/v1`)
+  recording the verified commit SHA, repository URI, garimpo's repository URI as the builder
+  identity, and the `org.opencontainers.image.revision` check. `cosign attest` signs it with the
+  `COSIGN_PRIVATE_KEY` and `COSIGN_PASSWORD` secrets, records the signature in the public Rekor
+  log, and uploads the attestation to GHCR. Only then does the script move the `sha-<commit>` and
+  `main` tags and let `image_deploy.py` pin the digest in homelab. If signing or upload fails, the
+  deploy stops before both. Older GitHub-published images keep the attestations GitHub issued for
+  them. Images garimpo published before it signed provenance have none.
+- Verify a digest garimpo deployed since then against the committed `cosign.pub` public key:
+  ```sh
+  cosign verify-attestation --key cosign.pub --type slsaprovenance1 \
+    ghcr.io/lorenzolfm/serialmint@sha256:<digest>
+  ```
+  To inspect the verified SLSA v1 predicate (including the commit SHA and builder identity), pipe
+  the output to `jq -r '.payload | @base64d | fromjson'`.
+- Key rotation: generate a new key pair with `cosign generate-key-pair`, update the
+  `COSIGN_PRIVATE_KEY` and `COSIGN_PASSWORD` secrets in `garimpo`, and commit the matching
+  `cosign.pub` to `main`. Deploys stop until the secrets and `cosign.pub` match, and so does a
+  rerun of a commit from before the rotation. Never commit private key material. Digests signed
+  with a prior key remain verifiable against the `cosign.pub` from their release commit in Git
+  history.
 
 To restore app deployment from GitHub Actions, revert the change that removed the `publish` and
 `deploy` jobs (#208) and the change that added deployment from garimpo (#207) in one pull request.
@@ -333,8 +355,8 @@ open a pull request when either input advances.
   `.config/ast-grep/comments/rules/` and rejects comments (and Rust `#[doc = ...]`) in all
   scanned extensions (`awk`, `css`, `html`, `js`, `nix`, `proto`, `rs`, `sh`, `sql`, `toml`,
   `yaml`, `yml`, plus `.env`, `.envrc`, `.gitignore`, `pre-commit`, `Dockerfile`). Only files
-  in `unscanned` (`*.lock`, `*.md`, `*.svg`, `.gitkeep`, `LICENSE`) are skipped; any other
-  unrecognized file fails `dev lint`.
+  in `unscanned` (`*.lock`, `*.md`, `*.pub`, `*.svg`, `.gitkeep`, `LICENSE`) are skipped; any
+  other unrecognized file fails `dev lint`.
 - **100-character maximum line width**: Every non-binary file in the repository is checked by
   `nix/line-width.nix` (and `rustfmt.toml` sets `max_width = 100` with
   `error_on_line_overflow = true`). Break long lines and commands with `\` or place long
