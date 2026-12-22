@@ -369,14 +369,9 @@ jobs:
             ${{ needs.mutants-cache.result == 'success' &&
             needs.mutants-cache.outputs.sccache-cache-key || '' }}
         run: |
-          tip=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
-          if [ "$tip" != "$GITHUB_SHA" ]; then
-            echo "main has moved, leaving its caches alone"
-            exit 0
-          fi
-
           pattern="^(nix-(checks|deps|test-deps)|cargo-registry|mutants-sccache)"
           pattern+="-${RUNNER_OS}-${RUNNER_ARCH}-[0-9a-f]{64}$"
+          superseded_ids=""
           for key in "$CHECKS_KEY" "$DEPS_KEY" "$TEST_DEPS_KEY" "$CARGO_KEY" "$SCCACHE_KEY"; do
             if [[ ! "$key" =~ $pattern ]]; then
               echo "Skipping cleanup for missing or invalid cache key" >&2
@@ -385,13 +380,20 @@ jobs:
             prefix="${key%-*}-"
             caches=$(gh cache list --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF" \
               --key "$prefix" --limit 100 --json id,key)
-            ids=$(jq --raw-output --arg key "$key" --arg prefix "$prefix" '
+            superseded_ids+=$(jq --raw-output --arg key "$key" --arg prefix "$prefix" '
               select(any(.[]; .key == $key))
               | .[] | select(.key != $key and (.key | startswith($prefix))) | .id
-            ' <<< "$caches")
-            for id in $ids; do
-              gh cache delete "$id" --repo "$GITHUB_REPOSITORY"
-            done
+            ' <<< "$caches")$'\n'
+          done
+
+          tip=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          if [ "$tip" != "$GITHUB_SHA" ]; then
+            echo "main has moved, leaving its caches alone"
+            exit 0
+          fi
+
+          for id in $superseded_ids; do
+            gh cache delete "$id" --repo "$GITHUB_REPOSITORY"
           done
 
   mutants-cache:

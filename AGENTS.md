@@ -172,10 +172,11 @@ maintains its own `nix-checks` cache on `main` with a garbage collection target 
 ### `prune-nix-caches` job
 
 After `checks`, `deps-cache`, `test-deps-cache`, and `mutants-cache` finish on `main` (unless
-cancelled), this job checks that the commit is still the tip of `main`. For each producer job that
-succeeded, it lists up to 100 caches per key prefix (`nix-checks-*`, `nix-deps-*`,
-`nix-test-deps-*`, `cargo-registry-*`, and `mutants-sccache-*`) and deletes superseded entries by
-ID only if the list includes the current key. Only this job needs `actions: write`.
+cancelled), this job lists up to 100 caches per key prefix (`nix-checks-*`, `nix-deps-*`,
+`nix-test-deps-*`, `cargo-registry-*`, and `mutants-sccache-*`) for each producer job that
+succeeded. Only after listing does it check that the commit is still the tip of `main`, so it never
+deletes a cache that a newer commit saved. For each prefix it deletes superseded entries by ID only
+if the list includes the current key. Only this job needs `actions: write`.
 
 ### `mutants-cache` and `mutants` jobs
 
