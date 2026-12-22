@@ -9,12 +9,12 @@ unset GHCR_USERNAME GHCR_TOKEN HOMELAB_REPO_TOKEN COSIGN_PRIVATE_KEY COSIGN_PASS
 
 repository=ghcr.io/lorenzolfm/serialmint
 repository_uri=https://github.com/lorenzolfm/serialmint
+builder_uri=https://github.com/lorenzolfm/garimpo
 manifest=apps/serialmint/app.yaml
 export GIT_TERMINAL_PROMPT=0
 
 cd "$(git rev-parse --show-toplevel)"
 sha="$(git rev-parse HEAD)"
-started_on="$(date --utc +%Y-%m-%dT%H:%M:%SZ)"
 work="$(mktemp -d)"
 trap 'rm -rf -- "$work"' EXIT
 
@@ -84,7 +84,7 @@ copy_image() {
   skopeo --tmpdir "$work" copy --quiet --insecure-policy "$@" >&2
 }
 
-push_image() {
+publish_image() {
   local digest tip newer
   copy_image --digestfile "$work/digest" "docker-archive:$IMAGE" "docker://$repository:$sha"
   digest="$(<"$work/digest")"
@@ -92,6 +92,7 @@ push_image() {
     echo "skopeo gave no digest for $repository:$sha: $digest" >&2
     return 1
   fi
+  attest_image "$repository@$digest"
   copy_image "docker://$repository@$digest" "docker://$repository:sha-$sha"
 
   tip="$(main_tip)"
@@ -105,17 +106,14 @@ push_image() {
 }
 
 write_provenance_predicate() {
-  local finished_on
-  finished_on="$(date --utc +%Y-%m-%dT%H:%M:%SZ)"
   jq --null-input \
     --arg sha "$sha" \
     --arg revision "$revision" \
     --arg repository_uri "$repository_uri" \
-    --arg started_on "$started_on" \
-    --arg finished_on "$finished_on" \
+    --arg builder_uri "$builder_uri" \
     '{
       buildDefinition: {
-        buildType: ($repository_uri + "/nix/deploy"),
+        buildType: ($repository_uri + "/blob/main/nix/deploy.sh"),
         externalParameters: {
           repository: $repository_uri,
           commit: $sha,
@@ -136,11 +134,7 @@ write_provenance_predicate() {
       },
       runDetails: {
         builder: {
-          id: "garimpo"
-        },
-        metadata: {
-          startedOn: $started_on,
-          finishedOn: $finished_on
+          id: $builder_uri
         }
       }
     }' >"$1"
@@ -164,8 +158,11 @@ revision="$(
 if [ "$revision" != "$sha" ]; then
   stop "the image is of $revision"
 fi
-if ! with_cosign_key cosign public-key --key env://COSIGN_PRIVATE_KEY >/dev/null; then
+if ! public_key="$(with_cosign_key cosign public-key --key env://COSIGN_PRIVATE_KEY)"; then
   stop "invalid cosign signing key"
+fi
+if [ "$public_key" != "$(<cosign.pub)" ]; then
+  stop "the cosign signing key does not match cosign.pub"
 fi
 
 image_ref=""
@@ -215,8 +212,7 @@ for attempt in 1 2 3; do
       printf '{"auths":{"ghcr.io":{"auth":"%s"}}}\n' \
         "$(printf '%s' "$ghcr_login" | base64 --wrap=0)" >"$REGISTRY_AUTH_FILE"
     )
-    image_ref="$(push_image)"
-    attest_image "$image_ref"
+    image_ref="$(publish_image)"
   fi
 
   (

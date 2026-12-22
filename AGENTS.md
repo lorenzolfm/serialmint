@@ -266,14 +266,18 @@ On a push to `main`, after every gate passes, the `deploy` step pushes `.#image`
 - That worker cleans its store. Once homelab pins the commit, the script links the image under
   `/nix/var/nix/gcroots/deploy`, so the next deploy doesn't start from nothing.
 - A push that changes only `site/` or `.github/workflows/site.yml` deploys nothing.
-- After `skopeo` pushes `.#image` and captures its immutable `sha256` digest, `nix/deploy.sh`
-  generates an in-toto SLSA v1 provenance predicate (`https://slsa.dev/provenance/v1`) recording
-  the verified commit SHA, repository URI, `garimpo` builder identity, and
-  `org.opencontainers.image.revision` check, then signs and uploads the OCI attestation to GHCR
-  with `cosign attest` using the `COSIGN_PRIVATE_KEY` and `COSIGN_PASSWORD` secrets before
-  `image_deploy.py` pins the digest in homelab. If signing or upload fails, the deploy stops
-  before pinning. Older GitHub-published images keep the attestations GitHub issued for them.
-- Verify any `garimpo`-published digest against the committed `cosign.pub` public key:
+- Before it pushes, `nix/deploy.sh` stops unless the public half of `COSIGN_PRIVATE_KEY` is the
+  committed `cosign.pub`.
+- After `skopeo` pushes `.#image` under its commit tag and captures its immutable `sha256` digest,
+  `nix/deploy.sh` generates a SLSA v1 provenance predicate (`https://slsa.dev/provenance/v1`)
+  recording the verified commit SHA, repository URI, garimpo's repository URI as the builder
+  identity, and the `org.opencontainers.image.revision` check. `cosign attest` signs it with the
+  `COSIGN_PRIVATE_KEY` and `COSIGN_PASSWORD` secrets, records the signature in the public Rekor
+  log, and uploads the attestation to GHCR. Only then does the script move the `sha-<commit>` and
+  `main` tags and let `image_deploy.py` pin the digest in homelab. If signing or upload fails, the
+  deploy stops before both. Older GitHub-published images keep the attestations GitHub issued for
+  them. Images garimpo published before it signed provenance have none.
+- Verify a digest garimpo deployed since then against the committed `cosign.pub` public key:
   ```sh
   cosign verify-attestation --key cosign.pub --type slsaprovenance1 \
     ghcr.io/lorenzolfm/serialmint@sha256:<digest>
@@ -282,8 +286,10 @@ On a push to `main`, after every gate passes, the `deploy` step pushes `.#image`
   the output to `jq -r '.payload | @base64d | fromjson'`.
 - Key rotation: generate a new key pair with `cosign generate-key-pair`, update the
   `COSIGN_PRIVATE_KEY` and `COSIGN_PASSWORD` secrets in `garimpo`, and commit the matching
-  `cosign.pub` to `main`. Never commit private key material. Digests signed with a prior key
-  remain verifiable against the `cosign.pub` from their release commit in Git history.
+  `cosign.pub` to `main`. Deploys stop until the secrets and `cosign.pub` match, and so does a
+  rerun of a commit from before the rotation. Never commit private key material. Digests signed
+  with a prior key remain verifiable against the `cosign.pub` from their release commit in Git
+  history.
 
 To restore app deployment from GitHub Actions, revert the change that removed the `publish` and
 `deploy` jobs (#208) and the change that added deployment from garimpo (#207) in one pull request.
