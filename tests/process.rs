@@ -771,6 +771,22 @@ async fn help_and_version_succeed_without_any_environment_variables() {
 }
 
 #[tokio::test]
+async fn admin_permissions_methods_succeeds_without_any_environment_variables() {
+    let directory = directory("admin_permissions_methods_without_env");
+    let output =
+        binary(&directory, &[]).args(["admin", "permissions", "methods"]).output().await.unwrap();
+    assert!(output.status.success(), "{}", output.status);
+    assert_eq!(String::from_utf8(output.stderr).unwrap(), "");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let mut expected = String::new();
+    for method in database::queries::admin_user_permissions::PermissionMethod::ALL {
+        expected.push_str(method.name());
+        expected.push('\n');
+    }
+    assert_eq!(stdout, expected);
+}
+
+#[tokio::test]
 async fn lnd_probe_fails_before_binding_sockets_when_unreachable_untrusted_or_unauthorized() {
     let test_database = database::testing::test_database().await;
 
