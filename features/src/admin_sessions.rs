@@ -491,10 +491,77 @@ pub(crate) async fn fresh_session(
     let Some(admin) = authenticated(connection, digest).await? else {
         return Ok(std::ops::ControlFlow::Break(FreshRefused::NoSession));
     };
+    Ok(password_settled(admin))
+}
+
+fn password_settled(
+    admin: database::queries::admin_users::ActiveAdmin,
+) -> std::ops::ControlFlow<FreshRefused, database::queries::admin_users::ActiveAdmin> {
     if password_must_change(admin.password()) {
-        return Ok(std::ops::ControlFlow::Break(FreshRefused::MustChangePassword));
+        std::ops::ControlFlow::Break(FreshRefused::MustChangePassword)
+    } else {
+        std::ops::ControlFlow::Continue(admin)
     }
-    Ok(std::ops::ControlFlow::Continue(admin))
+}
+
+enum ReadFirst<T> {
+    Done(T),
+    Write,
+}
+
+pub(crate) async fn fresh_session_read<T, Query>(
+    database: &database::Pool,
+    token: &Token,
+    query: Query,
+) -> Result<std::ops::ControlFlow<FreshRefused, T>, database::Error>
+where
+    Query: AsyncFn(
+            &mut database::ReadConnection<'_>,
+            database::queries::admin_users::ActiveAdmin,
+        ) -> Result<T, database::Error>
+        + Clone,
+{
+    let digest = token.digest();
+    let query_read = query.clone();
+    let answer = database
+        .read(async move |connection| match look_up(connection, &digest).await? {
+            Lookup::NoSession => {
+                Ok(ReadFirst::Done(std::ops::ControlFlow::Break(FreshRefused::NoSession)))
+            },
+            Lookup::Ends(..) => Ok(ReadFirst::Write),
+            Lookup::Open(open) => {
+                if open.last_seen_due() {
+                    return Ok(ReadFirst::Write);
+                }
+                let admin = match password_settled(open.into_admin()) {
+                    std::ops::ControlFlow::Continue(admin) => admin,
+                    std::ops::ControlFlow::Break(refused) => {
+                        return Ok(ReadFirst::Done(std::ops::ControlFlow::Break(refused)));
+                    },
+                };
+                let value = query_read(connection, admin).await?;
+                Ok(ReadFirst::Done(std::ops::ControlFlow::Continue(value)))
+            },
+        })
+        .await?;
+    match answer {
+        ReadFirst::Done(outcome) => Ok(outcome),
+        ReadFirst::Write => {
+            let digest = token.digest();
+            database
+                .write(async move |connection| {
+                    let admin = match fresh_session(connection, &digest).await? {
+                        std::ops::ControlFlow::Continue(admin) => admin,
+                        std::ops::ControlFlow::Break(refused) => {
+                            return Ok(std::ops::ControlFlow::Break(refused));
+                        },
+                    };
+                    let value = query(connection, admin).await?;
+                    Ok(std::ops::ControlFlow::Continue(value))
+                })
+                .await
+        },
+    }
 }
 
 pub(crate) async fn gate(
@@ -530,30 +597,25 @@ pub(crate) async fn verify<T: Send + 'static>(
     Ok((found, verified.map_err(Error::Verify)?))
 }
 
-enum Answer {
-    Read(IdentifyOutcome),
-    Write,
-}
-
 pub async fn identify(database: &database::Pool, token: &Token) -> Result<IdentifyOutcome, Error> {
     let digest = token.digest();
     let answer = database.read(async move |connection| {
         let answer = match look_up(connection, &digest).await? {
-            Lookup::NoSession => Answer::Read(IdentifyOutcome::NoSession),
-            Lookup::Ends(..) => Answer::Write,
+            Lookup::NoSession => ReadFirst::Done(IdentifyOutcome::NoSession),
+            Lookup::Ends(..) => ReadFirst::Write,
             Lookup::Open(open) => {
                 if open.last_seen_due() {
-                    Answer::Write
+                    ReadFirst::Write
                 } else {
-                    Answer::Read(IdentifyOutcome::from_admin(open.admin()))
+                    ReadFirst::Done(IdentifyOutcome::from_admin(open.admin()))
                 }
             },
         };
         Ok(answer)
     });
     match answer.await? {
-        Answer::Read(outcome) => Ok(outcome),
-        Answer::Write => {
+        ReadFirst::Done(outcome) => Ok(outcome),
+        ReadFirst::Write => {
             let digest = token.digest();
             let written = database.write(async move |connection| {
                 let Some(admin) = authenticated(connection, &digest).await? else {
@@ -1656,5 +1718,169 @@ pub(crate) mod tests {
             crate::admin_sessions::identify(&setup.database, &token).await.unwrap(),
             crate::admin_sessions::IdentifyOutcome::NoSession,
         );
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct TransactionCounts {
+        pub(crate) reads: usize,
+        pub(crate) writes: usize,
+    }
+
+    #[derive(Clone, Copy)]
+    enum TransactionMode {
+        Read,
+        Write,
+    }
+
+    struct ModeVisitor(Option<TransactionMode>);
+
+    impl tracing::field::Visit for ModeVisitor {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            if field.name() == "db.transaction.mode" {
+                self.0 = Some(match value {
+                    "read" => TransactionMode::Read,
+                    "write" => TransactionMode::Write,
+                    unknown => panic!("a transaction of mode {unknown:?}"),
+                });
+            }
+        }
+
+        fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+    }
+
+    struct TransactionCounter {
+        next_id: std::sync::atomic::AtomicU64,
+        reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        writes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl tracing::Subscriber for TransactionCounter {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            metadata.is_span() && metadata.name() == "transaction"
+        }
+
+        fn new_span(&self, attrs: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            assert_eq!(attrs.metadata().name(), "transaction");
+            let mut visitor = ModeVisitor(None);
+            attrs.record(&mut visitor);
+            let count = match visitor.0.expect("a transaction span names its mode") {
+                TransactionMode::Read => &self.reads,
+                TransactionMode::Write => &self.writes,
+            };
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let id = self.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tracing::span::Id::from_u64(id)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, _: &tracing::Event<'_>) {}
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    pub(crate) async fn count_transactions<F: Future>(future: F) -> (F::Output, TransactionCounts) {
+        use tracing::instrument::WithSubscriber as _;
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let writes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let subscriber = TransactionCounter {
+            next_id: std::sync::atomic::AtomicU64::new(1),
+            reads: std::sync::Arc::clone(&reads),
+            writes: std::sync::Arc::clone(&writes),
+        };
+        let output = future.with_subscriber(subscriber).await;
+        let counts = TransactionCounts {
+            reads: reads.load(std::sync::atomic::Ordering::SeqCst),
+            writes: writes.load(std::sync::atomic::Ordering::SeqCst),
+        };
+        (output, counts)
+    }
+
+    #[tokio::test]
+    async fn fresh_session_read_uses_read_only_for_fresh_and_falls_back_for_stale_and_expired() {
+        let setup = setup().await;
+        let missing = crate::admin_sessions::Token::generate().unwrap();
+        let (outcome, counts) = count_transactions(crate::admin_sessions::fresh_session_read(
+            &setup.database,
+            &missing,
+            async move |_, admin| Ok(admin.public_id()),
+        ))
+        .await;
+        assert!(matches!(
+            outcome.unwrap(),
+            std::ops::ControlFlow::Break(crate::admin_sessions::FreshRefused::NoSession)
+        ));
+        assert_eq!(counts, TransactionCounts { reads: 1, writes: 0 });
+
+        let token = setup.signed_in(setup.password.expose()).await.token;
+        let (outcome, counts) = count_transactions(crate::admin_sessions::fresh_session_read(
+            &setup.database,
+            &token,
+            async move |_, admin| Ok(admin.public_id()),
+        ))
+        .await;
+        assert!(matches!(
+            outcome.unwrap(),
+            std::ops::ControlFlow::Break(crate::admin_sessions::FreshRefused::MustChangePassword)
+        ));
+        assert_eq!(counts, TransactionCounts { reads: 1, writes: 0 });
+
+        let step = database::queries::admin_sessions::LAST_SEEN_STEP;
+        setup.pass(step);
+        let (outcome, counts) = count_transactions(crate::admin_sessions::fresh_session_read(
+            &setup.database,
+            &token,
+            async move |_, admin| Ok(admin.public_id()),
+        ))
+        .await;
+        assert!(matches!(
+            outcome.unwrap(),
+            std::ops::ControlFlow::Break(crate::admin_sessions::FreshRefused::MustChangePassword)
+        ));
+        assert_eq!(counts, TransactionCounts { reads: 1, writes: 1 });
+        assert_eq!(last_seen(&setup).await, micros(start() + step));
+
+        setup.pass(std::time::Duration::from_secs(1));
+        let changed = setup.change(&token, setup.password.expose(), NEW).await;
+        assert!(matches!(changed, crate::admin_sessions::ChangePasswordOutcome::Changed));
+
+        let (outcome, counts) = count_transactions(crate::admin_sessions::fresh_session_read(
+            &setup.database,
+            &token,
+            async move |_, admin| Ok(admin.public_id()),
+        ))
+        .await;
+        assert!(matches!(outcome.unwrap(), std::ops::ControlFlow::Continue(_)));
+        assert_eq!(counts, TransactionCounts { reads: 1, writes: 0 });
+
+        setup.pass(step);
+        let expected_seen = *setup.clock.lock().unwrap();
+        let (outcome, counts) = count_transactions(crate::admin_sessions::fresh_session_read(
+            &setup.database,
+            &token,
+            async move |_, admin| Ok(admin.public_id()),
+        ))
+        .await;
+        assert!(matches!(outcome.unwrap(), std::ops::ControlFlow::Continue(_)));
+        assert_eq!(counts, TransactionCounts { reads: 1, writes: 1 });
+        assert_eq!(last_seen(&setup).await, micros(expected_seen));
+
+        setup.pass(database::queries::admin_sessions::IDLE_MAX);
+        let (outcome, counts) = count_transactions(crate::admin_sessions::fresh_session_read(
+            &setup.database,
+            &token,
+            async move |_, admin| Ok(admin.public_id()),
+        ))
+        .await;
+        assert!(matches!(
+            outcome.unwrap(),
+            std::ops::ControlFlow::Break(crate::admin_sessions::FreshRefused::NoSession)
+        ));
+        assert_eq!(counts, TransactionCounts { reads: 1, writes: 1 });
+        assert_eq!(setup.sessions().await, ["idle"]);
     }
 }

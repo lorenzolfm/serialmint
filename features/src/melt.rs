@@ -2255,19 +2255,21 @@ pub async fn list_pending_melts(
     token: &crate::admin_sessions::Token,
     after: Option<database::queries::melt_quotes::PendingMeltCursor>,
 ) -> Result<ListPendingMeltsOutcome, database::Error> {
-    let digest = token.digest();
-    database
-        .write(async move |connection| {
-            let permission = crate::admin_permissions::Permission::LIST_PENDING_MELTS;
-            if let std::ops::ControlFlow::Break(refused) =
-                crate::admin_permissions::permitted(connection, &digest, permission).await?
-            {
-                return Ok(ListPendingMeltsOutcome::Refused(refused));
-            }
+    let permission = crate::admin_permissions::Permission::LIST_PENDING_MELTS;
+    let listed = crate::admin_permissions::permitted_read(
+        database,
+        token,
+        permission,
+        async move |connection| {
             let page = database::queries::melt_quotes::list_pending_page(connection, after).await?;
-            Ok(ListPendingMeltsOutcome::Listed(pending_melts_page(connection, page).await?))
-        })
-        .await
+            pending_melts_page(connection, page).await
+        },
+    )
+    .await?;
+    Ok(match listed {
+        std::ops::ControlFlow::Continue(page) => ListPendingMeltsOutcome::Listed(page),
+        std::ops::ControlFlow::Break(refused) => ListPendingMeltsOutcome::Refused(refused),
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

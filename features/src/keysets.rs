@@ -938,19 +938,18 @@ pub async fn list_for_admin(
     database: &database::Pool,
     token: &crate::admin_sessions::Token,
 ) -> Result<AdminListOutcome, database::Error> {
-    let digest = token.digest();
-    database
-        .write(async move |connection| {
-            let permission = crate::admin_permissions::Permission::LIST_KEYSETS;
-            if let std::ops::ControlFlow::Break(refused) =
-                crate::admin_permissions::permitted(connection, &digest, permission).await?
-            {
-                return Ok(AdminListOutcome::Refused(refused));
-            }
-            let keysets = database::queries::keysets::list(connection).await?;
-            Ok(AdminListOutcome::Listed(keysets))
-        })
-        .await
+    let permission = crate::admin_permissions::Permission::LIST_KEYSETS;
+    let listed = crate::admin_permissions::permitted_read(
+        database,
+        token,
+        permission,
+        async move |connection| database::queries::keysets::list(connection).await,
+    )
+    .await?;
+    Ok(match listed {
+        std::ops::ControlFlow::Continue(keysets) => AdminListOutcome::Listed(keysets),
+        std::ops::ControlFlow::Break(refused) => AdminListOutcome::Refused(refused),
+    })
 }
 
 enum BootWrite {

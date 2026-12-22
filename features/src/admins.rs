@@ -395,20 +395,17 @@ pub async fn list(
     after: Option<database::types::AdminUserId>,
     active_only: bool,
 ) -> Result<ListOutcome, ListError> {
-    let digest = token.digest();
-    let read = database
-        .write(async move |connection| {
-            let permission = crate::admin_permissions::Permission::LIST_ADMINS;
-            if let std::ops::ControlFlow::Break(refused) =
-                crate::admin_permissions::permitted(connection, &digest, permission).await?
-            {
-                return Ok(std::ops::ControlFlow::Break(refused));
-            }
-            let page = database::queries::admin_users::list(connection, after, active_only).await?;
-            Ok(std::ops::ControlFlow::Continue(page))
-        })
-        .await
-        .map_err(ListError::Database)?;
+    let permission = crate::admin_permissions::Permission::LIST_ADMINS;
+    let read = crate::admin_permissions::permitted_read(
+        database,
+        token,
+        permission,
+        async move |connection| {
+            database::queries::admin_users::list(connection, after, active_only).await
+        },
+    )
+    .await
+    .map_err(ListError::Database)?;
     let page = match read {
         std::ops::ControlFlow::Continue(page) => page,
         std::ops::ControlFlow::Break(refused) => return Ok(ListOutcome::Refused(refused)),

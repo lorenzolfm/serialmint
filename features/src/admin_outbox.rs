@@ -17,24 +17,23 @@ pub async fn list_dead_messages(
     address: Option<database::queries::outbox::Address>,
     after: Option<database::queries::outbox::MessageId>,
 ) -> Result<ListDeadMessagesOutcome, database::Error> {
-    let digest = token.digest();
-    database
-        .write(async move |connection| {
-            let permission = crate::admin_permissions::Permission::LIST_DEAD_MESSAGES;
-            if let std::ops::ControlFlow::Break(refused) =
-                crate::admin_permissions::permitted(connection, &digest, permission).await?
-            {
-                return Ok(ListDeadMessagesOutcome::Refused(refused));
-            }
+    let permission = crate::admin_permissions::Permission::LIST_DEAD_MESSAGES;
+    let listed = crate::admin_permissions::permitted_read(
+        database,
+        token,
+        permission,
+        async move |connection| {
             let page = database::queries::outbox::list_dead(connection, address, after).await?;
             let next_after =
                 if page.more { page.messages.last().map(|dead| dead.id) } else { None };
-            Ok(ListDeadMessagesOutcome::Listed(DeadMessagesPage {
-                messages: page.messages,
-                next_after,
-            }))
-        })
-        .await
+            Ok(DeadMessagesPage { messages: page.messages, next_after })
+        },
+    )
+    .await?;
+    Ok(match listed {
+        std::ops::ControlFlow::Continue(page) => ListDeadMessagesOutcome::Listed(page),
+        std::ops::ControlFlow::Break(refused) => ListDeadMessagesOutcome::Refused(refused),
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

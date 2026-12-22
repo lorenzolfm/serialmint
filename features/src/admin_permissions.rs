@@ -376,12 +376,21 @@ async fn checked(
     if crate::admin_sessions::password_must_change(admin.password()) {
         return Ok(Checked::MustChangePassword);
     }
+    let holds = holds(connection, admin, permission).await?;
+    Ok(if holds { Checked::Permitted } else { Checked::Forbidden })
+}
+
+async fn holds(
+    connection: &mut database::ReadConnection<'_>,
+    admin: &database::queries::admin_users::ActiveAdmin,
+    permission: Permission,
+) -> Result<bool, database::Error> {
     let live = database::queries::admin_user_permissions::live(
         connection,
         admin.id(),
         permission.method(),
     );
-    Ok(if live.await?.is_some() { Checked::Permitted } else { Checked::Forbidden })
+    Ok(live.await?.is_some())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -389,6 +398,15 @@ pub enum PermissionRefused {
     NoSession,
     MustChangePassword,
     Forbidden,
+}
+
+impl From<crate::admin_sessions::FreshRefused> for PermissionRefused {
+    fn from(refused: crate::admin_sessions::FreshRefused) -> Self {
+        match refused {
+            crate::admin_sessions::FreshRefused::NoSession => Self::NoSession,
+            crate::admin_sessions::FreshRefused::MustChangePassword => Self::MustChangePassword,
+        }
+    }
 }
 
 pub(crate) async fn permitted(
@@ -401,22 +419,40 @@ pub(crate) async fn permitted(
 > {
     let admin = match crate::admin_sessions::fresh_session(connection, digest).await? {
         std::ops::ControlFlow::Continue(admin) => admin,
-        std::ops::ControlFlow::Break(crate::admin_sessions::FreshRefused::NoSession) => {
-            return Ok(std::ops::ControlFlow::Break(PermissionRefused::NoSession));
-        },
-        std::ops::ControlFlow::Break(crate::admin_sessions::FreshRefused::MustChangePassword) => {
-            return Ok(std::ops::ControlFlow::Break(PermissionRefused::MustChangePassword));
+        std::ops::ControlFlow::Break(refused) => {
+            return Ok(std::ops::ControlFlow::Break(refused.into()));
         },
     };
-    let live = database::queries::admin_user_permissions::live(
-        connection,
-        admin.id(),
-        permission.method(),
-    );
-    if live.await?.is_none() {
+    if !holds(connection, &admin, permission).await? {
         return Ok(std::ops::ControlFlow::Break(PermissionRefused::Forbidden));
     }
     Ok(std::ops::ControlFlow::Continue(admin))
+}
+
+pub(crate) async fn permitted_read<T, Query>(
+    database: &database::Pool,
+    token: &crate::admin_sessions::Token,
+    permission: Permission,
+    query: Query,
+) -> Result<std::ops::ControlFlow<PermissionRefused, T>, database::Error>
+where
+    Query: AsyncFn(&mut database::ReadConnection<'_>) -> Result<T, database::Error> + Clone,
+{
+    let read = crate::admin_sessions::fresh_session_read(
+        database,
+        token,
+        async move |connection, admin| {
+            if !holds(connection, &admin, permission).await? {
+                return Ok(std::ops::ControlFlow::Break(PermissionRefused::Forbidden));
+            }
+            Ok(std::ops::ControlFlow::Continue(query(connection).await?))
+        },
+    )
+    .await?;
+    Ok(match read {
+        std::ops::ControlFlow::Continue(permitted) => permitted,
+        std::ops::ControlFlow::Break(refused) => std::ops::ControlFlow::Break(refused.into()),
+    })
 }
 
 type Rechecked<'fresh> = std::ops::ControlFlow<Refused, crate::admin_step_up::Rechecked<'fresh>>;
@@ -640,16 +676,10 @@ pub async fn list(
     admin: database::types::Uuidv7,
     after: Option<i64>,
 ) -> Result<ListOutcome, database::Error> {
-    let digest = token.digest();
-    let listed = database.write(async move |connection| {
-        if let std::ops::ControlFlow::Break(refused) =
-            permitted(connection, &digest, Permission::LIST).await?
-        {
-            return Ok(ListOutcome::Refused(refused));
-        }
+    let listed = permitted_read(database, token, Permission::LIST, async move |connection| {
         let found = database::queries::admin_users::find_by_public_id(connection, admin).await?;
         let Some(holder) = found else {
-            return Ok(ListOutcome::NoAdmin);
+            return Ok(None);
         };
         let page = database::queries::admin_user_permissions::list_granted_to(
             connection, holder.id, after,
@@ -715,9 +745,14 @@ pub async fn list(
                 Listed { permission, granted_at, granter, revocation }
             })
             .collect();
-        Ok(ListOutcome::Listed(Page { grants, next_after }))
-    });
-    listed.await
+        Ok(Some(Page { grants, next_after }))
+    })
+    .await?;
+    Ok(match listed {
+        std::ops::ControlFlow::Continue(Some(page)) => ListOutcome::Listed(page),
+        std::ops::ControlFlow::Continue(None) => ListOutcome::NoAdmin,
+        std::ops::ControlFlow::Break(refused) => ListOutcome::Refused(refused),
+    })
 }
 
 #[cfg(test)]
@@ -2157,5 +2192,298 @@ pub(crate) mod tests {
             check(&setup, &other.token, "RevokePermission").await,
             crate::admin_permissions::Check::Permitted,
         );
+    }
+
+    struct StubReserves;
+
+    impl crate::solvency::ReserveBalance for StubReserves {
+        fn reserve_balances(&self) -> crate::solvency::ReserveBalanceFuture<'_> {
+            Box::pin(async { Ok(crate::solvency::LndBalances::default()) })
+        }
+    }
+
+    struct StubSchedule {
+        specs: Vec<crate::cron::Spec>,
+        keys: database::queries::crons::Keys,
+    }
+
+    impl crate::cron::Schedule for StubSchedule {
+        fn specs(&self) -> &[crate::cron::Spec] {
+            &self.specs
+        }
+
+        fn keys(&self) -> &database::queries::crons::Keys {
+            &self.keys
+        }
+    }
+
+    async fn session_last_seen(
+        setup: &crate::admin_sessions::tests::Setup,
+        public_id: database::types::Uuidv7,
+    ) -> i64 {
+        let select = "SELECT (extract(epoch FROM last_seen_at) * 1000000)::int8
+                      FROM admin_sessions
+                      WHERE admin_user_id = (
+                          SELECT id FROM admin_users WHERE public_id = $1::text::uuid
+                      )
+                      ORDER BY id DESC LIMIT 1";
+        setup.client.query_one(select, &[&public_id.to_string()]).await.unwrap().get(0)
+    }
+
+    async fn session_state(
+        setup: &crate::admin_sessions::tests::Setup,
+        public_id: database::types::Uuidv7,
+    ) -> String {
+        let select = "SELECT coalesce(ended_by::text, 'open')
+                      FROM admin_sessions
+                      WHERE admin_user_id = (
+                          SELECT id FROM admin_users WHERE public_id = $1::text::uuid
+                      )
+                      ORDER BY id DESC LIMIT 1";
+        setup.client.query_one(select, &[&public_id.to_string()]).await.unwrap().get(0)
+    }
+
+    #[tokio::test]
+    async fn permitted_read_uses_read_only_for_fresh_and_falls_back_for_stale_and_expired() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let first = first(&setup).await;
+        let reader = other(&setup, READER).await;
+        let step = database::queries::admin_sessions::LAST_SEEN_STEP;
+        let read_only = crate::admin_sessions::tests::TransactionCounts { reads: 1, writes: 0 };
+        let read_then_write =
+            crate::admin_sessions::tests::TransactionCounts { reads: 1, writes: 1 };
+
+        let (outcome, counts) = crate::admin_sessions::tests::count_transactions(
+            crate::admin_permissions::permitted_read(
+                &setup.database,
+                &reader.token,
+                crate::admin_permissions::Permission::LIST,
+                async move |_| Ok(()),
+            ),
+        )
+        .await;
+        assert_eq!(
+            outcome.unwrap(),
+            std::ops::ControlFlow::Break(crate::admin_permissions::PermissionRefused::Forbidden)
+        );
+        assert_eq!(counts, read_only);
+
+        setup.pass(step);
+        let expected_seen = *setup.clock.lock().unwrap();
+        let (outcome, counts) = crate::admin_sessions::tests::count_transactions(
+            crate::admin_permissions::permitted_read(
+                &setup.database,
+                &reader.token,
+                crate::admin_permissions::Permission::LIST,
+                async move |_| Ok(()),
+            ),
+        )
+        .await;
+        assert_eq!(
+            outcome.unwrap(),
+            std::ops::ControlFlow::Break(crate::admin_permissions::PermissionRefused::Forbidden)
+        );
+        assert_eq!(counts, read_then_write);
+        assert_eq!(
+            session_last_seen(&setup, reader.public_id).await,
+            i64::try_from(expected_seen.unix_timestamp_nanos() / 1_000).unwrap()
+        );
+
+        assert_eq!(
+            grant(&setup, &first, reader.public_id, "ListPermissions", NEVER).await,
+            crate::admin_permissions::GrantOutcome::Granted,
+        );
+        let (outcome, counts) = crate::admin_sessions::tests::count_transactions(
+            crate::admin_permissions::permitted_read(
+                &setup.database,
+                &reader.token,
+                crate::admin_permissions::Permission::LIST,
+                async move |_| Ok(42_u8),
+            ),
+        )
+        .await;
+        assert_eq!(outcome.unwrap(), std::ops::ControlFlow::Continue(42_u8));
+        assert_eq!(counts, read_only);
+
+        setup.pass(database::queries::admin_sessions::IDLE_MAX);
+        let (outcome, counts) = crate::admin_sessions::tests::count_transactions(
+            crate::admin_permissions::permitted_read(
+                &setup.database,
+                &reader.token,
+                crate::admin_permissions::Permission::LIST,
+                async move |_| Ok(42_u8),
+            ),
+        )
+        .await;
+        assert_eq!(
+            outcome.unwrap(),
+            std::ops::ControlFlow::Break(crate::admin_permissions::PermissionRefused::NoSession)
+        );
+        assert_eq!(counts, read_then_write);
+        assert_eq!(session_state(&setup, reader.public_id).await, "idle");
+    }
+
+    #[tokio::test]
+    async fn read_only_admin_handlers_use_read_only_on_fresh_session_and_fall_back_when_due() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let first = first(&setup).await;
+        let reader = other(&setup, READER).await;
+        for rpc in [
+            "GetSolvency",
+            "ListPendingMelts",
+            "ListDeadMessages",
+            "ListAdminLogs",
+            "ListKeysets",
+            "ListPermissions",
+            "ListAdmins",
+            "ListCrons",
+            "GetControls",
+        ] {
+            assert_eq!(
+                grant(&setup, &first, reader.public_id, rpc, NEVER).await,
+                crate::admin_permissions::GrantOutcome::Granted,
+                "{rpc}",
+            );
+        }
+
+        let cipher = seal::testing::cipher();
+        let reserves = StubReserves;
+        let spec = crate::cron::Spec {
+            key: database::queries::cron_runs::Key::new("prune-cron-runs"),
+            interval: database::queries::cron_runs::Interval::new(std::time::Duration::from_hours(
+                1,
+            )),
+            timeout: database::queries::cron_runs::Timeout::new(std::time::Duration::from_mins(1)),
+            default_enabled: true,
+        };
+        let keys = database::queries::crons::Keys::new(vec![spec.key]).unwrap();
+        let schedule = StubSchedule { specs: vec![spec], keys };
+        let logs_request = || crate::admin_logs::ListRequest {
+            order: database::queries::admin_logs::Order::Asc { after: None },
+            page_size: database::queries::admin_logs::PageSize::new(10).unwrap(),
+            methods: Vec::new(),
+            admin_public_id: None,
+            codes: Vec::new(),
+            time_range: database::queries::admin_logs::TimeRange::new(None, None).unwrap(),
+            mutations_only: false,
+        };
+        let read_only = crate::admin_sessions::tests::TransactionCounts { reads: 1, writes: 0 };
+        let read_then_write =
+            crate::admin_sessions::tests::TransactionCounts { reads: 1, writes: 1 };
+        let step = database::queries::admin_sessions::LAST_SEEN_STEP;
+
+        let fresh = signed_in(&setup, READER).await;
+        let (outcome, counts) = crate::admin_sessions::tests::count_transactions(
+            crate::solvency::get_solvency(&setup.database, &reserves, &fresh.token),
+        )
+        .await;
+        assert!(matches!(outcome.unwrap(), crate::solvency::GetSolvencyOutcome::Reported(_)));
+        assert_eq!(counts, read_only, "get_solvency");
+
+        let (outcome, counts) = crate::admin_sessions::tests::count_transactions(
+            crate::melt::list_pending_melts(&setup.database, &fresh.token, None),
+        )
+        .await;
+        assert!(matches!(outcome.unwrap(), crate::melt::ListPendingMeltsOutcome::Listed(_)));
+        assert_eq!(counts, read_only, "list_pending_melts");
+
+        let (outcome, counts) = crate::admin_sessions::tests::count_transactions(
+            crate::admin_outbox::list_dead_messages(&setup.database, &fresh.token, None, None),
+        )
+        .await;
+        assert!(matches!(
+            outcome.unwrap(),
+            crate::admin_outbox::ListDeadMessagesOutcome::Listed(_)
+        ));
+        assert_eq!(counts, read_only, "list_dead_messages");
+
+        let (outcome, counts) = crate::admin_sessions::tests::count_transactions(
+            crate::admin_logs::list(&setup.database, &cipher, &fresh.token, logs_request()),
+        )
+        .await;
+        assert!(matches!(outcome.unwrap(), crate::admin_logs::ListOutcome::Listed(_)));
+        assert_eq!(counts, read_only, "admin_logs::list");
+
+        let (outcome, counts) = crate::admin_sessions::tests::count_transactions(
+            crate::keysets::list_for_admin(&setup.database, &fresh.token),
+        )
+        .await;
+        assert!(matches!(outcome.unwrap(), crate::keysets::AdminListOutcome::Listed(_)));
+        assert_eq!(counts, read_only, "keysets::list_for_admin");
+
+        let (outcome, counts) = crate::admin_sessions::tests::count_transactions(
+            crate::admin_permissions::list(&setup.database, &fresh.token, fresh.public_id, None),
+        )
+        .await;
+        assert!(matches!(outcome.unwrap(), crate::admin_permissions::ListOutcome::Listed(_)));
+        assert_eq!(counts, read_only, "admin_permissions::list");
+
+        let (outcome, counts) = crate::admin_sessions::tests::count_transactions(
+            crate::admins::list(&setup.database, &cipher, &fresh.token, None, false),
+        )
+        .await;
+        assert!(matches!(outcome.unwrap(), crate::admins::ListOutcome::Listed(_)));
+        assert_eq!(counts, read_only, "admins::list");
+
+        let (outcome, counts) = crate::admin_sessions::tests::count_transactions(
+            crate::crons::list(&setup.database, &fresh.token, &schedule),
+        )
+        .await;
+        assert!(matches!(outcome.unwrap(), crate::crons::ListOutcome::Listed(_)));
+        assert_eq!(counts, read_only, "crons::list");
+
+        let (outcome, counts) = crate::admin_sessions::tests::count_transactions(
+            crate::admin_passkeys::list(&setup.database, &fresh.token),
+        )
+        .await;
+        assert!(matches!(outcome.unwrap(), crate::admin_passkeys::ListOutcome::Listed(_)));
+        assert_eq!(counts, read_only, "admin_passkeys::list");
+
+        let (outcome, counts) = crate::admin_sessions::tests::count_transactions(
+            crate::operational_controls::get(&setup.database, &fresh.token),
+        )
+        .await;
+        assert!(matches!(outcome.unwrap(), crate::operational_controls::GetOutcome::Reported(_)));
+        assert_eq!(counts, read_only, "operational_controls::get");
+
+        setup.pass(step);
+        let expected_seen = *setup.clock.lock().unwrap();
+        let (outcome, counts) = crate::admin_sessions::tests::count_transactions(
+            crate::solvency::get_solvency(&setup.database, &reserves, &fresh.token),
+        )
+        .await;
+        assert!(matches!(outcome.unwrap(), crate::solvency::GetSolvencyOutcome::Reported(_)));
+        assert_eq!(counts, read_then_write, "stale get_solvency");
+        assert_eq!(
+            session_last_seen(&setup, fresh.public_id).await,
+            i64::try_from(expected_seen.unix_timestamp_nanos() / 1_000).unwrap()
+        );
+
+        setup.pass(step);
+        let expected_seen = *setup.clock.lock().unwrap();
+        let (outcome, counts) = crate::admin_sessions::tests::count_transactions(
+            crate::admin_passkeys::list(&setup.database, &fresh.token),
+        )
+        .await;
+        assert!(matches!(outcome.unwrap(), crate::admin_passkeys::ListOutcome::Listed(_)));
+        assert_eq!(counts, read_then_write, "stale admin_passkeys::list");
+        assert_eq!(
+            session_last_seen(&setup, fresh.public_id).await,
+            i64::try_from(expected_seen.unix_timestamp_nanos() / 1_000).unwrap()
+        );
+
+        setup.pass(database::queries::admin_sessions::IDLE_MAX);
+        let (outcome, counts) = crate::admin_sessions::tests::count_transactions(
+            crate::keysets::list_for_admin(&setup.database, &fresh.token),
+        )
+        .await;
+        assert_eq!(
+            outcome.unwrap(),
+            crate::keysets::AdminListOutcome::Refused(
+                crate::admin_permissions::PermissionRefused::NoSession
+            )
+        );
+        assert_eq!(counts, read_then_write, "expired keysets::list_for_admin");
+        assert_eq!(session_state(&setup, fresh.public_id).await, "idle");
     }
 }

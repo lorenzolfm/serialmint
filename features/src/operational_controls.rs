@@ -120,17 +120,14 @@ pub async fn get(
     database: &database::Pool,
     token: &crate::admin_sessions::Token,
 ) -> Result<GetOutcome, database::Error> {
-    let digest = token.digest();
-    database
-        .write(async move |connection| {
-            let permission = crate::admin_permissions::Permission::GET_CONTROLS;
-            if let std::ops::ControlFlow::Break(refused) =
-                crate::admin_permissions::permitted(connection, &digest, permission).await?
-            {
-                return Ok(GetOutcome::Refused(refused));
-            }
+    let permission = crate::admin_permissions::Permission::GET_CONTROLS;
+    let reported = crate::admin_permissions::permitted_read(
+        database,
+        token,
+        permission,
+        async move |connection| {
             let controls = database::queries::operational_controls::get(connection).await?;
-            let reported = match controls {
+            Ok(match controls {
                 database::queries::operational_controls::Controls::NeverChanged => {
                     Reported { snapshot: Snapshot::default(), last_change: None }
                 },
@@ -141,10 +138,14 @@ pub async fn get(
                         by_public_id: change.by_public_id,
                     }),
                 },
-            };
-            Ok(GetOutcome::Reported(reported))
-        })
-        .await
+            })
+        },
+    )
+    .await?;
+    Ok(match reported {
+        std::ops::ControlFlow::Continue(reported) => GetOutcome::Reported(reported),
+        std::ops::ControlFlow::Break(refused) => GetOutcome::Refused(refused),
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1445,7 +1445,7 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         }
     }
 
-    type ListPermissionsMode = SignedIn<{ logged_transactions(1) }>;
+    type ListPermissionsMode = SignedIn<{ logged_transactions(TRANSACTIONS_READ_THEN_WRITE) }>;
 
     async fn list_permissions(
         admin: std::sync::Arc<Admin<S>>,
@@ -1552,7 +1552,7 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         }
     }
 
-    type ListCronsMode = SignedIn<{ logged_transactions(1) }>;
+    type ListCronsMode = SignedIn<{ logged_transactions(TRANSACTIONS_READ_THEN_WRITE) }>;
 
     async fn list_crons(
         admin: std::sync::Arc<Admin<S>>,
@@ -1717,7 +1717,7 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         }
     }
 
-    type ListPasskeysMode = SignedIn<{ logged_transactions(1) }>;
+    type ListPasskeysMode = SignedIn<{ logged_transactions(TRANSACTIONS_READ_THEN_WRITE) }>;
 
     async fn list_passkeys(
         admin: std::sync::Arc<Admin<S>>,
@@ -1971,7 +1971,7 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         }
     }
 
-    type ListPendingMeltsMode = SignedIn<{ logged_transactions(1) }>;
+    type ListPendingMeltsMode = SignedIn<{ logged_transactions(TRANSACTIONS_READ_THEN_WRITE) }>;
 
     async fn list_pending_melts(
         admin: std::sync::Arc<Admin<S>>,
@@ -2071,7 +2071,7 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         Ok(tonic::Response::new(crate::proto::admin::ReconcileStuckMeltResponse {}))
     }
 
-    type ListDeadMessagesMode = SignedIn<{ logged_transactions(1) }>;
+    type ListDeadMessagesMode = SignedIn<{ logged_transactions(TRANSACTIONS_READ_THEN_WRITE) }>;
 
     async fn list_dead_messages(
         admin: std::sync::Arc<Admin<S>>,
@@ -2200,7 +2200,7 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         }
     }
 
-    type ListKeysetsMode = SignedIn<{ logged_transactions(1) }>;
+    type ListKeysetsMode = SignedIn<{ logged_transactions(TRANSACTIONS_READ_THEN_WRITE) }>;
 
     async fn list_keysets(
         admin: std::sync::Arc<Admin<S>>,
@@ -2248,7 +2248,7 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         Ok(tonic::Response::new(crate::proto::admin::ListKeysetsResponse { keysets }))
     }
 
-    type ListAdminLogsMode = SignedIn<{ logged_transactions(1) }>;
+    type ListAdminLogsMode = SignedIn<{ logged_transactions(TRANSACTIONS_READ_THEN_WRITE) }>;
 
     async fn list_admin_logs(
         admin: std::sync::Arc<Admin<S>>,
@@ -2381,7 +2381,7 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         admin_logs_response(logs, order, more).map(tonic::Response::new)
     }
 
-    type ListAdminsMode = SignedIn<{ logged_transactions(1) }>;
+    type ListAdminsMode = SignedIn<{ logged_transactions(TRANSACTIONS_READ_THEN_WRITE) }>;
 
     async fn list_admins(
         admin: std::sync::Arc<Admin<S>>,
@@ -2446,7 +2446,7 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         }))
     }
 
-    type GetSolvencyMode = SignedIn<{ logged_transactions(1) }>;
+    type GetSolvencyMode = SignedIn<{ logged_transactions(TRANSACTIONS_READ_THEN_WRITE) }>;
 
     async fn get_solvency(
         admin: std::sync::Arc<Admin<S>>,
@@ -2527,7 +2527,7 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         }))
     }
 
-    type GetControlsMode = SignedIn<{ logged_transactions(1) }>;
+    type GetControlsMode = SignedIn<{ logged_transactions(TRANSACTIONS_READ_THEN_WRITE) }>;
 
     async fn get_controls(
         admin: std::sync::Arc<Admin<S>>,

@@ -195,15 +195,6 @@ pub enum ListOutcome {
     Refused(crate::admin_permissions::PermissionRefused),
 }
 
-enum ReadOutcome {
-    Listed {
-        page: database::Page<database::queries::admin_logs::LoggedRow>,
-        public_ids:
-            std::collections::BTreeMap<database::types::AdminUserId, database::types::Uuidv7>,
-    },
-    Refused(crate::admin_permissions::PermissionRefused),
-}
-
 fn expand_methods(
     methods: &[database::queries::admin_logs::MethodName],
     mutations_only: bool,
@@ -248,15 +239,12 @@ pub async fn list(
         mutations_only,
     } = request;
     let stored_methods = expand_methods(&methods, mutations_only);
-    let digest = token.digest();
-    let read = database
-        .write(async move |connection| {
-            let permission = crate::admin_permissions::Permission::LIST_ADMIN_LOGS;
-            if let std::ops::ControlFlow::Break(refused) =
-                crate::admin_permissions::permitted(connection, &digest, permission).await?
-            {
-                return Ok(ReadOutcome::Refused(refused));
-            }
+    let permission = crate::admin_permissions::Permission::LIST_ADMIN_LOGS;
+    let read = crate::admin_permissions::permitted_read(
+        database,
+        token,
+        permission,
+        async move |connection| {
             let query = database::queries::admin_logs::ListQuery {
                 order,
                 page_size,
@@ -282,13 +270,14 @@ pub async fn list(
                 }
                 assert_eq!(public_ids.len(), admin_user_ids.len());
             }
-            Ok(ReadOutcome::Listed { page, public_ids })
-        })
-        .await
-        .map_err(ListError::Database)?;
+            Ok((page, public_ids))
+        },
+    )
+    .await
+    .map_err(ListError::Database)?;
     let (page, public_ids) = match read {
-        ReadOutcome::Listed { page, public_ids } => (page, public_ids),
-        ReadOutcome::Refused(refused) => return Ok(ListOutcome::Refused(refused)),
+        std::ops::ControlFlow::Continue(listed) => listed,
+        std::ops::ControlFlow::Break(refused) => return Ok(ListOutcome::Refused(refused)),
     };
     let logs = page.try_map(|row| {
         let body = match row.body {
