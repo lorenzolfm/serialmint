@@ -17,6 +17,7 @@ indexmap = { workspace = true }
 lightning-invoice = { workspace = true }
 opentelemetry = { workspace = true, features = ["metrics"] }
 password = { workspace = true }
+rayon = { workspace = true }
 seal = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
