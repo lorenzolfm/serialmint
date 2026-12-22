@@ -1,14 +1,13 @@
-use rayon::iter::IntoParallelIterator as _;
-use rayon::iter::ParallelIterator as _;
 use sha2::Digest as _;
 
 const PARALLEL_ITEMS_PER_WORKER: usize = 16;
 const PARALLEL_WORKERS_MAX: usize = 4;
-const PARALLEL_HELPER_THREADS_MAX: usize = 64;
+const PARALLEL_HELPER_THREADS_MAX: std::num::NonZeroUsize =
+    std::num::NonZeroUsize::new(64).unwrap();
 
 const _: () = assert!(PARALLEL_ITEMS_PER_WORKER > 0);
 const _: () = assert!(PARALLEL_WORKERS_MAX >= 1);
-const _: () = assert!(PARALLEL_HELPER_THREADS_MAX >= PARALLEL_WORKERS_MAX);
+const _: () = assert!(PARALLEL_HELPER_THREADS_MAX.get() >= PARALLEL_WORKERS_MAX);
 const _: () = assert!(crate::keysets::ARRAY_LENGTH_MAX == 100);
 const _: () = assert!(crate::keysets::ARRAY_LENGTH_MAX_USIZE == 100);
 const _: () = assert!(database::queries::proofs::BATCH_MAX.get() == 100);
@@ -389,11 +388,8 @@ fn host_parallelism() -> std::num::NonZeroUsize {
         .get_or_init(|| std::thread::available_parallelism().unwrap_or(std::num::NonZeroUsize::MIN))
 }
 
-fn batch_pool_thread_count(parallelism: std::num::NonZeroUsize) -> usize {
-    let count = parallelism.get().min(PARALLEL_HELPER_THREADS_MAX);
-    assert!(count >= 1);
-    assert!(count <= PARALLEL_HELPER_THREADS_MAX);
-    count
+fn batch_pool_thread_count(parallelism: std::num::NonZeroUsize) -> std::num::NonZeroUsize {
+    parallelism.min(PARALLEL_HELPER_THREADS_MAX)
 }
 
 fn batch_thread_pool() -> Option<&'static rayon::ThreadPool> {
@@ -401,7 +397,7 @@ fn batch_thread_pool() -> Option<&'static rayon::ThreadPool> {
     POOL.get_or_init(|| {
         let num_threads = batch_pool_thread_count(host_parallelism());
         match rayon::ThreadPoolBuilder::new()
-            .num_threads(num_threads)
+            .num_threads(num_threads.get())
             .thread_name(|index| format!("serialmint-crypto-{index}"))
             .build()
         {
@@ -565,7 +561,7 @@ fn run_batch_chunks_inline<C, I: Iterator<Item = C>, R>(
     results
 }
 
-fn run_batch_chunks<C: Copy + Send, I: Iterator<Item = C>, R: Send>(
+fn run_batch_chunks<C: Send, I: Iterator<Item = C>, R: Send>(
     item_count: usize,
     workers: BatchWorkers,
     make_chunks: impl FnOnce(usize) -> I,
@@ -581,11 +577,25 @@ fn run_batch_chunks<C: Copy + Send, I: Iterator<Item = C>, R: Send>(
         return run_batch_chunks_inline(item_count, make_chunks, run_chunk);
     };
     let chunk_size = item_count.div_ceil(workers.get());
-    let chunks: Vec<C> = make_chunks(chunk_size).collect();
-    assert!(!chunks.is_empty());
-    assert!(chunks.len() <= workers.get());
-    let results: Vec<R> = pool.install(|| chunks.into_par_iter().map(&run_chunk).collect());
-    assert!(!results.is_empty());
+    let mut chunks = make_chunks(chunk_size);
+    let first_chunk = chunks.next().unwrap_or_else(|| unreachable!("SwapBatch is never empty"));
+    let helper_chunks: Vec<C> = chunks.collect();
+    assert!(helper_chunks.len() < workers.get());
+
+    let run_chunk = &run_chunk;
+    let mut helper_results: Vec<Option<R>> = helper_chunks.iter().map(|_| None).collect();
+    let first_result = pool.in_place_scope(|scope| {
+        for (chunk, result) in helper_chunks.into_iter().zip(&mut helper_results) {
+            scope.spawn(move |_| *result = Some(run_chunk(chunk)));
+        }
+        run_chunk(first_chunk)
+    });
+
+    let mut results = Vec::with_capacity(workers.get());
+    results.push(first_result);
+    results.extend(helper_results.into_iter().map(|result| {
+        result.unwrap_or_else(|| unreachable!("the scope waits for every helper chunk"))
+    }));
     assert!(results.len() <= workers.get());
     results
 }
@@ -2954,13 +2964,11 @@ mod tests {
     fn batch_thread_pool_reuses_bounded_workers_and_handles_concurrent_batches() {
         let parallelism_one = std::num::NonZeroUsize::MIN;
         let parallelism_four = std::num::NonZeroUsize::new(4).unwrap();
-        let parallelism_max =
-            std::num::NonZeroUsize::new(crate::swap::PARALLEL_HELPER_THREADS_MAX).unwrap();
-        let parallelism_huge =
-            std::num::NonZeroUsize::new(crate::swap::PARALLEL_HELPER_THREADS_MAX + 10).unwrap();
+        let parallelism_max = crate::swap::PARALLEL_HELPER_THREADS_MAX;
+        let parallelism_huge = parallelism_max.checked_add(10).unwrap();
 
-        assert_eq!(crate::swap::batch_pool_thread_count(parallelism_one), 1);
-        assert_eq!(crate::swap::batch_pool_thread_count(parallelism_four), 4);
+        assert_eq!(crate::swap::batch_pool_thread_count(parallelism_one), parallelism_one);
+        assert_eq!(crate::swap::batch_pool_thread_count(parallelism_four), parallelism_four);
         assert_eq!(
             crate::swap::batch_pool_thread_count(parallelism_max),
             crate::swap::PARALLEL_HELPER_THREADS_MAX,
@@ -2985,7 +2993,7 @@ mod tests {
         assert_eq!(small_results[0].1, caller_id);
 
         let expected_pool_size =
-            crate::swap::batch_pool_thread_count(crate::swap::host_parallelism());
+            crate::swap::batch_pool_thread_count(crate::swap::host_parallelism()).get();
         let large_items: Vec<usize> = (0..100).collect();
         let large_workers = crate::swap::batch_worker_count(large_items.len(), 16);
         assert_eq!(large_workers.get(), crate::swap::PARALLEL_WORKERS_MAX);
@@ -3000,8 +3008,11 @@ mod tests {
             );
             assert_eq!(chunk_results.len(), large_workers.get());
             let mut flattened = Vec::with_capacity(large_items.len());
-            for (chunk, thread_id) in chunk_results {
-                observed_threads.insert(thread_id);
+            for (index, (chunk, thread_id)) in chunk_results.into_iter().enumerate() {
+                assert_eq!(thread_id == caller_id, index == 0);
+                if index > 0 {
+                    observed_threads.insert(thread_id);
+                }
                 flattened.extend(chunk);
             }
             assert_eq!(flattened, large_items);
@@ -3020,6 +3031,7 @@ mod tests {
                 let workers = crate::swap::batch_worker_count(items.len(), 16);
                 let concurrent_threads = &concurrent_threads;
                 scope.spawn(move || {
+                    let caller_id = std::thread::current().id();
                     let mut local_threads = std::collections::HashSet::new();
                     for _ in 0..25 {
                         let chunk_results = crate::swap::run_batch_chunks(
@@ -3029,8 +3041,11 @@ mod tests {
                             |chunk| (chunk.to_vec(), std::thread::current().id()),
                         );
                         let mut flattened = Vec::with_capacity(items.len());
-                        for (chunk, thread_id) in chunk_results {
-                            local_threads.insert(thread_id);
+                        for (index, (chunk, thread_id)) in chunk_results.into_iter().enumerate() {
+                            assert_eq!(thread_id == caller_id, index == 0);
+                            if index > 0 {
+                                local_threads.insert(thread_id);
+                            }
                             flattened.extend(chunk);
                         }
                         assert_eq!(flattened, items);
@@ -3047,18 +3062,27 @@ mod tests {
 
         let panic_items: Vec<usize> = (0..64).collect();
         let panic_workers = crate::swap::batch_worker_count(panic_items.len(), 16);
-        let panicked = std::panic::catch_unwind(|| {
-            drop(crate::swap::run_batch_chunks(
-                panic_items.len(),
-                panic_workers,
-                |chunk_size| panic_items.chunks(chunk_size),
-                |chunk| {
-                    assert!(chunk[0] == 0, "simulated chunk panic");
-                    chunk.len()
-                },
-            ));
-        });
-        assert!(panicked.is_err());
+        for panicking_item in [0, 16, 48] {
+            let panicked = std::panic::catch_unwind(|| {
+                drop(crate::swap::run_batch_chunks(
+                    panic_items.len(),
+                    panic_workers,
+                    |chunk_size| panic_items.chunks(chunk_size),
+                    |chunk| {
+                        assert!(chunk[0] != panicking_item, "simulated chunk panic");
+                        chunk.len()
+                    },
+                ));
+            });
+            assert!(panicked.is_err());
+        }
+        let lengths_after_panic = crate::swap::run_batch_chunks(
+            panic_items.len(),
+            panic_workers,
+            |chunk_size| panic_items.chunks(chunk_size),
+            <[usize]>::len,
+        );
+        assert_eq!(lengths_after_panic, [16; 4]);
     }
 
     #[tokio::test]
