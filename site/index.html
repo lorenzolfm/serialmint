@@ -986,8 +986,8 @@ UNIQUE keysets(unit, active)</code></pre>
                 <strong>Solvency &amp; observability</strong>
                 <span>
                   <code>GetSolvency</code> RPC, runtime circuit breakers
-                  (<code>GetControls</code>, <code>SetControls</code>),
-                  default-on <code>check-solvency</code> cron,
+                  (<code>GetControls</code>, <code>SetControls</code>), built-in per-IP and
+                  global quote rate limiting, default-on <code>check-solvency</code> cron,
                   <code>serialmint doctor</code> pre-flight checks, OTLP traces/metrics/logs,
                   <code>/healthz</code> &amp; <code>/readyz</code> graceful drain, and rootless
                   Nix OCI packaging.
@@ -1043,7 +1043,7 @@ UNIQUE keysets(unit, active)</code></pre>
                 <td role="cell" data-label="NUT">NUT-04 / 23</td>
                 <td role="cell" data-label="DB budget">2 tx</td>
                 <td role="cell" data-label="Purpose">
-                  Create quote, enqueue LND invoice via outbox, await ready
+                  Create quote, enqueue LND invoice via outbox, await ready (rate-limited)
                 </td>
               </tr>
               <tr role="row">
@@ -1070,6 +1070,7 @@ UNIQUE keysets(unit, active)</code></pre>
                 <td role="cell" data-label="DB budget">1 tx</td>
                 <td role="cell" data-label="Purpose">
                   Create melt quote for fixed or amountless Bolt11 invoice with fee reserve
+                  (rate-limited)
                 </td>
               </tr>
               <tr role="row">
