@@ -3,6 +3,7 @@ use prost::Message as _;
 mod grpc_limit;
 mod idle;
 mod limit;
+mod peers;
 
 const CLIENT_CONNECTIONS_MAX: usize = 512;
 
@@ -10,6 +11,8 @@ const CLIENT_CONNECTIONS_PER_IP_MAX: std::num::NonZeroUsize =
     std::num::NonZeroUsize::new(64).unwrap();
 
 const CLIENT_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(10);
+
+const CLIENT_CONNECTION_LIFETIME_MAX: std::time::Duration = std::time::Duration::from_mins(5);
 
 const HTTP2_KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -22,6 +25,7 @@ const PUBLIC_STREAMS_PER_CONNECTION_MAX: std::num::NonZeroU32 =
 
 const _: () = assert!(CLIENT_CONNECTIONS_PER_IP_MAX.get() < CLIENT_CONNECTIONS_MAX);
 const _: () = assert!(CLIENT_WAIT_MAX.as_nanos() < crate::shutdown::WAIT_MIN.as_nanos());
+const _: () = assert!(CLIENT_CONNECTION_LIFETIME_MAX.as_nanos() >= CLIENT_WAIT_MAX.as_nanos());
 
 const _: () = assert!(handlers::rest::WS_CONNECTIONS_MAX.get() <= CLIENT_CONNECTIONS_MAX / 2);
 
@@ -259,8 +263,15 @@ pub(crate) async fn rest(
     draining: stop::Draining,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), stop::Error> {
-    let listener =
-        crate::serve::limit::Limited::new(listener, CLIENT_CONNECTIONS_MAX, CLIENT_WAIT_MAX);
+    let trusted_proxies = std::sync::Arc::clone(&state.trusted_proxies);
+    let listener = crate::serve::limit::Limited::new(
+        listener,
+        CLIENT_CONNECTIONS_MAX,
+        CLIENT_CONNECTIONS_PER_IP_MAX,
+        CLIENT_WAIT_MAX,
+        CLIENT_CONNECTION_LIFETIME_MAX,
+        trusted_proxies,
+    );
     let router =
         handlers::rest::router_with::<crate::serve::idle::Serving>(state, draining, quote_limits);
     serve_on(listener, router, shutdown).await

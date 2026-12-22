@@ -162,7 +162,9 @@ impl TrustedProxies {
         Self(Vec::new())
     }
 
-    fn trust(&self, address: std::net::IpAddr) -> bool {
+    #[must_use]
+    pub fn trusts(&self, address: std::net::IpAddr) -> bool {
+        let address = address.to_canonical();
         assert!(self.0.len() <= NETWORKS_MAX, "{} networks", self.0.len());
         self.0.iter().any(|network| network.contains(address))
     }
@@ -177,7 +179,7 @@ pub fn client_address<'header>(
     trusted: &TrustedProxies,
 ) -> std::net::IpAddr {
     let peer = peer.to_canonical();
-    if !trusted.trust(peer) {
+    if !trusted.trusts(peer) {
         return peer;
     }
     let client = 'walk: {
@@ -186,7 +188,7 @@ pub fn client_address<'header>(
             lines.rev().flat_map(|line| std::str::from_utf8(line).unwrap_or(GARBLED).rsplit(','));
         for (walked, entry) in hops.enumerate() {
             assert!(walked <= HOPS_MAX, "{walked} hops walked");
-            assert!(trusted.trust(last), "{last}: the walk reads past trusted hops only");
+            assert!(trusted.trusts(last), "{last}: the walk reads past trusted hops only");
             if walked == HOPS_MAX {
                 break 'walk last;
             }
@@ -195,7 +197,7 @@ pub fn client_address<'header>(
                 break 'walk last;
             };
             let address = address.to_canonical();
-            if !trusted.trust(address) {
+            if !trusted.trusts(address) {
                 break 'walk address;
             }
             last = address;
@@ -365,5 +367,20 @@ mod tests {
         let over = vec!["10.0.0.0/8"; crate::forwarded::NETWORKS_MAX + 1].join(",");
         let refused = over.parse::<crate::forwarded::TrustedProxies>().unwrap_err();
         assert_eq!(refused.to_string(), "65 networks, and at most 64 are trusted");
+    }
+
+    #[test]
+    fn trusts_canonicalizes_ipv4_mapped_addresses() {
+        let proxies = trusted("127.0.0.1/32,10.0.0.0/8");
+        assert!(proxies.trusts(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)));
+        assert!(
+            proxies.trusts(std::net::IpAddr::V6(std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped()))
+        );
+        assert!(proxies.trusts(std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 1, 2, 3))));
+        assert!(!proxies.trusts(std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 2))));
+        assert!(
+            !crate::forwarded::TrustedProxies::none()
+                .trusts(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+        );
     }
 }
