@@ -39,9 +39,8 @@ pass `--no-verify` to bypass it). It compares against `git merge-base HEAD origi
 - `dev deny` when staged changes touch `Cargo.toml`, `*/Cargo.toml`, `Cargo.lock`, or
   `deny.toml`.
 - The migration growth check when staged changes touch `migrations/*`: rejects edits,
-  deletions, or renames of existing files under `migrations/` (excluding the three historical
-  migration directories also excluded in CI) and checks that each newly added migration
-  directory sorts lexicographically after the newest one on the base commit.
+  deletions, or renames of any existing file under `migrations/` and checks that each newly
+  added migration directory sorts lexicographically after the newest one on the base commit.
 
 ## CI Checks (`.github/workflows/ci.yml`)
 
@@ -84,9 +83,10 @@ site-only pull requests; always `true` on pushes to `main`). Downstream `clippy`
   ```
 - **Repository lint** (`statix`, `deadnix`, `buf lint`, `buf breaking`, `ast-grep`, comments,
   doctests, migrations, module layout, layer boundaries, `clippy.toml` parity, `actionlint`
-  with `shellcheck` for workflows, `hadolint` for Dockerfiles, `biome` for `site/` JS and CSS,
-  `superhtml` for `site/` HTML, the guarded `.env.override` snippet in `README.md` and
-  `site/index.html`, and the `Day-2 Runbooks` index in `README.md`):
+  with `shellcheck` for workflows, `shellcheck` for standalone shell scripts, `hadolint` for
+  Dockerfiles, `biome` for `site/` JS and CSS, `superhtml` for `site/` HTML, `site-drift`
+  (`.github/scripts/check-site-drift.sh`), the guarded `.env.override` snippet in `README.md`
+  and `site/index.html`, the `Day-2 Runbooks` index in `README.md`, and `docs-drift` checks):
   ```sh
   dev lint
   ```
@@ -171,10 +171,12 @@ maintains its own `nix-checks` cache on `main` with a garbage collection target 
 
 ### `prune-nix-caches` job
 
-After `checks`, `deps-cache`, and `test-deps-cache` succeed on `main`, this job lists up to 100 Nix
-caches, then checks that the commit is still the tip of `main`. For each shared cache it deletes
-superseded entries by ID only if the list includes the current key. Only this job needs
-`actions: write`.
+After `checks`, `deps-cache`, `test-deps-cache`, and `mutants-cache` finish on `main` (unless
+cancelled), this job lists up to 100 caches per key prefix (`nix-checks-*`, `nix-deps-*`,
+`nix-test-deps-*`, `cargo-registry-*`, and `mutants-sccache-*`) for each producer job that
+succeeded. Only after listing does it check that the commit is still the tip of `main`, so it never
+deletes a cache that a newer commit saved. For each prefix it deletes superseded entries by ID only
+if the list includes the current key. Only this job needs `actions: write`.
 
 ### `mutants-cache` and `mutants` jobs
 
@@ -264,29 +266,55 @@ On a push to `main`, after every gate passes, the `deploy` step pushes `.#image`
 - That worker cleans its store. Once homelab pins the commit, the script links the image under
   `/nix/var/nix/gcroots/deploy`, so the next deploy doesn't start from nothing.
 - A push that changes only `site/` or `.github/workflows/site.yml` deploys nothing.
-- garimpo publishes app images without build provenance attestations. Older images keep the
-  attestations GitHub issued for them.
+- Signing is optional, and off until the step gets `COSIGN_PRIVATE_KEY` and `COSIGN_PASSWORD`.
+  Without them the script deploys the image unsigned and logs one line that says so. With only one
+  of the two, it stops and names the missing one. garimpo has no optional secrets: it fails a step
+  before it starts if the project lacks any secret that the step lists. So `ci.toml` must not list
+  these two until both exist. To turn signing on:
+  1. In a private directory outside the checkout, run `cosign generate-key-pair` with a non-empty
+     password.
+  2. In garimpo, add the contents of `cosign.key` as the secret `COSIGN_PRIVATE_KEY` and the
+     password as `COSIGN_PASSWORD`, both for `refs/heads/main`.
+  3. Then, in one pull request, commit the matching `cosign.pub` and add both names to the deploy
+     step's `secrets` in `ci.toml`. From then on, garimpo refuses to deploy if either is missing.
+- With a key, `nix/deploy.sh` stops before it pushes unless the key's public half is the committed
+  `cosign.pub`.
+- With a key, after `skopeo` pushes `.#image` under its commit tag and captures its immutable
+  `sha256` digest, `nix/deploy.sh` generates a SLSA v1 provenance predicate
+  (`https://slsa.dev/provenance/v1`) recording the verified commit SHA, repository URI, garimpo's
+  repository URI as the builder identity, and the `org.opencontainers.image.revision` check.
+  `cosign attest` signs it with the `COSIGN_PRIVATE_KEY` and `COSIGN_PASSWORD` secrets, records
+  the signature in the public Rekor log, and uploads the attestation to GHCR. Only then does the
+  script move the `sha-<commit>` and `main` tags and let `image_deploy.py` pin the digest in
+  homelab. If signing or upload fails, the deploy stops before both. Older GitHub-published images
+  keep the attestations GitHub issued for them. Images garimpo published without a key have none.
+- Verify a digest garimpo deployed with a key against the committed `cosign.pub` public key:
+  ```sh
+  cosign verify-attestation --key cosign.pub --type slsaprovenance1 \
+    ghcr.io/lorenzolfm/serialmint@sha256:<digest>
+  ```
+  To inspect the verified SLSA v1 predicate (including the commit SHA and builder identity), pipe
+  the output to `jq -r '.payload | @base64d | fromjson'`.
+- Key rotation: generate a new key pair with `cosign generate-key-pair`, update the
+  `COSIGN_PRIVATE_KEY` and `COSIGN_PASSWORD` secrets in `garimpo`, and commit the matching
+  `cosign.pub` to `main`. Deploys stop until the secrets and `cosign.pub` match, and so does a
+  rerun of a commit from before the rotation. Never commit private key material. Digests signed
+  with a prior key remain verifiable against the `cosign.pub` from their release commit in Git
+  history.
 
 To restore app deployment from GitHub Actions, revert the change that removed the `publish` and
 `deploy` jobs (#208) and the change that added deployment from garimpo (#207) in one pull request.
 
 ## Site Checks (`.github/workflows/site.yml`)
 
-Pull requests run a `changes` job that inspects `site/`, `docs/runbooks/`,
-`proto/serialmint/admin/v1/admin.proto`, `.github/scripts/check-site-drift.sh`, and
-`.github/workflows/site.yml` to decide whether to run `check`. The `site-gate` job is the
-required status check on every non-draft pull request: it requires `check` to succeed when any
-of those files changed and to be skipped otherwise. Pushes to `main` run the workflow, and
-deploy the site, only when `site/` or `.github/workflows/site.yml` changed.
+Pull requests run a `changes` job that inspects `site/` and `.github/workflows/site.yml` to
+decide whether to run `check`. The `site-gate` job is the required status check on every
+non-draft pull request: it requires `check` to succeed when any of those files changed and to
+be skipped otherwise. Pushes to `main` run the workflow, and deploy the site, only when `site/`
+or `.github/workflows/site.yml` changed.
 
 ### `check` job
 
-- **Site docs drift** (`site/index.html` links every file in `docs/runbooks/` and no missing
-  one, mentions `serialmint doctor` and the wallet balance permission, and names each tracked
-  admin RPC; every RPC in `admin.proto` must be listed in the script as tracked or untracked):
-  ```sh
-  bash .github/scripts/check-site-drift.sh
-  ```
 - **Verify site container image builds**:
   ```sh
   docker buildx build --platform linux/arm64 -f site/Dockerfile site
@@ -338,8 +366,8 @@ open a pull request when either input advances.
   `.config/ast-grep/comments/rules/` and rejects comments (and Rust `#[doc = ...]`) in all
   scanned extensions (`awk`, `css`, `html`, `js`, `nix`, `proto`, `rs`, `sh`, `sql`, `toml`,
   `yaml`, `yml`, plus `.env`, `.envrc`, `.gitignore`, `pre-commit`, `Dockerfile`). Only files
-  in `unscanned` (`*.lock`, `*.md`, `*.svg`, `.gitkeep`) are skipped; any other unrecognized
-  file fails `dev lint`.
+  in `unscanned` (`*.lock`, `*.md`, `*.pub`, `*.svg`, `.gitkeep`, `LICENSE`) are skipped; any
+  other unrecognized file fails `dev lint`.
 - **100-character maximum line width**: Every non-binary file in the repository is checked by
   `nix/line-width.nix` (and `rustfmt.toml` sets `max_width = 100` with
   `error_on_line_overflow = true`). Break long lines and commands with `\` or place long

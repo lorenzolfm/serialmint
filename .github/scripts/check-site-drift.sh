@@ -4,6 +4,7 @@ set -o errexit -o nounset -o pipefail
 site_html="${1:-site/index.html}"
 runbooks_dir="${2:-docs/runbooks}"
 admin_proto="${3:-proto/serialmint/admin/v1/admin.proto}"
+site_js="${4:-site/app.js}"
 
 if [ ! -f "$site_html" ]; then
   echo "missing site file: ${site_html}" >&2
@@ -17,6 +18,11 @@ fi
 
 if [ ! -f "$admin_proto" ]; then
   echo "missing admin proto: ${admin_proto}" >&2
+  exit 1
+fi
+
+if [ ! -f "$site_js" ]; then
+  echo "missing site script: ${site_js}" >&2
   exit 1
 fi
 
@@ -79,6 +85,60 @@ fi
 
 if ! grep --quiet --fixed-strings 'serialmint doctor' "$site_html"; then
   fail "${site_html} must mention serialmint doctor"
+fi
+
+mapfile -t head_issues < <(
+  awk '
+    BEGIN {
+      RS = "<"
+      app_scripts = 0
+      font_links = 0
+    }
+    {
+      tag = $0
+      sub(/>.*/, "", tag)
+      lower = tolower(tag)
+      if (lower ~ /^script[[:space:]]/ && tag ~ /src=["'\''](\.\/)?app\.js["'\'']/) {
+        app_scripts += 1
+        if (lower !~ /[[:space:]](defer|async)([[:space:]=]|$)/) {
+          print "synchronous app.js script tag"
+        }
+      }
+      is_stylesheet = (lower ~ /^link[[:space:]]/ && lower ~ /rel=["'\'']stylesheet["'\'']/)
+      if (is_stylesheet && tag ~ /fonts\.googleapis\.com\/css/) {
+        font_links += 1
+      }
+    }
+    END {
+      if (app_scripts == 0) {
+        print "missing app.js script tag"
+      }
+      if (font_links > 1) {
+        printf "multiple Google Fonts stylesheet links (%d)\n", font_links
+      }
+    }
+  ' "$site_html"
+)
+wait "$!"
+
+for issue in "${head_issues[@]}"; do
+  fail "${site_html} has ${issue}"
+done
+
+theme_key="$(awk -F '"' '/^ *const THEME_STORAGE_KEY = "/ { print $2 }' "$site_js")"
+theme_dark="$(awk -F '"' '/^ *\[THEMES\.DARK\]: .* color: "/ { print $2 }' "$site_js")"
+theme_light="$(awk -F '"' '/^ *\[THEMES\.LIGHT\]: .* color: "/ { print $2 }' "$site_js")"
+
+if [ -z "$theme_key" ] || [ -z "$theme_dark" ] || [ -z "$theme_light" ]; then
+  fail "no theme storage key or theme colors parsed from ${site_js}"
+else
+  for snippet in \
+    "localStorage.getItem(\"${theme_key}\")" \
+    "stored === \"light\" ? \"${theme_light}\" : \"${theme_dark}\""; do
+    if ! grep --quiet --fixed-strings -- "$snippet" "$site_html"; then
+      fail "${site_html} inline theme script does not match ${site_js}: expected ${snippet}"
+    fi
+  done
 fi
 
 tracked_rpcs=(

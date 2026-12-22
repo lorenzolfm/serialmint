@@ -174,7 +174,11 @@ Keep every pod stopped, including automatic replacements. Save the database reco
 the current binding, cursor and sync watermark. Confirm the replacement uses the same network.
 Verify its identity independently and configure `LND_ENDPOINT`, `LND_TLS_CERT` and `LND_MACAROON`
 on every pod. For a rebuilt node with the same key and fresh invoice history, use the same key
-at both prompts. Do not reset for a certificate or macaroon rotation alone.
+at both prompts. Do not reset for a certificate or macaroon rotation alone; for LND TLS rotation,
+follow the [zero-downtime LND TLS rotation steps][lnd-tls-rotation].
+
+[lnd-tls-rotation]:
+  liability-reconciliation.md#proactive-lnd-tls-certificate-monitoring-and-zero-downtime-rotation
 
 Save the following as `reset.sql`. Run `psql -X -v ON_ERROR_STOP=1 -f reset.sql` with the intended
 database selected. Supply the verified 66-digit hex public keys at the prompts. Enter `0` for

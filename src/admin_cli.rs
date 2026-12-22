@@ -2044,46 +2044,39 @@ fn cron_error_preview(text: &str) -> String {
 }
 
 fn format_latest_run(cron: &crate::proto::admin::Cron) -> String {
-    let Some(run) = &cron.latest_run else {
-        return match cron.default_enabled {
-            Some(_) => "last_run=none".to_owned(),
-            None => "last_run=unknown".to_owned(),
-        };
-    };
-    let (Some(label), Some(started), Some(deadline)) =
-        (cron_latest_run_label(run), run.started_at, run.deadline)
-    else {
-        return "last_run=unknown".to_owned();
-    };
-    let mut parts = format!("last_run={label} started_at={}", format_timestamp(Some(&started)));
-    if let Some(finished_at) = &run.finished_at {
-        parts.push_str(" finished_at=");
-        parts.push_str(&format_timestamp(Some(finished_at)));
-    } else {
-        parts.push_str(" deadline=");
-        parts.push_str(&format_timestamp(Some(&deadline)));
+    match decode_cron_latest_run(cron) {
+        DecodedCronLatestRun::None => "last_run=none".to_owned(),
+        DecodedCronLatestRun::Unknown(_) => "last_run=unknown".to_owned(),
+        DecodedCronLatestRun::Known(run) => {
+            let mut parts = format!(
+                "last_run={} started_at={}",
+                run.outcome,
+                format_timestamp(Some(run.started_at))
+            );
+            if let Some(finished_at) = run.finished_at {
+                parts.push_str(" finished_at=");
+                parts.push_str(&format_timestamp(Some(finished_at)));
+            } else {
+                parts.push_str(" deadline=");
+                parts.push_str(&format_timestamp(Some(run.deadline)));
+            }
+            if let Some(error) = run.error {
+                parts.push_str(" error=");
+                parts.push_str(&cron_error_preview(error));
+            }
+            parts
+        },
     }
-    if let Some(error) = run.error.as_deref() {
-        parts.push_str(" error=");
-        parts.push_str(&cron_error_preview(error));
-    }
-    parts
 }
 
 fn format_cron_switch(cron: &crate::proto::admin::Cron, server_default: bool) -> String {
     let status = |enabled| if enabled { "enabled" } else { "disabled" };
-    match cron.switch.as_ref() {
-        Some(crate::proto::admin::cron::Switch::NeverChanged(())) => {
-            let enabled = cron.default_enabled.unwrap_or(server_default);
-            format!("{} (default)", status(enabled))
+    match decode_cron_switch(cron, server_default) {
+        DecodedCronSwitch::Default { enabled } => format!("{} (default)", status(enabled)),
+        DecodedCronSwitch::Changed { enabled, at, by } => {
+            format!("{} at={} by={by}", status(enabled), format_timestamp(at))
         },
-        Some(crate::proto::admin::cron::Switch::Changed(change)) => format!(
-            "{} at={} by={}",
-            status(change.enabled),
-            format_timestamp(change.at.as_ref()),
-            change.by
-        ),
-        None => "unknown".to_owned(),
+        DecodedCronSwitch::Unknown => "unknown".to_owned(),
     }
 }
 
@@ -3348,6 +3341,56 @@ fn write_admins_list(
     out.flush().map_err(|error| format!("stdout: {error}"))
 }
 
+enum DecodedPermissionExpiry<'a> {
+    At(&'a prost_types::Timestamp),
+    Never,
+    Unknown,
+}
+
+enum DecodedPermissionGranter<'a> {
+    AtCreation,
+    Host,
+    GrantedBy { by: &'a str, expiry: DecodedPermissionExpiry<'a> },
+    Unknown,
+}
+
+struct DecodedPermissionRevocation<'a> {
+    at: Option<&'a prost_types::Timestamp>,
+    by: &'a str,
+}
+
+struct DecodedPermission<'a> {
+    granter: DecodedPermissionGranter<'a>,
+    revocation: Option<DecodedPermissionRevocation<'a>>,
+}
+
+fn decode_permission(permission: &crate::proto::admin::Permission) -> DecodedPermission<'_> {
+    let granter = match permission.granter.as_ref() {
+        Some(crate::proto::admin::permission::Granter::AtCreation(())) => {
+            DecodedPermissionGranter::AtCreation
+        },
+        Some(crate::proto::admin::permission::Granter::Host(())) => DecodedPermissionGranter::Host,
+        Some(crate::proto::admin::permission::Granter::GrantedBy(by)) => {
+            let expiry = match by.expiry.as_ref() {
+                Some(crate::proto::admin::granted_by::Expiry::ExpiresAt(ts)) => {
+                    DecodedPermissionExpiry::At(ts)
+                },
+                Some(crate::proto::admin::granted_by::Expiry::Never(())) => {
+                    DecodedPermissionExpiry::Never
+                },
+                None => DecodedPermissionExpiry::Unknown,
+            };
+            DecodedPermissionGranter::GrantedBy { by: by.by.as_str(), expiry }
+        },
+        None => DecodedPermissionGranter::Unknown,
+    };
+    let revocation = permission.revocation.as_ref().map(|revoked| DecodedPermissionRevocation {
+        at: revoked.at.as_ref(),
+        by: revoked.by.as_str(),
+    });
+    DecodedPermission { granter, revocation }
+}
+
 fn write_permissions_list(
     out: &mut dyn std::io::Write,
     response: &crate::proto::admin::ListPermissionsResponse,
@@ -3374,31 +3417,24 @@ fn write_permissions_list(
             .permissions
             .iter()
             .map(|permission| {
-                let (granter, granted_by, expiry, expires_at) = match permission.granter.as_ref() {
-                    Some(crate::proto::admin::permission::Granter::AtCreation(())) => {
-                        ("at_creation", None, None, None)
-                    },
-                    Some(crate::proto::admin::permission::Granter::Host(())) => {
-                        ("host", None, None, None)
-                    },
-                    Some(crate::proto::admin::permission::Granter::GrantedBy(by)) => {
-                        let (expiry, expires_at) = match by.expiry.as_ref() {
-                            Some(crate::proto::admin::granted_by::Expiry::ExpiresAt(ts)) => {
+                let decoded = decode_permission(permission);
+                let (granter, granted_by, expiry, expires_at) = match decoded.granter {
+                    DecodedPermissionGranter::AtCreation => ("at_creation", None, None, None),
+                    DecodedPermissionGranter::Host => ("host", None, None, None),
+                    DecodedPermissionGranter::GrantedBy { by, expiry } => {
+                        let (expiry, expires_at) = match expiry {
+                            DecodedPermissionExpiry::At(ts) => {
                                 ("at", format_optional_timestamp(Some(ts)))
                             },
-                            Some(crate::proto::admin::granted_by::Expiry::Never(())) => {
-                                ("never", None)
-                            },
-                            None => ("unknown", None),
+                            DecodedPermissionExpiry::Never => ("never", None),
+                            DecodedPermissionExpiry::Unknown => ("unknown", None),
                         };
-                        ("granted_by", Some(by.by.as_str()), Some(expiry), expires_at)
+                        ("granted_by", Some(by), Some(expiry), expires_at)
                     },
-                    None => ("unknown", None, None, None),
+                    DecodedPermissionGranter::Unknown => ("unknown", None, None, None),
                 };
-                let (revoked_at, revoked_by) = match permission.revocation.as_ref() {
-                    Some(revoked) => {
-                        (format_optional_timestamp(revoked.at.as_ref()), Some(revoked.by.as_str()))
-                    },
+                let (revoked_at, revoked_by) = match decoded.revocation {
+                    Some(revoked) => (format_optional_timestamp(revoked.at), Some(revoked.by)),
                     None => (None, None),
                 };
                 JsonPermission {
@@ -3422,30 +3458,27 @@ fn write_permissions_list(
         writeln!(out, "permissions: none").map_err(|error| format!("stdout: {error}"))?;
     } else {
         for permission in &response.permissions {
+            let decoded = decode_permission(permission);
             let granted_at = format_timestamp(permission.granted_at.as_ref());
-            let granter = match permission.granter.as_ref() {
-                Some(crate::proto::admin::permission::Granter::AtCreation(())) => {
-                    "at_creation".to_owned()
-                },
-                Some(crate::proto::admin::permission::Granter::Host(())) => "host".to_owned(),
-                Some(crate::proto::admin::permission::Granter::GrantedBy(by)) => {
-                    let expiry = match by.expiry.as_ref() {
-                        Some(crate::proto::admin::granted_by::Expiry::ExpiresAt(ts)) => {
+            let granter = match decoded.granter {
+                DecodedPermissionGranter::AtCreation => "at_creation".to_owned(),
+                DecodedPermissionGranter::Host => "host".to_owned(),
+                DecodedPermissionGranter::GrantedBy { by, expiry } => {
+                    let expiry = match expiry {
+                        DecodedPermissionExpiry::At(ts) => {
                             format!("expires_at={}", format_timestamp(Some(ts)))
                         },
-                        Some(crate::proto::admin::granted_by::Expiry::Never(())) => {
-                            "never".to_owned()
-                        },
-                        None => "unknown".to_owned(),
+                        DecodedPermissionExpiry::Never => "never".to_owned(),
+                        DecodedPermissionExpiry::Unknown => "unknown".to_owned(),
                     };
-                    format!("by={} ({expiry})", by.by)
+                    format!("by={by} ({expiry})")
                 },
-                None => "-".to_owned(),
+                DecodedPermissionGranter::Unknown => "-".to_owned(),
             };
-            let revocation = match permission.revocation.as_ref() {
+            let revocation = match decoded.revocation {
                 Some(revoked) => format!(
                     " revoked_at={} revoked_by={}",
-                    format_timestamp(revoked.at.as_ref()),
+                    format_timestamp(revoked.at),
                     revoked.by
                 ),
                 None => String::new(),
@@ -3460,10 +3493,70 @@ fn write_permissions_list(
     out.flush().map_err(|error| format!("stdout: {error}"))
 }
 
-fn cron_latest_run_label(run: &crate::proto::admin::CronRun) -> Option<&'static str> {
-    let (Some(_), Some(_), Some(_)) = (run.slot, run.started_at, run.deadline) else {
-        return None;
+enum DecodedCronSwitch<'a> {
+    Default { enabled: bool },
+    Changed { enabled: bool, at: Option<&'a prost_types::Timestamp>, by: &'a str },
+    Unknown,
+}
+
+fn decode_cron_switch(
+    cron: &crate::proto::admin::Cron,
+    server_default: bool,
+) -> DecodedCronSwitch<'_> {
+    match cron.switch.as_ref() {
+        Some(crate::proto::admin::cron::Switch::NeverChanged(())) => {
+            DecodedCronSwitch::Default { enabled: cron.default_enabled.unwrap_or(server_default) }
+        },
+        Some(crate::proto::admin::cron::Switch::Changed(change)) => DecodedCronSwitch::Changed {
+            enabled: change.enabled,
+            at: change.at.as_ref(),
+            by: change.by.as_str(),
+        },
+        None => DecodedCronSwitch::Unknown,
+    }
+}
+
+struct DecodedCronRun<'a> {
+    outcome: &'static str,
+    slot: &'a prost_types::Timestamp,
+    started_at: &'a prost_types::Timestamp,
+    deadline: &'a prost_types::Timestamp,
+    finished_at: Option<&'a prost_types::Timestamp>,
+    error: Option<&'a str>,
+}
+
+enum DecodedCronLatestRun<'a> {
+    None,
+    Unknown(Option<&'a crate::proto::admin::CronRun>),
+    Known(DecodedCronRun<'a>),
+}
+
+fn decode_cron_latest_run(cron: &crate::proto::admin::Cron) -> DecodedCronLatestRun<'_> {
+    let Some(run) = cron.latest_run.as_ref() else {
+        return match cron.default_enabled {
+            Some(_) => DecodedCronLatestRun::None,
+            None => DecodedCronLatestRun::Unknown(None),
+        };
     };
+    let (Some(outcome), Some(slot), Some(started_at), Some(deadline)) = (
+        cron_run_outcome_label(run),
+        run.slot.as_ref(),
+        run.started_at.as_ref(),
+        run.deadline.as_ref(),
+    ) else {
+        return DecodedCronLatestRun::Unknown(Some(run));
+    };
+    DecodedCronLatestRun::Known(DecodedCronRun {
+        outcome,
+        slot,
+        started_at,
+        deadline,
+        finished_at: run.finished_at.as_ref(),
+        error: run.error.as_deref(),
+    })
+}
+
+fn cron_run_outcome_label(run: &crate::proto::admin::CronRun) -> Option<&'static str> {
     let outcome = crate::proto::admin::CronRunOutcome::try_from(run.outcome);
     match (outcome, run.finished_at, run.error.as_deref()) {
         (Ok(crate::proto::admin::CronRunOutcome::Running), None, None) => Some("running"),
@@ -3513,39 +3606,42 @@ fn write_crons_list(
             enabled_by_default: bool,
             crons: Vec<JsonCron<'a>>,
         }
-        let unreported = crate::proto::admin::CronRun::default();
         let crons = response
             .crons
             .iter()
             .map(|cron| {
-                let (enabled, switch, changed_at, changed_by) = match cron.switch.as_ref() {
-                    Some(crate::proto::admin::cron::Switch::NeverChanged(())) => (
-                        Some(cron.default_enabled.unwrap_or(response.enabled_by_default)),
-                        "default",
-                        None,
-                        None,
-                    ),
-                    Some(crate::proto::admin::cron::Switch::Changed(change)) => (
-                        Some(change.enabled),
-                        "changed",
-                        format_optional_timestamp(change.at.as_ref()),
-                        Some(change.by.as_str()),
-                    ),
-                    None => (None, "unknown", None, None),
+                let (enabled, switch, changed_at, changed_by) =
+                    match decode_cron_switch(cron, response.enabled_by_default) {
+                        DecodedCronSwitch::Default { enabled } => {
+                            (Some(enabled), "default", None, None)
+                        },
+                        DecodedCronSwitch::Changed { enabled, at, by } => {
+                            (Some(enabled), "changed", format_optional_timestamp(at), Some(by))
+                        },
+                        DecodedCronSwitch::Unknown => (None, "unknown", None, None),
+                    };
+                let latest_run = match decode_cron_latest_run(cron) {
+                    DecodedCronLatestRun::None => None,
+                    DecodedCronLatestRun::Unknown(run) => Some(JsonCronRun {
+                        outcome: "unknown",
+                        slot: run.and_then(|run| format_optional_timestamp(run.slot.as_ref())),
+                        started_at: run
+                            .and_then(|run| format_optional_timestamp(run.started_at.as_ref())),
+                        deadline: run
+                            .and_then(|run| format_optional_timestamp(run.deadline.as_ref())),
+                        finished_at: run
+                            .and_then(|run| format_optional_timestamp(run.finished_at.as_ref())),
+                        error: run.and_then(|run| run.error.as_deref()),
+                    }),
+                    DecodedCronLatestRun::Known(run) => Some(JsonCronRun {
+                        outcome: run.outcome,
+                        slot: format_optional_timestamp(Some(run.slot)),
+                        started_at: format_optional_timestamp(Some(run.started_at)),
+                        deadline: format_optional_timestamp(Some(run.deadline)),
+                        finished_at: format_optional_timestamp(run.finished_at),
+                        error: run.error,
+                    }),
                 };
-                let latest_run = match (cron.latest_run.as_ref(), cron.default_enabled) {
-                    (Some(run), _) => Some(run),
-                    (None, None) => Some(&unreported),
-                    (None, Some(_)) => None,
-                }
-                .map(|run| JsonCronRun {
-                    outcome: cron_latest_run_label(run).unwrap_or("unknown"),
-                    slot: format_optional_timestamp(run.slot.as_ref()),
-                    started_at: format_optional_timestamp(run.started_at.as_ref()),
-                    deadline: format_optional_timestamp(run.deadline.as_ref()),
-                    finished_at: format_optional_timestamp(run.finished_at.as_ref()),
-                    error: run.error.as_deref(),
-                });
                 JsonCron {
                     key: &cron.key,
                     interval: format_optional_duration(cron.interval.as_ref()),
@@ -3583,6 +3679,23 @@ fn write_crons_list(
     out.flush().map_err(|error| format!("stdout: {error}"))
 }
 
+fn keyset_unit_label(unit: Option<crate::proto::admin::keyset::Unit>) -> &'static str {
+    match unit {
+        Some(crate::proto::admin::keyset::Unit::Sat(())) => "sat",
+        None => "unknown",
+    }
+}
+
+fn decode_keyset_status(
+    status: Option<&crate::proto::admin::keyset::Status>,
+) -> (&'static str, Option<&prost_types::Timestamp>) {
+    match status {
+        Some(crate::proto::admin::keyset::Status::Active(())) => ("active", None),
+        Some(crate::proto::admin::keyset::Status::DeactivatedAt(ts)) => ("inactive", Some(ts)),
+        None => ("unknown", None),
+    }
+}
+
 fn write_keysets_list(
     out: &mut dyn std::io::Write,
     response: &crate::proto::admin::ListKeysetsResponse,
@@ -3607,17 +3720,8 @@ fn write_keysets_list(
             .keysets
             .iter()
             .map(|keyset| {
-                let unit = match keyset.unit {
-                    Some(crate::proto::admin::keyset::Unit::Sat(())) => "sat",
-                    None => "unknown",
-                };
-                let (state, deactivated_at) = match keyset.status.as_ref() {
-                    Some(crate::proto::admin::keyset::Status::Active(())) => ("active", None),
-                    Some(crate::proto::admin::keyset::Status::DeactivatedAt(ts)) => {
-                        ("inactive", format_optional_timestamp(Some(ts)))
-                    },
-                    None => ("unknown", None),
-                };
+                let unit = keyset_unit_label(keyset.unit);
+                let (state, deactivated_at) = decode_keyset_status(keyset.status.as_ref());
                 JsonKeyset {
                     keyset_id: &keyset.keyset_id,
                     unit,
@@ -3625,7 +3729,7 @@ fn write_keysets_list(
                     input_fee_parts_per_thousand: keyset.input_fee_parts_per_thousand,
                     state,
                     created_at: format_optional_timestamp(keyset.created_at.as_ref()),
-                    deactivated_at,
+                    deactivated_at: format_optional_timestamp(deactivated_at),
                 }
             })
             .collect();
@@ -3635,17 +3739,11 @@ fn write_keysets_list(
         writeln!(out, "keysets: none").map_err(|error| format!("stdout: {error}"))?;
     } else {
         for keyset in &response.keysets {
-            let unit = match keyset.unit {
-                Some(crate::proto::admin::keyset::Unit::Sat(())) => "sat",
-                None => "unknown",
-            };
-            let (state, deactivated) = match keyset.status.as_ref() {
-                Some(crate::proto::admin::keyset::Status::Active(())) => ("active", String::new()),
-                Some(crate::proto::admin::keyset::Status::DeactivatedAt(ts)) => {
-                    ("inactive", format!(" deactivated_at={}", format_timestamp(Some(ts))))
-                },
-                None => ("unknown", String::new()),
-            };
+            let unit = keyset_unit_label(keyset.unit);
+            let (state, deactivated_at) = decode_keyset_status(keyset.status.as_ref());
+            let deactivated = deactivated_at.map_or_else(String::new, |ts| {
+                format!(" deactivated_at={}", format_timestamp(Some(ts)))
+            });
             let created_at = format_timestamp(keyset.created_at.as_ref());
             writeln!(
                 out,
@@ -8576,6 +8674,240 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                 .map(|key| permission[key].as_str().unwrap_or("null"));
             assert_eq!(actual, expected);
         }
+    }
+
+    #[test]
+    fn write_permissions_list_renders_populated_permissions_in_json_and_text() {
+        let ts = |seconds| prost_types::Timestamp { seconds, nanos: 0 };
+        let granted_by = |expiry| {
+            crate::proto::admin::permission::Granter::GrantedBy(crate::proto::admin::GrantedBy {
+                by: "granter@example.com".to_owned(),
+                expiry,
+            })
+        };
+        let response = crate::proto::admin::ListPermissionsResponse {
+            permissions: vec![
+                crate::proto::admin::Permission {
+                    method: "ListAdmins".to_owned(),
+                    granted_at: Some(ts(1_700_000_000)),
+                    granter: Some(crate::proto::admin::permission::Granter::AtCreation(())),
+                    revocation: None,
+                },
+                crate::proto::admin::Permission {
+                    method: "ListCrons".to_owned(),
+                    granted_at: Some(ts(1_700_000_001)),
+                    granter: Some(crate::proto::admin::permission::Granter::Host(())),
+                    revocation: Some(crate::proto::admin::Revocation {
+                        at: Some(ts(1_700_000_010)),
+                        by: "revoker@example.com".to_owned(),
+                    }),
+                },
+                crate::proto::admin::Permission {
+                    method: "RotateKeyset".to_owned(),
+                    granted_at: Some(ts(1_700_000_002)),
+                    granter: Some(granted_by(Some(
+                        crate::proto::admin::granted_by::Expiry::ExpiresAt(ts(1_700_000_100)),
+                    ))),
+                    revocation: None,
+                },
+                crate::proto::admin::Permission {
+                    method: "GetSolvency".to_owned(),
+                    granted_at: Some(ts(1_700_000_003)),
+                    granter: Some(granted_by(Some(
+                        crate::proto::admin::granted_by::Expiry::Never(()),
+                    ))),
+                    revocation: None,
+                },
+                crate::proto::admin::Permission {
+                    method: "SetControls".to_owned(),
+                    granted_at: Some(ts(1_700_000_004)),
+                    granter: Some(granted_by(None)),
+                    revocation: Some(crate::proto::admin::Revocation {
+                        at: None,
+                        by: "revoker2@example.com".to_owned(),
+                    }),
+                },
+                crate::proto::admin::Permission {
+                    method: "UnknownGranter".to_owned(),
+                    granted_at: None,
+                    granter: None,
+                    revocation: None,
+                },
+            ],
+            next_after: Some(42),
+        };
+
+        let mut json_out = Vec::new();
+        crate::admin_cli::write_permissions_list(&mut json_out, &response, true).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&json_out).unwrap();
+        assert_eq!(v["next_after"], 42);
+        assert_eq!(
+            v["permissions"],
+            serde_json::json!([
+                {
+                    "method": "ListAdmins",
+                    "granted_at": "2023-11-14T22:13:20Z",
+                    "granter": "at_creation",
+                    "granted_by": null,
+                    "expiry": null,
+                    "expires_at": null,
+                    "revoked_at": null,
+                    "revoked_by": null,
+                },
+                {
+                    "method": "ListCrons",
+                    "granted_at": "2023-11-14T22:13:21Z",
+                    "granter": "host",
+                    "granted_by": null,
+                    "expiry": null,
+                    "expires_at": null,
+                    "revoked_at": "2023-11-14T22:13:30Z",
+                    "revoked_by": "revoker@example.com",
+                },
+                {
+                    "method": "RotateKeyset",
+                    "granted_at": "2023-11-14T22:13:22Z",
+                    "granter": "granted_by",
+                    "granted_by": "granter@example.com",
+                    "expiry": "at",
+                    "expires_at": "2023-11-14T22:15:00Z",
+                    "revoked_at": null,
+                    "revoked_by": null,
+                },
+                {
+                    "method": "GetSolvency",
+                    "granted_at": "2023-11-14T22:13:23Z",
+                    "granter": "granted_by",
+                    "granted_by": "granter@example.com",
+                    "expiry": "never",
+                    "expires_at": null,
+                    "revoked_at": null,
+                    "revoked_by": null,
+                },
+                {
+                    "method": "SetControls",
+                    "granted_at": "2023-11-14T22:13:24Z",
+                    "granter": "granted_by",
+                    "granted_by": "granter@example.com",
+                    "expiry": "unknown",
+                    "expires_at": null,
+                    "revoked_at": null,
+                    "revoked_by": "revoker2@example.com",
+                },
+                {
+                    "method": "UnknownGranter",
+                    "granted_at": null,
+                    "granter": "unknown",
+                    "granted_by": null,
+                    "expiry": null,
+                    "expires_at": null,
+                    "revoked_at": null,
+                    "revoked_by": null,
+                },
+            ])
+        );
+
+        let mut text_out = Vec::new();
+        crate::admin_cli::write_permissions_list(&mut text_out, &response, false).unwrap();
+        let text = String::from_utf8(text_out).unwrap();
+        assert_eq!(
+            text,
+            "ListAdmins granted_at=2023-11-14T22:13:20Z at_creation\n\
+             ListCrons granted_at=2023-11-14T22:13:21Z host \
+             revoked_at=2023-11-14T22:13:30Z revoked_by=revoker@example.com\n\
+             RotateKeyset granted_at=2023-11-14T22:13:22Z by=granter@example.com \
+             (expires_at=2023-11-14T22:15:00Z)\n\
+             GetSolvency granted_at=2023-11-14T22:13:23Z by=granter@example.com (never)\n\
+             SetControls granted_at=2023-11-14T22:13:24Z by=granter@example.com (unknown) \
+             revoked_at=- revoked_by=revoker2@example.com\n\
+             UnknownGranter granted_at=- -\n\
+             next_after: 42\n"
+        );
+    }
+
+    #[test]
+    fn write_keysets_list_renders_populated_keysets_in_json_and_text() {
+        let ts = |seconds| prost_types::Timestamp { seconds, nanos: 0 };
+        let response = crate::proto::admin::ListKeysetsResponse {
+            keysets: vec![
+                crate::proto::admin::Keyset {
+                    keyset_id: "00ad268c4d1f5826".to_owned(),
+                    unit: Some(crate::proto::admin::keyset::Unit::Sat(())),
+                    derivation_index: 0,
+                    input_fee_parts_per_thousand: 100,
+                    status: Some(crate::proto::admin::keyset::Status::Active(())),
+                    created_at: Some(ts(1_700_000_000)),
+                },
+                crate::proto::admin::Keyset {
+                    keyset_id: "009a1f293253e41e".to_owned(),
+                    unit: Some(crate::proto::admin::keyset::Unit::Sat(())),
+                    derivation_index: 1,
+                    input_fee_parts_per_thousand: 0,
+                    status: Some(crate::proto::admin::keyset::Status::DeactivatedAt(ts(
+                        1_700_000_060,
+                    ))),
+                    created_at: Some(ts(1_700_000_010)),
+                },
+                crate::proto::admin::Keyset {
+                    keyset_id: "00ffffffffffffff".to_owned(),
+                    unit: None,
+                    derivation_index: 2,
+                    input_fee_parts_per_thousand: 50,
+                    status: None,
+                    created_at: None,
+                },
+            ],
+        };
+
+        let mut json_out = Vec::new();
+        crate::admin_cli::write_keysets_list(&mut json_out, &response, true).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&json_out).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "keysets": [
+                    {
+                        "keyset_id": "00ad268c4d1f5826",
+                        "unit": "sat",
+                        "derivation_index": 0,
+                        "input_fee_parts_per_thousand": 100,
+                        "state": "active",
+                        "created_at": "2023-11-14T22:13:20Z",
+                        "deactivated_at": null,
+                    },
+                    {
+                        "keyset_id": "009a1f293253e41e",
+                        "unit": "sat",
+                        "derivation_index": 1,
+                        "input_fee_parts_per_thousand": 0,
+                        "state": "inactive",
+                        "created_at": "2023-11-14T22:13:30Z",
+                        "deactivated_at": "2023-11-14T22:14:20Z",
+                    },
+                    {
+                        "keyset_id": "00ffffffffffffff",
+                        "unit": "unknown",
+                        "derivation_index": 2,
+                        "input_fee_parts_per_thousand": 50,
+                        "state": "unknown",
+                        "created_at": null,
+                        "deactivated_at": null,
+                    },
+                ],
+            })
+        );
+
+        let mut text_out = Vec::new();
+        crate::admin_cli::write_keysets_list(&mut text_out, &response, false).unwrap();
+        let text = String::from_utf8(text_out).unwrap();
+        assert_eq!(
+            text,
+            "00ad268c4d1f5826 unit=sat index=0 fee_ppk=100 state=active \
+             created_at=2023-11-14T22:13:20Z\n\
+             009a1f293253e41e unit=sat index=1 fee_ppk=0 state=inactive \
+             created_at=2023-11-14T22:13:30Z deactivated_at=2023-11-14T22:14:20Z\n\
+             00ffffffffffffff unit=unknown index=2 fee_ppk=50 state=unknown created_at=-\n"
+        );
     }
 
     #[test]

@@ -625,6 +625,34 @@ fn microsecond_floor(at: time::OffsetDateTime) -> time::OffsetDateTime {
     at - time::Duration::nanoseconds(i64::from(remainder))
 }
 
+#[derive(Debug, Clone, Copy, diesel::expression::ValidGrouping)]
+struct PlannedForItsValues;
+
+impl diesel::expression::Expression for PlannedForItsValues {
+    type SqlType = diesel::sql_types::Bool;
+}
+
+impl<Source> diesel::expression::AppearsOnTable<Source> for PlannedForItsValues {}
+
+impl<Source> diesel::expression::SelectableExpression<Source> for PlannedForItsValues {}
+
+impl diesel::query_builder::QueryId for PlannedForItsValues {
+    type QueryId = ();
+
+    const HAS_STATIC_QUERY_ID: bool = false;
+}
+
+impl diesel::query_builder::QueryFragment<diesel::pg::Pg> for PlannedForItsValues {
+    fn walk_ast<'query>(
+        &'query self,
+        mut out: diesel::query_builder::AstPass<'_, 'query, diesel::pg::Pg>,
+    ) -> diesel::result::QueryResult<()> {
+        out.unsafe_to_cache_prepared();
+        out.push_sql("TRUE");
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ListQuery<'a> {
     pub order: Order,
@@ -643,6 +671,7 @@ pub async fn list(
     let mut query = crate::schema::admin_logs::table
         .left_join(crate::schema::admin_log_answers::table)
         .select(LogRow::as_select())
+        .filter(PlannedForItsValues)
         .into_boxed();
     match order {
         Order::Asc { after } => {

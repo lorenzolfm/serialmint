@@ -13,6 +13,7 @@
   const COPY_BUTTONS_MAX = 32;
   const TABLE_WRAPS_MAX = 16;
   const NAV_LINKS_MAX = 32;
+  const MOBILE_DRAWER_SCROLL_CLOSE_PX = 24;
   const NUT_ITEMS_MAX = 64;
   const CHAPTER_COUNT = 5;
   const VAULT_COUNT = 4;
@@ -467,18 +468,35 @@
   }
 
   function initMobileMenu() {
+    const header = document.getElementById("site-header");
     const toggle = document.getElementById("menu-toggle");
     const drawer = document.getElementById("mobile-drawer");
-    if (!(toggle instanceof HTMLButtonElement) || !(drawer instanceof HTMLElement)) {
+    if (
+      !(header instanceof HTMLElement) ||
+      !(toggle instanceof HTMLButtonElement) ||
+      !(drawer instanceof HTMLElement)
+    ) {
       return;
     }
 
+    let openScrollY = 0;
+
     function setOpen(open) {
       assert(typeof open === "boolean", "mobile drawer state must be boolean");
+      const restoreFocus =
+        !open &&
+        document.activeElement instanceof Node &&
+        drawer.contains(document.activeElement);
+      if (open) {
+        openScrollY = window.scrollY;
+      }
       drawer.hidden = !open;
       toggle.setAttribute("aria-expanded", open ? "true" : "false");
       toggle.setAttribute("aria-label", open ? "Close navigation menu" : "Open navigation menu");
       toggle.textContent = open ? "Close" : "Menu";
+      if (restoreFocus) {
+        toggle.focus({ preventScroll: true });
+      }
     }
 
     toggle.addEventListener("click", () => {
@@ -492,6 +510,32 @@
         setOpen(false);
       });
     }
+
+    function closeFromOutside(event) {
+      if (drawer.hidden) {
+        return;
+      }
+      if (event.target instanceof Node && header.contains(event.target)) {
+        return;
+      }
+      setOpen(false);
+    }
+
+    document.addEventListener("pointerdown", closeFromOutside);
+    document.addEventListener("focusin", closeFromOutside);
+
+    window.addEventListener(
+      "scroll",
+      () => {
+        if (drawer.hidden) {
+          return;
+        }
+        if (Math.abs(window.scrollY - openScrollY) >= MOBILE_DRAWER_SCROLL_CLOSE_PX) {
+          setOpen(false);
+        }
+      },
+      { passive: true },
+    );
 
     document.addEventListener("keydown", (event) => {
       if (event.key === "Escape" && !drawer.hidden) {
@@ -1507,6 +1551,8 @@
     let currentProgress = 0;
     let targetProgress = 0;
     let manualChapter = 0;
+    let lastRenderedProgress = null;
+    let chamberVisible = true;
     let rafPending = false;
 
     function isTapDrivenLifecycle() {
@@ -1574,10 +1620,18 @@
       syncCardAccessibility();
     }
 
+    function chapterIndexAt(progress) {
+      assert(progress >= 0 && progress <= 1, "chapter progress must be within [0, 1]");
+      return Math.min(CHAPTER_COUNT - 1, Math.floor(progress * CHAPTER_COUNT));
+    }
+
     function renderChamber(p) {
       const clamped = clamp(p, 0, 1);
-      const chapterIndex = Math.min(CHAPTER_COUNT - 1, Math.floor(clamped * CHAPTER_COUNT));
-      setActiveChapter(chapterIndex);
+      if (lastRenderedProgress === clamped) {
+        return;
+      }
+      lastRenderedProgress = clamped;
+      setActiveChapter(chapterIndexAt(clamped));
 
       if (elProgress) {
         elProgress.textContent = `${String(Math.round(clamped * 100)).padStart(2, "0")}%`;
@@ -1593,14 +1647,29 @@
     }
 
     function computeScrollTargets() {
-      const maxScroll = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
-      const docProgress = clamp(window.scrollY / maxScroll, 0, 1);
+      const innerHeight = window.innerHeight;
+      const scrollY = window.scrollY;
+      const scrollHeight = document.documentElement.scrollHeight;
+      const hasHero = hero instanceof HTMLElement && heroStage instanceof HTMLElement;
+      const heroRect = hasHero ? hero.getBoundingClientRect() : null;
+      const trackRect =
+        track instanceof HTMLElement && !isTapDrivenLifecycle()
+          ? track.getBoundingClientRect()
+          : null;
+
+      const maxScroll = Math.max(1, scrollHeight - innerHeight);
+      const docProgress = clamp(scrollY / maxScroll, 0, 1);
+
+      if (trackRect) {
+        const scrollable = Math.max(1, trackRect.height - innerHeight);
+        targetProgress = clamp(-trackRect.top / scrollable, 0, 1);
+      }
+
       if (meterFill) {
         meterFill.style.transform = `scaleX(${docProgress.toFixed(4)})`;
       }
 
-      if (hero instanceof HTMLElement && heroStage instanceof HTMLElement) {
-        const heroRect = hero.getBoundingClientRect();
+      if (heroRect) {
         const heroFade = clamp(-heroRect.top / Math.max(1, heroRect.height * 0.8), 0, 1);
         heroMedallion.setScrollRatio(heroFade);
         if (reducedMotionQuery.matches || heroHasVisibleFocus()) {
@@ -1615,12 +1684,6 @@
           heroStage.style.opacity = String(lerp(1, 0.35, heroFade));
         }
       }
-
-      if (track instanceof HTMLElement && !isTapDrivenLifecycle()) {
-        const rect = track.getBoundingClientRect();
-        const scrollable = Math.max(1, rect.height - window.innerHeight);
-        targetProgress = clamp(-rect.top / scrollable, 0, 1);
-      }
     }
 
     function stepAnimation() {
@@ -1631,7 +1694,15 @@
         const anchor = CHAPTER_META[manualChapter].anchorProgress;
         currentProgress = anchor;
         targetProgress = anchor;
-        renderChamber(anchor);
+        if (chamberVisible) {
+          renderChamber(anchor);
+        }
+        return;
+      }
+
+      if (!chamberVisible) {
+        currentProgress = targetProgress;
+        setActiveChapter(chapterIndexAt(currentProgress));
         return;
       }
 
@@ -1709,6 +1780,7 @@
     window.addEventListener("scroll", scheduleUpdate, { passive: true });
     window.addEventListener("resize", () => {
       chamber.syncSize();
+      lastRenderedProgress = null;
       scheduleUpdate();
     }, { passive: true });
 
@@ -1718,6 +1790,7 @@
       }
       syncCardAccessibility();
       chamber.syncSize();
+      lastRenderedProgress = null;
       scheduleUpdate();
     }
 
@@ -1728,6 +1801,21 @@
       compactLayoutQuery.addEventListener("change", handleLifecycleModeChange);
     }
 
+    const observeTarget = track || chamberCanvas;
+    if (typeof IntersectionObserver === "function" && observeTarget) {
+      const obs = new IntersectionObserver(
+        (entries) => {
+          const entry = entries[entries.length - 1];
+          chamberVisible = entry ? entry.isIntersecting : true;
+          if (chamberVisible) {
+            scheduleUpdate();
+          }
+        },
+        { rootMargin: "100px 0px" },
+      );
+      obs.observe(observeTarget);
+    }
+
     computeScrollTargets();
     currentProgress = isTapDrivenLifecycle()
       ? CHAPTER_META[manualChapter].anchorProgress
@@ -1736,11 +1824,14 @@
 
     return {
       redraw: () => {
-        renderChamber(
-          isTapDrivenLifecycle()
-            ? CHAPTER_META[manualChapter].anchorProgress
-            : currentProgress,
-        );
+        lastRenderedProgress = null;
+        if (chamberVisible) {
+          renderChamber(
+            isTapDrivenLifecycle()
+              ? CHAPTER_META[manualChapter].anchorProgress
+              : currentProgress,
+          );
+        }
       },
     };
   }
@@ -1756,18 +1847,27 @@
     const auditLog = document.getElementById("lab-audit-log");
     const auditStatus = document.getElementById("lab-audit-status");
     const auditRows = document.getElementById("lab-audit-rows");
+    const btnAuditDismiss = document.getElementById("lab-audit-dismiss");
     const labCanvas = document.getElementById("lab-canvas");
     const avalancheEl = document.getElementById("lab-avalanche");
 
     const outB = document.getElementById("lab-b-blind");
     const outCBlind = document.getElementById("lab-c-blind");
     const outDleqE = document.getElementById("lab-dleq-e");
+    const outDleqS = document.getElementById("lab-dleq-s");
+    const outMintK = document.getElementById("lab-mint-k");
     const outY = document.getElementById("lab-y");
     const outCUnblind = document.getElementById("lab-c-unblind");
     const outCDirect = document.getElementById("lab-c-direct");
+    const outRFull = document.getElementById("lab-r-full");
+    const proofJsonEl = document.getElementById("lab-proof-json");
     const verdictBox = document.getElementById("lab-verdict");
     const verdictBadge = document.getElementById("lab-verdict-badge");
     const verdictCopy = document.getElementById("lab-verdict-copy");
+    const labSection = document.getElementById("blindfold-lab");
+    const labCopyButtons = labSection instanceof HTMLElement
+      ? Array.from(labSection.querySelectorAll(".copy-btn"))
+      : [];
 
     if (!(secretInput instanceof HTMLInputElement) || !(rSlider instanceof HTMLInputElement)) {
       return { redraw: () => {} };
@@ -2304,6 +2404,9 @@
     const HEX_PENDING_TEXT = "Computing…";
     const HEX_UNAVAILABLE_TEXT = "Unavailable";
     const AUDIT_PENDING_STATUS = "PENDING AUDIT";
+    const AUDIT_PASS_STATUS = "5 DISTINCT B_ · ALL 5 UNBLIND TO IDENTICAL C";
+    const AUDIT_FAIL_STATUS = "AUDIT VERIFICATION FAILED";
+    const AUDIT_STALE_STATUS = "SNAPSHOT STALE · LIVE r CHANGED (CLICK ANY ROW TO REPLAY)";
     const VERDICT_PENDING_BADGE = "PENDING VERIFICATION";
     const VERDICT_PENDING_COPY =
       "Computing secp256k1 blind signature and DLEQ proof in browser…";
@@ -2531,24 +2634,32 @@
       }
       const checkEBytes = await hashDleqChallenge(vR1, vR2, pubK, cBlind);
       const eHex = hexFromBytes(eBytes);
+      const sHex = hexFromBytes(scalarToBytes(sScalar));
+      const rScalarHex = hexFromBytes(scalarToBytes(rScalar));
       const checkEHex = hexFromBytes(checkEBytes);
+      const hexK = compressPoint(pubK);
       const hexY = compressPoint(yPoint);
       const hexB = compressPoint(bBlind);
       const hexCBlind = compressPoint(cBlind);
       const hexC = compressPoint(cUnblind);
       const hexCDirect = compressPoint(cDirect);
+      assert(rScalarHex.length === 64, "blinding factor hex must be 64 chars");
+      assert(sHex.length === 64, "DLEQ response hex must be 64 chars");
+      assert(hexK.length === 66, "compressed mint key must be 66 chars");
       const matches = hexC === hexCDirect && checkEHex === eHex;
 
       return Object.freeze({
         ok: true,
         secret,
-        rScalar,
+        rHex: rScalarHex,
+        hexK,
         hexY,
         hexB,
         hexCBlind,
         hexC,
         hexCDirect,
         eHex,
+        sHex,
         matches,
       });
     }
@@ -2563,6 +2674,12 @@
       if (outDleqE) {
         outDleqE.textContent = values.dleqE;
       }
+      if (outDleqS) {
+        outDleqS.textContent = values.dleqS;
+      }
+      if (outMintK) {
+        outMintK.textContent = values.mintK;
+      }
       if (outY) {
         outY.textContent = values.y;
       }
@@ -2572,6 +2689,9 @@
       if (outCDirect) {
         outCDirect.textContent = values.cDirect;
       }
+      if (outRFull) {
+        outRFull.textContent = values.rFull;
+      }
     }
 
     function fillHexFields(placeholder) {
@@ -2579,10 +2699,41 @@
         b: placeholder,
         cBlind: placeholder,
         dleqE: placeholder,
+        dleqS: placeholder,
+        mintK: placeholder,
         y: placeholder,
         cUnblind: placeholder,
         cDirect: placeholder,
+        rFull: placeholder,
       });
+    }
+
+    function setLabCopyButtonsEnabled(enabled) {
+      for (let i = 0; i < labCopyButtons.length; i += 1) {
+        const btn = labCopyButtons[i];
+        if (btn instanceof HTMLButtonElement) {
+          btn.disabled = !enabled;
+        }
+      }
+    }
+
+    function buildProofJson(result) {
+      return JSON.stringify(
+        {
+          secret: result.secret,
+          r: result.rHex,
+          K: result.hexK,
+          Y: result.hexY,
+          B_: result.hexB,
+          C_: result.hexCBlind,
+          C: result.hexC,
+          e: result.eHex,
+          s: result.sHex,
+          curve: "secp256k1",
+        },
+        null,
+        2,
+      );
     }
 
     function renderVerdict(status, badgeText, copyText) {
@@ -2601,17 +2752,56 @@
       }
     }
 
-    function resetAuditLog() {
-      if (auditLog instanceof HTMLElement) {
-        auditLog.hidden = true;
+    let auditSnapshot = null;
+
+    function findActiveAuditIndex() {
+      assert(auditSnapshot !== null, "audit selection requires a snapshot");
+      const liveSeed = Number(rSlider.value);
+      return auditSnapshot.entries.findIndex((entry) => entry.seed === liveSeed);
+    }
+
+    function renderAuditStatus(isStale) {
+      if (!(auditStatus instanceof HTMLElement)) {
+        return;
       }
+      let nextText = AUDIT_PENDING_STATUS;
+      if (auditSnapshot !== null) {
+        nextText = auditSnapshot.passed ? AUDIT_PASS_STATUS : AUDIT_FAIL_STATUS;
+      }
+      if (isStale) {
+        nextText = AUDIT_STALE_STATUS;
+      }
+      auditStatus.classList.toggle("is-stale", isStale);
+      auditStatus.classList.toggle("is-error", nextText === AUDIT_FAIL_STATUS);
+      if (auditStatus.textContent !== nextText) {
+        auditStatus.textContent = nextText;
+      }
+    }
+
+    function syncAuditView() {
+      const activeIndex = auditSnapshot === null ? -1 : findActiveAuditIndex();
+      const isStale = auditSnapshot !== null && activeIndex === -1;
+      if (auditRows instanceof HTMLElement) {
+        const buttons = auditRows.querySelectorAll(".audit-row-btn");
+        for (let i = 0; i < buttons.length; i += 1) {
+          const isActive = i === activeIndex;
+          buttons[i].classList.toggle("is-active", isActive);
+          buttons[i].setAttribute("aria-pressed", isActive ? "true" : "false");
+        }
+      }
+      renderAuditStatus(isStale);
+      if (auditLog instanceof HTMLElement) {
+        auditLog.classList.toggle("is-stale", isStale);
+        auditLog.hidden = auditSnapshot === null;
+      }
+    }
+
+    function resetAuditLog() {
+      auditSnapshot = null;
       if (auditRows instanceof HTMLElement) {
         auditRows.textContent = "";
       }
-      if (auditStatus instanceof HTMLElement) {
-        auditStatus.classList.remove("is-error");
-        auditStatus.textContent = AUDIT_PENDING_STATUS;
-      }
+      syncAuditView();
     }
 
     function renderLabState(nextState) {
@@ -2632,7 +2822,11 @@
         if (rValEl) {
           rValEl.textContent = `r = ${HEX_PENDING_TEXT}`;
         }
+        if (proofJsonEl) {
+          proofJsonEl.textContent = "";
+        }
         fillHexFields(HEX_PENDING_TEXT);
+        setLabCopyButtonsEnabled(false);
         renderVerdict(LAB_STATES.PENDING, VERDICT_PENDING_BADGE, VERDICT_PENDING_COPY);
         return;
       }
@@ -2644,7 +2838,11 @@
         if (rValEl) {
           rValEl.textContent = `r = ${HEX_UNAVAILABLE_TEXT}`;
         }
+        if (proofJsonEl) {
+          proofJsonEl.textContent = "";
+        }
         fillHexFields(HEX_UNAVAILABLE_TEXT);
+        setLabCopyButtonsEnabled(false);
         renderVerdict(LAB_STATES.ERROR, "COMPUTATION FAILED", nextState.reason);
         return;
       }
@@ -2657,16 +2855,23 @@
           : "SECP256K1 ACTIVE · DRAG r";
       }
       if (rValEl) {
-        rValEl.textContent = `r = 0x${result.rScalar.toString(16).slice(0, 12)}…`;
+        rValEl.textContent = `r = 0x${result.rHex.slice(0, 12)}…`;
       }
       setHexFields({
         b: result.hexB,
         cBlind: result.hexCBlind,
         dleqE: result.eHex,
+        dleqS: result.sHex,
+        mintK: result.hexK,
         y: result.hexY,
         cUnblind: result.hexC,
         cDirect: result.hexCDirect,
+        rFull: result.rHex,
       });
+      if (proofJsonEl) {
+        proofJsonEl.textContent = buildProofJson(result);
+      }
+      setLabCopyButtonsEnabled(true);
       renderVerdict(
         nextState.status,
         isVerified ? "VERIFIED ON SECP256K1" : "VERIFICATION MISMATCH",
@@ -2874,6 +3079,7 @@
 
     rSlider.addEventListener("input", () => {
       cancelActiveAudit();
+      syncAuditView();
       scheduleRecompute();
     });
 
@@ -2897,7 +3103,53 @@
         }
         assert(next >= R_SLIDER_MIN && next <= R_SLIDER_MAX, "random r out of slider bounds");
         rSlider.value = String(next);
+        syncAuditView();
         runRecompute();
+      });
+    }
+
+    if (btnAuditDismiss instanceof HTMLButtonElement) {
+      btnAuditDismiss.addEventListener("click", () => {
+        const focusWasInside = auditLog instanceof HTMLElement
+          && document.activeElement instanceof Node
+          && auditLog.contains(document.activeElement);
+        resetAuditLog();
+        if (activeAuditGeneration !== null) {
+          runRecompute();
+        }
+        if (focusWasInside && btnAudit instanceof HTMLButtonElement) {
+          btnAudit.focus();
+        }
+      });
+    }
+
+    if (auditRows instanceof HTMLElement) {
+      auditRows.addEventListener("click", (event) => {
+        syncActiveSecret();
+        if (auditSnapshot === null || !(event.target instanceof Element)) {
+          return;
+        }
+        const rowBtn = event.target.closest(".audit-row-btn");
+        if (!(rowBtn instanceof HTMLButtonElement)) {
+          return;
+        }
+        const index = Number.parseInt(rowBtn.dataset.auditIndex || "", 10);
+        if (
+          !Number.isInteger(index)
+          || index < 0
+          || index >= auditSnapshot.entries.length
+        ) {
+          return;
+        }
+        cancelPendingRecompute();
+        cancelActiveAudit();
+        runGeneration += 1;
+        const entry = auditSnapshot.entries[index];
+        rSlider.value = String(entry.seed);
+        syncAuditView();
+        const flipped = prevBHex ? bitDiff(prevBHex, entry.result.hexB) : 0;
+        prevBHex = entry.result.hexB;
+        applyLabResult(entry.result, flipped);
       });
     }
 
@@ -2958,9 +3210,11 @@
             const expectedC = results[0].hexC;
             const fragment = document.createDocumentFragment();
             const nextTrail = [];
+            const auditEntries = [];
 
             for (let i = 0; i < results.length; i += 1) {
               const item = results[i];
+              const seed = sliderSamples[i];
               uniqueB.add(item.hexB);
               nextTrail.push(item.hexB);
               if (item.hexC !== expectedC) {
@@ -2969,7 +3223,13 @@
               if (!item.matches) {
                 allVerified = false;
               }
+              auditEntries.push(Object.freeze({ seed, result: item }));
               const li = document.createElement("li");
+              const rowBtn = document.createElement("button");
+              rowBtn.type = "button";
+              rowBtn.className = "audit-row-btn";
+              rowBtn.dataset.auditIndex = String(i);
+              rowBtn.setAttribute("aria-pressed", "false");
               const sR = document.createElement("span");
               sR.className = "audit-r";
               sR.textContent = `r#${i + 1}`;
@@ -2979,22 +3239,24 @@
               const sC = document.createElement("span");
               sC.className = "audit-c";
               sC.textContent = `C: ${item.hexC.slice(0, 26)}…`;
-              li.append(sR, sB, sC);
+              const sActive = document.createElement("span");
+              sActive.className = "audit-active-badge";
+              sActive.setAttribute("aria-hidden", "true");
+              sActive.textContent = "Active";
+              rowBtn.append(sR, sB, sC, sActive);
+              li.appendChild(rowBtn);
               fragment.appendChild(li);
             }
 
             const auditPassed = uniqueB.size === AUDIT_RUNS_COUNT
               && allIdenticalC
               && allVerified;
+            auditSnapshot = Object.freeze({
+              passed: auditPassed,
+              entries: Object.freeze(auditEntries),
+            });
             auditRows.textContent = "";
             auditRows.appendChild(fragment);
-            if (auditStatus instanceof HTMLElement) {
-              auditStatus.classList.toggle("is-error", !auditPassed);
-              auditStatus.textContent = auditPassed
-                ? "5 DISTINCT B_ · ALL 5 UNBLIND TO IDENTICAL C"
-                : "AUDIT VERIFICATION FAILED";
-            }
-            auditLog.hidden = false;
 
             trailB.length = 0;
             for (let i = 0; i < nextTrail.length; i += 1) {
@@ -3006,6 +3268,7 @@
               "audit slider value out of bounds",
             );
             rSlider.value = String(lastSliderValue);
+            syncAuditView();
             const last = results[results.length - 1];
             const flipped = prevBHex ? bitDiff(prevBHex, last.hexB) : 0;
             prevBHex = last.hexB;
@@ -3026,7 +3289,6 @@
 
     applyLabPending();
 
-    const labSection = document.getElementById("blindfold-lab");
     let booted = false;
     function bootLabOnce() {
       if (booted) {
@@ -3525,11 +3787,22 @@
       assert(targetId !== null && targetId.length > 0, "copy button missing data-copy");
       const source = document.getElementById(targetId);
       assert(source instanceof HTMLElement, `copy target #${targetId} does not exist`);
+      const idleLabel = (btn.textContent || "").trim() || COPY_STATES.IDLE.label;
+      const subject = (btn.getAttribute("data-copy-subject") || "").trim();
+      const copiedAnnouncement = subject.length > 0
+        ? `${subject} copied to clipboard.`
+        : COPY_STATES.COPIED.announcement;
+      const failedAnnouncement = subject.length > 0
+        ? `Failed to copy ${subject}.`
+        : COPY_STATES.FAILED.announcement;
       btn.hidden = false;
       let timerId = 0;
       let clickGeneration = 0;
 
       btn.addEventListener("click", () => {
+        if (btn.disabled) {
+          return;
+        }
         clickGeneration += 1;
         const attempt = clickGeneration;
         const text = source.textContent || "";
@@ -3542,18 +3815,17 @@
             window.clearTimeout(timerId);
             timerId = 0;
           }
-          const outcome = ok ? COPY_STATES.COPIED : COPY_STATES.FAILED;
-          btn.textContent = outcome.label;
-          const announcedGen = announceStatus(outcome.announcement);
+          btn.textContent = ok ? COPY_STATES.COPIED.label : COPY_STATES.FAILED.label;
+          const announcedGen = announceStatus(ok ? copiedAnnouncement : failedAnnouncement);
           timerId = window.setTimeout(() => {
             timerId = 0;
-            btn.textContent = COPY_STATES.IDLE.label;
+            btn.textContent = idleLabel;
             clearStatusIfCurrent(announcedGen);
           }, COPY_RESET_MS);
         }).catch(() => {
           if (attempt === clickGeneration) {
             btn.textContent = COPY_STATES.FAILED.label;
-            announceStatus(COPY_STATES.FAILED.announcement);
+            announceStatus(failedAnnouncement);
           }
         });
       });
@@ -3676,6 +3948,40 @@
     });
   }
 
+  function initHeaderHeightSync(root) {
+    assert(root instanceof HTMLElement, "document root must be an element");
+    const headerInner = document.querySelector("#site-header .header-inner");
+    if (!(headerInner instanceof HTMLElement)) {
+      return;
+    }
+
+    function syncHeaderHeight() {
+      const height = headerInner.getBoundingClientRect().height;
+      if (height > 0) {
+        root.style.setProperty("--header-h", `${Math.ceil(height)}px`);
+      }
+    }
+
+    syncHeaderHeight();
+    if (document.readyState !== "complete") {
+      window.addEventListener("load", syncHeaderHeight, { once: true });
+    }
+    if (
+      document.fonts &&
+      document.fonts.ready &&
+      typeof document.fonts.ready.then === "function"
+    ) {
+      document.fonts.ready.then(syncHeaderHeight).catch(() => {});
+    }
+
+    if (typeof ResizeObserver === "function") {
+      const observer = new ResizeObserver(syncHeaderHeight);
+      observer.observe(headerInner);
+    } else {
+      window.addEventListener("resize", syncHeaderHeight, { passive: true });
+    }
+  }
+
   function boot() {
     const root = document.documentElement;
     const reducedMotionQuery = typeof window.matchMedia === "function"
@@ -3703,6 +4009,7 @@
 
     initTheme(root, redrawAllCanvases);
     initMobileMenu();
+    initHeaderHeightSync(root);
     initNutFilters();
     initSectionObserver();
     initCopyButtons();

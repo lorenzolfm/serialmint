@@ -296,6 +296,372 @@ async fn list_respects_inclusive_bounds_between_stored_microseconds() {
     }
 }
 
+const SEED_FILTER_LOGS: &str = "
+    INSERT INTO admin_logs (method, at)
+    SELECT
+      CASE
+        WHEN n % 250 = 0 THEN '/serialmint.admin.v1.AdminService/RotateKeyset'
+        WHEN n % 500 = 1 THEN '/serialmint.admin.v1.AdminService/SetControls'
+        WHEN n % 500 = 2 THEN '/cashu_mint.admin.v1.AdminService/SetControls'
+        ELSE '/serialmint.admin.v1.AdminService/WhoAmI'
+      END,
+      TIMESTAMPTZ '2026-11-01 00:00:00+00' + make_interval(secs => n)
+    FROM generate_series(1, 10000) AS n;
+    INSERT INTO admin_log_answers (admin_log_id, code)
+    SELECT
+      id,
+      CASE
+        WHEN id % 500 = 0 THEN 7
+        WHEN id % 500 = 1 THEN 16
+        ELSE 0
+      END
+    FROM admin_logs
+    WHERE id <= 9990;
+    ANALYZE admin_logs;
+    ANALYZE admin_log_answers";
+
+const DROP_FILTER_INDEXES: &str = "
+    DROP INDEX admin_log_answers_by_code;
+    DROP INDEX admin_logs_by_at;
+    DROP INDEX admin_logs_by_method";
+
+fn collect_plan_nodes(
+    plan: &serde_json::Value,
+    indexes: &mut Vec<String>,
+    node_types: &mut Vec<String>,
+) {
+    if let Some(node_type) = plan.get("Node Type").and_then(serde_json::Value::as_str) {
+        node_types.push(node_type.to_owned());
+    }
+    if let Some(index_name) = plan.get("Index Name").and_then(serde_json::Value::as_str) {
+        indexes.push(index_name.to_owned());
+    }
+    if let Some(children) = plan.get("Plans").and_then(serde_json::Value::as_array) {
+        for child in children {
+            collect_plan_nodes(child, indexes, node_types);
+        }
+    }
+}
+
+async fn explain_plan(
+    client: &tokio_postgres::Client,
+    sql: &str,
+) -> Result<(Vec<String>, Vec<String>, u64), Failed> {
+    let messages =
+        client.simple_query(&format!("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {sql}")).await?;
+    let payload: String = messages
+        .into_iter()
+        .filter_map(|message| match message {
+            tokio_postgres::SimpleQueryMessage::Row(row) => row.get(0).map(str::to_owned),
+            _ => None,
+        })
+        .collect();
+    let json: serde_json::Value = serde_json::from_str(&payload)?;
+    let root = &json[0]["Plan"];
+    let mut indexes = Vec::new();
+    let mut node_types = Vec::new();
+    collect_plan_nodes(root, &mut indexes, &mut node_types);
+    let shared_hit = root.get("Shared Hit Blocks").and_then(serde_json::Value::as_u64).unwrap_or(0);
+    let shared_read =
+        root.get("Shared Read Blocks").and_then(serde_json::Value::as_u64).unwrap_or(0);
+    Ok((indexes, node_types, shared_hit + shared_read))
+}
+
+type PageSnapshot = (
+    Vec<(
+        database::types::AdminLogId,
+        database::queries::admin_logs::StoredMethod,
+        time::OffsetDateTime,
+        Option<database::queries::admin_logs::Code>,
+    )>,
+    Option<database::types::AdminLogId>,
+);
+
+async fn list_snapshot(
+    database: &database_runtime::Database,
+    order: database::queries::admin_logs::Order,
+    page_size: database::queries::admin_logs::PageSize,
+    methods: Option<Vec<database::queries::admin_logs::StoredMethod>>,
+    codes: Vec<database::queries::admin_logs::Code>,
+    time_range: database::queries::admin_logs::TimeRange,
+) -> Result<PageSnapshot, Failed> {
+    let page = database
+        .read(async move |connection| {
+            database::queries::admin_logs::list(
+                connection,
+                database::queries::admin_logs::ListQuery {
+                    order,
+                    page_size,
+                    methods: methods.as_deref(),
+                    admin_public_id: None,
+                    codes: &codes,
+                    time_range,
+                },
+            )
+            .await
+        })
+        .await?;
+    let rows =
+        page.rows().iter().map(|row| (row.id, row.method.clone(), row.at, row.code)).collect();
+    let more_after = page.more_after().map(|row| row.id);
+    Ok((rows, more_after))
+}
+
+async fn collect_filter_snapshots(
+    database: &database_runtime::Database,
+) -> Result<Vec<(PageSnapshot, Option<PageSnapshot>)>, Failed> {
+    let page_size = database::queries::admin_logs::PageSize::new(25)?;
+    let rotate = database::queries::admin_logs::MethodName::parse("RotateKeyset")?.stored_pair();
+    let set_controls =
+        database::queries::admin_logs::MethodName::parse("SetControls")?.stored_pair();
+    let mutations: Vec<_> = rotate.iter().chain(set_controls.iter()).cloned().collect();
+    let base = time::OffsetDateTime::from_unix_timestamp(1_793_491_200)?;
+    let window = database::queries::admin_logs::TimeRange::new(
+        Some(base + time::Duration::seconds(3600)),
+        Some(base + time::Duration::seconds(3660)),
+    )
+    .ok_or("valid time range")?;
+    let error_codes = vec![
+        database::queries::admin_logs::Code::PermissionDenied,
+        database::queries::admin_logs::Code::Unauthenticated,
+    ];
+    let cases = [
+        (Some(rotate.to_vec()), Vec::new(), database::queries::admin_logs::TimeRange::default()),
+        (Some(mutations), Vec::new(), database::queries::admin_logs::TimeRange::default()),
+        (None, Vec::new(), window),
+        (None, error_codes, database::queries::admin_logs::TimeRange::default()),
+        (None, Vec::new(), database::queries::admin_logs::TimeRange::default()),
+    ];
+    let mut snapshots = Vec::new();
+    for (methods, codes, time_range) in cases {
+        let asc_first = list_snapshot(
+            database,
+            database::queries::admin_logs::Order::Asc { after: None },
+            page_size,
+            methods.clone(),
+            codes.clone(),
+            time_range,
+        )
+        .await?;
+        let asc_next = if let Some(cursor) = asc_first.1 {
+            Some(
+                list_snapshot(
+                    database,
+                    database::queries::admin_logs::Order::Asc { after: Some(cursor) },
+                    page_size,
+                    methods.clone(),
+                    codes.clone(),
+                    time_range,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        snapshots.push((asc_first, asc_next));
+
+        let desc_first = list_snapshot(
+            database,
+            database::queries::admin_logs::Order::Desc { before: None },
+            page_size,
+            methods.clone(),
+            codes.clone(),
+            time_range,
+        )
+        .await?;
+        let desc_next = if let Some(cursor) = desc_first.1 {
+            Some(
+                list_snapshot(
+                    database,
+                    database::queries::admin_logs::Order::Desc { before: Some(cursor) },
+                    page_size,
+                    methods,
+                    codes,
+                    time_range,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        snapshots.push((desc_first, desc_next));
+    }
+    Ok(snapshots)
+}
+
+#[tokio::test]
+async fn list_filter_indexes_are_used_and_preserve_paginated_results() {
+    let setup = setup().await.unwrap();
+    let client = setup.client().await.unwrap();
+    client.batch_execute(SEED_FILTER_LOGS).await.unwrap();
+
+    let explain_cases = [
+        (
+            "method",
+            "admin_logs_by_method",
+            "SELECT admin_logs.id, admin_logs.method, admin_logs.at, admin_log_answers.code
+             FROM admin_logs
+             LEFT OUTER JOIN admin_log_answers
+               ON admin_log_answers.admin_log_id = admin_logs.id
+             WHERE admin_logs.method = ANY(ARRAY[
+               '/serialmint.admin.v1.AdminService/RotateKeyset'
+             ])
+             ORDER BY admin_logs.id DESC
+             LIMIT 51",
+        ),
+        (
+            "mutations_only",
+            "admin_logs_by_method",
+            "SELECT admin_logs.id, admin_logs.method, admin_logs.at, admin_log_answers.code
+             FROM admin_logs
+             LEFT OUTER JOIN admin_log_answers
+               ON admin_log_answers.admin_log_id = admin_logs.id
+             WHERE admin_logs.method = ANY(ARRAY[
+               '/serialmint.admin.v1.AdminService/RotateKeyset',
+               '/serialmint.admin.v1.AdminService/SetControls',
+               '/cashu_mint.admin.v1.AdminService/SetControls'
+             ])
+             ORDER BY admin_logs.id DESC
+             LIMIT 51",
+        ),
+        (
+            "at",
+            "admin_logs_by_at",
+            "SELECT admin_logs.id, admin_logs.method, admin_logs.at, admin_log_answers.code
+             FROM admin_logs
+             LEFT OUTER JOIN admin_log_answers
+               ON admin_log_answers.admin_log_id = admin_logs.id
+             WHERE admin_logs.at >= TIMESTAMPTZ '2026-11-01 01:00:00+00'
+               AND admin_logs.at <= TIMESTAMPTZ '2026-11-01 01:01:00+00'
+             ORDER BY admin_logs.id ASC
+             LIMIT 51",
+        ),
+        (
+            "code",
+            "admin_log_answers_by_code",
+            "SELECT admin_logs.id, admin_logs.method, admin_logs.at, admin_log_answers.code
+             FROM admin_logs
+             LEFT OUTER JOIN admin_log_answers
+               ON admin_log_answers.admin_log_id = admin_logs.id
+             WHERE admin_log_answers.code = ANY(ARRAY[7::smallint, 16::smallint])
+             ORDER BY admin_logs.id DESC
+             LIMIT 51",
+        ),
+    ];
+
+    let mut indexed_buffers = Vec::new();
+    for (label, expected_index, sql) in explain_cases {
+        let (indexes, _node_types, buffers) = explain_plan(&client, sql).await.unwrap();
+        assert!(
+            indexes.iter().any(|index| index == expected_index),
+            "{label}: expected {expected_index}, saw {indexes:?}"
+        );
+        indexed_buffers.push((label, buffers));
+    }
+
+    let indexed_snapshots = collect_filter_snapshots(&setup.database).await.unwrap();
+    assert!(indexed_snapshots.iter().all(|(first, _)| !first.0.is_empty()));
+    assert!(indexed_snapshots.last().unwrap().0.0.iter().any(|(_, _, _, code)| code.is_none()));
+
+    client.batch_execute(DROP_FILTER_INDEXES).await.unwrap();
+
+    for ((label, expected_index, sql), (checked_label, with_index_buffers)) in
+        explain_cases.iter().zip(indexed_buffers)
+    {
+        assert_eq!(*label, checked_label);
+        let (indexes, node_types, without_index_buffers) =
+            explain_plan(&client, sql).await.unwrap();
+        assert!(
+            !indexes.iter().any(|index| index == expected_index),
+            "{label}: dropped index {expected_index} still present in {indexes:?}"
+        );
+        assert!(
+            node_types.iter().any(|node_type| node_type == "Seq Scan"),
+            "{label}: expected Seq Scan without index, saw {node_types:?}"
+        );
+        assert!(
+            with_index_buffers < without_index_buffers,
+            "{label}: expected fewer shared buffers with {expected_index} \
+             ({with_index_buffers} vs {without_index_buffers})"
+        );
+    }
+
+    let unindexed_snapshots = collect_filter_snapshots(&setup.database).await.unwrap();
+    assert_eq!(indexed_snapshots, unindexed_snapshots);
+}
+
+#[tokio::test]
+async fn list_uses_the_filter_indexes_each_time_a_connection_runs_it() {
+    const RUNS: i64 = 12;
+    const POLLS_MAX: usize = 1000;
+
+    let setup = setup().await.unwrap();
+    let client = setup.client().await.unwrap();
+    client.batch_execute(SEED_FILTER_LOGS).await.unwrap();
+    let rotate = database::queries::admin_logs::MethodName::parse("RotateKeyset").unwrap();
+    let base = time::OffsetDateTime::from_unix_timestamp(1_793_491_200).unwrap();
+    let window = database::queries::admin_logs::TimeRange::new(
+        Some(base + time::Duration::seconds(3600)),
+        Some(base + time::Duration::seconds(3660)),
+    )
+    .unwrap();
+    let every_time = database::queries::admin_logs::TimeRange::default();
+    let denied = vec![database::queries::admin_logs::Code::PermissionDenied];
+    let page_size = database::queries::admin_logs::PageSize::new(25).unwrap();
+    for (methods, codes, time_range, listed) in [
+        (Some(rotate.stored_pair().to_vec()), Vec::new(), every_time, 25),
+        (None, Vec::new(), window, 25),
+        (None, denied, every_time, 19),
+    ] {
+        for _ in 0..RUNS {
+            let (rows, _more_after) = list_snapshot(
+                &setup.database,
+                database::queries::admin_logs::Order::Desc { before: None },
+                page_size,
+                methods.clone(),
+                codes.clone(),
+                time_range,
+            )
+            .await
+            .unwrap();
+            assert_eq!(rows.len(), listed);
+        }
+    }
+
+    let Setup { test_database: _test_database, database } = setup;
+    drop(database);
+    let mut closed = false;
+    for _ in 0..POLLS_MAX {
+        let active: i64 = client
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity
+                 WHERE datname = current_database() AND application_name = 'test'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        if active == 0 {
+            closed = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(closed, "expected the pool's connection to close and flush its statistics");
+
+    for index in ["admin_logs_by_method", "admin_logs_by_at", "admin_log_answers_by_code"] {
+        let scans: i64 = client
+            .query_one(
+                "SELECT idx_scan FROM pg_stat_user_indexes WHERE indexrelname = $1::text",
+                &[&index],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(scans, RUNS, "{index}");
+    }
+}
+
 #[test]
 fn a_commit_s_text_is_its_digits() {
     let commit = database::queries::admin_logs::Commit::new(COMMIT).unwrap();
