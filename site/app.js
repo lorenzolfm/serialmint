@@ -1620,14 +1620,18 @@
       syncCardAccessibility();
     }
 
+    function chapterIndexAt(progress) {
+      assert(progress >= 0 && progress <= 1, "chapter progress must be within [0, 1]");
+      return Math.min(CHAPTER_COUNT - 1, Math.floor(progress * CHAPTER_COUNT));
+    }
+
     function renderChamber(p) {
       const clamped = clamp(p, 0, 1);
       if (lastRenderedProgress === clamped) {
         return;
       }
       lastRenderedProgress = clamped;
-      const chapterIndex = Math.min(CHAPTER_COUNT - 1, Math.floor(clamped * CHAPTER_COUNT));
-      setActiveChapter(chapterIndex);
+      setActiveChapter(chapterIndexAt(clamped));
 
       if (elProgress) {
         elProgress.textContent = `${String(Math.round(clamped * 100)).padStart(2, "0")}%`;
@@ -1698,6 +1702,7 @@
 
       if (!chamberVisible) {
         currentProgress = targetProgress;
+        setActiveChapter(chapterIndexAt(currentProgress));
         return;
       }
 
