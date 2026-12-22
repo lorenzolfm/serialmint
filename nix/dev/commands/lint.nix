@@ -596,8 +596,12 @@ in
 
     quickstart() {
       gawk '
-        BEGIN { guard = "(umask 077 && set -C && cat > .env.override <<EOF" }
+        BEGIN {
+          read_guard = "cat \"$LND_TLS_CERT_PATH\" \"$LND_MACAROON_PATH\" > /dev/null &&"
+          guard = "(umask 077 && set -C && cat > .env.override <<EOF"
+        }
         {
+          previous = FNR == 1 ? "" : line
           line = $0
           if (FILENAME ~ /\.html$/) {
             gsub(/<[^>]*>/, "", line)
@@ -607,7 +611,13 @@ in
           }
         }
         index(line, guard) {
-          guarded[FILENAME] = 1
+          if (previous == read_guard) {
+            guarded[FILENAME] = 1
+          } else {
+            printf "%s:%d: writes .env.override without the LND path guard\n",
+              FILENAME, FNR > "/dev/stderr"
+            status = 1
+          }
           next
         }
         line ~ /process environment +> +\.env\.override/ { next }
@@ -625,7 +635,7 @@ in
             }
           }
           if (status) {
-            printf "create .env.override with: %s\n", guard > "/dev/stderr"
+            printf "create .env.override with:\n%s\n%s\n", read_guard, guard > "/dev/stderr"
           }
           exit status
         }

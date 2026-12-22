@@ -1160,8 +1160,8 @@ UNIQUE keysets(unit, active)</code></pre>
           <div class="deploy-prereq-item">
             <p class="deploy-prereq-title">Live local mint (requires LND)</p>
             <p class="deploy-prereq-body">
-              In Step 02, set <code>LND_ENDPOINT</code> and replace the sample paths for
-              <code>LND_TLS_CERT</code> and <code>LND_MACAROON</code> before creating
+              In Step 02, set <code>LND_ENDPOINT</code> and replace the sample paths in
+              <code>LND_TLS_CERT_PATH</code> and <code>LND_MACAROON_PATH</code> before creating
               <code>.env.override</code>. If the file exists, skip the command and edit it
               in place to preserve your keys.
             </p>
@@ -1215,7 +1215,10 @@ nix run .#dev -- up</code></pre>
               aria-labelledby="step-env-title"
             ><code
               id="cmd-env"
-            >(umask 077 &amp;&amp; set -C &amp;&amp; cat &gt; .env.override &lt;&lt;EOF
+            >LND_TLS_CERT_PATH=/path/to/lnd/tls.cert
+LND_MACAROON_PATH=/path/to/lnd/mint.macaroon
+cat "$LND_TLS_CERT_PATH" "$LND_MACAROON_PATH" &gt; /dev/null &amp;&amp;
+(umask 077 &amp;&amp; set -C &amp;&amp; cat &gt; .env.override &lt;&lt;EOF
 DATABASE_URL=$(nix run .#dev -- database-url)
 CIPHER_KEY_SENSITIVE=$(openssl rand -base64 32)
 CIPHER_KEY_REGULAR=$(openssl rand -base64 32)
@@ -1224,8 +1227,8 @@ CIPHER_KEY_ADMIN_LOG=$(openssl rand -base64 32)
 BLIND_INDEX_KEY=$(openssl rand -base64 64 | tr -d '\n')
 MINT_SEED=$(openssl rand -base64 64 | tr -d '\n')
 LND_ENDPOINT=https://127.0.0.1:10009
-LND_TLS_CERT=$(base64 &lt; /path/to/lnd/tls.cert | tr -d '\n')
-LND_MACAROON=$(xxd -p -c 0 /path/to/lnd/mint.macaroon)
+LND_TLS_CERT=$(base64 &lt; "$LND_TLS_CERT_PATH" | tr -d '\n')
+LND_MACAROON=$(od -An -v -tx1 &lt; "$LND_MACAROON_PATH" | tr -d ' \n')
 EOF
 )</code></pre>
             <p class="bench-note">
@@ -1270,31 +1273,97 @@ EOF
             <div class="bench-head">
               <span class="bench-num">04</span>
               <h3 id="step-verify-title">Run doctor, verify API &amp; OCI image</h3>
-              <span class="bench-badge">OCI: Linux only</span>
-              <button
-                class="copy-btn"
-                type="button"
-                data-copy="cmd-verify"
-                hidden
-                aria-label="Copy doctor, verify, test, and image build commands"
-              >Copy</button>
             </div>
-            <pre
-              tabindex="0"
-              role="region"
-              aria-labelledby="step-verify-title"
-            ><code id="cmd-verify">nix run .#dev -- run doctor
-curl -s http://127.0.0.1:8080/v1/info | jq
-curl -s http://127.0.0.1:8080/v1/keys | jq
-nix run .#dev -- test
-nix build .#image</code></pre>
+            <div class="bench-commands">
+              <div class="bench-command">
+                <div class="bench-command-head">
+                  <div class="bench-command-meta">
+                    <h4 id="step-doctor-title">Preflight check</h4>
+                    <span class="bench-badge">Requires LND</span>
+                  </div>
+                  <button
+                    class="copy-btn"
+                    type="button"
+                    data-copy="cmd-doctor"
+                    hidden
+                    aria-label="Copy preflight check command"
+                  >Copy</button>
+                </div>
+                <pre
+                  tabindex="0"
+                  role="region"
+                  aria-labelledby="step-doctor-title"
+                ><code id="cmd-doctor">nix run .#dev -- run doctor</code></pre>
+              </div>
+              <div class="bench-command">
+                <div class="bench-command-head">
+                  <div class="bench-command-meta">
+                    <h4 id="step-api-title">Live Cashu API</h4>
+                    <span class="bench-badge">Mint running</span>
+                  </div>
+                  <button
+                    class="copy-btn"
+                    type="button"
+                    data-copy="cmd-api"
+                    hidden
+                    aria-label="Copy live Cashu API commands"
+                  >Copy</button>
+                </div>
+                <pre
+                  tabindex="0"
+                  role="region"
+                  aria-labelledby="step-api-title"
+                ><code id="cmd-api">curl -s http://127.0.0.1:8080/v1/info | jq
+curl -s http://127.0.0.1:8080/v1/keys | jq</code></pre>
+              </div>
+              <div class="bench-command">
+                <div class="bench-command-head">
+                  <div class="bench-command-meta">
+                    <h4 id="step-test-title">Offline tests</h4>
+                    <span class="bench-badge">No LND</span>
+                  </div>
+                  <button
+                    class="copy-btn"
+                    type="button"
+                    data-copy="cmd-test"
+                    hidden
+                    aria-label="Copy offline test command"
+                  >Copy</button>
+                </div>
+                <pre
+                  tabindex="0"
+                  role="region"
+                  aria-labelledby="step-test-title"
+                ><code id="cmd-test">nix run --no-update-lock-file .#dev -- test</code></pre>
+              </div>
+              <div class="bench-command">
+                <div class="bench-command-head">
+                  <div class="bench-command-meta">
+                    <h4 id="step-image-title">OCI image</h4>
+                    <span class="bench-badge">Linux only</span>
+                  </div>
+                  <button
+                    class="copy-btn"
+                    type="button"
+                    data-copy="cmd-image"
+                    hidden
+                    aria-label="Copy OCI image build command"
+                  >Copy</button>
+                </div>
+                <pre
+                  tabindex="0"
+                  role="region"
+                  aria-labelledby="step-image-title"
+                ><code id="cmd-image">nix build .#image</code></pre>
+              </div>
+            </div>
             <p class="bench-note">
-              Run these in another terminal while the mint is up. The first command runs
-              <code>serialmint doctor</code>, whose read-only checks include LND wallet balance
-              permissions and never start listeners, apply migrations, or write keys. The rest
-              query the live Cashu API, run workspace <code>nextest</code> and doctests on
-              isolated Postgres without live LND, and build the rootless
-              (<code>uid 65532</code>) OCI container image on <code>x86_64-linux</code> /
+              <code>serialmint doctor</code> runs read-only checks including LND wallet balance
+              permissions without starting listeners, applying migrations, or writing keys. It
+              fails while migrations are pending, so boot the mint once first. Run the live API
+              commands in another terminal while the mint is up; offline tests run workspace
+              <code>nextest</code> and doctests on isolated Postgres without live LND; the rootless
+              (<code>uid 65532</code>) OCI container image builds on <code>x86_64-linux</code> /
               <code>aarch64-linux</code>.
             </p>
           </li>
