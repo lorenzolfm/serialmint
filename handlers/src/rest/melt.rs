@@ -147,8 +147,15 @@ async fn post_melt_quote(
         &state.melt_limits,
     )
     .await
-    .map_err(|error| crate::rest::cashu::CashuRefusal::database(&error))?
-    {
+    .map_err(|error| match error {
+        features::melt::QuoteError::Database(database_error) => {
+            crate::rest::cashu::CashuRefusal::database(&database_error)
+        },
+        features::melt::QuoteError::ParseCancelled(cancel_error) => {
+            tracing::error!(error = %cancel_error, "bolt11 invoice parsing task was cancelled");
+            crate::rest::cashu::CashuRefusal::internal()
+        },
+    })? {
         features::melt::QuoteOutcome::Quoted { quote_id, quote } => {
             Ok(axum::Json(format_quote_response(quote_id, &quote, Vec::new())))
         },

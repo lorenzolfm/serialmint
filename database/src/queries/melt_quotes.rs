@@ -105,6 +105,7 @@ pub struct MeltQuote {
     payment_hash: crate::queries::mint_quotes::PaymentHash,
     created_at: time::OffsetDateTime,
     expires_at: time::OffsetDateTime,
+    invoice_expires_at: Option<time::OffsetDateTime>,
     state: MeltQuoteState,
     state_version: u32,
     request_digest: Option<crate::queries::RequestDigest>,
@@ -154,6 +155,11 @@ impl MeltQuote {
     #[must_use]
     pub const fn expires_at(&self) -> time::OffsetDateTime {
         self.expires_at
+    }
+
+    #[must_use]
+    pub const fn invoice_expires_at(&self) -> Option<time::OffsetDateTime> {
+        self.invoice_expires_at
     }
 
     #[must_use]
@@ -243,6 +249,7 @@ struct Row {
     state_version: crate::types::NonNegativeInteger,
     request_digest: Option<crate::queries::RequestDigest>,
     amountless_amount_msat: Option<crate::types::PositiveBigint>,
+    invoice_expires_at: Option<time::OffsetDateTime>,
 }
 
 impl Row {
@@ -265,6 +272,7 @@ impl Row {
             state_version,
             request_digest,
             amountless_amount_msat,
+            invoice_expires_at,
         } = self;
         let amount_raw = *amount;
         let amount = u64::try_from(amount_raw)
@@ -300,6 +308,12 @@ impl Row {
             _ => unreachable!("SQL enforces melt_quotes_amountless_invoice"),
         };
         assert!(expires_at > created_at, "SQL enforces expires_at > created_at");
+        if let Some(invoice_expires_at) = invoice_expires_at {
+            assert!(
+                invoice_expires_at >= expires_at,
+                "SQL enforces invoice_expires_at >= expires_at"
+            );
+        }
         let state = match (pending_at, pay_message_id, paid_at, fee_paid, preimage) {
             (None, None, None, None, None) => MeltQuoteState::Unpaid,
             (Some(pending_at), Some(pay_message_id), None, None, None) => {
@@ -328,6 +342,7 @@ impl Row {
             payment_hash,
             created_at,
             expires_at,
+            invoice_expires_at,
             state,
             state_version,
             request_digest,
@@ -344,9 +359,14 @@ pub async fn create(
     request: &MeltRequest,
     payment_hash: crate::queries::mint_quotes::PaymentHash,
     expires_at: time::OffsetDateTime,
+    invoice_expires_at: time::OffsetDateTime,
 ) -> Result<MeltQuote, crate::Error> {
     let now = connection.now();
     assert!(expires_at > now.get(), "melt quote expiry must be after created_at");
+    assert!(
+        invoice_expires_at >= expires_at,
+        "melt invoice expiry must not precede melt quote expiry"
+    );
     if let MeltRequest::Amountless { amount_milli_satoshis, .. } = request {
         match unit {
             crate::queries::keysets::MintUnit::Sat => {
@@ -383,6 +403,7 @@ pub async fn create(
             crate::schema::melt_quotes::state_version.eq(zero_version),
             crate::schema::melt_quotes::amountless_amount_msat
                 .eq(request.amountless_amount_milli_satoshis()),
+            crate::schema::melt_quotes::invoice_expires_at.eq(Some(invoice_expires_at)),
         ))
         .returning(Row::as_select())
         .get_one(connection)

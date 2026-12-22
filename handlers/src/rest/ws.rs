@@ -2427,6 +2427,7 @@ mod tests {
                         &database::queries::melt_quotes::MeltRequest::Fixed(melt_invoice),
                         melt_hash,
                         expires_at,
+                        expires_at,
                     )
                     .await?;
                     melt_quote_ids.push(melt_id);
@@ -3217,6 +3218,7 @@ mod tests {
                     fee_reserve,
                     &melt_request,
                     melt_payment_hash,
+                    expires_at,
                     expires_at,
                 )
                 .await?;
