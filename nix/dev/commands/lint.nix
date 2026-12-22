@@ -39,6 +39,7 @@ let
     extensions = [
       "lock"
       "md"
+      "pub"
       "svg"
     ];
     names = [
@@ -130,6 +131,7 @@ in
   tools = [
     pkgs.actionlint
     pkgs.ast-grep
+    pkgs.bash
     pkgs.biome
     pkgs.buf
     pkgs.coreutils
@@ -552,6 +554,15 @@ in
       actionlint -config-file ${actionlintConfig} -- "''${found[@]}"
     }
 
+    shell_scripts() {
+      local found=()
+      files found '*.sh' '.githooks/*' ':(exclude)nix/deploy.sh'
+      if [ "''${#found[@]}" -eq 0 ]; then
+        return 0
+      fi
+      shellcheck -- "''${found[@]}"
+    }
+
     dockerfiles() {
       local found=()
       files found Dockerfile '*/Dockerfile'
@@ -579,10 +590,18 @@ in
       superhtml check "''${found[@]}"
     }
 
+    site_drift() {
+      bash .github/scripts/check-site-drift.sh
+    }
+
     quickstart() {
       gawk '
-        BEGIN { guard = "(umask 077 && set -C && cat > .env.override <<EOF" }
+        BEGIN {
+          read_guard = "cat \"$LND_TLS_CERT_PATH\" \"$LND_MACAROON_PATH\" > /dev/null &&"
+          guard = "(umask 077 && set -C && cat > .env.override <<EOF"
+        }
         {
+          previous = FNR == 1 ? "" : line
           line = $0
           if (FILENAME ~ /\.html$/) {
             gsub(/<[^>]*>/, "", line)
@@ -592,7 +611,13 @@ in
           }
         }
         index(line, guard) {
-          guarded[FILENAME] = 1
+          if (previous == read_guard) {
+            guarded[FILENAME] = 1
+          } else {
+            printf "%s:%d: writes .env.override without the LND path guard\n",
+              FILENAME, FNR > "/dev/stderr"
+            status = 1
+          }
           next
         }
         line ~ /process environment +> +\.env\.override/ { next }
@@ -610,7 +635,7 @@ in
             }
           }
           if (status) {
-            printf "create .env.override with: %s\n", guard > "/dev/stderr"
+            printf "create .env.override with:\n%s\n%s\n", read_guard, guard > "/dev/stderr"
           }
           exit status
         }
@@ -654,6 +679,36 @@ in
       return "$status"
     }
 
+    docs_drift() {
+      local runbook_files=() docs=() entry source name documented matched=0 status=0
+      files runbook_files 'docs/runbooks/*.md'
+      docs=(README.md "''${runbook_files[@]}" site/index.html)
+      grep --line-number --fixed-strings --word-regexp -- 'serialmint serve' \
+        "''${docs[@]}" >&2 || matched=$?
+      if [ "$matched" -eq 0 ]; then
+        echo "each line above names 'serialmint serve': the server runs as bare 'serialmint'" >&2
+        status=1
+      elif [ "$matched" -ne 1 ]; then
+        echo "docs-drift: grep could not read every doc" >&2
+        status=1
+      fi
+      for entry in \
+        'src/doctor.rs postgres_tls' \
+        'src/main.rs serialmint.lnd.tls_certificate_remaining_seconds'; do
+        read -r source name <<< "$entry"
+        documented="''${name//./_}"
+        if ! grep --quiet --fixed-strings -- "\"$name\"" "$source"; then
+          echo "$source: no \"$name\": if it was renamed, update README.md and docs-drift" >&2
+          status=1
+        fi
+        if ! grep --quiet --fixed-strings --word-regexp -- "$documented" README.md; then
+          echo "README.md: missing $documented, which $source defines" >&2
+          status=1
+        fi
+      done
+      return "$status"
+    }
+
     rule nix nix_files
     rule proto proto
     rule breaking breaking
@@ -666,11 +721,14 @@ in
     rule migrations migrations
     rule one-migration one_migration
     rule workflows workflows
+    rule shell-scripts shell_scripts
     rule dockerfiles dockerfiles
     rule site-biome site_biome
     rule site-html site_html
+    rule site-drift site_drift
     rule quickstart quickstart
     rule runbooks runbooks
+    rule docs-drift docs_drift
 
     if [ "''${#failed[@]}" -ne 0 ]; then
       echo "dev lint: these rules failed: ''${failed[*]}" >&2

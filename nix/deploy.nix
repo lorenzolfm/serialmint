@@ -10,6 +10,7 @@ pkgs.writeShellApplication {
   name = "deploy";
   runtimeInputs = [
     pkgs.coreutils
+    pkgs.cosign
     pkgs.gh
     pkgs.git
     pkgs.gnugrep

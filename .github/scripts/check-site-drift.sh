@@ -125,9 +125,9 @@ for issue in "${head_issues[@]}"; do
   fail "${site_html} has ${issue}"
 done
 
-theme_key="$(sed -nE 's/^ *const THEME_STORAGE_KEY = "([^"]+)";$/\1/p' "$site_js")"
-theme_dark="$(sed -nE 's/^ *\[THEMES\.DARK\]: .*[{ ]color: "([^"]+)".*$/\1/p' "$site_js")"
-theme_light="$(sed -nE 's/^ *\[THEMES\.LIGHT\]: .*[{ ]color: "([^"]+)".*$/\1/p' "$site_js")"
+theme_key="$(awk -F '"' '/^ *const THEME_STORAGE_KEY = "/ { print $2 }' "$site_js")"
+theme_dark="$(awk -F '"' '/^ *\[THEMES\.DARK\]: .* color: "/ { print $2 }' "$site_js")"
+theme_light="$(awk -F '"' '/^ *\[THEMES\.LIGHT\]: .* color: "/ { print $2 }' "$site_js")"
 
 if [ -z "$theme_key" ] || [ -z "$theme_dark" ] || [ -z "$theme_light" ]; then
   fail "no theme storage key or theme colors parsed from ${site_js}"

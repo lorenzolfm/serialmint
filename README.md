@@ -13,7 +13,8 @@
 
 - PostgreSQL 18 (with `max_connections` sized for your pod count; see
   [Single-Node Database Sizing](#single-node-database-sizing)). Connect to the primary with a
-  role that can write to the mint tables. Keep `max_pred_locks_per_transaction` at its default of
+  role that can write to the mint tables and holds schema `CREATE` privilege when tables are
+  missing and migrations are pending. Keep `max_pred_locks_per_transaction` at its default of
   `64` or higher.
 - An LND node synced to its chain and reachable over HTTPS gRPC, with its TLS certificate
   (`tls.cert`) and a macaroon with `info:read`, `invoices:read`, `invoices:write`,
@@ -58,6 +59,9 @@ not already provided by the image).
 > procedures.
 
 ```sh
+LND_TLS_CERT_PATH=/path/to/lnd/tls.cert
+LND_MACAROON_PATH=/path/to/lnd/mint.macaroon
+cat "$LND_TLS_CERT_PATH" "$LND_MACAROON_PATH" > /dev/null &&
 (umask 077 && set -C && cat > .env.override <<EOF
 DATABASE_URL=postgres://serialmint:change-me@127.0.0.1:5432/serialmint
 CIPHER_KEY_SENSITIVE=$(openssl rand -base64 32)
@@ -67,8 +71,8 @@ CIPHER_KEY_ADMIN_LOG=$(openssl rand -base64 32)
 BLIND_INDEX_KEY=$(openssl rand -base64 64 | tr -d '\n')
 MINT_SEED=$(openssl rand -base64 64 | tr -d '\n')
 LND_ENDPOINT=https://127.0.0.1:10009
-LND_TLS_CERT=$(base64 < /path/to/lnd/tls.cert | tr -d '\n')
-LND_MACAROON=$(xxd -p -c 0 /path/to/lnd/mint.macaroon)
+LND_TLS_CERT=$(base64 < "$LND_TLS_CERT_PATH" | tr -d '\n')
+LND_MACAROON=$(od -An -v -tx1 < "$LND_MACAROON_PATH" | tr -d ' \n')
 EOF
 )
 ```
@@ -83,10 +87,11 @@ On startup, `serialmint` validates all configuration variables at once, checks P
 (connection capacity, write privileges and that it is not a read-only replica), runs pending
 database migrations, verifies encryption keys and mint keysets, checks LND, and checks the
 background cron switches before binding REST, gRPC and admin gRPC sockets. The LND probe checks
-the pinned certificate and its validity period, requests at most one invoice, validates the node
-identity and network, requires `synced_to_chain`, reads the channel balance and calls
-`CheckMacaroonPermissions` to verify the required scopes. LND reports itself unsynced when its
-best block is over two hours old, so mine a block on an idle regtest node before starting.
+the pinned certificate bundle (1 or 2 distinct PEM certificates) and its validity period, requests
+at most one invoice, validates the node identity and network, requires `synced_to_chain`, reads
+the channel balance and calls `CheckMacaroonPermissions` to verify the required scopes. LND
+reports itself unsynced when its best block is over two hours old, so mine a block on an idle
+regtest node before starting.
 
 Startup logs a warning and continues for development keys being allowed, a `localhost` relying
 party, an `http://` origin, a low `max_pred_locks_per_transaction`, a failed wallet balance probe
@@ -152,16 +157,24 @@ email and prompt for `yes` when stdin and stderr are terminals. If either is red
 
 Run `serialmint doctor` with the server's settings. Add `--json` for the overall `ok` and
 `status` fields and a `checks` array with each check's name, status and detail. The command
-checks configuration, cron and outbox registrations, cron switches, PostgreSQL capacity, recovery
-state and write privileges, pending migrations, stored keys and keysets, certificate dates, LND
-access and chain sync, and the stored node identity.
-It opens no listeners, runs no migrations, writes no keys and creates no invoices or payments.
+checks configuration, cron and outbox registrations, cron switches, PostgreSQL TLS posture and
+custom CA dates (`postgres_tls`), PostgreSQL capacity, recovery state and write privileges
+(`postgres_capacity`), pending migrations, stored keys and keysets (`encryption_keys`), pinned
+LND certificate dates (`lnd_tls_certificate`), LND access and chain sync, and the stored node
+identity (`lnd_probe`). It opens no listeners, runs no migrations, writes no keys and creates no
+invoices or payments.
 
-A failed check returns exit code 1. Pending migrations fail the check even on a new database.
+A failed check returns exit code 1. Pending migrations fail the `migrations` check even on a new
+database. While they are pending, `encryption_keys` warns that stored key checks wait for
+migrations, and `lnd_probe` warns that node identity binding waits for them. If mint tables are
+also missing, `postgres_capacity` warns that their write-privilege checks are skipped, or fails
+when the role lacks the schema `CREATE` privilege needed to create them.
 A warning alone returns 0. Warnings include development keys being allowed, a `localhost` relying
-party, an `http://` origin, `max_pred_locks_per_transaction` below 64, a disabled cron, missing
-initial key records on a migrated database, an unbound LND node and a certificate expiring within
-30 days.
+party, an `http://` origin, `postgres_tls` allowing plaintext (`sslmode=prefer` or
+`sslmode=disable`) on a remote host or a `DATABASE_TLS_CERT` expiring within 30 days,
+`max_pred_locks_per_transaction` below 64, a disabled cron, missing initial key records on a
+migrated database, an unbound LND node, a pinned LND certificate expiring within 30 days, and a
+stale expired certificate remaining pinned alongside a valid one in `lnd_tls_certificate`.
 
 ### Admin permission recovery
 
@@ -270,18 +283,23 @@ The `GetSolvency` permission grants access to `admin solvency`. The command and 
   melts lock proofs that remain outstanding until settlement. The report shows the payment
   amounts and fee reserves separately to avoid counting them twice.
 - Reserves include local channel balances and confirmed wallet funds. The report lists
-  pending channel openings, unsettled payments and unconfirmed wallet funds separately.
-- A deficit or a keyset with more spent than issued triggers a failed solvency check.
-  An anomaly can therefore produce an insolvent status even with a zero deficit.
+  pending channel openings (`channel_pending_open`), unsettled payments (`channel_unsettled`),
+  timelocked closing channels (`channel_limbo`) and unconfirmed wallet funds separately.
+- An uncovered deficit or a keyset with more spent than issued triggers a failed solvency check.
+  An anomaly can therefore produce an insolvent status even with a zero deficit. When
+  `channel_limbo` covers a liquid deficit with zero ledger anomalies, `admin solvency` reports
+  `solvent (limbo-covered; ...)`, sets `ok: true` and `limbo_covered: true` in `--json`, and exits
+  0, while `check-solvency` logs a warning and keeps `serialmint_solvency_solvent` at `1`.
 
 PostgreSQL and LND are sampled separately. Recheck a discrepancy after in-flight payments
 settle. If LND is unavailable, the command still shows the ledger. If only the wallet call
 fails, it also shows the local channel balance. Both cases give an unknown status, as does
 a server that predates the expanded report.
 
-`admin solvency` exits 0 only when the mint is solvent with no ledger anomalies. An insolvent or
-unknown status exits 1 after printing the report. A failed request also exits 1, but prints only
-an error on stderr. With `--json`, `ok` is true exactly when the exit code is 0.
+`admin solvency` exits 0 when the mint is solvent (including limbo-covered) with no ledger
+anomalies. An insolvent or unknown status exits 1 after printing the report. A failed request also
+exits 1, but prints only an error on stderr. With `--json`, `ok` is true exactly when the exit
+code is 0.
 
 ### Day-2 Runbooks
 
@@ -469,8 +487,12 @@ All keys are standard padded base64 (except `LND_MACAROON`, which is hex). All f
 | Variable | Required | Default (`.env`) | Description |
 | --- | --- | --- | --- |
 | `LND_ENDPOINT` | Yes | `https://127.0.0.1:10009` | LND gRPC HTTPS URI (no creds/path/query). |
-| `LND_TLS_CERT` | Yes | *(dev placeholder)* | Base64-encoded pinned PEM cert for LND TLS. |
+| `LND_TLS_CERT` | Yes | *(dev placeholder)* | Base64-encoded 1-2 pinned PEM certs for LND TLS. |
 | `LND_MACAROON` | Yes | *(dev placeholder)* | Even-length hex LND macaroon (secret). |
+
+`LND_TLS_CERT` accepts 1 or 2 distinct PEM `CERTIFICATE` blocks for zero-downtime certificate
+rotation; see the LND TLS rotation section of the
+[liability reconciliation runbook](docs/runbooks/liability-reconciliation.md).
 
 ### Lifecycle
 
@@ -543,6 +565,7 @@ histogram also has `_bucket`, `_sum` and `_count` series.
 | `http_server_request_duration_seconds` | method, route, status | REST requests. |
 | `rpc_server_call_duration_seconds` | method, status | gRPC calls. |
 | `serialmint_lightning_call_duration_seconds` | `lightning_operation`, `error_type` | LND calls. |
+| `serialmint_lnd_tls_certificate_remaining_seconds` | | Remaining LND TLS cert validity (s). |
 | `serialmint_settlement_listening` | | 1 while subscribed to LND's settled invoices, else 0. |
 | `serialmint_quotes` | `quote_kind`, `quote_state` | Quotes that have yet to finish. |
 | `serialmint_cron_runs_total` | `cron_key`, `cron_outcome` | Cron runs that ended. |
@@ -589,6 +612,14 @@ histogram also has `_bucket`, `_sum` and `_count` series.
   `serialmint_solvency_ledger_anomalies > 0` even when deficit is `0`, and alert on sustained
   increases in `serialmint_solvency_reserve_check_errors_total` (`reason` is `unavailable` or
   `wallet_unavailable`). For triage, see the
+  [liability reconciliation runbook](docs/runbooks/liability-reconciliation.md).
+- `serialmint_lnd_tls_certificate_remaining_seconds` reports remaining seconds until `not_after`
+  for the soonest-expiring valid pinned certificate in `LND_TLS_CERT` (or `0` when no pinned
+  certificate is currently valid). An hourly watcher logs `WARN` within 30 days (`2592000` seconds)
+  of expiry or when an expired certificate remains pinned alongside a valid one, and `ERROR` once
+  no pinned certificate is valid. Alert when `serialmint_lnd_tls_certificate_remaining_seconds`
+  drops below `2592000` (30 days) and page immediately on `== 0`; rotate without downtime using
+  the LND TLS rotation section of the
   [liability reconciliation runbook](docs/runbooks/liability-reconciliation.md).
 - `serialmint_quotes` is counted once a minute, for `mint` quotes `unpaid` or `paid` (and not yet
   fully issued) and `melt` quotes `unpaid` or `pending`. Finished quotes aren't counted. Expired
