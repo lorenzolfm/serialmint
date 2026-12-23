@@ -61,6 +61,14 @@ impl Worker {
         poll_every: std::time::Duration,
     ) -> Self {
         let outbox = serialmint::outbox::Outbox::new(handlers).unwrap().polling_every(poll_every);
+        Self::start_outbox(outbox, url, database)
+    }
+
+    fn start_outbox(
+        outbox: serialmint::outbox::Outbox,
+        url: &str,
+        database: database_runtime::Database,
+    ) -> Self {
         let url: database_runtime::Url = url.parse().unwrap();
         let (sessions, _close) = database_runtime::Sessions::new(&url);
         let (stop, guard) = stop::new();
@@ -1890,7 +1898,8 @@ async fn a_backlog_of_lapsed_claims_is_released_whole_before_the_next_poll() {
     let released = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             let current = rows(&client).await;
-            if current.iter().filter(|row| row.claimed).count() == 1 {
+            let released = current.iter().all(|row| row.last_error.is_some());
+            if released && current.iter().filter(|row| row.claimed).count() == 1 {
                 return current;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -1911,4 +1920,76 @@ async fn a_backlog_of_lapsed_claims_is_released_whole_before_the_next_poll() {
     let remaining = rows(&client).await;
     assert_eq!(remaining.len(), released_max);
     assert!(remaining.iter().all(|row| !row.claimed && row.attempts == 1), "{remaining:?}");
+}
+
+static SINGLE_STALE_AND_PING: [serialmint::outbox::Handler; 3] = [
+    serialmint::outbox::Handler::outside::<Single>(),
+    serialmint::outbox::Handler::outside::<Stale>(),
+    serialmint::outbox::Handler::outside::<Ping>(),
+];
+
+#[tokio::test]
+async fn a_notified_claim_sweeps_nothing_and_a_maintenance_tick_expires_buries_and_releases() {
+    let (test_database, client) = setup().await;
+    let database = database_on(test_database.url());
+    let start = |maintain_every| {
+        let outbox = serialmint::outbox::Outbox::new(&SINGLE_STALE_AND_PING)
+            .unwrap()
+            .polling_every(HOUR)
+            .maintaining_every(maintain_every);
+        Worker::start_outbox(outbox, test_database.url(), database.clone())
+    };
+    let ping_is_handled = async || {
+        let id = send(&database, &Ping).await;
+        until("the ping", async || pinged().contains(&id).then_some(())).await;
+    };
+    let insert = async || {
+        client
+            .batch_execute(
+                "INSERT INTO outbox (
+                   address, payload, created_at, attempts, available_at, claim, expires_at,
+                   tries_max, pause_first_ms, pause_max_ms, revivals, kind, concurrency
+                 ) SELECT address, 'null', now() - INTERVAL '3 seconds', attempts,
+                     now() - INTERVAL '2 seconds', CASE WHEN attempts > 0 THEN uuidv7() END,
+                     CASE kind WHEN 'expiring' THEN now() - INTERVAL '1 second' END,
+                     12, 1000, 600000, 0, kind::outbox_kind, concurrency::outbox_concurrency
+                 FROM (VALUES
+                   ('stale', 0, 'expiring', 'concurrent'),
+                   ('ping', 1, 'lasting', 'concurrent'),
+                   ('single', 12, 'lasting', 'serial'),
+                   ('single', 0, 'lasting', 'serial')
+                 ) AS stuck(address, attempts, kind, concurrency)",
+            )
+            .await
+            .unwrap();
+    };
+
+    let idle = start(HOUR);
+    until_listening(&client, 1).await;
+    ping_is_handled().await;
+    until_empty(&client).await;
+    insert().await;
+    let before = rows(&client).await;
+    ping_is_handled().await;
+    until("the ping deleted", async || (rows(&client).await.len() == 4).then_some(())).await;
+    idle.stop().await;
+    assert_eq!(rows(&client).await, before);
+    client.batch_execute("DELETE FROM outbox").await.unwrap();
+
+    let ticking = start(std::time::Duration::from_millis(100));
+    until_listening(&client, 1).await;
+    ping_is_handled().await;
+    until_empty(&client).await;
+    insert().await;
+    let swept = async || {
+        let rows = rows(&client).await;
+        (rows.len() == 2 && rows.iter().all(|row| row.dead || row.expired)).then_some(rows)
+    };
+    let swept = until("the tick's sweep, and what it freed handled", swept).await;
+    ticking.stop().await;
+    let mut states: Vec<_> =
+        swept.iter().map(|row| (row.attempts, row.claimed, row.dead, row.expired)).collect();
+    states.sort_unstable();
+    assert_eq!(states, [(0, false, false, true), (12, false, true, false)]);
+    assert_eq!(SINGLES.lock().unwrap().len(), 1);
 }
