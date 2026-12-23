@@ -3206,6 +3206,7 @@ session_requests!(
 );
 
 struct AdminSession<'session> {
+    endpoint: &'session AdminEndpoint,
     client: AdminClient,
     bearer: &'session tonic::metadata::MetadataValue<tonic::metadata::Ascii>,
 }
@@ -3238,7 +3239,7 @@ async fn run_with_io(
         Operation::Authenticated(action) => {
             let bearer = bearer_metadata(&read_session_token(session_file)?)?;
             let client = connect_admin_client(endpoint).await?;
-            let session = AdminSession { client, bearer: &bearer };
+            let session = AdminSession { endpoint, client, bearer: &bearer };
             run_authenticated(session, session_file, action, io).await
         },
     }
@@ -3697,6 +3698,27 @@ fn controls_stop(
     }
 }
 
+fn write_requested_controls(
+    out: &mut dyn std::io::Write,
+    endpoint: &AdminEndpoint,
+    update: &features::operational_controls::Update,
+) -> std::io::Result<()> {
+    writeln!(out, "Requested changes at {endpoint}")?;
+    if let Some(mint_disabled) = update.mint_disabled() {
+        writeln!(out, "  mint_disabled: {mint_disabled}")?;
+    }
+    if let Some(melt_disabled) = update.melt_disabled() {
+        writeln!(out, "  melt_disabled: {melt_disabled}")?;
+    }
+    match update.motd() {
+        features::operational_controls::MotdUpdate::Keep => Ok(()),
+        features::operational_controls::MotdUpdate::Clear => writeln!(out, "  motd: <none>"),
+        features::operational_controls::MotdUpdate::Set(motd) => {
+            writeln!(out, "  motd: {}", crate::commands::escape_argument(motd.as_str()))
+        },
+    }
+}
+
 async fn confirm_controls_stop(
     session: &mut AdminSession<'_>,
     update: &features::operational_controls::Update,
@@ -3728,6 +3750,8 @@ async fn confirm_controls_stop(
              requires terminal stdin and stderr; pass --yes for non-interactive use"
         ));
     }
+    write_requested_controls(io.prompt, session.endpoint, update)
+        .map_err(|error| format!("prompt: {error}"))?;
     io.confirm(
         false,
         &format!(
@@ -12421,6 +12445,44 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                 crate::admin_cli::controls_stop(&update, current.as_ref()),
                 expected,
                 "{update:?}, expected {expected:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn requested_controls_show_the_endpoint_and_only_what_was_asked_for() {
+        let endpoint: crate::admin_cli::AdminEndpoint =
+            "https://mint.example:9443".parse().unwrap();
+        let set =
+            |motd: &str| features::operational_controls::MotdUpdate::Set(motd.parse().unwrap());
+        for (mint_disabled, melt_disabled, motd, expected) in [
+            (
+                Some(true),
+                None,
+                features::operational_controls::MotdUpdate::Keep,
+                "  mint_disabled: true\n",
+            ),
+            (
+                Some(false),
+                Some(true),
+                features::operational_controls::MotdUpdate::Clear,
+                "  mint_disabled: false\n  melt_disabled: true\n  motd: <none>\n",
+            ),
+            (
+                None,
+                Some(true),
+                set("Paused\n  melt_disabled: false\u{202e}"),
+                "  melt_disabled: true\n  motd: Paused\\n  melt_disabled: false\\u{202e}\n",
+            ),
+        ] {
+            let update =
+                features::operational_controls::Update::new(mint_disabled, melt_disabled, motd)
+                    .unwrap();
+            let mut out = Vec::new();
+            crate::admin_cli::write_requested_controls(&mut out, &endpoint, &update).unwrap();
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                format!("Requested changes at https://mint.example:9443/\n{expected}"),
             );
         }
     }

@@ -725,9 +725,9 @@ At least one change flag must be supplied. Prompts for the password and any seco
 factor before it sends the change, even with --yes.
 
 Prompts for yes before it disables minting or melting that is enabled now, when stdin
-and stderr are terminals. Otherwise --yes is required. Reading what is enabled now needs
-the GetControls permission; without it, any --mint-disabled true or --melt-disabled true
-needs confirmation.
+and stderr are terminals. Otherwise --yes is required. The prompt shows the endpoint and
+the requested changes. Reading what is enabled now needs the GetControls permission;
+without it, any --mint-disabled true or --melt-disabled true needs confirmation.
 
 Options:
   --mint-disabled <true|false>  Disable or re-enable new mint quotes
