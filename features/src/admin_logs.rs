@@ -96,15 +96,12 @@ impl Prepared {
             permission.method().name(),
             "a request is gated by the permission of its own RPC"
         );
-        let crate::admin_permissions::Gated { session_id, permitted } = match &self.digest {
-            None => crate::admin_permissions::Gated {
-                session_id: None,
-                permitted: Err(crate::admin_permissions::PermissionRefused::NoSession),
-            },
+        let gated = match &self.digest {
+            None => crate::admin_permissions::Gated::NoSession,
             Some(digest) => crate::admin_permissions::gate(connection, digest, permission).await?,
         };
-        let id = self.create(connection, session_id).await?;
-        Ok((id, permitted))
+        let id = self.create(connection, gated.session_id()).await?;
+        Ok((id, gated.into_permitted()))
     }
 }
 

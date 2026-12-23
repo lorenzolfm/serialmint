@@ -336,9 +336,29 @@ impl Permitted {
     }
 }
 
-pub(crate) struct Gated {
-    pub(crate) session_id: Option<database::types::AdminSessionId>,
-    pub(crate) permitted: Result<Permitted, PermissionRefused>,
+pub(crate) enum Gated {
+    NoSession,
+    Ended(database::types::AdminSessionId),
+    Open {
+        session_id: database::types::AdminSessionId,
+        permitted: Result<Permitted, PermissionRefused>,
+    },
+}
+
+impl Gated {
+    pub(crate) const fn session_id(&self) -> Option<database::types::AdminSessionId> {
+        match self {
+            Self::NoSession => None,
+            Self::Ended(session_id) | Self::Open { session_id, .. } => Some(*session_id),
+        }
+    }
+
+    pub(crate) fn into_permitted(self) -> Result<Permitted, PermissionRefused> {
+        match self {
+            Self::NoSession | Self::Ended(_) => Err(PermissionRefused::NoSession),
+            Self::Open { permitted, .. } => permitted,
+        }
+    }
 }
 
 pub(crate) async fn gate(
@@ -347,17 +367,11 @@ pub(crate) async fn gate(
     permission: Permission,
 ) -> Result<Gated, database::Error> {
     let seen = crate::admin_sessions::seen_with_grant(connection, digest, permission.method());
-    let refused = PermissionRefused::NoSession;
     Ok(match seen.await? {
-        crate::admin_sessions::Seen::NoSession => {
-            Gated { session_id: None, permitted: Err(refused) }
-        },
-        crate::admin_sessions::Seen::Ended(session_id) => {
-            Gated { session_id: Some(session_id), permitted: Err(refused) }
-        },
+        crate::admin_sessions::Seen::NoSession => Gated::NoSession,
+        crate::admin_sessions::Seen::Ended(session_id) => Gated::Ended(session_id),
         crate::admin_sessions::Seen::Open(open) => {
-            let session_id = Some(open.id());
-            Gated { session_id, permitted: permitted(open, permission) }
+            Gated::Open { session_id: open.id(), permitted: permitted(open, permission) }
         },
     })
 }
@@ -890,7 +904,7 @@ pub(crate) mod tests {
         let digest = token.digest();
         let ran = database.write(async move |connection| {
             let gated = crate::admin_permissions::gate(connection, &digest, permission).await?;
-            Ok(match gated.permitted {
+            Ok(match gated.into_permitted() {
                 Ok(permitted) => Ok(work(connection, &permitted).await?),
                 Err(refused) => Err(refused),
             })
@@ -2239,7 +2253,6 @@ pub(crate) mod tests {
         assert_eq!(session_last_seen(&setup, reader.public_id).await, seen_at);
 
         setup.pass(database::queries::admin_sessions::LAST_SEEN_STEP);
-        let one_write = crate::admin_sessions::tests::TransactionCounts { reads: 0, writes: 1 };
         let (outcome, counts) = run().await;
         assert_eq!((outcome.unwrap(), counts), (Err(forbidden), one_write));
         assert_eq!(session_last_seen(&setup, reader.public_id).await, last_seen());
@@ -2247,13 +2260,11 @@ pub(crate) mod tests {
         let granted = grant(&setup, &first, reader.public_id, "ListPermissions", NEVER).await;
         assert_eq!(granted, crate::admin_permissions::GrantOutcome::Granted);
         setup.pass(database::queries::admin_sessions::LAST_SEEN_STEP);
-        let one_write = crate::admin_sessions::tests::TransactionCounts { reads: 0, writes: 1 };
         let (outcome, counts) = run().await;
         assert_eq!((outcome.unwrap(), counts), (Ok(42), one_write));
         assert_eq!(session_last_seen(&setup, reader.public_id).await, last_seen());
 
         setup.pass(database::queries::admin_sessions::IDLE_MAX);
-        let one_write = crate::admin_sessions::tests::TransactionCounts { reads: 0, writes: 1 };
         let (outcome, counts) = run().await;
         let no_session = crate::admin_permissions::PermissionRefused::NoSession;
         assert_eq!((outcome.unwrap(), counts), (Err(no_session), one_write));

@@ -360,8 +360,10 @@ pub async fn live(
     method: PermissionMethod,
 ) -> Result<Option<crate::types::AdminPermissionId>, crate::Error> {
     let now = connection.now();
-    held_of(admin_user_id, method, now)
-        .filter(crate::schema::admin_user_permissions::granted_at.le(now))
+    crate::schema::admin_user_permissions::table
+        .filter(crate::schema::admin_user_permissions::admin_user_id.eq(admin_user_id))
+        .filter(is_live(method, now))
+        .select(crate::schema::admin_user_permissions::id)
         .load_at_most_one(connection)
         .await
 }
