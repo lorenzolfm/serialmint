@@ -907,7 +907,9 @@ mod tests {
         assert_eq!(
             forbidden,
             crate::admins::ListOutcome::Refused(
-                crate::admin_permissions::PermissionRefused::Forbidden,
+                crate::admin_permissions::PermissionRefused::Forbidden(
+                    crate::admin_permissions::Permission::LIST_ADMINS
+                ),
             ),
         );
 

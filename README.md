@@ -229,6 +229,20 @@ Add `--json` to `whoami`, `list`, `permissions list`, `crons list`, `keysets lis
 `melts list-pending`, `messages list-dead` or `solvency` for structured output. Errors still go
 to stderr as text.
 
+When the server refuses a request, the CLI prints one line with the flag or argument at fault, or
+else the kind of error, then the cause and, when it knows one, the next command to run:
+
+```text
+<id>: message is still referenced by a pending melt quote; run `serialmint admin melts list-pending`
+<public_id>: no active admin has it; run `serialmint admin list`
+```
+
+Other gRPC clients can read the same facts from the `google.rpc.ErrorInfo` in the status details.
+Its `domain` is `serialmint.admin.v1.AdminService` and its `reason` is a stable code such as
+`INVALID_FIELD`, `FORBIDDEN` or `ACTIVE_KEYSET_CHANGED`. Its `metadata` can hold `field` (the
+request field's path), `permission` (the full path of the RPC the admin lacks) and
+`outbox_addresses` (comma-separated). A wrong password, second factor or passkey has no details.
+
 After `serialmint admin`, global options may appear before, between, or after arguments
 to a gRPC subcommand.
 

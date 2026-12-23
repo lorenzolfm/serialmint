@@ -1598,7 +1598,9 @@ mod tests {
         .unwrap();
         assert_eq!(
             forbidden,
-            crate::keysets::RotateOutcome::Refused(crate::admin_permissions::Refused::Forbidden)
+            crate::keysets::RotateOutcome::Refused(crate::admin_permissions::Refused::Forbidden(
+                crate::admin_permissions::Permission::ROTATE_KEYSET
+            ))
         );
 
         grant_rotate(&setup, &first_admin, operator.public_id).await;
@@ -2313,7 +2315,9 @@ mod tests {
         assert_eq!(
             crate::keysets::list_for_admin(&setup.database, &token).await.unwrap(),
             crate::keysets::AdminListOutcome::Refused(
-                crate::admin_permissions::PermissionRefused::Forbidden,
+                crate::admin_permissions::PermissionRefused::Forbidden(
+                    crate::admin_permissions::Permission::LIST_KEYSETS
+                ),
             ),
         );
 

@@ -21,7 +21,7 @@ impl crate::grpc::whole::public::SerialmintService for Serialmint {
 
 impl From<crate::parse::FieldError> for tonic::Status {
     fn from(error: crate::parse::FieldError) -> Self {
-        Self::invalid_argument(error.to_string())
+        crate::grpc::admin::refusal::invalid_field(error.field(), &error.to_string())
     }
 }
 

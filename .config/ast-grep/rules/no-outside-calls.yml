@@ -41,7 +41,8 @@ utils:
       - regex: ^(features|getrandom|hmac|indexmap|k256|keytext|lightning_invoice)$
       - regex: ^(opentelemetry|p256|password)$
       - regex: ^(prost|prost_types|rayon|seal|serde|serde_json|sha1|sha2|stop|telemetry|time)$
-      - regex: ^(tokio|tokio_util|tonic|tonic_prost|totp|tower|tracing|uuid|webauthn|zeroize)$
+      - regex: ^(tokio|tokio_util|tonic|tonic_prost|tonic_types|totp|tower|tracing|uuid)$
+      - regex: ^(webauthn|zeroize)$
   std-forbidden-module:
     regex: ^(env|fs|os|path|process)$
   std-io-forbidden:
