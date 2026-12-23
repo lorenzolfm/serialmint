@@ -370,9 +370,8 @@ impl AdminParseError {
     }
 
     fn unexpected_secret(token: &str) -> Self {
-        if token.starts_with('-') {
-            let name = token.split_once('=').map_or(token, |(name, _)| name);
-            Self::UnrecognizedOption(name.to_owned())
+        if token.starts_with("--") {
+            Self::UnrecognizedOption(option_name(token).to_owned())
         } else {
             Self::UnexpectedSecret
         }
@@ -386,10 +385,8 @@ impl std::fmt::Display for AdminParseError {
             Self::UnknownSubcommand(token) => write!(formatter, "unknown subcommand '{token}'"),
             Self::UnrecognizedOption(token) => write!(formatter, "unrecognized option '{token}'"),
             Self::UnexpectedArgument(token) => write!(formatter, "unexpected argument '{token}'"),
-            Self::UnexpectedSecret => formatter.write_str(
-                "unexpected positional argument (not shown, as passwords and codes are read from \
-                 a prompt)",
-            ),
+            Self::UnexpectedSecret => formatter
+                .write_str("unexpected argument (not shown, as secrets are read from a prompt)"),
             Self::MissingArgument(name) => write!(formatter, "{name} is required"),
             Self::MissingValue { flag, expected } => {
                 write!(formatter, "{flag} requires {expected}")
@@ -445,6 +442,10 @@ impl SubcommandContext {
         let message = format!("{}: {error}", self.command);
         crate::commands::parse_error(crate::commands::escape_argument(&message), self.help)
     }
+}
+
+fn option_name(token: &str) -> &str {
+    token.split_once('=').map_or(token, |(name, _)| name)
 }
 
 fn contains_help(args: &[String]) -> bool {
@@ -1493,7 +1494,7 @@ fn parse_melts_reconcile(
                     parse_inactive_dispatch(flag, value)
                 })?;
             },
-            "--preimage" => {
+            preimage if option_name(preimage) == "--preimage" => {
                 return Err(AdminParseError::Invalid(
                     "--preimage is not accepted; enter the payment preimage at the secret prompt"
                         .to_owned(),
@@ -1511,7 +1512,7 @@ fn parse_melts_reconcile(
             "--json" => {
                 set_switch("--json", &mut json)?;
             },
-            other => return Err(AdminParseError::unexpected(other)),
+            other => return Err(AdminParseError::unexpected_secret(other)),
         }
     }
     let attempt = match quote_digest {
@@ -1706,7 +1707,7 @@ fn take_positional<'args>(
 ) -> Result<(&'args str, &'args [String]), AdminParseError> {
     let (value, rest) = args.split_first().ok_or(AdminParseError::MissingArgument(name))?;
     if value.starts_with("--") {
-        return Err(format!("expected {name} before '{value}'").into());
+        return Err(format!("expected {name} before '{}'", option_name(value)).into());
     }
     Ok((value, rest))
 }
@@ -6173,8 +6174,9 @@ mod tests {
     #[test]
     fn every_parser_names_its_command_the_bad_argument_and_the_deepest_help() {
         const UID: &str = "01955555-5555-7555-8555-555555555555";
-        const SECRET: &str = "unexpected positional argument (not shown, as passwords and codes \
-                              are read from a prompt)";
+        const SECRET: &str = "unexpected argument (not shown, as secrets are read from a prompt)";
+        const PREIMAGE: &str =
+            "--preimage is not accepted; enter the payment preimage at the secret prompt";
         let digest = "a".repeat(64);
         let bad_digest = "quote-digest bad: ";
         for (args, command, reason, help) in [
@@ -6187,8 +6189,11 @@ mod tests {
                 "unrecognized option '--password'",
                 "sign-in",
             ),
+            ("sign-in a@b.c -hunter2", "sign-in", SECRET, "sign-in"),
+            ("sign-in -phunter2 a@b.c", "sign-in", SECRET, "sign-in"),
             ("sign-out now", "sign-out", "unexpected argument 'now'", "sign-out"),
             ("change-password hunter2", "change-password", SECRET, "change-password"),
+            ("change-password -hunter2", "change-password", SECRET, "change-password"),
             ("whoami --bad", "whoami", "unrecognized option '--bad'", "whoami"),
             ("solvency bad", "solvency", "unexpected argument 'bad'", "solvency"),
             ("activity bad", "activity", "unexpected argument 'bad'", "activity"),
@@ -6198,6 +6203,7 @@ mod tests {
             ("totp", "totp", "missing subcommand", "totp"),
             ("totp bad", "totp", "unknown subcommand 'bad'", "totp"),
             ("totp confirm 123456", "totp confirm", SECRET, "totp"),
+            ("totp remove -123456", "totp remove", SECRET, "totp"),
             ("permissions", "permissions", "missing subcommand", "permissions"),
             ("permissions bad", "permissions", "unknown subcommand 'bad'", "permissions"),
             ("permissions list", "permissions list", "<public_id> is required", "permissions list"),
@@ -6296,6 +6302,16 @@ mod tests {
                 "melts reconcile",
                 "--fail live: expected dead:<revivals>, expired or finished",
                 "melts reconcile",
+            ),
+            ("melts reconcile --preimage 5ec4e7", "melts reconcile", PREIMAGE, "melts reconcile"),
+            ("melts reconcile --preimage=5ec4e7", "melts reconcile", PREIMAGE, "melts reconcile"),
+            ("melts reconcile --settle 5ec4e7", "melts reconcile", SECRET, "melts reconcile"),
+            ("melts resolve DIGEST --settle 5ec4e7", "melts resolve", SECRET, "melts resolve"),
+            (
+                "melts resolve --preimage=5ec4e7",
+                "melts resolve",
+                "expected <quote-digest> before '--preimage'",
+                "melts resolve",
             ),
             ("melts resolve", "melts resolve", "<quote-digest> is required", "melts resolve"),
             ("melts resolve bad", "melts resolve", bad_digest, "melts resolve"),
@@ -6426,9 +6442,9 @@ mod tests {
             (&["keysets", "rotate"], true),
             (&["logs", "list"], true),
             (&["melts", "list-pending"], true),
-            (&["melts", "reconcile"], true),
+            (&["melts", "reconcile"], false),
             (&["melts", "resolve"], true),
-            (&resolve, true),
+            (&resolve, false),
             (&["messages", "list-dead"], true),
             (&["messages", "revive"], true),
             (&["messages", "revive", "7"], true),
