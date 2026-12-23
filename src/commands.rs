@@ -117,7 +117,8 @@ Create an admin user and print its generated password once
 Usage:
   serialmint admin create [--solo]
 
-Reads the admin email from the first line of stdin.
+Reads the admin email from the first line of stdin. Prompts for it when
+stdin and stderr are terminals.
 Required environment variables: DATABASE_URL, BLIND_INDEX_KEY, CIPHER_KEY_SENSITIVE,
 CIPHER_KEY_REGULAR, CIPHER_KEY_TOTP, CIPHER_KEY_ADMIN_LOG.
 
@@ -134,8 +135,8 @@ Deactivation permanently reserves the email address and cannot be undone.
 Usage:
   serialmint admin deactivate [--yes]
 
-Reads the admin email from the first line of stdin. Prompts for yes when
-stdin and stderr are terminals. Otherwise --yes is required.
+Reads the admin email from the first line of stdin. Prompts for it, then for yes,
+when stdin and stderr are terminals. Otherwise --yes is required.
 Required environment variables: DATABASE_URL, BLIND_INDEX_KEY.
 
 Options:
@@ -149,8 +150,8 @@ Remove all live passkeys for an admin user and end active sessions
 Usage:
   serialmint admin remove-passkeys [--yes]
 
-Reads the admin email from the first line of stdin. Prompts for yes when
-stdin and stderr are terminals. Otherwise --yes is required.
+Reads the admin email from the first line of stdin. Prompts for it, then for yes,
+when stdin and stderr are terminals. Otherwise --yes is required.
 Required environment variables: DATABASE_URL, BLIND_INDEX_KEY.
 
 Options:
@@ -167,8 +168,8 @@ Existing grants keep their expiry. Run only for an admin who should have full ac
 Usage:
   serialmint admin sync-permissions [--yes]
 
-Reads the admin email from the first line of stdin. Prompts for yes when
-stdin and stderr are terminals. Otherwise --yes is required.
+Reads the admin email from the first line of stdin. Prompts for it, then for yes,
+when stdin and stderr are terminals. Otherwise --yes is required.
 Required environment variables: DATABASE_URL, BLIND_INDEX_KEY.
 
 Options:
