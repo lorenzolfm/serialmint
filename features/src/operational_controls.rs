@@ -3,8 +3,6 @@ pub const NOTIFY_PAYLOAD: &str = "operational-controls";
 pub const REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
 const _: () = assert!(!REFRESH_INTERVAL.is_zero());
-const _: () =
-    assert!(database::queries::operational_controls::MOTD_BYTES_MAX == crate::info::MOTD_BYTES_MAX);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Snapshot {
@@ -15,12 +13,11 @@ pub struct Snapshot {
 
 impl Snapshot {
     fn from_state(state: database::queries::operational_controls::State) -> Self {
-        let motd = state.motd.map(|stored| {
-            stored.as_str().parse::<crate::info::Motd>().unwrap_or_else(|error| {
-                unreachable!("database Motd enforces identical rules to info::Motd: {error}")
-            })
-        });
-        Self { mint_disabled: state.mint_disabled, melt_disabled: state.melt_disabled, motd }
+        Self {
+            mint_disabled: state.mint_disabled,
+            melt_disabled: state.melt_disabled,
+            motd: state.motd,
+        }
     }
 }
 
@@ -195,14 +192,7 @@ pub async fn set(
         MotdUpdate::Keep => database::queries::operational_controls::MotdPatch::Keep,
         MotdUpdate::Clear => database::queries::operational_controls::MotdPatch::Clear,
         MotdUpdate::Set(motd) => {
-            let stored =
-                database::queries::operational_controls::Motd::new(motd.as_str().to_owned())
-                    .unwrap_or_else(|error| {
-                        unreachable!(
-                            "info::Motd enforces identical rules to database Motd: {error}"
-                        )
-                    });
-            database::queries::operational_controls::MotdPatch::Set(stored)
+            database::queries::operational_controls::MotdPatch::Set(motd.clone())
         },
     };
     let patch = database::queries::operational_controls::Patch {
