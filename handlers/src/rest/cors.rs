@@ -241,8 +241,6 @@ mod tests {
         .unwrap();
         crate::state::AppState {
             database,
-            cipher: std::sync::Arc::new(seal::testing::cipher()),
-            indexes: std::sync::Arc::new(blind_index::testing::indexes()),
             mint_keys: std::sync::Arc::new(
                 features::keysets::MintKeys::new(cashu::testing::seed()).unwrap(),
             ),

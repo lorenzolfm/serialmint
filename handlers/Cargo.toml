@@ -35,14 +35,12 @@ webauthn = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
-blind_index = { workspace = true, features = ["testing"] }
 cashu = { workspace = true, features = ["testing"] }
 database = { workspace = true, features = ["testing"] }
 deadpool = { workspace = true, features = ["managed"] }
 diesel = { workspace = true }
 features = { workspace = true, features = ["testing"] }
 handlers = { path = ".", features = ["testing"] }
-seal = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util", "time"] }
 tower = { workspace = true, features = ["util"] }
 

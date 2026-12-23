@@ -403,8 +403,8 @@ async fn serve(
         let admin = handlers::grpc::admin::AdminState {
             commit,
             database: databases.admin.pool(),
-            cipher: std::sync::Arc::clone(&cipher),
-            indexes: std::sync::Arc::clone(&indexes),
+            cipher,
+            indexes,
             mint_keys: std::sync::Arc::clone(&mint_keys),
             hasher: std::sync::Arc::new(password::Hasher::new(admin_hasher_slots)),
             error_floor: admin_error_floor,
@@ -417,8 +417,6 @@ async fn serve(
         };
         let state = handlers::state::AppState {
             database: public_pool,
-            cipher,
-            indexes,
             mint_keys: std::sync::Arc::clone(&mint_keys),
             mint_version: env!("CARGO_PKG_VERSION"),
             operator_info: std::sync::Arc::new(operator_info),

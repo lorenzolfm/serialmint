@@ -588,10 +588,6 @@ mod tests {
         );
         let tasks = stop::Tasks::new();
         let (draining, drain) = stop::Draining::within(&tasks);
-        let (cipher, indexes) = (
-            std::sync::Arc::new(seal::testing::cipher()),
-            std::sync::Arc::new(blind_index::testing::indexes()),
-        );
         let mint_keys =
             std::sync::Arc::new(features::keysets::MintKeys::new(cashu::testing::seed()).unwrap());
         let mint_quote_watch = features::watch::Hub::stopped();
@@ -599,8 +595,6 @@ mod tests {
         let proof_state_watch = features::watch::Hub::stopped();
         let state = crate::state::AppState {
             database: database.unwrap(),
-            cipher,
-            indexes,
             mint_keys,
             mint_version: env!("CARGO_PKG_VERSION"),
             operator_info: std::sync::Arc::default(),
