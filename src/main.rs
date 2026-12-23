@@ -402,6 +402,15 @@ async fn serve(
             Ok(controls) => controls,
             Err(error) => break 'ran failed(&error),
         };
+        let active_breakers = initial_controls.snapshot.active_circuit_breakers();
+        if !active_breakers.is_empty() {
+            let controls = active_breakers.join(", ");
+            tracing::warn!(
+                count = active_breakers.len(),
+                %controls,
+                "circuit breakers are active"
+            );
+        }
         let operational_controls =
             features::operational_controls::ControlsCache::new(initial_controls);
         let trusted_proxies = std::sync::Arc::new(trusted_proxies);

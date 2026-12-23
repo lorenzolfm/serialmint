@@ -230,6 +230,10 @@ If a deficit remains unexplained after sections 2 and 3, or if section 4 confirm
    Pausing rejects new mint quotes (`20003`), new melt quotes, and new melts (`20010`) and
    updates `GET /v1/info` across all pods without restarting. Already-paid mint quotes, in-flight
    melt replays, and NUT-03 swaps remain available.
+
+   While paused, each pod exports the gauge `serialmint.operational_controls.disabled` as `1` for
+   `control` `mint` and `melt`, and logs the warning `circuit breakers are active` if it restarts.
+   Its alert keeps firing until you resume in step 6. Silence it only for a limited time.
 2. Preserve the full `serialmint admin solvency`, `serialmint admin crons list`,
    `serialmint admin melts list-pending`, and `lncli` outputs.
 3. Check LND routing fees, force-closed channels (`lncli pendingchannels`), and on-chain sweep
@@ -253,7 +257,8 @@ If a deficit remains unexplained after sections 2 and 3, or if section 4 confirm
    Each pod keeps refusing new quotes and melts until its cached controls refresh. That is
    usually immediate, but takes about 30 seconds if the pod misses the notification.
    `serialmint admin controls get` reads the database, not that cache. `GET /v1/info` on a pod
-   shows what the pod has cached.
+   shows what the pod has cached, and so does its `serialmint.operational_controls.disabled`.
+   Check that it is back at `0` for `mint` and `melt` on every pod.
 
 ## 6. Verify audit logs
 

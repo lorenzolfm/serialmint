@@ -100,13 +100,17 @@ Three PostgreSQL tables track the incoming settlement stream. Each holds at most
 
    Pausing blocks new mint quotes (`20003`), new melt quotes, and new melts (`20010`) while
    allowing wallets to claim already-paid mint quotes and replay in-flight melts.
+   Each pod reports the pause as `serialmint_operational_controls_disabled` `1` for `control`
+   `mint` and `melt`. If you silence its alert, end the silence with the maintenance window, so
+   that the alert catches a forgotten pause.
 2. Block traffic, suspend automatic restarts and send `SIGTERM` to every mint pod. Wait for clean
    exits. Check for unresolved payments even after the requests have drained.
 3. Take a PostgreSQL base backup and verify the required WAL is archived.
 4. Preserve the latest SCB. Stopping the mint does not stop Lightning payments. Keep the original
    LND state current and retain the payment records across the snapshot interval.
 5. Confirm LND reports `synced_to_chain`, which startup requires, then restart the mint. Keep the
-   cursor when resuming the same history. Once healthy, re-enable minting and melting and clear
+   cursor when resuming the same history. The pause survives the restart, so each pod logs the
+   warning `circuit breakers are active`. Once healthy, re-enable minting and melting and clear
    the maintenance MOTD:
 
    ```sh
@@ -119,7 +123,8 @@ Three PostgreSQL tables track the incoming settlement stream. Each holds at most
    Each pod keeps refusing new quotes and melts until its cached controls refresh. That is
    usually immediate, but takes about 30 seconds if the pod misses the notification.
    `serialmint admin controls get` reads the database, not that cache. `GET /v1/info` on a pod
-   shows what the pod has cached.
+   shows what the pod has cached, and so does its `serialmint_operational_controls_disabled`.
+   Check that it is back at `0` for `mint` and `melt` on every pod.
 
 ### Disaster Restore Order
 
@@ -261,7 +266,8 @@ COMMIT;
    Start the remaining pods, re-enable minting and melting with
    `serialmint admin controls set --mint-disabled false --melt-disabled false --clear-motd`,
    verify `serialmint admin controls get`, and check that `GET /v1/info` on each pod no longer
-   reports minting or melting as disabled. Restore traffic once the checks pass.
+   reports minting or melting as disabled and that `serialmint_operational_controls_disabled` is
+   `0` on each. Restore traffic once the checks pass.
 
 ## 4. Admin Lockout Recovery
 
