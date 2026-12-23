@@ -3907,7 +3907,7 @@ fn write_permission_granted(
         };
         return write_json(out, &report);
     }
-    write_line(out, format_args!("permission granted"))
+    write_line(out, "permission granted")
 }
 
 fn write_permission_revoked(
@@ -3930,7 +3930,7 @@ fn write_permission_revoked(
         };
         return write_json(out, &report);
     }
-    write_line(out, format_args!("permission revoked"))
+    write_line(out, "permission revoked")
 }
 
 fn write_cron_set(

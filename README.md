@@ -522,7 +522,7 @@ reporting or supplied an inconsistent result. With `--json`, these are a null `l
 an `unknown` outcome, and failures include the full stored error.
 
 Startup logs a warning listing disabled scheduled crons. Disabling a cron requires typing
-`yes` to confirm, prevents future claims, and lets a run already in progress finish.
+`yes` or passing `--yes`, prevents future claims, and lets a run already in progress finish.
 
 **Metrics and alerts.** The shared cron runner records these OpenTelemetry metrics. See
 [Metrics](#metrics) for their Prometheus names:

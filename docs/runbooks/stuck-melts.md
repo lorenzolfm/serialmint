@@ -215,6 +215,8 @@ From a script, add `--yes`, and `--json` for structured output:
 serialmint admin messages dismiss <id> --reason "<ticket or incident summary>" --yes --json
 ```
 
+Then check the pending melts and the audit log:
+
 ```sh
 serialmint admin melts list-pending
 serialmint admin logs list --method ReconcileStuckMelt --method ResolvePendingMelt --page-size 100
