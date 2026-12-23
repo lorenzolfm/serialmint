@@ -1915,6 +1915,25 @@ impl Io<'_> {
             },
         }
     }
+
+    async fn confirm_yes(&mut self, prompt: &str, abort_message: &str) -> Result<(), String> {
+        let confirmation = self.prompt_line(prompt).await?;
+        if confirmation.as_str() != "yes" {
+            return Err(abort_message.to_owned());
+        }
+        Ok(())
+    }
+
+    fn write_stdout(
+        &mut self,
+        write: impl FnOnce(&mut dyn std::io::Write) -> std::io::Result<()>,
+    ) -> Result<(), String> {
+        write(self.out).and_then(|()| self.out.flush()).map_err(|error| format!("stdout: {error}"))
+    }
+
+    fn write_line(&mut self, line: impl std::fmt::Display) -> Result<(), String> {
+        self.write_stdout(|out| writeln!(out, "{line}"))
+    }
 }
 
 fn trim_line_ending(line: &mut String) {
@@ -2968,6 +2987,73 @@ async fn connect_admin_client(endpoint: &AdminEndpoint) -> Result<AdminClient, S
     Ok(crate::proto::admin::admin_service_client::AdminServiceClient::new(channel))
 }
 
+fn rpc_reply<Reply>(
+    rpc: features::admin_permissions::Rpc,
+    result: Result<tonic::Response<Reply>, tonic::Status>,
+) -> Result<Reply, String> {
+    result.map(tonic::Response::into_inner).map_err(|status| format_status(rpc, &status))
+}
+
+trait SessionRequest {
+    const RPC: features::admin_permissions::Rpc;
+}
+
+macro_rules! session_requests {
+    ($($rpc:ident => $request:ident),+ $(,)?) => {
+        $(
+            impl SessionRequest for crate::proto::admin::$request {
+                const RPC: features::admin_permissions::Rpc =
+                    features::admin_permissions::Rpc::$rpc;
+            }
+        )+
+    };
+}
+
+session_requests!(
+    SignOut => SignOutRequest,
+    ChangePassword => ChangePasswordRequest,
+    WhoAmI => WhoAmIRequest,
+    ListAdmins => ListAdminsRequest,
+    EnrolTotp => EnrolTotpRequest,
+    ConfirmTotp => ConfirmTotpRequest,
+    RemoveTotp => RemoveTotpRequest,
+    ListPermissions => ListPermissionsRequest,
+    GrantPermission => GrantPermissionRequest,
+    RevokePermission => RevokePermissionRequest,
+    ListCrons => ListCronsRequest,
+    SetCronEnabled => SetCronEnabledRequest,
+    ListKeysets => ListKeysetsRequest,
+    RotateKeyset => RotateKeysetRequest,
+    ListAdminLogs => ListAdminLogsRequest,
+    ListPendingMelts => ListPendingMeltsRequest,
+    ReconcileStuckMelt => ReconcileStuckMeltRequest,
+    ResolvePendingMelt => ResolvePendingMeltRequest,
+    ListDeadMessages => ListDeadMessagesRequest,
+    ReviveMessage => ReviveMessageRequest,
+    DismissMessage => DismissMessageRequest,
+    GetSolvency => GetSolvencyRequest,
+    GetControls => GetControlsRequest,
+    SetControls => SetControlsRequest,
+);
+
+struct AdminSession<'session> {
+    client: AdminClient,
+    bearer: &'session tonic::metadata::MetadataValue<tonic::metadata::Ascii>,
+}
+
+impl AdminSession<'_> {
+    async fn call<Message: SessionRequest, Reply>(
+        &mut self,
+        message: Message,
+        send: impl AsyncFnOnce(
+            &mut AdminClient,
+            tonic::Request<Message>,
+        ) -> Result<tonic::Response<Reply>, tonic::Status>,
+    ) -> Result<Reply, String> {
+        rpc_reply(Message::RPC, send(&mut self.client, authorized(message, self.bearer)).await)
+    }
+}
+
 async fn run_with_io(
     endpoint: &AdminEndpoint,
     session_file: &std::path::Path,
@@ -2983,7 +3069,8 @@ async fn run_with_io(
         Operation::Authenticated(action) => {
             let bearer = bearer_metadata(&read_session_token(session_file)?)?;
             let client = connect_admin_client(endpoint).await?;
-            run_authenticated(client, &bearer, session_file, action, io).await
+            let session = AdminSession { client, bearer: &bearer };
+            run_authenticated(session, session_file, action, io).await
         },
     }
 }
@@ -2996,45 +3083,35 @@ async fn sign_in(
 ) -> Result<(), String> {
     let password = io.prompt_secret("Password").await?;
     let second_factor = prompt_second_factor(io).await?.into();
-    let response = client
-        .sign_in(crate::proto::admin::SignInRequest {
-            email,
-            password: (*password).clone(),
-            second_factor: Some(second_factor),
-        })
-        .await
-        .map_err(|status| format_status(features::admin_permissions::Rpc::SignIn, &status))?
-        .into_inner();
+    let request = crate::proto::admin::SignInRequest {
+        email,
+        password: (*password).clone(),
+        second_factor: Some(second_factor),
+    };
+    let response =
+        rpc_reply(features::admin_permissions::Rpc::SignIn, client.sign_in(request).await)?;
     let token = zeroize::Zeroizing::new(response.session_token);
     write_session_token(session_file, &token)?;
-    writeln!(io.out, "signed in; session saved to {}", session_file.display())
-        .map_err(|error| format!("stdout: {error}"))?;
-    if response.password_must_change {
-        writeln!(io.out, "password_must_change: true (run `serialmint admin change-password`)")
-            .map_err(|error| format!("stdout: {error}"))?;
-    }
-    io.out.flush().map_err(|error| format!("stdout: {error}"))
+    io.write_stdout(|out| {
+        writeln!(out, "signed in; session saved to {}", session_file.display())?;
+        if response.password_must_change {
+            writeln!(out, "password_must_change: true (run `serialmint admin change-password`)")?;
+        }
+        Ok(())
+    })
 }
 
 async fn run_authenticated(
-    mut client: AdminClient,
-    bearer: &tonic::metadata::MetadataValue<tonic::metadata::Ascii>,
+    mut session: AdminSession<'_>,
     session_file: &std::path::Path,
     action: Action,
     io: &mut Io<'_>,
 ) -> Result<std::process::ExitCode, String> {
     match action {
         Action::SignOut => {
-            client
-                .sign_out(authorized(crate::proto::admin::SignOutRequest {}, bearer))
-                .await
-                .map_err(|status| {
-                    format_status(features::admin_permissions::Rpc::SignOut, &status)
-                })?;
+            session.call(crate::proto::admin::SignOutRequest {}, AdminClient::sign_out).await?;
             remove_session_token(session_file)?;
-            writeln!(io.out, "signed out")
-                .and_then(|()| io.out.flush())
-                .map_err(|error| format!("stdout: {error}"))?;
+            io.write_line("signed out")?;
         },
         Action::ChangePassword => {
             let current_password = io.prompt_secret("Current password").await?;
@@ -3044,110 +3121,60 @@ async fn run_authenticated(
                 return Err("new password confirmation did not match".to_owned());
             }
             let second_factor = prompt_second_factor(io).await?.into();
-            let request = authorized(
-                crate::proto::admin::ChangePasswordRequest {
-                    current_password: (*current_password).clone(),
-                    new_password: (*new_password).clone(),
-                    second_factor: Some(second_factor),
-                },
-                bearer,
-            );
-            client.change_password(request).await.map_err(|status| {
-                format_status(features::admin_permissions::Rpc::ChangePassword, &status)
-            })?;
-            writeln!(io.out, "password changed")
-                .and_then(|()| io.out.flush())
-                .map_err(|error| format!("stdout: {error}"))?;
+            let request = crate::proto::admin::ChangePasswordRequest {
+                current_password: (*current_password).clone(),
+                new_password: (*new_password).clone(),
+                second_factor: Some(second_factor),
+            };
+            session.call(request, AdminClient::change_password).await?;
+            io.write_line("password changed")?;
         },
         Action::WhoAmI { json } => {
-            let response = client
-                .who_am_i(authorized(crate::proto::admin::WhoAmIRequest {}, bearer))
-                .await
-                .map_err(|status| format_status(features::admin_permissions::Rpc::WhoAmI, &status))?
-                .into_inner();
+            let response =
+                session.call(crate::proto::admin::WhoAmIRequest {}, AdminClient::who_am_i).await?;
             write_whoami(io.out, &response, json)?;
         },
         Action::AdminsList { after, active_only, json } => {
-            let request = authorized(
-                crate::proto::admin::ListAdminsRequest {
-                    after: after.map(|id| i64::from(*id)),
-                    active_only: active_only.then_some(true),
-                },
-                bearer,
-            );
-            let response = client
-                .list_admins(request)
-                .await
-                .map_err(|status| {
-                    format_status(features::admin_permissions::Rpc::ListAdmins, &status)
-                })?
-                .into_inner();
+            let request = crate::proto::admin::ListAdminsRequest {
+                after: after.map(|id| i64::from(*id)),
+                active_only: active_only.then_some(true),
+            };
+            let response = session.call(request, AdminClient::list_admins).await?;
             write_admins_list(io.out, &response, json)?;
         },
         Action::TotpEnrol => {
-            let response = client
-                .enrol_totp(authorized(crate::proto::admin::EnrolTotpRequest {}, bearer))
-                .await
-                .map_err(|status| {
-                    format_status(features::admin_permissions::Rpc::EnrolTotp, &status)
-                })?
-                .into_inner();
+            let response = session
+                .call(crate::proto::admin::EnrolTotpRequest {}, AdminClient::enrol_totp)
+                .await?;
             let otpauth_uri = zeroize::Zeroizing::new(response.otpauth_uri);
-            writeln!(io.out, "otpauth_uri: {}", otpauth_uri.as_str())
-                .and_then(|()| io.out.flush())
-                .map_err(|error| format!("stdout: {error}"))?;
+            io.write_line(format_args!("otpauth_uri: {}", otpauth_uri.as_str()))?;
         },
         Action::TotpConfirm => {
             let password = io.prompt_secret("Password").await?;
             let totp_code = io.prompt_secret("TOTP code").await?;
-            let request = authorized(
-                crate::proto::admin::ConfirmTotpRequest {
-                    password: (*password).clone(),
-                    totp_code: (*totp_code).clone(),
-                },
-                bearer,
-            );
-            let response = client
-                .confirm_totp(request)
-                .await
-                .map_err(|status| {
-                    format_status(features::admin_permissions::Rpc::ConfirmTotp, &status)
-                })?
-                .into_inner();
+            let request = crate::proto::admin::ConfirmTotpRequest {
+                password: (*password).clone(),
+                totp_code: (*totp_code).clone(),
+            };
+            let response = session.call(request, AdminClient::confirm_totp).await?;
             let recovery_codes = zeroize::Zeroizing::new(response.recovery_codes);
-            writeln!(io.out, "totp confirmed; recovery codes:")
-                .map_err(|error| format!("stdout: {error}"))?;
-            for code in recovery_codes.iter() {
-                writeln!(io.out, "  {code}").map_err(|error| format!("stdout: {error}"))?;
-            }
-            io.out.flush().map_err(|error| format!("stdout: {error}"))?;
+            io.write_stdout(|out| {
+                writeln!(out, "totp confirmed; recovery codes:")?;
+                recovery_codes.iter().try_for_each(|code| writeln!(out, "  {code}"))
+            })?;
         },
         Action::TotpRemove => {
             let proof = prompt_step_up(io).await?;
-            let request =
-                authorized(crate::proto::admin::RemoveTotpRequest { proof: Some(proof) }, bearer);
-            client.remove_totp(request).await.map_err(|status| {
-                format_status(features::admin_permissions::Rpc::RemoveTotp, &status)
-            })?;
-            writeln!(io.out, "totp removed")
-                .and_then(|()| io.out.flush())
-                .map_err(|error| format!("stdout: {error}"))?;
+            let request = crate::proto::admin::RemoveTotpRequest { proof: Some(proof) };
+            session.call(request, AdminClient::remove_totp).await?;
+            io.write_line("totp removed")?;
         },
         Action::PermissionsList { public_id, after, json } => {
-            let request = authorized(
-                crate::proto::admin::ListPermissionsRequest {
-                    public_id: public_id.to_string(),
-                    after,
-                },
-                bearer,
-            );
-            let response = client
-                .list_permissions(request)
-                .await
-                .map_err(|status| {
-                    format_status(features::admin_permissions::Rpc::ListPermissions, &status)
-                })?
-                .into_inner();
+            let request = crate::proto::admin::ListPermissionsRequest {
+                public_id: public_id.to_string(),
+                after,
+            };
+            let response = session.call(request, AdminClient::list_permissions).await?;
             write_permissions_list(io.out, &response, json)?;
         },
         Action::PermissionsGrant { public_id, method, expires_at } => {
@@ -3156,99 +3183,65 @@ async fn run_authenticated(
                 Some(ts) => crate::proto::admin::grant_permission_request::Expiry::ExpiresAt(ts),
                 None => crate::proto::admin::grant_permission_request::Expiry::Never(()),
             };
-            let request = authorized(
-                crate::proto::admin::GrantPermissionRequest {
-                    public_id: public_id.to_string(),
-                    method: method.path(),
-                    expiry: Some(expiry),
-                    proof: Some(proof),
-                },
-                bearer,
-            );
-            client.grant_permission(request).await.map_err(|status| {
-                format_status(features::admin_permissions::Rpc::GrantPermission, &status)
-            })?;
-            writeln!(io.out, "permission granted")
-                .and_then(|()| io.out.flush())
-                .map_err(|error| format!("stdout: {error}"))?;
+            let request = crate::proto::admin::GrantPermissionRequest {
+                public_id: public_id.to_string(),
+                method: method.path(),
+                expiry: Some(expiry),
+                proof: Some(proof),
+            };
+            session.call(request, AdminClient::grant_permission).await?;
+            io.write_line("permission granted")?;
         },
         Action::PermissionsRevoke { public_id, method } => {
             let proof = prompt_step_up(io).await?;
-            let request = authorized(
-                crate::proto::admin::RevokePermissionRequest {
-                    public_id: public_id.to_string(),
-                    method: method.path(),
-                    proof: Some(proof),
-                },
-                bearer,
-            );
-            client.revoke_permission(request).await.map_err(|status| {
-                format_status(features::admin_permissions::Rpc::RevokePermission, &status)
-            })?;
-            writeln!(io.out, "permission revoked")
-                .and_then(|()| io.out.flush())
-                .map_err(|error| format!("stdout: {error}"))?;
+            let request = crate::proto::admin::RevokePermissionRequest {
+                public_id: public_id.to_string(),
+                method: method.path(),
+                proof: Some(proof),
+            };
+            session.call(request, AdminClient::revoke_permission).await?;
+            io.write_line("permission revoked")?;
         },
         Action::CronsList { json } => {
-            let response = client
-                .list_crons(authorized(crate::proto::admin::ListCronsRequest {}, bearer))
-                .await
-                .map_err(|status| {
-                    format_status(features::admin_permissions::Rpc::ListCrons, &status)
-                })?
-                .into_inner();
+            let response = session
+                .call(crate::proto::admin::ListCronsRequest {}, AdminClient::list_crons)
+                .await?;
             write_crons_list(io.out, &response, json)?;
         },
         Action::CronsSet { key, enabled } => {
             let (switch, label) = if enabled {
                 (crate::proto::admin::set_cron_enabled_request::Switch::On(()), "enabled")
             } else {
-                let confirmation = io
-                    .prompt_line(&format!(
+                io.confirm_yes(
+                    &format!(
                         "Disable scheduled cron {key}? Future runs will stop until re-enabled. \
-                         Type yes to confirm",
-                    ))
-                    .await?;
-                if confirmation.as_str() != "yes" {
-                    return Err("cron disable aborted".to_owned());
-                }
+                         Type yes to confirm"
+                    ),
+                    "cron disable aborted",
+                )
+                .await?;
                 (crate::proto::admin::set_cron_enabled_request::Switch::Off(()), "disabled")
             };
-            let request = authorized(
-                crate::proto::admin::SetCronEnabledRequest {
-                    key: key.clone(),
-                    switch: Some(switch),
-                },
-                bearer,
-            );
-            client.set_cron_enabled(request).await.map_err(|status| {
-                format_status(features::admin_permissions::Rpc::SetCronEnabled, &status)
-            })?;
-            writeln!(io.out, "cron {key}: {label}")
-                .and_then(|()| io.out.flush())
-                .map_err(|error| format!("stdout: {error}"))?;
+            let request = crate::proto::admin::SetCronEnabledRequest {
+                key: key.clone(),
+                switch: Some(switch),
+            };
+            session.call(request, AdminClient::set_cron_enabled).await?;
+            io.write_line(format_args!("cron {key}: {label}"))?;
         },
         Action::KeysetsList { json } => {
-            let response = client
-                .list_keysets(authorized(crate::proto::admin::ListKeysetsRequest {}, bearer))
-                .await
-                .map_err(|status| {
-                    format_status(features::admin_permissions::Rpc::ListKeysets, &status)
-                })?
-                .into_inner();
+            let response = session
+                .call(crate::proto::admin::ListKeysetsRequest {}, AdminClient::list_keysets)
+                .await?;
             write_keysets_list(io.out, &response, json)?;
         },
         Action::KeysetsRotate { input_fee_ppk, expected_active_keyset_id } => {
             let (keyset_id, details) = if let Some(id) = expected_active_keyset_id {
                 (id, String::new())
             } else {
-                let listed = client
-                    .list_keysets(authorized(crate::proto::admin::ListKeysetsRequest {}, bearer))
-                    .await
-                    .map_err(|status| {
-                        format_status(features::admin_permissions::Rpc::ListKeysets, &status)
-                    })?
-                    .into_inner();
+                let listed = session
+                    .call(crate::proto::admin::ListKeysetsRequest {}, AdminClient::list_keysets)
+                    .await?;
                 let mut active_sat = listed.keysets.into_iter().filter(|keyset| {
                     matches!(keyset.status, Some(crate::proto::admin::keyset::Status::Active(())))
                         && matches!(keyset.unit, Some(crate::proto::admin::keyset::Unit::Sat(())))
@@ -3266,16 +3259,15 @@ async fn run_authenticated(
                 );
                 (id, details)
             };
-            let confirmation = io
-                .prompt_line(&format!(
+            io.confirm_yes(
+                &format!(
                     "Rotate active sat keyset {keyset_id}{details} to new fee_ppk={}? Type yes \
                  to confirm",
-                    input_fee_ppk.get(),
-                ))
-                .await?;
-            if confirmation.as_str() != "yes" {
-                return Err("keyset rotation aborted".to_owned());
-            }
+                    input_fee_ppk.get()
+                ),
+                "keyset rotation aborted",
+            )
+            .await?;
             let proof = prompt_step_up(io).await?;
             let input_fee = if input_fee_ppk.get() == 0 {
                 crate::proto::admin::rotate_keyset_request::InputFee::Zero(())
@@ -3284,29 +3276,17 @@ async fn run_authenticated(
                     input_fee_ppk.get(),
                 )
             };
-            let request = authorized(
-                crate::proto::admin::RotateKeysetRequest {
-                    unit: Some(crate::proto::admin::rotate_keyset_request::Unit::Sat(())),
-                    input_fee: Some(input_fee),
-                    expected_active_keyset_id: keyset_id.to_hex(),
-                    proof: Some(proof),
-                },
-                bearer,
-            );
-            let rotated = client
-                .rotate_keyset(request)
-                .await
-                .map_err(|status| {
-                    format_status(features::admin_permissions::Rpc::RotateKeyset, &status)
-                })?
-                .into_inner();
-            writeln!(
-                io.out,
+            let request = crate::proto::admin::RotateKeysetRequest {
+                unit: Some(crate::proto::admin::rotate_keyset_request::Unit::Sat(())),
+                input_fee: Some(input_fee),
+                expected_active_keyset_id: keyset_id.to_hex(),
+                proof: Some(proof),
+            };
+            let rotated = session.call(request, AdminClient::rotate_keyset).await?;
+            io.write_line(format_args!(
                 "rotated to {} index={} fee_ppk={}",
                 rotated.keyset_id, rotated.derivation_index, rotated.input_fee_parts_per_thousand
-            )
-            .and_then(|()| io.out.flush())
-            .map_err(|error| format!("stdout: {error}"))?;
+            ))?;
         },
         Action::LogsList(logs_list) => {
             let LogsList {
@@ -3328,44 +3308,25 @@ async fn run_authenticated(
                     (crate::proto::admin::admin_log_order::Direction::Desc(()), None, before)
                 },
             };
-            let request = authorized(
-                crate::proto::admin::ListAdminLogsRequest {
-                    after: after.map(|id| *id),
-                    page_size: page_size.map(|size| u32::from(size.get().get())),
-                    before: before.map(|id| *id),
-                    order: Some(crate::proto::admin::AdminLogOrder { direction: Some(direction) }),
-                    methods: methods.into_iter().map(|name| name.as_str().to_owned()).collect(),
-                    admin_public_id: admin.map(|id| id.to_string()),
-                    response_codes: codes
-                        .into_iter()
-                        .map(|code| i32::from(i16::from(code)))
-                        .collect(),
-                    from: since,
-                    to: until,
-                    mutations_only: mutations_only.then_some(true),
-                },
-                bearer,
-            );
-            let response = client
-                .list_admin_logs(request)
-                .await
-                .map_err(|status| {
-                    format_status(features::admin_permissions::Rpc::ListAdminLogs, &status)
-                })?
-                .into_inner();
+            let request = crate::proto::admin::ListAdminLogsRequest {
+                after: after.map(|id| *id),
+                page_size: page_size.map(|size| u32::from(size.get().get())),
+                before: before.map(|id| *id),
+                order: Some(crate::proto::admin::AdminLogOrder { direction: Some(direction) }),
+                methods: methods.into_iter().map(|name| name.as_str().to_owned()).collect(),
+                admin_public_id: admin.map(|id| id.to_string()),
+                response_codes: codes.into_iter().map(|code| i32::from(i16::from(code))).collect(),
+                from: since,
+                to: until,
+                mutations_only: mutations_only.then_some(true),
+            };
+            let response = session.call(request, AdminClient::list_admin_logs).await?;
             write_logs_list(io.out, &response, json)?;
         },
         Action::MeltsListPending { after, json } => {
             let after = after.map(crate::proto::admin::PendingMeltCursor::from);
-            let request =
-                authorized(crate::proto::admin::ListPendingMeltsRequest { after }, bearer);
-            let response = client
-                .list_pending_melts(request)
-                .await
-                .map_err(|status| {
-                    format_status(features::admin_permissions::Rpc::ListPendingMelts, &status)
-                })?
-                .into_inner();
+            let request = crate::proto::admin::ListPendingMeltsRequest { after };
+            let response = session.call(request, AdminClient::list_pending_melts).await?;
             write_melts_list_pending(io.out, &response, json)?;
         },
         Action::MeltsReconcile { attempt, reason, resolution } => {
@@ -3394,15 +3355,14 @@ async fn run_authenticated(
                     )
                 },
             };
-            let confirmation = io
-                .prompt_line(&format!(
+            io.confirm_yes(
+                &format!(
                     "Reconcile stuck melt {target} as {summary} with reason {reason:?}? \
-                 Type yes to confirm",
-                ))
-                .await?;
-            if confirmation.as_str() != "yes" {
-                return Err("melt reconciliation aborted".to_owned());
-            }
+                 Type yes to confirm"
+                ),
+                "melt reconciliation aborted",
+            )
+            .await?;
             let (proto_resolution, verb) = match resolution {
                 MeltReconcileResolution::Settle { fee_paid_satoshis } => {
                     let secret =
@@ -3435,139 +3395,89 @@ async fn run_authenticated(
                     expected_pay_message_id,
                     expected_payment_hash,
                 } => {
-                    let request = authorized(
-                        crate::proto::admin::ReconcileStuckMeltRequest {
-                            id: *id,
-                            expected_pay_message_id: *expected_pay_message_id,
-                            expected_payment_hash: expected_payment_hash.to_hex(),
-                            reason,
-                            resolution: Some(proto_resolution),
-                            proof: Some(proof),
-                        },
-                        bearer,
-                    );
-                    client.reconcile_stuck_melt(request).await.map_err(|status| {
-                        format_status(features::admin_permissions::Rpc::ReconcileStuckMelt, &status)
-                    })?;
-                    writeln!(io.out, "melt {} {verb}", *id)
+                    let request = crate::proto::admin::ReconcileStuckMeltRequest {
+                        id: *id,
+                        expected_pay_message_id: *expected_pay_message_id,
+                        expected_payment_hash: expected_payment_hash.to_hex(),
+                        reason,
+                        resolution: Some(proto_resolution),
+                        proof: Some(proof),
+                    };
+                    session.call(request, AdminClient::reconcile_stuck_melt).await?;
+                    io.write_line(format_args!("melt {} {verb}", *id))?;
                 },
                 features::melt::MeltAttempt::ByDigest { quote_digest, expected_state_version } => {
                     let quote_digest = quote_digest.to_hex();
-                    let request = authorized(
-                        crate::proto::admin::ResolvePendingMeltRequest {
-                            quote_digest: quote_digest.clone(),
-                            expected_state_version: (*expected_state_version).unsigned_abs(),
-                            reason,
-                            resolution: Some(pending_melt_resolution(proto_resolution)),
-                            proof: Some(proof),
-                        },
-                        bearer,
-                    );
-                    let response = client
-                        .resolve_pending_melt(request)
-                        .await
-                        .map_err(|status| {
-                            format_status(
-                                features::admin_permissions::Rpc::ResolvePendingMelt,
-                                &status,
-                            )
-                        })?
-                        .into_inner();
+                    let request = crate::proto::admin::ResolvePendingMeltRequest {
+                        quote_digest: quote_digest.clone(),
+                        expected_state_version: (*expected_state_version).unsigned_abs(),
+                        reason,
+                        resolution: Some(pending_melt_resolution(proto_resolution)),
+                        proof: Some(proof),
+                    };
+                    let response = session.call(request, AdminClient::resolve_pending_melt).await?;
                     match response.outcome.ok_or("server returned empty resolution outcome")? {
                         crate::proto::admin::resolve_pending_melt_response::Outcome::Settled(
                             settled,
-                        ) => writeln!(
-                            io.out,
+                        ) => io.write_line(format_args!(
                             "melt {quote_digest} settled (change_count={})",
                             settled.change_count
-                        ),
+                        ))?,
                         crate::proto::admin::resolve_pending_melt_response::Outcome::Failed(()) => {
-                            writeln!(io.out, "melt {quote_digest} failed")
+                            io.write_line(format_args!("melt {quote_digest} failed"))?;
                         },
                     }
                 },
             }
-            .and_then(|()| io.out.flush())
-            .map_err(|error| format!("stdout: {error}"))?;
         },
         Action::MessagesListDead { address, after, json } => {
-            let request =
-                authorized(crate::proto::admin::ListDeadMessagesRequest { address, after }, bearer);
-            let response = client
-                .list_dead_messages(request)
-                .await
-                .map_err(|status| {
-                    format_status(features::admin_permissions::Rpc::ListDeadMessages, &status)
-                })?
-                .into_inner();
+            let request = crate::proto::admin::ListDeadMessagesRequest { address, after };
+            let response = session.call(request, AdminClient::list_dead_messages).await?;
             write_messages_list_dead(io.out, &response, json)?;
         },
         Action::MessagesRevive { id } => {
-            let confirmation = io
-                .prompt_line(&format!(
+            io.confirm_yes(
+                &format!(
                     "Revive dead outbox message {id}? Revival can dispatch another Lightning \
-                     payment attempt. Type yes to confirm",
-                ))
-                .await?;
-            if confirmation.as_str() != "yes" {
-                return Err("message revival aborted".to_owned());
-            }
-            let request = authorized(crate::proto::admin::ReviveMessageRequest { id }, bearer);
-            client.revive_message(request).await.map_err(|status| {
-                format_status(features::admin_permissions::Rpc::ReviveMessage, &status)
-            })?;
-            writeln!(io.out, "message {id} revived")
-                .and_then(|()| io.out.flush())
-                .map_err(|error| format!("stdout: {error}"))?;
+                     payment attempt. Type yes to confirm"
+                ),
+                "message revival aborted",
+            )
+            .await?;
+            let request = crate::proto::admin::ReviveMessageRequest { id };
+            session.call(request, AdminClient::revive_message).await?;
+            io.write_line(format_args!("message {id} revived"))?;
         },
         Action::MessagesDismiss { id, reason } => {
             let message_id = *id;
-            let confirmation = io
-                .prompt_line(&format!(
+            io.confirm_yes(
+                &format!(
                     "Dismiss dead outbox message {message_id}? This permanently deletes the \
-                     message. Type yes to confirm",
-                ))
-                .await?;
-            if confirmation.as_str() != "yes" {
-                return Err("message dismissal aborted".to_owned());
-            }
-            let request = authorized(
-                crate::proto::admin::DismissMessageRequest { id: message_id, reason },
-                bearer,
-            );
-            client.dismiss_message(request).await.map_err(|status| {
-                format_status(features::admin_permissions::Rpc::DismissMessage, &status)
-            })?;
-            writeln!(io.out, "message {message_id} dismissed")
-                .and_then(|()| io.out.flush())
-                .map_err(|error| format!("stdout: {error}"))?;
+                     message. Type yes to confirm"
+                ),
+                "message dismissal aborted",
+            )
+            .await?;
+            let request = crate::proto::admin::DismissMessageRequest { id: message_id, reason };
+            session.call(request, AdminClient::dismiss_message).await?;
+            io.write_line(format_args!("message {message_id} dismissed"))?;
         },
         Action::Solvency { json } => {
-            let request = authorized(crate::proto::admin::GetSolvencyRequest {}, bearer);
-            let response = client
-                .get_solvency(request)
-                .await
-                .map_err(|status| {
-                    format_status(features::admin_permissions::Rpc::GetSolvency, &status)
-                })?
-                .into_inner();
+            let response = session
+                .call(crate::proto::admin::GetSolvencyRequest {}, AdminClient::get_solvency)
+                .await?;
             return write_solvency(io.out, &response, json)
                 .map_err(|error| format!("solvency: {error}"));
         },
         Action::ControlsGet { json } => {
-            let request = authorized(crate::proto::admin::GetControlsRequest {}, bearer);
-            let response = client
-                .get_controls(request)
-                .await
-                .map_err(|status| {
-                    format_status(features::admin_permissions::Rpc::GetControls, &status)
-                })?
-                .into_inner();
+            let response = session
+                .call(crate::proto::admin::GetControlsRequest {}, AdminClient::get_controls)
+                .await?;
             write_operational_controls(io.out, &response, json)?;
         },
         Action::ControlsSet { update, yes, json } => {
             if !yes {
-                confirm_controls_stop(&mut client, bearer, &update, io).await?;
+                confirm_controls_stop(&mut session, &update, io).await?;
             }
             let motd_update = match update.motd() {
                 features::operational_controls::MotdUpdate::Keep => {
@@ -3582,21 +3492,12 @@ async fn run_authenticated(
                     )
                 },
             };
-            let request = authorized(
-                crate::proto::admin::SetControlsRequest {
-                    mint_disabled: update.mint_disabled(),
-                    melt_disabled: update.melt_disabled(),
-                    motd_update: Some(motd_update),
-                },
-                bearer,
-            );
-            let response = client
-                .set_controls(request)
-                .await
-                .map_err(|status| {
-                    format_status(features::admin_permissions::Rpc::SetControls, &status)
-                })?
-                .into_inner();
+            let request = crate::proto::admin::SetControlsRequest {
+                mint_disabled: update.mint_disabled(),
+                melt_disabled: update.melt_disabled(),
+                motd_update: Some(motd_update),
+            };
+            let response = session.call(request, AdminClient::set_controls).await?;
             write_set_controls(io.out, &response, json)?;
         },
     }
@@ -3622,16 +3523,15 @@ fn controls_stop(
 }
 
 async fn confirm_controls_stop(
-    client: &mut AdminClient,
-    bearer: &tonic::metadata::MetadataValue<tonic::metadata::Ascii>,
+    session: &mut AdminSession<'_>,
     update: &features::operational_controls::Update,
     io: &mut Io<'_>,
 ) -> Result<(), String> {
     if controls_stop(update, None).is_none() {
         return Ok(());
     }
-    let request = authorized(crate::proto::admin::GetControlsRequest {}, bearer);
-    let (current, unread) = match client.get_controls(request).await {
+    let request = authorized(crate::proto::admin::GetControlsRequest {}, session.bearer);
+    let (current, unread) = match session.client.get_controls(request).await {
         Ok(response) => (Some(response.into_inner()), String::new()),
         Err(status) if status.code() == tonic::Code::PermissionDenied => {
             let refused = format_status(features::admin_permissions::Rpc::GetControls, &status);
@@ -3653,15 +3553,13 @@ async fn confirm_controls_stop(
              requires terminal stdin and stderr; pass --yes for non-interactive use"
         ));
     }
-    let confirmation = io
-        .prompt_line(&format!(
+    io.confirm_yes(
+        &format!(
             "This will immediately stop {stopped} for the whole mint.{unread} Type yes to confirm"
-        ))
-        .await?;
-    if confirmation.as_str() != "yes" {
-        return Err("controls set: aborted; nothing was changed".to_owned());
-    }
-    Ok(())
+        ),
+        "controls set: aborted; nothing was changed",
+    )
+    .await
 }
 
 fn write_controls_fields(
@@ -6057,6 +5955,22 @@ mod tests {
             } else {
                 assert!(matches!(factor, crate::admin_cli::SecondFactor::Recovery(_)));
             }
+        }
+    }
+
+    #[test]
+    fn a_line_stdout_cannot_write_or_flush_is_an_error() {
+        let mut full = <&mut [u8]>::default();
+        let mut full_on_flush = std::io::BufWriter::new(<&mut [u8]>::default());
+        let outs: [&mut dyn std::io::Write; 2] = [&mut full, &mut full_on_flush];
+        for out in outs {
+            let mut io = crate::admin_cli::Io {
+                input: crate::admin_cli::Input::Buffered(&mut std::io::empty()),
+                out,
+                prompt: &mut std::io::sink(),
+            };
+            let error = io.write_line("signed out").unwrap_err();
+            assert!(error.starts_with("stdout: "), "{error}");
         }
     }
 
