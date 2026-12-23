@@ -445,12 +445,13 @@ pub(crate) struct InputToVerify<'a> {
     pub(crate) witness: Option<&'a database::queries::proofs::ProofWitness>,
 }
 
-pub(crate) fn derive_input_keysets(
+pub(crate) fn derive_keysets<'a>(
     mint_keys: &crate::keysets::MintKeys,
-    input_keysets: &SwapBatch<crate::keysets::CachedKeyset>,
+    keysets: impl ExactSizeIterator<Item = &'a crate::keysets::CachedKeyset>,
 ) -> Result<DerivedKeysetCache, crate::keysets::KeysetDerivationError> {
+    let keysets_count = keysets.len();
     let mut derived_cache = DerivedKeysetCache::new();
-    for keyset in input_keysets.iter() {
+    for keyset in keysets {
         if let std::collections::hash_map::Entry::Vacant(vacant) =
             derived_cache.entry(keyset.keyset_id())
         {
@@ -459,11 +460,11 @@ pub(crate) fn derive_input_keysets(
         }
     }
     assert!(!derived_cache.is_empty());
-    assert!(derived_cache.len() <= input_keysets.len());
+    assert!(derived_cache.len() <= keysets_count);
     Ok(derived_cache)
 }
 
-pub(crate) fn verify_bdhke_slice<T>(
+fn verify_bdhke_slice<T>(
     inputs: &[T],
     input_keysets: &[crate::keysets::CachedKeyset],
     derived_cache: &DerivedKeysetCache,
@@ -561,7 +562,7 @@ fn run_batch_chunks_inline<C, I: Iterator<Item = C>, R>(
     results
 }
 
-fn run_batch_chunks<C: Send, I: Iterator<Item = C>, R: Send>(
+pub(crate) fn run_batch_chunks<C: Send, I: Iterator<Item = C>, R: Send>(
     item_count: usize,
     workers: BatchWorkers,
     make_chunks: impl FnOnce(usize) -> I,
@@ -615,19 +616,15 @@ fn run_chunks<A: Sync, B: Sync, R: Send>(
     )
 }
 
-fn verify_inputs(
-    inputs: &SwapBatch<StagedInput>,
+pub(crate) fn verify_inputs<T: Sync>(
+    inputs: &SwapBatch<T>,
     input_keysets: &SwapBatch<crate::keysets::CachedKeyset>,
     derived_cache: &DerivedKeysetCache,
     workers: BatchWorkers,
+    extract: impl Fn(&T) -> InputToVerify<'_> + Sync,
 ) -> bool {
     run_chunks(inputs, input_keysets, workers, |inputs_chunk, keysets_chunk| {
-        verify_bdhke_slice(
-            inputs_chunk,
-            keysets_chunk,
-            derived_cache,
-            StagedInput::as_input_to_verify,
-        )
+        verify_bdhke_slice(inputs_chunk, keysets_chunk, derived_cache, &extract)
     })
     .into_iter()
     .all(std::convert::identity)
@@ -766,10 +763,16 @@ fn verify_and_sign(
     assert_eq!(resolved.input_keysets.len(), staged.inputs.len());
 
     let derived_cache =
-        derive_input_keysets(mint_keys, &resolved.input_keysets).map_err(SwapError::Derivation)?;
+        derive_keysets(mint_keys, resolved.input_keysets.iter()).map_err(SwapError::Derivation)?;
 
     let verify_workers = available_batch_workers(staged.inputs.len());
-    if !verify_inputs(&staged.inputs, &resolved.input_keysets, &derived_cache, verify_workers) {
+    if !verify_inputs(
+        &staged.inputs,
+        &resolved.input_keysets,
+        &derived_cache,
+        verify_workers,
+        StagedInput::as_input_to_verify,
+    ) {
         return Ok(VerifyAndSignOutcome::Refused(SwapOutcome::ProofVerificationFailed));
     }
 
