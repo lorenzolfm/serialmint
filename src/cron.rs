@@ -567,11 +567,11 @@ impl CronMetrics {
 }
 
 fn cron_metrics() -> &'static CronMetrics {
-    static METRICS: std::sync::OnceLock<CronMetrics> = std::sync::OnceLock::new();
-    METRICS.get_or_init(|| {
+    static METRICS: std::sync::LazyLock<CronMetrics> = std::sync::LazyLock::new(|| {
         let meter = opentelemetry::global::meter(env!("CARGO_PKG_NAME"));
         CronMetrics::new(&meter)
-    })
+    });
+    &METRICS
 }
 
 fn record_claim_error(
