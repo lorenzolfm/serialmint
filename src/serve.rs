@@ -66,6 +66,7 @@ impl GrpcLimits {
         assert!(!rpc_timeout.is_zero());
         assert!(connection_lifetime_max.as_nanos() >= handshake_timeout.as_nanos());
         assert!(connection_lifetime_max.as_nanos() >= idle_timeout.as_nanos());
+        assert!(connection_lifetime_max.as_nanos() >= rpc_timeout.as_nanos());
         assert!(!http2_keepalive_interval.is_zero());
         assert!(!http2_keepalive_timeout.is_zero());
         assert!(!tcp_keepalive.is_zero());

@@ -6,9 +6,7 @@ pub(super) struct LimitedIncoming {
     permits: tokio_util::sync::PollSemaphore,
     pending_permit: Option<tokio::sync::OwnedSemaphorePermit>,
     peers: std::sync::Arc<crate::serve::peers::PeerConnections>,
-    handshake_timeout: std::time::Duration,
-    idle_timeout: std::time::Duration,
-    connection_open_max: std::time::Duration,
+    limits: crate::serve::GrpcLimits,
 }
 
 impl LimitedIncoming {
@@ -20,15 +18,7 @@ impl LimitedIncoming {
             tokio::sync::Semaphore::new(limits.connections_max.get()),
         ));
         let peers = crate::serve::peers::PeerConnections::new(limits.connections_per_ip_max);
-        Self {
-            inner,
-            permits,
-            pending_permit: None,
-            peers,
-            handshake_timeout: limits.handshake_timeout,
-            idle_timeout: limits.idle_timeout,
-            connection_open_max: limits.connection_open_max(),
-        }
+        Self { inner, permits, pending_permit: None, peers, limits }
     }
 }
 
@@ -66,9 +56,7 @@ impl tonic::codegen::tokio_stream::Stream for LimitedIncoming {
                         stream,
                         permit,
                         peer_permit,
-                        this.handshake_timeout,
-                        this.idle_timeout,
-                        this.connection_open_max,
+                        &this.limits,
                     ))));
                 },
                 std::task::Poll::Ready(Some(Err(error))) => {
@@ -124,15 +112,16 @@ impl GrpcStream {
         stream: tokio::net::TcpStream,
         permit: tokio::sync::OwnedSemaphorePermit,
         peer_permit: crate::serve::peers::PeerPermit,
-        handshake_timeout: std::time::Duration,
-        idle_timeout: std::time::Duration,
-        connection_open_max: std::time::Duration,
+        limits: &crate::serve::GrpcLimits,
     ) -> Self {
         Self {
             stream,
             handshake: Handshake::Waiting { remaining: HTTP2_PREFACE_BYTES },
-            idle: crate::serve::idle::IdleTimer::with_initial(handshake_timeout, idle_timeout),
-            open_until: Box::pin(tokio::time::sleep(connection_open_max)),
+            idle: crate::serve::idle::IdleTimer::with_initial(
+                limits.handshake_timeout,
+                limits.idle_timeout,
+            ),
+            open_until: Box::pin(tokio::time::sleep(limits.connection_open_max())),
             _peer_permit: peer_permit,
             _permit: permit,
         }
@@ -808,6 +797,30 @@ mod tests {
 
         drop(handling);
         assert!(!idle.is_in_service());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_rpc_cancelled_before_its_request_body_ends_does_not_reset_the_idle_wait() {
+        let mut idle = crate::serve::idle::IdleTimer::new(IDLE_WAIT);
+        let handling = std::sync::Arc::new(crate::serve::grpc_limit::Handling::new(idle.serving()));
+        let body = crate::serve::grpc_limit::ReceivedBody {
+            inner: StubBody { remaining: 5 },
+            handling: std::sync::Arc::downgrade(&handling),
+        };
+        let stalled = crate::serve::grpc_limit::TrackedFuture {
+            handling,
+            inner: Box::pin(async move {
+                let _body = body;
+                std::future::pending::<()>().await;
+            }),
+        };
+
+        tokio::time::advance(IDLE_WAIT * 3 / 5).await;
+        drop(stalled);
+        tokio::time::advance(IDLE_WAIT * 3 / 5).await;
+
+        let idled = std::future::poll_fn(|context| idle.poll_idle(context)).now_or_never();
+        assert_eq!(idled, Some(()));
     }
 
     #[test]

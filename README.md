@@ -459,9 +459,11 @@ reverse proxy or ingress that isn't listed there, all of its clients share the p
 The public and admin gRPC listeners each hold at most 512 connections per pod, and 64 per peer
 address, with no exemption for `TRUSTED_PROXIES`. Each closes a connection after 10 seconds with
 no RPC in service. An RPC whose request body is still arriving, or whose response the client isn't
-reading, doesn't count as in service. An RPC fails after 30 seconds. A connection that is 5 minutes
-old gets a GOAWAY, finishes the RPCs it has, and closes. One that ignores the GOAWAY is cut off 40
-seconds later.
+reading, doesn't count as in service. Each 4096 bytes the client accepts restart the 10 seconds, so
+a slow reader that makes progress stays connected. An RPC fails after 30 seconds. An admin RPC that
+fails this way can still make its change, so check before you repeat it. A connection that is 5
+minutes old gets a GOAWAY, finishes the RPCs it has, and closes. One that ignores the GOAWAY is cut
+off 40 seconds later.
 
 `GET /v1/ws` holds at most 128 connections per pod, and 8 per client address. Past the first cap
 an upgrade gets HTTP 503, and past the second HTTP 429. `POST /v1/mint/quote/bolt11` and
