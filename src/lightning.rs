@@ -274,13 +274,18 @@ impl std::fmt::Display for LndTlsCertificateError {
 
 impl std::error::Error for LndTlsCertificateError {}
 
-pub const REQUIRED_MACAROON_PERMISSIONS: [(&str, &str); 5] = [
-    ("info", "read"),
-    ("invoices", "read"),
-    ("invoices", "write"),
-    ("offchain", "read"),
-    ("offchain", "write"),
-];
+const PAY_PERMISSION: (&str, &str) = ("offchain", "write");
+
+const UNPAYING_MACAROON_PERMISSIONS: [(&str, &str); 4] =
+    [("info", "read"), ("invoices", "read"), ("invoices", "write"), ("offchain", "read")];
+
+pub const REQUIRED_MACAROON_PERMISSIONS: [(&str, &str); 5] = {
+    let [info, invoices_read, invoices_write, offchain_read] = UNPAYING_MACAROON_PERMISSIONS;
+    [info, invoices_read, invoices_write, offchain_read, PAY_PERMISSION]
+};
+
+const REFUSED_BEFORE_DISPATCH: [&str; 2] =
+    ["account balance insufficient", "cannot accept macaroon with custom caveat"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PinnedCertificates {
@@ -537,6 +542,7 @@ impl std::fmt::Display for LndMacaroonError {
 
 impl std::error::Error for LndMacaroonError {}
 
+#[derive(PartialEq, Eq)]
 pub struct LndMacaroon(zeroize::Zeroizing<String>);
 
 impl zeroize::ZeroizeOnDrop for LndMacaroon {}
@@ -658,6 +664,7 @@ pub enum PaymentState {
 pub enum PaymentOutcome {
     Succeeded { preimage: database::queries::melt_quotes::PaymentPreimage, fee_paid_satoshis: u64 },
     Failed,
+    Unavailable,
     InFlight,
 }
 
@@ -1096,6 +1103,7 @@ impl rustls::client::danger::ServerCertVerifier for PinnedCertificateVerifier {
 pub struct LndClient {
     channel: tonic::transport::Channel,
     macaroon: LndMacaroon,
+    pay_macaroon: Option<LndMacaroon>,
 }
 
 impl LndClient {
@@ -1119,7 +1127,40 @@ impl LndClient {
             .tls_config_with_verifier(tls, verifier)
             .map_err(|error| LightningError::InvalidConfiguration(error.to_string()))?;
         let channel = builder.connect_lazy();
-        Ok(Self { channel, macaroon })
+        Ok(Self { channel, macaroon, pay_macaroon: None })
+    }
+
+    #[must_use]
+    pub fn with_pay_macaroon(self, pay_macaroon: Option<LndMacaroon>) -> Self {
+        Self { pay_macaroon, ..self }
+    }
+
+    const fn required_permissions(&self) -> &'static [(&'static str, &'static str)] {
+        if self.pay_macaroon.is_some() {
+            &UNPAYING_MACAROON_PERMISSIONS
+        } else {
+            &REQUIRED_MACAROON_PERMISSIONS
+        }
+    }
+
+    pub async fn probe_pay_macaroon(&self) -> Result<(), LightningError> {
+        let Some(pay_macaroon) = &self.pay_macaroon else {
+            return Ok(());
+        };
+        let mut client = lnrpc::lightning_client::LightningClient::new(self.channel.clone());
+        let bytes = pay_macaroon.to_bytes();
+        let scopes = [PAY_PERMISSION];
+        let checked = self.check_permissions(&mut client, &bytes, &scopes);
+        let accepted = tokio::time::timeout(PROBE_TIMEOUT, checked).await.map_err(|_| {
+            LightningError::Rpc("CheckMacaroonPermissions probe timed out".to_owned())
+        })??;
+        if accepted {
+            return Ok(());
+        }
+        Err(LightningError::InvalidConfiguration(
+            "LND does not accept LND_PAY_MACAROON for offchain:write, so melts can't be paid"
+                .to_owned(),
+        ))
     }
 
     pub async fn probe(&self) -> Result<features::melt::LightningNodeInfo, LightningError> {
@@ -1243,11 +1284,12 @@ impl LndClient {
         client: &mut lnrpc::lightning_client::LightningClient<tonic::transport::Channel>,
     ) -> Result<(), LightningError> {
         let macaroon = self.macaroon.to_bytes();
-        if self.check_permissions(client, &macaroon, &REQUIRED_MACAROON_PERMISSIONS).await? {
+        let required = self.required_permissions();
+        if self.check_permissions(client, &macaroon, required).await? {
             return Ok(());
         }
         let mut missing = Vec::new();
-        for &(entity, action) in &REQUIRED_MACAROON_PERMISSIONS {
+        for &(entity, action) in required {
             if !self.check_permissions(client, &macaroon, &[(entity, action)]).await? {
                 missing.push(format!("{entity}:{action}"));
             }
@@ -1271,7 +1313,7 @@ impl LndClient {
             .connect_timeout(CONNECT_TIMEOUT)
             .tcp_nodelay(true)
             .connect_lazy();
-        Self { channel, macaroon }
+        Self { channel, macaroon, pay_macaroon: None }
     }
 
     fn unary_request<T>(&self, message: T, timeout: std::time::Duration) -> tonic::Request<T> {
@@ -1284,6 +1326,13 @@ impl LndClient {
     fn streaming_request<T>(&self, message: T) -> tonic::Request<T> {
         let mut request = tonic::Request::new(message);
         request.metadata_mut().insert("macaroon", self.macaroon.metadata_value());
+        request
+    }
+
+    fn pay_request<T>(&self, message: T) -> tonic::Request<T> {
+        let macaroon = self.pay_macaroon.as_ref().unwrap_or(&self.macaroon);
+        let mut request = tonic::Request::new(message);
+        request.metadata_mut().insert("macaroon", macaroon.metadata_value());
         request
     }
 
@@ -1897,7 +1946,7 @@ impl Lightning for LndClient {
                 })?;
             assert!(fee_limit_milli_satoshis > 0);
             let mut client = routerrpc::router_client::RouterClient::new(self.channel.clone());
-            let rpc_request = self.streaming_request(routerrpc::SendPaymentRequest {
+            let rpc_request = self.pay_request(routerrpc::SendPaymentRequest {
                 payment_request,
                 timeout_seconds: LND_PAYMENT_TIMEOUT_SECONDS,
                 fee_limit_sat: 0,
@@ -1913,6 +1962,9 @@ impl Lightning for LndClient {
                     Ok(Ok(response)) => response.into_inner(),
                     Ok(Err(status)) if status.code() == tonic::Code::AlreadyExists => {
                         return Ok(PaymentOutcome::InFlight);
+                    },
+                    Ok(Err(status)) if is_refused_before_dispatch(&status) => {
+                        return Ok(PaymentOutcome::Unavailable);
                     },
                     Ok(Err(status)) if is_permanent_pay_rejection(status.code()) => {
                         tracing::warn!(
@@ -1969,6 +2021,9 @@ impl Lightning for LndClient {
                     },
                     Ok(Err(status)) if status.code() == tonic::Code::AlreadyExists => {
                         return Ok(PaymentOutcome::InFlight);
+                    },
+                    Ok(Err(status)) if !saw_payment && is_refused_before_dispatch(&status) => {
+                        return Ok(PaymentOutcome::Unavailable);
                     },
                     Ok(Err(status))
                         if !saw_payment && is_permanent_pay_rejection(status.code()) =>
@@ -2069,6 +2124,11 @@ impl features::solvency::ReserveBalance for LndClient {
             })
         })
     }
+}
+
+fn is_refused_before_dispatch(status: &tonic::Status) -> bool {
+    status.code() == tonic::Code::Unknown
+        && REFUSED_BEFORE_DISPATCH.iter().any(|refusal| status.message().contains(refusal))
 }
 
 const fn is_permanent_pay_rejection(code: tonic::Code) -> bool {
@@ -2180,6 +2240,7 @@ fn parse_payment_state(payment: &lnrpc::Payment) -> Result<PaymentState, Lightni
 pub enum FakePaymentBehavior {
     Succeed { preimage: database::queries::melt_quotes::PaymentPreimage, fee_paid_satoshis: u64 },
     Fail,
+    Unavailable,
     HangInFlight,
     Error(String),
 }
@@ -2621,6 +2682,7 @@ impl Lightning for FakeLightning {
                     )]);
                     Ok(PaymentOutcome::Failed)
                 },
+                FakePaymentBehavior::Unavailable => Ok(PaymentOutcome::Unavailable),
                 FakePaymentBehavior::HangInFlight => {
                     state.tracked_payments.extend([(request.payment_hash, PaymentState::InFlight)]);
                     Ok(PaymentOutcome::InFlight)
@@ -5168,6 +5230,114 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
         }
 
         router_server.abort();
+    }
+
+    #[tokio::test]
+    async fn the_paying_macaroon_sends_payments_alone_and_its_empty_account_is_unavailable() {
+        let refused = |message: &str| tonic::Status::unknown(message);
+        let insufficient = "error validating account balance: account balance insufficient";
+        let unregistered = "cannot accept macaroon with custom caveat 'account', \
+                            no middleware registered to handle it";
+        let in_flight = || {
+            Ok(crate::lightning::lnrpc::Payment {
+                status: crate::lightning::lnrpc::payment::PaymentStatus::InFlight.into(),
+                ..Default::default()
+            })
+        };
+        let unavailable = Some(crate::lightning::PaymentOutcome::Unavailable);
+        let cases = [
+            (MockPayOutcome::OpenErr(refused(insufficient)), unavailable),
+            (MockPayOutcome::OpenErr(refused(unregistered)), unavailable),
+            (MockPayOutcome::StreamItem(Err(refused(insufficient))), unavailable),
+            (MockPayOutcome::StreamItems(vec![in_flight(), Err(refused(insufficient))]), None),
+            (MockPayOutcome::OpenErr(refused("account has expired")), None),
+            (MockPayOutcome::OpenErr(tonic::Status::internal(insufficient)), None),
+        ];
+        let hash = database::queries::mint_quotes::PaymentHash::new([0x5b; 32]);
+        for (outcome, expected) in cases {
+            let case = format!("expected {expected:?}");
+            let pay_map = std::collections::HashMap::from([("lnbc100n1p0qq".to_owned(), outcome)]);
+            let router = |macaroon: &str, pay_map: PayResponses| MockRouter {
+                expected_macaroon: macaroon.to_owned(),
+                track_responses: std::sync::Arc::default(),
+                pay_responses: std::sync::Arc::new(std::sync::Mutex::new(pay_map)),
+                pay_requests: std::sync::Arc::default(),
+            };
+            let paying = start_mock_router(router("0a0b0c0d", pay_map)).await;
+            let tracking = start_mock_router(router("cafebabe", PayResponses::new())).await;
+            let client = |address| {
+                crate::lightning::LndClient::connect_insecure_for_test(
+                    address,
+                    "cafebabe".parse().unwrap(),
+                )
+                .with_pay_macaroon(Some("0a0b0c0d".parse().unwrap()))
+            };
+            let database::queries::mint_quotes::Bolt11InvoiceKind::Fixed(invoice) =
+                database::queries::mint_quotes::Bolt11Invoice::new("lnbc100n1p0qq".to_owned())
+                    .unwrap()
+                    .into_kind()
+            else {
+                panic!("expected fixed bolt11");
+            };
+            let request = crate::lightning::PayInvoiceRequest {
+                request: database::queries::melt_quotes::MeltRequest::Fixed(invoice),
+                payment_hash: hash,
+                fee_limit_satoshis: 2,
+                timeout: std::time::Duration::from_secs(2),
+            };
+            let paid = client(paying.0).pay_invoice(request).await;
+            assert_eq!(paid.ok(), expected, "{case}");
+            assert_eq!(
+                client(tracking.0).track_payment(hash).await.unwrap(),
+                crate::lightning::PaymentState::NotFound
+            );
+            paying.1.abort();
+            tracking.1.abort();
+        }
+    }
+
+    async fn start_mock_router(
+        router: MockRouter,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        let service = crate::lightning::routerrpc::router_server::RouterServer::new(router);
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(service)
+                .serve_with_incoming(incoming)
+                .await
+                .unwrap();
+        });
+        (address, server)
+    }
+
+    #[tokio::test]
+    async fn a_paying_macaroon_moves_the_payment_scope_off_the_other_one() {
+        let mock = || MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+        let mut unpaying = mock();
+        unpaying.granted_permissions.retain(|(_, action)| action != "write");
+        unpaying.granted_permissions.push(("invoices".to_owned(), "write".to_owned()));
+        let (client, server) = start_mock_lnd(unpaying).await;
+        let error = client.probe().await.unwrap_err().to_string();
+        assert!(error.contains("offchain:write"), "{error}");
+        client.probe_pay_macaroon().await.unwrap();
+
+        let client = client.with_pay_macaroon(Some("0a0b0c0d".parse().unwrap()));
+        client.probe().await.unwrap();
+        let error = client.probe_pay_macaroon().await.unwrap_err();
+        assert!(
+            matches!(error, crate::lightning::LightningError::InvalidConfiguration(_)),
+            "{error}"
+        );
+        assert!(error.to_string().contains("LND_PAY_MACAROON"), "{error}");
+        server.abort();
+
+        let (client, server) = start_mock_lnd(mock()).await;
+        let client = client.with_pay_macaroon(Some("0a0b0c0d".parse().unwrap()));
+        client.probe_pay_macaroon().await.unwrap();
+        server.abort();
     }
 
     #[tokio::test]

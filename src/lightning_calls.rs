@@ -85,6 +85,7 @@ const fn never<T>(_answered: &T) -> Option<&'static str> {
 const fn payment_failed(outcome: &crate::lightning::PaymentOutcome) -> Option<&'static str> {
     match outcome {
         crate::lightning::PaymentOutcome::Failed => Some("payment_failed"),
+        crate::lightning::PaymentOutcome::Unavailable => Some("payment_unavailable"),
         crate::lightning::PaymentOutcome::Succeeded { .. }
         | crate::lightning::PaymentOutcome::InFlight => None,
     }
@@ -273,7 +274,18 @@ mod tests {
         let outcome = lightning.pay_invoice(pay_request()).await.unwrap();
         assert_eq!(outcome, crate::lightning::PaymentOutcome::Failed);
         let failed = ("pay_invoice".to_owned(), Some("payment_failed".to_owned()));
-        assert_eq!(recorded.calls(), std::collections::BTreeMap::from([(failed, 1)]));
+        assert_eq!(recorded.calls(), std::collections::BTreeMap::from([(failed.clone(), 1)]));
+
+        lightning
+            .inner
+            .set_payment_behavior(PAYMENT_HASH, crate::lightning::FakePaymentBehavior::Unavailable);
+        let outcome = lightning.pay_invoice(pay_request()).await.unwrap();
+        assert_eq!(outcome, crate::lightning::PaymentOutcome::Unavailable);
+        let unavailable = ("pay_invoice".to_owned(), Some("payment_unavailable".to_owned()));
+        assert_eq!(
+            recorded.calls(),
+            std::collections::BTreeMap::from([(failed, 1), (unavailable, 1)])
+        );
     }
 
     #[tokio::test]

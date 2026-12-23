@@ -16,7 +16,7 @@ async fn post_json(
     (status, json)
 }
 
-fn blind_output(label: &str) -> (String, cashu::Scalar, cashu::Point) {
+pub(super) fn blind_output(label: &str) -> (String, cashu::Scalar, cashu::Point) {
     let secret = format!("rest-melt-secret-{label}");
     let mut bytes = [0_u8; 32];
     for (slot, byte) in bytes.iter_mut().zip(label.as_bytes().iter().cycle()) {
@@ -49,7 +49,7 @@ fn signed_invoice_with_optional_amount(
     builder.build_signed(|hash| secp.sign_ecdsa_recoverable(hash, &secret_key)).unwrap().to_string()
 }
 
-fn signed_invoice(
+pub(super) fn signed_invoice(
     amount_satoshis: u64,
     preimage: database::queries::melt_quotes::PaymentPreimage,
 ) -> String {

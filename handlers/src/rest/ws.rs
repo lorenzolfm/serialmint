@@ -98,7 +98,7 @@ impl WsLimiter {
     }
 
     fn try_acquire(&self, client: std::net::IpAddr) -> Result<WsPermit, WsLimitRefusal> {
-        let client = client.to_canonical();
+        let client = features::forwarded::limit_key(client);
         let mut counts = self.per_ip.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let count = counts.get(&client).copied().unwrap_or(0);
         assert!(count <= self.per_ip_max.get());
@@ -3560,6 +3560,20 @@ mod tests {
         assert_eq!(close_frame.reason.as_str(), "heartbeat timeout");
         tokio::time::timeout(wait_limit, serve).await.unwrap().unwrap();
         drop(in_tx);
+    }
+
+    #[test]
+    fn ws_limiter_counts_an_ipv6_network_of_64_bits_as_one_client() {
+        let limits = super::WsLimits::new(
+            std::num::NonZeroUsize::new(3).unwrap(),
+            std::num::NonZeroUsize::new(1).unwrap(),
+        );
+        let limiter = super::WsLimiter::new(limits);
+        let acquire = |text: &str| limiter.try_acquire(text.parse().unwrap());
+        let _held = acquire("2001:db8:0:1::1").unwrap();
+        let refused = acquire("2001:db8:0:1:ffff::2").err();
+        assert_eq!(refused, Some(super::WsLimitRefusal::PerIpFull));
+        let _neighbor = acquire("2001:db8:0:2::1").unwrap();
     }
 
     #[test]

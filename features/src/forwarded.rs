@@ -170,6 +170,22 @@ impl TrustedProxies {
     }
 }
 
+const LIMIT_PREFIX_V6: u8 = 64;
+
+const _: () = assert!(LIMIT_PREFIX_V6 > 0);
+const _: () = assert!(LIMIT_PREFIX_V6 < 128);
+
+#[must_use]
+pub fn limit_key(address: std::net::IpAddr) -> std::net::IpAddr {
+    match address.to_canonical() {
+        std::net::IpAddr::V4(address) => std::net::IpAddr::V4(address),
+        std::net::IpAddr::V6(address) => {
+            let mask = u128::MAX << (128 - u32::from(LIMIT_PREFIX_V6));
+            std::net::IpAddr::V6(std::net::Ipv6Addr::from(u128::from(address) & mask))
+        },
+    }
+}
+
 const GARBLED: &str = "";
 
 #[must_use]
@@ -221,6 +237,20 @@ mod tests {
     fn client(peer: &str, lines: &[&str], proxies: &str) -> std::net::IpAddr {
         let lines = lines.iter().map(|line| line.as_bytes());
         crate::forwarded::client_address(ip(peer), lines, &trusted(proxies))
+    }
+
+    #[test]
+    fn a_limit_counts_an_ipv6_network_of_64_bits_as_one_client() {
+        let key = |text| crate::forwarded::limit_key(ip(text));
+        assert_eq!(key("2001:db8:0:1::1"), ip("2001:db8:0:1::"));
+        assert_eq!(key("2001:db8:0:1:ffff:ffff:ffff:ffff"), key("2001:db8:0:1::1"));
+        assert_ne!(key("2001:db8:0:2::1"), key("2001:db8:0:1::1"));
+        assert_eq!(key("203.0.113.7"), ip("203.0.113.7"));
+        assert_eq!(key("::ffff:203.0.113.7"), ip("203.0.113.7"));
+        assert_ne!(key("203.0.113.8"), key("203.0.113.7"));
+        for address in ["2001:db8:0:1::1", "203.0.113.7", "::1"] {
+            assert_eq!(crate::forwarded::limit_key(key(address)), key(address), "{address}");
+        }
     }
 
     #[test]

@@ -6,6 +6,7 @@ const WATCH_UPDATES_MAX: usize = 32;
 
 pub(crate) fn routes(
     quote_limiter: crate::rest::quote_limit::QuoteLimiter,
+    melt_limiter: crate::rest::quote_limit::QuoteLimiter,
 ) -> crate::rest::budgeted::BudgetedRouter<crate::state::AppState> {
     let single_transaction = crate::rest::budgeted::BudgetedRouter::new(
         database::Budget::of(1),
@@ -22,7 +23,13 @@ pub(crate) fn routes(
     let melt_route = crate::rest::budgeted::BudgetedRouter::with_body_limit(
         database::Budget::of(4),
         crate::rest::PROOF_BATCH_BODY_MAX,
-        axum::Router::new().route("/v1/melt/bolt11", axum::routing::post(post_melt)),
+        axum::Router::new().route(
+            "/v1/melt/bolt11",
+            axum::routing::post(post_melt.layer(axum::middleware::from_fn_with_state(
+                melt_limiter,
+                crate::rest::quote_limit::enforce,
+            ))),
+        ),
     );
     single_transaction.merge(melt_route)
 }
@@ -269,6 +276,19 @@ fn parse_blank_output(
     Ok(features::melt::BlankOutputInput { keyset_id, blinded_message })
 }
 
+fn unpaid_refusal(
+    quote: &database::queries::melt_quotes::MeltQuote,
+) -> crate::rest::cashu::CashuRefusal {
+    if quote.payment_unavailable() {
+        return crate::rest::cashu::CashuRefusal::service_unavailable(
+            "lightning payments are temporarily unavailable, try again later",
+        );
+    }
+    crate::rest::cashu::CashuRefusal::protocol(
+        crate::rest::cashu::CashuProtocolError::LightningPaymentFailed,
+    )
+}
+
 async fn post_melt(
     axum::extract::State(state): axum::extract::State<crate::state::AppState>,
     headers: axum::http::HeaderMap,
@@ -460,9 +480,7 @@ async fn post_melt(
     }
     assert!(first.quote.state_version() >= pending_version);
     if first.quote.state_version() != pending_version {
-        return Err(crate::rest::cashu::CashuRefusal::protocol(
-            crate::rest::cashu::CashuProtocolError::LightningPaymentFailed,
-        ));
+        return Err(unpaid_refusal(&first.quote));
     }
 
     let deadline = tokio::time::Instant::now() + MELT_WAIT_MAX;
@@ -478,9 +496,7 @@ async fn post_melt(
                 }
                 assert!(updated.quote.state_version() >= pending_version);
                 if updated.quote.state_version() != pending_version {
-                    return Err(crate::rest::cashu::CashuRefusal::protocol(
-                        crate::rest::cashu::CashuProtocolError::LightningPaymentFailed,
-                    ));
+                    return Err(unpaid_refusal(&updated.quote));
                 }
             },
             Ok(Err(error)) => {

@@ -31,6 +31,7 @@ pub(crate) enum CashuProtocolError {
     QuoteNotPaid,
     QuoteAlreadyIssued,
     MintingDisabled,
+    LiabilitiesFull,
     LightningPaymentFailed,
     QuotePending,
     InvoiceAlreadyPaid,
@@ -69,6 +70,7 @@ impl CashuProtocolError {
             Self::QuoteNotPaid => 20001,
             Self::QuoteAlreadyIssued => 20002,
             Self::MintingDisabled => 20003,
+            Self::LiabilitiesFull => Self::MintingDisabled.code(),
             Self::LightningPaymentFailed => 20004,
             Self::QuotePending => 20005,
             Self::InvoiceAlreadyPaid => 20006,
@@ -107,6 +109,9 @@ impl CashuProtocolError {
             Self::QuoteNotPaid => "quote request is not paid",
             Self::QuoteAlreadyIssued => "quote has already been issued",
             Self::MintingDisabled => "minting is disabled",
+            Self::LiabilitiesFull => {
+                "minting this amount would pass the mint's limit on outstanding ecash"
+            },
             Self::LightningPaymentFailed => "lightning payment failed",
             Self::QuotePending => "quote is pending",
             Self::InvoiceAlreadyPaid => "invoice already paid",

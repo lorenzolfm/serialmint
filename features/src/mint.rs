@@ -54,11 +54,16 @@ pub struct MintLimits {
     min_amount: u64,
     max_amount: u64,
     quote_life: std::time::Duration,
+    liabilities_max: Option<std::num::NonZeroU64>,
 }
 
 impl MintLimits {
-    pub const DEFAULT: Self =
-        Self { min_amount: AMOUNT_MIN, max_amount: AMOUNT_MAX, quote_life: QUOTE_LIFE };
+    pub const DEFAULT: Self = Self {
+        min_amount: AMOUNT_MIN,
+        max_amount: AMOUNT_MAX,
+        quote_life: QUOTE_LIFE,
+        liabilities_max: None,
+    };
 
     pub fn new(
         min_amount: u64,
@@ -77,12 +82,22 @@ impl MintLimits {
         if !(QUOTE_LIFE_MIN..=QUOTE_LIFE_MAX).contains(&quote_life) {
             return Err(MintLimitsError::QuoteLifeOutOfRange);
         }
-        let limits = Self { min_amount, max_amount, quote_life };
+        let limits = Self { min_amount, max_amount, quote_life, liabilities_max: None };
         assert!(limits.min_amount >= 1);
         assert!(limits.min_amount <= limits.max_amount);
         assert!(limits.max_amount <= AMOUNT_CAP);
         assert!((QUOTE_LIFE_MIN..=QUOTE_LIFE_MAX).contains(&limits.quote_life));
         Ok(limits)
+    }
+
+    #[must_use]
+    pub const fn with_liabilities_max(self, liabilities_max: Option<std::num::NonZeroU64>) -> Self {
+        Self { liabilities_max, ..self }
+    }
+
+    #[must_use]
+    pub const fn liabilities_max(&self) -> Option<std::num::NonZeroU64> {
+        self.liabilities_max
     }
 
     #[must_use]
@@ -280,7 +295,22 @@ impl crate::outbox::Message for InvoiceRequested {
 pub enum QuoteOutcome {
     Quoted { quote_id: QuoteId, quote: Box<database::queries::mint_quotes::AwaitingInvoiceQuote> },
     AmountOutOfRange,
+    LiabilitiesFull,
     MintDisabled,
+}
+
+async fn liabilities_leave_room(
+    database: &database::Pool,
+    amount: u64,
+    liabilities_max: std::num::NonZeroU64,
+) -> Result<bool, database::Error> {
+    let snapshot = database
+        .read(async |connection| database::queries::solvency::snapshot(connection).await)
+        .await?;
+    Ok(snapshot
+        .liabilities_satoshis
+        .checked_add(amount)
+        .is_some_and(|liabilities| liabilities <= liabilities_max.get()))
 }
 
 pub async fn quote(
@@ -311,6 +341,16 @@ pub async fn quote_with_limits(
     let positive = database::types::PositiveBigint::try_from(amount_i64)
         .unwrap_or_else(|_| unreachable!("MintLimits min_amount is positive"));
     let quote_life = limits.quote_life;
+    if let Some(liabilities_max) = limits.liabilities_max
+        && !liabilities_leave_room(database, amount, liabilities_max).await?
+    {
+        tracing::warn!(
+            liabilities_max_satoshis = liabilities_max.get(),
+            amount_satoshis = amount,
+            "refused a mint quote that would pass the liabilities cap"
+        );
+        return Ok(QuoteOutcome::LiabilitiesFull);
+    }
 
     database
         .write(async move |connection| {

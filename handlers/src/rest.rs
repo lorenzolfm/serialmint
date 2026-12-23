@@ -31,6 +31,8 @@ const PROOF_BATCH_BODY_MAX: std::num::NonZeroUsize =
 
 const _: () = assert!(PROOF_BATCH_BODY_MAX.get() > BODY_MAX.get());
 
+pub(crate) const PROBE_PATHS: [&str; 2] = ["/healthz", "/readyz"];
+
 pub(crate) const NO_ROUTE_MESSAGE: &str = "no route has that path";
 
 pub(crate) const NO_METHOD_MESSAGE: &str = "the route doesn't take that method";
@@ -187,6 +189,11 @@ fn app_routes(
         quote_limits.melt,
         std::sync::Arc::clone(trusted_proxies),
     );
+    let melt_limiter = quote_limit::QuoteLimiter::new(
+        telemetry::QuoteEndpoint::Melt,
+        quote_limits.melt_payment,
+        std::sync::Arc::clone(trusted_proxies),
+    );
     let readyz = move || {
         std::future::ready(if draining.has_begun() {
             Err(Refusal::new(axum::http::StatusCode::SERVICE_UNAVAILABLE, "the server is stopping"))
@@ -204,7 +211,7 @@ fn app_routes(
         .merge(keysets::routes())
         .merge(swap::routes())
         .merge(mint::routes(mint_quote_limiter))
-        .merge(melt::routes(melt_quote_limiter))
+        .merge(melt::routes(melt_quote_limiter, melt_limiter))
         .merge(ws::routes(ws_draining, ws_limits))
 }
 
@@ -299,18 +306,32 @@ fn with_in_service<S: Clone + Send + Sync + 'static, C: InService + Clone>(
         )
 }
 
+fn limited<S: Clone + Send + Sync + 'static>(
+    routes: axum::Router<S>,
+    limits: quote_limit::EndpointQuoteLimits,
+    trusted_proxies: &std::sync::Arc<features::forwarded::TrustedProxies>,
+) -> axum::Router<S> {
+    let limiter = quote_limit::QuoteLimiter::new(
+        telemetry::QuoteEndpoint::AnyRequest,
+        limits,
+        std::sync::Arc::clone(trusted_proxies),
+    );
+    routes.layer(axum::middleware::from_fn_with_state(limiter, quote_limit::enforce_beside_probes))
+}
+
 fn outer_layers<S: Clone + Send + Sync + 'static>(routes: axum::Router<S>) -> axum::Router<S> {
     routes.layer(cors::Cors).layer(telemetry::Requests::http(&telemetry::meter(), matched_route))
 }
 
 #[cfg(feature = "testing")]
 pub fn router(state: crate::state::AppState, draining: stop::Draining) -> axum::Router {
-    outer_layers(with_read_body(app_routes(
-        draining,
-        ws::WsLimits::DEFAULT,
-        quote_limit::QuoteLimits::DEFAULT,
-        &state.trusted_proxies,
-    )))
+    let limits = quote_limit::QuoteLimits::DEFAULT;
+    let routes =
+        with_read_body(app_routes(draining, ws::WsLimits::DEFAULT, limits, &state.trusted_proxies));
+    outer_layers(
+        limited(routes, limits.requests, &state.trusted_proxies)
+            .layer(axum::middleware::from_fn(from_loopback)),
+    )
     .with_state(state)
 }
 
@@ -319,13 +340,7 @@ pub fn router_with<C: InService + Clone>(
     draining: stop::Draining,
     quote_limits: quote_limit::QuoteLimits,
 ) -> Served<C> {
-    served::<_, C>(app_routes(
-        draining,
-        ws::WsLimits::DEFAULT,
-        quote_limits,
-        &state.trusted_proxies,
-    ))
-    .with_state(state)
+    served_within(state, draining, ws::WsLimits::DEFAULT, quote_limits)
 }
 
 #[cfg(feature = "testing")]
@@ -334,15 +349,22 @@ pub fn router_with_ws_limits<C: InService + Clone>(
     draining: stop::Draining,
     ws_limits: ws::WsLimits,
 ) -> Served<C> {
-    served::<_, C>(app_routes(
-        draining,
-        ws_limits,
-        quote_limit::QuoteLimits::DEFAULT,
-        &state.trusted_proxies,
-    ))
-    .with_state(state)
+    served_within(state, draining, ws_limits, quote_limit::QuoteLimits::DEFAULT)
 }
 
+fn served_within<C: InService + Clone>(
+    state: crate::state::AppState,
+    draining: stop::Draining,
+    ws_limits: ws::WsLimits,
+    limits: quote_limit::QuoteLimits,
+) -> Served<C> {
+    let in_service =
+        with_in_service::<_, C>(app_routes(draining, ws_limits, limits, &state.trusted_proxies));
+    let router = outer_layers(limited(in_service, limits.requests, &state.trusted_proxies));
+    Served { router: router.with_state(state), _connection: std::marker::PhantomData }
+}
+
+#[cfg(feature = "testing")]
 pub fn served<S: Clone + Send + Sync + 'static, C: InService + Clone>(
     routes: budgeted::BudgetedRouter<S>,
 ) -> Served<C, S> {
@@ -367,14 +389,23 @@ async fn buffer_body(
 }
 
 #[cfg(feature = "testing")]
+async fn from_loopback(
+    mut request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if request.extensions().get::<PeerAddress>().is_none() {
+        let loopback = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        request.extensions_mut().insert(PeerAddress(loopback));
+    }
+    next.run(request).await
+}
+
+#[cfg(feature = "testing")]
 async fn read_body(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    let (mut parts, body) = request.into_parts();
-    if parts.extensions.get::<PeerAddress>().is_none() {
-        parts.extensions.insert(PeerAddress(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)));
-    }
+    let (parts, body) = request.into_parts();
     let boundary = ErrorBoundary::for_path(parts.uri.path());
     let whole = match buffer_body(&parts, body, boundary).await {
         Ok(whole) => whole,

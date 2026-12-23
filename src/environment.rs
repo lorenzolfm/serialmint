@@ -44,6 +44,7 @@ pub(crate) struct Settings {
     pub(crate) lnd_endpoint: serialmint::lightning::LndEndpoint,
     pub(crate) lnd_tls_certificate: serialmint::lightning::LndTlsCertificate,
     pub(crate) lnd_macaroon: Secret<serialmint::lightning::LndMacaroon>,
+    pub(crate) lnd_pay_macaroon: Option<Secret<serialmint::lightning::LndMacaroon>>,
     pub(crate) drain_window: crate::shutdown::DrainWindow,
     pub(crate) migrate_wait: crate::migrate::MigrateWait,
     pub(crate) operator_info: features::info::OperatorInfo,
@@ -82,6 +83,7 @@ pub(crate) struct DoctorSettings {
     pub(crate) lnd_endpoint: Option<serialmint::lightning::LndEndpoint>,
     pub(crate) lnd_tls_certificate: Option<serialmint::lightning::LndTlsCertificate>,
     pub(crate) lnd_macaroon: Option<Secret<serialmint::lightning::LndMacaroon>>,
+    pub(crate) lnd_pay_macaroon: Option<Secret<serialmint::lightning::LndMacaroon>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -223,6 +225,7 @@ impl Settings {
             lnd_endpoint,
             lnd_tls_certificate,
             lnd_macaroon,
+            lnd_pay_macaroon: parsed.lnd_pay_macaroon,
             drain_window,
             migrate_wait,
             operator_info,
@@ -250,6 +253,7 @@ impl DoctorSettings {
                 lnd_endpoint: None,
                 lnd_tls_certificate: None,
                 lnd_macaroon: None,
+                lnd_pay_macaroon: None,
             },
         }
     }
@@ -269,6 +273,7 @@ impl DoctorSettings {
             lnd_endpoint: parsed.lnd_endpoint,
             lnd_tls_certificate: parsed.lnd_tls_certificate,
             lnd_macaroon: parsed.lnd_macaroon,
+            lnd_pay_macaroon: parsed.lnd_pay_macaroon,
         }
     }
 }
@@ -294,6 +299,7 @@ struct ParsedServerSources {
     lnd_endpoint: Option<serialmint::lightning::LndEndpoint>,
     lnd_tls_certificate: Option<serialmint::lightning::LndTlsCertificate>,
     lnd_macaroon: Option<Secret<serialmint::lightning::LndMacaroon>>,
+    lnd_pay_macaroon: Option<Secret<serialmint::lightning::LndMacaroon>>,
     drain_window: Option<crate::shutdown::DrainWindow>,
     migrate_wait: Option<crate::migrate::MigrateWait>,
     operator_info: Option<features::info::OperatorInfo>,
@@ -331,6 +337,15 @@ fn parse_server_sources<P: Process>(mut sources: Sources<P>) -> ParsedServerSour
         .map(Secret::into_exposed);
     let lnd_tls_certificate = errors.collect(sources.key("LND_TLS_CERT")).map(Secret::into_exposed);
     let lnd_macaroon = errors.collect(sources.key("LND_MACAROON"));
+    let lnd_pay_macaroon = errors.collect(sources.key_if_set("LND_PAY_MACAROON")).flatten();
+    if let (Some(Secret(macaroon)), Some(Secret(pay_macaroon))) = (&lnd_macaroon, &lnd_pay_macaroon)
+        && macaroon == pay_macaroon
+    {
+        errors.push(
+            "LND_MACAROON, LND_PAY_MACAROON: the same macaroon, so payments aren't separate"
+                .to_owned(),
+        );
+    }
     let drain_window = errors.collect(sources.parse("DRAIN_SECONDS"));
     let migrate_wait = errors.collect(sources.parse("MIGRATE_WAIT_SECONDS"));
     let name = errors.collect(sources.parse_if_set("MINT_NAME"));
@@ -448,6 +463,7 @@ fn parse_server_sources<P: Process>(mut sources: Sources<P>) -> ParsedServerSour
         lnd_endpoint,
         lnd_tls_certificate,
         lnd_macaroon,
+        lnd_pay_macaroon,
         drain_window,
         migrate_wait,
         operator_info,
@@ -575,6 +591,7 @@ const _: fn(&Settings, &AdminCreateSettings, &AdminSettings, &DoctorSettings, &E
             lnd_endpoint: _,
             lnd_tls_certificate: _,
             lnd_macaroon,
+            lnd_pay_macaroon,
             drain_window: _,
             migrate_wait: _,
             operator_info: _,
@@ -610,6 +627,7 @@ const _: fn(&Settings, &AdminCreateSettings, &AdminSettings, &DoctorSettings, &E
             lnd_endpoint: _,
             lnd_tls_certificate: _,
             lnd_macaroon: doctor_lnd_macaroon,
+            lnd_pay_macaroon: doctor_lnd_pay_macaroon,
         } = doctor;
         let Entry { value, file: _ } = entry;
         wipes(database_url);
@@ -634,7 +652,9 @@ const _: fn(&Settings, &AdminCreateSettings, &AdminSettings, &DoctorSettings, &E
         if let Some(mint_keys) = doctor_mint_keys {
             wipes(mint_keys);
         }
-        if let Some(macaroon) = doctor_lnd_macaroon {
+        for macaroon in
+            [lnd_pay_macaroon, doctor_lnd_macaroon, doctor_lnd_pay_macaroon].into_iter().flatten()
+        {
             wipes(macaroon);
         }
         wipes(value);
@@ -709,7 +729,22 @@ impl<P: Process> Sources<P> {
         key: &str,
     ) -> Result<Secret<T>, String> {
         let value = self.take(key)?;
-        if !self.allow_tracked_dev_keys && TRACKED_KEYS.contains(&value) {
+        self.parse_key(key, &value)
+    }
+
+    fn key_if_set<T: std::str::FromStr<Err: std::fmt::Display>>(
+        &mut self,
+        key: &str,
+    ) -> Result<Option<Secret<T>>, String> {
+        self.lookup(key)?.map(|value| self.parse_key(key, &value)).transpose()
+    }
+
+    fn parse_key<T: std::str::FromStr<Err: std::fmt::Display>>(
+        &self,
+        key: &str,
+        value: &zeroize::Zeroizing<String>,
+    ) -> Result<Secret<T>, String> {
+        if !self.allow_tracked_dev_keys && TRACKED_KEYS.contains(value) {
             return Err(format!(
                 "{key}: the public key that {} tracks, where a deployment sets its own",
                 SettingsFile::Base
@@ -764,8 +799,10 @@ impl<P: Process> Sources<P> {
         let max_amount = errors.collect(self.parse_if_set::<u64>("MINT_MAX_AMOUNT"));
         let quote_life_seconds =
             errors.collect(self.parse_if_set::<u64>("MINT_QUOTE_LIFE_SECONDS"));
-        let (Some(min_amount), Some(max_amount), Some(quote_life_seconds)) =
-            (min_amount, max_amount, quote_life_seconds)
+        let liabilities_max =
+            errors.collect(self.parse_if_set::<std::num::NonZeroU64>("MINT_LIABILITIES_MAX"));
+        let (Some(min_amount), Some(max_amount), Some(quote_life_seconds), Some(liabilities_max)) =
+            (min_amount, max_amount, quote_life_seconds, liabilities_max)
         else {
             return None;
         };
@@ -774,9 +811,11 @@ impl<P: Process> Sources<P> {
         let quote_life = std::time::Duration::from_secs(
             quote_life_seconds.unwrap_or_else(|| features::mint::QUOTE_LIFE.as_secs()),
         );
-        errors.collect(features::mint::MintLimits::new(min_amount, max_amount, quote_life).map_err(
-            |error| format!("MINT_MIN_AMOUNT, MINT_MAX_AMOUNT, MINT_QUOTE_LIFE_SECONDS: {error}"),
-        ))
+        let limits =
+            features::mint::MintLimits::new(min_amount, max_amount, quote_life).map_err(|error| {
+                format!("MINT_MIN_AMOUNT, MINT_MAX_AMOUNT, MINT_QUOTE_LIFE_SECONDS: {error}")
+            });
+        errors.collect(limits).map(|limits| limits.with_liabilities_max(liabilities_max))
     }
 
     fn melt_limits(&mut self, errors: &mut Errors) -> Option<features::melt::MeltLimits> {
@@ -902,7 +941,24 @@ impl<P: Process> Sources<P> {
             per_ip_entries_max,
             errors,
         );
-        Some(handlers::rest::QuoteLimits { mint: mint?, melt: melt? })
+        let melt_payment = self.quote_endpoint_limits(
+            "MELT_RATE_LIMIT",
+            default.melt_payment,
+            per_ip_entries_max,
+            errors,
+        );
+        let requests = self.quote_endpoint_limits(
+            "REQUEST_RATE_LIMIT",
+            default.requests,
+            per_ip_entries_max,
+            errors,
+        );
+        Some(handlers::rest::QuoteLimits {
+            mint: mint?,
+            melt: melt?,
+            melt_payment: melt_payment?,
+            requests: requests?,
+        })
     }
 
     fn per_ip_entries_max(
@@ -2313,6 +2369,7 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
             ("MINT_MIN_AMOUNT", "5"),
             ("MINT_MAX_AMOUNT", "50000"),
             ("MINT_QUOTE_LIFE_SECONDS", "120"),
+            ("MINT_LIABILITIES_MAX", "500000"),
             ("MELT_MIN_AMOUNT", "10"),
             ("MELT_MAX_AMOUNT", "25000"),
             ("MELT_QUOTE_LIFE_SECONDS", "240"),
@@ -2325,6 +2382,7 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
         .unwrap();
         assert_eq!(settings.mint_limits.min_amount(), 5);
         assert_eq!(settings.mint_limits.max_amount(), 50_000);
+        assert_eq!(settings.mint_limits.liabilities_max(), std::num::NonZeroU64::new(500_000));
         assert_eq!(settings.mint_limits.quote_life(), std::time::Duration::from_secs(120));
         assert_eq!(settings.melt_limits.min_amount(), 10);
         assert_eq!(settings.melt_limits.max_amount(), 25_000);
@@ -2336,6 +2394,9 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
             ("MINT_MIN_AMOUNT", "0"),
             ("MINT_MIN_AMOUNT", "2000000"),
             ("MINT_MAX_AMOUNT", "214748364801"),
+            ("MINT_LIABILITIES_MAX", "0"),
+            ("MINT_LIABILITIES_MAX", ""),
+            ("MINT_LIABILITIES_MAX", "none"),
             ("MINT_QUOTE_LIFE_SECONDS", "0"),
             ("MINT_QUOTE_LIFE_SECONDS", "9"),
             ("MINT_QUOTE_LIFE_SECONDS", "18446744073709551615"),
@@ -2362,6 +2423,35 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
     }
 
     #[test]
+    fn the_paying_macaroon_is_optional_and_never_empty_malformed_or_the_tracked_one() {
+        let read = |allow: &str, pay_macaroon: Option<&str>| {
+            let mut pairs = vec![
+                ("DATABASE_URL", "postgres://localhost/serialmint?sslmode=require"),
+                ("ALLOW_TRACKED_DEV_KEYS", allow),
+            ];
+            pairs.extend(pay_macaroon.map(|value| ("LND_PAY_MACAROON", value)));
+            crate::environment::Settings::from_sources(crate::environment::Sources::new(
+                files(include_str!("../.env")),
+                process(&pairs),
+            ))
+        };
+        assert!(read("true", None).unwrap().lnd_pay_macaroon.is_none());
+        let set = read("true", Some("0a0b0c0d")).unwrap().lnd_pay_macaroon;
+        assert_eq!(format!("{set:?}"), "Some(Secret(..))");
+        let refused = |allow, value| read(allow, Some(value)).err().unwrap();
+        assert_eq!(refused("true", ""), "LND_PAY_MACAROON: empty");
+        let malformed = refused("true", "not-a-macaroon");
+        assert!(malformed.starts_with("LND_PAY_MACAROON: "), "{malformed}");
+        assert!(!malformed.contains("not-a-macaroon"), "{malformed}");
+        assert_eq!(
+            refused("true", "00000000000000000000000000000000"),
+            "LND_MACAROON, LND_PAY_MACAROON: the same macaroon, so payments aren't separate"
+        );
+        let tracked = refused("false", "00000000000000000000000000000000");
+        assert!(tracked.contains("LND_PAY_MACAROON: the public key that .env tracks"), "{tracked}");
+    }
+
+    #[test]
     fn quote_rate_limits_use_defaults_accept_overrides_and_reject_invalid_values() {
         let base = [
             ("DATABASE_URL", "postgres://localhost/serialmint"),
@@ -2375,8 +2465,8 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
 
         let mut unset_files = files(include_str!("../.env"));
         let tracked_count = unset_files.len();
-        unset_files.retain(|key, _| !key.contains("QUOTE_RATE_LIMIT_"));
-        assert_eq!(tracked_count - unset_files.len(), 9);
+        unset_files.retain(|key, _| !key.contains("RATE_LIMIT_"));
+        assert_eq!(tracked_count - unset_files.len(), 17);
         let unset = crate::environment::Settings::from_sources(crate::environment::Sources::new(
             unset_files,
             process(&base),
@@ -2395,6 +2485,14 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
             ("MELT_QUOTE_RATE_LIMIT_PER_IP_REFILL_MILLIS", "800"),
             ("MELT_QUOTE_RATE_LIMIT_GLOBAL_BURST", "12"),
             ("MELT_QUOTE_RATE_LIMIT_GLOBAL_REFILL_MILLIS", "200"),
+            ("MELT_RATE_LIMIT_PER_IP_BURST", "5"),
+            ("MELT_RATE_LIMIT_PER_IP_REFILL_MILLIS", "7000"),
+            ("MELT_RATE_LIMIT_GLOBAL_BURST", "15"),
+            ("MELT_RATE_LIMIT_GLOBAL_REFILL_MILLIS", "600"),
+            ("REQUEST_RATE_LIMIT_PER_IP_BURST", "50"),
+            ("REQUEST_RATE_LIMIT_PER_IP_REFILL_MILLIS", "90"),
+            ("REQUEST_RATE_LIMIT_GLOBAL_BURST", "500"),
+            ("REQUEST_RATE_LIMIT_GLOBAL_REFILL_MILLIS", "3"),
             ("QUOTE_RATE_LIMIT_PER_IP_ENTRIES_MAX", "256"),
         ];
         let custom = crate::environment::Settings::from_sources(crate::environment::Sources::new(
@@ -2424,6 +2522,17 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
         );
         assert_eq!(custom.quote_limits.mint.per_ip_entries_max().get(), 256);
         assert_eq!(custom.quote_limits.melt.per_ip_entries_max().get(), 256);
+        for (limits, per_ip, global) in [
+            (custom.quote_limits.melt_payment, (5, 7_000), (15, 600)),
+            (custom.quote_limits.requests, (50, 90), (500, 3)),
+        ] {
+            let set = |bucket: handlers::rest::BucketConfig| {
+                (bucket.burst().get(), bucket.refill_interval().as_millis())
+            };
+            assert_eq!(set(limits.per_ip()), per_ip);
+            assert_eq!(set(limits.global()), global);
+            assert_eq!(limits.per_ip_entries_max().get(), 256);
+        }
 
         let over_entries = (handlers::rest::PER_IP_ENTRIES_LIMIT_MAX.get() + 1).to_string();
         let invalid = [

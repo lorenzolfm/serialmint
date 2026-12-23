@@ -614,6 +614,7 @@ diesel::table! {
         request_digest -> Nullable<Sha256>,
         amountless_amount_msat -> Nullable<PositiveBigint>,
         invoice_expires_at -> Nullable<Timestamptz>,
+        payment_unavailable_version -> Nullable<NonNegativeInteger>,
     }
 }
 

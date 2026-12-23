@@ -108,7 +108,14 @@ pub struct MeltQuote {
     invoice_expires_at: Option<time::OffsetDateTime>,
     state: MeltQuoteState,
     state_version: u32,
+    payment_unavailable: bool,
     request_digest: Option<crate::queries::RequestDigest>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnpaidCause {
+    Failed,
+    PaymentUnavailable,
 }
 
 impl MeltQuote {
@@ -214,6 +221,11 @@ impl MeltQuote {
     }
 
     #[must_use]
+    pub const fn payment_unavailable(&self) -> bool {
+        self.payment_unavailable
+    }
+
+    #[must_use]
     pub const fn request_digest(&self) -> Option<crate::queries::RequestDigest> {
         self.request_digest
     }
@@ -250,6 +262,7 @@ struct Row {
     request_digest: Option<crate::queries::RequestDigest>,
     amountless_amount_msat: Option<crate::types::PositiveBigint>,
     invoice_expires_at: Option<time::OffsetDateTime>,
+    payment_unavailable_version: Option<crate::types::NonNegativeInteger>,
 }
 
 impl Row {
@@ -273,7 +286,9 @@ impl Row {
             request_digest,
             amountless_amount_msat,
             invoice_expires_at,
+            payment_unavailable_version,
         } = self;
+        let payment_unavailable = payment_unavailable_version == Some(state_version);
         let amount_raw = *amount;
         let amount = u64::try_from(amount_raw)
             .unwrap_or_else(|_| unreachable!("positive_bigint fits in u64"));
@@ -345,6 +360,7 @@ impl Row {
             invoice_expires_at,
             state,
             state_version,
+            payment_unavailable,
             request_digest,
         }
     }
@@ -694,6 +710,7 @@ pub async fn mark_paid(
 pub async fn clear_pending(
     connection: &mut crate::WriteConnection<'_>,
     quote: &MeltQuote,
+    cause: UnpaidCause,
 ) -> Result<Option<MeltQuote>, crate::Error> {
     assert!(
         matches!(quote.state(), MeltQuoteState::Pending { .. }),
@@ -712,6 +729,10 @@ pub async fn clear_pending(
             crate::schema::melt_quotes::pay_message_id.eq(None::<crate::types::PositiveBigint>),
             crate::schema::melt_quotes::state_version.eq(next_version),
             crate::schema::melt_quotes::request_digest.eq(None::<crate::queries::RequestDigest>),
+            crate::schema::melt_quotes::payment_unavailable_version.eq(match cause {
+                UnpaidCause::Failed => None,
+                UnpaidCause::PaymentUnavailable => Some(next_version),
+            }),
         ))
         .returning(Row::as_select())
         .get_at_most_one(connection)
