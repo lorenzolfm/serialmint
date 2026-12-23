@@ -87,13 +87,25 @@ const ALL_PERMISSIONS: &[(&str, &str)] = &[
     ("onchain", "read"),
 ];
 
+#[derive(Clone, Copy)]
+enum Subscription {
+    Silent,
+    Refused,
+}
+
+#[derive(Clone, Copy)]
+struct SettledTip {
+    settle_index: u64,
+    subscription: Subscription,
+}
+
 struct Service {
     expected_macaroon: String,
     identity_pubkey: String,
     synced_to_chain: bool,
     subscribe_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     granted_permissions: Vec<(String, String)>,
-    settled_tip_index: Option<u64>,
+    settled_tip: Option<SettledTip>,
 }
 
 impl Service {
@@ -149,7 +161,7 @@ impl lnrpc::lightning_server::Lightning for Service {
         request: tonic::Request<lnrpc::ListInvoiceRequest>,
     ) -> Result<tonic::Response<lnrpc::ListInvoiceResponse>, tonic::Status> {
         self.check_auth(&request, "invoices", "read")?;
-        let Some(tip) = self.settled_tip_index else {
+        let Some(tip) = self.settled_tip else {
             return Ok(tonic::Response::new(lnrpc::ListInvoiceResponse::default()));
         };
         Ok(tonic::Response::new(lnrpc::ListInvoiceResponse {
@@ -159,7 +171,7 @@ impl lnrpc::lightning_server::Lightning for Service {
                 value: 100,
                 amt_paid_sat: 100,
                 state: lnrpc::invoice::InvoiceState::Settled.into(),
-                settle_index: tip,
+                settle_index: tip.settle_index,
                 ..Default::default()
             }],
             last_index_offset: 1,
@@ -176,7 +188,12 @@ impl lnrpc::lightning_server::Lightning for Service {
     ) -> Result<tonic::Response<Self::SubscribeInvoicesStream>, tonic::Status> {
         self.subscribe_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.check_auth(&request, "invoices", "read")?;
-        std::future::pending().await
+        match self.settled_tip.map(|tip| tip.subscription) {
+            Some(Subscription::Refused) => {
+                Err(tonic::Status::unavailable("mock LND refuses SubscribeInvoices"))
+            },
+            Some(Subscription::Silent) | None => std::future::pending().await,
+        }
     }
 
     async fn channel_balance(
@@ -297,7 +314,20 @@ impl MockLnd {
             ALL_PERMISSIONS,
             SELF_SIGNED_CERT_PEM,
             SELF_SIGNED_KEY_PEM,
-            Some(tip_settle_index),
+            Some(SettledTip { settle_index: tip_settle_index, subscription: Subscription::Silent }),
+        )
+        .await
+    }
+
+    pub async fn start_with_undiscoverable_tip(expected_macaroon: &str) -> Self {
+        Self::start_with_config(
+            expected_macaroon,
+            DEFAULT_IDENTITY_PUBKEY,
+            true,
+            ALL_PERMISSIONS,
+            SELF_SIGNED_CERT_PEM,
+            SELF_SIGNED_KEY_PEM,
+            Some(SettledTip { settle_index: 1, subscription: Subscription::Refused }),
         )
         .await
     }
@@ -322,7 +352,7 @@ impl MockLnd {
         permissions: &[(&str, &str)],
         cert_pem: &'static str,
         key_pem: &'static str,
-        settled_tip_index: Option<u64>,
+        settled_tip: Option<SettledTip>,
     ) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -339,7 +369,7 @@ impl MockLnd {
                 .iter()
                 .map(|(entity, action)| ((*entity).to_owned(), (*action).to_owned()))
                 .collect(),
-            settled_tip_index,
+            settled_tip,
         };
         let task = tokio::spawn(async move {
             let _served = tonic::transport::Server::builder()

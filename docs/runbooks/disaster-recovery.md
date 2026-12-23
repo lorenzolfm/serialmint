@@ -234,6 +234,10 @@ COMMIT;
    matching `lnd_probe`. Check any warnings. If unpaid `mint_quotes` remain while
    `lightning_cursor` is empty and `settle_index` 1 is unreachable, `lnd_probe` fails because
    unpaid quotes block automatic tip seeding.
+   If `lightning_cursor` is empty and no unpaid `mint_quotes` remain, `lnd_probe` runs startup's
+   settled tip discovery without seeding anything. When it fails with `LND tip discovery failed`,
+   startup would stop at the same point. Fix the LND error in the message and rerun
+   `serialmint doctor` before starting a pod.
 2. Start one pod with external traffic blocked. Expect `binding=Matched` and `LND is reachable`.
    When `mint_quotes` has zero unpaid rows (such as a drained planned move or fresh deployment),
    startup automatically discovers LND's current settled tip and seeds `lightning_cursor` and

@@ -668,21 +668,30 @@ async fn check_cursor_bootstrap(
         Ok(Err(error)) => return failed(format!("settlement cursor inspection: {error}")),
         Err(_) => return failed("database settlement cursor inspection timed out".to_owned()),
     };
+    let blocked = |reason: String| {
+        let prefix = match binding {
+            features::mint::LightningNodeInspection::Matched => "LND identity matches",
+            features::mint::LightningNodeInspection::Unbound => {
+                "LND reachable and database unbound"
+            },
+        };
+        failed(format!("{prefix}, but {reason}; see docs/runbooks/disaster-recovery.md"))
+    };
     match state {
-        features::mint::CursorBootstrapState::AlreadySeeded { .. }
-        | features::mint::CursorBootstrapState::EmptyWithoutUnpaidQuotes => {},
+        features::mint::CursorBootstrapState::AlreadySeeded { .. } => {},
+        features::mint::CursorBootstrapState::EmptyWithoutUnpaidQuotes => {
+            if let Err(error) = client.discover_settled_tip().await {
+                return blocked(format!(
+                    "lightning_cursor is empty and startup cannot seed it because LND tip \
+                     discovery failed ({error})",
+                ));
+            }
+        },
         features::mint::CursorBootstrapState::EmptyWithUnpaidQuotes => {
             if let Err(error) = client.check_first_settled().await {
-                let prefix = match binding {
-                    features::mint::LightningNodeInspection::Matched => "LND identity matches",
-                    features::mint::LightningNodeInspection::Unbound => {
-                        "LND reachable and database unbound"
-                    },
-                };
-                return failed(format!(
-                    "{prefix}, but lightning_cursor is empty with unpaid mint_quotes \
-                     blocking automatic tip seeding and settle_index 1 is unreachable ({error}); \
-                     see docs/runbooks/disaster-recovery.md",
+                return blocked(format!(
+                    "lightning_cursor is empty with unpaid mint_quotes blocking automatic tip \
+                     seeding and settle_index 1 is unreachable ({error})",
                 ));
             }
         },

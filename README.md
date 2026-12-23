@@ -244,6 +244,11 @@ LND certificate dates (`lnd_tls_certificate`), LND access and chain sync, and th
 identity (`lnd_probe`). It opens no listeners, runs no migrations, writes no keys and creates no
 invoices or payments.
 
+On a migrated database with an empty `lightning_cursor` and no unpaid mint quotes, startup seeds
+the cursor from LND's newest settled invoice, if there is one. `lnd_probe` runs the same discovery
+without writing the cursor, and fails when the discovery fails, because startup would stop there
+too.
+
 A failed check returns exit code 1. Pending migrations fail the `migrations` check even on a new
 database. While they are pending, `encryption_keys` warns that stored key checks wait for
 migrations, and `lnd_probe` warns that node identity binding waits for them. If mint tables are
