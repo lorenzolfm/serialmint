@@ -1,3 +1,4 @@
+#[cfg(any(test, feature = "testing", debug_assertions))]
 use ctutils::CtEq as _;
 use hmac::KeyInit as _;
 use hmac::Mac as _;
@@ -69,12 +70,14 @@ impl std::fmt::Display for DleqError {
 
 impl std::error::Error for DleqError {}
 
+#[cfg(any(test, feature = "testing", debug_assertions))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InvalidBlindSignatureDleq {
     Identity,
     Mismatch,
 }
 
+#[cfg(any(test, feature = "testing", debug_assertions))]
 impl std::fmt::Display for InvalidBlindSignatureDleq {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -84,8 +87,10 @@ impl std::fmt::Display for InvalidBlindSignatureDleq {
     }
 }
 
+#[cfg(any(test, feature = "testing", debug_assertions))]
 impl std::error::Error for InvalidBlindSignatureDleq {}
 
+#[cfg(any(test, feature = "testing"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InvalidDleq {
     HashToCurve(crate::HashToCurveError),
@@ -93,6 +98,7 @@ pub enum InvalidDleq {
     Mismatch,
 }
 
+#[cfg(any(test, feature = "testing"))]
 impl std::fmt::Display for InvalidDleq {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -107,6 +113,7 @@ impl std::fmt::Display for InvalidDleq {
     }
 }
 
+#[cfg(any(test, feature = "testing"))]
 impl std::error::Error for InvalidDleq {}
 
 #[must_use]
@@ -123,6 +130,7 @@ pub fn hash_e(input: HashEPoints<'_>) -> [u8; SHA256_BYTES] {
     sha2::Sha256::digest(encoded).into()
 }
 
+#[cfg(any(test, feature = "testing"))]
 pub fn sign_with_dleq(
     secret_key: &crate::SecretKey,
     blinded_message: &crate::Point,
@@ -168,10 +176,12 @@ fn sign_with_dleq_parts(
     let response: Option<k256::NonZeroScalar> = k256::NonZeroScalar::new(*sum).into();
     let response = response.ok_or(DleqError::DegenerateResponse)?;
     let dleq = DleqProof { e, s: crate::Scalar::from_non_zero(response) };
+    #[cfg(debug_assertions)]
     debug_assert_eq!(verify_dleq_blind_signature(statement, &dleq), Ok(()));
     Ok(SignedBlindedMessage { blinded_signature, dleq })
 }
 
+#[cfg(any(test, feature = "testing", debug_assertions))]
 pub fn verify_dleq_blind_signature(
     statement: BlindSignature<'_>,
     proof: &DleqProof,
@@ -194,6 +204,7 @@ pub fn verify_dleq_blind_signature(
     Err(InvalidBlindSignatureDleq::Mismatch)
 }
 
+#[cfg(any(test, feature = "testing"))]
 pub fn verify_dleq_proof(
     mint_public_key: &crate::Point,
     secret: &[u8],

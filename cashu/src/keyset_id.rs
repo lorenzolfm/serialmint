@@ -115,21 +115,6 @@ enum KeysetIdRepr {
 
 impl KeysetId {
     #[must_use]
-    pub fn derive_v1(keys: &KeysetKeys) -> Self {
-        let map = keys.as_map();
-        let mut hasher = sha2::Sha256::new();
-        for point in map.values() {
-            hasher.update(point.to_compressed_bytes());
-        }
-        let digest = hasher.finalize();
-        let mut bytes = [0_u8; KEYSET_ID_V1_BYTES];
-        bytes[0] = VERSION_V1;
-        bytes[1..].copy_from_slice(&digest[..KEYSET_ID_V1_BYTES - 1]);
-        assert_eq!(bytes[0], VERSION_V1);
-        Self(KeysetIdRepr::V1(bytes))
-    }
-
-    #[must_use]
     pub fn derive_v2(
         keys: &KeysetKeys,
         unit: crate::Unit,

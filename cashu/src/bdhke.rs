@@ -21,12 +21,14 @@ impl std::fmt::Display for HashToCurveError {
 
 impl std::error::Error for HashToCurveError {}
 
+#[cfg(any(test, feature = "testing"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlindError {
     HashToCurve(HashToCurveError),
     Identity,
 }
 
+#[cfg(any(test, feature = "testing"))]
 impl std::fmt::Display for BlindError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -36,17 +38,21 @@ impl std::fmt::Display for BlindError {
     }
 }
 
+#[cfg(any(test, feature = "testing"))]
 impl std::error::Error for BlindError {}
 
+#[cfg(any(test, feature = "testing"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UnblindError;
 
+#[cfg(any(test, feature = "testing"))]
 impl std::fmt::Display for UnblindError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("unblinding produced the point at infinity")
     }
 }
 
+#[cfg(any(test, feature = "testing"))]
 impl std::error::Error for UnblindError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,6 +110,7 @@ pub fn hash_to_curve(message: &[u8]) -> Result<crate::Point, HashToCurveError> {
     Err(HashToCurveError)
 }
 
+#[cfg(any(test, feature = "testing"))]
 pub fn blind(secret: &[u8], blinding_factor: &crate::Scalar) -> Result<crate::Point, BlindError> {
     let hashed_secret = hash_to_curve(secret).map_err(BlindError::HashToCurve)?;
     let blinded = hashed_secret.projective() + blinding_factor.public_key().projective();
@@ -118,6 +125,7 @@ pub fn sign(secret_key: &crate::SecretKey, blinded_message: &crate::Point) -> cr
         .unwrap_or_else(|| unreachable!("a non-zero scalar times a curve point is never identity"))
 }
 
+#[cfg(any(test, feature = "testing"))]
 pub fn unblind(
     blinded_signature: &crate::Point,
     blinding_factor: &crate::Scalar,

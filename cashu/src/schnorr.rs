@@ -79,11 +79,6 @@ impl SchnorrVerifyingKey {
         Self(verifying_key)
     }
 
-    #[must_use]
-    pub fn x_bytes(&self) -> [u8; 32] {
-        self.0.to_bytes().into()
-    }
-
     pub fn verify_digest(
         &self,
         digest: &[u8; 32],

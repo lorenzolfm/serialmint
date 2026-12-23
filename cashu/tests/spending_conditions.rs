@@ -1917,8 +1917,6 @@ mod tests {
         let key = cashu::SchnorrVerifyingKey::from_point(&public);
         let flipped_key = cashu::SchnorrVerifyingKey::from_point(&flipped_public);
         assert_eq!(key, flipped_key);
-        assert_eq!(key.x_bytes(), flipped_key.x_bytes());
-        assert_eq!(key.x_bytes(), &public.to_compressed_bytes()[1..]);
 
         let message = b"parse-once-schnorr-probe-message";
         let other_message = b"parse-once-schnorr-other-message";

@@ -16,36 +16,45 @@ mod spending_conditions;
 pub mod testing;
 mod unit;
 
+#[cfg(any(test, feature = "testing"))]
 pub use self::bdhke::BlindError;
 pub use self::bdhke::HASH_TO_CURVE_ATTEMPTS_MAX;
 pub use self::bdhke::HashToCurveError;
 pub use self::bdhke::InvalidSignature;
 pub use self::bdhke::PointSignature;
+#[cfg(any(test, feature = "testing"))]
 pub use self::bdhke::UnblindError;
 pub use self::bdhke::VerifyError;
+#[cfg(any(test, feature = "testing"))]
 pub use self::bdhke::blind;
 pub use self::bdhke::hash_to_curve;
 pub use self::bdhke::sign;
+#[cfg(any(test, feature = "testing"))]
 pub use self::bdhke::unblind;
 pub use self::bdhke::verify;
 pub use self::bdhke::verify_point;
+#[cfg(any(test, feature = "testing"))]
 pub use self::dleq::BlindSignature;
 pub use self::dleq::DleqError;
 pub use self::dleq::DleqProof;
 pub use self::dleq::HashEPoints;
+#[cfg(any(test, feature = "testing"))]
 pub use self::dleq::InvalidBlindSignatureDleq;
+#[cfg(any(test, feature = "testing"))]
 pub use self::dleq::InvalidDleq;
 pub use self::dleq::NONCE_ATTEMPTS_MAX;
 pub use self::dleq::SignedBlindedMessage;
 pub use self::dleq::hash_e;
+#[cfg(any(test, feature = "testing"))]
 pub use self::dleq::sign_with_dleq;
 pub use self::dleq::sign_with_dleq_with_keypair;
+#[cfg(any(test, feature = "testing"))]
 pub use self::dleq::verify_dleq_blind_signature;
+#[cfg(any(test, feature = "testing"))]
 pub use self::dleq::verify_dleq_proof;
 pub use self::fees::INPUT_FEES_MAX;
 pub use self::fees::PARTS_PER_THOUSAND;
 pub use self::fees::TooManyInputs;
-pub use self::fees::blank_output_count;
 pub use self::fees::decompose_power_of_two;
 pub use self::fees::input_fee;
 pub use self::keyset_id::KEYSET_ID_V1_BYTES;

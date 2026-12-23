@@ -41,22 +41,6 @@ pub fn input_fee(input_fees_parts_per_thousand: &[u32]) -> Result<u64, TooManyIn
 }
 
 #[must_use]
-pub const fn blank_output_count(fee_reserve: u64) -> u32 {
-    if fee_reserve == 0 {
-        return 0;
-    }
-    if fee_reserve == 1 {
-        return 1;
-    }
-    let count = (fee_reserve - 1).bit_width();
-    assert!(count >= 1);
-    assert!(count <= u64::BITS);
-    assert!((1_u64 << (count - 1)) < fee_reserve);
-    assert!(fee_reserve - 1 <= u64::MAX >> (u64::BITS - count));
-    count
-}
-
-#[must_use]
 pub fn decompose_power_of_two(amount: u64) -> Vec<std::num::NonZeroU64> {
     let capacity = usize::try_from(amount.count_ones())
         .unwrap_or_else(|_| unreachable!("count_ones is at most 64 and fits in usize"));
