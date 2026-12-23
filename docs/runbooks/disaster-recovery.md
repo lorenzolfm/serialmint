@@ -237,9 +237,9 @@ COMMIT;
 ### Restart Checks
 
 1. Run `serialmint doctor` (or `serialmint doctor --json` in automation) on each pod. Require a
-   matching `lnd_probe`. Check any warnings. `operational_controls` warns until you re-enable
-   minting and melting in step 3. If unpaid `mint_quotes` remain while
-   `lightning_cursor` is empty and `settle_index` 1 is unreachable, `lnd_probe` fails because
+   matching `lnd_probe`. Check any warnings. If minting or melting is still stopped,
+   `operational_controls` warns until you re-enable it in step 3. If unpaid `mint_quotes` remain
+   while `lightning_cursor` is empty and `settle_index` 1 is unreachable, `lnd_probe` fails because
    unpaid quotes block automatic tip seeding.
    If `lightning_cursor` is empty and no unpaid `mint_quotes` remain, `lnd_probe` runs startup's
    settled tip discovery without seeding anything. When it fails with `LND tip discovery failed`,

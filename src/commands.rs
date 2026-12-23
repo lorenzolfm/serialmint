@@ -707,6 +707,7 @@ Usage:
 
 Requires a signed-in session with a changed password and the GetControls permission.
 The effective MOTD is what wallets see: the runtime override, or else MINT_MOTD.
+With no override, an older server shows <none> here even when MINT_MOTD is set.
 
 Options:
   --json                      Emit a structured JSON response

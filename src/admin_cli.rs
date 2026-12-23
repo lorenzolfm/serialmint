@@ -3843,6 +3843,8 @@ fn write_operational_controls(
     response: &crate::proto::admin::GetControlsResponse,
     json: bool,
 ) -> Result<(), String> {
+    let motd = response.motd.as_deref();
+    let effective_motd = response.effective_motd.as_deref().or(motd);
     if json {
         #[derive(serde::Serialize)]
         struct JsonChange<'a> {
@@ -3865,31 +3867,25 @@ fn write_operational_controls(
         let report = JsonControls {
             mint_disabled: response.mint_disabled,
             melt_disabled: response.melt_disabled,
-            motd: response.motd.as_deref(),
-            effective_motd: response.effective_motd.as_deref(),
+            motd,
+            effective_motd,
             last_change,
             limits: response.limits.as_ref().map(JsonLimits::from_response),
         };
         return write_json(out, &report);
     }
-    write_controls_fields(
-        out,
-        response.mint_disabled,
-        response.melt_disabled,
-        response.motd.as_deref(),
-        response.effective_motd.as_deref(),
-    )
-    .and_then(|()| {
-        if let Some(change) = response.last_change.as_ref() {
-            writeln!(out, "changed_at: {}", format_timestamp(change.at.as_ref()))?;
-            writeln!(out, "changed_by: {}", change.by_public_id)?;
-        }
-        if let Some(limits) = response.limits.as_ref() {
-            write_limits(out, limits)?;
-        }
-        out.flush()
-    })
-    .map_err(|error| format!("stdout: {error}"))
+    write_controls_fields(out, response.mint_disabled, response.melt_disabled, motd, effective_motd)
+        .and_then(|()| {
+            if let Some(change) = response.last_change.as_ref() {
+                writeln!(out, "changed_at: {}", format_timestamp(change.at.as_ref()))?;
+                writeln!(out, "changed_by: {}", change.by_public_id)?;
+            }
+            if let Some(limits) = response.limits.as_ref() {
+                write_limits(out, limits)?;
+            }
+            out.flush()
+        })
+        .map_err(|error| format!("stdout: {error}"))
 }
 
 fn write_set_controls(
@@ -3897,6 +3893,8 @@ fn write_set_controls(
     response: &crate::proto::admin::SetControlsResponse,
     json: bool,
 ) -> Result<(), String> {
+    let motd = response.motd.as_deref();
+    let effective_motd = response.effective_motd.as_deref().or(motd);
     if json {
         #[derive(serde::Serialize)]
         struct JsonControls<'a> {
@@ -3908,20 +3906,14 @@ fn write_set_controls(
         let report = JsonControls {
             mint_disabled: response.mint_disabled,
             melt_disabled: response.melt_disabled,
-            motd: response.motd.as_deref(),
-            effective_motd: response.effective_motd.as_deref(),
+            motd,
+            effective_motd,
         };
         return write_json(out, &report);
     }
-    write_controls_fields(
-        out,
-        response.mint_disabled,
-        response.melt_disabled,
-        response.motd.as_deref(),
-        response.effective_motd.as_deref(),
-    )
-    .and_then(|()| out.flush())
-    .map_err(|error| format!("stdout: {error}"))
+    write_controls_fields(out, response.mint_disabled, response.melt_disabled, motd, effective_motd)
+        .and_then(|()| out.flush())
+        .map_err(|error| format!("stdout: {error}"))
 }
 
 fn write_permission_granted(
@@ -12231,6 +12223,25 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         crate::admin_cli::write_set_controls(&mut set_plain, &set_response, false).unwrap();
         let set_plain = String::from_utf8(set_plain).unwrap();
         assert!(set_plain.contains("\nmotd: <none>\neffective_motd: <none>\n"), "{set_plain}");
+
+        set_response.motd = Some("Paused".to_owned());
+        let mut from_older_server = Vec::new();
+        crate::admin_cli::write_set_controls(&mut from_older_server, &set_response, false).unwrap();
+        let from_older_server = String::from_utf8(from_older_server).unwrap();
+        let overridden = "\nmotd: Paused\neffective_motd: Paused\n";
+        assert!(from_older_server.contains(overridden), "{from_older_server}");
+
+        let older_get_response =
+            crate::proto::admin::GetControlsResponse { effective_motd: None, ..get_response };
+        let mut from_older_server = Vec::new();
+        crate::admin_cli::write_operational_controls(
+            &mut from_older_server,
+            &older_get_response,
+            true,
+        )
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&from_older_server).unwrap();
+        assert_eq!(parsed["effective_motd"], "Paused");
 
         let clear_motd = crate::proto::admin::set_controls_request::MotdUpdate::Clear(());
         let body = prost::Message::encode_to_vec(&crate::proto::admin::SetControlsRequest {
