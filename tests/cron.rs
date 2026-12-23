@@ -55,6 +55,17 @@ fn database_ahead(url: &str, offset: time::Duration) -> database_runtime::Databa
         let now = time::OffsetDateTime::now_utc();
         now + offset
     });
+    database_with_clock(url, clock)
+}
+
+fn database_at(url: &str, now: time::OffsetDateTime) -> database_runtime::Database {
+    database_with_clock(url, std::sync::Arc::new(move || now))
+}
+
+fn database_with_clock(
+    url: &str,
+    clock: std::sync::Arc<database_runtime::Clock>,
+) -> database_runtime::Database {
     let connections = std::num::NonZeroU16::new(4).unwrap();
     let url: database_runtime::Url = url.parse().unwrap();
     let (database, _close) = database_runtime::Database::build_with_clock(
@@ -830,19 +841,19 @@ async fn a_pod_killed_mid_run_leaves_its_run_open_until_another_closes_it_once_o
     assert_eq!(runs(&client, "killed-mid-run").await, std::slice::from_ref(&open));
     assert_eq!(open.finished_at, None);
 
-    #[expect(clippy::disallowed_methods, reason = "how far on a clock is, from the run's start")]
-    let now = time::OffsetDateTime::now_utc();
     let started =
         time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(open.started_at) * 1_000);
-    let to_overdue = started.unwrap() + HANGS_TIMEOUT + serialmint::cron::OVERDUE_AFTER - now;
-    let almost = to_overdue - time::Duration::seconds(1);
-    let almost_overdue = Scheduler::start(&AFTER_KILL, database_ahead(test_database.url(), almost));
+    let overdue_at = started.unwrap() + HANGS_TIMEOUT + serialmint::cron::OVERDUE_AFTER;
+    let almost = overdue_at - time::Duration::seconds(1);
+    let almost_overdue = Scheduler::start(&AFTER_KILL, database_at(test_database.url(), almost));
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     almost_overdue.stop().await;
     assert_eq!(runs(&client, "killed-mid-run").await, std::slice::from_ref(&open));
     assert_eq!(AFTER_KILL_CALLS.load(std::sync::atomic::Ordering::SeqCst), 0);
 
-    let past = to_overdue + HANGS_EVERY;
+    #[expect(clippy::disallowed_methods, reason = "how far on a clock is, from the run's start")]
+    let now = time::OffsetDateTime::now_utc();
+    let past = overdue_at - now + HANGS_EVERY;
     let after = Scheduler::start(&AFTER_KILL, database_ahead(test_database.url(), past));
     let runs = until_finished(&client, "killed-mid-run", 2).await;
     after.stop().await;
