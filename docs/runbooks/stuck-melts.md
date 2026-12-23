@@ -31,6 +31,14 @@ backlog warrants the inspection below.
   non-melt or historical dead message needs `DismissMessage`. Manual recovery needs fresh
   authentication and either `ReconcileStuckMelt` for recovery by ID or `ResolvePendingMelt`
   for recovery by digest. Audit verification needs `ListAdminLogs`.
+- `messages revive`, `messages dismiss`, `melts reconcile` and `melts resolve` ask you to type
+  `yes` when stdin and stderr are terminals. If either is redirected, pass `--yes`, or the command
+  stops before it sends a request. `--yes` skips only that question: `melts reconcile` and
+  `melts resolve` still ask for step-up, and for the preimage with `--settle`.
+- Add `--json` to any of them for one JSON object on stdout, for example to keep in the incident
+  ticket. Prompts and errors stay on stderr. The object's `outcome` is `revived`, `dismissed`,
+  `settled` or `failed`. `failed` means that the melt was marked failed and its proofs released.
+  When the command itself fails, it exits with status 1 and prints no JSON.
 - Coordinate with other operators so nobody revives a message during recovery. Use the mint's
   own LND node and network. The recovery RPC relies on your verification of the payment.
 
@@ -118,6 +126,12 @@ another payment attempt.
 serialmint admin messages revive <pay_message_id>
 ```
 
+From a script, after the same checks:
+
+```sh
+serialmint admin messages revive <pay_message_id> --yes --json
+```
+
 ## 4. Reconcile a verified outcome
 
 Refresh the pending list. If the message ID, outbox state or revival count changed, restart
@@ -140,7 +154,8 @@ serialmint admin melts reconcile \
   --reason "<ticket or incident summary>"
 ```
 
-Type `yes` after checking the confirmation. Enter the 64 lowercase hex digits of
+Type `yes` after checking the confirmation, or pass `--yes` if you checked every value before
+running the command. Enter the 64 lowercase hex digits of
 `payment_preimage` at the hidden prompt. Complete step-up with your password and a fresh
 second factor if enrolled. The mint verifies the preimage against the hash, signs applicable
 NUT-08 change, spends the proofs, marks the quote paid and notifies watchers.
@@ -160,9 +175,9 @@ serialmint admin melts reconcile \
   --reason "<ticket or incident summary>"
 ```
 
-Confirm with `yes` and complete step-up. The mint checks the attempt and locks any remaining
-outbox row before releasing proofs, deleting pending change, returning the quote to unpaid
-and notifying watchers.
+Confirm with `yes`, or pass `--yes`, and complete step-up. The mint checks the attempt and locks
+any remaining outbox row before releasing proofs, deleting pending change, returning the quote to
+unpaid and notifying watchers.
 
 ### Resolve by digest and state version
 
@@ -178,7 +193,9 @@ serialmint admin melts resolve <quote_digest> \
   --reason "<ticket or incident summary>"
 ```
 
-Enter any preimage only at the hidden prompt. If a check fails, repeat triage.
+`--yes` and `--json` work as for `melts reconcile`. With `--json`, `change_count` is the number of
+change signatures, or null for a failed melt. Enter any preimage only at the hidden prompt. If a
+check fails, repeat triage.
 
 ## 5. Verify the result
 
@@ -191,6 +208,14 @@ by a pending melt):
 ```sh
 serialmint admin messages dismiss <id> --reason "<ticket or incident summary>"
 ```
+
+From a script, add `--yes`, and `--json` for structured output:
+
+```sh
+serialmint admin messages dismiss <id> --reason "<ticket or incident summary>" --yes --json
+```
+
+Then check the pending melts and the audit log:
 
 ```sh
 serialmint admin melts list-pending

@@ -217,6 +217,12 @@ pub(crate) enum MeltReconcileResolution {
     Fail(features::melt::InactiveDispatch),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CronSwitch {
+    Enable,
+    Disable { yes: bool },
+}
+
 #[derive(Debug, PartialEq)]
 pub(crate) enum Operation {
     SignIn { email: String },
@@ -247,17 +253,20 @@ pub(crate) enum Action {
         public_id: database::types::Uuidv7,
         method: features::admin_permissions::Permission,
         expires_at: Option<prost_types::Timestamp>,
+        json: bool,
     },
     PermissionsRevoke {
         public_id: database::types::Uuidv7,
         method: features::admin_permissions::Permission,
+        json: bool,
     },
     CronsList {
         json: bool,
     },
     CronsSet {
         key: String,
-        enabled: bool,
+        switch: CronSwitch,
+        json: bool,
     },
     KeysetsList {
         json: bool,
@@ -265,6 +274,8 @@ pub(crate) enum Action {
     KeysetsRotate {
         input_fee_ppk: database::queries::keysets::InputFeePartsPerThousand,
         expected_active_keyset_id: Option<database::queries::keysets::KeysetIdV2>,
+        yes: bool,
+        json: bool,
     },
     LogsList(Box<LogsList>),
     MeltsListPending {
@@ -275,6 +286,8 @@ pub(crate) enum Action {
         attempt: features::melt::MeltAttempt,
         reason: String,
         resolution: MeltReconcileResolution,
+        yes: bool,
+        json: bool,
     },
     MessagesListDead {
         address: Option<String>,
@@ -283,10 +296,14 @@ pub(crate) enum Action {
     },
     MessagesRevive {
         id: i64,
+        yes: bool,
+        json: bool,
     },
     MessagesDismiss {
         id: database::queries::outbox::MessageId,
         reason: String,
+        yes: bool,
+        json: bool,
     },
     Solvency {
         json: bool,
@@ -663,46 +680,73 @@ fn parse_permissions(tail: &[String]) -> Result<ParsedAction, String> {
             if contains_help(args) {
                 return Ok(ParsedAction::Help(crate::commands::HelpTopic::AdminPermissionsGrant));
             }
+            let usage = || {
+                "usage: serialmint admin permissions grant <public_id> <method> \
+                 [--expires-at <rfc3339-utc|unix-seconds> | --never] [--json]"
+                    .to_owned()
+            };
             let [public_id, method, rest @ ..] = args else {
-                return Err("usage: serialmint admin permissions grant <public_id> <method> \
-                     [--expires-at <rfc3339-utc|unix-seconds> | --never]"
-                    .to_owned());
+                return Err(usage());
             };
             let public_id = parse_admin_public_id("public_id", public_id)?;
             let method = parse_permission_method(method)?;
-            let expires_at = match rest {
-                [] => None,
-                [flag] if flag == "--never" => None,
-                [flag, value] if flag == "--expires-at" => {
-                    Some(parse_timestamp("--expires-at", value)?)
-                },
-                _ => {
-                    return Err("usage: serialmint admin permissions grant <public_id> <method> \
-                         [--expires-at <rfc3339-utc|unix-seconds> | --never]"
-                        .to_owned());
-                },
-            };
+            let mut iter = rest.iter();
+            let mut expires_at = None;
+            let mut never = false;
+            let mut json = false;
+            while let Some(flag) = iter.next() {
+                match flag.as_str() {
+                    "--expires-at" => {
+                        take_flag_value(
+                            &mut iter,
+                            flag,
+                            &mut expires_at,
+                            "a timestamp",
+                            |value| parse_timestamp(flag, value),
+                        )?;
+                    },
+                    "--never" => {
+                        set_switch("--never", &mut never)?;
+                    },
+                    "--json" => {
+                        set_switch("--json", &mut json)?;
+                    },
+                    _ => return Err(usage()),
+                }
+            }
+            if never && expires_at.is_some() {
+                return Err(usage());
+            }
             Ok(ParsedAction::authenticated(Action::PermissionsGrant {
                 public_id,
                 method,
                 expires_at,
+                json,
             }))
         },
         "revoke" => {
             if contains_help(args) {
                 return Ok(ParsedAction::Help(crate::commands::HelpTopic::AdminPermissionsRevoke));
             }
-            match args {
-                [public_id, method] => {
-                    let public_id = parse_admin_public_id("public_id", public_id)?;
-                    let method = parse_permission_method(method)?;
-                    Ok(ParsedAction::authenticated(Action::PermissionsRevoke { public_id, method }))
-                },
-                _ => {
-                    Err("usage: serialmint admin permissions revoke <public_id> <method>"
-                        .to_owned())
-                },
+            let usage = || {
+                "usage: serialmint admin permissions revoke <public_id> <method> [--json]"
+                    .to_owned()
+            };
+            let [public_id, method, rest @ ..] = args else {
+                return Err(usage());
+            };
+            let public_id = parse_admin_public_id("public_id", public_id)?;
+            let method = parse_permission_method(method)?;
+            let mut json = false;
+            for flag in rest {
+                match flag.as_str() {
+                    "--json" => {
+                        set_switch("--json", &mut json)?;
+                    },
+                    _ => return Err(usage()),
+                }
             }
+            Ok(ParsedAction::authenticated(Action::PermissionsRevoke { public_id, method, json }))
         },
         "methods" => {
             if contains_help(args) {
@@ -827,13 +871,13 @@ fn parse_controls(tail: &[String]) -> Result<ParsedAction, String> {
 }
 
 fn parse_crons(tail: &[String]) -> Result<ParsedAction, String> {
+    const USAGE: &str = "usage: serialmint admin crons <list [--json]|enable <key> [--json]|\
+                         disable <key> [--yes] [--json]>";
     if contains_help(tail) {
         return Ok(ParsedAction::Help(crate::commands::HelpTopic::AdminCrons));
     }
     let Some((sub, args)) = tail.split_first() else {
-        return Err(
-            "usage: serialmint admin crons <list [--json]|enable <key>|disable <key>>".to_owned()
-        );
+        return Err(USAGE.to_owned());
     };
     match sub.as_str() {
         "list" => parse_json_only(
@@ -842,22 +886,38 @@ fn parse_crons(tail: &[String]) -> Result<ParsedAction, String> {
             |json| Action::CronsList { json },
             crate::commands::HelpTopic::AdminCrons,
         ),
-        "enable" | "disable" => match args {
-            [key] => {
-                let key = database::queries::cron_runs::KeyName::parse(key)
-                    .ok_or_else(|| handlers::grpc::admin::NOT_A_CRON_KEY.to_owned())?;
-                Ok(ParsedAction::authenticated(Action::CronsSet {
-                    key: key.as_str().to_owned(),
-                    enabled: sub == "enable",
-                }))
-            },
-            _ => Err("usage: serialmint admin crons <list [--json]|enable <key>|disable <key>>"
-                .to_owned()),
+        "enable" | "disable" => {
+            let disable = sub == "disable";
+            let (key, flags) = match args.split_first() {
+                Some((key, flags)) if !key.starts_with("--") => (key, flags),
+                _ => return Err(USAGE.to_owned()),
+            };
+            let key = database::queries::cron_runs::KeyName::parse(key)
+                .ok_or_else(|| handlers::grpc::admin::NOT_A_CRON_KEY.to_owned())?;
+            let mut yes = false;
+            let mut json = false;
+            for flag in flags {
+                match flag.as_str() {
+                    "--yes" if disable => {
+                        set_switch("--yes", &mut yes)?;
+                    },
+                    "--json" => {
+                        set_switch("--json", &mut json)?;
+                    },
+                    other => {
+                        let shown = crate::commands::escape_argument(other);
+                        return Err(format!("admin crons {sub}: unexpected argument {shown}"));
+                    },
+                }
+            }
+            let switch = if disable { CronSwitch::Disable { yes } } else { CronSwitch::Enable };
+            Ok(ParsedAction::authenticated(Action::CronsSet {
+                key: key.as_str().to_owned(),
+                switch,
+                json,
+            }))
         },
-        _ => {
-            Err("usage: serialmint admin crons <list [--json]|enable <key>|disable <key>>"
-                .to_owned())
-        },
+        _ => Err(USAGE.to_owned()),
     }
 }
 
@@ -892,6 +952,8 @@ fn parse_keysets(tail: &[String]) -> Result<ParsedAction, String> {
             let mut unit_seen = None;
             let mut input_fee_ppk = None;
             let mut expected_active_keyset_id = None;
+            let mut yes = false;
+            let mut json = false;
             while let Some(flag) = iter.next() {
                 match flag.as_str() {
                     "--unit" => {
@@ -932,6 +994,12 @@ fn parse_keysets(tail: &[String]) -> Result<ParsedAction, String> {
                             |value| parse_active_keyset_id(flag, value),
                         )?;
                     },
+                    "--yes" => {
+                        set_switch("--yes", &mut yes)?;
+                    },
+                    "--json" => {
+                        set_switch("--json", &mut json)?;
+                    },
                     other => {
                         return Err(format!("admin keysets rotate: unexpected argument {other}"));
                     },
@@ -940,13 +1008,16 @@ fn parse_keysets(tail: &[String]) -> Result<ParsedAction, String> {
             let Some(input_fee_ppk) = input_fee_ppk else {
                 return Err(format!(
                     "--input-fee is required (0..={}); usage: serialmint admin keysets rotate \
-                     --input-fee <ppk> [--unit sat] [--expected-active-keyset-id <id>]",
+                     --input-fee <ppk> [--unit sat] [--expected-active-keyset-id <id>] [--yes] \
+                     [--json]",
                     database::queries::keysets::INPUT_FEE_PARTS_PER_THOUSAND_MAX,
                 ));
             };
             Ok(ParsedAction::authenticated(Action::KeysetsRotate {
                 input_fee_ppk,
                 expected_active_keyset_id,
+                yes,
+                json,
             }))
         },
         _ => Err("usage: serialmint admin keysets <list|rotate>".to_owned()),
@@ -1294,6 +1365,8 @@ fn parse_melts_reconcile(
     let mut settle = false;
     let mut fail = None;
     let mut fee_paid = None;
+    let mut yes = false;
+    let mut json = false;
     while let Some(flag) = iter.next() {
         match flag.as_str() {
             "--id" if quote_digest.is_none() => {
@@ -1400,6 +1473,12 @@ fn parse_melts_reconcile(
                         .map_err(|error| format!("--fee-paid {value}: {error}"))?,
                 );
             },
+            "--yes" => {
+                set_switch("--yes", &mut yes)?;
+            },
+            "--json" => {
+                set_switch("--json", &mut json)?;
+            },
             other => {
                 return Err(format!("admin melts: unexpected argument {other}"));
             },
@@ -1434,7 +1513,13 @@ fn parse_melts_reconcile(
             return Err("admin melts: specify exactly one of --settle or --fail".to_owned());
         },
     };
-    Ok(ParsedAction::authenticated(Action::MeltsReconcile { attempt, reason, resolution }))
+    Ok(ParsedAction::authenticated(Action::MeltsReconcile {
+        attempt,
+        reason,
+        resolution,
+        yes,
+        json,
+    }))
 }
 
 fn pending_melt_resolution(
@@ -1529,25 +1614,47 @@ fn parse_messages(tail: &[String]) -> Result<ParsedAction, String> {
             if contains_help(args) {
                 return Ok(ParsedAction::Help(crate::commands::HelpTopic::AdminMessagesRevive));
             }
-            match args {
-                [id] => {
-                    let parsed = parse_i64("id", id)?;
-                    if parsed <= 0 {
-                        return Err(format!("id {id}: must be positive"));
-                    }
-                    Ok(ParsedAction::authenticated(Action::MessagesRevive { id: parsed }))
+            let (raw_id, flags) = match args.split_first() {
+                Some((raw_id, flags)) if !raw_id.starts_with("--") => (raw_id, flags),
+                _ => {
+                    return Err(
+                        "usage: serialmint admin messages revive <id> [--yes] [--json]".to_owned()
+                    );
                 },
-                _ => Err("usage: serialmint admin messages revive <id>".to_owned()),
+            };
+            let id = parse_i64("id", raw_id)?;
+            if id <= 0 {
+                return Err(format!("id {raw_id}: must be positive"));
             }
+            let mut yes = false;
+            let mut json = false;
+            for flag in flags {
+                match flag.as_str() {
+                    "--yes" => {
+                        set_switch("--yes", &mut yes)?;
+                    },
+                    "--json" => {
+                        set_switch("--json", &mut json)?;
+                    },
+                    other => {
+                        let shown = crate::commands::escape_argument(other);
+                        return Err(format!("admin messages revive: unexpected argument {shown}"));
+                    },
+                }
+            }
+            Ok(ParsedAction::authenticated(Action::MessagesRevive { id, yes, json }))
         },
         "dismiss" => {
             if contains_help(args) {
                 return Ok(ParsedAction::Help(crate::commands::HelpTopic::AdminMessagesDismiss));
             }
-            let Some((raw_id, rest)) = args.split_first() else {
-                return Err(
-                    "usage: serialmint admin messages dismiss <id> --reason <text>".to_owned()
-                );
+            let (raw_id, rest) = match args.split_first() {
+                Some((raw_id, rest)) if !raw_id.starts_with("--") => (raw_id, rest),
+                _ => {
+                    return Err("usage: serialmint admin messages dismiss <id> --reason <text> \
+                         [--yes] [--json]"
+                        .to_owned());
+                },
             };
             let parsed = parse_i64("id", raw_id)?;
             let id = database::types::PositiveBigint::try_from(parsed)
@@ -1555,6 +1662,8 @@ fn parse_messages(tail: &[String]) -> Result<ParsedAction, String> {
                 .map_err(|_| format!("id {raw_id}: must be positive"))?;
             let mut iter = rest.iter();
             let mut reason = None;
+            let mut yes = false;
+            let mut json = false;
             while let Some(flag) = iter.next() {
                 match flag.as_str() {
                     "--reason" => {
@@ -1575,6 +1684,12 @@ fn parse_messages(tail: &[String]) -> Result<ParsedAction, String> {
                             },
                         )?;
                     },
+                    "--yes" => {
+                        set_switch("--yes", &mut yes)?;
+                    },
+                    "--json" => {
+                        set_switch("--json", &mut json)?;
+                    },
                     other => {
                         return Err(format!("admin messages dismiss: unexpected argument {other}"));
                     },
@@ -1582,7 +1697,7 @@ fn parse_messages(tail: &[String]) -> Result<ParsedAction, String> {
             }
             let reason =
                 reason.ok_or_else(|| "admin messages dismiss: --reason is required".to_owned())?;
-            Ok(ParsedAction::authenticated(Action::MessagesDismiss { id, reason }))
+            Ok(ParsedAction::authenticated(Action::MessagesDismiss { id, reason, yes, json }))
         },
         _ => Err(
             "usage: serialmint admin messages <list-dead|revive <id>|dismiss <id> --reason <text>>"
@@ -1775,11 +1890,11 @@ pub(crate) async fn run(request: Request) -> Result<std::process::ExitCode, Stri
     let stdin = std::io::stdin();
     let mut out = std::io::stdout();
     let mut prompt = std::io::stderr();
+    let interactive = stdin.is_terminal() && prompt.is_terminal();
     if stdin.is_terminal() {
         let mut signals =
             crate::shutdown::Signals::new().map_err(|error| format!("signals: {error}"))?;
-        let input = Input::Terminal { prompt_is_terminal: prompt.is_terminal() };
-        let mut io = Io { input, out: &mut out, prompt: &mut prompt };
+        let mut io = Io { input: Input::Terminal, interactive, out: &mut out, prompt: &mut prompt };
         tokio::select! {
             biased;
             _ = signals.next() => {},
@@ -1794,18 +1909,24 @@ pub(crate) async fn run(request: Request) -> Result<std::process::ExitCode, Stri
         Err("interrupted".to_owned())
     } else {
         let mut input = stdin.lock();
-        let mut io = Io { input: Input::Buffered(&mut input), out: &mut out, prompt: &mut prompt };
+        let mut io = Io {
+            input: Input::Buffered(&mut input),
+            interactive,
+            out: &mut out,
+            prompt: &mut prompt,
+        };
         run_with_io(&endpoint, &session_file, request.operation, &mut io).await
     }
 }
 
 enum Input<'io> {
-    Terminal { prompt_is_terminal: bool },
+    Terminal,
     Buffered(&'io mut dyn std::io::BufRead),
 }
 
 struct Io<'io> {
     input: Input<'io>,
+    interactive: bool,
     out: &'io mut dyn std::io::Write,
     prompt: &'io mut dyn std::io::Write,
 }
@@ -1885,7 +2006,7 @@ impl Io<'_> {
     async fn prompt_secret(&mut self, label: &str) -> Result<zeroize::Zeroizing<String>, String> {
         let stdin = std::io::stdin();
         let mut guard = match self.input {
-            Input::Terminal { .. } => EchoGuard::disable_on(stdin.as_fd())?,
+            Input::Terminal => EchoGuard::disable_on(stdin.as_fd())?,
             Input::Buffered(_) => return self.prompt_line(label).await,
         };
         let result = self.prompt_line(label).await;
@@ -1910,7 +2031,7 @@ impl Io<'_> {
             .map_err(|error| format!("prompt: {error}"))?;
         match &mut self.input {
             Input::Buffered(input) => read_bounded_line(input, label),
-            Input::Terminal { .. } => {
+            Input::Terminal => {
                 let (sender, receiver) = tokio::sync::oneshot::channel();
                 let reader_label = label.to_owned();
                 std::thread::Builder::new()
@@ -1925,7 +2046,24 @@ impl Io<'_> {
         }
     }
 
-    async fn confirm_yes(&mut self, prompt: &str, abort_message: &str) -> Result<(), String> {
+    fn ensure_confirmable(&self, yes: bool) -> Result<(), String> {
+        if yes || self.interactive {
+            return Ok(());
+        }
+        Err("confirmation requires terminal stdin and stderr; pass --yes for non-interactive use"
+            .to_owned())
+    }
+
+    async fn confirm(
+        &mut self,
+        yes: bool,
+        prompt: &str,
+        abort_message: &str,
+    ) -> Result<(), String> {
+        self.ensure_confirmable(yes)?;
+        if yes {
+            return Ok(());
+        }
         let confirmation = self.prompt_line(prompt).await?;
         if confirmation.as_str() != "yes" {
             return Err(abort_message.to_owned());
@@ -1941,8 +2079,12 @@ impl Io<'_> {
     }
 
     fn write_line(&mut self, line: impl std::fmt::Display) -> Result<(), String> {
-        self.write_stdout(|out| writeln!(out, "{line}"))
+        write_line(self.out, line)
     }
+}
+
+fn write_line(out: &mut dyn std::io::Write, line: impl std::fmt::Display) -> Result<(), String> {
+    writeln!(out, "{line}").and_then(|()| out.flush()).map_err(|error| format!("stdout: {error}"))
 }
 
 fn trim_line_ending(line: &mut String) {
@@ -3198,7 +3340,7 @@ async fn run_authenticated(
             let response = session.call(request, AdminClient::list_permissions).await?;
             write_permissions_list(io.out, &response, json)?;
         },
-        Action::PermissionsGrant { public_id, method, expires_at } => {
+        Action::PermissionsGrant { public_id, method, expires_at, json } => {
             let proof = prompt_step_up(io).await?;
             let expiry = match expires_at {
                 Some(ts) => crate::proto::admin::grant_permission_request::Expiry::ExpiresAt(ts),
@@ -3211,9 +3353,9 @@ async fn run_authenticated(
                 proof: Some(proof),
             };
             session.call(request, AdminClient::grant_permission).await?;
-            io.write_line("permission granted")?;
+            write_permission_granted(io.out, public_id, method, expires_at.as_ref(), json)?;
         },
-        Action::PermissionsRevoke { public_id, method } => {
+        Action::PermissionsRevoke { public_id, method, json } => {
             let proof = prompt_step_up(io).await?;
             let request = crate::proto::admin::RevokePermissionRequest {
                 public_id: public_id.to_string(),
@@ -3221,7 +3363,7 @@ async fn run_authenticated(
                 proof: Some(proof),
             };
             session.call(request, AdminClient::revoke_permission).await?;
-            io.write_line("permission revoked")?;
+            write_permission_revoked(io.out, public_id, method, json)?;
         },
         Action::CronsList { json } => {
             let response = session
@@ -3229,26 +3371,30 @@ async fn run_authenticated(
                 .await?;
             write_crons_list(io.out, &response, json)?;
         },
-        Action::CronsSet { key, enabled } => {
-            let (switch, label) = if enabled {
-                (crate::proto::admin::set_cron_enabled_request::Switch::On(()), "enabled")
-            } else {
-                io.confirm_yes(
-                    &format!(
-                        "Disable scheduled cron {key}? Future runs will stop until re-enabled. \
-                         Type yes to confirm"
-                    ),
-                    "cron disable aborted",
-                )
-                .await?;
-                (crate::proto::admin::set_cron_enabled_request::Switch::Off(()), "disabled")
+        Action::CronsSet { key, switch, json } => {
+            let (switch, enabled) = match switch {
+                CronSwitch::Enable => {
+                    (crate::proto::admin::set_cron_enabled_request::Switch::On(()), true)
+                },
+                CronSwitch::Disable { yes } => {
+                    io.confirm(
+                        yes,
+                        &format!(
+                            "Disable scheduled cron {key}? Future runs will stop until \
+                             re-enabled. Type yes to confirm"
+                        ),
+                        "cron disable aborted",
+                    )
+                    .await?;
+                    (crate::proto::admin::set_cron_enabled_request::Switch::Off(()), false)
+                },
             };
             let request = crate::proto::admin::SetCronEnabledRequest {
                 key: key.clone(),
                 switch: Some(switch),
             };
             session.call(request, AdminClient::set_cron_enabled).await?;
-            io.write_line(format_args!("cron {key}: {label}"))?;
+            write_cron_set(io.out, &key, enabled, json)?;
         },
         Action::KeysetsList { json } => {
             let response = session
@@ -3256,7 +3402,8 @@ async fn run_authenticated(
                 .await?;
             write_keysets_list(io.out, &response, json)?;
         },
-        Action::KeysetsRotate { input_fee_ppk, expected_active_keyset_id } => {
+        Action::KeysetsRotate { input_fee_ppk, expected_active_keyset_id, yes, json } => {
+            io.ensure_confirmable(yes)?;
             let (keyset_id, details) = if let Some(id) = expected_active_keyset_id {
                 (id, String::new())
             } else {
@@ -3280,7 +3427,8 @@ async fn run_authenticated(
                 );
                 (id, details)
             };
-            io.confirm_yes(
+            io.confirm(
+                yes,
                 &format!(
                     "Rotate active sat keyset {keyset_id}{details} to new fee_ppk={}? Type yes \
                  to confirm",
@@ -3304,10 +3452,7 @@ async fn run_authenticated(
                 proof: Some(proof),
             };
             let rotated = session.call(request, AdminClient::rotate_keyset).await?;
-            io.write_line(format_args!(
-                "rotated to {} index={} fee_ppk={}",
-                rotated.keyset_id, rotated.derivation_index, rotated.input_fee_parts_per_thousand
-            ))?;
+            write_keyset_rotated(io.out, &rotated, json)?;
         },
         Action::LogsList(logs_list) => {
             let LogsList {
@@ -3351,7 +3496,7 @@ async fn run_authenticated(
             let response = session.call(request, AdminClient::list_pending_melts).await?;
             write_melts_list_pending(io.out, &response, json)?;
         },
-        Action::MeltsReconcile { attempt, reason, resolution } => {
+        Action::MeltsReconcile { attempt, reason, resolution, yes, json } => {
             let summary = match &resolution {
                 MeltReconcileResolution::Settle { fee_paid_satoshis } => {
                     format!("SETTLE (fee_paid={} sats)", **fee_paid_satoshis)
@@ -3377,7 +3522,8 @@ async fn run_authenticated(
                     )
                 },
             };
-            io.confirm_yes(
+            io.confirm(
+                yes,
                 &format!(
                     "Reconcile stuck melt {target} as {summary} with reason {reason:?}? \
                  Type yes to confirm"
@@ -3385,7 +3531,7 @@ async fn run_authenticated(
                 "melt reconciliation aborted",
             )
             .await?;
-            let (proto_resolution, verb) = match resolution {
+            let (proto_resolution, outcome) = match resolution {
                 MeltReconcileResolution::Settle { fee_paid_satoshis } => {
                     let secret =
                         io.prompt_secret("Payment preimage (64 lowercase hex digits)").await?;
@@ -3426,7 +3572,7 @@ async fn run_authenticated(
                         proof: Some(proof),
                     };
                     session.call(request, AdminClient::reconcile_stuck_melt).await?;
-                    io.write_line(format_args!("melt {} {verb}", *id))?;
+                    write_melt_reconciled(io.out, *id, outcome, json)?;
                 },
                 features::melt::MeltAttempt::ByDigest { quote_digest, expected_state_version } => {
                     let quote_digest = quote_digest.to_hex();
@@ -3438,17 +3584,7 @@ async fn run_authenticated(
                         proof: Some(proof),
                     };
                     let response = session.call(request, AdminClient::resolve_pending_melt).await?;
-                    match response.outcome.ok_or("server returned empty resolution outcome")? {
-                        crate::proto::admin::resolve_pending_melt_response::Outcome::Settled(
-                            settled,
-                        ) => io.write_line(format_args!(
-                            "melt {quote_digest} settled (change_count={})",
-                            settled.change_count
-                        ))?,
-                        crate::proto::admin::resolve_pending_melt_response::Outcome::Failed(()) => {
-                            io.write_line(format_args!("melt {quote_digest} failed"))?;
-                        },
-                    }
+                    write_melt_resolved(io.out, &quote_digest, response, json)?;
                 },
             }
         },
@@ -3457,8 +3593,9 @@ async fn run_authenticated(
             let response = session.call(request, AdminClient::list_dead_messages).await?;
             write_messages_list_dead(io.out, &response, json)?;
         },
-        Action::MessagesRevive { id } => {
-            io.confirm_yes(
+        Action::MessagesRevive { id, yes, json } => {
+            io.confirm(
+                yes,
                 &format!(
                     "Revive dead outbox message {id}? Revival can dispatch another Lightning \
                      payment attempt. Type yes to confirm"
@@ -3468,11 +3605,12 @@ async fn run_authenticated(
             .await?;
             let request = crate::proto::admin::ReviveMessageRequest { id };
             session.call(request, AdminClient::revive_message).await?;
-            io.write_line(format_args!("message {id} revived"))?;
+            write_message_outcome(io.out, id, "revived", json)?;
         },
-        Action::MessagesDismiss { id, reason } => {
+        Action::MessagesDismiss { id, reason, yes, json } => {
             let message_id = *id;
-            io.confirm_yes(
+            io.confirm(
+                yes,
                 &format!(
                     "Dismiss dead outbox message {message_id}? This permanently deletes the \
                      message. Type yes to confirm"
@@ -3482,7 +3620,7 @@ async fn run_authenticated(
             .await?;
             let request = crate::proto::admin::DismissMessageRequest { id: message_id, reason };
             session.call(request, AdminClient::dismiss_message).await?;
-            io.write_line(format_args!("message {message_id} dismissed"))?;
+            write_message_outcome(io.out, message_id, "dismissed", json)?;
         },
         Action::Solvency { json } => {
             let response = session
@@ -3577,13 +3715,14 @@ async fn confirm_controls_stop(
     let Some(stopped) = controls_stop(update, current.as_ref()) else {
         return Ok(());
     };
-    if !matches!(io.input, Input::Terminal { prompt_is_terminal: true }) {
+    if !io.interactive {
         return Err(format!(
             "controls set: this would stop {stopped} for the whole mint.{unread} Confirmation \
              requires terminal stdin and stderr; pass --yes for non-interactive use"
         ));
     }
-    io.confirm_yes(
+    io.confirm(
+        false,
         &format!(
             "This will immediately stop {stopped} for the whole mint.{unread} Type yes to confirm"
         ),
@@ -3743,6 +3882,173 @@ fn write_set_controls(
     )
     .and_then(|()| out.flush())
     .map_err(|error| format!("stdout: {error}"))
+}
+
+fn write_permission_granted(
+    out: &mut dyn std::io::Write,
+    public_id: database::types::Uuidv7,
+    method: features::admin_permissions::Permission,
+    expires_at: Option<&prost_types::Timestamp>,
+    json: bool,
+) -> Result<(), String> {
+    if json {
+        #[derive(serde::Serialize)]
+        struct JsonGranted {
+            public_id: String,
+            method: String,
+            outcome: &'static str,
+            expires_at: Option<String>,
+        }
+        let report = JsonGranted {
+            public_id: public_id.to_string(),
+            method: method.path(),
+            outcome: "granted",
+            expires_at: format_optional_timestamp(expires_at),
+        };
+        return write_json(out, &report);
+    }
+    write_line(out, "permission granted")
+}
+
+fn write_permission_revoked(
+    out: &mut dyn std::io::Write,
+    public_id: database::types::Uuidv7,
+    method: features::admin_permissions::Permission,
+    json: bool,
+) -> Result<(), String> {
+    if json {
+        #[derive(serde::Serialize)]
+        struct JsonRevoked {
+            public_id: String,
+            method: String,
+            outcome: &'static str,
+        }
+        let report = JsonRevoked {
+            public_id: public_id.to_string(),
+            method: method.path(),
+            outcome: "revoked",
+        };
+        return write_json(out, &report);
+    }
+    write_line(out, "permission revoked")
+}
+
+fn write_cron_set(
+    out: &mut dyn std::io::Write,
+    key: &str,
+    enabled: bool,
+    json: bool,
+) -> Result<(), String> {
+    if json {
+        #[derive(serde::Serialize)]
+        struct JsonCronSet<'a> {
+            key: &'a str,
+            enabled: bool,
+        }
+        return write_json(out, &JsonCronSet { key, enabled });
+    }
+    let label = if enabled { "enabled" } else { "disabled" };
+    write_line(out, format_args!("cron {key}: {label}"))
+}
+
+fn write_keyset_rotated(
+    out: &mut dyn std::io::Write,
+    rotated: &crate::proto::admin::RotateKeysetResponse,
+    json: bool,
+) -> Result<(), String> {
+    if json {
+        #[derive(serde::Serialize)]
+        struct JsonRotated<'a> {
+            keyset_id: &'a str,
+            unit: &'static str,
+            derivation_index: u32,
+            input_fee_parts_per_thousand: u32,
+        }
+        let unit = match rotated.unit {
+            Some(crate::proto::admin::rotate_keyset_response::Unit::Sat(())) => "sat",
+            None => "unknown",
+        };
+        let report = JsonRotated {
+            keyset_id: &rotated.keyset_id,
+            unit,
+            derivation_index: rotated.derivation_index,
+            input_fee_parts_per_thousand: rotated.input_fee_parts_per_thousand,
+        };
+        return write_json(out, &report);
+    }
+    write_line(
+        out,
+        format_args!(
+            "rotated to {} index={} fee_ppk={}",
+            rotated.keyset_id, rotated.derivation_index, rotated.input_fee_parts_per_thousand
+        ),
+    )
+}
+
+fn write_melt_reconciled(
+    out: &mut dyn std::io::Write,
+    id: i64,
+    outcome: &'static str,
+    json: bool,
+) -> Result<(), String> {
+    if json {
+        #[derive(serde::Serialize)]
+        struct JsonReconciled {
+            id: i64,
+            outcome: &'static str,
+        }
+        return write_json(out, &JsonReconciled { id, outcome });
+    }
+    write_line(out, format_args!("melt {id} {outcome}"))
+}
+
+fn write_melt_resolved(
+    out: &mut dyn std::io::Write,
+    quote_digest: &str,
+    response: crate::proto::admin::ResolvePendingMeltResponse,
+    json: bool,
+) -> Result<(), String> {
+    let (outcome, change_count) = match response
+        .outcome
+        .ok_or("server returned empty resolution outcome")?
+    {
+        crate::proto::admin::resolve_pending_melt_response::Outcome::Settled(settled) => {
+            ("settled", Some(settled.change_count))
+        },
+        crate::proto::admin::resolve_pending_melt_response::Outcome::Failed(()) => ("failed", None),
+    };
+    if json {
+        #[derive(serde::Serialize)]
+        struct JsonResolved<'a> {
+            quote_digest: &'a str,
+            outcome: &'static str,
+            change_count: Option<u32>,
+        }
+        return write_json(out, &JsonResolved { quote_digest, outcome, change_count });
+    }
+    match change_count {
+        Some(count) => {
+            write_line(out, format_args!("melt {quote_digest} {outcome} (change_count={count})"))
+        },
+        None => write_line(out, format_args!("melt {quote_digest} {outcome}")),
+    }
+}
+
+fn write_message_outcome(
+    out: &mut dyn std::io::Write,
+    id: i64,
+    outcome: &'static str,
+    json: bool,
+) -> Result<(), String> {
+    if json {
+        #[derive(serde::Serialize)]
+        struct JsonMessageOutcome {
+            id: i64,
+            outcome: &'static str,
+        }
+        return write_json(out, &JsonMessageOutcome { id, outcome });
+    }
+    write_line(out, format_args!("message {id} {outcome}"))
 }
 
 fn write_whoami(
@@ -5028,6 +5334,8 @@ mod tests {
                     },
                     reason: "verified on LND".to_owned(),
                     resolution,
+                    yes: false,
+                    json: false,
                 }
             );
         }
@@ -5313,6 +5621,7 @@ mod tests {
                 public_id: uid_v7,
                 method: expected_permission,
                 expires_at: None,
+                json: false,
             }
         );
         assert_eq!(
@@ -5321,6 +5630,7 @@ mod tests {
                 public_id: uid_v7,
                 method: expected_permission,
                 expires_at: None,
+                json: false,
             }
         );
         assert_eq!(
@@ -5329,6 +5639,7 @@ mod tests {
                 public_id: uid_v7,
                 method: expected_permission,
                 expires_at: None,
+                json: false,
             }
         );
         let grant = parse_request(&[
@@ -5345,6 +5656,7 @@ mod tests {
                 public_id: uid_v7,
                 method: expected_permission,
                 expires_at: Some(prost_types::Timestamp { seconds: 1_798_761_600, nanos: 0 }),
+                json: false,
             }
         );
         let grant_unix =
@@ -5355,6 +5667,7 @@ mod tests {
                 public_id: uid_v7,
                 method: expected_permission,
                 expires_at: Some(prost_types::Timestamp { seconds: 1_800_000_000, nanos: 0 }),
+                json: false,
             }
         );
         assert!(crate::admin_cli::parse(&words(&["permissions", "grant", uid])).is_err());
@@ -5378,6 +5691,7 @@ mod tests {
             crate::admin_cli::Action::PermissionsRevoke {
                 public_id: uid_v7,
                 method: expected_permission,
+                json: false,
             }
         );
         assert_eq!(
@@ -5385,6 +5699,7 @@ mod tests {
             crate::admin_cli::Action::PermissionsRevoke {
                 public_id: uid_v7,
                 method: expected_permission,
+                json: false,
             }
         );
         assert!(crate::admin_cli::parse(&words(&["permissions", "revoke", uid])).is_err());
@@ -5405,16 +5720,24 @@ mod tests {
         );
         assert_eq!(
             parse_authenticated(&["crons", "enable", "k"]),
-            crate::admin_cli::Action::CronsSet { key: "k".to_owned(), enabled: true }
+            crate::admin_cli::Action::CronsSet {
+                key: "k".to_owned(),
+                switch: crate::admin_cli::CronSwitch::Enable,
+                json: false,
+            }
         );
         assert_eq!(
             parse_authenticated(&["crons", "disable", "k"]),
-            crate::admin_cli::Action::CronsSet { key: "k".to_owned(), enabled: false }
+            crate::admin_cli::Action::CronsSet {
+                key: "k".to_owned(),
+                switch: crate::admin_cli::CronSwitch::Disable { yes: false },
+                json: false,
+            }
         );
         let longest = "a".repeat(database::queries::cron_runs::KEY_SIZE_MAX);
         for sub in ["enable", "disable"] {
             parse_request(&["crons", sub, &longest]);
-            for key in ["", "a\nb", "a\x1b[2J", "--yes", &format!("{longest}a")] {
+            for key in ["", "a\nb", "a\x1b[2J", &format!("{longest}a")] {
                 let result = crate::admin_cli::parse(&words(&["crons", sub, key]));
                 assert_eq!(result.unwrap_err(), handlers::grpc::admin::NOT_A_CRON_KEY);
             }
@@ -5437,6 +5760,8 @@ mod tests {
                 input_fee_ppk: database::queries::keysets::InputFeePartsPerThousand::new(100_000)
                     .unwrap(),
                 expected_active_keyset_id: None,
+                yes: false,
+                json: false,
             }
         );
         let rotate_zero = parse_request(&["keysets", "rotate", "--input-fee", "0"]);
@@ -5445,6 +5770,8 @@ mod tests {
             crate::admin_cli::Action::KeysetsRotate {
                 input_fee_ppk: database::queries::keysets::InputFeePartsPerThousand::ZERO,
                 expected_active_keyset_id: None,
+                yes: false,
+                json: false,
             }
         );
         let rotate_expected = parse_request(&[
@@ -5463,6 +5790,8 @@ mod tests {
                 expected_active_keyset_id: Some(
                     cashu::KeysetId::from_hex(ACTIVE_KEYSET_ID).unwrap().try_into().unwrap(),
                 ),
+                yes: false,
+                json: false,
             }
         );
         let rotate_args = ["keysets", "rotate", "--input-fee", "0", "--expected-active-keyset-id"];
@@ -5698,6 +6027,8 @@ mod tests {
                     attempt,
                     reason: "verified on LND".to_owned(),
                     resolution,
+                    yes: false,
+                    json: false,
                 }
             );
         }
@@ -5741,17 +6072,27 @@ mod tests {
         );
         assert_eq!(
             parse_authenticated(&["messages", "revive", "9"]),
-            crate::admin_cli::Action::MessagesRevive { id: 9 }
+            crate::admin_cli::Action::MessagesRevive { id: 9, yes: false, json: false }
         );
         let nine = database::queries::outbox::MessageId::parse("9").unwrap();
         assert_eq!(
             parse_authenticated(&["messages", "dismiss", "9", "--reason", "OPS-9"]),
-            crate::admin_cli::Action::MessagesDismiss { id: nine, reason: "OPS-9".to_owned() }
+            crate::admin_cli::Action::MessagesDismiss {
+                id: nine,
+                reason: "OPS-9".to_owned(),
+                yes: false,
+                json: false
+            }
         );
         let max_reason = "x".repeat(handlers::grpc::admin::RECONCILE_REASON_BYTES_MAX);
         assert_eq!(
             parse_authenticated(&["messages", "dismiss", "9", "--reason", &max_reason]),
-            crate::admin_cli::Action::MessagesDismiss { id: nine, reason: max_reason }
+            crate::admin_cli::Action::MessagesDismiss {
+                id: nine,
+                reason: max_reason,
+                yes: false,
+                json: false
+            }
         );
         assert_eq!(
             crate::admin_cli::parse(&words(&["messages", "dismiss", "--help"])),
@@ -6153,6 +6494,7 @@ mod tests {
         let mut out = Vec::new();
         let mut prompt = Vec::new();
         let mut io = crate::admin_cli::Io {
+            interactive: true,
             input: crate::admin_cli::Input::Buffered(&mut empty_in),
             out: &mut out,
             prompt: &mut prompt,
@@ -6168,6 +6510,7 @@ mod tests {
         ] {
             let mut input = std::io::Cursor::new(raw);
             let mut io_factor = crate::admin_cli::Io {
+                interactive: true,
                 input: crate::admin_cli::Input::Buffered(&mut input),
                 out: &mut out,
                 prompt: &mut prompt,
@@ -6188,6 +6531,7 @@ mod tests {
         let outs: [&mut dyn std::io::Write; 2] = [&mut full, &mut full_on_flush];
         for out in outs {
             let mut io = crate::admin_cli::Io {
+                interactive: true,
                 input: crate::admin_cli::Input::Buffered(&mut std::io::empty()),
                 out,
                 prompt: &mut std::io::sink(),
@@ -6965,13 +7309,14 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
 -----END EC PRIVATE KEY-----
 ";
 
-    #[derive(Clone)]
+    #[derive(Clone, Default)]
     struct MockAdminGrpc {
         list_keysets_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         rotated_expected_ids: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         cron_switches: std::sync::Arc<std::sync::Mutex<Vec<(String, bool)>>>,
         revived_ids: std::sync::Arc<std::sync::Mutex<Vec<i64>>>,
         dismissed: std::sync::Arc<std::sync::Mutex<Vec<(i64, String)>>>,
+        mutations: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     }
 
     impl tonic::server::NamedService for MockAdminGrpc {
@@ -6998,6 +7343,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             let cron_switches = std::sync::Arc::clone(&self.cron_switches);
             let revived_ids = std::sync::Arc::clone(&self.revived_ids);
             let dismissed = std::sync::Arc::clone(&self.dismissed);
+            let mutations = std::sync::Arc::clone(&self.mutations);
             Box::pin(async move {
                 let path = req.uri().path().to_owned();
                 let body_bytes =
@@ -7005,7 +7351,33 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                         .await
                         .unwrap();
                 let payload = if body_bytes.len() >= 5 { &body_bytes[5..] } else { &[] };
+                if !path.ends_with("/WhoAmI") && !path.ends_with("/ListKeysets") {
+                    mutations.lock().unwrap().push(path.clone());
+                }
                 let reply_bytes = match path.as_str() {
+                    "/serialmint.admin.v1.AdminService/GrantPermission"
+                    | "/serialmint.admin.v1.AdminService/RevokePermission"
+                    | "/serialmint.admin.v1.AdminService/ReconcileStuckMelt" => Vec::new(),
+                    "/serialmint.admin.v1.AdminService/ResolvePendingMelt" => {
+                        type Resolution =
+                            crate::proto::admin::resolve_pending_melt_request::Resolution;
+                        type Outcome = crate::proto::admin::resolve_pending_melt_response::Outcome;
+                        let decoded: crate::proto::admin::ResolvePendingMeltRequest =
+                            prost::Message::decode(payload).unwrap();
+                        let outcome = match decoded.resolution.unwrap() {
+                            Resolution::Settle(_) => {
+                                Outcome::Settled(crate::proto::admin::ResolvePendingMeltSettled {
+                                    change_count: 3,
+                                })
+                            },
+                            _ => Outcome::Failed(()),
+                        };
+                        prost::Message::encode_to_vec(
+                            &crate::proto::admin::ResolvePendingMeltResponse {
+                                outcome: Some(outcome),
+                            },
+                        )
+                    },
                     "/serialmint.admin.v1.AdminService/WhoAmI" => {
                         let msg = crate::proto::admin::WhoAmIResponse {
                             public_id: "01955555-5555-7555-8555-555555555555".to_owned(),
@@ -7103,6 +7475,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             cron_switches: std::sync::Arc::clone(&cron_switches),
             revived_ids: std::sync::Arc::clone(&revived_ids),
             dismissed: std::sync::Arc::clone(&dismissed),
+            mutations: std::sync::Arc::default(),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -7375,6 +7748,16 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         args: &[&str],
         stdin_text: &str,
     ) -> Result<(String, String, std::process::ExitCode), String> {
+        run_cli_on(endpoint, session_file, args, stdin_text, true).await
+    }
+
+    async fn run_cli_on(
+        endpoint: &crate::admin_cli::AdminEndpoint,
+        session_file: &std::path::Path,
+        args: &[&str],
+        stdin_text: &str,
+        interactive: bool,
+    ) -> Result<(String, String, std::process::ExitCode), String> {
         let parsed = match crate::admin_cli::parse(&words(args))? {
             crate::admin_cli::Parsed::Request(request) => request,
             crate::admin_cli::Parsed::Help(topic) => {
@@ -7388,6 +7771,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         let mut out = Vec::new();
         let mut prompt = Vec::new();
         let mut io = crate::admin_cli::Io {
+            interactive,
             input: crate::admin_cli::Input::Buffered(&mut input),
             out: &mut out,
             prompt: &mut prompt,
@@ -7725,6 +8109,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         let mut abort_out = Vec::new();
         let mut abort_prompt = Vec::new();
         let mut abort_io = crate::admin_cli::Io {
+            interactive: true,
             input: crate::admin_cli::Input::Buffered(&mut abort_stdin),
             out: &mut abort_out,
             prompt: &mut abort_prompt,
@@ -9421,11 +9806,10 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
     }
 
     #[test]
-    fn parses_json_flag_for_read_subcommands_and_rejects_duplicates_and_mutations() {
+    fn parses_json_flag_for_read_subcommands_and_rejects_duplicates_and_account_mutations() {
         let uid = "01955555-5555-7555-8555-555555555555";
         let uid_v7 =
             database::types::Uuidv7::try_from(uuid::Uuid::try_parse(uid).unwrap()).unwrap();
-        let method = "/serialmint.admin.v1.AdminService/ListKeysets";
 
         assert_eq!(
             parse_authenticated(&["whoami", "--json"]),
@@ -9512,7 +9896,6 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             assert_eq!(error, "--json specified more than once", "{duplicate:?}");
         }
 
-        let digest = "aa".repeat(32);
         for mutation in [
             &["sign-in", "a@b.c", "--json"][..],
             &["sign-out", "--json"],
@@ -9520,31 +9903,351 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             &["totp", "enrol", "--json"],
             &["totp", "confirm", "--json"],
             &["totp", "remove", "--json"],
-            &["permissions", "grant", uid, method, "--json"],
-            &["permissions", "revoke", uid, method, "--json"],
-            &["crons", "enable", "k", "--json"],
-            &["crons", "disable", "k", "--json"],
-            &["keysets", "rotate", "--input-fee", "0", "--json"],
-            &[
-                "melts",
-                "reconcile",
-                "--id",
-                "1",
-                "--pay-message-id",
-                "2",
-                "--payment-hash",
-                &digest,
-                "--reason",
-                "ok",
-                "--fail",
-                "finished",
-                "--json",
-            ],
-            &["melts", "resolve", "1", "--state-version", "2", "--fail", "finished", "--json"],
-            &["messages", "revive", "9", "--json"],
         ] {
             assert!(crate::admin_cli::parse(&words(mutation)).is_err(), "{mutation:?}");
         }
+    }
+
+    fn remote_mutations() -> Vec<(Vec<&'static str>, bool)> {
+        let uid = "01955555-5555-7555-8555-555555555555";
+        let digest = "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
+        let reconcile =
+            ["melts", "reconcile", "--id", "7", "--pay-message-id", "8", "--payment-hash", digest];
+        let fail = ["--fail", "finished", "--reason", "why"];
+        vec![
+            (vec!["permissions", "grant", uid, "ListKeysets"], false),
+            (vec!["permissions", "revoke", uid, "ListKeysets"], false),
+            (vec!["crons", "enable", "a-cron"], false),
+            (vec!["crons", "disable", "a-cron"], true),
+            (vec!["keysets", "rotate", "--input-fee", "5"], true),
+            ([&reconcile[..], &fail].concat(), true),
+            ([&["melts", "resolve", digest, "--state-version", "1"][..], &fail].concat(), true),
+            (vec!["messages", "revive", "7"], true),
+            (vec!["messages", "dismiss", "7", "--reason", "why"], true),
+        ]
+    }
+
+    fn mutation_flags(action: &crate::admin_cli::Action) -> (bool, bool) {
+        match action {
+            crate::admin_cli::Action::PermissionsGrant { json, .. }
+            | crate::admin_cli::Action::PermissionsRevoke { json, .. }
+            | crate::admin_cli::Action::CronsSet {
+                switch: crate::admin_cli::CronSwitch::Enable,
+                json,
+                ..
+            } => (false, *json),
+            crate::admin_cli::Action::CronsSet {
+                switch: crate::admin_cli::CronSwitch::Disable { yes },
+                json,
+                ..
+            }
+            | crate::admin_cli::Action::KeysetsRotate { yes, json, .. }
+            | crate::admin_cli::Action::MeltsReconcile { yes, json, .. }
+            | crate::admin_cli::Action::MessagesRevive { yes, json, .. }
+            | crate::admin_cli::Action::MessagesDismiss { yes, json, .. } => (*yes, *json),
+            other => panic!("not a mutation with flags: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn remote_mutations_take_json_and_only_those_that_ask_take_yes() {
+        for (args, asks) in remote_mutations() {
+            let with = |flags: &[&str]| crate::admin_cli::parse(&words(&[&args, flags].concat()));
+            let flags =
+                |flags: &[&str]| mutation_flags(&parse_authenticated(&[&args, flags].concat()));
+            assert_eq!(flags(&[]), (false, false), "{args:?}");
+            assert_eq!(flags(&["--json"]), (false, true), "{args:?}");
+            assert_eq!(
+                with(&["--json", "--json"]).unwrap_err(),
+                "--json specified more than once",
+                "{args:?}"
+            );
+            with(&["--bad"]).unwrap_err();
+            if asks {
+                assert_eq!(flags(&["--yes"]), (true, false), "{args:?}");
+                assert_eq!(flags(&["--json", "--yes"]), (true, true), "{args:?}");
+                assert_eq!(
+                    with(&["--yes", "--yes"]).unwrap_err(),
+                    "--yes specified more than once",
+                    "{args:?}"
+                );
+            } else {
+                with(&["--yes"]).unwrap_err();
+            }
+        }
+        for reads in [
+            &["crons", "list", "--yes"][..],
+            &["keysets", "list", "--yes"],
+            &["melts", "list-pending", "--yes"],
+            &["messages", "list-dead", "--yes"],
+            &["whoami", "--yes"],
+        ] {
+            crate::admin_cli::parse(&words(reads)).unwrap_err();
+        }
+        for (flag_first, usage) in [
+            (&["crons", "enable", "--json", "k"][..], "usage: serialmint admin crons"),
+            (&["crons", "disable", "--yes", "k"], "usage: serialmint admin crons"),
+            (&["messages", "revive", "--yes", "7"], "usage: serialmint admin messages revive"),
+            (
+                &["messages", "dismiss", "--yes", "7", "--reason", "why"],
+                "usage: serialmint admin messages dismiss",
+            ),
+        ] {
+            let error = crate::admin_cli::parse(&words(flag_first)).unwrap_err();
+            assert!(error.starts_with(usage), "{flag_first:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_grant_takes_one_expiry_and_json_in_any_order() {
+        let grant = ["permissions", "grant", "01955555-5555-7555-8555-555555555555", "ListKeysets"];
+        let expiry = ["--expires-at", "1800000000"];
+        for flags in [[&expiry[..], &["--json"]].concat(), [&["--json"][..], &expiry].concat()] {
+            let crate::admin_cli::Action::PermissionsGrant { expires_at, json, .. } =
+                parse_authenticated(&[&grant[..], &flags].concat())
+            else {
+                panic!("{flags:?} is not a grant");
+            };
+            assert_eq!(
+                expires_at,
+                Some(prost_types::Timestamp { seconds: 1_800_000_000, nanos: 0 })
+            );
+            assert!(json);
+        }
+        for bad in [
+            [&expiry[..], &["--never"]].concat(),
+            [&["--never"][..], &expiry].concat(),
+            [&expiry[..], &expiry].concat(),
+            vec!["--never", "--never"],
+            vec!["--expires-at"],
+        ] {
+            crate::admin_cli::parse(&words(&[&grant[..], &bad].concat())).unwrap_err();
+        }
+    }
+
+    #[tokio::test]
+    async fn without_a_terminal_a_mutation_that_asks_needs_yes_and_json_is_all_of_stdout() {
+        const STEP_UP: &str = "Password: TOTP or recovery code (leave blank if not enrolled): ";
+        const PREIMAGE: &str = "Payment preimage (64 lowercase hex digits): ";
+
+        let dir = test_directory("json-mutations");
+        let token_path = dir.join("session.token");
+        crate::admin_cli::write_session_token(&token_path, "test-token").unwrap();
+        let mock = MockAdminGrpc::default();
+        let list_calls = std::sync::Arc::clone(&mock.list_keysets_calls);
+        let mutations = std::sync::Arc::clone(&mock.mutations);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint: crate::admin_cli::AdminEndpoint =
+            listener.local_addr().unwrap().to_string().parse().unwrap();
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        let (shutdown, stopped) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(mock)
+                .serve_with_incoming_shutdown(incoming, async { stopped.await.unwrap() })
+                .await
+        });
+
+        let uid = "01955555-5555-7555-8555-555555555555";
+        let method = "/serialmint.admin.v1.AdminService/ListKeysets";
+        let preimage = database::queries::melt_quotes::PaymentPreimage::new([0x42; 32]);
+        let hash = preimage.payment_hash().to_hex();
+        let digest = "5a".repeat(32);
+        let settle_input = format!("{}\npw\n\n", preimage.to_hex());
+        let settle_prompt = format!("{PREIMAGE}{STEP_UP}");
+        let settle = ["--settle", "--fee-paid", "1", "--reason", "why"];
+        let fail = ["--fail", "finished", "--reason", "why"];
+        let reconcile =
+            ["melts", "reconcile", "--id", "7", "--pay-message-id", "8", "--payment-hash", &hash];
+        let resolve = ["melts", "resolve", &digest, "--state-version", "1"];
+        let rotate = [
+            "keysets",
+            "rotate",
+            "--input-fee",
+            "75",
+            "--expected-active-keyset-id",
+            ACTIVE_KEYSET_ID,
+        ];
+        let expiry = ["--expires-at", "2027-01-01T00:00:00Z"];
+        let grant = ["permissions", "grant", uid, "ListKeysets"];
+        let cases = [
+            (
+                grant.to_vec(),
+                false,
+                "pw\n\n",
+                STEP_UP,
+                serde_json::json!({
+                    "public_id": uid, "method": method, "outcome": "granted", "expires_at": null,
+                }),
+                "permission granted\n".to_owned(),
+            ),
+            (
+                [&grant[..], &expiry].concat(),
+                false,
+                "pw\n\n",
+                STEP_UP,
+                serde_json::json!({
+                    "public_id": uid,
+                    "method": method,
+                    "outcome": "granted",
+                    "expires_at": "2027-01-01T00:00:00Z",
+                }),
+                "permission granted\n".to_owned(),
+            ),
+            (
+                vec!["permissions", "revoke", uid, "ListKeysets"],
+                false,
+                "pw\n\n",
+                STEP_UP,
+                serde_json::json!({ "public_id": uid, "method": method, "outcome": "revoked" }),
+                "permission revoked\n".to_owned(),
+            ),
+            (
+                vec!["crons", "enable", "a-cron"],
+                false,
+                "",
+                "",
+                serde_json::json!({ "key": "a-cron", "enabled": true }),
+                "cron a-cron: enabled\n".to_owned(),
+            ),
+            (
+                vec!["crons", "disable", "a-cron"],
+                true,
+                "",
+                "",
+                serde_json::json!({ "key": "a-cron", "enabled": false }),
+                "cron a-cron: disabled\n".to_owned(),
+            ),
+            (
+                rotate.to_vec(),
+                true,
+                "pw\n\n",
+                STEP_UP,
+                serde_json::json!({
+                    "keyset_id": ROTATED_KEYSET_ID,
+                    "unit": "sat",
+                    "derivation_index": 2,
+                    "input_fee_parts_per_thousand": 75,
+                }),
+                format!("rotated to {ROTATED_KEYSET_ID} index=2 fee_ppk=75\n"),
+            ),
+            (
+                [&reconcile[..], &settle].concat(),
+                true,
+                &settle_input,
+                &settle_prompt,
+                serde_json::json!({ "id": 7, "outcome": "settled" }),
+                "melt 7 settled\n".to_owned(),
+            ),
+            (
+                [&reconcile[..], &fail].concat(),
+                true,
+                "pw\n\n",
+                STEP_UP,
+                serde_json::json!({ "id": 7, "outcome": "failed" }),
+                "melt 7 failed\n".to_owned(),
+            ),
+            (
+                [&resolve[..], &settle].concat(),
+                true,
+                &settle_input,
+                &settle_prompt,
+                serde_json::json!({
+                    "quote_digest": digest, "outcome": "settled", "change_count": 3,
+                }),
+                format!("melt {digest} settled (change_count=3)\n"),
+            ),
+            (
+                [&resolve[..], &fail].concat(),
+                true,
+                "pw\n\n",
+                STEP_UP,
+                serde_json::json!({
+                    "quote_digest": digest, "outcome": "failed", "change_count": null,
+                }),
+                format!("melt {digest} failed\n"),
+            ),
+            (
+                vec!["messages", "revive", "7"],
+                true,
+                "",
+                "",
+                serde_json::json!({ "id": 7, "outcome": "revived" }),
+                "message 7 revived\n".to_owned(),
+            ),
+            (
+                vec!["messages", "dismiss", "7", "--reason", "why"],
+                true,
+                "",
+                "",
+                serde_json::json!({ "id": 7, "outcome": "dismissed" }),
+                "message 7 dismissed\n".to_owned(),
+            ),
+        ];
+        let needs_yes =
+            "confirmation requires terminal stdin and stderr; pass --yes for non-interactive use";
+        let sent = || std::mem::take(&mut *mutations.lock().unwrap()).len();
+        for (args, asks, answers, secrets, json, text) in &cases {
+            let piped = async |flags: &[&str], input: &str| {
+                let args = [args, flags].concat();
+                run_cli_on(&endpoint, &token_path, &args, input, false).await
+            };
+            let yes: &[&str] = if *asks { &["--yes"] } else { &[] };
+            if *asks {
+                for flags in [&[][..], &["--json"]] {
+                    let refused = piped(flags, &format!("yes\n{answers}")).await.unwrap_err();
+                    assert_eq!(refused, needs_yes, "{args:?}");
+                }
+                assert_eq!(sent(), 0, "{args:?}");
+            }
+            if let Some((label, _)) = secrets.split_once(": ") {
+                let unanswered = piped(yes, "").await.unwrap_err();
+                assert_eq!(unanswered, format!("{label}: unexpected EOF"), "{args:?}");
+                assert_eq!(sent(), 0, "{args:?}");
+            }
+
+            let (out, prompt, _) = piped(yes, answers).await.unwrap();
+            assert_eq!((&out, prompt.as_str()), (text, *secrets), "{args:?}");
+            let (out, prompt, _) = piped(&[yes, &["--json"]].concat(), answers).await.unwrap();
+            assert_eq!(&serde_json::from_str::<serde_json::Value>(&out).unwrap(), json);
+            assert_eq!(prompt, *secrets, "{args:?}");
+            assert_eq!(sent(), 2, "{args:?}");
+
+            if *asks {
+                let args = [&args[..], &["--json"]].concat();
+                let input = format!("yes\n{answers}");
+                let (out, prompt) = run_cli(&endpoint, &token_path, &args, &input).await.unwrap();
+                assert_eq!(&serde_json::from_str::<serde_json::Value>(&out).unwrap(), json);
+                assert!(prompt.contains("Type yes to confirm: "), "{prompt}");
+                assert!(prompt.ends_with(secrets), "{prompt}");
+                assert_eq!(sent(), 1, "{args:?}");
+            }
+        }
+
+        let unlisted = ["keysets", "rotate", "--input-fee", "75"];
+        let refused = run_cli_on(&endpoint, &token_path, &unlisted, "", false).await.unwrap_err();
+        assert_eq!(refused, needs_yes);
+        assert_eq!(list_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        shutdown.send(()).unwrap();
+        server.await.unwrap().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_resolution_without_an_outcome_is_an_error_and_an_unknown_unit_is_shown() {
+        let empty = crate::proto::admin::ResolvePendingMeltResponse { outcome: None };
+        for json in [false, true] {
+            let mut out = Vec::new();
+            let error = crate::admin_cli::write_melt_resolved(&mut out, "aa", empty, json);
+            assert_eq!(error.unwrap_err(), "server returned empty resolution outcome");
+            assert_eq!(out, b"");
+        }
+        let mut out = Vec::new();
+        let rotated = crate::proto::admin::RotateKeysetResponse::default();
+        crate::admin_cli::write_keyset_rotated(&mut out, &rotated, true).unwrap();
+        let shown: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(shown["unit"], "unknown");
     }
 
     #[test]
@@ -11397,6 +12100,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                                 public_id: uid_v7,
                                 method: expected,
                                 expires_at: None,
+                                json: false,
                             },
                         );
                         assert_eq!(
@@ -11404,6 +12108,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                             crate::admin_cli::Action::PermissionsRevoke {
                                 public_id: uid_v7,
                                 method: expected,
+                                json: false,
                             },
                         );
                     }

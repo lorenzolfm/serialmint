@@ -315,6 +315,7 @@ Grantable methods (run `serialmint admin permissions methods` to list):
 Options:
   --expires-at <TIMESTAMP>  Expiry as RFC3339 UTC (YYYY-MM-DDTHH:MM:SSZ) or unix seconds
   --never                   Grant without expiry (default)
+  --json                    Emit a structured JSON response
   -h, --help                Print help
 "
 );
@@ -324,7 +325,7 @@ const ADMIN_PERMISSIONS_REVOKE_HELP: &str = remote_help!(
 Revoke an admin gRPC permission from an admin user
 
 Usage:
-  serialmint admin permissions revoke <public_id> <method> [GLOBAL OPTIONS]
+  serialmint admin permissions revoke <public_id> <method> [--json] [GLOBAL OPTIONS]
 
 Pass a short RPC name (ListKeysets) or full path (/serialmint.admin.v1.AdminService/ListKeysets).
 
@@ -335,6 +336,7 @@ Grantable methods (run `serialmint admin permissions methods` to list):
   GetSolvency, GetControls, SetControls, GetActivity
 
 Options:
+  --json                    Emit a structured JSON response
   -h, --help                Print help
 "
 );
@@ -354,15 +356,21 @@ const ADMIN_CRONS_HELP: &str = remote_help!(
 List, enable, or disable scheduled crons
 
 Usage:
-  serialmint admin crons <list [--json]|enable <key>|disable <key>> [GLOBAL OPTIONS]
+  serialmint admin crons list [--json] [GLOBAL OPTIONS]
+  serialmint admin crons enable <key> [--json] [GLOBAL OPTIONS]
+  serialmint admin crons disable <key> [--yes] [--json] [GLOBAL OPTIONS]
 
 Subcommands:
-  list [--json]  List scheduled crons and their enabled state
+  list           List scheduled crons and their enabled state
   enable <key>   Enable a scheduled cron by key
   disable <key>  Disable a scheduled cron by key (requires confirmation)
 
+Before it disables a cron, prompts for yes when stdin and stderr are terminals.
+Otherwise --yes is required.
+
 Options:
-  --json                    Emit a structured JSON response (list only)
+  --yes                     Skip interactive confirmation (disable only)
+  --json                    Emit a structured JSON response
   -h, --help                Print help
 "
 );
@@ -403,10 +411,15 @@ Rotate the active Cashu mint keyset
 Usage:
   serialmint admin keysets rotate --input-fee <ppk> [OPTIONS] [GLOBAL OPTIONS]
 
+Prompts for yes when stdin and stderr are terminals. Otherwise --yes is required.
+Prompts for the password and any second factor even with --yes.
+
 Options:
   --input-fee <ppk>                  Required input fee in parts per thousand (0..=100000)
   --unit <sat>                       Keyset unit (default: sat)
   --expected-active-keyset-id <id>   Active v2 ID (66 hex digits, skips ListKeysets)
+  --yes                              Skip interactive confirmation
+  --json                             Emit a structured JSON response
   -h, --help                         Print help
 "
 );
@@ -493,7 +506,11 @@ Usage:
   serialmint admin melts reconcile --id <id> --pay-message-id <id>
     --payment-hash <hex> --reason <text>
     (--settle --fee-paid <sat> | --fail <dead:<n>|expired|finished>)
-    [GLOBAL OPTIONS]
+    [--yes] [--json] [GLOBAL OPTIONS]
+
+Prompts for yes when stdin and stderr are terminals. Otherwise --yes is required.
+Prompts for the password and any second factor, and for the payment preimage with
+--settle, even with --yes.
 
 Options:
   --id <id>                    Positive melt quote ID
@@ -503,6 +520,8 @@ Options:
   --settle                     Mark the melt settled (prompts for payment preimage)
   --fee-paid <sat>             Non-negative fee paid in satoshis (required with --settle)
   --fail <state>               Release proofs (dead:<revivals>, expired, or finished)
+  --yes                        Skip interactive confirmation
+  --json                       Emit a structured JSON response
   -h, --help                   Print help
 "
 );
@@ -514,7 +533,11 @@ Resolve a pending Lightning melt by quote digest and state version
 Usage:
   serialmint admin melts resolve <quote-digest> --state-version <n> --reason <text>
     (--settle --fee-paid <sat> | --fail <dead:<n>|expired|finished>)
-    [GLOBAL OPTIONS]
+    [--yes] [--json] [GLOBAL OPTIONS]
+
+Prompts for yes when stdin and stderr are terminals. Otherwise --yes is required.
+Prompts for the password and any second factor, and for the payment preimage with
+--settle, even with --yes.
 
 Options:
   --state-version <n>          Expected positive state version for the melt quote
@@ -522,6 +545,8 @@ Options:
   --settle                     Mark the melt settled (prompts for payment preimage)
   --fee-paid <sat>             Non-negative fee paid in satoshis (required with --settle)
   --fail <state>               Release proofs (dead:<revivals>, expired, or finished)
+  --yes                        Skip interactive confirmation
+  --json                       Emit a structured JSON response
   -h, --help                   Print help
 "
 );
@@ -562,13 +587,15 @@ const ADMIN_MESSAGES_REVIVE_HELP: &str = remote_help!(
     "\
 Revive a dead outbox message by ID
 
-Prompts for yes before sending the request. Revival can dispatch another
-Lightning payment attempt.
+Prompts for yes when stdin and stderr are terminals. Otherwise --yes is required.
+Revival can dispatch another Lightning payment attempt.
 
 Usage:
-  serialmint admin messages revive <id> [GLOBAL OPTIONS]
+  serialmint admin messages revive <id> [--yes] [--json] [GLOBAL OPTIONS]
 
 Options:
+  --yes                     Skip interactive confirmation
+  --json                    Emit a structured JSON response
   -h, --help                Print help
 "
 );
@@ -577,14 +604,17 @@ const ADMIN_MESSAGES_DISMISS_HELP: &str = remote_help!(
     "\
 Dismiss a dead outbox message by ID
 
-Prompts for yes before sending the request. Permanently deletes a dead outbox
-message that is not referenced by a pending melt quote.
+Prompts for yes when stdin and stderr are terminals. Otherwise --yes is required.
+Permanently deletes a dead outbox message that is not referenced by a pending
+melt quote.
 
 Usage:
-  serialmint admin messages dismiss <id> --reason <text> [GLOBAL OPTIONS]
+  serialmint admin messages dismiss <id> --reason <text> [--yes] [--json] [GLOBAL OPTIONS]
 
 Options:
   --reason <text>           Non-empty audit explanation (at most 1024 bytes)
+  --yes                     Skip interactive confirmation
+  --json                    Emit a structured JSON response
   -h, --help                Print help
 "
 );
@@ -2306,6 +2336,12 @@ mod tests {
             crate::commands::HelpTopic::AdminRemovePasskeys,
             crate::commands::HelpTopic::AdminSyncPermissions,
             crate::commands::HelpTopic::AdminControlsSet,
+            crate::commands::HelpTopic::AdminCrons,
+            crate::commands::HelpTopic::AdminKeysetsRotate,
+            crate::commands::HelpTopic::AdminMeltsReconcile,
+            crate::commands::HelpTopic::AdminMeltsResolve,
+            crate::commands::HelpTopic::AdminMessagesRevive,
+            crate::commands::HelpTopic::AdminMessagesDismiss,
         ] {
             let text = crate::commands::help_text(topic);
             assert!(text.contains("--yes"), "{topic:?} missing --yes");
@@ -2350,6 +2386,13 @@ mod tests {
             crate::commands::HelpTopic::AdminMessagesListDead,
             crate::commands::HelpTopic::AdminSolvency,
             crate::commands::HelpTopic::AdminActivity,
+            crate::commands::HelpTopic::AdminPermissionsGrant,
+            crate::commands::HelpTopic::AdminPermissionsRevoke,
+            crate::commands::HelpTopic::AdminKeysetsRotate,
+            crate::commands::HelpTopic::AdminMeltsReconcile,
+            crate::commands::HelpTopic::AdminMeltsResolve,
+            crate::commands::HelpTopic::AdminMessagesRevive,
+            crate::commands::HelpTopic::AdminMessagesDismiss,
         ] {
             let text = crate::commands::help_text(topic);
             assert!(text.contains("--json"), "{topic:?} missing --json in:\n{text}");

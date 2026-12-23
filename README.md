@@ -294,7 +294,7 @@ Keep the plaintext connection to the mint private.
 | `list` | `serialmint admin list [--after <id>] [--active-only]` |
 | `totp` | `serialmint admin totp <enrol\|confirm\|remove>` |
 | `permissions` | `serialmint admin permissions <list\|grant\|revoke\|methods> ...` |
-| `crons` | `serialmint admin crons <list\|enable <key>\|disable <key>>` |
+| `crons` | `serialmint admin crons <list\|enable <key>\|disable <key> [--yes]>` |
 | `keysets` | `serialmint admin keysets <list\|rotate --input-fee <ppk> [--unit sat] ...>` |
 | `logs` | `serialmint admin logs list [--before <id>\|--after <id>] [--order <asc\|desc>] ...` |
 | `melts` | `serialmint admin melts <list-pending\|reconcile\|resolve> ...` |
@@ -307,8 +307,19 @@ full gRPC path (`/serialmint.admin.v1.AdminService/ListKeysets`). Run
 `serialmint admin permissions methods` to list all grantable permission names offline.
 
 Add `--json` to `whoami`, `list`, `permissions list`, `crons list`, `keysets list`, `logs list`,
-`melts list-pending`, `messages list-dead`, `solvency` or `activity` for structured output.
-Errors still go to stderr as text.
+`melts list-pending`, `messages list-dead`, `solvency` or `activity` for structured output. The
+commands that change something take it too: `permissions grant` and `revoke`, `crons enable` and
+`disable`, `keysets rotate`, `melts reconcile` and `resolve`, `messages revive` and `dismiss`, and
+`controls set`. Prompts and errors still go to stderr as text.
+
+`crons disable`, `keysets rotate`, `melts reconcile`, `melts resolve`, `messages revive` and
+`messages dismiss` ask you to type `yes` when stdin and stderr are terminals. If either is
+redirected, pass `--yes`. `controls set` does the same when it would stop minting or melting.
+`--yes` never skips the password, the second factor or the payment preimage.
+
+```sh
+serialmint admin crons disable settle-pending-melts --yes --json | jq .enabled
+```
 
 When the server refuses a request, the CLI prints one line with the flag or argument at fault, or
 else the kind of error, then the cause and, when it knows one, the next command to run:
@@ -379,7 +390,7 @@ melts and dead outbox messages over the admin gRPC API:
 | `serialmint admin melts resolve` | Resolve by quote digest and state version with step-up. |
 | `serialmint admin solvency` | Show liabilities, reserves and ledger anomalies. |
 | `serialmint admin messages list-dead` | List dead outbox messages (`--address` filter). |
-| `serialmint admin messages revive <id>` | Type `yes` to retry a dead message. |
+| `serialmint admin messages revive <id>` | Retry a dead message (type `yes` or pass `--yes`). |
 
 The `GetSolvency` permission grants access to `admin solvency`. The command and the
 `check-solvency` cron use the same calculation.
@@ -511,7 +522,7 @@ reporting or supplied an inconsistent result. With `--json`, these are a null `l
 an `unknown` outcome, and failures include the full stored error.
 
 Startup logs a warning listing disabled scheduled crons. Disabling a cron requires typing
-`yes` to confirm, prevents future claims, and lets a run already in progress finish.
+`yes` or passing `--yes`, prevents future claims, and lets a run already in progress finish.
 
 **Metrics and alerts.** The shared cron runner records these OpenTelemetry metrics. See
 [Metrics](#metrics) for their Prometheus names:

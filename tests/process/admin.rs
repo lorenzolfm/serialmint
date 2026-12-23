@@ -525,12 +525,12 @@ async fn tty_sign_in_hides_secrets_and_remains_interruptible_until_the_reply() {
     }
 }
 
-struct ControlsCli {
+struct AdminCli {
     directory: std::path::PathBuf,
     endpoint: String,
 }
 
-impl ControlsCli {
+impl AdminCli {
     fn command(&self, args: &[&str]) -> tokio::process::Command {
         let mut command = crate::binary(&self.directory, &[]);
         command
@@ -601,30 +601,70 @@ fn disabled_in(json: &[u8]) -> (bool, bool) {
     (controls["mint_disabled"].as_bool().unwrap(), controls["melt_disabled"].as_bool().unwrap())
 }
 
+async fn solo_admin(name: &str, database_url: &str) -> (crate::booted::Booted, AdminCli, String) {
+    let made =
+        run_command_args(name, &["create", "--solo"], database_url, KEYS, "admin@example.com\n")
+            .await;
+    assert!(made.status.success(), "{made:?}");
+    let made = String::from_utf8(made.stdout).unwrap();
+    let password = shown(&made, "password").to_owned();
+    let booted = crate::booted::Booted::start(name, database_url, &[]).await;
+    let cli = AdminCli {
+        directory: crate::directory(&format!("{name}_cli")),
+        endpoint: booted.admin_address.to_string(),
+    };
+    let signed_in = cli.piped(&["sign-in", "admin@example.com"], &format!("{password}\n\n")).await;
+    assert!(signed_in.status.success(), "{signed_in:?}");
+    (booted, cli, password)
+}
+
+#[tokio::test]
+async fn crons_disable_asks_on_a_terminal_and_needs_yes_without_one() {
+    let test_database = database::testing::test_database().await;
+    let (booted, cli, password) = solo_admin("crons_disable_asks", test_database.url()).await;
+    let new_password = "correct horse battery staple 42!";
+    let change = format!("{password}\n{new_password}\n{new_password}\n\n");
+    let changed = cli.piped(&["change-password"], &change).await;
+    assert!(changed.status.success(), "{changed:?}");
+    let disable = ["crons", "disable", "settle-pending-melts", "--json"];
+    let expected = serde_json::json!({ "key": "settle-pending-melts", "enabled": false });
+
+    let refused = cli.piped(&disable, "").await;
+    let (_master, slave) = open_pty();
+    let redirected = cli
+        .command(&disable)
+        .stdin(slave)
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .await
+        .unwrap();
+    for output in [refused, redirected] {
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(output.stdout, b"");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("pass --yes for non-interactive use"), "{stderr}");
+        assert!(!stderr.contains("Type yes"), "{stderr}");
+    }
+
+    let (status, stdout, shown) = cli.on_a_terminal(&disable, "yes\n").await;
+    assert!(status.success(), "{shown}");
+    assert!(shown.contains("Type yes to confirm"), "{shown}");
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&stdout).unwrap(), expected);
+
+    let confirmed = cli.piped(&[&disable[..], &["--yes"]].concat(), "").await;
+    assert!(confirmed.status.success(), "{confirmed:?}");
+    assert_eq!(confirmed.stderr, b"");
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&confirmed.stdout).unwrap(), expected);
+
+    booted.terminate().await.well();
+}
+
 #[tokio::test]
 async fn controls_set_asks_before_it_stops_minting_or_melting() {
     let test_database = database::testing::test_database().await;
-    let name = "controls_set_asks";
-    let made = run_command_args(
-        name,
-        &["create", "--solo"],
-        test_database.url(),
-        KEYS,
-        "admin@example.com\n",
-    )
-    .await;
-    assert!(made.status.success(), "{made:?}");
-    let made = String::from_utf8(made.stdout).unwrap();
-    let password = shown(&made, "password");
-    let booted = crate::booted::Booted::start(name, test_database.url(), &[]).await;
-    let cli = ControlsCli {
-        directory: crate::directory("controls_set_asks_cli"),
-        endpoint: booted.admin_address.to_string(),
-    };
+    let (booted, cli, password) = solo_admin("controls_set_asks", test_database.url()).await;
     let new_password = "correct horse battery staple 42!";
     let stop_both = ["controls", "set", "--mint-disabled", "true", "--melt-disabled", "true"];
-    let signed_in = cli.piped(&["sign-in", "admin@example.com"], &format!("{password}\n\n")).await;
-    assert!(signed_in.status.success(), "{signed_in:?}");
     let early = cli.piped(&stop_both, "").await;
     assert_eq!(early.status.code(), Some(1));
     let stderr = String::from_utf8(early.stderr).unwrap();
