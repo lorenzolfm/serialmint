@@ -255,9 +255,10 @@ fn admin_service(rpcs: &[Rpc]) -> Result<String, std::fmt::Error> {
         )?;
         writeln!(
             out,
-            "    ) -> impl Future<Output = Result<tonic::Response<crate::proto::admin::{}>, \
-             tonic::Status>> + Send + 'static;",
-            rpc.response
+            "    ) -> impl Future<Output = <Self::{}Mode as crate::grpc::admin::SessionMode<\
+             crate::proto::admin::{}>>::Answer<tonic::Response<crate::proto::admin::{}>>> \
+             + Send + 'static;",
+            rpc.name, rpc.request, rpc.response
         )?;
     }
     writeln!(out, "}}")?;

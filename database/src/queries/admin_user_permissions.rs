@@ -126,7 +126,13 @@ crate::types::sql::delegate_from_sql!(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, diesel::expression::AsExpression)]
 #[diesel(sql_type = crate::schema::sql_types::AdminPermissionMethod)]
-struct LegacyMethod(PermissionMethod);
+pub(crate) struct LegacyMethod(PermissionMethod);
+
+impl Clone for crate::schema::sql_types::AdminPermissionMethod {
+    fn clone(&self) -> Self {
+        Self
+    }
+}
 
 crate::types::sql::format_to_sql!(
     LegacyMethod as crate::schema::sql_types::AdminPermissionMethod,
@@ -318,6 +324,17 @@ fn held(now: crate::TransactionAt) -> Held {
         .is_null()
         .or(crate::schema::admin_user_permissions::expires_at.gt(now));
     crate::schema::admin_user_permissions::revoked_at.is_null().and(unexpired)
+}
+
+type IsLive = diesel::dsl::And<
+    diesel::dsl::And<MatchesMethod, Held>,
+    diesel::dsl::LtEq<crate::schema::admin_user_permissions::granted_at, crate::TransactionAt>,
+>;
+
+pub(crate) fn is_live(method: PermissionMethod, now: crate::TransactionAt) -> IsLive {
+    matches_method(method)
+        .and(held(now))
+        .and(crate::schema::admin_user_permissions::granted_at.le(now))
 }
 
 fn held_of(

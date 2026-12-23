@@ -175,20 +175,6 @@ pub enum ReserveBalanceStatus {
     Unavailable,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[must_use]
-pub struct AdminSolvencyReport {
-    pub report: SolvencyReport,
-    pub reserves: ReserveBalanceStatus,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[must_use]
-pub enum GetSolvencyOutcome {
-    Reported(AdminSolvencyReport),
-    Refused(crate::admin_permissions::PermissionRefused),
-}
-
 async fn report_in(
     connection: &mut database::ReadConnection<'_>,
 ) -> Result<SolvencyReport, database::Error> {
@@ -248,25 +234,20 @@ pub async fn report(database: &database::Pool) -> Result<SolvencyReport, databas
     Ok(report)
 }
 
-pub async fn get_solvency(
-    database: &database::Pool,
+pub async fn report_for_admin(
+    connection: &mut database::ReadConnection<'_>,
+    permitted: &crate::admin_permissions::Permitted,
+) -> Result<SolvencyReport, database::Error> {
+    permitted.assert_to(crate::admin_permissions::Permission::GET_SOLVENCY);
+    report_in(connection).await
+}
+
+pub async fn reserves_against(
+    report: &SolvencyReport,
     reserves: &dyn ReserveBalance,
-    token: &crate::admin_sessions::Token,
-) -> Result<GetSolvencyOutcome, database::Error> {
-    let permission = crate::admin_permissions::Permission::GET_SOLVENCY;
-    let queried = crate::admin_permissions::permitted_read(
-        database,
-        token,
-        permission,
-        async move |connection| report_in(connection).await,
-    )
-    .await?;
-    let report = match queried {
-        std::ops::ControlFlow::Continue(report) => report,
-        std::ops::ControlFlow::Break(refused) => return Ok(GetSolvencyOutcome::Refused(refused)),
-    };
+) -> ReserveBalanceStatus {
     let balances = reserves.reserve_balances().await;
-    let reserves = match balances.and_then(|balances| report.evaluate(balances)) {
+    match balances.and_then(|balances| report.evaluate(balances)) {
         Ok(evaluation) => ReserveBalanceStatus::Available(evaluation),
         Err(error) => {
             tracing::warn!(%error, "LND reserve balances unavailable for admin solvency check");
@@ -277,8 +258,7 @@ pub async fn get_solvency(
                 ReserveBalanceError::Unavailable(_) => ReserveBalanceStatus::Unavailable,
             }
         },
-    };
-    Ok(GetSolvencyOutcome::Reported(AdminSolvencyReport { report, reserves }))
+    }
 }
 
 #[cfg(test)]
@@ -595,14 +575,6 @@ mod tests {
         assert_eq!(anomalous_limbo.uncovered_deficit_satoshis(), 0);
     }
 
-    struct ForbiddenBalance;
-
-    impl crate::solvency::ReserveBalance for ForbiddenBalance {
-        fn reserve_balances(&self) -> crate::solvency::ReserveBalanceFuture<'_> {
-            panic!("an unauthorized request reached LND")
-        }
-    }
-
     struct StubBalance(Result<crate::solvency::LndBalances, crate::solvency::ReserveBalanceError>);
 
     impl crate::solvency::ReserveBalance for StubBalance {
@@ -612,8 +584,27 @@ mod tests {
         }
     }
 
+    async fn report_for_admin(
+        database: &database::Pool,
+        token: &crate::admin_sessions::Token,
+    ) -> Result<
+        Result<crate::solvency::SolvencyReport, crate::admin_permissions::PermissionRefused>,
+        database::Error,
+    > {
+        let permission = crate::admin_permissions::Permission::GET_SOLVENCY;
+        crate::admin_permissions::tests::run(
+            database,
+            token,
+            permission,
+            async |connection, permitted| {
+                crate::solvency::report_for_admin(connection, permitted).await
+            },
+        )
+        .await
+    }
+
     #[tokio::test]
-    async fn get_solvency_checks_session_permission_and_handles_reserve_balance_availability() {
+    async fn the_report_checks_session_permission_and_handles_reserve_balance_availability() {
         let setup = setup_with_outstanding_ecash().await;
         let balances = crate::solvency::LndBalances {
             channel_local_satoshis: 1_000,
@@ -625,46 +616,25 @@ mod tests {
         )));
 
         let unknown_token = crate::admin_sessions::Token::generate().unwrap();
-        let no_session =
-            crate::solvency::get_solvency(&setup.database, &ForbiddenBalance, &unknown_token)
-                .await
-                .unwrap();
-        assert_eq!(
-            no_session,
-            crate::solvency::GetSolvencyOutcome::Refused(
-                crate::admin_permissions::PermissionRefused::NoSession,
-            ),
-        );
+        let no_session = report_for_admin(&setup.database, &unknown_token).await.unwrap();
+        assert_eq!(no_session, Err(crate::admin_permissions::PermissionRefused::NoSession,),);
 
         let initial_signed = setup.signed_in(setup.password.expose()).await;
-        let must_change = crate::solvency::get_solvency(
-            &setup.database,
-            &ForbiddenBalance,
-            &initial_signed.token,
-        )
-        .await
-        .unwrap();
+        let must_change = report_for_admin(&setup.database, &initial_signed.token).await.unwrap();
         assert_eq!(
             must_change,
-            crate::solvency::GetSolvencyOutcome::Refused(
-                crate::admin_permissions::PermissionRefused::MustChangePassword,
-            ),
+            Err(crate::admin_permissions::PermissionRefused::MustChangePassword,),
         );
 
         let first = crate::admin_permissions::tests::first(&setup).await;
         let other = crate::admin_permissions::tests::other(&setup, "solv-other@example.com").await;
 
-        let forbidden =
-            crate::solvency::get_solvency(&setup.database, &ForbiddenBalance, &other.token)
-                .await
-                .unwrap();
+        let forbidden = report_for_admin(&setup.database, &other.token).await.unwrap();
         assert_eq!(
             forbidden,
-            crate::solvency::GetSolvencyOutcome::Refused(
-                crate::admin_permissions::PermissionRefused::Forbidden(
-                    crate::admin_permissions::Permission::GET_SOLVENCY
-                ),
-            ),
+            Err(crate::admin_permissions::PermissionRefused::Forbidden(
+                crate::admin_permissions::Permission::GET_SOLVENCY
+            ),),
         );
 
         let (cipher, indexes) = (seal::testing::cipher(), blind_index::testing::indexes());
@@ -696,19 +666,13 @@ mod tests {
         .unwrap();
         assert_eq!(granted, crate::admin_permissions::GrantOutcome::Granted);
 
-        let reported =
-            crate::solvency::get_solvency(&setup.database, &available, &other.token).await.unwrap();
-        let crate::solvency::GetSolvencyOutcome::Reported(admin_report) = reported else {
-            panic!("expected Reported, got {reported:?}");
-        };
-        assert_eq!(admin_report.report.total_outstanding_satoshis, 16);
-        assert_eq!(admin_report.report.keysets.len(), 1);
-        assert_eq!(admin_report.report.ledger_anomalies, Vec::new());
+        let report = report_for_admin(&setup.database, &other.token).await.unwrap().unwrap();
+        assert_eq!(report.total_outstanding_satoshis, 16);
+        assert_eq!(report.keysets.len(), 1);
+        assert_eq!(report.ledger_anomalies, Vec::new());
         assert_eq!(
-            admin_report.reserves,
-            crate::solvency::ReserveBalanceStatus::Available(
-                admin_report.report.evaluate(balances).unwrap()
-            )
+            crate::solvency::reserves_against(&report, &available).await,
+            crate::solvency::ReserveBalanceStatus::Available(report.evaluate(balances).unwrap())
         );
 
         let channel_only =
@@ -716,21 +680,13 @@ mod tests {
                 channel_local_satoshis: 123,
                 message: "wallet denied".to_owned(),
             }));
-        let partial = crate::solvency::get_solvency(&setup.database, &channel_only, &other.token)
-            .await
-            .unwrap();
-        let crate::solvency::GetSolvencyOutcome::Reported(partial) = partial else {
-            panic!("expected reported channel");
-        };
-        assert_eq!(partial.reserves, crate::solvency::ReserveBalanceStatus::ChannelOnly(123));
-
-        let degraded = crate::solvency::get_solvency(&setup.database, &unavailable, &other.token)
-            .await
-            .unwrap();
-        let crate::solvency::GetSolvencyOutcome::Reported(degraded_report) = degraded else {
-            panic!("expected Reported on unavailable balance, got {degraded:?}");
-        };
-        assert_eq!(degraded_report.report.total_outstanding_satoshis, 16);
-        assert_eq!(degraded_report.reserves, crate::solvency::ReserveBalanceStatus::Unavailable);
+        assert_eq!(
+            crate::solvency::reserves_against(&report, &channel_only).await,
+            crate::solvency::ReserveBalanceStatus::ChannelOnly(123)
+        );
+        assert_eq!(
+            crate::solvency::reserves_against(&report, &unavailable).await,
+            crate::solvency::ReserveBalanceStatus::Unavailable
+        );
     }
 }

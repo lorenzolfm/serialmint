@@ -51,55 +51,83 @@ pub struct Call<'a> {
     pub trace_id: Option<database::queries::admin_logs::TraceId>,
 }
 
-async fn open_with<T, Gate>(
-    database: &database::Pool,
-    cipher: &impl seal::Seal,
-    call: Call<'_>,
-    gate: Gate,
-) -> Result<(Opened, T), Error>
-where
-    Gate: AsyncFn(
-        &mut database::WriteConnection<'_>,
-        Option<&database::queries::admin_sessions::TokenDigest>,
-    ) -> Result<(Option<database::types::AdminSessionId>, T), database::Error>,
-{
-    let Call { commit, token, method, body, trace_id } = call;
-    assert!(body.len() <= BODY_BYTES_MAX, "{}: an admin's request is bounded", body.len());
-    let digest = token.map(crate::admin_sessions::Token::digest);
-    let body: Option<seal::Ciphertext<database::queries::admin_logs::BodyClass>> =
-        if body.is_empty() { None } else { Some(cipher.seal(body).map_err(Error::Seal)?) };
-    let created = database.write(async move |connection| {
-        let (admin_session_id, out) = gate(connection, digest.as_ref()).await?;
+type SealedBody = Option<seal::Ciphertext<database::queries::admin_logs::BodyClass>>;
+
+struct Prepared {
+    commit: Option<database::queries::admin_logs::Commit>,
+    digest: Option<database::queries::admin_sessions::TokenDigest>,
+    method: database::queries::admin_logs::Method,
+    body: SealedBody,
+    trace_id: Option<database::queries::admin_logs::TraceId>,
+}
+
+impl Prepared {
+    fn seal(cipher: &impl seal::Seal, call: &Call<'_>) -> Result<Self, Error> {
+        let Call { commit, token, method, body, trace_id } = *call;
+        assert!(body.len() <= BODY_BYTES_MAX, "{}: an admin's request is bounded", body.len());
+        let body =
+            if body.is_empty() { None } else { Some(cipher.seal(body).map_err(Error::Seal)?) };
+        let digest = token.map(crate::admin_sessions::Token::digest);
+        Ok(Self { commit, digest, method, body, trace_id })
+    }
+
+    async fn create(
+        &self,
+        connection: &mut database::WriteConnection<'_>,
+        admin_session_id: Option<database::types::AdminSessionId>,
+    ) -> Result<database::types::AdminLogId, database::Error> {
         let log = database::queries::admin_logs::NewLog {
             admin_session_id,
-            method,
-            body: body.as_ref(),
-            commit,
-            trace_id,
+            method: self.method,
+            body: self.body.as_ref(),
+            commit: self.commit,
+            trace_id: self.trace_id,
         };
-        let id = database::queries::admin_logs::create(connection, log).await?;
-        Ok((id, out))
-    });
-    let (id, out) = created.await.map_err(Error::Database)?;
-    Ok((Opened { id, answered: false }, out))
+        database::queries::admin_logs::create(connection, log).await
+    }
+
+    async fn create_gated(
+        &self,
+        connection: &mut database::WriteConnection<'_>,
+        permission: crate::admin_permissions::Permission,
+    ) -> Result<(database::types::AdminLogId, GateResult), database::Error> {
+        assert_eq!(
+            self.method.name(),
+            permission.method().name(),
+            "a request is gated by the permission of its own RPC"
+        );
+        let crate::admin_permissions::Gated { session_id, permitted } = match &self.digest {
+            None => crate::admin_permissions::Gated {
+                session_id: None,
+                permitted: Err(crate::admin_permissions::PermissionRefused::NoSession),
+            },
+            Some(digest) => crate::admin_permissions::gate(connection, digest, permission).await?,
+        };
+        let id = self.create(connection, session_id).await?;
+        Ok((id, permitted))
+    }
 }
+
+type GateResult =
+    Result<crate::admin_permissions::Permitted, crate::admin_permissions::PermissionRefused>;
 
 pub async fn open(
     database: &database::Pool,
     cipher: &impl seal::Seal,
     call: Call<'_>,
 ) -> Result<Opened, Error> {
-    let (opened, ()) = open_with(database, cipher, call, async |connection, digest| {
-        let admin_session_id = match digest {
+    let prepared = Prepared::seal(cipher, &call)?;
+    let created = database.write(async move |connection| {
+        let admin_session_id = match &prepared.digest {
             None => None,
             Some(digest) => database::queries::admin_sessions::find_by_token(connection, digest)
                 .await?
                 .map(|session| session.id()),
         };
-        Ok((admin_session_id, ()))
-    })
-    .await?;
-    Ok(opened)
+        prepared.create(connection, admin_session_id).await
+    });
+    let id = created.await.map_err(Error::Database)?;
+    Ok(Opened { id, answered: false })
 }
 
 pub async fn open_permissioned(
@@ -107,25 +135,43 @@ pub async fn open_permissioned(
     cipher: &impl seal::Seal,
     call: Call<'_>,
     permission: crate::admin_permissions::Permission,
-) -> Result<(Opened, crate::admin_permissions::Check), Error> {
-    open_with(database, cipher, call, async move |connection, digest| {
-        let Some(digest) = digest else {
-            return Ok((None, crate::admin_permissions::Check::NoSession));
-        };
-        let gated = crate::admin_permissions::gate(connection, digest, permission);
-        Ok(match gated.await? {
-            crate::admin_permissions::Gated::NoSession => {
-                (None, crate::admin_permissions::Check::NoSession)
-            },
-            crate::admin_permissions::Gated::Ended(session_id) => {
-                (Some(session_id), crate::admin_permissions::Check::NoSession)
-            },
-            crate::admin_permissions::Gated::Checked { session_id, checked } => {
-                (Some(session_id), checked.into())
-            },
-        })
-    })
-    .await
+) -> Result<(Opened, Result<(), crate::admin_permissions::PermissionRefused>), Error> {
+    let prepared = Prepared::seal(cipher, &call)?;
+    let created = database.write(async move |connection| {
+        let (id, permitted) = prepared.create_gated(connection, permission).await?;
+        Ok((id, permitted.map(drop)))
+    });
+    let (id, permitted) = created.await.map_err(Error::Database)?;
+    Ok((Opened { id, answered: false }, permitted))
+}
+
+pub struct Answer<T> {
+    pub code: database::queries::admin_logs::Code,
+    pub value: T,
+}
+
+pub async fn audited<T, Work>(
+    database: &database::Pool,
+    cipher: &impl seal::Seal,
+    call: Call<'_>,
+    permission: crate::admin_permissions::Permission,
+    work: Work,
+) -> Result<T, Error>
+where
+    Work: AsyncFn(
+        &mut database::WriteConnection<'_>,
+        Result<&crate::admin_permissions::Permitted, crate::admin_permissions::PermissionRefused>,
+    ) -> Result<Answer<T>, database::Error>,
+{
+    let prepared = Prepared::seal(cipher, &call)?;
+    let answered = database.write(async move |connection| {
+        let (id, permitted) = prepared.create_gated(connection, permission).await?;
+        let gated = permitted.as_ref().map_err(|refused| *refused);
+        let Answer { code, value } = work(connection, gated).await?;
+        database::queries::admin_logs::answer(connection, id, code).await?;
+        Ok(value)
+    });
+    answered.await.map_err(Error::Database)
 }
 
 pub async fn answer(
@@ -141,23 +187,6 @@ pub async fn answer(
     opened.answered = answered.is_ok();
     answered
 }
-
-#[derive(Debug)]
-pub enum ListError {
-    Database(database::Error),
-    Open(seal::OpenError),
-}
-
-impl std::fmt::Display for ListError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Database(error) => error.fmt(formatter),
-            Self::Open(error) => write!(formatter, "an admin log's body didn't open: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for ListError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LoggedSession {
@@ -186,13 +215,6 @@ pub struct ListRequest {
     pub codes: Vec<database::queries::admin_logs::Code>,
     pub time_range: database::queries::admin_logs::TimeRange,
     pub mutations_only: bool,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-#[must_use]
-pub enum ListOutcome {
-    Listed(database::Page<DecryptedLog>),
-    Refused(crate::admin_permissions::PermissionRefused),
 }
 
 fn expand_methods(
@@ -224,66 +246,40 @@ fn expand_methods(
 }
 
 pub async fn list(
-    database: &database::Pool,
+    connection: &mut database::ReadConnection<'_>,
+    permitted: &crate::admin_permissions::Permitted,
     cipher: &impl seal::Open,
-    token: &crate::admin_sessions::Token,
-    request: ListRequest,
-) -> Result<ListOutcome, ListError> {
-    let ListRequest {
-        order,
-        page_size,
-        methods,
-        admin_public_id,
-        codes,
-        time_range,
-        mutations_only,
-    } = request;
-    let stored_methods = expand_methods(&methods, mutations_only);
-    let permission = crate::admin_permissions::Permission::LIST_ADMIN_LOGS;
-    let read = crate::admin_permissions::permitted_read(
-        database,
-        token,
-        permission,
-        async move |connection| {
-            let query = database::queries::admin_logs::ListQuery {
-                order,
-                page_size,
-                methods: stored_methods.as_deref(),
-                admin_public_id,
-                codes: &codes,
-                time_range,
-            };
-            let page = database::queries::admin_logs::list(connection, query).await?;
-            let mut admin_user_ids: Vec<database::types::AdminUserId> = page
-                .rows()
-                .iter()
-                .filter_map(|row| row.session.map(|session| session.admin_user_id))
-                .collect();
-            admin_user_ids.sort_unstable();
-            admin_user_ids.dedup();
-            let mut public_ids = std::collections::BTreeMap::new();
-            if !admin_user_ids.is_empty() {
-                for named in
-                    database::queries::admin_users::public_ids(connection, &admin_user_ids).await?
-                {
-                    public_ids.insert(named.id, named.public_id);
-                }
-                assert_eq!(public_ids.len(), admin_user_ids.len());
-            }
-            Ok((page, public_ids))
-        },
-    )
-    .await
-    .map_err(ListError::Database)?;
-    let (page, public_ids) = match read {
-        std::ops::ControlFlow::Continue(listed) => listed,
-        std::ops::ControlFlow::Break(refused) => return Ok(ListOutcome::Refused(refused)),
+    request: &ListRequest,
+) -> Result<Result<database::Page<DecryptedLog>, seal::OpenError>, database::Error> {
+    permitted.assert_to(crate::admin_permissions::Permission::LIST_ADMIN_LOGS);
+    let stored_methods = expand_methods(&request.methods, request.mutations_only);
+    let query = database::queries::admin_logs::ListQuery {
+        order: request.order,
+        page_size: request.page_size,
+        methods: stored_methods.as_deref(),
+        admin_public_id: request.admin_public_id,
+        codes: &request.codes,
+        time_range: request.time_range,
     };
-    let logs = page.try_map(|row| {
+    let page = database::queries::admin_logs::list(connection, query).await?;
+    let mut admin_user_ids: Vec<database::types::AdminUserId> = page
+        .rows()
+        .iter()
+        .filter_map(|row| row.session.map(|session| session.admin_user_id))
+        .collect();
+    admin_user_ids.sort_unstable();
+    admin_user_ids.dedup();
+    let mut public_ids = std::collections::BTreeMap::new();
+    if !admin_user_ids.is_empty() {
+        for named in database::queries::admin_users::public_ids(connection, &admin_user_ids).await?
+        {
+            public_ids.insert(named.id, named.public_id);
+        }
+        assert_eq!(public_ids.len(), admin_user_ids.len());
+    }
+    Ok(page.try_map(|row| {
         let body = match row.body {
-            Some(sealed) => {
-                cipher.open::<seal::AdminLog, Vec<u8>, _>(&sealed).map_err(ListError::Open)?
-            },
+            Some(sealed) => cipher.open::<seal::AdminLog, Vec<u8>, _>(&sealed)?,
             None => Vec::new(),
         };
         let session = row.session.map(|session| {
@@ -302,8 +298,7 @@ pub async fn list(
             at: row.at,
             code: row.code,
         })
-    })?;
-    Ok(ListOutcome::Listed(logs))
+    }))
 }
 
 #[cfg(test)]
@@ -502,6 +497,30 @@ mod tests {
         assert!(logs.iter().all(|log| log.ends_with(" 0")), "{logs:?}");
     }
 
+    async fn list(
+        database: &database::Pool,
+        cipher: &seal::Cipher,
+        token: &crate::admin_sessions::Token,
+        request: crate::admin_logs::ListRequest,
+    ) -> Result<
+        Result<
+            database::Page<crate::admin_logs::DecryptedLog>,
+            crate::admin_permissions::PermissionRefused,
+        >,
+        seal::OpenError,
+    > {
+        let permission = crate::admin_permissions::Permission::LIST_ADMIN_LOGS;
+        let listed = crate::admin_permissions::tests::run(
+            database,
+            token,
+            permission,
+            async |connection, permitted| {
+                crate::admin_logs::list(connection, permitted, cipher, &request).await
+            },
+        );
+        listed.await.unwrap().map_or_else(|refused| Ok(Err(refused)), |page| page.map(Ok))
+    }
+
     #[tokio::test]
     async fn list_decrypts_paginates_joins_answers_and_enforces_permission() {
         let setup = crate::admin_sessions::tests::setup().await;
@@ -519,26 +538,15 @@ mod tests {
             }
         };
         let outcome =
-            crate::admin_logs::list(&setup.database, &cipher, &unauthed, list_request(None, 10))
-                .await
-                .unwrap();
-        assert!(matches!(
-            outcome,
-            crate::admin_logs::ListOutcome::Refused(
-                crate::admin_permissions::PermissionRefused::NoSession,
-            )
-        ));
+            list(&setup.database, &cipher, &unauthed, list_request(None, 10)).await.unwrap();
+        assert!(matches!(outcome, Err(crate::admin_permissions::PermissionRefused::NoSession,)));
 
         let token = setup.signed_in(setup.password.expose()).await.token;
         let must_change =
-            crate::admin_logs::list(&setup.database, &cipher, &token, list_request(None, 10))
-                .await
-                .unwrap();
+            list(&setup.database, &cipher, &token, list_request(None, 10)).await.unwrap();
         assert!(matches!(
             must_change,
-            crate::admin_logs::ListOutcome::Refused(
-                crate::admin_permissions::PermissionRefused::MustChangePassword,
-            )
+            Err(crate::admin_permissions::PermissionRefused::MustChangePassword,)
         ));
 
         *setup.clock.lock().unwrap() += time::Duration::seconds(1);
@@ -553,16 +561,12 @@ mod tests {
         assert!(matches!(changed, crate::admin_sessions::ChangePasswordOutcome::Changed));
 
         let forbidden =
-            crate::admin_logs::list(&setup.database, &cipher, &token, list_request(None, 10))
-                .await
-                .unwrap();
+            list(&setup.database, &cipher, &token, list_request(None, 10)).await.unwrap();
         assert!(matches!(
             forbidden,
-            crate::admin_logs::ListOutcome::Refused(
-                crate::admin_permissions::PermissionRefused::Forbidden(
-                    crate::admin_permissions::Permission::LIST_ADMIN_LOGS
-                ),
-            )
+            Err(crate::admin_permissions::PermissionRefused::Forbidden(
+                crate::admin_permissions::Permission::LIST_ADMIN_LOGS
+            ),)
         ));
 
         setup
@@ -597,11 +601,8 @@ mod tests {
             .unwrap();
         }
 
-        let first =
-            crate::admin_logs::list(&setup.database, &cipher, &token, list_request(None, 2))
-                .await
-                .unwrap();
-        let crate::admin_logs::ListOutcome::Listed(page_one) = first else {
+        let first = list(&setup.database, &cipher, &token, list_request(None, 2)).await.unwrap();
+        let Ok(page_one) = first else {
             panic!("expected Listed, got {first:?}");
         };
         assert_eq!(page_one.rows().len(), 2);
@@ -616,7 +617,7 @@ mod tests {
         assert_eq!(page_one.rows()[0].code, Some(database::queries::admin_logs::Code::Ok));
         assert!(page_one.rows()[0].session.is_some());
 
-        let second = crate::admin_logs::list(
+        let second = list(
             &setup.database,
             &cipher,
             &token,
@@ -624,7 +625,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let crate::admin_logs::ListOutcome::Listed(page_two) = second else {
+        let Ok(page_two) = second else {
             panic!("expected Listed");
         };
         assert_eq!(page_two.rows().len(), 1);
@@ -757,7 +758,7 @@ mod tests {
         .unwrap();
         drop(opened_anon);
 
-        let desc_one = crate::admin_logs::list(
+        let desc_one = list(
             &setup.database,
             &cipher,
             &token,
@@ -773,7 +774,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let crate::admin_logs::ListOutcome::Listed(desc_one) = desc_one else {
+        let Ok(desc_one) = desc_one else {
             panic!("expected Listed");
         };
         assert_eq!(desc_one.rows().len(), 2);
@@ -782,7 +783,7 @@ mod tests {
         assert_eq!(desc_one.rows()[0].method.name(), "SignIn");
         assert_eq!(desc_one.rows()[1].method.name(), "SetCronEnabled");
 
-        let desc_two = crate::admin_logs::list(
+        let desc_two = list(
             &setup.database,
             &cipher,
             &token,
@@ -800,7 +801,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let crate::admin_logs::ListOutcome::Listed(desc_two) = desc_two else {
+        let Ok(desc_two) = desc_two else {
             panic!("expected Listed");
         };
         assert_eq!(desc_two.rows().len(), 2);
@@ -808,7 +809,7 @@ mod tests {
         assert_eq!(desc_two.rows()[0].method.name(), "SetCronEnabled");
         assert_eq!(desc_two.rows()[1].method.name(), "WhoAmI");
 
-        let by_method = crate::admin_logs::list(
+        let by_method = list(
             &setup.database,
             &cipher,
             &token,
@@ -826,7 +827,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let crate::admin_logs::ListOutcome::Listed(by_method) = by_method else {
+        let Ok(by_method) = by_method else {
             panic!("expected Listed");
         };
         assert_eq!(by_method.rows().len(), 2);
@@ -839,7 +840,7 @@ mod tests {
             "/serialmint.admin.v1.AdminService/SetCronEnabled",
         );
 
-        let by_code = crate::admin_logs::list(
+        let by_code = list(
             &setup.database,
             &cipher,
             &token,
@@ -856,7 +857,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let crate::admin_logs::ListOutcome::Listed(by_code) = by_code else {
+        let Ok(by_code) = by_code else {
             panic!("expected Listed");
         };
         assert_eq!(by_code.rows().len(), 1);
@@ -866,7 +867,7 @@ mod tests {
             Some(database::queries::admin_logs::Code::PermissionDenied)
         );
 
-        let mutations = crate::admin_logs::list(
+        let mutations = list(
             &setup.database,
             &cipher,
             &token,
@@ -882,13 +883,13 @@ mod tests {
         )
         .await
         .unwrap();
-        let crate::admin_logs::ListOutcome::Listed(mutations) = mutations else {
+        let Ok(mutations) = mutations else {
             panic!("expected Listed");
         };
         assert_eq!(mutations.rows().len(), 3);
         assert!(mutations.rows().iter().all(|row| row.method.name() != "WhoAmI"));
 
-        let read_plus_mutations = crate::admin_logs::list(
+        let read_plus_mutations = list(
             &setup.database,
             &cipher,
             &token,
@@ -904,8 +905,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let crate::admin_logs::ListOutcome::Listed(read_plus_mutations) = read_plus_mutations
-        else {
+        let Ok(read_plus_mutations) = read_plus_mutations else {
             panic!("expected Listed");
         };
         assert_eq!(read_plus_mutations.rows(), &[]);
@@ -914,7 +914,7 @@ mod tests {
             uuid::Uuid::try_parse("01900000-0000-7000-8000-000000000099").unwrap(),
         )
         .unwrap();
-        let unknown = crate::admin_logs::list(
+        let unknown = list(
             &setup.database,
             &cipher,
             &token,
@@ -930,10 +930,129 @@ mod tests {
         )
         .await
         .unwrap();
-        let crate::admin_logs::ListOutcome::Listed(unknown) = unknown else {
+        let Ok(unknown) = unknown else {
             panic!("expected Listed");
         };
         assert_eq!(unknown.rows(), &[]);
         assert!(unknown.more_after().is_none());
+    }
+
+    const AUDITED: crate::admin_permissions::Permission =
+        crate::admin_permissions::Permission::LIST_KEYSETS;
+
+    async fn audited<T, Work>(
+        setup: &crate::admin_sessions::tests::Setup,
+        token: Option<&crate::admin_sessions::Token>,
+        work: Work,
+    ) -> Result<T, crate::admin_logs::Error>
+    where
+        Work: AsyncFn(
+            &mut database::WriteConnection<'_>,
+            Result<
+                &crate::admin_permissions::Permitted,
+                crate::admin_permissions::PermissionRefused,
+            >,
+        ) -> Result<crate::admin_logs::Answer<T>, database::Error>,
+    {
+        let call = crate::admin_logs::Call {
+            commit: Some(database::queries::admin_logs::Commit::new(COMMIT).unwrap()),
+            token,
+            method: method("ListKeysets"),
+            body: b"a body",
+            trace_id: database::queries::admin_logs::TraceId::new([7; 16]),
+        };
+        let cipher = seal::testing::cipher();
+        crate::admin_logs::audited(&setup.database, &cipher, call, AUDITED, work).await
+    }
+
+    async fn permitted_token(
+        setup: &crate::admin_sessions::tests::Setup,
+    ) -> crate::admin_sessions::Token {
+        let token = crate::admin_permissions::tests::first(setup).await.token;
+        let insert = "INSERT INTO admin_user_permissions (admin_user_id, method, granted_at)
+                      SELECT id, '/serialmint.admin.v1.AdminService/ListKeysets',
+                             '2020-01-01T00:00:00Z'::timestamptz FROM admin_users";
+        assert_eq!(setup.client.execute(insert, &[]).await.unwrap(), 1);
+        token
+    }
+
+    async fn end_its_sessions(
+        connection: &mut database::WriteConnection<'_>,
+        permitted: Result<
+            &crate::admin_permissions::Permitted,
+            crate::admin_permissions::PermissionRefused,
+        >,
+    ) -> Result<(), database::Error> {
+        let admin_user_id = permitted.unwrap().admin().id();
+        let end = database::queries::admin_sessions::End::Replaced;
+        database::queries::admin_sessions::end_of(connection, admin_user_id, end).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_audited_call_commits_its_log_its_work_and_its_code_in_one_transaction() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let token = permitted_token(&setup).await;
+        let unknown = crate::admin_sessions::Token::generate().unwrap();
+        let one_write = crate::admin_sessions::tests::TransactionCounts { reads: 0, writes: 1 };
+
+        let (worked, counts) = crate::admin_sessions::tests::count_transactions(audited(
+            &setup,
+            Some(&token),
+            async |connection, permitted| {
+                end_its_sessions(connection, permitted).await?;
+                let code = database::queries::admin_logs::Code::NotFound;
+                Ok(crate::admin_logs::Answer { code, value: "worked" })
+            },
+        ))
+        .await;
+        assert_eq!((worked.unwrap(), counts), ("worked", one_write));
+        for token in [Some(&token), Some(&unknown), None] {
+            let refused = audited(&setup, token, async |_, permitted| {
+                let code = database::queries::admin_logs::Code::Unauthenticated;
+                Ok(crate::admin_logs::Answer { code, value: permitted.err() })
+            });
+            let no_session = crate::admin_permissions::PermissionRefused::NoSession;
+            assert_eq!(refused.await.unwrap(), Some(no_session));
+        }
+
+        let logs = logs(&setup).await;
+        let [worked, refused @ ..] = logs.as_slice() else {
+            panic!("every call is logged");
+        };
+        assert!(!worked.starts_with("none ") && worked.ends_with(" 5"), "{worked}");
+        assert_eq!(refused.len(), 3);
+        let unnamed = |log: &String| log.starts_with("none ") && log.ends_with(" 16");
+        assert!(refused.iter().all(unnamed), "{refused:?}");
+        assert!(!setup.sessions().await.contains(&"open".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn an_audited_call_whose_work_or_answer_fails_leaves_neither_its_work_nor_its_log() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let token = permitted_token(&setup).await;
+        let sessions = setup.sessions().await;
+        let ok = database::queries::admin_logs::Code::Ok;
+
+        let failed = audited(&setup, Some(&token), async |connection, permitted| {
+            end_its_sessions(connection, permitted).await?;
+            let unlogged = database::types::AdminLogId::from_positive(i64::MAX).unwrap();
+            database::queries::admin_logs::answer(connection, unlogged, ok).await?;
+            Ok(crate::admin_logs::Answer { code: ok, value: () })
+        });
+        assert!(matches!(failed.await, Err(crate::admin_logs::Error::Database(_))));
+        assert_eq!(logs(&setup).await, Vec::<String>::new());
+        assert_eq!(setup.sessions().await, sessions);
+
+        let refuse = "ALTER TABLE admin_log_answers
+                        ADD CONSTRAINT admin_log_answers_refused CHECK (FALSE) NOT VALID";
+        setup.client.batch_execute(refuse).await.unwrap();
+        let unanswered = audited(&setup, Some(&token), async |connection, permitted| {
+            end_its_sessions(connection, permitted).await?;
+            Ok(crate::admin_logs::Answer { code: ok, value: () })
+        });
+        assert!(matches!(unanswered.await, Err(crate::admin_logs::Error::Database(_))));
+        assert_eq!(logs(&setup).await, Vec::<String>::new());
+        assert_eq!(setup.sessions().await, sessions);
     }
 }

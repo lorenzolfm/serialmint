@@ -317,6 +317,17 @@ async fn fresh_admin_with<'fresh, Second: SecondFactor>(
             return Ok(std::ops::ControlFlow::Break(Second::refused(refused_by(stop))));
         },
     };
+    recheck(connection, admin, fresh).await
+}
+
+async fn recheck<'fresh, Second: SecondFactor>(
+    connection: &mut database::WriteConnection<'_>,
+    admin: database::queries::admin_users::ActiveAdmin,
+    fresh: &'fresh Fresh<Second>,
+) -> Result<
+    std::ops::ControlFlow<Second::Stopped, (Rechecked<'fresh>, Second::Extra)>,
+    database::Error,
+> {
     let (by, extra) = match &fresh.by {
         By::Password { admin_id, hash, second } => {
             assert_eq!(admin.id(), *admin_id, "a session's token stays its admin's");
@@ -365,6 +376,18 @@ pub(crate) async fn fresh_admin<'fresh>(
     fresh: &'fresh Fresh,
 ) -> Result<std::ops::ControlFlow<Refused, Rechecked<'fresh>>, database::Error> {
     let rechecked = fresh_admin_with(connection, digest, fresh).await?;
+    Ok(rechecked.map_continue(|(rechecked, ())| rechecked))
+}
+
+pub(crate) async fn recheck_settled<'fresh>(
+    connection: &mut database::WriteConnection<'_>,
+    admin: database::queries::admin_users::ActiveAdmin,
+    fresh: &'fresh Fresh,
+) -> Result<std::ops::ControlFlow<Refused, Rechecked<'fresh>>, database::Error> {
+    if crate::admin_sessions::password_must_change(admin.password()) {
+        return Ok(std::ops::ControlFlow::Break(Refused::MustChangePassword));
+    }
+    let rechecked = recheck(connection, admin, fresh).await?;
     Ok(rechecked.map_continue(|(rechecked, ())| rechecked))
 }
 

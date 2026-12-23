@@ -31,6 +31,8 @@ fn microseconds(duration: std::time::Duration) -> i64 {
     i64::try_from(duration.as_micros()).unwrap_or_else(|_| unreachable!("{duration:?}"))
 }
 
+type Holder<Grant> = database::queries::admin_sessions::Holder<Grant>;
+
 struct Setup {
     test_database: database::testing::TestDatabase,
     database: database_runtime::Database,
@@ -219,6 +221,39 @@ impl Setup {
                 database::queries::admin_sessions::find_by_token(connection, &digest).await
             })
             .await
+    }
+
+    async fn find_holder(&self, token: u8) -> Result<Option<Holder<()>>, database::Error> {
+        let digest = digest(token);
+        self.database
+            .read(async move |connection| {
+                database::queries::admin_sessions::find_holder(connection, &digest).await
+            })
+            .await
+    }
+
+    async fn find_holder_with_grant(
+        &self,
+        token: u8,
+    ) -> Result<Option<Holder<Option<database::types::AdminPermissionId>>>, database::Error> {
+        let digest = digest(token);
+        self.database
+            .read(async move |connection| {
+                database::queries::admin_sessions::find_holder_with_grant(
+                    connection,
+                    &digest,
+                    database::queries::admin_user_permissions::PermissionMethod::ListCrons,
+                )
+                .await
+            })
+            .await
+    }
+
+    async fn live_grant(&self, token: u8) -> Result<Option<i64>, Failed> {
+        match self.find_holder_with_grant(token).await? {
+            Some(Holder::SignedIn { grant, .. }) => Ok(grant.map(|id| *id)),
+            holder => Err(format!("no open session of the token: {holder:?}").into()),
+        }
     }
 
     async fn timed_out(
@@ -655,10 +690,6 @@ async fn a_deactivation_is_stored_at_the_transaction_s_time_and_the_admin_is_no_
     let reread = setup.reread(id).await.unwrap();
     assert_eq!(reread.deactivated_at, Some(start() + std::time::Duration::from_secs(1)));
     assert!(reread.active().is_none());
-    let active = setup.database.read(async move |connection| {
-        database::queries::admin_users::find_active(connection, id).await
-    });
-    assert!(matches!(active.await, Err(database::Error::RowCount { .. })));
     assert!(setup.find_session(1).await.unwrap().is_none());
     let again = setup.database.write(async move |connection| {
         database::queries::admin_users::deactivate(connection, id).await
@@ -882,4 +913,110 @@ async fn a_session_that_timed_out_ends_for_its_timeout_whatever_the_reason_given
     let ends = client.query(ends, &[]).await.unwrap();
     let ends: Vec<String> = ends.iter().map(|row| row.get(0)).collect();
     assert_eq!(ends, ["idle", "replaced"]);
+}
+
+#[tokio::test]
+async fn a_token_s_holder_is_its_session_and_its_admin_until_the_session_times_out_or_ends() {
+    let setup = setup().await.unwrap();
+    let admin = setup.admin("admin@example.com").await.unwrap();
+    let other = setup.admin("other@example.com").await.unwrap();
+    let id = setup.session(admin.id, 1).await.unwrap();
+    let other_id = setup.session(other.id, 2).await.unwrap();
+
+    for (token, session_id, holder) in [(1, id, &admin), (2, other_id, &other)] {
+        let found = setup.find_holder(token).await.unwrap();
+        let Some(Holder::SignedIn { session, admin, grant: () }) = found else {
+            panic!("{found:?}");
+        };
+        assert_eq!(session.id(), session_id);
+        assert_eq!((admin.id(), admin.public_id()), (holder.id, holder.public_id));
+        assert_eq!(admin.password().hash, holder.password.hash);
+        assert_eq!(setup.live_grant(token).await.unwrap(), None);
+    }
+    assert!(setup.find_holder(3).await.unwrap().is_none());
+    assert!(setup.find_holder_with_grant(3).await.unwrap().is_none());
+
+    setup.pass(database::queries::admin_sessions::IDLE_MAX);
+    let idle = database::queries::admin_sessions::Timeout::Idle;
+    let found = setup.find_holder(1).await.unwrap();
+    let Some(Holder::TimedOut { id: timed_out, timeout }) = found else {
+        panic!("{found:?}");
+    };
+    assert_eq!((timed_out, timeout), (id, idle));
+    let found = setup.find_holder_with_grant(1).await.unwrap();
+    assert!(matches!(found, Some(Holder::TimedOut { .. })), "{found:?}");
+
+    let client = setup.look().await.unwrap();
+    let end = "UPDATE admin_sessions
+               SET ended_at = last_seen_at, ended_by = 'replaced', token_sha256 = NULL";
+    client.batch_execute(end).await.unwrap();
+    assert!(setup.find_holder(1).await.unwrap().is_none());
+    assert!(setup.find_holder_with_grant(1).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn an_open_session_of_a_deactivated_admin_is_an_error_and_holds_nothing() {
+    let setup = setup().await.unwrap();
+    let admin = setup.admin("admin@example.com").await.unwrap();
+    setup.session(admin.id, 1).await.unwrap();
+    let client = setup.look().await.unwrap();
+    let deactivate = "ALTER TABLE admin_sessions
+                        DROP CONSTRAINT admin_sessions_open_of_an_active_admin;
+                      UPDATE admin_users SET deactivated_at = created_at";
+    client.batch_execute(deactivate).await.unwrap();
+
+    let without = setup.find_holder(1).await.map(drop);
+    let with = setup.find_holder_with_grant(1).await.map(drop);
+
+    for found in [without, with] {
+        let found = found.unwrap_err();
+        let refused =
+            matches!(found, database::Error::Query(diesel::result::Error::DeserializationError(_)));
+        assert!(refused, "{found:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_token_s_holder_has_the_one_grant_of_the_method_that_is_live_now() {
+    let setup = setup().await.unwrap();
+    let admin = setup.admin("admin@example.com").await.unwrap();
+    let granter = setup.admin("granter@example.com").await.unwrap();
+    setup.session(admin.id, 1).await.unwrap();
+    setup.session(granter.id, 2).await.unwrap();
+    let client = setup.look().await.unwrap();
+    let unkept = "ALTER TABLE admin_user_permissions DISABLE TRIGGER USER";
+    client.batch_execute(unkept).await.unwrap();
+    let now = setup.now().unix_timestamp();
+    let grant = async |service: &str, name: &str, from: i64, expires: Option<i64>| -> i64 {
+        client.batch_execute("DELETE FROM admin_user_permissions").await.unwrap();
+        let insert = "INSERT INTO admin_user_permissions
+                        (admin_user_id, method, granted_at, granted_by_admin_user_id, expires_at)
+                      VALUES ($1, $2::text, to_timestamp($3::bigint), $4, to_timestamp($5::bigint))
+                      RETURNING id";
+        let method = format!("/{service}/{name}");
+        let from = now + from;
+        let expires = expires.map(|expires| now + expires);
+        let parameters: [&(dyn tokio_postgres::types::ToSql + Sync); 5] =
+            [&*admin.id, &method, &from, &*granter.id, &expires];
+        client.query_one(insert, &parameters).await.unwrap().get(0)
+    };
+    let current = database::queries::admin_logs::SERVICE;
+    let legacy = database::queries::admin_logs::LEGACY_SERVICE;
+
+    for (service, expires) in [(current, None), (current, Some(2)), (legacy, None)] {
+        let live = grant(service, "ListCrons", -2, expires).await;
+        assert_eq!(setup.live_grant(1).await.unwrap(), Some(live), "{service} {expires:?}");
+        assert_eq!(setup.live_grant(2).await.unwrap(), None);
+    }
+    grant(current, "ListKeysets", -2, None).await;
+    assert_eq!(setup.live_grant(1).await.unwrap(), None, "a grant of another method");
+    grant(current, "ListCrons", -2, Some(0)).await;
+    assert_eq!(setup.live_grant(1).await.unwrap(), None, "an expired grant");
+    grant(current, "ListCrons", 2, None).await;
+    assert_eq!(setup.live_grant(1).await.unwrap(), None, "a grant not made yet");
+    grant(current, "ListCrons", -2, None).await;
+    let revoke = "UPDATE admin_user_permissions
+                  SET revoked_at = granted_at, revoked_by_admin_user_id = granted_by_admin_user_id";
+    client.batch_execute(revoke).await.unwrap();
+    assert_eq!(setup.live_grant(1).await.unwrap(), None, "a revoked grant");
 }

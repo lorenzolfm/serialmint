@@ -927,29 +927,12 @@ impl std::fmt::Display for BootError {
 
 impl std::error::Error for BootError {}
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[must_use]
-pub enum AdminListOutcome {
-    Listed(Vec<database::queries::keysets::Keyset>),
-    Refused(crate::admin_permissions::PermissionRefused),
-}
-
 pub async fn list_for_admin(
-    database: &database::Pool,
-    token: &crate::admin_sessions::Token,
-) -> Result<AdminListOutcome, database::Error> {
-    let permission = crate::admin_permissions::Permission::LIST_KEYSETS;
-    let listed = crate::admin_permissions::permitted_read(
-        database,
-        token,
-        permission,
-        async move |connection| database::queries::keysets::list(connection).await,
-    )
-    .await?;
-    Ok(match listed {
-        std::ops::ControlFlow::Continue(keysets) => AdminListOutcome::Listed(keysets),
-        std::ops::ControlFlow::Break(refused) => AdminListOutcome::Refused(refused),
-    })
+    connection: &mut database::ReadConnection<'_>,
+    permitted: &crate::admin_permissions::Permitted,
+) -> Result<Vec<database::queries::keysets::Keyset>, database::Error> {
+    permitted.assert_to(crate::admin_permissions::Permission::LIST_KEYSETS);
+    database::queries::keysets::list(connection).await
 }
 
 enum BootWrite {
@@ -2278,6 +2261,28 @@ mod tests {
         );
     }
 
+    async fn list_for_admin(
+        database: &database::Pool,
+        token: &crate::admin_sessions::Token,
+    ) -> Result<
+        Result<
+            Vec<database::queries::keysets::Keyset>,
+            crate::admin_permissions::PermissionRefused,
+        >,
+        database::Error,
+    > {
+        let permission = crate::admin_permissions::Permission::LIST_KEYSETS;
+        crate::admin_permissions::tests::run(
+            database,
+            token,
+            permission,
+            async |connection, permitted| {
+                crate::keysets::list_for_admin(connection, permitted).await
+            },
+        )
+        .await
+    }
+
     #[tokio::test]
     async fn list_for_admin_enforces_session_and_permission() {
         let setup = crate::admin_sessions::tests::setup().await;
@@ -2287,18 +2292,14 @@ mod tests {
 
         let unauthed = crate::admin_sessions::Token::generate().unwrap();
         assert_eq!(
-            crate::keysets::list_for_admin(&setup.database, &unauthed).await.unwrap(),
-            crate::keysets::AdminListOutcome::Refused(
-                crate::admin_permissions::PermissionRefused::NoSession,
-            ),
+            list_for_admin(&setup.database, &unauthed).await.unwrap(),
+            Err(crate::admin_permissions::PermissionRefused::NoSession,),
         );
 
         let token = setup.signed_in(setup.password.expose()).await.token;
         assert_eq!(
-            crate::keysets::list_for_admin(&setup.database, &token).await.unwrap(),
-            crate::keysets::AdminListOutcome::Refused(
-                crate::admin_permissions::PermissionRefused::MustChangePassword,
-            ),
+            list_for_admin(&setup.database, &token).await.unwrap(),
+            Err(crate::admin_permissions::PermissionRefused::MustChangePassword,),
         );
 
         *setup.clock.lock().unwrap() += time::Duration::seconds(1);
@@ -2313,12 +2314,10 @@ mod tests {
         assert!(matches!(changed, crate::admin_sessions::ChangePasswordOutcome::Changed));
 
         assert_eq!(
-            crate::keysets::list_for_admin(&setup.database, &token).await.unwrap(),
-            crate::keysets::AdminListOutcome::Refused(
-                crate::admin_permissions::PermissionRefused::Forbidden(
-                    crate::admin_permissions::Permission::LIST_KEYSETS
-                ),
-            ),
+            list_for_admin(&setup.database, &token).await.unwrap(),
+            Err(crate::admin_permissions::PermissionRefused::Forbidden(
+                crate::admin_permissions::Permission::LIST_KEYSETS
+            ),),
         );
 
         setup
@@ -2333,9 +2332,7 @@ mod tests {
             .await
             .unwrap();
 
-        let crate::keysets::AdminListOutcome::Listed(listed) =
-            crate::keysets::list_for_admin(&setup.database, &token).await.unwrap()
-        else {
+        let Ok(listed) = list_for_admin(&setup.database, &token).await.unwrap() else {
             panic!("expected Listed");
         };
         assert_eq!(listed.len(), 1);
