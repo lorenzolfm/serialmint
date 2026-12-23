@@ -248,7 +248,11 @@ async fn operational_controls_sql_and_motd_type_reject_invalid_values() {
     let over = "x".repeat(database::queries::operational_controls::MOTD_BYTES_MAX + 1);
     assert_eq!(
         over.parse::<database::queries::operational_controls::Motd>(),
-        Err(database::queries::operational_controls::MotdError::TooLong),
+        Err(database::queries::operational_controls::MotdError::TooLong { bytes: 1025 }),
+    );
+    assert_eq!(
+        database::queries::operational_controls::MotdError::TooLong { bytes: 1025 }.to_string(),
+        "1025 bytes, and at most 1024 are shown",
     );
     let at_bound = "é".repeat(database::queries::operational_controls::MOTD_BYTES_MAX / 2);
     assert_eq!(

@@ -1,7 +1,10 @@
+pub use database::queries::operational_controls::MOTD_BYTES_MAX;
+pub use database::queries::operational_controls::Motd;
+pub use database::queries::operational_controls::MotdError;
+
 pub const NAME_BYTES_MAX: usize = 64;
 pub const DESCRIPTION_BYTES_MAX: usize = 256;
 pub const DESCRIPTION_LONG_BYTES_MAX: usize = 4096;
-pub const MOTD_BYTES_MAX: usize = 1024;
 pub const URL_BYTES_MAX: usize = 2048;
 pub const URLS_MAX: usize = 8;
 pub const CONTACTS_MAX: usize = 8;
@@ -106,7 +109,6 @@ pub struct Text<const BYTES_MAX: usize, const MULTILINE: bool = false>(String);
 pub type Name = Text<NAME_BYTES_MAX>;
 pub type Description = Text<DESCRIPTION_BYTES_MAX>;
 pub type DescriptionLong = Text<DESCRIPTION_LONG_BYTES_MAX, true>;
-pub type Motd = Text<MOTD_BYTES_MAX, true>;
 
 impl<const BYTES_MAX: usize, const MULTILINE: bool> Text<BYTES_MAX, MULTILINE> {
     #[must_use]
@@ -287,7 +289,7 @@ pub struct OperatorInfo {
     pub description: Option<Description>,
     pub description_long: Option<DescriptionLong>,
     pub contact: Option<Contacts>,
-    pub motd: Option<Motd>,
+    pub motd: Option<database::queries::operational_controls::Motd>,
     pub icon_url: Option<HttpUrl>,
     pub urls: Option<Urls>,
     pub tos_url: Option<HttpUrl>,
@@ -343,10 +345,10 @@ mod tests {
         let motd_at_bound = "x".repeat(crate::info::MOTD_BYTES_MAX);
         assert_eq!(motd_at_bound.parse::<crate::info::Motd>().unwrap().as_str(), motd_at_bound);
         let motd = format!("{motd_at_bound}x");
-        assert!(matches!(
+        assert_eq!(
             motd.parse::<crate::info::Motd>(),
-            Err(crate::info::InfoError::Long { bytes_max: crate::info::MOTD_BYTES_MAX, .. })
-        ));
+            Err(crate::info::MotdError::TooLong { bytes: crate::info::MOTD_BYTES_MAX + 1 })
+        );
 
         let multiline = "first line\nsecond line";
         assert_eq!(multiline.parse::<crate::info::DescriptionLong>().unwrap().as_str(), multiline);
@@ -383,11 +385,11 @@ mod tests {
             );
             assert_eq!(
                 control.parse::<crate::info::Motd>(),
-                Err(crate::info::InfoError::Control),
+                Err(crate::info::MotdError::Control),
                 "{control:?}"
             );
         }
-        assert_eq!("".parse::<crate::info::Motd>(), Err(crate::info::InfoError::Empty));
+        assert_eq!("".parse::<crate::info::Motd>(), Err(crate::info::MotdError::Empty));
         assert_eq!(
             crate::SERVICE_NAME.parse::<crate::info::Name>().unwrap().as_str(),
             crate::SERVICE_NAME

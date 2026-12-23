@@ -20,7 +20,7 @@ impl diesel::query_source::TableNotEqual<crate::schema::operational_controls::ta
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MotdError {
     Empty,
-    TooLong,
+    TooLong { bytes: usize },
     Control,
 }
 
@@ -28,7 +28,9 @@ impl std::fmt::Display for MotdError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Empty => formatter.write_str("empty"),
-            Self::TooLong => write!(formatter, "exceeds {MOTD_BYTES_MAX} bytes"),
+            Self::TooLong { bytes } => {
+                write!(formatter, "{bytes} bytes, and at most {MOTD_BYTES_MAX} are shown")
+            },
             Self::Control => formatter.write_str("a control character, which a wallet can't show"),
         }
     }
@@ -47,7 +49,7 @@ impl Motd {
             return Err(MotdError::Empty);
         }
         if raw.len() > MOTD_BYTES_MAX {
-            return Err(MotdError::TooLong);
+            return Err(MotdError::TooLong { bytes: raw.len() });
         }
         if !raw.chars().all(|character| !character.is_control() || character == '\n') {
             return Err(MotdError::Control);
