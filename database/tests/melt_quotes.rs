@@ -177,12 +177,23 @@ async fn melt_quotes_lifecycle_pagination_change_outputs_and_expiry_batches() {
     .unwrap();
     let pending_a = later_pool
         .write(async move |connection| {
-            database::queries::melt_quotes::mark_pending(connection, &quote_a, pay_message_a, None)
+            let marked = database::queries::melt_quotes::mark_pending(
+                connection,
+                &quote_a,
+                pay_message_a,
+                None,
+            )
+            .await?
+            .unwrap();
+            let cleared =
+                database::queries::melt_quotes::clear_pending(connection, &marked).await?.unwrap();
+            database::queries::melt_quotes::mark_pending(connection, &cleared, pay_message_a, None)
                 .await
         })
         .await
         .unwrap()
         .unwrap();
+    assert_eq!(pending_a.state_version(), 3);
     assert!(pending_a.pending_at().unwrap() > pending_b.pending_at().unwrap());
     assert!(*pending_a.id() < *pending_b.id());
     let active_while_pending = later_pool
@@ -356,7 +367,7 @@ async fn melt_quotes_lifecycle_pagination_change_outputs_and_expiry_batches() {
     assert!(paid_a.paid_at().unwrap() > paid_a.pending_at().unwrap());
     assert_eq!(paid_a.preimage(), Some(preimage));
     assert_eq!(paid_a.fee_paid(), Some(5));
-    assert_eq!(paid_a.state_version(), 2);
+    assert_eq!(paid_a.state_version(), 4);
 
     let active_while_paid = future_pool
         .read(async move |connection| {
