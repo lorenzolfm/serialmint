@@ -338,6 +338,14 @@ fn parse_server_sources<P: Process>(mut sources: Sources<P>) -> ParsedServerSour
     let lnd_tls_certificate = errors.collect(sources.key("LND_TLS_CERT")).map(Secret::into_exposed);
     let lnd_macaroon = errors.collect(sources.key("LND_MACAROON"));
     let lnd_pay_macaroon = errors.collect(sources.key_if_set("LND_PAY_MACAROON")).flatten();
+    if let (Some(Secret(macaroon)), Some(Secret(pay_macaroon))) = (&lnd_macaroon, &lnd_pay_macaroon)
+        && macaroon == pay_macaroon
+    {
+        errors.push(
+            "LND_MACAROON, LND_PAY_MACAROON: the same macaroon, so payments aren't separate"
+                .to_owned(),
+        );
+    }
     let drain_window = errors.collect(sources.parse("DRAIN_SECONDS"));
     let migrate_wait = errors.collect(sources.parse("MIGRATE_WAIT_SECONDS"));
     let name = errors.collect(sources.parse_if_set("MINT_NAME"));
@@ -2435,6 +2443,10 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
         let malformed = refused("true", "not-a-macaroon");
         assert!(malformed.starts_with("LND_PAY_MACAROON: "), "{malformed}");
         assert!(!malformed.contains("not-a-macaroon"), "{malformed}");
+        assert_eq!(
+            refused("true", "00000000000000000000000000000000"),
+            "LND_MACAROON, LND_PAY_MACAROON: the same macaroon, so payments aren't separate"
+        );
         let tracked = refused("false", "00000000000000000000000000000000");
         assert!(tracked.contains("LND_PAY_MACAROON: the public key that .env tracks"), "{tracked}");
     }

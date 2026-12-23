@@ -591,16 +591,16 @@ ingress, list its networks in `TRUSTED_PROXIES`: with `TRUSTED_PROXIES=none`, al
 share the proxy's 8 WebSocket connections and one per-IP bucket for each limit. Once those run out,
 every client gets HTTP 429 with a CORS-exposed `Retry-After` header.
 
-Each REST limit that counts by address counts an IPv6 /64 network as one address, because one
-client usually holds all of it.
+Each limit above and below that counts by address, on REST and gRPC, counts an IPv6 /64 network as
+one address, because one client usually holds all of it.
 
 ### Rate Limiting
 
 Four limits each hold a per-IP and a global token bucket per pod, and answer HTTP 429 with a
 CORS-exposed `Retry-After` header when one is exhausted:
 
-- `MINT_QUOTE_*` for `POST /v1/mint/quote/bolt11` and `MELT_QUOTE_*` for
-  `POST /v1/melt/quote/bolt11`.
+- `MINT_QUOTE_RATE_LIMIT_*` for `POST /v1/mint/quote/bolt11`.
+- `MELT_QUOTE_RATE_LIMIT_*` for `POST /v1/melt/quote/bolt11`.
 - `MELT_RATE_LIMIT_*` for `POST /v1/melt/bolt11`, so repeated failing payments run out.
 - `REQUEST_RATE_LIMIT_*` for every request except `/healthz` and `/readyz`, checked before the
   body is read.
@@ -713,6 +713,7 @@ rotation; see the LND TLS rotation section of the
 Without `LND_PAY_MACAROON`, `LND_MACAROON` does everything. With it, `LND_PAY_MACAROON` only sends
 payments (`offchain:write`), and `LND_MACAROON` does the rest: invoices, node info, balances and
 payment lookups. `LND_MACAROON` then doesn't need `offchain:write`, and without it can't spend.
+Startup fails if the two are the same.
 
 `LND_PAY_MACAROON` can be the macaroon of a litd account, whose balance then caps what the mint can
 spend. Invoices that wallets pay don't refill the account, so it only goes down until you credit

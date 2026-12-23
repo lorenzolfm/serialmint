@@ -364,6 +364,7 @@ fn served_within<C: InService + Clone>(
     Served { router: router.with_state(state), _connection: std::marker::PhantomData }
 }
 
+#[cfg(feature = "testing")]
 pub fn served<S: Clone + Send + Sync + 'static, C: InService + Clone>(
     routes: budgeted::BudgetedRouter<S>,
 ) -> Served<C, S> {

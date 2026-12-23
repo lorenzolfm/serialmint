@@ -51,3 +51,21 @@ impl Drop for PeerPermit {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn an_ipv6_network_of_64_bits_shares_one_peer_s_connections() {
+        let connections_per_ip_max = std::num::NonZeroUsize::new(2).unwrap();
+        let peers = crate::serve::peers::PeerConnections::new(connections_per_ip_max);
+        let acquire = |text: &str| peers.try_acquire(text.parse().unwrap());
+        let first = acquire("2001:db8:0:1::1").unwrap();
+        let second = acquire("2001:db8:0:1:ffff::2").unwrap();
+        assert!(acquire("2001:db8:0:1:abcd::3").is_none());
+        let neighbor = acquire("2001:db8:0:2::1").unwrap();
+        drop(first);
+        let third = acquire("2001:db8:0:1:abcd::3").unwrap();
+        drop((second, third, neighbor));
+        assert!(peers.active.lock().unwrap().is_empty());
+    }
+}

@@ -71,6 +71,14 @@ const _: () =
     assert!(MINT_PER_IP_REFILL_MILLIS_DEFAULT.get() >= MINT_GLOBAL_REFILL_MILLIS_DEFAULT.get());
 const _: () =
     assert!(MELT_PER_IP_REFILL_MILLIS_DEFAULT.get() >= MELT_GLOBAL_REFILL_MILLIS_DEFAULT.get());
+const _: () = assert!(
+    MELT_PAYMENT_DEFAULT.per_ip.refill_interval.as_nanos()
+        >= MELT_PAYMENT_DEFAULT.global.refill_interval.as_nanos()
+);
+const _: () = assert!(
+    REQUESTS_DEFAULT.per_ip.refill_interval.as_nanos()
+        >= REQUESTS_DEFAULT.global.refill_interval.as_nanos()
+);
 const _: () = assert!(PER_IP_ENTRIES_MAX_DEFAULT.get() <= PER_IP_ENTRIES_LIMIT_MAX.get());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

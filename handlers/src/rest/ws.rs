@@ -3563,6 +3563,20 @@ mod tests {
     }
 
     #[test]
+    fn ws_limiter_counts_an_ipv6_network_of_64_bits_as_one_client() {
+        let limits = super::WsLimits::new(
+            std::num::NonZeroUsize::new(3).unwrap(),
+            std::num::NonZeroUsize::new(1).unwrap(),
+        );
+        let limiter = super::WsLimiter::new(limits);
+        let acquire = |text: &str| limiter.try_acquire(text.parse().unwrap());
+        let _held = acquire("2001:db8:0:1::1").unwrap();
+        let refused = acquire("2001:db8:0:1:ffff::2").err();
+        assert_eq!(refused, Some(super::WsLimitRefusal::PerIpFull));
+        let _neighbor = acquire("2001:db8:0:2::1").unwrap();
+    }
+
+    #[test]
     fn ws_limiter_enforces_global_and_per_ip_caps_and_evicts_zero_entries() {
         let limits = super::WsLimits::new(
             std::num::NonZeroUsize::new(3).unwrap(),

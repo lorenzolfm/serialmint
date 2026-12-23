@@ -542,6 +542,7 @@ impl std::fmt::Display for LndMacaroonError {
 
 impl std::error::Error for LndMacaroonError {}
 
+#[derive(PartialEq, Eq)]
 pub struct LndMacaroon(zeroize::Zeroizing<String>);
 
 impl zeroize::ZeroizeOnDrop for LndMacaroon {}
