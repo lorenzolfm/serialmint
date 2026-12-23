@@ -126,7 +126,13 @@ crate::types::sql::delegate_from_sql!(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, diesel::expression::AsExpression)]
 #[diesel(sql_type = crate::schema::sql_types::AdminPermissionMethod)]
-struct LegacyMethod(PermissionMethod);
+pub(crate) struct LegacyMethod(PermissionMethod);
+
+impl Clone for crate::schema::sql_types::AdminPermissionMethod {
+    fn clone(&self) -> Self {
+        Self
+    }
+}
 
 crate::types::sql::format_to_sql!(
     LegacyMethod as crate::schema::sql_types::AdminPermissionMethod,
@@ -320,6 +326,17 @@ fn held(now: crate::TransactionAt) -> Held {
     crate::schema::admin_user_permissions::revoked_at.is_null().and(unexpired)
 }
 
+type IsLive = diesel::dsl::And<
+    diesel::dsl::And<MatchesMethod, Held>,
+    diesel::dsl::LtEq<crate::schema::admin_user_permissions::granted_at, crate::TransactionAt>,
+>;
+
+pub(crate) fn is_live(method: PermissionMethod, now: crate::TransactionAt) -> IsLive {
+    matches_method(method)
+        .and(held(now))
+        .and(crate::schema::admin_user_permissions::granted_at.le(now))
+}
+
 fn held_of(
     admin_user_id: crate::types::AdminUserId,
     method: PermissionMethod,
@@ -343,8 +360,10 @@ pub async fn live(
     method: PermissionMethod,
 ) -> Result<Option<crate::types::AdminPermissionId>, crate::Error> {
     let now = connection.now();
-    held_of(admin_user_id, method, now)
-        .filter(crate::schema::admin_user_permissions::granted_at.le(now))
+    crate::schema::admin_user_permissions::table
+        .filter(crate::schema::admin_user_permissions::admin_user_id.eq(admin_user_id))
+        .filter(is_live(method, now))
+        .select(crate::schema::admin_user_permissions::id)
         .load_at_most_one(connection)
         .await
 }

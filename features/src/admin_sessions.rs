@@ -386,13 +386,16 @@ impl IdentifyOutcome {
     }
 }
 
-pub(crate) struct OpenSession {
+pub(crate) struct OpenSession<Grant = ()> {
     id: database::types::AdminSessionId,
     admin: database::queries::admin_users::ActiveAdmin,
     last_seen_due: bool,
+    grant: Grant,
 }
 
-impl OpenSession {
+pub(crate) type LiveGrant = Option<database::types::AdminPermissionId>;
+
+impl<Grant> OpenSession<Grant> {
     pub(crate) const fn id(&self) -> database::types::AdminSessionId {
         self.id
     }
@@ -405,50 +408,79 @@ impl OpenSession {
         self.last_seen_due
     }
 
+    pub(crate) fn into_parts(self) -> (database::queries::admin_users::ActiveAdmin, Grant) {
+        (self.admin, self.grant)
+    }
+
     pub(crate) fn into_admin(self) -> database::queries::admin_users::ActiveAdmin {
         self.admin
     }
 }
 
-pub(crate) enum Lookup {
+pub(crate) enum Lookup<Grant = ()> {
     NoSession,
     Ends(database::types::AdminSessionId, database::queries::admin_sessions::Timeout),
-    Open(OpenSession),
+    Open(OpenSession<Grant>),
+}
+
+impl<Grant> Lookup<Grant> {
+    fn of(
+        holder: Option<database::queries::admin_sessions::Holder<Grant>>,
+        now: database::TransactionAt,
+    ) -> Self {
+        match holder {
+            None => Self::NoSession,
+            Some(database::queries::admin_sessions::Holder::TimedOut { id, timeout }) => {
+                Self::Ends(id, timeout)
+            },
+            Some(database::queries::admin_sessions::Holder::SignedIn { session, admin, grant }) => {
+                let last_seen_due = session.last_seen_due(now);
+                Self::Open(OpenSession { id: session.id(), admin, last_seen_due, grant })
+            },
+        }
+    }
 }
 
 pub(crate) async fn look_up(
     connection: &mut database::ReadConnection<'_>,
     digest: &database::queries::admin_sessions::TokenDigest,
 ) -> Result<Lookup, database::Error> {
-    let Some(session) =
-        database::queries::admin_sessions::find_by_token(connection, digest).await?
-    else {
-        return Ok(Lookup::NoSession);
-    };
-    let now = connection.now();
-    if let Some(timeout) = session.timed_out(now) {
-        return Ok(Lookup::Ends(session.id(), timeout));
-    }
-    let admin =
-        database::queries::admin_users::find_active(connection, session.admin_user_id()).await?;
-    Ok(Lookup::Open(OpenSession {
-        id: session.id(),
-        admin,
-        last_seen_due: session.last_seen_due(now),
-    }))
+    let holder = database::queries::admin_sessions::find_holder(connection, digest).await?;
+    Ok(Lookup::of(holder, connection.now()))
 }
 
-pub(crate) enum Seen {
+pub(crate) enum Seen<Grant = ()> {
     NoSession,
     Ended(database::types::AdminSessionId),
-    Open(OpenSession),
+    Open(OpenSession<Grant>),
 }
 
-pub(crate) async fn seen(
+async fn seen(
     connection: &mut database::WriteConnection<'_>,
     digest: &database::queries::admin_sessions::TokenDigest,
 ) -> Result<Seen, database::Error> {
-    match look_up(connection, digest).await? {
+    let lookup = look_up(connection, digest).await?;
+    settle(connection, digest, lookup).await
+}
+
+pub(crate) async fn seen_with_grant(
+    connection: &mut database::WriteConnection<'_>,
+    digest: &database::queries::admin_sessions::TokenDigest,
+    method: database::queries::admin_user_permissions::PermissionMethod,
+) -> Result<Seen<LiveGrant>, database::Error> {
+    let holder =
+        database::queries::admin_sessions::find_holder_with_grant(connection, digest, method);
+    let holder = holder.await?;
+    let lookup = Lookup::of(holder, connection.now());
+    settle(connection, digest, lookup).await
+}
+
+async fn settle<Grant>(
+    connection: &mut database::WriteConnection<'_>,
+    digest: &database::queries::admin_sessions::TokenDigest,
+    lookup: Lookup<Grant>,
+) -> Result<Seen<Grant>, database::Error> {
+    match lookup {
         Lookup::NoSession => Ok(Seen::NoSession),
         Lookup::Ends(session_id, timeout) => {
             database::queries::admin_sessions::end(connection, session_id, timeout.into()).await?;

@@ -125,18 +125,11 @@ pub async fn exists_by_email_blind_index(
 
 #[derive(Debug, Clone, Copy, diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::admin_users, check_for_backend(diesel::pg::Pg))]
-struct Row {
+pub(crate) struct Row {
     id: crate::types::AdminUserId,
     public_id: crate::types::Uuidv7,
     created_at: time::OffsetDateTime,
     deactivated_at: Option<time::OffsetDateTime>,
-}
-
-#[derive(Debug, Clone, Copy, diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::admin_users, check_for_backend(diesel::pg::Pg))]
-struct ActiveRow {
-    id: crate::types::AdminUserId,
-    public_id: crate::types::Uuidv7,
 }
 
 #[derive(Debug)]
@@ -185,7 +178,10 @@ impl Admin {
     }
 }
 
-fn with_its(row: Row, password: crate::queries::admin_user_passwords::Password) -> Admin {
+pub(crate) fn with_its(
+    row: Row,
+    password: crate::queries::admin_user_passwords::Password,
+) -> Admin {
     let Row { id, public_id, created_at, deactivated_at } = row;
     Admin { id, public_id, created_at, password, deactivated_at }
 }
@@ -221,21 +217,6 @@ pub async fn find(
     let row = row.load_one(connection).await?;
     let password = crate::queries::admin_user_passwords::find(connection, row.id).await?;
     Ok(with_its(row, password))
-}
-
-pub async fn find_active(
-    connection: &mut crate::ReadConnection<'_>,
-    id: crate::types::AdminUserId,
-) -> Result<ActiveAdmin, crate::Error> {
-    let row = crate::schema::admin_users::table
-        .find(id)
-        .filter(active())
-        .select(ActiveRow::as_select())
-        .load_one(connection)
-        .await?;
-    let password = crate::queries::admin_user_passwords::find(connection, row.id).await?;
-    let ActiveRow { id, public_id } = row;
-    Ok(ActiveAdmin { id, public_id, password })
 }
 
 pub async fn email(

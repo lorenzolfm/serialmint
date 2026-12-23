@@ -349,23 +349,21 @@ pub async fn sync_permissions(
 }
 
 #[derive(Debug)]
-pub enum ListError {
-    Database(database::Error),
+pub enum Unreadable {
     Open(seal::OpenError),
     Email(EmailError),
 }
 
-impl std::fmt::Display for ListError {
+impl std::fmt::Display for Unreadable {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Database(error) => error.fmt(formatter),
             Self::Open(error) => write!(formatter, "an admin's email didn't open: {error}"),
             Self::Email(error) => write!(formatter, "invalid stored admin email: {error}"),
         }
     }
 }
 
-impl std::error::Error for ListError {}
+impl std::error::Error for Unreadable {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListedAdmin {
@@ -381,46 +379,26 @@ pub struct ListPage {
     pub next_after: Option<database::types::AdminUserId>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[must_use]
-pub enum ListOutcome {
-    Listed(ListPage),
-    Refused(crate::admin_permissions::PermissionRefused),
-}
-
 pub async fn list(
-    database: &database::Pool,
+    connection: &mut database::ReadConnection<'_>,
+    permitted: &crate::admin_permissions::Permitted,
     cipher: &impl seal::Open,
-    token: &crate::admin_sessions::Token,
     after: Option<database::types::AdminUserId>,
     active_only: bool,
-) -> Result<ListOutcome, ListError> {
-    let permission = crate::admin_permissions::Permission::LIST_ADMINS;
-    let read = crate::admin_permissions::permitted_read(
-        database,
-        token,
-        permission,
-        async move |connection| {
-            database::queries::admin_users::list(connection, after, active_only).await
-        },
-    )
-    .await
-    .map_err(ListError::Database)?;
-    let page = match read {
-        std::ops::ControlFlow::Continue(page) => page,
-        std::ops::ControlFlow::Break(refused) => return Ok(ListOutcome::Refused(refused)),
-    };
+) -> Result<Result<ListPage, Unreadable>, database::Error> {
+    permitted.assert_to(crate::admin_permissions::Permission::LIST_ADMINS);
+    let page = database::queries::admin_users::list(connection, after, active_only).await?;
     let next_after = page.more_after().map(|row| row.id);
     let admins = page.try_map(|row| {
-        let email: String = cipher.open(&row.email).map_err(ListError::Open)?;
+        let email: String = cipher.open(&row.email).map_err(Unreadable::Open)?;
         Ok(ListedAdmin {
             public_id: row.public_id,
-            email: Email::try_from(email).map_err(ListError::Email)?,
+            email: Email::try_from(email).map_err(Unreadable::Email)?,
             created_at: row.created_at,
             deactivated_at: row.deactivated_at,
         })
-    })?;
-    Ok(ListOutcome::Listed(ListPage { admins: admins.into_rows(), next_after }))
+    });
+    Ok(admins.map(|admins| ListPage { admins: admins.into_rows(), next_after }))
 }
 
 pub(crate) struct Cancelled(pub(crate) tokio::task::JoinError);
@@ -874,6 +852,35 @@ mod tests {
         assert_eq!(paths, methods.map(|method| method.to_string()));
     }
 
+    #[test]
+    fn an_unreadable_email_is_named_without_its_text() {
+        let email = crate::admins::Unreadable::Email(crate::admins::EmailError::NotPrintableAscii);
+        let reason = crate::admins::EmailError::NotPrintableAscii;
+        assert_eq!(email.to_string(), format!("invalid stored admin email: {reason}"));
+    }
+
+    async fn list(
+        database: &database::Pool,
+        cipher: &seal::Cipher,
+        token: &crate::admin_sessions::Token,
+        after: Option<database::types::AdminUserId>,
+        active_only: bool,
+    ) -> Result<
+        Result<crate::admins::ListPage, crate::admin_permissions::PermissionRefused>,
+        crate::admins::Unreadable,
+    > {
+        let permission = crate::admin_permissions::Permission::LIST_ADMINS;
+        let listed = crate::admin_permissions::tests::run(
+            database,
+            token,
+            permission,
+            async |connection, permitted| {
+                crate::admins::list(connection, permitted, cipher, after, active_only).await
+            },
+        );
+        listed.await.unwrap().map_or_else(|refused| Ok(Err(refused)), |page| page.map(Ok))
+    }
+
     #[tokio::test]
     async fn list_admins_decrypts_emails_filters_active_only_and_enforces_permission() {
         let setup = crate::admin_sessions::tests::setup().await;
@@ -883,12 +890,10 @@ mod tests {
         let signed_in = setup.signed_in(setup.password.expose()).await;
         let token = signed_in.token;
 
-        let must_change = crate::admins::list(&setup.database, &cipher, &token, None, false).await;
+        let must_change = list(&setup.database, &cipher, &token, None, false).await;
         assert_eq!(
             must_change.unwrap(),
-            crate::admins::ListOutcome::Refused(
-                crate::admin_permissions::PermissionRefused::MustChangePassword,
-            ),
+            Err(crate::admin_permissions::PermissionRefused::MustChangePassword,),
         );
 
         setup.pass(std::time::Duration::from_secs(1));
@@ -902,15 +907,12 @@ mod tests {
             .await;
         assert!(matches!(changed, crate::admin_sessions::ChangePasswordOutcome::Changed));
 
-        let forbidden =
-            crate::admins::list(&setup.database, &cipher, &token, None, false).await.unwrap();
+        let forbidden = list(&setup.database, &cipher, &token, None, false).await.unwrap();
         assert_eq!(
             forbidden,
-            crate::admins::ListOutcome::Refused(
-                crate::admin_permissions::PermissionRefused::Forbidden(
-                    crate::admin_permissions::Permission::LIST_ADMINS
-                ),
-            ),
+            Err(crate::admin_permissions::PermissionRefused::Forbidden(
+                crate::admin_permissions::Permission::LIST_ADMINS
+            ),),
         );
 
         let first_email =
@@ -928,8 +930,8 @@ mod tests {
             .await
             .unwrap();
 
-        let all = crate::admins::list(&setup.database, &cipher, &token, None, false).await.unwrap();
-        let crate::admins::ListOutcome::Listed(all) = all else {
+        let all = list(&setup.database, &cipher, &token, None, false).await.unwrap();
+        let Ok(all) = all else {
             panic!("expected Listed, got {all:?}");
         };
         assert_eq!(all.next_after, None);
@@ -938,9 +940,8 @@ mod tests {
         assert!(all.admins[0].deactivated_at.is_none());
         assert!(all.admins[1].deactivated_at.is_some());
 
-        let active =
-            crate::admins::list(&setup.database, &cipher, &token, None, true).await.unwrap();
-        let crate::admins::ListOutcome::Listed(active) = active else {
+        let active = list(&setup.database, &cipher, &token, None, true).await.unwrap();
+        let Ok(active) = active else {
             panic!("expected Listed, got {active:?}");
         };
         assert_eq!(active.admins.len(), 1);
@@ -958,10 +959,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(changed, 1);
-        let invalid = crate::admins::list(&setup.database, &cipher, &token, None, false).await;
+        let invalid = list(&setup.database, &cipher, &token, None, false).await;
         assert!(matches!(
             invalid,
-            Err(crate::admins::ListError::Email(crate::admins::EmailError::NotPrintableAscii))
+            Err(crate::admins::Unreadable::Email(crate::admins::EmailError::NotPrintableAscii))
         ));
     }
 }

@@ -1,3 +1,4 @@
+mod audited;
 pub mod floor;
 mod kept;
 pub mod refusal;
@@ -135,6 +136,8 @@ trait SteppedUp: Called {
 trait SessionMode<Q: kept::Kept + crate::grpc::whole::Whole + 'static> {
     type Session: Send + 'static;
 
+    type Answer<R: Send + 'static>: Send + 'static;
+
     fn call<S, H, R, Call, Fut>(
         logged: &Logged<S, H>,
         request: tonic::Request<Q>,
@@ -146,7 +149,7 @@ trait SessionMode<Q: kept::Kept + crate::grpc::whole::Whole + 'static> {
         Call: FnOnce(std::sync::Arc<Admin<S>>, Self::Session, tonic::Request<Q::Whole>) -> Fut
             + Send
             + 'static,
-        Fut: Future<Output = Result<R, tonic::Status>> + Send;
+        Fut: Future<Output = Self::Answer<R>> + Send;
 }
 
 include!(concat!(env!("OUT_DIR"), "/admin_requests.rs"));
@@ -204,6 +207,11 @@ fn client_address<T>(
     let lines = lines.map(tonic::metadata::MetadataValue::as_bytes);
     let client = features::forwarded::client_address(peer, lines, trusted);
     Ok(database::queries::admin_user_auth_attempts::ClientAddress::from(client))
+}
+
+fn bearer_token<Q>(request: &tonic::Request<Q>) -> Option<features::admin_sessions::Token> {
+    let text = request.metadata().get("authorization")?.to_str().ok()?;
+    features::admin_sessions::Token::from_text(text.strip_prefix(BEARER)?).ok()
 }
 
 fn no_session() -> tonic::Status {
@@ -678,6 +686,267 @@ fn parse_melt_resolution(
     Ok((features::melt::ReconcileStuckMelt { attempt, resolution }, proof))
 }
 
+fn parse_listed_permissions(
+    request: crate::grpc::whole::admin::ListPermissionsRequest,
+) -> Result<(database::types::Uuidv7, Option<i64>), tonic::Status> {
+    let crate::grpc::whole::admin::ListPermissionsRequest { public_id, after } = request;
+    Ok((crate::parse::parse!(public_id)?, after))
+}
+
+fn parse_cron_switch<S: features::cron::Schedule>(
+    schedule: &S,
+    request: crate::grpc::whole::admin::SetCronEnabledRequest,
+) -> Result<features::crons::SetEnabled<S>, tonic::Status> {
+    let crate::grpc::whole::admin::SetCronEnabledRequest { key, switch } = request;
+    let key = database::queries::cron_runs::KeyName::parse(&key)
+        .ok_or_else(|| crate::grpc::admin::refusal::Refusal::NotACronKey.status())?;
+    let enabled = match switch {
+        crate::grpc::whole::admin::set_cron_enabled_request::Switch::On(()) => true,
+        crate::grpc::whole::admin::set_cron_enabled_request::Switch::Off(()) => false,
+    };
+    let cron = features::cron::find(schedule, key)
+        .ok_or_else(|| crate::grpc::admin::refusal::Refusal::NoCron.status())?;
+    Ok(features::crons::SetEnabled { cron, enabled })
+}
+
+fn parse_pending_melt_cursor(
+    request: crate::grpc::whole::admin::ListPendingMeltsRequest,
+) -> Result<Option<database::queries::melt_quotes::PendingMeltCursor>, tonic::Status> {
+    let Some(cursor) = request.after else {
+        return Ok(None);
+    };
+    let id = database::types::PositiveBigint::try_from(cursor.id)
+        .map_err(|error| invalid("after.id", &error))?;
+    let pending_at = parse_timestamp("after.pending_at", cursor.pending_at)?;
+    if pending_at < time::OffsetDateTime::UNIX_EPOCH {
+        return Err(invalid("after.pending_at", &"must be at or after the Unix epoch"));
+    }
+    Ok(Some(database::queries::melt_quotes::PendingMeltCursor { pending_at, id }))
+}
+
+fn message_id_of(
+    field: &str,
+    id: i64,
+) -> Result<database::queries::outbox::MessageId, tonic::Status> {
+    database::types::PositiveBigint::try_from(id)
+        .map(database::queries::outbox::MessageId::new)
+        .map_err(|error| invalid(field, &error))
+}
+
+type DeadMessagePage =
+    (Option<database::queries::outbox::Address>, Option<database::queries::outbox::MessageId>);
+
+fn parse_dead_message_page(
+    outbox_addresses: &[features::outbox::Address],
+    request: crate::grpc::whole::admin::ListDeadMessagesRequest,
+) -> Result<DeadMessagePage, tonic::Status> {
+    let crate::grpc::whole::admin::ListDeadMessagesRequest { address, after } = request;
+    let address = match address {
+        Some(raw) => {
+            let matched = outbox_addresses.iter().copied().find(|known| known.get() == raw);
+            Some(matched.ok_or_else(|| {
+                crate::grpc::admin::refusal::not_an_outbox_address(outbox_addresses)
+            })?)
+        },
+        None => None,
+    };
+    let after = after.map(|id| message_id_of("after", id)).transpose()?;
+    Ok((address, after))
+}
+
+fn dead_messages_page_response(
+    page: features::admin_outbox::DeadMessagesPage,
+) -> Result<crate::proto::admin::ListDeadMessagesResponse, tonic::Status> {
+    let messages = page.messages.into_iter().map(|dead| {
+        let expires_at = match dead.expiry {
+            database::queries::outbox::Expiry::Lasting => None,
+            database::queries::outbox::Expiry::Expiring(expires_at) => Some(timestamp(expires_at)),
+        };
+        crate::proto::admin::DeadMessage {
+            id: *dead.id,
+            address: dead.address,
+            created_at: Some(timestamp(dead.created_at)),
+            dead_at: Some(timestamp(dead.dead_at)),
+            attempts: u32::from(dead.attempts),
+            revivals: dead.revivals,
+            last_error: (*dead.last_error).to_owned(),
+            expires_at,
+            payload: dead.payload.to_string(),
+        }
+    });
+    let next_after = page.next_after.map(|id| *id);
+    dead_messages_response(messages, next_after)
+}
+
+fn parse_dismissal(
+    request: crate::grpc::whole::admin::DismissMessageRequest,
+) -> Result<database::queries::outbox::MessageId, tonic::Status> {
+    let crate::grpc::whole::admin::DismissMessageRequest { id, reason } = request;
+    let id = message_id_of("id", id)?;
+    check_audit_reason(&reason)?;
+    Ok(id)
+}
+
+fn parse_admin_log_page(
+    request: crate::grpc::whole::admin::ListAdminLogsRequest,
+) -> Result<features::admin_logs::ListRequest, tonic::Status> {
+    let crate::grpc::whole::admin::ListAdminLogsRequest {
+        after,
+        page_size,
+        before,
+        order,
+        methods,
+        admin_public_id,
+        response_codes,
+        from,
+        to,
+        mutations_only,
+    } = request;
+    if after.is_some() && before.is_some() {
+        return Err(invalid("before", &"cannot be set together with after"));
+    }
+    let order = match order.map(|order| order.direction) {
+        None | Some(crate::grpc::whole::admin::admin_log_order::Direction::Asc(())) => {
+            if before.is_some() {
+                return Err(invalid("before", &"requires DESC order"));
+            }
+            let after = after
+                .map(|id| {
+                    database::types::AdminLogId::from_positive(id)
+                        .ok_or_else(|| invalid("after", &"must be positive"))
+                })
+                .transpose()?;
+            database::queries::admin_logs::Order::Asc { after }
+        },
+        Some(crate::grpc::whole::admin::admin_log_order::Direction::Desc(())) => {
+            if after.is_some() {
+                return Err(invalid("after", &"cannot be used with DESC order"));
+            }
+            let before = before
+                .map(|id| {
+                    database::types::AdminLogId::from_positive(id)
+                        .ok_or_else(|| invalid("before", &"must be positive"))
+                })
+                .transpose()?;
+            database::queries::admin_logs::Order::Desc { before }
+        },
+    };
+    let page_size = match page_size {
+        None => database::queries::admin_logs::PageSize::DEFAULT,
+        Some(value) => database::queries::admin_logs::PageSize::new(value)
+            .map_err(|error| invalid("page_size", &error))?,
+    };
+    let mut parsed_methods = Vec::with_capacity(methods.len());
+    for raw in methods {
+        let parsed = database::queries::admin_logs::MethodName::parse(&raw)
+            .map_err(|error| invalid("methods", &error))?;
+        parsed_methods.push(parsed);
+    }
+    parsed_methods.sort();
+    parsed_methods.dedup();
+    let admin_public_id = admin_public_id
+        .map(|value| crate::parse::parse_field("admin_public_id", value))
+        .transpose()?;
+    let mut codes = Vec::new();
+    for raw in response_codes {
+        let narrow = i16::try_from(raw)
+            .map_err(|_| invalid("response_codes", &"must be between 0 and 16"))?;
+        let code = database::queries::admin_logs::Code::try_from(narrow)
+            .map_err(|_| invalid("response_codes", &"must be between 0 and 16"))?;
+        if !codes.contains(&code) {
+            codes.push(code);
+        }
+    }
+    let parse_bound = |field: &str, ts| {
+        let at = parse_exact_timestamp(field, ts)?;
+        if at.year() < 1 {
+            return Err(invalid(field, &"must be in year 1 or later"));
+        }
+        Ok(at)
+    };
+    let from = from.map(|ts| parse_bound("from", ts)).transpose()?;
+    let to = to.map(|ts| parse_bound("to", ts)).transpose()?;
+    let time_range = database::queries::admin_logs::TimeRange::new(from, to)
+        .ok_or_else(|| invalid("from", &"must not be after to"))?;
+    Ok(features::admin_logs::ListRequest {
+        order,
+        page_size,
+        methods: parsed_methods,
+        admin_public_id,
+        codes,
+        time_range,
+        mutations_only: mutations_only.unwrap_or(false),
+    })
+}
+
+fn admin_logs_page_response(
+    page: database::Page<features::admin_logs::DecryptedLog>,
+    order: database::queries::admin_logs::Order,
+) -> Result<crate::proto::admin::ListAdminLogsResponse, tonic::Status> {
+    let more = page.more_after().is_some();
+    let logs = page.into_rows().into_iter().map(|entry| {
+        let request_body = kept::redact_logged_body(&entry.method, &entry.body);
+        let session = entry.session.map(|session| crate::proto::admin::AdminLogSession {
+            id: *session.id,
+            admin_public_id: session.admin_public_id.to_string(),
+        });
+        crate::proto::admin::AdminLog {
+            id: *entry.id,
+            session,
+            method: entry.method.to_string(),
+            request_body,
+            commit: entry.commit.map(|commit| commit.as_str().to_owned()),
+            trace_id: entry.trace_id.map(|trace| trace.as_bytes().to_vec()),
+            at: Some(timestamp(entry.at)),
+            response_code: entry.code.map(|code| i32::from(i16::from(code))),
+        }
+    });
+    admin_logs_response(logs, order, more)
+}
+
+fn parse_admin_page(
+    request: &crate::grpc::whole::admin::ListAdminsRequest,
+) -> Result<(Option<database::types::AdminUserId>, bool), tonic::Status> {
+    let crate::grpc::whole::admin::ListAdminsRequest { after, active_only } = *request;
+    let after = after
+        .map(|id| {
+            database::types::AdminUserId::from_positive(id).ok_or_else(|| {
+                invalid("after", &format_args!("must be between 1 and {}", i32::MAX))
+            })
+        })
+        .transpose()?;
+    Ok((after, active_only.unwrap_or(false)))
+}
+
+fn parse_controls_update(
+    request: crate::grpc::whole::admin::SetControlsRequest,
+) -> Result<features::operational_controls::Update, tonic::Status> {
+    let crate::grpc::whole::admin::SetControlsRequest {
+        mint_disabled,
+        melt_disabled,
+        motd_update: motd,
+    } = request;
+    let motd = match motd {
+        crate::grpc::whole::admin::set_controls_request::MotdUpdate::Keep(()) => {
+            features::operational_controls::MotdUpdate::Keep
+        },
+        crate::grpc::whole::admin::set_controls_request::MotdUpdate::Clear(()) => {
+            features::operational_controls::MotdUpdate::Clear
+        },
+        crate::grpc::whole::admin::set_controls_request::MotdUpdate::Set(raw) => {
+            let parsed = raw.parse().map_err(|error| invalid("set", &error))?;
+            features::operational_controls::MotdUpdate::Set(parsed)
+        },
+    };
+    features::operational_controls::Update::new(mint_disabled, melt_disabled, motd).map_err(
+        |features::operational_controls::EmptyUpdate| {
+            crate::grpc::admin::refusal::Refusal::NoControlChange.status()
+        },
+    )
+}
+
+type Recorded<T> = crate::grpc::admin::audited::Recorded<tonic::Response<T>>;
+
 struct PreparedStepUp<'a, T> {
     database: &'a database::Pool,
     keys: features::admin_step_up::Keys<'a, seal::Cipher>,
@@ -792,8 +1061,10 @@ impl<S: features::cron::Schedule> Admin<S> {
         request: &tonic::Request<Q>,
         token: Option<&features::admin_sessions::Token>,
         permission: features::admin_permissions::Permission,
-    ) -> Result<(features::admin_logs::Opened, features::admin_permissions::Check), tonic::Status>
-    {
+    ) -> Result<
+        (features::admin_logs::Opened, Result<(), features::admin_permissions::PermissionRefused>),
+        tonic::Status,
+    > {
         let log = LogCall::from_request(request)?;
         let AdminState { database, cipher, .. } = &self.0;
         features::admin_logs::open_permissioned(
@@ -955,36 +1226,19 @@ impl<S: features::cron::Schedule + 'static, H> Logged<S, H> {
     {
         let admin = std::sync::Arc::clone(&self.admin);
         self.run(budget, async move {
-            let token = request
-                .metadata()
-                .get("authorization")
-                .and_then(|value| value.to_str().ok())
-                .and_then(|text| text.strip_prefix(BEARER))
-                .and_then(|token| features::admin_sessions::Token::from_text(token).ok())
-                .ok_or_else(no_session);
+            let token = bearer_token(&request);
             let (opened, permitted) = match const {
                 features::admin_permissions::Permission::from_rpc(Q::RPC)
             } {
-                None => (admin.open_log(&request, token.as_ref().ok()).await?, Ok(())),
+                None => (admin.open_log(&request, token.as_ref()).await?, Ok(())),
                 Some(permission) => {
-                    let (opened, check) = admin
-                        .open_permissioned_log(&request, token.as_ref().ok(), permission)
-                        .await?;
-                    let permitted = match check {
-                        features::admin_permissions::Check::Permitted => Ok(()),
-                        features::admin_permissions::Check::Forbidden => {
-                            Err(crate::grpc::admin::refusal::forbidden(permission))
-                        },
-                        features::admin_permissions::Check::NoSession => Err(no_session()),
-                        features::admin_permissions::Check::MustChangePassword => {
-                            Err(crate::grpc::admin::refusal::Refusal::MustChangePassword.status())
-                        },
-                    };
-                    (opened, permitted)
+                    let (opened, permitted) =
+                        admin.open_permissioned_log(&request, token.as_ref(), permission).await?;
+                    (opened, permitted.map_err(permission_recheck_status))
                 },
             };
             let answer = async {
-                let token = token?;
+                let token = token.ok_or_else(no_session)?;
                 permitted?;
                 let request = crate::grpc::whole::request(request)?;
                 handler(std::sync::Arc::clone(&admin), token, request).await
@@ -1003,6 +1257,8 @@ where
     Q: kept::Kept + FixedBudget + crate::grpc::whole::Whole + 'static,
 {
     type Session = ();
+
+    type Answer<R: Send + 'static> = Result<R, tonic::Status>;
 
     fn call<S, H, R, Handler, Handled>(
         logged: &Logged<S, H>,
@@ -1041,6 +1297,8 @@ where
 {
     type Session = features::admin_sessions::Token;
 
+    type Answer<R: Send + 'static> = Result<R, tonic::Status>;
+
     fn call<S, H, R, Handler, Handled>(
         logged: &Logged<S, H>,
         request: tonic::Request<Q>,
@@ -1063,10 +1321,68 @@ where
                 matches!(Q::RPC.session(), features::admin_permissions::Session::Required),
                 "a signed-in RPC requires a session"
             );
+            assert!(
+                matches!(Q::RPC.access(), features::admin_permissions::Access::SelfService),
+                "a permissioned RPC of one step runs in the transaction of its log"
+            );
             assert!(TRANSACTIONS >= TRANSACTIONS_LOGGED, "every admin RPC opens and answers a log");
             assert!(TRANSACTIONS <= TRANSACTIONS_MAX, "every admin RPC is within the max budget");
         };
         logged.run_with_session(database::Budget::of(TRANSACTIONS), request, handler)
+    }
+}
+
+struct Audited;
+
+impl<Q> SessionMode<Q> for Audited
+where
+    Q: kept::Kept + FixedBudget + crate::grpc::whole::Whole + 'static,
+{
+    type Session = crate::grpc::admin::audited::PermittedCall;
+
+    type Answer<R: Send + 'static> = crate::grpc::admin::audited::Recorded<R>;
+
+    fn call<S, H, R, Handler, Handled>(
+        logged: &Logged<S, H>,
+        request: tonic::Request<Q>,
+        handler: Handler,
+    ) -> impl Future<Output = Result<R, tonic::Status>> + Send
+    where
+        S: features::cron::Schedule + 'static,
+        R: Send + 'static,
+        Handler: FnOnce(
+                std::sync::Arc<Admin<S>>,
+                crate::grpc::admin::audited::PermittedCall,
+                tonic::Request<Q::Whole>,
+            ) -> Handled
+            + Send
+            + 'static,
+        Handled: Future<Output = Self::Answer<R>> + Send,
+    {
+        const {
+            assert!(
+                matches!(Q::RPC.session(), features::admin_permissions::Session::Required),
+                "an audited RPC requires a session"
+            );
+            assert!(
+                matches!(Q::RPC.access(), features::admin_permissions::Access::Permissioned),
+                "an audited RPC is one an admin needs a grant to call"
+            );
+            assert!(
+                crate::grpc::admin::audited::TRANSACTIONS == 1,
+                "a permissioned RPC of one step runs in one transaction"
+            );
+        };
+        let admin = std::sync::Arc::clone(&logged.admin);
+        let budget = database::Budget::of(crate::grpc::admin::audited::TRANSACTIONS);
+        logged.run(budget, async move {
+            let call = crate::grpc::admin::audited::PermittedCall::from_request(&admin, &request)?;
+            let recorded = match crate::grpc::whole::request(request) {
+                Ok(request) => handler(admin, call, request).await,
+                Err(status) => call.refuse(status).await,
+            };
+            recorded.into_result()
+        })
     }
 }
 
@@ -1077,6 +1393,8 @@ where
     Q: kept::Kept + SteppedUp + crate::grpc::whole::Whole + 'static,
 {
     type Session = features::admin_sessions::Token;
+
+    type Answer<R: Send + 'static> = Result<R, tonic::Status>;
 
     fn call<S, H, R, Handler, Handled>(
         logged: &Logged<S, H>,
@@ -1450,181 +1768,163 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         }
     }
 
-    type ListPermissionsMode = SignedIn<{ logged_transactions(TRANSACTIONS_READ_THEN_WRITE) }>;
+    type ListPermissionsMode = Audited;
 
     async fn list_permissions(
-        admin: std::sync::Arc<Admin<S>>,
-        token: features::admin_sessions::Token,
+        _: std::sync::Arc<Admin<S>>,
+        call: crate::grpc::admin::audited::PermittedCall,
         request: tonic::Request<crate::grpc::whole::admin::ListPermissionsRequest>,
-    ) -> Result<tonic::Response<crate::proto::admin::ListPermissionsResponse>, tonic::Status> {
-        let AdminState { database, .. } = &admin.0;
-        let crate::grpc::whole::admin::ListPermissionsRequest { public_id, after } =
-            request.into_inner();
-        let holder = crate::parse::parse!(public_id)?;
-        let listed = features::admin_permissions::list(database, &token, holder, after)
-            .await
-            .map_err(|error| crate::grpc::database_status(&error))?;
-        let page = match listed {
-            features::admin_permissions::ListOutcome::Listed(page) => page,
-            features::admin_permissions::ListOutcome::Refused(refused) => {
-                return Err(permission_recheck_status(refused));
+    ) -> Recorded<crate::proto::admin::ListPermissionsResponse> {
+        let recorded = call.run(
+            parse_listed_permissions(request.into_inner()),
+            async |connection, permitted, &(holder, after)| {
+                let listed =
+                    features::admin_permissions::list(connection, permitted, holder, after);
+                Ok(match listed.await? {
+                    features::admin_permissions::ListOutcome::Listed(page) => Ok(page),
+                    features::admin_permissions::ListOutcome::NoAdmin => {
+                        Err(crate::grpc::admin::refusal::Refusal::NoAdmin.status())
+                    },
+                })
             },
-            features::admin_permissions::ListOutcome::NoAdmin => {
-                return Err(crate::grpc::admin::refusal::Refusal::NoAdmin.status());
-            },
-        };
-        let features::admin_permissions::Page { grants, next_after } = page;
-        let permissions = grants
-            .into_iter()
-            .map(|listed| {
-                let features::admin_permissions::Listed {
-                    permission,
-                    granted_at,
-                    granter,
-                    revocation,
-                } = listed;
-                let granter = match granter {
-                    database::queries::admin_user_permissions::Granter::AtCreation => {
-                        crate::proto::admin::permission::Granter::AtCreation(())
-                    },
-                    database::queries::admin_user_permissions::Granter::Host => {
-                        crate::proto::admin::permission::Granter::Host(())
-                    },
-                    database::queries::admin_user_permissions::Granter::Admin { by, expiry } => {
-                        let expiry = match expiry {
-                            database::queries::admin_user_permissions::Expiry::Never => {
-                                crate::proto::admin::granted_by::Expiry::Never(())
-                            },
-                            database::queries::admin_user_permissions::Expiry::At(at) => {
-                                crate::proto::admin::granted_by::Expiry::ExpiresAt(timestamp(at))
-                            },
-                        };
-                        crate::proto::admin::permission::Granter::GrantedBy(
-                            crate::proto::admin::GrantedBy {
-                                by: by.to_string(),
-                                expiry: Some(expiry),
-                            },
-                        )
-                    },
-                };
-                crate::proto::admin::Permission {
-                    method: permission.path(),
-                    granted_at: Some(timestamp(granted_at)),
-                    granter: Some(granter),
-                    revocation: revocation.map(|revocation| crate::proto::admin::Revocation {
-                        at: Some(timestamp(revocation.at)),
-                        by: revocation.by.to_string(),
-                    }),
-                }
+        );
+        recorded.await.map(|features::admin_permissions::Page { grants, next_after }| {
+            let permissions = grants
+                .into_iter()
+                .map(|listed| {
+                    let features::admin_permissions::Listed {
+                        permission,
+                        granted_at,
+                        granter,
+                        revocation,
+                    } = listed;
+                    let granter = match granter {
+                        database::queries::admin_user_permissions::Granter::AtCreation => {
+                            crate::proto::admin::permission::Granter::AtCreation(())
+                        },
+                        database::queries::admin_user_permissions::Granter::Host => {
+                            crate::proto::admin::permission::Granter::Host(())
+                        },
+                        database::queries::admin_user_permissions::Granter::Admin {
+                            by,
+                            expiry,
+                        } => {
+                            let expiry = match expiry {
+                                database::queries::admin_user_permissions::Expiry::Never => {
+                                    crate::proto::admin::granted_by::Expiry::Never(())
+                                },
+                                database::queries::admin_user_permissions::Expiry::At(at) => {
+                                    crate::proto::admin::granted_by::Expiry::ExpiresAt(timestamp(
+                                        at,
+                                    ))
+                                },
+                            };
+                            crate::proto::admin::permission::Granter::GrantedBy(
+                                crate::proto::admin::GrantedBy {
+                                    by: by.to_string(),
+                                    expiry: Some(expiry),
+                                },
+                            )
+                        },
+                    };
+                    crate::proto::admin::Permission {
+                        method: permission.path(),
+                        granted_at: Some(timestamp(granted_at)),
+                        granter: Some(granter),
+                        revocation: revocation.map(|revocation| crate::proto::admin::Revocation {
+                            at: Some(timestamp(revocation.at)),
+                            by: revocation.by.to_string(),
+                        }),
+                    }
+                })
+                .collect();
+            tonic::Response::new(crate::proto::admin::ListPermissionsResponse {
+                permissions,
+                next_after,
             })
-            .collect();
-        Ok(tonic::Response::new(crate::proto::admin::ListPermissionsResponse {
-            permissions,
-            next_after,
-        }))
+        })
     }
 
-    type SetCronEnabledMode = SignedIn<{ logged_transactions(1) }>;
+    type SetCronEnabledMode = Audited;
 
     async fn set_cron_enabled(
         admin: std::sync::Arc<Admin<S>>,
-        token: features::admin_sessions::Token,
+        call: crate::grpc::admin::audited::PermittedCall,
         request: tonic::Request<crate::grpc::whole::admin::SetCronEnabledRequest>,
-    ) -> Result<tonic::Response<crate::proto::admin::SetCronEnabledResponse>, tonic::Status> {
-        let AdminState { database, schedule, .. } = &admin.0;
-        let crate::grpc::whole::admin::SetCronEnabledRequest { key, switch } = request.into_inner();
-        let Some(key) = database::queries::cron_runs::KeyName::parse(&key) else {
-            return Err(crate::grpc::admin::refusal::Refusal::NotACronKey.status());
-        };
-        let enabled = match switch {
-            crate::grpc::whole::admin::set_cron_enabled_request::Switch::On(()) => true,
-            crate::grpc::whole::admin::set_cron_enabled_request::Switch::Off(()) => false,
-        };
-        let Some(cron) = features::cron::find(schedule.as_ref(), key) else {
-            return Err(crate::grpc::admin::refusal::Refusal::NoCron.status());
-        };
-        let set = features::crons::SetEnabled { cron, enabled };
-        let outcome = features::crons::set(database, &token, set)
+    ) -> Recorded<crate::proto::admin::SetCronEnabledResponse> {
+        let set = parse_cron_switch(admin.0.schedule.as_ref(), request.into_inner());
+        let recorded = call.run(set, async |connection, permitted, set| {
+            features::crons::set(connection, permitted, *set).await.map(Ok)
+        });
+        recorded
             .await
-            .map_err(|error| crate::grpc::database_status(&error))?;
-        match outcome {
-            features::crons::SetOutcome::Set => {
-                Ok(tonic::Response::new(crate::proto::admin::SetCronEnabledResponse {}))
-            },
-            features::crons::SetOutcome::Refused(refused) => {
-                Err(permission_recheck_status(refused))
-            },
-        }
+            .map(|()| tonic::Response::new(crate::proto::admin::SetCronEnabledResponse {}))
     }
 
-    type ListCronsMode = SignedIn<{ logged_transactions(TRANSACTIONS_READ_THEN_WRITE) }>;
+    type ListCronsMode = Audited;
 
     async fn list_crons(
         admin: std::sync::Arc<Admin<S>>,
-        token: features::admin_sessions::Token,
+        call: crate::grpc::admin::audited::PermittedCall,
         _: tonic::Request<crate::grpc::whole::admin::ListCronsRequest>,
-    ) -> Result<tonic::Response<crate::proto::admin::ListCronsResponse>, tonic::Status> {
-        let AdminState { database, schedule, .. } = &admin.0;
-        let listed = features::crons::list(database, &token, schedule.as_ref())
-            .await
-            .map_err(|error| crate::grpc::database_status(&error))?;
-        let listed = match listed {
-            features::crons::ListOutcome::Listed(listed) => listed,
-            features::crons::ListOutcome::Refused(refused) => {
-                return Err(permission_recheck_status(refused));
-            },
-        };
-        let crons = listed
-            .into_iter()
-            .map(|listed| {
-                let features::crons::Listed {
-                    key,
-                    interval,
-                    timeout,
-                    default_enabled,
-                    switch,
-                    latest_run,
-                } = listed;
-                let switch = match switch {
-                    database::queries::crons::Switch::NeverChanged => {
-                        crate::proto::admin::cron::Switch::NeverChanged(())
-                    },
-                    database::queries::crons::Switch::Changed(
-                        database::queries::crons::Change { enabled, at, by_public_id },
-                    ) => crate::proto::admin::cron::Switch::Changed(
-                        crate::proto::admin::CronChange {
-                            enabled,
-                            at: Some(timestamp(at)),
-                            by: by_public_id.to_string(),
+    ) -> Recorded<crate::proto::admin::ListCronsResponse> {
+        let schedule = std::sync::Arc::clone(&admin.0.schedule);
+        let recorded = call.run(Ok(()), async move |connection, permitted, ()| {
+            features::crons::list(connection, permitted, schedule.as_ref()).await.map(Ok)
+        });
+        recorded.await.map(|listed| {
+            let crons = listed
+                .into_iter()
+                .map(|listed| {
+                    let features::crons::Listed {
+                        key,
+                        interval,
+                        timeout,
+                        default_enabled,
+                        switch,
+                        latest_run,
+                    } = listed;
+                    let switch = match switch {
+                        database::queries::crons::Switch::NeverChanged => {
+                            crate::proto::admin::cron::Switch::NeverChanged(())
                         },
-                    ),
-                };
-                #[expect(
-                    clippy::expect_used,
-                    reason = "an Interval's seconds fit an i64, as a const assert shows"
-                )]
-                let interval = prost_types::Duration::try_from(interval.get())
-                    .expect("a cron's interval fits a Duration");
-                #[expect(
-                    clippy::expect_used,
-                    reason = "a Timeout's seconds fit an i64, as a const assert shows"
-                )]
-                let timeout = prost_types::Duration::try_from(timeout.get())
-                    .expect("a cron's timeout fits a Duration");
-                crate::proto::admin::Cron {
-                    key: key.get().to_owned(),
-                    interval: Some(interval),
-                    timeout: Some(timeout),
-                    switch: Some(switch),
-                    default_enabled: Some(default_enabled),
-                    latest_run: latest_run.map(cron_run),
-                }
+                        database::queries::crons::Switch::Changed(
+                            database::queries::crons::Change { enabled, at, by_public_id },
+                        ) => crate::proto::admin::cron::Switch::Changed(
+                            crate::proto::admin::CronChange {
+                                enabled,
+                                at: Some(timestamp(at)),
+                                by: by_public_id.to_string(),
+                            },
+                        ),
+                    };
+                    #[expect(
+                        clippy::expect_used,
+                        reason = "an Interval's seconds fit an i64, as a const assert shows"
+                    )]
+                    let interval = prost_types::Duration::try_from(interval.get())
+                        .expect("a cron's interval fits a Duration");
+                    #[expect(
+                        clippy::expect_used,
+                        reason = "a Timeout's seconds fit an i64, as a const assert shows"
+                    )]
+                    let timeout = prost_types::Duration::try_from(timeout.get())
+                        .expect("a cron's timeout fits a Duration");
+                    crate::proto::admin::Cron {
+                        key: key.get().to_owned(),
+                        interval: Some(interval),
+                        timeout: Some(timeout),
+                        switch: Some(switch),
+                        default_enabled: Some(default_enabled),
+                        latest_run: latest_run.map(cron_run),
+                    }
+                })
+                .collect();
+            tonic::Response::new(crate::proto::admin::ListCronsResponse {
+                crons,
+                enabled_by_default: database::queries::crons::ENABLED_BY_DEFAULT,
             })
-            .collect();
-        Ok(tonic::Response::new(crate::proto::admin::ListCronsResponse {
-            crons,
-            enabled_by_default: database::queries::crons::ENABLED_BY_DEFAULT,
-        }))
+        })
     }
 
     type BeginAddPasskeyMode = SignedIn<{ logged_transactions(1) }>;
@@ -1976,82 +2276,63 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         }
     }
 
-    type ListPendingMeltsMode = SignedIn<{ logged_transactions(TRANSACTIONS_READ_THEN_WRITE) }>;
+    type ListPendingMeltsMode = Audited;
 
     async fn list_pending_melts(
-        admin: std::sync::Arc<Admin<S>>,
-        token: features::admin_sessions::Token,
+        _: std::sync::Arc<Admin<S>>,
+        call: crate::grpc::admin::audited::PermittedCall,
         request: tonic::Request<crate::grpc::whole::admin::ListPendingMeltsRequest>,
-    ) -> Result<tonic::Response<crate::proto::admin::ListPendingMeltsResponse>, tonic::Status> {
-        let AdminState { database, .. } = &admin.0;
-        let crate::grpc::whole::admin::ListPendingMeltsRequest { after } = request.into_inner();
-        let after = after
-            .map(|cursor| {
-                let id = database::types::PositiveBigint::try_from(cursor.id)
-                    .map_err(|error| invalid("after.id", &error))?;
-                let pending_at = parse_timestamp("after.pending_at", cursor.pending_at)?;
-                if pending_at < time::OffsetDateTime::UNIX_EPOCH {
-                    return Err(invalid("after.pending_at", &"must be at or after the Unix epoch"));
-                }
-                Ok::<_, tonic::Status>(database::queries::melt_quotes::PendingMeltCursor {
-                    pending_at,
-                    id,
-                })
-            })
-            .transpose()?;
-        let outcome = features::melt::list_pending_melts(database, &token, after)
-            .await
-            .map_err(|error| crate::grpc::database_status(&error))?;
-        let page = match outcome {
-            features::melt::ListPendingMeltsOutcome::Listed(page) => page,
-            features::melt::ListPendingMeltsOutcome::Refused(refused) => {
-                return Err(permission_recheck_status(refused));
-            },
-        };
-        let melts = page
-            .melts
-            .into_iter()
-            .map(|pending| {
-                let features::melt::PendingMelt { quote, outbox_state } = pending;
-                let (outbox_state, dead_revivals) = match outbox_state {
-                    database::queries::outbox::MessageState::Live => {
-                        (crate::proto::admin::OutboxState::Live, None)
-                    },
-                    database::queries::outbox::MessageState::Dead { revivals } => {
-                        (crate::proto::admin::OutboxState::Dead, Some(revivals))
-                    },
-                    database::queries::outbox::MessageState::Expired => {
-                        (crate::proto::admin::OutboxState::Expired, None)
-                    },
-                    database::queries::outbox::MessageState::Finished => {
-                        (crate::proto::admin::OutboxState::Finished, None)
-                    },
-                };
-                crate::proto::admin::PendingMelt {
-                    id: *quote.id(),
-                    unit: quote.unit().to_string(),
-                    amount: quote.amount(),
-                    fee_reserve: quote.fee_reserve(),
-                    payment_hash: quote.payment_hash().to_hex(),
-                    created_at: Some(timestamp(quote.created_at())),
-                    pending_at: Some(timestamp(quote.pending_at())),
-                    expires_at: Some(timestamp(quote.expires_at())),
-                    pay_message_id: *quote.pay_message_id(),
-                    outbox_state: outbox_state.into(),
-                    dead_revivals,
-                    quote_digest: quote.quote_digest().to_hex(),
-                    state_version: quote.state_version(),
-                }
-            })
-            .collect();
-        let next_after = page.next_after.map(|cursor| crate::proto::admin::PendingMeltCursor {
-            pending_at: Some(timestamp(cursor.pending_at)),
-            id: *cursor.id,
+    ) -> Recorded<crate::proto::admin::ListPendingMeltsResponse> {
+        let after = parse_pending_melt_cursor(request.into_inner());
+        let recorded = call.run(after, async |connection, permitted, after| {
+            features::melt::list_pending_melts(connection, permitted, *after).await.map(Ok)
         });
-        Ok(tonic::Response::new(crate::proto::admin::ListPendingMeltsResponse {
-            melts,
-            next_after,
-        }))
+        recorded.await.map(|page| {
+            let melts = page
+                .melts
+                .into_iter()
+                .map(|pending| {
+                    let features::melt::PendingMelt { quote, outbox_state } = pending;
+                    let (outbox_state, dead_revivals) = match outbox_state {
+                        database::queries::outbox::MessageState::Live => {
+                            (crate::proto::admin::OutboxState::Live, None)
+                        },
+                        database::queries::outbox::MessageState::Dead { revivals } => {
+                            (crate::proto::admin::OutboxState::Dead, Some(revivals))
+                        },
+                        database::queries::outbox::MessageState::Expired => {
+                            (crate::proto::admin::OutboxState::Expired, None)
+                        },
+                        database::queries::outbox::MessageState::Finished => {
+                            (crate::proto::admin::OutboxState::Finished, None)
+                        },
+                    };
+                    crate::proto::admin::PendingMelt {
+                        id: *quote.id(),
+                        unit: quote.unit().to_string(),
+                        amount: quote.amount(),
+                        fee_reserve: quote.fee_reserve(),
+                        payment_hash: quote.payment_hash().to_hex(),
+                        created_at: Some(timestamp(quote.created_at())),
+                        pending_at: Some(timestamp(quote.pending_at())),
+                        expires_at: Some(timestamp(quote.expires_at())),
+                        pay_message_id: *quote.pay_message_id(),
+                        outbox_state: outbox_state.into(),
+                        dead_revivals,
+                        quote_digest: quote.quote_digest().to_hex(),
+                        state_version: quote.state_version(),
+                    }
+                })
+                .collect();
+            let next_after = page.next_after.map(|cursor| crate::proto::admin::PendingMeltCursor {
+                pending_at: Some(timestamp(cursor.pending_at)),
+                id: *cursor.id,
+            });
+            tonic::Response::new(crate::proto::admin::ListPendingMeltsResponse {
+                melts,
+                next_after,
+            })
+        })
     }
 
     type ReconcileStuckMeltMode = StepUp;
@@ -2067,363 +2348,169 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         Ok(tonic::Response::new(crate::proto::admin::ReconcileStuckMeltResponse {}))
     }
 
-    type ListDeadMessagesMode = SignedIn<{ logged_transactions(TRANSACTIONS_READ_THEN_WRITE) }>;
+    type ListDeadMessagesMode = Audited;
 
     async fn list_dead_messages(
         admin: std::sync::Arc<Admin<S>>,
-        token: features::admin_sessions::Token,
+        call: crate::grpc::admin::audited::PermittedCall,
         request: tonic::Request<crate::grpc::whole::admin::ListDeadMessagesRequest>,
-    ) -> Result<tonic::Response<crate::proto::admin::ListDeadMessagesResponse>, tonic::Status> {
-        let AdminState { database, outbox_addresses, .. } = &admin.0;
-        let crate::grpc::whole::admin::ListDeadMessagesRequest { address, after } =
-            request.into_inner();
-        let address = match address {
-            Some(raw) => {
-                let matched = outbox_addresses.iter().copied().find(|known| known.get() == raw);
-                Some(matched.ok_or_else(|| {
-                    crate::grpc::admin::refusal::not_an_outbox_address(outbox_addresses)
-                })?)
-            },
-            None => None,
-        };
-        let after = after
-            .map(|id| {
-                database::types::PositiveBigint::try_from(id)
-                    .map(database::queries::outbox::MessageId::new)
-                    .map_err(|error| invalid("after", &error))
-            })
-            .transpose()?;
-        let outcome = features::admin_outbox::list_dead_messages(database, &token, address, after)
-            .await
-            .map_err(|error| crate::grpc::database_status(&error))?;
-        let page = match outcome {
-            features::admin_outbox::ListDeadMessagesOutcome::Listed(page) => page,
-            features::admin_outbox::ListDeadMessagesOutcome::Refused(refused) => {
-                return Err(permission_recheck_status(refused));
-            },
-        };
-        let messages = page.messages.into_iter().map(|dead| {
-            let expires_at = match dead.expiry {
-                database::queries::outbox::Expiry::Lasting => None,
-                database::queries::outbox::Expiry::Expiring(expires_at) => {
-                    Some(timestamp(expires_at))
-                },
-            };
-            crate::proto::admin::DeadMessage {
-                id: *dead.id,
-                address: dead.address,
-                created_at: Some(timestamp(dead.created_at)),
-                dead_at: Some(timestamp(dead.dead_at)),
-                attempts: u32::from(dead.attempts),
-                revivals: dead.revivals,
-                last_error: (*dead.last_error).to_owned(),
-                expires_at,
-                payload: dead.payload.to_string(),
-            }
+    ) -> Recorded<crate::proto::admin::ListDeadMessagesResponse> {
+        let listed = parse_dead_message_page(admin.0.outbox_addresses, request.into_inner());
+        let recorded = call.run(listed, async |connection, permitted, &(address, after)| {
+            let page =
+                features::admin_outbox::list_dead_messages(connection, permitted, address, after);
+            Ok(dead_messages_page_response(page.await?))
         });
-        let next_after = page.next_after.map(|id| *id);
-        let response = dead_messages_response(messages, next_after)?;
-        Ok(tonic::Response::new(response))
+        recorded.await.map(tonic::Response::new)
     }
 
-    type ReviveMessageMode = SignedIn<{ logged_transactions(1) }>;
+    type ReviveMessageMode = Audited;
 
     async fn revive_message(
         admin: std::sync::Arc<Admin<S>>,
-        token: features::admin_sessions::Token,
+        call: crate::grpc::admin::audited::PermittedCall,
         request: tonic::Request<crate::grpc::whole::admin::ReviveMessageRequest>,
-    ) -> Result<tonic::Response<crate::proto::admin::ReviveMessageResponse>, tonic::Status> {
-        let AdminState { database, outbox_addresses, .. } = &admin.0;
-        let outbox_addresses = *outbox_addresses;
-        let crate::grpc::whole::admin::ReviveMessageRequest { id } = request.into_inner();
-        let id = database::types::PositiveBigint::try_from(id)
-            .map(database::queries::outbox::MessageId::new)
-            .map_err(|error| invalid("id", &error))?;
-        let outcome =
-            features::admin_outbox::revive_message(database, &token, id, outbox_addresses)
-                .await
-                .map_err(|error| crate::grpc::database_status(&error))?;
-        match outcome {
-            features::admin_outbox::ReviveMessageOutcome::Revived => {
-                Ok(tonic::Response::new(crate::proto::admin::ReviveMessageResponse {}))
-            },
-            features::admin_outbox::ReviveMessageOutcome::PastItsExpiry { .. } => {
-                Err(crate::grpc::admin::refusal::Refusal::DeadMessageExpired.status())
-            },
-            features::admin_outbox::ReviveMessageOutcome::NoneDead => {
-                Err(crate::grpc::admin::refusal::Refusal::NoDeadMessage.status())
-            },
-            features::admin_outbox::ReviveMessageOutcome::Refused(refused) => {
-                Err(permission_recheck_status(refused))
-            },
-        }
+    ) -> Recorded<crate::proto::admin::ReviveMessageResponse> {
+        let id = message_id_of("id", request.into_inner().id);
+        let recorded = call.run(id, async move |connection, permitted, id| {
+            let addresses = admin.0.outbox_addresses;
+            let revived =
+                features::admin_outbox::revive_message(connection, permitted, *id, addresses);
+            Ok(match revived.await? {
+                database::queries::outbox::Revival::Revived => Ok(()),
+                database::queries::outbox::Revival::PastItsExpiry { .. } => {
+                    Err(crate::grpc::admin::refusal::Refusal::DeadMessageExpired.status())
+                },
+                database::queries::outbox::Revival::NoneDead => {
+                    Err(crate::grpc::admin::refusal::Refusal::NoDeadMessage.status())
+                },
+            })
+        });
+        recorded.await.map(|()| tonic::Response::new(crate::proto::admin::ReviveMessageResponse {}))
     }
 
-    type DismissMessageMode = SignedIn<{ logged_transactions(1) }>;
+    type DismissMessageMode = Audited;
 
     async fn dismiss_message(
-        admin: std::sync::Arc<Admin<S>>,
-        token: features::admin_sessions::Token,
+        _: std::sync::Arc<Admin<S>>,
+        call: crate::grpc::admin::audited::PermittedCall,
         request: tonic::Request<crate::grpc::whole::admin::DismissMessageRequest>,
-    ) -> Result<tonic::Response<crate::proto::admin::DismissMessageResponse>, tonic::Status> {
-        let AdminState { database, .. } = &admin.0;
-        let crate::grpc::whole::admin::DismissMessageRequest { id, reason } = request.into_inner();
-        let id = database::types::PositiveBigint::try_from(id)
-            .map(database::queries::outbox::MessageId::new)
-            .map_err(|error| invalid("id", &error))?;
-        check_audit_reason(&reason)?;
-        let outcome = features::admin_outbox::dismiss_message(database, &token, id)
+    ) -> Recorded<crate::proto::admin::DismissMessageResponse> {
+        let id = parse_dismissal(request.into_inner());
+        let recorded = call.run(id, async |connection, permitted, id| {
+            let dismissed = features::admin_outbox::dismiss_message(connection, permitted, *id);
+            Ok(match dismissed.await? {
+                features::admin_outbox::DismissMessageOutcome::Dismissed => Ok(()),
+                features::admin_outbox::DismissMessageOutcome::NotDead => {
+                    Err(crate::grpc::admin::refusal::Refusal::MessageNotDead.status())
+                },
+                features::admin_outbox::DismissMessageOutcome::PendingMelt => {
+                    Err(crate::grpc::admin::refusal::Refusal::MessageHasPendingMelt.status())
+                },
+            })
+        });
+        recorded
             .await
-            .map_err(|error| crate::grpc::database_status(&error))?;
-        match outcome {
-            features::admin_outbox::DismissMessageOutcome::Dismissed => {
-                Ok(tonic::Response::new(crate::proto::admin::DismissMessageResponse {}))
-            },
-            features::admin_outbox::DismissMessageOutcome::NotDead => {
-                Err(crate::grpc::admin::refusal::Refusal::MessageNotDead.status())
-            },
-            features::admin_outbox::DismissMessageOutcome::PendingMelt => {
-                Err(crate::grpc::admin::refusal::Refusal::MessageHasPendingMelt.status())
-            },
-            features::admin_outbox::DismissMessageOutcome::NoSession => Err(no_session()),
-            features::admin_outbox::DismissMessageOutcome::MustChangePassword => {
-                Err(crate::grpc::admin::refusal::Refusal::MustChangePassword.status())
-            },
-            features::admin_outbox::DismissMessageOutcome::Forbidden(permission) => {
-                Err(crate::grpc::admin::refusal::forbidden(permission))
-            },
-        }
+            .map(|()| tonic::Response::new(crate::proto::admin::DismissMessageResponse {}))
     }
 
-    type ListKeysetsMode = SignedIn<{ logged_transactions(TRANSACTIONS_READ_THEN_WRITE) }>;
+    type ListKeysetsMode = Audited;
 
     async fn list_keysets(
-        admin: std::sync::Arc<Admin<S>>,
-        token: features::admin_sessions::Token,
+        _: std::sync::Arc<Admin<S>>,
+        call: crate::grpc::admin::audited::PermittedCall,
         _: tonic::Request<crate::grpc::whole::admin::ListKeysetsRequest>,
-    ) -> Result<tonic::Response<crate::proto::admin::ListKeysetsResponse>, tonic::Status> {
-        let AdminState { database, .. } = &admin.0;
-        let outcome = features::keysets::list_for_admin(database, &token)
-            .await
-            .map_err(|error| crate::grpc::database_status(&error))?;
-        let keysets = match outcome {
-            features::keysets::AdminListOutcome::Listed(keysets) => keysets,
-            features::keysets::AdminListOutcome::Refused(refused) => {
-                return Err(permission_recheck_status(refused));
-            },
-        };
-        let keysets = keysets
-            .into_iter()
-            .map(|keyset| {
-                let unit = match keyset.unit() {
-                    database::queries::keysets::MintUnit::Sat => {
-                        crate::proto::admin::keyset::Unit::Sat(())
-                    },
-                };
-                let status = match keyset {
-                    database::queries::keysets::Keyset::Active(_) => {
-                        crate::proto::admin::keyset::Status::Active(())
-                    },
-                    database::queries::keysets::Keyset::Deactivated(deactivated) => {
-                        crate::proto::admin::keyset::Status::DeactivatedAt(timestamp(
-                            deactivated.deactivated_at(),
-                        ))
-                    },
-                };
-                crate::proto::admin::Keyset {
-                    keyset_id: keyset.keyset_id().to_hex(),
-                    unit: Some(unit),
-                    derivation_index: keyset.derivation_index().get(),
-                    input_fee_parts_per_thousand: keyset.input_fee_parts_per_thousand().get(),
-                    created_at: Some(timestamp(keyset.created_at())),
-                    status: Some(status),
-                }
-            })
-            .collect();
-        Ok(tonic::Response::new(crate::proto::admin::ListKeysetsResponse { keysets }))
+    ) -> Recorded<crate::proto::admin::ListKeysetsResponse> {
+        let recorded = call.run(Ok(()), async |connection, permitted, ()| {
+            features::keysets::list_for_admin(connection, permitted).await.map(Ok)
+        });
+        recorded.await.map(|keysets| {
+            let keysets = keysets
+                .into_iter()
+                .map(|keyset| {
+                    let unit = match keyset.unit() {
+                        database::queries::keysets::MintUnit::Sat => {
+                            crate::proto::admin::keyset::Unit::Sat(())
+                        },
+                    };
+                    let status = match keyset {
+                        database::queries::keysets::Keyset::Active(_) => {
+                            crate::proto::admin::keyset::Status::Active(())
+                        },
+                        database::queries::keysets::Keyset::Deactivated(deactivated) => {
+                            crate::proto::admin::keyset::Status::DeactivatedAt(timestamp(
+                                deactivated.deactivated_at(),
+                            ))
+                        },
+                    };
+                    crate::proto::admin::Keyset {
+                        keyset_id: keyset.keyset_id().to_hex(),
+                        unit: Some(unit),
+                        derivation_index: keyset.derivation_index().get(),
+                        input_fee_parts_per_thousand: keyset.input_fee_parts_per_thousand().get(),
+                        created_at: Some(timestamp(keyset.created_at())),
+                        status: Some(status),
+                    }
+                })
+                .collect();
+            tonic::Response::new(crate::proto::admin::ListKeysetsResponse { keysets })
+        })
     }
 
-    type ListAdminLogsMode = SignedIn<{ logged_transactions(TRANSACTIONS_READ_THEN_WRITE) }>;
+    type ListAdminLogsMode = Audited;
 
     async fn list_admin_logs(
         admin: std::sync::Arc<Admin<S>>,
-        token: features::admin_sessions::Token,
+        call: crate::grpc::admin::audited::PermittedCall,
         request: tonic::Request<crate::grpc::whole::admin::ListAdminLogsRequest>,
-    ) -> Result<tonic::Response<crate::proto::admin::ListAdminLogsResponse>, tonic::Status> {
-        let AdminState { database, cipher, .. } = &admin.0;
-        let crate::grpc::whole::admin::ListAdminLogsRequest {
-            after,
-            page_size,
-            before,
-            order,
-            methods,
-            admin_public_id,
-            response_codes,
-            from,
-            to,
-            mutations_only,
-        } = request.into_inner();
-        if after.is_some() && before.is_some() {
-            return Err(invalid("before", &"cannot be set together with after"));
-        }
-        let order = match order.map(|order| order.direction) {
-            None | Some(crate::grpc::whole::admin::admin_log_order::Direction::Asc(())) => {
-                if before.is_some() {
-                    return Err(invalid("before", &"requires DESC order"));
-                }
-                let after = after
-                    .map(|id| {
-                        database::types::AdminLogId::from_positive(id)
-                            .ok_or_else(|| invalid("after", &"must be positive"))
-                    })
-                    .transpose()?;
-                database::queries::admin_logs::Order::Asc { after }
-            },
-            Some(crate::grpc::whole::admin::admin_log_order::Direction::Desc(())) => {
-                if after.is_some() {
-                    return Err(invalid("after", &"cannot be used with DESC order"));
-                }
-                let before = before
-                    .map(|id| {
-                        database::types::AdminLogId::from_positive(id)
-                            .ok_or_else(|| invalid("before", &"must be positive"))
-                    })
-                    .transpose()?;
-                database::queries::admin_logs::Order::Desc { before }
-            },
-        };
-        let page_size = match page_size {
-            None => database::queries::admin_logs::PageSize::DEFAULT,
-            Some(value) => database::queries::admin_logs::PageSize::new(value)
-                .map_err(|error| invalid("page_size", &error))?,
-        };
-        let mut parsed_methods = Vec::with_capacity(methods.len());
-        for raw in methods {
-            let parsed = database::queries::admin_logs::MethodName::parse(&raw)
-                .map_err(|error| invalid("methods", &error))?;
-            parsed_methods.push(parsed);
-        }
-        parsed_methods.sort();
-        parsed_methods.dedup();
-        let admin_public_id = admin_public_id
-            .map(|value| crate::parse::parse_field("admin_public_id", value))
-            .transpose()?;
-        let mut codes = Vec::new();
-        for raw in response_codes {
-            let narrow = i16::try_from(raw)
-                .map_err(|_| invalid("response_codes", &"must be between 0 and 16"))?;
-            let code = database::queries::admin_logs::Code::try_from(narrow)
-                .map_err(|_| invalid("response_codes", &"must be between 0 and 16"))?;
-            if !codes.contains(&code) {
-                codes.push(code);
-            }
-        }
-        let parse_bound = |field: &str, ts| {
-            let at = parse_exact_timestamp(field, ts)?;
-            if at.year() < 1 {
-                return Err(invalid(field, &"must be in year 1 or later"));
-            }
-            Ok(at)
-        };
-        let from = from.map(|ts| parse_bound("from", ts)).transpose()?;
-        let to = to.map(|ts| parse_bound("to", ts)).transpose()?;
-        let time_range = database::queries::admin_logs::TimeRange::new(from, to)
-            .ok_or_else(|| invalid("from", &"must not be after to"))?;
-        let list_request = features::admin_logs::ListRequest {
-            order,
-            page_size,
-            methods: parsed_methods,
-            admin_public_id,
-            codes,
-            time_range,
-            mutations_only: mutations_only.unwrap_or(false),
-        };
-        let outcome = features::admin_logs::list(database, &**cipher, &token, list_request)
-            .await
-            .map_err(|error| match error {
-            features::admin_logs::ListError::Database(error) => {
-                crate::grpc::database_status(&error)
-            },
-            features::admin_logs::ListError::Open(error) => {
-                tracing::error!(%error, "an admin log's body didn't open");
-                tonic::Status::internal("the request failed")
-            },
-        })?;
-        let page = match outcome {
-            features::admin_logs::ListOutcome::Listed(page) => page,
-            features::admin_logs::ListOutcome::Refused(refused) => {
-                return Err(permission_recheck_status(refused));
-            },
-        };
-        let more = page.more_after().is_some();
-        let logs = page.into_rows().into_iter().map(|entry| {
-            let request_body = kept::redact_logged_body(&entry.method, &entry.body);
-            let session = entry.session.map(|session| crate::proto::admin::AdminLogSession {
-                id: *session.id,
-                admin_public_id: session.admin_public_id.to_string(),
-            });
-            crate::proto::admin::AdminLog {
-                id: *entry.id,
-                session,
-                method: entry.method.to_string(),
-                request_body,
-                commit: entry.commit.map(|commit| commit.as_str().to_owned()),
-                trace_id: entry.trace_id.map(|trace| trace.as_bytes().to_vec()),
-                at: Some(timestamp(entry.at)),
-                response_code: entry.code.map(|code| i32::from(i16::from(code))),
-            }
+    ) -> Recorded<crate::proto::admin::ListAdminLogsResponse> {
+        let request = parse_admin_log_page(request.into_inner());
+        let cipher = std::sync::Arc::clone(&admin.0.cipher);
+        let recorded = call.run(request, async move |connection, permitted, request| {
+            let listed = features::admin_logs::list(connection, permitted, &*cipher, request);
+            Ok(match listed.await? {
+                Ok(page) => admin_logs_page_response(page, request.order),
+                Err(error) => {
+                    tracing::error!(%error, "an admin log's body didn't open");
+                    Err(tonic::Status::internal("the request failed"))
+                },
+            })
         });
-        admin_logs_response(logs, order, more).map(tonic::Response::new)
+        recorded.await.map(tonic::Response::new)
     }
 
-    type ListAdminsMode = SignedIn<{ logged_transactions(TRANSACTIONS_READ_THEN_WRITE) }>;
+    type ListAdminsMode = Audited;
 
     async fn list_admins(
         admin: std::sync::Arc<Admin<S>>,
-        token: features::admin_sessions::Token,
+        call: crate::grpc::admin::audited::PermittedCall,
         request: tonic::Request<crate::grpc::whole::admin::ListAdminsRequest>,
-    ) -> Result<tonic::Response<crate::proto::admin::ListAdminsResponse>, tonic::Status> {
-        let AdminState { database, cipher, .. } = &admin.0;
-        let crate::grpc::whole::admin::ListAdminsRequest { after, active_only } =
-            request.into_inner();
-        let after = after
-            .map(|id| {
-                database::types::AdminUserId::from_positive(id).ok_or_else(|| {
-                    invalid("after", &format_args!("must be between 1 and {}", i32::MAX))
-                })
-            })
-            .transpose()?;
-        let active_only = active_only.unwrap_or(false);
-        let outcome = features::admins::list(database, &**cipher, &token, after, active_only)
-            .await
-            .map_err(|error| match error {
-                features::admins::ListError::Database(error) => {
-                    crate::grpc::database_status(&error)
-                },
-                error @ (features::admins::ListError::Open(_)
-                | features::admins::ListError::Email(_)) => {
+    ) -> Recorded<crate::proto::admin::ListAdminsResponse> {
+        let listed = parse_admin_page(request.get_ref());
+        let cipher = std::sync::Arc::clone(&admin.0.cipher);
+        let recorded =
+            call.run(listed, async move |connection, permitted, &(after, active_only)| {
+                let listed =
+                    features::admins::list(connection, permitted, &*cipher, after, active_only);
+                Ok(listed.await?.map_err(|error| {
                     tracing::error!(%error, "an admin's email couldn't be read");
                     tonic::Status::internal("the request failed")
-                },
-            })?;
-        let page = match outcome {
-            features::admins::ListOutcome::Listed(page) => page,
-            features::admins::ListOutcome::Refused(refused) => {
-                return Err(permission_recheck_status(refused));
-            },
-        };
-        let admins = page
-            .admins
-            .into_iter()
-            .map(|listed| crate::proto::admin::Admin {
-                public_id: listed.public_id.to_string(),
-                email: listed.email.into_string(),
-                created_at: Some(timestamp(listed.created_at)),
-                deactivated_at: listed.deactivated_at.map(timestamp),
-            })
-            .collect();
-        let next_after = page.next_after.map(|id| i64::from(*id));
-        Ok(tonic::Response::new(crate::proto::admin::ListAdminsResponse { admins, next_after }))
+                }))
+            });
+        recorded.await.map(|page| {
+            let admins = page
+                .admins
+                .into_iter()
+                .map(|listed| crate::proto::admin::Admin {
+                    public_id: listed.public_id.to_string(),
+                    email: listed.email.into_string(),
+                    created_at: Some(timestamp(listed.created_at)),
+                    deactivated_at: listed.deactivated_at.map(timestamp),
+                })
+                .collect();
+            let next_after = page.next_after.map(|id| i64::from(*id));
+            tonic::Response::new(crate::proto::admin::ListAdminsResponse { admins, next_after })
+        })
     }
 
     type ResolvePendingMeltMode = StepUp;
@@ -2441,162 +2528,133 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         }))
     }
 
-    type GetSolvencyMode = SignedIn<{ logged_transactions(TRANSACTIONS_READ_THEN_WRITE) }>;
+    type GetSolvencyMode = Audited;
 
     async fn get_solvency(
         admin: std::sync::Arc<Admin<S>>,
-        token: features::admin_sessions::Token,
+        call: crate::grpc::admin::audited::PermittedCall,
         _: tonic::Request<crate::grpc::whole::admin::GetSolvencyRequest>,
-    ) -> Result<tonic::Response<crate::proto::admin::GetSolvencyResponse>, tonic::Status> {
-        let AdminState { database, reserves, .. } = &admin.0;
-        let outcome = features::solvency::get_solvency(database, reserves.as_ref(), &token)
-            .await
-            .map_err(|error| crate::grpc::database_status(&error))?;
-        let reported = match outcome {
-            features::solvency::GetSolvencyOutcome::Reported(reported) => reported,
-            features::solvency::GetSolvencyOutcome::Refused(refused) => {
-                return Err(permission_recheck_status(refused));
-            },
-        };
-        let report = reported.report;
-        let keysets = report
-            .keysets
-            .into_iter()
-            .map(|keyset| crate::proto::admin::KeysetSolvency {
-                keyset_id: keyset.keyset_id.to_hex(),
-                unit: keyset.unit.to_string(),
-                issued_satoshis: keyset.issued_satoshis,
-                spent_satoshis: keyset.spent_satoshis,
-                outstanding_satoshis: keyset.outstanding_satoshis,
+    ) -> Recorded<crate::proto::admin::GetSolvencyResponse> {
+        let recorded = call.run(Ok(()), async |connection, permitted, ()| {
+            features::solvency::report_for_admin(connection, permitted).await.map(Ok)
+        });
+        let reported = recorded.await.then(async |report| {
+            let reserves =
+                features::solvency::reserves_against(&report, admin.0.reserves.as_ref()).await;
+            (report, reserves)
+        });
+        reported.await.map(|(report, reserves)| {
+            let keysets = report
+                .keysets
+                .into_iter()
+                .map(|keyset| crate::proto::admin::KeysetSolvency {
+                    keyset_id: keyset.keyset_id.to_hex(),
+                    unit: keyset.unit.to_string(),
+                    issued_satoshis: keyset.issued_satoshis,
+                    spent_satoshis: keyset.spent_satoshis,
+                    outstanding_satoshis: keyset.outstanding_satoshis,
+                })
+                .collect();
+            let ledger_anomalies = report
+                .ledger_anomalies
+                .into_iter()
+                .map(|anomaly| crate::proto::admin::KeysetLedgerAnomaly {
+                    keyset_id: anomaly.keyset_id.to_hex(),
+                    unit: anomaly.unit.to_string(),
+                    issued_satoshis: anomaly.issued_satoshis,
+                    spent_satoshis: anomaly.spent_satoshis,
+                    excess_spent_satoshis: anomaly.excess_spent_satoshis,
+                })
+                .collect();
+            let (channel_balance, evaluation) = match reserves {
+                features::solvency::ReserveBalanceStatus::Available(evaluation) => {
+                    let balances = evaluation.reserves();
+                    let channel =
+                        crate::proto::admin::get_solvency_response::ChannelBalance::Satoshis(
+                            balances.channel_local_satoshis,
+                        );
+                    let summary = crate::proto::admin::SolvencyEvaluation {
+                        channel_pending_open_satoshis: balances.channel_pending_open_satoshis,
+                        channel_unsettled_satoshis: balances.channel_unsettled_satoshis,
+                        onchain_confirmed_satoshis: balances.onchain_confirmed_satoshis,
+                        onchain_unconfirmed_satoshis: balances.onchain_unconfirmed_satoshis,
+                        total_reserves_satoshis: evaluation.total_reserves_satoshis(),
+                        solvent: evaluation.is_solvent(),
+                        deficit_satoshis: evaluation.deficit_satoshis(),
+                        limbo: Some(crate::proto::admin::SolvencyLimboCoverage {
+                            channel_limbo_satoshis: balances.channel_limbo_satoshis,
+                            uncovered_deficit_satoshis: evaluation.uncovered_deficit_satoshis(),
+                        }),
+                    };
+                    (channel, Some(summary))
+                },
+                features::solvency::ReserveBalanceStatus::ChannelOnly(local) => (
+                    crate::proto::admin::get_solvency_response::ChannelBalance::Satoshis(local),
+                    None,
+                ),
+                features::solvency::ReserveBalanceStatus::Unavailable => (
+                    crate::proto::admin::get_solvency_response::ChannelBalance::Unavailable(()),
+                    None,
+                ),
+            };
+            tonic::Response::new(crate::proto::admin::GetSolvencyResponse {
+                keysets,
+                total_outstanding_satoshis: report.total_outstanding_satoshis,
+                ledger_anomalies,
+                channel_balance: Some(channel_balance),
+                paid_unminted_satoshis: report.paid_unminted_satoshis,
+                pending_melt_amount_satoshis: report.pending_melt_amount_satoshis,
+                pending_melt_fee_reserve_satoshis: report.pending_melt_fee_reserve_satoshis,
+                total_liabilities_satoshis: Some(report.total_liabilities_satoshis),
+                evaluation,
             })
-            .collect();
-        let ledger_anomalies = report
-            .ledger_anomalies
-            .into_iter()
-            .map(|anomaly| crate::proto::admin::KeysetLedgerAnomaly {
-                keyset_id: anomaly.keyset_id.to_hex(),
-                unit: anomaly.unit.to_string(),
-                issued_satoshis: anomaly.issued_satoshis,
-                spent_satoshis: anomaly.spent_satoshis,
-                excess_spent_satoshis: anomaly.excess_spent_satoshis,
-            })
-            .collect();
-        let (channel_balance, evaluation) = match reported.reserves {
-            features::solvency::ReserveBalanceStatus::Available(evaluation) => {
-                let balances = evaluation.reserves();
-                let channel = crate::proto::admin::get_solvency_response::ChannelBalance::Satoshis(
-                    balances.channel_local_satoshis,
-                );
-                let summary = crate::proto::admin::SolvencyEvaluation {
-                    channel_pending_open_satoshis: balances.channel_pending_open_satoshis,
-                    channel_unsettled_satoshis: balances.channel_unsettled_satoshis,
-                    onchain_confirmed_satoshis: balances.onchain_confirmed_satoshis,
-                    onchain_unconfirmed_satoshis: balances.onchain_unconfirmed_satoshis,
-                    total_reserves_satoshis: evaluation.total_reserves_satoshis(),
-                    solvent: evaluation.is_solvent(),
-                    deficit_satoshis: evaluation.deficit_satoshis(),
-                    limbo: Some(crate::proto::admin::SolvencyLimboCoverage {
-                        channel_limbo_satoshis: balances.channel_limbo_satoshis,
-                        uncovered_deficit_satoshis: evaluation.uncovered_deficit_satoshis(),
-                    }),
-                };
-                (channel, Some(summary))
-            },
-            features::solvency::ReserveBalanceStatus::ChannelOnly(local) => {
-                (crate::proto::admin::get_solvency_response::ChannelBalance::Satoshis(local), None)
-            },
-            features::solvency::ReserveBalanceStatus::Unavailable => {
-                (crate::proto::admin::get_solvency_response::ChannelBalance::Unavailable(()), None)
-            },
-        };
-        Ok(tonic::Response::new(crate::proto::admin::GetSolvencyResponse {
-            keysets,
-            total_outstanding_satoshis: report.total_outstanding_satoshis,
-            ledger_anomalies,
-            channel_balance: Some(channel_balance),
-            paid_unminted_satoshis: report.paid_unminted_satoshis,
-            pending_melt_amount_satoshis: report.pending_melt_amount_satoshis,
-            pending_melt_fee_reserve_satoshis: report.pending_melt_fee_reserve_satoshis,
-            total_liabilities_satoshis: Some(report.total_liabilities_satoshis),
-            evaluation,
-        }))
+        })
     }
 
-    type GetControlsMode = SignedIn<{ logged_transactions(TRANSACTIONS_READ_THEN_WRITE) }>;
+    type GetControlsMode = Audited;
 
     async fn get_controls(
-        admin: std::sync::Arc<Admin<S>>,
-        token: features::admin_sessions::Token,
+        _: std::sync::Arc<Admin<S>>,
+        call: crate::grpc::admin::audited::PermittedCall,
         _: tonic::Request<crate::grpc::whole::admin::GetControlsRequest>,
-    ) -> Result<tonic::Response<crate::proto::admin::GetControlsResponse>, tonic::Status> {
-        let AdminState { database, .. } = &admin.0;
-        let outcome = features::operational_controls::get(database, &token)
-            .await
-            .map_err(|error| crate::grpc::database_status(&error))?;
-        let reported = match outcome {
-            features::operational_controls::GetOutcome::Reported(reported) => reported,
-            features::operational_controls::GetOutcome::Refused(refused) => {
-                return Err(permission_recheck_status(refused));
-            },
-        };
-        let last_change =
-            reported.last_change.map(|change| crate::proto::admin::OperationalControlsChange {
-                at: Some(timestamp(change.at)),
-                by_public_id: change.by_public_id.to_string(),
-            });
-        Ok(tonic::Response::new(crate::proto::admin::GetControlsResponse {
-            mint_disabled: reported.snapshot.mint_disabled,
-            melt_disabled: reported.snapshot.melt_disabled,
-            motd: reported.snapshot.motd.map(|motd| motd.as_str().to_owned()),
-            last_change,
-        }))
+    ) -> Recorded<crate::proto::admin::GetControlsResponse> {
+        let recorded = call.run(Ok(()), async |connection, permitted, ()| {
+            features::operational_controls::get(connection, permitted).await.map(Ok)
+        });
+        recorded.await.map(|reported| {
+            let last_change =
+                reported.last_change.map(|change| crate::proto::admin::OperationalControlsChange {
+                    at: Some(timestamp(change.at)),
+                    by_public_id: change.by_public_id.to_string(),
+                });
+            tonic::Response::new(crate::proto::admin::GetControlsResponse {
+                mint_disabled: reported.snapshot.mint_disabled,
+                melt_disabled: reported.snapshot.melt_disabled,
+                motd: reported.snapshot.motd.map(|motd| motd.as_str().to_owned()),
+                last_change,
+            })
+        })
     }
 
-    type SetControlsMode = SignedIn<{ logged_transactions(1) }>;
+    type SetControlsMode = Audited;
 
     async fn set_controls(
         admin: std::sync::Arc<Admin<S>>,
-        token: features::admin_sessions::Token,
+        call: crate::grpc::admin::audited::PermittedCall,
         request: tonic::Request<crate::grpc::whole::admin::SetControlsRequest>,
-    ) -> Result<tonic::Response<crate::proto::admin::SetControlsResponse>, tonic::Status> {
-        let crate::grpc::whole::admin::SetControlsRequest {
-            mint_disabled,
-            melt_disabled,
-            motd_update,
-        } = request.into_inner();
-        let motd = match motd_update {
-            crate::grpc::whole::admin::set_controls_request::MotdUpdate::Keep(()) => {
-                features::operational_controls::MotdUpdate::Keep
-            },
-            crate::grpc::whole::admin::set_controls_request::MotdUpdate::Clear(()) => {
-                features::operational_controls::MotdUpdate::Clear
-            },
-            crate::grpc::whole::admin::set_controls_request::MotdUpdate::Set(raw) => {
-                let parsed = raw.parse().map_err(|error| invalid("set", &error))?;
-                features::operational_controls::MotdUpdate::Set(parsed)
-            },
-        };
-        let update =
-            features::operational_controls::Update::new(mint_disabled, melt_disabled, motd)
-                .map_err(|features::operational_controls::EmptyUpdate| {
-                    crate::grpc::admin::refusal::Refusal::NoControlChange.status()
-                })?;
-        let AdminState { database, operational_controls, .. } = &admin.0;
-        let outcome = features::operational_controls::set(database, &token, update)
-            .await
-            .map_err(|error| crate::grpc::database_status(&error))?;
-        let versioned = match outcome {
-            features::operational_controls::SetOutcome::Updated(versioned) => versioned,
-            features::operational_controls::SetOutcome::Refused(refused) => {
-                return Err(permission_recheck_status(refused));
-            },
-        };
-        operational_controls.update(versioned.clone());
-        Ok(tonic::Response::new(crate::proto::admin::SetControlsResponse {
-            mint_disabled: versioned.snapshot.mint_disabled,
-            melt_disabled: versioned.snapshot.melt_disabled,
-            motd: versioned.snapshot.motd.map(|motd| motd.as_str().to_owned()),
-        }))
+    ) -> Recorded<crate::proto::admin::SetControlsResponse> {
+        let update = parse_controls_update(request.into_inner());
+        let recorded = call.run(update, async |connection, permitted, update| {
+            features::operational_controls::set(connection, permitted, update).await.map(Ok)
+        });
+        recorded.await.map(|versioned| {
+            admin.0.operational_controls.update(versioned.clone());
+            tonic::Response::new(crate::proto::admin::SetControlsResponse {
+                mint_disabled: versioned.snapshot.mint_disabled,
+                melt_disabled: versioned.snapshot.melt_disabled,
+                motd: versioned.snapshot.motd.map(|motd| motd.as_str().to_owned()),
+            })
+        })
     }
 }
 
@@ -2711,6 +2769,41 @@ mod tests {
             assert!(status.message().starts_with(field), "{field}: {}", status.message());
             assert_eq!(details(&status), expected("INVALID_FIELD", &[("field", field)]));
         }
+    }
+
+    #[test]
+    fn a_pending_melt_cursor_starts_at_the_epoch_and_a_log_bound_at_year_1() {
+        let after = |seconds, nanos| {
+            let pending_at = prost_types::Timestamp { seconds, nanos };
+            let cursor = crate::grpc::whole::admin::PendingMeltCursor { pending_at, id: 7 };
+            crate::grpc::admin::parse_pending_melt_cursor(
+                crate::grpc::whole::admin::ListPendingMeltsRequest { after: Some(cursor) },
+            )
+        };
+        let epoch = after(0, 0).unwrap().unwrap();
+        assert_eq!((epoch.pending_at, *epoch.id), (time::OffsetDateTime::UNIX_EPOCH, 7));
+        assert_eq!(*after(1, 0).unwrap().unwrap().id, 7);
+        assert_eq!(after(-1, 0).unwrap_err().code(), tonic::Code::InvalidArgument);
+
+        let from = |seconds| {
+            crate::grpc::admin::parse_admin_log_page(
+                crate::grpc::whole::admin::ListAdminLogsRequest {
+                    after: None,
+                    page_size: None,
+                    before: None,
+                    order: None,
+                    methods: Vec::new(),
+                    admin_public_id: None,
+                    response_codes: Vec::new(),
+                    from: Some(prost_types::Timestamp { seconds, nanos: 0 }),
+                    to: None,
+                    mutations_only: None,
+                },
+            )
+        };
+        let year_1 = time::macros::datetime!(0001-01-01 00:00 UTC).unix_timestamp();
+        assert!(from(year_1).is_ok());
+        assert_eq!(from(year_1 - 1).unwrap_err().code(), tonic::Code::InvalidArgument);
     }
 
     #[test]

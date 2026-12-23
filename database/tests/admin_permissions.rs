@@ -528,7 +528,8 @@ async fn grant_missing_inserts_only_unheld_methods_idempotently() {
     let missing = setup
         .database
         .write(async move |connection| {
-            let admin = database::queries::admin_users::find_active(connection, first.id).await?;
+            let admin = database::queries::admin_users::find(connection, first.id).await?;
+            let admin = admin.active().unwrap();
             database::queries::admin_user_permissions::grant_missing(connection, &admin).await
         })
         .await
@@ -558,7 +559,8 @@ async fn grant_missing_inserts_only_unheld_methods_idempotently() {
     let rerun = setup
         .database
         .write(async move |connection| {
-            let admin = database::queries::admin_users::find_active(connection, first.id).await?;
+            let admin = database::queries::admin_users::find(connection, first.id).await?;
+            let admin = admin.active().unwrap();
             database::queries::admin_user_permissions::grant_missing(connection, &admin).await
         })
         .await
@@ -589,8 +591,8 @@ async fn recovery_keeps_held_grants_and_replaces_revoked_and_expired_grants() {
         setup
             .database
             .write(async move |connection| {
-                let admin =
-                    database::queries::admin_users::find_active(connection, other.id).await?;
+                let admin = database::queries::admin_users::find(connection, other.id).await?;
+                let admin = admin.active().unwrap();
                 database::queries::admin_user_permissions::grant_missing(connection, &admin).await
             })
             .await

@@ -109,42 +109,20 @@ pub struct Reported {
     pub last_change: Option<LastChange>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[must_use]
-pub enum GetOutcome {
-    Reported(Reported),
-    Refused(crate::admin_permissions::PermissionRefused),
-}
-
 pub async fn get(
-    database: &database::Pool,
-    token: &crate::admin_sessions::Token,
-) -> Result<GetOutcome, database::Error> {
-    let permission = crate::admin_permissions::Permission::GET_CONTROLS;
-    let reported = crate::admin_permissions::permitted_read(
-        database,
-        token,
-        permission,
-        async move |connection| {
-            let controls = database::queries::operational_controls::get(connection).await?;
-            Ok(match controls {
-                database::queries::operational_controls::Controls::NeverChanged => {
-                    Reported { snapshot: Snapshot::default(), last_change: None }
-                },
-                database::queries::operational_controls::Controls::Changed(change) => Reported {
-                    snapshot: Snapshot::from_state(change.state),
-                    last_change: Some(LastChange {
-                        at: change.at,
-                        by_public_id: change.by_public_id,
-                    }),
-                },
-            })
+    connection: &mut database::ReadConnection<'_>,
+    permitted: &crate::admin_permissions::Permitted,
+) -> Result<Reported, database::Error> {
+    permitted.assert_to(crate::admin_permissions::Permission::GET_CONTROLS);
+    let controls = database::queries::operational_controls::get(connection).await?;
+    Ok(match controls {
+        database::queries::operational_controls::Controls::NeverChanged => {
+            Reported { snapshot: Snapshot::default(), last_change: None }
         },
-    )
-    .await?;
-    Ok(match reported {
-        std::ops::ControlFlow::Continue(reported) => GetOutcome::Reported(reported),
-        std::ops::ControlFlow::Break(refused) => GetOutcome::Refused(refused),
+        database::queries::operational_controls::Controls::Changed(change) => Reported {
+            snapshot: Snapshot::from_state(change.state),
+            last_change: Some(LastChange { at: change.at, by_public_id: change.by_public_id }),
+        },
     })
 }
 
@@ -207,70 +185,46 @@ impl Update {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[must_use]
-pub enum SetOutcome {
-    Updated(VersionedSnapshot),
-    Refused(crate::admin_permissions::PermissionRefused),
-}
-
 pub async fn set(
-    database: &database::Pool,
-    token: &crate::admin_sessions::Token,
-    update: Update,
-) -> Result<SetOutcome, database::Error> {
-    let digest = token.digest();
-    database
-        .write(async move |connection| {
-            let permission = crate::admin_permissions::Permission::SET_CONTROLS;
-            let admin =
-                match crate::admin_permissions::permitted(connection, &digest, permission).await? {
-                    std::ops::ControlFlow::Continue(admin) => admin,
-                    std::ops::ControlFlow::Break(refused) => {
-                        return Ok(SetOutcome::Refused(refused));
-                    },
-                };
-            let motd = match &update.motd {
-                MotdUpdate::Keep => database::queries::operational_controls::MotdPatch::Keep,
-                MotdUpdate::Clear => database::queries::operational_controls::MotdPatch::Clear,
-                MotdUpdate::Set(motd) => {
-                    let stored = database::queries::operational_controls::Motd::new(
-                        motd.as_str().to_owned(),
-                    )
+    connection: &mut database::WriteConnection<'_>,
+    permitted: &crate::admin_permissions::Permitted,
+    update: &Update,
+) -> Result<VersionedSnapshot, database::Error> {
+    permitted.assert_to(crate::admin_permissions::Permission::SET_CONTROLS);
+    let motd = match &update.motd {
+        MotdUpdate::Keep => database::queries::operational_controls::MotdPatch::Keep,
+        MotdUpdate::Clear => database::queries::operational_controls::MotdPatch::Clear,
+        MotdUpdate::Set(motd) => {
+            let stored =
+                database::queries::operational_controls::Motd::new(motd.as_str().to_owned())
                     .unwrap_or_else(|error| {
                         unreachable!(
                             "info::Motd enforces identical rules to database Motd: {error}"
                         )
                     });
-                    database::queries::operational_controls::MotdPatch::Set(stored)
-                },
-            };
-            let patch = database::queries::operational_controls::Patch {
-                mint_disabled: update.mint_disabled,
-                melt_disabled: update.melt_disabled,
-                motd,
-            };
-            let outcome =
-                database::queries::operational_controls::update(connection, &patch, admin.id())
-                    .await?;
-            if outcome.is_changed() {
-                database::listen::notify(
-                    connection,
-                    database::listen::Channel::Watch,
-                    NOTIFY_PAYLOAD,
-                )
-                .await?;
-            }
-            let versioned = VersionedSnapshot::from_database(outcome.into_versioned());
-            if let Some(expected) = update.mint_disabled {
-                assert_eq!(versioned.snapshot.mint_disabled, expected);
-            }
-            if let Some(expected) = update.melt_disabled {
-                assert_eq!(versioned.snapshot.melt_disabled, expected);
-            }
-            Ok(SetOutcome::Updated(versioned))
-        })
-        .await
+            database::queries::operational_controls::MotdPatch::Set(stored)
+        },
+    };
+    let patch = database::queries::operational_controls::Patch {
+        mint_disabled: update.mint_disabled,
+        melt_disabled: update.melt_disabled,
+        motd,
+    };
+    let outcome =
+        database::queries::operational_controls::update(connection, &patch, permitted.admin().id())
+            .await?;
+    if outcome.is_changed() {
+        database::listen::notify(connection, database::listen::Channel::Watch, NOTIFY_PAYLOAD)
+            .await?;
+    }
+    let versioned = VersionedSnapshot::from_database(outcome.into_versioned());
+    if let Some(expected) = update.mint_disabled {
+        assert_eq!(versioned.snapshot.mint_disabled, expected);
+    }
+    if let Some(expected) = update.melt_disabled {
+        assert_eq!(versioned.snapshot.melt_disabled, expected);
+    }
+    Ok(versioned)
 }
 
 #[cfg(test)]

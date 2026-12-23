@@ -4,74 +4,26 @@ pub struct DeadMessagesPage {
     pub next_after: Option<database::queries::outbox::MessageId>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[must_use]
-pub enum ListDeadMessagesOutcome {
-    Listed(DeadMessagesPage),
-    Refused(crate::admin_permissions::PermissionRefused),
-}
-
 pub async fn list_dead_messages(
-    database: &database::Pool,
-    token: &crate::admin_sessions::Token,
+    connection: &mut database::ReadConnection<'_>,
+    permitted: &crate::admin_permissions::Permitted,
     address: Option<database::queries::outbox::Address>,
     after: Option<database::queries::outbox::MessageId>,
-) -> Result<ListDeadMessagesOutcome, database::Error> {
-    let permission = crate::admin_permissions::Permission::LIST_DEAD_MESSAGES;
-    let listed = crate::admin_permissions::permitted_read(
-        database,
-        token,
-        permission,
-        async move |connection| {
-            let page = database::queries::outbox::list_dead(connection, address, after).await?;
-            let next_after =
-                if page.more { page.messages.last().map(|dead| dead.id) } else { None };
-            Ok(DeadMessagesPage { messages: page.messages, next_after })
-        },
-    )
-    .await?;
-    Ok(match listed {
-        std::ops::ControlFlow::Continue(page) => ListDeadMessagesOutcome::Listed(page),
-        std::ops::ControlFlow::Break(refused) => ListDeadMessagesOutcome::Refused(refused),
-    })
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[must_use]
-pub enum ReviveMessageOutcome {
-    Revived,
-    PastItsExpiry { expires_at: time::OffsetDateTime },
-    NoneDead,
-    Refused(crate::admin_permissions::PermissionRefused),
+) -> Result<DeadMessagesPage, database::Error> {
+    permitted.assert_to(crate::admin_permissions::Permission::LIST_DEAD_MESSAGES);
+    let page = database::queries::outbox::list_dead(connection, address, after).await?;
+    let next_after = if page.more { page.messages.last().map(|dead| dead.id) } else { None };
+    Ok(DeadMessagesPage { messages: page.messages, next_after })
 }
 
 pub async fn revive_message(
-    database: &database::Pool,
-    token: &crate::admin_sessions::Token,
+    connection: &mut database::WriteConnection<'_>,
+    permitted: &crate::admin_permissions::Permitted,
     id: database::queries::outbox::MessageId,
     addresses: &[database::queries::outbox::Address],
-) -> Result<ReviveMessageOutcome, database::Error> {
-    let digest = token.digest();
-    let addresses = addresses.to_vec();
-    database
-        .write(async move |connection| {
-            let permission = crate::admin_permissions::Permission::REVIVE_MESSAGE;
-            if let std::ops::ControlFlow::Break(refused) =
-                crate::admin_permissions::permitted(connection, &digest, permission).await?
-            {
-                return Ok(ReviveMessageOutcome::Refused(refused));
-            }
-            let outcome =
-                match database::queries::outbox::revive(connection, id, &addresses).await? {
-                    database::queries::outbox::Revival::Revived => ReviveMessageOutcome::Revived,
-                    database::queries::outbox::Revival::PastItsExpiry { expires_at } => {
-                        ReviveMessageOutcome::PastItsExpiry { expires_at }
-                    },
-                    database::queries::outbox::Revival::NoneDead => ReviveMessageOutcome::NoneDead,
-                };
-            Ok(outcome)
-        })
-        .await
+) -> Result<database::queries::outbox::Revival, database::Error> {
+    permitted.assert_to(crate::admin_permissions::Permission::REVIVE_MESSAGE);
+    database::queries::outbox::revive(connection, id, addresses).await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,61 +32,56 @@ pub enum DismissMessageOutcome {
     Dismissed,
     NotDead,
     PendingMelt,
-    NoSession,
-    MustChangePassword,
-    Forbidden(crate::admin_permissions::Permission),
-}
-
-impl From<crate::admin_permissions::PermissionRefused> for DismissMessageOutcome {
-    fn from(refused: crate::admin_permissions::PermissionRefused) -> Self {
-        match refused {
-            crate::admin_permissions::PermissionRefused::NoSession => Self::NoSession,
-            crate::admin_permissions::PermissionRefused::MustChangePassword => {
-                Self::MustChangePassword
-            },
-            crate::admin_permissions::PermissionRefused::Forbidden(permission) => {
-                Self::Forbidden(permission)
-            },
-        }
-    }
 }
 
 pub async fn dismiss_message(
-    database: &database::Pool,
-    token: &crate::admin_sessions::Token,
+    connection: &mut database::WriteConnection<'_>,
+    permitted: &crate::admin_permissions::Permitted,
     id: database::queries::outbox::MessageId,
 ) -> Result<DismissMessageOutcome, database::Error> {
-    let digest = token.digest();
-    database
-        .write(async move |connection| {
-            let permission = crate::admin_permissions::Permission::DISMISS_MESSAGE;
-            if let std::ops::ControlFlow::Break(refused) =
-                crate::admin_permissions::permitted(connection, &digest, permission).await?
-            {
-                return Ok(refused.into());
-            }
-            let state = database::queries::outbox::message_state_for_update(connection, id).await?;
-            match state {
-                database::queries::outbox::MessageState::Dead { .. } => {},
-                database::queries::outbox::MessageState::Live
-                | database::queries::outbox::MessageState::Expired
-                | database::queries::outbox::MessageState::Finished => {
-                    return Ok(DismissMessageOutcome::NotDead);
-                },
-            }
-            if database::queries::melt_quotes::has_pending_by_pay_message_id(connection, id).await?
-            {
-                return Ok(DismissMessageOutcome::PendingMelt);
-            }
-            let deleted = database::queries::outbox::delete_dead(connection, id).await?;
-            assert!(deleted, "{id:?}: locked dead outbox row was deleted");
-            Ok(DismissMessageOutcome::Dismissed)
-        })
-        .await
+    permitted.assert_to(crate::admin_permissions::Permission::DISMISS_MESSAGE);
+    let state = database::queries::outbox::message_state_for_update(connection, id).await?;
+    match state {
+        database::queries::outbox::MessageState::Dead { .. } => {},
+        database::queries::outbox::MessageState::Live
+        | database::queries::outbox::MessageState::Expired
+        | database::queries::outbox::MessageState::Finished => {
+            return Ok(DismissMessageOutcome::NotDead);
+        },
+    }
+    if database::queries::melt_quotes::has_pending_by_pay_message_id(connection, id).await? {
+        return Ok(DismissMessageOutcome::PendingMelt);
+    }
+    let deleted = database::queries::outbox::delete_dead(connection, id).await?;
+    assert!(deleted, "{id:?}: locked dead outbox row was deleted");
+    Ok(DismissMessageOutcome::Dismissed)
 }
 
 #[cfg(test)]
 mod tests {
+    async fn dismiss_message(
+        database: &database::Pool,
+        token: &crate::admin_sessions::Token,
+        id: database::queries::outbox::MessageId,
+    ) -> Result<
+        Result<
+            crate::admin_outbox::DismissMessageOutcome,
+            crate::admin_permissions::PermissionRefused,
+        >,
+        database::Error,
+    > {
+        let permission = crate::admin_permissions::Permission::DISMISS_MESSAGE;
+        crate::admin_permissions::tests::run(
+            database,
+            token,
+            permission,
+            async |connection, permitted| {
+                crate::admin_outbox::dismiss_message(connection, permitted, id).await
+            },
+        )
+        .await
+    }
+
     #[tokio::test]
     async fn dismiss_message_checks_permission_state_and_pending_melt_guard() {
         let setup = crate::admin_sessions::tests::setup().await;
@@ -148,28 +95,20 @@ mod tests {
             database::types::PositiveBigint::try_from(999_999).unwrap(),
         );
         assert_eq!(
-            crate::admin_outbox::dismiss_message(&setup.database, &unknown, missing_id)
-                .await
-                .unwrap(),
-            crate::admin_outbox::DismissMessageOutcome::NoSession
+            dismiss_message(&setup.database, &unknown, missing_id).await.unwrap(),
+            Err(crate::admin_permissions::PermissionRefused::NoSession)
         );
         assert_eq!(
-            crate::admin_outbox::dismiss_message(
-                &setup.database,
-                &fresh_issued.signed_in.token,
-                missing_id,
-            )
-            .await
-            .unwrap(),
-            crate::admin_outbox::DismissMessageOutcome::MustChangePassword
-        );
-        assert_eq!(
-            crate::admin_outbox::dismiss_message(&setup.database, &other.token, missing_id)
+            dismiss_message(&setup.database, &fresh_issued.signed_in.token, missing_id,)
                 .await
                 .unwrap(),
-            crate::admin_outbox::DismissMessageOutcome::Forbidden(
+            Err(crate::admin_permissions::PermissionRefused::MustChangePassword)
+        );
+        assert_eq!(
+            dismiss_message(&setup.database, &other.token, missing_id).await.unwrap(),
+            Err(crate::admin_permissions::PermissionRefused::Forbidden(
                 crate::admin_permissions::Permission::DISMISS_MESSAGE
-            )
+            ))
         );
 
         let cipher = seal::testing::cipher();
@@ -200,10 +139,8 @@ mod tests {
         );
 
         assert_eq!(
-            crate::admin_outbox::dismiss_message(&setup.database, &other.token, missing_id)
-                .await
-                .unwrap(),
-            crate::admin_outbox::DismissMessageOutcome::NotDead
+            dismiss_message(&setup.database, &other.token, missing_id).await.unwrap(),
+            Ok(crate::admin_outbox::DismissMessageOutcome::NotDead)
         );
 
         let address = database::queries::outbox::Address::new("test-dismiss");
@@ -288,28 +225,20 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            crate::admin_outbox::dismiss_message(&setup.database, &other.token, live_id)
-                .await
-                .unwrap(),
-            crate::admin_outbox::DismissMessageOutcome::NotDead
+            dismiss_message(&setup.database, &other.token, live_id).await.unwrap(),
+            Ok(crate::admin_outbox::DismissMessageOutcome::NotDead)
         );
         assert_eq!(
-            crate::admin_outbox::dismiss_message(&setup.database, &other.token, expired_id)
-                .await
-                .unwrap(),
-            crate::admin_outbox::DismissMessageOutcome::NotDead
+            dismiss_message(&setup.database, &other.token, expired_id).await.unwrap(),
+            Ok(crate::admin_outbox::DismissMessageOutcome::NotDead)
         );
         assert_eq!(
-            crate::admin_outbox::dismiss_message(&setup.database, &other.token, dead_melt_id)
-                .await
-                .unwrap(),
-            crate::admin_outbox::DismissMessageOutcome::PendingMelt
+            dismiss_message(&setup.database, &other.token, dead_melt_id).await.unwrap(),
+            Ok(crate::admin_outbox::DismissMessageOutcome::PendingMelt)
         );
         assert_eq!(
-            crate::admin_outbox::dismiss_message(&setup.database, &other.token, dead_free_id)
-                .await
-                .unwrap(),
-            crate::admin_outbox::DismissMessageOutcome::Dismissed
+            dismiss_message(&setup.database, &other.token, dead_free_id).await.unwrap(),
+            Ok(crate::admin_outbox::DismissMessageOutcome::Dismissed)
         );
 
         let states = setup

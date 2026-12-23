@@ -2344,33 +2344,14 @@ pub struct PendingMeltsPage {
     pub next_after: Option<database::queries::melt_quotes::PendingMeltCursor>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-#[must_use]
-pub enum ListPendingMeltsOutcome {
-    Listed(PendingMeltsPage),
-    Refused(crate::admin_permissions::PermissionRefused),
-}
-
 pub async fn list_pending_melts(
-    database: &database::Pool,
-    token: &crate::admin_sessions::Token,
+    connection: &mut database::ReadConnection<'_>,
+    permitted: &crate::admin_permissions::Permitted,
     after: Option<database::queries::melt_quotes::PendingMeltCursor>,
-) -> Result<ListPendingMeltsOutcome, database::Error> {
-    let permission = crate::admin_permissions::Permission::LIST_PENDING_MELTS;
-    let listed = crate::admin_permissions::permitted_read(
-        database,
-        token,
-        permission,
-        async move |connection| {
-            let page = database::queries::melt_quotes::list_pending_page(connection, after).await?;
-            pending_melts_page(connection, page).await
-        },
-    )
-    .await?;
-    Ok(match listed {
-        std::ops::ControlFlow::Continue(page) => ListPendingMeltsOutcome::Listed(page),
-        std::ops::ControlFlow::Break(refused) => ListPendingMeltsOutcome::Refused(refused),
-    })
+) -> Result<PendingMeltsPage, database::Error> {
+    permitted.assert_to(crate::admin_permissions::Permission::LIST_PENDING_MELTS);
+    let page = database::queries::melt_quotes::list_pending_page(connection, after).await?;
+    pending_melts_page(connection, page).await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

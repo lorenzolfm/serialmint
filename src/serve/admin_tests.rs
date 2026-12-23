@@ -2569,3 +2569,205 @@ async fn dismiss_message_enforces_permission_preconditions_and_logs_encrypted_re
     drop(pg);
     pg_task.await.unwrap().unwrap();
 }
+
+struct Transactions {
+    spans: opentelemetry_sdk::trace::InMemorySpanExporter,
+    traces: std::sync::atomic::AtomicU64,
+}
+
+impl Transactions {
+    fn watched() -> (Self, tracing::subscriber::DefaultGuard) {
+        let spans = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+        let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+            .with_simple_exporter(spans.clone())
+            .build();
+        let layer = tracing_opentelemetry::layer().with_tracer(provider.tracer("test"));
+        let subscriber = tracing_subscriber::registry().with(layer);
+        let traces = std::sync::atomic::AtomicU64::new(1);
+        (Self { spans, traces }, tracing::subscriber::set_default(subscriber))
+    }
+
+    fn new_trace(&self) -> String {
+        let trace = self.traces.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        format!("{trace:032x}")
+    }
+
+    fn statements_of(&self, trace: &str) -> Vec<(String, Vec<String>)> {
+        let trace = opentelemetry::trace::TraceId::from_hex(trace).unwrap();
+        let spans = self.spans.get_finished_spans().unwrap();
+        let of_request = spans.iter().filter(|span| {
+            span.span_context.trace_id() == trace && span.name.ends_with(" transaction")
+        });
+        let statements = |span: &opentelemetry_sdk::trace::SpanData| {
+            span.events.iter().map(|event| event.name.to_string()).collect()
+        };
+        of_request.map(|span| (span.name.to_string(), statements(span))).collect()
+    }
+}
+
+fn traced<T>(message: T, token: &str, trace: &str) -> tonic::Request<T> {
+    let mut request = with_token(message, token);
+    let traceparent = format!("00-{trace}-00f067aa0ba902b7-01").parse().unwrap();
+    request.metadata_mut().insert("traceparent", traceparent);
+    request
+}
+
+async fn grant_all(served: &crate::testing::Served, email: &str) {
+    let email = features::admins::Email::try_from(email.to_owned()).unwrap();
+    let (database, indexes) = (served.database_pool(), blind_index::testing::indexes());
+    let sync = features::admins::sync_permissions(&database, &indexes, &email);
+    let synced = database::within(database::Budget::of(1), sync).await.unwrap();
+    assert!(matches!(synced, features::admins::SyncPermissionsOutcome::Synced { .. }));
+}
+
+type Counted = (&'static str, i16, usize, usize);
+
+async fn count_each_of_one_step(
+    client: &mut Client,
+    transactions: &Transactions,
+    token: &str,
+    public_id: &str,
+) -> Vec<Counted> {
+    let mut counted = Vec::new();
+    macro_rules! count {
+        ($method:ident, $message:expr) => {{
+            let trace = transactions.new_trace();
+            let result = client.$method(traced($message, token, &trace)).await;
+            let transactions = transactions.statements_of(&trace);
+            let statements = transactions.iter().map(|(_, sent)| sent.len()).sum();
+            counted.push((stringify!($method), code_of(&result), transactions.len(), statements));
+        }};
+    }
+    count!(get_controls, crate::proto::admin::GetControlsRequest {});
+    count!(list_keysets, crate::proto::admin::ListKeysetsRequest {});
+    count!(list_admins, crate::proto::admin::ListAdminsRequest { after: None, active_only: None });
+    count!(
+        list_dead_messages,
+        crate::proto::admin::ListDeadMessagesRequest { address: None, after: None }
+    );
+    count!(list_pending_melts, crate::proto::admin::ListPendingMeltsRequest { after: None });
+    count!(list_crons, crate::proto::admin::ListCronsRequest {});
+    count!(get_solvency, crate::proto::admin::GetSolvencyRequest {});
+    count!(list_admin_logs, crate::proto::admin::ListAdminLogsRequest::default());
+    let public_id = public_id.to_owned();
+    count!(
+        list_permissions,
+        crate::proto::admin::ListPermissionsRequest { public_id, after: None }
+    );
+    count!(
+        set_cron_enabled,
+        crate::proto::admin::SetCronEnabledRequest {
+            key: "prune-cron-runs".to_owned(),
+            switch: Some(cron_switch(false)),
+        }
+    );
+    count!(
+        set_controls,
+        crate::proto::admin::SetControlsRequest {
+            mint_disabled: Some(true),
+            melt_disabled: None,
+            motd_update: Some(crate::proto::admin::set_controls_request::MotdUpdate::Keep(())),
+        }
+    );
+    count!(revive_message, crate::proto::admin::ReviveMessageRequest { id: 1 });
+    count!(
+        dismiss_message,
+        crate::proto::admin::DismissMessageRequest { id: 1, reason: "OPS-1".to_owned() }
+    );
+    counted
+}
+
+#[tokio::test]
+async fn a_permissioned_rpc_of_one_step_runs_in_one_transaction_of_few_statements() {
+    let (transactions, _subscriber) = Transactions::watched();
+    let served = crate::testing::Served::start().await.unwrap();
+    let mut client = client(&served.admin_url).await;
+    let token = changed_as(&served, &mut client, EMAIL).await;
+    let public_id = who_am_i(&mut client, &token).await.unwrap();
+    let issued = admin_of(&served, OTHER).await;
+    let issued = sign_in(&mut client, OTHER, &issued).await.unwrap().session_token;
+
+    let unknown = "A".repeat(43);
+    for (refused, code) in [(&unknown, 16), (&issued, 7), (&token, 7)] {
+        let logged = logs(&served).await.len();
+        let counted = count_each_of_one_step(&mut client, &transactions, refused, &public_id).await;
+        assert_eq!(counted.len(), 13);
+        for (name, answered, transactions, statements) in counted {
+            assert_eq!((answered, transactions, statements), (code, 1, 3), "{name}");
+        }
+        let logs = logs(&served).await;
+        assert_eq!(logs.len(), logged + 13);
+        assert!(logs[logged..].iter().all(|(_, _, logged)| *logged == Some(code)), "{logs:?}");
+    }
+
+    grant_all(&served, EMAIL).await;
+    let logged = logs(&served).await.len();
+    let counted = count_each_of_one_step(&mut client, &transactions, &token, &public_id).await;
+    assert_eq!(
+        counted,
+        [
+            ("get_controls", 0, 1, 4),
+            ("list_keysets", 0, 1, 4),
+            ("list_admins", 0, 1, 4),
+            ("list_dead_messages", 0, 1, 4),
+            ("list_pending_melts", 0, 1, 4),
+            ("list_crons", 0, 1, 5),
+            ("get_solvency", 0, 1, 5),
+            ("list_admin_logs", 0, 1, 6),
+            ("list_permissions", 0, 1, 7),
+            ("set_cron_enabled", 0, 1, 5),
+            ("set_controls", 0, 1, 6),
+            ("revive_message", 5, 1, 5),
+            ("dismiss_message", 9, 1, 4),
+        ]
+    );
+    let codes: Vec<_> = counted.iter().map(|(_, code, _, _)| Some(*code)).collect();
+    let logs = logs(&served).await;
+    let logged: Vec<_> = logs[logged..].iter().map(|(_, _, code)| *code).collect();
+    assert_eq!(logged, codes);
+}
+
+#[tokio::test]
+async fn a_step_up_rpc_still_logs_in_two_phases_with_one_lookup_in_each_transaction() {
+    let (transactions, _subscriber) = Transactions::watched();
+    let served = crate::testing::Served::start().await.unwrap();
+    let mut client = client(&served.admin_url).await;
+    let token = changed_as(&served, &mut client, EMAIL).await;
+    let other = changed_as(&served, &mut client, OTHER).await;
+    let public_id = who_am_i(&mut client, &other).await.unwrap();
+
+    let trace = transactions.new_trace();
+    let request = grant_request(&public_id, &path("ListKeysets"), NEVER);
+    client.grant_permission(traced(request, &token, &trace)).await.unwrap();
+
+    let transactions = transactions.statements_of(&trace);
+    let statements: Vec<usize> = transactions.iter().map(|(_, sent)| sent.len()).collect();
+    assert_eq!(statements, [2, 3, 10, 1], "{transactions:?}");
+}
+
+#[tokio::test]
+async fn a_mutation_whose_answer_cant_be_written_is_refused_and_leaves_no_change_and_no_log() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let mut client = client(&served.admin_url).await;
+    let token = changed_as(&served, &mut client, EMAIL).await;
+    grant_all(&served, EMAIL).await;
+    let logged = logs(&served).await;
+    let look = served.look().await.unwrap();
+    let refuse = "ALTER TABLE admin_log_answers
+                    ADD CONSTRAINT admin_log_answers_refused CHECK (FALSE) NOT VALID";
+    look.batch_execute(refuse).await.unwrap();
+
+    let switched = set_cron(&mut client, &token, "prune-cron-runs", Some(false)).await;
+    let disable = crate::proto::admin::SetControlsRequest {
+        mint_disabled: Some(true),
+        melt_disabled: None,
+        motd_update: Some(crate::proto::admin::set_controls_request::MotdUpdate::Keep(())),
+    };
+    let disabled = client.set_controls(with_token(disable, &token)).await;
+
+    assert_status(switched, tonic::Code::Internal, "internal error", &[]);
+    assert_status(disabled, tonic::Code::Internal, "internal error", &[]);
+    assert_eq!(count(&served, "crons").await, 0);
+    assert_eq!(count(&served, "operational_controls").await, 0);
+    assert_eq!(logs(&served).await, logged);
+}
