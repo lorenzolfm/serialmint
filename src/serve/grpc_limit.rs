@@ -782,6 +782,35 @@ mod tests {
     }
 
     #[test]
+    fn received_body_forwards_end_stream_and_size_hint() {
+        for remaining in [0, 5] {
+            let body = crate::serve::grpc_limit::ReceivedBody {
+                inner: StubBody { remaining },
+                handling: std::sync::Weak::new(),
+            };
+            assert_eq!(http_body::Body::is_end_stream(&body), remaining == 0);
+            assert_eq!(http_body::Body::size_hint(&body).exact(), Some(remaining));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_rpc_whose_request_body_is_dropped_unread_is_in_service_until_it_ends() {
+        let idle = crate::serve::idle::IdleTimer::new(IDLE_WAIT);
+        let handling = std::sync::Arc::new(crate::serve::grpc_limit::Handling::new(idle.serving()));
+        let body = crate::serve::grpc_limit::ReceivedBody {
+            inner: StubBody { remaining: 5 },
+            handling: std::sync::Arc::downgrade(&handling),
+        };
+        assert!(!idle.is_in_service());
+
+        drop(body);
+        assert!(idle.is_in_service());
+
+        drop(handling);
+        assert!(!idle.is_in_service());
+    }
+
+    #[test]
     fn tracked_body_forwards_end_stream_and_size_hint() {
         let empty = crate::serve::grpc_limit::TrackedBody::new(
             StubBody { remaining: 0 },
