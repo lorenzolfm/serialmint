@@ -2690,3 +2690,102 @@ async fn admin_gets_solvency_with_channel_balance_and_when_lnd_is_unavailable() 
         Some(crate::proto::admin::get_solvency_response::ChannelBalance::Unavailable(()))
     ));
 }
+
+#[tokio::test]
+async fn a_pod_with_a_stale_controls_cache_still_refuses_quotes_and_melts_after_a_pause() {
+    let lightning = std::sync::Arc::new(serialmint::lightning::FakeLightning::new());
+    let served = crate::testing::Served::start_with_lightning(std::sync::Arc::clone(&lightning))
+        .await
+        .unwrap();
+    let (_, keys_body) = crate::serve::rest_keysets_tests::get_json(&served, "/v1/keys").await;
+    let keyset_id = keys_body["keysets"][0]["id"].as_str().unwrap().to_owned();
+    let public_key =
+        cashu::Point::from_hex(keys_body["keysets"][0]["keys"]["16"].as_str().unwrap()).unwrap();
+    let (secret, signature) =
+        mint_proof(&served, &lightning, &keyset_id, &public_key, 16, "stale-controls").await;
+    let preimage = database::queries::melt_quotes::PaymentPreimage::new([0xb1; 32]);
+    let (status, quoted) = post_json(
+        &served,
+        "/v1/melt/quote/bolt11",
+        &serde_json::json!({ "request": signed_invoice(10, preimage), "unit": "sat" }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{quoted}");
+    let quote_id = quoted["quote"].as_str().unwrap().to_owned();
+
+    let mut client =
+        crate::serve::rest_keysets_tests::AdminClient::connect(served.admin_url.clone())
+            .await
+            .unwrap();
+    let email = "stale-controls@example.com";
+    let (token, _) =
+        crate::serve::rest_keysets_tests::sign_in_and_change_password(&mut client, &served, email)
+            .await;
+    let email = features::admins::Email::try_from(email.to_owned()).unwrap();
+    let (pool, indexes) = (served.database_pool(), blind_index::testing::indexes());
+    let synced = database::within(
+        database::Budget::of(1),
+        features::admins::sync_permissions(&pool, &indexes, &email),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(synced, features::admins::SyncPermissionsOutcome::Synced { .. }));
+
+    let stale = features::operational_controls::ControlsCache::default();
+    let peer = served.peer_router(stale.clone());
+    client
+        .set_controls(crate::serve::rest_keysets_tests::with_token(
+            crate::proto::admin::SetControlsRequest {
+                mint_disabled: Some(true),
+                melt_disabled: Some(true),
+                motd_update: Some(crate::proto::admin::set_controls_request::MotdUpdate::Keep(())),
+            },
+            &token,
+        ))
+        .await
+        .unwrap();
+
+    let refused_invoice =
+        signed_invoice(10, database::queries::melt_quotes::PaymentPreimage::new([0xb2; 32]));
+    let requests = [
+        ("/v1/mint/quote/bolt11", serde_json::json!({ "amount": 8, "unit": "sat" }), 20003),
+        (
+            "/v1/melt/quote/bolt11",
+            serde_json::json!({ "request": refused_invoice, "unit": "sat" }),
+            20010,
+        ),
+        (
+            "/v1/melt/bolt11",
+            serde_json::json!({
+                "quote": quote_id,
+                "inputs": [{
+                    "amount": 16,
+                    "id": keyset_id,
+                    "secret": secret,
+                    "C": signature.to_hex(),
+                }],
+            }),
+            20010,
+        ),
+    ];
+    for (path, body, code) in requests {
+        let request = axum::http::Request::post(path)
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        let response = tower::ServiceExt::oneshot(peer.clone(), request).await.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST, "{path}");
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let refused: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(refused["code"], code, "{path}: {refused}");
+    }
+    assert_eq!(stale.snapshot(), features::operational_controls::Snapshot::default());
+
+    let look = served.look().await.unwrap();
+    let count = async |query: &str| -> i64 { look.query_one(query, &[]).await.unwrap().get(0) };
+    assert_eq!(count("SELECT count(*) FROM mint_quotes").await, 1);
+    assert_eq!(count("SELECT count(*) FROM melt_quotes").await, 1);
+    assert_eq!(count("SELECT count(*) FROM melt_quotes WHERE pending_at IS NOT NULL").await, 0);
+    assert_eq!(count("SELECT count(*) FROM proofs").await, 0);
+    assert_eq!(lightning.payment_attempts(preimage.payment_hash()), 0);
+}
