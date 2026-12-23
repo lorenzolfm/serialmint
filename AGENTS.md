@@ -253,8 +253,8 @@ GitHub Actions. It builds every check in `checks.<system>`: the `clippy`, `check
 - `deny`: `dev deny`'s checks offline, on the RustSec database pinned as the `advisory-db`
   flake input. Yanked crates need the live crates.io index, so only `dev deny` checks them.
   Offline, cargo-deny never calls the pinned database stale: the weekly `security` workflow
-  refreshes both `nixpkgs` and `advisory-db`, and you can refresh it locally with
-  `nix flake update advisory-db`.
+  opens a pull request that moves only `advisory-db`, apart from the one for `nixpkgs`, and you
+  can refresh it locally with `nix flake update advisory-db`.
 - `lint`: `dev lint --against HEAD` in a throwaway git repository of the source tree.
 - `dev` and `formatter`: the builds of `.#dev` and `.#formatter.<system>`.
 
@@ -370,9 +370,19 @@ or `.github/workflows/site.yml` changed.
 
 ## Security Checks (`.github/workflows/security.yml`)
 
-Runs weekly (and on `workflow_dispatch`). Its `scan` job checks dependencies and closures, and
-its `update` and `open-pr` jobs refresh both `nixpkgs` and `advisory-db` in `flake.lock` and
-open a pull request when either input advances.
+Runs weekly (and on `workflow_dispatch`). Its `scan` job checks dependencies and closures. Its
+other jobs open or update one pull request for each of two `flake.lock` inputs, when that input
+advances:
+
+| Input | Jobs | Branch |
+| --- | --- | --- |
+| `nixpkgs` | `update-nixpkgs`, then `open-nixpkgs-pr` | `nixpkgs-update` |
+| `advisory-db` | `update-advisory-db`, then `open-advisory-db-pr` | `advisory-db-update` |
+
+Each pull request starts from the default branch and moves only its own input. Neither pair of
+jobs needs the other, so a failure with `nixpkgs` doesn't hold back the advisories. Both pairs run
+the same steps through YAML anchors. The `update-*` jobs install Nix and can only read the
+repository. The `open-*-pr` jobs can write to it and run no Nix.
 
 - **Cargo Deny**:
   ```sh
