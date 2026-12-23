@@ -82,6 +82,65 @@ impl Setup {
             database_at(&self.test_database, &self.microseconds, std::num::NonZeroU16::MIN);
     }
 
+    async fn vacuum_until_all_visible(&self) -> Result<(), Failed> {
+        const VACUUMS_MAX: usize = 1000;
+
+        let visible = tokio::time::timeout(WAIT_MAX, async {
+            for _ in 0..VACUUMS_MAX {
+                self.client.batch_execute("VACUUM ANALYZE outbox").await?;
+                let visible: bool = self
+                    .client
+                    .query_one(
+                        "SELECT relpages > 0 AND relallvisible = relpages FROM pg_class
+                         WHERE oid = 'outbox'::regclass",
+                        &[],
+                    )
+                    .await?
+                    .get(0);
+                if visible {
+                    return Ok::<bool, Failed>(true);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            Ok(false)
+        })
+        .await??;
+        assert!(visible, "expected a vacuum to mark each page of outbox all-visible");
+        Ok(())
+    }
+
+    async fn flush_statistics(&mut self) -> Result<(), Failed> {
+        const POLLS_MAX: usize = 1000;
+
+        self.reconnect();
+
+        let closed = tokio::time::timeout(WAIT_MAX, async {
+            for _ in 0..POLLS_MAX {
+                let active: i64 = self
+                    .client
+                    .query_one(
+                        "SELECT count(*) FROM pg_stat_activity
+                         WHERE datname = current_database()
+                           AND application_name = 'test'
+                           AND pid <> pg_backend_pid()",
+                        &[],
+                    )
+                    .await?
+                    .get(0);
+                if active == 0 {
+                    return Ok::<bool, Failed>(true);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            Ok(false)
+        })
+        .await??;
+        assert!(closed, "expected the test pool backend to close and flush pg_stat");
+
+        self.client.batch_execute("SELECT pg_stat_clear_snapshot();").await?;
+        Ok(())
+    }
+
     async fn send(
         &self,
         address: database::queries::outbox::Address,
@@ -950,6 +1009,17 @@ async fn two_workers_claiming_different_rows_of_a_serial_address_retry_and_take_
 #[tokio::test]
 async fn the_address_indexes_serve_the_serial_and_due_claim_predicates() {
     let setup = Setup::new().await.unwrap();
+    let backlog = "INSERT INTO outbox (
+                     address, payload, created_at, attempts, available_at, claim, tries_max,
+                     pause_first_ms, pause_max_ms, revivals, kind, concurrency
+                   ) SELECT CASE n % 2 WHEN 0 THEN 'a-message' ELSE 'another-message' END, '{}',
+                     due, CASE n % 100 WHEN 0 THEN 1 ELSE 0 END, due,
+                     CASE n % 100 WHEN 0 THEN uuidv7() END, 12, 1000, 600000, 0,
+                     'lasting', 'concurrent'
+                   FROM generate_series(1, 2000) AS n,
+                     (SELECT TIMESTAMPTZ '2025-11-08 11:06:00+00') AS at(due);
+                   ANALYZE outbox;";
+    setup.client.batch_execute(backlog).await.unwrap();
     setup.client.batch_execute("BEGIN; SET LOCAL enable_seqscan = off;").await.unwrap();
     let held_plan = setup
         .client
@@ -1015,8 +1085,6 @@ async fn the_address_indexes_serve_the_serial_and_due_claim_predicates() {
 
 #[tokio::test]
 async fn buried_claim_uses_the_claimed_of_address_index_with_a_seeded_backlog() {
-    const POLLS_MAX: usize = 1000;
-
     let mut setup = Setup::new().await.unwrap();
     let backlog = "INSERT INTO outbox (
                      address, payload, created_at, attempts, available_at, claim, tries_max,
@@ -1079,34 +1147,7 @@ async fn buried_claim_uses_the_claimed_of_address_index_with_a_seeded_backlog() 
         (claim.messages.len(), claim.buried, claim.released),
         (usize::from(BATCH.get()), 1, 0)
     );
-    setup.reconnect();
-
-    let closed = tokio::time::timeout(WAIT_MAX, async {
-        for _ in 0..POLLS_MAX {
-            let active: i64 = setup
-                .client
-                .query_one(
-                    "SELECT count(*) FROM pg_stat_activity
-                     WHERE datname = current_database()
-                       AND application_name = 'test'
-                       AND pid <> pg_backend_pid()",
-                    &[],
-                )
-                .await
-                .unwrap()
-                .get(0);
-            if active == 0 {
-                return true;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        false
-    })
-    .await
-    .unwrap();
-    assert!(closed, "expected the test pool backend to close and flush pg_stat");
-
-    setup.client.batch_execute("SELECT pg_stat_clear_snapshot();").await.unwrap();
+    setup.flush_statistics().await.unwrap();
 
     let claimed_scans: i64 = setup
         .client
@@ -1606,6 +1647,146 @@ async fn a_state_of_more_addresses_than_a_count_gives_says_so_and_gives_the_most
     let last = counts.dead.last().unwrap();
     assert_eq!((last.address.as_str(), last.messages), ("dead-8", 1));
     assert_eq!((counts.waiting, counts.unhandled, counts.expired), (vec![], vec![], vec![]));
+}
+
+fn live(number: usize) -> database::queries::outbox::AddressCount {
+    database::queries::outbox::AddressCount { address: format!("live-{number:03}"), messages: 1 }
+}
+
+async fn seed_live(setup: &Setup, addresses: usize) -> Result<(), Failed> {
+    let live = format!(
+        "INSERT INTO outbox (
+           address, payload, created_at, attempts, available_at, tries_max, pause_first_ms,
+           pause_max_ms, revivals, kind, concurrency
+         ) SELECT 'live-' || lpad(n::text, 3, '0'), '{{}}', now(), 0, now(), 12, 1000, 600000, 0,
+             'lasting', 'concurrent'
+         FROM generate_series({addresses}, 1, -1) AS n"
+    );
+    setup.client.batch_execute(&live).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn unhandled_addresses_past_the_most_are_cut_and_said_whoever_is_handled() {
+    const HANDLED: [database::queries::outbox::Address; 3] =
+        [ADDRESS, OTHER, database::queries::outbox::Address::new("live-002")];
+    let most = usize::from(database::queries::outbox::COUNTED_ADDRESSES_MAX.get());
+
+    let setup = Setup::new().await.unwrap();
+    seed_live(&setup, most).await.unwrap();
+    let all: Vec<_> = (1..=most).map(live).collect();
+    let counts = setup.count(&[]).await.unwrap();
+    assert_eq!((counts.waiting, counts.unhandled, counts.more), (vec![], all.clone(), false));
+    let counts = setup.count(&[ADDRESS]).await.unwrap();
+    assert_eq!((counts.waiting, counts.unhandled, counts.more), (vec![], all.clone(), false));
+
+    seed_one(&setup, "live-065").await.unwrap();
+    for handled in [&[][..], &[ADDRESS], &[ADDRESS, OTHER]] {
+        let counts = setup.count(handled).await.unwrap();
+        assert_eq!((counts.waiting, counts.unhandled, counts.more), (vec![], all.clone(), true));
+    }
+
+    seed_one(&setup, "live-065").await.unwrap();
+    setup.send(OTHER, serde_json::json!({})).await.unwrap();
+    let counts = setup.count(&HANDLED).await.unwrap();
+    assert_eq!(counts.waiting, [counted(OTHER, 1), live(2)]);
+    let mut unhandled = all;
+    unhandled.remove(1);
+    let twice = database::queries::outbox::AddressCount { messages: 2, ..live(65) };
+    unhandled.insert(0, twice);
+    assert_eq!((counts.unhandled, counts.more), (unhandled, false));
+
+    seed_one(&setup, "live-066").await.unwrap();
+    seed_one(&setup, "live-067").await.unwrap();
+    let counts = setup.count(&HANDLED).await.unwrap();
+    assert_eq!(counts.waiting, [counted(OTHER, 1), live(2)]);
+    assert_eq!((counts.unhandled.len(), counts.more), (most, true));
+}
+
+async fn seed_one(setup: &Setup, address: &'static str) -> Result<(), Failed> {
+    let address = database::queries::outbox::Address::new(address);
+    setup.send(address, serde_json::json!({})).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_count_reads_each_state_once_from_its_index_alone() {
+    const INDEXES: [&str; 3] = ["outbox_available", "outbox_dead_of_address", "outbox_expired"];
+
+    let mut setup = Setup::new().await.unwrap();
+    let seed = "INSERT INTO outbox (
+                  address, payload, created_at, attempts, available_at, last_error, dead_at,
+                  expires_at, expired_at, tries_max, pause_first_ms, pause_max_ms, revivals, kind,
+                  concurrency
+                ) SELECT 'address-' || n % 4, jsonb_build_object('text', repeat('x', 500)), at,
+                    CASE state WHEN 'dead' THEN 12 ELSE 0 END, at,
+                    CASE state WHEN 'dead' THEN 'refused' END,
+                    CASE state WHEN 'dead' THEN at END,
+                    CASE state WHEN 'expired' THEN at + INTERVAL '1 second' END,
+                    CASE state WHEN 'expired' THEN at + INTERVAL '1 second' END,
+                    12, 1000, 600000, 0,
+                    CASE state WHEN 'expired' THEN 'expiring' ELSE 'lasting' END::outbox_kind,
+                    'concurrent'
+                  FROM (VALUES ('live'), ('dead'), ('expired')) AS states(state),
+                    generate_series(1, 1000) AS n,
+                    (SELECT TIMESTAMPTZ '2025-11-08 11:06:00+00') AS times(at)";
+    setup.client.batch_execute("SET synchronous_commit = on").await.unwrap();
+    setup.client.batch_execute(seed).await.unwrap();
+    setup.vacuum_until_all_visible().await.unwrap();
+
+    let states = [
+        (
+            "dead_at IS NULL AND expired_at IS NULL",
+            "address = ANY(ARRAY['address-1'::outbox_address]) DESC,",
+        ),
+        ("dead_at IS NOT NULL", ""),
+        ("expired_at IS NOT NULL", ""),
+    ];
+    for (index, (state, handled_first)) in INDEXES.into_iter().zip(states) {
+        let explain = format!(
+            "EXPLAIN SELECT address, count(*) FROM outbox
+             WHERE {state}
+             GROUP BY address
+             ORDER BY {handled_first} count(*) DESC, address
+             LIMIT 65"
+        );
+        let plan = setup.client.query(&explain, &[]).await.unwrap();
+        let plan: Vec<String> = plan.iter().map(|row| row.get(0)).collect();
+        let scan = format!("Index Only Scan using {index} on outbox ");
+        assert!(
+            plan.iter().any(|line| line.contains(&scan)),
+            "expected {scan}in:\n{}",
+            plan.join("\n")
+        );
+    }
+
+    setup.client.batch_execute("SELECT pg_stat_reset();").await.unwrap();
+    let handled = [database::queries::outbox::Address::new("address-1")];
+    let counts = setup.count(&handled).await.unwrap();
+    assert_eq!((counts.waiting.len(), counts.unhandled.len()), (1, 3));
+    assert_eq!((counts.dead.len(), counts.expired.len(), counts.more), (4, 4, false));
+    setup.flush_statistics().await.unwrap();
+
+    let scanned = setup
+        .client
+        .query(
+            "SELECT indexrelname::text, idx_scan, idx_tup_fetch FROM pg_stat_user_indexes
+             WHERE relname = 'outbox' AND idx_scan > 0
+             ORDER BY indexrelname",
+            &[],
+        )
+        .await
+        .unwrap();
+    let scanned: Vec<(String, i64, i64)> =
+        scanned.iter().map(|row| (row.get(0), row.get(1), row.get(2))).collect();
+    assert_eq!(scanned, INDEXES.map(|index| (index.to_owned(), 1, 0)));
+    let seq_scans: i64 = setup
+        .client
+        .query_one("SELECT seq_scan FROM pg_stat_user_tables WHERE relname = 'outbox'", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(seq_scans, 0, "expected outbox::count_by_state not to seq scan outbox");
 }
 
 #[tokio::test]
