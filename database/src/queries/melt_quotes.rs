@@ -350,6 +350,136 @@ impl Row {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingMeltQuote {
+    id: crate::types::MeltQuoteId,
+    quote_digest: crate::queries::mint_quotes::QuoteDigest,
+    unit: crate::queries::keysets::MintUnit,
+    amount: u64,
+    fee_reserve: u64,
+    payment_hash: crate::queries::mint_quotes::PaymentHash,
+    created_at: time::OffsetDateTime,
+    expires_at: time::OffsetDateTime,
+    pending_at: time::OffsetDateTime,
+    pay_message_id: crate::queries::outbox::MessageId,
+    state_version: u32,
+}
+
+impl PendingMeltQuote {
+    #[must_use]
+    pub const fn id(&self) -> crate::types::MeltQuoteId {
+        self.id
+    }
+
+    #[must_use]
+    pub const fn quote_digest(&self) -> crate::queries::mint_quotes::QuoteDigest {
+        self.quote_digest
+    }
+
+    #[must_use]
+    pub const fn unit(&self) -> crate::queries::keysets::MintUnit {
+        self.unit
+    }
+
+    #[must_use]
+    pub const fn amount(&self) -> u64 {
+        self.amount
+    }
+
+    #[must_use]
+    pub const fn fee_reserve(&self) -> u64 {
+        self.fee_reserve
+    }
+
+    #[must_use]
+    pub const fn payment_hash(&self) -> crate::queries::mint_quotes::PaymentHash {
+        self.payment_hash
+    }
+
+    #[must_use]
+    pub const fn created_at(&self) -> time::OffsetDateTime {
+        self.created_at
+    }
+
+    #[must_use]
+    pub const fn expires_at(&self) -> time::OffsetDateTime {
+        self.expires_at
+    }
+
+    #[must_use]
+    pub const fn pending_at(&self) -> time::OffsetDateTime {
+        self.pending_at
+    }
+
+    #[must_use]
+    pub const fn pay_message_id(&self) -> crate::queries::outbox::MessageId {
+        self.pay_message_id
+    }
+
+    #[must_use]
+    pub const fn state_version(&self) -> u32 {
+        self.state_version
+    }
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::melt_quotes, check_for_backend(diesel::pg::Pg))]
+struct PendingRow {
+    id: crate::types::MeltQuoteId,
+    quote_sha256: crate::queries::mint_quotes::QuoteDigest,
+    unit: crate::queries::keysets::MintUnit,
+    amount: crate::types::PositiveBigint,
+    fee_reserve: crate::types::NonNegativeBigint,
+    payment_hash: crate::queries::mint_quotes::PaymentHash,
+    created_at: time::OffsetDateTime,
+    expires_at: time::OffsetDateTime,
+    pending_at: Option<time::OffsetDateTime>,
+    pay_message_id: Option<crate::types::PositiveBigint>,
+    state_version: crate::types::NonNegativeInteger,
+}
+
+impl PendingRow {
+    fn into_pending_melt_quote(self) -> PendingMeltQuote {
+        let Self {
+            id,
+            quote_sha256,
+            unit,
+            amount,
+            fee_reserve,
+            payment_hash,
+            created_at,
+            expires_at,
+            pending_at,
+            pay_message_id,
+            state_version,
+        } = self;
+        let amount =
+            u64::try_from(*amount).unwrap_or_else(|_| unreachable!("positive_bigint fits in u64"));
+        let fee_reserve = u64::try_from(*fee_reserve)
+            .unwrap_or_else(|_| unreachable!("non_negative_bigint fits in u64"));
+        let state_version = u32::try_from(*state_version)
+            .unwrap_or_else(|_| unreachable!("non_negative_integer fits in u32"));
+        let (Some(pending_at), Some(pay_message_id)) = (pending_at, pay_message_id) else {
+            unreachable!("SQL enforces melt_quotes state constraints");
+        };
+        assert!(expires_at > created_at, "SQL enforces expires_at > created_at");
+        assert!(pending_at >= created_at, "SQL enforces pending_at >= created_at");
+        PendingMeltQuote {
+            id,
+            quote_digest: quote_sha256,
+            unit,
+            amount,
+            fee_reserve,
+            payment_hash,
+            created_at,
+            expires_at,
+            pending_at,
+            pay_message_id: crate::queries::outbox::MessageId::new(pay_message_id),
+            state_version,
+        }
+    }
+}
+
 pub async fn create(
     connection: &mut crate::WriteConnection<'_>,
     quote_digest: crate::queries::mint_quotes::QuoteDigest,
@@ -589,54 +719,57 @@ pub async fn clear_pending(
     Ok(row.map(Row::into_melt_quote))
 }
 
+type PendingQuery = crate::schema::melt_quotes::BoxedQuery<
+    'static,
+    diesel::pg::Pg,
+    diesel::dsl::SqlTypeOf<diesel::dsl::AsSelect<PendingRow, diesel::pg::Pg>>,
+>;
+
+fn pending_query(after: Option<PendingMeltCursor>) -> PendingQuery {
+    let query = crate::schema::melt_quotes::table
+        .filter(crate::schema::melt_quotes::pending_at.is_not_null())
+        .filter(crate::schema::melt_quotes::paid_at.is_null())
+        .order((crate::schema::melt_quotes::pending_at.asc(), crate::schema::melt_quotes::id.asc()))
+        .select(PendingRow::as_select())
+        .into_boxed();
+    let Some(cursor) = after else {
+        return query;
+    };
+    query.filter(
+        crate::schema::melt_quotes::pending_at.gt(cursor.pending_at).or(
+            crate::schema::melt_quotes::pending_at
+                .eq(cursor.pending_at)
+                .and(crate::schema::melt_quotes::id.gt(*cursor.id)),
+        ),
+    )
+}
+
+fn pending_older_than_query(
+    before: time::OffsetDateTime,
+    after: Option<PendingMeltCursor>,
+) -> PendingQuery {
+    pending_query(after).filter(crate::schema::melt_quotes::pending_at.le(before))
+}
+
 pub async fn list_pending_older_than(
     connection: &mut crate::ReadConnection<'_>,
     before: time::OffsetDateTime,
     after: Option<PendingMeltCursor>,
     limit: std::num::NonZeroU16,
-) -> Result<crate::Page<MeltQuote>, crate::Error> {
+) -> Result<crate::Page<PendingMeltQuote>, crate::Error> {
     assert!(limit.get() <= BATCH_MAX.get(), "limit exceeds BATCH_MAX");
-    let mut query = crate::schema::melt_quotes::table
-        .filter(crate::schema::melt_quotes::pending_at.is_not_null())
-        .filter(crate::schema::melt_quotes::paid_at.is_null())
-        .filter(crate::schema::melt_quotes::pending_at.le(before))
-        .order((crate::schema::melt_quotes::pending_at.asc(), crate::schema::melt_quotes::id.asc()))
-        .select(Row::as_select())
-        .into_boxed();
-    if let Some(cursor) = after {
-        query = query.filter(
-            crate::schema::melt_quotes::pending_at.gt(cursor.pending_at).or(
-                crate::schema::melt_quotes::pending_at
-                    .eq(cursor.pending_at)
-                    .and(crate::schema::melt_quotes::id.gt(*cursor.id)),
-            ),
-        );
-    }
-    let page: crate::Page<Row> = query.load_page(connection, limit).await?;
-    Ok(page.map(Row::into_melt_quote))
+    let query = pending_older_than_query(before, after);
+    let page: crate::Page<PendingRow> = query.load_page(connection, limit).await?;
+    Ok(page.map(PendingRow::into_pending_melt_quote))
 }
 
 pub async fn list_pending_page(
     connection: &mut crate::ReadConnection<'_>,
     after: Option<PendingMeltCursor>,
-) -> Result<crate::Page<MeltQuote>, crate::Error> {
-    let mut query = crate::schema::melt_quotes::table
-        .filter(crate::schema::melt_quotes::pending_at.is_not_null())
-        .filter(crate::schema::melt_quotes::paid_at.is_null())
-        .order((crate::schema::melt_quotes::pending_at.asc(), crate::schema::melt_quotes::id.asc()))
-        .select(Row::as_select())
-        .into_boxed();
-    if let Some(cursor) = after {
-        query = query.filter(
-            crate::schema::melt_quotes::pending_at.gt(cursor.pending_at).or(
-                crate::schema::melt_quotes::pending_at
-                    .eq(cursor.pending_at)
-                    .and(crate::schema::melt_quotes::id.gt(*cursor.id)),
-            ),
-        );
-    }
-    let page: crate::Page<Row> = query.load_page(connection, PAGE_ROWS).await?;
-    Ok(page.map(Row::into_melt_quote))
+) -> Result<crate::Page<PendingMeltQuote>, crate::Error> {
+    let query = pending_query(after);
+    let page: crate::Page<PendingRow> = query.load_page(connection, PAGE_ROWS).await?;
+    Ok(page.map(PendingRow::into_pending_melt_quote))
 }
 
 pub async fn delete_unpaid_expired_before(
@@ -840,4 +973,39 @@ pub async fn delete_change_outputs_after_slot(
         diesel::delete(reserved).execute_exact(connection, removed_count).await?;
     }
     Ok(removed_count)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn pending_listings_select_only_the_columns_their_callers_read() {
+        let pending_at = time::OffsetDateTime::UNIX_EPOCH;
+        let id = crate::types::PositiveBigint::try_from(1).unwrap();
+        let after = Some(super::PendingMeltCursor { pending_at, id });
+        let expected = [
+            "id",
+            "quote_sha256",
+            "unit",
+            "amount",
+            "fee_reserve",
+            "payment_hash",
+            "created_at",
+            "expires_at",
+            "pending_at",
+            "pay_message_id",
+            "state_version",
+        ]
+        .map(|column| format!("\"melt_quotes\".\"{column}\""))
+        .join(", ");
+        for query in [
+            super::pending_query(None),
+            super::pending_query(after),
+            super::pending_older_than_query(pending_at, None),
+            super::pending_older_than_query(pending_at, after),
+        ] {
+            let sql = diesel::debug_query::<diesel::pg::Pg, _>(&query).to_string();
+            let (selected, _) = sql.strip_prefix("SELECT ").unwrap().split_once(" FROM ").unwrap();
+            assert_eq!(selected, expected, "{sql}");
+        }
+    }
 }

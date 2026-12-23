@@ -377,11 +377,6 @@ pub async fn settle_pending_melts_once(
             settle_pending_melts_spawn(&mut in_flight, &context.lightning, next_melt);
         }
         let quote = &melt.quote;
-        let database::queries::melt_quotes::MeltQuoteState::Pending { pending_at, .. } =
-            quote.state()
-        else {
-            unreachable!("stale_pending_melts returns only pending quotes");
-        };
         match (tracked, melt.outbox_state) {
             (Ok(crate::lightning::PaymentState::Succeeded { preimage, fee_paid_satoshis }), _) => {
                 match features::melt::settled(
@@ -407,7 +402,7 @@ pub async fn settle_pending_melts_once(
                 }
             },
             (Ok(crate::lightning::PaymentState::Failed { created_at: Some(at) }), _)
-                if at + time::Duration::seconds(5) < pending_at =>
+                if at + time::Duration::seconds(5) < quote.pending_at() =>
             {
                 tracing::warn!(
                     payment_hash = %quote.payment_hash().to_hex(),

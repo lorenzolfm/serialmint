@@ -2013,13 +2013,6 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
             .into_iter()
             .map(|pending| {
                 let features::melt::PendingMelt { quote, outbox_state } = pending;
-                let database::queries::melt_quotes::MeltQuoteState::Pending {
-                    pending_at,
-                    pay_message_id,
-                } = quote.state()
-                else {
-                    unreachable!("pending page returns only pending melts");
-                };
                 let (outbox_state, dead_revivals) = match outbox_state {
                     database::queries::outbox::MessageState::Live => {
                         (crate::proto::admin::OutboxState::Live, None)
@@ -2041,9 +2034,9 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
                     fee_reserve: quote.fee_reserve(),
                     payment_hash: quote.payment_hash().to_hex(),
                     created_at: Some(timestamp(quote.created_at())),
-                    pending_at: Some(timestamp(pending_at)),
+                    pending_at: Some(timestamp(quote.pending_at())),
                     expires_at: Some(timestamp(quote.expires_at())),
-                    pay_message_id: *pay_message_id,
+                    pay_message_id: *quote.pay_message_id(),
                     outbox_state: outbox_state.into(),
                     dead_revivals,
                     quote_digest: quote.quote_digest().to_hex(),

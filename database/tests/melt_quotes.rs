@@ -177,12 +177,23 @@ async fn melt_quotes_lifecycle_pagination_change_outputs_and_expiry_batches() {
     .unwrap();
     let pending_a = later_pool
         .write(async move |connection| {
-            database::queries::melt_quotes::mark_pending(connection, &quote_a, pay_message_a, None)
+            let marked = database::queries::melt_quotes::mark_pending(
+                connection,
+                &quote_a,
+                pay_message_a,
+                None,
+            )
+            .await?
+            .unwrap();
+            let cleared =
+                database::queries::melt_quotes::clear_pending(connection, &marked).await?.unwrap();
+            database::queries::melt_quotes::mark_pending(connection, &cleared, pay_message_a, None)
                 .await
         })
         .await
         .unwrap()
         .unwrap();
+    assert_eq!(pending_a.state_version(), 3);
     assert!(pending_a.pending_at().unwrap() > pending_b.pending_at().unwrap());
     assert!(*pending_a.id() < *pending_b.id());
     let active_while_pending = later_pool
@@ -231,12 +242,26 @@ async fn melt_quotes_lifecycle_pagination_change_outputs_and_expiry_batches() {
         .await
         .unwrap();
     assert_eq!(all_pending.len(), 2);
-    assert_eq!(all_pending[0].id(), pending_b.id());
-    assert_eq!(all_pending[1].id(), pending_a.id());
+    for (listed, quote) in all_pending.iter().zip([&pending_b, &pending_a]) {
+        assert_eq!(listed.id(), quote.id());
+        assert_eq!(listed.quote_digest(), quote.quote_digest());
+        assert_eq!(listed.unit(), quote.unit());
+        assert_eq!(listed.amount(), quote.amount());
+        assert_eq!(listed.fee_reserve(), quote.fee_reserve());
+        assert_eq!(listed.payment_hash(), quote.payment_hash());
+        assert_eq!(listed.created_at(), quote.created_at());
+        assert_eq!(listed.expires_at(), quote.expires_at());
+        assert_eq!(Some(listed.pending_at()), quote.pending_at());
+        assert_eq!(Some(listed.pay_message_id()), quote.pay_message_id());
+        assert_eq!(listed.state_version(), quote.state_version());
+    }
     assert_eq!(second_half.len(), 1);
     assert_eq!(second_half[0].id(), pending_a.id());
-    let ids = |page: &database::Page<database::queries::melt_quotes::MeltQuote>| {
-        page.rows().iter().map(database::queries::melt_quotes::MeltQuote::id).collect::<Vec<_>>()
+    let ids = |page: &database::Page<database::queries::melt_quotes::PendingMeltQuote>| {
+        page.rows()
+            .iter()
+            .map(database::queries::melt_quotes::PendingMeltQuote::id)
+            .collect::<Vec<_>>()
     };
     assert_eq!(ids(&older_first), [pending_b.id()]);
     assert!(older_first.more_after().is_some());
@@ -342,7 +367,7 @@ async fn melt_quotes_lifecycle_pagination_change_outputs_and_expiry_batches() {
     assert!(paid_a.paid_at().unwrap() > paid_a.pending_at().unwrap());
     assert_eq!(paid_a.preimage(), Some(preimage));
     assert_eq!(paid_a.fee_paid(), Some(5));
-    assert_eq!(paid_a.state_version(), 2);
+    assert_eq!(paid_a.state_version(), 4);
 
     let active_while_paid = future_pool
         .read(async move |connection| {
