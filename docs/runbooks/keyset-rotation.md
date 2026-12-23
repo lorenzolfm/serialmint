@@ -39,10 +39,10 @@ See [Fee Updates](fee-updates.md) for first boot and fee calculations.
 
 ## Rotate the Active Keyset
 
-Use `serialmint admin keysets rotate --input-fee <ppk> [--unit sat]` with an integer in
-`0..=100000` parts per thousand. Omitting `--input-fee` fails before contacting the server.
-To keep the current fee, pass the exact value from the active row. This example preserves
-the fee only if the active row shows `fee_ppk=50`.
+Use `serialmint admin keysets rotate --input-fee <ppk> [--unit sat] [--yes] [--json]` with an
+integer in `0..=100000` parts per thousand. Omitting `--input-fee` fails before contacting the
+server. To keep the current fee, pass the exact value from the active row. This example
+preserves the fee only if the active row shows `fee_ppk=50`.
 
 ```sh
 serialmint admin keysets rotate --input-fee 50
@@ -54,6 +54,16 @@ Set `active_id` to the full 66 hex digits starting with `01` from the active row
 
 ```sh
 serialmint admin keysets rotate --input-fee 50 --expected-active-keyset-id "$active_id"
+```
+
+If stdin or stderr isn't a terminal, the command stops before it sends a request unless you pass
+`--yes`, which skips the confirmation but not step-up. Pass the verified ID with it: without
+one, `--yes` rotates whichever keyset is active by then. Add `--json` for one JSON object on
+stdout.
+
+```sh
+serialmint admin keysets rotate --input-fee 50 --expected-active-keyset-id "$active_id" \
+  --yes --json
 ```
 
 ### Confirmation and Step-Up Auth
@@ -68,7 +78,7 @@ serialmint admin keysets rotate --input-fee 50 --expected-active-keyset-id "$act
    With an explicit ID the prompt shows only that ID and the new fee. Compare the values
    with your plan. A rotation since your pre-flight check can change the current fee.
    Type `yes` only if everything matches. Any other answer stops before the CLI calls
-   `RotateKeyset`.
+   `RotateKeyset`. With `--yes` there is no such prompt.
 
 2. Enter your password. If enrolled, use a fresh six-digit TOTP or an unused recovery code.
    If you just signed in with TOTP, wait for the next code. Leave the second prompt blank
@@ -84,6 +94,17 @@ serialmint admin keysets rotate --input-fee 50 --expected-active-keyset-id "$act
 
    ```text
    rotated to <new_keyset_id> index=<next_index> fee_ppk=<target>
+   ```
+
+   With `--json` it looks like this. The prompts stay on stderr.
+
+   ```json
+   {
+     "keyset_id": "<new_keyset_id>",
+     "unit": "sat",
+     "derivation_index": 2,
+     "input_fee_parts_per_thousand": 50
+   }
    ```
 
 ## Concurrency and Failure Modes
