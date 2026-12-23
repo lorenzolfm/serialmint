@@ -345,6 +345,11 @@ async fn serve(
             Ok(checked) => checked,
             Err(error) => break 'ran failed(&error),
         };
+        let paying_account = lnd.paying_account().map(|account| {
+            let account: std::sync::Arc<dyn features::solvency::PayingAccount> =
+                std::sync::Arc::new(account);
+            account
+        });
         let lnd = serialmint::lightning_calls::Measured::new(lnd, &meter);
         let lnd = std::sync::Arc::new(lnd);
         let lnd_for_solvency = std::sync::Arc::clone(&lnd);
@@ -413,7 +418,10 @@ async fn serve(
             schedule: std::sync::Arc::clone(&schedule),
             outbox_addresses: serialmint::messages::ADDRESSES,
             reserves,
+            paying_account,
             operational_controls: operational_controls.clone(),
+            mint_limits,
+            melt_limits,
         };
         let state = handlers::state::AppState {
             database: public_pool,

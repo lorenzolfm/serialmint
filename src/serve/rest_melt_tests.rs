@@ -2739,6 +2739,9 @@ async fn a_pod_with_a_stale_controls_cache_still_refuses_quotes_and_melts_after_
                 mint_disabled: Some(true),
                 melt_disabled: Some(true),
                 motd_update: Some(crate::proto::admin::set_controls_request::MotdUpdate::Keep(())),
+                proof: Some(crate::serve::rest_keysets_tests::password_proof(
+                    "correct horse battery staple",
+                )),
             },
             &token,
         ))

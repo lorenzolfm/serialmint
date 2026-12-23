@@ -115,6 +115,12 @@ impl GrpcLimits {
     );
 }
 
+#[derive(Clone, Copy)]
+enum Clients {
+    Grpc,
+    GrpcAndGrpcWeb,
+}
+
 struct UnaryHealth {
     inner: tonic_health::server::HealthService,
 }
@@ -180,6 +186,7 @@ pub(crate) async fn grpc(
         handlers::proto::FILE_DESCRIPTOR_SET,
         routes,
         GrpcLimits::PUBLIC,
+        Clients::Grpc,
         draining,
         shutdown,
     )
@@ -195,7 +202,15 @@ pub(crate) async fn admin_grpc(
     let descriptors = handlers::proto::admin::FILE_DESCRIPTOR_SET;
     handlers::grpc::admin::routes(state)
         .serve_with(|routes| {
-            serve_routes(listener, descriptors, routes, GrpcLimits::ADMIN, draining, shutdown)
+            serve_routes(
+                listener,
+                descriptors,
+                routes,
+                GrpcLimits::ADMIN,
+                Clients::GrpcAndGrpcWeb,
+                draining,
+                shutdown,
+            )
         })
         .await
 }
@@ -205,6 +220,7 @@ async fn serve_routes(
     descriptors: &'static [u8],
     routes: tonic::service::Routes,
     limits: GrpcLimits,
+    clients: Clients,
     draining: stop::Draining,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), stop::Error> {
@@ -236,18 +252,35 @@ async fn serve_routes(
     assert!(!limits.http2_keepalive_timeout.is_zero());
     let incoming = crate::serve::grpc_limit::LimitedIncoming::new(listener, limits);
 
-    tonic::transport::Server::builder()
+    let requests = telemetry::Requests::grpc(&telemetry::meter(), methods(&served));
+    let builder = tonic::transport::Server::builder()
         .timeout(limits.rpc_timeout)
         .max_connection_age(limits.connection_lifetime_max)
         .http2_keepalive_interval(Some(limits.http2_keepalive_interval))
         .http2_keepalive_timeout(Some(limits.http2_keepalive_timeout))
-        .max_concurrent_streams(Some(limits.streams_per_connection_max.get()))
-        .layer(crate::serve::grpc_limit::TrackInService)
-        .layer(telemetry::Requests::grpc(&telemetry::meter(), methods(&served)))
-        .layer(AttachPeerAddress)
-        .add_routes(routes)
-        .serve_with_incoming_shutdown(incoming, shutdown)
-        .await?;
+        .max_concurrent_streams(Some(limits.streams_per_connection_max.get()));
+    match clients {
+        Clients::Grpc => {
+            builder
+                .layer(crate::serve::grpc_limit::TrackInService)
+                .layer(requests)
+                .layer(AttachPeerAddress)
+                .add_routes(routes)
+                .serve_with_incoming_shutdown(incoming, shutdown)
+                .await?;
+        },
+        Clients::GrpcAndGrpcWeb => {
+            builder
+                .accept_http1(true)
+                .layer(crate::serve::grpc_limit::TrackInService)
+                .layer(tonic_web::GrpcWebLayer::new())
+                .layer(requests)
+                .layer(AttachPeerAddress)
+                .add_routes(routes)
+                .serve_with_incoming_shutdown(incoming, shutdown)
+                .await?;
+        },
+    }
 
     Ok(())
 }
@@ -357,6 +390,8 @@ async fn serve_on(
 mod admin_tests;
 #[cfg(test)]
 mod grpc_limit_tests;
+#[cfg(test)]
+mod grpc_web_tests;
 #[cfg(test)]
 mod rest_abuse_tests;
 #[cfg(test)]

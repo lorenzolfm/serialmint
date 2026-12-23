@@ -673,6 +673,18 @@ pub(crate) mod tests {
         }
     }
 
+    pub(crate) fn by_password(password: &str) -> crate::admin_step_up::Proof {
+        crate::admin_step_up::Proof::Password(crate::admin_step_up::Credentials {
+            password: password::Password::try_from(password.to_owned()).unwrap(),
+            offered: crate::admin_totp::Offered::Nothing,
+            client_address: crate::admin_sessions::tests::client_address(),
+        })
+    }
+
+    pub(crate) fn by_new_password() -> crate::admin_step_up::Proof {
+        by_password(crate::admin_sessions::tests::NEW)
+    }
+
     pub(crate) fn relying_party() -> webauthn::RelyingParty {
         webauthn::RelyingParty::new("example.com", "https://admin.example.com").unwrap()
     }

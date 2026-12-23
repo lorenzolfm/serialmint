@@ -33,6 +33,10 @@ jobs:
         id: deny
         run: nix run --no-update-lock-file .#dev -- deny
 
+      - name: Audit the admin page's packages
+        if: ${{ !cancelled() && steps.deny.outcome != 'skipped' }}
+        run: nix run --no-update-lock-file .#dev -- admin audit
+
       - name: Build
         id: build
         if: >-

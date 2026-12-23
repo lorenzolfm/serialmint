@@ -29,7 +29,9 @@ let
       "rs"
       "sh"
       "sql"
+      "svelte"
       "toml"
+      "ts"
       "yaml"
       "yml"
     ];
@@ -39,6 +41,7 @@ let
     extensions = [
       "conf"
       "jpg"
+      "json"
       "lock"
       "md"
       "pub"
@@ -78,6 +81,7 @@ let
       languageGlobs = {
         bash = bashNames;
         dockerfile = [ "Dockerfile" ];
+        html = [ "*.svelte" ];
       };
       languageInjections = [
         {

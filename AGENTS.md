@@ -155,6 +155,29 @@ checkout is gone, even with idle cleanup disabled. Use `dev test-stop` for immed
   nix build --no-update-lock-file .#image
   ```
 
+- **Build and serve the admin page's image** (Linux; builds `adminWeb` first):
+  ```sh
+  nix build --no-update-lock-file .#checks.<system>.adminImage
+  ```
+
+### Admin page (`admin/`)
+
+`admin/` is a SvelteKit app, prerendered to static files, that calls the admin API over gRPC-web.
+`npm run gen` writes its client from `proto/`, and nothing generated is committed.
+
+- **Install its packages** (once, and after `package-lock.json` changes):
+  ```sh
+  dev admin install
+  ```
+- **Type-check, lint, test and build**, as `.#checks.<system>.adminWeb` does:
+  ```sh
+  dev admin check
+  ```
+- **Format**: `dev admin fmt`. `dev fmt` doesn't format `admin/`.
+- After `package-lock.json` changes, set `npmDepsHash` in `nix/admin-web.nix` to the hash that
+  `nix build --no-update-lock-file .#adminWeb` prints.
+- Prettier leaves some long lines in `.svelte` files. Shorten those by hand for `lineWidth`.
+
 ### `deps-cache` and `test-deps-cache` jobs
 
 Run only on pushes to `main`. The shared `nix-deps` and `nix-test-deps` keys cover `flake.nix`,
@@ -224,6 +247,9 @@ GitHub Actions. It builds every check in `checks.<system>`: the `clippy`, `check
   seconds because LND is unreachable, and never listens. garimpo's Nix daemon has no sandbox and
   no user namespaces, so this starts no container, and because builds there share one network it
   takes no fixed port: Postgres is on a Unix socket and the kernel picks the listeners' ports.
+- `adminWeb`: the admin page's types, lint, tests and build.
+- `adminImage` (Linux): `.#adminImage`, its user and revision label, and its nginx config on Unix
+  sockets: every page, the cache and security headers, and the gRPC-web proxy.
 - `deny`: `dev deny`'s checks offline, on the RustSec database pinned as the `advisory-db`
   flake input. Yanked crates need the live crates.io index, so only `dev deny` checks them.
   Offline, cargo-deny never calls the pinned database stale: the weekly `security` workflow
@@ -250,7 +276,10 @@ root as a non-root user, the site's container build, and the scheduled `security
 ## Deploying from garimpo (`ci.toml`, `nix/deploy.sh`)
 
 On a push to `main`, after every gate passes, the `deploy` step pushes `.#image` to
-`ghcr.io/lorenzolfm/serialmint` and pins it in homelab with homelab's `image_deploy.py`.
+`ghcr.io/lorenzolfm/serialmint` and `.#adminImage` to `ghcr.io/lorenzolfm/serialmint-admin`, and
+pins them in homelab with homelab's `image_deploy.py`. It pins the admin image only once homelab's
+manifest names it, so the first pin there is made by hand. Until then it only publishes it. What
+follows about tags and signing holds for both images.
 
 - The deploy step's `needs` must list every check, extra output and other step. Add a package to
   `extra_outputs` when neither another job nor the deploy script already builds its derivation.
@@ -353,6 +382,10 @@ open a pull request when either input advances.
   ```sh
   nix build --no-update-lock-file .#default
   ```
+- **Audit of the admin page's packages** (npm's advisories, over the network):
+  ```sh
+  dev admin audit
+  ```
 - **Vulnix closure scan**:
   ```sh
   dev vulnix
@@ -366,15 +399,15 @@ open a pull request when either input advances.
 
 - **Zero comments in scanned files**: `dev lint` runs `ast-grep` rules from
   `.config/ast-grep/comments/rules/` and rejects comments (and Rust `#[doc = ...]`) in all
-  scanned extensions (`awk`, `css`, `html`, `js`, `nix`, `proto`, `rs`, `sh`, `sql`, `toml`,
-  `yaml`, `yml`, plus `.env`, `.envrc`, `.gitignore`, `pre-commit`, `Dockerfile`). Only files
-  in `unscanned` (`*.lock`, `*.md`, `*.pub`, `*.svg`, `.gitkeep`, `LICENSE`) are skipped; any
-  other unrecognized file fails `dev lint`.
+  scanned extensions (`awk`, `css`, `html`, `js`, `nix`, `proto`, `rs`, `sh`, `sql`, `svelte`,
+  `toml`, `ts`, `yaml`, `yml`, plus `.env`, `.envrc`, `.gitignore`, `pre-commit`,
+  `Dockerfile`). Only files in `unscanned` (`*.json`, `*.lock`, `*.md`, `*.pub`, `*.svg`,
+  `.gitkeep`, `LICENSE`) are skipped; any other unrecognized file fails `dev lint`.
 - **100-character maximum line width**: Every non-binary file in the repository is checked by
   `nix/line-width.nix` (and `rustfmt.toml` sets `max_width = 100` with
   `error_on_line_overflow = true`). Break long lines and commands with `\` or place long
-  tokens on their own lines. Only `KEY=...` lines in `.env` and pinned `FROM ...@sha256:...`
-  lines in `Dockerfile` are exempt.
+  tokens on their own lines. Only `KEY=...` lines in `.env`, pinned `FROM ...@sha256:...` lines
+  in `Dockerfile` and `package-lock.json` are exempt.
 - **Append-only migrations**: Never edit or delete existing files under `migrations/`. Any new
   migration directory must sort lexicographically after the newest migration on `main`, and a
   change may add at most one new migration (`dev lint` `one-migration` rule). After adding a

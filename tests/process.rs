@@ -173,7 +173,11 @@ async fn the_running_commit_is_required_for_releases_and_recorded_in_admin_logs(
         admin_proto::admin_service_client::AdminServiceClient::new(booted.admin_channel().await);
     let error = admin.who_am_i(admin_proto::WhoAmIRequest {}).await.err().unwrap();
     assert_eq!(error.code(), tonic::Code::Unauthenticated);
-    let request = admin_proto::ListAdminsRequest { after: None, active_only: None };
+    let request = admin_proto::ListAdminsRequest {
+        after: None,
+        active_only: None,
+        redact_personal_data: None,
+    };
     let error = admin.list_admins(request).await.err().unwrap();
     assert_eq!(error.code(), tonic::Code::Unauthenticated);
     let (client, connection) =

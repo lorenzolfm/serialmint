@@ -21,6 +21,18 @@ impl Email {
     }
 }
 
+#[must_use]
+pub fn masked_email(text: &str) -> String {
+    const MASK: &str = "***";
+    let Ok(email) = Email::try_from(text.to_owned()) else {
+        return MASK.to_owned();
+    };
+    let parts = email.as_str().split_once('@');
+    let (local, domain) = parts.unwrap_or_else(|| unreachable!("an email has one @"));
+    let masked: String = local.chars().take(1).chain(MASK.chars()).collect();
+    format!("{masked}@{domain}")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EmailError {
     TooLong,
@@ -441,6 +453,19 @@ mod tests {
             tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
         tokio::spawn(connection);
         (test_database, database, client)
+    }
+
+    #[test]
+    fn a_masked_email_holds_its_first_character_and_its_domain_alone() {
+        for (email, masked) in [
+            ("admin@example.com", "a***@example.com"),
+            ("a@example.com", "a***@example.com"),
+            ("not an email", "***"),
+            ("two@at@example.com", "***"),
+            ("", "***"),
+        ] {
+            assert_eq!(crate::admins::masked_email(email), masked, "{email}");
+        }
     }
 
     fn host() -> database::queries::admin_users::Host {

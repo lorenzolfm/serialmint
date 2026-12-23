@@ -7,6 +7,7 @@ pub use self::cashu_types::NonEmptyBatch;
 pub use self::cashu_types::NonEmptyBatchError;
 pub use self::cashu_types::RequestDigest;
 
+pub mod activity;
 pub mod admin_logs;
 pub mod admin_passkey_challenges;
 pub mod admin_sessions;

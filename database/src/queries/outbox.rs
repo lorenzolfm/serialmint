@@ -791,7 +791,7 @@ fn live() -> diesel::dsl::And<
     crate::schema::outbox::dead_at.is_null().and(crate::schema::outbox::expired_at.is_null())
 }
 
-fn dead() -> diesel::dsl::IsNotNull<crate::schema::outbox::dead_at> {
+pub(crate) fn dead() -> diesel::dsl::IsNotNull<crate::schema::outbox::dead_at> {
     crate::schema::outbox::dead_at.is_not_null()
 }
 

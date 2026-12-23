@@ -145,6 +145,7 @@ tracked_rpcs=(
   GetSolvency
   GetControls
   SetControls
+  GetActivity
 )
 
 untracked_auth_rpcs=(

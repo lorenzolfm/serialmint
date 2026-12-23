@@ -1,0 +1,202 @@
+import { Code, ConnectError } from '@connectrpc/connect';
+import { render, screen } from '@testing-library/svelte';
+import { createRawSnippet } from 'svelte';
+import { expect, test, vi } from 'vitest';
+import { api } from '#lib/api/client.ts';
+import Frame from '#lib/components/Frame.svelte';
+import { notice } from '#lib/state/notice.svelte.ts';
+import { session } from '#lib/state/session.svelte.ts';
+import { ME, passkey, sent, serve, signedIn, unavailable } from './backend.ts';
+import { press, submit, type } from './page.ts';
+
+const children = createRawSnippet(() => ({ render: () => '<p>Inside</p>' }));
+
+function open() {
+	return render(Frame, { children });
+}
+
+async function signedOut(backend: Parameters<typeof serve>[0]) {
+	serve(backend);
+	await session.restore();
+	open();
+}
+
+test('nothing inside shows before signing in', async () => {
+	await signedOut({});
+	expect(screen.queryByText('Inside')).toBeNull();
+	expect(screen.getByRole('heading', { name: 'Sign in' })).toBeTruthy();
+});
+
+test('a password and an authenticator code sign in', async () => {
+	const signIn = vi.fn(() => ({ sessionToken: 'fresh', passwordMustChange: false }));
+	await signedOut({ signIn, whoAmI: () => ({ publicId: ME }) });
+	await type('Email', ' ada@example.com ');
+	await type('Password', 'correct horse battery');
+	await type(/^Authenticator or recovery code/, '123456');
+	await submit(document.body);
+	expect(await screen.findByText('Inside')).toBeTruthy();
+	expect(sent(signIn)).toMatchObject({
+		email: 'ada@example.com',
+		password: 'correct horse battery',
+		secondFactor: { case: 'totpCode', value: '123456' }
+	});
+	expect(sessionStorage.getItem('serialmint-admin-session')).toBe('fresh');
+});
+
+test('a refused sign-in says why and forgets the password', async () => {
+	await signedOut({
+		signIn: () => {
+			throw new ConnectError('wrong email, password or code', Code.Unauthenticated);
+		}
+	});
+	await type('Email', 'ada@example.com');
+	await type('Password', 'wrong');
+	await submit(document.body);
+	expect((await screen.findByRole('alert')).textContent).toBe('Wrong email, password or code.');
+	expect((screen.getByLabelText('Password') as HTMLInputElement).value).toBe('');
+	expect(sessionStorage.length).toBe(0);
+});
+
+test('a passkey signs in without a password', async () => {
+	passkey();
+	const finish = vi.fn(() => ({ sessionToken: 'fresh' }));
+	await signedOut({
+		beginPasskeySignIn: () => ({ relyingPartyId: 'localhost', timeoutMilliseconds: 1000 }),
+		finishPasskeySignIn: finish,
+		whoAmI: () => ({ publicId: ME })
+	});
+	await press('Sign in with a passkey');
+	expect(await screen.findByText('Inside')).toBeTruthy();
+	expect(finish).toHaveBeenCalledOnce();
+});
+
+test('a dismissed passkey prompt keeps the admin signed out', async () => {
+	const { get } = passkey();
+	get.mockRejectedValueOnce(new DOMException('', 'NotAllowedError'));
+	await signedOut({ beginPasskeySignIn: () => ({}) });
+	await press('Sign in with a passkey');
+	expect((await screen.findByRole('alert')).textContent).toContain('dismissed');
+	expect(session.status).toBe('signed-out');
+});
+
+test('a password someone else set must be changed before anything else', async () => {
+	let mustChange = true;
+	const changePassword = vi.fn(() => {
+		mustChange = false;
+		return {};
+	});
+	await signedIn([], {
+		whoAmI: () => ({ publicId: ME, passwordMustChange: mustChange }),
+		changePassword
+	});
+	open();
+	expect(screen.queryByText('Inside')).toBeNull();
+	await type('Current password', 'given');
+	await type(/^New password At least/, 'short');
+	await type('New password again', 'short');
+	await submit(document.body);
+	expect(screen.getByRole('alert').textContent).toContain('at least 15 characters');
+	await type(/^New password At least/, 'a long new password');
+	await type('New password again', 'another new password');
+	await submit(document.body);
+	expect(screen.getByRole('alert').textContent).toContain('different');
+	expect(changePassword).not.toHaveBeenCalled();
+	await type('New password again', 'a long new password');
+	await submit(document.body);
+	expect(await screen.findByText('Inside')).toBeTruthy();
+});
+
+test('the menu holds only what the admin may see', async () => {
+	await signedIn(['ListKeysets', 'RotateKeyset']);
+	open();
+	const links = screen.getAllByRole('link').map((link) => link.textContent?.trim());
+	expect(links).toEqual(['Skip to content', 'Dashboard', 'Keysets', 'Account']);
+});
+
+test('a session the server ended goes back to signing in', async () => {
+	await signedIn([], {
+		listPasskeys: () => {
+			throw new ConnectError('no session', Code.Unauthenticated);
+		}
+	});
+	open();
+	await expect(api().listPasskeys({})).rejects.toThrow();
+	expect(await screen.findByText('Your session has ended. Sign in again.')).toBeTruthy();
+	expect(sessionStorage.length).toBe(0);
+});
+
+test('an unreachable API keeps the session and offers a retry', async () => {
+	let down = true;
+	await signedIn([], { whoAmI: () => (down ? unavailable() : { publicId: ME }) });
+	open();
+	expect(screen.getByRole('alert').textContent).toContain('unavailable');
+	expect(sessionStorage.length).toBe(1);
+	down = false;
+	await press('Try again');
+	expect(await screen.findByText('Inside')).toBeTruthy();
+});
+
+test('signing out ends the session on the server too', async () => {
+	const signOut = vi.fn(() => ({}));
+	await signedIn([], { signOut });
+	open();
+	await press('Sign out');
+	expect(await screen.findByRole('heading', { name: 'Sign in' })).toBeTruthy();
+	expect(signOut).toHaveBeenCalledOnce();
+	expect(sessionStorage.length).toBe(0);
+});
+
+test('a failed sign-out does not pretend the session is over', async () => {
+	await signedIn([], { signOut: unavailable });
+	open();
+	await press('Sign out');
+	const told = await screen.findByText(/You are still signed in/);
+	expect(told.closest('.banner')?.classList.contains('bad')).toBe(true);
+	expect(session.status).toBe('signed-in');
+});
+
+test('a failed sign-out is also told before a new password is chosen', async () => {
+	await signedIn([], {
+		whoAmI: () => ({ publicId: ME, passwordMustChange: true }),
+		signOut: unavailable
+	});
+	open();
+	await press('Sign out');
+	expect(await screen.findByText(/You are still signed in/)).toBeTruthy();
+});
+
+test('signing out of a session that already ended never says it is still open', async () => {
+	await signedIn([], {
+		signOut: () => {
+			throw new ConnectError('no session', Code.Unauthenticated);
+		}
+	});
+	open();
+	await press('Sign out');
+	expect(await screen.findByText('Your session has ended. Sign in again.')).toBeTruthy();
+	expect(notice.told).toBeNull();
+});
+
+test('what one admin was told is gone when the session ends', async () => {
+	await signedIn([]);
+	notice.show('Melt 7 is settled.');
+	session.end(null);
+	expect(notice.told).toBeNull();
+});
+
+test('a changed password is never reported as unchanged', async () => {
+	let down = false;
+	await signedIn([], {
+		whoAmI: () => (down ? unavailable() : { publicId: ME, passwordMustChange: true }),
+		changePassword: () => {
+			down = true;
+			return {};
+		}
+	});
+	open();
+	await type('Current password', 'given');
+	await type(/^New password At least/, 'a long new password');
+	await type('New password again', 'a long new password');
+	await submit(document.body);
+	expect((await screen.findByRole('alert')).textContent).toContain('Your password is changed.');
+});

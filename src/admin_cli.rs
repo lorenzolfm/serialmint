@@ -291,6 +291,9 @@ pub(crate) enum Action {
     Solvency {
         json: bool,
     },
+    Activity {
+        json: bool,
+    },
     ControlsGet {
         json: bool,
     },
@@ -451,6 +454,12 @@ fn parse_action(words: &[String], has_remote_flags: bool) -> Result<ParsedAction
             tail,
             |json| Action::Solvency { json },
             crate::commands::HelpTopic::AdminSolvency,
+        ),
+        "activity" => parse_json_only(
+            "activity",
+            tail,
+            |json| Action::Activity { json },
+            crate::commands::HelpTopic::AdminActivity,
         ),
         "controls" => parse_controls(tail),
         other if other.starts_with('-') => {
@@ -2921,6 +2930,9 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
             if req.mutations_only == Some(true) {
                 parts.push("mutations_only=true".to_owned());
             }
+            if req.redact_personal_data == Some(true) {
+                parts.push("redact_personal_data=true".to_owned());
+            }
         },
         features::admin_permissions::Rpc::ListAdmins => {
             let Ok(req) = crate::proto::admin::ListAdminsRequest::decode(body) else {
@@ -2931,6 +2943,9 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
             }
             if let Some(active_only) = req.active_only {
                 parts.push(format!("active_only={active_only}"));
+            }
+            if req.redact_personal_data == Some(true) {
+                parts.push("redact_personal_data=true".to_owned());
             }
         },
         features::admin_permissions::Rpc::ResolvePendingMelt => {
@@ -2958,6 +2973,9 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
                 },
                 Some(crate::proto::admin::set_controls_request::MotdUpdate::Keep(())) | None => {},
             }
+            if let Some(kind) = step_up_kind(req.proof.as_ref()) {
+                parts.push(format!("proof={kind}"));
+            }
         },
         features::admin_permissions::Rpc::SignOut
         | features::admin_permissions::Rpc::WhoAmI
@@ -2970,7 +2988,8 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
         | features::admin_permissions::Rpc::BeginPasskeyStepUp
         | features::admin_permissions::Rpc::ListKeysets
         | features::admin_permissions::Rpc::GetSolvency
-        | features::admin_permissions::Rpc::GetControls => return fallback(),
+        | features::admin_permissions::Rpc::GetControls
+        | features::admin_permissions::Rpc::GetActivity => return fallback(),
     }
     let summary = parts.join(" ");
     if summary.is_empty() || summary.len() > LOG_SUMMARY_BYTES_MAX { fallback() } else { summary }
@@ -3034,6 +3053,7 @@ session_requests!(
     GetSolvency => GetSolvencyRequest,
     GetControls => GetControlsRequest,
     SetControls => SetControlsRequest,
+    GetActivity => GetActivityRequest,
 );
 
 struct AdminSession<'session> {
@@ -3138,6 +3158,7 @@ async fn run_authenticated(
             let request = crate::proto::admin::ListAdminsRequest {
                 after: after.map(|id| i64::from(*id)),
                 active_only: active_only.then_some(true),
+                redact_personal_data: None,
             };
             let response = session.call(request, AdminClient::list_admins).await?;
             write_admins_list(io.out, &response, json)?;
@@ -3319,6 +3340,7 @@ async fn run_authenticated(
                 from: since,
                 to: until,
                 mutations_only: mutations_only.then_some(true),
+                redact_personal_data: None,
             };
             let response = session.call(request, AdminClient::list_admin_logs).await?;
             write_logs_list(io.out, &response, json)?;
@@ -3469,6 +3491,12 @@ async fn run_authenticated(
             return write_solvency(io.out, &response, json)
                 .map_err(|error| format!("solvency: {error}"));
         },
+        Action::Activity { json } => {
+            let response = session
+                .call(crate::proto::admin::GetActivityRequest {}, AdminClient::get_activity)
+                .await?;
+            write_activity(io.out, &response, json)?;
+        },
         Action::ControlsGet { json } => {
             let response = session
                 .call(crate::proto::admin::GetControlsRequest {}, AdminClient::get_controls)
@@ -3492,10 +3520,12 @@ async fn run_authenticated(
                     )
                 },
             };
+            let proof = prompt_step_up(io).await?;
             let request = crate::proto::admin::SetControlsRequest {
                 mint_disabled: update.mint_disabled(),
                 melt_disabled: update.melt_disabled(),
                 motd_update: Some(motd_update),
+                proof: Some(proof),
             };
             let response = session.call(request, AdminClient::set_controls).await?;
             write_set_controls(io.out, &response, json)?;
@@ -3576,6 +3606,65 @@ fn write_controls_fields(
     }
 }
 
+#[derive(serde::Serialize)]
+struct JsonLimits {
+    mint_min_satoshis: u64,
+    mint_max_satoshis: u64,
+    mint_quote_life_seconds: Option<i64>,
+    melt_min_satoshis: u64,
+    melt_max_satoshis: u64,
+    melt_quote_life_seconds: Option<i64>,
+    liabilities_max_satoshis: Option<u64>,
+}
+
+impl JsonLimits {
+    fn from_response(limits: &crate::proto::admin::OperationalLimits) -> Self {
+        Self {
+            mint_min_satoshis: limits.mint_min_satoshis,
+            mint_max_satoshis: limits.mint_max_satoshis,
+            mint_quote_life_seconds: limits.mint_quote_life.map(|life| life.seconds),
+            melt_min_satoshis: limits.melt_min_satoshis,
+            melt_max_satoshis: limits.melt_max_satoshis,
+            melt_quote_life_seconds: limits.melt_quote_life.map(|life| life.seconds),
+            liabilities_max_satoshis: limits.liabilities_max_satoshis,
+        }
+    }
+}
+
+fn write_limits(
+    out: &mut dyn std::io::Write,
+    limits: &crate::proto::admin::OperationalLimits,
+) -> std::io::Result<()> {
+    let life = |life: Option<&prost_types::Duration>| {
+        format_optional_duration(life).unwrap_or_else(|| "-".to_owned())
+    };
+    writeln!(
+        out,
+        "mint_limits: min={} sat max={} sat quote_life={}",
+        limits.mint_min_satoshis,
+        limits.mint_max_satoshis,
+        life(limits.mint_quote_life.as_ref()),
+    )?;
+    writeln!(
+        out,
+        "melt_limits: min={} sat max={} sat quote_life={}",
+        limits.melt_min_satoshis,
+        limits.melt_max_satoshis,
+        life(limits.melt_quote_life.as_ref()),
+    )?;
+    write_liabilities_max(out, limits.liabilities_max_satoshis)
+}
+
+fn write_liabilities_max(
+    out: &mut dyn std::io::Write,
+    liabilities_max_satoshis: Option<u64>,
+) -> std::io::Result<()> {
+    match liabilities_max_satoshis {
+        Some(satoshis) => writeln!(out, "liabilities_max: {satoshis} sat"),
+        None => writeln!(out, "liabilities_max: <none>"),
+    }
+}
+
 fn write_operational_controls(
     out: &mut dyn std::io::Write,
     response: &crate::proto::admin::GetControlsResponse,
@@ -3593,6 +3682,7 @@ fn write_operational_controls(
             melt_disabled: bool,
             motd: Option<&'a str>,
             last_change: Option<JsonChange<'a>>,
+            limits: Option<JsonLimits>,
         }
         let last_change = response.last_change.as_ref().map(|change| JsonChange {
             at: format_timestamp(change.at.as_ref()),
@@ -3603,6 +3693,7 @@ fn write_operational_controls(
             melt_disabled: response.melt_disabled,
             motd: response.motd.as_deref(),
             last_change,
+            limits: response.limits.as_ref().map(JsonLimits::from_response),
         };
         return write_json(out, &report);
     }
@@ -3616,6 +3707,9 @@ fn write_operational_controls(
         if let Some(change) = response.last_change.as_ref() {
             writeln!(out, "changed_at: {}", format_timestamp(change.at.as_ref()))?;
             writeln!(out, "changed_by: {}", change.by_public_id)?;
+        }
+        if let Some(limits) = response.limits.as_ref() {
+            write_limits(out, limits)?;
         }
         out.flush()
     })
@@ -3661,22 +3755,115 @@ fn write_whoami(
         struct JsonWhoAmI<'a> {
             public_id: &'a str,
             password_must_change: bool,
+            totp_on: bool,
+            permissions: &'a [String],
         }
         return write_json(
             out,
             &JsonWhoAmI {
                 public_id: &response.public_id,
                 password_must_change: response.password_must_change,
+                totp_on: response.totp_on,
+                permissions: &response.permissions,
             },
         );
     }
-    writeln!(out, "public_id: {}", response.public_id)
-        .map_err(|error| format!("stdout: {error}"))?;
+    write_whoami_lines(out, response).map_err(|error| format!("stdout: {error}"))
+}
+
+fn write_whoami_lines(
+    out: &mut dyn std::io::Write,
+    response: &crate::proto::admin::WhoAmIResponse,
+) -> std::io::Result<()> {
+    writeln!(out, "public_id: {}", response.public_id)?;
     if response.password_must_change {
-        writeln!(out, "password_must_change: true (run `serialmint admin change-password`)")
-            .map_err(|error| format!("stdout: {error}"))?;
+        writeln!(out, "password_must_change: true (run `serialmint admin change-password`)")?;
     }
-    out.flush().map_err(|error| format!("stdout: {error}"))
+    writeln!(out, "totp_on: {}", response.totp_on)?;
+    if response.permissions.is_empty() {
+        writeln!(out, "permissions: none")?;
+    } else {
+        writeln!(out, "permissions:")?;
+        for path in &response.permissions {
+            let name = database::queries::admin_logs::Method::name_of_path(path);
+            writeln!(out, "  {}", name.unwrap_or(path))?;
+        }
+    }
+    out.flush()
+}
+
+fn write_activity(
+    out: &mut dyn std::io::Write,
+    response: &crate::proto::admin::GetActivityResponse,
+    json: bool,
+) -> Result<(), String> {
+    if response.days.len() > usize::from(database::queries::activity::DAYS.get()) {
+        return Err("activity: server exceeded the day limit".to_owned());
+    }
+    let Some(errors) = response.errors.as_ref() else {
+        return Err("activity: server omitted the error counts".to_owned());
+    };
+    if json {
+        #[derive(serde::Serialize)]
+        struct JsonDay {
+            start: String,
+            mints: u64,
+            minted_satoshis: u64,
+            melts: u64,
+            melted_satoshis: u64,
+            melt_fees_satoshis: u64,
+        }
+        #[derive(serde::Serialize)]
+        struct JsonErrors {
+            failed_cron_runs: u64,
+            dead_messages: u64,
+            unavailable_payments: u64,
+        }
+        #[derive(serde::Serialize)]
+        struct JsonActivity {
+            days: Vec<JsonDay>,
+            errors: JsonErrors,
+        }
+        let days = response
+            .days
+            .iter()
+            .map(|day| JsonDay {
+                start: format_timestamp(day.start.as_ref()),
+                mints: day.mints,
+                minted_satoshis: day.minted_satoshis,
+                melts: day.melts,
+                melted_satoshis: day.melted_satoshis,
+                melt_fees_satoshis: day.melt_fees_satoshis,
+            })
+            .collect();
+        let errors = JsonErrors {
+            failed_cron_runs: errors.failed_cron_runs,
+            dead_messages: errors.dead_messages,
+            unavailable_payments: errors.unavailable_payments,
+        };
+        return write_json(out, &JsonActivity { days, errors });
+    }
+    write_activity_lines(out, &response.days, errors).map_err(|error| format!("stdout: {error}"))
+}
+
+fn write_activity_lines(
+    out: &mut dyn std::io::Write,
+    days: &[crate::proto::admin::ActivityDay],
+    errors: &crate::proto::admin::ActivityErrors,
+) -> std::io::Result<()> {
+    for day in days {
+        let start = format_timestamp(day.start.as_ref());
+        let date = start.split_once('T').map_or(start.as_str(), |(date, _)| date);
+        writeln!(
+            out,
+            "day={date} mints={} minted={} melts={} melted={} melt_fees={}",
+            day.mints, day.minted_satoshis, day.melts, day.melted_satoshis, day.melt_fees_satoshis,
+        )?;
+    }
+    writeln!(out, "failed_cron_runs_24h: {}", errors.failed_cron_runs)?;
+    writeln!(out, "dead_messages: {}", errors.dead_messages)?;
+    writeln!(out, "unavailable_payments_24h: {}", errors.unavailable_payments)?;
+    out.flush()
 }
 
 fn write_admins_list(
@@ -4400,6 +4587,31 @@ fn write_messages_list_dead(
     out.flush().map_err(|error| format!("stdout: {error}"))
 }
 
+#[derive(serde::Serialize)]
+struct JsonPayingAccount {
+    status: &'static str,
+    satoshis: Option<u64>,
+}
+
+impl JsonPayingAccount {
+    const fn from_response(
+        account: crate::proto::admin::get_solvency_response::PayingAccount,
+    ) -> Self {
+        let (status, satoshis) = match account {
+            crate::proto::admin::get_solvency_response::PayingAccount::PayingAccountUnset(()) => {
+                ("unset", None)
+            },
+            crate::proto::admin::get_solvency_response::PayingAccount::PayingAccountUnavailable(
+                (),
+            ) => ("unavailable", None),
+            crate::proto::admin::get_solvency_response::PayingAccount::PayingAccountSatoshis(
+                satoshis,
+            ) => ("available", Some(satoshis)),
+        };
+        Self { status, satoshis }
+    }
+}
+
 fn write_solvency(
     out: &mut dyn std::io::Write,
     response: &crate::proto::admin::GetSolvencyResponse,
@@ -4520,6 +4732,8 @@ fn write_solvency(
             limbo_covered: Option<bool>,
             keysets: Vec<JsonKeysetSolvency<'a>>,
             ledger_anomalies: Vec<JsonLedgerAnomaly<'a>>,
+            liabilities_max_satoshis: Option<u64>,
+            paying_account: Option<JsonPayingAccount>,
         }
         let status = match evaluated {
             Some((_, _, evaluation, _)) if evaluation.solvent => "solvent",
@@ -4587,6 +4801,8 @@ fn write_solvency(
             }),
             keysets,
             ledger_anomalies,
+            liabilities_max_satoshis: response.liabilities_max_satoshis,
+            paying_account: response.paying_account.map(JsonPayingAccount::from_response),
         };
         write_json(out, &report).map_err(std::io::Error::other)?;
         return Ok(exit_code);
@@ -4664,6 +4880,13 @@ fn write_solvency(
     match channel {
         Some(amount) => writeln!(out, "channel_balance_satoshis: {amount}")?,
         None => writeln!(out, "channel_balance: unavailable")?,
+    }
+    if let Some(account) = response.paying_account.map(JsonPayingAccount::from_response) {
+        match account.satoshis {
+            Some(satoshis) => writeln!(out, "paying_account: {satoshis} sat")?,
+            None => writeln!(out, "paying_account: {}", account.status)?,
+        }
+        write_liabilities_max(out, response.liabilities_max_satoshis)?;
     }
     writeln!(out, "total_outstanding_satoshis: {}", response.total_outstanding_satoshis)?;
     if let Some(total) = liabilities {
@@ -6339,7 +6562,8 @@ mod tests {
             (&["messages", "revive", "7"], "yes\n", &[("id", "<id>")], dead),
             (&dismiss, "yes\n", &[("id", "<id>")], dead),
             (&dismiss, "yes\n", &[("reason", "--reason")], ""),
-            (&["controls", "set", "--motd", "hi"], "", &[("set", "--motd")], ""),
+            (&["controls", "set", "--motd", "hi"], "pw\n\n", &[("set", "--motd")], ""),
+            (&["controls", "set", "--motd", "hi"], "pw\n\n", &credentials, ""),
         ];
         for (args, input, fields, next_step) in cases {
             for (field, argument) in *fields {
@@ -6786,6 +7010,11 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                         let msg = crate::proto::admin::WhoAmIResponse {
                             public_id: "01955555-5555-7555-8555-555555555555".to_owned(),
                             password_must_change: false,
+                            permissions: vec![
+                                "/serialmint.admin.v1.AdminService/GetActivity".to_owned(),
+                                "/serialmint.admin.v1.AdminService/GetSolvency".to_owned(),
+                            ],
+                            totp_on: true,
                         };
                         prost::Message::encode_to_vec(&msg)
                     },
@@ -7554,6 +7783,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                     from: None,
                     to: None,
                     mutations_only: None,
+                    redact_personal_data: None,
                 },
                 &crate::admin_cli::bearer_metadata(&raw_token).unwrap(),
             );
@@ -8076,6 +8306,10 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                     uncovered_deficit_satoshis: 70,
                 }),
             }),
+            liabilities_max_satoshis: None,
+            paying_account: Some(
+                crate::proto::admin::get_solvency_response::PayingAccount::PayingAccountUnset(()),
+            ),
         };
         let mut out = Vec::new();
         let insolvent_exit = crate::admin_cli::write_solvency(&mut out, &response, false).unwrap();
@@ -9137,6 +9371,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             from: Some(prost_types::Timestamp { seconds: 1_767_225_600, nanos: 0 }),
             to: Some(prost_types::Timestamp { seconds: 1_767_312_000, nanos: 0 }),
             mutations_only: Some(true),
+            redact_personal_data: Some(true),
         }
         .encode_to_vec();
         assert_eq!(
@@ -9146,7 +9381,8 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             ),
             "order=desc after=1 before=2 page_size=10 methods=WhoAmI \
              filter_admin=01900000-0000-7000-8000-000000000001 codes=OK,PERMISSION_DENIED \
-             from=2026-01-01T00:00:00Z to=2026-01-02T00:00:00Z mutations_only=true",
+             from=2026-01-01T00:00:00Z to=2026-01-02T00:00:00Z mutations_only=true \
+             redact_personal_data=true",
         );
 
         let list_logs_minimal_bytes = crate::proto::admin::ListAdminLogsRequest {
@@ -9407,6 +9643,10 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                     uncovered_deficit_satoshis: 0,
                 }),
             }),
+            liabilities_max_satoshis: None,
+            paying_account: Some(
+                crate::proto::admin::get_solvency_response::PayingAccount::PayingAccountUnset(()),
+            ),
         };
         let mut json_out = Vec::new();
         let exit = crate::admin_cli::write_solvency(&mut json_out, &solvent_clean, true).unwrap();
@@ -9504,6 +9744,11 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             &crate::proto::admin::WhoAmIResponse {
                 public_id: "01955555-5555-7555-8555-555555555555".to_owned(),
                 password_must_change: true,
+                permissions: vec![
+                    "/serialmint.admin.v1.AdminService/GetActivity".to_owned(),
+                    "/serialmint.admin.v1.AdminService/GetSolvency".to_owned(),
+                ],
+                totp_on: true,
             },
             true,
         )
@@ -9511,6 +9756,20 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         let whoami: serde_json::Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(whoami["public_id"], "01955555-5555-7555-8555-555555555555");
         assert_eq!(whoami["password_must_change"], true);
+        assert_eq!(whoami["totp_on"], true);
+        assert_eq!(
+            whoami["permissions"],
+            serde_json::json!([
+                "/serialmint.admin.v1.AdminService/GetActivity",
+                "/serialmint.admin.v1.AdminService/GetSolvency",
+            ])
+        );
+        let mut out = Vec::new();
+        let bare = crate::proto::admin::WhoAmIResponse::default();
+        crate::admin_cli::write_whoami(&mut out, &bare, false).unwrap();
+        let whoami = String::from_utf8(out).unwrap();
+        assert!(whoami.contains("totp_on: false\n"), "{whoami}");
+        assert!(whoami.contains("permissions: none\n"), "{whoami}");
 
         let mut out = Vec::new();
         let empty_admins = crate::proto::admin::ListAdminsResponse::default();
@@ -10487,19 +10746,25 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             );
         }
 
-        let list_admins_full =
-            crate::proto::admin::ListAdminsRequest { after: Some(12), active_only: Some(true) }
-                .encode_to_vec();
+        let list_admins_full = crate::proto::admin::ListAdminsRequest {
+            after: Some(12),
+            active_only: Some(true),
+            redact_personal_data: Some(true),
+        }
+        .encode_to_vec();
         assert_eq!(
             crate::admin_cli::decode_request_body(
                 "/serialmint.admin.v1.AdminService/ListAdmins",
                 &list_admins_full,
             ),
-            "after=12 active_only=true",
+            "after=12 active_only=true redact_personal_data=true",
         );
-        let list_admins_false =
-            crate::proto::admin::ListAdminsRequest { after: None, active_only: Some(false) }
-                .encode_to_vec();
+        let list_admins_false = crate::proto::admin::ListAdminsRequest {
+            after: None,
+            active_only: Some(false),
+            redact_personal_data: None,
+        }
+        .encode_to_vec();
         assert_eq!(
             crate::admin_cli::decode_request_body(
                 "/serialmint.admin.v1.AdminService/ListAdmins",
@@ -10823,6 +11088,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                 at: Some(prost_types::Timestamp { seconds: 1_700_000_000, nanos: 0 }),
                 by_public_id: "01900000-0000-7000-8000-000000000000".to_owned(),
             }),
+            limits: None,
         };
         crate::admin_cli::write_operational_controls(&mut plain, &get_response, false).unwrap();
         let plain = String::from_utf8(plain).unwrap();
@@ -10863,6 +11129,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             mint_disabled: Some(true),
             melt_disabled: None,
             motd_update: Some(clear_motd),
+            proof: None,
         });
         assert_eq!(
             crate::admin_cli::decode_request_body(
@@ -10879,6 +11146,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             motd_update: Some(crate::proto::admin::set_controls_request::MotdUpdate::Set(
                 long_motd,
             )),
+            proof: None,
         });
         let long_summary = crate::admin_cli::decode_request_body(
             "/serialmint.admin.v1.AdminService/SetControls",
@@ -10894,6 +11162,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             motd_update: Some(crate::proto::admin::set_controls_request::MotdUpdate::Set(
                 "pause x=1".to_owned(),
             )),
+            proof: None,
         });
         let spaced_summary = crate::admin_cli::decode_request_body(
             "/serialmint.admin.v1.AdminService/SetControls",
@@ -10903,12 +11172,164 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
     }
 
     #[test]
+    fn solvency_shows_the_paying_account_and_the_liabilities_cap() {
+        type PayingAccount = crate::proto::admin::get_solvency_response::PayingAccount;
+        for (account, text, json) in [
+            (
+                PayingAccount::PayingAccountUnset(()),
+                "paying_account: unset\n",
+                serde_json::json!({ "status": "unset", "satoshis": null }),
+            ),
+            (
+                PayingAccount::PayingAccountUnavailable(()),
+                "paying_account: unavailable\n",
+                serde_json::json!({ "status": "unavailable", "satoshis": null }),
+            ),
+            (
+                PayingAccount::PayingAccountSatoshis(9),
+                "paying_account: 9 sat\n",
+                serde_json::json!({ "status": "available", "satoshis": 9 }),
+            ),
+        ] {
+            let response = crate::proto::admin::GetSolvencyResponse {
+                channel_balance: Some(
+                    crate::proto::admin::get_solvency_response::ChannelBalance::Unavailable(()),
+                ),
+                total_liabilities_satoshis: Some(0),
+                paying_account: Some(account),
+                liabilities_max_satoshis: Some(5_000),
+                ..crate::proto::admin::GetSolvencyResponse::default()
+            };
+            let mut out = Vec::new();
+            let exit = crate::admin_cli::write_solvency(&mut out, &response, false).unwrap();
+            assert_eq!(exit, std::process::ExitCode::FAILURE);
+            let shown = String::from_utf8(out).unwrap();
+            assert!(shown.contains(text), "{shown}");
+            assert!(shown.contains("liabilities_max: 5000 sat\n"), "{shown}");
+            let mut out = Vec::new();
+            let exit = crate::admin_cli::write_solvency(&mut out, &response, true).unwrap();
+            assert_eq!(exit, std::process::ExitCode::FAILURE);
+            let shown: serde_json::Value = serde_json::from_slice(&out).unwrap();
+            assert_eq!(shown["paying_account"], json);
+            assert_eq!(shown["liabilities_max_satoshis"], 5_000);
+        }
+    }
+
+    #[test]
+    fn controls_show_the_limits_the_mint_runs_with() {
+        let limits = crate::proto::admin::OperationalLimits {
+            mint_min_satoshis: 1,
+            mint_max_satoshis: 1_000,
+            mint_quote_life: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+            melt_min_satoshis: 2,
+            melt_max_satoshis: 2_000,
+            melt_quote_life: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+            liabilities_max_satoshis: Some(5_000),
+        };
+        let mut response = crate::proto::admin::GetControlsResponse {
+            limits: Some(limits),
+            ..crate::proto::admin::GetControlsResponse::default()
+        };
+        let shown = |response: &_, json| {
+            let mut out = Vec::new();
+            crate::admin_cli::write_operational_controls(&mut out, response, json).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+
+        let text = shown(&response, false);
+        assert!(text.contains("mint_limits: min=1 sat max=1000 sat quote_life=600"), "{text}");
+        assert!(text.contains("melt_limits: min=2 sat max=2000 sat quote_life=60"), "{text}");
+        assert!(text.contains("liabilities_max: 5000 sat\n"), "{text}");
+        let json: serde_json::Value = serde_json::from_str(&shown(&response, true)).unwrap();
+        assert_eq!(
+            json["limits"],
+            serde_json::json!({
+                "mint_min_satoshis": 1,
+                "mint_max_satoshis": 1_000,
+                "mint_quote_life_seconds": 600,
+                "melt_min_satoshis": 2,
+                "melt_max_satoshis": 2_000,
+                "melt_quote_life_seconds": 60,
+                "liabilities_max_satoshis": 5_000,
+            })
+        );
+
+        response.limits = Some(crate::proto::admin::OperationalLimits::default());
+        let text = shown(&response, false);
+        assert!(text.contains("liabilities_max: <none>\n"), "{text}");
+    }
+
+    #[test]
+    fn activity_is_one_line_a_day_then_the_errors_or_one_json_object() {
+        let day = crate::proto::admin::ActivityDay {
+            start: Some(prost_types::Timestamp { seconds: 1_782_172_800, nanos: 0 }),
+            mints: 1,
+            minted_satoshis: 20,
+            melts: 3,
+            melted_satoshis: 40,
+            melt_fees_satoshis: 5,
+        };
+        let errors = crate::proto::admin::ActivityErrors {
+            failed_cron_runs: 6,
+            dead_messages: 7,
+            unavailable_payments: 8,
+        };
+        let activity = |days, errors| crate::proto::admin::GetActivityResponse { days, errors };
+        let one = activity(vec![day], Some(errors));
+
+        let mut out = Vec::new();
+        crate::admin_cli::write_activity(&mut out, &one, false).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "day=2026-06-23 mints=1 minted=20 melts=3 melted=40 melt_fees=5\n\
+             failed_cron_runs_24h: 6\ndead_messages: 7\nunavailable_payments_24h: 8\n",
+        );
+        let mut out = Vec::new();
+        crate::admin_cli::write_activity(&mut out, &one, true).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "days": [{
+                    "start": "2026-06-23T00:00:00Z",
+                    "mints": 1,
+                    "minted_satoshis": 20,
+                    "melts": 3,
+                    "melted_satoshis": 40,
+                    "melt_fees_satoshis": 5,
+                }],
+                "errors": {
+                    "failed_cron_runs": 6,
+                    "dead_messages": 7,
+                    "unavailable_payments": 8,
+                },
+            })
+        );
+
+        let mut out = Vec::new();
+        let full = activity(vec![day; 30], Some(errors));
+        crate::admin_cli::write_activity(&mut out, &full, false).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap().matches("day=").count(), 30);
+        for refused in [activity(vec![day; 31], Some(errors)), activity(vec![day], None)] {
+            let mut out = Vec::new();
+            crate::admin_cli::write_activity(&mut out, &refused, false).unwrap_err();
+            assert_eq!(out, b"");
+        }
+        assert_eq!(
+            authenticated(parse_request(&["activity", "--json"]).operation),
+            crate::admin_cli::Action::Activity { json: true }
+        );
+        crate::admin_cli::parse(&words(&["activity", "extra"])).unwrap_err();
+    }
+
+    #[test]
     fn controls_set_stops_only_what_is_enabled_now_or_may_be() {
         let controls = |mint_disabled, melt_disabled| crate::proto::admin::GetControlsResponse {
             mint_disabled,
             melt_disabled,
             motd: None,
             last_change: None,
+            limits: None,
         };
         let mint = Some("minting (new mint quotes)");
         let melt = Some("melting (new melt quotes and new melts)");

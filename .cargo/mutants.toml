@@ -11,7 +11,8 @@ exclude_re = [
     '<impl tokio::io::AsyncWrite for (Held|GrpcStream)>::poll_(flush|shutdown)',
     '<impl Kept for crate::proto::admin::(SignOut|WhoAmI|EnrolTotp|ConfirmTotp)Request>::kept',
     '<impl Kept for crate::proto::admin::(BeginAddPasskey|ListPasskeys|ListCrons)Request>::kept',
-    '<impl Kept for crate::proto::admin::(ListKeysets|GetSolvency|GetControls)Request>::kept',
+    '<impl Kept for crate::proto::admin::(ListKeysets|GetSolvency)Request>::kept',
+    '<impl Kept for crate::proto::admin::Get(Controls|Activity)Request>::kept',
     '<impl Kept for crate::proto::admin::BeginPasskey(SignIn|StepUp)Request>::kept',
     '<impl Drop for EchoGuard>::drop',
 ]

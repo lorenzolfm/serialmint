@@ -230,6 +230,38 @@ async fn an_expiry_is_after_now_and_at_most_its_max_on() {
     assert_eq!(past_the_max.to_string(), "a grant expires at most 8760 hours after it is made");
 }
 
+async fn live_methods(
+    setup: &Setup,
+    of: database::types::AdminUserId,
+) -> Result<Vec<database::queries::admin_user_permissions::PermissionMethod>, database::Error> {
+    let found = setup.database.read(async move |connection| {
+        database::queries::admin_user_permissions::live_methods(connection, of).await
+    });
+    found.await
+}
+
+#[tokio::test]
+async fn an_admin_s_live_methods_are_the_ones_the_gate_lets_it_call_by_name() {
+    let setup = setup().await.unwrap();
+    let (first, _) = granting(&setup).await.unwrap();
+    let other = admin(&setup, "third@example.com").await.unwrap();
+    let soon = setup.now() + time::Duration::minutes(10);
+    assert_eq!(live_methods(&setup, other.id).await.unwrap(), []);
+
+    let revoking = grant(&setup, other.id, REVOKE, first.id, None).await.unwrap();
+    grant(&setup, other.id, LIST, first.id, Some(soon)).await.unwrap();
+
+    assert_eq!(live_methods(&setup, other.id).await.unwrap(), [LIST, REVOKE]);
+    setup.pass(-time::Duration::microseconds(1));
+    assert_eq!(live_methods(&setup, other.id).await.unwrap(), []);
+    setup.pass(time::Duration::minutes(10));
+    assert_eq!(live_methods(&setup, other.id).await.unwrap(), [LIST, REVOKE]);
+    setup.pass(time::Duration::microseconds(1));
+    assert_eq!(live_methods(&setup, other.id).await.unwrap(), [REVOKE]);
+    revoke(&setup, revoking, first.id).await.unwrap();
+    assert_eq!(live_methods(&setup, other.id).await.unwrap(), []);
+}
+
 #[tokio::test]
 async fn a_grant_is_live_for_its_admin_and_method_until_it_expires_or_is_revoked() {
     let setup = setup().await.unwrap();
@@ -467,6 +499,7 @@ async fn a_legacy_cashu_mint_grant_is_live_held_listed_and_revocable() {
 
     let other_live = live(&setup, other.id, LIST).await.unwrap().unwrap();
     assert_eq!(*other_live, other_id);
+    assert_eq!(live_methods(&setup, other.id).await.unwrap(), [LIST]);
     assert_eq!(granted(&setup, other.id, LIST).await.unwrap(), Some(other_live));
 
     let listed = setup

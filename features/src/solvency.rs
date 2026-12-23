@@ -52,6 +52,34 @@ pub trait ReserveBalance: Send + Sync + 'static {
     fn reserve_balances(&self) -> ReserveBalanceFuture<'_>;
 }
 
+pub type PayingAccountFuture<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<u64, ReserveBalanceError>> + Send + 'a>,
+>;
+
+pub trait PayingAccount: Send + Sync + 'static {
+    fn balance_satoshis(&self) -> PayingAccountFuture<'_>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PayingAccountStatus {
+    Unset,
+    Available { satoshis: u64 },
+    Unavailable,
+}
+
+pub async fn paying_account_status(account: Option<&dyn PayingAccount>) -> PayingAccountStatus {
+    let Some(account) = account else {
+        return PayingAccountStatus::Unset;
+    };
+    match account.balance_satoshis().await {
+        Ok(satoshis) => PayingAccountStatus::Available { satoshis },
+        Err(error) => {
+            tracing::warn!(%error, "the paying account's balance is unavailable");
+            PayingAccountStatus::Unavailable
+        },
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SolvencyStatus {
     Solvent,
@@ -688,5 +716,28 @@ mod tests {
             crate::solvency::reserves_against(&report, &unavailable).await,
             crate::solvency::ReserveBalanceStatus::Unavailable
         );
+    }
+
+    #[tokio::test]
+    async fn a_paying_account_is_unset_or_answers_its_balance_or_is_unavailable() {
+        struct Stub(Option<u64>);
+
+        impl crate::solvency::PayingAccount for Stub {
+            fn balance_satoshis(&self) -> crate::solvency::PayingAccountFuture<'_> {
+                Box::pin(std::future::ready(self.0.ok_or_else(|| {
+                    crate::solvency::ReserveBalanceError::Unavailable("denied".to_owned())
+                })))
+            }
+        }
+
+        for (account, expected) in [
+            (None, crate::solvency::PayingAccountStatus::Unset),
+            (Some(Stub(None)), crate::solvency::PayingAccountStatus::Unavailable),
+            (Some(Stub(Some(0))), crate::solvency::PayingAccountStatus::Available { satoshis: 0 }),
+        ] {
+            let account =
+                account.as_ref().map(|stub| -> &dyn crate::solvency::PayingAccount { stub });
+            assert_eq!(crate::solvency::paying_account_status(account).await, expected);
+        }
     }
 }

@@ -636,6 +636,8 @@ async fn controls_set_asks_before_it_stops_minting_or_melting() {
     let stop_both_json = [&stop_both[..], &["--json"]].concat();
     let stop_both_yes = [&stop_both_json[..], &["--yes"]].concat();
     let resume = ["controls", "set", "--mint-disabled", "false", "--melt-disabled", "false"];
+    let proof = format!("{new_password}\n\n");
+    let confirmed = format!("yes\n{proof}");
 
     let refused = cli.piped(&stop_both_json, "yes\n").await;
     assert_eq!(refused.status.code(), Some(1));
@@ -667,7 +669,7 @@ async fn controls_set_asks_before_it_stops_minting_or_melting() {
         assert_eq!(cli.disabled().await, (false, false), "{reply:?}");
     }
 
-    let (status, stdout, shown) = cli.on_a_terminal(&stop_both_json, "yes\n").await;
+    let (status, stdout, shown) = cli.on_a_terminal(&stop_both_json, &confirmed).await;
     assert!(status.success(), "{shown}");
     assert!(shown.contains("stop minting (new mint quotes) and melting"), "{shown}");
     assert!(shown.contains("Type yes to confirm"), "{shown}");
@@ -682,11 +684,20 @@ async fn controls_set_asks_before_it_stops_minting_or_melting() {
         (&stop_both_yes[..], (true, true)),
         (&resume[..], (false, false)),
     ] {
-        let output = cli.piped(args, "").await;
+        let output = cli.piped(args, &proof).await;
         assert!(output.status.success(), "{args:?}: {output:?}");
-        assert_eq!(output.stderr, b"", "{args:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(
+            stderr, "Password: TOTP or recovery code (leave blank if not enrolled): ",
+            "{args:?}"
+        );
         assert_eq!(cli.disabled().await, expected, "{args:?}");
     }
+
+    let unproven = cli.piped(&stop_both_yes, "not the password\n\n").await;
+    assert_eq!(unproven.status.code(), Some(1));
+    assert_eq!(unproven.stdout, b"");
+    assert_eq!(cli.disabled().await, (false, false));
 
     let look = client(test_database.url()).await;
     let revoked = look
@@ -705,7 +716,7 @@ async fn controls_set_asks_before_it_stops_minting_or_melting() {
     assert!(stderr.contains("missing permission GetControls"), "{stderr}");
     assert!(stderr.contains("permissions grant <public_id> GetControls"), "{stderr}");
     assert!(stderr.contains("pass --yes"), "{stderr}");
-    let (status, _, shown) = cli.on_a_terminal(&stop_both, "yes\n").await;
+    let (status, _, shown) = cli.on_a_terminal(&stop_both, &confirmed).await;
     assert!(status.success(), "{shown}");
     assert!(shown.contains("may already be stopped"), "{shown}");
 

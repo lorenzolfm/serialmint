@@ -1100,10 +1100,55 @@ impl rustls::client::danger::ServerCertVerifier for PinnedCertificateVerifier {
     }
 }
 
+fn unary_request<T>(
+    macaroon: &LndMacaroon,
+    message: T,
+    timeout: std::time::Duration,
+) -> tonic::Request<T> {
+    let mut request = tonic::Request::new(message);
+    request.set_timeout(timeout);
+    request.metadata_mut().insert("macaroon", macaroon.metadata_value());
+    request
+}
+
+async fn channel_balances(
+    channel: tonic::transport::Channel,
+    macaroon: &LndMacaroon,
+) -> Result<ChannelBalances, LightningError> {
+    let mut client = lnrpc::lightning_client::LightningClient::new(channel);
+    let request = unary_request(macaroon, lnrpc::ChannelBalanceRequest {}, UNARY_RPC_TIMEOUT);
+    let balances =
+        balance_rpc("ChannelBalance", "offchain:read", client.channel_balance(request)).await?;
+    let local = balances.local_balance.ok_or_else(|| {
+        LightningError::InvalidResponse("channel balance missing local_balance".to_owned())
+    })?;
+    Ok(ChannelBalances {
+        local: local.sat,
+        pending_open: balances.pending_open_local_balance.map(|amount| amount.sat),
+        unsettled: balances.unsettled_local_balance.map(|amount| amount.sat),
+    })
+}
+
+pub struct PayingAccountClient {
+    channel: tonic::transport::Channel,
+    macaroon: std::sync::Arc<LndMacaroon>,
+}
+
+impl features::solvency::PayingAccount for PayingAccountClient {
+    fn balance_satoshis(&self) -> features::solvency::PayingAccountFuture<'_> {
+        Box::pin(async move {
+            let balances = channel_balances(self.channel.clone(), &self.macaroon).await;
+            balances.map(|balances| balances.local).map_err(|error| {
+                features::solvency::ReserveBalanceError::Unavailable(error.to_string())
+            })
+        })
+    }
+}
+
 pub struct LndClient {
     channel: tonic::transport::Channel,
     macaroon: LndMacaroon,
-    pay_macaroon: Option<LndMacaroon>,
+    pay_macaroon: Option<std::sync::Arc<LndMacaroon>>,
 }
 
 impl LndClient {
@@ -1132,7 +1177,14 @@ impl LndClient {
 
     #[must_use]
     pub fn with_pay_macaroon(self, pay_macaroon: Option<LndMacaroon>) -> Self {
-        Self { pay_macaroon, ..self }
+        Self { pay_macaroon: pay_macaroon.map(std::sync::Arc::new), ..self }
+    }
+
+    #[must_use]
+    pub fn paying_account(&self) -> Option<PayingAccountClient> {
+        self.pay_macaroon
+            .clone()
+            .map(|macaroon| PayingAccountClient { channel: self.channel.clone(), macaroon })
     }
 
     const fn required_permissions(&self) -> &'static [(&'static str, &'static str)] {
@@ -1198,18 +1250,7 @@ impl LndClient {
     }
 
     async fn channel_balances(&self) -> Result<ChannelBalances, LightningError> {
-        let mut client = lnrpc::lightning_client::LightningClient::new(self.channel.clone());
-        let request = self.unary_request(lnrpc::ChannelBalanceRequest {}, UNARY_RPC_TIMEOUT);
-        let balances =
-            balance_rpc("ChannelBalance", "offchain:read", client.channel_balance(request)).await?;
-        let local = balances.local_balance.ok_or_else(|| {
-            LightningError::InvalidResponse("channel balance missing local_balance".to_owned())
-        })?;
-        Ok(ChannelBalances {
-            local: local.sat,
-            pending_open: balances.pending_open_local_balance.map(|amount| amount.sat),
-            unsettled: balances.unsettled_local_balance.map(|amount| amount.sat),
-        })
+        channel_balances(self.channel.clone(), &self.macaroon).await
     }
 
     pub async fn probe_wallet_balance(&self) -> Result<(), LightningError> {
@@ -1317,10 +1358,7 @@ impl LndClient {
     }
 
     fn unary_request<T>(&self, message: T, timeout: std::time::Duration) -> tonic::Request<T> {
-        let mut request = tonic::Request::new(message);
-        request.set_timeout(timeout);
-        request.metadata_mut().insert("macaroon", self.macaroon.metadata_value());
-        request
+        unary_request(&self.macaroon, message, timeout)
     }
 
     fn streaming_request<T>(&self, message: T) -> tonic::Request<T> {
@@ -1330,7 +1368,7 @@ impl LndClient {
     }
 
     fn pay_request<T>(&self, message: T) -> tonic::Request<T> {
-        let macaroon = self.pay_macaroon.as_ref().unwrap_or(&self.macaroon);
+        let macaroon = self.pay_macaroon.as_deref().unwrap_or(&self.macaroon);
         let mut request = tonic::Request::new(message);
         request.metadata_mut().insert("macaroon", macaroon.metadata_value());
         request
@@ -2293,6 +2331,7 @@ struct FakeState {
     subscribe_cursors: Vec<u64>,
     next_subscribe: NextSubscribe,
     reserve_balances: features::solvency::LndBalances,
+    paying_account_satoshis: Option<u64>,
     now_override: Option<time::OffsetDateTime>,
     node_info: Option<features::melt::LightningNodeInfo>,
     node_info_error: Option<String>,
@@ -2514,6 +2553,10 @@ impl FakeLightning {
     pub fn set_channel_balance_satoshis(&self, satoshis: u64) {
         let mut state = self.lock_state();
         state.reserve_balances.channel_local_satoshis = satoshis;
+    }
+
+    pub fn set_paying_account_satoshis(&self, satoshis: Option<u64>) {
+        self.lock_state().paying_account_satoshis = satoshis;
     }
 
     pub fn set_reserve_balances(&self, balances: features::solvency::LndBalances) {
@@ -2770,6 +2813,17 @@ impl features::solvency::ReserveBalance for FakeLightning {
                 features::solvency::ReserveBalanceError::Unavailable(error.to_string())
             })?;
             Ok(state.reserve_balances)
+        })
+    }
+}
+
+#[cfg(feature = "testing")]
+impl features::solvency::PayingAccount for FakeLightning {
+    fn balance_satoshis(&self) -> features::solvency::PayingAccountFuture<'_> {
+        Box::pin(async move {
+            self.lock_state().paying_account_satoshis.ok_or_else(|| {
+                features::solvency::ReserveBalanceError::Unavailable("no paying account".to_owned())
+            })
         })
     }
 }
@@ -5311,6 +5365,42 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
                 .unwrap();
         });
         (address, server)
+    }
+
+    #[tokio::test]
+    async fn the_paying_account_s_balance_is_the_one_lnd_answers_its_own_macaroon() {
+        let paying = |expected_macaroon: &str| {
+            let mut mock = MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+            mock.expected_macaroon = expected_macaroon.to_owned();
+            *mock.channel_balance_satoshis.lock().unwrap() = Some(4_321);
+            mock
+        };
+        let status = async |client: &crate::lightning::LndClient| {
+            let account = client.paying_account();
+            let account = account
+                .as_ref()
+                .map(|account| -> &dyn features::solvency::PayingAccount { account });
+            features::solvency::paying_account_status(account).await
+        };
+
+        let (client, server) = start_mock_lnd(paying("0a0b0c0d")).await;
+        assert_eq!(status(&client).await, features::solvency::PayingAccountStatus::Unset);
+        let client = client.with_pay_macaroon(Some("0a0b0c0d".parse().unwrap()));
+        let available = features::solvency::PayingAccountStatus::Available { satoshis: 4_321 };
+        assert_eq!(status(&client).await, available);
+        server.abort();
+
+        let (client, server) = start_mock_lnd(paying("deadbeef")).await;
+        let client = client.with_pay_macaroon(Some("0a0b0c0d".parse().unwrap()));
+        assert_eq!(status(&client).await, features::solvency::PayingAccountStatus::Unavailable);
+        server.abort();
+
+        let mut unreadable = paying("0a0b0c0d");
+        unreadable.granted_permissions.clear();
+        let (client, server) = start_mock_lnd(unreadable).await;
+        let client = client.with_pay_macaroon(Some("0a0b0c0d".parse().unwrap()));
+        assert_eq!(status(&client).await, features::solvency::PayingAccountStatus::Unavailable);
+        server.abort();
     }
 
     #[tokio::test]

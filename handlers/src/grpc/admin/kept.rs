@@ -1,12 +1,48 @@
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PersonalData {
+    Kept,
+    Masked,
+}
+
+impl PersonalData {
+    pub(crate) const fn from_redact(redact: Option<bool>) -> Self {
+        match redact {
+            Some(true) => Self::Masked,
+            Some(false) | None => Self::Kept,
+        }
+    }
+
+    pub(crate) fn email(self, email: &str) -> String {
+        match self {
+            Self::Kept => email.to_owned(),
+            Self::Masked => features::admins::masked_email(email),
+        }
+    }
+
+    fn passkey_material<T: Clone + Default>(self, material: &T) -> T {
+        match self {
+            Self::Kept => material.clone(),
+            Self::Masked => T::default(),
+        }
+    }
+}
+
 pub(crate) trait Kept: prost::Message + crate::grpc::admin::Called + Sized {
-    fn kept(&self) -> Self;
+    fn kept_with(&self, personal: PersonalData) -> Self;
+
+    fn kept(&self) -> Self {
+        self.kept_with(PersonalData::Kept)
+    }
 }
 
 fn blank<T>(_: &T) -> String {
     String::new()
 }
 
-fn kept_proof(proof: &crate::proto::admin::StepUpProof) -> crate::proto::admin::StepUpProof {
+fn kept_proof(
+    proof: &crate::proto::admin::StepUpProof,
+    personal: PersonalData,
+) -> crate::proto::admin::StepUpProof {
     let crate::proto::admin::StepUpProof { by } = proof;
     let by = by.as_ref().map(|by| match by {
         crate::proto::admin::step_up_proof::By::Password(proof) => {
@@ -28,14 +64,14 @@ fn kept_proof(proof: &crate::proto::admin::StepUpProof) -> crate::proto::admin::
             })
         },
         crate::proto::admin::step_up_proof::By::Passkey(passkey) => {
-            crate::proto::admin::step_up_proof::By::Passkey(passkey.clone())
+            crate::proto::admin::step_up_proof::By::Passkey(personal.passkey_material(passkey))
         },
     });
     crate::proto::admin::StepUpProof { by }
 }
 
 impl Kept for crate::proto::admin::SignInRequest {
-    fn kept(&self) -> Self {
+    fn kept_with(&self, personal: PersonalData) -> Self {
         let Self { email, password, second_factor } = self;
         let second_factor = second_factor.as_ref().map(|given| match given {
             crate::proto::admin::sign_in_request::SecondFactor::TotpCode(code) => {
@@ -48,19 +84,19 @@ impl Kept for crate::proto::admin::SignInRequest {
                 crate::proto::admin::sign_in_request::SecondFactor::None(())
             },
         });
-        Self { email: email.clone(), password: blank(password), second_factor }
+        Self { email: personal.email(email), password: blank(password), second_factor }
     }
 }
 
 impl Kept for crate::proto::admin::SignOutRequest {
-    fn kept(&self) -> Self {
+    fn kept_with(&self, _: PersonalData) -> Self {
         let Self {} = self;
         Self {}
     }
 }
 
 impl Kept for crate::proto::admin::ChangePasswordRequest {
-    fn kept(&self) -> Self {
+    fn kept_with(&self, _: PersonalData) -> Self {
         let Self { current_password, new_password, second_factor } = self;
         let second_factor = second_factor.as_ref().map(|given| match given {
             crate::proto::admin::change_password_request::SecondFactor::TotpCode(code) => {
@@ -84,131 +120,131 @@ impl Kept for crate::proto::admin::ChangePasswordRequest {
 }
 
 impl Kept for crate::proto::admin::WhoAmIRequest {
-    fn kept(&self) -> Self {
+    fn kept_with(&self, _: PersonalData) -> Self {
         let Self {} = self;
         Self {}
     }
 }
 
 impl Kept for crate::proto::admin::EnrolTotpRequest {
-    fn kept(&self) -> Self {
+    fn kept_with(&self, _: PersonalData) -> Self {
         let Self {} = self;
         Self {}
     }
 }
 
 impl Kept for crate::proto::admin::ConfirmTotpRequest {
-    fn kept(&self) -> Self {
+    fn kept_with(&self, _: PersonalData) -> Self {
         let Self { password, totp_code } = self;
         Self { password: blank(password), totp_code: blank(totp_code) }
     }
 }
 
 impl Kept for crate::proto::admin::RemoveTotpRequest {
-    fn kept(&self) -> Self {
+    fn kept_with(&self, personal: PersonalData) -> Self {
         let Self { proof } = self;
-        Self { proof: proof.as_ref().map(kept_proof) }
+        Self { proof: proof.as_ref().map(|proof| kept_proof(proof, personal)) }
     }
 }
 
 impl Kept for crate::proto::admin::GrantPermissionRequest {
-    fn kept(&self) -> Self {
+    fn kept_with(&self, personal: PersonalData) -> Self {
         let Self { public_id, method, expiry, proof } = self;
-        let proof = proof.as_ref().map(kept_proof);
+        let proof = proof.as_ref().map(|proof| kept_proof(proof, personal));
         Self { public_id: public_id.clone(), method: method.clone(), expiry: *expiry, proof }
     }
 }
 
 impl Kept for crate::proto::admin::RevokePermissionRequest {
-    fn kept(&self) -> Self {
+    fn kept_with(&self, personal: PersonalData) -> Self {
         let Self { public_id, method, proof } = self;
-        let proof = proof.as_ref().map(kept_proof);
+        let proof = proof.as_ref().map(|proof| kept_proof(proof, personal));
         Self { public_id: public_id.clone(), method: method.clone(), proof }
     }
 }
 
 impl Kept for crate::proto::admin::ListPermissionsRequest {
-    fn kept(&self) -> Self {
+    fn kept_with(&self, _: PersonalData) -> Self {
         let Self { public_id, after } = self;
         Self { public_id: public_id.clone(), after: *after }
     }
 }
 
 impl Kept for crate::proto::admin::SetCronEnabledRequest {
-    fn kept(&self) -> Self {
+    fn kept_with(&self, _: PersonalData) -> Self {
         let Self { key, switch } = self;
         Self { key: key.clone(), switch: *switch }
     }
 }
 
 impl Kept for crate::proto::admin::ListCronsRequest {
-    fn kept(&self) -> Self {
+    fn kept_with(&self, _: PersonalData) -> Self {
         let Self {} = self;
         Self {}
     }
 }
 
 impl Kept for crate::proto::admin::BeginAddPasskeyRequest {
-    fn kept(&self) -> Self {
+    fn kept_with(&self, _: PersonalData) -> Self {
         let Self {} = self;
         Self {}
     }
 }
 
 impl Kept for crate::proto::admin::FinishAddPasskeyRequest {
-    fn kept(&self) -> Self {
+    fn kept_with(&self, personal: PersonalData) -> Self {
         let Self { name, challenge, client_data_json, attestation_object, proof } = self;
-        let proof = proof.as_ref().map(kept_proof);
+        let proof = proof.as_ref().map(|proof| kept_proof(proof, personal));
         Self {
             name: name.clone(),
-            challenge: challenge.clone(),
-            client_data_json: client_data_json.clone(),
-            attestation_object: attestation_object.clone(),
+            challenge: personal.passkey_material(challenge),
+            client_data_json: personal.passkey_material(client_data_json),
+            attestation_object: personal.passkey_material(attestation_object),
             proof,
         }
     }
 }
 
 impl Kept for crate::proto::admin::ListPasskeysRequest {
-    fn kept(&self) -> Self {
+    fn kept_with(&self, _: PersonalData) -> Self {
         let Self {} = self;
         Self {}
     }
 }
 
 impl Kept for crate::proto::admin::RemovePasskeyRequest {
-    fn kept(&self) -> Self {
+    fn kept_with(&self, personal: PersonalData) -> Self {
         let Self { credential_id, proof } = self;
-        let proof = proof.as_ref().map(kept_proof);
+        let proof = proof.as_ref().map(|proof| kept_proof(proof, personal));
         Self { credential_id: credential_id.clone(), proof }
     }
 }
 
 impl Kept for crate::proto::admin::BeginPasskeySignInRequest {
-    fn kept(&self) -> Self {
+    fn kept_with(&self, _: PersonalData) -> Self {
         let Self {} = self;
         Self {}
     }
 }
 
 impl Kept for crate::proto::admin::FinishPasskeySignInRequest {
-    fn kept(&self) -> Self {
+    fn kept_with(&self, personal: PersonalData) -> Self {
         let Self { assertion } = self;
-        Self { assertion: assertion.clone() }
+        Self { assertion: assertion.as_ref().map(|given| personal.passkey_material(given)) }
     }
 }
 
 impl Kept for crate::proto::admin::BeginPasskeyStepUpRequest {
-    fn kept(&self) -> Self {
+    fn kept_with(&self, _: PersonalData) -> Self {
         let Self {} = self;
         Self {}
     }
 }
 
 impl Kept for crate::proto::admin::RotateKeysetRequest {
-    fn kept(&self) -> Self {
+    fn kept_with(&self, personal: PersonalData) -> Self {
         let Self { unit, input_fee, expected_active_keyset_id, proof } = self;
-        let proof = proof.as_ref().map(kept_proof);
+        let proof = proof.as_ref().map(|proof| kept_proof(proof, personal));
         Self {
             unit: *unit,
             input_fee: *input_fee,
@@ -219,7 +255,7 @@ impl Kept for crate::proto::admin::RotateKeysetRequest {
 }
 
 impl Kept for crate::proto::admin::ListPendingMeltsRequest {
-    fn kept(&self) -> Self {
+    fn kept_with(&self, _: PersonalData) -> Self {
         let Self { after } = self;
         Self { after: *after }
     }
@@ -236,7 +272,7 @@ fn kept_settlement(
 }
 
 impl Kept for crate::proto::admin::ReconcileStuckMeltRequest {
-    fn kept(&self) -> Self {
+    fn kept_with(&self, personal: PersonalData) -> Self {
         let Self { id, expected_pay_message_id, expected_payment_hash, reason, resolution, proof } =
             self;
         let resolution = resolution.as_ref().map(|choice| match choice {
@@ -251,7 +287,7 @@ impl Kept for crate::proto::admin::ReconcileStuckMeltRequest {
                 choice.clone()
             },
         });
-        let proof = proof.as_ref().map(kept_proof);
+        let proof = proof.as_ref().map(|proof| kept_proof(proof, personal));
         Self {
             id: *id,
             expected_pay_message_id: *expected_pay_message_id,
@@ -264,28 +300,28 @@ impl Kept for crate::proto::admin::ReconcileStuckMeltRequest {
 }
 
 impl Kept for crate::proto::admin::ListDeadMessagesRequest {
-    fn kept(&self) -> Self {
+    fn kept_with(&self, _: PersonalData) -> Self {
         let Self { address, after } = self;
         Self { address: address.clone(), after: *after }
     }
 }
 
 impl Kept for crate::proto::admin::ReviveMessageRequest {
-    fn kept(&self) -> Self {
+    fn kept_with(&self, _: PersonalData) -> Self {
         let Self { id } = self;
         Self { id: *id }
     }
 }
 
 impl Kept for crate::proto::admin::ListKeysetsRequest {
-    fn kept(&self) -> Self {
+    fn kept_with(&self, _: PersonalData) -> Self {
         let Self {} = self;
         Self {}
     }
 }
 
 impl Kept for crate::proto::admin::ListAdminLogsRequest {
-    fn kept(&self) -> Self {
+    fn kept_with(&self, _: PersonalData) -> Self {
         let Self {
             after,
             page_size,
@@ -297,6 +333,7 @@ impl Kept for crate::proto::admin::ListAdminLogsRequest {
             from,
             to,
             mutations_only,
+            redact_personal_data,
         } = self;
         Self {
             after: *after,
@@ -309,19 +346,24 @@ impl Kept for crate::proto::admin::ListAdminLogsRequest {
             from: *from,
             to: *to,
             mutations_only: *mutations_only,
+            redact_personal_data: *redact_personal_data,
         }
     }
 }
 
 impl Kept for crate::proto::admin::ListAdminsRequest {
-    fn kept(&self) -> Self {
-        let Self { after, active_only } = self;
-        Self { after: *after, active_only: *active_only }
+    fn kept_with(&self, _: PersonalData) -> Self {
+        let Self { after, active_only, redact_personal_data } = self;
+        Self {
+            after: *after,
+            active_only: *active_only,
+            redact_personal_data: *redact_personal_data,
+        }
     }
 }
 
 impl Kept for crate::proto::admin::ResolvePendingMeltRequest {
-    fn kept(&self) -> Self {
+    fn kept_with(&self, personal: PersonalData) -> Self {
         let Self { quote_digest, expected_state_version, reason, resolution, proof } = self;
         let resolution = resolution.as_ref().map(|choice| match choice {
             crate::proto::admin::resolve_pending_melt_request::Resolution::Settle(settle) => {
@@ -335,7 +377,7 @@ impl Kept for crate::proto::admin::ResolvePendingMeltRequest {
                 choice.clone()
             },
         });
-        let proof = proof.as_ref().map(kept_proof);
+        let proof = proof.as_ref().map(|proof| kept_proof(proof, personal));
         Self {
             quote_digest: quote_digest.clone(),
             expected_state_version: *expected_state_version,
@@ -347,39 +389,47 @@ impl Kept for crate::proto::admin::ResolvePendingMeltRequest {
 }
 
 impl Kept for crate::proto::admin::GetSolvencyRequest {
-    fn kept(&self) -> Self {
+    fn kept_with(&self, _: PersonalData) -> Self {
         let Self {} = self;
         Self {}
     }
 }
 
 impl Kept for crate::proto::admin::DismissMessageRequest {
-    fn kept(&self) -> Self {
+    fn kept_with(&self, _: PersonalData) -> Self {
         let Self { id, reason } = self;
         Self { id: *id, reason: reason.clone() }
     }
 }
 
 impl Kept for crate::proto::admin::GetControlsRequest {
-    fn kept(&self) -> Self {
+    fn kept_with(&self, _: PersonalData) -> Self {
         let Self {} = self;
         Self {}
     }
 }
 
 impl Kept for crate::proto::admin::SetControlsRequest {
-    fn kept(&self) -> Self {
-        let Self { mint_disabled, melt_disabled, motd_update } = self;
+    fn kept_with(&self, personal: PersonalData) -> Self {
+        let Self { mint_disabled, melt_disabled, motd_update, proof } = self;
         Self {
             mint_disabled: *mint_disabled,
             melt_disabled: *melt_disabled,
             motd_update: motd_update.clone(),
+            proof: proof.as_ref().map(|proof| kept_proof(proof, personal)),
         }
     }
 }
 
-fn redact_message<M: Kept + Default>(body: &[u8]) -> Option<Vec<u8>> {
-    M::decode(body).ok().map(|message| message.kept().encode_to_vec())
+impl Kept for crate::proto::admin::GetActivityRequest {
+    fn kept_with(&self, _: PersonalData) -> Self {
+        let Self {} = self;
+        Self {}
+    }
+}
+
+fn redact_message<M: Kept + Default>(body: &[u8], personal: PersonalData) -> Option<Vec<u8>> {
+    M::decode(body).ok().map(|message| message.kept_with(personal).encode_to_vec())
 }
 
 fn contains_bearer_token(body: &[u8]) -> bool {
@@ -390,6 +440,7 @@ fn contains_bearer_token(body: &[u8]) -> bool {
 pub(crate) fn redact_logged_body(
     method: &database::queries::admin_logs::StoredMethod,
     body: &[u8],
+    personal: PersonalData,
 ) -> Vec<u8> {
     if body.is_empty() {
         return Vec::new();
@@ -399,64 +450,64 @@ pub(crate) fn redact_logged_body(
     };
     let redacted = match rpc {
         features::admin_permissions::Rpc::SignIn => {
-            redact_message::<crate::proto::admin::SignInRequest>(body)
+            redact_message::<crate::proto::admin::SignInRequest>(body, personal)
         },
         features::admin_permissions::Rpc::ChangePassword => {
-            redact_message::<crate::proto::admin::ChangePasswordRequest>(body)
+            redact_message::<crate::proto::admin::ChangePasswordRequest>(body, personal)
         },
         features::admin_permissions::Rpc::RemoveTotp => {
-            redact_message::<crate::proto::admin::RemoveTotpRequest>(body)
+            redact_message::<crate::proto::admin::RemoveTotpRequest>(body, personal)
         },
         features::admin_permissions::Rpc::FinishAddPasskey => {
-            redact_message::<crate::proto::admin::FinishAddPasskeyRequest>(body)
+            redact_message::<crate::proto::admin::FinishAddPasskeyRequest>(body, personal)
         },
         features::admin_permissions::Rpc::RemovePasskey => {
-            redact_message::<crate::proto::admin::RemovePasskeyRequest>(body)
+            redact_message::<crate::proto::admin::RemovePasskeyRequest>(body, personal)
         },
         features::admin_permissions::Rpc::FinishPasskeySignIn => {
-            redact_message::<crate::proto::admin::FinishPasskeySignInRequest>(body)
+            redact_message::<crate::proto::admin::FinishPasskeySignInRequest>(body, personal)
         },
         features::admin_permissions::Rpc::GrantPermission => {
-            redact_message::<crate::proto::admin::GrantPermissionRequest>(body)
+            redact_message::<crate::proto::admin::GrantPermissionRequest>(body, personal)
         },
         features::admin_permissions::Rpc::RevokePermission => {
-            redact_message::<crate::proto::admin::RevokePermissionRequest>(body)
+            redact_message::<crate::proto::admin::RevokePermissionRequest>(body, personal)
         },
         features::admin_permissions::Rpc::ListPermissions => {
-            redact_message::<crate::proto::admin::ListPermissionsRequest>(body)
+            redact_message::<crate::proto::admin::ListPermissionsRequest>(body, personal)
         },
         features::admin_permissions::Rpc::SetCronEnabled => {
-            redact_message::<crate::proto::admin::SetCronEnabledRequest>(body)
+            redact_message::<crate::proto::admin::SetCronEnabledRequest>(body, personal)
         },
         features::admin_permissions::Rpc::RotateKeyset => {
-            redact_message::<crate::proto::admin::RotateKeysetRequest>(body)
+            redact_message::<crate::proto::admin::RotateKeysetRequest>(body, personal)
         },
         features::admin_permissions::Rpc::ListPendingMelts => {
-            redact_message::<crate::proto::admin::ListPendingMeltsRequest>(body)
+            redact_message::<crate::proto::admin::ListPendingMeltsRequest>(body, personal)
         },
         features::admin_permissions::Rpc::ReconcileStuckMelt => {
-            redact_message::<crate::proto::admin::ReconcileStuckMeltRequest>(body)
+            redact_message::<crate::proto::admin::ReconcileStuckMeltRequest>(body, personal)
         },
         features::admin_permissions::Rpc::ListDeadMessages => {
-            redact_message::<crate::proto::admin::ListDeadMessagesRequest>(body)
+            redact_message::<crate::proto::admin::ListDeadMessagesRequest>(body, personal)
         },
         features::admin_permissions::Rpc::ReviveMessage => {
-            redact_message::<crate::proto::admin::ReviveMessageRequest>(body)
+            redact_message::<crate::proto::admin::ReviveMessageRequest>(body, personal)
         },
         features::admin_permissions::Rpc::DismissMessage => {
-            redact_message::<crate::proto::admin::DismissMessageRequest>(body)
+            redact_message::<crate::proto::admin::DismissMessageRequest>(body, personal)
         },
         features::admin_permissions::Rpc::ListAdminLogs => {
-            redact_message::<crate::proto::admin::ListAdminLogsRequest>(body)
+            redact_message::<crate::proto::admin::ListAdminLogsRequest>(body, personal)
         },
         features::admin_permissions::Rpc::ListAdmins => {
-            redact_message::<crate::proto::admin::ListAdminsRequest>(body)
+            redact_message::<crate::proto::admin::ListAdminsRequest>(body, personal)
         },
         features::admin_permissions::Rpc::ResolvePendingMelt => {
-            redact_message::<crate::proto::admin::ResolvePendingMeltRequest>(body)
+            redact_message::<crate::proto::admin::ResolvePendingMeltRequest>(body, personal)
         },
         features::admin_permissions::Rpc::SetControls => {
-            redact_message::<crate::proto::admin::SetControlsRequest>(body)
+            redact_message::<crate::proto::admin::SetControlsRequest>(body, personal)
         },
         features::admin_permissions::Rpc::SignOut
         | features::admin_permissions::Rpc::WhoAmI
@@ -469,7 +520,8 @@ pub(crate) fn redact_logged_body(
         | features::admin_permissions::Rpc::BeginPasskeyStepUp
         | features::admin_permissions::Rpc::ListKeysets
         | features::admin_permissions::Rpc::GetSolvency
-        | features::admin_permissions::Rpc::GetControls => None,
+        | features::admin_permissions::Rpc::GetControls
+        | features::admin_permissions::Rpc::GetActivity => None,
     };
     match redacted {
         Some(bytes) if !contains_bearer_token(&bytes) => bytes,
@@ -1066,6 +1118,7 @@ mod tests {
             from: Some(prost_types::Timestamp { seconds: 1_700_000_000, nanos: 0 }),
             to: Some(prost_types::Timestamp { seconds: 1_800_000_000, nanos: 0 }),
             mutations_only: Some(true),
+            redact_personal_data: Some(true),
         };
         assert!(list_logs.kept() == list_logs);
         holds_no_secret("ListAdminLogs", &list_logs.kept().encode_to_vec());
@@ -1084,9 +1137,14 @@ mod tests {
             motd_update: Some(crate::proto::admin::set_controls_request::MotdUpdate::Set(
                 "Maintenance".to_owned(),
             )),
+            proof: None,
         };
         assert!(set_controls.kept() == set_controls);
         holds_no_secret("SetControls", &set_controls.kept().encode_to_vec());
+
+        let get_activity = crate::proto::admin::GetActivityRequest {};
+        assert!(get_activity.kept() == get_activity);
+        holds_no_secret("GetActivity", &get_activity.kept().encode_to_vec());
     }
 
     #[test]
@@ -1255,8 +1313,11 @@ mod tests {
 
         fn check<M: crate::grpc::admin::kept::Kept + Default + PartialEq>(name: &str, message: &M) {
             let method = parsed_method(name);
-            let redacted =
-                crate::grpc::admin::kept::redact_logged_body(&method, &message.encode_to_vec());
+            let redacted = crate::grpc::admin::kept::redact_logged_body(
+                &method,
+                &message.encode_to_vec(),
+                crate::grpc::admin::kept::PersonalData::Kept,
+            );
             let expected = message.kept().encode_to_vec();
             assert!(!expected.is_empty(), "{name}: test fixture must encode non-empty kept body");
             assert_eq!(redacted, expected, "{name}");
@@ -1377,7 +1438,7 @@ mod tests {
                 resolution: Some(
                     crate::proto::admin::resolve_pending_melt_request::Resolution::FailFinished(()),
                 ),
-                proof,
+                proof: proof.clone(),
             },
         );
         check(
@@ -1470,11 +1531,16 @@ mod tests {
                 from: Some(prost_types::Timestamp { seconds: 1_700_000_000, nanos: 0 }),
                 to: Some(prost_types::Timestamp { seconds: 1_800_000_000, nanos: 0 }),
                 mutations_only: Some(true),
+                redact_personal_data: Some(true),
             },
         );
         check(
             "ListAdmins",
-            &crate::proto::admin::ListAdminsRequest { after: Some(4), active_only: Some(true) },
+            &crate::proto::admin::ListAdminsRequest {
+                after: Some(4),
+                active_only: Some(true),
+                redact_personal_data: Some(true),
+            },
         );
         check(
             "SetControls",
@@ -1484,17 +1550,23 @@ mod tests {
                 motd_update: Some(crate::proto::admin::set_controls_request::MotdUpdate::Set(
                     "maintenance".to_owned(),
                 )),
+                proof,
             },
         );
 
         assert_eq!(
-            crate::grpc::admin::kept::redact_logged_body(&parsed_method("SignIn"), &[]),
+            crate::grpc::admin::kept::redact_logged_body(
+                &parsed_method("SignIn"),
+                &[],
+                crate::grpc::admin::kept::PersonalData::Kept,
+            ),
             Vec::<u8>::new(),
         );
         assert_eq!(
             crate::grpc::admin::kept::redact_logged_body(
                 &parsed_method("SignIn"),
                 &[0xff, 0xff, 0xff],
+                crate::grpc::admin::kept::PersonalData::Kept,
             ),
             Vec::<u8>::new(),
         );
@@ -1502,6 +1574,7 @@ mod tests {
             crate::grpc::admin::kept::redact_logged_body(
                 &parsed_method("UnknownLegacy"),
                 b"payload",
+                crate::grpc::admin::kept::PersonalData::Kept,
             ),
             Vec::<u8>::new(),
         );
@@ -1509,6 +1582,7 @@ mod tests {
             crate::grpc::admin::kept::redact_logged_body(
                 &parsed_method("EnrolTotp"),
                 b"unexpected-bytes",
+                crate::grpc::admin::kept::PersonalData::Kept,
             ),
             Vec::<u8>::new(),
         );
@@ -1522,9 +1596,95 @@ mod tests {
                 crate::grpc::admin::kept::redact_logged_body(
                     &parsed_method("SignIn"),
                     &bearer_email.encode_to_vec(),
+                    crate::grpc::admin::kept::PersonalData::Kept,
                 ),
                 Vec::<u8>::new(),
             );
         }
+    }
+
+    #[test]
+    fn personal_data_is_masked_only_when_the_caller_asks_for_it() {
+        for (redact, personal) in [
+            (None, crate::grpc::admin::kept::PersonalData::Kept),
+            (Some(false), crate::grpc::admin::kept::PersonalData::Kept),
+            (Some(true), crate::grpc::admin::kept::PersonalData::Masked),
+        ] {
+            assert_eq!(crate::grpc::admin::kept::PersonalData::from_redact(redact), personal);
+        }
+    }
+
+    fn masked<M: prost::Message + Default>(name: &str, message: &M) -> M {
+        let path = format!("/serialmint.admin.v1.AdminService/{name}");
+        let method = database::queries::admin_logs::StoredMethod::parse(&path).unwrap();
+        let body = crate::grpc::admin::kept::redact_logged_body(
+            &method,
+            &message.encode_to_vec(),
+            crate::grpc::admin::kept::PersonalData::Masked,
+        );
+        holds_no_secret(name, &body);
+        M::decode(body.as_slice()).unwrap()
+    }
+
+    #[test]
+    fn a_masked_sign_in_body_holds_only_the_start_and_the_domain_of_its_email() {
+        let sign_in = |email: &str| crate::proto::admin::SignInRequest {
+            email: email.to_owned(),
+            password: "hunter2!".to_owned(),
+            second_factor: None,
+        };
+        assert_eq!(masked("SignIn", &sign_in("admin@example.com")).email, "a***@example.com");
+        assert_eq!(masked("SignIn", &sign_in("not an email")).email, "***");
+        assert_eq!(masked("SignIn", &sign_in("")).email, "***");
+    }
+
+    #[test]
+    fn a_masked_body_holds_which_proof_was_given_and_no_passkey_material() {
+        let assertion = crate::proto::admin::PasskeyAssertion {
+            challenge: vec![7; 32],
+            credential_id: vec![9; 16],
+            client_data_json: b"{\"type\":\"webauthn.get\"}".to_vec(),
+            authenticator_data: vec![1; 37],
+            signature: vec![2; 70],
+            user_handle: Some(vec![3; 16]),
+        };
+        let proof_of = |assertion| {
+            Some(crate::proto::admin::StepUpProof {
+                by: Some(crate::proto::admin::step_up_proof::By::Passkey(assertion)),
+            })
+        };
+        let blank = crate::proto::admin::PasskeyAssertion::default();
+
+        let passkey_sign_in = masked(
+            "FinishPasskeySignIn",
+            &crate::proto::admin::FinishPasskeySignInRequest { assertion: Some(assertion.clone()) },
+        );
+        assert!(passkey_sign_in.assertion == Some(blank.clone()));
+
+        let set_controls = |proof| crate::proto::admin::SetControlsRequest {
+            mint_disabled: Some(true),
+            melt_disabled: None,
+            motd_update: None,
+            proof,
+        };
+        let kept = masked("SetControls", &set_controls(proof_of(assertion.clone())));
+        assert!(kept == set_controls(proof_of(blank.clone())));
+
+        let kept = masked(
+            "FinishAddPasskey",
+            &crate::proto::admin::FinishAddPasskeyRequest {
+                name: "Phone".to_owned(),
+                challenge: vec![8; 32],
+                client_data_json: b"{\"type\":\"webauthn.create\"}".to_vec(),
+                attestation_object: vec![0xa3],
+                proof: proof_of(assertion),
+            },
+        );
+        let expected = crate::proto::admin::FinishAddPasskeyRequest {
+            name: "Phone".to_owned(),
+            proof: proof_of(blank),
+            ..crate::proto::admin::FinishAddPasskeyRequest::default()
+        };
+        assert!(kept == expected);
     }
 }

@@ -1,0 +1,51 @@
+{
+	"name": "serialmint-admin-web",
+	"private": true,
+	"version": "0.0.1",
+	"type": "module",
+	"engines": {
+		"node": ">=24"
+	},
+	"scripts": {
+		"gen": "buf generate",
+		"predev": "npm run gen",
+		"dev": "vite dev",
+		"build": "npm run gen && vite build",
+		"check": "npm run gen && svelte-kit sync && svelte-check --fail-on-warnings",
+		"lint": "prettier --check . && eslint --max-warnings 0 .",
+		"format": "prettier --write .",
+		"test": "vitest run"
+	},
+	"imports": {
+		"#lib/*": "./src/lib/*"
+	},
+	"dependencies": {
+		"@bufbuild/protobuf": "^2.17.0",
+		"@connectrpc/connect": "^2.4.1",
+		"@connectrpc/connect-web": "^2.4.1",
+		"uqr": "^0.1.3"
+	},
+	"devDependencies": {
+		"@bufbuild/buf": "^1.76.0",
+		"@bufbuild/protoc-gen-es": "^2.17.0",
+		"@eslint/js": "^10.0.1",
+		"@sveltejs/adapter-static": "^4.0.0",
+		"@sveltejs/kit": "^3.0.0",
+		"@sveltejs/vite-plugin-svelte": "^7.2.0",
+		"@testing-library/dom": "^10.4.2",
+		"@testing-library/svelte": "^5.4.2",
+		"eslint": "^10.17.0",
+		"eslint-config-prettier": "^10.2.0",
+		"eslint-plugin-svelte": "^3.24.1",
+		"globals": "^17.15.0",
+		"happy-dom": "^21.0.4",
+		"prettier": "^3.8.3",
+		"prettier-plugin-svelte": "^4.1.0",
+		"svelte": "^5.61.1",
+		"svelte-check": "^4.6.0",
+		"typescript": "^6.0.3",
+		"typescript-eslint": "^8.76.0",
+		"vite": "^8.3.0",
+		"vitest": "^4.1.12"
+	}
+}

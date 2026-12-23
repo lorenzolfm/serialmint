@@ -86,6 +86,9 @@ impl Rpc {
             Self::SetControls => {
                 Some(database::queries::admin_user_permissions::PermissionMethod::SetControls)
             },
+            Self::GetActivity => {
+                Some(database::queries::admin_user_permissions::PermissionMethod::GetActivity)
+            },
         }
     }
 
@@ -129,7 +132,8 @@ impl Rpc {
             | Self::ResolvePendingMelt
             | Self::GetSolvency
             | Self::GetControls
-            | Self::SetControls => Session::Required,
+            | Self::SetControls
+            | Self::GetActivity => Session::Required,
         }
     }
 
@@ -161,6 +165,7 @@ impl Rpc {
             | Self::ListAdmins
             | Self::GetSolvency
             | Self::GetControls
+            | Self::GetActivity
             | Self::ListAdminLogs => false,
             Self::SignIn
             | Self::SignOut
@@ -275,6 +280,9 @@ impl Permission {
 
     pub const SET_CONTROLS: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::SetControls);
+
+    pub const GET_ACTIVITY: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::GetActivity);
 
     #[must_use]
     pub const fn from_rpc(rpc: Rpc) -> Option<Self> {
@@ -1040,6 +1048,7 @@ pub(crate) mod tests {
             "GetSolvency",
             "GetControls",
             "SetControls",
+            "GetActivity",
         ];
 
         let names: Vec<&str> =
@@ -1097,6 +1106,7 @@ pub(crate) mod tests {
         assert_eq!(crate::admin_permissions::Permission::GET_SOLVENCY, permission("GetSolvency"));
         assert_eq!(crate::admin_permissions::Permission::GET_CONTROLS, permission("GetControls"));
         assert_eq!(crate::admin_permissions::Permission::SET_CONTROLS, permission("SetControls"));
+        assert_eq!(crate::admin_permissions::Permission::GET_ACTIVITY, permission("GetActivity"));
     }
 
     #[test]
@@ -1119,6 +1129,7 @@ pub(crate) mod tests {
             "GetSolvency",
             "GetControls",
             "SetControls",
+            "GetActivity",
         ] {
             let found = crate::admin_permissions::Permission::from_path(&path(name));
             assert_eq!(found, Ok(permission(name)), "{name}");

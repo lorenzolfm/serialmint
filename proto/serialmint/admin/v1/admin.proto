@@ -38,6 +38,7 @@ service AdminService {
   rpc GetSolvency(GetSolvencyRequest) returns (GetSolvencyResponse);
   rpc GetControls(GetControlsRequest) returns (GetControlsResponse);
   rpc SetControls(SetControlsRequest) returns (SetControlsResponse);
+  rpc GetActivity(GetActivityRequest) returns (GetActivityResponse);
 }
 
 message SignInRequest {
@@ -76,6 +77,8 @@ message WhoAmIRequest {}
 message WhoAmIResponse {
   string public_id = 1;
   bool password_must_change = 2;
+  repeated string permissions = 3;
+  bool totp_on = 4;
 }
 
 message EnrolTotpRequest {}
@@ -459,6 +462,7 @@ message ListAdminLogsRequest {
   optional google.protobuf.Timestamp from = 8;
   optional google.protobuf.Timestamp to = 9;
   optional bool mutations_only = 10;
+  optional bool redact_personal_data = 11;
 }
 
 message AdminLogSession {
@@ -486,6 +490,7 @@ message ListAdminLogsResponse {
 message ListAdminsRequest {
   optional int64 after = 1;
   optional bool active_only = 2;
+  optional bool redact_personal_data = 3;
 }
 
 message Admin {
@@ -572,6 +577,12 @@ message GetSolvencyResponse {
   uint64 pending_melt_fee_reserve_satoshis = 8;
   optional uint64 total_liabilities_satoshis = 9;
   SolvencyEvaluation evaluation = 10;
+  optional uint64 liabilities_max_satoshis = 11;
+  oneof paying_account {
+    google.protobuf.Empty paying_account_unset = 12;
+    google.protobuf.Empty paying_account_unavailable = 13;
+    uint64 paying_account_satoshis = 14;
+  }
 }
 
 message GetControlsRequest {}
@@ -581,11 +592,22 @@ message OperationalControlsChange {
   string by_public_id = 2;
 }
 
+message OperationalLimits {
+  uint64 mint_min_satoshis = 1;
+  uint64 mint_max_satoshis = 2;
+  google.protobuf.Duration mint_quote_life = 3;
+  uint64 melt_min_satoshis = 4;
+  uint64 melt_max_satoshis = 5;
+  google.protobuf.Duration melt_quote_life = 6;
+  optional uint64 liabilities_max_satoshis = 7;
+}
+
 message GetControlsResponse {
   bool mint_disabled = 1;
   bool melt_disabled = 2;
   optional string motd = 3;
   OperationalControlsChange last_change = 4;
+  OperationalLimits limits = 5;
 }
 
 message SetControlsRequest {
@@ -596,10 +618,33 @@ message SetControlsRequest {
     google.protobuf.Empty clear = 4;
     string set = 5;
   }
+  StepUpProof proof = 6;
 }
 
 message SetControlsResponse {
   bool mint_disabled = 1;
   bool melt_disabled = 2;
   optional string motd = 3;
+}
+
+message GetActivityRequest {}
+
+message ActivityDay {
+  google.protobuf.Timestamp start = 1;
+  uint64 mints = 2;
+  uint64 minted_satoshis = 3;
+  uint64 melts = 4;
+  uint64 melted_satoshis = 5;
+  uint64 melt_fees_satoshis = 6;
+}
+
+message ActivityErrors {
+  uint64 failed_cron_runs = 1;
+  uint64 dead_messages = 2;
+  uint64 unavailable_payments = 3;
+}
+
+message GetActivityResponse {
+  repeated ActivityDay days = 1;
+  ActivityErrors errors = 2;
 }

@@ -221,6 +221,8 @@ If a deficit remains unexplained after sections 2 and 3, or if section 4 confirm
 
    `--yes` skips the confirmation that `controls set` asks for before it stops minting or
    melting. Without a terminal, the command refuses to stop them unless you pass it.
+   Every `controls set` also asks for your password and an authenticator or recovery code. The
+   admin web page's Controls screen makes the same changes with a passkey.
 
    Pausing rejects new mint quotes (`20003`), new melt quotes, and new melts (`20010`) and
    updates `GET /v1/info` across all pods without restarting. Already-paid mint quotes, in-flight

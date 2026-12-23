@@ -210,6 +210,11 @@ jobs:
       - name: Build the image
         run: nix build -L --no-update-lock-file --out-link result-image .#image
 
+      - name: Build and serve the admin page's image
+        run: >-
+          nix build -L --no-update-lock-file --out-link result-admin-image
+          .#checks.x86_64-linux.adminImage
+
       - name: Check and start the image
         run: |
           image=$(docker load --input result-image | sed -n 's/^Loaded image: //p')
