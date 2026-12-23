@@ -652,3 +652,55 @@ async fn quote_rate_limits_ignore_untrusted_forwarded_for_header() {
         })
     );
 }
+
+#[tokio::test]
+async fn a_cached_pause_refuses_quotes_without_the_database_or_the_invoice() {
+    let paused = features::operational_controls::ControlsCache::new(
+        features::operational_controls::VersionedSnapshot {
+            state_version: 1,
+            snapshot: features::operational_controls::Snapshot {
+                mint_disabled: true,
+                melt_disabled: true,
+                motd: None,
+            },
+        },
+    );
+    let tasks = stop::Tasks::new();
+    let (draining, _drain) = stop::Draining::within(&tasks);
+    let router_with = |operational_controls| {
+        let state = ws_test_state(features::forwarded::TrustedProxies::none());
+        let state = handlers::state::AppState { operational_controls, ..state };
+        handlers::rest::router(state, draining.clone())
+    };
+    let running = router_with(features::operational_controls::ControlsCache::default());
+    let paused = router_with(paused);
+    let post = async |router: &axum::Router, path: &str, body: &serde_json::Value| {
+        let request = axum::http::Request::post(path)
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        let response = tower::ServiceExt::oneshot(router.clone(), request).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        (status, body["code"].as_u64().unwrap())
+    };
+
+    let mint = "/v1/mint/quote/bolt11";
+    let melt = "/v1/melt/quote/bolt11";
+    let mint_body = serde_json::json!({ "amount": 8, "unit": "sat" });
+    let melt_body = serde_json::json!({ "request": "not an invoice", "unit": "sat" });
+    let bad_request = axum::http::StatusCode::BAD_REQUEST;
+    assert_eq!(post(&paused, mint, &mint_body).await, (bad_request, 20003));
+    assert_eq!(post(&paused, melt, &melt_body).await, (bad_request, 20010));
+
+    let unavailable = axum::http::StatusCode::SERVICE_UNAVAILABLE;
+    let unprocessable = axum::http::StatusCode::UNPROCESSABLE_ENTITY;
+    assert_eq!(post(&running, mint, &mint_body).await, (unavailable, 0));
+    assert_eq!(post(&running, melt, &melt_body).await, (unprocessable, 0));
+
+    let mint_in_dollars = serde_json::json!({ "amount": 8, "unit": "usd" });
+    let melt_in_dollars = serde_json::json!({ "request": "not an invoice", "unit": "usd" });
+    assert_eq!(post(&paused, mint, &mint_in_dollars).await, (bad_request, 11013));
+    assert_eq!(post(&paused, melt, &melt_in_dollars).await, (bad_request, 11013));
+}

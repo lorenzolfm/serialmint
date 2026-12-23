@@ -959,6 +959,7 @@ async fn check_quote_for_melt(
 async fn melt_preflight(
     connection: &mut database::ReadConnection<'_>,
     mint_keys: &crate::keysets::MintKeys,
+    controls: &crate::operational_controls::ControlsCache,
     staged: &StagedMelt,
 ) -> Result<PreflightOutcome, database::Error> {
     let Some(quote) =
@@ -971,8 +972,7 @@ async fn melt_preflight(
         QuoteCheck::Unpaid(quote) => quote,
         QuoteCheck::Finished(outcome) => return Ok(PreflightOutcome::Finished(outcome)),
     };
-    let controls = database::queries::operational_controls::current(connection).await?;
-    if controls.state.melt_disabled {
+    if controls.snapshot().melt_disabled {
         return Ok(PreflightOutcome::Finished(MeltOutcome::MeltDisabled));
     }
     if let Some(active) = database::queries::melt_quotes::find_active_by_payment_hash(
@@ -1225,12 +1225,14 @@ pub async fn melt(
         return Ok(MeltOutcome::MaxOutputsExceeded);
     };
 
-    melt_batched(database, mint_keys, quote_id, inputs, outputs).await
+    let controls = crate::operational_controls::ControlsCache::default();
+    melt_batched(database, mint_keys, &controls, quote_id, inputs, outputs).await
 }
 
 pub async fn melt_batched(
     database: &database::Pool,
     mint_keys: &std::sync::Arc<crate::keysets::MintKeys>,
+    controls: &crate::operational_controls::ControlsCache,
     quote_id: MeltQuoteId,
     inputs: crate::swap::SwapBatch<crate::swap::ProofInput>,
     outputs: crate::swap::QueryBatch<BlankOutputInput>,
@@ -1246,9 +1248,16 @@ pub async fn melt_batched(
 
     let keys_for_preflight = std::sync::Arc::clone(mint_keys);
     let staged_for_preflight = std::sync::Arc::clone(&staged);
+    let controls_for_preflight = controls.clone();
     let preflight = database
         .read(async move |connection| {
-            melt_preflight(connection, &keys_for_preflight, &staged_for_preflight).await
+            melt_preflight(
+                connection,
+                &keys_for_preflight,
+                &controls_for_preflight,
+                &staged_for_preflight,
+            )
+            .await
         })
         .await
         .map_err(MeltError::Database)?;
@@ -5671,6 +5680,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_cached_pause_refuses_new_melts_in_preflight_and_still_answers_replays() {
+        let (_test_database, pool, mint_keys, keyset) = setup(1).await;
+        let preimage = database::queries::melt_quotes::PaymentPreimage::new([0x90; 32]);
+        let invoice = signed_invoice(Some(8_000), preimage, 2_000_000_000, 3600);
+        let crate::melt::QuoteOutcome::Quoted { quote_id, .. } = crate::melt::quote(
+            &pool,
+            database::queries::keysets::MintUnit::Sat,
+            invoice,
+            None,
+            &test_node_info(),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Quoted");
+        };
+        let proof = make_proof(&mint_keys, &keyset, 16, "cached-pause");
+        let running = crate::operational_controls::ControlsCache::default();
+        let paused = crate::operational_controls::ControlsCache::new(
+            crate::operational_controls::VersionedSnapshot {
+                state_version: 1,
+                snapshot: crate::operational_controls::Snapshot {
+                    melt_disabled: true,
+                    ..crate::operational_controls::Snapshot::default()
+                },
+            },
+        );
+        let melt = async |controls: &crate::operational_controls::ControlsCache, budget| {
+            let inputs = crate::swap::SwapBatch::try_from_vec(vec![proof.clone()]).unwrap();
+            let outputs = crate::swap::QueryBatch::try_from_vec(Vec::new()).unwrap();
+            database::within(
+                budget,
+                crate::melt::melt_batched(&pool, &mint_keys, controls, quote_id, inputs, outputs),
+            )
+            .await
+            .unwrap()
+        };
+
+        let refused = melt(&paused, database::Budget::of(1)).await;
+        assert_eq!(refused, crate::melt::MeltOutcome::MeltDisabled);
+
+        let sent = melt(&running, database::Budget::of(2)).await;
+        assert!(matches!(sent, crate::melt::MeltOutcome::Sent { .. }));
+        let pending_replay = melt(&paused, database::Budget::of(1)).await;
+        assert!(matches!(pending_replay, crate::melt::MeltOutcome::Sent { .. }));
+
+        let settled = database::within(
+            database::Budget::of(2),
+            crate::melt::settled(&pool, &mint_keys, quote_id.digest(), preimage, 0),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(settled, crate::melt::SettleOutcome::Settled { .. }));
+        let paid_replay = melt(&paused, database::Budget::of(1)).await;
+        assert!(matches!(paid_replay, crate::melt::MeltOutcome::Replayed { .. }));
+    }
+
+    #[tokio::test]
     async fn warm_and_cold_melt_and_settle_statement_counts_and_cache_behavior() {
         let (test_database, pool, mint_keys, keyset) = setup(2).await;
         let node_info = test_node_info();
@@ -5716,7 +5782,7 @@ mod tests {
             })
             .await;
         assert!(matches!(sent_with_change, crate::melt::MeltOutcome::Sent { .. }));
-        assert_eq!(melt_with_change_statements, 15);
+        assert_eq!(melt_with_change_statements, 14);
 
         let (warm_settled, warm_settle_statements) =
             measure_statements(&test_database, |measure_pool| {
@@ -5781,7 +5847,7 @@ mod tests {
             })
             .await;
         assert!(matches!(sent_no_change, crate::melt::MeltOutcome::Sent { .. }));
-        assert_eq!(melt_no_change_statements, 12);
+        assert_eq!(melt_no_change_statements, 11);
 
         let preimage_cold = database::queries::melt_quotes::PaymentPreimage::new([0x93; 32]);
         let invoice_cold = signed_invoice(Some(8_000), preimage_cold, future_seconds, 3600);
@@ -5821,7 +5887,7 @@ mod tests {
             })
             .await;
         assert!(matches!(sent_cold, crate::melt::MeltOutcome::Sent { .. }));
-        assert_eq!(cold_melt_statements, 16);
+        assert_eq!(cold_melt_statements, 15);
         let (cached_after_melt, missing_after_melt) =
             cold_melt_keys.cached_metadata(&[keyset.keyset_id()]);
         assert_eq!(missing_after_melt, Vec::new());

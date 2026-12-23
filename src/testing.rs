@@ -25,6 +25,8 @@ pub(crate) struct Served {
     mint_keys: std::sync::Arc<features::keysets::MintKeys>,
     database: database_runtime::Database,
     router: axum::Router,
+    state: handlers::state::AppState,
+    draining: stop::Draining,
     _drain: stop::Drain,
     _tasks: stop::Tasks,
 }
@@ -262,7 +264,7 @@ impl Served {
         );
         tokio::spawn(serve_rest);
 
-        let router = handlers::rest::router(state, draining);
+        let router = handlers::rest::router(state.clone(), draining.clone());
         let grpc_url = format!("http://{address}");
         let admin_url = format!("http://{admin_address}");
         let ws_url = format!("ws://{rest_address}/v1/ws");
@@ -276,6 +278,8 @@ impl Served {
             mint_keys,
             database,
             router,
+            state,
+            draining,
             _drain: drain,
             _tasks: tasks,
         })
@@ -422,6 +426,14 @@ impl Served {
             Ok(response) => response,
             Err(infallible) => match infallible {},
         }
+    }
+
+    pub(crate) fn peer_router(
+        &self,
+        operational_controls: features::operational_controls::ControlsCache,
+    ) -> axum::Router {
+        let state = handlers::state::AppState { operational_controls, ..self.state.clone() };
+        handlers::rest::router(state, self.draining.clone())
     }
 
     pub(crate) fn database_pool(&self) -> database::Pool {

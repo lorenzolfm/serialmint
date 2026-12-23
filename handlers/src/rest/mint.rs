@@ -145,6 +145,12 @@ async fn post_mint_quote(
         },
     };
 
+    if state.operational_controls.snapshot().mint_disabled {
+        return Err(crate::rest::cashu::CashuRefusal::protocol(
+            crate::rest::cashu::CashuProtocolError::MintingDisabled,
+        ));
+    }
+
     let Ok(permit) = features::mint::reserve_watch(&state.mint_quote_watch) else {
         return Err(crate::rest::cashu::CashuRefusal::service_unavailable(
             "invoice is not available, try again",

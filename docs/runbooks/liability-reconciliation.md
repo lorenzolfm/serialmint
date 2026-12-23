@@ -242,6 +242,11 @@ If a deficit remains unexplained after sections 2 and 3, or if section 4 confirm
    serialmint admin controls get
    ```
 
+   Each pod keeps refusing new quotes and melts until its cached controls refresh. That is
+   usually immediate, but takes about 30 seconds if the pod misses the notification.
+   `serialmint admin controls get` reads the database, not that cache. `GET /v1/info` on a pod
+   shows what the pod has cached.
+
 ## 6. Verify audit logs
 
 Confirm that your reconciliation queries and any circuit breaker changes were recorded in the

@@ -135,6 +135,11 @@ async fn post_melt_quote(
             crate::rest::cashu::CashuProtocolError::UnitUnsupported,
         ));
     };
+    if state.operational_controls.snapshot().melt_disabled {
+        return Err(crate::rest::cashu::CashuRefusal::protocol(
+            crate::rest::cashu::CashuProtocolError::MeltingDisabled,
+        ));
+    }
     let option = options.and_then(|value| value.amountless).map(|amountless| {
         features::melt::QuoteOption::Amountless { amount_milli_satoshis: amountless.amount_msat }
     });
@@ -293,26 +298,32 @@ async fn post_melt(
     })
     .await??;
 
-    let outcome =
-        features::melt::melt_batched(&state.database, &state.mint_keys, quote_id, inputs, outputs)
-            .await
-            .map_err(|error| match error {
-                features::melt::MeltError::Database(database_error) => {
-                    crate::rest::cashu::CashuRefusal::database(&database_error)
-                },
-                features::melt::MeltError::Derivation(derivation_error) => {
-                    tracing::error!(error = %derivation_error, "melt keyset derivation failed");
-                    crate::rest::cashu::CashuRefusal::internal()
-                },
-                features::melt::MeltError::HashToCurve(hash_error) => {
-                    tracing::error!(error = %hash_error, "melt hash_to_curve failed");
-                    crate::rest::cashu::CashuRefusal::internal()
-                },
-                features::melt::MeltError::CryptoCancelled(cancel_error) => {
-                    tracing::error!(error = %cancel_error, "melt cryptography task was cancelled");
-                    crate::rest::cashu::CashuRefusal::internal()
-                },
-            })?;
+    let outcome = features::melt::melt_batched(
+        &state.database,
+        &state.mint_keys,
+        &state.operational_controls,
+        quote_id,
+        inputs,
+        outputs,
+    )
+    .await
+    .map_err(|error| match error {
+        features::melt::MeltError::Database(database_error) => {
+            crate::rest::cashu::CashuRefusal::database(&database_error)
+        },
+        features::melt::MeltError::Derivation(derivation_error) => {
+            tracing::error!(error = %derivation_error, "melt keyset derivation failed");
+            crate::rest::cashu::CashuRefusal::internal()
+        },
+        features::melt::MeltError::HashToCurve(hash_error) => {
+            tracing::error!(error = %hash_error, "melt hash_to_curve failed");
+            crate::rest::cashu::CashuRefusal::internal()
+        },
+        features::melt::MeltError::CryptoCancelled(cancel_error) => {
+            tracing::error!(error = %cancel_error, "melt cryptography task was cancelled");
+            crate::rest::cashu::CashuRefusal::internal()
+        },
+    })?;
 
     let pending_quote = match outcome {
         features::melt::MeltOutcome::Sent { quote } => quote,
