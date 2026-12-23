@@ -339,19 +339,138 @@ impl GlobalFlag {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum AdminParseError {
+    MissingSubcommand,
+    UnknownSubcommand(String),
+    UnrecognizedOption(String),
+    UnexpectedArgument(String),
+    UnexpectedSecret,
+    MissingArgument(&'static str),
+    MissingValue { flag: String, expected: &'static str },
+    Repeated(String),
+    Invalid(String),
+}
+
+impl AdminParseError {
+    fn unknown_subcommand(token: &str) -> Self {
+        if token.starts_with('-') {
+            Self::UnrecognizedOption(token.to_owned())
+        } else {
+            Self::UnknownSubcommand(token.to_owned())
+        }
+    }
+
+    fn unexpected(token: &str) -> Self {
+        if token.starts_with('-') {
+            Self::UnrecognizedOption(token.to_owned())
+        } else {
+            Self::UnexpectedArgument(token.to_owned())
+        }
+    }
+
+    fn unexpected_secret(token: &str) -> Self {
+        if token.starts_with("--") {
+            Self::UnrecognizedOption(option_name(token).to_owned())
+        } else {
+            Self::UnexpectedSecret
+        }
+    }
+}
+
+impl std::fmt::Display for AdminParseError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingSubcommand => formatter.write_str("missing subcommand"),
+            Self::UnknownSubcommand(token) => write!(formatter, "unknown subcommand '{token}'"),
+            Self::UnrecognizedOption(token) => write!(formatter, "unrecognized option '{token}'"),
+            Self::UnexpectedArgument(token) => write!(formatter, "unexpected argument '{token}'"),
+            Self::UnexpectedSecret => formatter
+                .write_str("unexpected argument (not shown, as secrets are read from a prompt)"),
+            Self::MissingArgument(name) => write!(formatter, "{name} is required"),
+            Self::MissingValue { flag, expected } => {
+                write!(formatter, "{flag} requires {expected}")
+            },
+            Self::Repeated(flag) => write!(formatter, "{flag} specified more than once"),
+            Self::Invalid(reason) => formatter.write_str(reason),
+        }
+    }
+}
+
+impl From<String> for AdminParseError {
+    fn from(reason: String) -> Self {
+        Self::Invalid(reason)
+    }
+}
+
+const COMMANDS_WITH_SHARED_HELP: [(&str, crate::commands::HelpTopic); 6] = [
+    ("admin totp enrol", crate::commands::HelpTopic::AdminTotp),
+    ("admin totp confirm", crate::commands::HelpTopic::AdminTotp),
+    ("admin totp remove", crate::commands::HelpTopic::AdminTotp),
+    ("admin crons list", crate::commands::HelpTopic::AdminCrons),
+    ("admin crons enable", crate::commands::HelpTopic::AdminCrons),
+    ("admin crons disable", crate::commands::HelpTopic::AdminCrons),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SubcommandContext {
+    command: &'static str,
+    help: crate::commands::HelpTopic,
+}
+
+impl SubcommandContext {
+    fn resolve(words: &[String]) -> Self {
+        let is_named = |command: &str| {
+            let mut words = words.iter();
+            let mut names = command.split(' ');
+            names.next() == Some("admin")
+                && names.all(|name| words.next().is_some_and(|word| word == name))
+        };
+        crate::commands::HelpTopic::ALL
+            .into_iter()
+            .map(|help| (help.command(), help))
+            .chain(COMMANDS_WITH_SHARED_HELP)
+            .filter(|(command, _)| is_named(command))
+            .max_by_key(|(command, _)| command.len())
+            .map_or(
+                Self { command: "admin", help: crate::commands::HelpTopic::Admin },
+                |(command, help)| Self { command, help },
+            )
+    }
+
+    fn format(self, error: &AdminParseError) -> String {
+        let message = format!("{}: {error}", self.command);
+        crate::commands::parse_error(crate::commands::escape_argument(&message), self.help)
+    }
+}
+
+fn option_name(token: &str) -> &str {
+    token.split_once('=').map_or(token, |(name, _)| name)
+}
+
 fn contains_help(args: &[String]) -> bool {
     args.iter().any(|arg| crate::commands::is_help(arg))
+}
+
+fn take_global_value<T>(
+    iter: &mut std::slice::Iter<'_, String>,
+    flag: &str,
+    slot: &mut Option<T>,
+    expected: &'static str,
+    parse: impl FnOnce(&str) -> Result<T, String>,
+) -> Result<(), AdminParseError> {
+    if iter.as_slice().first().is_some_and(|value| value.starts_with('-')) {
+        return Err(AdminParseError::MissingValue { flag: flag.to_owned(), expected });
+    }
+    take_flag_value(iter, flag, slot, expected, parse)
 }
 
 fn take_path_flag(
     iter: &mut std::slice::Iter<'_, String>,
     flag: &str,
     slot: &mut Option<std::path::PathBuf>,
-) -> Result<(), String> {
-    take_flag_value(iter, flag, slot, "a path", |value| {
-        if value.starts_with('-') {
-            return Err(format!("{flag} requires a path"));
-        }
+) -> Result<(), AdminParseError> {
+    take_global_value(iter, flag, slot, "a path", |value| {
         if value.is_empty() {
             return Err(format!("{flag} must not be empty"));
         }
@@ -369,34 +488,37 @@ pub(crate) fn parse(words: &[String]) -> Result<Parsed, String> {
     let mut endpoint = None;
     let mut session_file = None;
     let mut ca_cert = None;
-    let mut has_remote_flags = false;
+    let mut remote_flag = None;
+    let mut refused = None;
     let mut rest = Vec::with_capacity(words.len());
     let mut iter = words.iter();
     while let Some(word) = iter.next() {
-        match GlobalFlag::parse(word) {
-            Some(GlobalFlag::Endpoint) => {
-                has_remote_flags = true;
-                take_flag_value(
-                    &mut iter,
-                    word,
-                    &mut endpoint,
-                    "a URI or host:port address",
-                    str::parse::<AdminEndpoint>,
-                )?;
-            },
-            Some(GlobalFlag::SessionFile) => {
-                has_remote_flags = true;
-                take_path_flag(&mut iter, word, &mut session_file)?;
-            },
-            Some(GlobalFlag::CaCert) => {
-                has_remote_flags = true;
-                take_path_flag(&mut iter, word, &mut ca_cert)?;
-            },
-            None => rest.push(word.clone()),
+        let Some(flag) = GlobalFlag::parse(word) else {
+            rest.push(word.clone());
+            continue;
+        };
+        remote_flag.get_or_insert(word.as_str());
+        let taken = match flag {
+            GlobalFlag::Endpoint => take_global_value(
+                &mut iter,
+                word,
+                &mut endpoint,
+                "a URI or host:port address",
+                str::parse::<AdminEndpoint>,
+            ),
+            GlobalFlag::SessionFile => take_path_flag(&mut iter, word, &mut session_file),
+            GlobalFlag::CaCert => take_path_flag(&mut iter, word, &mut ca_cert),
+        };
+        if let Err(error) = taken {
+            refused.get_or_insert(error);
         }
     }
-    let outcome = parse_action(&rest, has_remote_flags)?;
-    let operation = match outcome {
+    let context = SubcommandContext::resolve(&rest);
+    let outcome = match refused {
+        Some(error) => Err(error),
+        None => parse_action(&rest, remote_flag),
+    };
+    let operation = match outcome.map_err(|error| context.format(&error))? {
         ParsedAction::Help(topic) => return Ok(Parsed::Help(topic)),
         ParsedAction::PermissionsMethods => return Ok(Parsed::PermissionsMethods),
         ParsedAction::Operation(operation) => operation,
@@ -404,104 +526,83 @@ pub(crate) fn parse(words: &[String]) -> Result<Parsed, String> {
     Ok(Parsed::Request(Box::new(Request { endpoint, ca_cert, session_file, operation })))
 }
 
-fn parse_action(words: &[String], has_remote_flags: bool) -> Result<ParsedAction, String> {
-    let Some((first, tail)) = words.split_first() else {
-        return Err(crate::commands::parse_error(
-            "admin: missing subcommand",
-            crate::commands::HelpTopic::Admin,
-        ));
-    };
+fn parse_action(
+    words: &[String],
+    remote_flag: Option<&str>,
+) -> Result<ParsedAction, AdminParseError> {
+    let (first, tail) = words.split_first().ok_or(AdminParseError::MissingSubcommand)?;
     let first = first.as_str();
     if crate::commands::is_help(first) {
         if tail.is_empty() {
             return Ok(ParsedAction::Help(crate::commands::HelpTopic::Admin));
         }
-        return Err(crate::commands::parse_error(
-            format!("admin: {first} takes no extra arguments"),
-            crate::commands::HelpTopic::Admin,
-        ));
+        return Err(format!("{first} takes no extra arguments").into());
     }
     if let Some(local) = crate::commands::LocalAdminCommand::parse(first) {
         assert!(
-            has_remote_flags,
+            remote_flag.is_some(),
             "local admin command '{}' reached remote parser without remote flags",
             local.name(),
         );
         if contains_help(tail) {
             return Ok(ParsedAction::Help(local.help_topic()));
         }
-        return Err(crate::commands::parse_error(
-            format!(
-                "admin {}: direct-database commands do not accept remote gRPC flags",
-                local.name(),
-            ),
-            local.help_topic(),
+        return Err(AdminParseError::Invalid(
+            "direct-database commands do not accept remote gRPC flags".to_owned(),
         ));
     }
     match first {
         "sign-in" => parse_sign_in(tail),
         "sign-out" => expect_empty(
-            "sign-out",
             tail,
             Action::SignOut,
+            AdminParseError::unexpected,
             crate::commands::HelpTopic::AdminSignOut,
         ),
         "change-password" => expect_empty(
-            "change-password",
             tail,
             Action::ChangePassword,
+            AdminParseError::unexpected_secret,
             crate::commands::HelpTopic::AdminChangePassword,
         ),
         "whoami" => parse_json_only(
-            "whoami",
             tail,
             |json| Action::WhoAmI { json },
             crate::commands::HelpTopic::AdminWhoAmI,
         ),
         "list" => parse_list_admins(tail),
         "totp" => parse_totp(tail),
-        "permissions" => parse_permissions(tail),
+        "permissions" => match (parse_permissions(tail)?, remote_flag) {
+            (ParsedAction::PermissionsMethods, Some(flag)) => {
+                Err(format!("offline commands do not accept remote gRPC flags like {flag}").into())
+            },
+            (action, _) => Ok(action),
+        },
         "crons" => parse_crons(tail),
         "keysets" => parse_keysets(tail),
         "logs" => parse_logs(tail),
         "melts" => parse_melts(tail),
         "messages" => parse_messages(tail),
         "solvency" => parse_json_only(
-            "solvency",
             tail,
             |json| Action::Solvency { json },
             crate::commands::HelpTopic::AdminSolvency,
         ),
         "activity" => parse_json_only(
-            "activity",
             tail,
             |json| Action::Activity { json },
             crate::commands::HelpTopic::AdminActivity,
         ),
         "controls" => parse_controls(tail),
-        other if other.starts_with('-') => {
-            let shown = crate::commands::escape_argument(other);
-            Err(crate::commands::parse_error(
-                format!("admin: unrecognized option '{shown}'"),
-                crate::commands::HelpTopic::Admin,
-            ))
-        },
-        other => {
-            let shown = crate::commands::escape_argument(other);
-            Err(crate::commands::parse_error(
-                format!("admin: unknown subcommand '{shown}'"),
-                crate::commands::HelpTopic::Admin,
-            ))
-        },
+        other => Err(AdminParseError::unknown_subcommand(other)),
     }
 }
 
 fn parse_json_only(
-    name: &str,
     tail: &[String],
     build: impl FnOnce(bool) -> Action,
     help: crate::commands::HelpTopic,
-) -> Result<ParsedAction, String> {
+) -> Result<ParsedAction, AdminParseError> {
     if contains_help(tail) {
         return Ok(ParsedAction::Help(help));
     }
@@ -511,41 +612,40 @@ fn parse_json_only(
             "--json" => {
                 set_switch("--json", &mut json)?;
             },
-            other => return Err(format!("admin {name}: unexpected argument {other}")),
+            other => return Err(AdminParseError::unexpected(other)),
         }
     }
     Ok(ParsedAction::authenticated(build(json)))
 }
 
 fn expect_empty(
-    name: &str,
     tail: &[String],
     action: Action,
+    refuse: impl FnOnce(&str) -> AdminParseError,
     help: crate::commands::HelpTopic,
-) -> Result<ParsedAction, String> {
+) -> Result<ParsedAction, AdminParseError> {
     if contains_help(tail) {
         return Ok(ParsedAction::Help(help));
     }
-    if tail.is_empty() {
-        Ok(ParsedAction::authenticated(action))
-    } else {
-        Err(format!("admin {name}: takes no extra arguments"))
+    match tail.first() {
+        None => Ok(ParsedAction::authenticated(action)),
+        Some(extra) => Err(refuse(extra)),
     }
 }
 
-fn parse_sign_in(tail: &[String]) -> Result<ParsedAction, String> {
+fn parse_sign_in(tail: &[String]) -> Result<ParsedAction, AdminParseError> {
     if contains_help(tail) {
         return Ok(ParsedAction::Help(crate::commands::HelpTopic::AdminSignIn));
     }
     match tail {
-        [email] if !email.starts_with('-') => {
-            Ok(ParsedAction::Operation(Operation::SignIn { email: email.clone() }))
-        },
-        _ => Err("usage: serialmint admin sign-in <email>".to_owned()),
+        [] => Err(AdminParseError::MissingArgument("<email>")),
+        [option, ..] if option.starts_with('-') => Err(AdminParseError::unexpected_secret(option)),
+        [email] => Ok(ParsedAction::Operation(Operation::SignIn { email: email.clone() })),
+        [_, extra, ..] => Err(AdminParseError::unexpected_secret(extra)),
     }
 }
 
-fn parse_list_admins(tail: &[String]) -> Result<ParsedAction, String> {
+fn parse_list_admins(tail: &[String]) -> Result<ParsedAction, AdminParseError> {
     if contains_help(tail) {
         return Ok(ParsedAction::Help(crate::commands::HelpTopic::AdminList));
     }
@@ -556,43 +656,38 @@ fn parse_list_admins(tail: &[String]) -> Result<ParsedAction, String> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--after" => {
-                if after.is_some() {
-                    return Err("--after specified more than once".to_owned());
-                }
-                let Some(value) = args.next() else {
-                    return Err("--after requires a positive admin id".to_owned());
-                };
-                let raw = parse_i64("--after", value)?;
-                let id = database::types::AdminUserId::from_positive(raw)
-                    .ok_or_else(|| format!("--after {raw}: must be between 1 and {}", i32::MAX))?;
-                after = Some(id);
+                take_flag_value(&mut args, arg, &mut after, "a positive admin id", |value| {
+                    let raw = parse_i64(arg, value)?;
+                    database::types::AdminUserId::from_positive(raw)
+                        .ok_or_else(|| format!("{arg} {raw}: must be between 1 and {}", i32::MAX))
+                })?;
             },
             "--active-only" => {
-                if active_only {
-                    return Err("--active-only specified more than once".to_owned());
-                }
-                active_only = true;
+                set_switch("--active-only", &mut active_only)?;
             },
             "--json" => {
                 set_switch("--json", &mut json)?;
             },
-            other => {
-                return Err(format!("admin list: unexpected argument {other}"));
-            },
+            other => return Err(AdminParseError::unexpected(other)),
         }
     }
     Ok(ParsedAction::authenticated(Action::AdminsList { after, active_only, json }))
 }
 
-fn parse_totp(tail: &[String]) -> Result<ParsedAction, String> {
+fn parse_totp(tail: &[String]) -> Result<ParsedAction, AdminParseError> {
     if contains_help(tail) {
         return Ok(ParsedAction::Help(crate::commands::HelpTopic::AdminTotp));
     }
-    match tail {
-        [sub] if sub == "enrol" => Ok(ParsedAction::authenticated(Action::TotpEnrol)),
-        [sub] if sub == "confirm" => Ok(ParsedAction::authenticated(Action::TotpConfirm)),
-        [sub] if sub == "remove" => Ok(ParsedAction::authenticated(Action::TotpRemove)),
-        _ => Err("usage: serialmint admin totp <enrol|confirm|remove>".to_owned()),
+    let (sub, extra) = tail.split_first().ok_or(AdminParseError::MissingSubcommand)?;
+    let action = match sub.as_str() {
+        "enrol" => Action::TotpEnrol,
+        "confirm" => Action::TotpConfirm,
+        "remove" => Action::TotpRemove,
+        other => return Err(AdminParseError::unknown_subcommand(other)),
+    };
+    match extra.first() {
+        None => Ok(ParsedAction::authenticated(action)),
+        Some(extra) => Err(AdminParseError::unexpected_secret(extra)),
     }
 }
 
@@ -612,27 +707,20 @@ fn parse_permission_method(input: &str) -> Result<features::admin_permissions::P
             None => Err(features::admin_permissions::NotAPermission::NoRpc),
         }
     };
-    result.map_err(|error| {
-        let shown = crate::commands::escape_argument(input);
-        match error {
-            features::admin_permissions::NotAPermission::NoRpc => format!(
-                "unknown permission method '{shown}'; run `serialmint admin permissions methods` \
-                 to list grantable methods",
-            ),
-            features::admin_permissions::NotAPermission::SelfService => format!(
-                "'{shown}' is a self-service RPC and cannot be granted or revoked; run \
-                 `serialmint admin permissions methods` to list grantable methods",
-            ),
-        }
+    result.map_err(|error| match error {
+        features::admin_permissions::NotAPermission::NoRpc => format!(
+            "unknown permission method '{input}'; run `serialmint admin permissions methods` to \
+             list grantable methods",
+        ),
+        features::admin_permissions::NotAPermission::SelfService => format!(
+            "'{input}' is a self-service RPC and cannot be granted or revoked; run \
+             `serialmint admin permissions methods` to list grantable methods",
+        ),
     })
 }
 
-fn parse_permissions(tail: &[String]) -> Result<ParsedAction, String> {
-    let Some((sub, args)) = tail.split_first() else {
-        return Err(
-            "usage: serialmint admin permissions <list|grant|revoke|methods> ...".to_owned()
-        );
-    };
+fn parse_permissions(tail: &[String]) -> Result<ParsedAction, AdminParseError> {
+    let (sub, args) = tail.split_first().ok_or(AdminParseError::MissingSubcommand)?;
     if crate::commands::is_help(sub) {
         return Ok(ParsedAction::Help(crate::commands::HelpTopic::AdminPermissions));
     }
@@ -641,18 +729,7 @@ fn parse_permissions(tail: &[String]) -> Result<ParsedAction, String> {
             if contains_help(args) {
                 return Ok(ParsedAction::Help(crate::commands::HelpTopic::AdminPermissionsList));
             }
-            let Some((public_id, rest)) = args.split_first() else {
-                return Err(
-                    "usage: serialmint admin permissions list <public_id> [--after <id>] [--json]"
-                        .to_owned(),
-                );
-            };
-            if public_id.starts_with('-') {
-                return Err(
-                    "usage: serialmint admin permissions list <public_id> [--after <id>] [--json]"
-                        .to_owned(),
-                );
-            }
+            let (public_id, rest) = take_positional(args, "<public_id>")?;
             let public_id = parse_admin_public_id("public_id", public_id)?;
             let mut iter = rest.iter();
             let mut after = None;
@@ -667,11 +744,7 @@ fn parse_permissions(tail: &[String]) -> Result<ParsedAction, String> {
                     "--json" => {
                         set_switch("--json", &mut json)?;
                     },
-                    _ => {
-                        return Err("usage: serialmint admin permissions list <public_id> \
-                             [--after <id>] [--json]"
-                            .to_owned());
-                    },
+                    other => return Err(AdminParseError::unexpected(other)),
                 }
             }
             Ok(ParsedAction::authenticated(Action::PermissionsList { public_id, after, json }))
@@ -680,14 +753,8 @@ fn parse_permissions(tail: &[String]) -> Result<ParsedAction, String> {
             if contains_help(args) {
                 return Ok(ParsedAction::Help(crate::commands::HelpTopic::AdminPermissionsGrant));
             }
-            let usage = || {
-                "usage: serialmint admin permissions grant <public_id> <method> \
-                 [--expires-at <rfc3339-utc|unix-seconds> | --never] [--json]"
-                    .to_owned()
-            };
-            let [public_id, method, rest @ ..] = args else {
-                return Err(usage());
-            };
+            let (public_id, rest) = take_positional(args, "<public_id>")?;
+            let (method, rest) = take_positional(rest, "<method>")?;
             let public_id = parse_admin_public_id("public_id", public_id)?;
             let method = parse_permission_method(method)?;
             let mut iter = rest.iter();
@@ -711,11 +778,13 @@ fn parse_permissions(tail: &[String]) -> Result<ParsedAction, String> {
                     "--json" => {
                         set_switch("--json", &mut json)?;
                     },
-                    _ => return Err(usage()),
+                    other => return Err(AdminParseError::unexpected(other)),
                 }
             }
             if never && expires_at.is_some() {
-                return Err(usage());
+                return Err(AdminParseError::Invalid(
+                    "--never and --expires-at cannot be used together".to_owned(),
+                ));
             }
             Ok(ParsedAction::authenticated(Action::PermissionsGrant {
                 public_id,
@@ -728,13 +797,8 @@ fn parse_permissions(tail: &[String]) -> Result<ParsedAction, String> {
             if contains_help(args) {
                 return Ok(ParsedAction::Help(crate::commands::HelpTopic::AdminPermissionsRevoke));
             }
-            let usage = || {
-                "usage: serialmint admin permissions revoke <public_id> <method> [--json]"
-                    .to_owned()
-            };
-            let [public_id, method, rest @ ..] = args else {
-                return Err(usage());
-            };
+            let (public_id, rest) = take_positional(args, "<public_id>")?;
+            let (method, rest) = take_positional(rest, "<method>")?;
             let public_id = parse_admin_public_id("public_id", public_id)?;
             let method = parse_permission_method(method)?;
             let mut json = false;
@@ -743,7 +807,7 @@ fn parse_permissions(tail: &[String]) -> Result<ParsedAction, String> {
                     "--json" => {
                         set_switch("--json", &mut json)?;
                     },
-                    _ => return Err(usage()),
+                    other => return Err(AdminParseError::unexpected(other)),
                 }
             }
             Ok(ParsedAction::authenticated(Action::PermissionsRevoke { public_id, method, json }))
@@ -752,13 +816,12 @@ fn parse_permissions(tail: &[String]) -> Result<ParsedAction, String> {
             if contains_help(args) {
                 return Ok(ParsedAction::Help(crate::commands::HelpTopic::AdminPermissionsMethods));
             }
-            if args.is_empty() {
-                Ok(ParsedAction::PermissionsMethods)
-            } else {
-                Err("admin permissions methods: takes no extra arguments".to_owned())
+            match args.first() {
+                None => Ok(ParsedAction::PermissionsMethods),
+                Some(extra) => Err(AdminParseError::unexpected(extra)),
             }
         },
-        _ => Err("usage: serialmint admin permissions <list|grant|revoke|methods> ...".to_owned()),
+        other => Err(AdminParseError::unknown_subcommand(other)),
     }
 }
 
@@ -766,20 +829,17 @@ fn parse_bool_flag(flag: &str, value: &str) -> Result<bool, String> {
     match value {
         "true" => Ok(true),
         "false" => Ok(false),
-        _ => Err(format!("{flag}: expected true or false")),
+        _ => Err(format!("{flag} {value}: expected true or false")),
     }
 }
 
-fn parse_controls(tail: &[String]) -> Result<ParsedAction, String> {
-    let Some((sub, args)) = tail.split_first() else {
-        return Err("usage: serialmint admin controls <get|set> ...".to_owned());
-    };
+fn parse_controls(tail: &[String]) -> Result<ParsedAction, AdminParseError> {
+    let (sub, args) = tail.split_first().ok_or(AdminParseError::MissingSubcommand)?;
     if crate::commands::is_help(sub) {
         return Ok(ParsedAction::Help(crate::commands::HelpTopic::AdminControls));
     }
     match sub.as_str() {
         "get" => parse_json_only(
-            "controls get",
             args,
             |json| Action::ControlsGet { json },
             crate::commands::HelpTopic::AdminControlsGet,
@@ -837,16 +897,13 @@ fn parse_controls(tail: &[String]) -> Result<ParsedAction, String> {
                     "--json" => {
                         set_switch("--json", &mut json)?;
                     },
-                    other => {
-                        let shown = crate::commands::escape_argument(other);
-                        return Err(format!("controls set: unexpected argument {shown}"));
-                    },
+                    other => return Err(AdminParseError::unexpected(other)),
                 }
             }
             if clear_motd && set_motd.is_some() {
-                return Err(
-                    "controls set: --motd and --clear-motd cannot be used together".to_owned()
-                );
+                return Err(AdminParseError::Invalid(
+                    "--motd and --clear-motd cannot be used together".to_owned(),
+                ));
             }
             let motd = if clear_motd {
                 features::operational_controls::MotdUpdate::Clear
@@ -858,42 +915,37 @@ fn parse_controls(tail: &[String]) -> Result<ParsedAction, String> {
             let Ok(update) =
                 features::operational_controls::Update::new(mint_disabled, melt_disabled, motd)
             else {
-                return Err(
-                    "controls set: pass at least one of --mint-disabled, --melt-disabled, \
-                     --motd, or --clear-motd"
+                return Err(AdminParseError::Invalid(
+                    "pass at least one of --mint-disabled, --melt-disabled, --motd, or --clear-motd"
                         .to_owned(),
-                );
+                ));
             };
             Ok(ParsedAction::authenticated(Action::ControlsSet { update, yes, json }))
         },
-        _ => Err("usage: serialmint admin controls <get|set> ...".to_owned()),
+        other => Err(AdminParseError::unknown_subcommand(other)),
     }
 }
 
-fn parse_crons(tail: &[String]) -> Result<ParsedAction, String> {
-    const USAGE: &str = "usage: serialmint admin crons <list [--json]|enable <key> [--json]|\
-                         disable <key> [--yes] [--json]>";
+fn parse_crons(tail: &[String]) -> Result<ParsedAction, AdminParseError> {
     if contains_help(tail) {
         return Ok(ParsedAction::Help(crate::commands::HelpTopic::AdminCrons));
     }
-    let Some((sub, args)) = tail.split_first() else {
-        return Err(USAGE.to_owned());
-    };
+    let (sub, args) = tail.split_first().ok_or(AdminParseError::MissingSubcommand)?;
     match sub.as_str() {
         "list" => parse_json_only(
-            "crons list",
             args,
             |json| Action::CronsList { json },
             crate::commands::HelpTopic::AdminCrons,
         ),
         "enable" | "disable" => {
             let disable = sub == "disable";
-            let (key, flags) = match args.split_first() {
-                Some((key, flags)) if !key.starts_with("--") => (key, flags),
-                _ => return Err(USAGE.to_owned()),
-            };
-            let key = database::queries::cron_runs::KeyName::parse(key)
-                .ok_or_else(|| handlers::grpc::admin::NOT_A_CRON_KEY.to_owned())?;
+            let (key, flags) = take_positional(args, "<key>")?;
+            let key = database::queries::cron_runs::KeyName::parse(key).ok_or_else(|| {
+                format!(
+                    "{}, not '{key}'; run `serialmint admin crons list` to list the keys",
+                    handlers::grpc::admin::NOT_A_CRON_KEY,
+                )
+            })?;
             let mut yes = false;
             let mut json = false;
             for flag in flags {
@@ -904,10 +956,7 @@ fn parse_crons(tail: &[String]) -> Result<ParsedAction, String> {
                     "--json" => {
                         set_switch("--json", &mut json)?;
                     },
-                    other => {
-                        let shown = crate::commands::escape_argument(other);
-                        return Err(format!("admin crons {sub}: unexpected argument {shown}"));
-                    },
+                    other => return Err(AdminParseError::unexpected(other)),
                 }
             }
             let switch = if disable { CronSwitch::Disable { yes } } else { CronSwitch::Enable };
@@ -917,7 +966,7 @@ fn parse_crons(tail: &[String]) -> Result<ParsedAction, String> {
                 json,
             }))
         },
-        _ => Err(USAGE.to_owned()),
+        other => Err(AdminParseError::unknown_subcommand(other)),
     }
 }
 
@@ -930,16 +979,13 @@ fn parse_active_keyset_id(
         .map_err(|error| format!("{source}: {error}"))
 }
 
-fn parse_keysets(tail: &[String]) -> Result<ParsedAction, String> {
-    let Some((sub, args)) = tail.split_first() else {
-        return Err("usage: serialmint admin keysets <list|rotate>".to_owned());
-    };
+fn parse_keysets(tail: &[String]) -> Result<ParsedAction, AdminParseError> {
+    let (sub, args) = tail.split_first().ok_or(AdminParseError::MissingSubcommand)?;
     if crate::commands::is_help(sub) {
         return Ok(ParsedAction::Help(crate::commands::HelpTopic::AdminKeysets));
     }
     match sub.as_str() {
         "list" => parse_json_only(
-            "keysets list",
             args,
             |json| Action::KeysetsList { json },
             crate::commands::HelpTopic::AdminKeysetsList,
@@ -1000,19 +1046,15 @@ fn parse_keysets(tail: &[String]) -> Result<ParsedAction, String> {
                     "--json" => {
                         set_switch("--json", &mut json)?;
                     },
-                    other => {
-                        return Err(format!("admin keysets rotate: unexpected argument {other}"));
-                    },
+                    other => return Err(AdminParseError::unexpected(other)),
                 }
             }
-            let Some(input_fee_ppk) = input_fee_ppk else {
-                return Err(format!(
-                    "--input-fee is required (0..={}); usage: serialmint admin keysets rotate \
-                     --input-fee <ppk> [--unit sat] [--expected-active-keyset-id <id>] [--yes] \
-                     [--json]",
+            let input_fee_ppk = input_fee_ppk.ok_or_else(|| {
+                format!(
+                    "--input-fee is required (0..={})",
                     database::queries::keysets::INPUT_FEE_PARTS_PER_THOUSAND_MAX,
-                ));
-            };
+                )
+            })?;
             Ok(ParsedAction::authenticated(Action::KeysetsRotate {
                 input_fee_ppk,
                 expected_active_keyset_id,
@@ -1020,23 +1062,17 @@ fn parse_keysets(tail: &[String]) -> Result<ParsedAction, String> {
                 json,
             }))
         },
-        _ => Err("usage: serialmint admin keysets <list|rotate>".to_owned()),
+        other => Err(AdminParseError::unknown_subcommand(other)),
     }
 }
 
-fn parse_logs(tail: &[String]) -> Result<ParsedAction, String> {
-    const USAGE: &str = "usage: serialmint admin logs list [--before <id> | --after <id>] \
-                         [--order <asc|desc>] [--page-size <n>] [--method <name>] \
-                         [--admin <public_id>] [--code <status>] [--since <ts>] \
-                         [--until <ts>] [--mutations-only] [--json]";
-    let Some((sub, args)) = tail.split_first() else {
-        return Err(USAGE.to_owned());
-    };
+fn parse_logs(tail: &[String]) -> Result<ParsedAction, AdminParseError> {
+    let (sub, args) = tail.split_first().ok_or(AdminParseError::MissingSubcommand)?;
     if crate::commands::is_help(sub) {
         return Ok(ParsedAction::Help(crate::commands::HelpTopic::AdminLogs));
     }
     if sub != "list" {
-        return Err(USAGE.to_owned());
+        return Err(AdminParseError::unknown_subcommand(sub));
     }
     if contains_help(args) {
         return Ok(ParsedAction::Help(crate::commands::HelpTopic::AdminLogsList));
@@ -1059,14 +1095,14 @@ fn parse_logs(tail: &[String]) -> Result<ParsedAction, String> {
                 take_flag_value(&mut iter, flag, &mut after, "a positive log id", |value| {
                     let raw = parse_i64(flag, value)?;
                     database::types::AdminLogId::from_positive(raw)
-                        .ok_or_else(|| format!("after: {raw} must be positive"))
+                        .ok_or_else(|| format!("{flag} {raw}: must be positive"))
                 })?;
             },
             "--before" => {
                 take_flag_value(&mut iter, flag, &mut before, "a positive log id", |value| {
                     let raw = parse_i64(flag, value)?;
                     database::types::AdminLogId::from_positive(raw)
-                        .ok_or_else(|| format!("before: {raw} must be positive"))
+                        .ok_or_else(|| format!("{flag} {raw}: must be positive"))
                 })?;
             },
             "--order" => {
@@ -1083,17 +1119,17 @@ fn parse_logs(tail: &[String]) -> Result<ParsedAction, String> {
                             .parse::<u32>()
                             .map_err(|error| format!("{flag} {value}: {error}"))?;
                         database::queries::admin_logs::PageSize::new(raw)
-                            .map_err(|error| format!("page_size: {error}"))
+                            .map_err(|error| format!("{flag} {value}: {error}"))
                     },
                 )?;
             },
             "--method" => {
-                let Some(value) = iter.next() else {
-                    return Err("--method requires an RPC name or path".to_owned());
-                };
-                let parsed = database::queries::admin_logs::MethodName::parse(value)
-                    .map_err(|error| format!("--method {value}: {error}"))?;
-                methods.push(parsed);
+                let mut method = None;
+                take_flag_value(&mut iter, flag, &mut method, "an RPC name or path", |value| {
+                    database::queries::admin_logs::MethodName::parse(value)
+                        .map_err(|error| format!("{flag} {value}: {error}"))
+                })?;
+                methods.extend(method);
             },
             "--admin" => {
                 take_flag_value(&mut iter, flag, &mut admin, "an admin public id", |value| {
@@ -1101,10 +1137,15 @@ fn parse_logs(tail: &[String]) -> Result<ParsedAction, String> {
                 })?;
             },
             "--code" => {
-                let Some(value) = iter.next() else {
-                    return Err("--code requires a gRPC status name or number".to_owned());
-                };
-                codes.push(parse_grpc_code(value)?);
+                let mut code = None;
+                take_flag_value(
+                    &mut iter,
+                    flag,
+                    &mut code,
+                    "a gRPC status name or number",
+                    parse_grpc_code,
+                )?;
+                codes.extend(code);
             },
             "--since" => {
                 take_flag_value(
@@ -1125,32 +1166,31 @@ fn parse_logs(tail: &[String]) -> Result<ParsedAction, String> {
                 )?;
             },
             "--mutations-only" => {
-                if mutations_only {
-                    return Err("--mutations-only specified more than once".to_owned());
-                }
-                mutations_only = true;
+                set_switch("--mutations-only", &mut mutations_only)?;
             },
             "--json" => {
                 set_switch("--json", &mut json)?;
             },
-            other => {
-                return Err(format!("admin logs list: unexpected argument {other}"));
-            },
+            other => return Err(AdminParseError::unexpected(other)),
         }
     }
     if after.is_some() && before.is_some() {
-        return Err("--after and --before cannot be used together".to_owned());
+        return Err(AdminParseError::Invalid(
+            "--after and --before cannot be used together".to_owned(),
+        ));
     }
     let order = match order {
         Some(crate::proto::admin::admin_log_order::Direction::Asc(())) => {
             if before.is_some() {
-                return Err("--before requires --order desc".to_owned());
+                return Err(AdminParseError::Invalid("--before requires --order desc".to_owned()));
             }
             database::queries::admin_logs::Order::Asc { after }
         },
         Some(crate::proto::admin::admin_log_order::Direction::Desc(())) => {
             if after.is_some() {
-                return Err("--after cannot be used with --order desc".to_owned());
+                return Err(AdminParseError::Invalid(
+                    "--after cannot be used with --order desc".to_owned(),
+                ));
             }
             database::queries::admin_logs::Order::Desc { before }
         },
@@ -1160,7 +1200,7 @@ fn parse_logs(tail: &[String]) -> Result<ParsedAction, String> {
     if let (Some(since_ts), Some(until_ts)) = (since, until)
         && (since_ts.seconds, since_ts.nanos) > (until_ts.seconds, until_ts.nanos)
     {
-        return Err("--since must not be after --until".to_owned());
+        return Err(AdminParseError::Invalid("--since must not be after --until".to_owned()));
     }
     Ok(ParsedAction::authenticated(Action::LogsList(Box::new(LogsList {
         order,
@@ -1250,10 +1290,8 @@ fn format_grpc_code(code: Option<i32>) -> String {
         .map_or_else(|| format!("UNKNOWN({code})"), |name| (*name).to_owned())
 }
 
-fn parse_melts(tail: &[String]) -> Result<ParsedAction, String> {
-    let Some((sub, args)) = tail.split_first() else {
-        return Err("usage: serialmint admin melts <list-pending|reconcile|resolve> ...".to_owned());
-    };
+fn parse_melts(tail: &[String]) -> Result<ParsedAction, AdminParseError> {
+    let (sub, args) = tail.split_first().ok_or(AdminParseError::MissingSubcommand)?;
     if crate::commands::is_help(sub) {
         return Ok(ParsedAction::Help(crate::commands::HelpTopic::AdminMelts));
     }
@@ -1267,18 +1305,16 @@ fn parse_melts(tail: &[String]) -> Result<ParsedAction, String> {
             if contains_help(args) {
                 return Ok(ParsedAction::Help(crate::commands::HelpTopic::AdminMeltsResolve));
             }
-            let Some((digest, args)) = args.split_first() else {
-                return Err("admin melts resolve: quote digest is required".to_owned());
-            };
-            let digest = database::queries::mint_quotes::QuoteDigest::from_hex(digest)
-                .map_err(|error| format!("quote digest: {error}"))?;
+            let (value, args) = take_positional(args, "<quote-digest>")?;
+            let digest = database::queries::mint_quotes::QuoteDigest::from_hex(value)
+                .map_err(|error| format!("quote-digest {value}: {error}"))?;
             parse_melts_reconcile(args, Some(digest))
         },
-        _ => Err("usage: serialmint admin melts <list-pending|reconcile|resolve> ...".to_owned()),
+        other => Err(AdminParseError::unknown_subcommand(other)),
     }
 }
 
-fn parse_melts_list_pending(args: &[String]) -> Result<ParsedAction, String> {
+fn parse_melts_list_pending(args: &[String]) -> Result<ParsedAction, AdminParseError> {
     if contains_help(args) {
         return Ok(ParsedAction::Help(crate::commands::HelpTopic::AdminMeltsListPending));
     }
@@ -1319,16 +1355,15 @@ fn parse_melts_list_pending(args: &[String]) -> Result<ParsedAction, String> {
             "--json" => {
                 set_switch("--json", &mut json)?;
             },
-            other => {
-                return Err(format!("admin melts list-pending: unexpected argument {other}"));
-            },
+            other => return Err(AdminParseError::unexpected(other)),
         }
     }
     let has_legacy = seconds.is_some() || nanos.is_some() || id.is_some();
     if after_token.is_some() && has_legacy {
-        return Err("admin melts list-pending: --after cannot be combined with --after-seconds, \
-             --after-nanos or --after-id"
-            .to_owned());
+        return Err(AdminParseError::Invalid(
+            "--after cannot be combined with --after-seconds, --after-nanos or --after-id"
+                .to_owned(),
+        ));
     }
     let after = if let Some(cursor) = after_token {
         Some(cursor)
@@ -1336,26 +1371,60 @@ fn parse_melts_list_pending(args: &[String]) -> Result<ParsedAction, String> {
         match (seconds, nanos, id) {
             (None, None, None) => None,
             (Some(seconds), nanos, Some(id)) => {
-                let cursor = MeltCursor::new(seconds, nanos.unwrap_or(0), id)
-                    .map_err(|error| format!("admin melts list-pending: {error}"))?;
+                let nanos = nanos.unwrap_or(0);
+                let cursor = MeltCursor::new(seconds, nanos, id).map_err(|error| {
+                    format!(
+                        "--after-seconds {seconds}, --after-nanos {nanos} and --after-id {id}: \
+                         {error}",
+                    )
+                })?;
                 Some(cursor)
             },
             _ => {
-                return Err(
-                    "admin melts list-pending: --after-seconds and --after-id must be given \
-                     together"
-                        .to_owned(),
-                );
+                return Err(AdminParseError::Invalid(
+                    "--after-seconds and --after-id must be given together".to_owned(),
+                ));
             },
         }
     };
     Ok(ParsedAction::authenticated(Action::MeltsListPending { after, json }))
 }
 
+fn parse_reason(flag: &str, value: &str) -> Result<String, String> {
+    let limit = handlers::grpc::admin::RECONCILE_REASON_BYTES_MAX;
+    if value.trim().is_empty() {
+        return Err(format!("{flag} must not be empty"));
+    }
+    if value.len() > limit {
+        return Err(format!("{flag} must be at most {limit} bytes"));
+    }
+    Ok(value.to_owned())
+}
+
+const INACTIVE_DISPATCH_FORMS: &str = "dead:<revivals>, expired or finished";
+
+fn parse_inactive_dispatch(
+    flag: &str,
+    value: &str,
+) -> Result<features::melt::InactiveDispatch, String> {
+    let dead = |revivals: &str| {
+        revivals
+            .parse::<u32>()
+            .ok()
+            .map(|revivals| features::melt::InactiveDispatch::Dead { revivals })
+    };
+    match value {
+        "finished" => Some(features::melt::InactiveDispatch::Finished),
+        "expired" => Some(features::melt::InactiveDispatch::Expired),
+        value => value.strip_prefix("dead:").and_then(dead),
+    }
+    .ok_or_else(|| format!("{flag} {value}: expected {INACTIVE_DISPATCH_FORMS}"))
+}
+
 fn parse_melts_reconcile(
     args: &[String],
     quote_digest: Option<database::queries::mint_quotes::QuoteDigest>,
-) -> Result<ParsedAction, String> {
+) -> Result<ParsedAction, AdminParseError> {
     let mut state_version = None;
     let mut iter = args.iter();
     let mut id = None;
@@ -1370,108 +1439,72 @@ fn parse_melts_reconcile(
     while let Some(flag) = iter.next() {
         match flag.as_str() {
             "--id" if quote_digest.is_none() => {
-                if id.is_some() {
-                    return Err("--id specified more than once".to_owned());
-                }
-                let Some(value) = iter.next() else {
-                    return Err("--id requires a melt quote id".to_owned());
-                };
-                let parsed = parse_i64("--id", value)?;
-                id = Some(
-                    database::types::MeltQuoteId::from_positive(parsed)
-                        .ok_or_else(|| format!("--id {value}: must be positive"))?,
-                );
+                take_flag_value(&mut iter, flag, &mut id, "a melt quote id", |value| {
+                    database::types::MeltQuoteId::from_positive(parse_i64(flag, value)?)
+                        .ok_or_else(|| format!("{flag} {value}: must be positive"))
+                })?;
             },
             "--pay-message-id" if quote_digest.is_none() => {
-                if pay_message_id.is_some() {
-                    return Err("--pay-message-id specified more than once".to_owned());
-                }
-                pay_message_id = Some(
-                    iter.next()
-                        .and_then(|value| database::queries::outbox::MessageId::parse(value))
-                        .ok_or_else(|| "--pay-message-id requires a positive id".to_owned())?,
-                );
+                take_flag_value(&mut iter, flag, &mut pay_message_id, "a positive id", |value| {
+                    database::queries::outbox::MessageId::parse(value)
+                        .ok_or_else(|| format!("{flag} {value}: must be a positive id"))
+                })?;
             },
             "--payment-hash" if quote_digest.is_none() => {
-                if payment_hash.is_some() {
-                    return Err("--payment-hash specified more than once".to_owned());
-                }
-                let Some(value) = iter.next() else {
-                    return Err("--payment-hash requires a 64-character hex hash".to_owned());
-                };
-                payment_hash = Some(
-                    database::queries::mint_quotes::PaymentHash::from_hex(value)
-                        .map_err(|error| format!("--payment-hash {value}: {error}"))?,
-                );
+                take_flag_value(
+                    &mut iter,
+                    flag,
+                    &mut payment_hash,
+                    "a 64-character hex hash",
+                    |value| {
+                        database::queries::mint_quotes::PaymentHash::from_hex(value)
+                            .map_err(|error| format!("{flag} {value}: {error}"))
+                    },
+                )?;
             },
             "--state-version" if quote_digest.is_some() => {
-                if state_version.is_some() {
-                    return Err("--state-version specified more than once".to_owned());
-                }
-                let value = iter.next().ok_or("--state-version requires a positive integer")?;
-                let version = value
-                    .parse::<i32>()
-                    .map_err(|error| format!("--state-version {value}: {error}"))?;
-                state_version = Some(
-                    database::types::PositiveInteger::try_from(version)
-                        .map_err(|error| format!("--state-version {value}: {error}"))?,
-                );
+                take_flag_value(
+                    &mut iter,
+                    flag,
+                    &mut state_version,
+                    "a positive integer",
+                    |value| {
+                        let version = value
+                            .parse::<i32>()
+                            .map_err(|error| format!("{flag} {value}: {error}"))?;
+                        database::types::PositiveInteger::try_from(version)
+                            .map_err(|error| format!("{flag} {value}: {error}"))
+                    },
+                )?;
             },
             "--reason" => {
-                if reason.is_some() {
-                    return Err("--reason specified more than once".to_owned());
-                }
-                let Some(value) = iter.next() else {
-                    return Err("--reason requires a non-empty explanation".to_owned());
-                };
-                if value.trim().is_empty() {
-                    return Err("--reason must not be empty".to_owned());
-                }
-                let limit = handlers::grpc::admin::RECONCILE_REASON_BYTES_MAX;
-                if value.len() > limit {
-                    return Err(format!("--reason must be at most {limit} bytes"));
-                }
-                reason = Some(value.clone());
+                take_flag_value(
+                    &mut iter,
+                    flag,
+                    &mut reason,
+                    "a non-empty explanation",
+                    |value| parse_reason(flag, value),
+                )?;
             },
             "--settle" => {
-                if settle {
-                    return Err("--settle specified more than once".to_owned());
-                }
-                settle = true;
+                set_switch("--settle", &mut settle)?;
             },
             "--fail" => {
-                if fail.is_some() {
-                    return Err("--fail specified more than once".to_owned());
-                }
-                let usage = || "--fail requires dead:<revivals>, expired or finished".to_owned();
-                fail = Some(match iter.next().ok_or_else(usage)?.as_str() {
-                    "finished" => features::melt::InactiveDispatch::Finished,
-                    "expired" => features::melt::InactiveDispatch::Expired,
-                    value => {
-                        let revivals = value
-                            .strip_prefix("dead:")
-                            .ok_or_else(usage)?
-                            .parse::<u32>()
-                            .map_err(|_| usage())?;
-                        features::melt::InactiveDispatch::Dead { revivals }
-                    },
-                });
+                take_flag_value(&mut iter, flag, &mut fail, INACTIVE_DISPATCH_FORMS, |value| {
+                    parse_inactive_dispatch(flag, value)
+                })?;
             },
-            "--preimage" => {
-                return Err("enter the payment preimage at the secret prompt".to_owned());
+            preimage if option_name(preimage) == "--preimage" => {
+                return Err(AdminParseError::Invalid(
+                    "--preimage is not accepted; enter the payment preimage at the secret prompt"
+                        .to_owned(),
+                ));
             },
             "--fee-paid" => {
-                if fee_paid.is_some() {
-                    return Err("--fee-paid specified more than once".to_owned());
-                }
-                let Some(value) = iter.next() else {
-                    return Err("--fee-paid requires a satoshi amount".to_owned());
-                };
-                let parsed = parse_i64("--fee-paid", value)?;
-                fee_paid = Some(
-                    database::types::NonNegativeBigint::try_from(parsed)
-                        .map_err(|error| format!("--fee-paid {value}: {error}"))?,
-                );
+                take_flag_value(&mut iter, flag, &mut fee_paid, "a satoshi amount", |value| {
+                    database::types::NonNegativeBigint::try_from(parse_i64(flag, value)?)
+                        .map_err(|error| format!("{flag} {value}: {error}"))
+                })?;
             },
             "--yes" => {
                 set_switch("--yes", &mut yes)?;
@@ -1479,38 +1512,41 @@ fn parse_melts_reconcile(
             "--json" => {
                 set_switch("--json", &mut json)?;
             },
-            other => {
-                return Err(format!("admin melts: unexpected argument {other}"));
-            },
+            other => return Err(AdminParseError::unexpected_secret(other)),
         }
     }
     let attempt = match quote_digest {
         Some(quote_digest) => features::melt::MeltAttempt::ByDigest {
             quote_digest,
-            expected_state_version: state_version.ok_or("--state-version is required")?,
+            expected_state_version: state_version
+                .ok_or(AdminParseError::MissingArgument("--state-version"))?,
         },
         None => features::melt::MeltAttempt::ById {
-            id: id.ok_or("--id is required")?,
-            expected_pay_message_id: pay_message_id.ok_or("--pay-message-id is required")?,
-            expected_payment_hash: payment_hash.ok_or("--payment-hash is required")?,
+            id: id.ok_or(AdminParseError::MissingArgument("--id"))?,
+            expected_pay_message_id: pay_message_id
+                .ok_or(AdminParseError::MissingArgument("--pay-message-id"))?,
+            expected_payment_hash: payment_hash
+                .ok_or(AdminParseError::MissingArgument("--payment-hash"))?,
         },
     };
-    let Some(reason) = reason else {
-        return Err("admin melts: --reason is required".to_owned());
-    };
+    let reason = reason.ok_or(AdminParseError::MissingArgument("--reason"))?;
     let resolution = match (settle, fail, fee_paid) {
         (true, None, Some(fee_paid_satoshis)) => {
             MeltReconcileResolution::Settle { fee_paid_satoshis }
         },
         (true, None, None) => {
-            return Err("admin melts --settle: --fee-paid is required".to_owned());
+            return Err(AdminParseError::Invalid("--settle requires --fee-paid".to_owned()));
         },
         (false, Some(state), None) => MeltReconcileResolution::Fail(state),
         (false, Some(_), Some(_)) => {
-            return Err("--fee-paid cannot be used with --fail".to_owned());
+            return Err(AdminParseError::Invalid(
+                "--fee-paid cannot be used with --fail".to_owned(),
+            ));
         },
         (true, Some(_), _) | (false, None, _) => {
-            return Err("admin melts: specify exactly one of --settle or --fail".to_owned());
+            return Err(AdminParseError::Invalid(
+                "specify exactly one of --settle or --fail".to_owned(),
+            ));
         },
     };
     Ok(ParsedAction::authenticated(Action::MeltsReconcile {
@@ -1559,13 +1595,8 @@ fn fail_resolution(
     }
 }
 
-fn parse_messages(tail: &[String]) -> Result<ParsedAction, String> {
-    let Some((sub, args)) = tail.split_first() else {
-        return Err(
-            "usage: serialmint admin messages <list-dead|revive <id>|dismiss <id> --reason <text>>"
-                .to_owned(),
-        );
-    };
+fn parse_messages(tail: &[String]) -> Result<ParsedAction, AdminParseError> {
+    let (sub, args) = tail.split_first().ok_or(AdminParseError::MissingSubcommand)?;
     if crate::commands::is_help(sub) {
         return Ok(ParsedAction::Help(crate::commands::HelpTopic::AdminMessages));
     }
@@ -1601,11 +1632,7 @@ fn parse_messages(tail: &[String]) -> Result<ParsedAction, String> {
                     "--json" => {
                         set_switch("--json", &mut json)?;
                     },
-                    other => {
-                        return Err(format!(
-                            "admin messages list-dead: unexpected argument {other}"
-                        ));
-                    },
+                    other => return Err(AdminParseError::unexpected(other)),
                 }
             }
             Ok(ParsedAction::authenticated(Action::MessagesListDead { address, after, json }))
@@ -1614,17 +1641,10 @@ fn parse_messages(tail: &[String]) -> Result<ParsedAction, String> {
             if contains_help(args) {
                 return Ok(ParsedAction::Help(crate::commands::HelpTopic::AdminMessagesRevive));
             }
-            let (raw_id, flags) = match args.split_first() {
-                Some((raw_id, flags)) if !raw_id.starts_with("--") => (raw_id, flags),
-                _ => {
-                    return Err(
-                        "usage: serialmint admin messages revive <id> [--yes] [--json]".to_owned()
-                    );
-                },
-            };
+            let (raw_id, flags) = take_positional(args, "<id>")?;
             let id = parse_i64("id", raw_id)?;
             if id <= 0 {
-                return Err(format!("id {raw_id}: must be positive"));
+                return Err(format!("id {raw_id}: must be positive").into());
             }
             let mut yes = false;
             let mut json = false;
@@ -1636,10 +1656,7 @@ fn parse_messages(tail: &[String]) -> Result<ParsedAction, String> {
                     "--json" => {
                         set_switch("--json", &mut json)?;
                     },
-                    other => {
-                        let shown = crate::commands::escape_argument(other);
-                        return Err(format!("admin messages revive: unexpected argument {shown}"));
-                    },
+                    other => return Err(AdminParseError::unexpected(other)),
                 }
             }
             Ok(ParsedAction::authenticated(Action::MessagesRevive { id, yes, json }))
@@ -1648,14 +1665,7 @@ fn parse_messages(tail: &[String]) -> Result<ParsedAction, String> {
             if contains_help(args) {
                 return Ok(ParsedAction::Help(crate::commands::HelpTopic::AdminMessagesDismiss));
             }
-            let (raw_id, rest) = match args.split_first() {
-                Some((raw_id, rest)) if !raw_id.starts_with("--") => (raw_id, rest),
-                _ => {
-                    return Err("usage: serialmint admin messages dismiss <id> --reason <text> \
-                         [--yes] [--json]"
-                        .to_owned());
-                },
-            };
+            let (raw_id, rest) = take_positional(args, "<id>")?;
             let parsed = parse_i64("id", raw_id)?;
             let id = database::types::PositiveBigint::try_from(parsed)
                 .map(database::queries::outbox::MessageId::new)
@@ -1672,16 +1682,7 @@ fn parse_messages(tail: &[String]) -> Result<ParsedAction, String> {
                             flag,
                             &mut reason,
                             "a non-empty reason",
-                            |value| {
-                                let limit = handlers::grpc::admin::RECONCILE_REASON_BYTES_MAX;
-                                if value.trim().is_empty() {
-                                    return Err("--reason: must not be empty".to_owned());
-                                }
-                                if value.len() > limit {
-                                    return Err(format!("--reason: must be at most {limit} bytes"));
-                                }
-                                Ok(value.to_owned())
-                            },
+                            |value| parse_reason(flag, value),
                         )?;
                     },
                     "--yes" => {
@@ -1690,42 +1691,48 @@ fn parse_messages(tail: &[String]) -> Result<ParsedAction, String> {
                     "--json" => {
                         set_switch("--json", &mut json)?;
                     },
-                    other => {
-                        return Err(format!("admin messages dismiss: unexpected argument {other}"));
-                    },
+                    other => return Err(AdminParseError::unexpected(other)),
                 }
             }
-            let reason =
-                reason.ok_or_else(|| "admin messages dismiss: --reason is required".to_owned())?;
+            let reason = reason.ok_or(AdminParseError::MissingArgument("--reason"))?;
             Ok(ParsedAction::authenticated(Action::MessagesDismiss { id, reason, yes, json }))
         },
-        _ => Err(
-            "usage: serialmint admin messages <list-dead|revive <id>|dismiss <id> --reason <text>>"
-                .to_owned(),
-        ),
+        other => Err(AdminParseError::unknown_subcommand(other)),
     }
+}
+
+fn take_positional<'args>(
+    args: &'args [String],
+    name: &'static str,
+) -> Result<(&'args str, &'args [String]), AdminParseError> {
+    let (value, rest) = args.split_first().ok_or(AdminParseError::MissingArgument(name))?;
+    if value.starts_with("--") {
+        return Err(format!("expected {name} before '{}'", option_name(value)).into());
+    }
+    Ok((value, rest))
 }
 
 fn take_flag_value<T>(
     iter: &mut std::slice::Iter<'_, String>,
     flag: &str,
     slot: &mut Option<T>,
-    expected: &str,
+    expected: &'static str,
     parse: impl FnOnce(&str) -> Result<T, String>,
-) -> Result<(), String> {
+) -> Result<(), AdminParseError> {
+    let value = iter.next();
     if slot.is_some() {
-        return Err(format!("{flag} specified more than once"));
+        return Err(AdminParseError::Repeated(flag.to_owned()));
     }
-    let Some(value) = iter.next() else {
-        return Err(format!("{flag} requires {expected}"));
+    let Some(value) = value else {
+        return Err(AdminParseError::MissingValue { flag: flag.to_owned(), expected });
     };
     *slot = Some(parse(value)?);
     Ok(())
 }
 
-fn set_switch(flag: &str, slot: &mut bool) -> Result<(), String> {
+fn set_switch(flag: &str, slot: &mut bool) -> Result<(), AdminParseError> {
     if *slot {
-        return Err(format!("{flag} specified more than once"));
+        return Err(AdminParseError::Repeated(flag.to_owned()));
     }
     *slot = true;
     Ok(())
@@ -5738,8 +5745,10 @@ mod tests {
         for sub in ["enable", "disable"] {
             parse_request(&["crons", sub, &longest]);
             for key in ["", "a\nb", "a\x1b[2J", &format!("{longest}a")] {
-                let result = crate::admin_cli::parse(&words(&["crons", sub, key]));
-                assert_eq!(result.unwrap_err(), handlers::grpc::admin::NOT_A_CRON_KEY);
+                let error = crate::admin_cli::parse(&words(&["crons", sub, key])).unwrap_err();
+                let rule = handlers::grpc::admin::NOT_A_CRON_KEY;
+                assert!(error.starts_with(&format!("admin crons {sub}: {rule}")), "{error}");
+                assert!(error.contains("run `serialmint admin crons list`"), "{error}");
             }
         }
         assert!(crate::admin_cli::parse(&words(&["crons", "bad"])).is_err());
@@ -5824,7 +5833,7 @@ mod tests {
                 "--unit specified more than once",
             ),
             (&["--input-fee", "0", "--unit"], "--unit requires a unit"),
-            (&["--input-fee", "0", "--extra"], "unexpected argument --extra"),
+            (&["--input-fee", "0", "--extra"], "unrecognized option '--extra'"),
             (&["--input-fee"], "--input-fee requires parts per thousand"),
             (&["--input-fee", "-1"], "--input-fee -1"),
             (&["--input-fee", "100001"], "exceeds maximum 100000"),
@@ -6158,12 +6167,352 @@ mod tests {
         );
     }
 
+    fn refusal(command: &str, reason: &str, help: &str) -> String {
+        format!("admin {command}: {reason}\nrun 'serialmint admin {help} --help' for usage")
+    }
+
+    #[test]
+    fn every_parser_names_its_command_the_bad_argument_and_the_deepest_help() {
+        const UID: &str = "01955555-5555-7555-8555-555555555555";
+        const SECRET: &str = "unexpected argument (not shown, as secrets are read from a prompt)";
+        const PREIMAGE: &str =
+            "--preimage is not accepted; enter the payment preimage at the secret prompt";
+        let digest = "a".repeat(64);
+        let bad_digest = "quote-digest bad: ";
+        for (args, command, reason, help) in [
+            ("sign-in", "sign-in", "<email> is required", "sign-in"),
+            ("sign-in --bad a@b.c", "sign-in", "unrecognized option '--bad'", "sign-in"),
+            ("sign-in a@b.c hunter2", "sign-in", SECRET, "sign-in"),
+            (
+                "sign-in a@b.c --password=hunter2",
+                "sign-in",
+                "unrecognized option '--password'",
+                "sign-in",
+            ),
+            ("sign-in a@b.c -hunter2", "sign-in", SECRET, "sign-in"),
+            ("sign-in -phunter2 a@b.c", "sign-in", SECRET, "sign-in"),
+            ("sign-out now", "sign-out", "unexpected argument 'now'", "sign-out"),
+            ("change-password hunter2", "change-password", SECRET, "change-password"),
+            ("change-password -hunter2", "change-password", SECRET, "change-password"),
+            ("whoami --bad", "whoami", "unrecognized option '--bad'", "whoami"),
+            ("solvency bad", "solvency", "unexpected argument 'bad'", "solvency"),
+            ("activity bad", "activity", "unexpected argument 'bad'", "activity"),
+            ("list bad", "list", "unexpected argument 'bad'", "list"),
+            ("list --after", "list", "--after requires a positive admin id", "list"),
+            ("list --after 0", "list", "--after 0: must be between 1 and 2147483647", "list"),
+            ("totp", "totp", "missing subcommand", "totp"),
+            ("totp bad", "totp", "unknown subcommand 'bad'", "totp"),
+            ("totp confirm 123456", "totp confirm", SECRET, "totp"),
+            ("totp remove -123456", "totp remove", SECRET, "totp"),
+            ("permissions", "permissions", "missing subcommand", "permissions"),
+            ("permissions bad", "permissions", "unknown subcommand 'bad'", "permissions"),
+            ("permissions list", "permissions list", "<public_id> is required", "permissions list"),
+            (
+                "permissions list 7",
+                "permissions list",
+                "public_id 7: is not a uuid",
+                "permissions list",
+            ),
+            (
+                "permissions grant UID",
+                "permissions grant",
+                "<method> is required",
+                "permissions grant",
+            ),
+            (
+                "permissions grant UID ListKeysets --never --expires-at 1",
+                "permissions grant",
+                "--never and --expires-at cannot be used together",
+                "permissions grant",
+            ),
+            (
+                "permissions grant UID ListKeysets --expires-at 2027-1-01T00:00:00Z",
+                "permissions grant",
+                "--expires-at 2027-1-01T00:00:00Z: invalid month",
+                "permissions grant",
+            ),
+            (
+                "permissions revoke UID ListKeysets --never",
+                "permissions revoke",
+                "unrecognized option '--never'",
+                "permissions revoke",
+            ),
+            (
+                "permissions methods bad",
+                "permissions methods",
+                "unexpected argument 'bad'",
+                "permissions methods",
+            ),
+            ("crons", "crons", "missing subcommand", "crons"),
+            ("crons --json", "crons", "unrecognized option '--json'", "crons"),
+            ("crons list bad", "crons list", "unexpected argument 'bad'", "crons"),
+            ("crons disable", "crons disable", "<key> is required", "crons"),
+            (
+                "crons enable BAD_KEY",
+                "crons enable",
+                "key: a cron's key is lowercase words joined by '-', not 'BAD_KEY'; run \
+                 `serialmint admin crons list` to list the keys",
+                "crons",
+            ),
+            ("keysets", "keysets", "missing subcommand", "keysets"),
+            ("keysets list bad", "keysets list", "unexpected argument 'bad'", "keysets list"),
+            (
+                "keysets rotate",
+                "keysets rotate",
+                "--input-fee is required (0..=100000)",
+                "keysets rotate",
+            ),
+            ("logs", "logs", "missing subcommand", "logs"),
+            ("logs bad", "logs", "unknown subcommand 'bad'", "logs"),
+            ("logs list --before 0", "logs list", "--before 0: must be positive", "logs list"),
+            (
+                "logs list --method",
+                "logs list",
+                "--method requires an RPC name or path",
+                "logs list",
+            ),
+            (
+                "logs list --code 17",
+                "logs list",
+                "--code 17: expected a gRPC status name or 0 to 16",
+                "logs list",
+            ),
+            ("melts", "melts", "missing subcommand", "melts"),
+            (
+                "melts list-pending --after-id 7",
+                "melts list-pending",
+                "--after-seconds and --after-id must be given together",
+                "melts list-pending",
+            ),
+            ("melts reconcile", "melts reconcile", "--id is required", "melts reconcile"),
+            (
+                "melts reconcile --id 0",
+                "melts reconcile",
+                "--id 0: must be positive",
+                "melts reconcile",
+            ),
+            (
+                "melts reconcile --pay-message-id x",
+                "melts reconcile",
+                "--pay-message-id x: must be a positive id",
+                "melts reconcile",
+            ),
+            (
+                "melts reconcile --fail live",
+                "melts reconcile",
+                "--fail live: expected dead:<revivals>, expired or finished",
+                "melts reconcile",
+            ),
+            ("melts reconcile --preimage 5ec4e7", "melts reconcile", PREIMAGE, "melts reconcile"),
+            ("melts reconcile --preimage=5ec4e7", "melts reconcile", PREIMAGE, "melts reconcile"),
+            ("melts reconcile --settle 5ec4e7", "melts reconcile", SECRET, "melts reconcile"),
+            ("melts resolve DIGEST --settle 5ec4e7", "melts resolve", SECRET, "melts resolve"),
+            (
+                "melts resolve --preimage=5ec4e7",
+                "melts resolve",
+                "expected <quote-digest> before '--preimage'",
+                "melts resolve",
+            ),
+            ("melts resolve", "melts resolve", "<quote-digest> is required", "melts resolve"),
+            ("melts resolve bad", "melts resolve", bad_digest, "melts resolve"),
+            (
+                "melts resolve DIGEST --id 7",
+                "melts resolve",
+                "unrecognized option '--id'",
+                "melts resolve",
+            ),
+            (
+                "melts resolve DIGEST --state-version 1 --reason why --settle",
+                "melts resolve",
+                "--settle requires --fee-paid",
+                "melts resolve",
+            ),
+            ("messages", "messages", "missing subcommand", "messages"),
+            (
+                "messages list-dead --after 0",
+                "messages list-dead",
+                "--after 0: must be positive",
+                "messages list-dead",
+            ),
+            ("messages revive 0", "messages revive", "id 0: must be positive", "messages revive"),
+            ("messages dismiss 7", "messages dismiss", "--reason is required", "messages dismiss"),
+            ("controls", "controls", "missing subcommand", "controls"),
+            ("controls get bad", "controls get", "unexpected argument 'bad'", "controls get"),
+            (
+                "controls set --mint-disable true",
+                "controls set",
+                "unrecognized option '--mint-disable'",
+                "controls set",
+            ),
+            (
+                "controls set --mint-disabled yes",
+                "controls set",
+                "--mint-disabled yes: expected true or false",
+                "controls set",
+            ),
+            (
+                "--endpoint ftp://a controls set",
+                "controls set",
+                "--endpoint: scheme must be http or https",
+                "controls set",
+            ),
+            (
+                "crons enable k --endpoint",
+                "crons enable",
+                "--endpoint requires a URI or host:port address",
+                "crons",
+            ),
+            (
+                "--session-file --endpoint a:1 whoami",
+                "whoami",
+                "--session-file requires a path",
+                "whoami",
+            ),
+            (
+                "--ca-cert a --ca-cert b melts resolve",
+                "melts resolve",
+                "--ca-cert specified more than once",
+                "melts resolve",
+            ),
+            (
+                "--endpoint bad create",
+                "create",
+                "--endpoint bad: expected http:// or https:// URI or host:port",
+                "create",
+            ),
+        ] {
+            let args = args.replace("UID", UID).replace("DIGEST", &digest);
+            let args: Vec<&str> = args.split(' ').collect();
+            let error = crate::admin_cli::parse(&words(&args)).unwrap_err();
+            if reason == bad_digest {
+                let (message, hint) = error.split_once('\n').unwrap();
+                assert!(message.starts_with(&format!("admin {command}: {reason}")), "{error}");
+                assert_eq!(hint, format!("run 'serialmint admin {help} --help' for usage"));
+            } else {
+                assert_eq!(error, refusal(command, reason, help), "{args:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_subcommand_named_in_one_word_is_not_taken_for_the_nested_one() {
+        assert_eq!(
+            crate::admin_cli::parse(&words(&["crons list"])).unwrap_err(),
+            "admin: unknown subcommand 'crons list'\nrun 'serialmint admin --help' for usage",
+        );
+    }
+
+    #[test]
+    fn no_parser_prints_a_control_or_bidi_character_it_was_given() {
+        const DIRTY: &str = "bad\n\r\x1b[2J\u{2028}\u{202e}\u{2066}\u{2069}x";
+        let uid = "01955555-5555-7555-8555-555555555555";
+        let digest = "a".repeat(64);
+        let dirty_flag = format!("--{DIRTY}");
+        let dirty_time = format!("{DIRTY}-01-01T00:00:00Z");
+        let dirty_fraction = format!("2027-01-01T00:00:00.{DIRTY}");
+        let dirty_cursor = format!("1:2:{DIRTY}");
+        let grant = ["permissions", "grant", uid, "ListKeysets"];
+        let resolve = ["melts", "resolve", &digest];
+        for (command, shows_value) in [
+            (&["totp"][..], true),
+            (&["permissions"], true),
+            (&["crons"], true),
+            (&["keysets"], true),
+            (&["logs"], true),
+            (&["melts"], true),
+            (&["messages"], true),
+            (&["controls"], true),
+            (&["sign-in", "a@b.c"], false),
+            (&["sign-out"], true),
+            (&["change-password"], false),
+            (&["whoami"], true),
+            (&["list"], true),
+            (&["totp", "enrol"], false),
+            (&["permissions", "list"], true),
+            (&["permissions", "list", uid], true),
+            (&["permissions", "grant"], false),
+            (&["permissions", "grant", uid], true),
+            (&grant, true),
+            (&["permissions", "revoke", uid, "ListKeysets"], true),
+            (&["permissions", "methods"], true),
+            (&["crons", "list"], true),
+            (&["crons", "enable"], true),
+            (&["crons", "disable", "k"], true),
+            (&["keysets", "list"], true),
+            (&["keysets", "rotate"], true),
+            (&["logs", "list"], true),
+            (&["melts", "list-pending"], true),
+            (&["melts", "reconcile"], false),
+            (&["melts", "resolve"], true),
+            (&resolve, false),
+            (&["messages", "list-dead"], true),
+            (&["messages", "revive"], true),
+            (&["messages", "revive", "7"], true),
+            (&["messages", "dismiss"], true),
+            (&["messages", "dismiss", "7"], true),
+            (&["controls", "get"], true),
+            (&["controls", "set"], true),
+            (&["whoami", "--endpoint"], true),
+            (&["list", "--after"], true),
+            (&["permissions", "list", uid, "--after"], true),
+            (&["controls", "set", "--mint-disabled"], true),
+            (&["controls", "set", "--motd"], false),
+            (&["keysets", "rotate", "--unit"], true),
+            (&["keysets", "rotate", "--input-fee"], true),
+            (&["keysets", "rotate", "--expected-active-keyset-id"], false),
+            (&["logs", "list", "--after"], true),
+            (&["logs", "list", "--order"], true),
+            (&["logs", "list", "--page-size"], true),
+            (&["logs", "list", "--method"], true),
+            (&["logs", "list", "--admin"], true),
+            (&["logs", "list", "--code"], true),
+            (&["logs", "list", "--since"], true),
+            (&["melts", "list-pending", "--after"], true),
+            (&["melts", "list-pending", "--after-nanos"], true),
+            (&["melts", "reconcile", "--id"], true),
+            (&["melts", "reconcile", "--pay-message-id"], true),
+            (&["melts", "reconcile", "--payment-hash"], true),
+            (&["melts", "reconcile", "--fail"], true),
+            (&["melts", "reconcile", "--fee-paid"], true),
+            (&[&resolve[..], &["--state-version"]].concat(), true),
+            (&["messages", "list-dead", "--after"], true),
+        ] {
+            let mut cases = vec![(DIRTY, shows_value)];
+            if !command.iter().any(|word| word.starts_with("--")) {
+                cases.push((&dirty_flag, true));
+            }
+            for (dirty, shown) in cases {
+                assert_clean(&[command, &[dirty]].concat(), shown);
+            }
+        }
+        assert_clean(&["permissions", "grant", DIRTY, "ListKeysets"], true);
+        assert_clean(&["permissions", "revoke", DIRTY, "ListKeysets"], true);
+        for (command, dirty) in [
+            (&[&grant[..], &["--expires-at"]].concat()[..], &dirty_time),
+            (&["logs", "list", "--until"], &dirty_time),
+            (&["logs", "list", "--until"], &dirty_fraction),
+            (&["melts", "list-pending", "--after"], &dirty_cursor),
+        ] {
+            assert_clean(&[command, &[dirty]].concat(), true);
+        }
+    }
+
+    fn assert_clean(args: &[&str], shown: bool) {
+        let error = crate::admin_cli::parse(&words(args)).unwrap_err();
+        assert_eq!(error.lines().count(), 2, "{args:?}: {error:?}");
+        for dirty in ['\r', '\x1b', '\u{2028}', '\u{202e}', '\u{2066}', '\u{2069}'] {
+            assert!(!error.contains(dirty), "{args:?}: {error:?}");
+        }
+        let escaped = r"bad\n\r\u{1b}[2J\u{2028}\u{202e}\u{2066}\u{2069}x";
+        assert_eq!(error.contains(escaped), shown, "{args:?}: {error:?}");
+    }
+
     #[test]
     fn session_file_requires_a_path_before_another_flag() {
         for flag in ["--session-file", "--endpoint", "--help", "-h", "--expires-at"] {
             let args = words(&["sign-in", "admin@example.com", "--session-file", flag]);
             let error = crate::admin_cli::parse(&args).unwrap_err();
-            assert_eq!(error, "--session-file requires a path");
+            assert_eq!(error, refusal("sign-in", "--session-file requires a path", "sign-in"));
         }
         let parsed = parse_request(&["whoami", "--session-file", "./--help"]);
         assert_eq!(parsed.session_file.unwrap(), std::path::Path::new("./--help"));
@@ -8131,12 +8480,12 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             run_cli(&endpoint, &session_path, &["logs", "list", "--page-size", "0"], "")
                 .await
                 .unwrap_err();
-        assert!(zero_page.contains("page_size"), "{zero_page}");
+        assert!(zero_page.contains("--page-size"), "{zero_page}");
         let over_page =
             run_cli(&endpoint, &session_path, &["logs", "list", "--page-size", "101"], "")
                 .await
                 .unwrap_err();
-        assert!(over_page.contains("page_size"), "{over_page}");
+        assert!(over_page.contains("--page-size"), "{over_page}");
         let zero_after = run_cli(&endpoint, &session_path, &["logs", "list", "--after", "0"], "")
             .await
             .unwrap_err();
@@ -9218,12 +9567,12 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             let missing = words(&["logs", "list", flag]);
             assert_eq!(
                 crate::admin_cli::parse(&missing).unwrap_err(),
-                format!("{flag} requires {expected}")
+                refusal("logs list", &format!("{flag} requires {expected}"), "logs list")
             );
             let duplicate = words(&["logs", "list", flag, value, flag]);
             assert_eq!(
                 crate::admin_cli::parse(&duplicate).unwrap_err(),
-                format!("{flag} specified more than once")
+                refusal("logs list", &format!("{flag} specified more than once"), "logs list")
             );
         }
     }
@@ -9893,7 +10242,10 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             &["solvency", "--json", "--json"],
         ] {
             let error = crate::admin_cli::parse(&words(duplicate)).unwrap_err();
-            assert_eq!(error, "--json specified more than once", "{duplicate:?}");
+            assert!(
+                error.contains(": --json specified more than once\n"),
+                "{duplicate:?}: {error}"
+            );
         }
 
         for mutation in [
@@ -9957,19 +10309,19 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                 |flags: &[&str]| mutation_flags(&parse_authenticated(&[&args, flags].concat()));
             assert_eq!(flags(&[]), (false, false), "{args:?}");
             assert_eq!(flags(&["--json"]), (false, true), "{args:?}");
-            assert_eq!(
-                with(&["--json", "--json"]).unwrap_err(),
-                "--json specified more than once",
-                "{args:?}"
+            let repeated = with(&["--json", "--json"]).unwrap_err();
+            assert!(
+                repeated.contains(": --json specified more than once\n"),
+                "{args:?}: {repeated}"
             );
             with(&["--bad"]).unwrap_err();
             if asks {
                 assert_eq!(flags(&["--yes"]), (true, false), "{args:?}");
                 assert_eq!(flags(&["--json", "--yes"]), (true, true), "{args:?}");
-                assert_eq!(
-                    with(&["--yes", "--yes"]).unwrap_err(),
-                    "--yes specified more than once",
-                    "{args:?}"
+                let repeated = with(&["--yes", "--yes"]).unwrap_err();
+                assert!(
+                    repeated.contains(": --yes specified more than once\n"),
+                    "{args:?}: {repeated}"
                 );
             } else {
                 with(&["--yes"]).unwrap_err();
@@ -9984,17 +10336,26 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         ] {
             crate::admin_cli::parse(&words(reads)).unwrap_err();
         }
-        for (flag_first, usage) in [
-            (&["crons", "enable", "--json", "k"][..], "usage: serialmint admin crons"),
-            (&["crons", "disable", "--yes", "k"], "usage: serialmint admin crons"),
-            (&["messages", "revive", "--yes", "7"], "usage: serialmint admin messages revive"),
+        for (flag_first, reason) in [
+            (
+                &["crons", "enable", "--json", "k"][..],
+                "admin crons enable: expected <key> before '--json'",
+            ),
+            (
+                &["crons", "disable", "--yes", "k"],
+                "admin crons disable: expected <key> before '--yes'",
+            ),
+            (
+                &["messages", "revive", "--yes", "7"],
+                "admin messages revive: expected <id> before '--yes'",
+            ),
             (
                 &["messages", "dismiss", "--yes", "7", "--reason", "why"],
-                "usage: serialmint admin messages dismiss",
+                "admin messages dismiss: expected <id> before '--yes'",
             ),
         ] {
             let error = crate::admin_cli::parse(&words(flag_first)).unwrap_err();
-            assert!(error.starts_with(usage), "{flag_first:?}: {error}");
+            assert!(error.starts_with(reason), "{flag_first:?}: {error}");
         }
     }
 
@@ -12157,15 +12518,32 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             crate::admin_cli::parse(&words(&["permissions", "methods"])),
             Ok(crate::admin_cli::Parsed::PermissionsMethods),
         );
-        assert_eq!(
-            crate::admin_cli::parse(&words(&[
-                "--endpoint",
-                "127.0.0.1:50052",
-                "permissions",
-                "methods",
-            ])),
-            Ok(crate::admin_cli::Parsed::PermissionsMethods),
-        );
+        for remote in [
+            ["--endpoint", "https://localhost:9000"],
+            ["--session-file", "/tmp/session.token"],
+            ["--ca-cert", "/tmp/ca.pem"],
+        ] {
+            let methods = ["permissions", "methods"];
+            for args in [[remote, methods].concat(), [methods, remote].concat()] {
+                assert_eq!(
+                    crate::admin_cli::parse(&words(&args)).unwrap_err(),
+                    refusal(
+                        "permissions methods",
+                        &format!(
+                            "offline commands do not accept remote gRPC flags like {}",
+                            remote[0],
+                        ),
+                        "permissions methods",
+                    ),
+                );
+                assert_eq!(
+                    crate::admin_cli::parse(&words(&[&args[..], &["--help"]].concat())),
+                    Ok(crate::admin_cli::Parsed::Help(
+                        crate::commands::HelpTopic::AdminPermissionsMethods,
+                    )),
+                );
+            }
+        }
         for flag in ["-h", "--help"] {
             assert_eq!(
                 crate::admin_cli::parse(&words(&["permissions", "methods", flag])),

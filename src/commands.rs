@@ -365,6 +365,18 @@ Subcommands:
   enable <key>   Enable a scheduled cron by key
   disable <key>  Disable a scheduled cron by key (requires confirmation)
 
+Keys:
+  prune-cron-runs            Abandon overdue cron runs and prune old finished ones
+  expire-totp-enrolments     End expired admin TOTP enrolments
+  expire-passkey-challenges  Delete expired admin passkey challenges
+  settle-mint-invoices       Reconcile settled LND mint invoices
+  settle-pending-melts       Reconcile pending Lightning melt payments with LND
+  expire-quotes              Delete expired unpaid mint and melt quotes
+  prune-expired-outbox       Prune old expired outbox messages
+  check-solvency             Check mint liabilities against LND reserves
+
+Run `serialmint admin crons list` for the keys and state on the server.
+
 Before it disables a cron, prompts for yes when stdin and stderr are terminals.
 Otherwise --yes is required.
 
@@ -770,8 +782,7 @@ pub(crate) enum HelpTopic {
 }
 
 impl HelpTopic {
-    #[cfg(test)]
-    const ALL: [Self; 37] = [
+    pub(crate) const ALL: [Self; 37] = [
         Self::Root,
         Self::Doctor,
         Self::Admin,
@@ -810,6 +821,11 @@ impl HelpTopic {
         Self::AdminControlsGet,
         Self::AdminControlsSet,
     ];
+
+    pub(crate) fn command(self) -> &'static str {
+        let command = self.help_command().trim_end_matches(" --help");
+        command.strip_prefix("serialmint ").unwrap_or(command)
+    }
 
     pub(crate) const fn help_command(self) -> &'static str {
         match self {
@@ -2370,6 +2386,18 @@ mod tests {
             crate::commands::help_text(crate::commands::HelpTopic::AdminKeysetsRotate)
                 .contains("--expected-active-keyset-id")
         );
+        let crons_help = crate::commands::help_text(crate::commands::HelpTopic::AdminCrons);
+        let (_, keys) = crons_help.split_once("\nKeys:\n").unwrap();
+        let (keys, _) = keys.split_once("\n\n").unwrap();
+        let mut keys: Vec<&str> =
+            keys.lines().map(|line| line.split_whitespace().next().unwrap()).collect();
+        let schedule = serialmint::cron::Schedule::new(serialmint::crons::CRONS).unwrap();
+        let mut scheduled: Vec<&str> =
+            schedule.crons().iter().map(|cron| cron.key().get()).collect();
+        keys.sort_unstable();
+        scheduled.sort_unstable();
+        assert_eq!(keys, scheduled);
+        assert!(crons_help.contains("serialmint admin crons list` for the keys"));
         let logs_help = crate::commands::help_text(crate::commands::HelpTopic::AdminLogs);
         for token in ["--before", "--order", "--method", "--mutations-only", "--json"] {
             assert!(logs_help.contains(token), "missing {token} in:\n{logs_help}");
