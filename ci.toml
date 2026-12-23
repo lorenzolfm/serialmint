@@ -31,6 +31,8 @@ when.branch = ["main"]
 arch = "x86_64-linux"
 timeout_secs = 5400
 needs = [
+  "adminImage",
+  "adminWeb",
   "clippy",
   "deny",
   "deny-live",

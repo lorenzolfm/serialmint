@@ -7,6 +7,7 @@ cosign_password="${COSIGN_PASSWORD:-}"
 unset GHCR_USERNAME GHCR_TOKEN HOMELAB_REPO_TOKEN COSIGN_PRIVATE_KEY COSIGN_PASSWORD
 
 repository=ghcr.io/lorenzolfm/serialmint
+admin_repository=ghcr.io/lorenzolfm/serialmint-admin
 repository_uri=https://github.com/lorenzolfm/serialmint
 builder_uri=https://github.com/lorenzolfm/garimpo
 manifest=apps/serialmint/app.yaml
@@ -79,10 +80,21 @@ pinned_commit() {
   echo "${BASH_REMATCH[1]}"
 }
 
+pins_admin() {
+  local status=0
+  grep --quiet --extended-regexp \
+    "^[[:space:]]*(- )?image: ${admin_repository//./\\.}[:@]" "$1/$manifest" || status=$?
+  if [ "$status" -gt 1 ]; then
+    stop "cannot read $manifest in homelab"
+  fi
+  return "$status"
+}
+
 keep_build() {
   local roots=/nix/var/nix/gcroots/deploy
   if [ -d "$roots" ] && [ -w "$roots" ]; then
     ln -sfnT "$IMAGE" "$roots/serialmint"
+    ln -sfnT "$ADMIN_IMAGE" "$roots/serialmint-admin"
   fi
 }
 
@@ -91,8 +103,8 @@ copy_image() {
 }
 
 publish_image() {
-  local digest tip newer
-  copy_image --digestfile "$work/digest" "docker-archive:$IMAGE" "docker://$repository:$sha"
+  local archive="$1" repository="$2" digest tip newer
+  copy_image --digestfile "$work/digest" "docker-archive:$archive" "docker://$repository:$sha"
   digest="$(<"$work/digest")"
   if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
     echo "skopeo gave no digest for $repository:$sha: $digest" >&2
@@ -161,13 +173,15 @@ attest_image() {
     "$1" >&2
 }
 
-revision="$(
-  skopeo --tmpdir "$work" inspect --config "docker-archive:$IMAGE" |
-    jq --raw-output '.config.Labels["org.opencontainers.image.revision"]'
-)"
-if [ "$revision" != "$sha" ]; then
-  stop "the image is of $revision"
-fi
+for archive in "$IMAGE" "$ADMIN_IMAGE"; do
+  revision="$(
+    skopeo --tmpdir "$work" inspect --config "docker-archive:$archive" |
+      jq --raw-output '.config.Labels["org.opencontainers.image.revision"]'
+  )"
+  if [ "$revision" != "$sha" ]; then
+    stop "$archive is of $revision"
+  fi
+done
 if [ -n "$cosign_private_key" ]; then
   if ! public_key="$(with_cosign_key cosign public-key --key env://COSIGN_PRIVATE_KEY)"; then
     stop "invalid cosign signing key"
@@ -178,6 +192,7 @@ if [ -n "$cosign_private_key" ]; then
 fi
 
 image_ref=""
+admin_ref=""
 for attempt in 1 2 3; do
   homelab="$work/homelab-$attempt"
   with_homelab_token git clone --quiet --depth 1 --branch main \
@@ -224,14 +239,22 @@ for attempt in 1 2 3; do
       printf '{"auths":{"ghcr.io":{"auth":"%s"}}}\n' \
         "$(printf '%s' "$ghcr_login" | base64 --wrap=0)" >"$REGISTRY_AUTH_FILE"
     )
-    image_ref="$(publish_image)"
+    admin_ref="$(publish_image "$ADMIN_IMAGE" "$admin_repository")"
+    image_ref="$(publish_image "$IMAGE" "$repository")"
+  fi
+
+  pins=(--pin "$manifest=$image_ref")
+  if pins_admin "$homelab"; then
+    pins+=(--pin "$manifest=$admin_ref")
+  else
+    echo "homelab doesn't run the admin page yet: published $admin_ref without a pin" >&2
   fi
 
   (
     cd "$homelab"
     with_homelab_token python3 .github/scripts/image_deploy.py \
       --app serialmint --source lorenzolfm/serialmint --sha "$sha" \
-      --pin "$manifest=$image_ref"
+      "${pins[@]}"
   )
 done
 stop "homelab still pins $deployed after two tries"

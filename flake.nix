@@ -241,6 +241,17 @@
             ln -s ${uncheckedImage} "$out"
           '';
 
+          adminWeb = import ./nix/admin-web.nix {
+            inherit pkgs;
+            source = serialmint.meta.homepage;
+          };
+
+          adminImage = import ./nix/admin-image.nix {
+            inherit pkgs revision;
+            web = adminWeb;
+            source = serialmint.meta.homepage;
+          };
+
           clippyRun = "--all-targets --workspace";
 
           isolatedCrates = [
@@ -1050,6 +1061,7 @@
 
           packages = {
             inherit
+              adminWeb
               deps
               depsTest
               dev
@@ -1057,13 +1069,20 @@
               ;
             default = serialmint;
           }
-          // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux { inherit image; }
+          // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            inherit image;
+            adminImage = adminImage.image;
+          }
           // pkgs.lib.optionalAttrs deploys {
-            deploy = import ./nix/deploy.nix { inherit pkgs image; };
+            deploy = import ./nix/deploy.nix {
+              inherit pkgs image;
+              adminImage = adminImage.image;
+            };
           };
 
           checks = {
             inherit
+              adminWeb
               clippy
               fmtRust
               fmtNix
@@ -1082,7 +1101,10 @@
               ;
             package = serialmint;
           }
-          // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux { image = imageStarts; };
+          // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            adminImage = adminImage.serves;
+            image = imageStarts;
+          };
 
           deploys = system == "x86_64-linux";
           deployWaitsForEveryGate = import ./nix/deploy-gates.nix {

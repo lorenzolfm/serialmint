@@ -1,0 +1,8 @@
+id: no-ts-comments
+valid:
+  - 'const s: string = "// a";'
+  - 'const t: string = "/* a */";'
+invalid:
+  - "// a\nconst x: number = 1;"
+  - "/* a */\nconst x: number = 1;"
+  - "const x: number = 1; // a"

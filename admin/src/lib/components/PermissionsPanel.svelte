@@ -1,0 +1,229 @@
+<script lang="ts">
+	import { onMount } from 'svelte';
+	import Badge from '#lib/components/Badge.svelte';
+	import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
+	import Loadable from '#lib/components/Loadable.svelte';
+	import { api, methodName, methodPath } from '#lib/api/client.ts';
+	import type { Method } from '#lib/api/client.ts';
+	import { UserError } from '#lib/api/failure.ts';
+	import type { Proof } from '#lib/api/webauthn.ts';
+	import { dateTime, short, utcTimestamp } from '#lib/format.ts';
+	import type { Permission } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
+	import { expiryOf, isLive, meaningOf, missing } from '#lib/permissions.ts';
+	import { Loaded } from '#lib/state/loaded.svelte.ts';
+	import { notice } from '#lib/state/notice.svelte.ts';
+	import { session } from '#lib/state/session.svelte.ts';
+
+	let { publicId }: { publicId: string } = $props();
+
+	const permissions = new Loaded(async (signal) => {
+		const all: Permission[] = [];
+		let after: bigint | undefined;
+		do {
+			const answer = await api().listPermissions({ publicId, after }, { signal });
+			all.push(...answer.permissions);
+			after = answer.nextAfter;
+		} while (after !== undefined);
+		return all;
+	});
+
+	let asking = $state<'grant' | 'revoke' | null>(null);
+	let method = $state<Method | ''>('');
+	let ends = $state(false);
+	let until = $state('');
+
+	let live = $derived(permissions.data?.filter((one) => isLive(one)) ?? []);
+	let past = $derived(permissions.data?.filter((one) => !isLive(one)) ?? []);
+	let grantable = $derived(missing(permissions.data ?? []));
+	let own = $derived(publicId === session.who?.publicId);
+	let expiry = $derived(ends ? utcTimestamp(until) : null);
+
+	onMount(() => {
+		void permissions.refresh();
+		return permissions.stop;
+	});
+
+	function askGrant() {
+		method = '';
+		ends = false;
+		until = '';
+		asking = 'grant';
+	}
+
+	function askRevoke(held: Permission) {
+		method = methodName(held.method) as Method;
+		asking = 'revoke';
+	}
+
+	async function confirm(proof: Proof | undefined) {
+		if (method === '') throw new UserError('Pick a permission.');
+		const path = methodPath(method);
+		if (asking === 'revoke') {
+			await api().revokePermission({ publicId, method: path, proof });
+			notice.show(`${method} is revoked.`);
+		} else {
+			if (ends && expiry === null) throw new UserError('Pick when the permission ends.');
+			await api().grantPermission({
+				publicId,
+				method: path,
+				expiry:
+					expiry === null ? { case: 'never', value: {} } : { case: 'expiresAt', value: expiry },
+				proof
+			});
+			notice.show(`${method} is granted.`);
+		}
+		asking = null;
+		await permissions.refresh();
+	}
+
+	function granter(held: Permission): string {
+		if (held.granter.case === 'grantedBy') return `by ${short(held.granter.value.by)}`;
+		return held.granter.case === 'atCreation' ? 'when the admin was made' : 'on the mint’s host';
+	}
+</script>
+
+<section class="card stack" aria-labelledby="permissions">
+	<div class="between">
+		<h2 id="permissions">Permissions of <span class="serial">{short(publicId)}</span></h2>
+		{#if !own && session.can('GrantPermission') && grantable.length > 0 && permissions.data !== null}
+			<button type="button" class="primary" onclick={askGrant}>Grant a permission</button>
+		{/if}
+	</div>
+	{#if own}
+		<p class="banner">These are yours. Only another admin can change them.</p>
+	{/if}
+	<Loadable
+		of={permissions}
+		what="permissions"
+		empty={(all) => all.length === 0}
+		nothing="This admin has no permissions yet."
+	>
+		{#if live.length === 0}
+			<p class="soft">This admin has no permissions now.</p>
+		{:else}
+			<div class="scroll">
+				<table>
+					<thead>
+						<tr>
+							<th>Permission</th>
+							<th>Granted</th>
+							<th>Ends</th>
+							{#if !own && session.can('RevokePermission')}<th class="end">Actions</th>{/if}
+						</tr>
+					</thead>
+					<tbody>
+						{#each live as held (held.method)}
+							{const name = $derived(methodName(held.method) as Method)}
+							<tr>
+								<td>
+									<code>{name}</code>
+									<p class="small soft">{meaningOf(name)}</p>
+								</td>
+								<td>
+									{dateTime(held.grantedAt)}
+									<p class="small soft">{granter(held)}</p>
+								</td>
+								<td>{dateTime(expiryOf(held))}</td>
+								{#if !own && session.can('RevokePermission')}
+									<td class="end">
+										<button
+											type="button"
+											class="compact"
+											aria-label="Revoke {name}"
+											onclick={() => askRevoke(held)}
+										>
+											Revoke
+										</button>
+									</td>
+								{/if}
+							</tr>
+						{/each}
+					</tbody>
+				</table>
+			</div>
+		{/if}
+		{#if past.length > 0}
+			<details>
+				<summary>Past permissions ({past.length})</summary>
+				<ul>
+					{#each past as held, index (index)}
+						<li class="row">
+							<code>{methodName(held.method)}</code>
+							{#if held.revocation}
+								<Badge>Revoked</Badge>
+								<span class="small soft">
+									{dateTime(held.revocation.at)} by {short(held.revocation.by)}
+								</span>
+							{:else}
+								<Badge>Expired</Badge>
+								<span class="small soft">{dateTime(expiryOf(held))}</span>
+							{/if}
+						</li>
+					{/each}
+				</ul>
+			</details>
+		{/if}
+	</Loadable>
+</section>
+
+{#if asking !== null}
+	<ConfirmDialog
+		title={asking === 'grant' ? 'Grant a permission?' : `Revoke ${method}?`}
+		confirmLabel={asking === 'grant' ? 'Grant permission' : 'Revoke permission'}
+		danger={asking === 'revoke'}
+		stepUp="passkey"
+		ready={method !== '' && (!ends || expiry !== null)}
+		onconfirm={confirm}
+		onclose={() => (asking = null)}
+	>
+		{#snippet effect()}
+			{#if asking === 'grant'}
+				<p>
+					Admin <span class="serial">{short(publicId)}</span> can use this as soon as you confirm.
+				</p>
+			{:else if method !== ''}
+				<p>
+					Admin <span class="serial">{short(publicId)}</span> loses this at once: {meaningOf(
+						method
+					)}
+				</p>
+			{/if}
+			{#if asking === 'grant' && method === 'GrantPermission'}
+				<p class="banner warn">
+					With this one, they can give any permission to any other admin. Be sure you trust them.
+				</p>
+			{/if}
+		{/snippet}
+		{#if asking === 'grant'}
+			<label class="field">
+				<span>Permission</span>
+				<select required bind:value={method}>
+					<option value="" disabled>Pick one</option>
+					{#each grantable as one (one)}<option value={one}>{one}</option>{/each}
+				</select>
+				{#if method !== ''}<small>{meaningOf(method)}</small>{/if}
+			</label>
+			<label class="choice">
+				<input type="checkbox" bind:checked={ends} />
+				<span>End it at a set time</span>
+			</label>
+			{#if ends}
+				<label class="field">
+					<span>Ends at (UTC)</span>
+					<input type="datetime-local" required bind:value={until} />
+				</label>
+			{/if}
+		{/if}
+	</ConfirmDialog>
+{/if}
+
+<style>
+	summary {
+		font-weight: 600;
+		font-size: 14px;
+		cursor: pointer;
+	}
+	li {
+		padding: 8px 0;
+	}
+</style>

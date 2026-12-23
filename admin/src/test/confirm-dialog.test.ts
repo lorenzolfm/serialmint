@@ -1,0 +1,118 @@
+import { render, screen, waitFor } from '@testing-library/svelte';
+import { createRawSnippet } from 'svelte';
+import { expect, test, vi } from 'vitest';
+import { Code } from '@connectrpc/connect';
+import type { Proof } from '#lib/api/webauthn.ts';
+import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
+import { passkey, refusal, signedIn } from './backend.ts';
+import { dialog, press, submit, type } from './page.ts';
+
+const effect = createRawSnippet(() => ({ render: () => '<p>It does this.</p>' }));
+
+type StepUp = 'none' | 'passkey' | 'password' | 'passkey-or-password';
+
+function ask(stepUp: StepUp, ready = true) {
+	const onconfirm = vi.fn((proof: Proof | undefined) => {
+		void proof;
+		return Promise.resolve();
+	});
+	const onclose = vi.fn();
+	render(ConfirmDialog, {
+		title: 'Sure?',
+		confirmLabel: 'Do it',
+		stepUp,
+		ready,
+		effect,
+		onconfirm,
+		onclose
+	});
+	return { onconfirm, onclose };
+}
+
+test('the dialog says the effect and does nothing until it is confirmed', async () => {
+	const { onconfirm, onclose } = ask('none');
+	expect(dialog().textContent).toContain('It does this.');
+	await press('Cancel');
+	expect(onclose).toHaveBeenCalledOnce();
+	expect(onconfirm).not.toHaveBeenCalled();
+});
+
+test('a passkey step-up runs first and its proof goes with the action', async () => {
+	await signedIn([]);
+	const { get } = passkey();
+	const { onconfirm } = ask('passkey');
+	await submit();
+	await waitFor(() => expect(onconfirm).toHaveBeenCalledOnce());
+	expect(get).toHaveBeenCalledOnce();
+	expect(onconfirm.mock.calls[0]?.[0]?.by?.case).toBe('passkey');
+});
+
+test('a passkey step-up has no password way around it', () => {
+	ask('passkey');
+	expect(screen.queryByLabelText('Current password')).toBeNull();
+	expect(screen.queryByRole('button', { name: /password/ })).toBeNull();
+});
+
+test('a dismissed step-up stops the action and says so', async () => {
+	await signedIn([]);
+	passkey().get.mockRejectedValueOnce(new DOMException('', 'NotAllowedError'));
+	const { onconfirm } = ask('passkey');
+	await submit();
+	expect((await screen.findByRole('alert')).textContent).toContain('Nothing was changed');
+	expect(onconfirm).not.toHaveBeenCalled();
+});
+
+test('an admin with no passkey is told where to add one', async () => {
+	await signedIn([], {
+		beginPasskeyStepUp: () => {
+			throw refusal('NO_LIVE_PASSKEY', 'no live passkey', Code.FailedPrecondition);
+		}
+	});
+	passkey();
+	const { onconfirm } = ask('passkey');
+	await submit();
+	expect((await screen.findByRole('alert')).textContent).toContain('Add one under Account');
+	expect(onconfirm).not.toHaveBeenCalled();
+});
+
+test('account actions also take the password with a second factor', async () => {
+	const { onconfirm } = ask('passkey-or-password');
+	await press('Use your password instead');
+	await type('Current password', 'secret');
+	await type(/^Authenticator or recovery code/, '654321');
+	await submit();
+	await waitFor(() => expect(onconfirm).toHaveBeenCalledOnce());
+	expect(onconfirm.mock.calls[0]?.[0]?.by).toEqual({
+		case: 'password',
+		value: { password: 'secret', secondFactor: { case: 'totpCode', value: '654321' } }
+	});
+	expect((screen.getByLabelText('Current password') as HTMLInputElement).value).toBe('');
+});
+
+test('an action that is not ready cannot be confirmed', async () => {
+	const { onconfirm } = ask('none', false);
+	expect(screen.getByRole('button', { name: 'Do it' })).toHaveProperty('disabled', true);
+	await submit();
+	expect(onconfirm).not.toHaveBeenCalled();
+});
+
+test('while it works, it takes neither a second confirm nor a cancel', async () => {
+	const { onconfirm, onclose } = ask('none');
+	onconfirm.mockReturnValueOnce(new Promise(() => {}));
+	await submit();
+	await submit();
+	expect(onconfirm).toHaveBeenCalledOnce();
+	expect(screen.getByRole('button', { name: 'Cancel' })).toHaveProperty('disabled', true);
+	dialog().dispatchEvent(new Event('cancel', { cancelable: true }));
+	expect(onclose).not.toHaveBeenCalled();
+});
+
+test('a failed action stays open with the reason', async () => {
+	const { onconfirm, onclose } = ask('none');
+	onconfirm.mockRejectedValueOnce(
+		refusal('ACTIVE_KEYSET_CHANGED', 'the active keyset has changed', Code.FailedPrecondition)
+	);
+	await submit();
+	expect((await screen.findByRole('alert')).textContent).toBe('The active keyset has changed.');
+	expect(onclose).not.toHaveBeenCalled();
+});

@@ -1,4 +1,8 @@
-{ pkgs, image }:
+{
+  pkgs,
+  image,
+  adminImage,
+}:
 let
   grow = import ./dev/commands/migrations-grow.nix { inherit pkgs; };
   migrationsGrow = pkgs.writeShellApplication {
@@ -20,6 +24,9 @@ pkgs.writeShellApplication {
     pkgs.skopeo
     migrationsGrow
   ];
-  runtimeEnv.IMAGE = image;
+  runtimeEnv = {
+    IMAGE = image;
+    ADMIN_IMAGE = adminImage;
+  };
   text = builtins.readFile ./deploy.sh;
 }
