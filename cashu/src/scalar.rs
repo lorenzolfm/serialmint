@@ -81,6 +81,7 @@ impl Scalar {
         crate::hex::encode_lowercase(&self.to_bytes())
     }
 
+    #[cfg(any(test, feature = "testing"))]
     #[must_use]
     pub fn public_key(&self) -> crate::Point {
         let point = k256::ProjectivePoint::mul_by_generator(self.0.as_ref());

@@ -33,6 +33,7 @@ pub use self::bdhke::sign;
 pub use self::bdhke::unblind;
 pub use self::bdhke::verify;
 pub use self::bdhke::verify_point;
+#[cfg(any(test, feature = "testing"))]
 pub use self::dleq::BlindSignature;
 pub use self::dleq::DleqError;
 pub use self::dleq::DleqProof;
