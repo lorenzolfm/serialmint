@@ -1,7 +1,7 @@
 use crate::Run as _;
 use diesel::expression::SelectableHelper as _;
 use diesel::expression_methods::ExpressionMethods as _;
-use diesel::expression_methods::NullableExpressionMethods as _;
+use diesel::query_dsl::JoinOnDsl as _;
 use diesel::query_dsl::QueryDsl as _;
 
 impl diesel::query_source::TableNotEqual<crate::schema::admin_log_answers::table>
@@ -551,7 +551,7 @@ pub async fn answer(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LoggedSession {
     pub id: crate::types::AdminSessionId,
-    pub admin_user_id: crate::types::AdminUserId,
+    pub admin_public_id: crate::types::Uuidv7,
 }
 
 #[derive(Debug, Clone)]
@@ -578,6 +578,8 @@ struct LogRow {
     at: time::OffsetDateTime,
     #[diesel(embed)]
     answer: Option<AnswerRow>,
+    #[diesel(embed)]
+    session: Option<SessionRow>,
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
@@ -590,7 +592,8 @@ struct AnswerRow {
 #[diesel(table_name = crate::schema::admin_sessions, check_for_backend(diesel::pg::Pg))]
 struct SessionRow {
     id: crate::types::AdminSessionId,
-    admin_user_id: crate::types::AdminUserId,
+    #[diesel(select_expression = crate::schema::admin_users::public_id)]
+    admin_public_id: crate::types::Uuidv7,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -670,6 +673,11 @@ pub async fn list(
     let ListQuery { order, page_size, methods, admin_public_id, codes, time_range } = list_query;
     let mut query = crate::schema::admin_logs::table
         .left_join(crate::schema::admin_log_answers::table)
+        .left_join(crate::schema::admin_sessions::table.inner_join(
+            crate::schema::admin_users::table.on(
+                crate::schema::admin_users::id.eq(crate::schema::admin_sessions::admin_user_id),
+            ),
+        ))
         .select(LogRow::as_select())
         .filter(PlannedForItsValues)
         .into_boxed();
@@ -691,13 +699,7 @@ pub async fn list(
         query = query.filter(crate::schema::admin_logs::method.eq_any(methods));
     }
     if let Some(public_id) = admin_public_id {
-        let users = crate::schema::admin_users::table
-            .filter(crate::schema::admin_users::public_id.eq(public_id))
-            .select(crate::schema::admin_users::id);
-        let sessions = crate::schema::admin_sessions::table
-            .filter(crate::schema::admin_sessions::admin_user_id.eq_any(users))
-            .select(crate::schema::admin_sessions::id.nullable());
-        query = query.filter(crate::schema::admin_logs::admin_session_id.eq_any(sessions));
+        query = query.filter(crate::schema::admin_users::public_id.eq(public_id));
     }
     if !codes.is_empty() {
         query = query.filter(crate::schema::admin_log_answers::code.eq_any(codes));
@@ -715,32 +717,15 @@ pub async fn list(
     }
     let page: crate::Page<LogRow> = query.load_page(connection, page_size.get()).await?;
     assert!(page.rows().len() <= usize::from(page_size.get().get()));
-    let mut session_ids: Vec<crate::types::AdminSessionId> =
-        page.rows().iter().filter_map(|log| log.admin_session_id).collect();
-    session_ids.sort_unstable();
-    session_ids.dedup();
-    let mut session_users = std::collections::BTreeMap::new();
-    if !session_ids.is_empty() {
-        let count = u16::try_from(session_ids.len())
-            .unwrap_or_else(|_| unreachable!("bounded by PAGE_ROWS_MAX"));
-        let sessions: Vec<SessionRow> = crate::schema::admin_sessions::table
-            .filter(crate::schema::admin_sessions::id.eq_any(&session_ids))
-            .select(SessionRow::as_select())
-            .load_at_most(connection, count)
-            .await?;
-        assert_eq!(sessions.len(), session_ids.len(), "every logged session exists");
-        for session in sessions {
-            session_users.insert(session.id, session.admin_user_id);
-        }
-        assert_eq!(session_users.len(), session_ids.len(), "session ids are distinct");
-    }
     let page = page.map(|log| {
-        let session = log.admin_session_id.map(|id| {
-            let Some(&admin_user_id) = session_users.get(&id) else {
-                unreachable!("every logged session id was fetched above");
-            };
-            LoggedSession { id, admin_user_id }
-        });
+        let session = log
+            .session
+            .map(|SessionRow { id, admin_public_id }| LoggedSession { id, admin_public_id });
+        assert_eq!(
+            session.map(|session| session.id),
+            log.admin_session_id,
+            "a log is joined to its own session",
+        );
         LoggedRow {
             id: log.id,
             session,
@@ -763,6 +748,9 @@ pub async fn list(
                 Order::Desc { .. } => assert!(*row.id < *id),
             }
         }
+        assert!(admin_public_id.is_none_or(|public_id| {
+            row.session.is_some_and(|session| session.admin_public_id == public_id)
+        }));
         assert!(time_range.from.is_none_or(|from| row.at >= from));
         assert!(time_range.to.is_none_or(|to| row.at <= to));
         previous = Some(row.id);

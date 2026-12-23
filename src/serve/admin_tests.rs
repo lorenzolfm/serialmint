@@ -2713,7 +2713,7 @@ async fn a_permissioned_rpc_of_one_step_runs_in_one_transaction_of_few_statement
             ("list_pending_melts", 0, 1, 4),
             ("list_crons", 0, 1, 5),
             ("get_solvency", 0, 1, 5),
-            ("list_admin_logs", 0, 1, 6),
+            ("list_admin_logs", 0, 1, 4),
             ("list_permissions", 0, 1, 7),
             ("set_cron_enabled", 0, 1, 5),
             ("set_controls", 0, 1, 6),
