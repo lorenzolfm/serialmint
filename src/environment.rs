@@ -2363,6 +2363,27 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
         assert_eq!(defaults.mint_limits, features::mint::MintLimits::DEFAULT);
         assert_eq!(defaults.melt_limits, features::melt::MeltLimits::DEFAULT);
 
+        let mut unset_files = files(include_str!("../.env"));
+        for key in [
+            "MINT_MIN_AMOUNT",
+            "MINT_MAX_AMOUNT",
+            "MINT_QUOTE_LIFE_SECONDS",
+            "MELT_MIN_AMOUNT",
+            "MELT_MAX_AMOUNT",
+            "MELT_QUOTE_LIFE_SECONDS",
+            "MELT_FEE_RESERVE_MIN",
+            "MELT_FEE_RESERVE_PERCENT_DIVISOR",
+        ] {
+            assert!(unset_files.remove(key).is_some(), "{key}");
+        }
+        let unset = crate::environment::Settings::from_sources(crate::environment::Sources::new(
+            unset_files,
+            process(&base),
+        ))
+        .unwrap();
+        assert_eq!(unset.mint_limits, features::mint::MintLimits::DEFAULT);
+        assert_eq!(unset.melt_limits, features::melt::MeltLimits::DEFAULT);
+
         let custom = [
             ("DATABASE_URL", "postgres://localhost/serialmint?sslmode=require"),
             ("ALLOW_TRACKED_DEV_KEYS", "true"),

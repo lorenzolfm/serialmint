@@ -32,7 +32,7 @@ Remote Admin gRPC Commands:
   admin keysets           List or rotate Cashu keysets
   admin logs              List admin audit logs
   admin melts             List pending melts, reconcile by ID, or resolve by digest
-  admin messages          List dead outbox messages or revive one
+  admin messages          List, revive, or dismiss dead outbox messages
   admin solvency          Show liabilities, reserves and ledger anomalies (requires GetSolvency)
   admin activity          Show mints and melts per day and recent errors (requires GetActivity)
   admin controls          Get or update runtime mint/melt circuit breakers and MOTD
@@ -86,7 +86,7 @@ Remote gRPC Commands:
   keysets           List or rotate Cashu keysets
   logs              List admin audit logs
   melts             List pending melts, reconcile by ID, or resolve by digest
-  messages          List dead outbox messages or revive a message
+  messages          List, revive, or dismiss dead outbox messages
   solvency          Show liabilities, reserves and ledger anomalies (requires GetSolvency)
   activity          Show 30 days of mints and melts and recent errors (requires GetActivity)
   controls          Get or update runtime mint/melt circuit breakers and MOTD
@@ -2370,6 +2370,10 @@ mod tests {
             ] {
                 assert!(text.contains(expected), "{topic:?} missing {expected}");
             }
+            assert!(
+                text.contains("  List, revive, or dismiss dead outbox messages\n"),
+                "{topic:?}:\n{text}"
+            );
         }
         for topic in [
             crate::commands::HelpTopic::AdminDeactivate,
