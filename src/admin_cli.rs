@@ -2994,22 +2994,63 @@ fn rpc_reply<Reply>(
     result.map(tonic::Response::into_inner).map_err(|status| format_status(rpc, &status))
 }
 
+trait SessionRequest {
+    const RPC: features::admin_permissions::Rpc;
+}
+
+macro_rules! session_requests {
+    ($($rpc:ident => $request:ident),+ $(,)?) => {
+        $(
+            impl SessionRequest for crate::proto::admin::$request {
+                const RPC: features::admin_permissions::Rpc =
+                    features::admin_permissions::Rpc::$rpc;
+            }
+        )+
+    };
+}
+
+session_requests!(
+    SignOut => SignOutRequest,
+    ChangePassword => ChangePasswordRequest,
+    WhoAmI => WhoAmIRequest,
+    ListAdmins => ListAdminsRequest,
+    EnrolTotp => EnrolTotpRequest,
+    ConfirmTotp => ConfirmTotpRequest,
+    RemoveTotp => RemoveTotpRequest,
+    ListPermissions => ListPermissionsRequest,
+    GrantPermission => GrantPermissionRequest,
+    RevokePermission => RevokePermissionRequest,
+    ListCrons => ListCronsRequest,
+    SetCronEnabled => SetCronEnabledRequest,
+    ListKeysets => ListKeysetsRequest,
+    RotateKeyset => RotateKeysetRequest,
+    ListAdminLogs => ListAdminLogsRequest,
+    ListPendingMelts => ListPendingMeltsRequest,
+    ReconcileStuckMelt => ReconcileStuckMeltRequest,
+    ResolvePendingMelt => ResolvePendingMeltRequest,
+    ListDeadMessages => ListDeadMessagesRequest,
+    ReviveMessage => ReviveMessageRequest,
+    DismissMessage => DismissMessageRequest,
+    GetSolvency => GetSolvencyRequest,
+    GetControls => GetControlsRequest,
+    SetControls => SetControlsRequest,
+);
+
 struct AdminSession<'session> {
     client: AdminClient,
     bearer: &'session tonic::metadata::MetadataValue<tonic::metadata::Ascii>,
 }
 
 impl AdminSession<'_> {
-    async fn call<Message, Reply>(
+    async fn call<Message: SessionRequest, Reply>(
         &mut self,
-        rpc: features::admin_permissions::Rpc,
         message: Message,
         send: impl AsyncFnOnce(
             &mut AdminClient,
             tonic::Request<Message>,
         ) -> Result<tonic::Response<Reply>, tonic::Status>,
     ) -> Result<Reply, String> {
-        rpc_reply(rpc, send(&mut self.client, authorized(message, self.bearer)).await)
+        rpc_reply(Message::RPC, send(&mut self.client, authorized(message, self.bearer)).await)
     }
 }
 
@@ -3068,13 +3109,7 @@ async fn run_authenticated(
 ) -> Result<std::process::ExitCode, String> {
     match action {
         Action::SignOut => {
-            session
-                .call(
-                    features::admin_permissions::Rpc::SignOut,
-                    crate::proto::admin::SignOutRequest {},
-                    AdminClient::sign_out,
-                )
-                .await?;
+            session.call(crate::proto::admin::SignOutRequest {}, AdminClient::sign_out).await?;
             remove_session_token(session_file)?;
             io.write_line("signed out")?;
         },
@@ -3091,23 +3126,12 @@ async fn run_authenticated(
                 new_password: (*new_password).clone(),
                 second_factor: Some(second_factor),
             };
-            session
-                .call(
-                    features::admin_permissions::Rpc::ChangePassword,
-                    request,
-                    AdminClient::change_password,
-                )
-                .await?;
+            session.call(request, AdminClient::change_password).await?;
             io.write_line("password changed")?;
         },
         Action::WhoAmI { json } => {
-            let response = session
-                .call(
-                    features::admin_permissions::Rpc::WhoAmI,
-                    crate::proto::admin::WhoAmIRequest {},
-                    AdminClient::who_am_i,
-                )
-                .await?;
+            let response =
+                session.call(crate::proto::admin::WhoAmIRequest {}, AdminClient::who_am_i).await?;
             write_whoami(io.out, &response, json)?;
         },
         Action::AdminsList { after, active_only, json } => {
@@ -3115,22 +3139,12 @@ async fn run_authenticated(
                 after: after.map(|id| i64::from(*id)),
                 active_only: active_only.then_some(true),
             };
-            let response = session
-                .call(
-                    features::admin_permissions::Rpc::ListAdmins,
-                    request,
-                    AdminClient::list_admins,
-                )
-                .await?;
+            let response = session.call(request, AdminClient::list_admins).await?;
             write_admins_list(io.out, &response, json)?;
         },
         Action::TotpEnrol => {
             let response = session
-                .call(
-                    features::admin_permissions::Rpc::EnrolTotp,
-                    crate::proto::admin::EnrolTotpRequest {},
-                    AdminClient::enrol_totp,
-                )
+                .call(crate::proto::admin::EnrolTotpRequest {}, AdminClient::enrol_totp)
                 .await?;
             let otpauth_uri = zeroize::Zeroizing::new(response.otpauth_uri);
             io.write_line(format_args!("otpauth_uri: {}", otpauth_uri.as_str()))?;
@@ -3142,13 +3156,7 @@ async fn run_authenticated(
                 password: (*password).clone(),
                 totp_code: (*totp_code).clone(),
             };
-            let response = session
-                .call(
-                    features::admin_permissions::Rpc::ConfirmTotp,
-                    request,
-                    AdminClient::confirm_totp,
-                )
-                .await?;
+            let response = session.call(request, AdminClient::confirm_totp).await?;
             let recovery_codes = zeroize::Zeroizing::new(response.recovery_codes);
             io.write_stdout(|out| {
                 writeln!(out, "totp confirmed; recovery codes:")?;
@@ -3158,13 +3166,7 @@ async fn run_authenticated(
         Action::TotpRemove => {
             let proof = prompt_step_up(io).await?;
             let request = crate::proto::admin::RemoveTotpRequest { proof: Some(proof) };
-            session
-                .call(
-                    features::admin_permissions::Rpc::RemoveTotp,
-                    request,
-                    AdminClient::remove_totp,
-                )
-                .await?;
+            session.call(request, AdminClient::remove_totp).await?;
             io.write_line("totp removed")?;
         },
         Action::PermissionsList { public_id, after, json } => {
@@ -3172,13 +3174,7 @@ async fn run_authenticated(
                 public_id: public_id.to_string(),
                 after,
             };
-            let response = session
-                .call(
-                    features::admin_permissions::Rpc::ListPermissions,
-                    request,
-                    AdminClient::list_permissions,
-                )
-                .await?;
+            let response = session.call(request, AdminClient::list_permissions).await?;
             write_permissions_list(io.out, &response, json)?;
         },
         Action::PermissionsGrant { public_id, method, expires_at } => {
@@ -3193,13 +3189,7 @@ async fn run_authenticated(
                 expiry: Some(expiry),
                 proof: Some(proof),
             };
-            session
-                .call(
-                    features::admin_permissions::Rpc::GrantPermission,
-                    request,
-                    AdminClient::grant_permission,
-                )
-                .await?;
+            session.call(request, AdminClient::grant_permission).await?;
             io.write_line("permission granted")?;
         },
         Action::PermissionsRevoke { public_id, method } => {
@@ -3209,22 +3199,12 @@ async fn run_authenticated(
                 method: method.path(),
                 proof: Some(proof),
             };
-            session
-                .call(
-                    features::admin_permissions::Rpc::RevokePermission,
-                    request,
-                    AdminClient::revoke_permission,
-                )
-                .await?;
+            session.call(request, AdminClient::revoke_permission).await?;
             io.write_line("permission revoked")?;
         },
         Action::CronsList { json } => {
             let response = session
-                .call(
-                    features::admin_permissions::Rpc::ListCrons,
-                    crate::proto::admin::ListCronsRequest {},
-                    AdminClient::list_crons,
-                )
+                .call(crate::proto::admin::ListCronsRequest {}, AdminClient::list_crons)
                 .await?;
             write_crons_list(io.out, &response, json)?;
         },
@@ -3246,22 +3226,12 @@ async fn run_authenticated(
                 key: key.clone(),
                 switch: Some(switch),
             };
-            session
-                .call(
-                    features::admin_permissions::Rpc::SetCronEnabled,
-                    request,
-                    AdminClient::set_cron_enabled,
-                )
-                .await?;
+            session.call(request, AdminClient::set_cron_enabled).await?;
             io.write_line(format_args!("cron {key}: {label}"))?;
         },
         Action::KeysetsList { json } => {
             let response = session
-                .call(
-                    features::admin_permissions::Rpc::ListKeysets,
-                    crate::proto::admin::ListKeysetsRequest {},
-                    AdminClient::list_keysets,
-                )
+                .call(crate::proto::admin::ListKeysetsRequest {}, AdminClient::list_keysets)
                 .await?;
             write_keysets_list(io.out, &response, json)?;
         },
@@ -3270,11 +3240,7 @@ async fn run_authenticated(
                 (id, String::new())
             } else {
                 let listed = session
-                    .call(
-                        features::admin_permissions::Rpc::ListKeysets,
-                        crate::proto::admin::ListKeysetsRequest {},
-                        AdminClient::list_keysets,
-                    )
+                    .call(crate::proto::admin::ListKeysetsRequest {}, AdminClient::list_keysets)
                     .await?;
                 let mut active_sat = listed.keysets.into_iter().filter(|keyset| {
                     matches!(keyset.status, Some(crate::proto::admin::keyset::Status::Active(())))
@@ -3316,13 +3282,7 @@ async fn run_authenticated(
                 expected_active_keyset_id: keyset_id.to_hex(),
                 proof: Some(proof),
             };
-            let rotated = session
-                .call(
-                    features::admin_permissions::Rpc::RotateKeyset,
-                    request,
-                    AdminClient::rotate_keyset,
-                )
-                .await?;
+            let rotated = session.call(request, AdminClient::rotate_keyset).await?;
             io.write_line(format_args!(
                 "rotated to {} index={} fee_ppk={}",
                 rotated.keyset_id, rotated.derivation_index, rotated.input_fee_parts_per_thousand
@@ -3360,25 +3320,13 @@ async fn run_authenticated(
                 to: until,
                 mutations_only: mutations_only.then_some(true),
             };
-            let response = session
-                .call(
-                    features::admin_permissions::Rpc::ListAdminLogs,
-                    request,
-                    AdminClient::list_admin_logs,
-                )
-                .await?;
+            let response = session.call(request, AdminClient::list_admin_logs).await?;
             write_logs_list(io.out, &response, json)?;
         },
         Action::MeltsListPending { after, json } => {
             let after = after.map(crate::proto::admin::PendingMeltCursor::from);
             let request = crate::proto::admin::ListPendingMeltsRequest { after };
-            let response = session
-                .call(
-                    features::admin_permissions::Rpc::ListPendingMelts,
-                    request,
-                    AdminClient::list_pending_melts,
-                )
-                .await?;
+            let response = session.call(request, AdminClient::list_pending_melts).await?;
             write_melts_list_pending(io.out, &response, json)?;
         },
         Action::MeltsReconcile { attempt, reason, resolution } => {
@@ -3455,13 +3403,7 @@ async fn run_authenticated(
                         resolution: Some(proto_resolution),
                         proof: Some(proof),
                     };
-                    session
-                        .call(
-                            features::admin_permissions::Rpc::ReconcileStuckMelt,
-                            request,
-                            AdminClient::reconcile_stuck_melt,
-                        )
-                        .await?;
+                    session.call(request, AdminClient::reconcile_stuck_melt).await?;
                     io.write_line(format_args!("melt {} {verb}", *id))?;
                 },
                 features::melt::MeltAttempt::ByDigest { quote_digest, expected_state_version } => {
@@ -3473,13 +3415,7 @@ async fn run_authenticated(
                         resolution: Some(pending_melt_resolution(proto_resolution)),
                         proof: Some(proof),
                     };
-                    let response = session
-                        .call(
-                            features::admin_permissions::Rpc::ResolvePendingMelt,
-                            request,
-                            AdminClient::resolve_pending_melt,
-                        )
-                        .await?;
+                    let response = session.call(request, AdminClient::resolve_pending_melt).await?;
                     match response.outcome.ok_or("server returned empty resolution outcome")? {
                         crate::proto::admin::resolve_pending_melt_response::Outcome::Settled(
                             settled,
@@ -3496,13 +3432,7 @@ async fn run_authenticated(
         },
         Action::MessagesListDead { address, after, json } => {
             let request = crate::proto::admin::ListDeadMessagesRequest { address, after };
-            let response = session
-                .call(
-                    features::admin_permissions::Rpc::ListDeadMessages,
-                    request,
-                    AdminClient::list_dead_messages,
-                )
-                .await?;
+            let response = session.call(request, AdminClient::list_dead_messages).await?;
             write_messages_list_dead(io.out, &response, json)?;
         },
         Action::MessagesRevive { id } => {
@@ -3515,13 +3445,7 @@ async fn run_authenticated(
             )
             .await?;
             let request = crate::proto::admin::ReviveMessageRequest { id };
-            session
-                .call(
-                    features::admin_permissions::Rpc::ReviveMessage,
-                    request,
-                    AdminClient::revive_message,
-                )
-                .await?;
+            session.call(request, AdminClient::revive_message).await?;
             io.write_line(format_args!("message {id} revived"))?;
         },
         Action::MessagesDismiss { id, reason } => {
@@ -3535,33 +3459,19 @@ async fn run_authenticated(
             )
             .await?;
             let request = crate::proto::admin::DismissMessageRequest { id: message_id, reason };
-            session
-                .call(
-                    features::admin_permissions::Rpc::DismissMessage,
-                    request,
-                    AdminClient::dismiss_message,
-                )
-                .await?;
+            session.call(request, AdminClient::dismiss_message).await?;
             io.write_line(format_args!("message {message_id} dismissed"))?;
         },
         Action::Solvency { json } => {
             let response = session
-                .call(
-                    features::admin_permissions::Rpc::GetSolvency,
-                    crate::proto::admin::GetSolvencyRequest {},
-                    AdminClient::get_solvency,
-                )
+                .call(crate::proto::admin::GetSolvencyRequest {}, AdminClient::get_solvency)
                 .await?;
             return write_solvency(io.out, &response, json)
                 .map_err(|error| format!("solvency: {error}"));
         },
         Action::ControlsGet { json } => {
             let response = session
-                .call(
-                    features::admin_permissions::Rpc::GetControls,
-                    crate::proto::admin::GetControlsRequest {},
-                    AdminClient::get_controls,
-                )
+                .call(crate::proto::admin::GetControlsRequest {}, AdminClient::get_controls)
                 .await?;
             write_operational_controls(io.out, &response, json)?;
         },
@@ -3587,13 +3497,7 @@ async fn run_authenticated(
                 melt_disabled: update.melt_disabled(),
                 motd_update: Some(motd_update),
             };
-            let response = session
-                .call(
-                    features::admin_permissions::Rpc::SetControls,
-                    request,
-                    AdminClient::set_controls,
-                )
-                .await?;
+            let response = session.call(request, AdminClient::set_controls).await?;
             write_set_controls(io.out, &response, json)?;
         },
     }
