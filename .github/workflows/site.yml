@@ -176,6 +176,12 @@ jobs:
           check_asset /app.js app.js application/javascript
           check_asset /styles.css styles.css text/css
           check_asset /favicon.svg favicon.svg image/svg+xml
+          check_asset /coin-eye.svg coin-eye.svg image/svg+xml
+          check_asset /coin-64.svg coin-64.svg image/svg+xml
+          check_asset /share.jpg share.jpg image/jpeg
+          for font in site/fonts/*/*.woff2; do
+            check_asset "/${font#site/}" "${font#site/}" font/woff2
+          done
 
           logs=$(docker logs "$container" 2>&1)
           log_status=0

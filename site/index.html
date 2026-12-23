@@ -1,1370 +1,1121 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>serialmint — Cash the mint can sign, never trace</title>
-  <meta
-    name="description"
-    content="Self-hosted Bolt11 Cashu ecash mint in Rust on SERIALIZABLE PostgreSQL."
-  >
-  <meta name="color-scheme" content="dark light">
-  <meta name="theme-color" content="#070706">
-  <link rel="canonical" href="https://serialmint.lorenzo.sh/">
-  <link rel="icon" type="image/svg+xml" href="favicon.svg">
-  <meta property="og:type" content="website">
-  <meta property="og:site_name" content="serialmint">
-  <meta property="og:url" content="https://serialmint.lorenzo.sh/">
-  <meta
-    property="og:title"
-    content="serialmint — SERIALIZABLE Cashu ecash mint in Rust"
-  >
-  <meta
-    property="og:description"
-    content="Self-hosted Bolt11 Cashu mint in Rust with SERIALIZABLE PostgreSQL and DLEQ."
-  >
-  <meta name="twitter:card" content="summary">
-  <meta
-    name="twitter:title"
-    content="serialmint — SERIALIZABLE Cashu ecash mint in Rust"
-  >
-  <meta
-    name="twitter:description"
-    content="Self-hosted Bolt11 Cashu mint in Rust with SERIALIZABLE PostgreSQL and DLEQ."
-  >
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <script>
-    (() => {
-      try {
-        const stored = window.localStorage.getItem("serialmint-theme");
-        if (stored === "dark" || stored === "light") {
-          document.documentElement.setAttribute("data-theme", stored);
-          const meta = document.querySelector('meta[name="theme-color"]');
-          if (meta) {
-            meta.setAttribute("content", stored === "light" ? "#f6f1e7" : "#070706");
-          }
-        }
-      } catch {}
-    })();
-  </script>
-  <link rel="stylesheet" href="styles.css">
-  <link
-    rel="stylesheet"
-    referrerpolicy="no-referrer"
-    href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&
-family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&display=swap"
-  >
-  <script src="app.js" defer></script>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>serialmint, a Cashu mint</title>
+<meta name="description"
+content="A self-hosted Cashu mint: ecash over Lightning that can't be traced back to you.">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="serialmint">
+<meta property="og:url" content="https://serialmint.lorenzo.sh/">
+<meta property="og:title" content="Struck blind: serialmint, a Cashu mint">
+<meta property="og:description"
+content="Pay over Lightning, get ecash the mint can't trace back to you.">
+<meta property="og:image" content="https://serialmint.lorenzo.sh/share.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="A copper coin under the words Struck blind">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Struck blind: serialmint, a Cashu mint">
+<meta name="twitter:description"
+content="Pay over Lightning, get ecash the mint can't trace back to you.">
+<meta name="twitter:image" content="https://serialmint.lorenzo.sh/share.jpg">
+<meta name="twitter:image:alt" content="A copper coin under the words Struck blind">
+<meta name="theme-color" content="#9ad9bd">
+<link rel="canonical" href="https://serialmint.lorenzo.sh/">
+<link rel="icon" type="image/svg+xml" href="favicon.svg">
+<link rel="preload" href="fonts/abril-fatface/regular.woff2" as="font" type="font/woff2" crossorigin
+>
+<link rel="preload" href="fonts/libre-franklin/latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="styles.css">
+<script>
+if (!matchMedia("(prefers-reduced-motion: reduce)").matches) {
+ document.documentElement.classList.add("live");
+}
+</script>
+<script src="app.js" defer onerror="document.documentElement.classList.remove('live')"></script>
 </head>
 <body id="top">
-  <a class="skip-link" href="#main">Skip to main content</a>
+<a class="skip" href="#main">Skip to the content</a>
+<svg class="defs" aria-hidden="true"><symbol id="r1" viewBox="-500 -500 1000 1000"><path id="p1"
+d="M488 0C488 13 473 28 457 40 442 52 411 60 395 70 379 79 362 85 359 96 356 108 367 121 377 137 386
+153 408 176 416 194 424 212 429 232 423 244 416 256 395 261 376 263 357 266 326 258 307 258 288 258
+271 255 263 263 255 271 258 288 258 307 258 326 266 357 263 376 261 395 256 416 244 423 232 429 212
+424 194 416 176 408 153 386 137 377 121 367 108 356 96 359 85 362 79 379 70 395 60 411 52 442 40 457
+28 473 13 488 0 488 -13 488 -28 473 -40 457 -52 442 -60 411 -70 395 -79 379 -85 362 -96 359 -108 356
+-121 367 -137 377 -153 386 -176 408 -194 416 -212 424 -232 429 -244 423 -256 416 -261 395 -263 376
+-266 357 -258 326 -258 307 -258 288 -255 271 -263 263 -271 255 -288 258 -307 258 -326 258 -357 266
+-376 263 -395 261 -416 256 -423 244 -429 232 -424 212 -416 194 -408 176 -386 153 -377 137 -367 121
+-356 108 -359 96 -362 85 -379 79 -395 70 -411 60 -442 52 -457 40 -473 28 -488 13 -488 0 -488 -13
+-473 -28 -457 -40 -442 -52 -411 -60 -395 -70 -379 -79 -362 -85 -359 -96 -356 -108 -367 -121 -377
+-137 -386 -153 -408 -176 -416 -194 -424 -212 -429 -232 -423 -244 -416 -256 -395 -261 -376 -263 -357
+-266 -326 -258 -307 -258 -288 -258 -271 -255 -263 -263 -255 -271 -258 -288 -258 -307 -258 -326 -266
+-357 -263 -376 -261 -395 -256 -416 -244 -423 -232 -429 -212 -424 -194 -416 -176 -408 -153 -386 -137
+-377 -121 -367 -108 -356 -96 -359 -85 -362 -79 -379 -70 -395 -60 -411 -52 -442 -40 -457 -28 -473 -13
+-488 0 -488 13 -488 28 -473 40 -457 52 -442 60 -411 70 -395 79 -379 85 -362 96 -359 108 -356 121
+-367 137 -377 153 -386 176 -408 194 -416 212 -424 232 -429 244 -423 256 -416 261 -395 263 -376 266
+-357 258 -326 258 -307 258 -288 255 -271 263 -263 271 -255 288 -258 307 -258 326 -258 357 -266 376
+-263 395 -261 416 -256 423 -244 429 -232 424 -212 416 -194 408 -176 386 -153 377 -137 367 -121 356
+-108 359 -96 362 -85 379 -79 395 -70 411 -60 442 -52 457 -40 473 -28 488 -13 488 0Z"/><use
+href="#p1" transform="rotate(3)"/><use href="#p1" transform="rotate(6)"/><use href="#p1"
+transform="rotate(9)"/><use href="#p1" transform="rotate(12)"/><use href="#p1"
+transform="rotate(15)"/><use href="#p1" transform="rotate(18)"/><use href="#p1"
+transform="rotate(21)"/><use href="#p1" transform="rotate(24)"/><use href="#p1"
+transform="rotate(27)"/></symbol><symbol id="r2" viewBox="-500 -500 1000 1000"><path id="p2" d="M404
+0C404 8 388 17 375 25 361 32 337 37 323 43 309 48 301 53 290 58 279 62 271 67 257 69 243 71 219 69
+205 70 191 70 175 68 174 72 172 76 185 86 194 96 203 106 222 122 230 133 239 144 241 154 246 164 251
+175 253 185 259 198 265 212 278 233 282 248 287 262 291 280 286 286 280 291 262 287 248 282 233 278
+212 265 198 259 185 253 175 251 164 246 154 241 144 239 133 230 122 222 106 203 96 194 86 185 76 172
+72 174 68 175 70 191 70 205 69 219 71 243 69 257 67 271 62 279 58 290 53 301 48 309 43 323 37 337 32
+361 25 375 17 388 8 404 0 404 -8 404 -17 388 -25 375 -32 361 -37 337 -43 323 -48 309 -53 301 -58 290
+-62 279 -67 271 -69 257 -71 243 -69 219 -70 205 -70 191 -68 175 -72 174 -76 172 -86 185 -96 194 -106
+203 -122 222 -133 230 -144 239 -154 241 -164 246 -175 251 -185 253 -198 259 -212 265 -233 278 -248
+282 -262 287 -280 291 -286 286 -291 280 -287 262 -282 248 -278 233 -265 212 -259 198 -253 185 -251
+175 -246 164 -241 154 -239 144 -230 133 -222 122 -203 106 -194 96 -185 86 -172 76 -174 72 -175 68
+-191 70 -205 70 -219 69 -243 71 -257 69 -271 67 -279 62 -290 58 -301 53 -309 48 -323 43 -337 37 -361
+32 -375 25 -388 17 -404 8 -404 0 -404 -8 -388 -17 -375 -25 -361 -32 -337 -37 -323 -43 -309 -48 -301
+-53 -290 -58 -279 -62 -271 -67 -257 -69 -243 -71 -219 -69 -205 -70 -191 -70 -175 -68 -174 -72 -172
+-76 -185 -86 -194 -96 -203 -106 -222 -122 -230 -133 -239 -144 -241 -154 -246 -164 -251 -175 -253
+-185 -259 -198 -265 -212 -278 -233 -282 -248 -287 -262 -291 -280 -286 -286 -280 -291 -262 -287 -248
+-282 -233 -278 -212 -265 -198 -259 -185 -253 -175 -251 -164 -246 -154 -241 -144 -239 -133 -230 -122
+-222 -106 -203 -96 -194 -86 -185 -76 -172 -72 -174 -68 -175 -70 -191 -70 -205 -69 -219 -71 -243 -69
+-257 -67 -271 -62 -279 -58 -290 -53 -301 -48 -309 -43 -323 -37 -337 -32 -361 -25 -375 -17 -388 -8
+-404 0 -404 8 -404 17 -388 25 -375 32 -361 37 -337 43 -323 48 -309 53 -301 58 -290 62 -279 67 -271
+69 -257 71 -243 69 -219 70 -205 70 -191 68 -175 72 -174 76 -172 86 -185 96 -194 106 -203 122 -222
+133 -230 144 -239 154 -241 164 -246 175 -251 185 -253 198 -259 212 -265 233 -278 248 -282 262 -287
+280 -291 286 -286 291 -280 287 -262 282 -248 278 -233 265 -212 259 -198 253 -185 251 -175 246 -164
+241 -154 239 -144 230 -133 222 -122 203 -106 194 -96 185 -86 172 -76 174 -72 175 -68 191 -70 205 -70
+219 -69 243 -71 257 -69 271 -67 279 -62 290 -58 301 -53 309 -48 323 -43 337 -37 361 -32 375 -25 388
+-17 404 -8 404 0Z"/><use href="#p2" transform="rotate(4.5)"/><use href="#p2" transform="rotate(9)"
+/><use href="#p2" transform="rotate(13.5)"/><use href="#p2" transform="rotate(18)"/><use href="#p2"
+transform="rotate(22.5)"/><use href="#p2" transform="rotate(27)"/><use href="#p2"
+transform="rotate(31.5)"/><use href="#p2" transform="rotate(36)"/><use href="#p2"
+transform="rotate(40.5)"/></symbol><symbol id="r3" viewBox="-500 -500 1000 1000"><path id="p3"
+d="M214 0C214 8 203 19 188 25 174 30 147 34 128 34 108 35 82 30 68 28 54 27 45 22 43 25 42 28 50 34
+59 45 67 56 84 76 93 93 103 111 113 135 116 151 118 166 114 181 107 185 100 189 85 185 73 176 61 166
+45 145 34 128 24 110 15 86 10 73 4 60 3 50 0 50 -3 50 -4 60 -10 73 -15 86 -24 110 -34 128 -45 145
+-61 166 -73 176 -85 185 -100 189 -107 185 -114 181 -118 166 -116 151 -113 135 -103 111 -93 93 -84 76
+-67 56 -59 45 -50 34 -42 28 -43 25 -45 22 -54 27 -68 28 -82 30 -108 35 -128 34 -147 34 -174 30 -188
+25 -203 19 -214 8 -214 0 -214 -8 -203 -19 -188 -25 -174 -30 -147 -34 -128 -34 -108 -35 -82 -30 -68
+-28 -54 -27 -45 -22 -43 -25 -42 -28 -50 -34 -59 -45 -67 -56 -84 -76 -93 -93 -103 -111 -113 -135 -116
+-151 -118 -166 -114 -181 -107 -185 -100 -189 -85 -185 -73 -176 -61 -166 -45 -145 -34 -128 -24 -110
+-15 -86 -10 -73 -4 -60 -3 -50 0 -50 3 -50 4 -60 10 -73 15 -86 24 -110 34 -128 45 -145 61 -166 73
+-176 85 -185 100 -189 107 -185 114 -181 118 -166 116 -151 113 -135 103 -111 93 -93 84 -76 67 -56 59
+-45 50 -34 42 -28 43 -25 45 -22 54 -27 68 -28 82 -30 108 -35 128 -34 147 -34 174 -30 188 -25 203 -19
+214 -8 214 0Z"/><use href="#p3" transform="rotate(6)"/><use href="#p3" transform="rotate(12)"/><use
+href="#p3" transform="rotate(18)"/><use href="#p3" transform="rotate(24)"/><use href="#p3"
+transform="rotate(30)"/><use href="#p3" transform="rotate(36)"/><use href="#p3"
+transform="rotate(42)"/><use href="#p3" transform="rotate(48)"/><use href="#p3"
+transform="rotate(54)"/></symbol><symbol id="r4" viewBox="-500 -500 1000 1000"><path id="p4" d="M476
+0C476 39 454 85 428 116 401 146 353 168 318 186 283 203 245 206 217 220 189 234 173 246 152 269 131
+292 118 328 91 357 65 386 31 426 -6 443 -43 460 -93 468 -130 458 -167 447 -206 413 -228 380 -251 346
+-259 294 -266 255 -273 217 -265 179 -271 148 -276 118 -284 99 -300 73 -316 46 -348 24 -368 -10 -389
+-43 -418 -87 -424 -127 -430 -167 -425 -218 -405 -251 -384 -283 -341 -311 -303 -323 -264 -336 -212
+-329 -173 -325 -134 -322 -100 -304 -69 -301 -38 -298 -18 -300 12 -308 42 -317 72 -341 110 -352 148
+-362 198 -379 238 -373 278 -368 326 -349 352 -321 378 -292 392 -243 394 -203 395 -162 374 -114 360
+-77 346 -41 319 -13 308 16 297 45 293 65 293 96 293 127 308 163 308 202 308 241 310 294 294 331 278
+369 247 409 212 426 178 443 127 444 87 434 48 424 7 391 -24 368 -55 344 -75 311 -100 292 -125 273
+-143 264 -173 256 -203 247 -241 252 -279 241 -316 230 -367 218 -399 192 -431 167 -461 125 -468 87
+-475 50 -462 0 -441 -35 -421 -70 -378 -100 -347 -124 -316 -147 -278 -157 -254 -176 -229 -195 -215
+-210 -199 -236 -182 -263 -176 -301 -155 -334 -135 -367 -109 -413 -76 -436 -42 -460 6 -478 44 -474 82
+-470 126 -444 155 -415 183 -386 200 -336 214 -300 228 -263 228 -225 239 -196 250 -167 261 -149 282
+-127 302 -104 337 -87 364 -58 390 -29 427 8 440 47 454 85 458 136 444 172 430 208 393 243 357 262
+321 282 269 285 230 288 191 292 154 280 123 283 92 286 72 292 45 305 17 319 -9 348 -44 366 -79 383
+-125 408 -165 411 -206 413 -256 403 -287 380 -318 357 -341 311 -350 272 -359 232 -347 181 -340 142
+-333 104 -312 71 -306 41 -300 10 -300 -10 -306 -41 -312 -71 -333 -104 -340 -142 -347 -181 -359 -232
+-350 -272 -341 -311 -318 -357 -287 -380 -256 -403 -206 -413 -165 -411 -125 -408 -79 -383 -44 -366 -9
+-348 17 -319 45 -305 72 -292 92 -286 123 -283 154 -280 191 -292 230 -288 269 -285 321 -282 357 -262
+393 -243 430 -208 444 -172 458 -136 454 -85 440 -47 427 -8 390 29 364 58 337 87 302 104 282 127 261
+149 250 167 239 196 228 225 228 263 214 300 200 336 183 386 155 415 126 444 82 470 44 474 6 478 -42
+460 -76 436 -109 413 -135 367 -155 334 -176 301 -182 263 -199 236 -215 210 -229 195 -254 176 -278
+157 -316 147 -347 124 -378 100 -421 70 -441 35 -462 0 -475 -50 -468 -87 -461 -125 -431 -167 -399
+-192 -367 -218 -316 -230 -279 -241 -241 -252 -203 -247 -173 -256 -143 -264 -125 -273 -100 -292 -75
+-311 -55 -344 -24 -368 7 -391 48 -424 87 -434 127 -444 178 -443 212 -426 247 -409 278 -369 294 -331
+310 -294 308 -241 308 -202 308 -163 293 -127 293 -96 293 -65 297 -45 308 -16 319 13 346 41 360 77
+374 114 395 162 394 203 392 243 378 292 352 321 326 349 278 368 238 373 198 379 148 362 110 352 72
+341 42 317 12 308 -18 300 -38 298 -69 301 -100 304 -134 322 -173 325 -212 329 -264 336 -303 323 -341
+311 -384 283 -405 251 -425 218 -430 167 -424 127 -418 87 -389 43 -368 10 -348 -24 -316 -46 -300 -73
+-284 -99 -276 -118 -271 -148 -265 -179 -273 -217 -266 -255 -259 -294 -251 -346 -228 -380 -206 -413
+-167 -447 -130 -458 -93 -468 -43 -460 -6 -443 31 -426 65 -386 91 -357 118 -328 131 -292 152 -269 173
+-246 189 -234 217 -220 245 -206 283 -203 318 -186 353 -168 401 -146 428 -116 454 -85 476 -39 476 0Z"
+/><use href="#p4" transform="rotate(18)"/><use href="#p4" transform="rotate(36)"/><use href="#p4"
+transform="rotate(54)"/></symbol></svg>
+<header>
+<a class="mark" href="#top">serialmint</a>
+<nav aria-label="Main"><a href="#operator">For operators</a><a href="#start">Set up</a><a
+href="https://github.com/lorenzolfm/serialmint">GitHub</a></nav>
+</header>
+<main id="main">
 
-  <header class="site-header" id="site-header">
-    <div class="header-inner container">
-      <a class="brand" href="#top" aria-label="serialmint home">
-        <img src="favicon.svg" alt="" width="26" height="26" fetchpriority="high">
-        <span class="brand-word">serialmint</span>
-      </a>
-      <nav class="site-nav" aria-label="Primary">
-        <a href="#lifecycle" data-nav="lifecycle">Lifecycle</a>
-        <a href="#blindfold-lab" data-nav="blindfold-lab">Blindfold</a>
-        <a href="#architecture" data-nav="architecture">Vault</a>
-        <a href="#protocol" data-nav="protocol">Protocol</a>
-        <a href="#deploy" data-nav="deploy">Deploy</a>
-        <a href="https://github.com/lorenzolfm/serialmint">GitHub</a>
-      </nav>
-      <div class="header-controls">
-        <button
-          id="theme-toggle"
-          class="theme-toggle"
-          type="button"
-          hidden
-          aria-label="Switch color theme"
-        >Paper</button>
-        <button
-          id="menu-toggle"
-          class="menu-toggle"
-          type="button"
-          aria-expanded="false"
-          aria-controls="mobile-drawer"
-          aria-label="Open navigation menu"
-        >Menu</button>
-      </div>
-    </div>
-    <nav id="mobile-drawer" class="mobile-drawer" aria-label="Mobile navigation" hidden>
-      <div class="container mobile-drawer-inner">
-        <a href="#lifecycle" data-nav="lifecycle">01 Lifecycle</a>
-        <a href="#blindfold-lab" data-nav="blindfold-lab">02 Blindfold Lab</a>
-        <a href="#architecture" data-nav="architecture">03 Vault Architecture</a>
-        <a href="#protocol" data-nav="protocol">04 Protocol &amp; Status</a>
-        <a href="#deploy" data-nav="deploy">05 Deploy Locally</a>
-        <a href="https://github.com/lorenzolfm/serialmint">Source on GitHub &rarr;</a>
-      </div>
-    </nav>
-    <div class="scroll-meter" aria-hidden="true">
-      <span class="scroll-meter-fill" id="scroll-meter-fill"></span>
-    </div>
-  </header>
+<section class="pin hero green" data-pin="hero">
+<div class="stage">
+<div class="rose dawn" aria-hidden="true"><svg class="a"><use href="#r1"/></svg><svg class="b"><use
+href="#r4"/></svg></div>
+<div class="open">
+<h1>Struck blind</h1>
+<p class="haze tale">serialmint is a Cashu mint. Pay it over Lightning and it strikes you digital
+coins. When one comes back, it knows the coin is good. It can't tell that it was yours.</p>
+</div>
+<div class="coin" id="sun" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><img
+class="obverse" fetchpriority="high" src="coin-eye.svg" alt="" width="1000" height="1000"><img
+class="reverse" src="coin-64.svg" alt="" width="1000" height="1000"></div>
+<p class="haze under">Follow one coin through the press. It’s real: a test mint struck it for this
+page, and the numbers you’ll see are its own.</p>
+</div>
+</section>
 
-  <nav class="chapter-rail" aria-label="Page sections">
-    <a href="#hero" data-rail="hero">
-      <span class="rail-dot" aria-hidden="true"></span>
-      <span class="rail-label">00 Intro</span>
-    </a>
-    <a href="#lifecycle" data-rail="lifecycle">
-      <span class="rail-dot" aria-hidden="true"></span>
-      <span class="rail-label">01 Lifecycle</span>
-    </a>
-    <a href="#blindfold-lab" data-rail="blindfold-lab">
-      <span class="rail-dot" aria-hidden="true"></span>
-      <span class="rail-label">02 Blindfold</span>
-    </a>
-    <a href="#architecture" data-rail="architecture">
-      <span class="rail-dot" aria-hidden="true"></span>
-      <span class="rail-label">03 Vault</span>
-    </a>
-    <a href="#protocol" data-rail="protocol">
-      <span class="rail-dot" aria-hidden="true"></span>
-      <span class="rail-label">04 Protocol</span>
-    </a>
-    <a href="#deploy" data-rail="deploy">
-      <span class="rail-dot" aria-hidden="true"></span>
-      <span class="rail-label">05 Deploy</span>
-    </a>
-  </nav>
+<section class="pin invoice paper" data-pin="invoice">
+<div class="stage">
+<p class="strip" aria-hidden="true"><span
+>lnbcrt640n1pmnt9qqdqhvys8qun0vdjhxueqw3jhxaqpp5qurswpc8qurswpc8qurswpc8qurswpc8qurswpc8</span><span
+>qurswpc8qurssp5venxvenxvenxvenxvenxvenxvenxvenx</span></p>
+<div class="say"><h2>Someone pays</h2><p>A wallet asks the mint for 64 sat and gets a Lightning
+invoice. Once it’s paid, the mint owes 64 sat worth of signatures.</p></div>
+<p class="stamp" id="paid" aria-hidden="true">Paid</p>
+</div>
+</section>
 
-  <main id="main" tabindex="-1">
-    <section class="hero" id="hero" aria-labelledby="hero-title">
-      <div class="hero-stage" id="hero-stage">
-        <div class="container hero-grid">
-          <div class="hero-copy">
-            <p class="eyebrow">
-              Bolt11 Cashu Ecash Mint &middot; Rust &middot; PostgreSQL 18 &middot; LND
-            </p>
-            <h1 id="hero-title">
-              Cash the mint<br>can sign,<br><em>never trace.</em>
-            </h1>
-            <p class="hero-lead">
-              <strong>serialmint</strong> is a self-hosted Chaumian ecash mint written in strict
-              Rust. Every blind signature carries an offline NUT-12 DLEQ proof, private keys live
-              only in zeroized RAM, and every ledger write executes
-              <code>SERIALIZABLE NOT DEFERRABLE</code>.
-            </p>
-            <div class="hero-actions">
-              <a class="btn btn-brass" href="#lifecycle">
-                <span>Follow a 1,024 sat note</span>
-                <span class="btn-arrow" aria-hidden="true">&darr;</span>
-              </a>
-              <a class="btn btn-ghost" href="#deploy">Run locally with Nix</a>
-              <a
-                class="btn btn-link"
-                href="https://github.com/lorenzolfm/serialmint"
-              >Source on GitHub &rarr;</a>
-            </div>
-          </div>
+<section class="pin press ink" data-pin="press">
+<div class="stage">
+<ol class="acts">
+<li><h2>The wallet makes up a secret</h2><p>A long random number, written on a slip of paper. The
+mint doesn’t get to see it.</p></li>
+<li><h2>It seals the secret in an envelope</h2><p>David Chaum’s own picture, from 1983: an envelope
+lined with carbon paper. Here the envelope is a second random number, mixed in with curve
+arithmetic.</p></li>
+<li><h2>The press comes down</h2><p>The mint signs the outside with its key for 64 sat, and the
+carbon carries the mark through. All it ever saw was a sealed envelope.</p></li>
+<li><h2>Only the wallet can open it</h2><p>Take the second number away and the signature is left on
+the secret itself.</p></li>
+<li><h2>That’s a coin</h2><p>A secret, and a signature only the mint could have made. It’s worth 64
+sat to whoever holds it.</p></li>
+</ol>
+<div class="rig" aria-hidden="true">
+<svg class="shock"><use href="#r1"/></svg>
+<div class="machine"><svg class="frame" viewBox="0 0 1200 800" aria-hidden="true"><g class="m2"
+><rect x="262" y="130" width="66" height="530"/><rect x="872" y="130" width="66" height="530"/></g
+><path class="ln" d="M262.1 150V640M262.8 150V640M264.1 150V640M266 150V640M268.6 150V640M271.7 150
+V640M275.2 150V640M279.2 150V640M283.5 150V640M288 150V640M292.6 150V640M297.4 150V640M302 150V640
+M306.5 150V640M310.8 150V640M314.8 150V640M318.3 150V640M321.4 150V640M324 150V640M325.9 150V640
+M327.2 150V640M327.9 150V640M872.1 150V640M872.8 150V640M874.1 150V640M876 150V640M878.6 150V640
+M881.7 150V640M885.2 150V640M889.2 150V640M893.5 150V640M898 150V640M902.6 150V640M907.4 150V640M912
+150V640M916.5 150V640M920.8 150V640M924.8 150V640M928.3 150V640M931.4 150V640M934 150V640M935.9 150
+V640M937.2 150V640M937.9 150V640"/><g class="m3"><path d="M248 640H342V622H336V610H254V622H248Z"
+/><path d="M858 640H952V622H946V610H864V622H858Z"/></g><path class="ln" d="M250 614H340M250 619H340
+M250 624H340M250 629H340M250 634H340M860 614H950M860 619H950M860 624H950M860 629H950M860 634H950"
+/><path class="m3" d="M236 640H964L1010 690H190Z"/><path class="ln fine" d="M231.4 645H968.6M226.6
+650.2H973.4M221.8 655.4H978.2M217 660.6H983M212.3 665.8H987.7M207.5 671H992.5M202.7 676.2H997.3
+M197.9 681.4H1002.1M193.1 686.6H1006.9"/><path class="m2" d="M190 690H1010V738H190Z"/><path
+class="ln" d="M190 694H1010M190 697.2H1010M190 700.7H1010M190 704.5H1010M190 708.6H1010M190 713.2
+H1010M190 718.1H1010M190 723.4H1010M190 729.3H1010M190 735.7H1010"/><path class="m1" d="M222 738H978
+V800H222Z"/><path class="ln fine" d="M222 742H978M222 745H978M222 748.4H978M222 752.1H978M222 756.3
+H978M222 761.1H978M222 766.3H978M222 772.3H978M222 778.9H978M222 786.3H978M222 794.6H978"/></svg
+></div>
+<div class="env">
+<div class="back shell"></div>
+<div class="slip"><span class="serial"><b>c68c4855</b><b>d37caa08</b><b>00e21722</b><b>6ef7ab1a</b
+></span><svg class="copy"><use href="#r3"/><use href="#r2"/></svg></div>
+<div class="front shell"><svg viewBox="0 0 440 290"><path class="side" d="M0 0L220 168L0 290ZM440 0
+L220 168L440 290Z"/><path class="fold" d="M0 290L196 142Q220 126 244 142L440 290Z"/><path class="el"
+d="M0 0L200 150M440 0L240 150M0 290L196 142Q220 126 244 142L440 290"/></svg></div>
+<div class="flap shell"><svg viewBox="0 0 440 180"><path class="lining" d="M0 0H440L240 164Q220 180
+200 164Z"/><path class="outer" d="M0 0H440L240 164Q220 180 200 164Z"/><path class="el" d="M0 0L200
+164Q220 180 240 164L440 0"/></svg></div>
+<p class="serial out shell">030cf5d6…4d3850cd</p>
+<img class="seal shell" src="coin-eye.svg" alt="" width="1000" height="1000">
+</div>
+<div class="machine fore"><div class="shaft"><svg class="ram" viewBox="0 0 1200 800"
+aria-hidden="true"><g transform="translate(0 60)"><clipPath id="bolt"><rect x="572" y="-90"
+width="56" height="300"/></clipPath><rect class="m2" x="572" y="-90" width="56" height="300"/><g
+clip-path="url(#bolt)"><path class="thread" transform="translate(0 -260)" d="M572 -10C574 -1 626 -7
+628 2M572 5C574 14 626 8 628 17M572 20C574 29 626 23 628 32M572 35C574 44 626 38 628 47M572 50C574
+59 626 53 628 62M572 65C574 74 626 68 628 77M572 80C574 89 626 83 628 92M572 95C574 104 626 98 628
+107M572 110C574 119 626 113 628 122M572 125C574 134 626 128 628 137M572 140C574 149 626 143 628 152
+M572 155C574 164 626 158 628 167M572 170C574 179 626 173 628 182M572 185C574 194 626 188 628 197M572
+200C574 209 626 203 628 212M572 215C574 224 626 218 628 227M572 230C574 239 626 233 628 242M572 245
+C574 254 626 248 628 257M572 260C574 269 626 263 628 272M572 275C574 284 626 278 628 287M572 290C574
+299 626 293 628 302M572 305C574 314 626 308 628 317M572 320C574 329 626 323 628 332M572 335C574 344
+626 338 628 347M572 350C574 359 626 353 628 362M572 365C574 374 626 368 628 377M572 380C574 389 626
+383 628 392M572 395C574 404 626 398 628 407M572 410C574 419 626 413 628 422M572 425C574 434 626 428
+628 437M572 440C574 449 626 443 628 452M572 455C574 464 626 458 628 467"/></g><path class="m2"
+d="M520 205H680L700 226H500Z"/><path class="ln fine" d="M512 209H688M512 213H688M512 217H688M512 221
+H688M512 225H688"/><rect class="m3" x="372" y="226" width="456" height="64"/><path class="ln"
+d="M372 230H828M372 232.6H828M372 235.5H828M372 238.6H828M372 242.1H828M372 245.9H828M372 250.1H828
+M372 254.7H828M372 259.7H828M372 265.3H828M372 271.4H828M372 278.2H828M372 285.6H828"/><rect
+class="cu" x="404" y="290" width="392" height="20"/><path class="cl" d="M404 293H796M404 296.4H796
+M404 299.8H796M404 303.2H796M404 306.6H796M404 310H796"/></g></svg></div><svg class="beam"
+viewBox="0 0 1200 800" aria-hidden="true"><g transform="translate(0 60)"><path class="m3" d="M230
+150V84Q230 66 248 66H470Q520 66 540 40H660Q680 66 730 66H952Q970 66 970 84V150Z"/><path class="ln"
+d="M232 88H968M232 91.2H968M232 94.7H968M232 98.4H968M232 102.4H968M232 106.8H968M232 111.5H968M232
+116.6H968M232 122H968M232 128H968M232 134.4H968M232 141.3H968"/><path class="ln fine" d="M248 78H952
+M516 60H684M530 52H670"/><path class="m2" d="M540 150H660V172H540Z"/><path class="ln" d="M540.1 150
+V172M540.7 150V172M542 150V172M544 150V172M546.5 150V172M549.7 150V172M553.4 150V172M557.6 150V172
+M562.2 150V172M567.3 150V172M572.8 150V172M578.5 150V172M584.5 150V172M590.6 150V172M596.9 150V172
+M603.1 150V172M609.4 150V172M615.5 150V172M621.5 150V172M627.2 150V172M632.7 150V172M637.8 150V172
+M642.4 150V172M646.6 150V172M650.3 150V172M653.5 150V172M656 150V172M658 150V172M659.3 150V172M659.9
+150V172"/></g></svg></div>
+<div class="coin" id="born"><i></i><i></i><i></i><i></i><i></i><i></i><img class="obverse"
+src="coin-64.svg" alt="" width="1000" height="1000"><img class="reverse" src="coin-eye.svg" alt=""
+width="1000" height="1000"></div>
+</div>
+</div>
+</section>
 
-          <div class="hero-medallion-wrap">
-            <div class="medallion-frame">
-              <div class="medallion-meta medallion-meta-top" aria-hidden="true">
-                <span>SPECIMEN // 2^10 SAT</span>
-                <span>SECP256K1</span>
-              </div>
-              <canvas id="hero-canvas" width="640" height="640" aria-hidden="true"></canvas>
-              <div class="medallion-meta medallion-meta-bot">
-                <span id="hero-iris-readout" aria-hidden="true">IRIS: OPEN &middot; Y = H(x)</span>
-                <span aria-hidden="true">32 DENOMINATIONS</span>
-                <button
-                  id="hero-motion-toggle"
-                  class="hero-motion-toggle"
-                  type="button"
-                  aria-label="Pause hero medallion animation"
-                  hidden
-                >Pause</button>
-              </div>
-            </div>
-          </div>
-        </div>
+<section class="pin purse green" data-pin="purse">
+<div class="stage">
+<div class="say"><h2>Every coin is a power of two</h2><p>The mint keeps one key for each value, 32
+in all, from 1 sat up to 2,147,483,648. Any amount is a handful of coins.</p></div>
+<p class="amount" aria-hidden="true"><span id="amount">100</span> sat</p>
+<ul class="coins" aria-hidden="true"><li data-v="512"><span class="slot">512</span><span
+class="struck"><svg viewBox="-50 -50 100 100"><circle r="48.6" class="cu"/><circle r="42.5"
+class="bd"/><g class="ro"><use href="#r2" x="-41" y="-41" width="82" height="82"/></g><circle r="30"
+class="cu"/><text y="10.9" font-size="31">512</text></svg></span></li><li data-v="256"><span
+class="slot">256</span><span class="struck"><svg viewBox="-50 -50 100 100"><circle r="48.6"
+class="cu"/><circle r="42.5" class="bd"/><g class="ro"><use href="#r2" x="-41" y="-41" width="82"
+height="82"/></g><circle r="30" class="cu"/><text y="10.9" font-size="31">256</text></svg></span
+></li><li data-v="128"><span class="slot">128</span><span class="struck"><svg viewBox="-50 -50 100
+100"><circle r="48.6" class="cu"/><circle r="42.5" class="bd"/><g class="ro"><use href="#r2" x="-41"
+y="-41" width="82" height="82"/></g><circle r="30" class="cu"/><text y="10.9" font-size="31"
+>128</text></svg></span></li><li data-v="64" class="on"><span class="slot">64</span><span
+class="struck"><svg viewBox="-50 -50 100 100"><circle r="48.6" class="cu"/><circle r="42.5"
+class="bd"/><g class="ro"><use href="#r2" x="-41" y="-41" width="82" height="82"/></g><circle r="27"
+class="cu"/><text y="14.7" font-size="42">64</text></svg></span></li><li data-v="32" class="on"
+><span class="slot">32</span><span class="struck"><svg viewBox="-50 -50 100 100"><circle r="48.6"
+class="cu"/><circle r="42.5" class="bd"/><g class="ro"><use href="#r2" x="-41" y="-41" width="82"
+height="82"/></g><circle r="27" class="cu"/><text y="14.7" font-size="42">32</text></svg></span></li
+><li data-v="16"><span class="slot">16</span><span class="struck"><svg viewBox="-50 -50 100 100"
+><circle r="48.6" class="cu"/><circle r="42.5" class="bd"/><g class="ro"><use href="#r2" x="-41"
+y="-41" width="82" height="82"/></g><circle r="27" class="cu"/><text y="14.7" font-size="42"
+>16</text></svg></span></li><li data-v="8"><span class="slot">8</span><span class="struck"><svg
+viewBox="-50 -50 100 100"><circle r="48.6" class="cu"/><circle r="42.5" class="bd"/><g class="ro"
+><use href="#r2" x="-41" y="-41" width="82" height="82"/></g><circle r="27" class="cu"/><text
+y="17.5" font-size="50">8</text></svg></span></li><li data-v="4" class="on"><span class="slot"
+>4</span><span class="struck"><svg viewBox="-50 -50 100 100"><circle r="48.6" class="cu"/><circle
+r="42.5" class="bd"/><g class="ro"><use href="#r2" x="-41" y="-41" width="82" height="82"/></g
+><circle r="27" class="cu"/><text y="17.5" font-size="50">4</text></svg></span></li><li data-v="2"
+><span class="slot">2</span><span class="struck"><svg viewBox="-50 -50 100 100"><circle r="48.6"
+class="cu"/><circle r="42.5" class="bd"/><g class="ro"><use href="#r2" x="-41" y="-41" width="82"
+height="82"/></g><circle r="27" class="cu"/><text y="17.5" font-size="50">2</text></svg></span></li
+><li data-v="1"><span class="slot">1</span><span class="struck"><svg viewBox="-50 -50 100 100"
+><circle r="48.6" class="cu"/><circle r="42.5" class="bd"/><g class="ro"><use href="#r2" x="-41"
+y="-41" width="82" height="82"/></g><circle r="27" class="cu"/><text y="17.5" font-size="50">1</text
+></svg></span></li></ul>
+</div>
+</section>
 
-        <div class="container hero-telemetry">
-          <dl class="spec-strip" aria-label="Core engineering guarantees">
-            <div class="spec-cell">
-              <dt>Isolation</dt>
-              <dd><code>SERIALIZABLE NOT DEFERRABLE</code></dd>
-            </div>
-            <div class="spec-cell">
-              <dt>Cryptography</dt>
-              <dd><code>BDHKE &middot; DLEQ (NUT-12)</code></dd>
-            </div>
-            <div class="spec-cell">
-              <dt>Memory safety</dt>
-              <dd><code>forbid(unsafe_code)</code></dd>
-            </div>
-            <div class="spec-cell">
-              <dt>Settlement</dt>
-              <dd><code>sat &middot; LND outbox</code></dd>
-            </div>
-          </dl>
-        </div>
-      </div>
-    </section>
+<section class="pin hands paper" data-pin="hands">
+<div class="stage">
+<div class="say"><h2>It passes from hand to hand</h2><p>The mint isn’t there. A coin is only text,
+so a chat message or a QR code can carry it. Whoever receives one should swap it at the mint for a
+fresh coin straight away: a copy spends as well as the original, and the first one in wins.</p></div
+>
+<div class="road" aria-hidden="true"><svg class="ground" viewBox="0 0 4800 560"
+preserveAspectRatio="none" aria-hidden="true"><path d="M0 110C20 102.7 40 95.3 60 88.4C80 81.4 100
+74.8 120 68.9C140 62.9 160 57.7 180 53.4C200 49.1 220 45.7 240 43.4C260 41.2 280 40 300 40C320 40
+340 41.2 360 43.4C380 45.7 400 49.1 420 53.4C440 57.7 460 62.9 480 68.9C500 74.8 520 81.4 540 88.4
+C560 95.3 580 102.7 600 110C620 117.3 640 124.7 660 131.6C680 138.6 700 145.2 720 151.1C740 157.1
+760 162.3 780 166.6C800 170.9 820 174.3 840 176.6C860 178.8 880 180 900 180C920 180 940 178.8 960
+176.6C980 174.3 1000 170.9 1020 166.6C1040 162.3 1060 157.1 1080 151.1C1100 145.2 1120 138.6 1140
+131.6C1160 124.7 1180 117.3 1200 110C1220 102.7 1240 95.3 1260 88.4C1280 81.4 1300 74.8 1320 68.9
+C1340 62.9 1360 57.7 1380 53.4C1400 49.1 1420 45.7 1440 43.4C1460 41.2 1480 40 1500 40C1520 40 1540
+41.2 1560 43.4C1580 45.7 1600 49.1 1620 53.4C1640 57.7 1660 62.9 1680 68.9C1700 74.8 1720 81.4 1740
+88.4C1760 95.3 1780 102.7 1800 110C1820 117.3 1840 124.7 1860 131.6C1880 138.6 1900 145.2 1920 151.1
+C1940 157.1 1960 162.3 1980 166.6C2000 170.9 2020 174.3 2040 176.6C2060 178.8 2080 180 2100 180C2120
+180 2140 178.8 2160 176.6C2180 174.3 2200 170.9 2220 166.6C2240 162.3 2260 157.1 2280 151.1C2300
+145.2 2320 138.6 2340 131.6C2360 124.7 2380 117.3 2400 110C2420 102.7 2440 95.3 2460 88.4C2480 81.4
+2500 74.8 2520 68.9C2540 62.9 2560 57.7 2580 53.4C2600 49.1 2620 45.7 2640 43.4C2660 41.2 2680 40
+2700 40C2720 40 2740 41.2 2760 43.4C2780 45.7 2800 49.1 2820 53.4C2840 57.7 2860 62.9 2880 68.9C2900
+74.8 2920 81.4 2940 88.4C2960 95.3 2980 102.7 3000 110C3020 117.3 3040 124.7 3060 131.6C3080 138.6
+3100 145.2 3120 151.1C3140 157.1 3160 162.3 3180 166.6C3200 170.9 3220 174.3 3240 176.6C3260 178.8
+3280 180 3300 180C3320 180 3340 178.8 3360 176.6C3380 174.3 3400 170.9 3420 166.6C3440 162.3 3460
+157.1 3480 151.1C3500 145.2 3520 138.6 3540 131.6C3560 124.7 3580 117.3 3600 110C3620 102.7 3640
+95.3 3660 88.4C3680 81.4 3700 74.8 3720 68.9C3740 62.9 3760 57.7 3780 53.4C3800 49.1 3820 45.7 3840
+43.4C3860 41.2 3880 40 3900 40C3920 40 3940 41.2 3960 43.4C3980 45.7 4000 49.1 4020 53.4C4040 57.7
+4060 62.9 4080 68.9C4100 74.8 4120 81.4 4140 88.4C4160 95.3 4180 102.7 4200 110C4220 117.3 4240
+124.7 4260 131.6C4280 138.6 4300 145.2 4320 151.1C4340 157.1 4360 162.3 4380 166.6C4400 170.9 4420
+174.3 4440 176.6C4460 178.8 4480 180 4500 180C4520 180 4540 178.8 4560 176.6C4580 174.3 4600 170.9
+4620 166.6C4640 162.3 4660 157.1 4680 151.1C4700 145.2 4720 138.6 4740 131.6C4760 124.7 4780 117.3
+4800 110M0 110.6C20 103.5 40 96.5 60 90.1C80 83.6 100 77.6 120 72.4C140 67.2 160 62.7 180 59.3C200
+55.9 220 53.4 240 52.1C260 50.8 280 50.6 300 51.6C320 52.5 340 54.5 360 57.6C380 60.7 400 64.8 420
+69.8C440 74.7 460 80.4 480 86.7C500 93 520 99.9 540 106.9C560 114 580 121.3 600 128.4C620 135.5 640
+142.5 660 148.9C680 155.4 700 161.4 720 166.6C740 171.8 760 176.3 780 179.7C800 183.1 820 185.5 840
+186.9C860 188.2 880 188.4 900 187.4C920 186.5 940 184.4 960 181.4C980 178.3 1000 174.2 1020 169.2
+C1040 164.3 1060 158.5 1080 152.2C1100 145.9 1120 139.1 1140 132C1160 125 1180 117.7 1200 110.6C1220
+103.5 1240 96.5 1260 90.1C1280 83.6 1300 77.6 1320 72.4C1340 67.2 1360 62.7 1380 59.3C1400 55.9 1420
+53.4 1440 52.1C1460 50.8 1480 50.6 1500 51.6C1520 52.5 1540 54.5 1560 57.6C1580 60.7 1600 64.8 1620
+69.8C1640 74.7 1660 80.4 1680 86.7C1700 93 1720 99.9 1740 106.9C1760 114 1780 121.3 1800 128.4C1820
+135.5 1840 142.5 1860 148.9C1880 155.4 1900 161.4 1920 166.6C1940 171.8 1960 176.3 1980 179.7C2000
+183.1 2020 185.5 2040 186.9C2060 188.2 2080 188.4 2100 187.4C2120 186.5 2140 184.4 2160 181.4C2180
+178.3 2200 174.2 2220 169.2C2240 164.3 2260 158.5 2280 152.2C2300 145.9 2320 139.1 2340 132C2360 125
+2380 117.7 2400 110.6C2420 103.5 2440 96.5 2460 90.1C2480 83.6 2500 77.6 2520 72.4C2540 67.2 2560
+62.7 2580 59.3C2600 55.9 2620 53.4 2640 52.1C2660 50.8 2680 50.6 2700 51.6C2720 52.5 2740 54.5 2760
+57.6C2780 60.7 2800 64.8 2820 69.8C2840 74.7 2860 80.4 2880 86.7C2900 93 2920 99.9 2940 106.9C2960
+114 2980 121.3 3000 128.4C3020 135.5 3040 142.5 3060 148.9C3080 155.4 3100 161.4 3120 166.6C3140
+171.8 3160 176.3 3180 179.7C3200 183.1 3220 185.5 3240 186.9C3260 188.2 3280 188.4 3300 187.4C3320
+186.5 3340 184.4 3360 181.4C3380 178.3 3400 174.2 3420 169.2C3440 164.3 3460 158.5 3480 152.2C3500
+145.9 3520 139.1 3540 132C3560 125 3580 117.7 3600 110.6C3620 103.5 3640 96.5 3660 90.1C3680 83.6
+3700 77.6 3720 72.4C3740 67.2 3760 62.7 3780 59.3C3800 55.9 3820 53.4 3840 52.1C3860 50.8 3880 50.6
+3900 51.6C3920 52.5 3940 54.5 3960 57.6C3980 60.7 4000 64.8 4020 69.8C4040 74.7 4060 80.4 4080 86.7
+C4100 93 4120 99.9 4140 106.9C4160 114 4180 121.3 4200 128.4C4220 135.5 4240 142.5 4260 148.9C4280
+155.4 4300 161.4 4320 166.6C4340 171.8 4360 176.3 4380 179.7C4400 183.1 4420 185.5 4440 186.9C4460
+188.2 4480 188.4 4500 187.4C4520 186.5 4540 184.4 4560 181.4C4580 178.3 4600 174.2 4620 169.2C4640
+164.3 4660 158.5 4680 152.2C4700 145.9 4720 139.1 4740 132C4760 125 4780 117.7 4800 110.6M0 112.7C20
+106 40 99.5 60 93.6C80 87.7 100 82.4 120 78C140 73.5 160 70 180 67.4C200 64.9 220 63.4 240 63C260
+62.7 280 63.4 300 65.2C320 67 340 69.9 360 73.7C380 77.5 400 82.2 420 87.7C440 93.1 460 99.3 480
+105.8C500 112.4 520 119.3 540 126.4C560 133.4 580 140.4 600 147.2C620 154 640 160.5 660 166.4C680
+172.3 700 177.6 720 182C740 186.4 760 190 780 192.5C800 195.1 820 196.5 840 196.9C860 197.3 880
+196.6 900 194.8C920 193 940 190.1 960 186.3C980 182.5 1000 177.7 1020 172.3C1040 166.8 1060 160.7
+1080 154.1C1100 147.6 1120 140.6 1140 133.6C1160 126.6 1180 119.5 1200 112.7C1220 106 1240 99.5 1260
+93.6C1280 87.7 1300 82.4 1320 78C1340 73.5 1360 70 1380 67.4C1400 64.9 1420 63.4 1440 63C1460 62.7
+1480 63.4 1500 65.2C1520 67 1540 69.9 1560 73.7C1580 77.5 1600 82.2 1620 87.7C1640 93.1 1660 99.3
+1680 105.8C1700 112.4 1720 119.3 1740 126.4C1760 133.4 1780 140.4 1800 147.2C1820 154 1840 160.5
+1860 166.4C1880 172.3 1900 177.6 1920 182C1940 186.4 1960 190 1980 192.5C2000 195.1 2020 196.5 2040
+196.9C2060 197.3 2080 196.6 2100 194.8C2120 193 2140 190.1 2160 186.3C2180 182.5 2200 177.7 2220
+172.3C2240 166.8 2260 160.7 2280 154.1C2300 147.6 2320 140.6 2340 133.6C2360 126.6 2380 119.5 2400
+112.7C2420 106 2440 99.5 2460 93.6C2480 87.7 2500 82.4 2520 78C2540 73.5 2560 70 2580 67.4C2600 64.9
+2620 63.4 2640 63C2660 62.7 2680 63.4 2700 65.2C2720 67 2740 69.9 2760 73.7C2780 77.5 2800 82.2 2820
+87.7C2840 93.1 2860 99.3 2880 105.8C2900 112.4 2920 119.3 2940 126.4C2960 133.4 2980 140.4 3000
+147.2C3020 154 3040 160.5 3060 166.4C3080 172.3 3100 177.6 3120 182C3140 186.4 3160 190 3180 192.5
+C3200 195.1 3220 196.5 3240 196.9C3260 197.3 3280 196.6 3300 194.8C3320 193 3340 190.1 3360 186.3
+C3380 182.5 3400 177.7 3420 172.3C3440 166.8 3460 160.7 3480 154.1C3500 147.6 3520 140.6 3540 133.6
+C3560 126.6 3580 119.5 3600 112.7C3620 106 3640 99.5 3660 93.6C3680 87.7 3700 82.4 3720 78C3740 73.5
+3760 70 3780 67.4C3800 64.9 3820 63.4 3840 63C3860 62.7 3880 63.4 3900 65.2C3920 67 3940 69.9 3960
+73.7C3980 77.5 4000 82.2 4020 87.7C4040 93.1 4060 99.3 4080 105.8C4100 112.4 4120 119.3 4140 126.4
+C4160 133.4 4180 140.4 4200 147.2C4220 154 4240 160.5 4260 166.4C4280 172.3 4300 177.6 4320 182C4340
+186.4 4360 190 4380 192.5C4400 195.1 4420 196.5 4440 196.9C4460 197.3 4480 196.6 4500 194.8C4520 193
+4540 190.1 4560 186.3C4580 182.5 4600 177.7 4620 172.3C4640 166.8 4660 160.7 4680 154.1C4700 147.6
+4720 140.6 4740 133.6C4760 126.6 4780 119.5 4800 112.7M0 116.5C20 110.2 40 104.2 60 99C80 93.8 100
+89.3 120 85.7C140 82 160 79.4 180 77.8C200 76.1 220 75.6 240 76.1C260 76.6 280 78.2 300 80.8C320
+83.4 340 87 360 91.5C380 95.9 400 101.2 420 107.1C440 112.9 460 119.3 480 126C500 132.7 520 139.6
+540 146.4C560 153.3 580 160 600 166.4C620 172.7 640 178.7 660 183.9C680 189.1 700 193.7 720 197.3
+C740 200.9 760 203.5 780 205.2C800 206.8 820 207.3 840 206.8C860 206.3 880 204.7 900 202.1C920 199.5
+940 195.9 960 191.4C980 187 1000 181.7 1020 175.9C1040 170 1060 163.6 1080 156.9C1100 150.3 1120
+143.3 1140 136.5C1160 129.6 1180 122.9 1200 116.5C1220 110.2 1240 104.2 1260 99C1280 93.8 1300 89.3
+1320 85.7C1340 82 1360 79.4 1380 77.8C1400 76.1 1420 75.6 1440 76.1C1460 76.6 1480 78.2 1500 80.8
+C1520 83.4 1540 87 1560 91.5C1580 95.9 1600 101.2 1620 107.1C1640 112.9 1660 119.3 1680 126C1700
+132.7 1720 139.6 1740 146.4C1760 153.3 1780 160 1800 166.4C1820 172.7 1840 178.7 1860 183.9C1880
+189.1 1900 193.7 1920 197.3C1940 200.9 1960 203.5 1980 205.2C2000 206.8 2020 207.3 2040 206.8C2060
+206.3 2080 204.7 2100 202.1C2120 199.5 2140 195.9 2160 191.4C2180 187 2200 181.7 2220 175.9C2240 170
+2260 163.6 2280 156.9C2300 150.3 2320 143.3 2340 136.5C2360 129.6 2380 122.9 2400 116.5C2420 110.2
+2440 104.2 2460 99C2480 93.8 2500 89.3 2520 85.7C2540 82 2560 79.4 2580 77.8C2600 76.1 2620 75.6
+2640 76.1C2660 76.6 2680 78.2 2700 80.8C2720 83.4 2740 87 2760 91.5C2780 95.9 2800 101.2 2820 107.1
+C2840 112.9 2860 119.3 2880 126C2900 132.7 2920 139.6 2940 146.4C2960 153.3 2980 160 3000 166.4C3020
+172.7 3040 178.7 3060 183.9C3080 189.1 3100 193.7 3120 197.3C3140 200.9 3160 203.5 3180 205.2C3200
+206.8 3220 207.3 3240 206.8C3260 206.3 3280 204.7 3300 202.1C3320 199.5 3340 195.9 3360 191.4C3380
+187 3400 181.7 3420 175.9C3440 170 3460 163.6 3480 156.9C3500 150.3 3520 143.3 3540 136.5C3560 129.6
+3580 122.9 3600 116.5C3620 110.2 3640 104.2 3660 99C3680 93.8 3700 89.3 3720 85.7C3740 82 3760 79.4
+3780 77.8C3800 76.1 3820 75.6 3840 76.1C3860 76.6 3880 78.2 3900 80.8C3920 83.4 3940 87 3960 91.5
+C3980 95.9 4000 101.2 4020 107.1C4040 112.9 4060 119.3 4080 126C4100 132.7 4120 139.6 4140 146.4
+C4160 153.3 4180 160 4200 166.4C4220 172.7 4240 178.7 4260 183.9C4280 189.1 4300 193.7 4320 197.3
+C4340 200.9 4360 203.5 4380 205.2C4400 206.8 4420 207.3 4440 206.8C4460 206.3 4480 204.7 4500 202.1
+C4520 199.5 4540 195.9 4560 191.4C4580 187 4600 181.7 4620 175.9C4640 170 4660 163.6 4680 156.9C4700
+150.3 4720 143.3 4740 136.5C4760 129.6 4780 122.9 4800 116.5M0 122.1C20 116.3 40 111 60 106.5C80
+101.9 100 98.2 120 95.5C140 92.7 160 90.9 180 90.2C200 89.5 220 89.8 240 91.2C260 92.6 280 95 300
+98.3C320 101.6 340 105.9 360 110.9C380 115.8 400 121.5 420 127.6C440 133.8 460 140.3 480 147C500
+153.7 520 160.4 540 167C560 173.6 580 179.9 600 185.8C620 191.6 640 196.9 660 201.4C680 205.9 700
+209.6 720 212.4C740 215.1 760 216.9 780 217.6C800 218.3 820 218 840 216.6C860 215.3 880 212.9 900
+209.5C920 206.2 940 201.9 960 197C980 192 1000 186.3 1020 180.2C1040 174.1 1060 167.5 1080 160.8
+C1100 154.2 1120 147.4 1140 140.8C1160 134.3 1180 127.9 1200 122.1C1220 116.3 1240 111 1260 106.5
+C1280 101.9 1300 98.2 1320 95.5C1340 92.7 1360 90.9 1380 90.2C1400 89.5 1420 89.8 1440 91.2C1460
+92.6 1480 95 1500 98.3C1520 101.6 1540 105.9 1560 110.9C1580 115.8 1600 121.5 1620 127.6C1640 133.8
+1660 140.3 1680 147C1700 153.7 1720 160.4 1740 167C1760 173.6 1780 179.9 1800 185.8C1820 191.6 1840
+196.9 1860 201.4C1880 205.9 1900 209.6 1920 212.4C1940 215.1 1960 216.9 1980 217.6C2000 218.3 2020
+218 2040 216.6C2060 215.3 2080 212.9 2100 209.5C2120 206.2 2140 201.9 2160 197C2180 192 2200 186.3
+2220 180.2C2240 174.1 2260 167.5 2280 160.8C2300 154.2 2320 147.4 2340 140.8C2360 134.3 2380 127.9
+2400 122.1C2420 116.3 2440 111 2460 106.5C2480 101.9 2500 98.2 2520 95.5C2540 92.7 2560 90.9 2580
+90.2C2600 89.5 2620 89.8 2640 91.2C2660 92.6 2680 95 2700 98.3C2720 101.6 2740 105.9 2760 110.9C2780
+115.8 2800 121.5 2820 127.6C2840 133.8 2860 140.3 2880 147C2900 153.7 2920 160.4 2940 167C2960 173.6
+2980 179.9 3000 185.8C3020 191.6 3040 196.9 3060 201.4C3080 205.9 3100 209.6 3120 212.4C3140 215.1
+3160 216.9 3180 217.6C3200 218.3 3220 218 3240 216.6C3260 215.3 3280 212.9 3300 209.5C3320 206.2
+3340 201.9 3360 197C3380 192 3400 186.3 3420 180.2C3440 174.1 3460 167.5 3480 160.8C3500 154.2 3520
+147.4 3540 140.8C3560 134.3 3580 127.9 3600 122.1C3620 116.3 3640 111 3660 106.5C3680 101.9 3700
+98.2 3720 95.5C3740 92.7 3760 90.9 3780 90.2C3800 89.5 3820 89.8 3840 91.2C3860 92.6 3880 95 3900
+98.3C3920 101.6 3940 105.9 3960 110.9C3980 115.8 4000 121.5 4020 127.6C4040 133.8 4060 140.3 4080
+147C4100 153.7 4120 160.4 4140 167C4160 173.6 4180 179.9 4200 185.8C4220 191.6 4240 196.9 4260 201.4
+C4280 205.9 4300 209.6 4320 212.4C4340 215.1 4360 216.9 4380 217.6C4400 218.3 4420 218 4440 216.6
+C4460 215.3 4480 212.9 4500 209.5C4520 206.2 4540 201.9 4560 197C4580 192 4600 186.3 4620 180.2C4640
+174.1 4660 167.5 4680 160.8C4700 154.2 4720 147.4 4740 140.8C4760 134.3 4780 127.9 4800 122.1M0
+129.5C20 124.3 40 119.7 60 115.9C80 112.2 100 109.3 120 107.4C140 105.5 160 104.7 180 104.8C200
+104.9 220 106.1 240 108.3C260 110.4 280 113.6 300 117.5C320 121.5 340 126.3 360 131.7C380 137.1 400
+143.1 420 149.3C440 155.6 460 162.2 480 168.7C500 175.3 520 181.8 540 188C560 194.2 580 200 600
+205.3C620 210.5 640 215.1 660 218.8C680 222.5 700 225.4 720 227.3C740 229.2 760 230.1 780 230C800
+229.8 820 228.6 840 226.5C860 224.3 880 221.2 900 217.2C920 213.2 940 208.4 960 203.1C980 197.7 1000
+191.7 1020 185.4C1040 179.1 1060 172.6 1080 166C1100 159.5 1120 152.9 1140 146.7C1160 140.6 1180
+134.7 1200 129.5C1220 124.3 1240 119.7 1260 115.9C1280 112.2 1300 109.3 1320 107.4C1340 105.5 1360
+104.7 1380 104.8C1400 104.9 1420 106.1 1440 108.3C1460 110.4 1480 113.6 1500 117.5C1520 121.5 1540
+126.3 1560 131.7C1580 137.1 1600 143.1 1620 149.3C1640 155.6 1660 162.2 1680 168.7C1700 175.3 1720
+181.8 1740 188C1760 194.2 1780 200 1800 205.3C1820 210.5 1840 215.1 1860 218.8C1880 222.5 1900 225.4
+1920 227.3C1940 229.2 1960 230.1 1980 230C2000 229.8 2020 228.6 2040 226.5C2060 224.3 2080 221.2
+2100 217.2C2120 213.2 2140 208.4 2160 203.1C2180 197.7 2200 191.7 2220 185.4C2240 179.1 2260 172.6
+2280 166C2300 159.5 2320 152.9 2340 146.7C2360 140.6 2380 134.7 2400 129.5C2420 124.3 2440 119.7
+2460 115.9C2480 112.2 2500 109.3 2520 107.4C2540 105.5 2560 104.7 2580 104.8C2600 104.9 2620 106.1
+2640 108.3C2660 110.4 2680 113.6 2700 117.5C2720 121.5 2740 126.3 2760 131.7C2780 137.1 2800 143.1
+2820 149.3C2840 155.6 2860 162.2 2880 168.7C2900 175.3 2920 181.8 2940 188C2960 194.2 2980 200 3000
+205.3C3020 210.5 3040 215.1 3060 218.8C3080 222.5 3100 225.4 3120 227.3C3140 229.2 3160 230.1 3180
+230C3200 229.8 3220 228.6 3240 226.5C3260 224.3 3280 221.2 3300 217.2C3320 213.2 3340 208.4 3360
+203.1C3380 197.7 3400 191.7 3420 185.4C3440 179.1 3460 172.6 3480 166C3500 159.5 3520 152.9 3540
+146.7C3560 140.6 3580 134.7 3600 129.5C3620 124.3 3640 119.7 3660 115.9C3680 112.2 3700 109.3 3720
+107.4C3740 105.5 3760 104.7 3780 104.8C3800 104.9 3820 106.1 3840 108.3C3860 110.4 3880 113.6 3900
+117.5C3920 121.5 3940 126.3 3960 131.7C3980 137.1 4000 143.1 4020 149.3C4040 155.6 4060 162.2 4080
+168.7C4100 175.3 4120 181.8 4140 188C4160 194.2 4180 200 4200 205.3C4220 210.5 4240 215.1 4260 218.8
+C4280 222.5 4300 225.4 4320 227.3C4340 229.2 4360 230.1 4380 230C4400 229.8 4420 228.6 4440 226.5
+C4460 224.3 4480 221.2 4500 217.2C4520 213.2 4540 208.4 4560 203.1C4580 197.7 4600 191.7 4620 185.4
+C4640 179.1 4660 172.6 4680 166C4700 159.5 4720 152.9 4740 146.7C4760 140.6 4780 134.7 4800 129.5M0
+138.8C20 134.3 40 130.5 60 127.5C80 124.6 100 122.5 120 121.5C140 120.5 160 120.4 180 121.4C200
+122.4 220 124.3 240 127.2C260 130.1 280 133.9 300 138.4C320 142.9 340 148.1 360 153.8C380 159.5 400
+165.6 420 171.9C440 178.2 460 184.7 480 191.1C500 197.4 520 203.6 540 209.3C560 215 580 220.3 600
+224.8C620 229.4 640 233.2 660 236.1C680 239.1 700 241.1 720 242.1C740 243.2 760 243.2 780 242.2C800
+241.3 820 239.3 840 236.4C860 233.5 880 229.8 900 225.3C920 220.8 940 215.5 960 209.9C980 204.2 1000
+198 1020 191.7C1040 185.4 1060 178.9 1080 172.6C1100 166.3 1120 160.1 1140 154.4C1160 148.7 1180
+143.4 1200 138.8C1220 134.3 1240 130.5 1260 127.5C1280 124.6 1300 122.5 1320 121.5C1340 120.5 1360
+120.4 1380 121.4C1400 122.4 1420 124.3 1440 127.2C1460 130.1 1480 133.9 1500 138.4C1520 142.9 1540
+148.1 1560 153.8C1580 159.5 1600 165.6 1620 171.9C1640 178.2 1660 184.7 1680 191.1C1700 197.4 1720
+203.6 1740 209.3C1760 215 1780 220.3 1800 224.8C1820 229.4 1840 233.2 1860 236.1C1880 239.1 1900
+241.1 1920 242.1C1940 243.2 1960 243.2 1980 242.2C2000 241.3 2020 239.3 2040 236.4C2060 233.5 2080
+229.8 2100 225.3C2120 220.8 2140 215.5 2160 209.9C2180 204.2 2200 198 2220 191.7C2240 185.4 2260
+178.9 2280 172.6C2300 166.3 2320 160.1 2340 154.4C2360 148.7 2380 143.4 2400 138.8C2420 134.3 2440
+130.5 2460 127.5C2480 124.6 2500 122.5 2520 121.5C2540 120.5 2560 120.4 2580 121.4C2600 122.4 2620
+124.3 2640 127.2C2660 130.1 2680 133.9 2700 138.4C2720 142.9 2740 148.1 2760 153.8C2780 159.5 2800
+165.6 2820 171.9C2840 178.2 2860 184.7 2880 191.1C2900 197.4 2920 203.6 2940 209.3C2960 215 2980
+220.3 3000 224.8C3020 229.4 3040 233.2 3060 236.1C3080 239.1 3100 241.1 3120 242.1C3140 243.2 3160
+243.2 3180 242.2C3200 241.3 3220 239.3 3240 236.4C3260 233.5 3280 229.8 3300 225.3C3320 220.8 3340
+215.5 3360 209.9C3380 204.2 3400 198 3420 191.7C3440 185.4 3460 178.9 3480 172.6C3500 166.3 3520
+160.1 3540 154.4C3560 148.7 3580 143.4 3600 138.8C3620 134.3 3640 130.5 3660 127.5C3680 124.6 3700
+122.5 3720 121.5C3740 120.5 3760 120.4 3780 121.4C3800 122.4 3820 124.3 3840 127.2C3860 130.1 3880
+133.9 3900 138.4C3920 142.9 3940 148.1 3960 153.8C3980 159.5 4000 165.6 4020 171.9C4040 178.2 4060
+184.7 4080 191.1C4100 197.4 4120 203.6 4140 209.3C4160 215 4180 220.3 4200 224.8C4220 229.4 4240
+233.2 4260 236.1C4280 239.1 4300 241.1 4320 242.1C4340 243.2 4360 243.2 4380 242.2C4400 241.3 4420
+239.3 4440 236.4C4460 233.5 4480 229.8 4500 225.3C4520 220.8 4540 215.5 4560 209.9C4580 204.2 4600
+198 4620 191.7C4640 185.4 4660 178.9 4680 172.6C4700 166.3 4720 160.1 4740 154.4C4760 148.7 4780
+143.4 4800 138.8M0 150.2C20 146.3 40 143.3 60 141.2C80 139 100 137.9 120 137.7C140 137.4 160 138.2
+180 140C200 141.7 220 144.4 240 147.9C260 151.4 280 155.7 300 160.7C320 165.6 340 171.1 360 177C380
+182.9 400 189.1 420 195.3C440 201.6 460 207.8 480 213.8C500 219.8 520 225.6 540 230.7C560 235.9 580
+240.5 600 244.3C620 248.2 640 251.2 660 253.3C680 255.5 700 256.7 720 256.9C740 257.1 760 256.3 780
+254.5C800 252.8 820 250.1 840 246.6C860 243.1 880 238.8 900 233.9C920 228.9 940 223.4 960 217.5C980
+211.6 1000 205.4 1020 199.2C1040 192.9 1060 186.7 1080 180.7C1100 174.7 1120 169 1140 163.8C1160
+158.6 1180 154 1200 150.2C1220 146.3 1240 143.3 1260 141.2C1280 139 1300 137.9 1320 137.7C1340 137.4
+1360 138.2 1380 140C1400 141.7 1420 144.4 1440 147.9C1460 151.4 1480 155.7 1500 160.7C1520 165.6
+1540 171.1 1560 177C1580 182.9 1600 189.1 1620 195.3C1640 201.6 1660 207.8 1680 213.8C1700 219.8
+1720 225.6 1740 230.7C1760 235.9 1780 240.5 1800 244.3C1820 248.2 1840 251.2 1860 253.3C1880 255.5
+1900 256.7 1920 256.9C1940 257.1 1960 256.3 1980 254.5C2000 252.8 2020 250.1 2040 246.6C2060 243.1
+2080 238.8 2100 233.9C2120 228.9 2140 223.4 2160 217.5C2180 211.6 2200 205.4 2220 199.2C2240 192.9
+2260 186.7 2280 180.7C2300 174.7 2320 169 2340 163.8C2360 158.6 2380 154 2400 150.2C2420 146.3 2440
+143.3 2460 141.2C2480 139 2500 137.9 2520 137.7C2540 137.4 2560 138.2 2580 140C2600 141.7 2620 144.4
+2640 147.9C2660 151.4 2680 155.7 2700 160.7C2720 165.6 2740 171.1 2760 177C2780 182.9 2800 189.1
+2820 195.3C2840 201.6 2860 207.8 2880 213.8C2900 219.8 2920 225.6 2940 230.7C2960 235.9 2980 240.5
+3000 244.3C3020 248.2 3040 251.2 3060 253.3C3080 255.5 3100 256.7 3120 256.9C3140 257.1 3160 256.3
+3180 254.5C3200 252.8 3220 250.1 3240 246.6C3260 243.1 3280 238.8 3300 233.9C3320 228.9 3340 223.4
+3360 217.5C3380 211.6 3400 205.4 3420 199.2C3440 192.9 3460 186.7 3480 180.7C3500 174.7 3520 169
+3540 163.8C3560 158.6 3580 154 3600 150.2C3620 146.3 3640 143.3 3660 141.2C3680 139 3700 137.9 3720
+137.7C3740 137.4 3760 138.2 3780 140C3800 141.7 3820 144.4 3840 147.9C3860 151.4 3880 155.7 3900
+160.7C3920 165.6 3940 171.1 3960 177C3980 182.9 4000 189.1 4020 195.3C4040 201.6 4060 207.8 4080
+213.8C4100 219.8 4120 225.6 4140 230.7C4160 235.9 4180 240.5 4200 244.3C4220 248.2 4240 251.2 4260
+253.3C4280 255.5 4300 256.7 4320 256.9C4340 257.1 4360 256.3 4380 254.5C4400 252.8 4420 250.1 4440
+246.6C4460 243.1 4480 238.8 4500 233.9C4520 228.9 4540 223.4 4560 217.5C4580 211.6 4600 205.4 4620
+199.2C4640 192.9 4660 186.7 4680 180.7C4700 174.7 4720 169 4740 163.8C4760 158.6 4780 154 4800 150.2
+M0 163.5C20 160.4 40 158.2 60 156.9C80 155.6 100 155.2 120 155.8C140 156.4 160 157.9 180 160.4C200
+162.8 220 166.1 240 170.2C260 174.2 280 179 300 184.2C320 189.5 340 195.2 360 201.2C380 207.1 400
+213.3 420 219.3C440 225.4 460 231.4 480 237C500 242.5 520 247.7 540 252.3C560 256.8 580 260.7 600
+263.8C620 266.9 640 269.2 660 270.5C680 271.8 700 272.2 720 271.6C740 271 760 269.4 780 267C800
+264.5 820 261.2 840 257.2C860 253.1 880 248.4 900 243.1C920 237.9 940 232.1 960 226.2C980 220.2 1000
+214.1 1020 208C1040 202 1060 196 1080 190.4C1100 184.8 1120 179.6 1140 175.1C1160 170.5 1180 166.6
+1200 163.5C1220 160.4 1240 158.2 1260 156.9C1280 155.6 1300 155.2 1320 155.8C1340 156.4 1360 157.9
+1380 160.4C1400 162.8 1420 166.1 1440 170.2C1460 174.2 1480 179 1500 184.2C1520 189.5 1540 195.2
+1560 201.2C1580 207.1 1600 213.3 1620 219.3C1640 225.4 1660 231.4 1680 237C1700 242.5 1720 247.7
+1740 252.3C1760 256.8 1780 260.7 1800 263.8C1820 266.9 1840 269.2 1860 270.5C1880 271.8 1900 272.2
+1920 271.6C1940 271 1960 269.4 1980 267C2000 264.5 2020 261.2 2040 257.2C2060 253.1 2080 248.4 2100
+243.1C2120 237.9 2140 232.1 2160 226.2C2180 220.2 2200 214.1 2220 208C2240 202 2260 196 2280 190.4
+C2300 184.8 2320 179.6 2340 175.1C2360 170.5 2380 166.6 2400 163.5C2420 160.4 2440 158.2 2460 156.9
+C2480 155.6 2500 155.2 2520 155.8C2540 156.4 2560 157.9 2580 160.4C2600 162.8 2620 166.1 2640 170.2
+C2660 174.2 2680 179 2700 184.2C2720 189.5 2740 195.2 2760 201.2C2780 207.1 2800 213.3 2820 219.3
+C2840 225.4 2860 231.4 2880 237C2900 242.5 2920 247.7 2940 252.3C2960 256.8 2980 260.7 3000 263.8
+C3020 266.9 3040 269.2 3060 270.5C3080 271.8 3100 272.2 3120 271.6C3140 271 3160 269.4 3180 267C3200
+264.5 3220 261.2 3240 257.2C3260 253.1 3280 248.4 3300 243.1C3320 237.9 3340 232.1 3360 226.2C3380
+220.2 3400 214.1 3420 208C3440 202 3460 196 3480 190.4C3500 184.8 3520 179.6 3540 175.1C3560 170.5
+3580 166.6 3600 163.5C3620 160.4 3640 158.2 3660 156.9C3680 155.6 3700 155.2 3720 155.8C3740 156.4
+3760 157.9 3780 160.4C3800 162.8 3820 166.1 3840 170.2C3860 174.2 3880 179 3900 184.2C3920 189.5
+3940 195.2 3960 201.2C3980 207.1 4000 213.3 4020 219.3C4040 225.4 4060 231.4 4080 237C4100 242.5
+4120 247.7 4140 252.3C4160 256.8 4180 260.7 4200 263.8C4220 266.9 4240 269.2 4260 270.5C4280 271.8
+4300 272.2 4320 271.6C4340 271 4360 269.4 4380 267C4400 264.5 4420 261.2 4440 257.2C4460 253.1 4480
+248.4 4500 243.1C4520 237.9 4540 232.1 4560 226.2C4580 220.2 4600 214.1 4620 208C4640 202 4660 196
+4680 190.4C4700 184.8 4720 179.6 4740 175.1C4760 170.5 4780 166.6 4800 163.5M0 178.9C20 176.6 40
+175.1 60 174.6C80 174.1 100 174.5 120 175.9C140 177.2 160 179.5 180 182.5C200 185.6 220 189.5 240
+193.9C260 198.4 280 203.5 300 209C320 214.4 340 220.3 360 226.2C380 232.1 400 238.1 420 243.9C440
+249.7 460 255.2 480 260.3C500 265.4 520 270 540 273.9C560 277.8 580 281 600 283.3C620 285.6 640 287
+660 287.6C680 288.1 700 287.6 720 286.3C740 285 760 282.7 780 279.7C800 276.6 820 272.7 840 268.2
+C860 263.8 880 258.7 900 253.2C920 247.7 940 241.9 960 236C980 230.1 1000 224.1 1020 218.3C1040
+212.5 1060 207 1080 201.9C1100 196.8 1120 192.2 1140 188.3C1160 184.4 1180 181.2 1200 178.9C1220
+176.6 1240 175.1 1260 174.6C1280 174.1 1300 174.5 1320 175.9C1340 177.2 1360 179.5 1380 182.5C1400
+185.6 1420 189.5 1440 193.9C1460 198.4 1480 203.5 1500 209C1520 214.4 1540 220.3 1560 226.2C1580
+232.1 1600 238.1 1620 243.9C1640 249.7 1660 255.2 1680 260.3C1700 265.4 1720 270 1740 273.9C1760
+277.8 1780 281 1800 283.3C1820 285.6 1840 287 1860 287.6C1880 288.1 1900 287.6 1920 286.3C1940 285
+1960 282.7 1980 279.7C2000 276.6 2020 272.7 2040 268.2C2060 263.8 2080 258.7 2100 253.2C2120 247.7
+2140 241.9 2160 236C2180 230.1 2200 224.1 2220 218.3C2240 212.5 2260 207 2280 201.9C2300 196.8 2320
+192.2 2340 188.3C2360 184.4 2380 181.2 2400 178.9C2420 176.6 2440 175.1 2460 174.6C2480 174.1 2500
+174.5 2520 175.9C2540 177.2 2560 179.5 2580 182.5C2600 185.6 2620 189.5 2640 193.9C2660 198.4 2680
+203.5 2700 209C2720 214.4 2740 220.3 2760 226.2C2780 232.1 2800 238.1 2820 243.9C2840 249.7 2860
+255.2 2880 260.3C2900 265.4 2920 270 2940 273.9C2960 277.8 2980 281 3000 283.3C3020 285.6 3040 287
+3060 287.6C3080 288.1 3100 287.6 3120 286.3C3140 285 3160 282.7 3180 279.7C3200 276.6 3220 272.7
+3240 268.2C3260 263.8 3280 258.7 3300 253.2C3320 247.7 3340 241.9 3360 236C3380 230.1 3400 224.1
+3420 218.3C3440 212.5 3460 207 3480 201.9C3500 196.8 3520 192.2 3540 188.3C3560 184.4 3580 181.2
+3600 178.9C3620 176.6 3640 175.1 3660 174.6C3680 174.1 3700 174.5 3720 175.9C3740 177.2 3760 179.5
+3780 182.5C3800 185.6 3820 189.5 3840 193.9C3860 198.4 3880 203.5 3900 209C3920 214.4 3940 220.3
+3960 226.2C3980 232.1 4000 238.1 4020 243.9C4040 249.7 4060 255.2 4080 260.3C4100 265.4 4120 270
+4140 273.9C4160 277.8 4180 281 4200 283.3C4220 285.6 4240 287 4260 287.6C4280 288.1 4300 287.6 4320
+286.3C4340 285 4360 282.7 4380 279.7C4400 276.6 4420 272.7 4440 268.2C4460 263.8 4480 258.7 4500
+253.2C4520 247.7 4540 241.9 4560 236C4580 230.1 4600 224.1 4620 218.3C4640 212.5 4660 207 4680 201.9
+C4700 196.8 4720 192.2 4740 188.3C4760 184.4 4780 181.2 4800 178.9M0 196.3C20 194.8 40 194.1 60
+194.4C80 194.6 100 195.8 120 197.8C140 199.8 160 202.7 180 206.3C200 209.9 220 214.2 240 219C260
+223.8 280 229.2 300 234.7C320 240.3 340 246.1 360 251.9C380 257.7 400 263.4 420 268.8C440 274.2 460
+279.3 480 283.8C500 288.4 520 292.3 540 295.5C560 298.7 580 301.1 600 302.7C620 304.2 640 304.9 660
+304.6C680 304.4 700 303.2 720 301.2C740 299.2 760 296.3 780 292.7C800 289.1 820 284.8 840 280C860
+275.2 880 269.8 900 264.3C920 258.7 940 252.9 960 247.1C980 241.3 1000 235.6 1020 230.2C1040 224.8
+1060 219.7 1080 215.2C1100 210.6 1120 206.7 1140 203.5C1160 200.3 1180 197.9 1200 196.3C1220 194.8
+1240 194.1 1260 194.4C1280 194.6 1300 195.8 1320 197.8C1340 199.8 1360 202.7 1380 206.3C1400 209.9
+1420 214.2 1440 219C1460 223.8 1480 229.2 1500 234.7C1520 240.3 1540 246.1 1560 251.9C1580 257.7
+1600 263.4 1620 268.8C1640 274.2 1660 279.3 1680 283.8C1700 288.4 1720 292.3 1740 295.5C1760 298.7
+1780 301.1 1800 302.7C1820 304.2 1840 304.9 1860 304.6C1880 304.4 1900 303.2 1920 301.2C1940 299.2
+1960 296.3 1980 292.7C2000 289.1 2020 284.8 2040 280C2060 275.2 2080 269.8 2100 264.3C2120 258.7
+2140 252.9 2160 247.1C2180 241.3 2200 235.6 2220 230.2C2240 224.8 2260 219.7 2280 215.2C2300 210.6
+2320 206.7 2340 203.5C2360 200.3 2380 197.9 2400 196.3C2420 194.8 2440 194.1 2460 194.4C2480 194.6
+2500 195.8 2520 197.8C2540 199.8 2560 202.7 2580 206.3C2600 209.9 2620 214.2 2640 219C2660 223.8
+2680 229.2 2700 234.7C2720 240.3 2740 246.1 2760 251.9C2780 257.7 2800 263.4 2820 268.8C2840 274.2
+2860 279.3 2880 283.8C2900 288.4 2920 292.3 2940 295.5C2960 298.7 2980 301.1 3000 302.7C3020 304.2
+3040 304.9 3060 304.6C3080 304.4 3100 303.2 3120 301.2C3140 299.2 3160 296.3 3180 292.7C3200 289.1
+3220 284.8 3240 280C3260 275.2 3280 269.8 3300 264.3C3320 258.7 3340 252.9 3360 247.1C3380 241.3
+3400 235.6 3420 230.2C3440 224.8 3460 219.7 3480 215.2C3500 210.6 3520 206.7 3540 203.5C3560 200.3
+3580 197.9 3600 196.3C3620 194.8 3640 194.1 3660 194.4C3680 194.6 3700 195.8 3720 197.8C3740 199.8
+3760 202.7 3780 206.3C3800 209.9 3820 214.2 3840 219C3860 223.8 3880 229.2 3900 234.7C3920 240.3
+3940 246.1 3960 251.9C3980 257.7 4000 263.4 4020 268.8C4040 274.2 4060 279.3 4080 283.8C4100 288.4
+4120 292.3 4140 295.5C4160 298.7 4180 301.1 4200 302.7C4220 304.2 4240 304.9 4260 304.6C4280 304.4
+4300 303.2 4320 301.2C4340 299.2 4360 296.3 4380 292.7C4400 289.1 4420 284.8 4440 280C4460 275.2
+4480 269.8 4500 264.3C4520 258.7 4540 252.9 4560 247.1C4580 241.3 4600 235.6 4620 230.2C4640 224.8
+4660 219.7 4680 215.2C4700 210.6 4720 206.7 4740 203.5C4760 200.3 4780 197.9 4800 196.3M0 215.7C20
+214.9 40 215 60 216C80 217 100 218.8 120 221.4C140 224.1 160 227.5 180 231.5C200 235.6 220 240.2 240
+245.3C260 250.3 280 255.8 300 261.4C320 266.9 340 272.6 360 278.2C380 283.7 400 289.1 420 294.1C440
+299 460 303.6 480 307.5C500 311.4 520 314.7 540 317.1C560 319.6 580 321.3 600 322.1C620 322.9 640
+322.8 660 321.8C680 320.8 700 319 720 316.3C740 313.7 760 310.3 780 306.3C800 302.2 820 297.5 840
+292.5C860 287.4 880 282 900 276.4C920 270.9 940 265.2 960 259.6C980 254.1 1000 248.7 1020 243.7C1040
+238.8 1060 234.2 1080 230.3C1100 226.4 1120 223.1 1140 220.6C1160 218.2 1180 216.5 1200 215.7C1220
+214.9 1240 215 1260 216C1280 217 1300 218.8 1320 221.4C1340 224.1 1360 227.5 1380 231.5C1400 235.6
+1420 240.2 1440 245.3C1460 250.3 1480 255.8 1500 261.4C1520 266.9 1540 272.6 1560 278.2C1580 283.7
+1600 289.1 1620 294.1C1640 299 1660 303.6 1680 307.5C1700 311.4 1720 314.7 1740 317.1C1760 319.6
+1780 321.3 1800 322.1C1820 322.9 1840 322.8 1860 321.8C1880 320.8 1900 319 1920 316.3C1940 313.7
+1960 310.3 1980 306.3C2000 302.2 2020 297.5 2040 292.5C2060 287.4 2080 282 2100 276.4C2120 270.9
+2140 265.2 2160 259.6C2180 254.1 2200 248.7 2220 243.7C2240 238.8 2260 234.2 2280 230.3C2300 226.4
+2320 223.1 2340 220.6C2360 218.2 2380 216.5 2400 215.7C2420 214.9 2440 215 2460 216C2480 217 2500
+218.8 2520 221.4C2540 224.1 2560 227.5 2580 231.5C2600 235.6 2620 240.2 2640 245.3C2660 250.3 2680
+255.8 2700 261.4C2720 266.9 2740 272.6 2760 278.2C2780 283.7 2800 289.1 2820 294.1C2840 299 2860
+303.6 2880 307.5C2900 311.4 2920 314.7 2940 317.1C2960 319.6 2980 321.3 3000 322.1C3020 322.9 3040
+322.8 3060 321.8C3080 320.8 3100 319 3120 316.3C3140 313.7 3160 310.3 3180 306.3C3200 302.2 3220
+297.5 3240 292.5C3260 287.4 3280 282 3300 276.4C3320 270.9 3340 265.2 3360 259.6C3380 254.1 3400
+248.7 3420 243.7C3440 238.8 3460 234.2 3480 230.3C3500 226.4 3520 223.1 3540 220.6C3560 218.2 3580
+216.5 3600 215.7C3620 214.9 3640 215 3660 216C3680 217 3700 218.8 3720 221.4C3740 224.1 3760 227.5
+3780 231.5C3800 235.6 3820 240.2 3840 245.3C3860 250.3 3880 255.8 3900 261.4C3920 266.9 3940 272.6
+3960 278.2C3980 283.7 4000 289.1 4020 294.1C4040 299 4060 303.6 4080 307.5C4100 311.4 4120 314.7
+4140 317.1C4160 319.6 4180 321.3 4200 322.1C4220 322.9 4240 322.8 4260 321.8C4280 320.8 4300 319
+4320 316.3C4340 313.7 4360 310.3 4380 306.3C4400 302.2 4420 297.5 4440 292.5C4460 287.4 4480 282
+4500 276.4C4520 270.9 4540 265.2 4560 259.6C4580 254.1 4600 248.7 4620 243.7C4640 238.8 4660 234.2
+4680 230.3C4700 226.4 4720 223.1 4740 220.6C4760 218.2 4780 216.5 4800 215.7M0 237.1C20 237 40 237.8
+60 239.4C80 241.1 100 243.5 120 246.7C140 249.9 160 253.7 180 258.1C200 262.5 220 267.4 240 272.6
+C260 277.8 280 283.2 300 288.7C320 294.2 340 299.7 360 304.9C380 310.1 400 315.1 420 319.5C440 324
+460 327.9 480 331.2C500 334.5 520 337 540 338.8C560 340.5 580 341.4 600 341.5C620 341.6 640 340.8
+660 339.1C680 337.5 700 335 720 331.9C740 328.7 760 324.8 780 320.4C800 316 820 311.1 840 306C860
+300.8 880 295.3 900 289.8C920 284.4 940 278.9 960 273.7C980 268.5 1000 263.5 1020 259C1040 254.6
+1060 250.6 1080 247.4C1100 244.1 1120 241.5 1140 239.8C1160 238 1180 237.1 1200 237.1C1220 237 1240
+237.8 1260 239.4C1280 241.1 1300 243.5 1320 246.7C1340 249.9 1360 253.7 1380 258.1C1400 262.5 1420
+267.4 1440 272.6C1460 277.8 1480 283.2 1500 288.7C1520 294.2 1540 299.7 1560 304.9C1580 310.1 1600
+315.1 1620 319.5C1640 324 1660 327.9 1680 331.2C1700 334.5 1720 337 1740 338.8C1760 340.5 1780 341.4
+1800 341.5C1820 341.6 1840 340.8 1860 339.1C1880 337.5 1900 335 1920 331.9C1940 328.7 1960 324.8
+1980 320.4C2000 316 2020 311.1 2040 306C2060 300.8 2080 295.3 2100 289.8C2120 284.4 2140 278.9 2160
+273.7C2180 268.5 2200 263.5 2220 259C2240 254.6 2260 250.6 2280 247.4C2300 244.1 2320 241.5 2340
+239.8C2360 238 2380 237.1 2400 237.1C2420 237 2440 237.8 2460 239.4C2480 241.1 2500 243.5 2520 246.7
+C2540 249.9 2560 253.7 2580 258.1C2600 262.5 2620 267.4 2640 272.6C2660 277.8 2680 283.2 2700 288.7
+C2720 294.2 2740 299.7 2760 304.9C2780 310.1 2800 315.1 2820 319.5C2840 324 2860 327.9 2880 331.2
+C2900 334.5 2920 337 2940 338.8C2960 340.5 2980 341.4 3000 341.5C3020 341.6 3040 340.8 3060 339.1
+C3080 337.5 3100 335 3120 331.9C3140 328.7 3160 324.8 3180 320.4C3200 316 3220 311.1 3240 306C3260
+300.8 3280 295.3 3300 289.8C3320 284.4 3340 278.9 3360 273.7C3380 268.5 3400 263.5 3420 259C3440
+254.6 3460 250.6 3480 247.4C3500 244.1 3520 241.5 3540 239.8C3560 238 3580 237.1 3600 237.1C3620 237
+3640 237.8 3660 239.4C3680 241.1 3700 243.5 3720 246.7C3740 249.9 3760 253.7 3780 258.1C3800 262.5
+3820 267.4 3840 272.6C3860 277.8 3880 283.2 3900 288.7C3920 294.2 3940 299.7 3960 304.9C3980 310.1
+4000 315.1 4020 319.5C4040 324 4060 327.9 4080 331.2C4100 334.5 4120 337 4140 338.8C4160 340.5 4180
+341.4 4200 341.5C4220 341.6 4240 340.8 4260 339.1C4280 337.5 4300 335 4320 331.9C4340 328.7 4360
+324.8 4380 320.4C4400 316 4420 311.1 4440 306C4460 300.8 4480 295.3 4500 289.8C4520 284.4 4540 278.9
+4560 273.7C4580 268.5 4600 263.5 4620 259C4640 254.6 4660 250.6 4680 247.4C4700 244.1 4720 241.5
+4740 239.8C4760 238 4780 237.1 4800 237.1M0 260.3C20 260.9 40 262.4 60 264.6C80 266.8 100 269.8 120
+273.4C140 277 160 281.3 180 285.9C200 290.6 220 295.6 240 300.8C260 306 280 311.4 300 316.7C320 322
+340 327.1 360 332C380 336.8 400 341.3 420 345.2C440 349.1 460 352.4 480 355C500 357.6 520 359.4 540
+360.4C560 361.5 580 361.7 600 361C620 360.4 640 358.9 660 356.7C680 354.5 700 351.5 720 347.9C740
+344.3 760 340 780 335.4C800 330.8 820 325.7 840 320.5C860 315.3 880 309.9 900 304.6C920 299.3 940
+294.2 960 289.3C980 284.5 1000 280.1 1020 276.2C1040 272.3 1060 268.9 1080 266.3C1100 263.8 1120
+261.9 1140 260.9C1160 259.8 1180 259.6 1200 260.3C1220 260.9 1240 262.4 1260 264.6C1280 266.8 1300
+269.8 1320 273.4C1340 277 1360 281.3 1380 285.9C1400 290.6 1420 295.6 1440 300.8C1460 306 1480 311.4
+1500 316.7C1520 322 1540 327.1 1560 332C1580 336.8 1600 341.3 1620 345.2C1640 349.1 1660 352.4 1680
+355C1700 357.6 1720 359.4 1740 360.4C1760 361.5 1780 361.7 1800 361C1820 360.4 1840 358.9 1860 356.7
+C1880 354.5 1900 351.5 1920 347.9C1940 344.3 1960 340 1980 335.4C2000 330.8 2020 325.7 2040 320.5
+C2060 315.3 2080 309.9 2100 304.6C2120 299.3 2140 294.2 2160 289.3C2180 284.5 2200 280.1 2220 276.2
+C2240 272.3 2260 268.9 2280 266.3C2300 263.8 2320 261.9 2340 260.9C2360 259.8 2380 259.6 2400 260.3
+C2420 260.9 2440 262.4 2460 264.6C2480 266.8 2500 269.8 2520 273.4C2540 277 2560 281.3 2580 285.9
+C2600 290.6 2620 295.6 2640 300.8C2660 306 2680 311.4 2700 316.7C2720 322 2740 327.1 2760 332C2780
+336.8 2800 341.3 2820 345.2C2840 349.1 2860 352.4 2880 355C2900 357.6 2920 359.4 2940 360.4C2960
+361.5 2980 361.7 3000 361C3020 360.4 3040 358.9 3060 356.7C3080 354.5 3100 351.5 3120 347.9C3140
+344.3 3160 340 3180 335.4C3200 330.8 3220 325.7 3240 320.5C3260 315.3 3280 309.9 3300 304.6C3320
+299.3 3340 294.2 3360 289.3C3380 284.5 3400 280.1 3420 276.2C3440 272.3 3460 268.9 3480 266.3C3500
+263.8 3520 261.9 3540 260.9C3560 259.8 3580 259.6 3600 260.3C3620 260.9 3640 262.4 3660 264.6C3680
+266.8 3700 269.8 3720 273.4C3740 277 3760 281.3 3780 285.9C3800 290.6 3820 295.6 3840 300.8C3860 306
+3880 311.4 3900 316.7C3920 322 3940 327.1 3960 332C3980 336.8 4000 341.3 4020 345.2C4040 349.1 4060
+352.4 4080 355C4100 357.6 4120 359.4 4140 360.4C4160 361.5 4180 361.7 4200 361C4220 360.4 4240 358.9
+4260 356.7C4280 354.5 4300 351.5 4320 347.9C4340 344.3 4360 340 4380 335.4C4400 330.8 4420 325.7
+4440 320.5C4460 315.3 4480 309.9 4500 304.6C4520 299.3 4540 294.2 4560 289.3C4580 284.5 4600 280.1
+4620 276.2C4640 272.3 4660 268.9 4680 266.3C4700 263.8 4720 261.9 4740 260.9C4760 259.8 4780 259.6
+4800 260.3M0 285.3C20 286.5 40 288.6 60 291.4C80 294.1 100 297.6 120 301.5C140 305.5 160 310 180
+314.8C200 319.6 220 324.7 240 329.8C260 335 280 340.2 300 345.2C320 350.2 340 355 360 359.3C380
+363.7 400 367.6 420 370.9C440 374.2 460 376.9 480 378.8C500 380.7 520 381.9 540 382.2C560 382.5 580
+382 600 380.8C620 379.5 640 377.4 660 374.7C680 371.9 700 368.5 720 364.5C740 360.5 760 356 780
+351.3C800 346.5 820 341.4 840 336.2C860 331.1 880 325.9 900 320.9C920 315.9 940 311.1 960 306.7C980
+302.3 1000 298.4 1020 295.1C1040 291.8 1060 289.2 1080 287.2C1100 285.3 1120 284.2 1140 283.9C1160
+283.5 1180 284 1200 285.3C1220 286.5 1240 288.6 1260 291.4C1280 294.1 1300 297.6 1320 301.5C1340
+305.5 1360 310 1380 314.8C1400 319.6 1420 324.7 1440 329.8C1460 335 1480 340.2 1500 345.2C1520 350.2
+1540 355 1560 359.3C1580 363.7 1600 367.6 1620 370.9C1640 374.2 1660 376.9 1680 378.8C1700 380.7
+1720 381.9 1740 382.2C1760 382.5 1780 382 1800 380.8C1820 379.5 1840 377.4 1860 374.7C1880 371.9
+1900 368.5 1920 364.5C1940 360.5 1960 356 1980 351.3C2000 346.5 2020 341.4 2040 336.2C2060 331.1
+2080 325.9 2100 320.9C2120 315.9 2140 311.1 2160 306.7C2180 302.3 2200 298.4 2220 295.1C2240 291.8
+2260 289.2 2280 287.2C2300 285.3 2320 284.2 2340 283.9C2360 283.5 2380 284 2400 285.3C2420 286.5
+2440 288.6 2460 291.4C2480 294.1 2500 297.6 2520 301.5C2540 305.5 2560 310 2580 314.8C2600 319.6
+2620 324.7 2640 329.8C2660 335 2680 340.2 2700 345.2C2720 350.2 2740 355 2760 359.3C2780 363.7 2800
+367.6 2820 370.9C2840 374.2 2860 376.9 2880 378.8C2900 380.7 2920 381.9 2940 382.2C2960 382.5 2980
+382 3000 380.8C3020 379.5 3040 377.4 3060 374.7C3080 371.9 3100 368.5 3120 364.5C3140 360.5 3160 356
+3180 351.3C3200 346.5 3220 341.4 3240 336.2C3260 331.1 3280 325.9 3300 320.9C3320 315.9 3340 311.1
+3360 306.7C3380 302.3 3400 298.4 3420 295.1C3440 291.8 3460 289.2 3480 287.2C3500 285.3 3520 284.2
+3540 283.9C3560 283.5 3580 284 3600 285.3C3620 286.5 3640 288.6 3660 291.4C3680 294.1 3700 297.6
+3720 301.5C3740 305.5 3760 310 3780 314.8C3800 319.6 3820 324.7 3840 329.8C3860 335 3880 340.2 3900
+345.2C3920 350.2 3940 355 3960 359.3C3980 363.7 4000 367.6 4020 370.9C4040 374.2 4060 376.9 4080
+378.8C4100 380.7 4120 381.9 4140 382.2C4160 382.5 4180 382 4200 380.8C4220 379.5 4240 377.4 4260
+374.7C4280 371.9 4300 368.5 4320 364.5C4340 360.5 4360 356 4380 351.3C4400 346.5 4420 341.4 4440
+336.2C4460 331.1 4480 325.9 4500 320.9C4520 315.9 4540 311.1 4560 306.7C4580 302.3 4600 298.4 4620
+295.1C4640 291.8 4660 289.2 4680 287.2C4700 285.3 4720 284.2 4740 283.9C4760 283.5 4780 284 4800
+285.3M0 312C20 313.8 40 316.4 60 319.6C80 322.8 100 326.6 120 330.9C140 335.1 160 339.7 180 344.6
+C200 349.4 220 354.5 240 359.5C260 364.5 280 369.4 300 374.1C320 378.7 340 383.1 360 386.9C380 390.8
+400 394.1 420 396.8C440 399.5 460 401.5 480 402.7C500 403.9 520 404.4 540 404.1C560 403.7 580 402.6
+600 400.8C620 398.9 640 396.3 660 393.1C680 389.9 700 386.1 720 381.9C740 377.7 760 373 780 368.2
+C800 363.3 820 358.3 840 353.3C860 348.3 880 343.3 900 338.7C920 334 940 329.7 960 325.8C980 322
+1000 318.6 1020 316C1040 313.3 1060 311.3 1080 310.1C1100 308.8 1120 308.4 1140 308.7C1160 309 1180
+310.1 1200 312C1220 313.8 1240 316.4 1260 319.6C1280 322.8 1300 326.6 1320 330.9C1340 335.1 1360
+339.7 1380 344.6C1400 349.4 1420 354.5 1440 359.5C1460 364.5 1480 369.4 1500 374.1C1520 378.7 1540
+383.1 1560 386.9C1580 390.8 1600 394.1 1620 396.8C1640 399.5 1660 401.5 1680 402.7C1700 403.9 1720
+404.4 1740 404.1C1760 403.7 1780 402.6 1800 400.8C1820 398.9 1840 396.3 1860 393.1C1880 389.9 1900
+386.1 1920 381.9C1940 377.7 1960 373 1980 368.2C2000 363.3 2020 358.3 2040 353.3C2060 348.3 2080
+343.3 2100 338.7C2120 334 2140 329.7 2160 325.8C2180 322 2200 318.6 2220 316C2240 313.3 2260 311.3
+2280 310.1C2300 308.8 2320 308.4 2340 308.7C2360 309 2380 310.1 2400 312C2420 313.8 2440 316.4 2460
+319.6C2480 322.8 2500 326.6 2520 330.9C2540 335.1 2560 339.7 2580 344.6C2600 349.4 2620 354.5 2640
+359.5C2660 364.5 2680 369.4 2700 374.1C2720 378.7 2740 383.1 2760 386.9C2780 390.8 2800 394.1 2820
+396.8C2840 399.5 2860 401.5 2880 402.7C2900 403.9 2920 404.4 2940 404.1C2960 403.7 2980 402.6 3000
+400.8C3020 398.9 3040 396.3 3060 393.1C3080 389.9 3100 386.1 3120 381.9C3140 377.7 3160 373 3180
+368.2C3200 363.3 3220 358.3 3240 353.3C3260 348.3 3280 343.3 3300 338.7C3320 334 3340 329.7 3360
+325.8C3380 322 3400 318.6 3420 316C3440 313.3 3460 311.3 3480 310.1C3500 308.8 3520 308.4 3540 308.7
+C3560 309 3580 310.1 3600 312C3620 313.8 3640 316.4 3660 319.6C3680 322.8 3700 326.6 3720 330.9C3740
+335.1 3760 339.7 3780 344.6C3800 349.4 3820 354.5 3840 359.5C3860 364.5 3880 369.4 3900 374.1C3920
+378.7 3940 383.1 3960 386.9C3980 390.8 4000 394.1 4020 396.8C4040 399.5 4060 401.5 4080 402.7C4100
+403.9 4120 404.4 4140 404.1C4160 403.7 4180 402.6 4200 400.8C4220 398.9 4240 396.3 4260 393.1C4280
+389.9 4300 386.1 4320 381.9C4340 377.7 4360 373 4380 368.2C4400 363.3 4420 358.3 4440 353.3C4460
+348.3 4480 343.3 4500 338.7C4520 334 4540 329.7 4560 325.8C4580 322 4600 318.6 4620 316C4640 313.3
+4660 311.3 4680 310.1C4700 308.8 4720 308.4 4740 308.7C4760 309 4780 310.1 4800 312M0 340.3C20 342.7
+40 345.7 60 349.2C80 352.8 100 356.9 120 361.3C140 365.7 160 370.4 180 375.2C200 380 220 384.9 240
+389.7C260 394.5 280 399.1 300 403.3C320 407.5 340 411.4 360 414.7C380 418 400 420.7 420 422.7C440
+424.8 460 426.1 480 426.7C500 427.3 520 427.1 540 426.1C560 425.2 580 423.5 600 421.2C620 418.8 640
+415.8 660 412.2C680 408.6 700 404.6 720 400.2C740 395.8 760 391 780 386.2C800 381.4 820 376.5 840
+371.7C860 367 880 362.4 900 358.1C920 353.9 940 350.1 960 346.8C980 343.5 1000 340.7 1020 338.7C1040
+336.7 1060 335.3 1080 334.7C1100 334.2 1120 334.4 1140 335.3C1160 336.2 1180 337.9 1200 340.3C1220
+342.7 1240 345.7 1260 349.2C1280 352.8 1300 356.9 1320 361.3C1340 365.7 1360 370.4 1380 375.2C1400
+380 1420 384.9 1440 389.7C1460 394.5 1480 399.1 1500 403.3C1520 407.5 1540 411.4 1560 414.7C1580 418
+1600 420.7 1620 422.7C1640 424.8 1660 426.1 1680 426.7C1700 427.3 1720 427.1 1740 426.1C1760 425.2
+1780 423.5 1800 421.2C1820 418.8 1840 415.8 1860 412.2C1880 408.6 1900 404.6 1920 400.2C1940 395.8
+1960 391 1980 386.2C2000 381.4 2020 376.5 2040 371.7C2060 367 2080 362.4 2100 358.1C2120 353.9 2140
+350.1 2160 346.8C2180 343.5 2200 340.7 2220 338.7C2240 336.7 2260 335.3 2280 334.7C2300 334.2 2320
+334.4 2340 335.3C2360 336.2 2380 337.9 2400 340.3C2420 342.7 2440 345.7 2460 349.2C2480 352.8 2500
+356.9 2520 361.3C2540 365.7 2560 370.4 2580 375.2C2600 380 2620 384.9 2640 389.7C2660 394.5 2680
+399.1 2700 403.3C2720 407.5 2740 411.4 2760 414.7C2780 418 2800 420.7 2820 422.7C2840 424.8 2860
+426.1 2880 426.7C2900 427.3 2920 427.1 2940 426.1C2960 425.2 2980 423.5 3000 421.2C3020 418.8 3040
+415.8 3060 412.2C3080 408.6 3100 404.6 3120 400.2C3140 395.8 3160 391 3180 386.2C3200 381.4 3220
+376.5 3240 371.7C3260 367 3280 362.4 3300 358.1C3320 353.9 3340 350.1 3360 346.8C3380 343.5 3400
+340.7 3420 338.7C3440 336.7 3460 335.3 3480 334.7C3500 334.2 3520 334.4 3540 335.3C3560 336.2 3580
+337.9 3600 340.3C3620 342.7 3640 345.7 3660 349.2C3680 352.8 3700 356.9 3720 361.3C3740 365.7 3760
+370.4 3780 375.2C3800 380 3820 384.9 3840 389.7C3860 394.5 3880 399.1 3900 403.3C3920 407.5 3940
+411.4 3960 414.7C3980 418 4000 420.7 4020 422.7C4040 424.8 4060 426.1 4080 426.7C4100 427.3 4120
+427.1 4140 426.1C4160 425.2 4180 423.5 4200 421.2C4220 418.8 4240 415.8 4260 412.2C4280 408.6 4300
+404.6 4320 400.2C4340 395.8 4360 391 4380 386.2C4400 381.4 4420 376.5 4440 371.7C4460 367 4480 362.4
+4500 358.1C4520 353.9 4540 350.1 4560 346.8C4580 343.5 4600 340.7 4620 338.7C4640 336.7 4660 335.3
+4680 334.7C4700 334.2 4720 334.4 4740 335.3C4760 336.2 4780 337.9 4800 340.3M0 370.1C20 372.9 40
+376.3 60 380.1C80 383.9 100 388.2 120 392.7C140 397.1 160 401.8 180 406.5C200 411.2 220 415.9 240
+420.4C260 424.8 280 429 300 432.8C320 436.6 340 439.9 360 442.6C380 445.3 400 447.4 420 448.8C440
+450.2 460 450.9 480 450.9C500 450.8 520 450 540 448.5C560 447 580 444.8 600 442C620 439.2 640 435.8
+660 432C680 428.2 700 423.9 720 419.4C740 415 760 410.3 780 405.6C800 400.9 820 396.2 840 391.7C860
+387.3 880 383.1 900 379.3C920 375.5 940 372.2 960 369.5C980 366.8 1000 364.7 1020 363.3C1040 361.9
+1060 361.2 1080 361.2C1100 361.3 1120 362.1 1140 363.6C1160 365.1 1180 367.3 1200 370.1C1220 372.9
+1240 376.3 1260 380.1C1280 383.9 1300 388.2 1320 392.7C1340 397.1 1360 401.8 1380 406.5C1400 411.2
+1420 415.9 1440 420.4C1460 424.8 1480 429 1500 432.8C1520 436.6 1540 439.9 1560 442.6C1580 445.3
+1600 447.4 1620 448.8C1640 450.2 1660 450.9 1680 450.9C1700 450.8 1720 450 1740 448.5C1760 447 1780
+444.8 1800 442C1820 439.2 1840 435.8 1860 432C1880 428.2 1900 423.9 1920 419.4C1940 415 1960 410.3
+1980 405.6C2000 400.9 2020 396.2 2040 391.7C2060 387.3 2080 383.1 2100 379.3C2120 375.5 2140 372.2
+2160 369.5C2180 366.8 2200 364.7 2220 363.3C2240 361.9 2260 361.2 2280 361.2C2300 361.3 2320 362.1
+2340 363.6C2360 365.1 2380 367.3 2400 370.1C2420 372.9 2440 376.3 2460 380.1C2480 383.9 2500 388.2
+2520 392.7C2540 397.1 2560 401.8 2580 406.5C2600 411.2 2620 415.9 2640 420.4C2660 424.8 2680 429
+2700 432.8C2720 436.6 2740 439.9 2760 442.6C2780 445.3 2800 447.4 2820 448.8C2840 450.2 2860 450.9
+2880 450.9C2900 450.8 2920 450 2940 448.5C2960 447 2980 444.8 3000 442C3020 439.2 3040 435.8 3060
+432C3080 428.2 3100 423.9 3120 419.4C3140 415 3160 410.3 3180 405.6C3200 400.9 3220 396.2 3240 391.7
+C3260 387.3 3280 383.1 3300 379.3C3320 375.5 3340 372.2 3360 369.5C3380 366.8 3400 364.7 3420 363.3
+C3440 361.9 3460 361.2 3480 361.2C3500 361.3 3520 362.1 3540 363.6C3560 365.1 3580 367.3 3600 370.1
+C3620 372.9 3640 376.3 3660 380.1C3680 383.9 3700 388.2 3720 392.7C3740 397.1 3760 401.8 3780 406.5
+C3800 411.2 3820 415.9 3840 420.4C3860 424.8 3880 429 3900 432.8C3920 436.6 3940 439.9 3960 442.6
+C3980 445.3 4000 447.4 4020 448.8C4040 450.2 4060 450.9 4080 450.9C4100 450.8 4120 450 4140 448.5
+C4160 447 4180 444.8 4200 442C4220 439.2 4240 435.8 4260 432C4280 428.2 4300 423.9 4320 419.4C4340
+415 4360 410.3 4380 405.6C4400 400.9 4420 396.2 4440 391.7C4460 387.3 4480 383.1 4500 379.3C4520
+375.5 4540 372.2 4560 369.5C4580 366.8 4600 364.7 4620 363.3C4640 361.9 4660 361.2 4680 361.2C4700
+361.3 4720 362.1 4740 363.6C4760 365.1 4780 367.3 4800 370.1M0 401.2C20 404.4 40 408.1 60 412.1C80
+416.1 100 420.4 120 424.9C140 429.4 160 434 180 438.5C200 443 220 447.4 240 451.4C260 455.5 280
+459.3 300 462.5C320 465.8 340 468.6 360 470.7C380 472.8 400 474.3 420 475.1C440 475.9 460 475.9 480
+475.3C500 474.7 520 473.3 540 471.3C560 469.3 580 466.7 600 463.5C620 460.4 640 456.7 660 452.7C680
+448.7 700 444.3 720 439.9C740 435.4 760 430.8 780 426.3C800 421.8 820 417.4 840 413.3C860 409.3 880
+405.5 900 402.2C920 399 940 396.2 960 394.1C980 392 1000 390.5 1020 389.7C1040 388.9 1060 388.8 1080
+389.5C1100 390.1 1120 391.4 1140 393.4C1160 395.4 1180 398.1 1200 401.2C1220 404.4 1240 408.1 1260
+412.1C1280 416.1 1300 420.4 1320 424.9C1340 429.4 1360 434 1380 438.5C1400 443 1420 447.4 1440 451.4
+C1460 455.5 1480 459.3 1500 462.5C1520 465.8 1540 468.6 1560 470.7C1580 472.8 1600 474.3 1620 475.1
+C1640 475.9 1660 475.9 1680 475.3C1700 474.7 1720 473.3 1740 471.3C1760 469.3 1780 466.7 1800 463.5
+C1820 460.4 1840 456.7 1860 452.7C1880 448.7 1900 444.3 1920 439.9C1940 435.4 1960 430.8 1980 426.3
+C2000 421.8 2020 417.4 2040 413.3C2060 409.3 2080 405.5 2100 402.2C2120 399 2140 396.2 2160 394.1
+C2180 392 2200 390.5 2220 389.7C2240 388.9 2260 388.8 2280 389.5C2300 390.1 2320 391.4 2340 393.4
+C2360 395.4 2380 398.1 2400 401.2C2420 404.4 2440 408.1 2460 412.1C2480 416.1 2500 420.4 2520 424.9
+C2540 429.4 2560 434 2580 438.5C2600 443 2620 447.4 2640 451.4C2660 455.5 2680 459.3 2700 462.5C2720
+465.8 2740 468.6 2760 470.7C2780 472.8 2800 474.3 2820 475.1C2840 475.9 2860 475.9 2880 475.3C2900
+474.7 2920 473.3 2940 471.3C2960 469.3 2980 466.7 3000 463.5C3020 460.4 3040 456.7 3060 452.7C3080
+448.7 3100 444.3 3120 439.9C3140 435.4 3160 430.8 3180 426.3C3200 421.8 3220 417.4 3240 413.3C3260
+409.3 3280 405.5 3300 402.2C3320 399 3340 396.2 3360 394.1C3380 392 3400 390.5 3420 389.7C3440 388.9
+3460 388.8 3480 389.5C3500 390.1 3520 391.4 3540 393.4C3560 395.4 3580 398.1 3600 401.2C3620 404.4
+3640 408.1 3660 412.1C3680 416.1 3700 420.4 3720 424.9C3740 429.4 3760 434 3780 438.5C3800 443 3820
+447.4 3840 451.4C3860 455.5 3880 459.3 3900 462.5C3920 465.8 3940 468.6 3960 470.7C3980 472.8 4000
+474.3 4020 475.1C4040 475.9 4060 475.9 4080 475.3C4100 474.7 4120 473.3 4140 471.3C4160 469.3 4180
+466.7 4200 463.5C4220 460.4 4240 456.7 4260 452.7C4280 448.7 4300 444.3 4320 439.9C4340 435.4 4360
+430.8 4380 426.3C4400 421.8 4420 417.4 4440 413.3C4460 409.3 4480 405.5 4500 402.2C4520 399 4540
+396.2 4560 394.1C4580 392 4600 390.5 4620 389.7C4640 388.9 4660 388.8 4680 389.5C4700 390.1 4720
+391.4 4740 393.4C4760 395.4 4780 398.1 4800 401.2M0 433.6C20 437.1 40 440.9 60 445C80 449.2 100
+453.5 120 457.9C140 462.3 160 466.7 180 470.9C200 475.1 220 479.2 240 482.8C260 486.5 280 489.7 300
+492.5C320 495.2 340 497.4 360 498.9C380 500.4 400 501.3 420 501.5C440 501.7 460 501.2 480 500C500
+498.9 520 497 540 494.6C560 492.2 580 489.2 600 485.7C620 482.3 640 478.4 660 474.3C680 470.2 700
+465.9 720 461.5C740 457.1 760 452.7 780 448.5C800 444.3 820 440.2 840 436.6C860 432.9 880 429.6 900
+426.9C920 424.2 940 422 960 420.5C980 418.9 1000 418.1 1020 417.9C1040 417.7 1060 418.2 1080 419.4
+C1100 420.5 1120 422.4 1140 424.8C1160 427.2 1180 430.2 1200 433.6C1220 437.1 1240 440.9 1260 445
+C1280 449.2 1300 453.5 1320 457.9C1340 462.3 1360 466.7 1380 470.9C1400 475.1 1420 479.2 1440 482.8
+C1460 486.5 1480 489.7 1500 492.5C1520 495.2 1540 497.4 1560 498.9C1580 500.4 1600 501.3 1620 501.5
+C1640 501.7 1660 501.2 1680 500C1700 498.9 1720 497 1740 494.6C1760 492.2 1780 489.2 1800 485.7C1820
+482.3 1840 478.4 1860 474.3C1880 470.2 1900 465.9 1920 461.5C1940 457.1 1960 452.7 1980 448.5C2000
+444.3 2020 440.2 2040 436.6C2060 432.9 2080 429.6 2100 426.9C2120 424.2 2140 422 2160 420.5C2180
+418.9 2200 418.1 2220 417.9C2240 417.7 2260 418.2 2280 419.4C2300 420.5 2320 422.4 2340 424.8C2360
+427.2 2380 430.2 2400 433.6C2420 437.1 2440 440.9 2460 445C2480 449.2 2500 453.5 2520 457.9C2540
+462.3 2560 466.7 2580 470.9C2600 475.1 2620 479.2 2640 482.8C2660 486.5 2680 489.7 2700 492.5C2720
+495.2 2740 497.4 2760 498.9C2780 500.4 2800 501.3 2820 501.5C2840 501.7 2860 501.2 2880 500C2900
+498.9 2920 497 2940 494.6C2960 492.2 2980 489.2 3000 485.7C3020 482.3 3040 478.4 3060 474.3C3080
+470.2 3100 465.9 3120 461.5C3140 457.1 3160 452.7 3180 448.5C3200 444.3 3220 440.2 3240 436.6C3260
+432.9 3280 429.6 3300 426.9C3320 424.2 3340 422 3360 420.5C3380 418.9 3400 418.1 3420 417.9C3440
+417.7 3460 418.2 3480 419.4C3500 420.5 3520 422.4 3540 424.8C3560 427.2 3580 430.2 3600 433.6C3620
+437.1 3640 440.9 3660 445C3680 449.2 3700 453.5 3720 457.9C3740 462.3 3760 466.7 3780 470.9C3800
+475.1 3820 479.2 3840 482.8C3860 486.5 3880 489.7 3900 492.5C3920 495.2 3940 497.4 3960 498.9C3980
+500.4 4000 501.3 4020 501.5C4040 501.7 4060 501.2 4080 500C4100 498.9 4120 497 4140 494.6C4160 492.2
+4180 489.2 4200 485.7C4220 482.3 4240 478.4 4260 474.3C4280 470.2 4300 465.9 4320 461.5C4340 457.1
+4360 452.7 4380 448.5C4400 444.3 4420 440.2 4440 436.6C4460 432.9 4480 429.6 4500 426.9C4520 424.2
+4540 422 4560 420.5C4580 418.9 4600 418.1 4620 417.9C4640 417.7 4660 418.2 4680 419.4C4700 420.5
+4720 422.4 4740 424.8C4760 427.2 4780 430.2 4800 433.6M0 467.2C20 470.8 40 474.8 60 478.9C80 483 100
+487.3 120 491.5C140 495.7 160 499.9 180 503.8C200 507.7 220 511.3 240 514.5C260 517.7 280 520.4 300
+522.6C320 524.8 340 526.4 360 527.3C380 528.3 400 528.6 420 528.2C440 527.9 460 526.8 480 525.2C500
+523.5 520 521.3 540 518.5C560 515.7 580 512.4 600 508.8C620 505.2 640 501.2 660 497.1C680 493 700
+488.7 720 484.5C740 480.3 760 476.1 780 472.2C800 468.3 820 464.7 840 461.5C860 458.3 880 455.6 900
+453.4C920 451.2 940 449.6 960 448.7C980 447.7 1000 447.4 1020 447.8C1040 448.1 1060 449.2 1080 450.8
+C1100 452.5 1120 454.7 1140 457.5C1160 460.3 1180 463.6 1200 467.2C1220 470.8 1240 474.8 1260 478.9
+C1280 483 1300 487.3 1320 491.5C1340 495.7 1360 499.9 1380 503.8C1400 507.7 1420 511.3 1440 514.5
+C1460 517.7 1480 520.4 1500 522.6C1520 524.8 1540 526.4 1560 527.3C1580 528.3 1600 528.6 1620 528.2
+C1640 527.9 1660 526.8 1680 525.2C1700 523.5 1720 521.3 1740 518.5C1760 515.7 1780 512.4 1800 508.8
+C1820 505.2 1840 501.2 1860 497.1C1880 493 1900 488.7 1920 484.5C1940 480.3 1960 476.1 1980 472.2
+C2000 468.3 2020 464.7 2040 461.5C2060 458.3 2080 455.6 2100 453.4C2120 451.2 2140 449.6 2160 448.7
+C2180 447.7 2200 447.4 2220 447.8C2240 448.1 2260 449.2 2280 450.8C2300 452.5 2320 454.7 2340 457.5
+C2360 460.3 2380 463.6 2400 467.2C2420 470.8 2440 474.8 2460 478.9C2480 483 2500 487.3 2520 491.5
+C2540 495.7 2560 499.9 2580 503.8C2600 507.7 2620 511.3 2640 514.5C2660 517.7 2680 520.4 2700 522.6
+C2720 524.8 2740 526.4 2760 527.3C2780 528.3 2800 528.6 2820 528.2C2840 527.9 2860 526.8 2880 525.2
+C2900 523.5 2920 521.3 2940 518.5C2960 515.7 2980 512.4 3000 508.8C3020 505.2 3040 501.2 3060 497.1
+C3080 493 3100 488.7 3120 484.5C3140 480.3 3160 476.1 3180 472.2C3200 468.3 3220 464.7 3240 461.5
+C3260 458.3 3280 455.6 3300 453.4C3320 451.2 3340 449.6 3360 448.7C3380 447.7 3400 447.4 3420 447.8
+C3440 448.1 3460 449.2 3480 450.8C3500 452.5 3520 454.7 3540 457.5C3560 460.3 3580 463.6 3600 467.2
+C3620 470.8 3640 474.8 3660 478.9C3680 483 3700 487.3 3720 491.5C3740 495.7 3760 499.9 3780 503.8
+C3800 507.7 3820 511.3 3840 514.5C3860 517.7 3880 520.4 3900 522.6C3920 524.8 3940 526.4 3960 527.3
+C3980 528.3 4000 528.6 4020 528.2C4040 527.9 4060 526.8 4080 525.2C4100 523.5 4120 521.3 4140 518.5
+C4160 515.7 4180 512.4 4200 508.8C4220 505.2 4240 501.2 4260 497.1C4280 493 4300 488.7 4320 484.5
+C4340 480.3 4360 476.1 4380 472.2C4400 468.3 4420 464.7 4440 461.5C4460 458.3 4480 455.6 4500 453.4
+C4520 451.2 4540 449.6 4560 448.7C4580 447.7 4600 447.4 4620 447.8C4640 448.1 4660 449.2 4680 450.8
+C4700 452.5 4720 454.7 4740 457.5C4760 460.3 4780 463.6 4800 467.2M0 501.7C20 505.5 40 509.5 60
+513.5C80 517.6 100 521.7 120 525.7C140 529.6 160 533.5 180 537C200 540.5 220 543.7 240 546.4C260
+549.1 280 551.3 300 552.9C320 554.6 340 555.6 360 556C380 556.4 400 556.2 420 555.3C440 554.4 460
+552.9 480 550.8C500 548.8 520 546.2 540 543.1C560 540.1 580 536.6 600 532.9C620 529.1 640 525.1 660
+521.1C680 517 700 512.9 720 508.9C740 505 760 501.1 780 497.6C800 494.1 820 490.9 840 488.2C860
+485.5 880 483.3 900 481.6C920 480 940 479 960 478.6C980 478.2 1000 478.4 1020 479.3C1040 480.2 1060
+481.7 1080 483.7C1100 485.8 1120 488.4 1140 491.5C1160 494.5 1180 498 1200 501.7C1220 505.5 1240
+509.5 1260 513.5C1280 517.6 1300 521.7 1320 525.7C1340 529.6 1360 533.5 1380 537C1400 540.5 1420
+543.7 1440 546.4C1460 549.1 1480 551.3 1500 552.9C1520 554.6 1540 555.6 1560 556C1580 556.4 1600
+556.2 1620 555.3C1640 554.4 1660 552.9 1680 550.8C1700 548.8 1720 546.2 1740 543.1C1760 540.1 1780
+536.6 1800 532.9C1820 529.1 1840 525.1 1860 521.1C1880 517 1900 512.9 1920 508.9C1940 505 1960 501.1
+1980 497.6C2000 494.1 2020 490.9 2040 488.2C2060 485.5 2080 483.3 2100 481.6C2120 480 2140 479 2160
+478.6C2180 478.2 2200 478.4 2220 479.3C2240 480.2 2260 481.7 2280 483.7C2300 485.8 2320 488.4 2340
+491.5C2360 494.5 2380 498 2400 501.7C2420 505.5 2440 509.5 2460 513.5C2480 517.6 2500 521.7 2520
+525.7C2540 529.6 2560 533.5 2580 537C2600 540.5 2620 543.7 2640 546.4C2660 549.1 2680 551.3 2700
+552.9C2720 554.6 2740 555.6 2760 556C2780 556.4 2800 556.2 2820 555.3C2840 554.4 2860 552.9 2880
+550.8C2900 548.8 2920 546.2 2940 543.1C2960 540.1 2980 536.6 3000 532.9C3020 529.1 3040 525.1 3060
+521.1C3080 517 3100 512.9 3120 508.9C3140 505 3160 501.1 3180 497.6C3200 494.1 3220 490.9 3240 488.2
+C3260 485.5 3280 483.3 3300 481.6C3320 480 3340 479 3360 478.6C3380 478.2 3400 478.4 3420 479.3C3440
+480.2 3460 481.7 3480 483.7C3500 485.8 3520 488.4 3540 491.5C3560 494.5 3580 498 3600 501.7C3620
+505.5 3640 509.5 3660 513.5C3680 517.6 3700 521.7 3720 525.7C3740 529.6 3760 533.5 3780 537C3800
+540.5 3820 543.7 3840 546.4C3860 549.1 3880 551.3 3900 552.9C3920 554.6 3940 555.6 3960 556C3980
+556.4 4000 556.2 4020 555.3C4040 554.4 4060 552.9 4080 550.8C4100 548.8 4120 546.2 4140 543.1C4160
+540.1 4180 536.6 4200 532.9C4220 529.1 4240 525.1 4260 521.1C4280 517 4300 512.9 4320 508.9C4340 505
+4360 501.1 4380 497.6C4400 494.1 4420 490.9 4440 488.2C4460 485.5 4480 483.3 4500 481.6C4520 480
+4540 479 4560 478.6C4580 478.2 4600 478.4 4620 479.3C4640 480.2 4660 481.7 4680 483.7C4700 485.8
+4720 488.4 4740 491.5C4760 494.5 4780 498 4800 501.7M0 537.2C20 540.9 40 544.9 60 548.8C80 552.7 100
+556.6 120 560.3C140 564 160 567.5 180 570.6C200 573.6 220 576.4 240 578.6C260 580.8 280 582.4 300
+583.5C320 584.6 340 585.1 360 585C380 584.9 400 584.1 420 582.8C440 581.4 460 579.5 480 577.1C500
+574.7 520 571.8 540 568.6C560 565.3 580 561.7 600 558C620 554.2 640 550.3 660 546.4C680 542.4 700
+538.5 720 534.9C740 531.2 760 527.7 780 524.6C800 521.5 820 518.8 840 516.6C860 514.4 880 512.7 900
+511.6C920 510.5 940 510 960 510.2C980 510.3 1000 511.1 1020 512.4C1040 513.7 1060 515.6 1080 518
+C1100 520.4 1120 523.3 1140 526.6C1160 529.8 1180 533.4 1200 537.2C1220 540.9 1240 544.9 1260 548.8
+C1280 552.7 1300 556.6 1320 560.3C1340 564 1360 567.5 1380 570.6C1400 573.6 1420 576.4 1440 578.6
+C1460 580.8 1480 582.4 1500 583.5C1520 584.6 1540 585.1 1560 585C1580 584.9 1600 584.1 1620 582.8
+C1640 581.4 1660 579.5 1680 577.1C1700 574.7 1720 571.8 1740 568.6C1760 565.3 1780 561.7 1800 558
+C1820 554.2 1840 550.3 1860 546.4C1880 542.4 1900 538.5 1920 534.9C1940 531.2 1960 527.7 1980 524.6
+C2000 521.5 2020 518.8 2040 516.6C2060 514.4 2080 512.7 2100 511.6C2120 510.5 2140 510 2160 510.2
+C2180 510.3 2200 511.1 2220 512.4C2240 513.7 2260 515.6 2280 518C2300 520.4 2320 523.3 2340 526.6
+C2360 529.8 2380 533.4 2400 537.2C2420 540.9 2440 544.9 2460 548.8C2480 552.7 2500 556.6 2520 560.3
+C2540 564 2560 567.5 2580 570.6C2600 573.6 2620 576.4 2640 578.6C2660 580.8 2680 582.4 2700 583.5
+C2720 584.6 2740 585.1 2760 585C2780 584.9 2800 584.1 2820 582.8C2840 581.4 2860 579.5 2880 577.1
+C2900 574.7 2920 571.8 2940 568.6C2960 565.3 2980 561.7 3000 558C3020 554.2 3040 550.3 3060 546.4
+C3080 542.4 3100 538.5 3120 534.9C3140 531.2 3160 527.7 3180 524.6C3200 521.5 3220 518.8 3240 516.6
+C3260 514.4 3280 512.7 3300 511.6C3320 510.5 3340 510 3360 510.2C3380 510.3 3400 511.1 3420 512.4
+C3440 513.7 3460 515.6 3480 518C3500 520.4 3520 523.3 3540 526.6C3560 529.8 3580 533.4 3600 537.2
+C3620 540.9 3640 544.9 3660 548.8C3680 552.7 3700 556.6 3720 560.3C3740 564 3760 567.5 3780 570.6
+C3800 573.6 3820 576.4 3840 578.6C3860 580.8 3880 582.4 3900 583.5C3920 584.6 3940 585.1 3960 585
+C3980 584.9 4000 584.1 4020 582.8C4040 581.4 4060 579.5 4080 577.1C4100 574.7 4120 571.8 4140 568.6
+C4160 565.3 4180 561.7 4200 558C4220 554.2 4240 550.3 4260 546.4C4280 542.4 4300 538.5 4320 534.9
+C4340 531.2 4360 527.7 4380 524.6C4400 521.5 4420 518.8 4440 516.6C4460 514.4 4480 512.7 4500 511.6
+C4520 510.5 4540 510 4560 510.2C4580 510.3 4600 511.1 4620 512.4C4640 513.7 4660 515.6 4680 518C4700
+520.4 4720 523.3 4740 526.6C4760 529.8 4780 533.4 4800 537.2M0 573.4C20 577.1 40 581 60 584.7C80
+588.4 100 592 120 595.3C140 598.7 160 601.8 180 604.4C200 607.1 220 609.3 240 611C260 612.7 280
+613.8 300 614.4C320 615 340 614.9 360 614.3C380 613.7 400 612.5 420 610.8C440 609.1 460 606.8 480
+604.1C500 601.5 520 598.4 540 595C560 591.6 580 588 600 584.3C620 580.6 640 576.8 660 573C680 569.3
+700 565.7 720 562.4C740 559 760 555.9 780 553.3C800 550.7 820 548.4 840 546.7C860 545.1 880 543.9
+900 543.3C920 542.8 940 542.8 960 543.4C980 544 1000 545.2 1020 546.9C1040 548.6 1060 550.9 1080
+553.6C1100 556.3 1120 559.4 1140 562.7C1160 566.1 1180 569.7 1200 573.4C1220 577.1 1240 581 1260
+584.7C1280 588.4 1300 592 1320 595.3C1340 598.7 1360 601.8 1380 604.4C1400 607.1 1420 609.3 1440 611
+C1460 612.7 1480 613.8 1500 614.4C1520 615 1540 614.9 1560 614.3C1580 613.7 1600 612.5 1620 610.8
+C1640 609.1 1660 606.8 1680 604.1C1700 601.5 1720 598.4 1740 595C1760 591.6 1780 588 1800 584.3C1820
+580.6 1840 576.8 1860 573C1880 569.3 1900 565.7 1920 562.4C1940 559 1960 555.9 1980 553.3C2000 550.7
+2020 548.4 2040 546.7C2060 545.1 2080 543.9 2100 543.3C2120 542.8 2140 542.8 2160 543.4C2180 544
+2200 545.2 2220 546.9C2240 548.6 2260 550.9 2280 553.6C2300 556.3 2320 559.4 2340 562.7C2360 566.1
+2380 569.7 2400 573.4C2420 577.1 2440 581 2460 584.7C2480 588.4 2500 592 2520 595.3C2540 598.7 2560
+601.8 2580 604.4C2600 607.1 2620 609.3 2640 611C2660 612.7 2680 613.8 2700 614.4C2720 615 2740 614.9
+2760 614.3C2780 613.7 2800 612.5 2820 610.8C2840 609.1 2860 606.8 2880 604.1C2900 601.5 2920 598.4
+2940 595C2960 591.6 2980 588 3000 584.3C3020 580.6 3040 576.8 3060 573C3080 569.3 3100 565.7 3120
+562.4C3140 559 3160 555.9 3180 553.3C3200 550.7 3220 548.4 3240 546.7C3260 545.1 3280 543.9 3300
+543.3C3320 542.8 3340 542.8 3360 543.4C3380 544 3400 545.2 3420 546.9C3440 548.6 3460 550.9 3480
+553.6C3500 556.3 3520 559.4 3540 562.7C3560 566.1 3580 569.7 3600 573.4C3620 577.1 3640 581 3660
+584.7C3680 588.4 3700 592 3720 595.3C3740 598.7 3760 601.8 3780 604.4C3800 607.1 3820 609.3 3840 611
+C3860 612.7 3880 613.8 3900 614.4C3920 615 3940 614.9 3960 614.3C3980 613.7 4000 612.5 4020 610.8
+C4040 609.1 4060 606.8 4080 604.1C4100 601.5 4120 598.4 4140 595C4160 591.6 4180 588 4200 584.3C4220
+580.6 4240 576.8 4260 573C4280 569.3 4300 565.7 4320 562.4C4340 559 4360 555.9 4380 553.3C4400 550.7
+4420 548.4 4440 546.7C4460 545.1 4480 543.9 4500 543.3C4520 542.8 4540 542.8 4560 543.4C4580 544
+4600 545.2 4620 546.9C4640 548.6 4660 550.9 4680 553.6C4700 556.3 4720 559.4 4740 562.7C4760 566.1
+4780 569.7 4800 573.4M0 610.4C20 614 40 617.6 60 621.1C80 624.5 100 627.8 120 630.8C140 633.7 160
+636.4 180 638.6C200 640.7 220 642.5 240 643.7C260 644.8 280 645.5 300 645.6C320 645.7 340 645.2 360
+644.1C380 643.1 400 641.5 420 639.4C440 637.4 460 634.8 480 632C500 629.1 520 625.9 540 622.5C560
+619.1 580 615.5 600 611.9C620 608.3 640 604.6 660 601.2C680 597.7 700 594.4 720 591.5C740 588.5 760
+585.9 780 583.7C800 581.5 820 579.8 840 578.6C860 577.4 880 576.7 900 576.7C920 576.6 940 577.1 960
+578.1C980 579.2 1000 580.8 1020 582.8C1040 584.9 1060 587.4 1080 590.3C1100 593.1 1120 596.4 1140
+599.8C1160 603.2 1180 606.8 1200 610.4C1220 614 1240 617.6 1260 621.1C1280 624.5 1300 627.8 1320
+630.8C1340 633.7 1360 636.4 1380 638.6C1400 640.7 1420 642.5 1440 643.7C1460 644.8 1480 645.5 1500
+645.6C1520 645.7 1540 645.2 1560 644.1C1580 643.1 1600 641.5 1620 639.4C1640 637.4 1660 634.8 1680
+632C1700 629.1 1720 625.9 1740 622.5C1760 619.1 1780 615.5 1800 611.9C1820 608.3 1840 604.6 1860
+601.2C1880 597.7 1900 594.4 1920 591.5C1940 588.5 1960 585.9 1980 583.7C2000 581.5 2020 579.8 2040
+578.6C2060 577.4 2080 576.7 2100 576.7C2120 576.6 2140 577.1 2160 578.1C2180 579.2 2200 580.8 2220
+582.8C2240 584.9 2260 587.4 2280 590.3C2300 593.1 2320 596.4 2340 599.8C2360 603.2 2380 606.8 2400
+610.4C2420 614 2440 617.6 2460 621.1C2480 624.5 2500 627.8 2520 630.8C2540 633.7 2560 636.4 2580
+638.6C2600 640.7 2620 642.5 2640 643.7C2660 644.8 2680 645.5 2700 645.6C2720 645.7 2740 645.2 2760
+644.1C2780 643.1 2800 641.5 2820 639.4C2840 637.4 2860 634.8 2880 632C2900 629.1 2920 625.9 2940
+622.5C2960 619.1 2980 615.5 3000 611.9C3020 608.3 3040 604.6 3060 601.2C3080 597.7 3100 594.4 3120
+591.5C3140 588.5 3160 585.9 3180 583.7C3200 581.5 3220 579.8 3240 578.6C3260 577.4 3280 576.7 3300
+576.7C3320 576.6 3340 577.1 3360 578.1C3380 579.2 3400 580.8 3420 582.8C3440 584.9 3460 587.4 3480
+590.3C3500 593.1 3520 596.4 3540 599.8C3560 603.2 3580 606.8 3600 610.4C3620 614 3640 617.6 3660
+621.1C3680 624.5 3700 627.8 3720 630.8C3740 633.7 3760 636.4 3780 638.6C3800 640.7 3820 642.5 3840
+643.7C3860 644.8 3880 645.5 3900 645.6C3920 645.7 3940 645.2 3960 644.1C3980 643.1 4000 641.5 4020
+639.4C4040 637.4 4060 634.8 4080 632C4100 629.1 4120 625.9 4140 622.5C4160 619.1 4180 615.5 4200
+611.9C4220 608.3 4240 604.6 4260 601.2C4280 597.7 4300 594.4 4320 591.5C4340 588.5 4360 585.9 4380
+583.7C4400 581.5 4420 579.8 4440 578.6C4460 577.4 4480 576.7 4500 576.7C4520 576.6 4540 577.1 4560
+578.1C4580 579.2 4600 580.8 4620 582.8C4640 584.9 4660 587.4 4680 590.3C4700 593.1 4720 596.4 4740
+599.8C4760 603.2 4780 606.8 4800 610.4M0 647.9C20 651.4 40 654.8 60 657.9C80 661.1 100 664 120 666.5
+C140 669.1 160 671.3 180 673C200 674.7 220 676 240 676.7C260 677.4 280 677.5 300 677.2C320 676.8 340
+675.9 360 674.5C380 673 400 671.1 420 668.8C440 666.5 460 663.8 480 660.8C500 657.8 520 654.5 540
+651.1C560 647.7 580 644.2 600 640.8C620 637.4 640 634 660 630.8C680 627.7 700 624.8 720 622.2C740
+619.7 760 617.5 780 615.8C800 614 820 612.8 840 612.1C860 611.4 880 611.2 900 611.6C920 612 940
+612.9 960 614.3C980 615.7 1000 617.6 1020 619.9C1040 622.3 1060 625 1080 628C1100 631 1120 634.3
+1140 637.6C1160 641 1180 644.5 1200 647.9C1220 651.4 1240 654.8 1260 657.9C1280 661.1 1300 664 1320
+666.5C1340 669.1 1360 671.3 1380 673C1400 674.7 1420 676 1440 676.7C1460 677.4 1480 677.5 1500 677.2
+C1520 676.8 1540 675.9 1560 674.5C1580 673 1600 671.1 1620 668.8C1640 666.5 1660 663.8 1680 660.8
+C1700 657.8 1720 654.5 1740 651.1C1760 647.7 1780 644.2 1800 640.8C1820 637.4 1840 634 1860 630.8
+C1880 627.7 1900 624.8 1920 622.2C1940 619.7 1960 617.5 1980 615.8C2000 614 2020 612.8 2040 612.1
+C2060 611.4 2080 611.2 2100 611.6C2120 612 2140 612.9 2160 614.3C2180 615.7 2200 617.6 2220 619.9
+C2240 622.3 2260 625 2280 628C2300 631 2320 634.3 2340 637.6C2360 641 2380 644.5 2400 647.9C2420
+651.4 2440 654.8 2460 657.9C2480 661.1 2500 664 2520 666.5C2540 669.1 2560 671.3 2580 673C2600 674.7
+2620 676 2640 676.7C2660 677.4 2680 677.5 2700 677.2C2720 676.8 2740 675.9 2760 674.5C2780 673 2800
+671.1 2820 668.8C2840 666.5 2860 663.8 2880 660.8C2900 657.8 2920 654.5 2940 651.1C2960 647.7 2980
+644.2 3000 640.8C3020 637.4 3040 634 3060 630.8C3080 627.7 3100 624.8 3120 622.2C3140 619.7 3160
+617.5 3180 615.8C3200 614 3220 612.8 3240 612.1C3260 611.4 3280 611.2 3300 611.6C3320 612 3340 612.9
+3360 614.3C3380 615.7 3400 617.6 3420 619.9C3440 622.3 3460 625 3480 628C3500 631 3520 634.3 3540
+637.6C3560 641 3580 644.5 3600 647.9C3620 651.4 3640 654.8 3660 657.9C3680 661.1 3700 664 3720 666.5
+C3740 669.1 3760 671.3 3780 673C3800 674.7 3820 676 3840 676.7C3860 677.4 3880 677.5 3900 677.2C3920
+676.8 3940 675.9 3960 674.5C3980 673 4000 671.1 4020 668.8C4040 666.5 4060 663.8 4080 660.8C4100
+657.8 4120 654.5 4140 651.1C4160 647.7 4180 644.2 4200 640.8C4220 637.4 4240 634 4260 630.8C4280
+627.7 4300 624.8 4320 622.2C4340 619.7 4360 617.5 4380 615.8C4400 614 4420 612.8 4440 612.1C4460
+611.4 4480 611.2 4500 611.6C4520 612 4540 612.9 4560 614.3C4580 615.7 4600 617.6 4620 619.9C4640
+622.3 4660 625 4680 628C4700 631 4720 634.3 4740 637.6C4760 641 4780 644.5 4800 647.9"/></svg><span
+class="stop">to a friend</span><span class="stop">to a bakery</span><span class="stop">to a
+stranger</span></div>
+<img class="roller" src="coin-64.svg" alt="" width="1000" height="1000" aria-hidden="true">
+</div>
+</section>
 
-    <section
-      class="lifecycle"
-      id="lifecycle"
-      aria-labelledby="lifecycle-title"
-    >
-      <div class="container lifecycle-intro">
-        <p class="eyebrow">01 &middot; Protocol cinema</p>
-        <h2 id="lifecycle-title">
-          Five moments in the life of a <em>1,024 sat</em> note.
-        </h2>
-        <p class="section-lead">
-          Follow a single ecash note from Lightning settlement through Chaumian blinding,
-          dark signing, a concurrent double-spend race, and melt&mdash;watching privacy and
-          database invariants hold at every boundary.
-        </p>
-      </div>
+<section class="pin again copper" data-pin="again">
+<div class="stage">
+<div class="act one">
+<h2>One day it comes back</h2>
+<div class="pair">
+<p class="label">The signature the mint gave</p>
+<p class="serial" id="gave">026e64efe281eb837f44b9fd40ad34fa7e06fa6dff485d4522a8e2034855c4bec2</p>
+<p class="label">The signature that came back</p>
+<p class="serial" id="came">0282d6adb5893680c177c57ba0042836fcd4de6c12afaf02b256dc9d04223be676</p>
+</div>
+<div class="lab">
+<button type="button" id="reseal">Seal it in another envelope</button>
+<p>The key is the same, so the mint knows its own work. The numbers aren’t, and only the wallet knew
+what lay between them. <span id="labnote" role="status">Any envelope the mint ever signed for 64 sat
+could have held this coin.</span></p>
+</div>
+</div>
+<div class="act two">
+<h2>It’s good exactly once</h2>
+<p>Marking a coin spent and recording what replaces it commit together, in one serializable
+PostgreSQL transaction. The test mint was handed this coin twice. The second time, it answered:</p>
+<p class="serial refusal">{"detail":"proofs already spent","code":11001}</p>
+<p>A coin can be swapped for new ones, or handed in with a Lightning invoice for the mint to pay.
+Whatever is left of the routing fee comes back as change.</p>
+<p class="stamp" id="spent" aria-hidden="true">Spent</p>
+</div>
+</div>
+</section>
 
-      <div class="lifecycle-track" id="lifecycle-track">
-        <div class="lifecycle-sticky" id="lifecycle-sticky">
-          <div class="container lifecycle-shell">
-            <div class="chamber-column">
-              <div class="chamber-frame" id="chamber-frame">
-                <div class="chamber-bar">
-                  <span class="chamber-id">
-                    <span class="pulse-dot" id="chamber-dot" aria-hidden="true"></span>
-                    <span id="chamber-phase-code">CH.01 // MINT</span>
-                  </span>
-                  <span class="chamber-nut" id="chamber-nut">NUT-04 &middot; NUT-23</span>
-                  <span class="chamber-progress-num" id="chamber-progress-num">00%</span>
-                </div>
+<section class="truth ink">
+<div class="rose" aria-hidden="true"><svg class="a"><use href="#r1"/></svg><svg class="c"><use
+href="#r2"/></svg></div>
+<h2>The operator holds the sats</h2>
+<p>A mint is custodial. Your coins are a claim on whoever runs it, and if they vanish, or lie, the
+money goes with them. Blind signatures protect your privacy. They don’t protect your balance.</p>
+<p>The mint also still sees amounts, times and the address you connect from. When few people use it,
+that can be enough to guess.</p>
+</section>
 
-                <div class="chamber-viewport">
-                  <canvas
-                    id="chamber-canvas"
-                    class="chamber-canvas"
-                    width="960"
-                    height="600"
-                    role="img"
-                    aria-label="Cashu ecash lifecycle diagram"
-                  ></canvas>
-                </div>
+<section class="operator green" id="operator">
+<div class="say"><h2>For whoever runs the press</h2><p>serialmint is one Rust binary beside
+PostgreSQL 18 and an LND node. Every printout on this roll came from the binary or its tests.</p
+></div>
+<div class="roller-bar" aria-hidden="true"></div>
+<div class="roll">
+<article>
+<h3>Ask it how it is</h3>
+<p><code>doctor</code> checks a deployment without opening a port, running a migration or writing a
+key. A failed check exits with 1, so a deploy can stop there.</p>
+<pre tabindex="0" aria-label="Output of serialmint doctor"><code><b>$ serialmint doctor</b>
+<s>[PASS]</s> environment: all settings valid
+<s>[PASS]</s> cron_and_outbox: 7 crons and 2 outbox handlers registered
+<s>[PASS]</s> postgres_tls: unix socket
+<s>[PASS]</s> postgres_capacity: usable connections meet requirement (49 required)
+<s>[PASS]</s> migrations: no pending migrations
+<s>[PASS]</s> encryption_keys: encryption keys, blind-index key and mint seed match database
+<s>[PASS]</s> lnd_tls_certificate: certificate valid until 2049-12-31T23:59:59Z
+<s>[PASS]</s> lnd_probe: LND identity matches and macaroon has all required permissions</code></pre>
+</article>
+<article>
+<h3>Count the drawer</h3>
+<p>Every five minutes it weighs what it owes against what LND holds, and exports the answer as
+metrics. Coins locked in a payment still count as owed until it settles. These figures come from a
+test.</p>
+<pre tabindex="0" aria-label="Output of serialmint admin solvency, shortened"><code><b
+>$ serialmint admin solvency</b>
+status: solvent (reserves=170 sat, liabilities=164 sat, deficit=0 sat)
+reserves:
+  channel_local: 120 sat
+  onchain_confirmed: 50 sat
+  total: 170 sat
+liabilities:
+  outstanding_ecash: 64 sat
+  paid_unminted_quotes: 100 sat
+  total: 164 sat
+ledger_anomalies: none</code></pre>
+</article>
+<article class="breakers">
+<h3>Stop the press</h3>
+<p>Two circuit breakers work while the mint runs. Minting off refuses new mint quotes; melting off
+refuses new payments out. Wallets see the change in <code>/v1/info</code>. Go on, throw one.</p>
+<div class="throw"><button type="button" role="switch" aria-checked="true" data-breaker="mint"><span
+>Minting</span><i></i></button><button type="button" role="switch" aria-checked="true"
+data-breaker="melt"><span>Melting</span><i></i></button></div>
+<pre tabindex="0" aria-label="Output of serialmint admin controls get"><code><b
+>$ serialmint admin controls get</b>
+mint_disabled: <span id="mint-out">false</span>
+melt_disabled: <span id="melt-out">false</span>
+motd: &lt;none&gt;</code></pre>
+<p class="answer" id="answer" role="status">A wallet asking for a quote gets one.</p>
+</article>
+<article>
+<h3>Lock the books</h3>
+<p>Admin emails, second-factor secrets and the bodies in the audit log are sealed with AES-256-GCM,
+each kind under its own key, before PostgreSQL sees them. The coin ledger isn’t encrypted. Lose the
+keys or the mint seed and nobody can recover them, so <a
+href="https://github.com/lorenzolfm/serialmint/blob/main/docs/runbooks/disaster-recovery.md">back
+them up first</a>.</p>
+</article>
+<article>
+<h3>What wallets can ask for</h3>
+<p>Mint and melt over Bolt11, up to 1,000,000 sat at a time. Swap. Restore a lost wallet. Lock coins
+to a key, to several keys, to a hash or to a date. Lock a quote to its owner. Follow quotes and
+coins over a WebSocket. Retry safely after a dropped connection. Every signature comes with a proof
+(DLEQ) that the mint used its public key, so it can’t mark your coins with a key of their own.</p>
+<p>Not there: paying one invoice from several mints at once, units other than sat, and Lightning
+nodes other than LND.</p>
+<p class="nuts">NUT 00 to 12, 14, 17, 19, 20 and 23</p>
+</article>
+</div>
+</section>
 
-                <div class="chamber-progress-rail" aria-hidden="true">
-                  <span class="chamber-progress-bar" id="chamber-progress-bar"></span>
-                </div>
-
-                <div class="chamber-wire">
-                  <span class="wire-tag" id="wire-endpoint">POST /v1/mint/quote/bolt11</span>
-                  <span class="wire-sep" aria-hidden="true">/</span>
-                  <span class="wire-detail" id="wire-detail">
-                    OUTBOX LISTEN/NOTIFY &middot; UNPAID &rarr; PAID
-                  </span>
-                </div>
-              </div>
-            </div>
-
-            <div class="narrative-column">
-              <div class="chapter-tabs" role="group" aria-label="Lifecycle chapters">
-                <button
-                  type="button"
-                  class="chapter-tab is-active"
-                  aria-pressed="true"
-                  data-chapter="0"
-                >
-                  <span class="tab-num">01</span>
-                  <span class="tab-name">Mint</span>
-                </button>
-                <button
-                  type="button"
-                  class="chapter-tab"
-                  aria-pressed="false"
-                  data-chapter="1"
-                >
-                  <span class="tab-num">02</span>
-                  <span class="tab-name">Blind</span>
-                </button>
-                <button
-                  type="button"
-                  class="chapter-tab"
-                  aria-pressed="false"
-                  data-chapter="2"
-                >
-                  <span class="tab-num">03</span>
-                  <span class="tab-name">Sign</span>
-                </button>
-                <button
-                  type="button"
-                  class="chapter-tab"
-                  aria-pressed="false"
-                  data-chapter="3"
-                >
-                  <span class="tab-num">04</span>
-                  <span class="tab-name">Swap</span>
-                </button>
-                <button
-                  type="button"
-                  class="chapter-tab"
-                  aria-pressed="false"
-                  data-chapter="4"
-                >
-                  <span class="tab-num">05</span>
-                  <span class="tab-name">Melt</span>
-                </button>
-              </div>
-
-              <div class="chapter-stack" id="chapter-stack">
-                <article class="chapter-card is-active" data-step="0">
-                  <div class="chapter-kicker">
-                    <span>01 / 05</span>
-                    <span>Mint Quote &amp; Settlement</span>
-                    <span class="budget-pill">2 tx</span>
-                  </div>
-                  <h3>Lightning enters the vault.</h3>
-                  <p>
-                    Alice requests a 1,024 sat mint quote. Instead of letting an HTTP handler
-                    touch the network, <code>serialmint</code> writes a row to PostgreSQL’s
-                    transactional outbox and wakes the LND worker via
-                    <code>LISTEN</code>/<code>NOTIFY</code>. When Alice pays the Bolt11 invoice,
-                    the leader <code>SubscribeInvoices</code> stream advances its durable
-                    <code>settle_index</code> cursor and marks the quote <code>PAID</code>.
-                  </p>
-                  <div class="chapter-formula">
-                    <code>POST /v1/mint/quote/bolt11</code>
-                    <span>&rarr;</span>
-                    <code>state: UNPAID &rarr; PAID</code>
-                  </div>
-                </article>
-
-                <article class="chapter-card" data-step="1">
-                  <div class="chapter-kicker">
-                    <span>02 / 05</span>
-                    <span>Chaumian Blinding</span>
-                    <span class="budget-pill">Wallet-side</span>
-                  </div>
-                  <h3>Sealed in a mathematical blindfold.</h3>
-                  <p>
-                    Before asking the mint for signatures, Alice’s wallet chooses a random secret
-                    <code>x</code>, hashes it onto secp256k1 as <code>Y = hash_to_curve(x)</code>,
-                    and closes a random blinding scalar <code>r</code> around it:
-                    <code>B_ = Y + r&middot;G</code>. Only <code>B_</code> crosses the trust
-                    boundary. To the mint, <code>B_</code> is indistinguishable from uniform curve
-                    noise.
-                  </p>
-                  <div class="chapter-formula">
-                    <code>Y = H(x)</code>
-                    <span>&rarr;</span>
-                    <code>B_ = Y + r&middot;G</code>
-                  </div>
-                </article>
-
-                <article class="chapter-card" data-step="2">
-                  <div class="chapter-kicker">
-                    <span>03 / 05</span>
-                    <span>Blind Sign, DLEQ &amp; Unblind</span>
-                    <span class="budget-pill">3 tx</span>
-                  </div>
-                  <h3>Signed in the dark. Proven offline.</h3>
-                  <p>
-                    Inside a <code>ZeroizeOnDrop</code> RAM enclave, the mint multiplies
-                    <code>B_</code> by denomination key <code>k</code> to stamp
-                    <code>C_ = k&middot;B_</code> alongside a deterministic NUT-12 DLEQ proof
-                    <code>(e, s)</code>. Back in Alice’s wallet, subtracting <code>r&middot;K</code>
-                    opens the blindfold: <code>C = k&middot;Y</code>. Verifiable offline, with zero
-                    link back to the minting event.
-                  </p>
-                  <div class="chapter-formula">
-                    <code>C_ = k&middot;B_ + DLEQ(e, s)</code>
-                    <span>&rarr;</span>
-                    <code>C = C_ &minus; r&middot;K = k&middot;Y</code>
-                  </div>
-                </article>
-
-                <article class="chapter-card" data-step="3">
-                  <div class="chapter-kicker">
-                    <span>04 / 05</span>
-                    <span>Send &amp; SERIALIZABLE Swap</span>
-                    <span class="budget-pill">3 tx</span>
-                  </div>
-                  <h3>Spend once. Clones die in PostgreSQL.</h3>
-                  <p>
-                    Alice hands <code>(x, C)</code> directly to Bob&mdash;the mint never witnesses
-                    the payment. Bob swaps it at <code>POST /v1/swap</code> for fresh blinded coins.
-                    If an attacker races the exact same proof on the same microsecond,
-                    <code>SERIALIZABLE NOT DEFERRABLE</code> and the primary key on
-                    <code>proofs(hashed_secret)</code> admit one commit and abort the rival with
-                    <code>SQLSTATE 40001</code>.
-                  </p>
-                  <div class="chapter-formula">
-                    <code>POST /v1/swap</code>
-                    <span>&rarr;</span>
-                    <code>PK proofs(hashed_secret) &middot; 40001 abort</code>
-                  </div>
-                </article>
-
-                <article class="chapter-card" data-step="4">
-                  <div class="chapter-kicker">
-                    <span>05 / 05</span>
-                    <span>Melt &amp; NUT-08 Change</span>
-                    <span class="budget-pill">4 tx</span>
-                  </div>
-                  <h3>Back to Lightning, down to the last sat.</h3>
-                  <p>
-                    Bob melts his proofs against any fixed or amountless Bolt11 invoice. Inputs
-                    transition atomically to <code>PENDING</code> while LND routes the payment.
-                    Once LND settles and returns the payment preimage, the proofs finalize
-                    <code>SPENT</code> and every unused sat of the Lightning fee reserve returns
-                    as freshly signed NUT-08 blind change.
-                  </p>
-                  <div class="chapter-formula">
-                    <code>POST /v1/melt/bolt11</code>
-                    <span>&rarr;</span>
-                    <code>preimage + NUT-08 blind change</code>
-                  </div>
-                </article>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <section class="section lab-section" id="blindfold-lab" aria-labelledby="lab-title">
-      <div class="container">
-        <div class="section-head">
-          <p class="eyebrow">02 &middot; Interactive secp256k1 prover</p>
-          <h2 id="lab-title">
-            Prove the blindfold with <em>real elliptic-curve math.</em>
-          </h2>
-          <p class="section-lead">
-            Your browser is running real 256-bit secp256k1 point arithmetic right now. Drag the
-            blinding factor <code>r</code>: watch what the mint sees scatter randomly across the
-            curve while your unblinded signature <code>C</code> stays locked bit for bit.
-          </p>
-        </div>
-
-        <div class="lab-shell">
-          <div class="lab-top-grid">
-            <div class="lab-visual-stage">
-              <div class="lab-visual-head">
-                <span class="lab-visual-title">SECP256K1 PHASE PROJECTION</span>
-                <span class="lab-avalanche" id="lab-avalanche">READY · 256-BIT CURVE</span>
-              </div>
-              <canvas
-                id="lab-canvas"
-                class="lab-canvas"
-                width="600"
-                height="340"
-                role="img"
-                aria-label="Live geometric projection of secp256k1 blind signature unlinkability"
-              ></canvas>
-              <div class="lab-legend" aria-hidden="true">
-                <span><i class="dot-mint"></i>Y &amp; C (locked)</span>
-                <span><i class="dot-brass"></i>B_ &amp; C_ (mint view — scatters)</span>
-              </div>
-            </div>
-
-            <div class="lab-controls">
-              <div class="lab-field">
-                <label for="lab-secret">Wallet secret <code>x</code></label>
-                <div class="lab-input-row">
-                  <input
-                    id="lab-secret"
-                    name="secret"
-                    type="text"
-                    value="satoshi-1024-blind-note"
-                    placeholder="serialmint (default when empty)"
-                    aria-describedby="lab-secret-hint"
-                    maxlength="64"
-                    spellcheck="false"
-                    autocomplete="off"
-                  >
-                  <button type="button" class="btn-chip" id="lab-random-secret">
-                    Randomize x
-                  </button>
-                </div>
-                <span class="lab-field-hint" id="lab-secret-hint" role="status" hidden></span>
-              </div>
-
-              <div class="lab-field">
-                <div class="lab-slider-head">
-                  <label for="lab-r">Blinding factor <code>r</code></label>
-                  <code class="lab-r-val" id="lab-r-val">r = Computing…</code>
-                </div>
-                <div class="lab-slider-row">
-                  <input
-                    id="lab-r"
-                    name="blinding-factor"
-                    type="range"
-                    min="1"
-                    max="999"
-                    value="317"
-                  >
-                  <button type="button" class="btn-chip" id="lab-random-r">
-                    Re-blind r
-                  </button>
-                </div>
-              </div>
-
-              <div class="lab-audit-bar">
-                <button type="button" class="btn-chip btn-chip-brass" id="lab-audit-btn">
-                  Run 5&times; unlinkability audit
-                </button>
-                <span class="lab-audit-hint">
-                  5 random <code>r</code> values &rarr; 5 unrecognizable <code>B_</code> &rarr;
-                  1 identical <code>C</code>
-                </span>
-              </div>
-
-              <div class="lab-verdict is-pending" id="lab-verdict">
-                <div class="verdict-text" role="status" aria-live="polite">
-                  <span class="verdict-badge" id="lab-verdict-badge">PENDING VERIFICATION</span>
-                  <span class="verdict-copy" id="lab-verdict-copy">
-                    Computing secp256k1 blind signature and DLEQ proof in browser&hellip;
-                  </span>
-                </div>
-                <button
-                  class="copy-btn lab-proof-copy-btn"
-                  id="lab-copy-proof"
-                  type="button"
-                  data-copy="lab-proof-json"
-                  data-copy-subject="Proof JSON"
-                  hidden
-                  disabled
-                >Copy proof JSON</button>
-                <span id="lab-proof-json" hidden></span>
-              </div>
-            </div>
-          </div>
-
-          <div class="lab-audit-log" id="lab-audit-log" hidden aria-live="polite">
-            <div class="audit-log-head">
-              <span>MINT AUDIT LOG (5 INDEPENDENT BLINDINGS OF THE SAME SECRET)</span>
-              <div class="audit-log-actions">
-                <span class="audit-log-ok" id="lab-audit-status">PENDING AUDIT</span>
-                <button
-                  type="button"
-                  class="btn-chip audit-dismiss-btn"
-                  id="lab-audit-dismiss"
-                >Dismiss</button>
-              </div>
-            </div>
-            <ol class="audit-rows" id="lab-audit-rows"></ol>
-          </div>
-
-          <div class="lab-panes">
-            <div class="lab-pane lab-pane-mint">
-              <div class="pane-head">
-                <span class="pane-tag pane-tag-brass">What serialmint sees</span>
-                <span class="pane-sub">B_, C_, e and s scramble when r moves</span>
-              </div>
-              <dl class="hex-list">
-                <div>
-                  <dt>
-                    <span class="hex-term">
-                      Blinded message <code>B_ = Y + r&middot;G</code>
-                    </span>
-                    <button
-                      class="copy-btn hex-copy-btn"
-                      type="button"
-                      data-copy="lab-b-blind"
-                      data-copy-subject="Blinded message B_"
-                      hidden
-                      disabled
-                      aria-label="Copy blinded message B_"
-                    >Copy</button>
-                  </dt>
-                  <dd><code id="lab-b-blind" class="hex-val">Computing…</code></dd>
-                </div>
-                <div>
-                  <dt>
-                    <span class="hex-term">
-                      Blind signature <code>C_ = k&middot;B_</code>
-                    </span>
-                    <button
-                      class="copy-btn hex-copy-btn"
-                      type="button"
-                      data-copy="lab-c-blind"
-                      data-copy-subject="Blind signature C_"
-                      hidden
-                      disabled
-                      aria-label="Copy blind signature C_"
-                    >Copy</button>
-                  </dt>
-                  <dd><code id="lab-c-blind" class="hex-val">Computing…</code></dd>
-                </div>
-                <div>
-                  <dt>
-                    <span class="hex-term">
-                      DLEQ challenge <code>e = H(R1, R2, K, C_)</code>
-                    </span>
-                    <button
-                      class="copy-btn hex-copy-btn"
-                      type="button"
-                      data-copy="lab-dleq-e"
-                      data-copy-subject="DLEQ challenge e"
-                      hidden
-                      disabled
-                      aria-label="Copy DLEQ challenge e"
-                    >Copy</button>
-                  </dt>
-                  <dd><code id="lab-dleq-e" class="hex-val">Computing…</code></dd>
-                </div>
-                <div>
-                  <dt>
-                    <span class="hex-term">
-                      DLEQ response <code>s = v + e&middot;k</code>
-                    </span>
-                    <button
-                      class="copy-btn hex-copy-btn"
-                      type="button"
-                      data-copy="lab-dleq-s"
-                      data-copy-subject="DLEQ response s"
-                      hidden
-                      disabled
-                      aria-label="Copy DLEQ response s"
-                    >Copy</button>
-                  </dt>
-                  <dd><code id="lab-dleq-s" class="hex-val">Computing…</code></dd>
-                </div>
-                <div>
-                  <dt>
-                    <span class="hex-term">
-                      Mint public key <code>K = k&middot;G</code>
-                    </span>
-                    <button
-                      class="copy-btn hex-copy-btn"
-                      type="button"
-                      data-copy="lab-mint-k"
-                      data-copy-subject="Mint public key K"
-                      hidden
-                      disabled
-                      aria-label="Copy mint public key K"
-                    >Copy</button>
-                  </dt>
-                  <dd><code id="lab-mint-k" class="hex-val">Computing…</code></dd>
-                </div>
-              </dl>
-            </div>
-
-            <div class="lab-pane lab-pane-wallet">
-              <div class="pane-head">
-                <span class="pane-tag pane-tag-mint">What your wallet holds</span>
-                <span class="pane-sub">Y and C are identical for every r</span>
-              </div>
-              <dl class="hex-list">
-                <div>
-                  <dt>
-                    <span class="hex-term">
-                      Curve point <code>Y = hash_to_curve(x)</code>
-                    </span>
-                    <button
-                      class="copy-btn hex-copy-btn"
-                      type="button"
-                      data-copy="lab-y"
-                      data-copy-subject="Curve point Y"
-                      hidden
-                      disabled
-                      aria-label="Copy curve point Y"
-                    >Copy</button>
-                  </dt>
-                  <dd><code id="lab-y" class="hex-val">Computing…</code></dd>
-                </div>
-                <div>
-                  <dt>
-                    <span class="hex-term">
-                      Unblinded signature <code>C = C_ &minus; r&middot;K</code>
-                    </span>
-                    <button
-                      class="copy-btn hex-copy-btn"
-                      type="button"
-                      data-copy="lab-c-unblind"
-                      data-copy-subject="Unblinded signature C"
-                      hidden
-                      disabled
-                      aria-label="Copy unblinded signature C"
-                    >Copy</button>
-                  </dt>
-                  <dd>
-                    <code id="lab-c-unblind" class="hex-val hex-locked">Computing…</code>
-                  </dd>
-                </div>
-                <div>
-                  <dt>
-                    <span class="hex-term">
-                      Direct oracle check <code>k&middot;Y</code> (must equal <code>C</code>)
-                    </span>
-                    <button
-                      class="copy-btn hex-copy-btn"
-                      type="button"
-                      data-copy="lab-c-direct"
-                      data-copy-subject="Direct oracle check k·Y"
-                      hidden
-                      disabled
-                      aria-label="Copy direct oracle check k·Y"
-                    >Copy</button>
-                  </dt>
-                  <dd>
-                    <code id="lab-c-direct" class="hex-val hex-locked">Computing…</code>
-                  </dd>
-                </div>
-                <div>
-                  <dt>
-                    <span class="hex-term">
-                      Blinding factor <code>r</code>
-                    </span>
-                    <button
-                      class="copy-btn hex-copy-btn"
-                      type="button"
-                      data-copy="lab-r-full"
-                      data-copy-subject="Blinding factor r"
-                      hidden
-                      disabled
-                      aria-label="Copy blinding factor r"
-                    >Copy</button>
-                  </dt>
-                  <dd><code id="lab-r-full" class="hex-val">Computing…</code></dd>
-                </div>
-              </dl>
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <section class="section arch-section" id="architecture" aria-labelledby="arch-title">
-      <div class="container">
-        <div class="section-head">
-          <p class="eyebrow">03 &middot; Defense in depth</p>
-          <h2 id="arch-title">
-            Correctness enforced by the <em>compiler and the schema.</em>
-          </h2>
-          <p class="section-lead">
-            An ecash mint is a double-spend ledger carrying bearer liabilities. Rather than hoping
-            handlers stay disciplined, serialmint seals invariants into Rust crate boundaries and
-            PostgreSQL domains.
-          </p>
-        </div>
-
-        <div class="vault-layout">
-          <div class="vault-sticky-col">
-            <div class="vault-canvas-frame">
-              <div class="vault-canvas-bar">
-                <span id="vault-layer-code">STRATUM 01 // SERIALIZABLE SSI</span>
-                <span class="vault-badge" id="vault-layer-badge">POSTGRESQL 18</span>
-              </div>
-              <canvas
-                id="vault-canvas"
-                class="vault-canvas"
-                width="680"
-                height="560"
-                role="img"
-                aria-label="Exploded four-layer isometric diagram of serialmint vault architecture"
-              ></canvas>
-              <div class="vault-layer-nav" role="group" aria-label="Architecture layers">
-                <button
-                  type="button"
-                  class="vault-pill is-active"
-                  aria-pressed="true"
-                  data-vault="0"
-                >01 Isolation</button>
-                <button
-                  type="button"
-                  class="vault-pill"
-                  aria-pressed="false"
-                  data-vault="1"
-                >02 Schema</button>
-                <button
-                  type="button"
-                  class="vault-pill"
-                  aria-pressed="false"
-                  data-vault="2"
-                >03 Firewall</button>
-                <button
-                  type="button"
-                  class="vault-pill"
-                  aria-pressed="false"
-                  data-vault="3"
-                >04 Custody</button>
-              </div>
-            </div>
-          </div>
-
-          <ol class="strata-list" id="strata-list">
-            <li class="stratum is-active" data-vault-step="0">
-              <div class="stratum-copy">
-                <span class="stratum-index">01 &middot; ISOLATION</span>
-                <h3>Every transaction runs SERIALIZABLE NOT DEFERRABLE</h3>
-                <p>
-                  Read and write paths execute under PostgreSQL’s strictest isolation with up to
-                  10 attempts (9 jittered retries) on serialization conflict. Every route declares
-                  an explicit transaction budget enforced at runtime so extra round-trips cannot
-                  slip into production.
-                </p>
-              </div>
-              <div
-                class="stratum-specimen"
-                role="group"
-                aria-label="Transaction timeout and retry limits"
-              >
-                <dl class="gauge-grid">
-                  <div>
-                    <dt>statement_timeout</dt>
-                    <dd>5s</dd>
-                  </div>
-                  <div>
-                    <dt>lock_timeout</dt>
-                    <dd>2s</dd>
-                  </div>
-                  <div>
-                    <dt>idle_in_transaction</dt>
-                    <dd>1s</dd>
-                  </div>
-                  <div>
-                    <dt>transaction_timeout</dt>
-                    <dd>10s</dd>
-                  </div>
-                  <div>
-                    <dt>SSI retry cap</dt>
-                    <dd>10&times;</dd>
-                  </div>
-                  <div>
-                    <dt>Route tx budget</dt>
-                    <dd>0&ndash;4 tx</dd>
-                  </div>
-                </dl>
-              </div>
-            </li>
-
-            <li class="stratum" data-vault-step="1">
-              <div class="stratum-copy">
-                <span class="stratum-index">02 &middot; SCHEMA INVARIANTS</span>
-                <h3 id="stratum-schema-title">PostgreSQL validates secp256k1 itself</h3>
-                <p>
-                  Custom SQL domains reject malformed compressed points, zero scalars, invalid
-                  power-of-two denominations, malformed V1/V2 keyset IDs, and broken Bolt11 strings
-                  at the storage engine. Primary keys on <code>proofs(hashed_secret)</code> and
-                  <code>blind_signatures(blinded_message)</code> plus
-                  <code>UNIQUE (unit, active)</code> on <code>keysets</code> stop double-spends
-                  and split-brain keysets inside Postgres.
-                </p>
-              </div>
-              <div class="stratum-specimen">
-                <pre
-                  class="specimen-code"
-                  tabindex="0"
-                  role="region"
-                  aria-labelledby="stratum-schema-title"
-                ><code>DOMAIN cashu_point        33B · 02/03 · x &lt; p
-DOMAIN cashu_scalar       0 &lt; s &lt; n
-DOMAIN cashu_denomination 2^0 .. 2^31 sat
-PK     proofs(hashed_secret)
-PK     blind_signatures(blinded_message)
-UNIQUE keysets(unit, active)</code></pre>
-              </div>
-            </li>
-
-            <li class="stratum" data-vault-step="2">
-              <div class="stratum-copy">
-                <span class="stratum-index">03 &middot; CRATE FIREWALL</span>
-                <h3>Request handlers cannot make network calls</h3>
-                <p>
-                  <code>cashu</code>, <code>database</code>, <code>features</code>, and
-                  <code>handlers</code> compile as isolated workspace crates blocked from network
-                  transports, LND clients, and filesystem I/O by <code>cargo-deny</code>,
-                  crate-local <code>clippy.toml</code> bans, and <code>ast-grep</code> rules. LND
-                  gRPC lives solely in the root crate’s outbox, leader
-                  <code>SubscribeInvoices</code> subscriber, and 60-second backstop cron, with
-                  <code>LND_TLS_CERT</code> enforcing exact end-entity DER byte pinning (1&ndash;2
-                  pinned certificates for zero-downtime rotation).
-                </p>
-              </div>
-              <div class="stratum-specimen">
-                <div class="firewall-diagram" role="img" aria-label="Isolated crates behind wall">
-                  <div class="fw-zone">
-                    <span class="fw-title">ZERO NETWORK / FS I/O</span>
-                    <div class="fw-crates">
-                      <span>cashu</span>
-                      <span>database</span>
-                      <span>features</span>
-                      <span>handlers</span>
-                    </div>
-                  </div>
-                  <div class="fw-wall">
-                    <span>cargo-deny &middot; clippy.toml &middot; ast-grep</span>
-                  </div>
-                  <div class="fw-zone">
-                    <span class="fw-title">ASYNC EDGE WORKERS</span>
-                    <div class="fw-crates">
-                      <span>outbox</span>
-                      <span>LISTEN/NOTIFY</span>
-                      <span>SubscribeInvoices</span>
-                      <span>60s cron</span>
-                      <span>LND_TLS_CERT pin</span>
-                    </div>
-                  </div>
-                </div>
-              </div>
-            </li>
-
-            <li class="stratum" data-vault-step="3">
-              <div class="stratum-copy">
-                <span class="stratum-index">04 &middot; CUSTODY &amp; OPERATIONS</span>
-                <h3>No private keys on disk. Encrypted at rest. Rootless Nix.</h3>
-                <p>
-                  <code>MINT_SEED</code> stays in process memory behind <code>ZeroizeOnDrop</code>
-                  and derives all 32 denomination keypairs at startup, refusing to bind any socket
-                  if a stored V2 keyset ID mismatches. Four distinct AES-256-GCM keys
-                  (<code>CIPHER_KEY_SENSITIVE</code>, <code>CIPHER_KEY_REGULAR</code>,
-                  <code>CIPHER_KEY_TOTP</code>, and <code>CIPHER_KEY_ADMIN_LOG</code>) encrypt
-                  database fields and admin audit logs, while <code>BLIND_INDEX_KEY</code> provides
-                  HMAC blind indexes for private lookups. The workspace enforces
-                  <code>forbid(unsafe_code)</code>, release <code>overflow-checks = true</code>,
-                  <code>cargo-mutants</code> on PR diffs, step-up WebAuthn/TOTP admin gRPC, OTLP
-                  telemetry, and a rootless <code>uid 65532</code> binary-only Nix container image.
-                </p>
-              </div>
-              <div
-                class="stratum-specimen"
-                role="group"
-                aria-label="Custody and operational safeguards"
-              >
-                <dl class="gauge-grid">
-                  <div>
-                    <dt>4&times; field &amp; log cipher</dt>
-                    <dd>AES-256-GCM</dd>
-                  </div>
-                  <div>
-                    <dt>BLIND_INDEX_KEY</dt>
-                    <dd>64B HMAC</dd>
-                  </div>
-                  <div>
-                    <dt>LND_TLS_CERT</dt>
-                    <dd>1&ndash;2 DER pins</dd>
-                  </div>
-                  <div>
-                    <dt>Keyset custody</dt>
-                    <dd>RAM only</dd>
-                  </div>
-                  <div>
-                    <dt>unsafe_code</dt>
-                    <dd>forbid</dd>
-                  </div>
-                  <div>
-                    <dt>Container UID</dt>
-                    <dd>65532</dd>
-                  </div>
-                </dl>
-              </div>
-            </li>
-          </ol>
-        </div>
-      </div>
-    </section>
-
-    <section class="section protocol-section" id="protocol" aria-labelledby="protocol-title">
-      <div class="container">
-        <div class="section-head">
-          <p class="eyebrow">04 &middot; Protocol &amp; honest status</p>
-          <h2 id="protocol-title">
-            What works on <em>main</em> today&mdash;and what does not.
-          </h2>
-          <p class="section-lead">
-            serialmint is under active development. Every NUT, endpoint, and transaction budget
-            below matches what is merged on <code>main</code> right now.
-          </p>
-        </div>
-
-        <div class="status-split">
-          <div class="nut-panel">
-            <div class="panel-header-row">
-              <div class="panel-header">
-                <span class="status-tag status-tag-ok">On main today &middot; 18 NUTs</span>
-                <h3>Supported Cashu Specifications</h3>
-              </div>
-              <div class="nut-filters" role="group" aria-label="Filter Cashu NUTs">
-                <button
-                  type="button"
-                  class="filter-pill is-active"
-                  aria-pressed="true"
-                  data-nut-filter="all"
-                >All (18)</button>
-                <button
-                  type="button"
-                  class="filter-pill"
-                  aria-pressed="false"
-                  data-nut-filter="info"
-                >/v1/info (12)</button>
-                <button
-                  type="button"
-                  class="filter-pill"
-                  aria-pressed="false"
-                  data-nut-filter="core"
-                >Core (6)</button>
-              </div>
-            </div>
-
-            <dl class="nut-grid" id="nut-grid">
-              <div data-nut-cat="info">
-                <dt>NUT-04</dt>
-                <dd>Bolt11 minting, 1 to 1,000,000 sat</dd>
-              </div>
-              <div data-nut-cat="info">
-                <dt>NUT-05</dt>
-                <dd>Bolt11 melting, fixed or amountless</dd>
-              </div>
-              <div data-nut-cat="info">
-                <dt>NUT-07</dt>
-                <dd>Proof state lookup (unspent, pending, spent)</dd>
-              </div>
-              <div data-nut-cat="info">
-                <dt>NUT-08</dt>
-                <dd>Unused Lightning fee reserve returned as change</dd>
-              </div>
-              <div data-nut-cat="info">
-                <dt>NUT-09</dt>
-                <dd>Deterministic wallet restore from persisted signatures</dd>
-              </div>
-              <div data-nut-cat="info">
-                <dt>NUT-10</dt>
-                <dd>Spending-condition secrets; unknown kinds refused</dd>
-              </div>
-              <div data-nut-cat="info">
-                <dt>NUT-11</dt>
-                <dd>P2PK proofs with multisig, locktime, and refund keys</dd>
-              </div>
-              <div data-nut-cat="info">
-                <dt>NUT-12</dt>
-                <dd>Offline-verifiable deterministic DLEQ on every signature</dd>
-              </div>
-              <div data-nut-cat="info">
-                <dt>NUT-14</dt>
-                <dd>HTLC proofs with hash preimage, locktime, and refunds</dd>
-              </div>
-              <div data-nut-cat="info">
-                <dt>NUT-17</dt>
-                <dd>WebSocket subscriptions for quotes and proof states</dd>
-              </div>
-              <div data-nut-cat="info">
-                <dt>NUT-19</dt>
-                <dd>Safe retries of mint, melt, and swap via cached responses</dd>
-              </div>
-              <div data-nut-cat="info">
-                <dt>NUT-20</dt>
-                <dd>Pubkey-locked mint quotes bound to their owner</dd>
-              </div>
-              <div data-nut-cat="core">
-                <dt>NUT-00</dt>
-                <dd>BDHKE blind signatures &amp; token format</dd>
-              </div>
-              <div data-nut-cat="core">
-                <dt>NUT-01</dt>
-                <dd>32 power-of-two denomination public keys</dd>
-              </div>
-              <div data-nut-cat="core">
-                <dt>NUT-02</dt>
-                <dd>V2 keyset IDs &amp; <code>input_fee_ppk</code></dd>
-              </div>
-              <div data-nut-cat="core">
-                <dt>NUT-03</dt>
-                <dd>Atomic swaps up to 100 inputs &amp; outputs</dd>
-              </div>
-              <div data-nut-cat="core">
-                <dt>NUT-06</dt>
-                <dd>Mint info, server time &amp; operator metadata</dd>
-              </div>
-              <div data-nut-cat="core">
-                <dt>NUT-23</dt>
-                <dd>Bolt11 method for mint and melt quotes</dd>
-              </div>
-            </dl>
-          </div>
-
-          <aside class="limits-panel">
-            <div class="panel-header">
-              <span class="status-tag status-tag-wip">Not on main yet</span>
-              <h3>Open work &amp; boundaries</h3>
-            </div>
-            <ul class="limits-list">
-              <li>
-                <strong>NUT-15 multi-path melt</strong>
-                <span>
-                  Paying one invoice across several melts, tracked in
-                  <a href="https://github.com/lorenzolfm/serialmint/issues/46">#46</a>.
-                </span>
-              </li>
-              <li>
-                <strong>Single unit &amp; Lightning node</strong>
-                <span>Supports <code>sat</code> and LND only today.</span>
-              </li>
-            </ul>
-
-            <div class="limits-divider"></div>
-
-            <div class="panel-header">
-              <span class="status-tag status-tag-ops">Beyond the NUTs</span>
-              <h3>Admin gRPC &amp; operations</h3>
-            </div>
-            <ul class="limits-list">
-              <li>
-                <strong>Hardened operator controls</strong>
-                <span>
-                  Dedicated <code>ADMIN_GRPC_SOCKET</code> with Argon2id passwords, WebAuthn
-                  passkeys, TOTP, solo bootstrap CLI, <code>ListAdmins</code>, step-up gated
-                  <code>RotateKeyset</code>, <code>ListKeysets</code>, and encrypted
-                  <code>ListAdminLogs</code>.
-                </span>
-              </li>
-              <li>
-                <strong>Stuck-melt &amp; outbox recovery</strong>
-                <span>
-                  Inspect and recover with <code>ListPendingMelts</code>,
-                  <code>ListDeadMessages</code>, <code>ReviveMessage</code>,
-                  <code>DismissMessage</code>, and step-up gated <code>ReconcileStuckMelt</code>
-                  and <code>ResolvePendingMelt</code>.
-                </span>
-              </li>
-              <li>
-                <strong>Solvency &amp; observability</strong>
-                <span>
-                  <code>GetSolvency</code> RPC, runtime circuit breakers
-                  (<code>GetControls</code>, <code>SetControls</code>), built-in per-IP and
-                  global quote rate limiting, default-on <code>check-solvency</code> cron,
-                  <code>serialmint doctor</code> pre-flight checks, OTLP traces/metrics/logs,
-                  <code>/healthz</code> &amp; <code>/readyz</code> graceful drain, and rootless
-                  Nix OCI packaging.
-                </span>
-              </li>
-            </ul>
-          </aside>
-        </div>
-
-        <div class="table-wrap" role="region" aria-labelledby="endpoints-caption" tabindex="0">
-          <table class="data-table" role="table" aria-labelledby="endpoints-caption">
-            <caption id="endpoints-caption">
-              Public HTTP &amp; WebSocket endpoints on main
-            </caption>
-            <thead role="rowgroup">
-              <tr role="row">
-                <th scope="col" role="columnheader">Route</th>
-                <th scope="col" role="columnheader">NUT</th>
-                <th scope="col" role="columnheader">DB budget</th>
-                <th scope="col" role="columnheader">Purpose</th>
-              </tr>
-            </thead>
-            <tbody role="rowgroup">
-              <tr role="row">
-                <td role="cell" data-label="Route"><code>GET /v1/info</code></td>
-                <td role="cell" data-label="NUT">NUT-06</td>
-                <td role="cell" data-label="DB budget">0 tx</td>
-                <td role="cell" data-label="Purpose">
-                  Mint pubkey, version, server time, array cap (100), supported NUTs, optional
-                  operator metadata
-                </td>
-              </tr>
-              <tr role="row">
-                <td role="cell" data-label="Route">
-                  <code>GET /v1/keys</code>, <code>/v1/keys/{id}</code>
-                </td>
-                <td role="cell" data-label="NUT">NUT-01</td>
-                <td role="cell" data-label="DB budget">1 tx</td>
-                <td role="cell" data-label="Purpose">
-                  Active or historical keyset public keys (32 denominations, read-cached)
-                </td>
-              </tr>
-              <tr role="row">
-                <td role="cell" data-label="Route"><code>GET /v1/keysets</code></td>
-                <td role="cell" data-label="NUT">NUT-02</td>
-                <td role="cell" data-label="DB budget">1 tx</td>
-                <td role="cell" data-label="Purpose">
-                  Keyset metadata, active flag, and <code>input_fee_ppk</code>
-                </td>
-              </tr>
-              <tr role="row">
-                <td role="cell" data-label="Route"><code>POST /v1/mint/quote/bolt11</code></td>
-                <td role="cell" data-label="NUT">NUT-04 / 23</td>
-                <td role="cell" data-label="DB budget">2 tx</td>
-                <td role="cell" data-label="Purpose">
-                  Create quote, enqueue LND invoice via outbox, await ready (rate-limited)
-                </td>
-              </tr>
-              <tr role="row">
-                <td role="cell" data-label="Route">
-                  <code>GET /v1/mint/quote/bolt11/{quote}</code>
-                </td>
-                <td role="cell" data-label="NUT">NUT-04 / 23</td>
-                <td role="cell" data-label="DB budget">1 tx</td>
-                <td role="cell" data-label="Purpose">
-                  Check quote state (<code>UNPAID</code>, <code>PAID</code>, <code>ISSUED</code>)
-                </td>
-              </tr>
-              <tr role="row">
-                <td role="cell" data-label="Route"><code>POST /v1/mint/bolt11</code></td>
-                <td role="cell" data-label="NUT">NUT-04 / 12</td>
-                <td role="cell" data-label="DB budget">3 tx</td>
-                <td role="cell" data-label="Purpose">
-                  Issue blind signatures with DLEQ proofs for a paid quote
-                </td>
-              </tr>
-              <tr role="row">
-                <td role="cell" data-label="Route"><code>POST /v1/melt/quote/bolt11</code></td>
-                <td role="cell" data-label="NUT">NUT-05 / 23</td>
-                <td role="cell" data-label="DB budget">1 tx</td>
-                <td role="cell" data-label="Purpose">
-                  Create melt quote for fixed or amountless Bolt11 invoice with fee reserve
-                  (rate-limited)
-                </td>
-              </tr>
-              <tr role="row">
-                <td role="cell" data-label="Route">
-                  <code>GET /v1/melt/quote/bolt11/{quote}</code>
-                </td>
-                <td role="cell" data-label="NUT">NUT-05 / 23</td>
-                <td role="cell" data-label="DB budget">1 tx</td>
-                <td role="cell" data-label="Purpose">
-                  Check melt state (<code>UNPAID</code>, <code>PENDING</code>, <code>PAID</code>),
-                  preimage, and change
-                </td>
-              </tr>
-              <tr role="row">
-                <td role="cell" data-label="Route"><code>POST /v1/melt/bolt11</code></td>
-                <td role="cell" data-label="NUT">NUT-05 / 08 / 12</td>
-                <td role="cell" data-label="DB budget">4 tx</td>
-                <td role="cell" data-label="Purpose">
-                  Spend proofs to pay Bolt11 invoice and return unused fee reserve change
-                </td>
-              </tr>
-              <tr role="row">
-                <td role="cell" data-label="Route"><code>POST /v1/swap</code></td>
-                <td role="cell" data-label="NUT">NUT-03 / 12</td>
-                <td role="cell" data-label="DB budget">3 tx</td>
-                <td role="cell" data-label="Purpose">
-                  Spend verified proofs and issue fresh blind signatures
-                </td>
-              </tr>
-              <tr role="row">
-                <td role="cell" data-label="Route"><code>POST /v1/checkstate</code></td>
-                <td role="cell" data-label="NUT">NUT-07</td>
-                <td role="cell" data-label="DB budget">1 tx</td>
-                <td role="cell" data-label="Purpose">
-                  Report <code>UNSPENT</code>, <code>PENDING</code>, or <code>SPENT</code>
-                </td>
-              </tr>
-              <tr role="row">
-                <td role="cell" data-label="Route"><code>POST /v1/restore</code></td>
-                <td role="cell" data-label="NUT">NUT-09 / 12</td>
-                <td role="cell" data-label="DB budget">1 tx</td>
-                <td role="cell" data-label="Purpose">
-                  Return previously signed outputs and their DLEQ proofs
-                </td>
-              </tr>
-              <tr role="row">
-                <td role="cell" data-label="Route"><code>GET /v1/ws</code></td>
-                <td role="cell" data-label="NUT">NUT-17</td>
-                <td role="cell" data-label="DB budget">0 tx</td>
-                <td role="cell" data-label="Purpose">
-                  WebSocket upgrade (0 tx); batched watch opens (1 tx) for quotes and proofs
-                </td>
-              </tr>
-              <tr role="row">
-                <td role="cell" data-label="Route">
-                  <code>GET /healthz</code>, <code>GET /readyz</code>
-                </td>
-                <td role="cell" data-label="NUT">&mdash;</td>
-                <td role="cell" data-label="DB budget">0 tx</td>
-                <td role="cell" data-label="Purpose">
-                  Liveness (204) and readiness (200 until shutdown drain, then 503)
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-    </section>
-
-    <section class="section deploy-section" id="deploy" aria-labelledby="deploy-title">
-      <div class="container">
-        <div class="section-head">
-          <p class="eyebrow">05 &middot; Run locally with Nix</p>
-          <h2 id="deploy-title">
-            Single-node mint setup in <em>four steps.</em>
-          </h2>
-          <p class="section-lead">
-            The flake pins the Rust toolchain, PostgreSQL 18, and <code>dev</code> recipes.
-            Startup probes a reachable LND node before binding REST, gRPC, and admin gRPC sockets,
-            so configure <code>.env.override</code> with live LND credentials first; workspace
-            tests run without LND, and the rootless OCI image builds on Linux.
-          </p>
-        </div>
-
-        <aside class="deploy-prereq" aria-label="Deployment prerequisites">
-          <div class="deploy-prereq-item">
-            <p class="deploy-prereq-title">Clean checkout (no LND)</p>
-            <p class="deploy-prereq-body">
-              Run <code>nix run --no-update-lock-file .#dev -- test</code> from the repository
-              root. The tests use an isolated Postgres instance.
-            </p>
-          </div>
-          <div class="deploy-prereq-item">
-            <p class="deploy-prereq-title">Live local mint (requires LND)</p>
-            <p class="deploy-prereq-body">
-              In Step 02, set <code>LND_ENDPOINT</code> and replace the sample paths in
-              <code>LND_TLS_CERT_PATH</code> and <code>LND_MACAROON_PATH</code> before creating
-              <code>.env.override</code>. If the file exists, skip the command and edit it
-              in place to preserve your keys.
-            </p>
-          </div>
-        </aside>
-
-        <ol class="workbench-grid">
-          <li class="bench-step">
-            <div class="bench-head">
-              <span class="bench-num">01</span>
-              <h3 id="step-start-title">Clone &amp; start local Postgres</h3>
-              <button
-                class="copy-btn"
-                type="button"
-                data-copy="cmd-start"
-                hidden
-                aria-label="Copy clone and start commands"
-              >Copy</button>
-            </div>
-            <pre
-              tabindex="0"
-              role="region"
-              aria-labelledby="step-start-title"
-            ><code id="cmd-start">git clone https://github.com/lorenzolfm/serialmint.git
+<section class="start ink" id="start">
+<h2>Set up your own press</h2>
+<p class="lead">You need Nix, and an LND node that is synced and reachable. The checkout brings its
+own PostgreSQL 18.</p>
+<div class="sheet">
+<div class="cmd"><code>git clone https://github.com/lorenzolfm/serialmint.git
 cd serialmint
-nix run .#dev -- up</code></pre>
-            <p class="bench-note">
-              Initializes a checkout-local PostgreSQL 18 cluster under <code>.postgres/</code>.
-              With <code>PODS_MAX=1</code>, startup requires <code>49</code> default connections,
-              or <code>40</code> minimum with <code>DB_POOL_PUBLIC_MAX=1</code>,
-              <code>DB_POOL_ADMIN_MAX=1</code>, <code>DB_POOL_OUTBOX_MAX=24</code>, and
-              <code>DB_POOL_CRONS_MAX=10</code>.
-            </p>
-          </li>
-
-          <li class="bench-step">
-            <div class="bench-head">
-              <span class="bench-num">02</span>
-              <h3 id="step-env-title">Configure <code>.env.override</code></h3>
-              <button
-                class="copy-btn"
-                type="button"
-                data-copy="cmd-env"
-                hidden
-                aria-label="Copy .env.override setup commands"
-              >Copy</button>
-            </div>
-            <pre
-              tabindex="0"
-              role="region"
-              aria-labelledby="step-env-title"
-            ><code
-              id="cmd-env"
-            >LND_TLS_CERT_PATH=/path/to/lnd/tls.cert
+nix run .#dev -- up</code><button type="button"
+data-copy="git clone https://github.com/lorenzolfm/serialmint.git
+cd serialmint
+nix run .#dev -- up">Copy</button></div>
+<details>
+<summary>Then write its settings and keys</summary>
+<p>Point the first two lines at your node’s certificate and macaroon. The macaroon needs <code
+>info:read</code>, read and write on <code>invoices</code> and <code>offchain</code>, permission to
+call <code>CheckMacaroonPermissions</code>, and <code>onchain:read</code> for the solvency check.</p
+>
+<div class="cmd"><code id="env">LND_TLS_CERT_PATH=/path/to/lnd/tls.cert
 LND_MACAROON_PATH=/path/to/lnd/mint.macaroon
 cat "$LND_TLS_CERT_PATH" "$LND_MACAROON_PATH" &gt; /dev/null &amp;&amp;
 (umask 077 &amp;&amp; set -C &amp;&amp; cat &gt; .env.override &lt;&lt;EOF
@@ -1379,246 +1130,39 @@ LND_ENDPOINT=https://127.0.0.1:10009
 LND_TLS_CERT=$(base64 &lt; "$LND_TLS_CERT_PATH" | tr -d '\n')
 LND_MACAROON=$(od -An -v -tx1 &lt; "$LND_MACAROON_PATH" | tr -d ' \n')
 EOF
-)</code></pre>
-            <p class="bench-note">
-              Precedence is <code>process environment &gt; .env.override &gt; .env</code>. Tracked
-              <code>.env</code> placeholder keys are rejected in all three sources by default.
-              The LND macaroon needs <code>info:read</code>, read and write access to
-              <code>invoices</code> and <code>offchain</code>, permission to call
-              <code>CheckMacaroonPermissions</code>, and
-              <code>uri:/lnrpc.Lightning/WalletBalance</code> or <code>onchain:read</code> for the
-              default-on <code>check-solvency</code> cron that runs every 5 minutes.
-            </p>
-          </li>
-
-          <li class="bench-step">
-            <div class="bench-head">
-              <span class="bench-num">03</span>
-              <h3 id="step-run-title">Boot the mint</h3>
-              <span class="bench-badge">Requires LND</span>
-              <button
-                class="copy-btn"
-                type="button"
-                data-copy="cmd-run"
-                hidden
-                aria-label="Copy boot command"
-              >Copy</button>
-            </div>
-            <pre
-              tabindex="0"
-              role="region"
-              aria-labelledby="step-run-title"
-            ><code id="cmd-run">nix run .#dev -- run</code></pre>
-            <p class="bench-note">
-              Validates configuration, checks PostgreSQL connection capacity, applies migrations,
-              verifies encryption keys and keysets, then checks the pinned certificate, node,
-              channel balance and macaroon permissions before binding REST on
-              <code>127.0.0.1:8080</code>, gRPC
-              on <code>:50051</code>, and admin gRPC on <code>:50052</code>.
-            </p>
-          </li>
-
-          <li class="bench-step">
-            <div class="bench-head">
-              <span class="bench-num">04</span>
-              <h3 id="step-verify-title">Run doctor, verify API &amp; OCI image</h3>
-            </div>
-            <div class="bench-commands">
-              <div class="bench-command">
-                <div class="bench-command-head">
-                  <div class="bench-command-meta">
-                    <h4 id="step-doctor-title">Preflight check</h4>
-                    <span class="bench-badge">Requires LND</span>
-                  </div>
-                  <button
-                    class="copy-btn"
-                    type="button"
-                    data-copy="cmd-doctor"
-                    hidden
-                    aria-label="Copy preflight check command"
-                  >Copy</button>
-                </div>
-                <pre
-                  tabindex="0"
-                  role="region"
-                  aria-labelledby="step-doctor-title"
-                ><code id="cmd-doctor">nix run .#dev -- run doctor</code></pre>
-              </div>
-              <div class="bench-command">
-                <div class="bench-command-head">
-                  <div class="bench-command-meta">
-                    <h4 id="step-api-title">Live Cashu API</h4>
-                    <span class="bench-badge">Mint running</span>
-                  </div>
-                  <button
-                    class="copy-btn"
-                    type="button"
-                    data-copy="cmd-api"
-                    hidden
-                    aria-label="Copy live Cashu API commands"
-                  >Copy</button>
-                </div>
-                <pre
-                  tabindex="0"
-                  role="region"
-                  aria-labelledby="step-api-title"
-                ><code id="cmd-api">curl -s http://127.0.0.1:8080/v1/info | jq
-curl -s http://127.0.0.1:8080/v1/keys | jq</code></pre>
-              </div>
-              <div class="bench-command">
-                <div class="bench-command-head">
-                  <div class="bench-command-meta">
-                    <h4 id="step-test-title">Offline tests</h4>
-                    <span class="bench-badge">No LND</span>
-                  </div>
-                  <button
-                    class="copy-btn"
-                    type="button"
-                    data-copy="cmd-test"
-                    hidden
-                    aria-label="Copy offline test command"
-                  >Copy</button>
-                </div>
-                <pre
-                  tabindex="0"
-                  role="region"
-                  aria-labelledby="step-test-title"
-                ><code id="cmd-test">nix run --no-update-lock-file .#dev -- test</code></pre>
-              </div>
-              <div class="bench-command">
-                <div class="bench-command-head">
-                  <div class="bench-command-meta">
-                    <h4 id="step-image-title">OCI image</h4>
-                    <span class="bench-badge">Linux only</span>
-                  </div>
-                  <button
-                    class="copy-btn"
-                    type="button"
-                    data-copy="cmd-image"
-                    hidden
-                    aria-label="Copy OCI image build command"
-                  >Copy</button>
-                </div>
-                <pre
-                  tabindex="0"
-                  role="region"
-                  aria-labelledby="step-image-title"
-                ><code id="cmd-image">nix build .#image</code></pre>
-              </div>
-            </div>
-            <p class="bench-note">
-              <code>serialmint doctor</code> runs read-only checks including LND wallet balance
-              permissions without starting listeners, applying migrations, or writing keys. It
-              fails while migrations are pending, so boot the mint once first. Run the live API
-              commands in another terminal while the mint is up; offline tests run workspace
-              <code>nextest</code> and doctests on isolated Postgres without live LND; the rootless
-              (<code>uid 65532</code>) OCI container image builds on <code>x86_64-linux</code> /
-              <code>aarch64-linux</code>.
-            </p>
-          </li>
-        </ol>
-        <span id="copy-status" class="sr-only" role="status" aria-live="polite"></span>
-
-        <ul class="resource-strip runbook-strip" aria-label="Day-2 operator runbooks">
-          <li>
-            <a
-    href="https://github.com/lorenzolfm/serialmint/blob/main/docs/runbooks/keyset-rotation.md"
-            >
-              <strong>Runbook: Keyset rotation</strong>
-              <span>Step-up rotation and verification across pods</span>
-            </a>
-          </li>
-          <li>
-            <a
-    href="https://github.com/lorenzolfm/serialmint/blob/main/docs/runbooks/fee-updates.md"
-            >
-              <strong>Runbook: Fee updates</strong>
-              <span>Set or change <code>input_fee_ppk</code> via rotation</span>
-            </a>
-          </li>
-          <li>
-            <a
-    href="https://github.com/lorenzolfm/serialmint/blob/main/docs/runbooks/stuck-melts.md"
-            >
-              <strong>Runbook: Stuck melts</strong>
-              <span>Triage, dead outbox revival &amp; reconciliation</span>
-            </a>
-          </li>
-          <li>
-            <a
+)</code><button type="button" data-copy-from="env">Copy</button></div>
+</details>
+<div class="cmd"><code>nix run .#dev -- run
+nix run .#dev -- run doctor</code><button type="button" data-copy="nix run .#dev -- run"
+>Copy</button></div>
+</div>
+<p class="lead">The first boot runs the migrations, so <code>doctor</code> comes after it, in a
+second terminal. For production there’s a release build and an OCI image: the <a
+href="https://github.com/lorenzolfm/serialmint#quickstart-single-node-deployment">README</a> covers
+both. serialmint is at version 0.1.0 and still moving.</p>
+<p class="lead">When something goes wrong there are runbooks for <a
+href="https://github.com/lorenzolfm/serialmint/blob/main/docs/runbooks/disaster-recovery.md"
+>disaster recovery</a>, <a
+href="https://github.com/lorenzolfm/serialmint/blob/main/docs/runbooks/stuck-melts.md">stuck
+payments</a>, <a
 href="https://github.com/lorenzolfm/serialmint/blob/main/docs/runbooks/liability-reconciliation.md"
-            >
-              <strong>Runbook: Liability reconciliation</strong>
-              <span>Solvency triage, degraded LND &amp; ledger anomalies</span>
-            </a>
-          </li>
-          <li>
-            <a
-    href="https://github.com/lorenzolfm/serialmint/blob/main/docs/runbooks/disaster-recovery.md"
-            >
-              <strong>Runbook: Disaster recovery</strong>
-              <span>Secret custody, backups, LND migration &amp; lockout</span>
-            </a>
-          </li>
-        </ul>
+>books that don’t balance</a>, <a
+href="https://github.com/lorenzolfm/serialmint/blob/main/docs/runbooks/keyset-rotation.md">rotating
+keys</a> and <a
+href="https://github.com/lorenzolfm/serialmint/blob/main/docs/runbooks/fee-updates.md">changing
+fees</a>.</p>
+<p id="status" class="hush" role="status"></p>
+</section>
+</main>
 
-        <ul class="resource-strip" aria-label="Project links">
-          <li>
-            <a href="https://github.com/lorenzolfm/serialmint">
-              <strong>GitHub repository</strong>
-              <span>Source tree, flake, migrations &amp; CI</span>
-            </a>
-          </li>
-          <li>
-            <a href="https://github.com/lorenzolfm/serialmint/blob/main/README.md">
-              <strong>README: Quickstart &amp; CLI</strong>
-              <span>Setup, env vars, sizing &amp; admin CLI</span>
-            </a>
-          </li>
-          <li>
-            <a href="https://github.com/lorenzolfm/serialmint/blob/main/LICENSE">
-              <strong>MIT License</strong>
-              <span>Permissive open-source license terms</span>
-            </a>
-          </li>
-          <li>
-            <a href="https://github.com/lorenzolfm/serialmint/issues">
-              <strong>Issues &amp; roadmap</strong>
-              <span>Open milestones and NUT-15 multi-path melt</span>
-            </a>
-          </li>
-          <li>
-            <a href="https://github.com/lorenzolfm/serialmint/tree/main/cashu">
-              <strong>Pure Rust <code>cashu</code> crate</strong>
-              <span>BDHKE, DLEQ, V2 keysets &amp; vectors</span>
-            </a>
-          </li>
-          <li>
-            <a href="https://cashubtc.github.io/nuts/">
-              <strong>Cashu NUT specifications</strong>
-              <span>Upstream protocol standards</span>
-            </a>
-          </li>
-        </ul>
-      </div>
-    </section>
-  </main>
-
-  <footer class="site-footer">
-    <div class="container footer-inner">
-      <p>
-        <strong>serialmint</strong> &mdash; built by
-        <a href="https://lorenzo.sh">Lorenzo Maturano</a> &middot;
-        <a href="https://github.com/lorenzolfm/serialmint/blob/main/LICENSE">MIT License</a>.
-      </p>
-      <p class="footer-links">
-        <a href="https://github.com/lorenzolfm/serialmint">GitHub</a>
-        <a href="https://github.com/lorenzolfm/serialmint/blob/main/README.md">README</a>
-        <a href="https://github.com/lorenzolfm/serialmint/blob/main/LICENSE">License</a>
-        <a href="https://github.com/lorenzolfm/serialmint/issues">Issues</a>
-        <a href="#top">Back to top</a>
-      </p>
-    </div>
-  </footer>
+<footer class="green" data-pin="end">
+<div class="rose dawn dusk" aria-hidden="true"><svg class="a"><use href="#r1"/></svg><svg class="b"
+><use href="#r4"/></svg><svg class="c"><use href="#r2"/></svg></div>
+<p class="haze bye">Open source, under the <a
+href="https://github.com/lorenzolfm/serialmint/blob/main/LICENSE">MIT license</a>. Made by <a
+href="https://github.com/lorenzolfm">Lorenzo Maturano</a>. The protocol is <a
+href="https://github.com/cashubtc/nuts">Cashu</a>.</p>
+<img class="set" src="coin-eye.svg" alt="" width="1000" height="1000">
+</footer>
 </body>
 </html>

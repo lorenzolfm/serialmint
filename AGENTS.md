@@ -82,11 +82,13 @@ site-only pull requests; always `true` on pushes to `main`). Downstream `clippy`
   dev deny
   ```
 - **Repository lint** (`statix`, `deadnix`, `buf lint`, `buf breaking`, `ast-grep`, comments,
-  doctests, migrations, module layout, layer boundaries, `clippy.toml` parity, `actionlint`
-  with `shellcheck` for workflows, `shellcheck` for standalone shell scripts, `hadolint` for
+  doctests, migrations, module layout, layer boundaries, `clippy.toml` parity, `actionlint` with
+  `shellcheck` for workflows, `shellcheck` for standalone shell scripts, `hadolint` for
   Dockerfiles, `biome` for `site/` JS and CSS, `superhtml` for `site/` HTML, `site-drift`
-  (`.github/scripts/check-site-drift.sh`), the guarded `.env.override` snippet in `README.md`
-  and `site/index.html`, the `Day-2 Runbooks` index in `README.md`, and `docs-drift` checks):
+  (`.github/scripts/check-site-drift.sh`: the facts on the page and the endpoint, NUT, cron and
+  admin method tables in `README.md` against the code), the guarded `.env.override` snippet in
+  `README.md` and `site/index.html`, the `Day-2 Runbooks` index in `README.md`, and `docs-drift`
+  checks):
   ```sh
   dev lint
   ```
@@ -321,8 +323,8 @@ or `.github/workflows/site.yml` changed.
   ```
 - **Smoke test site container image** (build native `linux/amd64` image with `--load`, start
   nginx on an ephemeral host port mapped to container port 8080, verify HTTP 200, byte-for-byte
-  bodies matching `site/`, and content types for `/`, `/app.js`, `/styles.css`, and
-  `/favicon.svg`, and check nginx logs for errors or warnings):
+  bodies matching `site/`, and content types for `/`, `/app.js`, `/styles.css`, the SVGs,
+  `/share.jpg` and every font, and check nginx logs for errors or warnings):
   ```sh
   docker buildx build --platform linux/amd64 --load -t serialmint-site:smoke \
     -f site/Dockerfile site

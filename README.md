@@ -100,8 +100,84 @@ LND identity, even on an existing database. Verify the original node and invoice
 upgrading. See the [disaster recovery runbook](docs/runbooks/disaster-recovery.md) before
 switching nodes or restoring lost history.
 
-All seven [background crons](#background-crons) run by default, including on upgrades.
+All eight [background crons](#background-crons) run by default, including on upgrades.
 Review your cron switches before starting the first upgraded pod.
+
+## Wallet API
+
+Wallets talk to the mint over REST on `REST_SOCKET`. The mint deals in `sat` over Bolt11 only.
+
+### Endpoints
+
+Each route declares how many database transactions one request may run, and going over that
+budget is an error.
+
+| Route | NUT | Transactions | Purpose |
+| --- | --- | --- | --- |
+| `GET /v1/info` | 06 | 0 | Mint details, limits, supported NUTs and message of the day. |
+| `GET /v1/keys` | 01 | 1 | Public keys of the active keyset. |
+| `GET /v1/keys/{keyset_id}` | 01 | 1 | Public keys of one keyset, active or not. |
+| `GET /v1/keysets` | 02 | 1 | Every keyset with its unit, status and input fee. |
+| `POST /v1/mint/quote/bolt11` | 04, 20, 23 | 2 | Ask for an invoice to pay. Rate limited. |
+| `GET /v1/mint/quote/bolt11/{quote}` | 04, 23 | 1 | `UNPAID`, `PAID` or `ISSUED`. |
+| `POST /v1/mint/bolt11` | 04, 12, 20 | 3 | Sign outputs for a paid quote. |
+| `POST /v1/melt/quote/bolt11` | 05, 23 | 1 | Price the payment of an invoice. Rate limited. |
+| `GET /v1/melt/quote/bolt11/{quote}` | 05, 23 | 1 | `UNPAID`, `PENDING` or `PAID`. |
+| `POST /v1/melt/bolt11` | 05, 08, 12 | 4 | Pay an invoice with proofs and return change. |
+| `POST /v1/swap` | 03, 12 | 3 | Exchange proofs for new signatures. |
+| `POST /v1/checkstate` | 07 | 1 | `UNSPENT`, `PENDING` or `SPENT` for each proof. |
+| `POST /v1/restore` | 09, 12 | 1 | Return signatures already made for given outputs. |
+| `GET /v1/ws` | 17 | 0 | WebSocket subscriptions to quotes and proof states. |
+| `GET /healthz` | | 0 | `204` while the process serves requests. |
+| `GET /readyz` | | 0 | `200`, or `503` once shutdown has started. |
+
+Transactions that a WebSocket subscription needs run under their own budget. A mint or melt is
+between 1 and 1,000,000 sat, and one request holds at most 100 inputs, outputs or keys to look
+up.
+
+### Supported NUTs
+
+| NUT | What it covers here |
+| --- | --- |
+| 00 | Blind signatures and the token format. |
+| 01 | 32 public keys for each keyset, one for each power of two from 1 to 2,147,483,648 sat. |
+| 02 | Version 2 keyset IDs and input fees (`input_fee_ppk`). |
+| 03 | Swaps that happen completely or not at all. |
+| 04 | Minting over Bolt11. |
+| 05 | Melting over Bolt11, for invoices with or without an amount. |
+| 06 | Mint details. |
+| 07 | Proof state lookup. |
+| 08 | Unused Lightning fee reserve returned as change. |
+| 09 | Wallet restore from stored signatures. |
+| 10 | Spending conditions. Unknown kinds are refused. |
+| 11 | Locks to one or more public keys, with a locktime and refund keys. |
+| 12 | A DLEQ proof on every signature, which a wallet can check offline. |
+| 14 | Locks to a hash, with a locktime and refund keys. |
+| 17 | WebSocket subscriptions. |
+| 19 | Safe retries of mint, melt and swap requests. |
+| 20 | Mint quotes locked to their owner's public key. |
+| 23 | The Bolt11 method for quotes. |
+
+Not supported: paying one invoice across several melts (NUT-15,
+[#46](https://github.com/lorenzolfm/serialmint/issues/46)), units other than `sat`, and Lightning
+nodes other than LND.
+
+### How the Mint Protects Its State
+
+- **Isolation.** Every transaction runs `SERIALIZABLE NOT DEFERRABLE`. One that fails to serialize
+  is retried, up to 10 attempts in all.
+- **Schema.** PostgreSQL domains refuse malformed curve points, keyset IDs and Bolt11 strings. A
+  proof can be stored as spent once, an output can be signed once, and each unit has one active
+  keyset, all by unique keys in the database.
+- **Crate boundaries.** `cashu`, `database`, `features` and `handlers` don't open network
+  connections or files. `clippy.toml` bans, `cargo deny` and `ast-grep` rules hold them to that.
+  Lightning calls live in the root crate, behind the outbox, the invoice subscriber and the crons.
+- **Keys.** `MINT_SEED` derives the 32 key pairs of a keyset in memory, and keys are wiped when
+  dropped. Startup stops when a stored keyset ID doesn't match the seed. Four AES-256-GCM keys
+  encrypt database fields and admin logs, and `BLIND_INDEX_KEY` makes the lookup tags for
+  encrypted fields.
+- **Build.** The workspace forbids `unsafe` code and keeps integer overflow checks in release
+  builds. The container image runs as user 65532.
 
 ## CLI Reference
 
@@ -325,6 +401,30 @@ anomalies. An insolvent or unknown status exits 1 after printing the report. A f
 exits 1, but prints only an error on stderr. With `--json`, `ok` is true exactly when the exit
 code is 0.
 
+### Admin Methods
+
+Each command calls one method of `serialmint.admin.v1.AdminService`, and an admin needs the
+permission of the same name. These are the methods that operate the mint:
+
+| Method | Command | Purpose |
+| --- | --- | --- |
+| `RotateKeyset` | `keysets rotate` | Start a new keyset, with step-up. |
+| `ListKeysets` | `keysets list` | List keysets with their fees and status. |
+| `ListPendingMelts` | `melts list-pending` | List melts waiting on Lightning. |
+| `ReconcileStuckMelt` | `melts reconcile` | Settle or unlock a verified attempt, with step-up. |
+| `ResolvePendingMelt` | `melts resolve` | Resolve a melt by quote digest, with step-up. |
+| `ListDeadMessages` | `messages list-dead` | List outbox messages that ran out of attempts. |
+| `ReviveMessage` | `messages revive` | Try a dead message again. |
+| `DismissMessage` | `messages dismiss` | Drop a dead message, with a reason. |
+| `GetSolvency` | `solvency` | Compare what the mint owes with what the node holds. |
+| `GetControls` | `controls get` | Show the mint and melt switches and message of the day. |
+| `SetControls` | `controls set` | Stop or resume minting and melting, or set the message. |
+| `ListAdminLogs` | `logs list` | Read the record of admin calls. |
+| `ListAdmins` | `list` | List admins. |
+
+The other methods cover signing in, passkeys, TOTP, permissions and cron switches. Run
+`serialmint admin permissions methods` for every name that can be granted.
+
 ### Day-2 Runbooks
 
 - [Keyset Rotation](docs/runbooks/keyset-rotation.md) covers step-up authentication and
@@ -341,7 +441,8 @@ code is 0.
 
 ### Background Crons
 
-`serialmint` schedules eight built-in background crons, all enabled by default:
+`serialmint` schedules eight background crons, all enabled by default. `serialmint doctor` reports
+seven, as it leaves out `prune-cron-runs`, which the runner adds to look after the others:
 
 | Key | Interval | Timeout | Purpose |
 | --- | --- | --- | --- |
