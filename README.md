@@ -136,8 +136,8 @@ budget is an error.
 Every route except `/healthz` and `/readyz` also counts against the [request rate
 limit](#rate-limiting). A request body holds at most 64 KiB, or 512 KiB on the routes that take
 proofs. Transactions that a WebSocket subscription needs run under their own budget. A mint or melt
-is between 1 and 1,000,000 sat, and one request holds at most 100 inputs, outputs or keys to look
-up.
+is between 1 and 1,000,000 sat unless you change the [limits](#mint-and-melt-limits), and one
+request holds at most 100 inputs, outputs or keys to look up.
 
 ### Supported NUTs
 
@@ -240,12 +240,12 @@ email and prompt for `yes` when stdin and stderr are terminals. If either is red
 
 Run `serialmint doctor` with the server's settings. Add `--json` for the overall `ok` and
 `status` fields and a `checks` array with each check's name, status and detail. The command
-checks configuration, cron and outbox registrations, cron switches, PostgreSQL TLS posture and
-custom CA dates (`postgres_tls`), PostgreSQL capacity, recovery state and write privileges
-(`postgres_capacity`), pending migrations, stored keys and keysets (`encryption_keys`), pinned
-LND certificate dates (`lnd_tls_certificate`), LND access and chain sync, and the stored node
-identity (`lnd_probe`). It opens no listeners, runs no migrations, writes no keys and creates no
-invoices or payments.
+checks configuration (`environment`), cron and outbox registrations and cron switches
+(`cron_and_outbox`), PostgreSQL TLS posture and custom CA dates (`postgres_tls`), PostgreSQL
+capacity, recovery state and write privileges (`postgres_capacity`), pending migrations
+(`migrations`), stored keys and keysets (`encryption_keys`), pinned LND certificate dates
+(`lnd_tls_certificate`), LND access and chain sync, and the stored node identity (`lnd_probe`).
+It opens no listeners, runs no migrations, writes no keys and creates no invoices or payments.
 
 On a migrated database with an empty `lightning_cursor` and no unpaid mint quotes, startup seeds
 the cursor from LND's newest settled invoice, if there is one. `lnd_probe` runs the same discovery
@@ -306,19 +306,20 @@ Keep the plaintext connection to the mint private.
 | `keysets` | `serialmint admin keysets <list\|rotate --input-fee <ppk> [--unit sat] ...>` |
 | `logs` | `serialmint admin logs list [--before <id>\|--after <id>] [--order <asc\|desc>] ...` |
 | `melts` | `serialmint admin melts <list-pending\|reconcile\|resolve> ...` |
-| `messages` | `serialmint admin messages <list-dead [--address <a>] [--after <id>]\|revive <id>>` |
+| `messages` | `serialmint admin messages <list-dead\|revive <id>\|dismiss <id> --reason <text>>` |
 | `solvency` | `serialmint admin solvency` |
 | `activity` | `serialmint admin activity` |
+| `controls` | `serialmint admin controls <get\|set [--mint-disabled <true\|false>] ...>` |
 
 `admin permissions grant` and `revoke` accept either a short RPC name (such as `ListKeysets`) or a
 full gRPC path (`/serialmint.admin.v1.AdminService/ListKeysets`). Run
 `serialmint admin permissions methods` to list all grantable permission names offline.
 
 Add `--json` to `whoami`, `list`, `permissions list`, `crons list`, `keysets list`, `logs list`,
-`melts list-pending`, `messages list-dead`, `solvency` or `activity` for structured output. The
-commands that change something take it too: `permissions grant` and `revoke`, `crons enable` and
-`disable`, `keysets rotate`, `melts reconcile` and `resolve`, `messages revive` and `dismiss`, and
-`controls set`. Prompts and errors still go to stderr as text.
+`melts list-pending`, `messages list-dead`, `solvency`, `activity` or `controls get` for structured
+output. The commands that change something take it too: `permissions grant` and `revoke`,
+`crons enable` and `disable`, `keysets rotate`, `melts reconcile` and `resolve`, `messages revive`
+and `dismiss`, and `controls set`. Prompts and errors still go to stderr as text.
 
 `crons disable`, `keysets rotate`, `melts reconcile`, `melts resolve`, `messages revive` and
 `messages dismiss` ask you to type `yes` when stdin and stderr are terminals. If either is
@@ -390,7 +391,7 @@ See the [rotation runbook](docs/runbooks/keyset-rotation.md) before rotating.
 ### Operator Recovery Commands (Admin gRPC)
 
 After signing in (`serialmint admin sign-in <email>`), operators can inspect and recover stuck
-melts and dead outbox messages over the admin gRPC API:
+melts and dead outbox messages, and stop or resume minting and melting, over the admin gRPC API:
 
 | Command | Purpose |
 | --- | --- |
@@ -400,6 +401,15 @@ melts and dead outbox messages over the admin gRPC API:
 | `serialmint admin solvency` | Show liabilities, reserves and ledger anomalies. |
 | `serialmint admin messages list-dead` | List dead outbox messages (`--address` filter). |
 | `serialmint admin messages revive <id>` | Retry a dead message (type `yes` or pass `--yes`). |
+| `serialmint admin messages dismiss <id> --reason <text>` | Delete a message no melt needs. |
+| `serialmint admin controls get` | Show the mint and melt switches, limits and MOTD. |
+| `serialmint admin controls set --mint-disabled true` | Stop new mint quotes, with step-up. |
+| `serialmint admin controls set --melt-disabled true` | Stop new melts and quotes, with step-up. |
+
+`messages dismiss` can't be undone, asks for `yes` as `revive` does, and is refused while a pending
+melt still refers to the message. See the [stuck melts runbook](docs/runbooks/stuck-melts.md).
+Pass `false` to `controls set` to resume. The [disaster recovery
+runbook](docs/runbooks/disaster-recovery.md#planned-snapshot) pauses both for maintenance.
 
 The `GetSolvency` permission grants access to `admin solvency`. The command and the
 `check-solvency` cron use the same calculation.
@@ -695,9 +705,22 @@ refill interval, keep `PODS_MAX * 3600000 / *_GLOBAL_REFILL_MILLIS` below 25,000
 | --- | --- | --- | --- |
 | `MINT_MIN_AMOUNT` | No | `1` | Smallest mint in sats. |
 | `MINT_MAX_AMOUNT` | No | `1000000` | Largest mint in sats. |
+| `MINT_QUOTE_LIFE_SECONDS` | No | `600` | Time to pay a mint quote (`10..=2592000`). |
 | `MELT_MIN_AMOUNT` | No | `1` | Smallest melt in sats. |
 | `MELT_MAX_AMOUNT` | No | `1000000` | Largest melt in sats. |
+| `MELT_QUOTE_LIFE_SECONDS` | No | `600` | Time to use a melt quote (`1..=2592000`). |
+| `MELT_FEE_RESERVE_MIN` | No | `2` | Smallest Lightning fee reserve in sats. |
+| `MELT_FEE_RESERVE_PERCENT_DIVISOR` | No | `100` | Divides the amount to get the reserve. |
 | `MINT_LIABILITIES_MAX` | No | *(no cap)* | Most sats of ecash the mint may owe. |
+
+Each smallest amount is at least 1 and at most its largest. The largest mint, and the largest melt
+with its fee reserve, can be up to 214,748,364,800 sat. A melt quote ends when its invoice
+expires, if that comes before `MELT_QUOTE_LIFE_SECONDS`.
+
+A melt quote reserves the amount divided by `MELT_FEE_RESERVE_PERCENT_DIVISOR`, rounded up, or
+`MELT_FEE_RESERVE_MIN` if that is more. The defaults reserve 1%, and at least 2 sats. A divisor of
+`50` reserves 2%, and `0` is refused. A wallet that asks for change (NUT-08) gets back what the
+payment doesn't use.
 
 With `MINT_LIABILITIES_MAX` set, a mint quote whose amount would take the mint's liabilities past it
 gets HTTP 400 with code `20003` and a detail that names the limit. Liabilities are outstanding
@@ -706,7 +729,7 @@ Swaps and melts go on, and a melt makes room again.
 
 A quote that is already out can always be paid and minted, even past the cap: refusing it would keep
 the payer's money. Unpaid quotes don't count, or anyone could block minting for free. So quotes
-paid within their 10-minute life can together overshoot the cap. Leave a margin for that. The
+paid within `MINT_QUOTE_LIFE_SECONDS` can together overshoot the cap. Leave a margin for that. The
 server logs a warning at startup when the cap is unset.
 
 ### Database & Pool Sizing
@@ -854,6 +877,7 @@ histogram also has `_bucket`, `_sum` and `_count` series.
 | `rpc_server_call_duration_seconds` | method, status | gRPC calls. |
 | `serialmint_lightning_call_duration_seconds` | `lightning_operation`, `error_type` | LND calls. |
 | `serialmint_lnd_tls_certificate_remaining_seconds` | | Remaining LND TLS cert validity (s). |
+| `serialmint_database_tls_certificate_remaining_seconds` | | Same for `DATABASE_TLS_CERT` (s). |
 | `serialmint_settlement_listening` | | 1 while subscribed to LND's settled invoices, else 0. |
 | `serialmint_quotes` | `quote_kind`, `quote_state` | Quotes that have yet to finish. |
 | `serialmint_quote_rate_limited_total` | `endpoint`, `scope` | Rate-limited REST requests. |
@@ -911,6 +935,11 @@ histogram also has `_bucket`, `_sum` and `_count` series.
   drops below `2592000` (30 days) and page immediately on `== 0`; rotate without downtime using
   the LND TLS rotation section of the
   [liability reconciliation runbook](docs/runbooks/liability-reconciliation.md).
+- `serialmint_database_tls_certificate_remaining_seconds` is the same for the PostgreSQL CAs in
+  `DATABASE_TLS_CERT`, with the same hourly logs. It isn't exported while `DATABASE_TLS_CERT` is
+  unset. Alert below `2592000` (30 days) and page on `== 0`. PostgreSQL connections don't check
+  the CAs' own dates, so they go on working after a CA expires. Rotate with the PostgreSQL TLS CA
+  section of the [liability reconciliation runbook](docs/runbooks/liability-reconciliation.md).
 - `serialmint_quotes` is counted once a minute, for `mint` quotes `unpaid` or `paid` (and not yet
   fully issued) and `melt` quotes `unpaid` or `pending`. Finished quotes aren't counted. Expired
   unpaid quotes are, until `expire-quotes` deletes them.

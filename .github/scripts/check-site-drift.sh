@@ -276,22 +276,6 @@ crons="$(entries src/crons.rs 'pub static CRONS:')"
 handlers="$(entries src/messages.rs 'pub static HANDLERS:')"
 page_says "cron_and_outbox: ${crons} crons and ${handlers} outbox handlers registered"
 
-built_in="$(constant src/cron.rs BUILT_IN_COUNT)"
-mapfile -t cron_names < <(
-  for file in src/cron.rs src/crons.rs; do
-    code_above_tests "$file" | tr '\n' ' ' |
-      grep --only-matching --extended-regexp 'Cron::new\( *"[^"]+"' | cut -d '"' -f 2
-  done | sort
-)
-if [ "${#cron_names[@]}" -ne "$((crons + built_in))" ]; then
-  fail "parsed ${#cron_names[@]} cron names, the code registers $((crons + built_in)) crons"
-fi
-mapfile -t documented_crons < <(section_rows '### Background Crons' | grep '^[a-z]' |
-  grep --invert-match --fixed-strings '.' | sort)
-if [ "${cron_names[*]}" != "${documented_crons[*]}" ]; then
-  fail "${readme} lists crons ${documented_crons[*]}, the code has ${cron_names[*]}"
-fi
-
 refusal_code() {
   number handlers/src/rest/cashu.rs "^ *Self::$1 => ([0-9]+),\$"
 }
