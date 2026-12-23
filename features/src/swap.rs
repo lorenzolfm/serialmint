@@ -383,9 +383,11 @@ type SignedOutputChunk =
     (Vec<database::queries::blind_signatures::NewBlindSignature>, Vec<IssuedSignature>);
 
 fn host_parallelism() -> std::num::NonZeroUsize {
-    static PARALLELISM: std::sync::OnceLock<std::num::NonZeroUsize> = std::sync::OnceLock::new();
+    static PARALLELISM: std::sync::LazyLock<std::num::NonZeroUsize> =
+        std::sync::LazyLock::new(|| {
+            std::thread::available_parallelism().unwrap_or(std::num::NonZeroUsize::MIN)
+        });
     *PARALLELISM
-        .get_or_init(|| std::thread::available_parallelism().unwrap_or(std::num::NonZeroUsize::MIN))
 }
 
 fn batch_pool_thread_count(parallelism: std::num::NonZeroUsize) -> std::num::NonZeroUsize {
@@ -393,8 +395,7 @@ fn batch_pool_thread_count(parallelism: std::num::NonZeroUsize) -> std::num::Non
 }
 
 fn batch_thread_pool() -> Option<&'static rayon::ThreadPool> {
-    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
-    POOL.get_or_init(|| {
+    static POOL: std::sync::LazyLock<Option<rayon::ThreadPool>> = std::sync::LazyLock::new(|| {
         let num_threads = batch_pool_thread_count(host_parallelism());
         match rayon::ThreadPoolBuilder::new()
             .num_threads(num_threads.get())
@@ -411,8 +412,8 @@ fn batch_thread_pool() -> Option<&'static rayon::ThreadPool> {
                 None
             },
         }
-    })
-    .as_ref()
+    });
+    POOL.as_ref()
 }
 
 pub(crate) fn batch_worker_count(item_count: usize, available_parallelism: usize) -> BatchWorkers {

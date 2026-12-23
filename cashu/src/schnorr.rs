@@ -137,13 +137,7 @@ struct ProbeEntry {
 static PROBE_WATCHERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(feature = "testing")]
-static PROBE_REGISTRY: std::sync::OnceLock<std::sync::Mutex<Vec<ProbeEntry>>> =
-    std::sync::OnceLock::new();
-
-#[cfg(feature = "testing")]
-fn probe_registry() -> &'static std::sync::Mutex<Vec<ProbeEntry>> {
-    PROBE_REGISTRY.get_or_init(|| std::sync::Mutex::new(Vec::new()))
-}
+static PROBE_REGISTRY: std::sync::Mutex<Vec<ProbeEntry>> = std::sync::Mutex::new(Vec::new());
 
 #[cfg(feature = "testing")]
 fn record_schnorr_verification(digest: &[u8; 32]) {
@@ -151,7 +145,7 @@ fn record_schnorr_verification(digest: &[u8; 32]) {
         return;
     }
     let count = {
-        let entries = probe_registry()
+        let entries = PROBE_REGISTRY
             .lock()
             .unwrap_or_else(|_| unreachable!("schnorr probe registry mutex is never poisoned"));
         for entry in entries.iter().take(PROBE_WATCHERS_MAX) {
@@ -176,7 +170,7 @@ impl SchnorrVerificationProbe {
         let digest: [u8; 32] = sha2::Sha256::digest(message).into();
         let counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (pushed, previous, after) = {
-            let mut entries = probe_registry()
+            let mut entries = PROBE_REGISTRY
                 .lock()
                 .unwrap_or_else(|_| unreachable!("schnorr probe registry mutex is never poisoned"));
             if entries.len() < PROBE_WATCHERS_MAX {
@@ -204,7 +198,7 @@ impl SchnorrVerificationProbe {
     pub fn watcher_count_for_message(message: &[u8]) -> usize {
         let digest: [u8; 32] = sha2::Sha256::digest(message).into();
         let (total, matched) = {
-            let entries = probe_registry()
+            let entries = PROBE_REGISTRY
                 .lock()
                 .unwrap_or_else(|_| unreachable!("schnorr probe registry mutex is never poisoned"));
             let matched = entries
@@ -224,7 +218,7 @@ impl SchnorrVerificationProbe {
 impl Drop for SchnorrVerificationProbe {
     fn drop(&mut self) {
         let (before, after, previous) = {
-            let mut entries = probe_registry()
+            let mut entries = PROBE_REGISTRY
                 .lock()
                 .unwrap_or_else(|_| unreachable!("schnorr probe registry mutex is never poisoned"));
             let before = entries.len();

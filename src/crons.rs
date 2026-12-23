@@ -696,11 +696,11 @@ impl SolvencyMetrics {
 }
 
 fn solvency_metrics() -> &'static SolvencyMetrics {
-    static METRICS: std::sync::OnceLock<SolvencyMetrics> = std::sync::OnceLock::new();
-    METRICS.get_or_init(|| {
+    static METRICS: std::sync::LazyLock<SolvencyMetrics> = std::sync::LazyLock::new(|| {
         let meter = opentelemetry::global::meter(env!("CARGO_PKG_NAME"));
         SolvencyMetrics::new(&meter)
-    })
+    });
+    &METRICS
 }
 
 pub async fn check_solvency_once(

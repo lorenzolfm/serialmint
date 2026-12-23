@@ -29,16 +29,15 @@ pub struct Opened {
 impl Drop for Opened {
     fn drop(&mut self) {
         if !self.answered {
-            static UNANSWERED: std::sync::OnceLock<opentelemetry::metrics::Counter<u64>> =
-                std::sync::OnceLock::new();
-            let unanswered = UNANSWERED.get_or_init(|| {
-                opentelemetry::global::meter(crate::SERVICE_NAME)
-                    .u64_counter("admin.logs.unanswered")
-                    .with_description("Admin requests whose code their log doesn't hold")
-                    .with_unit("{request}")
-                    .build()
-            });
-            unanswered.add(1, &[]);
+            static UNANSWERED: std::sync::LazyLock<opentelemetry::metrics::Counter<u64>> =
+                std::sync::LazyLock::new(|| {
+                    opentelemetry::global::meter(crate::SERVICE_NAME)
+                        .u64_counter("admin.logs.unanswered")
+                        .with_description("Admin requests whose code their log doesn't hold")
+                        .with_unit("{request}")
+                        .build()
+                });
+            UNANSWERED.add(1, &[]);
         }
     }
 }
