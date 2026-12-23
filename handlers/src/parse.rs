@@ -8,6 +8,12 @@ pub(crate) struct FieldError {
     error: String,
 }
 
+impl FieldError {
+    pub(crate) const fn field(&self) -> &'static str {
+        self.field
+    }
+}
+
 impl std::fmt::Display for FieldError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(formatter, "{} {}", self.field, self.error)

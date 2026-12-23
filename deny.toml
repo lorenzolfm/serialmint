@@ -94,7 +94,11 @@ deny = [
     "tonic-health",
     "tonic-prost",
     "tonic-reflection",
+    "tonic-types",
   ], reason = "features and the pure crates name no gRPC transport" },
+  { crate = "tonic-types", wrappers = [
+    "handlers",
+  ], reason = "only handlers reads and writes gRPC error details" },
   { crate = "tonic-health", wrappers = [
     "serialmint",
   ], reason = "only serialmint runs gRPC servers" },

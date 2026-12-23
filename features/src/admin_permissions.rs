@@ -397,7 +397,7 @@ async fn holds(
 pub enum PermissionRefused {
     NoSession,
     MustChangePassword,
-    Forbidden,
+    Forbidden(Permission),
 }
 
 impl From<crate::admin_sessions::FreshRefused> for PermissionRefused {
@@ -424,7 +424,7 @@ pub(crate) async fn permitted(
         },
     };
     if !holds(connection, &admin, permission).await? {
-        return Ok(std::ops::ControlFlow::Break(PermissionRefused::Forbidden));
+        return Ok(std::ops::ControlFlow::Break(PermissionRefused::Forbidden(permission)));
     }
     Ok(std::ops::ControlFlow::Continue(admin))
 }
@@ -443,7 +443,7 @@ where
         token,
         async move |connection, admin| {
             if !holds(connection, &admin, permission).await? {
-                return Ok(std::ops::ControlFlow::Break(PermissionRefused::Forbidden));
+                return Ok(std::ops::ControlFlow::Break(PermissionRefused::Forbidden(permission)));
             }
             Ok(std::ops::ControlFlow::Continue(query(connection).await?))
         },
@@ -475,7 +475,7 @@ pub(crate) async fn fresh_admin<'fresh>(
         permission.method(),
     );
     if live.await?.is_none() {
-        return Ok(std::ops::ControlFlow::Break(Refused::Forbidden));
+        return Ok(std::ops::ControlFlow::Break(Refused::Forbidden(permission)));
     }
     Ok(std::ops::ControlFlow::Continue(fresh_admin))
 }
@@ -483,7 +483,7 @@ pub(crate) async fn fresh_admin<'fresh>(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refused {
     StepUp(crate::admin_step_up::Refused),
-    Forbidden,
+    Forbidden(Permission),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1267,31 +1267,37 @@ pub(crate) mod tests {
         let unknown = crate::admin_sessions::Token::generate().unwrap();
         let id = database::queries::outbox::MessageId::parse("1").unwrap();
         let addresses = [database::queries::outbox::Address::new("a-message")];
-        let cases = [
-            (&unknown, crate::admin_permissions::PermissionRefused::NoSession),
-            (
-                &issued.signed_in.token,
-                crate::admin_permissions::PermissionRefused::MustChangePassword,
-            ),
-            (&first.token, crate::admin_permissions::PermissionRefused::Forbidden),
+        let no_session = |_| crate::admin_permissions::PermissionRefused::NoSession;
+        let must_change = |_| crate::admin_permissions::PermissionRefused::MustChangePassword;
+        let forbidden = crate::admin_permissions::PermissionRefused::Forbidden;
+        let cases: [(_, fn(_) -> _); 3] = [
+            (&unknown, no_session),
+            (&issued.signed_in.token, must_change),
+            (&first.token, forbidden),
         ];
         for (token, refused) in cases {
             let melts = crate::melt::list_pending_melts(&setup.database, token, None);
             assert_eq!(
                 melts.await.unwrap(),
-                crate::melt::ListPendingMeltsOutcome::Refused(refused)
+                crate::melt::ListPendingMeltsOutcome::Refused(refused(
+                    crate::admin_permissions::Permission::LIST_PENDING_MELTS
+                ))
             );
             let messages =
                 crate::admin_outbox::list_dead_messages(&setup.database, token, None, None);
             assert_eq!(
                 messages.await.unwrap(),
-                crate::admin_outbox::ListDeadMessagesOutcome::Refused(refused)
+                crate::admin_outbox::ListDeadMessagesOutcome::Refused(refused(
+                    crate::admin_permissions::Permission::LIST_DEAD_MESSAGES
+                ))
             );
             let revive =
                 crate::admin_outbox::revive_message(&setup.database, token, id, &addresses);
             assert_eq!(
                 revive.await.unwrap(),
-                crate::admin_outbox::ReviveMessageOutcome::Refused(refused)
+                crate::admin_outbox::ReviveMessageOutcome::Refused(refused(
+                    crate::admin_permissions::Permission::REVIVE_MESSAGE
+                ))
             );
         }
 
@@ -1361,7 +1367,9 @@ pub(crate) mod tests {
         assert_eq!(
             revive().await.unwrap(),
             crate::admin_outbox::ReviveMessageOutcome::Refused(
-                crate::admin_permissions::PermissionRefused::Forbidden,
+                crate::admin_permissions::PermissionRefused::Forbidden(
+                    crate::admin_permissions::Permission::REVIVE_MESSAGE
+                ),
             ),
         );
 
@@ -1376,7 +1384,9 @@ pub(crate) mod tests {
         assert_eq!(
             revive().await.unwrap(),
             crate::admin_outbox::ReviveMessageOutcome::Refused(
-                crate::admin_permissions::PermissionRefused::Forbidden,
+                crate::admin_permissions::PermissionRefused::Forbidden(
+                    crate::admin_permissions::Permission::REVIVE_MESSAGE
+                ),
             ),
         );
         assert_eq!(list().await.unwrap(), listed);
@@ -1576,7 +1586,9 @@ pub(crate) mod tests {
         assert_eq!(
             revoked.unwrap(),
             crate::admin_permissions::RevokeOutcome::Refused(
-                crate::admin_permissions::Refused::Forbidden
+                crate::admin_permissions::Refused::Forbidden(
+                    crate::admin_permissions::Permission::REVOKE
+                )
             )
         );
         let attempts = setup.attempts().await;
@@ -1649,8 +1661,10 @@ pub(crate) mod tests {
         let revoked = revoke_with(&setup, &first, new, first.public_id, "GrantPermission").await;
 
         let forbidden = crate::admin_permissions::Refused::Forbidden;
-        assert_eq!(granted, crate::admin_permissions::GrantOutcome::Refused(forbidden));
-        assert_eq!(revoked, crate::admin_permissions::RevokeOutcome::Refused(forbidden));
+        let no_grant = forbidden(crate::admin_permissions::Permission::GRANT);
+        assert_eq!(granted, crate::admin_permissions::GrantOutcome::Refused(no_grant));
+        let no_revoke = forbidden(crate::admin_permissions::Permission::REVOKE);
+        assert_eq!(revoked, crate::admin_permissions::RevokeOutcome::Refused(no_revoke));
         assert_eq!(setup.attempts().await, before);
         assert_eq!(grants(&setup).await.len(), 1);
     }
@@ -1715,7 +1729,9 @@ pub(crate) mod tests {
 
         let refused = [
             crate::admin_permissions::ListOutcome::Refused(
-                crate::admin_permissions::PermissionRefused::Forbidden,
+                crate::admin_permissions::PermissionRefused::Forbidden(
+                    crate::admin_permissions::Permission::LIST,
+                ),
             ),
             crate::admin_permissions::ListOutcome::Refused(
                 crate::admin_permissions::PermissionRefused::NoSession,
@@ -1977,7 +1993,9 @@ pub(crate) mod tests {
             assert_eq!(revoked.unwrap(), crate::admin_permissions::RevokeOutcome::Revoked);
             let by_the_revoked = by_the_revoked.unwrap();
             let forbidden = crate::admin_permissions::GrantOutcome::Refused(
-                crate::admin_permissions::Refused::Forbidden,
+                crate::admin_permissions::Refused::Forbidden(
+                    crate::admin_permissions::Permission::GRANT,
+                ),
             );
             assert!(
                 [crate::admin_permissions::GrantOutcome::Granted, forbidden]
@@ -2264,7 +2282,9 @@ pub(crate) mod tests {
         .await;
         assert_eq!(
             outcome.unwrap(),
-            std::ops::ControlFlow::Break(crate::admin_permissions::PermissionRefused::Forbidden)
+            std::ops::ControlFlow::Break(crate::admin_permissions::PermissionRefused::Forbidden(
+                crate::admin_permissions::Permission::LIST
+            ))
         );
         assert_eq!(counts, read_only);
 
@@ -2281,7 +2301,9 @@ pub(crate) mod tests {
         .await;
         assert_eq!(
             outcome.unwrap(),
-            std::ops::ControlFlow::Break(crate::admin_permissions::PermissionRefused::Forbidden)
+            std::ops::ControlFlow::Break(crate::admin_permissions::PermissionRefused::Forbidden(
+                crate::admin_permissions::Permission::LIST
+            ))
         );
         assert_eq!(counts, read_then_write);
         assert_eq!(

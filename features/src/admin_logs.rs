@@ -559,7 +559,9 @@ mod tests {
         assert!(matches!(
             forbidden,
             crate::admin_logs::ListOutcome::Refused(
-                crate::admin_permissions::PermissionRefused::Forbidden,
+                crate::admin_permissions::PermissionRefused::Forbidden(
+                    crate::admin_permissions::Permission::LIST_ADMIN_LOGS
+                ),
             )
         ));
 

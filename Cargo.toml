@@ -218,6 +218,7 @@ tonic-health = { version = "0.14.9", default-features = false }
 tonic-prost = { version = "0.14.9", default-features = false }
 tonic-prost-build = { version = "0.14.9", features = ["transport"], default-features = false }
 tonic-reflection = { version = "0.14.9", features = ["server"], default-features = false }
+tonic-types = { version = "0.14.9", default-features = false }
 tower = { version = "0.5.3", default-features = false }
 tracing = { version = "0.1.44", features = ["std"], default-features = false }
 tracing-opentelemetry = { version = "0.34.0", default-features = false }

@@ -35,7 +35,7 @@ See [Fee Updates](fee-updates.md) for first boot and fee calculations.
 
 2. Record the active `sat` keyset ID, derivation index and `fee_ppk`. Decide whether to keep the
    fee or change it. Each unit has indexes `0..=999`. Each rotation uses the next index.
-   Stop if the active index is 999. Further rotation returns `RESOURCE_EXHAUSTED`.
+   Stop if the active index is 999. The server refuses further rotation of that unit.
 
 ## Rotate the Active Keyset
 
@@ -89,9 +89,9 @@ serialmint admin keysets rotate --input-fee 50 --expected-active-keyset-id "$act
 ## Concurrency and Failure Modes
 
 - The CLI sends the ID from the confirmation prompt as `expected_active_keyset_id`. If the
-  active keyset has changed, the server returns `FAILED_PRECONDITION` with
-  `expected_active_keyset_id: the active keyset has already changed`. List keysets again and
-  reassess the fee before retrying.
+  active keyset has changed, the server refuses the rotation and the CLI prints
+  `--expected-active-keyset-id: the active keyset has already changed`, then the command that
+  lists keysets. List them again and reassess the fee before retrying.
 - If the connection drops or the result is unclear, check `serialmint admin keysets list`
   before retrying. The transaction may have committed. Retrying without an explicit ID
   fetches a fresh ID and can rotate a second time.

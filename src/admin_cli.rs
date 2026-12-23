@@ -2125,8 +2125,205 @@ fn authorized<T>(
     request
 }
 
-fn format_status(status: &tonic::Status) -> String {
-    format!("{}: {}", status.code(), status.message().replace('\n', "\\n"))
+const fn status_label(code: tonic::Code) -> &'static str {
+    match code {
+        tonic::Code::Ok => "unexpected reply",
+        tonic::Code::Cancelled => "request cancelled",
+        tonic::Code::Unknown => "result unknown",
+        tonic::Code::InvalidArgument => "invalid request",
+        tonic::Code::DeadlineExceeded => "request timed out",
+        tonic::Code::NotFound => "not found",
+        tonic::Code::AlreadyExists => "already exists",
+        tonic::Code::PermissionDenied => "not allowed",
+        tonic::Code::ResourceExhausted => "limit reached",
+        tonic::Code::FailedPrecondition => "not possible now",
+        tonic::Code::Aborted => "conflict",
+        tonic::Code::OutOfRange => "out of range",
+        tonic::Code::Unimplemented => "not supported by this server",
+        tonic::Code::Internal => "server error",
+        tonic::Code::Unavailable => "server unavailable",
+        tonic::Code::DataLoss => "server data lost",
+        tonic::Code::Unauthenticated => "authentication failed",
+    }
+}
+
+fn argument_of(rpc: features::admin_permissions::Rpc, field: &str) -> Option<&'static str> {
+    match (rpc, field) {
+        (_, "password") => Some("password"),
+        (_, "current_password") => Some("current password"),
+        (_, "new_password") => Some("new password"),
+        (_, "totp_code") => Some("TOTP code"),
+        (_, "recovery_code") => Some("recovery code"),
+        (features::admin_permissions::Rpc::SignIn, "email") => Some("<email>"),
+        (
+            features::admin_permissions::Rpc::GrantPermission
+            | features::admin_permissions::Rpc::RevokePermission
+            | features::admin_permissions::Rpc::ListPermissions,
+            "public_id",
+        ) => Some("<public_id>"),
+        (
+            features::admin_permissions::Rpc::GrantPermission
+            | features::admin_permissions::Rpc::RevokePermission,
+            "method",
+        ) => Some("<method>"),
+        (features::admin_permissions::Rpc::GrantPermission, "expires_at") => Some("--expires-at"),
+        (
+            features::admin_permissions::Rpc::ListPermissions
+            | features::admin_permissions::Rpc::ListDeadMessages
+            | features::admin_permissions::Rpc::ListAdminLogs
+            | features::admin_permissions::Rpc::ListAdmins,
+            "after",
+        )
+        | (features::admin_permissions::Rpc::ListPendingMelts, "after.id" | "after.pending_at") => {
+            Some("--after")
+        },
+        (features::admin_permissions::Rpc::SetCronEnabled, "key") => Some("<key>"),
+        (features::admin_permissions::Rpc::RotateKeyset, "unit") => Some("--unit"),
+        (features::admin_permissions::Rpc::RotateKeyset, "input_fee.parts_per_thousand") => {
+            Some("--input-fee")
+        },
+        (features::admin_permissions::Rpc::RotateKeyset, "expected_active_keyset_id") => {
+            Some("--expected-active-keyset-id")
+        },
+        (features::admin_permissions::Rpc::ReconcileStuckMelt, "id") => Some("--id"),
+        (features::admin_permissions::Rpc::ReconcileStuckMelt, "expected_pay_message_id") => {
+            Some("--pay-message-id")
+        },
+        (features::admin_permissions::Rpc::ReconcileStuckMelt, "expected_payment_hash") => {
+            Some("--payment-hash")
+        },
+        (features::admin_permissions::Rpc::ResolvePendingMelt, "quote_digest" | "id") => {
+            Some("<quote-digest>")
+        },
+        (features::admin_permissions::Rpc::ResolvePendingMelt, "expected_state_version") => {
+            Some("--state-version")
+        },
+        (
+            features::admin_permissions::Rpc::ReconcileStuckMelt
+            | features::admin_permissions::Rpc::ResolvePendingMelt,
+            "resolution.settle.preimage" | "preimage",
+        ) => Some("--preimage (secret prompt)"),
+        (
+            features::admin_permissions::Rpc::ReconcileStuckMelt
+            | features::admin_permissions::Rpc::ResolvePendingMelt,
+            "resolution.settle.fee_paid_satoshis",
+        ) => Some("--fee-paid"),
+        (
+            features::admin_permissions::Rpc::ReconcileStuckMelt
+            | features::admin_permissions::Rpc::ResolvePendingMelt
+            | features::admin_permissions::Rpc::DismissMessage,
+            "reason",
+        ) => Some("--reason"),
+        (features::admin_permissions::Rpc::ListDeadMessages, "address") => Some("--address"),
+        (
+            features::admin_permissions::Rpc::ReviveMessage
+            | features::admin_permissions::Rpc::DismissMessage,
+            "id",
+        ) => Some("<id>"),
+        (features::admin_permissions::Rpc::ListAdminLogs, "before") => Some("--before"),
+        (features::admin_permissions::Rpc::ListAdminLogs, "page_size") => Some("--page-size"),
+        (features::admin_permissions::Rpc::ListAdminLogs, "methods") => Some("--method"),
+        (features::admin_permissions::Rpc::ListAdminLogs, "admin_public_id") => Some("--admin"),
+        (features::admin_permissions::Rpc::ListAdminLogs, "response_codes") => Some("--code"),
+        (features::admin_permissions::Rpc::ListAdminLogs, "from") => Some("--since"),
+        (features::admin_permissions::Rpc::ListAdminLogs, "to") => Some("--until"),
+        (features::admin_permissions::Rpc::SetControls, "set") => Some("--motd"),
+        _ => None,
+    }
+}
+
+fn without_field<'message>(message: &'message str, field: &str) -> &'message str {
+    match message.split_once(": ") {
+        Some((named, cause)) if field.ends_with(named) => cause,
+        _ => message.strip_prefix(field).map_or(message, str::trim_start),
+    }
+}
+
+const fn state_command(rpc: features::admin_permissions::Rpc) -> Option<&'static str> {
+    match rpc {
+        features::admin_permissions::Rpc::SetCronEnabled => Some("serialmint admin crons list"),
+        features::admin_permissions::Rpc::RotateKeyset => Some("serialmint admin keysets list"),
+        features::admin_permissions::Rpc::ReconcileStuckMelt
+        | features::admin_permissions::Rpc::ResolvePendingMelt => {
+            Some("serialmint admin melts list-pending")
+        },
+        features::admin_permissions::Rpc::ReviveMessage
+        | features::admin_permissions::Rpc::DismissMessage => {
+            Some("serialmint admin messages list-dead")
+        },
+        _ => None,
+    }
+}
+
+const fn recovery_command(
+    rpc: features::admin_permissions::Rpc,
+    refusal: handlers::grpc::admin::refusal::Refusal,
+) -> Option<&'static str> {
+    match refusal {
+        handlers::grpc::admin::refusal::Refusal::NoSession => {
+            Some("serialmint admin sign-in <email>")
+        },
+        handlers::grpc::admin::refusal::Refusal::MustChangePassword => {
+            Some("serialmint admin change-password")
+        },
+        handlers::grpc::admin::refusal::Refusal::LockedOut
+        | handlers::grpc::admin::refusal::Refusal::ChangedMeanwhile => None,
+        handlers::grpc::admin::refusal::Refusal::TotpOn => Some("serialmint admin totp remove"),
+        handlers::grpc::admin::refusal::Refusal::NoTotpEnrolment
+        | handlers::grpc::admin::refusal::Refusal::TotpEnrolmentExpired => {
+            Some("serialmint admin totp enrol")
+        },
+        handlers::grpc::admin::refusal::Refusal::NoAdmin
+        | handlers::grpc::admin::refusal::Refusal::NoActiveAdmin => Some("serialmint admin list"),
+        handlers::grpc::admin::refusal::Refusal::AlreadyGranted
+        | handlers::grpc::admin::refusal::Refusal::NoLiveGrant => {
+            Some("serialmint admin permissions list <public_id>")
+        },
+        handlers::grpc::admin::refusal::Refusal::MessageHasPendingMelt => {
+            Some("serialmint admin melts list-pending")
+        },
+        _ => state_command(rpc),
+    }
+}
+
+fn format_status(rpc: features::admin_permissions::Rpc, status: &tonic::Status) -> String {
+    let detail = handlers::grpc::admin::refusal::Detail::of(status);
+    let message = status.message();
+    let field = detail
+        .as_ref()
+        .and_then(handlers::grpc::admin::refusal::Detail::field)
+        .or_else(|| message.split_once(": ").map(|(field, _)| field));
+    let argument = field.and_then(|field| Some((field, argument_of(rpc, field)?)));
+    let (subject, cause) = match argument {
+        Some((field, argument)) => (argument, without_field(message, field)),
+        None => (status_label(status.code()), message),
+    };
+    let run = |command| format!("; run `{command}`");
+    let (cause, next_step) = match detail {
+        Some(handlers::grpc::admin::refusal::Detail::Forbidden(permission)) => {
+            let name = permission.method().name();
+            let next_step = format!(
+                "; ask an admin who holds GrantPermission to run `serialmint admin permissions \
+                 grant <public_id> {name}` with your public_id from `serialmint admin whoami`"
+            );
+            (format!("missing permission {name}"), next_step)
+        },
+        Some(handlers::grpc::admin::refusal::Detail::NotAnOutboxAddress { handled }) => {
+            let handled = handled.join(", ");
+            let known = if handled.is_empty() { "no outbox addresses" } else { &handled };
+            (cause.to_owned(), format!("; this server handles: {known}"))
+        },
+        Some(handlers::grpc::admin::refusal::Detail::Refused(refusal)) => {
+            let command = recovery_command(rpc, refusal);
+            (cause.to_owned(), command.map_or_default(run))
+        },
+        Some(handlers::grpc::admin::refusal::Detail::InvalidField(_)) | None => {
+            let command = argument.and_then(|_| state_command(rpc));
+            (cause.to_owned(), command.map_or_default(run))
+        },
+    };
+    let separator = if cause.is_empty() { "" } else { ": " };
+    crate::commands::escape_argument(&format!("{subject}{separator}{cause}{next_step}"))
 }
 
 fn format_optional_timestamp(timestamp: Option<&prost_types::Timestamp>) -> Option<String> {
@@ -2769,7 +2966,7 @@ async fn sign_in(
             second_factor: Some(second_factor),
         })
         .await
-        .map_err(|status| format_status(&status))?
+        .map_err(|status| format_status(features::admin_permissions::Rpc::SignIn, &status))?
         .into_inner();
     let token = zeroize::Zeroizing::new(response.session_token);
     write_session_token(session_file, &token)?;
@@ -2794,7 +2991,9 @@ async fn run_authenticated(
             client
                 .sign_out(authorized(crate::proto::admin::SignOutRequest {}, bearer))
                 .await
-                .map_err(|status| format_status(&status))?;
+                .map_err(|status| {
+                    format_status(features::admin_permissions::Rpc::SignOut, &status)
+                })?;
             remove_session_token(session_file)?;
             writeln!(io.out, "signed out")
                 .and_then(|()| io.out.flush())
@@ -2816,7 +3015,9 @@ async fn run_authenticated(
                 },
                 bearer,
             );
-            client.change_password(request).await.map_err(|status| format_status(&status))?;
+            client.change_password(request).await.map_err(|status| {
+                format_status(features::admin_permissions::Rpc::ChangePassword, &status)
+            })?;
             writeln!(io.out, "password changed")
                 .and_then(|()| io.out.flush())
                 .map_err(|error| format!("stdout: {error}"))?;
@@ -2825,7 +3026,7 @@ async fn run_authenticated(
             let response = client
                 .who_am_i(authorized(crate::proto::admin::WhoAmIRequest {}, bearer))
                 .await
-                .map_err(|status| format_status(&status))?
+                .map_err(|status| format_status(features::admin_permissions::Rpc::WhoAmI, &status))?
                 .into_inner();
             write_whoami(io.out, &response, json)?;
         },
@@ -2840,7 +3041,9 @@ async fn run_authenticated(
             let response = client
                 .list_admins(request)
                 .await
-                .map_err(|status| format_status(&status))?
+                .map_err(|status| {
+                    format_status(features::admin_permissions::Rpc::ListAdmins, &status)
+                })?
                 .into_inner();
             write_admins_list(io.out, &response, json)?;
         },
@@ -2848,7 +3051,9 @@ async fn run_authenticated(
             let response = client
                 .enrol_totp(authorized(crate::proto::admin::EnrolTotpRequest {}, bearer))
                 .await
-                .map_err(|status| format_status(&status))?
+                .map_err(|status| {
+                    format_status(features::admin_permissions::Rpc::EnrolTotp, &status)
+                })?
                 .into_inner();
             let otpauth_uri = zeroize::Zeroizing::new(response.otpauth_uri);
             writeln!(io.out, "otpauth_uri: {}", otpauth_uri.as_str())
@@ -2868,7 +3073,9 @@ async fn run_authenticated(
             let response = client
                 .confirm_totp(request)
                 .await
-                .map_err(|status| format_status(&status))?
+                .map_err(|status| {
+                    format_status(features::admin_permissions::Rpc::ConfirmTotp, &status)
+                })?
                 .into_inner();
             let recovery_codes = zeroize::Zeroizing::new(response.recovery_codes);
             writeln!(io.out, "totp confirmed; recovery codes:")
@@ -2882,7 +3089,9 @@ async fn run_authenticated(
             let proof = prompt_step_up(io).await?;
             let request =
                 authorized(crate::proto::admin::RemoveTotpRequest { proof: Some(proof) }, bearer);
-            client.remove_totp(request).await.map_err(|status| format_status(&status))?;
+            client.remove_totp(request).await.map_err(|status| {
+                format_status(features::admin_permissions::Rpc::RemoveTotp, &status)
+            })?;
             writeln!(io.out, "totp removed")
                 .and_then(|()| io.out.flush())
                 .map_err(|error| format!("stdout: {error}"))?;
@@ -2898,7 +3107,9 @@ async fn run_authenticated(
             let response = client
                 .list_permissions(request)
                 .await
-                .map_err(|status| format_status(&status))?
+                .map_err(|status| {
+                    format_status(features::admin_permissions::Rpc::ListPermissions, &status)
+                })?
                 .into_inner();
             write_permissions_list(io.out, &response, json)?;
         },
@@ -2917,7 +3128,9 @@ async fn run_authenticated(
                 },
                 bearer,
             );
-            client.grant_permission(request).await.map_err(|status| format_status(&status))?;
+            client.grant_permission(request).await.map_err(|status| {
+                format_status(features::admin_permissions::Rpc::GrantPermission, &status)
+            })?;
             writeln!(io.out, "permission granted")
                 .and_then(|()| io.out.flush())
                 .map_err(|error| format!("stdout: {error}"))?;
@@ -2932,7 +3145,9 @@ async fn run_authenticated(
                 },
                 bearer,
             );
-            client.revoke_permission(request).await.map_err(|status| format_status(&status))?;
+            client.revoke_permission(request).await.map_err(|status| {
+                format_status(features::admin_permissions::Rpc::RevokePermission, &status)
+            })?;
             writeln!(io.out, "permission revoked")
                 .and_then(|()| io.out.flush())
                 .map_err(|error| format!("stdout: {error}"))?;
@@ -2941,7 +3156,9 @@ async fn run_authenticated(
             let response = client
                 .list_crons(authorized(crate::proto::admin::ListCronsRequest {}, bearer))
                 .await
-                .map_err(|status| format_status(&status))?
+                .map_err(|status| {
+                    format_status(features::admin_permissions::Rpc::ListCrons, &status)
+                })?
                 .into_inner();
             write_crons_list(io.out, &response, json)?;
         },
@@ -2967,7 +3184,9 @@ async fn run_authenticated(
                 },
                 bearer,
             );
-            client.set_cron_enabled(request).await.map_err(|status| format_status(&status))?;
+            client.set_cron_enabled(request).await.map_err(|status| {
+                format_status(features::admin_permissions::Rpc::SetCronEnabled, &status)
+            })?;
             writeln!(io.out, "cron {key}: {label}")
                 .and_then(|()| io.out.flush())
                 .map_err(|error| format!("stdout: {error}"))?;
@@ -2976,7 +3195,9 @@ async fn run_authenticated(
             let response = client
                 .list_keysets(authorized(crate::proto::admin::ListKeysetsRequest {}, bearer))
                 .await
-                .map_err(|status| format_status(&status))?
+                .map_err(|status| {
+                    format_status(features::admin_permissions::Rpc::ListKeysets, &status)
+                })?
                 .into_inner();
             write_keysets_list(io.out, &response, json)?;
         },
@@ -2987,7 +3208,9 @@ async fn run_authenticated(
                 let listed = client
                     .list_keysets(authorized(crate::proto::admin::ListKeysetsRequest {}, bearer))
                     .await
-                    .map_err(|status| format_status(&status))?
+                    .map_err(|status| {
+                        format_status(features::admin_permissions::Rpc::ListKeysets, &status)
+                    })?
                     .into_inner();
                 let mut active_sat = listed.keysets.into_iter().filter(|keyset| {
                     matches!(keyset.status, Some(crate::proto::admin::keyset::Status::Active(())))
@@ -3036,7 +3259,9 @@ async fn run_authenticated(
             let rotated = client
                 .rotate_keyset(request)
                 .await
-                .map_err(|status| format_status(&status))?
+                .map_err(|status| {
+                    format_status(features::admin_permissions::Rpc::RotateKeyset, &status)
+                })?
                 .into_inner();
             writeln!(
                 io.out,
@@ -3087,7 +3312,9 @@ async fn run_authenticated(
             let response = client
                 .list_admin_logs(request)
                 .await
-                .map_err(|status| format_status(&status))?
+                .map_err(|status| {
+                    format_status(features::admin_permissions::Rpc::ListAdminLogs, &status)
+                })?
                 .into_inner();
             write_logs_list(io.out, &response, json)?;
         },
@@ -3098,7 +3325,9 @@ async fn run_authenticated(
             let response = client
                 .list_pending_melts(request)
                 .await
-                .map_err(|status| format_status(&status))?
+                .map_err(|status| {
+                    format_status(features::admin_permissions::Rpc::ListPendingMelts, &status)
+                })?
                 .into_inner();
             write_melts_list_pending(io.out, &response, json)?;
         },
@@ -3180,10 +3409,9 @@ async fn run_authenticated(
                         },
                         bearer,
                     );
-                    client
-                        .reconcile_stuck_melt(request)
-                        .await
-                        .map_err(|status| format_status(&status))?;
+                    client.reconcile_stuck_melt(request).await.map_err(|status| {
+                        format_status(features::admin_permissions::Rpc::ReconcileStuckMelt, &status)
+                    })?;
                     writeln!(io.out, "melt {} {verb}", *id)
                 },
                 features::melt::MeltAttempt::ByDigest { quote_digest, expected_state_version } => {
@@ -3201,7 +3429,12 @@ async fn run_authenticated(
                     let response = client
                         .resolve_pending_melt(request)
                         .await
-                        .map_err(|status| format_status(&status))?
+                        .map_err(|status| {
+                            format_status(
+                                features::admin_permissions::Rpc::ResolvePendingMelt,
+                                &status,
+                            )
+                        })?
                         .into_inner();
                     match response.outcome.ok_or("server returned empty resolution outcome")? {
                         crate::proto::admin::resolve_pending_melt_response::Outcome::Settled(
@@ -3226,7 +3459,9 @@ async fn run_authenticated(
             let response = client
                 .list_dead_messages(request)
                 .await
-                .map_err(|status| format_status(&status))?
+                .map_err(|status| {
+                    format_status(features::admin_permissions::Rpc::ListDeadMessages, &status)
+                })?
                 .into_inner();
             write_messages_list_dead(io.out, &response, json)?;
         },
@@ -3241,7 +3476,9 @@ async fn run_authenticated(
                 return Err("message revival aborted".to_owned());
             }
             let request = authorized(crate::proto::admin::ReviveMessageRequest { id }, bearer);
-            client.revive_message(request).await.map_err(|status| format_status(&status))?;
+            client.revive_message(request).await.map_err(|status| {
+                format_status(features::admin_permissions::Rpc::ReviveMessage, &status)
+            })?;
             writeln!(io.out, "message {id} revived")
                 .and_then(|()| io.out.flush())
                 .map_err(|error| format!("stdout: {error}"))?;
@@ -3261,7 +3498,9 @@ async fn run_authenticated(
                 crate::proto::admin::DismissMessageRequest { id: message_id, reason },
                 bearer,
             );
-            client.dismiss_message(request).await.map_err(|status| format_status(&status))?;
+            client.dismiss_message(request).await.map_err(|status| {
+                format_status(features::admin_permissions::Rpc::DismissMessage, &status)
+            })?;
             writeln!(io.out, "message {message_id} dismissed")
                 .and_then(|()| io.out.flush())
                 .map_err(|error| format!("stdout: {error}"))?;
@@ -3271,7 +3510,9 @@ async fn run_authenticated(
             let response = client
                 .get_solvency(request)
                 .await
-                .map_err(|status| format_status(&status))?
+                .map_err(|status| {
+                    format_status(features::admin_permissions::Rpc::GetSolvency, &status)
+                })?
                 .into_inner();
             return write_solvency(io.out, &response, json)
                 .map_err(|error| format!("solvency: {error}"));
@@ -3281,7 +3522,9 @@ async fn run_authenticated(
             let response = client
                 .get_controls(request)
                 .await
-                .map_err(|status| format_status(&status))?
+                .map_err(|status| {
+                    format_status(features::admin_permissions::Rpc::GetControls, &status)
+                })?
                 .into_inner();
             write_operational_controls(io.out, &response, json)?;
         },
@@ -3313,7 +3556,9 @@ async fn run_authenticated(
             let response = client
                 .set_controls(request)
                 .await
-                .map_err(|status| format_status(&status))?
+                .map_err(|status| {
+                    format_status(features::admin_permissions::Rpc::SetControls, &status)
+                })?
                 .into_inner();
             write_set_controls(io.out, &response, json)?;
         },
@@ -3352,14 +3597,15 @@ async fn confirm_controls_stop(
     let (current, unread) = match client.get_controls(request).await {
         Ok(response) => (Some(response.into_inner()), String::new()),
         Err(status) if status.code() == tonic::Code::PermissionDenied => {
-            let refused = format_status(&status);
+            let refused = format_status(features::admin_permissions::Rpc::GetControls, &status);
             let unread = format!(
-                " The current controls can't be read (GetControls: {refused}), so this may \
-                 already be stopped."
+                " The current controls can't be read ({refused}), so this may already be stopped."
             );
             (None, unread)
         },
-        Err(status) => return Err(format_status(&status)),
+        Err(status) => {
+            return Err(format_status(features::admin_permissions::Rpc::GetControls, &status));
+        },
     };
     let Some(stopped) = controls_stop(update, current.as_ref()) else {
         return Ok(());
@@ -5660,8 +5906,11 @@ mod tests {
             Some(std::path::Path::new("/a"))
         );
         assert_eq!(
-            crate::admin_cli::format_status(&tonic::Status::invalid_argument("bad\nmessage")),
-            "Client specified an invalid argument: bad\\nmessage"
+            crate::admin_cli::format_status(
+                features::admin_permissions::Rpc::WhoAmI,
+                &tonic::Status::invalid_argument("bad\nmessage"),
+            ),
+            "invalid request: bad\\nmessage"
         );
 
         let dir = std::env::temp_dir().join("serialmint-cli-helpers-test");
@@ -5772,6 +6021,372 @@ mod tests {
                 assert!(matches!(factor, crate::admin_cli::SecondFactor::Recovery(_)));
             }
         }
+    }
+
+    #[test]
+    fn a_refusal_names_what_recovers_from_it() {
+        let addresses = ["melt-pay-requested", "a-queue"].map(features::outbox::Address::new);
+        let refused = |refusal: handlers::grpc::admin::refusal::Refusal| refusal.status();
+        assert_eq!(
+            crate::admin_cli::format_status(
+                features::admin_permissions::Rpc::ListDeadMessages,
+                &handlers::grpc::admin::refusal::not_an_outbox_address(&[]),
+            ),
+            "--address: not a handled outbox address; this server handles: no outbox addresses"
+        );
+        for (rpc, status, expected) in [
+            (
+                features::admin_permissions::Rpc::ListKeysets,
+                handlers::grpc::admin::refusal::forbidden(
+                    features::admin_permissions::Permission::LIST_KEYSETS,
+                ),
+                "not allowed: missing permission ListKeysets; ask an admin who holds \
+                 GrantPermission to run `serialmint admin permissions grant <public_id> \
+                 ListKeysets` with your public_id from `serialmint admin whoami`",
+            ),
+            (
+                features::admin_permissions::Rpc::ListKeysets,
+                refused(handlers::grpc::admin::refusal::Refusal::MustChangePassword),
+                "not allowed: the password is the one the admin was made with: change it first; \
+                 run `serialmint admin change-password`",
+            ),
+            (
+                features::admin_permissions::Rpc::ListDeadMessages,
+                handlers::grpc::admin::refusal::not_an_outbox_address(&addresses),
+                "--address: not a handled outbox address; this server handles: \
+                 melt-pay-requested, a-queue",
+            ),
+            (
+                features::admin_permissions::Rpc::WhoAmI,
+                refused(handlers::grpc::admin::refusal::Refusal::NoSession),
+                "authentication failed: no session: sign in; run `serialmint admin sign-in \
+                 <email>`",
+            ),
+            (
+                features::admin_permissions::Rpc::RotateKeyset,
+                refused(handlers::grpc::admin::refusal::Refusal::ActiveKeysetChanged),
+                "--expected-active-keyset-id: the active keyset has already changed; run \
+                 `serialmint admin keysets list`",
+            ),
+            (
+                features::admin_permissions::Rpc::RotateKeyset,
+                refused(handlers::grpc::admin::refusal::Refusal::LockedOut),
+                "not allowed: the admin is locked out after failed sign-ins: try again later",
+            ),
+            (
+                features::admin_permissions::Rpc::ReconcileStuckMelt,
+                refused(handlers::grpc::admin::refusal::Refusal::MeltPaymentHashMismatch),
+                "--payment-hash: does not match the melt quote's payment hash; run `serialmint \
+                 admin melts list-pending`",
+            ),
+            (
+                features::admin_permissions::Rpc::ReconcileStuckMelt,
+                refused(handlers::grpc::admin::refusal::Refusal::MeltPreimageMismatch),
+                "--preimage (secret prompt): SHA-256 does not match the quote payment hash; run \
+                 `serialmint admin melts list-pending`",
+            ),
+            (
+                features::admin_permissions::Rpc::ResolvePendingMelt,
+                refused(handlers::grpc::admin::refusal::Refusal::MeltDispatchInProgress),
+                "<quote-digest>: outbox payment delivery is still live; wait or inspect before \
+                 failing; run `serialmint admin melts list-pending`",
+            ),
+            (
+                features::admin_permissions::Rpc::DismissMessage,
+                refused(handlers::grpc::admin::refusal::Refusal::MessageHasPendingMelt),
+                "<id>: message is still referenced by a pending melt quote; run `serialmint \
+                 admin melts list-pending`",
+            ),
+            (
+                features::admin_permissions::Rpc::GrantPermission,
+                refused(handlers::grpc::admin::refusal::Refusal::NoActiveAdmin),
+                "<public_id>: no active admin has it; run `serialmint admin list`",
+            ),
+            (
+                features::admin_permissions::Rpc::GrantPermission,
+                refused(handlers::grpc::admin::refusal::Refusal::AlreadyGranted),
+                "already exists: the admin holds a live grant of that RPC already; run \
+                 `serialmint admin permissions list <public_id>`",
+            ),
+            (
+                features::admin_permissions::Rpc::ConfirmTotp,
+                refused(handlers::grpc::admin::refusal::Refusal::NoTotpEnrolment),
+                "not possible now: no TOTP enrolment is pending: enrol first; run `serialmint \
+                 admin totp enrol`",
+            ),
+            (
+                features::admin_permissions::Rpc::EnrolTotp,
+                refused(handlers::grpc::admin::refusal::Refusal::TotpOn),
+                "not possible now: TOTP is on: remove it to enrol again; run `serialmint admin \
+                 totp remove`",
+            ),
+        ] {
+            assert_eq!(crate::admin_cli::format_status(rpc, &status), expected);
+        }
+    }
+
+    #[test]
+    fn a_status_is_plain_and_on_one_line_with_or_without_details() {
+        for (rpc, status, expected) in [
+            (
+                features::admin_permissions::Rpc::SignIn,
+                tonic::Status::unauthenticated(handlers::grpc::admin::REFUSED),
+                "authentication failed: the email, the password or the second factor is wrong, \
+                 or the admin can't sign in now",
+            ),
+            (
+                features::admin_permissions::Rpc::ListKeysets,
+                tonic::Status::permission_denied(handlers::grpc::admin::FORBIDDEN),
+                "not allowed: the admin holds no live grant of this RPC",
+            ),
+            (
+                features::admin_permissions::Rpc::RotateKeyset,
+                tonic::Status::failed_precondition(handlers::grpc::admin::ACTIVE_KEYSET_CHANGED),
+                "--expected-active-keyset-id: the active keyset has already changed; run \
+                 `serialmint admin keysets list`",
+            ),
+            (
+                features::admin_permissions::Rpc::ReconcileStuckMelt,
+                tonic::Status::invalid_argument("resolution.settle.fee_paid_satoshis: too much"),
+                "--fee-paid: too much; run `serialmint admin melts list-pending`",
+            ),
+            (
+                features::admin_permissions::Rpc::ListKeysets,
+                tonic::Status::failed_precondition(handlers::grpc::admin::ACTIVE_KEYSET_CHANGED),
+                "not possible now: expected_active_keyset_id: the active keyset has already \
+                 changed",
+            ),
+            (
+                features::admin_permissions::Rpc::GetSolvency,
+                tonic::Status::unimplemented(""),
+                "not supported by this server",
+            ),
+            (
+                features::admin_permissions::Rpc::WhoAmI,
+                tonic::Status::unknown("transport error"),
+                "result unknown: transport error",
+            ),
+            (
+                features::admin_permissions::Rpc::WhoAmI,
+                tonic::Status::internal("a\r\n\x1b[2Jb\u{202e}c"),
+                "server error: a\\r\\n\\u{1b}[2Jb\\u{202e}c",
+            ),
+            (
+                features::admin_permissions::Rpc::GrantPermission,
+                handlers::grpc::admin::refusal::invalid_field(
+                    "public_id",
+                    "public_id is not a uuid",
+                ),
+                "<public_id>: is not a uuid",
+            ),
+            (
+                features::admin_permissions::Rpc::GrantPermission,
+                handlers::grpc::admin::refusal::invalid_field(
+                    "public_id",
+                    "public_id has the wrong version: 4",
+                ),
+                "<public_id>: has the wrong version: 4",
+            ),
+            (
+                features::admin_permissions::Rpc::SetControls,
+                handlers::grpc::admin::refusal::invalid_field("set", "set: bad\n\x1b[2J"),
+                "--motd: bad\\n\\u{1b}[2J",
+            ),
+        ] {
+            assert_eq!(crate::admin_cli::format_status(rpc, &status), expected);
+        }
+        for (number, name) in (0..).zip(crate::admin_cli::GRPC_CODE_NAMES) {
+            let label = crate::admin_cli::status_label(tonic::Code::from(number));
+            assert!(!label.contains(name), "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn each_command_shows_a_refused_field_as_its_own_argument() {
+        type Case<'a> = (&'a [&'a str], &'a str, &'a [(&'static str, &'a str)], &'a str);
+
+        #[derive(Clone)]
+        struct RefusingMock(std::sync::Arc<std::sync::Mutex<&'static str>>);
+
+        impl tonic::server::NamedService for RefusingMock {
+            const NAME: &'static str = "serialmint.admin.v1.AdminService";
+        }
+
+        impl tower::Service<tonic::codegen::http::Request<tonic::body::Body>> for RefusingMock {
+            type Response = tonic::codegen::http::Response<tonic::body::Body>;
+            type Error = std::convert::Infallible;
+            type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
+
+            fn poll_ready(
+                &mut self,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Result<(), Self::Error>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+
+            fn call(
+                &mut self,
+                _req: tonic::codegen::http::Request<tonic::body::Body>,
+            ) -> Self::Future {
+                let field = *self.0.lock().unwrap();
+                let status = handlers::grpc::admin::refusal::invalid_field(
+                    field,
+                    &format!("{field}: refused"),
+                );
+                std::future::ready(Ok(status.into_http()))
+            }
+        }
+
+        let dir = test_directory("refusing-mock");
+        let token_path = dir.join("session.token");
+        crate::admin_cli::write_session_token(&token_path, "test-token").unwrap();
+        let refused_field = std::sync::Arc::new(std::sync::Mutex::new(""));
+        let mock = RefusingMock(std::sync::Arc::clone(&refused_field));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        let (shutdown, stopped) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(mock)
+                .serve_with_incoming_shutdown(incoming, async { stopped.await.unwrap() })
+                .await
+        });
+        let endpoint: crate::admin_cli::AdminEndpoint = addr.to_string().parse().unwrap();
+
+        let uid = "01955555-5555-7555-8555-555555555555";
+        let preimage = database::queries::melt_quotes::PaymentPreimage::new([0x42; 32]);
+        let hash = preimage.payment_hash().to_hex();
+        let keyset_id = format!("01{}", "a".repeat(64));
+        let digest = "a".repeat(64);
+        let rotate =
+            ["keysets", "rotate", "--input-fee", "5", "--expected-active-keyset-id", &keyset_id];
+        let settle = ["--settle", "--fee-paid", "1", "--reason", "why"];
+        let reconcile =
+            ["melts", "reconcile", "--id", "7", "--pay-message-id", "8", "--payment-hash", &hash];
+        let reconcile = [&reconcile[..], &settle[..]].concat();
+        let resolve = ["melts", "resolve", &digest, "--state-version", "1"];
+        let resolve = [&resolve[..], &settle[..]].concat();
+        let settle_input = format!("yes\n{}\npw\n\n", preimage.to_hex());
+        let settle_input = settle_input.as_str();
+        let grant = ["permissions", "grant", uid, "ListKeysets"];
+        let revoke = ["permissions", "revoke", uid, "ListKeysets"];
+        let dismiss = ["messages", "dismiss", "7", "--reason", "why"];
+        let keysets = "; run `serialmint admin keysets list`";
+        let melts = "; run `serialmint admin melts list-pending`";
+        let dead = "; run `serialmint admin messages list-dead`";
+        let crons = "; run `serialmint admin crons list`";
+        let cases: &[Case<'_>] = &[
+            (
+                &["sign-in", "a@example.com"],
+                "pw\n\n",
+                &[
+                    ("email", "<email>"),
+                    ("password", "password"),
+                    ("totp_code", "TOTP code"),
+                    ("recovery_code", "recovery code"),
+                ],
+                "",
+            ),
+            (
+                &["change-password"],
+                "old\nnew\nnew\n\n",
+                &[("current_password", "current password"), ("new_password", "new password")],
+                "",
+            ),
+            (&["totp", "confirm"], "pw\n123456\n", &[("totp_code", "TOTP code")], ""),
+            (&["totp", "remove"], "pw\n\n", &[("password", "password")], ""),
+            (&["list"], "", &[("after", "--after")], ""),
+            (
+                &["permissions", "list", uid],
+                "",
+                &[("public_id", "<public_id>"), ("after", "--after")],
+                "",
+            ),
+            (
+                &grant,
+                "pw\n\n",
+                &[
+                    ("public_id", "<public_id>"),
+                    ("method", "<method>"),
+                    ("expires_at", "--expires-at"),
+                ],
+                "",
+            ),
+            (&revoke, "pw\n\n", &[("public_id", "<public_id>"), ("method", "<method>")], ""),
+            (&["crons", "enable", "a-cron"], "", &[("key", "<key>")], crons),
+            (
+                &rotate,
+                "yes\npw\n\n",
+                &[
+                    ("unit", "--unit"),
+                    ("input_fee.parts_per_thousand", "--input-fee"),
+                    ("expected_active_keyset_id", "--expected-active-keyset-id"),
+                ],
+                keysets,
+            ),
+            (
+                &["logs", "list"],
+                "",
+                &[
+                    ("after", "--after"),
+                    ("before", "--before"),
+                    ("page_size", "--page-size"),
+                    ("methods", "--method"),
+                    ("admin_public_id", "--admin"),
+                    ("response_codes", "--code"),
+                    ("from", "--since"),
+                    ("to", "--until"),
+                ],
+                "",
+            ),
+            (
+                &["melts", "list-pending"],
+                "",
+                &[("after.id", "--after"), ("after.pending_at", "--after")],
+                "",
+            ),
+            (
+                &reconcile,
+                settle_input,
+                &[
+                    ("id", "--id"),
+                    ("expected_pay_message_id", "--pay-message-id"),
+                    ("expected_payment_hash", "--payment-hash"),
+                    ("reason", "--reason"),
+                    ("resolution.settle.preimage", "--preimage (secret prompt)"),
+                    ("resolution.settle.fee_paid_satoshis", "--fee-paid"),
+                ],
+                melts,
+            ),
+            (
+                &resolve,
+                settle_input,
+                &[
+                    ("quote_digest", "<quote-digest>"),
+                    ("expected_state_version", "--state-version"),
+                    ("reason", "--reason"),
+                    ("resolution.settle.preimage", "--preimage (secret prompt)"),
+                    ("resolution.settle.fee_paid_satoshis", "--fee-paid"),
+                ],
+                melts,
+            ),
+            (&["messages", "list-dead"], "", &[("address", "--address"), ("after", "--after")], ""),
+            (&["messages", "revive", "7"], "yes\n", &[("id", "<id>")], dead),
+            (&dismiss, "yes\n", &[("id", "<id>"), ("reason", "--reason")], dead),
+            (&["controls", "set", "--motd", "hi"], "", &[("set", "--motd")], ""),
+        ];
+        for (args, input, fields, next_step) in cases {
+            for (field, argument) in *fields {
+                *refused_field.lock().unwrap() = field;
+                let shown = run_cli(&endpoint, &token_path, args, input).await.unwrap_err();
+                assert_eq!(shown, format!("{argument}: refused{next_step}"), "{args:?} {field}");
+            }
+        }
+
+        shutdown.send(()).unwrap();
+        server.await.unwrap().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -6892,7 +7507,11 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         )
         .await
         .unwrap_err();
-        assert!(stale.contains(handlers::grpc::admin::ACTIVE_KEYSET_CHANGED), "{stale}");
+        assert_eq!(
+            stale,
+            "--expected-active-keyset-id: the active keyset has already changed; run \
+             `serialmint admin keysets list`"
+        );
 
         let (out, _) = run_cli(&endpoint, &session_path, &["keysets", "list"], "").await.unwrap();
         assert!(out.contains("index=2 fee_ppk=0 state=active"), "{out}");
@@ -7220,6 +7839,13 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         let (out, _) =
             run_cli(&endpoint, &session_path, &["messages", "list-dead"], "").await.unwrap();
         assert_eq!(out, "dead_messages: none\n");
+        let unknown = ["messages", "list-dead", "--address", "no-such-queue"];
+        let unknown = run_cli(&endpoint, &session_path, &unknown, "").await.unwrap_err();
+        assert_eq!(
+            unknown,
+            "--address: not a handled outbox address; this server handles: mint-invoice-requested, \
+             melt-pay-requested"
+        );
         let aborted = run_cli(&endpoint, &session_path, &["messages", "revive", "999999"], "no\n")
             .await
             .unwrap_err();

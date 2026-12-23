@@ -1,5 +1,6 @@
 pub mod floor;
 mod kept;
+pub mod refusal;
 
 use tracing::Instrument as _;
 
@@ -106,6 +107,8 @@ pub const MELT_DISPATCH_IN_PROGRESS: &str =
 pub const MELT_ATTEMPT_CHANGED: &str =
     "payment attempt changed; list pending melts and verify the payment again";
 
+pub const NO_CONTROL_CHANGE: &str = "at least one operational control change is required";
+
 pub const RECONCILE_REASON_BYTES_MAX: usize = 1024;
 
 #[expect(
@@ -204,7 +207,11 @@ fn client_address<T>(
 }
 
 fn no_session() -> tonic::Status {
-    tonic::Status::unauthenticated(NO_SESSION)
+    crate::grpc::admin::refusal::Refusal::NoSession.status()
+}
+
+fn sign_in_refused() -> tonic::Status {
+    tonic::Status::unauthenticated(REFUSED)
 }
 
 fn session_status(error: &features::admin_sessions::Error) -> tonic::Status {
@@ -227,7 +234,7 @@ fn session_status(error: &features::admin_sessions::Error) -> tonic::Status {
 }
 
 fn invalid(field: &str, error: &dyn std::fmt::Display) -> tonic::Status {
-    tonic::Status::invalid_argument(format!("{field}: {error}"))
+    crate::grpc::admin::refusal::invalid_field(field, &format!("{field}: {error}"))
 }
 
 enum Given {
@@ -333,9 +340,11 @@ fn refused_status(refused: features::admin_step_up::Refused) -> tonic::Status {
     match refused {
         features::admin_step_up::Refused::NoSession => no_session(),
         features::admin_step_up::Refused::MustChangePassword => {
-            tonic::Status::permission_denied(MUST_CHANGE)
+            crate::grpc::admin::refusal::Refusal::MustChangePassword.status()
         },
-        features::admin_step_up::Refused::LockedOut => tonic::Status::permission_denied(LOCKED_OUT),
+        features::admin_step_up::Refused::LockedOut => {
+            crate::grpc::admin::refusal::Refusal::LockedOut.status()
+        },
         features::admin_step_up::Refused::WrongCredentials => {
             tonic::Status::permission_denied(FRESH_REFUSED)
         },
@@ -343,13 +352,13 @@ fn refused_status(refused: features::admin_step_up::Refused) -> tonic::Status {
             tonic::Status::permission_denied(WRONG_PASSKEY)
         },
         features::admin_step_up::Refused::NoChallenge => {
-            tonic::Status::failed_precondition(NO_STEP_UP_CHALLENGE)
+            crate::grpc::admin::refusal::Refusal::NoStepUpChallenge.status()
         },
         features::admin_step_up::Refused::ChallengeExpired => {
-            tonic::Status::failed_precondition(STEP_UP_EXPIRED)
+            crate::grpc::admin::refusal::Refusal::StepUpExpired.status()
         },
         features::admin_step_up::Refused::ChangedMeanwhile => {
-            tonic::Status::aborted(CHANGED_MEANWHILE)
+            crate::grpc::admin::refusal::Refusal::ChangedMeanwhile.status()
         },
     }
 }
@@ -357,8 +366,8 @@ fn refused_status(refused: features::admin_step_up::Refused) -> tonic::Status {
 fn permission_refused_status(refused: features::admin_permissions::Refused) -> tonic::Status {
     match refused {
         features::admin_permissions::Refused::StepUp(refused) => refused_status(refused),
-        features::admin_permissions::Refused::Forbidden => {
-            tonic::Status::permission_denied(FORBIDDEN)
+        features::admin_permissions::Refused::Forbidden(permission) => {
+            crate::grpc::admin::refusal::forbidden(permission)
         },
     }
 }
@@ -369,10 +378,10 @@ fn permission_recheck_status(
     match refused {
         features::admin_permissions::PermissionRefused::NoSession => no_session(),
         features::admin_permissions::PermissionRefused::MustChangePassword => {
-            tonic::Status::permission_denied(MUST_CHANGE)
+            crate::grpc::admin::refusal::Refusal::MustChangePassword.status()
         },
-        features::admin_permissions::PermissionRefused::Forbidden => {
-            tonic::Status::permission_denied(FORBIDDEN)
+        features::admin_permissions::PermissionRefused::Forbidden(permission) => {
+            crate::grpc::admin::refusal::forbidden(permission)
         },
     }
 }
@@ -437,10 +446,10 @@ fn parse_exact_timestamp(
     timestamp: prost_types::Timestamp,
 ) -> Result<time::OffsetDateTime, tonic::Status> {
     let prost_types::Timestamp { seconds, nanos } = timestamp;
-    let nanos =
-        u32::try_from(nanos).ok().filter(|nanos| *nanos < NANOSECONDS_PER_SECOND).ok_or_else(
-            || tonic::Status::invalid_argument(format!("{field}: nanos is from 0 to 999999999")),
-        )?;
+    let nanos = u32::try_from(nanos)
+        .ok()
+        .filter(|nanos| *nanos < NANOSECONDS_PER_SECOND)
+        .ok_or_else(|| invalid(field, &"nanos is from 0 to 999999999"))?;
     time::OffsetDateTime::from_unix_timestamp(seconds)
         .and_then(|at| at.replace_nanosecond(nanos))
         .map_err(|error| invalid(field, &error))
@@ -596,7 +605,7 @@ fn parse_reconciliation(
         proof,
     } = request;
     let id = database::types::MeltQuoteId::from_positive(id)
-        .ok_or_else(|| tonic::Status::invalid_argument("id: must be positive"))?;
+        .ok_or_else(|| invalid("id", &"must be positive"))?;
     let expected_pay_message_id =
         database::types::PositiveBigint::try_from(expected_pay_message_id)
             .map(database::queries::outbox::MessageId::new)
@@ -616,12 +625,11 @@ fn parse_reconciliation(
 
 fn check_audit_reason(reason: &str) -> Result<(), tonic::Status> {
     if reason.trim().is_empty() {
-        return Err(tonic::Status::invalid_argument("reason: must not be empty"));
+        return Err(invalid("reason", &"must not be empty"));
     }
     if reason.len() > RECONCILE_REASON_BYTES_MAX {
-        return Err(tonic::Status::invalid_argument(format!(
-            "reason: must be at most {RECONCILE_REASON_BYTES_MAX} bytes"
-        )));
+        let limit = format_args!("must be at most {RECONCILE_REASON_BYTES_MAX} bytes");
+        return Err(invalid("reason", &limit));
     }
     Ok(())
 }
@@ -633,9 +641,7 @@ fn parse_settlement(
     let preimage = database::queries::melt_quotes::PaymentPreimage::from_hex(&preimage)
         .map_err(|error| invalid("resolution.settle.preimage", &error))?;
     let fee = fee_paid_satoshis.ok_or_else(|| {
-        tonic::Status::invalid_argument(
-            "resolution.settle.fee_paid_satoshis: required even when zero",
-        )
+        invalid("resolution.settle.fee_paid_satoshis", &"required even when zero")
     })?;
     let fee = i64::try_from(fee)
         .map_err(|error| invalid("resolution.settle.fee_paid_satoshis", &error))?;
@@ -746,25 +752,25 @@ impl<S: features::cron::Schedule> Admin<S> {
                 Err(permission_refused_status(refused))
             },
             features::melt::ReconcileStuckMeltOutcome::NotFound => {
-                Err(tonic::Status::not_found(NO_MELT_QUOTE))
+                Err(crate::grpc::admin::refusal::Refusal::NoMeltQuote.status())
             },
             features::melt::ReconcileStuckMeltOutcome::PaymentHashMismatch => {
-                Err(tonic::Status::failed_precondition(MELT_PAYMENT_HASH_MISMATCH))
+                Err(crate::grpc::admin::refusal::Refusal::MeltPaymentHashMismatch.status())
             },
             features::melt::ReconcileStuckMeltOutcome::AttemptChanged => {
-                Err(tonic::Status::failed_precondition(MELT_ATTEMPT_CHANGED))
+                Err(crate::grpc::admin::refusal::Refusal::MeltAttemptChanged.status())
             },
             features::melt::ReconcileStuckMeltOutcome::AlreadyPaid => {
-                Err(tonic::Status::failed_precondition(MELT_ALREADY_PAID))
+                Err(crate::grpc::admin::refusal::Refusal::MeltAlreadyPaid.status())
             },
             features::melt::ReconcileStuckMeltOutcome::NotPending => {
-                Err(tonic::Status::failed_precondition(MELT_NOT_PENDING))
+                Err(crate::grpc::admin::refusal::Refusal::MeltNotPending.status())
             },
             features::melt::ReconcileStuckMeltOutcome::PreimageMismatch => {
-                Err(tonic::Status::invalid_argument(MELT_PREIMAGE_MISMATCH))
+                Err(crate::grpc::admin::refusal::Refusal::MeltPreimageMismatch.status())
             },
             features::melt::ReconcileStuckMeltOutcome::DispatchInProgress => {
-                Err(tonic::Status::failed_precondition(MELT_DISPATCH_IN_PROGRESS))
+                Err(crate::grpc::admin::refusal::Refusal::MeltDispatchInProgress.status())
             },
         }
     }
@@ -956,26 +962,27 @@ impl<S: features::cron::Schedule + 'static, H> Logged<S, H> {
                 .and_then(|text| text.strip_prefix(BEARER))
                 .and_then(|token| features::admin_sessions::Token::from_text(token).ok())
                 .ok_or_else(no_session);
-            let (opened, permitted) =
-                match const { features::admin_permissions::Permission::from_rpc(Q::RPC) } {
-                    None => (admin.open_log(&request, token.as_ref().ok()).await?, Ok(())),
-                    Some(permission) => {
-                        let (opened, check) = admin
-                            .open_permissioned_log(&request, token.as_ref().ok(), permission)
-                            .await?;
-                        let permitted = match check {
-                            features::admin_permissions::Check::Permitted => Ok(()),
-                            features::admin_permissions::Check::Forbidden => {
-                                Err(tonic::Status::permission_denied(FORBIDDEN))
-                            },
-                            features::admin_permissions::Check::NoSession => Err(no_session()),
-                            features::admin_permissions::Check::MustChangePassword => {
-                                Err(tonic::Status::permission_denied(MUST_CHANGE))
-                            },
-                        };
-                        (opened, permitted)
-                    },
-                };
+            let (opened, permitted) = match const {
+                features::admin_permissions::Permission::from_rpc(Q::RPC)
+            } {
+                None => (admin.open_log(&request, token.as_ref().ok()).await?, Ok(())),
+                Some(permission) => {
+                    let (opened, check) = admin
+                        .open_permissioned_log(&request, token.as_ref().ok(), permission)
+                        .await?;
+                    let permitted = match check {
+                        features::admin_permissions::Check::Permitted => Ok(()),
+                        features::admin_permissions::Check::Forbidden => {
+                            Err(crate::grpc::admin::refusal::forbidden(permission))
+                        },
+                        features::admin_permissions::Check::NoSession => Err(no_session()),
+                        features::admin_permissions::Check::MustChangePassword => {
+                            Err(crate::grpc::admin::refusal::Refusal::MustChangePassword.status())
+                        },
+                    };
+                    (opened, permitted)
+                },
+            };
             let answer = async {
                 let token = token?;
                 permitted?;
@@ -1137,9 +1144,7 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
                     password_must_change,
                 }))
             },
-            features::admin_sessions::SignInOutcome::Refused => {
-                Err(tonic::Status::unauthenticated(REFUSED))
-            },
+            features::admin_sessions::SignInOutcome::Refused => Err(sign_in_refused()),
         }
     }
 
@@ -1202,13 +1207,13 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
                 Err(tonic::Status::permission_denied(FRESH_REFUSED))
             },
             features::admin_sessions::ChangePasswordOutcome::SamePassword => {
-                Err(tonic::Status::invalid_argument("new_password: the current password"))
+                Err(invalid("new_password", &"the current password"))
             },
             features::admin_sessions::ChangePasswordOutcome::LockedOut => {
-                Err(tonic::Status::permission_denied(LOCKED_OUT))
+                Err(crate::grpc::admin::refusal::Refusal::LockedOut.status())
             },
             features::admin_sessions::ChangePasswordOutcome::ChangedMeanwhile => {
-                Err(tonic::Status::aborted(CHANGED_MEANWHILE))
+                Err(crate::grpc::admin::refusal::Refusal::ChangedMeanwhile.status())
             },
         }
     }
@@ -1255,10 +1260,10 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
             },
             features::admin_totp::EnrolOutcome::NoSession => Err(no_session()),
             features::admin_totp::EnrolOutcome::MustChangePassword => {
-                Err(tonic::Status::permission_denied(MUST_CHANGE))
+                Err(crate::grpc::admin::refusal::Refusal::MustChangePassword.status())
             },
             features::admin_totp::EnrolOutcome::TotpOn => {
-                Err(tonic::Status::failed_precondition(TOTP_ON))
+                Err(crate::grpc::admin::refusal::Refusal::TotpOn.status())
             },
         }
     }
@@ -1300,22 +1305,22 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
                 Err(match unconfirmed {
                     features::admin_totp::Unconfirmed::NoSession => no_session(),
                     features::admin_totp::Unconfirmed::MustChangePassword => {
-                        tonic::Status::permission_denied(MUST_CHANGE)
+                        crate::grpc::admin::refusal::Refusal::MustChangePassword.status()
                     },
                     features::admin_totp::Unconfirmed::NoEnrolment => {
-                        tonic::Status::failed_precondition(NO_ENROLMENT)
+                        crate::grpc::admin::refusal::Refusal::NoTotpEnrolment.status()
                     },
                     features::admin_totp::Unconfirmed::Expired => {
-                        tonic::Status::failed_precondition(EXPIRED)
+                        crate::grpc::admin::refusal::Refusal::TotpEnrolmentExpired.status()
                     },
                     features::admin_totp::Unconfirmed::Refused => {
                         tonic::Status::permission_denied(FRESH_REFUSED)
                     },
                     features::admin_totp::Unconfirmed::LockedOut => {
-                        tonic::Status::permission_denied(LOCKED_OUT)
+                        crate::grpc::admin::refusal::Refusal::LockedOut.status()
                     },
                     features::admin_totp::Unconfirmed::ChangedMeanwhile => {
-                        tonic::Status::aborted(CHANGED_MEANWHILE)
+                        crate::grpc::admin::refusal::Refusal::ChangedMeanwhile.status()
                     },
                 })
             },
@@ -1341,7 +1346,7 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
                 Ok(tonic::Response::new(crate::proto::admin::RemoveTotpResponse {}))
             },
             features::admin_totp::RemoveOutcome::TotpOff => {
-                Err(tonic::Status::failed_precondition(TOTP_OFF))
+                Err(crate::grpc::admin::refusal::Refusal::TotpOff.status())
             },
             features::admin_totp::RemoveOutcome::Refused(refused) => Err(refused_status(refused)),
         }
@@ -1391,13 +1396,13 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
                 Err(permission_refused_status(refused))
             },
             features::admin_permissions::GrantOutcome::NoAdmin => {
-                Err(tonic::Status::not_found(NO_ACTIVE_ADMIN))
+                Err(crate::grpc::admin::refusal::Refusal::NoActiveAdmin.status())
             },
             features::admin_permissions::GrantOutcome::ToOneself => {
-                Err(tonic::Status::invalid_argument(TO_ONESELF))
+                Err(crate::grpc::admin::refusal::Refusal::GrantToOneself.status())
             },
             features::admin_permissions::GrantOutcome::AlreadyGranted => {
-                Err(tonic::Status::already_exists(ALREADY_GRANTED))
+                Err(crate::grpc::admin::refusal::Refusal::AlreadyGranted.status())
             },
             features::admin_permissions::GrantOutcome::Expiry(error) => {
                 Err(invalid("expires_at", &error))
@@ -1434,13 +1439,13 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
                 Err(permission_refused_status(refused))
             },
             features::admin_permissions::RevokeOutcome::NoAdmin => {
-                Err(tonic::Status::not_found(NO_ACTIVE_ADMIN))
+                Err(crate::grpc::admin::refusal::Refusal::NoActiveAdmin.status())
             },
             features::admin_permissions::RevokeOutcome::OfOneself => {
-                Err(tonic::Status::invalid_argument(OF_ONESELF))
+                Err(crate::grpc::admin::refusal::Refusal::RevokeOfOneself.status())
             },
             features::admin_permissions::RevokeOutcome::NoLiveGrant => {
-                Err(tonic::Status::not_found(NO_LIVE_GRANT))
+                Err(crate::grpc::admin::refusal::Refusal::NoLiveGrant.status())
             },
         }
     }
@@ -1465,7 +1470,7 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
                 return Err(permission_recheck_status(refused));
             },
             features::admin_permissions::ListOutcome::NoAdmin => {
-                return Err(tonic::Status::not_found(NO_ADMIN));
+                return Err(crate::grpc::admin::refusal::Refusal::NoAdmin.status());
             },
         };
         let features::admin_permissions::Page { grants, next_after } = page;
@@ -1529,14 +1534,14 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         let AdminState { database, schedule, .. } = &admin.0;
         let crate::grpc::whole::admin::SetCronEnabledRequest { key, switch } = request.into_inner();
         let Some(key) = database::queries::cron_runs::KeyName::parse(&key) else {
-            return Err(tonic::Status::invalid_argument(NOT_A_CRON_KEY));
+            return Err(crate::grpc::admin::refusal::Refusal::NotACronKey.status());
         };
         let enabled = match switch {
             crate::grpc::whole::admin::set_cron_enabled_request::Switch::On(()) => true,
             crate::grpc::whole::admin::set_cron_enabled_request::Switch::Off(()) => false,
         };
         let Some(cron) = features::cron::find(schedule.as_ref(), key) else {
-            return Err(tonic::Status::not_found(NO_CRON));
+            return Err(crate::grpc::admin::refusal::Refusal::NoCron.status());
         };
         let set = features::crons::SetEnabled { cron, enabled };
         let outcome = features::crons::set(database, &token, set)
@@ -1639,10 +1644,10 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
                 return Err(no_session());
             },
             features::admin_passkeys::BeginOutcome::MustChangePassword => {
-                return Err(tonic::Status::permission_denied(MUST_CHANGE));
+                return Err(crate::grpc::admin::refusal::Refusal::MustChangePassword.status());
             },
             features::admin_passkeys::BeginOutcome::TooMany => {
-                return Err(tonic::Status::failed_precondition(PASSKEYS_FULL));
+                return Err(crate::grpc::admin::refusal::Refusal::PasskeysFull.status());
             },
         };
         let features::admin_passkeys::Begun { challenge, user_handle, user_name, excluded } = begun;
@@ -1700,19 +1705,19 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
                 Err(invalid("registration", &refused))
             },
             features::admin_passkeys::AddOutcome::NoChallenge => {
-                Err(tonic::Status::failed_precondition(NO_CHALLENGE))
+                Err(crate::grpc::admin::refusal::Refusal::NoChallenge.status())
             },
             features::admin_passkeys::AddOutcome::Expired => {
-                Err(tonic::Status::failed_precondition(CHALLENGE_EXPIRED))
+                Err(crate::grpc::admin::refusal::Refusal::ChallengeExpired.status())
             },
             features::admin_passkeys::AddOutcome::TooMany => {
-                Err(tonic::Status::failed_precondition(PASSKEYS_FULL))
+                Err(crate::grpc::admin::refusal::Refusal::PasskeysFull.status())
             },
             features::admin_passkeys::AddOutcome::NameTaken => {
-                Err(tonic::Status::already_exists(NAME_TAKEN))
+                Err(crate::grpc::admin::refusal::Refusal::PasskeyNameTaken.status())
             },
             features::admin_passkeys::AddOutcome::CredentialTaken => {
-                Err(tonic::Status::already_exists(CREDENTIAL_TAKEN))
+                Err(crate::grpc::admin::refusal::Refusal::CredentialTaken.status())
             },
         }
     }
@@ -1734,7 +1739,7 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
                 return Err(no_session());
             },
             features::admin_passkeys::ListOutcome::MustChangePassword => {
-                return Err(tonic::Status::permission_denied(MUST_CHANGE));
+                return Err(crate::grpc::admin::refusal::Refusal::MustChangePassword.status());
             },
         };
         let passkeys = listed
@@ -1778,7 +1783,7 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
                 Err(refused_status(refused))
             },
             features::admin_passkeys::RemoveOutcome::NoPasskey => {
-                Err(tonic::Status::not_found(NO_PASSKEY))
+                Err(crate::grpc::admin::refusal::Refusal::NoPasskey.status())
             },
         }
     }
@@ -1860,10 +1865,10 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
                 return Err(no_session());
             },
             features::admin_passkeys::BeginStepUpOutcome::MustChangePassword => {
-                return Err(tonic::Status::permission_denied(MUST_CHANGE));
+                return Err(crate::grpc::admin::refusal::Refusal::MustChangePassword.status());
             },
             features::admin_passkeys::BeginStepUpOutcome::NoPasskey => {
-                return Err(tonic::Status::failed_precondition(NO_LIVE_PASSKEY));
+                return Err(crate::grpc::admin::refusal::Refusal::NoLivePasskey.status());
             },
         };
         let features::admin_passkeys::StepUpBegun { challenge, allowed } = begun;
@@ -1902,9 +1907,9 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
                     crate::grpc::whole::admin::rotate_keyset_request::InputFee::PartsPerThousand(
                         0,
                     ) => {
-                        return Err(tonic::Status::invalid_argument(
-                            "input_fee.parts_per_thousand: must be positive; use input_fee.zero \
-                             for zero fee",
+                        return Err(invalid(
+                            "input_fee.parts_per_thousand",
+                            &"must be positive; use input_fee.zero for zero fee",
                         ));
                     },
                     crate::grpc::whole::admin::rotate_keyset_request::InputFee::PartsPerThousand(
@@ -1960,13 +1965,13 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
                 Err(permission_refused_status(refused))
             },
             features::keysets::RotateOutcome::NoActiveKeyset => {
-                Err(tonic::Status::failed_precondition(NO_ACTIVE_KEYSET))
+                Err(crate::grpc::admin::refusal::Refusal::NoActiveKeyset.status())
             },
             features::keysets::RotateOutcome::ActiveKeysetChanged => {
-                Err(tonic::Status::failed_precondition(ACTIVE_KEYSET_CHANGED))
+                Err(crate::grpc::admin::refusal::Refusal::ActiveKeysetChanged.status())
             },
             features::keysets::RotateOutcome::DerivationIndexExhausted => {
-                Err(tonic::Status::resource_exhausted(DERIVATION_INDEX_EXHAUSTED))
+                Err(crate::grpc::admin::refusal::Refusal::DerivationIndexExhausted.status())
             },
         }
     }
@@ -1986,9 +1991,7 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
                     .map_err(|error| invalid("after.id", &error))?;
                 let pending_at = parse_timestamp("after.pending_at", cursor.pending_at)?;
                 if pending_at < time::OffsetDateTime::UNIX_EPOCH {
-                    return Err(tonic::Status::invalid_argument(
-                        "after.pending_at: must be at or after the Unix epoch",
-                    ));
+                    return Err(invalid("after.pending_at", &"must be at or after the Unix epoch"));
                 }
                 Ok::<_, tonic::Status>(database::queries::melt_quotes::PendingMeltCursor {
                     pending_at,
@@ -2084,10 +2087,9 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         let address = match address {
             Some(raw) => {
                 let matched = outbox_addresses.iter().copied().find(|known| known.get() == raw);
-                Some(
-                    matched
-                        .ok_or_else(|| tonic::Status::invalid_argument(NOT_AN_OUTBOX_ADDRESS))?,
-                )
+                Some(matched.ok_or_else(|| {
+                    crate::grpc::admin::refusal::not_an_outbox_address(outbox_addresses)
+                })?)
             },
             None => None,
         };
@@ -2153,10 +2155,10 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
                 Ok(tonic::Response::new(crate::proto::admin::ReviveMessageResponse {}))
             },
             features::admin_outbox::ReviveMessageOutcome::PastItsExpiry { .. } => {
-                Err(tonic::Status::failed_precondition(DEAD_MESSAGE_EXPIRED))
+                Err(crate::grpc::admin::refusal::Refusal::DeadMessageExpired.status())
             },
             features::admin_outbox::ReviveMessageOutcome::NoneDead => {
-                Err(tonic::Status::not_found(NO_DEAD_MESSAGE))
+                Err(crate::grpc::admin::refusal::Refusal::NoDeadMessage.status())
             },
             features::admin_outbox::ReviveMessageOutcome::Refused(refused) => {
                 Err(permission_recheck_status(refused))
@@ -2185,17 +2187,17 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
                 Ok(tonic::Response::new(crate::proto::admin::DismissMessageResponse {}))
             },
             features::admin_outbox::DismissMessageOutcome::NotDead => {
-                Err(tonic::Status::failed_precondition(MESSAGE_NOT_DEAD))
+                Err(crate::grpc::admin::refusal::Refusal::MessageNotDead.status())
             },
             features::admin_outbox::DismissMessageOutcome::PendingMelt => {
-                Err(tonic::Status::failed_precondition(MESSAGE_HAS_PENDING_MELT))
+                Err(crate::grpc::admin::refusal::Refusal::MessageHasPendingMelt.status())
             },
             features::admin_outbox::DismissMessageOutcome::NoSession => Err(no_session()),
             features::admin_outbox::DismissMessageOutcome::MustChangePassword => {
-                Err(tonic::Status::permission_denied(MUST_CHANGE))
+                Err(crate::grpc::admin::refusal::Refusal::MustChangePassword.status())
             },
-            features::admin_outbox::DismissMessageOutcome::Forbidden => {
-                Err(tonic::Status::permission_denied(FORBIDDEN))
+            features::admin_outbox::DismissMessageOutcome::Forbidden(permission) => {
+                Err(crate::grpc::admin::refusal::forbidden(permission))
             },
         }
     }
@@ -2583,7 +2585,9 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         };
         let update =
             features::operational_controls::Update::new(mint_disabled, melt_disabled, motd)
-                .map_err(|error| tonic::Status::invalid_argument(error.to_string()))?;
+                .map_err(|features::operational_controls::EmptyUpdate| {
+                    crate::grpc::admin::refusal::Refusal::NoControlChange.status()
+                })?;
         let AdminState { database, operational_controls, .. } = &admin.0;
         let outcome = features::operational_controls::set(database, &token, update)
             .await
@@ -2632,6 +2636,167 @@ pub fn routes<S: features::cron::Schedule + 'static>(state: AdminState<S>) -> Ad
 
 #[cfg(test)]
 mod tests {
+    fn details(status: &tonic::Status) -> (String, Vec<(String, String)>) {
+        let info = tonic_types::StatusExt::get_details_error_info(status).unwrap();
+        assert_eq!(info.domain, "serialmint.admin.v1.AdminService");
+        let mut metadata: Vec<_> = info.metadata.into_iter().collect();
+        metadata.sort();
+        (info.reason, metadata)
+    }
+
+    fn expected(reason: &str, metadata: &[(&str, &str)]) -> (String, Vec<(String, String)>) {
+        let metadata = metadata.iter().map(|(key, value)| ((*key).to_owned(), (*value).to_owned()));
+        (reason.to_owned(), metadata.collect())
+    }
+
+    #[test]
+    fn an_invalid_field_is_named_in_the_details_and_still_in_the_message() {
+        let reconcile = |id, pay_message_id, payment_hash: &str, reason: &str, settle| {
+            crate::grpc::admin::parse_reconciliation(
+                crate::grpc::whole::admin::ReconcileStuckMeltRequest {
+                    id,
+                    expected_pay_message_id: pay_message_id,
+                    expected_payment_hash: payment_hash.to_owned(),
+                    reason: reason.to_owned(),
+                    resolution:
+                        crate::grpc::whole::admin::reconcile_stuck_melt_request::Resolution::Settle(
+                            settle,
+                        ),
+                    proof: step_up_proof(),
+                },
+            )
+            .err()
+            .unwrap()
+        };
+        let settle = |preimage: &str, fee_paid_satoshis| {
+            let preimage = preimage.to_owned();
+            crate::grpc::whole::admin::SettleStuckMelt { preimage, fee_paid_satoshis }
+        };
+        let resolve = |quote_digest: &str, expected_state_version| {
+            let paid = settle(&"11".repeat(32), Some(0));
+            let resolution =
+                crate::grpc::whole::admin::resolve_pending_melt_request::Resolution::Settle(paid);
+            crate::grpc::admin::parse_melt_resolution(
+                crate::grpc::whole::admin::ResolvePendingMeltRequest {
+                    quote_digest: quote_digest.to_owned(),
+                    expected_state_version,
+                    reason: "verified".to_owned(),
+                    resolution,
+                    proof: step_up_proof(),
+                },
+            )
+            .err()
+            .unwrap()
+        };
+        let hex = "11".repeat(32);
+        let settled = || settle(&hex, Some(0));
+        let public_id = "hunter2".to_owned();
+        let unparsed: Result<database::types::Uuidv7, _> = crate::parse::parse!(public_id);
+        let cases = [
+            (reconcile(0, 1, &hex, "why", settled()), "id"),
+            (reconcile(1, 0, &hex, "why", settled()), "expected_pay_message_id"),
+            (reconcile(1, 1, "zz", "why", settled()), "expected_payment_hash"),
+            (reconcile(1, 1, &hex, " ", settled()), "reason"),
+            (reconcile(1, 1, &hex, &"a".repeat(1025), settled()), "reason"),
+            (reconcile(1, 1, &hex, "why", settle("zz", Some(0))), "resolution.settle.preimage"),
+            (
+                reconcile(1, 1, &hex, "why", settle(&hex, None)),
+                "resolution.settle.fee_paid_satoshis",
+            ),
+            (
+                reconcile(1, 1, &hex, "why", settle(&hex, Some(u64::MAX))),
+                "resolution.settle.fee_paid_satoshis",
+            ),
+            (resolve("zz", 1), "quote_digest"),
+            (resolve(&hex, 0), "expected_state_version"),
+            (resolve(&hex, u32::MAX), "expected_state_version"),
+            (crate::grpc::admin::invalid("set", &"empty"), "set"),
+            (unparsed.unwrap_err().into(), "public_id"),
+        ];
+        for (status, field) in cases {
+            assert_eq!(status.code(), tonic::Code::InvalidArgument, "{field}");
+            assert!(status.message().starts_with(field), "{field}: {}", status.message());
+            assert_eq!(details(&status), expected("INVALID_FIELD", &[("field", field)]));
+        }
+    }
+
+    #[test]
+    fn a_refusal_carries_its_reason_and_what_recovers_from_it() {
+        let permission = features::admin_permissions::Permission::ROTATE_KEYSET;
+        let forbidden = "/serialmint.admin.v1.AdminService/RotateKeyset";
+        let addresses = ["melt-pay-requested", "a-queue"].map(features::outbox::Address::new);
+        let cases = [
+            (
+                crate::grpc::admin::permission_refused_status(
+                    features::admin_permissions::Refused::Forbidden(permission),
+                ),
+                tonic::Code::PermissionDenied,
+                crate::grpc::admin::FORBIDDEN,
+                expected("FORBIDDEN", &[("permission", forbidden)]),
+            ),
+            (
+                crate::grpc::admin::permission_recheck_status(
+                    features::admin_permissions::PermissionRefused::Forbidden(permission),
+                ),
+                tonic::Code::PermissionDenied,
+                crate::grpc::admin::FORBIDDEN,
+                expected("FORBIDDEN", &[("permission", forbidden)]),
+            ),
+            (
+                crate::grpc::admin::refused_status(
+                    features::admin_step_up::Refused::MustChangePassword,
+                ),
+                tonic::Code::PermissionDenied,
+                crate::grpc::admin::MUST_CHANGE,
+                expected("MUST_CHANGE_PASSWORD", &[]),
+            ),
+            (
+                crate::grpc::admin::refusal::Refusal::ActiveKeysetChanged.status(),
+                tonic::Code::FailedPrecondition,
+                crate::grpc::admin::ACTIVE_KEYSET_CHANGED,
+                expected("ACTIVE_KEYSET_CHANGED", &[("field", "expected_active_keyset_id")]),
+            ),
+            (
+                crate::grpc::admin::refusal::Refusal::MeltPaymentHashMismatch.status(),
+                tonic::Code::FailedPrecondition,
+                crate::grpc::admin::MELT_PAYMENT_HASH_MISMATCH,
+                expected("MELT_PAYMENT_HASH_MISMATCH", &[("field", "expected_payment_hash")]),
+            ),
+            (
+                crate::grpc::admin::refusal::not_an_outbox_address(&addresses),
+                tonic::Code::InvalidArgument,
+                crate::grpc::admin::NOT_AN_OUTBOX_ADDRESS,
+                expected(
+                    "NOT_AN_OUTBOX_ADDRESS",
+                    &[("field", "address"), ("outbox_addresses", "melt-pay-requested,a-queue")],
+                ),
+            ),
+        ];
+        for (status, code, message, detail) in cases {
+            assert_eq!((status.code(), status.message()), (code, message));
+            assert_eq!(details(&status), detail, "{message}");
+        }
+    }
+
+    #[test]
+    fn a_refused_credential_carries_no_details() {
+        let wrong = |refused| crate::grpc::admin::refused_status(refused);
+        for (status, message) in [
+            (crate::grpc::admin::sign_in_refused(), crate::grpc::admin::REFUSED),
+            (
+                wrong(features::admin_step_up::Refused::WrongCredentials),
+                crate::grpc::admin::FRESH_REFUSED,
+            ),
+            (
+                wrong(features::admin_step_up::Refused::WrongPasskey),
+                crate::grpc::admin::WRONG_PASSKEY,
+            ),
+        ] {
+            assert_eq!(status.message(), message);
+            assert!(status.details().is_empty(), "{message}");
+        }
+    }
+
     #[test]
     fn permission_recheck_preserves_each_refusal_code_and_message() {
         let cases = [
@@ -2646,7 +2811,9 @@ mod tests {
                 crate::grpc::admin::MUST_CHANGE,
             ),
             (
-                features::admin_permissions::PermissionRefused::Forbidden,
+                features::admin_permissions::PermissionRefused::Forbidden(
+                    features::admin_permissions::Permission::LIST_KEYSETS,
+                ),
                 tonic::Code::PermissionDenied,
                 crate::grpc::admin::FORBIDDEN,
             ),

@@ -319,7 +319,9 @@ mod tests {
 
         let refused = [
             crate::crons::SetOutcome::Refused(
-                crate::admin_permissions::PermissionRefused::Forbidden,
+                crate::admin_permissions::PermissionRefused::Forbidden(
+                    crate::admin_permissions::Permission::SET_CRON_ENABLED,
+                ),
             ),
             crate::crons::SetOutcome::Refused(
                 crate::admin_permissions::PermissionRefused::NoSession,
@@ -354,7 +356,9 @@ mod tests {
 
         let refused = [
             crate::crons::ListOutcome::Refused(
-                crate::admin_permissions::PermissionRefused::Forbidden,
+                crate::admin_permissions::PermissionRefused::Forbidden(
+                    crate::admin_permissions::Permission::LIST_CRONS,
+                ),
             ),
             crate::crons::ListOutcome::Refused(
                 crate::admin_permissions::PermissionRefused::NoSession,

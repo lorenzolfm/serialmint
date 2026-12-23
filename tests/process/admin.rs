@@ -628,7 +628,7 @@ async fn controls_set_asks_before_it_stops_minting_or_melting() {
     let early = cli.piped(&stop_both, "").await;
     assert_eq!(early.status.code(), Some(1));
     let stderr = String::from_utf8(early.stderr).unwrap();
-    assert!(stderr.contains(handlers::grpc::admin::MUST_CHANGE), "{stderr}");
+    assert!(stderr.contains("run `serialmint admin change-password`"), "{stderr}");
     let change = format!("{password}\n{new_password}\n{new_password}\n\n");
     let changed = cli.piped(&["change-password"], &change).await;
     assert!(changed.status.success(), "{changed:?}");
@@ -702,7 +702,8 @@ async fn controls_set_asks_before_it_stops_minting_or_melting() {
     let unread = cli.piped(&stop_both, "").await;
     assert_eq!(unread.status.code(), Some(1));
     let stderr = String::from_utf8(unread.stderr).unwrap();
-    assert!(stderr.contains(handlers::grpc::admin::FORBIDDEN), "{stderr}");
+    assert!(stderr.contains("missing permission GetControls"), "{stderr}");
+    assert!(stderr.contains("permissions grant <public_id> GetControls"), "{stderr}");
     assert!(stderr.contains("pass --yes"), "{stderr}");
     let (status, _, shown) = cli.on_a_terminal(&stop_both, "yes\n").await;
     assert!(status.success(), "{shown}");

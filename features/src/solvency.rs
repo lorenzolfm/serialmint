@@ -661,7 +661,9 @@ mod tests {
         assert_eq!(
             forbidden,
             crate::solvency::GetSolvencyOutcome::Refused(
-                crate::admin_permissions::PermissionRefused::Forbidden,
+                crate::admin_permissions::PermissionRefused::Forbidden(
+                    crate::admin_permissions::Permission::GET_SOLVENCY
+                ),
             ),
         );
 

@@ -28,7 +28,7 @@ pub(crate) fn request<Q: Whole>(
 ) -> Result<tonic::Request<Q::Whole>, tonic::Status> {
     let (metadata, extensions, message) = request.into_parts();
     let message = message.whole().map_err(|Unset { path, said }| {
-        tonic::Status::invalid_argument(format!("{path}: {said}"))
+        crate::grpc::admin::refusal::invalid_field(&path, &format!("{path}: {said}"))
     })?;
     Ok(tonic::Request::from_parts(metadata, extensions, message))
 }

@@ -82,7 +82,7 @@ pub enum DismissMessageOutcome {
     PendingMelt,
     NoSession,
     MustChangePassword,
-    Forbidden,
+    Forbidden(crate::admin_permissions::Permission),
 }
 
 impl From<crate::admin_permissions::PermissionRefused> for DismissMessageOutcome {
@@ -92,7 +92,9 @@ impl From<crate::admin_permissions::PermissionRefused> for DismissMessageOutcome
             crate::admin_permissions::PermissionRefused::MustChangePassword => {
                 Self::MustChangePassword
             },
-            crate::admin_permissions::PermissionRefused::Forbidden => Self::Forbidden,
+            crate::admin_permissions::PermissionRefused::Forbidden(permission) => {
+                Self::Forbidden(permission)
+            },
         }
     }
 }
@@ -165,7 +167,9 @@ mod tests {
             crate::admin_outbox::dismiss_message(&setup.database, &other.token, missing_id)
                 .await
                 .unwrap(),
-            crate::admin_outbox::DismissMessageOutcome::Forbidden
+            crate::admin_outbox::DismissMessageOutcome::Forbidden(
+                crate::admin_permissions::Permission::DISMISS_MESSAGE
+            )
         );
 
         let cipher = seal::testing::cipher();
