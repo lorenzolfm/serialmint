@@ -2721,6 +2721,25 @@ mod tests {
     }
 
     #[test]
+    fn a_reason_and_a_timestamp_are_refused_just_past_their_limits() {
+        let reason = "a".repeat(crate::grpc::admin::RECONCILE_REASON_BYTES_MAX);
+        crate::grpc::admin::check_audit_reason(&reason).unwrap();
+        let refused = crate::grpc::admin::check_audit_reason(&format!("{reason}a")).unwrap_err();
+        assert_eq!(refused.message(), "reason: must be at most 1024 bytes");
+
+        let at = |nanos| {
+            let timestamp = prost_types::Timestamp { seconds: 0, nanos };
+            crate::grpc::admin::parse_exact_timestamp("from", timestamp)
+        };
+        assert_eq!(at(999_999_999).unwrap().nanosecond(), 999_999_999);
+        for nanos in [-1, 1_000_000_000] {
+            let refused = at(nanos).unwrap_err();
+            assert_eq!(refused.message(), "from: nanos is from 0 to 999999999");
+            assert_eq!(details(&refused), expected("INVALID_FIELD", &[("field", "from")]));
+        }
+    }
+
+    #[test]
     fn a_refusal_carries_its_reason_and_what_recovers_from_it() {
         let permission = features::admin_permissions::Permission::ROTATE_KEYSET;
         let forbidden = "/serialmint.admin.v1.AdminService/RotateKeyset";
