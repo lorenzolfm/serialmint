@@ -1038,7 +1038,8 @@ mod tests {
 
         let outbox = crate::outbox::Outbox::new(crate::messages::HANDLERS)
             .unwrap()
-            .polling_every(std::time::Duration::from_millis(10));
+            .polling_every(std::time::Duration::from_millis(10))
+            .maintaining_every(std::time::Duration::from_millis(10));
         let (sessions, _sessions_close) =
             database_runtime::Sessions::new(test_database.database_url());
         let (stop, guard) = stop::new();

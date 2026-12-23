@@ -212,6 +212,8 @@ pub const CLAIMS_APART_MIN: std::time::Duration = std::time::Duration::from_mill
 
 pub const POLL_EVERY: std::time::Duration = std::time::Duration::from_mins(1);
 
+pub const MAINTAIN_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+
 #[cfg(feature = "testing")]
 pub const POLL_EVERY_MIN: std::time::Duration = std::time::Duration::from_millis(1);
 #[cfg(feature = "testing")]
@@ -225,6 +227,8 @@ const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
 const _: () = assert!(!CLAIMS_APART_MIN.is_zero());
 const _: () = assert!(CLAIMS_APART_MIN.as_nanos() < RETRY_AFTER.as_nanos());
 const _: () = assert!(CLAIMS_APART_MIN.as_nanos() < POLL_EVERY.as_nanos());
+const _: () = assert!(CLAIMS_APART_MIN.as_nanos() < MAINTAIN_EVERY.as_nanos());
+const _: () = assert!(MAINTAIN_EVERY.as_nanos() <= POLL_EVERY.as_nanos());
 #[cfg(feature = "testing")]
 const _: () = assert!(POLL_EVERY_MIN.as_nanos() <= POLL_EVERY.as_nanos());
 #[cfg(feature = "testing")]
@@ -234,6 +238,8 @@ pub struct Outbox {
     handlers: Vec<&'static Handler>,
     #[cfg(feature = "testing")]
     poll_every: std::time::Duration,
+    #[cfg(feature = "testing")]
+    maintain_every: std::time::Duration,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -297,6 +303,8 @@ impl Outbox {
             handlers: handlers.iter().collect(),
             #[cfg(feature = "testing")]
             poll_every: POLL_EVERY,
+            #[cfg(feature = "testing")]
+            maintain_every: MAINTAIN_EVERY,
         })
     }
 
@@ -317,6 +325,25 @@ impl Outbox {
     #[expect(clippy::unused_self, reason = "reads self.poll_every under the testing feature")]
     const fn poll_every(&self) -> std::time::Duration {
         POLL_EVERY
+    }
+
+    #[cfg(feature = "testing")]
+    #[must_use]
+    pub fn maintaining_every(self, every: std::time::Duration) -> Self {
+        assert!(every >= POLL_EVERY_MIN, "maintenance of 1ms apart at least: {every:?}");
+        assert!(every <= POLL_EVERY_MAX, "maintenance of a day apart at most: {every:?}");
+        Self { maintain_every: every, ..self }
+    }
+
+    #[cfg(feature = "testing")]
+    const fn maintain_every(&self) -> std::time::Duration {
+        self.maintain_every
+    }
+
+    #[cfg(not(feature = "testing"))]
+    #[expect(clippy::unused_self, reason = "reads self.maintain_every under the testing feature")]
+    const fn maintain_every(&self) -> std::time::Duration {
+        MAINTAIN_EVERY
     }
 
     #[must_use]
@@ -757,6 +784,21 @@ fn finish_delivery(loads: &mut Loads, joined: Joined) -> Option<tokio::time::Ins
     due_again
 }
 
+fn log_maintenance(maintenance: &database::queries::outbox::Maintenance) {
+    let database::queries::outbox::Maintenance { expired, buried, released } = maintenance;
+    let (buried, released) = (*buried, *released);
+    if buried > 0 {
+        tracing::error!(buried, "outbox messages are dead, their last try lost");
+    }
+    if released > 0 {
+        tracing::warn!(released, "outbox messages had lapsed claims released");
+    }
+    for database::queries::outbox::Expired { id, address } in expired {
+        let (id, address) = (**id, address.get());
+        tracing::warn!(message.id = id, message.address = address, "an outbox message expired");
+    }
+}
+
 pub async fn run(
     outbox: Outbox,
     context: Context,
@@ -771,6 +813,7 @@ pub async fn run(
         database: context.database.clone(),
         turn: std::sync::Arc::new(tokio::sync::Mutex::new(())),
     };
+    let addresses: std::sync::Arc<[_]> = outbox.addresses().into();
     let mut loads = outbox.loads();
     let mut deliveries = tokio::task::JoinSet::new();
     let mut session = crate::listen::ListenSession::new(database::listen::Channel::Outbox);
@@ -778,6 +821,7 @@ pub async fn run(
     let mut due: Option<tokio::time::Instant> = None;
     let mut claim_after: Option<tokio::time::Instant> = None;
     let mut poll_at = tokio::time::Instant::now();
+    let mut maintain_at = poll_at;
     let finished_within = async {
         stop.closed().await;
         tokio::time::sleep(FINISHED_WITHIN).await;
@@ -795,6 +839,53 @@ pub async fn run(
         }
         if stop.is_closed() {
             break 'running;
+        }
+        if maintain_at <= tokio::time::Instant::now() {
+            let turn = tokio::select! {
+                biased;
+                () = stop.closed() => break 'running,
+                Some(joined) = deliveries.join_next() => {
+                    if let Some(at) = finish_delivery(&mut loads, joined) {
+                        due = Some(due.map_or(at, |due| due.min(at)));
+                    }
+                    continue 'running;
+                },
+                turn = writes.turn() => turn,
+            };
+            if stop.is_closed() {
+                drop(turn);
+                break 'running;
+            }
+            let span = tracing::info_span!("outbox maintenance");
+            let swept = std::sync::Arc::clone(&addresses);
+            let maintained = writes.write_with_turn(turn, async move |connection| {
+                database::queries::outbox::maintain(connection, &swept).await
+            });
+            let maintained = tokio::select! {
+                biased;
+                () = &mut finished_within => {
+                    tracing::warn!("the outbox's worker stopped before its maintenance ended");
+                    return Ok(());
+                },
+                maintained = maintained.instrument(span) => maintained,
+            };
+            let answered = tokio::time::Instant::now();
+            maintain_at = match maintained {
+                Ok(maintenance) => {
+                    log_maintenance(&maintenance);
+                    wanted |= maintenance.swept_any();
+                    if maintenance.reached_a_cap() {
+                        answered + CLAIMS_APART_MIN
+                    } else {
+                        answered + outbox.maintain_every()
+                    }
+                },
+                Err(error) => {
+                    tracing::warn!(%error, "the outbox's maintenance failed");
+                    retry_after(answered)
+                },
+            };
+            continue 'running;
         }
         let claim_wait = if loads.wants_claim(wanted) {
             let now = tokio::time::Instant::now();
@@ -843,35 +934,7 @@ pub async fn run(
                     },
                 };
                 span.record("outbox.claimed", claim.messages.len());
-                let buried_max = usize::from(database::queries::outbox::BURIED_MAX.get());
-                assert!(claim.buried <= buried_max, "{} buried", claim.buried);
-                if claim.buried > 0 {
-                    tracing::error!(
-                        buried = claim.buried,
-                        "outbox messages are dead, their last try lost"
-                    );
-                }
-                let released_max = usize::from(database::queries::outbox::RELEASED_MAX.get());
-                assert!(claim.released <= released_max, "{} released", claim.released);
-                if claim.released > 0 {
-                    tracing::warn!(
-                        released = claim.released,
-                        "outbox messages had lapsed claims released"
-                    );
-                }
-                let expired_max = usize::from(database::queries::outbox::EXPIRED_MAX.get());
-                assert!(claim.expired.len() <= expired_max, "{} expired", claim.expired.len());
-                for database::queries::outbox::Expired { id, address } in &claim.expired {
-                    let (id, address) = (**id, address.get());
-                    tracing::warn!(
-                        message.id = id,
-                        message.address = address,
-                        "an outbox message expired"
-                    );
-                }
-                wanted = claim.buried == buried_max
-                    || claim.released == released_max
-                    || claim.expired.len() == expired_max;
+                wanted = false;
                 let claim_now = claim.now;
                 due = claim.next_due.map(|at| {
                     assert!(at > claim_now, "next_due {at} is not after {claim_now}");
@@ -936,7 +999,7 @@ pub async fn run(
             None
         };
 
-        let mut wake = due.map_or(poll_at, |due| due.min(poll_at));
+        let mut wake = due.map_or(poll_at, |due| due.min(poll_at)).min(maintain_at);
         if let Some(until) = session.paused_until() {
             wake = wake.min(until);
         }
@@ -1665,6 +1728,29 @@ mod tests {
             .unwrap()
             .polling_every(std::time::Duration::from_hours(24));
         assert_eq!(most.poll_every(), std::time::Duration::from_hours(24));
+    }
+
+    #[test]
+    fn maintenance_is_of_a_millisecond_to_a_day_and_ten_seconds_apart_unless_said() {
+        let outbox = || crate::outbox::Outbox::new(&UNIQUE).unwrap();
+        assert_eq!(outbox().maintain_every(), std::time::Duration::from_secs(10));
+        for every in [std::time::Duration::from_millis(1), std::time::Duration::from_hours(24)] {
+            assert_eq!(outbox().maintaining_every(every).maintain_every(), every);
+        }
+    }
+
+    #[test]
+    #[should_panic = "maintenance of a day apart at most"]
+    fn maintenance_past_a_day_apart_is_refused() {
+        let past = std::time::Duration::from_hours(24) + std::time::Duration::from_millis(1);
+        let _ = crate::outbox::Outbox::new(&UNIQUE).unwrap().maintaining_every(past);
+    }
+
+    #[test]
+    #[should_panic = "maintenance of 1ms apart at least"]
+    fn maintenance_without_a_gap_is_refused() {
+        let none = std::time::Duration::ZERO;
+        let _ = crate::outbox::Outbox::new(&UNIQUE).unwrap().maintaining_every(none);
     }
 
     #[test]

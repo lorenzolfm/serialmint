@@ -50,6 +50,8 @@ const CRON_SLOT: &str = "cron slot";
 
 const OUTBOX_CLAIM: &str = "outbox claim";
 
+const OUTBOX_MAINTENANCE: &str = "outbox maintenance";
+
 const MINT_SETTLEMENT: &str = "mint settlement";
 
 fn traces_of(
@@ -71,6 +73,7 @@ fn background_traces(
 ) -> std::collections::BTreeSet<Vec<u8>> {
     let mut background = traces_of(spans, CRON_SLOT);
     background.extend(traces_of(spans, OUTBOX_CLAIM));
+    background.extend(traces_of(spans, OUTBOX_MAINTENANCE));
     background.extend(traces_of(spans, MINT_SETTLEMENT));
     background
 }
@@ -1211,6 +1214,7 @@ async fn an_idle_server_exports_no_spans_or_logs() {
     let claimed: Vec<_> =
         passes.map(|(_, span)| attribute(&span.attributes, "outbox.claimed")).collect();
     assert_eq!(claimed, [Some("0".to_owned())]);
+    assert_eq!(traces_of(&spans, OUTBOX_MAINTENANCE).len(), 1);
     let slots = spans.iter().filter(|(_, span)| span.name == CRON_SLOT);
     let claimed: std::collections::BTreeSet<_> = slots
         .filter(|(_, span)| attribute(&span.attributes, "cron.run").as_deref() == Some("claimed"))
@@ -1246,7 +1250,7 @@ async fn an_idle_server_exports_no_spans_or_logs() {
         collector.logs().into_iter().partition(|(_, record)| background.contains(&record.trace_id));
     let passes: std::collections::BTreeSet<_> = spans
         .iter()
-        .filter(|(_, span)| span.name == OUTBOX_CLAIM)
+        .filter(|(_, span)| [OUTBOX_CLAIM, OUTBOX_MAINTENANCE].contains(&span.name.as_str()))
         .map(|(_, span)| span.trace_id.clone())
         .collect();
     let (of_passes, of_crons): (Vec<_>, Vec<_>) =
