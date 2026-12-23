@@ -461,6 +461,35 @@ async fn local_confirmation_keeps_the_email_out_of_redirected_stderr() {
 }
 
 #[tokio::test]
+async fn local_admin_commands_ask_for_the_email_on_a_terminal() {
+    let directory = crate::directory("tty_local_admin_email");
+    let env = [
+        ("DATABASE_URL", crate::NO_DATABASE),
+        crate::SENSITIVE,
+        crate::REGULAR,
+        crate::TOTP,
+        crate::ADMIN_LOG,
+        crate::BLIND_INDEX,
+    ];
+    for (args, name) in [
+        (&["create"][..], "admin create"),
+        (&["create", "--solo"], "admin create --solo"),
+        (&["deactivate"], "admin deactivate"),
+        (&["remove-passkeys", "--yes"], "admin remove-passkeys"),
+        (&["sync-permissions"], "admin sync-permissions"),
+    ] {
+        let mut command = crate::binary(&directory, &env);
+        command.arg("admin").args(args);
+        let (status, stdout, shown) = on_a_terminal(command, "\n").await;
+
+        assert_eq!(status.code(), Some(1), "{args:?}");
+        assert_eq!(stdout, "", "{args:?}");
+        let asked = format!("Admin email: {name}: read no email from stdin");
+        assert!(shown.starts_with(&asked), "{args:?}: {shown}");
+    }
+}
+
+#[tokio::test]
 async fn tty_sign_in_hides_secrets_and_remains_interruptible_until_the_reply() {
     use std::io::Write as _;
     use tokio::io::AsyncReadExt as _;
@@ -525,6 +554,39 @@ async fn tty_sign_in_hides_secrets_and_remains_interruptible_until_the_reply() {
     }
 }
 
+async fn on_a_terminal(
+    mut command: tokio::process::Command,
+    reply: &str,
+) -> (std::process::ExitStatus, String, String) {
+    use std::io::Write as _;
+
+    let (mut master, slave) = open_pty();
+    let mut modes = rustix::termios::tcgetattr(&slave).unwrap();
+    modes.local_modes.remove(rustix::termios::LocalModes::ECHO);
+    rustix::termios::tcsetattr(&slave, rustix::termios::OptionalActions::Now, &modes).unwrap();
+    master.write_all(reply.as_bytes()).unwrap();
+    command
+        .stdin(slave.try_clone().unwrap())
+        .stdout(std::process::Stdio::piped())
+        .stderr(slave.try_clone().unwrap());
+    let child = command.spawn().unwrap();
+    drop(command);
+    let output =
+        tokio::time::timeout(crate::WAIT_MAX, child.wait_with_output()).await.unwrap().unwrap();
+    (&slave).write_all(b"\x04").unwrap();
+    let mut shown = Vec::new();
+    let mut byte = [0];
+    loop {
+        std::io::Read::read_exact(&mut master, &mut byte).unwrap();
+        if byte == *b"\x04" {
+            break;
+        }
+        shown.extend(byte);
+    }
+    drop(slave);
+    (output.status, String::from_utf8(output.stdout).unwrap(), String::from_utf8(shown).unwrap())
+}
+
 struct AdminCli {
     directory: std::path::PathBuf,
     endpoint: String,
@@ -558,35 +620,7 @@ impl AdminCli {
         args: &[&str],
         reply: &str,
     ) -> (std::process::ExitStatus, String, String) {
-        use std::io::Write as _;
-
-        let (mut master, slave) = open_pty();
-        let mut modes = rustix::termios::tcgetattr(&slave).unwrap();
-        modes.local_modes.remove(rustix::termios::LocalModes::ECHO);
-        rustix::termios::tcsetattr(&slave, rustix::termios::OptionalActions::Now, &modes).unwrap();
-        master.write_all(reply.as_bytes()).unwrap();
-        let mut command = self.command(args);
-        command.stdin(slave.try_clone().unwrap()).stderr(slave.try_clone().unwrap());
-        let child = command.spawn().unwrap();
-        drop(command);
-        let output =
-            tokio::time::timeout(crate::WAIT_MAX, child.wait_with_output()).await.unwrap().unwrap();
-        (&slave).write_all(b"\x04").unwrap();
-        let mut shown = Vec::new();
-        let mut byte = [0];
-        loop {
-            std::io::Read::read_exact(&mut master, &mut byte).unwrap();
-            if byte == *b"\x04" {
-                break;
-            }
-            shown.extend(byte);
-        }
-        drop(slave);
-        (
-            output.status,
-            String::from_utf8(output.stdout).unwrap(),
-            String::from_utf8(shown).unwrap(),
-        )
+        on_a_terminal(self.command(args), reply).await
     }
 
     async fn disabled(&self) -> (bool, bool) {

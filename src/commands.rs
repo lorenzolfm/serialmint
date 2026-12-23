@@ -1424,8 +1424,29 @@ fn write_admin_output<W: std::io::Write>(
         .map_err(|error| format!("{done}, and it wasn't shown: {error}"))
 }
 
+fn is_interactive(stdin: &std::io::Stdin, stderr: &std::io::Stderr) -> bool {
+    stdin.is_terminal() && stderr.is_terminal()
+}
+
 fn read_stdin_email(command: &str) -> Result<features::admins::Email, String> {
-    read_email(std::io::stdin().lock()).map_err(|error| format!("{command}: {error}"))
+    let stdin = std::io::stdin();
+    let stderr = std::io::stderr();
+    let interactive = is_interactive(&stdin, &stderr);
+    prompt_and_read_email(command, interactive, &mut stdin.lock(), &mut stderr.lock())
+}
+
+fn prompt_and_read_email(
+    command: &str,
+    interactive: bool,
+    input: &mut impl std::io::BufRead,
+    prompt: &mut impl std::io::Write,
+) -> Result<features::admins::Email, String> {
+    if interactive {
+        write!(prompt, "Admin email: ")
+            .and_then(|()| prompt.flush())
+            .map_err(|error| format!("{command}: prompt: {error}"))?;
+    }
+    read_email(input).map_err(|error| format!("{command}: {error}"))
 }
 
 fn read_stdin_email_confirmed(
@@ -1435,7 +1456,7 @@ fn read_stdin_email_confirmed(
 ) -> Result<features::admins::Email, String> {
     let stdin = std::io::stdin();
     let stderr = std::io::stderr();
-    let interactive = stdin.is_terminal() && stderr.is_terminal();
+    let interactive = is_interactive(&stdin, &stderr);
     let mut input = stdin.lock();
     let mut prompt = stderr.lock();
     read_and_confirm_email(command, yes, interactive, &mut input, &mut prompt, blast_radius)
@@ -1455,7 +1476,7 @@ fn read_and_confirm_email(
              pass --yes for non-interactive use"
         ));
     }
-    let email = read_email(&mut *input).map_err(|error| format!("{command}: {error}"))?;
+    let email = prompt_and_read_email(command, interactive, input, prompt)?;
     if yes {
         return Ok(email);
     }
@@ -1466,12 +1487,7 @@ fn read_and_confirm_email(
     std::io::Read::take(input, CONFIRMATION_LINE_BYTES_MAX)
         .read_until(b'\n', &mut line)
         .map_err(|error| format!("{command}: stdin: {error}"))?;
-    if line.last() == Some(&b'\n') {
-        line.pop();
-    }
-    if line.last() == Some(&b'\r') {
-        line.pop();
-    }
+    trim_line_ending(&mut line);
     if line != b"yes" {
         return Err(format!("{command}: aborted"));
     }
@@ -1508,17 +1524,24 @@ async fn check_migrations(sessions: &database_runtime::Sessions) -> Result<(), S
     Ok(())
 }
 
+fn trim_line_ending(line: &mut Vec<u8>) {
+    if line.last() == Some(&b'\n') {
+        line.pop();
+    }
+    if line.last() == Some(&b'\r') {
+        line.pop();
+    }
+}
+
 const NO_EMAIL: &str = "read no email from stdin";
 
 fn read_email(input: impl std::io::BufRead) -> Result<features::admins::Email, String> {
-    let line_bytes_max = features::admins::EMAIL_BYTES_MAX + 1;
+    let line_bytes_max = features::admins::EMAIL_BYTES_MAX + "\r\n".len();
     let limit = u64::try_from(line_bytes_max)
         .unwrap_or_else(|error| unreachable!("an email's line is a few bytes: {error}"));
     let mut line = Vec::with_capacity(line_bytes_max);
     input.take(limit).read_until(b'\n', &mut line).map_err(|error| format!("stdin: {error}"))?;
-    if line.last() == Some(&b'\n') {
-        line.pop();
-    }
+    trim_line_ending(&mut line);
     if line.is_empty() {
         return Err(NO_EMAIL.to_owned());
     }
@@ -2765,32 +2788,49 @@ mod tests {
     #[test]
     fn the_email_is_the_first_line_of_stdin_without_its_line_ending() {
         let longest = format!("{}@b", "a".repeat(features::admins::EMAIL_BYTES_MAX - "@b".len()));
-        for input in ["admin@example.com\n", "admin@example.com", "admin@example.com\nc@d\n"] {
+        for input in [
+            "admin@example.com\n",
+            "admin@example.com\r\n",
+            "admin@example.com",
+            "admin@example.com\nc@d\n",
+            "admin@example.com\r\nc@d\r\n",
+        ] {
             assert_eq!(read_email(input.as_bytes()), Ok("admin@example.com".to_owned()));
         }
-        assert_eq!(read_email(format!("{longest}\n").as_bytes()), Ok(longest));
+        for ending in ["", "\n", "\r\n"] {
+            let input = format!("{longest}{ending}");
+            assert_eq!(read_email(input.as_bytes()), Ok(longest.clone()), "{ending:?}");
+        }
     }
 
     #[test]
     fn stdin_with_no_email_or_one_that_isnt_one_is_refused_without_it() {
         let longer =
             format!("{}@b", "a".repeat(features::admins::EMAIL_BYTES_MAX + 1 - "@b".len()));
+        let longer_crlf = format!("{longer}\r\n");
+        let too_long = format!("an email is at most {} bytes", features::admins::EMAIL_BYTES_MAX);
         let refused = [
             (&b""[..], crate::commands::NO_EMAIL.to_owned()),
             (b"\n", crate::commands::NO_EMAIL.to_owned()),
+            (b"\r\n", crate::commands::NO_EMAIL.to_owned()),
             (
                 b"someone at example.com\n",
                 "an email is of printable ASCII, with no space".to_owned(),
             ),
-            (b"admin@example.com\r\n", "an email is of printable ASCII, with no space".to_owned()),
+            (
+                b"admin\r@example.com\r\n",
+                "an email is of printable ASCII, with no space".to_owned(),
+            ),
+            (
+                b"admin@example.com\r\r\n",
+                "an email is of printable ASCII, with no space".to_owned(),
+            ),
             (
                 b"admin\xff@example.com\n",
                 "an email is of printable ASCII, with no space".to_owned(),
             ),
-            (
-                longer.as_bytes(),
-                format!("an email is at most {} bytes", features::admins::EMAIL_BYTES_MAX),
-            ),
+            (longer.as_bytes(), too_long.clone()),
+            (longer_crlf.as_bytes(), too_long),
         ];
         for (input, said) in refused {
             let refused = read_email(input).unwrap_err();
@@ -2798,8 +2838,11 @@ mod tests {
             assert!(!refused.contains("example.com"), "{input:?}: {refused}");
         }
         let endless = "a".repeat(10 * features::admins::EMAIL_BYTES_MAX);
-        let refused = read_email(endless.as_bytes()).unwrap_err();
+        let mut endless = std::io::Cursor::new(endless.as_bytes());
+        let refused = crate::commands::read_email(&mut endless).unwrap_err();
         assert!(refused.ends_with("bytes"), "{refused}");
+        let read = usize::try_from(endless.position()).unwrap();
+        assert_eq!(read, features::admins::EMAIL_BYTES_MAX + 2);
     }
 
     #[cfg(unix)]
@@ -2878,9 +2921,9 @@ mod tests {
             )
             .unwrap();
             assert_eq!(email.as_str(), "admin@example.com");
-            assert!(tty_yes_prompt.is_empty(), "{command}: unexpected prompt with --yes on tty");
+            assert_eq!(String::from_utf8(tty_yes_prompt).unwrap(), "Admin email: ", "{command}");
 
-            for reply in [b"admin@example.com\nyes\n".as_slice(), b"admin@example.com\nyes\r\n"] {
+            for reply in [b"admin@example.com\nyes\n".as_slice(), b"admin@example.com\r\nyes\r\n"] {
                 let mut tty_input = std::io::Cursor::new(reply);
                 let mut tty_prompt = Vec::new();
                 let email = crate::commands::read_and_confirm_email(
@@ -2894,7 +2937,8 @@ mod tests {
                 .unwrap();
                 assert_eq!(email.as_str(), "admin@example.com");
                 let shown = String::from_utf8(tty_prompt).unwrap();
-                assert!(shown.contains("admin@example.com"), "{shown}");
+                let confirmation = format!("Admin email: {command} for admin@example.com: ");
+                assert!(shown.starts_with(&confirmation), "{shown}");
                 assert!(shown.contains(expected_fragment), "{shown}");
                 assert!(shown.contains("Type yes to confirm"), "{shown}");
             }
