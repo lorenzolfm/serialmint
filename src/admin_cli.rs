@@ -11306,6 +11306,10 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             })
         );
 
+        let mut out = Vec::new();
+        let full = activity(vec![day; 30], Some(errors));
+        crate::admin_cli::write_activity(&mut out, &full, false).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap().matches("day=").count(), 30);
         for refused in [activity(vec![day; 31], Some(errors)), activity(vec![day], None)] {
             let mut out = Vec::new();
             crate::admin_cli::write_activity(&mut out, &refused, false).unwrap_err();
