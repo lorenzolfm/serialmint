@@ -701,6 +701,15 @@ fn swept_expired(
     }
 }
 
+#[test]
+fn maintenance_swept_any_once_it_expired_buried_or_released_one() {
+    let id = database::queries::outbox::MessageId::parse("1").unwrap();
+    assert!(!NOTHING_SWEPT.swept_any());
+    for maintenance in [swept_expired(id, ADDRESS), swept(1, 0), swept(0, 1)] {
+        assert!(maintenance.swept_any(), "{maintenance:?}");
+    }
+}
+
 fn ids(claim: &database::queries::outbox::Claim) -> Vec<database::queries::outbox::MessageId> {
     let mut ids: Vec<_> =
         claim.messages.iter().map(database::queries::outbox::Claimed::id).collect();

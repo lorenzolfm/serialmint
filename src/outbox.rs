@@ -238,7 +238,6 @@ pub struct Outbox {
     handlers: Vec<&'static Handler>,
     #[cfg(feature = "testing")]
     poll_every: std::time::Duration,
-    #[cfg(feature = "testing")]
     maintain_every: std::time::Duration,
 }
 
@@ -303,7 +302,6 @@ impl Outbox {
             handlers: handlers.iter().collect(),
             #[cfg(feature = "testing")]
             poll_every: POLL_EVERY,
-            #[cfg(feature = "testing")]
             maintain_every: MAINTAIN_EVERY,
         })
     }
@@ -333,17 +331,6 @@ impl Outbox {
         assert!(every >= POLL_EVERY_MIN, "maintenance of 1ms apart at least: {every:?}");
         assert!(every <= POLL_EVERY_MAX, "maintenance of a day apart at most: {every:?}");
         Self { maintain_every: every, ..self }
-    }
-
-    #[cfg(feature = "testing")]
-    const fn maintain_every(&self) -> std::time::Duration {
-        self.maintain_every
-    }
-
-    #[cfg(not(feature = "testing"))]
-    #[expect(clippy::unused_self, reason = "reads self.maintain_every under the testing feature")]
-    const fn maintain_every(&self) -> std::time::Duration {
-        MAINTAIN_EVERY
     }
 
     #[must_use]
@@ -784,6 +771,17 @@ fn finish_delivery(loads: &mut Loads, joined: Joined) -> Option<tokio::time::Ins
     due_again
 }
 
+fn next_maintain_at(
+    answered: tokio::time::Instant,
+    maintenance: &database::queries::outbox::Maintenance,
+    maintain_every: std::time::Duration,
+) -> tokio::time::Instant {
+    let apart = if maintenance.reached_a_cap() { CLAIMS_APART_MIN } else { maintain_every };
+    let at = answered + apart;
+    assert!(at > answered, "next maintenance {at:?} is not after {answered:?}");
+    at
+}
+
 fn log_maintenance(maintenance: &database::queries::outbox::Maintenance) {
     let database::queries::outbox::Maintenance { expired, buried, released } = maintenance;
     let (buried, released) = (*buried, *released);
@@ -874,11 +872,7 @@ pub async fn run(
                 Ok(maintenance) => {
                     log_maintenance(&maintenance);
                     wanted |= maintenance.swept_any();
-                    if maintenance.reached_a_cap() {
-                        answered + CLAIMS_APART_MIN
-                    } else {
-                        answered + outbox.maintain_every()
-                    }
+                    next_maintain_at(answered, &maintenance, outbox.maintain_every)
                 },
                 Err(error) => {
                     tracing::warn!(%error, "the outbox's maintenance failed");
@@ -1733,9 +1727,23 @@ mod tests {
     #[test]
     fn maintenance_is_of_a_millisecond_to_a_day_and_ten_seconds_apart_unless_said() {
         let outbox = || crate::outbox::Outbox::new(&UNIQUE).unwrap();
-        assert_eq!(outbox().maintain_every(), std::time::Duration::from_secs(10));
+        assert_eq!(outbox().maintain_every, std::time::Duration::from_secs(10));
         for every in [std::time::Duration::from_millis(1), std::time::Duration::from_hours(24)] {
-            assert_eq!(outbox().maintaining_every(every).maintain_every(), every);
+            assert_eq!(outbox().maintaining_every(every).maintain_every, every);
+        }
+    }
+
+    #[test]
+    fn maintenance_comes_at_its_interval_and_twenty_milliseconds_after_a_sweep_at_its_cap() {
+        let answered = tokio::time::Instant::now();
+        let every = std::time::Duration::from_secs(10);
+        let released_max = usize::from(database::queries::outbox::RELEASED_MAX.get());
+        let soon = std::time::Duration::from_millis(20);
+        for (released, apart) in [(0, every), (released_max - 1, every), (released_max, soon)] {
+            let maintenance =
+                database::queries::outbox::Maintenance { expired: vec![], buried: 0, released };
+            let at = crate::outbox::next_maintain_at(answered, &maintenance, every);
+            assert_eq!(at, answered + apart, "{released} released");
         }
     }
 
