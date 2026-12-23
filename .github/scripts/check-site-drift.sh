@@ -221,14 +221,22 @@ for rpc in "${proto_rpcs[@]}"; do
   fi
 done
 
-constant() {
+number() {
   local value
-  value="$(sed -nE "s/^pub const $2: [a-z0-9]+ = ([0-9_]+);\$/\1/p" "$1" | tr -d _)"
-  if [ -z "$value" ]; then
-    fail "no constant $2 parsed from $1"
-    value=0
+  value="$(sed -nE "s/$2/\1/p" "$1" | tr -d _)"
+  if [[ ! "$value" =~ ^[0-9]+$ ]]; then
+    echo "site drift: no single number matches '$2' in $1" >&2
+    exit 1
   fi
   printf '%s\n' "$value"
+}
+
+constant() {
+  number "$1" "^[a-z ]*const $2: [a-z0-9]+ = ([0-9_]+);\$"
+}
+
+code_above_tests() {
+  awk '/^#\[cfg\(test\)\]/ { exit } { print }' "$1"
 }
 
 page_text="$(tr '\n' ' ' < "$site_html" | sed -E 's/<[^>]*>//g; s/[[:space:]]+/ /g')"
@@ -251,10 +259,8 @@ fi
 page_says "up to $(grouped "$mint_max") sat at a time"
 
 denominations="$(constant features/src/keysets.rs DENOMINATION_COUNT)"
-if [ "$denominations" -gt 0 ]; then
-  page_says "one key for each value, ${denominations} in all"
-  page_says "from 1 sat up to $(grouped "$((1 << (denominations - 1)))")"
-fi
+page_says "one key for each value, ${denominations} in all"
+page_says "from 1 sat up to $(grouped "$((1 << (denominations - 1)))")"
 
 entries() {
   awk -v start="$2" '
@@ -267,28 +273,37 @@ entries() {
 
 crons="$(entries src/crons.rs 'pub static CRONS:')"
 handlers="$(entries src/messages.rs 'pub static HANDLERS:')"
-page_says "${crons} crons and ${handlers} outbox handlers registered"
+page_says "cron_and_outbox: ${crons} crons and ${handlers} outbox handlers registered"
 
-built_in="$(sed -nE 's/^const BUILT_IN_COUNT: usize = ([0-9]+);$/\1/p' src/cron.rs)"
+built_in="$(constant src/cron.rs BUILT_IN_COUNT)"
+mapfile -t cron_names < <(
+  for file in src/cron.rs src/crons.rs; do
+    code_above_tests "$file" | tr '\n' ' ' |
+      grep --only-matching --extended-regexp 'Cron::new\( *"[^"]+"' | cut -d '"' -f 2
+  done | sort
+)
+if [ "${#cron_names[@]}" -ne "$((crons + built_in))" ]; then
+  fail "parsed ${#cron_names[@]} cron names, the code registers $((crons + built_in)) crons"
+fi
 mapfile -t documented_crons < <(section_rows '### Background Crons' | grep '^[a-z]' |
-  grep --invert-match --fixed-strings '.')
-if [ "${#documented_crons[@]}" -ne "$((crons + built_in))" ]; then
-  fail "${readme} lists ${#documented_crons[@]} crons, the code has $((crons + built_in))"
+  grep --invert-match --fixed-strings '.' | sort)
+if [ "${cron_names[*]}" != "${documented_crons[*]}" ]; then
+  fail "${readme} lists crons ${documented_crons[*]}, the code has ${cron_names[*]}"
 fi
 
 refusal_code() {
-  sed -nE "s/^ *Self::$1 => ([0-9]+),\$/\1/p" handlers/src/rest/cashu.rs
+  number handlers/src/rest/cashu.rs "^ *Self::$1 => ([0-9]+),\$"
 }
 
 for refusal in MintingDisabled MeltingDisabled; do
   code="$(refusal_code "$refusal")"
-  if [ -z "$code" ] || ! grep --quiet --fixed-strings "\"code\":${code}" "$site_js"; then
+  if ! grep --quiet --fixed-strings "\"code\":${code}}" "$site_js"; then
     fail "${site_js} does not answer with code '${code}' for ${refusal}"
   fi
 done
 
 spent_code="$(refusal_code ProofsAlreadySpent)"
-page_says "\"code\":${spent_code}"
+page_says "\"code\":${spent_code}}"
 
 mapfile -t documented_nuts < <(section_rows '### Supported NUTs')
 page_nuts="$(sed -nE 's/.*NUT 00 to ([0-9]+), ([0-9, ]+) and ([0-9]+).*/\1 \2 \3/p' \
@@ -320,9 +335,9 @@ done
 
 mapfile -t routes < <(
   for file in handlers/src/rest.rs handlers/src/rest/*.rs; do
-    awk '/^#\[cfg\(test\)\]/ { exit } { print }' "$file" | tr '\n' ' ' |
-      grep --only-matching --extended-regexp '\.route\( *"[^"]+", *axum::routing::(get|post)' |
-      sed -E 's/.*"([^"]+)".*::(get|post)$/\U\2\E \1/' || true
+    code_above_tests "$file" | tr '\n' ' ' |
+      grep --only-matching --extended-regexp '\.route\( *"[^"]+", *axum::routing::[a-z_]+' |
+      sed -E 's/.*"([^"]+)".*::([a-z_]+)$/\U\2\E \1/' || true
   done | sort
 )
 mapfile -t documented_routes < <(section_rows '### Endpoints' | sort)

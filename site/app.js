@@ -128,9 +128,9 @@
         k = ease(span(p, a[0], b[0]));
       return a.slice(1).map((v, n) => mix(v, b[n + 1], k));
     };
-    const show = (el, k) => {
+    const fade = (el, k) => {
       el.style.opacity = k;
-      el.style.visibility = k > 0.01 ? "visible" : "hidden";
+      el.style.pointerEvents = k > 0.5 ? "auto" : "none";
     };
     const SPINS = [
       [1, 1],
@@ -196,7 +196,7 @@
         hero.sun.style.transform = `translateY(${y * H}px) ${facing} scale(${s})`;
         hero.sun.classList.toggle("flat", p > 0.73);
         hero.open.style.transform = `translateY(${-H * 0.75 * span(p, 0.02, 0.56) ** 1.3}px)`;
-        show(hero.under, span(p, 0.68, 0.8));
+        fade(hero.under, span(p, 0.68, 0.8));
         spin(hero.rose, p * 34, 1 + 0.12 * p);
       },
       invoice(p, q) {
@@ -217,7 +217,7 @@
         acts.forEach((el, i) => {
           const come = span(p, at[i][0], at[i][0] + 0.018),
             go = span(p, at[i][1] - 0.014, at[i][1]);
-          show(el, come * (1 - go));
+          fade(el, come * (1 - go));
           el.style.transform = `translateY(${24 * (1 - come) - 24 * go}px)`;
         });
         digits.style.clipPath = `inset(0 0 ${100 - Math.ceil(span(p, 0.005, 0.1) * 4) * 25}% 0)`;
@@ -280,7 +280,7 @@
         copy.style.opacity = p > 0.6 ? 1 : 0;
         digits.style.opacity = p > 0.6 ? 0.34 : 1;
         const coin = span(p, 0.845, 0.93);
-        show(born, p > 0.845 ? 1 : 0);
+        born.style.visibility = p > 0.845 ? "visible" : "hidden";
         const face = mix(-90, 0, 1 - (1 - coin) ** 3);
         born.style.transform = `rotateY(${face}deg) scale(${mix(0.6, 1, ease(coin))})`;
       },
