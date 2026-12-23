@@ -1633,14 +1633,10 @@ mod tests {
             wait,
         )
         .unwrap();
-        let cipher = std::sync::Arc::new(seal::testing::cipher());
-        let indexes = std::sync::Arc::new(blind_index::testing::indexes());
         let mint_keys =
             std::sync::Arc::new(features::keysets::MintKeys::new(cashu::testing::seed()).unwrap());
         crate::state::AppState {
             database,
-            cipher,
-            indexes,
             mint_keys,
             mint_version: env!("CARGO_PKG_VERSION"),
             operator_info: std::sync::Arc::default(),
@@ -2302,8 +2298,6 @@ mod tests {
         let watches = builder.build();
         let state = crate::state::AppState {
             database,
-            cipher: std::sync::Arc::new(seal::testing::cipher()),
-            indexes: std::sync::Arc::new(blind_index::testing::indexes()),
             mint_keys: std::sync::Arc::new(
                 features::keysets::MintKeys::new(cashu::testing::seed()).unwrap(),
             ),
@@ -3063,8 +3057,6 @@ mod tests {
 
         let state = crate::state::AppState {
             database: pool,
-            cipher: std::sync::Arc::new(seal::testing::cipher()),
-            indexes: std::sync::Arc::new(blind_index::testing::indexes()),
             mint_keys: std::sync::Arc::new(
                 features::keysets::MintKeys::new(cashu::testing::seed()).unwrap(),
             ),
@@ -3883,8 +3875,6 @@ mod tests {
         let _watches = builder.build();
         let state = crate::state::AppState {
             database: database.clone(),
-            cipher: std::sync::Arc::new(seal::testing::cipher()),
-            indexes: std::sync::Arc::new(blind_index::testing::indexes()),
             mint_keys: std::sync::Arc::new(
                 features::keysets::MintKeys::new(cashu::testing::seed()).unwrap(),
             ),
@@ -3989,8 +3979,6 @@ mod tests {
         let watches = builder.build();
         let state = crate::state::AppState {
             database: database.clone(),
-            cipher: std::sync::Arc::new(seal::testing::cipher()),
-            indexes: std::sync::Arc::new(blind_index::testing::indexes()),
             mint_keys: std::sync::Arc::new(
                 features::keysets::MintKeys::new(cashu::testing::seed()).unwrap(),
             ),
