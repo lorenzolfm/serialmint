@@ -1589,10 +1589,15 @@ pub async fn count_by_state(
     let expired = expired.load_page(connection, COUNTED_ADDRESSES_MAX).await?;
 
     let more = [&live_rows, &dead_rows, &expired].iter().any(|page| page.more_after().is_some());
-    let (waiting, mut unhandled): (Vec<_>, Vec<_>) = live_rows
-        .into_rows()
-        .into_iter()
-        .partition(|row| addresses.iter().any(|address| address.get() == row.address.0));
+    let handled =
+        |row: &AddressCountRow| addresses.iter().any(|address| address.get() == row.address.0);
+    assert!(
+        live_rows.rows().is_sorted_by_key(|row| !handled(row)),
+        "a handled address counted after an unhandled one"
+    );
+    let (waiting, mut unhandled): (Vec<_>, Vec<_>) =
+        live_rows.into_rows().into_iter().partition(handled);
+    assert!(waiting.len() <= addresses.len(), "{} addresses waiting", waiting.len());
     let unhandled_max = usize::from(COUNTED_ADDRESSES_MAX.get());
     let more = more || unhandled.len() > unhandled_max;
     unhandled.truncate(unhandled_max);
