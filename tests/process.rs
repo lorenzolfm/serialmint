@@ -1600,6 +1600,110 @@ async fn startup_auto_seeds_cursor_from_lnd_tip_and_blocks_when_unpaid_quotes_ex
     assert!(unbound_detail.contains("unpaid mint_quotes"), "{unbound_lnd_check}");
 }
 
+async fn doctor_lnd_probe(
+    name: &str,
+    database_url: &str,
+    lnd: &lnd::MockLnd,
+) -> (Option<i32>, serde_json::Value) {
+    let output = tokio::time::timeout(
+        WAIT_MAX,
+        booted::command(name, database_url, Some(lnd), &[]).args(["doctor", "--json"]).output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let mut checks = report["checks"].as_array().unwrap().iter();
+    let probe = checks.find(|item| item["name"] == "lnd_probe").unwrap().clone();
+    (output.status.code(), probe)
+}
+
+async fn settlement_rows(client: &tokio_postgres::Client) -> (i64, i64) {
+    let rows = client
+        .query_one(
+            "SELECT (SELECT count(*) FROM lightning_cursor),
+                    (SELECT count(*) FROM lightning_settlement_sync)",
+            &[],
+        )
+        .await
+        .unwrap();
+    (rows.get(0), rows.get(1))
+}
+
+#[tokio::test]
+async fn doctor_and_serve_reject_an_lnd_whose_settled_tip_is_undiscoverable() {
+    let test_database = database::testing::test_database().await;
+    let url = test_database.url();
+    let (client, connection) = tokio_postgres::connect(url, tokio_postgres::NoTls).await.unwrap();
+    let _driver = tokio::spawn(connection);
+    let lnd = lnd::MockLnd::start_with_undiscoverable_tip(LND_MACAROON.1).await;
+    let assert_undiscoverable = |(code, probe): (Option<i32>, serde_json::Value), binding: &str| {
+        assert_eq!(code, Some(1), "{probe}");
+        assert_eq!(probe["status"], "fail", "{probe}");
+        let detail = probe["detail"].as_str().unwrap();
+        assert!(detail.starts_with(binding), "{probe}");
+        assert!(detail.contains("LND tip discovery failed"), "{probe}");
+        assert!(detail.contains("mock LND refuses SubscribeInvoices"), "{probe}");
+        assert!(detail.contains("docs/runbooks/disaster-recovery.md"), "{probe}");
+    };
+
+    let unbound = doctor_lnd_probe("doctor_unbound_undiscoverable_tip", url, &lnd).await;
+    assert_undiscoverable(unbound, "LND reachable and database unbound");
+    assert_eq!(settlement_rows(&client).await, (0, 0));
+
+    let env = [("LND_ENDPOINT", lnd.endpoint()), ("LND_TLS_CERT", lnd.tls_cert_base64())];
+    let ended = booted::Booted::refused("serve_undiscoverable_tip", url, &env).await;
+    assert_eq!(ended.stderr, "");
+    assert!(ended.stdout.contains("LND tip discovery"), "{}", ended.stdout);
+
+    let matched = doctor_lnd_probe("doctor_matched_undiscoverable_tip", url, &lnd).await;
+    assert_undiscoverable(matched, "LND identity matches");
+    assert_eq!(settlement_rows(&client).await, (0, 0));
+
+    client
+        .batch_execute(
+            "INSERT INTO lightning_cursor (id, settle_index, moved_at) VALUES (true, 1, now())",
+        )
+        .await
+        .unwrap();
+    let subscribed = lnd.subscribe_calls();
+    let (code, seeded) = doctor_lnd_probe("doctor_seeded_undiscoverable_tip", url, &lnd).await;
+    assert_eq!(code, Some(0), "{seeded}");
+    assert_eq!(seeded["status"], "pass", "{seeded}");
+    assert_eq!(lnd.subscribe_calls(), subscribed);
+}
+
+#[tokio::test]
+async fn doctor_discovers_the_settled_tip_without_seeding_the_cursor() {
+    let test_database = database::testing::test_database().await;
+    let url = test_database.url();
+    let (client, connection) = tokio_postgres::connect(url, tokio_postgres::NoTls).await.unwrap();
+    let _driver = tokio::spawn(connection);
+    let lnd = lnd::MockLnd::start_with_settled_tip(LND_MACAROON.1, 15_000).await;
+
+    let (code, unbound) = doctor_lnd_probe("doctor_unbound_settled_tip", url, &lnd).await;
+    assert_eq!(code, Some(0), "{unbound}");
+    assert_eq!(unbound["status"], "warn", "{unbound}");
+    assert!(unbound["detail"].as_str().unwrap().contains("database unbound"), "{unbound}");
+    assert_eq!(lnd.subscribe_calls(), 1);
+    assert_eq!(settlement_rows(&client).await, (0, 0));
+
+    client
+        .batch_execute(
+            "INSERT INTO lightning_node (id, identity_pubkey, bound_at) VALUES (true, decode( \
+               '0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798', 'hex' \
+             ), now());",
+        )
+        .await
+        .unwrap();
+    let (code, matched) = doctor_lnd_probe("doctor_matched_settled_tip", url, &lnd).await;
+    assert_eq!(code, Some(0), "{matched}");
+    assert_eq!(matched["status"], "pass", "{matched}");
+    assert!(matched["detail"].as_str().unwrap().contains("LND identity matches"), "{matched}");
+    assert_eq!(lnd.subscribe_calls(), 2);
+    assert_eq!(settlement_rows(&client).await, (0, 0));
+}
+
 #[tokio::test]
 async fn doctor_and_serve_reject_missing_tables_when_migrations_are_current() {
     let test_database = database::testing::test_database().await;
