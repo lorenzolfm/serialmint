@@ -247,8 +247,58 @@ pub(crate) fn evaluate_cron_and_outbox(disabled_crons: &[&'static str]) -> Check
     }
 }
 
+pub(crate) fn evaluate_operational_controls(
+    controls: Result<&features::operational_controls::Snapshot, String>,
+) -> CheckResult {
+    let result = |status, detail| CheckResult { name: "operational_controls", status, detail };
+    let controls = match controls {
+        Ok(controls) => controls,
+        Err(error) => return result(CheckStatus::Fail, error),
+    };
+    let active = match (controls.mint_disabled, controls.melt_disabled) {
+        (true, true) => "mint_disabled, melt_disabled",
+        (true, false) => "mint_disabled",
+        (false, true) => "melt_disabled",
+        (false, false) => {
+            let detail = "minting and melting are enabled".to_owned();
+            return result(CheckStatus::Pass, detail);
+        },
+    };
+    result(CheckStatus::Warn, format!("active circuit breakers: {active}"))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn evaluate_operational_controls_warns_of_each_active_circuit_breaker() {
+        let evaluate = |mint_disabled, melt_disabled| {
+            let snapshot = features::operational_controls::Snapshot {
+                mint_disabled,
+                melt_disabled,
+                motd: None,
+            };
+            let check = crate::readiness::evaluate_operational_controls(Ok(&snapshot));
+            assert_eq!(check.name, "operational_controls");
+            (check.status, check.detail)
+        };
+        let warn = |detail: &str| (crate::readiness::CheckStatus::Warn, detail.to_owned());
+        assert_eq!(
+            evaluate(false, false),
+            (crate::readiness::CheckStatus::Pass, "minting and melting are enabled".to_owned()),
+        );
+        assert_eq!(evaluate(true, false), warn("active circuit breakers: mint_disabled"));
+        assert_eq!(evaluate(false, true), warn("active circuit breakers: melt_disabled"));
+        assert_eq!(
+            evaluate(true, true),
+            warn("active circuit breakers: mint_disabled, melt_disabled"),
+        );
+
+        let failed =
+            crate::readiness::evaluate_operational_controls(Err("connection refused".to_owned()));
+        assert_eq!(failed.status, crate::readiness::CheckStatus::Fail);
+        assert_eq!(failed.detail, "connection refused");
+    }
+
     #[test]
     fn evaluate_environment_reports_pass_warn_and_fail() {
         let prod_rp =

@@ -168,6 +168,7 @@ pub struct AdminState<S: features::cron::Schedule> {
     pub outbox_addresses: &'static [features::outbox::Address],
     pub reserves: std::sync::Arc<dyn features::solvency::ReserveBalance>,
     pub paying_account: Option<std::sync::Arc<dyn features::solvency::PayingAccount>>,
+    pub operator_info: std::sync::Arc<features::info::OperatorInfo>,
     pub operational_controls: features::operational_controls::ControlsCache,
     pub mint_limits: features::mint::MintLimits,
     pub melt_limits: features::melt::MeltLimits,
@@ -189,6 +190,7 @@ impl<S: features::cron::Schedule> Clone for AdminState<S> {
             outbox_addresses: self.outbox_addresses,
             reserves: std::sync::Arc::clone(&self.reserves),
             paying_account: self.paying_account.clone(),
+            operator_info: std::sync::Arc::clone(&self.operator_info),
             operational_controls: self.operational_controls.clone(),
             mint_limits: self.mint_limits,
             melt_limits: self.melt_limits,
@@ -2705,12 +2707,15 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
                     at: Some(timestamp(change.at)),
                     by_public_id: change.by_public_id.to_string(),
                 });
+            let effective_motd = reported.snapshot.effective_motd(&admin.0.operator_info);
+            let effective_motd = effective_motd.map(|motd| motd.as_str().to_owned());
             tonic::Response::new(crate::proto::admin::GetControlsResponse {
                 mint_disabled: reported.snapshot.mint_disabled,
                 melt_disabled: reported.snapshot.melt_disabled,
                 motd: reported.snapshot.motd.map(|motd| motd.as_str().to_owned()),
                 last_change,
                 limits: Some(operational_limits(&admin.0.mint_limits, &admin.0.melt_limits)),
+                effective_motd,
             })
         })
     }
@@ -2732,10 +2737,13 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
             },
         };
         admin.0.operational_controls.update(versioned.clone());
+        let effective_motd = versioned.snapshot.effective_motd(&admin.0.operator_info);
+        let effective_motd = effective_motd.map(|motd| motd.as_str().to_owned());
         Ok(tonic::Response::new(crate::proto::admin::SetControlsResponse {
             mint_disabled: versioned.snapshot.mint_disabled,
             melt_disabled: versioned.snapshot.melt_disabled,
             motd: versioned.snapshot.motd.map(|motd| motd.as_str().to_owned()),
+            effective_motd,
         }))
     }
 

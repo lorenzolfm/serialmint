@@ -6,7 +6,7 @@ enum DatabaseState<'a> {
 }
 
 struct DoctorReport {
-    checks: [crate::readiness::CheckResult; 8],
+    checks: [crate::readiness::CheckResult; 9],
 }
 
 impl DoctorReport {
@@ -95,8 +95,7 @@ async fn evaluate(settings: crate::environment::DoctorSettings) -> DoctorReport 
         let endpoint = lnd_endpoint.as_ref();
         check_lnd_probe(endpoint, certificate, lnd_macaroon, lnd_pay_macaroon, database).await
     };
-    let [registrations, capacity, migrations, keys, lnd] = if let Some(database_url) = database_url
-    {
+    let database_checks = if let Some(database_url) = database_url {
         let (database, close_pool) =
             database_runtime::Database::build(database_url.expose(), crate::databases::COMMAND);
         let (sessions, close_sessions) = database_runtime::Sessions::new(database_url.expose());
@@ -123,23 +122,38 @@ async fn evaluate(settings: crate::environment::DoctorSettings) -> DoctorReport 
             mint_keys.as_ref(),
         )
         .await;
+        let controls = check_operational_controls(database_state).await;
         let lnd = probe(database_state).await;
         close_pool.close();
         close_sessions.close();
-        [registrations, capacity, migrations, keys, lnd]
+        [registrations, capacity, migrations, keys, controls, lnd]
     } else {
         let registrations = check_cron_and_outbox(None).await;
-        let [capacity, migrations, keys] = ["postgres_capacity", "migrations", "encryption_keys"]
-            .map(|name| crate::readiness::CheckResult {
-                name,
-                status: crate::readiness::CheckStatus::Fail,
-                detail: "skipped: DATABASE_URL is missing or invalid".to_owned(),
-            });
-        [registrations, capacity, migrations, keys, probe(DatabaseState::Unavailable).await]
+        let [capacity, migrations, keys, controls] =
+            ["postgres_capacity", "migrations", "encryption_keys", "operational_controls"].map(
+                |name| crate::readiness::CheckResult {
+                    name,
+                    status: crate::readiness::CheckStatus::Fail,
+                    detail: "skipped: DATABASE_URL is missing or invalid".to_owned(),
+                },
+            );
+        let lnd = probe(DatabaseState::Unavailable).await;
+        [registrations, capacity, migrations, keys, controls, lnd]
     };
+    let [registrations, capacity, migrations, keys, controls, lnd] = database_checks;
 
     DoctorReport {
-        checks: [environment, registrations, postgres_tls, capacity, migrations, keys, tls, lnd],
+        checks: [
+            environment,
+            registrations,
+            postgres_tls,
+            capacity,
+            migrations,
+            keys,
+            controls,
+            tls,
+            lnd,
+        ],
     }
 }
 
@@ -414,6 +428,33 @@ async fn check_encryption_keys(
             status: crate::readiness::CheckStatus::Fail,
             detail: error.to_string(),
         },
+    }
+}
+
+async fn check_operational_controls(database: DatabaseState<'_>) -> crate::readiness::CheckResult {
+    let failed = |detail| crate::readiness::evaluate_operational_controls(Err(detail));
+    let database = match database {
+        DatabaseState::Migrated(database) => database,
+        DatabaseState::PendingMigrations => {
+            return crate::readiness::CheckResult {
+                name: "operational_controls",
+                status: crate::readiness::CheckStatus::Warn,
+                detail: "circuit breaker checks wait for migrations".to_owned(),
+            };
+        },
+        DatabaseState::Unavailable => {
+            return failed(
+                "skipped: database is unavailable to read the circuit breakers".to_owned(),
+            );
+        },
+    };
+    let pool = database.pool();
+    let loaded =
+        database::within(database::Budget::of(1), features::operational_controls::load(&pool));
+    match tokio::time::timeout(database_runtime::TRANSACTION_TIMEOUT, loaded).await {
+        Ok(Ok(loaded)) => crate::readiness::evaluate_operational_controls(Ok(&loaded.snapshot)),
+        Ok(Err(error)) => failed(error.to_string()),
+        Err(_) => failed("database operational controls check timed out".to_owned()),
     }
 }
 
@@ -1255,6 +1296,35 @@ mx1J1A==
         .await;
         assert_eq!(unavailable.status, crate::readiness::CheckStatus::Fail, "{unavailable:?}");
         assert!(unavailable.detail.contains("unavailable"), "{unavailable:?}");
+    }
+
+    #[tokio::test]
+    async fn operational_controls_check_gates_on_database_state() {
+        let pending = crate::doctor::check_operational_controls(
+            crate::doctor::DatabaseState::PendingMigrations,
+        )
+        .await;
+        assert_eq!(pending.name, "operational_controls");
+        assert_eq!(pending.status, crate::readiness::CheckStatus::Warn, "{pending:?}");
+        assert!(pending.detail.contains("wait for migrations"), "{pending:?}");
+
+        let unavailable =
+            crate::doctor::check_operational_controls(crate::doctor::DatabaseState::Unavailable)
+                .await;
+        assert_eq!(unavailable.name, "operational_controls");
+        assert_eq!(unavailable.status, crate::readiness::CheckStatus::Fail, "{unavailable:?}");
+        assert!(unavailable.detail.contains("unavailable"), "{unavailable:?}");
+
+        let (unreachable, _close_pool) = database_runtime::Database::build(
+            &database_runtime::Url::parse("postgres://serialmint@127.0.0.1:1/serialmint").unwrap(),
+            crate::databases::COMMAND,
+        );
+        let failed = crate::doctor::check_operational_controls(
+            crate::doctor::DatabaseState::Migrated(&unreachable),
+        )
+        .await;
+        assert_eq!(failed.name, "operational_controls");
+        assert_eq!(failed.status, crate::readiness::CheckStatus::Fail, "{failed:?}");
     }
 
     #[test]

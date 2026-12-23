@@ -224,6 +224,8 @@ If a deficit remains unexplained after sections 2 and 3, or if section 4 confirm
    the endpoint and the changes first, run the command on its own without `--yes`.
    Every `controls set` also asks for your password and an authenticator or recovery code. The
    admin web page's Controls screen makes the same changes with a passkey.
+   `motd` in the output is the runtime override. `effective_motd` is the message wallets see.
+   While minting or melting is stopped, `serialmint doctor` warns under `operational_controls`.
 
    Pausing rejects new mint quotes (`20003`), new melt quotes, and new melts (`20010`) and
    updates `GET /v1/info` across all pods without restarting. Already-paid mint quotes, in-flight
@@ -244,6 +246,9 @@ If a deficit remains unexplained after sections 2 and 3, or if section 4 confirm
    serialmint admin controls set --mint-disabled false --melt-disabled false --clear-motd
    serialmint admin controls get
    ```
+
+   Resuming asks for no confirmation. Check that `motd` is `<none>`. `effective_motd` then shows
+   the `MINT_MOTD` that wallets see again, or `<none>` if it isn't set.
 
    Each pod keeps refusing new quotes and melts until its cached controls refresh. That is
    usually immediate, but takes about 30 seconds if the pod misses the notification.
