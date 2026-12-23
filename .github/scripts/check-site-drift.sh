@@ -5,6 +5,8 @@ site_html="${1:-site/index.html}"
 runbooks_dir="${2:-docs/runbooks}"
 admin_proto="${3:-proto/serialmint/admin/v1/admin.proto}"
 site_js="${4:-site/app.js}"
+readme="${5:-README.md}"
+site_css="${6:-site/styles.css}"
 
 if [ ! -f "$site_html" ]; then
   echo "missing site file: ${site_html}" >&2
@@ -21,10 +23,12 @@ if [ ! -f "$admin_proto" ]; then
   exit 1
 fi
 
-if [ ! -f "$site_js" ]; then
-  echo "missing site script: ${site_js}" >&2
-  exit 1
-fi
+for file in "$site_js" "$readme" "$site_css"; do
+  if [ ! -f "$file" ]; then
+    echo "missing file: ${file}" >&2
+    exit 1
+  fi
+done
 
 failures=0
 
@@ -92,7 +96,6 @@ mapfile -t head_issues < <(
     BEGIN {
       RS = "<"
       app_scripts = 0
-      font_links = 0
     }
     {
       tag = $0
@@ -104,17 +107,15 @@ mapfile -t head_issues < <(
           print "synchronous app.js script tag"
         }
       }
-      is_stylesheet = (lower ~ /^link[[:space:]]/ && lower ~ /rel=["'\'']stylesheet["'\'']/)
-      if (is_stylesheet && tag ~ /fonts\.googleapis\.com\/css/) {
-        font_links += 1
+      loads = (lower ~ /^(script|img|source|iframe|video|audio|image)[[:space:]]/ ||
+        (lower ~ /^link[[:space:]]/ && lower !~ /rel=["'\'']canonical["'\'']/))
+      if (loads && lower ~ /(src|srcset|href)=["'\''](https?:)?\/\//) {
+        print "a resource from another host: <" tag ">"
       }
     }
     END {
       if (app_scripts == 0) {
         print "missing app.js script tag"
-      }
-      if (font_links > 1) {
-        printf "multiple Google Fonts stylesheet links (%d)\n", font_links
       }
     }
   ' "$site_html"
@@ -125,20 +126,9 @@ for issue in "${head_issues[@]}"; do
   fail "${site_html} has ${issue}"
 done
 
-theme_key="$(awk -F '"' '/^ *const THEME_STORAGE_KEY = "/ { print $2 }' "$site_js")"
-theme_dark="$(awk -F '"' '/^ *\[THEMES\.DARK\]: .* color: "/ { print $2 }' "$site_js")"
-theme_light="$(awk -F '"' '/^ *\[THEMES\.LIGHT\]: .* color: "/ { print $2 }' "$site_js")"
-
-if [ -z "$theme_key" ] || [ -z "$theme_dark" ] || [ -z "$theme_light" ]; then
-  fail "no theme storage key or theme colors parsed from ${site_js}"
-else
-  for snippet in \
-    "localStorage.getItem(\"${theme_key}\")" \
-    "stored === \"light\" ? \"${theme_light}\" : \"${theme_dark}\""; do
-    if ! grep --quiet --fixed-strings -- "$snippet" "$site_html"; then
-      fail "${site_html} inline theme script does not match ${site_js}: expected ${snippet}"
-    fi
-  done
+if grep --quiet --ignore-case --extended-regexp \
+  '(url\(["'\'']?|@import[[:space:]]+["'\''])(https?:)?//' "$site_css"; then
+  fail "${site_css} loads a resource from another host"
 fi
 
 tracked_rpcs=(
@@ -191,12 +181,31 @@ if [ "${#proto_rpcs[@]}" -eq 0 ]; then
   fail "no rpc definitions parsed from ${admin_proto}"
 fi
 
+section_rows() {
+  awk -v heading="$1" '
+    /^#+ / { inside = ($0 == heading) }
+    inside && /^\| [`0-9]/ {
+      split($0, cells, "|")
+      gsub(/^ +| +$|`/, "", cells[2])
+      print cells[2]
+    }
+  ' "$readme"
+}
+
+mapfile -t documented_rpcs < <(section_rows '### Admin Methods')
+
+for rpc in "${documented_rpcs[@]}"; do
+  if ! in_list "$rpc" "${tracked_rpcs[@]}"; then
+    fail "${readme} lists ${rpc} under Admin Methods, which is not a tracked admin RPC"
+  fi
+done
+
 for rpc in "${tracked_rpcs[@]}"; do
   if ! in_list "$rpc" "${proto_rpcs[@]}"; then
     fail "tracked RPC ${rpc} is missing from ${admin_proto}"
   fi
-  if ! grep --quiet --fixed-strings --word-regexp "$rpc" "$site_html"; then
-    fail "${site_html} does not mention tracked admin RPC ${rpc}"
+  if ! in_list "$rpc" "${documented_rpcs[@]}"; then
+    fail "${readme} does not list tracked admin RPC ${rpc} under Admin Methods"
   fi
 done
 
@@ -211,6 +220,116 @@ for rpc in "${proto_rpcs[@]}"; do
     fail "new RPC ${rpc} in ${admin_proto} is not categorized in check-site-drift.sh"
   fi
 done
+
+constant() {
+  local value
+  value="$(sed -nE "s/^pub const $2: [a-z0-9]+ = ([0-9_]+);\$/\1/p" "$1" | tr -d _)"
+  if [ -z "$value" ]; then
+    fail "no constant $2 parsed from $1"
+    value=0
+  fi
+  printf '%s\n' "$value"
+}
+
+page_text="$(tr '\n' ' ' < "$site_html" | sed -E 's/<[^>]*>//g; s/[[:space:]]+/ /g')"
+
+page_says() {
+  if ! grep --quiet --fixed-strings -- "$1" <<< "$page_text"; then
+    fail "${site_html} does not say '$1', which is what the code has"
+  fi
+}
+
+grouped() {
+  sed -E ':group; s/^([0-9]+)([0-9]{3})/\1,\2/; t group' <<< "$1"
+}
+
+mint_max="$(constant features/src/mint.rs AMOUNT_MAX)"
+melt_max="$(constant features/src/melt.rs AMOUNT_MAX)"
+if [ "$mint_max" != "$melt_max" ]; then
+  fail "the mint and melt maximums differ (${mint_max}, ${melt_max}) but the page gives one"
+fi
+page_says "up to $(grouped "$mint_max") sat at a time"
+
+denominations="$(constant features/src/keysets.rs DENOMINATION_COUNT)"
+if [ "$denominations" -gt 0 ]; then
+  page_says "one key for each value, ${denominations} in all"
+  page_says "from 1 sat up to $(grouped "$((1 << (denominations - 1)))")"
+fi
+
+entries() {
+  awk -v start="$2" '
+    index($0, start) == 1 { inside = 1; next }
+    inside && /^\];/ { exit }
+    inside && NF { count += 1 }
+    END { print count + 0 }
+  ' "$1"
+}
+
+crons="$(entries src/crons.rs 'pub static CRONS:')"
+handlers="$(entries src/messages.rs 'pub static HANDLERS:')"
+page_says "${crons} crons and ${handlers} outbox handlers registered"
+
+built_in="$(sed -nE 's/^const BUILT_IN_COUNT: usize = ([0-9]+);$/\1/p' src/cron.rs)"
+mapfile -t documented_crons < <(section_rows '### Background Crons' | grep '^[a-z]' |
+  grep --invert-match --fixed-strings '.')
+if [ "${#documented_crons[@]}" -ne "$((crons + built_in))" ]; then
+  fail "${readme} lists ${#documented_crons[@]} crons, the code has $((crons + built_in))"
+fi
+
+refusal_code() {
+  sed -nE "s/^ *Self::$1 => ([0-9]+),\$/\1/p" handlers/src/rest/cashu.rs
+}
+
+for refusal in MintingDisabled MeltingDisabled; do
+  code="$(refusal_code "$refusal")"
+  if [ -z "$code" ] || ! grep --quiet --fixed-strings "\"code\":${code}" "$site_js"; then
+    fail "${site_js} does not answer with code '${code}' for ${refusal}"
+  fi
+done
+
+spent_code="$(refusal_code ProofsAlreadySpent)"
+page_says "\"code\":${spent_code}"
+
+mapfile -t documented_nuts < <(section_rows '### Supported NUTs')
+page_nuts="$(sed -nE 's/.*NUT 00 to ([0-9]+), ([0-9, ]+) and ([0-9]+).*/\1 \2 \3/p' \
+  <<< "$page_text" | tr -d ,)"
+read -r -a page_numbers <<< "$page_nuts"
+if [ "${#page_numbers[@]}" -eq 0 ]; then
+  fail "no list of NUTs parsed from ${site_html}"
+else
+  mapfile -t shown_nuts < <(
+    seq -f %02g 0 "${page_numbers[0]}"
+    printf '%s\n' "${page_numbers[@]:1}"
+  )
+  if [ "${shown_nuts[*]}" != "${documented_nuts[*]}" ]; then
+    fail "${site_html} shows NUTs ${shown_nuts[*]}, ${readme} lists ${documented_nuts[*]}"
+  fi
+fi
+
+mapfile -t announced_nuts < <(
+  sed -nE 's/^ {8}\("([0-9]+)", .*\),$/\1/p' handlers/src/rest/keysets.rs
+)
+if [ "${#announced_nuts[@]}" -eq 0 ]; then
+  fail "no NUTs parsed from /v1/info in handlers/src/rest/keysets.rs"
+fi
+for nut in "${announced_nuts[@]}"; do
+  if ! in_list "$(printf '%02d' "$nut")" "${documented_nuts[@]}"; then
+    fail "${readme} does not list NUT ${nut}, which /v1/info announces"
+  fi
+done
+
+mapfile -t routes < <(
+  for file in handlers/src/rest.rs handlers/src/rest/*.rs; do
+    awk '/^#\[cfg\(test\)\]/ { exit } { print }' "$file" | tr '\n' ' ' |
+      grep --only-matching --extended-regexp '\.route\( *"[^"]+", *axum::routing::(get|post)' |
+      sed -E 's/.*"([^"]+)".*::(get|post)$/\U\2\E \1/' || true
+  done | sort
+)
+mapfile -t documented_routes < <(section_rows '### Endpoints' | sort)
+if [ "${#routes[@]}" -eq 0 ] || [ "${routes[*]}" != "${documented_routes[*]}" ]; then
+  fail "the routes under Endpoints in ${readme} are not the ones in handlers/src/rest"
+  diff <(printf '%s\n' "${routes[@]}") <(printf '%s\n' "${documented_routes[@]}") >&2 || true
+fi
 
 if [ "$failures" -ne 0 ]; then
   exit 1

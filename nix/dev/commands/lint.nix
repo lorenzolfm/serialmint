@@ -37,10 +37,13 @@ let
   };
   unscanned = {
     extensions = [
+      "conf"
+      "jpg"
       "lock"
       "md"
       "pub"
       "svg"
+      "woff2"
     ];
     names = [
       ".gitkeep"
@@ -136,9 +139,11 @@ in
     pkgs.buf
     pkgs.coreutils
     pkgs.deadnix
+    pkgs.diffutils
     pkgs.gawk
     pkgs.git
     pkgs.gnugrep
+    pkgs.gnused
     pkgs.gnutar
     hadolint
     pkgs.jq
