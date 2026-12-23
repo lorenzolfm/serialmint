@@ -6,7 +6,6 @@ use diesel::query_dsl::QueryDsl as _;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LightningCursor {
     settle_index: std::num::NonZeroU64,
-    moved_at: time::OffsetDateTime,
 }
 
 impl LightningCursor {
@@ -14,18 +13,12 @@ impl LightningCursor {
     pub const fn settle_index(&self) -> std::num::NonZeroU64 {
         self.settle_index
     }
-
-    #[must_use]
-    pub const fn moved_at(&self) -> time::OffsetDateTime {
-        self.moved_at
-    }
 }
 
 #[derive(Clone, Copy, diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::lightning_cursor, check_for_backend(diesel::pg::Pg))]
 struct Row {
     settle_index: crate::types::PositiveBigint,
-    moved_at: time::OffsetDateTime,
 }
 
 impl Row {
@@ -34,7 +27,7 @@ impl Row {
             .unwrap_or_else(|_| unreachable!("positive_bigint fits in u64"));
         let settle_index = std::num::NonZeroU64::new(raw)
             .unwrap_or_else(|| unreachable!("positive_bigint is positive"));
-        LightningCursor { settle_index, moved_at: self.moved_at }
+        LightningCursor { settle_index }
     }
 }
 
@@ -170,7 +163,6 @@ pub async fn seed_if_empty(
         return Ok(SeedCursorOutcome::AlreadySeeded);
     };
     assert_eq!(*row.settle_index, *settle_index);
-    assert_eq!(row.moved_at, now.get());
     let synced_at = record_synced_at(connection, now.get()).await?;
     assert!(synced_at >= now.get());
     Ok(SeedCursorOutcome::Seeded { cursor: row.into_cursor(), synced_at })
