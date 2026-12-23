@@ -270,11 +270,11 @@ pub async fn report_for_admin(
     report_in(connection).await
 }
 
-pub async fn reserves_against(
+#[must_use]
+pub fn reserves_against(
     report: &SolvencyReport,
-    reserves: &dyn ReserveBalance,
+    balances: Result<LndBalances, ReserveBalanceError>,
 ) -> ReserveBalanceStatus {
-    let balances = reserves.reserve_balances().await;
     match balances.and_then(|balances| report.evaluate(balances)) {
         Ok(evaluation) => ReserveBalanceStatus::Available(evaluation),
         Err(error) => {
@@ -603,15 +603,6 @@ mod tests {
         assert_eq!(anomalous_limbo.uncovered_deficit_satoshis(), 0);
     }
 
-    struct StubBalance(Result<crate::solvency::LndBalances, crate::solvency::ReserveBalanceError>);
-
-    impl crate::solvency::ReserveBalance for StubBalance {
-        fn reserve_balances(&self) -> crate::solvency::ReserveBalanceFuture<'_> {
-            let result = self.0.clone();
-            Box::pin(async move { result })
-        }
-    }
-
     async fn report_for_admin(
         database: &database::Pool,
         token: &crate::admin_sessions::Token,
@@ -638,10 +629,6 @@ mod tests {
             channel_local_satoshis: 1_000,
             ..crate::solvency::LndBalances::default()
         };
-        let available = StubBalance(Ok(balances));
-        let unavailable = StubBalance(Err(crate::solvency::ReserveBalanceError::Unavailable(
-            "lnd down".to_owned(),
-        )));
 
         let unknown_token = crate::admin_sessions::Token::generate().unwrap();
         let no_session = report_for_admin(&setup.database, &unknown_token).await.unwrap();
@@ -699,21 +686,21 @@ mod tests {
         assert_eq!(report.keysets.len(), 1);
         assert_eq!(report.ledger_anomalies, Vec::new());
         assert_eq!(
-            crate::solvency::reserves_against(&report, &available).await,
+            crate::solvency::reserves_against(&report, Ok(balances)),
             crate::solvency::ReserveBalanceStatus::Available(report.evaluate(balances).unwrap())
         );
 
-        let channel_only =
-            StubBalance(Err(crate::solvency::ReserveBalanceError::WalletUnavailable {
-                channel_local_satoshis: 123,
-                message: "wallet denied".to_owned(),
-            }));
+        let channel_only = crate::solvency::ReserveBalanceError::WalletUnavailable {
+            channel_local_satoshis: 123,
+            message: "wallet denied".to_owned(),
+        };
+        let unavailable = crate::solvency::ReserveBalanceError::Unavailable("lnd down".to_owned());
         assert_eq!(
-            crate::solvency::reserves_against(&report, &channel_only).await,
+            crate::solvency::reserves_against(&report, Err(channel_only)),
             crate::solvency::ReserveBalanceStatus::ChannelOnly(123)
         );
         assert_eq!(
-            crate::solvency::reserves_against(&report, &unavailable).await,
+            crate::solvency::reserves_against(&report, Err(unavailable)),
             crate::solvency::ReserveBalanceStatus::Unavailable
         );
     }

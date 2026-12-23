@@ -2337,6 +2337,8 @@ struct FakeState {
     node_info_error: Option<String>,
     settled_poll_calls: usize,
     node_info_calls: usize,
+    reserve_balance_calls: usize,
+    paying_account_calls: usize,
 }
 
 #[cfg(feature = "testing")]
@@ -2533,6 +2535,16 @@ impl FakeLightning {
     #[must_use]
     pub fn node_info_calls(&self) -> usize {
         self.lock_state().node_info_calls
+    }
+
+    #[must_use]
+    pub fn reserve_balance_calls(&self) -> usize {
+        self.lock_state().reserve_balance_calls
+    }
+
+    #[must_use]
+    pub fn paying_account_calls(&self) -> usize {
+        self.lock_state().paying_account_calls
     }
 
     #[must_use]
@@ -2808,7 +2820,8 @@ impl Lightning for FakeLightning {
 impl features::solvency::ReserveBalance for FakeLightning {
     fn reserve_balances(&self) -> features::solvency::ReserveBalanceFuture<'_> {
         Box::pin(async move {
-            let state = self.lock_state();
+            let mut state = self.lock_state();
+            state.reserve_balance_calls += 1;
             state.check_failure().map_err(|error| {
                 features::solvency::ReserveBalanceError::Unavailable(error.to_string())
             })?;
@@ -2821,7 +2834,9 @@ impl features::solvency::ReserveBalance for FakeLightning {
 impl features::solvency::PayingAccount for FakeLightning {
     fn balance_satoshis(&self) -> features::solvency::PayingAccountFuture<'_> {
         Box::pin(async move {
-            self.lock_state().paying_account_satoshis.ok_or_else(|| {
+            let mut state = self.lock_state();
+            state.paying_account_calls += 1;
+            state.paying_account_satoshis.ok_or_else(|| {
                 features::solvency::ReserveBalanceError::Unavailable("no paying account".to_owned())
             })
         })
