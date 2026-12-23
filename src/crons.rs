@@ -537,7 +537,7 @@ pub async fn expire_quotes_once(
 pub const PRUNE_EXPIRED_OUTBOX: crate::cron::Cron = crate::cron::Cron::new(
     "prune-expired-outbox",
     std::time::Duration::from_hours(1),
-    std::time::Duration::from_secs(60),
+    std::time::Duration::from_mins(1),
     true,
     database::Budget::of(PRUNE_EXPIRED_OUTBOX_BATCHES_MAX.get()),
     |context, stop| {
@@ -877,7 +877,7 @@ mod tests {
         );
         assert_eq!(
             crate::crons::PRUNE_EXPIRED_OUTBOX.timeout().get(),
-            std::time::Duration::from_secs(60)
+            std::time::Duration::from_mins(1)
         );
         assert_eq!(crate::crons::PRUNE_EXPIRED_OUTBOX.transactions(), database::Budget::of(25));
         assert_eq!(crate::crons::CHECK_SOLVENCY.key().get(), "check-solvency");

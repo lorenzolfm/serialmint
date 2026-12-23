@@ -351,18 +351,18 @@ mod tests {
         const EXPECTED_AMOUNT_CAP: u64 = 214_748_364_800;
 
         assert_eq!(
-            crate::mint::MintLimits::new(0, 100, std::time::Duration::from_secs(60)),
+            crate::mint::MintLimits::new(0, 100, std::time::Duration::from_mins(1)),
             Err(crate::mint::MintLimitsError::MinAmountZero),
         );
         assert_eq!(
-            crate::mint::MintLimits::new(101, 100, std::time::Duration::from_secs(60)),
+            crate::mint::MintLimits::new(101, 100, std::time::Duration::from_mins(1)),
             Err(crate::mint::MintLimitsError::MinExceedsMax),
         );
         assert_eq!(
             crate::mint::MintLimits::new(
                 1,
                 EXPECTED_AMOUNT_CAP + 1,
-                std::time::Duration::from_secs(60),
+                std::time::Duration::from_mins(1),
             ),
             Err(crate::mint::MintLimitsError::MaxAmountOverflow),
         );
@@ -394,18 +394,18 @@ mod tests {
         );
 
         assert_eq!(
-            crate::melt::MeltLimits::new(0, 100, std::time::Duration::from_secs(60), 2, 100),
+            crate::melt::MeltLimits::new(0, 100, std::time::Duration::from_mins(1), 2, 100),
             Err(crate::melt::MeltLimitsError::MinAmountZero),
         );
         assert_eq!(
-            crate::melt::MeltLimits::new(101, 100, std::time::Duration::from_secs(60), 2, 100),
+            crate::melt::MeltLimits::new(101, 100, std::time::Duration::from_mins(1), 2, 100),
             Err(crate::melt::MeltLimitsError::MinExceedsMax),
         );
         assert_eq!(
             crate::melt::MeltLimits::new(
                 1,
                 EXPECTED_AMOUNT_CAP + 1,
-                std::time::Duration::from_secs(60),
+                std::time::Duration::from_mins(1),
                 2,
                 100,
             ),
@@ -426,14 +426,14 @@ mod tests {
             Err(crate::melt::MeltLimitsError::QuoteLifeOutOfRange),
         );
         assert_eq!(
-            crate::melt::MeltLimits::new(1, 100, std::time::Duration::from_secs(60), 2, 0),
+            crate::melt::MeltLimits::new(1, 100, std::time::Duration::from_mins(1), 2, 0),
             Err(crate::melt::MeltLimitsError::FeeReserveDivisorZero),
         );
         assert_eq!(
             crate::melt::MeltLimits::new(
                 1,
                 EXPECTED_AMOUNT_CAP,
-                std::time::Duration::from_secs(60),
+                std::time::Duration::from_mins(1),
                 2,
                 100,
             ),
@@ -443,7 +443,7 @@ mod tests {
             crate::melt::MeltLimits::new(
                 1,
                 100,
-                std::time::Duration::from_secs(60),
+                std::time::Duration::from_mins(1),
                 EXPECTED_AMOUNT_CAP,
                 100,
             ),
@@ -466,21 +466,20 @@ mod tests {
         assert_eq!(custom_mint.quote_life(), std::time::Duration::from_secs(90));
 
         let custom =
-            crate::melt::MeltLimits::new(10, 500, std::time::Duration::from_secs(60), 5, 50)
+            crate::melt::MeltLimits::new(10, 500, std::time::Duration::from_mins(1), 5, 50)
                 .unwrap();
         assert_eq!(custom.min_amount(), 10);
         assert_eq!(custom.max_amount(), 500);
         assert_eq!(custom.min_milli_satoshis(), 10_000);
         assert_eq!(custom.max_milli_satoshis(), 500_000);
-        assert_eq!(custom.quote_life(), std::time::Duration::from_secs(60));
+        assert_eq!(custom.quote_life(), std::time::Duration::from_mins(1));
         assert_eq!(custom.fee_reserve_min(), 5);
         assert_eq!(custom.fee_reserve_percent_divisor().get(), 50);
         assert_eq!(custom.fee_reserve(100), 5);
         assert_eq!(custom.fee_reserve(500), 10);
 
         let zero_min =
-            crate::melt::MeltLimits::new(1, 500, std::time::Duration::from_secs(60), 0, 50)
-                .unwrap();
+            crate::melt::MeltLimits::new(1, 500, std::time::Duration::from_mins(1), 0, 50).unwrap();
         assert_eq!(zero_min.fee_reserve_min(), 0);
         assert_eq!(zero_min.fee_reserve(0), 0);
         assert_eq!(zero_min.fee_reserve(1), 1);
