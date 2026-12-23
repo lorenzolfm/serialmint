@@ -108,6 +108,11 @@ Three PostgreSQL tables track the incoming settlement stream. Each holds at most
    serialmint admin controls set --mint-disabled false --melt-disabled false --clear-motd
    ```
 
+   Each pod keeps refusing new quotes and melts until its cached controls refresh. That is
+   usually immediate, but takes about 30 seconds if the pod misses the notification.
+   `serialmint admin controls get` reads the database, not that cache. `GET /v1/info` on a pod
+   shows what the pod has cached.
+
 ### Disaster Restore Order
 
 1. Fence the old hosts and keep all mint pods stopped. Preserve surviving data. If LND is intact,
@@ -242,7 +247,8 @@ COMMIT;
    unavailable or legacy server) or anomalous. `/healthz` alone only confirms HTTP liveness.
    Start the remaining pods, re-enable minting and melting with
    `serialmint admin controls set --mint-disabled false --melt-disabled false --clear-motd`,
-   verify `serialmint admin controls get`, and restore traffic once the checks pass.
+   verify `serialmint admin controls get`, and check that `GET /v1/info` on each pod no longer
+   reports minting or melting as disabled. Restore traffic once the checks pass.
 
 ## 4. Admin Lockout Recovery
 
