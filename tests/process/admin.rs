@@ -701,18 +701,27 @@ async fn controls_set_asks_before_it_stops_minting_or_melting() {
     assert!(stderr.contains("pass --yes"), "{stderr}");
     assert_eq!(cli.disabled().await, (false, false));
 
-    for reply in ["no\n", "\n", "y\n"] {
+    let question = format!(
+        "Requested changes at http://{}/\r\n  mint_disabled: true\r\n  melt_disabled: true\r\n\
+         This will immediately stop minting (new mint quotes) and melting (new melt quotes and \
+         new melts) for the whole mint. Type yes to confirm: ",
+        cli.endpoint,
+    );
+    for reply in ["no\n", "\n", "y\n", "YES\n"] {
         let (status, stdout, shown) = cli.on_a_terminal(&stop_both_json, reply).await;
         assert_eq!(status.code(), Some(1), "{reply:?}: {shown}");
         assert_eq!(stdout, "", "{reply:?}");
-        assert!(shown.contains("aborted"), "{reply:?}: {shown}");
+        assert_eq!(
+            shown,
+            format!("{question}controls set: aborted; nothing was changed\r\n"),
+            "{reply:?}"
+        );
         assert_eq!(cli.disabled().await, (false, false), "{reply:?}");
     }
 
     let (status, stdout, shown) = cli.on_a_terminal(&stop_both_json, &confirmed).await;
     assert!(status.success(), "{shown}");
-    assert!(shown.contains("stop minting (new mint quotes) and melting"), "{shown}");
-    assert!(shown.contains("Type yes to confirm"), "{shown}");
+    assert!(shown.starts_with(&question), "{shown}");
     assert_eq!(disabled_in(stdout.as_bytes()), (true, true));
     assert_eq!(cli.disabled().await, (true, true));
 

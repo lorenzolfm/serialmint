@@ -319,7 +319,8 @@ commands that change something take it too: `permissions grant` and `revoke`, `c
 
 `crons disable`, `keysets rotate`, `melts reconcile`, `melts resolve`, `messages revive` and
 `messages dismiss` ask you to type `yes` when stdin and stderr are terminals. If either is
-redirected, pass `--yes`. `controls set` does the same when it would stop minting or melting.
+redirected, pass `--yes`. `controls set` does the same when it would stop minting or melting, and
+shows the endpoint and the requested changes above the question.
 `--yes` never skips the password, the second factor or the payment preimage.
 
 ```sh
