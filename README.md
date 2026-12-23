@@ -300,14 +300,15 @@ Keep the plaintext connection to the mint private.
 | `melts` | `serialmint admin melts <list-pending\|reconcile\|resolve> ...` |
 | `messages` | `serialmint admin messages <list-dead [--address <a>] [--after <id>]\|revive <id>>` |
 | `solvency` | `serialmint admin solvency` |
+| `activity` | `serialmint admin activity` |
 
 `admin permissions grant` and `revoke` accept either a short RPC name (such as `ListKeysets`) or a
 full gRPC path (`/serialmint.admin.v1.AdminService/ListKeysets`). Run
 `serialmint admin permissions methods` to list all grantable permission names offline.
 
 Add `--json` to `whoami`, `list`, `permissions list`, `crons list`, `keysets list`, `logs list`,
-`melts list-pending`, `messages list-dead` or `solvency` for structured output. Errors still go
-to stderr as text.
+`melts list-pending`, `messages list-dead`, `solvency` or `activity` for structured output.
+Errors still go to stderr as text.
 
 When the server refuses a request, the CLI prints one line with the flag or argument at fault, or
 else the kind of error, then the cause and, when it knows one, the next command to run:
@@ -422,12 +423,44 @@ permission of the same name. These are the methods that operate the mint:
 | `DismissMessage` | `messages dismiss` | Drop a dead message, with a reason. |
 | `GetSolvency` | `solvency` | Compare what the mint owes with what the node holds. |
 | `GetControls` | `controls get` | Show the mint and melt switches and message of the day. |
-| `SetControls` | `controls set` | Stop or resume minting and melting, or set the message. |
+| `SetControls` | `controls set` | Stop or resume mints and melts, or set the message (step-up). |
+| `GetActivity` | `activity` | Show volume per day and error counts. |
 | `ListAdminLogs` | `logs list` | Read the record of admin calls. |
 | `ListAdmins` | `list` | List admins. |
 
 The other methods cover signing in, passkeys, TOTP, permissions and cron switches. Run
 `serialmint admin permissions methods` for every name that can be granted.
+
+### Admin Web Page
+
+`admin/` holds a web page for the same admin API, for people who would rather not use the CLI. It
+shows solvency, volume and errors, pending melts, keysets, controls, crons, dead messages, the
+admin logs, the admins with their permissions, and your own account. Each admin sees only what
+their permissions allow, and the server checks every call again.
+
+- Every action asks for confirmation and says what it does. Settling or releasing a melt, rotating
+  a keyset, changing the controls, and granting or revoking a permission also need a passkey. Add
+  the first one under Account with your password.
+- The page never shows proof secrets or full tokens, and it masks email addresses. It shows an
+  authenticator key and its recovery codes once, while you set them up.
+- The limits and `MINT_LIABILITIES_MAX` come from the environment, so the page only shows them.
+- The session token stays in the browser tab and goes away with it.
+
+The page is static files and one proxy, in its own image, `ghcr.io/lorenzolfm/serialmint-admin`.
+It listens on port 8080, answers `/healthz`, and passes `/serialmint.admin.v1.AdminService/` as
+gRPC-web to `http://serialmint-admin:50052`, so a service of that name must lead to
+`ADMIN_GRPC_SOCKET`. To run it:
+
+- Never give it a public route. Serve it over HTTPS on a private network, such as a tailnet. Let
+  only the page, and whatever carries the CLI, reach `ADMIN_GRPC_SOCKET`.
+- Set `WEBAUTHN_ORIGIN` to the page's own origin and `WEBAUTHN_RELYING_PARTY_ID` to its host.
+  Passkeys work nowhere else, and those made under another ID stop working.
+- List the page's network in `TRUSTED_PROXIES`, so that the server sees each browser's address.
+
+To work on it, run `dev admin install` once. Then `dev admin run` serves it on
+`http://localhost:5173` against the server at `SERIALMINT_ADMIN_GRPC` (by default
+`http://127.0.0.1:50052`), and `dev admin check` runs its checks. For passkeys there, set
+`WEBAUTHN_ORIGIN=http://localhost:5173`.
 
 ### Day-2 Runbooks
 

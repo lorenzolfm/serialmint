@@ -167,7 +167,10 @@ pub struct AdminState<S: features::cron::Schedule> {
     pub schedule: std::sync::Arc<S>,
     pub outbox_addresses: &'static [features::outbox::Address],
     pub reserves: std::sync::Arc<dyn features::solvency::ReserveBalance>,
+    pub paying_account: Option<std::sync::Arc<dyn features::solvency::PayingAccount>>,
     pub operational_controls: features::operational_controls::ControlsCache,
+    pub mint_limits: features::mint::MintLimits,
+    pub melt_limits: features::melt::MeltLimits,
 }
 
 impl<S: features::cron::Schedule> Clone for AdminState<S> {
@@ -185,7 +188,10 @@ impl<S: features::cron::Schedule> Clone for AdminState<S> {
             schedule: std::sync::Arc::clone(&self.schedule),
             outbox_addresses: self.outbox_addresses,
             reserves: std::sync::Arc::clone(&self.reserves),
+            paying_account: self.paying_account.clone(),
             operational_controls: self.operational_controls.clone(),
+            mint_limits: self.mint_limits,
+            melt_limits: self.melt_limits,
         }
     }
 }
@@ -789,7 +795,7 @@ fn parse_dismissal(
 
 fn parse_admin_log_page(
     request: crate::grpc::whole::admin::ListAdminLogsRequest,
-) -> Result<features::admin_logs::ListRequest, tonic::Status> {
+) -> Result<(features::admin_logs::ListRequest, kept::PersonalData), tonic::Status> {
     let crate::grpc::whole::admin::ListAdminLogsRequest {
         after,
         page_size,
@@ -801,6 +807,7 @@ fn parse_admin_log_page(
         from,
         to,
         mutations_only,
+        redact_personal_data,
     } = request;
     if after.is_some() && before.is_some() {
         return Err(invalid("before", &"cannot be set together with after"));
@@ -868,7 +875,8 @@ fn parse_admin_log_page(
     let to = to.map(|ts| parse_bound("to", ts)).transpose()?;
     let time_range = database::queries::admin_logs::TimeRange::new(from, to)
         .ok_or_else(|| invalid("from", &"must not be after to"))?;
-    Ok(features::admin_logs::ListRequest {
+    let personal = kept::PersonalData::from_redact(redact_personal_data);
+    let listed = features::admin_logs::ListRequest {
         order,
         page_size,
         methods: parsed_methods,
@@ -876,16 +884,18 @@ fn parse_admin_log_page(
         codes,
         time_range,
         mutations_only: mutations_only.unwrap_or(false),
-    })
+    };
+    Ok((listed, personal))
 }
 
 fn admin_logs_page_response(
     page: database::Page<features::admin_logs::DecryptedLog>,
     order: database::queries::admin_logs::Order,
+    personal: kept::PersonalData,
 ) -> Result<crate::proto::admin::ListAdminLogsResponse, tonic::Status> {
     let more = page.more_after().is_some();
     let logs = page.into_rows().into_iter().map(|entry| {
-        let request_body = kept::redact_logged_body(&entry.method, &entry.body);
+        let request_body = kept::redact_logged_body(&entry.method, &entry.body, personal);
         let session = entry.session.map(|session| crate::proto::admin::AdminLogSession {
             id: *session.id,
             admin_public_id: session.admin_public_id.to_string(),
@@ -904,10 +914,17 @@ fn admin_logs_page_response(
     admin_logs_response(logs, order, more)
 }
 
+struct AdminPage {
+    after: Option<database::types::AdminUserId>,
+    active_only: bool,
+    personal: kept::PersonalData,
+}
+
 fn parse_admin_page(
     request: &crate::grpc::whole::admin::ListAdminsRequest,
-) -> Result<(Option<database::types::AdminUserId>, bool), tonic::Status> {
-    let crate::grpc::whole::admin::ListAdminsRequest { after, active_only } = *request;
+) -> Result<AdminPage, tonic::Status> {
+    let crate::grpc::whole::admin::ListAdminsRequest { after, active_only, redact_personal_data } =
+        *request;
     let after = after
         .map(|id| {
             database::types::AdminUserId::from_positive(id).ok_or_else(|| {
@@ -915,16 +932,24 @@ fn parse_admin_page(
             })
         })
         .transpose()?;
-    Ok((after, active_only.unwrap_or(false)))
+    Ok(AdminPage {
+        after,
+        active_only: active_only.unwrap_or(false),
+        personal: kept::PersonalData::from_redact(redact_personal_data),
+    })
 }
 
 fn parse_controls_update(
     request: crate::grpc::whole::admin::SetControlsRequest,
-) -> Result<features::operational_controls::Update, tonic::Status> {
+) -> Result<
+    (features::operational_controls::Update, crate::grpc::whole::admin::StepUpProof),
+    tonic::Status,
+> {
     let crate::grpc::whole::admin::SetControlsRequest {
         mint_disabled,
         melt_disabled,
         motd_update: motd,
+        proof,
     } = request;
     let motd = match motd {
         crate::grpc::whole::admin::set_controls_request::MotdUpdate::Keep(()) => {
@@ -938,11 +963,50 @@ fn parse_controls_update(
             features::operational_controls::MotdUpdate::Set(parsed)
         },
     };
-    features::operational_controls::Update::new(mint_disabled, melt_disabled, motd).map_err(
-        |features::operational_controls::EmptyUpdate| {
+    let update = features::operational_controls::Update::new(mint_disabled, melt_disabled, motd)
+        .map_err(|features::operational_controls::EmptyUpdate| {
             crate::grpc::admin::refusal::Refusal::NoControlChange.status()
+        })?;
+    Ok((update, proof))
+}
+
+fn paying_account_of(
+    status: features::solvency::PayingAccountStatus,
+) -> crate::proto::admin::get_solvency_response::PayingAccount {
+    match status {
+        features::solvency::PayingAccountStatus::Unset => {
+            crate::proto::admin::get_solvency_response::PayingAccount::PayingAccountUnset(())
         },
-    )
+        features::solvency::PayingAccountStatus::Unavailable => {
+            crate::proto::admin::get_solvency_response::PayingAccount::PayingAccountUnavailable(())
+        },
+        features::solvency::PayingAccountStatus::Available { satoshis } => {
+            crate::proto::admin::get_solvency_response::PayingAccount::PayingAccountSatoshis(
+                satoshis,
+            )
+        },
+    }
+}
+
+fn duration(life: std::time::Duration) -> prost_types::Duration {
+    let seconds = i64::try_from(life.as_secs())
+        .unwrap_or_else(|_| unreachable!("{life:?}: a quote lives minutes or days"));
+    prost_types::Duration { seconds, nanos: life.subsec_nanos().cast_signed() }
+}
+
+fn operational_limits(
+    mint: &features::mint::MintLimits,
+    melt: &features::melt::MeltLimits,
+) -> crate::proto::admin::OperationalLimits {
+    crate::proto::admin::OperationalLimits {
+        mint_min_satoshis: mint.min_amount(),
+        mint_max_satoshis: mint.max_amount(),
+        mint_quote_life: Some(duration(mint.quote_life())),
+        melt_min_satoshis: melt.min_amount(),
+        melt_max_satoshis: melt.max_amount(),
+        melt_quote_life: Some(duration(melt.quote_life())),
+        liabilities_max_satoshis: mint.liabilities_max().map(std::num::NonZeroU64::get),
+    }
 }
 
 type Recorded<T> = crate::grpc::admin::audited::Recorded<tonic::Response<T>>;
@@ -1556,6 +1620,12 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         Ok(tonic::Response::new(crate::proto::admin::WhoAmIResponse {
             public_id: identified.public_id().to_string(),
             password_must_change: identified.password_must_change(),
+            permissions: identified
+                .permissions()
+                .iter()
+                .map(|permission| permission.path())
+                .collect(),
+            totp_on: identified.totp_on(),
         }))
     }
 
@@ -2466,16 +2536,17 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
     ) -> Recorded<crate::proto::admin::ListAdminLogsResponse> {
         let request = parse_admin_log_page(request.into_inner());
         let cipher = std::sync::Arc::clone(&admin.0.cipher);
-        let recorded = call.run(request, async move |connection, permitted, request| {
-            let listed = features::admin_logs::list(connection, permitted, &*cipher, request);
-            Ok(match listed.await? {
-                Ok(page) => admin_logs_page_response(page, request.order),
-                Err(error) => {
-                    tracing::error!(%error, "an admin log's body didn't open");
-                    Err(tonic::Status::internal("the request failed"))
-                },
-            })
-        });
+        let recorded =
+            call.run(request, async move |connection, permitted, (request, personal)| {
+                let listed = features::admin_logs::list(connection, permitted, &*cipher, request);
+                Ok(match listed.await? {
+                    Ok(page) => admin_logs_page_response(page, request.order, *personal),
+                    Err(error) => {
+                        tracing::error!(%error, "an admin log's body didn't open");
+                        Err(tonic::Status::internal("the request failed"))
+                    },
+                })
+            });
         recorded.await.map(tonic::Response::new)
     }
 
@@ -2488,22 +2559,21 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
     ) -> Recorded<crate::proto::admin::ListAdminsResponse> {
         let listed = parse_admin_page(request.get_ref());
         let cipher = std::sync::Arc::clone(&admin.0.cipher);
-        let recorded =
-            call.run(listed, async move |connection, permitted, &(after, active_only)| {
-                let listed =
-                    features::admins::list(connection, permitted, &*cipher, after, active_only);
-                Ok(listed.await?.map_err(|error| {
-                    tracing::error!(%error, "an admin's email couldn't be read");
-                    tonic::Status::internal("the request failed")
-                }))
-            });
-        recorded.await.map(|page| {
+        let recorded = call.run(listed, async move |connection, permitted, listed| {
+            let AdminPage { after, active_only, personal } = *listed;
+            let page = features::admins::list(connection, permitted, &*cipher, after, active_only);
+            Ok(page.await?.map(|page| (page, personal)).map_err(|error| {
+                tracing::error!(%error, "an admin's email couldn't be read");
+                tonic::Status::internal("the request failed")
+            }))
+        });
+        recorded.await.map(|(page, personal)| {
             let admins = page
                 .admins
                 .into_iter()
                 .map(|listed| crate::proto::admin::Admin {
                     public_id: listed.public_id.to_string(),
-                    email: listed.email.into_string(),
+                    email: personal.email(listed.email.as_str()),
                     created_at: Some(timestamp(listed.created_at)),
                     deactivated_at: listed.deactivated_at.map(timestamp),
                 })
@@ -2539,11 +2609,14 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
             features::solvency::report_for_admin(connection, permitted).await.map(Ok)
         });
         let reported = recorded.await.then(async |report| {
-            let reserves =
-                features::solvency::reserves_against(&report, admin.0.reserves.as_ref()).await;
-            (report, reserves)
+            let reserves = features::solvency::reserves_against(&report, admin.0.reserves.as_ref());
+            let paying_account =
+                features::solvency::paying_account_status(admin.0.paying_account.as_deref());
+            let (reserves, paying_account) = tokio::join!(reserves, paying_account);
+            let liabilities_max = admin.0.mint_limits.liabilities_max();
+            (report, reserves, paying_account, liabilities_max)
         });
-        reported.await.map(|(report, reserves)| {
+        reported.await.map(|(report, reserves, paying_account, liabilities_max)| {
             let keysets = report
                 .keysets
                 .into_iter()
@@ -2607,6 +2680,8 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
                 pending_melt_fee_reserve_satoshis: report.pending_melt_fee_reserve_satoshis,
                 total_liabilities_satoshis: Some(report.total_liabilities_satoshis),
                 evaluation,
+                liabilities_max_satoshis: liabilities_max.map(std::num::NonZeroU64::get),
+                paying_account: Some(paying_account_of(paying_account)),
             })
         })
     }
@@ -2614,7 +2689,7 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
     type GetControlsMode = Audited;
 
     async fn get_controls(
-        _: std::sync::Arc<Admin<S>>,
+        admin: std::sync::Arc<Admin<S>>,
         call: crate::grpc::admin::audited::PermittedCall,
         _: tonic::Request<crate::grpc::whole::admin::GetControlsRequest>,
     ) -> Recorded<crate::proto::admin::GetControlsResponse> {
@@ -2632,27 +2707,66 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
                 melt_disabled: reported.snapshot.melt_disabled,
                 motd: reported.snapshot.motd.map(|motd| motd.as_str().to_owned()),
                 last_change,
+                limits: Some(operational_limits(&admin.0.mint_limits, &admin.0.melt_limits)),
             })
         })
     }
 
-    type SetControlsMode = Audited;
+    type SetControlsMode = StepUp;
 
     async fn set_controls(
         admin: std::sync::Arc<Admin<S>>,
-        call: crate::grpc::admin::audited::PermittedCall,
+        token: features::admin_sessions::Token,
         request: tonic::Request<crate::grpc::whole::admin::SetControlsRequest>,
-    ) -> Recorded<crate::proto::admin::SetControlsResponse> {
-        let update = parse_controls_update(request.into_inner());
-        let recorded = call.run(update, async |connection, permitted, update| {
-            features::operational_controls::set(connection, permitted, update).await.map(Ok)
+    ) -> Result<tonic::Response<crate::proto::admin::SetControlsResponse>, tonic::Status> {
+        let PreparedStepUp { database, keys, proof, payload: update } =
+            admin.prepare_step_up(request, parse_controls_update)?;
+        let set = features::operational_controls::set(database, &keys, &token, proof, update);
+        let versioned = match set.await.map_err(|error| session_status(&error))? {
+            features::operational_controls::SetOutcome::Set(versioned) => versioned,
+            features::operational_controls::SetOutcome::Refused(refused) => {
+                return Err(permission_refused_status(refused));
+            },
+        };
+        admin.0.operational_controls.update(versioned.clone());
+        Ok(tonic::Response::new(crate::proto::admin::SetControlsResponse {
+            mint_disabled: versioned.snapshot.mint_disabled,
+            melt_disabled: versioned.snapshot.melt_disabled,
+            motd: versioned.snapshot.motd.map(|motd| motd.as_str().to_owned()),
+        }))
+    }
+
+    type GetActivityMode = Audited;
+
+    async fn get_activity(
+        _: std::sync::Arc<Admin<S>>,
+        call: crate::grpc::admin::audited::PermittedCall,
+        _: tonic::Request<crate::grpc::whole::admin::GetActivityRequest>,
+    ) -> Recorded<crate::proto::admin::GetActivityResponse> {
+        let recorded = call.run(Ok(()), async |connection, permitted, ()| {
+            features::activity::report_for_admin(connection, permitted).await.map(Ok)
         });
-        recorded.await.map(|versioned| {
-            admin.0.operational_controls.update(versioned.clone());
-            tonic::Response::new(crate::proto::admin::SetControlsResponse {
-                mint_disabled: versioned.snapshot.mint_disabled,
-                melt_disabled: versioned.snapshot.melt_disabled,
-                motd: versioned.snapshot.motd.map(|motd| motd.as_str().to_owned()),
+        recorded.await.map(|activity| {
+            let days = activity
+                .days
+                .into_iter()
+                .map(|day| crate::proto::admin::ActivityDay {
+                    start: Some(timestamp(day.start)),
+                    mints: day.mints,
+                    minted_satoshis: day.minted_satoshis,
+                    melts: day.melts,
+                    melted_satoshis: day.melted_satoshis,
+                    melt_fees_satoshis: day.melt_fees_satoshis,
+                })
+                .collect();
+            let errors = crate::proto::admin::ActivityErrors {
+                failed_cron_runs: activity.errors.failed_cron_runs,
+                dead_messages: activity.errors.dead_messages,
+                unavailable_payments: activity.errors.unavailable_payments,
+            };
+            tonic::Response::new(crate::proto::admin::GetActivityResponse {
+                days,
+                errors: Some(errors),
             })
         })
     }
@@ -2798,12 +2912,37 @@ mod tests {
                     from: Some(prost_types::Timestamp { seconds, nanos: 0 }),
                     to: None,
                     mutations_only: None,
+                    redact_personal_data: None,
                 },
             )
         };
         let year_1 = time::macros::datetime!(0001-01-01 00:00 UTC).unix_timestamp();
-        assert!(from(year_1).is_ok());
+        let (_, personal) = from(year_1).unwrap();
+        assert_eq!(personal, crate::grpc::admin::kept::PersonalData::Kept);
         assert_eq!(from(year_1 - 1).unwrap_err().code(), tonic::Code::InvalidArgument);
+    }
+
+    #[test]
+    fn the_limits_on_the_wire_are_the_ones_the_mint_runs_with() {
+        let minutes = std::time::Duration::from_mins;
+        let cap = std::num::NonZeroU64::new(500_000);
+        let mint = features::mint::MintLimits::new(2, 1_000, minutes(10)).unwrap();
+        let mint = mint.with_liabilities_max(cap);
+        let melt = features::melt::MeltLimits::new(3, 2_000, minutes(1), 2, 100).unwrap();
+        let expected = crate::proto::admin::OperationalLimits {
+            mint_min_satoshis: 2,
+            mint_max_satoshis: 1_000,
+            mint_quote_life: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+            melt_min_satoshis: 3,
+            melt_max_satoshis: 2_000,
+            melt_quote_life: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+            liabilities_max_satoshis: Some(500_000),
+        };
+        assert!(crate::grpc::admin::operational_limits(&mint, &melt) == expected);
+
+        let uncapped =
+            crate::grpc::admin::operational_limits(&mint.with_liabilities_max(None), &melt);
+        assert_eq!(uncapped.liabilities_max_satoshis, None);
     }
 
     #[test]

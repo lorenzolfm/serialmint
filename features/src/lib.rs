@@ -1,5 +1,6 @@
 pub const SERVICE_NAME: &str = "serialmint";
 
+pub mod activity;
 pub mod admin_logs;
 pub mod admin_outbox;
 pub mod admin_passkey_sign_in;

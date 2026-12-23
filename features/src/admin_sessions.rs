@@ -352,10 +352,12 @@ pub(crate) fn hash_cancelled(error: crate::admins::Cancelled) -> Error {
     Error::HashCancelled(error.0)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Identified {
     public_id: database::types::Uuidv7,
     password_must_change: bool,
+    permissions: Vec<crate::admin_permissions::Permission>,
+    totp_on: bool,
 }
 
 impl Identified {
@@ -368,9 +370,19 @@ impl Identified {
     pub const fn password_must_change(&self) -> bool {
         self.password_must_change
     }
+
+    #[must_use]
+    pub fn permissions(&self) -> &[crate::admin_permissions::Permission] {
+        &self.permissions
+    }
+
+    #[must_use]
+    pub const fn totp_on(&self) -> bool {
+        self.totp_on
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
 pub enum IdentifyOutcome {
     Identified(Identified),
@@ -378,11 +390,23 @@ pub enum IdentifyOutcome {
 }
 
 impl IdentifyOutcome {
-    fn from_admin(admin: &database::queries::admin_users::ActiveAdmin) -> Self {
-        Self::Identified(Identified {
+    async fn of_admin(
+        connection: &mut database::ReadConnection<'_>,
+        admin: &database::queries::admin_users::ActiveAdmin,
+    ) -> Result<Self, database::Error> {
+        let live = database::queries::admin_user_permissions::live_methods(connection, admin.id());
+        let permissions = live
+            .await?
+            .into_iter()
+            .map(crate::admin_permissions::Permission::from_method)
+            .collect();
+        let totp = database::queries::admin_user_totps::find_on(connection, Some(admin.id()));
+        Ok(Self::Identified(Identified {
             public_id: admin.public_id(),
             password_must_change: password_must_change(admin.password()),
-        })
+            permissions,
+            totp_on: totp.await?.is_some(),
+        }))
     }
 }
 
@@ -639,7 +663,7 @@ pub async fn identify(database: &database::Pool, token: &Token) -> Result<Identi
                 if open.last_seen_due() {
                     ReadFirst::Write
                 } else {
-                    ReadFirst::Done(IdentifyOutcome::from_admin(open.admin()))
+                    ReadFirst::Done(IdentifyOutcome::of_admin(connection, open.admin()).await?)
                 }
             },
         };
@@ -653,7 +677,7 @@ pub async fn identify(database: &database::Pool, token: &Token) -> Result<Identi
                 let Some(admin) = authenticated(connection, &digest).await? else {
                     return Ok(IdentifyOutcome::NoSession);
                 };
-                Ok(IdentifyOutcome::from_admin(&admin))
+                IdentifyOutcome::of_admin(connection, &admin).await
             });
             Ok(written.await?)
         },
@@ -1732,6 +1756,8 @@ pub(crate) mod tests {
             panic!("expected Identified, got {early:?}");
         };
         assert!(early.password_must_change());
+        let at_creation: Vec<_> = early.permissions().iter().map(|held| held.path()).collect();
+        assert_eq!(at_creation, ["/serialmint.admin.v1.AdminService/GrantPermission"]);
 
         setup.pass(std::time::Duration::from_secs(1));
         let changed = setup.change(&token, setup.password.expose(), NEW).await;
@@ -1750,6 +1776,66 @@ pub(crate) mod tests {
             crate::admin_sessions::identify(&setup.database, &token).await.unwrap(),
             crate::admin_sessions::IdentifyOutcome::NoSession,
         );
+    }
+
+    #[tokio::test]
+    async fn identify_says_whether_totp_is_on_and_which_permissions_are_live() {
+        let setup = setup().await;
+        let first = crate::admin_permissions::tests::first(&setup).await;
+        let other = crate::admin_permissions::tests::other(&setup, "other@example.com").await;
+        let known = async |token| match setup.identified(token).await {
+            crate::admin_sessions::IdentifyOutcome::Identified(admin) => {
+                (admin.permissions().to_vec(), admin.totp_on())
+            },
+            crate::admin_sessions::IdentifyOutcome::NoSession => panic!("no session"),
+        };
+        assert_eq!(known(&other.token).await, (Vec::new(), false));
+
+        let (cipher, indexes) = (seal::testing::cipher(), blind_index::testing::indexes());
+        let relying_party = crate::admin_step_up::tests::relying_party();
+        let keys = crate::admin_step_up::Keys {
+            hasher: &setup.hasher,
+            cipher: &cipher,
+            indexes: &indexes,
+            relying_party: &relying_party,
+        };
+        let soon = *setup.clock.lock().unwrap() + time::Duration::minutes(10);
+        for (permission, expiry) in [
+            (
+                crate::admin_permissions::Permission::SET_CONTROLS,
+                database::queries::admin_user_permissions::Expiry::Never,
+            ),
+            (
+                crate::admin_permissions::Permission::GET_ACTIVITY,
+                database::queries::admin_user_permissions::Expiry::At(soon),
+            ),
+        ] {
+            let grant =
+                crate::admin_permissions::Grant { admin: other.public_id, permission, expiry };
+            let granted = crate::admin_permissions::grant(
+                &setup.database,
+                &keys,
+                &first.token,
+                crate::admin_step_up::tests::by_new_password(),
+                grant,
+            );
+            let granted = granted.await.unwrap();
+            assert_eq!(granted, crate::admin_permissions::GrantOutcome::Granted);
+        }
+        let live = vec![
+            crate::admin_permissions::Permission::GET_ACTIVITY,
+            crate::admin_permissions::Permission::SET_CONTROLS,
+        ];
+        assert_eq!(known(&other.token).await, (live, false));
+
+        setup.pass(std::time::Duration::from_mins(10));
+        let live = vec![crate::admin_permissions::Permission::SET_CONTROLS];
+        assert_eq!(known(&other.token).await, (live, false));
+
+        assert!(!known(&first.token).await.1);
+        crate::admin_totp::tests::turned_on(&setup, &first.token).await;
+        assert!(known(&first.token).await.1);
+        assert!(!known(&other.token).await.1);
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]

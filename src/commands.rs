@@ -24,7 +24,7 @@ Remote Admin gRPC Commands:
   admin sign-in           Sign in and save a session token
   admin sign-out          End the active session and remove the token file
   admin change-password   Change the signed-in admin's password
-  admin whoami            Show the signed-in admin's public ID and password change status
+  admin whoami            Show the signed-in admin's public ID, TOTP status and permissions
   admin list              List admins and their email addresses (requires ListAdmins)
   admin totp              Manage TOTP second-factor authentication
   admin permissions       List, grant, or revoke admin permissions
@@ -34,6 +34,7 @@ Remote Admin gRPC Commands:
   admin melts             List pending melts, reconcile by ID, or resolve by digest
   admin messages          List dead outbox messages or revive one
   admin solvency          Show liabilities, reserves and ledger anomalies (requires GetSolvency)
+  admin activity          Show mints and melts per day and recent errors (requires GetActivity)
   admin controls          Get or update runtime mint/melt circuit breakers and MOTD
 
 Global Admin Options (for remote gRPC commands):
@@ -77,7 +78,7 @@ Remote gRPC Commands:
   sign-in           Sign in with email and password and save a session token
   sign-out          End the active session and remove the saved token
   change-password   Change the signed-in admin's password
-  whoami            Show the signed-in admin's public ID and any required password change
+  whoami            Show the signed-in admin's public ID, TOTP status and live permissions
   list              List admins and their email addresses (requires ListAdmins)
   totp              Enrol, confirm, or remove TOTP second-factor authentication
   permissions       List, grant, or revoke admin permissions
@@ -87,6 +88,7 @@ Remote gRPC Commands:
   melts             List pending melts, reconcile by ID, or resolve by digest
   messages          List dead outbox messages or revive a message
   solvency          Show liabilities, reserves and ledger anomalies (requires GetSolvency)
+  activity          Show 30 days of mints and melts and recent errors (requires GetActivity)
   controls          Get or update runtime mint/melt circuit breakers and MOTD
 
 Global Options (anywhere after admin for remote gRPC commands):
@@ -233,7 +235,8 @@ Options:
 
 const ADMIN_WHOAMI_HELP: &str = remote_help!(
     "\
-Show the signed-in admin's public ID and any required password change
+Show the signed-in admin's public ID, TOTP status, live permissions and any required
+password change
 
 Usage:
   serialmint admin whoami [--json] [GLOBAL OPTIONS]
@@ -307,7 +310,7 @@ Grantable methods (run `serialmint admin permissions methods` to list):
   GrantPermission, RevokePermission, ListPermissions, SetCronEnabled, ListCrons,
   RotateKeyset, ListPendingMelts, ReconcileStuckMelt, ListDeadMessages, ReviveMessage,
   DismissMessage, ListKeysets, ListAdminLogs, ListAdmins, ResolvePendingMelt,
-  GetSolvency, GetControls, SetControls
+  GetSolvency, GetControls, SetControls, GetActivity
 
 Options:
   --expires-at <TIMESTAMP>  Expiry as RFC3339 UTC (YYYY-MM-DDTHH:MM:SSZ) or unix seconds
@@ -329,7 +332,7 @@ Grantable methods (run `serialmint admin permissions methods` to list):
   GrantPermission, RevokePermission, ListPermissions, SetCronEnabled, ListCrons,
   RotateKeyset, ListPendingMelts, ReconcileStuckMelt, ListDeadMessages, ReviveMessage,
   DismissMessage, ListKeysets, ListAdminLogs, ListAdmins, ResolvePendingMelt,
-  GetSolvency, GetControls, SetControls
+  GetSolvency, GetControls, SetControls, GetActivity
 
 Options:
   -h, --help                Print help
@@ -620,6 +623,22 @@ Options:
 "
 );
 
+const ADMIN_ACTIVITY_HELP: &str = remote_help!(
+    "\
+Show mints and melts per UTC day over the last 30 days, and recent errors
+
+Usage:
+  serialmint admin activity [--json] [GLOBAL OPTIONS]
+
+Requires a signed-in session with a changed password and the GetActivity permission.
+Days are listed oldest first; the last one is today, so far.
+
+Options:
+  --json                      Emit a structured JSON response
+  -h, --help                  Print help
+"
+);
+
 const ADMIN_CONTROLS_HELP: &str = remote_help!(
     "\
 Inspect or update runtime mint/melt circuit breakers and MOTD
@@ -628,7 +647,7 @@ Usage:
   serialmint admin controls <get|set> [ARGS] [GLOBAL OPTIONS]
 
 Subcommands:
-  get   Show current runtime circuit breakers, MOTD override, and last change
+  get   Show runtime circuit breakers, MOTD override, last change, and configured limits
   set   Update mint/melt circuit breakers or runtime MOTD override
 
 Options:
@@ -638,7 +657,7 @@ Options:
 
 const ADMIN_CONTROLS_GET_HELP: &str = remote_help!(
     "\
-Show current runtime circuit breakers, MOTD override, and last change
+Show runtime circuit breakers, MOTD override, last change, and configured limits
 
 Usage:
   serialmint admin controls get [--json] [GLOBAL OPTIONS]
@@ -660,7 +679,8 @@ Usage:
 [--motd <TEXT> | --clear-motd] [--yes] [--json] [GLOBAL OPTIONS]
 
 Requires a signed-in session with a changed password and the SetControls permission.
-At least one change flag must be supplied.
+At least one change flag must be supplied. Prompts for the password and any second
+factor before it sends the change, even with --yes.
 
 Prompts for yes before it disables minting or melting that is enabled now, when stdin
 and stderr are terminals. Otherwise --yes is required. Reading what is enabled now needs
@@ -713,6 +733,7 @@ pub(crate) enum HelpTopic {
     AdminMessagesRevive,
     AdminMessagesDismiss,
     AdminSolvency,
+    AdminActivity,
     AdminControls,
     AdminControlsGet,
     AdminControlsSet,
@@ -720,7 +741,7 @@ pub(crate) enum HelpTopic {
 
 impl HelpTopic {
     #[cfg(test)]
-    const ALL: [Self; 36] = [
+    const ALL: [Self; 37] = [
         Self::Root,
         Self::Doctor,
         Self::Admin,
@@ -754,6 +775,7 @@ impl HelpTopic {
         Self::AdminMessagesRevive,
         Self::AdminMessagesDismiss,
         Self::AdminSolvency,
+        Self::AdminActivity,
         Self::AdminControls,
         Self::AdminControlsGet,
         Self::AdminControlsSet,
@@ -794,6 +816,7 @@ impl HelpTopic {
             Self::AdminMessagesRevive => "serialmint admin messages revive --help",
             Self::AdminMessagesDismiss => "serialmint admin messages dismiss --help",
             Self::AdminSolvency => "serialmint admin solvency --help",
+            Self::AdminActivity => "serialmint admin activity --help",
             Self::AdminControls => "serialmint admin controls --help",
             Self::AdminControlsGet => "serialmint admin controls get --help",
             Self::AdminControlsSet => "serialmint admin controls set --help",
@@ -1060,6 +1083,7 @@ pub(crate) fn help_text(topic: HelpTopic) -> &'static str {
         HelpTopic::AdminMessagesRevive => ADMIN_MESSAGES_REVIVE_HELP,
         HelpTopic::AdminMessagesDismiss => ADMIN_MESSAGES_DISMISS_HELP,
         HelpTopic::AdminSolvency => ADMIN_SOLVENCY_HELP,
+        HelpTopic::AdminActivity => ADMIN_ACTIVITY_HELP,
         HelpTopic::AdminControls => ADMIN_CONTROLS_HELP,
         HelpTopic::AdminControlsGet => ADMIN_CONTROLS_GET_HELP,
         HelpTopic::AdminControlsSet => ADMIN_CONTROLS_SET_HELP,
@@ -2195,6 +2219,7 @@ mod tests {
                     crate::commands::HelpTopic::AdminMessagesDismiss,
                 ),
                 (&["admin", "solvency", flag], crate::commands::HelpTopic::AdminSolvency),
+                (&["admin", "activity", flag], crate::commands::HelpTopic::AdminActivity),
                 (&["admin", "controls", flag], crate::commands::HelpTopic::AdminControls),
                 (&["admin", "controls", "get", flag], crate::commands::HelpTopic::AdminControlsGet),
                 (&["admin", "controls", "set", flag], crate::commands::HelpTopic::AdminControlsSet),
@@ -2270,6 +2295,7 @@ mod tests {
                 "melts",
                 "messages",
                 "solvency",
+                "activity",
                 "controls",
             ] {
                 assert!(text.contains(expected), "{topic:?} missing {expected}");
@@ -2323,6 +2349,7 @@ mod tests {
             crate::commands::HelpTopic::AdminMeltsListPending,
             crate::commands::HelpTopic::AdminMessagesListDead,
             crate::commands::HelpTopic::AdminSolvency,
+            crate::commands::HelpTopic::AdminActivity,
         ] {
             let text = crate::commands::help_text(topic);
             assert!(text.contains("--json"), "{topic:?} missing --json in:\n{text}");

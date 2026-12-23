@@ -1429,7 +1429,11 @@ async fn no_admin_password_token_or_email_is_exported_or_written() {
     assert!(synced.status.success());
     let listed = client
         .list_admins(with_token(
-            crate::admin_proto::ListAdminsRequest { after: None, active_only: None },
+            crate::admin_proto::ListAdminsRequest {
+                after: None,
+                active_only: None,
+                redact_personal_data: None,
+            },
             &token,
         ))
         .await

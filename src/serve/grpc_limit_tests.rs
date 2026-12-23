@@ -2,7 +2,7 @@ use tokio::io::AsyncReadExt as _;
 use tokio::io::AsyncWriteExt as _;
 use tokio_stream::StreamExt as _;
 
-const WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(10);
+pub(super) const WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(10);
 
 const WAIT_BLOCKED: std::time::Duration = std::time::Duration::from_millis(250);
 
@@ -22,7 +22,7 @@ const HTTP2_PING_ACK: &[u8] = &[0, 0, 8, 6, 1, 0, 0, 0, 0];
 
 const IDLE_WAIT_DEFAULT: std::time::Duration = std::time::Duration::from_secs(5);
 
-fn test_limits_with(
+pub(super) fn test_limits_with(
     connections_max: usize,
     connections_per_ip_max: usize,
     handshake_timeout: std::time::Duration,
@@ -57,7 +57,7 @@ fn test_limits(
     )
 }
 
-fn assert_disconnected(read: std::io::Result<usize>) {
+pub(super) fn assert_disconnected(read: std::io::Result<usize>) {
     match read {
         Ok(_) => {},
         Err(error) => assert!(
@@ -73,17 +73,17 @@ fn assert_disconnected(read: std::io::Result<usize>) {
     }
 }
 
-struct GatedState {
+pub(super) struct GatedState {
     in_flight: std::sync::atomic::AtomicUsize,
     max_in_flight: std::sync::atomic::AtomicUsize,
-    peer_matched: std::sync::atomic::AtomicUsize,
-    released: std::sync::atomic::AtomicBool,
+    pub(super) peer_matched: std::sync::atomic::AtomicUsize,
+    pub(super) released: std::sync::atomic::AtomicBool,
     entered: tokio::sync::Notify,
-    release: tokio::sync::Notify,
+    pub(super) release: tokio::sync::Notify,
 }
 
 impl GatedState {
-    fn new() -> std::sync::Arc<Self> {
+    pub(super) fn new() -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
             in_flight: std::sync::atomic::AtomicUsize::new(0),
             max_in_flight: std::sync::atomic::AtomicUsize::new(0),
@@ -96,8 +96,8 @@ impl GatedState {
 }
 
 #[derive(Clone)]
-struct GatedService {
-    state: std::sync::Arc<GatedState>,
+pub(super) struct GatedService {
+    pub(super) state: std::sync::Arc<GatedState>,
 }
 
 impl tonic::server::NamedService for GatedService {
@@ -188,6 +188,14 @@ async fn start_server(
     routes: tonic::service::Routes,
     limits: crate::serve::GrpcLimits,
 ) -> (std::net::SocketAddr, stop::Drain, stop::Tasks) {
+    start_server_for(crate::serve::Clients::Grpc, routes, limits).await
+}
+
+pub(super) async fn start_server_for(
+    clients: crate::serve::Clients,
+    routes: tonic::service::Routes,
+    limits: crate::serve::GrpcLimits,
+) -> (std::net::SocketAddr, stop::Drain, stop::Tasks) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let tasks = stop::Tasks::new();
@@ -197,6 +205,7 @@ async fn start_server(
         handlers::proto::FILE_DESCRIPTOR_SET,
         routes,
         limits,
+        clients,
         draining,
         std::future::pending(),
     ));
@@ -523,7 +532,7 @@ async fn ack_pings_until_disconnected(stream: &mut tokio::net::TcpStream) -> See
     seen
 }
 
-async fn assert_permit_is_released(address: std::net::SocketAddr) {
+pub(super) async fn assert_permit_is_released(address: std::net::SocketAddr) {
     let checked = tokio::time::timeout(WAIT_MAX, async {
         let mut next = health_client(address).await;
         next.check(tonic_health::pb::HealthCheckRequest { service: String::new() }).await.unwrap();
@@ -607,7 +616,7 @@ async fn a_client_with_a_zero_window_is_disconnected_and_releases_its_permit() {
     assert_permit_is_released(address).await;
 }
 
-async fn wait_until_held(state: &GatedState) {
+pub(super) async fn wait_until_held(state: &GatedState) {
     tokio::time::timeout(WAIT_MAX, async {
         while state.in_flight.load(std::sync::atomic::Ordering::SeqCst) == 0 {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;

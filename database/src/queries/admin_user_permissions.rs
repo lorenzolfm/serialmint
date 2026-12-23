@@ -51,10 +51,11 @@ pub enum PermissionMethod {
     GetSolvency,
     GetControls,
     SetControls,
+    GetActivity,
 }
 
 impl PermissionMethod {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::GrantPermission,
         Self::RevokePermission,
         Self::ListPermissions,
@@ -73,6 +74,7 @@ impl PermissionMethod {
         Self::GetSolvency,
         Self::GetControls,
         Self::SetControls,
+        Self::GetActivity,
     ];
 
     #[must_use]
@@ -96,6 +98,7 @@ impl PermissionMethod {
             Self::GetSolvency => "GetSolvency",
             Self::GetControls => "GetControls",
             Self::SetControls => "SetControls",
+            Self::GetActivity => "GetActivity",
         }
     }
 
@@ -286,19 +289,22 @@ struct HeldMethod {
     method: PermissionMethod,
 }
 
+fn methods_count() -> u16 {
+    u16::try_from(PermissionMethod::ALL.len())
+        .unwrap_or_else(|_| unreachable!("PermissionMethod::ALL fits in u16"))
+}
+
 pub async fn grant_missing(
     connection: &mut crate::WriteConnection<'_>,
     admin: &crate::queries::admin_users::ActiveAdmin,
 ) -> Result<Vec<PermissionMethod>, crate::Error> {
     let admin_user_id = admin.id();
     let now = connection.now();
-    let count = u16::try_from(PermissionMethod::ALL.len())
-        .unwrap_or_else(|_| unreachable!("PermissionMethod::ALL fits in u16"));
     let held_methods: Vec<HeldMethod> = crate::schema::admin_user_permissions::table
         .filter(crate::schema::admin_user_permissions::admin_user_id.eq(admin_user_id))
         .filter(held(now))
         .select(HeldMethod::as_select())
-        .load_at_most(connection, count)
+        .load_at_most(connection, methods_count())
         .await?;
     let missing: Vec<PermissionMethod> = PermissionMethod::ALL
         .into_iter()
@@ -366,6 +372,24 @@ pub async fn live(
         .select(crate::schema::admin_user_permissions::id)
         .load_at_most_one(connection)
         .await
+}
+
+pub async fn live_methods(
+    connection: &mut crate::ReadConnection<'_>,
+    admin_user_id: crate::types::AdminUserId,
+) -> Result<Vec<PermissionMethod>, crate::Error> {
+    let now = connection.now();
+    let live: Vec<HeldMethod> = crate::schema::admin_user_permissions::table
+        .filter(crate::schema::admin_user_permissions::admin_user_id.eq(admin_user_id))
+        .filter(held(now))
+        .filter(crate::schema::admin_user_permissions::granted_at.le(now))
+        .select(HeldMethod::as_select())
+        .load_at_most(connection, methods_count())
+        .await?;
+    let mut methods: Vec<PermissionMethod> = live.into_iter().map(|held| held.method).collect();
+    methods.sort_unstable_by_key(|method| method.name());
+    methods.dedup();
+    Ok(methods)
 }
 
 pub async fn granted(

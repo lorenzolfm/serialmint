@@ -95,6 +95,7 @@ deny = [
     "tonic-prost",
     "tonic-reflection",
     "tonic-types",
+    "tonic-web",
   ], reason = "features and the pure crates name no gRPC transport" },
   { crate = "tonic-types", wrappers = [
     "handlers",
@@ -103,6 +104,9 @@ deny = [
     "serialmint",
   ], reason = "only serialmint runs gRPC servers" },
   { crate = "tonic-reflection", wrappers = [
+    "serialmint",
+  ], reason = "only serialmint runs gRPC servers" },
+  { crate = "tonic-web", wrappers = [
     "serialmint",
   ], reason = "only serialmint runs gRPC servers" },
 ]

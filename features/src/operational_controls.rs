@@ -182,12 +182,61 @@ impl Update {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub enum SetOutcome {
+    Set(VersionedSnapshot),
+    Refused(crate::admin_permissions::Refused),
+}
+
 pub async fn set(
+    database: &database::Pool,
+    keys: &crate::admin_step_up::Keys<'_, impl seal::Open>,
+    token: &crate::admin_sessions::Token,
+    proof: crate::admin_step_up::Proof,
+    update: Update,
+) -> Result<SetOutcome, crate::admin_sessions::Error> {
+    let fresh = match crate::admin_step_up::prove(database, keys, token, proof).await? {
+        std::ops::ControlFlow::Continue(fresh) => fresh,
+        std::ops::ControlFlow::Break(refused) => {
+            return Ok(SetOutcome::Refused(crate::admin_permissions::Refused::StepUp(refused)));
+        },
+    };
+    let digest = token.digest();
+    let set = database
+        .write(async move |connection| record_set(connection, &digest, &fresh, &update).await);
+    Ok(set.await?)
+}
+
+async fn record_set(
     connection: &mut database::WriteConnection<'_>,
-    permitted: &crate::admin_permissions::Permitted,
+    digest: &database::queries::admin_sessions::TokenDigest,
+    fresh: &crate::admin_step_up::Fresh,
+    update: &Update,
+) -> Result<SetOutcome, database::Error> {
+    let permission = crate::admin_permissions::Permission::SET_CONTROLS;
+    let fresh_admin = crate::admin_permissions::fresh_admin(connection, digest, fresh, permission);
+    let setting = match fresh_admin.await? {
+        std::ops::ControlFlow::Continue(setting) => setting,
+        std::ops::ControlFlow::Break(refused) => return Ok(SetOutcome::Refused(refused)),
+    };
+    let step_up = database::queries::admin_user_auth_attempts::StepUp::SetControls;
+    let judged = crate::admin_step_up::judge(connection, &setting, step_up);
+    let passed = match judged.await? {
+        std::ops::ControlFlow::Continue(passed) => passed,
+        std::ops::ControlFlow::Break(refused) => {
+            return Ok(SetOutcome::Refused(crate::admin_permissions::Refused::StepUp(refused)));
+        },
+    };
+    crate::admin_step_up::record_passed(connection, passed).await?;
+    Ok(SetOutcome::Set(change(connection, setting.admin().id(), update).await?))
+}
+
+async fn change(
+    connection: &mut database::WriteConnection<'_>,
+    by: database::types::AdminUserId,
     update: &Update,
 ) -> Result<VersionedSnapshot, database::Error> {
-    permitted.assert_to(crate::admin_permissions::Permission::SET_CONTROLS);
     let motd = match &update.motd {
         MotdUpdate::Keep => database::queries::operational_controls::MotdPatch::Keep,
         MotdUpdate::Clear => database::queries::operational_controls::MotdPatch::Clear,
@@ -200,9 +249,7 @@ pub async fn set(
         melt_disabled: update.melt_disabled,
         motd,
     };
-    let outcome =
-        database::queries::operational_controls::update(connection, &patch, permitted.admin().id())
-            .await?;
+    let outcome = database::queries::operational_controls::update(connection, &patch, by).await?;
     if outcome.is_changed() {
         database::listen::notify(connection, database::listen::Channel::Watch, NOTIFY_PAYLOAD)
             .await?;
@@ -499,5 +546,57 @@ mod tests {
         super::refresh(&pool, &cache).await.unwrap();
         assert_eq!(cache.snapshot(), expected.snapshot);
         assert_eq!(cache.state_version(), 1);
+    }
+
+    #[tokio::test]
+    async fn set_takes_a_permission_and_a_fresh_proof_and_records_both_attempts() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let first = crate::admin_permissions::tests::first(&setup).await;
+        let (cipher, indexes) = (seal::testing::cipher(), blind_index::testing::indexes());
+        let relying_party = crate::admin_step_up::tests::relying_party();
+        let keys = crate::admin_step_up::Keys {
+            hasher: &setup.hasher,
+            cipher: &cipher,
+            indexes: &indexes,
+            relying_party: &relying_party,
+        };
+        let set = async |proof| {
+            let update = super::Update::new(Some(true), None, super::MotdUpdate::Clear).unwrap();
+            super::set(&setup.database, &keys, &first.token, proof, update).await.unwrap()
+        };
+        let by_password = crate::admin_step_up::tests::by_new_password;
+        let unchanged = super::VersionedSnapshot::default();
+
+        let forbidden = crate::admin_permissions::Refused::Forbidden(
+            crate::admin_permissions::Permission::SET_CONTROLS,
+        );
+        assert_eq!(set(by_password()).await, super::SetOutcome::Refused(forbidden));
+        assert_eq!(super::load(&setup.database).await.unwrap(), unchanged);
+
+        let email =
+            crate::admins::Email::try_from(crate::admin_sessions::tests::EMAIL.to_owned()).unwrap();
+        let synced = crate::admins::sync_permissions(&setup.database, &indexes, &email);
+        assert!(matches!(
+            synced.await.unwrap(),
+            crate::admins::SyncPermissionsOutcome::Synced { .. }
+        ));
+        let wrong = crate::admin_step_up::tests::by_password("not-the-password-of-it");
+        let refused = crate::admin_permissions::Refused::StepUp(
+            crate::admin_step_up::Refused::WrongCredentials,
+        );
+        assert_eq!(set(wrong).await, super::SetOutcome::Refused(refused));
+        assert_eq!(super::load(&setup.database).await.unwrap(), unchanged);
+
+        let changed = super::VersionedSnapshot {
+            state_version: 1,
+            snapshot: super::Snapshot { mint_disabled: true, melt_disabled: false, motd: None },
+        };
+        assert_eq!(set(by_password()).await, super::SetOutcome::Set(changed.clone()));
+        assert_eq!(super::load(&setup.database).await.unwrap(), changed);
+        let attempts = crate::admin_totp::tests::attempts(&setup).await;
+        assert_eq!(
+            attempts[attempts.len() - 2..],
+            ["set_controls password wrong_password", "set_controls password succeeded"],
+        );
     }
 }

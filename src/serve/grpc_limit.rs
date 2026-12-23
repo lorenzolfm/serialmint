@@ -149,7 +149,7 @@ impl tonic::transport::server::Connected for GrpcStream {
 fn handshake_timed_out() -> std::io::Error {
     std::io::Error::new(
         std::io::ErrorKind::TimedOut,
-        "the client did not send the HTTP/2 connection preface in time",
+        "the client did not send an HTTP/2 connection preface or an HTTP/1.1 request in time",
     )
 }
 

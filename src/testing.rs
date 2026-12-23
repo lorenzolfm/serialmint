@@ -158,6 +158,8 @@ impl Served {
             std::sync::Arc::new(serialmint::cron::Schedule::new(serialmint::crons::CRONS)?);
         let reserves = std::sync::Arc::clone(&lightning);
         let reserves: std::sync::Arc<dyn features::solvency::ReserveBalance> = reserves;
+        let paying_account = std::sync::Arc::clone(&lightning);
+        let paying_account: std::sync::Arc<dyn features::solvency::PayingAccount> = paying_account;
         let initial_controls =
             database::within(database::Budget::of(1), features::operational_controls::load(&pool))
                 .await?;
@@ -177,7 +179,10 @@ impl Served {
             schedule,
             outbox_addresses: serialmint::messages::ADDRESSES,
             reserves,
+            paying_account: Some(paying_account),
             operational_controls: operational_controls.clone(),
+            mint_limits: features::mint::MintLimits::default(),
+            melt_limits: features::melt::MeltLimits::default(),
         };
         let state = handlers::state::AppState {
             database: pool,

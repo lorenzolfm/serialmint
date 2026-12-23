@@ -67,6 +67,7 @@ enum Kind {
     RotateKeyset,
     ReconcileStuckMelt,
     ResolvePendingMelt,
+    SetControls,
 }
 
 crate::types::sql::enum_to_sql!(
@@ -83,6 +84,7 @@ crate::types::sql::enum_to_sql!(
         Self::RotateKeyset => "rotate_keyset",
         Self::ReconcileStuckMelt => "reconcile_stuck_melt",
         Self::ResolvePendingMelt => "resolve_pending_melt",
+        Self::SetControls => "set_controls",
     },
 );
 
@@ -165,6 +167,7 @@ pub enum StepUp {
     RotateKeyset,
     ReconcileStuckMelt,
     ResolvePendingMelt,
+    SetControls,
 }
 
 impl StepUp {
@@ -178,6 +181,7 @@ impl StepUp {
             Self::RotateKeyset => Kind::RotateKeyset,
             Self::ReconcileStuckMelt => Kind::ReconcileStuckMelt,
             Self::ResolvePendingMelt => Kind::ResolvePendingMelt,
+            Self::SetControls => Kind::SetControls,
         }
     }
 }

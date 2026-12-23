@@ -406,6 +406,13 @@ fn by_password(
     crate::proto::admin::PasswordProof { password: NEW.to_owned(), second_factor }
 }
 
+fn password_proof() -> crate::proto::admin::StepUpProof {
+    let password = by_password(NO_FACTOR_TO_STEP_UP);
+    crate::proto::admin::StepUpProof {
+        by: Some(crate::proto::admin::step_up_proof::By::Password(password)),
+    }
+}
+
 async fn remove(
     client: &mut Client,
     token: &str,
@@ -854,7 +861,7 @@ async fn each_method_of_the_service_writes_one_log_answered_with_its_code() {
         answered.push((None, format!("/{method}"), Some(code_of(&result))));
     }
 
-    assert_eq!(methods.len(), 32, "{methods:?}");
+    assert_eq!(methods.len(), 33, "{methods:?}");
     assert_eq!(logs(&served).await, answered);
     assert!(answered.iter().any(|(_, _, code)| *code != Some(0)), "{answered:?}");
 }
@@ -890,7 +897,7 @@ async fn each_method_that_takes_a_session_logs_the_session_of_its_token() {
         logged.push((named, path, Some(code_of(&result))));
     }
 
-    assert_eq!(methods.len(), 32, "{methods:?}");
+    assert_eq!(methods.len(), 33, "{methods:?}");
     assert_eq!(logs(&served).await, logged);
 }
 
@@ -1441,6 +1448,7 @@ fn the_oneofs_of_a_response_are_a_permission_s_a_cron_s_and_a_keyset_s_unit() {
             (path("ListKeysets"), "keysets.status".to_owned()),
             (path("ResolvePendingMelt"), "outcome".to_owned()),
             (path("GetSolvency"), "channel_balance".to_owned()),
+            (path("GetSolvency"), "paying_account".to_owned()),
         ]
     );
     assert_eq!(public, []);
@@ -1941,7 +1949,11 @@ async fn list_admins_enforces_permission_decrypts_emails_and_filters_active_only
 
     let forbidden = client
         .list_admins(with_token(
-            crate::proto::admin::ListAdminsRequest { after: None, active_only: None },
+            crate::proto::admin::ListAdminsRequest {
+                after: None,
+                active_only: None,
+                redact_personal_data: None,
+            },
             &first_token,
         ))
         .await;
@@ -1999,7 +2011,11 @@ async fn list_admins_enforces_permission_decrypts_emails_and_filters_active_only
     for after in [0, -1, i64::from(i32::MAX) + 1] {
         let bad_after = client
             .list_admins(with_token(
-                crate::proto::admin::ListAdminsRequest { after: Some(after), active_only: None },
+                crate::proto::admin::ListAdminsRequest {
+                    after: Some(after),
+                    active_only: None,
+                    redact_personal_data: None,
+                },
                 &first_token,
             ))
             .await;
@@ -2013,7 +2029,11 @@ async fn list_admins_enforces_permission_decrypts_emails_and_filters_active_only
 
     let all = client
         .list_admins(with_token(
-            crate::proto::admin::ListAdminsRequest { after: None, active_only: None },
+            crate::proto::admin::ListAdminsRequest {
+                after: None,
+                active_only: None,
+                redact_personal_data: None,
+            },
             &first_token,
         ))
         .await
@@ -2030,7 +2050,11 @@ async fn list_admins_enforces_permission_decrypts_emails_and_filters_active_only
 
     let active = client
         .list_admins(with_token(
-            crate::proto::admin::ListAdminsRequest { after: None, active_only: Some(true) },
+            crate::proto::admin::ListAdminsRequest {
+                after: None,
+                active_only: Some(true),
+                redact_personal_data: None,
+            },
             &first_token,
         ))
         .await
@@ -2064,6 +2088,7 @@ async fn operational_controls_enforce_permissions_circuit_breakers_and_notify_pe
                 mint_disabled: Some(true),
                 melt_disabled: None,
                 motd_update: Some(crate::proto::admin::set_controls_request::MotdUpdate::Keep(())),
+                proof: Some(password_proof()),
             },
             &token,
         ))
@@ -2121,6 +2146,7 @@ async fn operational_controls_enforce_permissions_circuit_breakers_and_notify_pe
                 mint_disabled: None,
                 melt_disabled: None,
                 motd_update: Some(crate::proto::admin::set_controls_request::MotdUpdate::Keep(())),
+                proof: Some(password_proof()),
             },
             &token,
         ))
@@ -2135,6 +2161,7 @@ async fn operational_controls_enforce_permissions_circuit_breakers_and_notify_pe
                 motd_update: Some(crate::proto::admin::set_controls_request::MotdUpdate::Set(
                     String::new(),
                 )),
+                proof: Some(password_proof()),
             },
             &token,
         ))
@@ -2201,6 +2228,7 @@ async fn operational_controls_enforce_permissions_circuit_breakers_and_notify_pe
                 motd_update: Some(crate::proto::admin::set_controls_request::MotdUpdate::Set(
                     "Maintenance pause".to_owned(),
                 )),
+                proof: Some(password_proof()),
             },
             &token,
         ))
@@ -2363,6 +2391,7 @@ async fn operational_controls_enforce_permissions_circuit_breakers_and_notify_pe
                 mint_disabled: Some(false),
                 melt_disabled: Some(false),
                 motd_update: Some(crate::proto::admin::set_controls_request::MotdUpdate::Clear(())),
+                proof: Some(password_proof()),
             },
             &token,
         ))
@@ -2382,6 +2411,7 @@ async fn operational_controls_enforce_permissions_circuit_breakers_and_notify_pe
                 mint_disabled: None,
                 melt_disabled: Some(true),
                 motd_update: Some(crate::proto::admin::set_controls_request::MotdUpdate::Keep(())),
+                proof: Some(password_proof()),
             },
             &token,
         ))
@@ -2399,6 +2429,7 @@ async fn operational_controls_enforce_permissions_circuit_breakers_and_notify_pe
                 mint_disabled: None,
                 melt_disabled: Some(false),
                 motd_update: Some(crate::proto::admin::set_controls_request::MotdUpdate::Keep(())),
+                proof: Some(password_proof()),
             },
             &token,
         ))
@@ -2639,8 +2670,16 @@ async fn count_each_of_one_step(
         }};
     }
     count!(get_controls, crate::proto::admin::GetControlsRequest {});
+    count!(get_activity, crate::proto::admin::GetActivityRequest {});
     count!(list_keysets, crate::proto::admin::ListKeysetsRequest {});
-    count!(list_admins, crate::proto::admin::ListAdminsRequest { after: None, active_only: None });
+    count!(
+        list_admins,
+        crate::proto::admin::ListAdminsRequest {
+            after: None,
+            active_only: None,
+            redact_personal_data: None
+        }
+    );
     count!(
         list_dead_messages,
         crate::proto::admin::ListDeadMessagesRequest { address: None, after: None }
@@ -2659,14 +2698,6 @@ async fn count_each_of_one_step(
         crate::proto::admin::SetCronEnabledRequest {
             key: "prune-cron-runs".to_owned(),
             switch: Some(cron_switch(false)),
-        }
-    );
-    count!(
-        set_controls,
-        crate::proto::admin::SetControlsRequest {
-            mint_disabled: Some(true),
-            melt_disabled: None,
-            motd_update: Some(crate::proto::admin::set_controls_request::MotdUpdate::Keep(())),
         }
     );
     count!(revive_message, crate::proto::admin::ReviveMessageRequest { id: 1 });
@@ -2707,6 +2738,7 @@ async fn a_permissioned_rpc_of_one_step_runs_in_one_transaction_of_few_statement
         counted,
         [
             ("get_controls", 0, 1, 4),
+            ("get_activity", 0, 1, 11),
             ("list_keysets", 0, 1, 4),
             ("list_admins", 0, 1, 4),
             ("list_dead_messages", 0, 1, 4),
@@ -2716,7 +2748,6 @@ async fn a_permissioned_rpc_of_one_step_runs_in_one_transaction_of_few_statement
             ("list_admin_logs", 0, 1, 4),
             ("list_permissions", 0, 1, 7),
             ("set_cron_enabled", 0, 1, 5),
-            ("set_controls", 0, 1, 6),
             ("revive_message", 5, 1, 5),
             ("dismiss_message", 9, 1, 4),
         ]
@@ -2758,16 +2789,102 @@ async fn a_mutation_whose_answer_cant_be_written_is_refused_and_leaves_no_change
     look.batch_execute(refuse).await.unwrap();
 
     let switched = set_cron(&mut client, &token, "prune-cron-runs", Some(false)).await;
-    let disable = crate::proto::admin::SetControlsRequest {
-        mint_disabled: Some(true),
-        melt_disabled: None,
-        motd_update: Some(crate::proto::admin::set_controls_request::MotdUpdate::Keep(())),
-    };
-    let disabled = client.set_controls(with_token(disable, &token)).await;
 
     assert_status(switched, tonic::Code::Internal, "internal error", &[]);
-    assert_status(disabled, tonic::Code::Internal, "internal error", &[]);
     assert_eq!(count(&served, "crons").await, 0);
-    assert_eq!(count(&served, "operational_controls").await, 0);
     assert_eq!(logs(&served).await, logged);
+}
+
+#[tokio::test]
+async fn an_admin_reads_its_permissions_the_limits_the_paying_account_and_the_activity() {
+    let lightning = std::sync::Arc::new(serialmint::lightning::FakeLightning::new());
+    let served = crate::testing::Served::start_with_lightning(std::sync::Arc::clone(&lightning))
+        .await
+        .unwrap();
+    let mut client = client(&served.admin_url).await;
+    let token = changed_as(&served, &mut client, EMAIL).await;
+    grant_all(&served, EMAIL).await;
+
+    let who = client.who_am_i(with_token(crate::proto::admin::WhoAmIRequest {}, &token)).await;
+    let who = who.unwrap().into_inner();
+    assert_eq!(
+        who.permissions.len(),
+        database::queries::admin_user_permissions::PermissionMethod::ALL.len()
+    );
+    assert!(who.permissions.is_sorted(), "{:?}", who.permissions);
+    assert!(who.permissions.contains(&path("GetActivity")), "{:?}", who.permissions);
+    assert!(!who.totp_on);
+
+    let controls =
+        client.get_controls(with_token(crate::proto::admin::GetControlsRequest {}, &token)).await;
+    let limits = controls.unwrap().into_inner().limits.unwrap();
+    let (mint, melt) = (features::mint::MintLimits::DEFAULT, features::melt::MeltLimits::DEFAULT);
+    assert_eq!(
+        (limits.mint_min_satoshis, limits.mint_max_satoshis),
+        (mint.min_amount(), mint.max_amount())
+    );
+    assert_eq!(
+        (limits.melt_min_satoshis, limits.melt_max_satoshis),
+        (melt.min_amount(), melt.max_amount())
+    );
+    assert_eq!(limits.liabilities_max_satoshis, None);
+
+    for (balance, expected) in [
+        (
+            Some(777),
+            crate::proto::admin::get_solvency_response::PayingAccount::PayingAccountSatoshis(777),
+        ),
+        (
+            None,
+            crate::proto::admin::get_solvency_response::PayingAccount::PayingAccountUnavailable(()),
+        ),
+    ] {
+        lightning.set_paying_account_satoshis(balance);
+        let request = with_token(crate::proto::admin::GetSolvencyRequest {}, &token);
+        let solvency = client.get_solvency(request).await.unwrap().into_inner();
+        assert!(solvency.paying_account == Some(expected), "{balance:?}");
+        assert!(solvency.evaluation.unwrap().solvent, "{balance:?}");
+        assert_eq!(solvency.liabilities_max_satoshis, None);
+    }
+
+    let activity =
+        client.get_activity(with_token(crate::proto::admin::GetActivityRequest {}, &token)).await;
+    let activity = activity.unwrap().into_inner();
+    assert_eq!(activity.days.len(), 30);
+    let starts: Vec<_> = activity.days.iter().map(|day| day.start.unwrap().seconds).collect();
+    assert!(starts.windows(2).all(|pair| pair[1] - pair[0] == 86_400), "{starts:?}");
+    assert!(starts.iter().all(|start| start % 86_400 == 0), "{starts:?}");
+    assert!(activity.days.iter().all(|day| day.mints == 0 && day.melts == 0));
+    assert_eq!(activity.errors.unwrap().dead_messages, 0);
+}
+
+#[tokio::test]
+async fn personal_data_is_redacted_from_admins_and_logs_only_when_asked() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let mut client = client(&served.admin_url).await;
+    let token = changed_as(&served, &mut client, EMAIL).await;
+    grant_all(&served, EMAIL).await;
+
+    for (redact, shown) in [(None, EMAIL), (Some(false), EMAIL), (Some(true), "a***@example.com")] {
+        let request = crate::proto::admin::ListAdminsRequest {
+            after: None,
+            active_only: None,
+            redact_personal_data: redact,
+        };
+        let admins = client.list_admins(with_token(request, &token)).await.unwrap().into_inner();
+        let emails: Vec<_> = admins.admins.iter().map(|admin| admin.email.as_str()).collect();
+        assert_eq!(emails, [shown], "{redact:?}");
+
+        let request = crate::proto::admin::ListAdminLogsRequest {
+            methods: vec!["SignIn".to_owned()],
+            redact_personal_data: redact,
+            ..crate::proto::admin::ListAdminLogsRequest::default()
+        };
+        let logs = client.list_admin_logs(with_token(request, &token)).await.unwrap().into_inner();
+        assert!(!logs.logs.is_empty());
+        for log in logs.logs {
+            let body = crate::proto::admin::SignInRequest::decode(log.request_body.as_slice());
+            assert_eq!(body.unwrap().email, shown, "{redact:?}");
+        }
+    }
 }

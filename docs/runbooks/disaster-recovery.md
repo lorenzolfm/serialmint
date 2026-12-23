@@ -92,6 +92,8 @@ Three PostgreSQL tables track the incoming settlement stream. Each holds at most
 
    `--yes` skips the confirmation that `controls set` asks for before it stops minting or
    melting. Without a terminal, the command refuses to stop them unless you pass it.
+   Every `controls set` also asks for your password and an authenticator or recovery code. The
+   admin web page's Controls screen makes the same changes with a passkey.
 
    Pausing blocks new mint quotes (`20003`), new melt quotes, and new melts (`20010`) while
    allowing wallets to claim already-paid mint quotes and replay in-flight melts.
