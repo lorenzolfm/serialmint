@@ -412,10 +412,9 @@ mod tests {
             ..Default::default()
         };
         let mint_limits =
-            features::mint::MintLimits::new(10, 50_000, std::time::Duration::from_secs(300))
-                .unwrap();
+            features::mint::MintLimits::new(10, 50_000, std::time::Duration::from_mins(5)).unwrap();
         let melt_limits =
-            features::melt::MeltLimits::new(20, 25_000, std::time::Duration::from_secs(180), 5, 50)
+            features::melt::MeltLimits::new(20, 25_000, std::time::Duration::from_mins(3), 5, 50)
                 .unwrap();
         let state = crate::state::AppState {
             database,

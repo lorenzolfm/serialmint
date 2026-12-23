@@ -2383,10 +2383,10 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
         assert_eq!(settings.mint_limits.min_amount(), 5);
         assert_eq!(settings.mint_limits.max_amount(), 50_000);
         assert_eq!(settings.mint_limits.liabilities_max(), std::num::NonZeroU64::new(500_000));
-        assert_eq!(settings.mint_limits.quote_life(), std::time::Duration::from_secs(120));
+        assert_eq!(settings.mint_limits.quote_life(), std::time::Duration::from_mins(2));
         assert_eq!(settings.melt_limits.min_amount(), 10);
         assert_eq!(settings.melt_limits.max_amount(), 25_000);
-        assert_eq!(settings.melt_limits.quote_life(), std::time::Duration::from_secs(240));
+        assert_eq!(settings.melt_limits.quote_life(), std::time::Duration::from_mins(4));
         assert_eq!(settings.melt_limits.fee_reserve(100), 7);
         assert_eq!(settings.melt_limits.fee_reserve(1_000), 20);
 

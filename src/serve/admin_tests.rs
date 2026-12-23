@@ -2200,7 +2200,7 @@ async fn operational_controls_enforce_permissions_circuit_breakers_and_notify_pe
             .payment_hash(hash)
             .payment_secret(lightning_invoice::PaymentSecret([seed; 32]))
             .duration_since_epoch(std::time::Duration::from_secs(serialmint::clock::unix_seconds()))
-            .expiry_time(std::time::Duration::from_secs(3600))
+            .expiry_time(std::time::Duration::from_hours(1))
             .min_final_cltv_expiry_delta(144)
             .amount_milli_satoshis(4_000)
             .build_signed(|hash| secp.sign_ecdsa_recoverable(hash, &external_key))
