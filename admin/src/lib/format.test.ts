@@ -54,7 +54,10 @@ test('counts and long identifiers read naturally', () => {
 
 test('only whole, unsigned amounts are taken', () => {
 	expect(wholeNumber(' 1,234 ')).toBe(1234n);
-	for (const bad of ['', '-1', '1.5', '1e3', 'ten', '9'.repeat(16)]) {
+	expect(wholeNumber('12,345,678')).toBe(12_345_678n);
+	expect(wholeNumber('9'.repeat(15))).toBe(999_999_999_999_999n);
+	const misplaced = ['1,5', '1,50', '1234,567', ',123', '1,', '1,,234'];
+	for (const bad of ['', '-1', '1.5', '1e3', 'ten', '9'.repeat(16), ...misplaced]) {
 		expect(wholeNumber(bad), bad).toBeNull();
 	}
 });

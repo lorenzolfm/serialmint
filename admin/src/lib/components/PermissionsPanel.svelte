@@ -14,17 +14,20 @@
 	import { notice } from '#lib/state/notice.svelte.ts';
 	import { session } from '#lib/state/session.svelte.ts';
 
+	const PAGES_MAX = 100;
+
 	let { publicId }: { publicId: string } = $props();
 
 	const permissions = new Loaded(async (signal) => {
 		const all: Permission[] = [];
 		let after: bigint | undefined;
-		do {
+		for (let page = 0; page < PAGES_MAX; page += 1) {
 			const answer = await api().listPermissions({ publicId, after }, { signal });
 			all.push(...answer.permissions);
 			after = answer.nextAfter;
-		} while (after !== undefined);
-		return all;
+			if (after === undefined) return all;
+		}
+		throw new UserError('This admin has too many past permissions to list. Use the CLI instead.');
 	});
 
 	let asking = $state<'grant' | 'revoke' | null>(null);
@@ -55,7 +58,7 @@
 		asking = 'revoke';
 	}
 
-	async function confirm(proof: Proof | undefined) {
+	async function confirm(proof: Proof) {
 		if (method === '') throw new UserError('Pick a permission.');
 		const path = methodPath(method);
 		if (asking === 'revoke') {

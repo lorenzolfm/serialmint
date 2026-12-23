@@ -12,6 +12,13 @@ test('an email keeps only its first letter and its domain', () => {
 	expect(redactText('ada@example.com')).toBe('a***@example.com');
 });
 
+test('a long payload with no email in it is redacted without a stall', () => {
+	const payload = 'ab'.repeat(32 * 1024);
+	const started = performance.now();
+	expect(redactText(payload)).toBe(payload);
+	expect(performance.now() - started).toBeLessThan(500);
+});
+
 test('proof secrets and preimages are hidden wherever they sit in JSON', () => {
 	const shown = redactJson(
 		JSON.stringify({

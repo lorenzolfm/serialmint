@@ -6,28 +6,32 @@
 	import { passkeyProof } from '#lib/api/webauthn.ts';
 	import type { Proof } from '#lib/api/webauthn.ts';
 
-	interface Props {
+	type Approval =
+		| { stepUp?: 'none'; onconfirm: () => Promise<void> }
+		| {
+				stepUp: 'passkey' | 'password' | 'passkey-or-password';
+				onconfirm: (proof: Proof) => Promise<void>;
+		  };
+
+	type Props = Approval & {
 		title: string;
 		confirmLabel: string;
 		danger?: boolean;
-		stepUp?: 'none' | 'passkey' | 'password' | 'passkey-or-password';
 		ready?: boolean;
 		effect: Snippet;
 		children?: Snippet;
-		onconfirm: (proof: Proof | undefined) => Promise<void>;
 		onclose: () => void;
-	}
+	};
 
 	let {
 		title,
 		confirmLabel,
 		danger = false,
-		stepUp = 'none',
 		ready = true,
 		effect,
 		children,
-		onconfirm,
-		onclose
+		onclose,
+		...approval
 	}: Props = $props();
 
 	let dialog: HTMLDialogElement;
@@ -38,6 +42,7 @@
 	let code = $state('');
 
 	const heading = $props.id();
+	let stepUp = $derived(approval.stepUp ?? 'none');
 	let needsPassword = $derived(
 		stepUp === 'password' || (stepUp === 'passkey-or-password' && withPassword)
 	);
@@ -53,10 +58,13 @@
 		busy = true;
 		error = null;
 		try {
-			let proof: Proof | undefined;
-			if (needsPassword) proof = passwordProof(password, code);
-			else if (stepUp !== 'none') proof = await passkeyProof();
-			await onconfirm(proof);
+			if (approval.stepUp === undefined || approval.stepUp === 'none') {
+				await approval.onconfirm();
+			} else {
+				await approval.onconfirm(
+					needsPassword ? passwordProof(password, code) : await passkeyProof()
+				);
+			}
 		} catch (thrown) {
 			error = failureOf(thrown).message;
 		} finally {
@@ -70,9 +78,14 @@
 		event.preventDefault();
 		if (!busy) onclose();
 	}
+
+	function closed() {
+		if (busy) dialog.showModal();
+		else onclose();
+	}
 </script>
 
-<dialog bind:this={dialog} aria-labelledby={heading} oncancel={cancel}>
+<dialog bind:this={dialog} aria-labelledby={heading} oncancel={cancel} onclose={closed}>
 	<form class="stack" onsubmit={(event) => void confirm(event)}>
 		<h2 id={heading}>{title}</h2>
 		<div class="effect stack">{@render effect()}</div>

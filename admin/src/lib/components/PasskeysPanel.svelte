@@ -29,7 +29,7 @@
 		adding = true;
 	}
 
-	async function add(proof: Proof | undefined) {
+	async function add(proof: Proof) {
 		const made = await createPasskey(await api().beginAddPasskey({}));
 		await api().finishAddPasskey({ name: name.trim(), ...made, proof });
 		adding = false;
@@ -37,7 +37,7 @@
 		await passkeys.refresh();
 	}
 
-	async function remove(proof: Proof | undefined) {
+	async function remove(proof: Proof) {
 		if (removing === null) return;
 		const gone = removing;
 		await api().removePasskey({ credentialId: gone.credentialId, proof });

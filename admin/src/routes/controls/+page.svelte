@@ -57,7 +57,7 @@
 		}
 	});
 
-	async function apply(proof: Proof | undefined) {
+	async function apply(proof: Proof) {
 		const told = words.told;
 		await api().setControls({
 			...(change === 'mint' ? { mintDisabled: !mintOff } : {}),

@@ -9,7 +9,7 @@ const SECRET_TEXT: readonly RegExp[] = [
 	/bearer\s+\S+/gi
 ];
 
-const EMAIL = /([a-z0-9])[a-z0-9._%+-]*@([a-z0-9.-]+\.[a-z]{2,})/gi;
+const EMAIL = /([a-z0-9])[a-z0-9._%+-]{0,63}@([a-z0-9.-]+\.[a-z]{2,})/gi;
 
 export function redactText(text: string): string {
 	const hidden = SECRET_TEXT.reduce((left, pattern) => left.replace(pattern, HIDDEN), text);

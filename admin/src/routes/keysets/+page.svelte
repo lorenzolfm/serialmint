@@ -39,7 +39,7 @@
 		rotating = keyset;
 	}
 
-	async function rotate(proof: Proof | undefined) {
+	async function rotate(proof: Proof) {
 		if (rotating === null || newFee === null) throw new UserError('Check the input fee.');
 		const made = await api().rotateKeyset({
 			unit: { case: 'sat', value: {} },

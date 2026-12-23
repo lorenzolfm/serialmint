@@ -4,6 +4,7 @@ import { createRawSnippet } from 'svelte';
 import { expect, test, vi } from 'vitest';
 import { api } from '#lib/api/client.ts';
 import Frame from '#lib/components/Frame.svelte';
+import { notice } from '#lib/state/notice.svelte.ts';
 import { session } from '#lib/state/session.svelte.ts';
 import { ME, passkey, sent, serve, signedIn, unavailable } from './backend.ts';
 import { press, submit, type } from './page.ts';
@@ -149,6 +150,53 @@ test('a failed sign-out does not pretend the session is over', async () => {
 	await signedIn([], { signOut: unavailable });
 	open();
 	await press('Sign out');
-	expect(await screen.findByText(/You are still signed in/)).toBeTruthy();
+	const told = await screen.findByText(/You are still signed in/);
+	expect(told.closest('.banner')?.classList.contains('bad')).toBe(true);
 	expect(session.status).toBe('signed-in');
+});
+
+test('a failed sign-out is also told before a new password is chosen', async () => {
+	await signedIn([], {
+		whoAmI: () => ({ publicId: ME, passwordMustChange: true }),
+		signOut: unavailable
+	});
+	open();
+	await press('Sign out');
+	expect(await screen.findByText(/You are still signed in/)).toBeTruthy();
+});
+
+test('signing out of a session that already ended never says it is still open', async () => {
+	await signedIn([], {
+		signOut: () => {
+			throw new ConnectError('no session', Code.Unauthenticated);
+		}
+	});
+	open();
+	await press('Sign out');
+	expect(await screen.findByText('Your session has ended. Sign in again.')).toBeTruthy();
+	expect(notice.told).toBeNull();
+});
+
+test('what one admin was told is gone when the session ends', async () => {
+	await signedIn([]);
+	notice.show('Melt 7 is settled.');
+	session.end(null);
+	expect(notice.told).toBeNull();
+});
+
+test('a changed password is never reported as unchanged', async () => {
+	let down = false;
+	await signedIn([], {
+		whoAmI: () => (down ? unavailable() : { publicId: ME, passwordMustChange: true }),
+		changePassword: () => {
+			down = true;
+			return {};
+		}
+	});
+	open();
+	await type('Current password', 'given');
+	await type(/^New password At least/, 'a long new password');
+	await type('New password again', 'a long new password');
+	await submit(document.body);
+	expect((await screen.findByRole('alert')).textContent).toContain('Your password is changed.');
 });

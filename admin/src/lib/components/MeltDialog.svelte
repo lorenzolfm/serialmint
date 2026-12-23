@@ -49,7 +49,7 @@
 		return { case: 'settle', value: { preimage: secret, feePaidSatoshis: paid } } as const;
 	}
 
-	async function confirm(proof: Proof | undefined) {
+	async function confirm(proof: Proof) {
 		const resolution = way === 'settle' ? settled() : released();
 		if (session.can('ResolvePendingMelt')) {
 			await api().resolvePendingMelt({

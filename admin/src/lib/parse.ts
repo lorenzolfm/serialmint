@@ -1,6 +1,8 @@
 export function wholeNumber(text: string): bigint | null {
-	const digits = text.trim().replaceAll(',', '');
-	return /^\d{1,15}$/.test(digits) ? BigInt(digits) : null;
+	const written = text.trim();
+	if (!/^(\d+|\d{1,3}(,\d{3})+)$/.test(written)) return null;
+	const digits = written.replaceAll(',', '');
+	return digits.length <= 15 ? BigInt(digits) : null;
 }
 
 export function hex32(text: string): string | null {

@@ -2930,6 +2930,9 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
             if req.mutations_only == Some(true) {
                 parts.push("mutations_only=true".to_owned());
             }
+            if req.redact_personal_data == Some(true) {
+                parts.push("redact_personal_data=true".to_owned());
+            }
         },
         features::admin_permissions::Rpc::ListAdmins => {
             let Ok(req) = crate::proto::admin::ListAdminsRequest::decode(body) else {
@@ -2940,6 +2943,9 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
             }
             if let Some(active_only) = req.active_only {
                 parts.push(format!("active_only={active_only}"));
+            }
+            if req.redact_personal_data == Some(true) {
+                parts.push("redact_personal_data=true".to_owned());
             }
         },
         features::admin_permissions::Rpc::ResolvePendingMelt => {
@@ -9365,7 +9371,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             from: Some(prost_types::Timestamp { seconds: 1_767_225_600, nanos: 0 }),
             to: Some(prost_types::Timestamp { seconds: 1_767_312_000, nanos: 0 }),
             mutations_only: Some(true),
-            redact_personal_data: None,
+            redact_personal_data: Some(true),
         }
         .encode_to_vec();
         assert_eq!(
@@ -9375,7 +9381,8 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             ),
             "order=desc after=1 before=2 page_size=10 methods=WhoAmI \
              filter_admin=01900000-0000-7000-8000-000000000001 codes=OK,PERMISSION_DENIED \
-             from=2026-01-01T00:00:00Z to=2026-01-02T00:00:00Z mutations_only=true",
+             from=2026-01-01T00:00:00Z to=2026-01-02T00:00:00Z mutations_only=true \
+             redact_personal_data=true",
         );
 
         let list_logs_minimal_bytes = crate::proto::admin::ListAdminLogsRequest {
@@ -10742,7 +10749,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         let list_admins_full = crate::proto::admin::ListAdminsRequest {
             after: Some(12),
             active_only: Some(true),
-            redact_personal_data: None,
+            redact_personal_data: Some(true),
         }
         .encode_to_vec();
         assert_eq!(
@@ -10750,7 +10757,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                 "/serialmint.admin.v1.AdminService/ListAdmins",
                 &list_admins_full,
             ),
-            "after=12 active_only=true",
+            "after=12 active_only=true redact_personal_data=true",
         );
         let list_admins_false = crate::proto::admin::ListAdminsRequest {
             after: None,

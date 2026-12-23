@@ -58,7 +58,7 @@
 		});
 	}
 
-	async function remove(proof: Proof | undefined) {
+	async function remove(proof: Proof) {
 		await api().removeTotp({ proof });
 		removing = false;
 		notice.show('The authenticator app is removed.');

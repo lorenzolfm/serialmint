@@ -3,6 +3,7 @@ import type { Method } from '#lib/api/client.ts';
 import { failureOf } from '#lib/api/failure.ts';
 import { secondFactor } from '#lib/api/second-factor.ts';
 import { signInAssertion } from '#lib/api/webauthn.ts';
+import { notice } from '#lib/state/notice.svelte.ts';
 
 const STORAGE_KEY = 'serialmint-admin-session';
 
@@ -80,6 +81,7 @@ class Session {
 	}
 
 	end(problem: string | null): void {
+		notice.clear();
 		sessionStorage.removeItem(STORAGE_KEY);
 		setToken(null);
 		this.who = null;

@@ -3,24 +3,25 @@ import type { Permission } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
 import { methodPath } from '#lib/api/client.ts';
 import type { Method } from '#lib/api/client.ts';
 
-const SELF_SERVICE: ReadonlySet<Method> = new Set<Method>([
-	'SignIn',
-	'SignOut',
-	'ChangePassword',
-	'WhoAmI',
-	'EnrolTotp',
-	'ConfirmTotp',
-	'RemoveTotp',
-	'BeginAddPasskey',
-	'FinishAddPasskey',
-	'ListPasskeys',
-	'RemovePasskey',
-	'BeginPasskeySignIn',
-	'FinishPasskeySignIn',
-	'BeginPasskeyStepUp'
-]);
+type SelfService =
+	| 'SignIn'
+	| 'SignOut'
+	| 'ChangePassword'
+	| 'WhoAmI'
+	| 'EnrolTotp'
+	| 'ConfirmTotp'
+	| 'RemoveTotp'
+	| 'BeginAddPasskey'
+	| 'FinishAddPasskey'
+	| 'ListPasskeys'
+	| 'RemovePasskey'
+	| 'BeginPasskeySignIn'
+	| 'FinishPasskeySignIn'
+	| 'BeginPasskeyStepUp';
 
-const MEANINGS: Partial<Readonly<Record<Method, string>>> = {
+type Grantable = Exclude<Method, SelfService>;
+
+const MEANINGS: Readonly<Record<Grantable, string>> = {
 	GrantPermission: 'Give any permission to other admins.',
 	RevokePermission: 'Take permissions away from other admins.',
 	ListPermissions: 'See what each admin may do.',
@@ -44,10 +45,14 @@ const MEANINGS: Partial<Readonly<Record<Method, string>>> = {
 
 export const METHODS: readonly Method[] = AdminService.methods.map(({ name }) => name as Method);
 
-export const GRANTABLE: readonly Method[] = METHODS.filter((method) => !SELF_SERVICE.has(method));
+function isGrantable(method: Method): method is Grantable {
+	return Object.hasOwn(MEANINGS, method);
+}
+
+export const GRANTABLE: readonly Grantable[] = METHODS.filter(isGrantable);
 
 export function meaningOf(method: Method): string {
-	return MEANINGS[method] ?? '';
+	return isGrantable(method) ? MEANINGS[method] : '';
 }
 
 export function expiryOf(permission: Permission) {

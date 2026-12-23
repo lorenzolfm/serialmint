@@ -12,7 +12,7 @@ const effect = createRawSnippet(() => ({ render: () => '<p>It does this.</p>' })
 type StepUp = 'none' | 'passkey' | 'password' | 'passkey-or-password';
 
 function ask(stepUp: StepUp, ready = true) {
-	const onconfirm = vi.fn((proof: Proof | undefined) => {
+	const onconfirm = vi.fn((proof?: Proof) => {
 		void proof;
 		return Promise.resolve();
 	});
@@ -20,10 +20,9 @@ function ask(stepUp: StepUp, ready = true) {
 	render(ConfirmDialog, {
 		title: 'Sure?',
 		confirmLabel: 'Do it',
-		stepUp,
+		...(stepUp === 'none' ? { stepUp, onconfirm } : { stepUp, onconfirm }),
 		ready,
 		effect,
-		onconfirm,
 		onclose
 	});
 	return { onconfirm, onclose };
@@ -105,6 +104,20 @@ test('while it works, it takes neither a second confirm nor a cancel', async () 
 	expect(screen.getByRole('button', { name: 'Cancel' })).toHaveProperty('disabled', true);
 	dialog().dispatchEvent(new Event('cancel', { cancelable: true }));
 	expect(onclose).not.toHaveBeenCalled();
+});
+
+test('a dialog the browser closes while it works opens again with the reason', async () => {
+	const { onconfirm, onclose } = ask('none');
+	let fail: (error: unknown) => void = () => {};
+	onconfirm.mockReturnValueOnce(new Promise((_, reject) => (fail = reject)));
+	await submit();
+	(dialog() as HTMLDialogElement).close();
+	await waitFor(() => expect(dialog()).toHaveProperty('open', true));
+	expect(onclose).not.toHaveBeenCalled();
+	fail(refusal('NO_CRON', 'no cron has it', Code.NotFound));
+	expect((await screen.findByRole('alert')).textContent).toBe('No cron has it.');
+	(dialog() as HTMLDialogElement).close();
+	await waitFor(() => expect(onclose).toHaveBeenCalledOnce());
 });
 
 test('a failed action stays open with the reason', async () => {

@@ -20,12 +20,27 @@
 		try {
 			await session.signOut();
 		} catch (error) {
-			notice.show(`You are still signed in. ${failureOf(error).message}`);
+			if (session.status !== 'signed-out') {
+				notice.fail(`You are still signed in. ${failureOf(error).message}`);
+			}
 		} finally {
 			leaving = false;
 		}
 	}
 </script>
+
+{#snippet told()}
+	<div class="told" role="status">
+		{#if notice.told !== null}
+			<p class="banner {notice.told.tone} between">
+				<span>{notice.told.text}</span>
+				<button type="button" class="quiet compact" onclick={() => notice.clear()}>
+					Dismiss
+				</button>
+			</p>
+		{/if}
+	</div>
+{/snippet}
 
 {#if session.status === 'signed-in'}
 	<a class="skip" href="#main">Skip to content</a>
@@ -56,16 +71,7 @@
 			</div>
 		</aside>
 		<main id="main" tabindex="-1">
-			<div class="told" role="status">
-				{#if notice.text !== null}
-					<p class="banner good between">
-						<span>{notice.text}</span>
-						<button type="button" class="quiet compact" onclick={() => notice.clear()}>
-							Dismiss
-						</button>
-					</p>
-				{/if}
-			</div>
+			{@render told()}
 			{@render children()}
 		</main>
 	</div>
@@ -74,6 +80,7 @@
 		<div class="card stack">
 			<p class="brand">serialmint <span>admin</span></p>
 			<h1>Choose a new password</h1>
+			{@render told()}
 			<p class="soft">Your password was set by someone else, so replace it before you go on.</p>
 			<PasswordForm onchanged={() => session.identify()} />
 			<button type="button" class="quiet" disabled={leaving} onclick={() => void leave()}>

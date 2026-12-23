@@ -36,7 +36,11 @@
 			current = '';
 			next = '';
 			again = '';
-			await onchanged();
+			try {
+				await onchanged();
+			} catch (thrown) {
+				error = `Your password is changed. ${failureOf(thrown).message}`;
+			}
 		} catch (thrown) {
 			error = failureOf(thrown).message;
 		} finally {
