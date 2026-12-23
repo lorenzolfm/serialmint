@@ -11,11 +11,12 @@ let
     {
       upstream,
       listen ? port,
+      temporary ? "/tmp",
     }:
     pkgs.writeText "serialmint-admin-nginx.conf" ''
       daemon off;
       worker_processes 1;
-      pid /tmp/nginx.pid;
+      pid ${temporary}/nginx.pid;
       error_log /dev/stderr warn;
 
       events {
@@ -31,11 +32,11 @@ let
         gzip_static on;
         gzip_vary on;
 
-        client_body_temp_path /tmp/client_body;
-        proxy_temp_path /tmp/proxy;
-        fastcgi_temp_path /tmp/fastcgi;
-        uwsgi_temp_path /tmp/uwsgi;
-        scgi_temp_path /tmp/scgi;
+        client_body_temp_path ${temporary}/client_body;
+        proxy_temp_path ${temporary}/proxy;
+        fastcgi_temp_path ${temporary}/fastcgi;
+        uwsgi_temp_path ${temporary}/uwsgi;
+        scgi_temp_path ${temporary}/scgi;
 
         map $uri $cache {
           "~^/_app/immutable/" "public, max-age=31536000, immutable";
@@ -146,7 +147,7 @@ let
         ];
       }
       ''
-        mkdir unpacked sockets
+        mkdir unpacked sockets temporary
         tar --extract --gzip --file ${image} --directory unpacked
         settings="unpacked/$(jq --raw-output '.[0].Config' unpacked/manifest.json)"
         jq --exit-status '.config
@@ -157,10 +158,11 @@ let
         upstream=$!
         ${
           pkgs.lib.escapeShellArgs (entrypoint {
-            upstream = "unix:/build/sockets/upstream:";
-            listen = "unix:/build/sockets/web";
+            upstream = "unix:sockets/upstream:";
+            listen = "unix:sockets/web";
+            temporary = "temporary";
           })
-        } &
+        } -p "$PWD" &
         web=$!
         trap 'kill "$upstream" "$web" || true' EXIT
 
