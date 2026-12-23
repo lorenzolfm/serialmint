@@ -185,16 +185,10 @@ pub async fn answer(
     answered
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LoggedSession {
-    pub id: database::types::AdminSessionId,
-    pub admin_public_id: database::types::Uuidv7,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecryptedLog {
     pub id: database::types::AdminLogId,
-    pub session: Option<LoggedSession>,
+    pub session: Option<database::queries::admin_logs::LoggedSession>,
     pub method: database::queries::admin_logs::StoredMethod,
     pub body: Vec<u8>,
     pub commit: Option<database::queries::admin_logs::Commit>,
@@ -259,35 +253,14 @@ pub async fn list(
         time_range: request.time_range,
     };
     let page = database::queries::admin_logs::list(connection, query).await?;
-    let mut admin_user_ids: Vec<database::types::AdminUserId> = page
-        .rows()
-        .iter()
-        .filter_map(|row| row.session.map(|session| session.admin_user_id))
-        .collect();
-    admin_user_ids.sort_unstable();
-    admin_user_ids.dedup();
-    let mut public_ids = std::collections::BTreeMap::new();
-    if !admin_user_ids.is_empty() {
-        for named in database::queries::admin_users::public_ids(connection, &admin_user_ids).await?
-        {
-            public_ids.insert(named.id, named.public_id);
-        }
-        assert_eq!(public_ids.len(), admin_user_ids.len());
-    }
     Ok(page.try_map(|row| {
         let body = match row.body {
             Some(sealed) => cipher.open::<seal::AdminLog, Vec<u8>, _>(&sealed)?,
             None => Vec::new(),
         };
-        let session = row.session.map(|session| {
-            let Some(&admin_public_id) = public_ids.get(&session.admin_user_id) else {
-                unreachable!("every admin user id in rows was loaded above");
-            };
-            LoggedSession { id: session.id, admin_public_id }
-        });
         Ok(DecryptedLog {
             id: row.id,
-            session,
+            session: row.session,
             method: row.method,
             body,
             commit: row.commit,
