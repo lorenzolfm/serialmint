@@ -311,12 +311,32 @@ impl DrainingBucket {
         retry_after_seconds(remaining)
     }
 
-    fn remaining_to_full_nanos(self, config: BucketConfig, now: tokio::time::Instant) -> u128 {
+    fn full_at(self, config: BucketConfig, epoch: tokio::time::Instant) -> EpochNanos {
         assert!(self.tokens < config.burst.get());
-        let missing = u128::from(config.burst.get() - self.tokens);
-        let elapsed = now.saturating_duration_since(self.last_refill).as_nanos();
-        missing.saturating_mul(config.refill_interval.as_nanos()).saturating_sub(elapsed)
+        let missing = i128::from(config.burst.get() - self.tokens);
+        let EpochNanos(last_refill) = EpochNanos::new(self.last_refill, epoch);
+        let full_at = missing
+            .checked_mul(signed_nanos(config.refill_interval))
+            .and_then(|wait| last_refill.checked_add(wait))
+            .unwrap_or_else(|| unreachable!("2^32 intervals under 2^94 ns each fit in i128"));
+        EpochNanos(full_at)
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct EpochNanos(i128);
+
+impl EpochNanos {
+    fn new(instant: tokio::time::Instant, epoch: tokio::time::Instant) -> Self {
+        let after = signed_nanos(instant.saturating_duration_since(epoch));
+        let before = signed_nanos(epoch.saturating_duration_since(instant));
+        Self(after - before)
+    }
+}
+
+fn signed_nanos(duration: std::time::Duration) -> i128 {
+    i128::try_from(duration.as_nanos())
+        .unwrap_or_else(|_| unreachable!("a Duration is under 2^94 ns"))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -371,6 +391,88 @@ fn retry_after_seconds(wait: std::time::Duration) -> std::num::NonZeroU64 {
 struct LimiterState {
     global: TokenBucket,
     per_ip: std::collections::HashMap<std::net::IpAddr, DrainingBucket>,
+    epoch: tokio::time::Instant,
+    by_full_at: std::collections::BTreeSet<(EpochNanos, std::net::IpAddr)>,
+}
+
+impl LimiterState {
+    fn new(epoch: tokio::time::Instant) -> Self {
+        Self {
+            global: TokenBucket::new(),
+            per_ip: std::collections::HashMap::new(),
+            epoch,
+            by_full_at: std::collections::BTreeSet::new(),
+        }
+    }
+
+    fn refill_client(
+        &mut self,
+        config: BucketConfig,
+        client: std::net::IpAddr,
+        now: tokio::time::Instant,
+    ) -> TokenBucket {
+        let Some(tracked) = self.per_ip.get_mut(&client) else {
+            return TokenBucket::Full;
+        };
+        let full_at = tracked.full_at(config, self.epoch);
+        let bucket = tracked.refill(config, now);
+        match bucket {
+            TokenBucket::Full => {
+                self.per_ip.remove(&client);
+                let unindexed = self.by_full_at.remove(&(full_at, client));
+                assert!(unindexed);
+            },
+            TokenBucket::Draining(refilled) => {
+                assert_eq!(refilled.full_at(config, self.epoch), full_at);
+                *tracked = refilled;
+            },
+        }
+        bucket
+    }
+
+    fn make_room(&mut self, config: BucketConfig, entries_max: usize, now: tokio::time::Instant) {
+        if self.per_ip.len() < entries_max {
+            return;
+        }
+        let now = EpochNanos::new(now, self.epoch);
+        while self.by_full_at.first().is_some_and(|&(full_at, _)| full_at <= now) {
+            self.evict_closest_to_full(config);
+        }
+        if self.per_ip.len() >= entries_max {
+            self.evict_closest_to_full(config);
+        }
+        assert!(self.per_ip.len() < entries_max);
+    }
+
+    fn evict_closest_to_full(&mut self, config: BucketConfig) {
+        let Some((full_at, ip)) = self.by_full_at.pop_first() else {
+            unreachable!("only a non-empty index is evicted from");
+        };
+        let evicted = self.per_ip.remove(&ip);
+        assert_eq!(evicted.map(|bucket| bucket.full_at(config, self.epoch)), Some(full_at));
+    }
+
+    fn take_client(
+        &mut self,
+        config: BucketConfig,
+        client: std::net::IpAddr,
+        now: tokio::time::Instant,
+    ) {
+        let taken = match self.per_ip.entry(client) {
+            std::collections::hash_map::Entry::Occupied(mut occupied) => {
+                let unindexed =
+                    self.by_full_at.remove(&(occupied.get().full_at(config, self.epoch), client));
+                assert!(unindexed);
+                occupied.get_mut().take();
+                *occupied.get()
+            },
+            std::collections::hash_map::Entry::Vacant(vacant) => {
+                *vacant.insert(DrainingBucket::from_full_take(config, now))
+            },
+        };
+        let indexed = self.by_full_at.insert((taken.full_at(config, self.epoch), client));
+        assert!(indexed);
+    }
 }
 
 #[derive(Clone)]
@@ -397,10 +499,9 @@ impl QuoteLimiter {
             endpoint,
             limits,
             trusted_proxies,
-            state: std::sync::Arc::new(std::sync::Mutex::new(LimiterState {
-                global: TokenBucket::new(),
-                per_ip: std::collections::HashMap::new(),
-            })),
+            state: std::sync::Arc::new(std::sync::Mutex::new(LimiterState::new(
+                tokio::time::Instant::now(),
+            ))),
             metrics,
         }
     }
@@ -460,23 +561,13 @@ impl QuoteLimiter {
         assert!(entries_max <= PER_IP_ENTRIES_LIMIT_MAX.get());
         assert!(state.per_ip.len() <= entries_max);
 
-        if let std::collections::hash_map::Entry::Occupied(mut occupied) =
-            state.per_ip.entry(client)
-        {
-            match occupied.get().refill(self.limits.per_ip, now) {
-                TokenBucket::Full => {
-                    occupied.remove();
-                },
-                TokenBucket::Draining(refilled) => {
-                    *occupied.get_mut() = refilled;
-                    if refilled.tokens == 0 {
-                        return Err(QuoteLimitRefusal {
-                            scope: telemetry::QuoteRateLimitScope::PerIp,
-                            retry_after: refilled.retry_after(self.limits.per_ip, now),
-                        });
-                    }
-                },
-            }
+        let bucket = state.refill_client(self.limits.per_ip, client, now);
+        assert_eq!(state.per_ip.len(), state.by_full_at.len());
+        if bucket.is_empty() {
+            return Err(QuoteLimitRefusal {
+                scope: telemetry::QuoteRateLimitScope::PerIp,
+                retry_after: bucket.retry_after(self.limits.per_ip, now),
+            });
         }
 
         state.global.refill(self.limits.global, now);
@@ -487,42 +578,13 @@ impl QuoteLimiter {
             });
         }
 
-        if !state.per_ip.contains_key(&client) && state.per_ip.len() >= entries_max {
-            let per_ip_config = self.limits.per_ip;
-            assert!(state.per_ip.len() <= PER_IP_ENTRIES_LIMIT_MAX.get());
-            state.per_ip.retain(|_, bucket| match bucket.refill(per_ip_config, now) {
-                TokenBucket::Full => false,
-                TokenBucket::Draining(refilled) => {
-                    *bucket = refilled;
-                    true
-                },
-            });
-            if state.per_ip.len() >= entries_max {
-                let victim = state
-                    .per_ip
-                    .iter()
-                    .min_by_key(|&(ip, bucket)| {
-                        (bucket.remaining_to_full_nanos(per_ip_config, now), *ip)
-                    })
-                    .map(|(&ip, _)| ip);
-                let Some(evict) = victim else {
-                    unreachable!("per_ip map is non-empty when at capacity");
-                };
-                let removed = state.per_ip.remove(&evict);
-                assert!(removed.is_some());
-            }
-            assert!(state.per_ip.len() < entries_max);
+        if !state.per_ip.contains_key(&client) {
+            state.make_room(self.limits.per_ip, entries_max, now);
         }
 
         state.global.take(self.limits.global, now);
-        match state.per_ip.entry(client) {
-            std::collections::hash_map::Entry::Occupied(mut occupied) => {
-                occupied.get_mut().take();
-            },
-            std::collections::hash_map::Entry::Vacant(vacant) => {
-                vacant.insert(DrainingBucket::from_full_take(self.limits.per_ip, now));
-            },
-        }
+        state.take_client(self.limits.per_ip, client, now);
+        assert_eq!(state.per_ip.len(), state.by_full_at.len());
         assert!(state.per_ip.len() <= entries_max);
         Ok(())
     }
@@ -774,6 +836,166 @@ mod tests {
             Ok(())
         );
         assert_eq!(limiter.tracked_ip_count(), 2);
+    }
+
+    fn scan_and_make_room(
+        model: &mut std::collections::HashMap<std::net::IpAddr, super::DrainingBucket>,
+        config: super::BucketConfig,
+        entries_max: usize,
+        now: tokio::time::Instant,
+    ) {
+        model.retain(|_, bucket| {
+            matches!(bucket.refill(config, now), super::TokenBucket::Draining(_))
+        });
+        if model.len() < entries_max {
+            return;
+        }
+        let closest = *model
+            .iter()
+            .min_by_key(|&(ip, bucket)| {
+                let missing = u128::from(config.burst.get() - bucket.tokens);
+                let elapsed = now.saturating_duration_since(bucket.last_refill).as_nanos();
+                (missing * config.refill_interval.as_nanos() - elapsed, *ip)
+            })
+            .unwrap()
+            .0;
+        model.remove(&closest);
+    }
+
+    #[test]
+    fn indexed_eviction_tracks_the_same_ips_as_a_full_scan() {
+        const ENTRIES_MAX: usize = 8;
+        const STEPS: u32 = 20_000;
+
+        let limits = endpoint_limits(3, 100, u32::MAX, 1, ENTRIES_MAX);
+        let limiter =
+            super::QuoteLimiter::new(telemetry::QuoteEndpoint::MintQuote, limits, no_proxies());
+        let mut model = std::collections::HashMap::new();
+        let mut now = tokio::time::Instant::now();
+        let mut random = 276_u32;
+        let mut next = |bound: u32| {
+            random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (random >> 16) % bound
+        };
+        let (mut refusals, mut evictions) = (0_u32, 0_u32);
+        for _ in 0..STEPS {
+            let pause = if next(50) == 0 { next(400) } else { next(4) * 5 };
+            now += std::time::Duration::from_millis(u64::from(pause));
+            let client = std::net::IpAddr::V4(std::net::Ipv4Addr::from_bits(next(14)));
+
+            let bucket = model
+                .remove(&client)
+                .map_or(super::TokenBucket::Full, |bucket: super::DrainingBucket| {
+                    bucket.refill(limits.per_ip(), now)
+                });
+            let taken = match bucket {
+                super::TokenBucket::Full => {
+                    if model.len() >= ENTRIES_MAX {
+                        evictions += 1;
+                        scan_and_make_room(&mut model, limits.per_ip(), ENTRIES_MAX, now);
+                    }
+                    Some(super::DrainingBucket::from_full_take(limits.per_ip(), now))
+                },
+                super::TokenBucket::Draining(mut draining) if draining.tokens > 0 => {
+                    draining.take();
+                    Some(draining)
+                },
+                super::TokenBucket::Draining(empty) => {
+                    refusals += 1;
+                    model.insert(client, empty);
+                    None
+                },
+            };
+            assert_eq!(limiter.try_acquire_at(client, now).is_ok(), taken.is_some());
+            model.extend(taken.map(|bucket| (client, bucket)));
+
+            let state = limiter.state.lock().unwrap();
+            let tracked: std::collections::BTreeSet<_> = state.per_ip.keys().collect();
+            assert_eq!(tracked, model.keys().collect());
+            let index: std::collections::BTreeSet<_> = state
+                .per_ip
+                .iter()
+                .map(|(&ip, bucket)| (bucket.full_at(limits.per_ip(), state.epoch), ip))
+                .collect();
+            assert_eq!(index, state.by_full_at);
+        }
+        assert!(refusals > 100, "{refusals} refusals");
+        assert!(evictions > 100, "{evictions} evictions");
+    }
+
+    #[test]
+    fn full_at_is_exact_on_both_sides_of_the_epoch_and_at_extreme_limits() {
+        let config = endpoint_limits(3, 100, 3, 100, 1).per_ip();
+        let earlier = tokio::time::Instant::now();
+        let later = earlier + std::time::Duration::from_nanos(7);
+        let bucket = super::DrainingBucket { tokens: 1, last_refill: later };
+        assert_eq!(bucket.full_at(config, earlier), super::EpochNanos(200_000_007));
+        let bucket = super::DrainingBucket { tokens: 1, last_refill: earlier };
+        assert_eq!(bucket.full_at(config, later), super::EpochNanos(199_999_993));
+
+        let extreme = super::BucketConfig::new(std::num::NonZeroU32::MAX, std::time::Duration::MAX);
+        let limiter = super::QuoteLimiter::new(
+            telemetry::QuoteEndpoint::MintQuote,
+            super::EndpointQuoteLimits::new(
+                extreme,
+                extreme,
+                super::PerIpEntriesMax::new(std::num::NonZeroUsize::new(2).unwrap()),
+            ),
+            no_proxies(),
+        );
+        let drained = ip("203.0.113.1");
+        let casual = ip("203.0.113.2");
+        let incoming = ip("203.0.113.3");
+        for client in [drained, drained, casual, incoming] {
+            assert_eq!(limiter.try_acquire_at(client, later), Ok(()));
+        }
+        let state = limiter.state.lock().unwrap();
+        assert!(state.per_ip.contains_key(&drained));
+        assert!(!state.per_ip.contains_key(&casual));
+        assert!(state.per_ip.contains_key(&incoming));
+    }
+
+    fn eviction_nanos_at_capacity(entries_max: u32) -> u128 {
+        const ROUNDS: u32 = 5;
+        const EVICTIONS_PER_ROUND: u32 = 200;
+
+        let limiter = super::QuoteLimiter::new(
+            telemetry::QuoteEndpoint::MintQuote,
+            endpoint_limits(10, 2_000, u32::MAX, 500, usize::try_from(entries_max).unwrap()),
+            no_proxies(),
+        );
+        let start = tokio::time::Instant::now();
+        let acquire = |sequence: u32| {
+            let client = std::net::IpAddr::V4(std::net::Ipv4Addr::from_bits(sequence));
+            let now = start + std::time::Duration::from_nanos(u64::from(sequence));
+            assert_eq!(limiter.try_acquire_at(client, now), Ok(()));
+        };
+        (0..entries_max).for_each(acquire);
+        let fastest = (0..ROUNDS)
+            .map(|round| {
+                let first = entries_max + round * EVICTIONS_PER_ROUND;
+                let begun = std::time::Instant::now();
+                (first..first + EVICTIONS_PER_ROUND).for_each(acquire);
+                begun.elapsed()
+            })
+            .min()
+            .unwrap();
+        assert_eq!(limiter.tracked_ip_count(), usize::try_from(entries_max).unwrap());
+        fastest.as_nanos() / u128::from(EVICTIONS_PER_ROUND)
+    }
+
+    #[test]
+    fn eviction_at_capacity_does_not_scan_every_tracked_ip() {
+        const ENTRIES_RATIO: u32 = 128;
+        const TIME_RATIO_MAX: u128 = 16;
+
+        let large = u32::try_from(super::PER_IP_ENTRIES_LIMIT_MAX.get()).unwrap();
+        let small_nanos = eviction_nanos_at_capacity(large / ENTRIES_RATIO);
+        let large_nanos = eviction_nanos_at_capacity(large);
+        assert!(
+            large_nanos < small_nanos * TIME_RATIO_MAX,
+            "{ENTRIES_RATIO} times the entries took {small_nanos} ns, then {large_nanos} ns"
+        );
     }
 
     #[tokio::test]
