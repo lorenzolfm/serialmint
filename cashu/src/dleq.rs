@@ -144,6 +144,8 @@ fn sign_with_dleq_parts(
     mint_public_key: &crate::Point,
     blinded_message: &crate::Point,
 ) -> Result<SignedBlindedMessage, DleqError> {
+    #[cfg(feature = "testing")]
+    crate::testing::SIGN_WITH_DLEQ_CALLS.update(|calls| calls + 1);
     debug_assert_eq!(*mint_public_key, secret_key.public_key());
     let blinded_signature = crate::sign(secret_key, blinded_message);
     let statement =

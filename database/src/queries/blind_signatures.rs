@@ -138,7 +138,7 @@ impl Row {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NewBlindSignature {
     blinded_message: cashu::Point,
     keyset_row_id: crate::types::KeysetRowId,

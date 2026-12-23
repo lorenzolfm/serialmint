@@ -1136,13 +1136,15 @@ fn verify_melt(
     assert_eq!(resolved.input_keysets.len(), staged.inputs.len());
     assert_eq!(resolved.output_keyset.is_some(), !staged.outputs.is_empty());
 
-    let derived_cache = crate::swap::derive_input_keysets(mint_keys, &resolved.input_keysets)
+    let derived_cache = crate::swap::derive_keysets(mint_keys, resolved.input_keysets.iter())
         .map_err(MeltError::Derivation)?;
 
-    if !crate::swap::verify_bdhke_slice(
+    let verify_workers = crate::swap::available_batch_workers(staged.inputs.len());
+    if !crate::swap::verify_inputs(
         &staged.inputs,
         &resolved.input_keysets,
         &derived_cache,
+        verify_workers,
         StagedInput::as_input_to_verify,
     ) {
         return Ok(VerifyOutcome::Refused(MeltOutcome::ProofVerificationFailed));
@@ -2024,7 +2026,7 @@ async fn prepare_settle_commit(
             assert!(expected_count <= blank_outputs_count.get());
             let keys = std::sync::Arc::clone(mint_keys);
             let signatures =
-                crate::admins::off_the_workers(move || sign_change_outputs(&keys, outputs))
+                crate::admins::off_the_workers(move || sign_change_outputs(&keys, &outputs))
                     .await
                     .map_err(|cancelled| SignChangeError::Cancelled(cancelled.0))??;
             assert_eq!(signatures.len(), expected_count);
@@ -2043,44 +2045,52 @@ async fn prepare_settle_commit(
     })
 }
 
+fn sign_change_chunk(
+    change_to_sign: &[ChangeOutputToSign],
+    derived_cache: &crate::swap::DerivedKeysetCache,
+) -> Result<Vec<database::queries::blind_signatures::NewBlindSignature>, cashu::DleqError> {
+    assert!(!change_to_sign.is_empty());
+    assert!(change_to_sign.len() <= crate::keysets::ARRAY_LENGTH_MAX_USIZE);
+    let mut signatures = Vec::with_capacity(change_to_sign.len());
+    for item in change_to_sign {
+        assert_eq!(item.keyset.id(), item.output.keyset_row_id());
+        let derived = &derived_cache[&item.keyset.keyset_id()];
+        let signed = cashu::sign_with_dleq_with_keypair(
+            derived.keypair(item.denomination),
+            &item.output.blinded_message(),
+        )?;
+        signatures.push(database::queries::blind_signatures::NewBlindSignature::for_melt_change(
+            &item.output,
+            item.denomination,
+            signed,
+        ));
+    }
+    assert_eq!(signatures.len(), change_to_sign.len());
+    Ok(signatures)
+}
+
 fn sign_change_outputs(
     mint_keys: &crate::keysets::MintKeys,
-    change_to_sign: crate::swap::SwapBatch<ChangeOutputToSign>,
+    change_to_sign: &crate::swap::SwapBatch<ChangeOutputToSign>,
 ) -> Result<
     crate::swap::SwapBatch<database::queries::blind_signatures::NewBlindSignature>,
     SignChangeError,
 > {
     let expected_count = change_to_sign.len();
-    let mut derived_cache: std::collections::HashMap<
-        database::queries::keysets::KeysetIdV2,
-        std::sync::Arc<crate::keysets::DerivedKeyset>,
-    > = std::collections::HashMap::new();
+    let derived_cache =
+        crate::swap::derive_keysets(mint_keys, change_to_sign.iter().map(|item| &item.keyset))
+            .map_err(SignChangeError::Derivation)?;
+
+    let chunk_results = crate::swap::run_batch_chunks(
+        expected_count,
+        crate::swap::available_batch_workers(expected_count),
+        |chunk_size| change_to_sign.chunks(chunk_size),
+        |chunk| sign_change_chunk(chunk, &derived_cache),
+    );
     let mut change_signatures = Vec::with_capacity(expected_count);
-    for item in change_to_sign.into_vec() {
-        let derived = match derived_cache.entry(item.keyset.keyset_id()) {
-            std::collections::hash_map::Entry::Occupied(occupied) => occupied.into_mut(),
-            std::collections::hash_map::Entry::Vacant(vacant) => {
-                let derived = mint_keys
-                    .cached_keyset_for(&item.keyset)
-                    .map_err(SignChangeError::Derivation)?;
-                vacant.insert(derived)
-            },
-        };
-        let signed = cashu::sign_with_dleq_with_keypair(
-            derived.keypair(item.denomination),
-            &item.output.blinded_message(),
-        )
-        .map_err(SignChangeError::Dleq)?;
-        change_signatures.push(
-            database::queries::blind_signatures::NewBlindSignature::for_melt_change(
-                &item.output,
-                item.denomination,
-                signed,
-            ),
-        );
+    for chunk in chunk_results {
+        change_signatures.extend(chunk.map_err(SignChangeError::Dleq)?);
     }
-    assert!(!derived_cache.is_empty());
-    assert!(derived_cache.len() <= expected_count);
     let mut change_signatures = crate::swap::SwapBatch::try_from_vec(change_signatures)
         .unwrap_or_else(|_| unreachable!("change_signatures came from SwapBatch"));
     crate::swap::sort_and_verify_blind_signatures(&mut change_signatures, expected_count);
@@ -6514,5 +6524,264 @@ mod tests {
             panic!("expected Pending");
         };
         assert_eq!(invoice_expired_for, Some(std::time::Duration::from_secs(5)));
+    }
+
+    const BATCH_SIZES: [usize; 6] = [1, 31, 32, 48, 64, crate::keysets::ARRAY_LENGTH_MAX_USIZE];
+
+    fn caller_share(item_count: usize) -> usize {
+        let parallelism = std::thread::available_parallelism().unwrap().get();
+        let share = match item_count {
+            0..32 => item_count,
+            32..48 => item_count.div_ceil(parallelism.min(2)),
+            48..64 => item_count.div_ceil(parallelism.min(3)),
+            _ => item_count.div_ceil(parallelism.min(4)),
+        };
+        assert!(share <= item_count);
+        share
+    }
+
+    fn staged_melt(
+        mint_keys: &crate::keysets::MintKeys,
+        keyset: &database::queries::keysets::ActiveKeyset,
+        input_count: usize,
+        invalid_index: Option<usize>,
+    ) -> crate::melt::StagedMelt {
+        let mut inputs: Vec<_> = (0..input_count)
+            .map(|index| make_proof(mint_keys, keyset, 1, &format!("staged-melt-{index}")))
+            .collect();
+        if let Some(index) = invalid_index {
+            inputs[index].signature = cashu::hash_to_curve(b"not a signature").unwrap();
+        }
+        let quote_id = "01890f3e-7b1a-7cc0-98c4-dc0c0c07398f".parse().unwrap();
+        let crate::melt::StageOutcome::Staged(staged) = crate::melt::stage_melt(
+            quote_id,
+            crate::swap::SwapBatch::try_from_vec(inputs).unwrap(),
+            crate::swap::QueryBatch::try_from_vec(Vec::new()).unwrap(),
+        )
+        .unwrap() else {
+            panic!("expected Staged");
+        };
+        staged
+    }
+
+    fn resolved_melt(
+        keyset: database::queries::keysets::ActiveKeyset,
+        input_count: usize,
+        balanced: bool,
+    ) -> crate::melt::ResolvedMelt {
+        let input_keysets = vec![crate::keysets::CachedKeyset::Active(keyset); input_count];
+        crate::melt::ResolvedMelt {
+            input_keysets: crate::swap::SwapBatch::try_from_vec(input_keysets).unwrap(),
+            output_keyset: None,
+            quote_unit: keyset.unit(),
+            quote_amount: 1,
+            quote_fee_reserve: 0,
+            balanced,
+        }
+    }
+
+    async fn reserved_change_outputs(
+        pool: &database::Pool,
+        mint_keys: &std::sync::Arc<crate::keysets::MintKeys>,
+        keyset: &database::queries::keysets::ActiveKeyset,
+    ) -> Vec<database::queries::melt_quotes::StoredChangeOutput> {
+        let preimage = database::queries::melt_quotes::PaymentPreimage::new([0x27; 32]);
+        let invoice = signed_invoice(Some(8_000), preimage, 2_000_000_000, 3600);
+        let node_info = test_node_info();
+        let quoted = crate::melt::quote(
+            pool,
+            database::queries::keysets::MintUnit::Sat,
+            invoice,
+            None,
+            &node_info,
+        );
+        let crate::melt::QuoteOutcome::Quoted { quote_id, .. } =
+            database::within(database::Budget::of(1), quoted).await.unwrap()
+        else {
+            panic!("expected Quoted");
+        };
+        let blanks: Vec<_> = (0..crate::keysets::ARRAY_LENGTH_MAX_USIZE)
+            .map(|index| {
+                make_blank_output(keyset.keyset_id().get(), &format!("{index}-reserved")).0
+            })
+            .collect();
+        let proof = make_proof(mint_keys, keyset, 16, "reserved-change");
+        let sent = database::within(
+            database::Budget::of(2),
+            crate::melt::melt(pool, mint_keys, quote_id, vec![proof], blanks),
+        )
+        .await
+        .unwrap();
+        let crate::melt::MeltOutcome::Sent { quote } = sent else {
+            panic!("expected Sent, got {sent:?}");
+        };
+        let outputs = pool
+            .read(async move |connection| {
+                database::queries::melt_quotes::find_change_outputs_by_melt_quote(
+                    connection,
+                    quote.id(),
+                )
+                .await
+            })
+            .await
+            .unwrap();
+        assert_eq!(outputs.len(), crate::keysets::ARRAY_LENGTH_MAX_USIZE);
+        outputs
+    }
+
+    fn change_batch(
+        outputs: &[database::queries::melt_quotes::StoredChangeOutput],
+        keyset: crate::keysets::CachedKeyset,
+    ) -> crate::swap::SwapBatch<crate::melt::ChangeOutputToSign> {
+        let change = outputs
+            .iter()
+            .rev()
+            .enumerate()
+            .map(|(index, output)| crate::melt::ChangeOutputToSign {
+                keyset,
+                output: *output,
+                denomination: database::queries::Denomination::new(1 << (index % 8)).unwrap(),
+            })
+            .collect();
+        crate::swap::SwapBatch::try_from_vec(change).unwrap()
+    }
+
+    fn sign_change_sequentially(
+        mint_keys: &crate::keysets::MintKeys,
+        change: &[crate::melt::ChangeOutputToSign],
+    ) -> Vec<database::queries::blind_signatures::NewBlindSignature> {
+        let mut signatures: Vec<_> = change
+            .iter()
+            .map(|item| {
+                let derived = mint_keys.cached_keyset_for(&item.keyset).unwrap();
+                let signed = cashu::sign_with_dleq_with_keypair(
+                    derived.keypair(item.denomination),
+                    &item.output.blinded_message(),
+                )
+                .unwrap();
+                database::queries::blind_signatures::NewBlindSignature::for_melt_change(
+                    &item.output,
+                    item.denomination,
+                    signed,
+                )
+            })
+            .collect();
+        signatures.sort_by_key(|signature| signature.blinded_message().to_compressed_bytes());
+        signatures
+    }
+
+    #[tokio::test]
+    async fn verify_melt_shares_large_batches_with_the_pool_and_keeps_refusal_order() {
+        let (_test_database, _pool, mint_keys, keyset) = setup(1).await;
+        for input_count in BATCH_SIZES {
+            let staged = staged_melt(&mint_keys, &keyset, input_count, None);
+            let resolved = resolved_melt(keyset, input_count, true);
+            let before = cashu::testing::point_calls_on_current_thread().verify_point;
+            let verified = crate::melt::verify_melt(&mint_keys, &staged, &resolved, 0).unwrap();
+            let on_caller = cashu::testing::point_calls_on_current_thread().verify_point - before;
+            assert_eq!(on_caller, caller_share(input_count), "{input_count} inputs");
+            let crate::melt::VerifyOutcome::Verified(commit) = verified else {
+                panic!("expected Verified for {input_count} inputs");
+            };
+            assert_eq!(commit.new_pending_proofs.len(), input_count);
+
+            let unbalanced = resolved_melt(keyset, input_count, false);
+            assert!(matches!(
+                crate::melt::verify_melt(&mint_keys, &staged, &unbalanced, 0).unwrap(),
+                crate::melt::VerifyOutcome::Refused(crate::melt::MeltOutcome::Unbalanced)
+            ));
+            for invalid_index in [0, input_count / 2, input_count - 1] {
+                let staged = staged_melt(&mint_keys, &keyset, input_count, Some(invalid_index));
+                assert!(
+                    matches!(
+                        crate::melt::verify_melt(&mint_keys, &staged, &unbalanced, 0).unwrap(),
+                        crate::melt::VerifyOutcome::Refused(
+                            crate::melt::MeltOutcome::ProofVerificationFailed
+                        )
+                    ),
+                    "invalid proof {invalid_index} of {input_count}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn sign_change_outputs_shares_large_batches_with_the_pool_and_matches_sequential() {
+        let (_test_database, pool, mint_keys, keyset) = setup(2).await;
+        let outputs = reserved_change_outputs(&pool, &mint_keys, &keyset).await;
+        let active = crate::keysets::CachedKeyset::Active(keyset);
+        mint_keys.mark_inactive_metadata(keyset.keyset_id());
+        let (cached, _) = mint_keys.cached_metadata(&[keyset.keyset_id()]);
+        let inactive = cached[&keyset.keyset_id()];
+        assert!(matches!(inactive, crate::keysets::CachedKeyset::Inactive(_)));
+
+        for cached_keyset in [active, inactive] {
+            for output_count in BATCH_SIZES {
+                let change = change_batch(&outputs[..output_count], cached_keyset);
+                let expected = sign_change_sequentially(&mint_keys, &change);
+                let before = cashu::testing::point_calls_on_current_thread().sign_with_dleq;
+                let signed = crate::melt::sign_change_outputs(&mint_keys, &change)
+                    .unwrap_or_else(|_| panic!("signing {output_count} outputs failed"));
+                let on_caller =
+                    cashu::testing::point_calls_on_current_thread().sign_with_dleq - before;
+                assert_eq!(on_caller, caller_share(output_count), "{output_count} outputs");
+                assert_eq!(signed.into_vec(), expected);
+            }
+        }
+    }
+
+    fn fastest_of_rounds(mut run: impl FnMut()) -> std::time::Duration {
+        (0..50)
+            .map(|_| {
+                let started = std::time::Instant::now();
+                run();
+                started.elapsed()
+            })
+            .min()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore = "a benchmark: dev test --release -p features --run-ignored only --no-capture"]
+    #[expect(clippy::print_stdout, reason = "a benchmark reports its timings")]
+    async fn benchmark_parallel_melt_crypto_against_one_thread() {
+        let parallelism = std::thread::available_parallelism().unwrap().get();
+        assert!(parallelism >= 2, "the benchmark needs a multi-core host");
+        let (_test_database, pool, mint_keys, keyset) = setup(2).await;
+        let count = crate::keysets::ARRAY_LENGTH_MAX_USIZE;
+
+        let staged = staged_melt(&mint_keys, &keyset, count, None);
+        let resolved = resolved_melt(keyset, count, true);
+        let derived =
+            crate::swap::derive_keysets(&mint_keys, resolved.input_keysets.iter()).unwrap();
+        let verify_before = fastest_of_rounds(|| {
+            assert!(crate::swap::verify_inputs(
+                &staged.inputs,
+                &resolved.input_keysets,
+                &derived,
+                crate::swap::batch_worker_count(count, 1),
+                crate::melt::StagedInput::as_input_to_verify,
+            ));
+        });
+        let verify_after = fastest_of_rounds(|| {
+            assert!(matches!(
+                crate::melt::verify_melt(&mint_keys, &staged, &resolved, 0).unwrap(),
+                crate::melt::VerifyOutcome::Verified(_)
+            ));
+        });
+
+        let outputs = reserved_change_outputs(&pool, &mint_keys, &keyset).await;
+        let change = change_batch(&outputs, crate::keysets::CachedKeyset::Active(keyset));
+        let sign_before = fastest_of_rounds(|| {
+            assert_eq!(sign_change_sequentially(&mint_keys, &change).len(), count);
+        });
+        let sign_after = fastest_of_rounds(|| {
+            assert!(crate::melt::sign_change_outputs(&mint_keys, &change).is_ok());
+        });
+
+        println!("verify {count} proofs: one thread {verify_before:?}, melt {verify_after:?}");
+        println!("sign {count} outputs: one thread {sign_before:?}, melt {sign_after:?}");
+        assert!(verify_after < verify_before);
+        assert!(sign_after < sign_before);
     }
 }
