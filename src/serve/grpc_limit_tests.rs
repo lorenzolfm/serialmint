@@ -34,6 +34,8 @@ fn test_limits_with(
         std::num::NonZeroUsize::new(connections_per_ip_max).unwrap(),
         handshake_timeout,
         idle_timeout,
+        std::time::Duration::from_secs(30),
+        std::time::Duration::from_mins(5),
         KEEPALIVE_INTERVAL,
         KEEPALIVE_TIMEOUT,
         std::time::Duration::from_mins(1),
@@ -439,6 +441,240 @@ async fn health_client_from(
     tonic_health::pb::health_client::HealthClient::new(channel)
 }
 
+const HTTP2_ZERO_WINDOW_SETTINGS: &[u8] = &[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0];
+
+const HTTP2_DATA: u8 = 0;
+
+const HTTP2_HEADERS: u8 = 1;
+
+const HTTP2_SETTINGS: u8 = 4;
+
+const HTTP2_PING: u8 = 6;
+
+const HTTP2_ACK: u8 = 1;
+
+const HTTP2_END_STREAM: u8 = 1;
+
+const HTTP2_END_HEADERS: u8 = 4;
+
+const GRPC_EMPTY_MESSAGE: &[u8] = &[0; 5];
+
+fn http2_frame(kind: u8, flags: u8, payload: &[u8]) -> Vec<u8> {
+    let length = u8::try_from(payload.len()).unwrap();
+    let mut frame = vec![0, 0, length, kind, flags, 0, 0, 0, 1];
+    frame.extend_from_slice(payload);
+    frame
+}
+
+fn health_check_headers() -> Vec<u8> {
+    const METHOD_POST: u8 = 0x83;
+    const SCHEME_HTTP: u8 = 0x86;
+    const AUTHORITY: &[u8] = &[0x01];
+    const PATH: &[u8] = &[0x04];
+    const CONTENT_TYPE: &[u8] = &[0x0f, 0x10];
+
+    let mut block = vec![METHOD_POST, SCHEME_HTTP];
+    for (name, value) in [
+        (AUTHORITY, "localhost"),
+        (PATH, "/grpc.health.v1.Health/Check"),
+        (CONTENT_TYPE, "application/grpc"),
+    ] {
+        block.extend_from_slice(name);
+        block.push(u8::try_from(value.len()).unwrap());
+        block.extend_from_slice(value.as_bytes());
+    }
+    http2_frame(HTTP2_HEADERS, HTTP2_END_HEADERS, &block)
+}
+
+#[derive(Default)]
+struct Seen {
+    pings: usize,
+    headers: usize,
+    data: usize,
+}
+
+async fn ack_pings(stream: &mut tokio::net::TcpStream, seen: &mut Seen) -> std::io::Result<()> {
+    let mut header = [0_u8; 9];
+    loop {
+        stream.read_exact(&mut header).await?;
+        let length =
+            (usize::from(header[0]) << 16) | (usize::from(header[1]) << 8) | usize::from(header[2]);
+        let mut payload = vec![0_u8; length];
+        stream.read_exact(&mut payload).await?;
+        let acked = header[4] & HTTP2_ACK != 0;
+        match header[3] {
+            HTTP2_DATA => seen.data += 1,
+            HTTP2_HEADERS => seen.headers += 1,
+            HTTP2_SETTINGS if !acked => stream.write_all(HTTP2_SETTINGS_ACK).await?,
+            HTTP2_PING if !acked => {
+                assert_eq!(payload.len(), 8);
+                stream.write_all(&[HTTP2_PING_ACK, &payload].concat()).await?;
+                seen.pings += 1;
+            },
+            _ => {},
+        }
+    }
+}
+
+async fn ack_pings_until_disconnected(stream: &mut tokio::net::TcpStream) -> Seen {
+    let mut seen = Seen::default();
+    let ended = tokio::time::timeout(WAIT_MAX, ack_pings(stream, &mut seen)).await.unwrap();
+    assert_disconnected(ended.map(|()| 0));
+    seen
+}
+
+async fn assert_permit_is_released(address: std::net::SocketAddr) {
+    let checked = tokio::time::timeout(WAIT_MAX, async {
+        let mut next = health_client(address).await;
+        next.check(tonic_health::pb::HealthCheckRequest { service: String::new() }).await.unwrap();
+    });
+    checked.await.unwrap();
+}
+
+const STALL_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(800);
+
+const STALL_DISCONNECTED_WITHIN: std::time::Duration = std::time::Duration::from_millis(1600);
+
+async fn start_stall_server() -> (std::net::SocketAddr, stop::Drain, stop::Tasks) {
+    let handshake_timeout = std::time::Duration::from_secs(5);
+    let limits = test_limits_with(1, 1, handshake_timeout, STALL_IDLE_TIMEOUT, 8);
+    start_server(tonic::service::Routes::default(), limits).await
+}
+
+fn assert_cut_off_as_idle(elapsed: std::time::Duration) {
+    assert!(elapsed >= STALL_IDLE_TIMEOUT, "{elapsed:?}");
+    assert!(elapsed < STALL_DISCONNECTED_WITHIN, "{elapsed:?}");
+}
+
+#[tokio::test]
+async fn a_client_that_never_ends_its_request_body_is_disconnected_and_releases_its_permit() {
+    let (address, _drain, _tasks) = start_stall_server().await;
+
+    let started = tokio::time::Instant::now();
+    let mut stalled = tokio::net::TcpStream::connect(address).await.unwrap();
+    let opening = [HTTP2_CLIENT_PREFACE, HTTP2_EMPTY_SETTINGS, &health_check_headers()].concat();
+    stalled.write_all(&opening).await.unwrap();
+
+    let seen = ack_pings_until_disconnected(&mut stalled).await;
+    assert_cut_off_as_idle(started.elapsed());
+    assert!(seen.pings >= 1, "the client acknowledged no PING");
+    assert_eq!(seen.headers, 0, "the server answered an unfinished request");
+
+    assert_permit_is_released(address).await;
+}
+
+#[tokio::test]
+async fn a_client_that_trickles_its_request_body_is_disconnected_and_releases_its_permit() {
+    let (address, _drain, _tasks) = start_stall_server().await;
+
+    let started = tokio::time::Instant::now();
+    let mut trickling = tokio::net::TcpStream::connect(address).await.unwrap();
+    let opening = [HTTP2_CLIENT_PREFACE, HTTP2_EMPTY_SETTINGS, &health_check_headers()].concat();
+    trickling.write_all(&opening).await.unwrap();
+    let (mut read, mut write) = trickling.into_split();
+    let trickle = tokio::spawn(async move {
+        while write.write_all(&http2_frame(HTTP2_DATA, 0, &[0])).await.is_ok() {
+            tokio::time::sleep(STALL_IDLE_TIMEOUT / 8).await;
+        }
+    });
+    let mut received = Vec::new();
+    let ended = tokio::time::timeout(WAIT_MAX, read.read_to_end(&mut received)).await.unwrap();
+    assert_disconnected(ended);
+    assert_cut_off_as_idle(started.elapsed());
+    tokio::time::timeout(WAIT_MAX, trickle).await.unwrap().unwrap();
+
+    assert_permit_is_released(address).await;
+}
+
+#[tokio::test]
+async fn a_client_with_a_zero_window_is_disconnected_and_releases_its_permit() {
+    let (address, _drain, _tasks) = start_stall_server().await;
+
+    let started = tokio::time::Instant::now();
+    let mut stalled = tokio::net::TcpStream::connect(address).await.unwrap();
+    let request = http2_frame(HTTP2_DATA, HTTP2_END_STREAM, GRPC_EMPTY_MESSAGE);
+    let opening =
+        [HTTP2_CLIENT_PREFACE, HTTP2_ZERO_WINDOW_SETTINGS, &health_check_headers(), &request]
+            .concat();
+    stalled.write_all(&opening).await.unwrap();
+
+    let seen = ack_pings_until_disconnected(&mut stalled).await;
+    assert_cut_off_as_idle(started.elapsed());
+    assert!(seen.pings >= 1, "the client acknowledged no PING");
+    assert_eq!(seen.headers, 1, "the server did not answer the request");
+    assert_eq!(seen.data, 0, "the server sent data past the window");
+
+    assert_permit_is_released(address).await;
+}
+
+async fn wait_until_held(state: &GatedState) {
+    tokio::time::timeout(WAIT_MAX, async {
+        while state.in_flight.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn an_rpc_past_the_rpc_timeout_fails_and_its_connection_serves_the_next() {
+    let rpc_timeout = std::time::Duration::from_millis(400);
+    let state = GatedState::new();
+    let routes = tonic::service::Routes::new(GatedService { state: std::sync::Arc::clone(&state) });
+    let limits = crate::serve::GrpcLimits {
+        rpc_timeout,
+        ..test_limits(1, std::time::Duration::from_secs(5), 8)
+    };
+    let (address, _drain, _tasks) = start_server(routes, limits).await;
+    let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{address}")).unwrap();
+    let channel = endpoint.connect().await.unwrap();
+
+    let mut grpc = tonic::client::Grpc::new(channel.clone());
+    grpc.ready().await.unwrap();
+    let started = tokio::time::Instant::now();
+    let path = axum::http::uri::PathAndQuery::from_static("/test.Gated/Hold");
+    let codec = tonic_prost::ProstCodec::<(), ()>::default();
+    let call = grpc.unary(tonic::Request::new(()), path, codec);
+    let status = tokio::time::timeout(WAIT_MAX, call).await.unwrap().unwrap_err();
+    assert!(started.elapsed() >= rpc_timeout, "{:?}", started.elapsed());
+    assert_eq!(status.message(), "Timeout expired", "{status:?}");
+    assert_eq!(state.in_flight.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    tonic_health::pb::health_client::HealthClient::new(channel)
+        .check(tonic_health::pb::HealthCheckRequest { service: String::new() })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_connection_past_its_lifetime_answers_its_rpc_then_closes_without_waiting_idle() {
+    let lifetime = std::time::Duration::from_secs(1);
+    let state = GatedState::new();
+    let routes = tonic::service::Routes::new(GatedService { state: std::sync::Arc::clone(&state) });
+    let limits = crate::serve::GrpcLimits {
+        connection_lifetime_max: lifetime,
+        ..test_limits_with(1, 1, lifetime, lifetime, 8)
+    };
+    let (address, _drain, _tasks) = start_server(routes, limits).await;
+    let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{address}")).unwrap();
+    let channel = endpoint.connect().await.unwrap();
+
+    let call = tokio::spawn(send_gated(channel.clone()));
+    wait_until_held(&state).await;
+    tokio::time::sleep(lifetime * 3 / 2).await;
+    assert!(!call.is_finished());
+
+    let released = tokio::time::Instant::now();
+    state.released.store(true, std::sync::atomic::Ordering::SeqCst);
+    state.release.notify_waiters();
+    tokio::time::timeout(WAIT_MAX, call).await.unwrap().unwrap();
+
+    assert_permit_is_released(address).await;
+    assert!(released.elapsed() < lifetime, "{:?}", released.elapsed());
+    drop(channel);
+}
+
 #[tokio::test]
 async fn idle_post_preface_client_that_acks_pings_is_disconnected_and_releases_its_permit() {
     let idle_timeout = std::time::Duration::from_millis(800);
@@ -450,56 +686,10 @@ async fn idle_post_preface_client_that_acks_pings_is_disconnected_and_releases_i
     idle.write_all(HTTP2_CLIENT_PREFACE).await.unwrap();
     idle.write_all(HTTP2_EMPTY_SETTINGS).await.unwrap();
 
-    let pings_acked = tokio::time::timeout(WAIT_MAX, async {
-        let mut acked = 0_usize;
-        let mut header = [0_u8; 9];
-        loop {
-            match idle.read_exact(&mut header).await {
-                Ok(_) => {},
-                Err(error) => {
-                    assert_disconnected(Err(error));
-                    return acked;
-                },
-            }
-            let length = (usize::from(header[0]) << 16)
-                | (usize::from(header[1]) << 8)
-                | usize::from(header[2]);
-            let frame_type = header[3];
-            let flags = header[4];
-            let mut payload = vec![0_u8; length];
-            if length > 0 {
-                match idle.read_exact(&mut payload).await {
-                    Ok(_) => {},
-                    Err(error) => {
-                        assert_disconnected(Err(error));
-                        return acked;
-                    },
-                }
-            }
-            if frame_type == 4 && (flags & 1) == 0 {
-                if let Err(error) = idle.write_all(HTTP2_SETTINGS_ACK).await {
-                    assert_disconnected(Err(error));
-                    return acked;
-                }
-            } else if frame_type == 6 && (flags & 1) == 0 {
-                assert_eq!(payload.len(), 8);
-                if let Err(error) = idle.write_all(HTTP2_PING_ACK).await {
-                    assert_disconnected(Err(error));
-                    return acked;
-                }
-                if let Err(error) = idle.write_all(&payload).await {
-                    assert_disconnected(Err(error));
-                    return acked;
-                }
-                acked += 1;
-            }
-        }
-    })
-    .await
-    .unwrap();
+    let seen = ack_pings_until_disconnected(&mut idle).await;
 
     let elapsed = started.elapsed();
-    assert!(pings_acked >= 1, "expected at least one PING ACK before idle disconnect");
+    assert!(seen.pings >= 1, "expected at least one PING ACK before idle disconnect");
     assert!(elapsed >= idle_timeout, "{elapsed:?}");
     assert!(elapsed < limits.handshake_timeout, "{elapsed:?}");
 

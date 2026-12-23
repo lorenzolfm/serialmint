@@ -1,3 +1,5 @@
+pub(super) const WRITE_RESET_BYTES_MIN: usize = 4096;
+
 #[derive(Clone, Default)]
 pub(super) struct Serving(std::sync::Arc<Counts>);
 
@@ -40,12 +42,6 @@ impl handlers::rest::InService for Serving {
 
 pub(super) struct InService(Serving);
 
-impl InService {
-    pub(super) fn enter_again(&self) -> Self {
-        self.0.enter()
-    }
-}
-
 impl Drop for InService {
     fn drop(&mut self) {
         let counts = &(self.0).0;
@@ -62,6 +58,7 @@ pub(super) struct IdleTimer {
     serving: Serving,
     left: u64,
     timeout: std::time::Duration,
+    written_since_reset: usize,
     deadline: std::pin::Pin<Box<tokio::time::Sleep>>,
 }
 
@@ -77,6 +74,7 @@ impl IdleTimer {
             serving: Serving::default(),
             left: 0,
             timeout,
+            written_since_reset: 0,
             deadline: Box::pin(tokio::time::sleep(initial)),
         }
     }
@@ -114,7 +112,15 @@ impl IdleTimer {
         self.deadline.as_mut().poll(context)
     }
 
+    pub(super) fn wrote(&mut self, bytes: usize) {
+        self.written_since_reset = self.written_since_reset.saturating_add(bytes);
+        if self.written_since_reset >= WRITE_RESET_BYTES_MIN {
+            self.reset();
+        }
+    }
+
     pub(super) fn reset(&mut self) {
+        self.written_since_reset = 0;
         self.deadline.as_mut().reset(tokio::time::Instant::now() + self.timeout);
     }
 }
