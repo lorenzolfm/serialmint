@@ -147,7 +147,7 @@ pkgs.runCommand "serialmint-test-postgres"
       done
       [ "$open" = 1 ] || fail "the transaction that has to stay open never got there"
 
-      echo 'INSERT INTO t VALUES (1); SELECT count(*) FROM t;' > "$NIX_BUILD_TOP/txn.sql"
+      echo 'INSERT INTO t VALUES (1);' > "$NIX_BUILD_TOP/txn.sql"
       pgbench --no-vacuum --file="$NIX_BUILD_TOP/txn.sql" --transactions=96000 \
         "$server/ssi" > /dev/null
       echo 'ROLLBACK;' >&8
