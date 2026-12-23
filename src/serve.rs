@@ -20,11 +20,14 @@ const HTTP2_KEEPALIVE_TIMEOUT: std::time::Duration = CLIENT_WAIT_MAX;
 
 const TCP_KEEPALIVE: std::time::Duration = std::time::Duration::from_mins(1);
 
+const RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 const PUBLIC_STREAMS_PER_CONNECTION_MAX: std::num::NonZeroU32 =
     std::num::NonZeroU32::new(128).unwrap();
 
 const _: () = assert!(CLIENT_CONNECTIONS_PER_IP_MAX.get() < CLIENT_CONNECTIONS_MAX);
 const _: () = assert!(CLIENT_WAIT_MAX.as_nanos() < crate::shutdown::WAIT_MIN.as_nanos());
+const _: () = assert!(RPC_TIMEOUT.as_nanos() > database::TRANSACTION_TIMEOUT.as_nanos());
 const _: () = assert!(CLIENT_CONNECTION_LIFETIME_MAX.as_nanos() >= CLIENT_WAIT_MAX.as_nanos());
 
 const _: () = assert!(handlers::rest::WS_CONNECTIONS_MAX.get() <= CLIENT_CONNECTIONS_MAX / 2);
@@ -35,6 +38,8 @@ struct GrpcLimits {
     connections_per_ip_max: std::num::NonZeroUsize,
     handshake_timeout: std::time::Duration,
     idle_timeout: std::time::Duration,
+    rpc_timeout: std::time::Duration,
+    connection_lifetime_max: std::time::Duration,
     http2_keepalive_interval: std::time::Duration,
     http2_keepalive_timeout: std::time::Duration,
     tcp_keepalive: std::time::Duration,
@@ -47,6 +52,8 @@ impl GrpcLimits {
         connections_per_ip_max: std::num::NonZeroUsize,
         handshake_timeout: std::time::Duration,
         idle_timeout: std::time::Duration,
+        rpc_timeout: std::time::Duration,
+        connection_lifetime_max: std::time::Duration,
         http2_keepalive_interval: std::time::Duration,
         http2_keepalive_timeout: std::time::Duration,
         tcp_keepalive: std::time::Duration,
@@ -56,6 +63,10 @@ impl GrpcLimits {
         assert!(connections_per_ip_max.get() <= connections_max.get());
         assert!(!handshake_timeout.is_zero());
         assert!(!idle_timeout.is_zero());
+        assert!(!rpc_timeout.is_zero());
+        assert!(connection_lifetime_max.as_nanos() >= handshake_timeout.as_nanos());
+        assert!(connection_lifetime_max.as_nanos() >= idle_timeout.as_nanos());
+        assert!(connection_lifetime_max.as_nanos() >= rpc_timeout.as_nanos());
         assert!(!http2_keepalive_interval.is_zero());
         assert!(!http2_keepalive_timeout.is_zero());
         assert!(!tcp_keepalive.is_zero());
@@ -64,6 +75,8 @@ impl GrpcLimits {
             connections_per_ip_max,
             handshake_timeout,
             idle_timeout,
+            rpc_timeout,
+            connection_lifetime_max,
             http2_keepalive_interval,
             http2_keepalive_timeout,
             tcp_keepalive,
@@ -71,11 +84,17 @@ impl GrpcLimits {
         }
     }
 
+    fn connection_open_max(&self) -> std::time::Duration {
+        self.connection_lifetime_max + self.rpc_timeout + self.idle_timeout
+    }
+
     const PUBLIC: Self = Self::new(
         std::num::NonZeroUsize::new(CLIENT_CONNECTIONS_MAX).unwrap(),
         CLIENT_CONNECTIONS_PER_IP_MAX,
         CLIENT_WAIT_MAX,
         CLIENT_WAIT_MAX,
+        RPC_TIMEOUT,
+        CLIENT_CONNECTION_LIFETIME_MAX,
         HTTP2_KEEPALIVE_INTERVAL,
         HTTP2_KEEPALIVE_TIMEOUT,
         TCP_KEEPALIVE,
@@ -87,6 +106,8 @@ impl GrpcLimits {
         CLIENT_CONNECTIONS_PER_IP_MAX,
         CLIENT_WAIT_MAX,
         CLIENT_WAIT_MAX,
+        RPC_TIMEOUT,
+        CLIENT_CONNECTION_LIFETIME_MAX,
         HTTP2_KEEPALIVE_INTERVAL,
         HTTP2_KEEPALIVE_TIMEOUT,
         TCP_KEEPALIVE,
@@ -216,6 +237,8 @@ async fn serve_routes(
     let incoming = crate::serve::grpc_limit::LimitedIncoming::new(listener, limits);
 
     tonic::transport::Server::builder()
+        .timeout(limits.rpc_timeout)
+        .max_connection_age(limits.connection_lifetime_max)
         .http2_keepalive_interval(Some(limits.http2_keepalive_interval))
         .http2_keepalive_timeout(Some(limits.http2_keepalive_timeout))
         .max_concurrent_streams(Some(limits.streams_per_connection_max.get()))

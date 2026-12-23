@@ -1,5 +1,3 @@
-const WRITE_RESET_BYTES_MIN: usize = 4096;
-
 pub(super) struct Limited {
     listener: tokio::net::TcpListener,
     permits: std::sync::Arc<tokio::sync::Semaphore>,
@@ -63,7 +61,6 @@ impl axum::serve::Listener for Limited {
                 idle: crate::serve::idle::IdleTimer::new(self.client_wait_max),
                 peer,
                 unsent: false,
-                written_since_reset: 0,
                 _permit: permit,
             };
             return (held, address);
@@ -97,7 +94,6 @@ pub(super) struct Held {
     idle: crate::serve::idle::IdleTimer,
     peer: Peer,
     unsent: bool,
-    written_since_reset: usize,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
@@ -152,11 +148,7 @@ impl tokio::io::AsyncWrite for Held {
             std::task::Poll::Ready(Err(_)) => false,
         };
         if let std::task::Poll::Ready(Ok(bytes)) = written {
-            this.written_since_reset = this.written_since_reset.saturating_add(bytes);
-            if this.written_since_reset >= WRITE_RESET_BYTES_MIN {
-                this.written_since_reset = 0;
-                this.idle.reset();
-            }
+            this.idle.wrote(bytes);
         }
         written
     }
@@ -494,7 +486,7 @@ mod tests {
     async fn past_its_lifetime_after_a_write_of(
         length: usize,
     ) -> (tokio::net::TcpStream, crate::serve::limit::Held, usize) {
-        assert!(length >= crate::serve::limit::WRITE_RESET_BYTES_MIN);
+        assert!(length >= crate::serve::idle::WRITE_RESET_BYTES_MIN);
         let (mut limited, address) = limited_with(
             1,
             1,
@@ -514,7 +506,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_connection_past_its_lifetime_is_cut_off_once_its_response_is_written() {
-        const LENGTH: usize = crate::serve::limit::WRITE_RESET_BYTES_MIN;
+        const LENGTH: usize = crate::serve::idle::WRITE_RESET_BYTES_MIN;
         let (_client, mut held, written) = past_its_lifetime_after_a_write_of(LENGTH).await;
         assert_eq!(written, LENGTH);
 
@@ -526,7 +518,7 @@ mod tests {
     async fn a_connection_past_its_lifetime_isnt_cut_off_after_a_short_write() {
         const LENGTH: usize = 64 << 20;
         let (_client, mut held, written) = past_its_lifetime_after_a_write_of(LENGTH).await;
-        assert!(written >= crate::serve::limit::WRITE_RESET_BYTES_MIN, "{written}");
+        assert!(written >= crate::serve::idle::WRITE_RESET_BYTES_MIN, "{written}");
         assert!(written < LENGTH, "{written}");
 
         assert!(held.read(&mut [0; 1]).now_or_never().is_none());

@@ -6,8 +6,7 @@ pub(super) struct LimitedIncoming {
     permits: tokio_util::sync::PollSemaphore,
     pending_permit: Option<tokio::sync::OwnedSemaphorePermit>,
     peers: std::sync::Arc<crate::serve::peers::PeerConnections>,
-    handshake_timeout: std::time::Duration,
-    idle_timeout: std::time::Duration,
+    limits: crate::serve::GrpcLimits,
 }
 
 impl LimitedIncoming {
@@ -19,14 +18,7 @@ impl LimitedIncoming {
             tokio::sync::Semaphore::new(limits.connections_max.get()),
         ));
         let peers = crate::serve::peers::PeerConnections::new(limits.connections_per_ip_max);
-        Self {
-            inner,
-            permits,
-            pending_permit: None,
-            peers,
-            handshake_timeout: limits.handshake_timeout,
-            idle_timeout: limits.idle_timeout,
-        }
+        Self { inner, permits, pending_permit: None, peers, limits }
     }
 }
 
@@ -64,8 +56,7 @@ impl tonic::codegen::tokio_stream::Stream for LimitedIncoming {
                         stream,
                         permit,
                         peer_permit,
-                        this.handshake_timeout,
-                        this.idle_timeout,
+                        &this.limits,
                     ))));
                 },
                 std::task::Poll::Ready(Some(Err(error))) => {
@@ -111,6 +102,7 @@ pub(super) struct GrpcStream {
     stream: tokio::net::TcpStream,
     handshake: Handshake,
     idle: crate::serve::idle::IdleTimer,
+    open_until: std::pin::Pin<Box<tokio::time::Sleep>>,
     _peer_permit: crate::serve::peers::PeerPermit,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
@@ -120,16 +112,29 @@ impl GrpcStream {
         stream: tokio::net::TcpStream,
         permit: tokio::sync::OwnedSemaphorePermit,
         peer_permit: crate::serve::peers::PeerPermit,
-        handshake_timeout: std::time::Duration,
-        idle_timeout: std::time::Duration,
+        limits: &crate::serve::GrpcLimits,
     ) -> Self {
         Self {
             stream,
             handshake: Handshake::Waiting { remaining: HTTP2_PREFACE_BYTES },
-            idle: crate::serve::idle::IdleTimer::with_initial(handshake_timeout, idle_timeout),
+            idle: crate::serve::idle::IdleTimer::with_initial(
+                limits.handshake_timeout,
+                limits.idle_timeout,
+            ),
+            open_until: Box::pin(tokio::time::sleep(limits.connection_open_max())),
             _peer_permit: peer_permit,
             _permit: permit,
         }
+    }
+
+    fn poll_cut_off(
+        &mut self,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Error> {
+        if self.open_until.as_mut().poll(context).is_ready() {
+            return std::task::Poll::Ready(lifetime_passed());
+        }
+        self.idle.poll_idle(context).map(|()| idle_timed_out())
     }
 }
 
@@ -155,6 +160,13 @@ fn idle_timed_out() -> std::io::Error {
     )
 }
 
+fn lifetime_passed() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        "the gRPC connection stayed open past its lifetime",
+    )
+}
+
 impl tokio::io::AsyncRead for GrpcStream {
     fn poll_read(
         self: std::pin::Pin<&mut Self>,
@@ -164,8 +176,8 @@ impl tokio::io::AsyncRead for GrpcStream {
         let this = self.get_mut();
         match &mut this.handshake {
             Handshake::Done => {
-                if this.idle.poll_idle(context).is_ready() {
-                    return std::task::Poll::Ready(Err(idle_timed_out()));
+                if let std::task::Poll::Ready(error) = this.poll_cut_off(context) {
+                    return std::task::Poll::Ready(Err(error));
                 }
                 std::pin::Pin::new(&mut this.stream).poll_read(context, buffer)
             },
@@ -209,12 +221,16 @@ impl tokio::io::AsyncWrite for GrpcStream {
                 }
             },
             Handshake::Done => {
-                if this.idle.poll_idle(context).is_ready() {
-                    return std::task::Poll::Ready(Err(idle_timed_out()));
+                if let std::task::Poll::Ready(error) = this.poll_cut_off(context) {
+                    return std::task::Poll::Ready(Err(error));
                 }
             },
         }
-        std::pin::Pin::new(&mut this.stream).poll_write(context, buffer)
+        let written = std::pin::Pin::new(&mut this.stream).poll_write(context, buffer);
+        if let (Handshake::Done, std::task::Poll::Ready(Ok(bytes))) = (&this.handshake, &written) {
+            this.idle.wrote(*bytes);
+        }
+        written
     }
 
     fn poll_flush(
@@ -252,7 +268,7 @@ impl<S, RequestBody, ResponseBody> tower::Service<axum::http::Request<RequestBod
     for TrackedService<S>
 where
     S: tower::Service<
-            axum::http::Request<RequestBody>,
+            axum::http::Request<ReceivedBody<RequestBody>>,
             Response = axum::http::Response<ResponseBody>,
         >,
 {
@@ -273,14 +289,75 @@ where
             .extensions()
             .get::<GrpcConnectInfo>()
             .expect("tonic gives each request its connection's info");
-        let in_service = info.serving().enter();
-        TrackedFuture { inner: Box::pin(self.inner.call(request)), in_service }
+        let handling = std::sync::Arc::new(Handling::new(info.serving().clone()));
+        let request = request
+            .map(|inner| ReceivedBody { inner, handling: std::sync::Arc::downgrade(&handling) });
+        TrackedFuture { handling, inner: Box::pin(self.inner.call(request)) }
+    }
+}
+
+struct Handling {
+    serving: crate::serve::idle::Serving,
+    in_service: std::sync::OnceLock<crate::serve::idle::InService>,
+}
+
+impl Handling {
+    fn new(serving: crate::serve::idle::Serving) -> Self {
+        Self { serving, in_service: std::sync::OnceLock::new() }
+    }
+
+    fn begin(&self) {
+        self.in_service.get_or_init(|| self.serving.enter());
+    }
+}
+
+pub(super) struct ReceivedBody<B> {
+    inner: B,
+    handling: std::sync::Weak<Handling>,
+}
+
+impl<B> ReceivedBody<B> {
+    fn received(&self) {
+        if let Some(handling) = self.handling.upgrade() {
+            handling.begin();
+        }
+    }
+}
+
+impl<B> Drop for ReceivedBody<B> {
+    fn drop(&mut self) {
+        self.received();
+    }
+}
+
+impl<B: http_body::Body + Unpin> http_body::Body for ReceivedBody<B> {
+    type Data = B::Data;
+    type Error = B::Error;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        let frame = std::task::ready!(std::pin::Pin::new(&mut this.inner).poll_frame(context));
+        if matches!(frame, None | Some(Err(_))) {
+            this.received();
+        }
+        std::task::Poll::Ready(frame)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
     }
 }
 
 pub(super) struct TrackedFuture<F> {
+    handling: std::sync::Arc<Handling>,
     inner: std::pin::Pin<Box<F>>,
-    in_service: crate::serve::idle::InService,
 }
 
 impl<F, B, E> Future for TrackedFuture<F>
@@ -295,19 +372,25 @@ where
     ) -> std::task::Poll<Self::Output> {
         let this = self.get_mut();
         let response = std::task::ready!(this.inner.as_mut().poll(context))?;
-        let in_service = this.in_service.enter_again();
-        let response = response.map(|inner| TrackedBody { inner: Box::pin(inner), in_service });
-        std::task::Poll::Ready(Ok(response))
+        let serving = this.handling.serving.clone();
+        std::task::Poll::Ready(Ok(response.map(|inner| TrackedBody::new(inner, serving))))
     }
 }
 
 pub(super) struct TrackedBody<B> {
     inner: std::pin::Pin<Box<B>>,
-    in_service: crate::serve::idle::InService,
+    serving: crate::serve::idle::Serving,
+    producing: Option<crate::serve::idle::InService>,
 }
 
-impl<B: http_body::Body<Data = axum::body::Bytes>> http_body::Body for TrackedBody<B> {
-    type Data = axum::body::Bytes;
+impl<B> TrackedBody<B> {
+    fn new(inner: B, serving: crate::serve::idle::Serving) -> Self {
+        Self { inner: Box::pin(inner), serving, producing: None }
+    }
+}
+
+impl<B: http_body::Body> http_body::Body for TrackedBody<B> {
+    type Data = B::Data;
     type Error = B::Error;
 
     fn poll_frame(
@@ -315,15 +398,13 @@ impl<B: http_body::Body<Data = axum::body::Bytes>> http_body::Body for TrackedBo
         context: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
         let this = self.get_mut();
-        let frame = std::task::ready!(this.inner.as_mut().poll_frame(context));
-        std::task::Poll::Ready(frame.map(|frame| {
-            frame.map(|frame| {
-                frame.map_data(|data| {
-                    let in_service = this.in_service.enter_again();
-                    axum::body::Bytes::from_owner(UnsentData { data, _in_service: in_service })
-                })
-            })
-        }))
+        let polled = this.inner.as_mut().poll_frame(context);
+        if polled.is_pending() {
+            this.producing.get_or_insert_with(|| this.serving.enter());
+        } else {
+            this.producing = None;
+        }
+        polled
     }
 
     fn is_end_stream(&self) -> bool {
@@ -335,19 +416,9 @@ impl<B: http_body::Body<Data = axum::body::Bytes>> http_body::Body for TrackedBo
     }
 }
 
-struct UnsentData {
-    data: axum::body::Bytes,
-    _in_service: crate::serve::idle::InService,
-}
-
-impl AsRef<[u8]> for UnsentData {
-    fn as_ref(&self) -> &[u8] {
-        &self.data
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use futures_util::FutureExt as _;
     use tokio::io::AsyncReadExt as _;
     use tokio::io::AsyncWriteExt as _;
     use tokio_stream::StreamExt as _;
@@ -579,6 +650,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn writes_before_the_preface_do_not_extend_the_handshake_wait() {
+        let (_client, mut held) = connected().await;
+        tokio::time::pause();
+        tokio::time::advance(HANDSHAKE_WAIT * 3 / 5).await;
+        held.write_all(&[0; crate::serve::idle::WRITE_RESET_BYTES_MIN]).await.unwrap();
+        tokio::time::advance(HANDSHAKE_WAIT * 3 / 5).await;
+
+        let read = held.read(&mut [0; 1]).now_or_never().expect("the handshake wait has passed");
+        assert_eq!(read.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    async fn read_past_the_idle_wait_after_a_write_of(
+        length: usize,
+    ) -> Option<std::io::Result<usize>> {
+        let (mut client, mut held) = connected().await;
+        client.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").await.unwrap();
+        held.read_exact(&mut [0; 24]).await.unwrap();
+        tokio::time::pause();
+        tokio::time::advance(IDLE_WAIT * 3 / 5).await;
+        held.write_all(&vec![0; length]).await.unwrap();
+        tokio::time::advance(IDLE_WAIT * 3 / 5).await;
+        held.read(&mut [0; 1]).now_or_never()
+    }
+
+    #[tokio::test]
+    async fn only_a_write_of_the_least_that_counts_as_progress_resets_the_idle_wait() {
+        const LENGTH: usize = crate::serve::idle::WRITE_RESET_BYTES_MIN;
+        assert!(read_past_the_idle_wait_after_a_write_of(LENGTH).await.is_none());
+        tokio::time::resume();
+
+        let read = read_past_the_idle_wait_after_a_write_of(LENGTH - 1).await;
+        let error = read.expect("the idle wait has passed").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_ignores_its_lifetime_is_cut_off_even_with_an_rpc_in_service() {
+        let limits = crate::serve::GrpcLimits::PUBLIC;
+        let (mut client, mut held) = connected().await;
+        client.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").await.unwrap();
+        held.read_exact(&mut [0; 24]).await.unwrap();
+        let _in_service = held.connect_info().serving().enter();
+        tokio::time::pause();
+
+        tokio::time::advance(limits.connection_lifetime_max + limits.rpc_timeout).await;
+        assert!(held.read(&mut [0; 1]).now_or_never().is_none());
+
+        tokio::time::advance(limits.idle_timeout * 2).await;
+        let read = held.read(&mut [0; 1]).now_or_never().expect("the lifetime has passed");
+        assert_eq!(read.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        let written = held.write(b"a").now_or_never().expect("the lifetime has passed");
+        assert_eq!(written.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
     async fn per_ip_cap_rejects_excess_without_blocking_other_ips_and_cleans_up_on_drop() {
         let (mut incoming, address) = limited_with(3, 1, HANDSHAKE_WAIT, IDLE_WAIT).await;
 
@@ -645,18 +771,71 @@ mod tests {
     }
 
     #[test]
-    fn tracked_body_forwards_end_stream_and_size_hint() {
-        let empty = crate::serve::grpc_limit::TrackedBody {
-            inner: Box::pin(StubBody { remaining: 0 }),
-            in_service: crate::serve::idle::Serving::default().enter(),
+    fn received_body_forwards_end_stream_and_size_hint() {
+        for remaining in [0, 5] {
+            let body = crate::serve::grpc_limit::ReceivedBody {
+                inner: StubBody { remaining },
+                handling: std::sync::Weak::new(),
+            };
+            assert_eq!(http_body::Body::is_end_stream(&body), remaining == 0);
+            assert_eq!(http_body::Body::size_hint(&body).exact(), Some(remaining));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_rpc_whose_request_body_is_dropped_unread_is_in_service_until_it_ends() {
+        let idle = crate::serve::idle::IdleTimer::new(IDLE_WAIT);
+        let handling = std::sync::Arc::new(crate::serve::grpc_limit::Handling::new(idle.serving()));
+        let body = crate::serve::grpc_limit::ReceivedBody {
+            inner: StubBody { remaining: 5 },
+            handling: std::sync::Arc::downgrade(&handling),
         };
+        assert!(!idle.is_in_service());
+
+        drop(body);
+        assert!(idle.is_in_service());
+
+        drop(handling);
+        assert!(!idle.is_in_service());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_rpc_cancelled_before_its_request_body_ends_does_not_reset_the_idle_wait() {
+        let mut idle = crate::serve::idle::IdleTimer::new(IDLE_WAIT);
+        let handling = std::sync::Arc::new(crate::serve::grpc_limit::Handling::new(idle.serving()));
+        let body = crate::serve::grpc_limit::ReceivedBody {
+            inner: StubBody { remaining: 5 },
+            handling: std::sync::Arc::downgrade(&handling),
+        };
+        let stalled = crate::serve::grpc_limit::TrackedFuture {
+            handling,
+            inner: Box::pin(async move {
+                let _body = body;
+                std::future::pending::<()>().await;
+            }),
+        };
+
+        tokio::time::advance(IDLE_WAIT * 3 / 5).await;
+        drop(stalled);
+        tokio::time::advance(IDLE_WAIT * 3 / 5).await;
+
+        let idled = std::future::poll_fn(|context| idle.poll_idle(context)).now_or_never();
+        assert_eq!(idled, Some(()));
+    }
+
+    #[test]
+    fn tracked_body_forwards_end_stream_and_size_hint() {
+        let empty = crate::serve::grpc_limit::TrackedBody::new(
+            StubBody { remaining: 0 },
+            crate::serve::idle::Serving::default(),
+        );
         assert!(http_body::Body::is_end_stream(&empty));
         assert_eq!(http_body::Body::size_hint(&empty).exact(), Some(0));
 
-        let non_empty = crate::serve::grpc_limit::TrackedBody {
-            inner: Box::pin(StubBody { remaining: 5 }),
-            in_service: crate::serve::idle::Serving::default().enter(),
-        };
+        let non_empty = crate::serve::grpc_limit::TrackedBody::new(
+            StubBody { remaining: 5 },
+            crate::serve::idle::Serving::default(),
+        );
         assert!(!http_body::Body::is_end_stream(&non_empty));
         assert_eq!(http_body::Body::size_hint(&non_empty).exact(), Some(5));
     }
