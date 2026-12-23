@@ -714,7 +714,8 @@ refill interval, keep `PODS_MAX * 3600000 / *_GLOBAL_REFILL_MILLIS` below 25,000
 | `MINT_LIABILITIES_MAX` | No | *(no cap)* | Most sats of ecash the mint may owe. |
 
 Each smallest amount is at least 1 and at most its largest. The largest mint, and the largest melt
-with its fee reserve, can be up to 214,748,364,800 sat.
+with its fee reserve, can be up to 214,748,364,800 sat. A melt quote ends when its invoice
+expires, if that comes before `MELT_QUOTE_LIFE_SECONDS`.
 
 A melt quote reserves the amount divided by `MELT_FEE_RESERVE_PERCENT_DIVISOR`, rounded up, or
 `MELT_FEE_RESERVE_MIN` if that is more. The defaults reserve 1%, and at least 2 sats. A divisor of

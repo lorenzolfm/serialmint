@@ -25,12 +25,13 @@ only_first() {
 }
 
 each_missing() {
-  local item
+  local item missing
+  missing="$(only_first "$1" "$2")"
   while IFS= read -r item; do
     if [ -n "$item" ]; then
       fail "${item} $3"
     fi
-  done < <(only_first "$1" "$2")
+  done <<< "$missing"
 }
 
 code_above_tests() {
@@ -212,9 +213,24 @@ each_missing "$cron_help" "$crons" \
   "is in serialmint admin crons --help, but isn't a cron in the source"
 
 cron_count="$(sort --unique <<< "$crons" | wc --lines)"
-counted="$(grep --only-matching --perl-regexp \
-  "\b($(IFS='|' && echo "${number_words[*]}"))(?= (\[?background crons|static keys))" \
-  README.md || true)"
+scheduled_count="$(awk '
+  /^pub static CRONS:/ { inside = 1; next }
+  inside && /^\];/ { exit }
+  inside && NF { count += 1 }
+  END { if (count) print count }
+' src/crons.rs)"
+parsed "entries of CRONS in src/crons.rs" "$scheduled_count"
+built_in_count="$(sed --quiet --regexp-extended \
+  's/^const BUILT_IN_COUNT: usize = ([0-9]+);$/\1/p' src/cron.rs)"
+parsed "BUILT_IN_COUNT in src/cron.rs" "$built_in_count"
+registered_count="$((scheduled_count + built_in_count))"
+if [ "$cron_count" -ne "$registered_count" ]; then
+  fail "parsed ${cron_count} cron names, but the source registers ${registered_count} crons"
+fi
+
+counted="$(tr --squeeze-repeats '\n' ' ' < README.md | grep --only-matching --perl-regexp \
+  "\b($(IFS='|' && echo "${number_words[*]}"))(?= (\[?background crons|static keys))" || true)"
+parsed "number of background crons in README.md" "$counted"
 each_missing "$counted" "${number_words[$cron_count]:-}" \
   "background crons is what README.md counts, but the source has ${cron_count}"
 
