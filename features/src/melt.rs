@@ -2053,6 +2053,7 @@ fn sign_change_chunk(
     assert!(change_to_sign.len() <= crate::keysets::ARRAY_LENGTH_MAX_USIZE);
     let mut signatures = Vec::with_capacity(change_to_sign.len());
     for item in change_to_sign {
+        assert_eq!(item.keyset.id(), item.output.keyset_row_id());
         let derived = &derived_cache[&item.keyset.keyset_id()];
         let signed = cashu::sign_with_dleq_with_keypair(
             derived.keypair(item.denomination),
@@ -6525,13 +6526,14 @@ mod tests {
         assert_eq!(invoice_expired_for, Some(std::time::Duration::from_secs(5)));
     }
 
-    const BATCH_SIZES: [usize; 5] = [1, 31, 32, 64, crate::keysets::ARRAY_LENGTH_MAX_USIZE];
+    const BATCH_SIZES: [usize; 6] = [1, 31, 32, 48, 64, crate::keysets::ARRAY_LENGTH_MAX_USIZE];
 
     fn caller_share(item_count: usize) -> usize {
         let parallelism = std::thread::available_parallelism().unwrap().get();
         let share = match item_count {
             0..32 => item_count,
-            32..64 => item_count.div_ceil(parallelism.min(2)),
+            32..48 => item_count.div_ceil(parallelism.min(2)),
+            48..64 => item_count.div_ceil(parallelism.min(3)),
             _ => item_count.div_ceil(parallelism.min(4)),
         };
         assert!(share <= item_count);
