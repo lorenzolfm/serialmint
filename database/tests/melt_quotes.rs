@@ -185,8 +185,13 @@ async fn melt_quotes_lifecycle_pagination_change_outputs_and_expiry_batches() {
             )
             .await?
             .unwrap();
-            let cleared =
-                database::queries::melt_quotes::clear_pending(connection, &marked).await?.unwrap();
+            let cleared = database::queries::melt_quotes::clear_pending(
+                connection,
+                &marked,
+                database::queries::melt_quotes::UnpaidCause::Failed,
+            )
+            .await?
+            .unwrap();
             database::queries::melt_quotes::mark_pending(connection, &cleared, pay_message_a, None)
                 .await
         })
@@ -327,7 +332,12 @@ async fn melt_quotes_lifecycle_pagination_change_outputs_and_expiry_batches() {
     let pending_b_for_stale = pending_b.clone();
     let cleared_b = later_pool
         .write(async move |connection| {
-            database::queries::melt_quotes::clear_pending(connection, &pending_b).await
+            database::queries::melt_quotes::clear_pending(
+                connection,
+                &pending_b,
+                database::queries::melt_quotes::UnpaidCause::PaymentUnavailable,
+            )
+            .await
         })
         .await
         .unwrap()
@@ -335,10 +345,16 @@ async fn melt_quotes_lifecycle_pagination_change_outputs_and_expiry_batches() {
     assert_eq!(cleared_b.state(), database::queries::melt_quotes::MeltQuoteState::Unpaid);
     assert_eq!(cleared_b.state_version(), 2);
     assert_eq!(cleared_b.request_digest(), None);
+    assert!(cleared_b.payment_unavailable());
 
     let stale_clear = later_pool
         .write(async move |connection| {
-            database::queries::melt_quotes::clear_pending(connection, &pending_b_for_stale).await
+            database::queries::melt_quotes::clear_pending(
+                connection,
+                &pending_b_for_stale,
+                database::queries::melt_quotes::UnpaidCause::Failed,
+            )
+            .await
         })
         .await
         .unwrap();
@@ -816,7 +832,12 @@ async fn has_pending_by_pay_message_id_tracks_pending_state_transitions() {
             database::queries::melt_quotes::mark_paid(connection, &pending_a, fee_paid, preimage)
                 .await?;
         assert!(paid.is_some());
-        let cleared = database::queries::melt_quotes::clear_pending(connection, &pending_b).await?;
+        let cleared = database::queries::melt_quotes::clear_pending(
+            connection,
+            &pending_b,
+            database::queries::melt_quotes::UnpaidCause::Failed,
+        )
+        .await?;
         assert!(cleared.is_some());
         Ok(())
     })

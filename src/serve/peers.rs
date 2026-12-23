@@ -15,7 +15,7 @@ impl PeerConnections {
         self: &std::sync::Arc<Self>,
         ip: std::net::IpAddr,
     ) -> Option<PeerPermit> {
-        let ip = ip.to_canonical();
+        let ip = features::forwarded::limit_key(ip);
         let mut active = self.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let count = active.entry(ip).or_insert(0);
         if *count >= self.connections_per_ip_max.get() {

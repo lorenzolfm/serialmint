@@ -25,6 +25,8 @@
   For solvency checks, grant `uri:/lnrpc.Lightning/WalletBalance` or `onchain:read`.
   Run `serialmint doctor` before upgrading to verify wallet access. A missing grant fails
   the check and the solvency cron. It does not prevent the server from starting.
+  With a separate `LND_PAY_MACAROON`, this macaroon doesn't need `offchain:write`; see
+  [Separate Paying Macaroon](#separate-paying-macaroon).
 - Either the `serialmint` binary (built via `cargo build --release` or `nix build .#default`)
   or the OCI image.
 
@@ -118,12 +120,12 @@ budget is an error.
 | `GET /v1/keys` | 01 | 1 | Public keys of the active keyset. |
 | `GET /v1/keys/{keyset_id}` | 01 | 1 | Public keys of one keyset, active or not. |
 | `GET /v1/keysets` | 02 | 1 | Every keyset with its unit, status and input fee. |
-| `POST /v1/mint/quote/bolt11` | 04, 20, 23 | 2 | Ask for an invoice to pay. Rate limited. |
+| `POST /v1/mint/quote/bolt11` | 04, 20, 23 | 3 | Ask for an invoice to pay. Rate limited. |
 | `GET /v1/mint/quote/bolt11/{quote}` | 04, 23 | 1 | `UNPAID`, `PAID` or `ISSUED`. |
 | `POST /v1/mint/bolt11` | 04, 12, 20 | 3 | Sign outputs for a paid quote. |
 | `POST /v1/melt/quote/bolt11` | 05, 23 | 1 | Price the payment of an invoice. Rate limited. |
 | `GET /v1/melt/quote/bolt11/{quote}` | 05, 23 | 1 | `UNPAID`, `PENDING` or `PAID`. |
-| `POST /v1/melt/bolt11` | 05, 08, 12 | 4 | Pay an invoice with proofs and return change. |
+| `POST /v1/melt/bolt11` | 05, 08, 12 | 4 | Pay with proofs, return change. Rate limited. |
 | `POST /v1/swap` | 03, 12 | 3 | Exchange proofs for new signatures. |
 | `POST /v1/checkstate` | 07 | 1 | `UNSPENT`, `PENDING` or `SPENT` for each proof. |
 | `POST /v1/restore` | 09, 12 | 1 | Return signatures already made for given outputs. |
@@ -131,8 +133,10 @@ budget is an error.
 | `GET /healthz` | | 0 | `204` while the process serves requests. |
 | `GET /readyz` | | 0 | `200`, or `503` once shutdown has started. |
 
-Transactions that a WebSocket subscription needs run under their own budget. A mint or melt is
-between 1 and 1,000,000 sat, and one request holds at most 100 inputs, outputs or keys to look
+Every route except `/healthz` and `/readyz` also counts against the [request rate
+limit](#rate-limiting). A request body holds at most 64 KiB, or 512 KiB on the routes that take
+proofs. Transactions that a WebSocket subscription needs run under their own budget. A mint or melt
+is between 1 and 1,000,000 sat, and one request holds at most 100 inputs, outputs or keys to look
 up.
 
 ### Supported NUTs
@@ -581,20 +585,30 @@ minutes old gets a GOAWAY, finishes the RPCs it has, and closes. One that ignore
 off 40 seconds later.
 
 `GET /v1/ws` holds at most 128 connections per pod, and 8 per client address. Past the first cap
-an upgrade gets HTTP 503, and past the second HTTP 429. `POST /v1/mint/quote/bolt11` and
-`POST /v1/melt/quote/bolt11` also use `TRUSTED_PROXIES` to extract client addresses from
-`X-Forwarded-For` for per-IP quote rate limiting. Behind a reverse proxy or ingress, list its
-networks in `TRUSTED_PROXIES`: with `TRUSTED_PROXIES=none`, all of its clients share the proxy's 8
-WebSocket connections and one per-IP bucket for each quote endpoint. Once those run out, every
-client gets HTTP 429 with a CORS-exposed `Retry-After` header.
+an upgrade gets HTTP 503, and past the second HTTP 429. The rate limits below also use
+`TRUSTED_PROXIES` to extract client addresses from `X-Forwarded-For`. Behind a reverse proxy or
+ingress, list its networks in `TRUSTED_PROXIES`: with `TRUSTED_PROXIES=none`, all of its clients
+share the proxy's 8 WebSocket connections and one per-IP bucket for each limit. Once those run out,
+every client gets HTTP 429 with a CORS-exposed `Retry-After` header.
 
-### Quote Rate Limiting
+Each REST limit that counts by address counts an IPv6 /64 network as one address, because one
+client usually holds all of it.
 
-`POST /v1/mint/quote/bolt11` and `POST /v1/melt/quote/bolt11` enforce per-IP and global token
-buckets per pod before JSON body deserialization, returning HTTP 429 with a CORS-exposed
-`Retry-After` header when exhausted. Each request takes one token, and each `*_REFILL_MILLIS` is the
-time to regain one token. All nine variables are optional non-zero integers. Startup fails if a
-per-IP burst exceeds its endpoint's global burst.
+### Rate Limiting
+
+Four limits each hold a per-IP and a global token bucket per pod, and answer HTTP 429 with a
+CORS-exposed `Retry-After` header when one is exhausted:
+
+- `MINT_QUOTE_*` for `POST /v1/mint/quote/bolt11` and `MELT_QUOTE_*` for
+  `POST /v1/melt/quote/bolt11`.
+- `MELT_RATE_LIMIT_*` for `POST /v1/melt/bolt11`, so repeated failing payments run out.
+- `REQUEST_RATE_LIMIT_*` for every request except `/healthz` and `/readyz`, checked before the
+  body is read.
+
+Each request takes one token, and each `*_REFILL_MILLIS` is the time to regain one token. All 17
+variables are optional non-zero integers. Startup fails if a per-IP burst exceeds its global burst.
+With the defaults, one address can use at most about a tenth of each global refill, so it can't
+exhaust a limit for everyone else. Many addresses together still can.
 
 `expire-quotes` deletes at most 25,000 expired mint quotes and 25,000 expired melt quotes per hourly
 run, for all pods together. The defaults stay below that with one pod (about 7,200 mint and 14,400
@@ -604,15 +618,43 @@ refill interval, keep `PODS_MAX * 3600000 / *_GLOBAL_REFILL_MILLIS` below 25,000
 
 | Variable | Required | Default (`.env`) | Description |
 | --- | --- | --- | --- |
-| `MINT_QUOTE_RATE_LIMIT_PER_IP_BURST` | No | `10` | Per-IP mint burst (`<=` global burst). |
-| `MINT_QUOTE_RATE_LIMIT_PER_IP_REFILL_MILLIS` | No | `2000` | Per-IP mint refill (0.5 req/s). |
-| `MINT_QUOTE_RATE_LIMIT_GLOBAL_BURST` | No | `20` | Global mint burst per pod. |
-| `MINT_QUOTE_RATE_LIMIT_GLOBAL_REFILL_MILLIS` | No | `500` | Global mint refill (2 req/s). |
-| `MELT_QUOTE_RATE_LIMIT_PER_IP_BURST` | No | `20` | Per-IP melt burst (`<=` global burst). |
-| `MELT_QUOTE_RATE_LIMIT_PER_IP_REFILL_MILLIS` | No | `1000` | Per-IP melt refill (1 req/s). |
-| `MELT_QUOTE_RATE_LIMIT_GLOBAL_BURST` | No | `40` | Global melt burst per pod. |
-| `MELT_QUOTE_RATE_LIMIT_GLOBAL_REFILL_MILLIS` | No | `250` | Global melt refill (4 req/s). |
-| `QUOTE_RATE_LIMIT_PER_IP_ENTRIES_MAX` | No | `4096` | IPs per endpoint per pod (`1..=65536`). |
+| `MINT_QUOTE_RATE_LIMIT_PER_IP_BURST` | No | `10` | Per-IP mint quote burst. |
+| `MINT_QUOTE_RATE_LIMIT_PER_IP_REFILL_MILLIS` | No | `6000` | Per-IP mint quote refill (10/min). |
+| `MINT_QUOTE_RATE_LIMIT_GLOBAL_BURST` | No | `40` | Global mint quote burst per pod. |
+| `MINT_QUOTE_RATE_LIMIT_GLOBAL_REFILL_MILLIS` | No | `500` | Global mint quote refill (2/s). |
+| `MELT_QUOTE_RATE_LIMIT_PER_IP_BURST` | No | `20` | Per-IP melt quote burst. |
+| `MELT_QUOTE_RATE_LIMIT_PER_IP_REFILL_MILLIS` | No | `3000` | Per-IP melt quote refill (20/min). |
+| `MELT_QUOTE_RATE_LIMIT_GLOBAL_BURST` | No | `80` | Global melt quote burst per pod. |
+| `MELT_QUOTE_RATE_LIMIT_GLOBAL_REFILL_MILLIS` | No | `250` | Global melt quote refill (4/s). |
+| `MELT_RATE_LIMIT_PER_IP_BURST` | No | `10` | Per-IP melt burst. |
+| `MELT_RATE_LIMIT_PER_IP_REFILL_MILLIS` | No | `5000` | Per-IP melt refill (12/min). |
+| `MELT_RATE_LIMIT_GLOBAL_BURST` | No | `40` | Global melt burst per pod. |
+| `MELT_RATE_LIMIT_GLOBAL_REFILL_MILLIS` | No | `500` | Global melt refill (2/s). |
+| `REQUEST_RATE_LIMIT_PER_IP_BURST` | No | `200` | Per-IP request burst. |
+| `REQUEST_RATE_LIMIT_PER_IP_REFILL_MILLIS` | No | `100` | Per-IP request refill (10/s). |
+| `REQUEST_RATE_LIMIT_GLOBAL_BURST` | No | `2000` | Global request burst per pod. |
+| `REQUEST_RATE_LIMIT_GLOBAL_REFILL_MILLIS` | No | `1` | Global request refill (1000/s). |
+| `QUOTE_RATE_LIMIT_PER_IP_ENTRIES_MAX` | No | `4096` | IPs per limit per pod (`1..=65536`). |
+
+### Mint and Melt Limits
+
+| Variable | Required | Default | Description |
+| --- | --- | --- | --- |
+| `MINT_MIN_AMOUNT` | No | `1` | Smallest mint in sats. |
+| `MINT_MAX_AMOUNT` | No | `1000000` | Largest mint in sats. |
+| `MELT_MIN_AMOUNT` | No | `1` | Smallest melt in sats. |
+| `MELT_MAX_AMOUNT` | No | `1000000` | Largest melt in sats. |
+| `MINT_LIABILITIES_MAX` | No | *(no cap)* | Most sats of ecash the mint may owe. |
+
+With `MINT_LIABILITIES_MAX` set, a mint quote whose amount would take the mint's liabilities past it
+gets HTTP 400 with code `20003` and a detail that names the limit. Liabilities are outstanding
+ecash plus paid quotes that nobody has minted yet, the same total as `serialmint admin solvency`.
+Swaps and melts go on, and a melt makes room again.
+
+A quote that is already out can always be paid and minted, even past the cap: refusing it would keep
+the payer's money. Unpaid quotes don't count, or anyone could block minting for free. So quotes
+paid within their 10-minute life can together overshoot the cap. Leave a margin for that. The
+server logs a warning at startup when the cap is unset.
 
 ### Database & Pool Sizing
 
@@ -641,7 +683,7 @@ allow it.
 
 ### Cryptographic Secrets
 
-All keys are standard padded base64 (except `LND_MACAROON`, which is hex). All four
+All keys are standard padded base64 (except the LND macaroons, which are hex). All four
 `CIPHER_KEY_*` values must be distinct.
 
 | Variable | Required | Size / Format | Description |
@@ -660,10 +702,27 @@ All keys are standard padded base64 (except `LND_MACAROON`, which is hex). All f
 | `LND_ENDPOINT` | Yes | `https://127.0.0.1:10009` | LND gRPC HTTPS URI (no creds/path/query). |
 | `LND_TLS_CERT` | Yes | *(dev placeholder)* | Base64-encoded 1-2 pinned PEM certs for LND TLS. |
 | `LND_MACAROON` | Yes | *(dev placeholder)* | Even-length hex LND macaroon (secret). |
+| `LND_PAY_MACAROON` | No | *(unset)* | Hex macaroon that pays melts (secret). |
 
 `LND_TLS_CERT` accepts 1 or 2 distinct PEM `CERTIFICATE` blocks for zero-downtime certificate
 rotation; see the LND TLS rotation section of the
 [liability reconciliation runbook](docs/runbooks/liability-reconciliation.md).
+
+#### Separate Paying Macaroon
+
+Without `LND_PAY_MACAROON`, `LND_MACAROON` does everything. With it, `LND_PAY_MACAROON` only sends
+payments (`offchain:write`), and `LND_MACAROON` does the rest: invoices, node info, balances and
+payment lookups. `LND_MACAROON` then doesn't need `offchain:write`, and without it can't spend.
+
+`LND_PAY_MACAROON` can be the macaroon of a litd account, whose balance then caps what the mint can
+spend. Invoices that wallets pay don't refill the account, so it only goes down until you credit
+it. When the balance can't cover a melt and its fee reserve, or litd is down, the wallet gets HTTP
+503 with `lightning payments are temporarily unavailable, try again later`, its proofs are unspent
+again, and mints go on. See
+[the stuck melts runbook](docs/runbooks/stuck-melts.md#the-paying-account-is-empty) to credit it.
+
+A paying macaroon that LND refuses doesn't stop the server: startup logs a warning, and
+`serialmint doctor` warns under `lnd_probe`.
 
 ### Lifecycle
 
@@ -684,8 +743,12 @@ All operator info variables are optional. When set, they must be non-empty.
 | `MINT_CONTACT` | No | Comma-separated `method:info` entries (e.g., `email:a@b`). |
 | `MINT_MOTD` | No | Message of the day displayed to wallets. |
 | `MINT_ICON_URL` | No | HTTP/HTTPS URL to mint icon image. |
-| `MINT_URLS` | No | Comma-separated list of public mint URLs. |
+| `MINT_URLS` | No | Comma-separated URLs that reach the mint, public one first. |
 | `MINT_TOS_URL` | No | HTTP/HTTPS URL to terms of service. |
+
+`MINT_URLS` is the one setting that names the mint. For a mint that is public and also on a tailnet,
+set `MINT_URLS=https://mint.example.com,https://mint.example.ts.net`. The mint doesn't check the
+`Host` header, so each URL that routes to it works. A token carries the URL its wallet used.
 
 ### Logging & OpenTelemetry
 
@@ -739,7 +802,7 @@ histogram also has `_bucket`, `_sum` and `_count` series.
 | `serialmint_lnd_tls_certificate_remaining_seconds` | | Remaining LND TLS cert validity (s). |
 | `serialmint_settlement_listening` | | 1 while subscribed to LND's settled invoices, else 0. |
 | `serialmint_quotes` | `quote_kind`, `quote_state` | Quotes that have yet to finish. |
-| `serialmint_quote_rate_limited_total` | `endpoint`, `scope` | Rate-limited quote requests. |
+| `serialmint_quote_rate_limited_total` | `endpoint`, `scope` | Rate-limited REST requests. |
 | `serialmint_cron_runs_total` | `cron_key`, `cron_outcome` | Cron runs that ended. |
 | `serialmint_cron_run_duration_seconds` | `cron_key`, `cron_outcome` | Claimed cron runs. |
 | `serialmint_cron_errors_total` | `cron_key`, `cron_stage` | Cron runner coordination errors. |
@@ -798,16 +861,17 @@ histogram also has `_bucket`, `_sum` and `_count` series.
   fully issued) and `melt` quotes `unpaid` or `pending`. Finished quotes aren't counted. Expired
   unpaid quotes are, until `expire-quotes` deletes them.
 - A Lightning call that succeeds has no `error_type`. `payment_failed` is a payment that LND gave
-  up on, and `cancelled` is a call that its caller stopped waiting for, on a timeout or a shutdown.
-  A payment that LND confirmed and that is still in flight when `pay_invoice` stops waiting has no
-  `error_type` either. One that LND did not confirm in time is `rpc`, and the outbox retries it.
-  `settled_invoices_after` waits for the stream to go idle, so it takes 150 ms or more. LND says
-  nothing on a new stream until it has an invoice to send, so with none `settled_invoices_after`
-  and `subscribe_settled` take 2 s or more.
-- `serialmint_quote_rate_limited_total` counts rejected quote creation requests by `endpoint`
-  (`mint_quote`, `melt_quote`) and `scope` (`per_ip`, `global`). Sustained `scope="per_ip"` spikes
+  up on, `payment_unavailable` is one that the paying macaroon's account couldn't cover or that
+  found litd down, and `cancelled` is a call that its caller stopped waiting for, on a timeout or a
+  shutdown. A payment that LND confirmed and that is still in flight when `pay_invoice` stops
+  waiting has no `error_type` either. One that LND did not confirm in time is `rpc`, and the outbox
+  retries it. `settled_invoices_after` waits for the stream to go idle, so it takes 150 ms or more.
+  LND says nothing on a new stream until it has an invoice to send, so with none
+  `settled_invoices_after` and `subscribe_settled` take 2 s or more.
+- `serialmint_quote_rate_limited_total` counts rejected REST requests by `endpoint` (`mint_quote`,
+  `melt_quote`, `melt`, `any`) and `scope` (`per_ip`, `global`). Sustained `scope="per_ip"` spikes
   behind a reverse proxy or ingress usually indicate missing `TRUSTED_PROXIES` CIDRs; check proxy
-  forwarding before raising the quote rate-limit variables.
+  forwarding before raising the rate-limit variables.
 
 ## Operations & Disaster Recovery
 

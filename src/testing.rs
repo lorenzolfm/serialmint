@@ -428,6 +428,10 @@ impl Served {
         }
     }
 
+    pub(crate) fn state(&self) -> (handlers::state::AppState, stop::Draining) {
+        (self.state.clone(), self.draining.clone())
+    }
+
     pub(crate) fn peer_router(
         &self,
         operational_controls: features::operational_controls::ControlsCache,

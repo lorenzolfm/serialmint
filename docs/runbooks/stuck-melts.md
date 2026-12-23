@@ -89,6 +89,24 @@ lncli trackpayment --json <payment_hash>
   missing history, lookup errors, mismatched preimages and stale failures on the node.
   Absence from a payment list cannot establish failure. Escalate unresolved discrepancies.
 
+### The paying account is empty
+
+With an `LND_PAY_MACAROON` from a litd account, a melt that the account can't cover isn't stuck: it
+fails at once, its proofs are released, and the wallet gets HTTP 503. The pod logs `the paying
+macaroon's account can't cover the melt or litd is down`, and
+`serialmint_lightning_call_duration_seconds_count` rises with `error_type="payment_unavailable"`.
+
+Check that litd is up, then check the balance and credit the account:
+
+```sh
+litcli accounts list
+litcli accounts credit <account_id> <satoshis>
+```
+
+Credit it with no more than the mint may lose. Melts work again without a restart. A melt can stay
+`PENDING` if an earlier dispatch wasn't confirmed, because litd may still reserve its amount. Its
+message keeps retrying, so follow the steps in this runbook for it.
+
 ## 3. Retry delivery only if safe
 
 For a transient error on a dead message, confirm the invoice is still valid and LND has

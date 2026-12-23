@@ -18,7 +18,7 @@ pub(crate) fn routes(
         axum::Router::new().route("/v1/mint/bolt11", axum::routing::post(post_mint)),
     );
     let quote_creation = crate::rest::budgeted::BudgetedRouter::new(
-        database::Budget::of(2),
+        database::Budget::of(3),
         axum::Router::new().route(
             "/v1/mint/quote/bolt11",
             axum::routing::post(post_mint_quote.layer(axum::middleware::from_fn_with_state(
@@ -172,6 +172,11 @@ async fn post_mint_quote(
         features::mint::QuoteOutcome::AmountOutOfRange => {
             return Err(crate::rest::cashu::CashuRefusal::protocol(
                 crate::rest::cashu::CashuProtocolError::AmountOutOfRange,
+            ));
+        },
+        features::mint::QuoteOutcome::LiabilitiesFull => {
+            return Err(crate::rest::cashu::CashuRefusal::protocol(
+                crate::rest::cashu::CashuProtocolError::LiabilitiesFull,
             ));
         },
         features::mint::QuoteOutcome::MintDisabled => {

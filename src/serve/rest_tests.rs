@@ -491,7 +491,11 @@ async fn quote_rate_limits_enforce_per_ip_and_global_budgets_and_honor_trusted_p
         ),
         handlers::rest::PerIpEntriesMax::new(std::num::NonZeroUsize::new(8).unwrap()),
     );
-    let quote_limits = handlers::rest::QuoteLimits { mint: endpoint, melt: endpoint };
+    let quote_limits = handlers::rest::QuoteLimits {
+        mint: endpoint,
+        melt: endpoint,
+        ..handlers::rest::QuoteLimits::DEFAULT
+    };
     let trusted_proxies = std::sync::Arc::clone(&state.trusted_proxies);
     let router =
         handlers::rest::router_with::<crate::serve::idle::Serving>(state, draining, quote_limits);
@@ -620,7 +624,11 @@ async fn quote_rate_limits_ignore_untrusted_forwarded_for_header() {
         ),
         handlers::rest::PerIpEntriesMax::new(std::num::NonZeroUsize::new(8).unwrap()),
     );
-    let quote_limits = handlers::rest::QuoteLimits { mint: endpoint, melt: endpoint };
+    let quote_limits = handlers::rest::QuoteLimits {
+        mint: endpoint,
+        melt: endpoint,
+        ..handlers::rest::QuoteLimits::DEFAULT
+    };
     let trusted_proxies = std::sync::Arc::clone(&state.trusted_proxies);
     let router =
         handlers::rest::router_with::<crate::serve::idle::Serving>(state, draining, quote_limits);

@@ -1268,6 +1268,7 @@ async fn an_idle_server_exports_no_spans_or_logs() {
         "the keys are the database's",
         "the keysets are ready",
         "LND is reachable",
+        "MINT_LIABILITIES_MAX is unset, so outstanding ecash has no cap",
         DISABLED_WARNING,
         "gRPC listening",
         "REST listening",

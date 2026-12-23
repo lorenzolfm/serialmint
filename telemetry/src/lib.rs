@@ -153,6 +153,8 @@ pub const QUOTE_RATE_LIMITED_METRIC: &str = "serialmint.quote.rate_limited";
 pub enum QuoteEndpoint {
     MintQuote,
     MeltQuote,
+    Melt,
+    AnyRequest,
 }
 
 impl QuoteEndpoint {
@@ -161,6 +163,8 @@ impl QuoteEndpoint {
         match self {
             Self::MintQuote => "mint_quote",
             Self::MeltQuote => "melt_quote",
+            Self::Melt => "melt",
+            Self::AnyRequest => "any",
         }
     }
 }
@@ -191,7 +195,7 @@ impl QuoteRateLimitMetrics {
     pub fn new(meter: &opentelemetry::metrics::Meter) -> Self {
         let rejected = meter
             .u64_counter(QUOTE_RATE_LIMITED_METRIC)
-            .with_description("Quote creation requests rejected by rate limiting")
+            .with_description("REST requests rejected by rate limiting")
             .with_unit("{request}")
             .build();
         Self { rejected }

@@ -87,7 +87,7 @@ async fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         },
         crate::commands::Command::Serve => {
             let settings = crate::environment::Settings::read()?;
-            serve(settings).await
+            Box::pin(serve(settings)).await
         },
         crate::commands::Command::Doctor { json } => Ok(crate::doctor::run(json).await?),
         crate::commands::Command::AdminCreate { solo } => {
@@ -146,6 +146,7 @@ async fn serve(
         lnd_endpoint,
         lnd_tls_certificate,
         lnd_macaroon,
+        lnd_pay_macaroon,
         drain_window,
         migrate_wait,
         operator_info,
@@ -158,7 +159,8 @@ async fn serve(
         &lnd_tls_certificate,
         lnd_macaroon.into_exposed(),
     )
-    .map_err(|error| format!("LND: {error}"))?;
+    .map_err(|error| format!("LND: {error}"))?
+    .with_pay_macaroon(lnd_pay_macaroon.map(crate::environment::Secret::into_exposed));
     let (cipher, indexes, mint_keys) =
         (std::sync::Arc::new(cipher), std::sync::Arc::new(indexes), std::sync::Arc::new(mint_keys));
     let schedule = serialmint::cron::Schedule::new(serialmint::crons::CRONS)
@@ -188,6 +190,9 @@ async fn serve(
         crate::readiness::environment_warnings(allow_tracked_dev_keys, Some(&relying_party))
     {
         tracing::warn!("{warning}");
+    }
+    if mint_limits.liabilities_max().is_none() {
+        tracing::warn!("MINT_LIABILITIES_MAX is unset, so outstanding ecash has no cap");
     }
     let mut watches = serialmint::watch::Builder::new();
     let mint_quote_watch = watches.hub::<features::mint::MintQuoteWatch>();
@@ -305,6 +310,16 @@ async fn serve(
         };
         if let Err(error) = wallet_probed {
             tracing::warn!(%error, "LND wallet balance probe failed");
+        }
+        let pay_macaroon_probed = tokio::select! {
+            biased;
+            signal = signals.next() => {
+                break 'ran failed(&format!("{} during the boot", signal.name()))
+            },
+            probed = lnd.probe_pay_macaroon() => probed,
+        };
+        if let Err(error) = pay_macaroon_probed {
+            tracing::warn!(%error, "LND paying macaroon probe failed");
         }
         let node_checked = tokio::select! {
             biased;

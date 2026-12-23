@@ -2,17 +2,41 @@ pub const RATE_LIMITED_METRIC: &str = telemetry::QUOTE_RATE_LIMITED_METRIC;
 
 pub const MINT_PER_IP_BURST_DEFAULT: std::num::NonZeroU32 = std::num::NonZeroU32::new(10).unwrap();
 pub const MINT_PER_IP_REFILL_MILLIS_DEFAULT: std::num::NonZeroU64 =
-    std::num::NonZeroU64::new(2_000).unwrap();
-pub const MINT_GLOBAL_BURST_DEFAULT: std::num::NonZeroU32 = std::num::NonZeroU32::new(20).unwrap();
+    std::num::NonZeroU64::new(6_000).unwrap();
+pub const MINT_GLOBAL_BURST_DEFAULT: std::num::NonZeroU32 = std::num::NonZeroU32::new(40).unwrap();
 pub const MINT_GLOBAL_REFILL_MILLIS_DEFAULT: std::num::NonZeroU64 =
     std::num::NonZeroU64::new(500).unwrap();
 
 pub const MELT_PER_IP_BURST_DEFAULT: std::num::NonZeroU32 = std::num::NonZeroU32::new(20).unwrap();
 pub const MELT_PER_IP_REFILL_MILLIS_DEFAULT: std::num::NonZeroU64 =
-    std::num::NonZeroU64::new(1_000).unwrap();
-pub const MELT_GLOBAL_BURST_DEFAULT: std::num::NonZeroU32 = std::num::NonZeroU32::new(40).unwrap();
+    std::num::NonZeroU64::new(3_000).unwrap();
+pub const MELT_GLOBAL_BURST_DEFAULT: std::num::NonZeroU32 = std::num::NonZeroU32::new(80).unwrap();
 pub const MELT_GLOBAL_REFILL_MILLIS_DEFAULT: std::num::NonZeroU64 =
     std::num::NonZeroU64::new(250).unwrap();
+
+const MELT_PAYMENT_DEFAULT: EndpointQuoteLimits = EndpointQuoteLimits::new(
+    BucketConfig::new(
+        std::num::NonZeroU32::new(10).unwrap(),
+        std::time::Duration::from_millis(5_000),
+    ),
+    BucketConfig::new(
+        std::num::NonZeroU32::new(40).unwrap(),
+        std::time::Duration::from_millis(500),
+    ),
+    PER_IP_ENTRIES_MAX_DEFAULT,
+);
+
+const REQUESTS_DEFAULT: EndpointQuoteLimits = EndpointQuoteLimits::new(
+    BucketConfig::new(
+        std::num::NonZeroU32::new(200).unwrap(),
+        std::time::Duration::from_millis(100),
+    ),
+    BucketConfig::new(
+        std::num::NonZeroU32::new(2_000).unwrap(),
+        std::time::Duration::from_millis(1),
+    ),
+    PER_IP_ENTRIES_MAX_DEFAULT,
+);
 
 pub const PER_IP_ENTRIES_LIMIT_MAX: std::num::NonZeroUsize =
     std::num::NonZeroUsize::new(65_536).unwrap();
@@ -204,6 +228,8 @@ impl EndpointQuoteLimits {
 pub struct QuoteLimits {
     pub mint: EndpointQuoteLimits,
     pub melt: EndpointQuoteLimits,
+    pub melt_payment: EndpointQuoteLimits,
+    pub requests: EndpointQuoteLimits,
 }
 
 impl QuoteLimits {
@@ -230,6 +256,8 @@ impl QuoteLimits {
             ),
             PER_IP_ENTRIES_MAX_DEFAULT,
         ),
+        melt_payment: MELT_PAYMENT_DEFAULT,
+        requests: REQUESTS_DEFAULT,
     };
 }
 
@@ -249,6 +277,18 @@ const fn refusal_detail(
         },
         (telemetry::QuoteEndpoint::MeltQuote, telemetry::QuoteRateLimitScope::Global) => {
             "too many melt quote requests, try again"
+        },
+        (telemetry::QuoteEndpoint::Melt, telemetry::QuoteRateLimitScope::PerIp) => {
+            "too many melt requests from this address, try again"
+        },
+        (telemetry::QuoteEndpoint::Melt, telemetry::QuoteRateLimitScope::Global) => {
+            "too many melt requests, try again"
+        },
+        (telemetry::QuoteEndpoint::AnyRequest, telemetry::QuoteRateLimitScope::PerIp) => {
+            "too many requests from this address, try again"
+        },
+        (telemetry::QuoteEndpoint::AnyRequest, telemetry::QuoteRateLimitScope::Global) => {
+            "too many requests, try again"
         },
     }
 }
@@ -514,7 +554,7 @@ impl QuoteLimiter {
         let Some(crate::rest::PeerAddress(peer)) = peer else {
             tracing::error!(
                 endpoint = self.endpoint.as_str(),
-                "a quote request arrived with no peer address"
+                "a rate limited request arrived with no peer address"
             );
             return Err(crate::rest::cashu::CashuRefusal::internal());
         };
@@ -555,8 +595,8 @@ impl QuoteLimiter {
         client: std::net::IpAddr,
         now: tokio::time::Instant,
     ) -> Result<(), QuoteLimitRefusal> {
-        let client = client.to_canonical();
-        assert_eq!(client, client.to_canonical());
+        let client = features::forwarded::limit_key(client);
+        assert_eq!(client, features::forwarded::limit_key(client));
         let entries_max = self.limits.per_ip_entries_max.get();
         assert!(entries_max <= PER_IP_ENTRIES_LIMIT_MAX.get());
         assert!(state.per_ip.len() <= entries_max);
@@ -605,6 +645,17 @@ pub(crate) async fn enforce(
         return axum::response::IntoResponse::into_response(refusal);
     }
     next.run(request).await
+}
+
+pub(crate) async fn enforce_beside_probes(
+    limiter: axum::extract::State<QuoteLimiter>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if crate::rest::PROBE_PATHS.contains(&request.uri().path()) {
+        return next.run(request).await;
+    }
+    enforce(limiter, request, next).await
 }
 
 #[cfg(test)]

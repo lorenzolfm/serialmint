@@ -98,7 +98,7 @@ impl WsLimiter {
     }
 
     fn try_acquire(&self, client: std::net::IpAddr) -> Result<WsPermit, WsLimitRefusal> {
-        let client = client.to_canonical();
+        let client = features::forwarded::limit_key(client);
         let mut counts = self.per_ip.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let count = counts.get(&client).copied().unwrap_or(0);
         assert!(count <= self.per_ip_max.get());

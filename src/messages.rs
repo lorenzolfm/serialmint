@@ -205,6 +205,20 @@ impl crate::outbox::Outside for features::melt::PayRequested {
                     "melt payment failed"
                 );
             },
+            crate::lightning::PaymentOutcome::Unavailable => {
+                if !delivery.is_first_delivery() {
+                    return Err(Box::new(DispatchUnconfirmedError));
+                }
+                let outcome =
+                    features::melt::payment_unavailable(&pool, quote_digest, payment.state_version)
+                        .await?;
+                tracing::warn!(
+                    message.id = %*id,
+                    payment_hash = %payment.payment_hash.to_hex(),
+                    failed = matches!(outcome, features::melt::FailOutcome::Failed { .. }),
+                    "the paying macaroon's account can't cover the melt or litd is down"
+                );
+            },
             crate::lightning::PaymentOutcome::InFlight => {
                 tracing::info!(
                     message.id = %*id,
@@ -898,7 +912,7 @@ mod tests {
                             crate::lightning::PaymentState::Failed { created_at: None },
                         );
                     },
-                    Err(_) => {},
+                    Ok(crate::lightning::PaymentOutcome::Unavailable) | Err(_) => {},
                 }
                 return Box::pin(std::future::ready(outcome));
             }
@@ -1022,6 +1036,22 @@ mod tests {
             ],
         );
 
+        let refused_preimage = database::queries::melt_quotes::PaymentPreimage::new([0x94; 32]);
+        let refused_hash = refused_preimage.payment_hash();
+        lightning.push_pay_outcomes(
+            refused_hash,
+            [
+                Err(crate::lightning::LightningError::Rpc(
+                    "SendPaymentV2 timed out before confirming payment".to_owned(),
+                )),
+                Ok(crate::lightning::PaymentOutcome::Unavailable),
+                Ok(crate::lightning::PaymentOutcome::Succeeded {
+                    preimage: refused_preimage,
+                    fee_paid_satoshis: 1,
+                }),
+            ],
+        );
+
         let inflight_preimage = database::queries::melt_quotes::PaymentPreimage::new([0x92; 32]);
         let inflight_hash = inflight_preimage.payment_hash();
         lightning
@@ -1122,6 +1152,35 @@ mod tests {
         };
         assert!(matches!(
             retry_found.quote.state(),
+            database::queries::melt_quotes::MeltQuoteState::Paid { .. }
+        ));
+
+        let (refused_quote_id, refused_msg_id, _) =
+            start_melt(refused_preimage, "refused-after-timeout").await;
+        for attempts in 1..=2 {
+            wait_until("unconfirmed dispatch kept for a retry", async || {
+                (outbox_row(&pg, refused_msg_id).await == Some((attempts, false, false)))
+                    .then_some(())
+            })
+            .await;
+            let _ = current.fetch_add(900, std::sync::atomic::Ordering::SeqCst);
+        }
+        wait_until("refused melt finished", async || {
+            outbox_row(&pg, refused_msg_id).await.is_none().then_some(())
+        })
+        .await;
+        let refused_calls = vec!["pay", "track", "pay", "track", "pay"];
+        assert_eq!(lightning.calls_for(refused_hash), refused_calls);
+        let features::melt::FindQuoteOutcome::Found(refused_found) = database::within(
+            database::Budget::of(1),
+            features::melt::find_quote(&pool, refused_quote_id),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected refused quote Found");
+        };
+        assert!(matches!(
+            refused_found.quote.state(),
             database::queries::melt_quotes::MeltQuoteState::Paid { .. }
         ));
 

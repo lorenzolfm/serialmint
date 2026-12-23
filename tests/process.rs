@@ -1256,6 +1256,47 @@ async fn doctor_and_serve_reject_readonly_and_invoice_macaroons() {
 }
 
 #[tokio::test]
+async fn a_paying_macaroon_that_lnd_refuses_is_a_warning_and_the_mint_still_serves() {
+    const REFUSED: &str = "0f0e0d0c0b0a0908";
+    let test_database = database::testing::test_database().await;
+    let unpaying = [
+        ("info", "read"),
+        ("invoices", "read"),
+        ("invoices", "write"),
+        ("offchain", "read"),
+        ("onchain", "read"),
+        ("macaroon", "read"),
+    ];
+    let lnd = lnd::MockLnd::start_with_permissions(LND_MACAROON.1, &unpaying).await;
+    let environment = [
+        ("LND_ENDPOINT", lnd.endpoint()),
+        ("LND_TLS_CERT", lnd.tls_cert_base64()),
+        ("LND_PAY_MACAROON", REFUSED),
+        ("MINT_LIABILITIES_MAX", "500000"),
+    ];
+    let booted =
+        booted::Booted::start("serve_pay_macaroon", test_database.url(), &environment).await;
+    let ended = booted.terminate().await;
+    ended.well();
+    assert!(ended.stdout.contains("LND paying macaroon probe failed"), "{}", ended.stdout);
+    assert!(!ended.stdout.contains(REFUSED), "{}", ended.stdout);
+    assert!(!ended.stdout.contains("MINT_LIABILITIES_MAX is unset"), "{}", ended.stdout);
+
+    let mut doctor =
+        booted::command("doctor_pay_macaroon", test_database.url(), Some(&lnd), &environment);
+    let output = tokio::time::timeout(WAIT_MAX, doctor.args(["doctor", "--json"]).output())
+        .await
+        .unwrap()
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(output.status.success(), "{report}");
+    let mut checks = report["checks"].as_array().unwrap().iter();
+    let probe = checks.find(|item| item["name"] == "lnd_probe").unwrap();
+    assert_eq!(probe["status"], "warn", "{probe}");
+    assert!(probe["detail"].as_str().unwrap().contains("LND_PAY_MACAROON"), "{probe}");
+}
+
+#[tokio::test]
 async fn doctor_and_serve_reject_unsynced_lnd() {
     let test_database = database::testing::test_database().await;
     let unsynced = lnd::MockLnd::start_unsynced(LND_MACAROON.1).await;

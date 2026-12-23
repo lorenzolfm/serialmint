@@ -2241,7 +2241,17 @@ pub async fn failed(
     quote_digest: database::queries::mint_quotes::QuoteDigest,
     expected_state_version: u32,
 ) -> Result<FailOutcome, database::Error> {
-    fail_quote(database, quote_digest, expected_state_version, None).await
+    let cause = database::queries::melt_quotes::UnpaidCause::Failed;
+    fail_quote(database, quote_digest, expected_state_version, None, cause).await
+}
+
+pub async fn payment_unavailable(
+    database: &database::Pool,
+    quote_digest: database::queries::mint_quotes::QuoteDigest,
+    expected_state_version: u32,
+) -> Result<FailOutcome, database::Error> {
+    let cause = database::queries::melt_quotes::UnpaidCause::PaymentUnavailable;
+    fail_quote(database, quote_digest, expected_state_version, None, cause).await
 }
 
 pub async fn reconcile_failed(
@@ -2251,8 +2261,14 @@ pub async fn reconcile_failed(
     let Some(dispatch) = InactiveDispatch::from_state(melt.outbox_state) else {
         return Ok(FailOutcome::DispatchInProgress);
     };
-    fail_quote(database, melt.quote.quote_digest(), melt.quote.state_version(), Some(dispatch))
-        .await
+    fail_quote(
+        database,
+        melt.quote.quote_digest(),
+        melt.quote.state_version(),
+        Some(dispatch),
+        database::queries::melt_quotes::UnpaidCause::Failed,
+    )
+    .await
 }
 
 async fn fail_quote(
@@ -2260,6 +2276,7 @@ async fn fail_quote(
     quote_digest: database::queries::mint_quotes::QuoteDigest,
     expected_state_version: u32,
     expected_dispatch: Option<InactiveDispatch>,
+    cause: database::queries::melt_quotes::UnpaidCause,
 ) -> Result<FailOutcome, database::Error> {
     database
         .write(async move |connection| {
@@ -2294,7 +2311,7 @@ async fn fail_quote(
                     return Ok(FailOutcome::DispatchChanged);
                 }
             }
-            let quote = fail_commit_loaded(connection, quote).await?;
+            let quote = fail_commit_loaded(connection, quote, cause).await?;
             Ok(FailOutcome::Failed { quote })
         })
         .await
@@ -2303,6 +2320,7 @@ async fn fail_quote(
 async fn fail_commit_loaded(
     connection: &mut database::WriteConnection<'_>,
     quote: database::queries::melt_quotes::MeltQuote,
+    cause: database::queries::melt_quotes::UnpaidCause,
 ) -> Result<Box<database::queries::melt_quotes::MeltQuote>, database::Error> {
     let quote_digest = quote.quote_digest();
     let pay_message_id = quote
@@ -2322,7 +2340,7 @@ async fn fail_commit_loaded(
     let deleted_change =
         database::queries::melt_quotes::delete_change_outputs(connection, quote.id()).await?;
     assert!(deleted_change <= usize::from(database::queries::melt_quotes::CHANGE_OUTPUTS_MAX));
-    let unpaid_quote = database::queries::melt_quotes::clear_pending(connection, &quote)
+    let unpaid_quote = database::queries::melt_quotes::clear_pending(connection, &quote, cause)
         .await?
         .unwrap_or_else(|| unreachable!("FOR UPDATE lock holds pending quote at state_version"));
     crate::watch::changed::<MeltQuoteWatch>(connection, &quote_digest).await?;
@@ -2609,7 +2627,12 @@ async fn reconcile_stuck_melt_in_transaction(
                 ));
             }
             crate::admin_step_up::record_passed(connection, passed).await?;
-            let quote = fail_commit_loaded(connection, quote).await?;
+            let quote = fail_commit_loaded(
+                connection,
+                quote,
+                database::queries::melt_quotes::UnpaidCause::Failed,
+            )
+            .await?;
             Ok(std::ops::ControlFlow::Continue(ReconcileStuckMeltOutcome::Failed { quote }))
         },
     }

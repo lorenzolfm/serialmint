@@ -75,6 +75,7 @@ async fn evaluate(settings: crate::environment::DoctorSettings) -> DoctorReport 
         lnd_endpoint,
         lnd_tls_certificate,
         lnd_macaroon,
+        lnd_pay_macaroon,
     } = settings;
 
     let now = serialmint::clock::now_utc();
@@ -91,7 +92,8 @@ async fn evaluate(settings: crate::environment::DoctorSettings) -> DoctorReport 
     let certificate = lnd_tls_certificate.as_ref();
     let tls = check_lnd_tls_certificate(certificate, now);
     let probe = async |database: DatabaseState<'_>| {
-        check_lnd_probe(lnd_endpoint.as_ref(), certificate, lnd_macaroon, database).await
+        let endpoint = lnd_endpoint.as_ref();
+        check_lnd_probe(endpoint, certificate, lnd_macaroon, lnd_pay_macaroon, database).await
     };
     let [registrations, capacity, migrations, keys, lnd] = if let Some(database_url) = database_url
     {
@@ -563,6 +565,7 @@ async fn check_lnd_probe(
     endpoint: Option<&serialmint::lightning::LndEndpoint>,
     certificate: Option<&serialmint::lightning::LndTlsCertificate>,
     macaroon: Option<crate::environment::Secret<serialmint::lightning::LndMacaroon>>,
+    pay_macaroon: Option<crate::environment::Secret<serialmint::lightning::LndMacaroon>>,
     database: DatabaseState<'_>,
 ) -> crate::readiness::CheckResult {
     let failed = |detail| crate::readiness::CheckResult {
@@ -581,7 +584,9 @@ async fn check_lnd_probe(
         certificate,
         macaroon.into_exposed(),
     ) {
-        Ok(client) => client,
+        Ok(client) => {
+            client.with_pay_macaroon(pay_macaroon.map(crate::environment::Secret::into_exposed))
+        },
         Err(error) => return failed(error.to_string()),
     };
     let node = match client.probe().await {
@@ -621,9 +626,27 @@ async fn check_lnd_probe(
         Ok(Ok(
             binding @ (features::mint::LightningNodeInspection::Matched
             | features::mint::LightningNodeInspection::Unbound),
-        )) => check_cursor_bootstrap(&pool, &client, binding, node.identity_pubkey).await,
+        )) => {
+            let checked =
+                check_cursor_bootstrap(&pool, &client, binding, node.identity_pubkey).await;
+            with_pay_macaroon_probe(checked, client.probe_pay_macaroon().await)
+        },
         Ok(Err(error)) => failed(error.to_string()),
         Err(_) => failed("database LND identity inspection timed out".to_owned()),
+    }
+}
+
+fn with_pay_macaroon_probe(
+    checked: crate::readiness::CheckResult,
+    probed: Result<(), serialmint::lightning::LightningError>,
+) -> crate::readiness::CheckResult {
+    let Err(error) = probed else {
+        return checked;
+    };
+    crate::readiness::CheckResult {
+        name: checked.name,
+        status: checked.status.max(crate::readiness::CheckStatus::Warn),
+        detail: format!("{}; {error}", checked.detail),
     }
 }
 
