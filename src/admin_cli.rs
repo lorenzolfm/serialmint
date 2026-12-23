@@ -2255,6 +2255,16 @@ const fn state_command(rpc: features::admin_permissions::Rpc) -> Option<&'static
     }
 }
 
+fn invalid_field_command(
+    rpc: features::admin_permissions::Rpc,
+    field: &str,
+) -> Option<&'static str> {
+    match field {
+        "password" | "totp_code" | "recovery_code" | "reason" => None,
+        _ => state_command(rpc),
+    }
+}
+
 const fn recovery_command(
     rpc: features::admin_permissions::Rpc,
     refusal: handlers::grpc::admin::refusal::Refusal,
@@ -2267,7 +2277,20 @@ const fn recovery_command(
             Some("serialmint admin change-password")
         },
         handlers::grpc::admin::refusal::Refusal::LockedOut
-        | handlers::grpc::admin::refusal::Refusal::ChangedMeanwhile => None,
+        | handlers::grpc::admin::refusal::Refusal::ChangedMeanwhile
+        | handlers::grpc::admin::refusal::Refusal::TotpOff
+        | handlers::grpc::admin::refusal::Refusal::GrantToOneself
+        | handlers::grpc::admin::refusal::Refusal::RevokeOfOneself
+        | handlers::grpc::admin::refusal::Refusal::PasskeysFull
+        | handlers::grpc::admin::refusal::Refusal::NoChallenge
+        | handlers::grpc::admin::refusal::Refusal::ChallengeExpired
+        | handlers::grpc::admin::refusal::Refusal::PasskeyNameTaken
+        | handlers::grpc::admin::refusal::Refusal::CredentialTaken
+        | handlers::grpc::admin::refusal::Refusal::NoPasskey
+        | handlers::grpc::admin::refusal::Refusal::NoLivePasskey
+        | handlers::grpc::admin::refusal::Refusal::NoStepUpChallenge
+        | handlers::grpc::admin::refusal::Refusal::StepUpExpired
+        | handlers::grpc::admin::refusal::Refusal::NoControlChange => None,
         handlers::grpc::admin::refusal::Refusal::TotpOn => Some("serialmint admin totp remove"),
         handlers::grpc::admin::refusal::Refusal::NoTotpEnrolment
         | handlers::grpc::admin::refusal::Refusal::TotpEnrolmentExpired => {
@@ -2282,7 +2305,21 @@ const fn recovery_command(
         handlers::grpc::admin::refusal::Refusal::MessageHasPendingMelt => {
             Some("serialmint admin melts list-pending")
         },
-        _ => state_command(rpc),
+        handlers::grpc::admin::refusal::Refusal::NotACronKey
+        | handlers::grpc::admin::refusal::Refusal::NoCron
+        | handlers::grpc::admin::refusal::Refusal::NoActiveKeyset
+        | handlers::grpc::admin::refusal::Refusal::ActiveKeysetChanged
+        | handlers::grpc::admin::refusal::Refusal::DerivationIndexExhausted
+        | handlers::grpc::admin::refusal::Refusal::NoDeadMessage
+        | handlers::grpc::admin::refusal::Refusal::DeadMessageExpired
+        | handlers::grpc::admin::refusal::Refusal::MessageNotDead
+        | handlers::grpc::admin::refusal::Refusal::NoMeltQuote
+        | handlers::grpc::admin::refusal::Refusal::MeltPaymentHashMismatch
+        | handlers::grpc::admin::refusal::Refusal::MeltAlreadyPaid
+        | handlers::grpc::admin::refusal::Refusal::MeltNotPending
+        | handlers::grpc::admin::refusal::Refusal::MeltPreimageMismatch
+        | handlers::grpc::admin::refusal::Refusal::MeltDispatchInProgress
+        | handlers::grpc::admin::refusal::Refusal::MeltAttemptChanged => state_command(rpc),
     }
 }
 
@@ -2318,7 +2355,7 @@ fn format_status(rpc: features::admin_permissions::Rpc, status: &tonic::Status) 
             (cause.to_owned(), command.map_or_default(run))
         },
         Some(handlers::grpc::admin::refusal::Detail::InvalidField(_)) | None => {
-            let command = argument.and_then(|_| state_command(rpc));
+            let command = argument.and_then(|(field, _)| invalid_field_command(rpc, field));
             (cause.to_owned(), command.map_or_default(run))
         },
     };
@@ -6074,6 +6111,11 @@ mod tests {
                 "not allowed: the admin is locked out after failed sign-ins: try again later",
             ),
             (
+                features::admin_permissions::Rpc::RotateKeyset,
+                refused(handlers::grpc::admin::refusal::Refusal::StepUpExpired),
+                "not possible now: passkey: the challenge to step up expired: begin again",
+            ),
+            (
                 features::admin_permissions::Rpc::ReconcileStuckMelt,
                 refused(handlers::grpc::admin::refusal::Refusal::MeltPaymentHashMismatch),
                 "--payment-hash: does not match the melt quote's payment hash; run `serialmint \
@@ -6269,6 +6311,11 @@ mod tests {
         let resolve = [&resolve[..], &settle[..]].concat();
         let settle_input = format!("yes\n{}\npw\n\n", preimage.to_hex());
         let settle_input = settle_input.as_str();
+        let credentials = [
+            ("password", "password"),
+            ("totp_code", "TOTP code"),
+            ("recovery_code", "recovery code"),
+        ];
         let grant = ["permissions", "grant", uid, "ListKeysets"];
         let revoke = ["permissions", "revoke", uid, "ListKeysets"];
         let dismiss = ["messages", "dismiss", "7", "--reason", "why"];
@@ -6295,7 +6342,7 @@ mod tests {
                 "",
             ),
             (&["totp", "confirm"], "pw\n123456\n", &[("totp_code", "TOTP code")], ""),
-            (&["totp", "remove"], "pw\n\n", &[("password", "password")], ""),
+            (&["totp", "remove"], "pw\n\n", &credentials, ""),
             (&["list"], "", &[("after", "--after")], ""),
             (
                 &["permissions", "list", uid],
@@ -6325,6 +6372,7 @@ mod tests {
                 ],
                 keysets,
             ),
+            (&rotate, "yes\npw\n\n", &credentials, ""),
             (
                 &["logs", "list"],
                 "",
@@ -6353,7 +6401,6 @@ mod tests {
                     ("id", "--id"),
                     ("expected_pay_message_id", "--pay-message-id"),
                     ("expected_payment_hash", "--payment-hash"),
-                    ("reason", "--reason"),
                     ("resolution.settle.preimage", "--preimage (secret prompt)"),
                     ("resolution.settle.fee_paid_satoshis", "--fee-paid"),
                 ],
@@ -6365,15 +6412,19 @@ mod tests {
                 &[
                     ("quote_digest", "<quote-digest>"),
                     ("expected_state_version", "--state-version"),
-                    ("reason", "--reason"),
                     ("resolution.settle.preimage", "--preimage (secret prompt)"),
                     ("resolution.settle.fee_paid_satoshis", "--fee-paid"),
                 ],
                 melts,
             ),
+            (&reconcile, settle_input, &credentials, ""),
+            (&reconcile, settle_input, &[("reason", "--reason")], ""),
+            (&resolve, settle_input, &credentials, ""),
+            (&resolve, settle_input, &[("reason", "--reason")], ""),
             (&["messages", "list-dead"], "", &[("address", "--address"), ("after", "--after")], ""),
             (&["messages", "revive", "7"], "yes\n", &[("id", "<id>")], dead),
-            (&dismiss, "yes\n", &[("id", "<id>"), ("reason", "--reason")], dead),
+            (&dismiss, "yes\n", &[("id", "<id>")], dead),
+            (&dismiss, "yes\n", &[("reason", "--reason")], ""),
             (&["controls", "set", "--motd", "hi"], "", &[("set", "--motd")], ""),
         ];
         for (args, input, fields, next_step) in cases {
