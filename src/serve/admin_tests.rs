@@ -2859,6 +2859,46 @@ async fn an_admin_reads_its_permissions_the_limits_the_paying_account_and_the_ac
 }
 
 #[tokio::test]
+async fn solvency_asks_lnd_only_for_a_permitted_admin_and_while_the_report_is_still_read() {
+    let lightning = std::sync::Arc::new(serialmint::lightning::FakeLightning::new());
+    let served = crate::testing::Served::start_with_lightning(std::sync::Arc::clone(&lightning))
+        .await
+        .unwrap();
+    let mut client = client(&served.admin_url).await;
+    let token = changed_as(&served, &mut client, EMAIL).await;
+    let calls = || (lightning.reserve_balance_calls(), lightning.paying_account_calls());
+
+    let unknown = "A".repeat(43);
+    for (refused, code) in
+        [(&unknown, tonic::Code::Unauthenticated), (&token, tonic::Code::PermissionDenied)]
+    {
+        let request = with_token(crate::proto::admin::GetSolvencyRequest {}, refused);
+        assert_eq!(client.get_solvency(request).await.err().unwrap().code(), code);
+    }
+    assert_eq!(calls(), (0, 0));
+
+    grant_all(&served, EMAIL).await;
+    let look = served.look().await.unwrap();
+    look.batch_execute("BEGIN; LOCK TABLE keyset_balance_deltas IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let release = async {
+        let asked = async {
+            while calls() != (1, 1) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), asked).await.unwrap();
+        look.batch_execute("COMMIT").await.unwrap();
+    };
+    let request = with_token(crate::proto::admin::GetSolvencyRequest {}, &token);
+    let (solvency, ()) = tokio::join!(client.get_solvency(request), release);
+
+    assert!(solvency.unwrap().into_inner().evaluation.unwrap().solvent);
+    assert_eq!(calls(), (1, 1));
+}
+
+#[tokio::test]
 async fn personal_data_is_redacted_from_admins_and_logs_only_when_asked() {
     let served = crate::testing::Served::start().await.unwrap();
     let mut client = client(&served.admin_url).await;

@@ -714,7 +714,9 @@ async fn check_solvency_once_with_metrics(
     metrics: &SolvencyMetrics,
 ) -> Result<SolvencyChecked, crate::cron::Error> {
     let pool = context.database.pool();
-    let report = features::solvency::report(&pool).await?;
+    let (report, balances) =
+        tokio::join!(features::solvency::report(&pool), context.lightning.reserve_balances());
+    let report = report?;
 
     let ledger_anomalies = u64::try_from(report.ledger_anomalies.len())
         .unwrap_or_else(|_| unreachable!("ledger anomalies count fits in u64"));
@@ -730,7 +732,6 @@ async fn check_solvency_once_with_metrics(
         );
     }
 
-    let balances = context.lightning.reserve_balances().await;
     let evaluated = balances.and_then(|balances| report.evaluate(balances));
     let evaluation = evaluated.inspect_err(|error| {
         let reason = match error {
@@ -1413,6 +1414,7 @@ mod tests {
         peak_in_flight: std::sync::atomic::AtomicUsize,
         started: tokio::sync::watch::Sender<usize>,
         cancelled: tokio::sync::watch::Sender<usize>,
+        reserves_asked: tokio::sync::Notify,
     }
 
     impl StubLightning {
@@ -1431,6 +1433,7 @@ mod tests {
                 peak_in_flight: std::sync::atomic::AtomicUsize::new(0),
                 started,
                 cancelled,
+                reserves_asked: tokio::sync::Notify::new(),
             }
         }
 
@@ -1495,7 +1498,10 @@ mod tests {
     impl features::solvency::ReserveBalance for StubLightning {
         fn reserve_balances(&self) -> features::solvency::ReserveBalanceFuture<'_> {
             let reserves = self.reserves.lock().unwrap().clone().expect("unused in melt test");
-            Box::pin(async move { reserves })
+            Box::pin(async move {
+                self.reserves_asked.notify_one();
+                reserves
+            })
         }
     }
 
@@ -3442,6 +3448,68 @@ mod tests {
         assert_eq!(overflow_errors.len(), 1);
         assert_eq!(overflow_errors[0].0, 1);
         assert_eq!(overflow_errors[0].1.get("reason").map(String::as_str), Some("unavailable"));
+    }
+
+    #[tokio::test]
+    async fn check_solvency_asks_lnd_while_the_database_still_works_on_the_report() {
+        let reserves = features::solvency::LndBalances {
+            channel_local_satoshis: 16,
+            ..features::solvency::LndBalances::default()
+        };
+        let (test_database, context, lightning, _keyset, _signature) =
+            setup_solvency_context(Ok(reserves)).await;
+        let (client, connection) =
+            tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(connection);
+        client
+            .batch_execute("BEGIN; LOCK TABLE keyset_balance_deltas IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+
+        let harness = MetricHarness::new();
+        let check = database::within(
+            database::Budget::of(1),
+            crate::crons::check_solvency_once_with_metrics(&context, &harness.metrics),
+        );
+        let release = async {
+            let asked = lightning.reserves_asked.notified();
+            tokio::time::timeout(std::time::Duration::from_secs(10), asked).await.unwrap();
+            client.batch_execute("COMMIT").await.unwrap();
+        };
+        let (checked, ()) = tokio::join!(check, release);
+
+        assert!(checked.unwrap().solvent);
+    }
+
+    #[tokio::test]
+    async fn check_solvency_reports_the_database_error_and_no_metric_when_lnd_fails_too() {
+        let (test_database, context, _lightning, _keyset, _signature) = setup_solvency_context(
+            Err(features::solvency::ReserveBalanceError::Unavailable("lnd offline".to_owned())),
+        )
+        .await;
+        let (client, connection) =
+            tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(connection);
+        client
+            .batch_execute("ALTER TABLE keyset_balance_deltas RENAME TO keyset_balance_deltas_gone")
+            .await
+            .unwrap();
+
+        let harness = MetricHarness::new();
+        let error = database::within(
+            database::Budget::of(1),
+            crate::crons::check_solvency_once_with_metrics(&context, &harness.metrics),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(error.downcast_ref::<database::Error>().is_some(), "{error}");
+        let collected = harness.collect();
+        assert_eq!(gauge_points(&collected, "serialmint.solvency.ledger_anomalies"), Vec::new());
+        assert_eq!(
+            counter_points(&collected, "serialmint.solvency.reserve_check_errors"),
+            Vec::new()
+        );
     }
 
     #[tokio::test]

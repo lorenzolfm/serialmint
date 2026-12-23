@@ -8,16 +8,6 @@ impl<R> Recorded<R> {
         Recorded(self.0.map(answer))
     }
 
-    pub(super) async fn then<T, Answered>(self, answer: impl FnOnce(R) -> Answered) -> Recorded<T>
-    where
-        Answered: Future<Output = T>,
-    {
-        match self.0 {
-            Ok(value) => Recorded(Ok(answer(value).await)),
-            Err(status) => Recorded(Err(status)),
-        }
-    }
-
     pub(super) fn into_result(self) -> Result<R, tonic::Status> {
         self.0
     }
@@ -87,25 +77,121 @@ impl PermittedCall {
         Recorded(recorded.await.map_err(crate::grpc::admin::log_error).flatten())
     }
 
+    pub(super) async fn run_alongside<Input, R, T, Work, Beside>(
+        self,
+        input: Result<Input, tonic::Status>,
+        work: Work,
+        beside: impl FnOnce() -> Beside,
+    ) -> Recorded<(R, T)>
+    where
+        Work: AsyncFn(
+            &mut database::WriteConnection<'_>,
+            &features::admin_permissions::Permitted,
+            &Input,
+        ) -> Result<Result<R, tonic::Status>, database::Error>,
+        Beside: Future<Output = T>,
+    {
+        let permitted = std::sync::Arc::new(tokio::sync::Notify::new());
+        let gate = std::sync::Arc::clone(&permitted);
+        let recorded = self.run(input, async move |connection, admin, input| {
+            gate.notify_one();
+            work(connection, admin, input).await
+        });
+        alongside(recorded, &permitted, beside).await
+    }
+
     pub(super) async fn refuse<R>(self, status: tonic::Status) -> Recorded<R> {
         let refused: Result<std::convert::Infallible, _> = Err(status);
         self.run(refused, async |_, _, never| match *never {}).await
     }
 }
 
+async fn alongside<R, T, Beside: Future<Output = T>>(
+    recorded: impl Future<Output = Recorded<R>>,
+    permitted: &tokio::sync::Notify,
+    beside: impl FnOnce() -> Beside,
+) -> Recorded<(R, T)> {
+    Recorded(tokio::try_join!(async { recorded.await.into_result() }, async {
+        permitted.notified().await;
+        Ok(beside().await)
+    }))
+}
+
 #[cfg(test)]
 mod tests {
+    fn recorded<R>(result: Result<R, tonic::Status>) -> crate::grpc::admin::audited::Recorded<R> {
+        crate::grpc::admin::audited::Recorded(result)
+    }
+
     #[tokio::test]
-    async fn only_what_was_recorded_as_done_is_followed_up_and_a_refusal_stays_one() {
-        let recorded = |result| crate::grpc::admin::audited::Recorded(result);
+    async fn what_runs_alongside_starts_once_permitted_and_before_the_transaction_ends() {
+        let (permitted, started) = (tokio::sync::Notify::new(), tokio::sync::Notify::new());
+        let transaction = async {
+            permitted.notify_one();
+            started.notified().await;
+            recorded(Ok(20))
+        };
 
-        let done = recorded(Ok(20)).then(async |value| value + 1).await.map(|value| value * 2);
-        let refused = recorded(Err(tonic::Status::not_found("none")))
-            .then(async |_: i32| -> i32 { panic!("a refused request was followed up") })
-            .await
-            .map(|_| -> i32 { panic!("a refused request was answered") });
+        let both = crate::grpc::admin::audited::alongside(transaction, &permitted, async || {
+            started.notify_one();
+            22
+        });
 
-        assert_eq!(done.into_result().unwrap(), 42);
-        assert_eq!(refused.into_result().unwrap_err().code(), tonic::Code::NotFound);
+        assert_eq!(both.await.map(|(work, beside)| work + beside).into_result().unwrap(), 42);
+    }
+
+    #[tokio::test]
+    async fn the_transaction_ends_without_waiting_for_what_runs_alongside() {
+        let (permitted, ended) = (tokio::sync::Notify::new(), tokio::sync::Notify::new());
+        let transaction = async {
+            permitted.notify_one();
+            ended.notify_one();
+            recorded(Ok(20))
+        };
+
+        let both = crate::grpc::admin::audited::alongside(transaction, &permitted, async || {
+            ended.notified().await;
+            22
+        });
+
+        assert_eq!(both.await.into_result().unwrap(), (20, 22));
+    }
+
+    #[tokio::test]
+    async fn a_refused_request_starts_nothing_alongside() {
+        let permitted = tokio::sync::Notify::new();
+        let transaction =
+            async { recorded::<i32>(Err(tonic::Status::permission_denied("no grant"))) };
+
+        let both =
+            crate::grpc::admin::audited::alongside(transaction, &permitted, async || -> i32 {
+                panic!("a refused request ran something alongside")
+            });
+
+        let refused = both.await.into_result().unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn a_request_refused_on_a_retry_neither_waits_for_nor_returns_what_ran_alongside() {
+        for pending in [true, false] {
+            let (permitted, started) = (tokio::sync::Notify::new(), tokio::sync::Notify::new());
+            let transaction = async {
+                permitted.notify_one();
+                started.notified().await;
+                recorded::<i32>(Err(tonic::Status::unauthenticated("revoked")))
+            };
+
+            let both =
+                crate::grpc::admin::audited::alongside(transaction, &permitted, async || {
+                    started.notify_one();
+                    if pending {
+                        std::future::pending::<()>().await;
+                    }
+                });
+
+            let refused = both.await.into_result().unwrap_err();
+            assert_eq!(refused.code(), tonic::Code::Unauthenticated, "{pending}");
+        }
     }
 }

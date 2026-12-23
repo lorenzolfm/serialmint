@@ -2605,18 +2605,21 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         call: crate::grpc::admin::audited::PermittedCall,
         _: tonic::Request<crate::grpc::whole::admin::GetSolvencyRequest>,
     ) -> Recorded<crate::proto::admin::GetSolvencyResponse> {
-        let recorded = call.run(Ok(()), async |connection, permitted, ()| {
-            features::solvency::report_for_admin(connection, permitted).await.map(Ok)
-        });
-        let reported = recorded.await.then(async |report| {
-            let reserves = features::solvency::reserves_against(&report, admin.0.reserves.as_ref());
-            let paying_account =
-                features::solvency::paying_account_status(admin.0.paying_account.as_deref());
-            let (reserves, paying_account) = tokio::join!(reserves, paying_account);
+        let recorded = call.run_alongside(
+            Ok(()),
+            async |connection, permitted, ()| {
+                features::solvency::report_for_admin(connection, permitted).await.map(Ok)
+            },
+            async || {
+                tokio::join!(
+                    admin.0.reserves.reserve_balances(),
+                    features::solvency::paying_account_status(admin.0.paying_account.as_deref()),
+                )
+            },
+        );
+        recorded.await.map(|(report, (balances, paying_account))| {
+            let reserves = features::solvency::reserves_against(&report, balances);
             let liabilities_max = admin.0.mint_limits.liabilities_max();
-            (report, reserves, paying_account, liabilities_max)
-        });
-        reported.await.map(|(report, reserves, paying_account, liabilities_max)| {
             let keysets = report
                 .keysets
                 .into_iter()
