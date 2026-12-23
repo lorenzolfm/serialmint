@@ -227,6 +227,9 @@ To bootstrap an admin with every permission, use `--solo` only when no active ad
 printf 'admin@example.com\n' | serialmint admin create --solo
 ```
 
+All four commands show an `Admin email:` prompt on stderr when stdin and stderr are terminals.
+Otherwise they read the email without a prompt. The line can end in LF or CRLF.
+
 For an existing account, choose the command that matches the task. Both `remove-passkeys`
 and `deactivate` end active sessions. These commands and `sync-permissions` display the target
 email and prompt for `yes` when stdin and stderr are terminals. If either is redirected, pass
