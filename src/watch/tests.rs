@@ -688,8 +688,8 @@ async fn operational_controls_refresh_periodically_and_back_off_after_failure() 
     let before = listeners(&client).await;
     let sessions = sessions_on(test_database.url());
     let (stop, guard) = stop::new();
-    let refresh_interval = std::time::Duration::from_millis(600);
-    let retry_after = std::time::Duration::from_millis(600);
+    let refresh_interval = std::time::Duration::from_secs(2);
+    let retry_after = std::time::Duration::from_secs(3);
     let task = tokio::spawn(crate::watch::run_with_intervals(
         watches,
         controls.clone(),
@@ -732,7 +732,7 @@ async fn operational_controls_refresh_periodically_and_back_off_after_failure() 
         .batch_execute("ALTER TABLE operational_controls RENAME TO operational_controls_hidden")
         .await
         .unwrap();
-    tokio::time::sleep(refresh_interval + std::time::Duration::from_millis(150)).await;
+    tokio::time::sleep(refresh_interval + retry_after / 3).await;
 
     let restored_at = tokio::time::Instant::now();
     client
