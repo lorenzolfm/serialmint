@@ -684,10 +684,14 @@ const SERIAL: database::queries::outbox::Room =
     database::queries::outbox::Room::Open(database::queries::outbox::OpenRoom::Serial);
 
 const NOTHING_SWEPT: database::queries::outbox::Maintenance =
-    database::queries::outbox::Maintenance { expired: vec![], buried: 0, released: 0 };
+    database::queries::outbox::Maintenance { expired: vec![], buried: vec![], released: 0 };
 
 fn swept(buried: usize, released: usize) -> database::queries::outbox::Maintenance {
-    database::queries::outbox::Maintenance { expired: vec![], buried, released }
+    database::queries::outbox::Maintenance {
+        expired: vec![],
+        buried: vec![ADDRESS; buried],
+        released,
+    }
 }
 
 fn swept_expired(
@@ -696,7 +700,7 @@ fn swept_expired(
 ) -> database::queries::outbox::Maintenance {
     database::queries::outbox::Maintenance {
         expired: vec![database::queries::outbox::Expired { id, address }],
-        buried: 0,
+        buried: vec![],
         released: 0,
     }
 }
@@ -1628,7 +1632,7 @@ async fn assert_past_what_one_maintenance_expires(setup: &Setup) -> Result<(), F
         assert_eq!((claim.messages, claim.next_due), (vec![], None));
         let maintenance = setup.maintain(&[ADDRESS]).await?;
         assert_eq!(maintenance.expired.len(), expired);
-        assert_eq!((maintenance.buried, maintenance.released), (0, 0));
+        assert_eq!((maintenance.buried.len(), maintenance.released), (0, 0));
         assert_eq!(maintenance.reached_a_cap(), expired == expired_max);
     }
     let rows = setup.rows().await?;

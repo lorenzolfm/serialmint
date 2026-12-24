@@ -37,14 +37,13 @@ impl diesel::serialize::ToSql<diesel::sql_types::Timestamptz, diesel::pg::Pg> fo
 pub(crate) mod sealed {
     #[derive(Debug, Clone, Copy)]
     pub struct Counted {
-        pub count: fn(&'static str, u64),
+        pub count: fn(&'static str),
         pub name: &'static str,
-        pub amount: u64,
     }
 
     impl Counted {
         pub fn take(self) {
-            (self.count)(self.name, self.amount);
+            (self.count)(self.name);
         }
     }
 
@@ -235,13 +234,8 @@ impl<'connection> WriteConnection<'connection> {
         Self { read: ReadConnection::new(connection, now, metrics), on_commit: Vec::new() }
     }
 
-    pub fn count_on_commit(
-        &mut self,
-        count: fn(&'static str, u64),
-        name: &'static str,
-        amount: u64,
-    ) {
-        self.on_commit.push(sealed::Counted { count, name, amount });
+    pub fn count_on_commit(&mut self, count: fn(&'static str), name: &'static str) {
+        self.on_commit.push(sealed::Counted { count, name });
     }
 }
 

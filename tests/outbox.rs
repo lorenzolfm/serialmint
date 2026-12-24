@@ -1992,7 +1992,48 @@ static SINGLE_STALE_AND_PING: [serialmint::outbox::Handler; 3] = [
 ];
 
 #[tokio::test]
+async fn a_message_handled_and_not_deleted_counts_once_a_later_delivery_deletes_it() {
+    let counted = Counted::start();
+    let (test_database, client) = setup().await;
+    client
+        .batch_execute(
+            "CREATE FUNCTION refuse() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+             BEGIN
+               RAISE EXCEPTION 'refused';
+             END $$;
+             CREATE TRIGGER refuse BEFORE DELETE ON outbox EXECUTE FUNCTION refuse();",
+        )
+        .await
+        .unwrap();
+    let address = <Ping as serialmint::outbox::Message>::ADDRESS.get();
+    let database = database_on(test_database.url());
+
+    let refused = Worker::start(&PINGS, test_database.url(), database.clone(), HOUR);
+    let id = send(&database, &Ping).await;
+    until("the ping", async || pinged().contains(&id).then_some(())).await;
+    refused.stop().await;
+    let left = rows(&client).await;
+    assert_eq!(left.iter().map(|row| (row.claimed, row.dead)).collect::<Vec<_>>(), [(true, false)]);
+    counted.expect(address, 1, [0, 0, 0]);
+
+    client
+        .batch_execute(
+            "DROP TRIGGER refuse ON outbox;
+             UPDATE outbox SET created_at = now() - INTERVAL '2 seconds',
+               available_at = now() - INTERVAL '1 second'",
+        )
+        .await
+        .unwrap();
+    let worker = Worker::start(&PINGS, test_database.url(), database, HOUR);
+    until_empty(&client).await;
+    worker.stop().await;
+    assert_eq!(pinged(), [id, id]);
+    counted.expect(address, 1, [0, 0, 1]);
+}
+
+#[tokio::test]
 async fn a_notified_claim_sweeps_nothing_and_a_maintenance_tick_expires_buries_and_releases() {
+    let counted = Counted::start();
     let (test_database, client) = setup().await;
     let database = database_on(test_database.url());
     let start = |maintain_every| {
@@ -2055,4 +2096,17 @@ async fn a_notified_claim_sweeps_nothing_and_a_maintenance_tick_expires_buries_a
     states.sort_unstable();
     assert_eq!(states, [(0, false, false, true), (12, false, true, false)]);
     assert_eq!(SINGLES.lock().unwrap().len(), 1);
+    let processed = [
+        ("dead ping", 0),
+        ("dead single", 1),
+        ("dead stale", 0),
+        ("expired ping", 0),
+        ("expired single", 0),
+        ("expired stale", 1),
+        ("handled ping", 4),
+        ("handled single", 1),
+        ("handled stale", 0),
+    ]
+    .map(|(labels, messages)| (labels.to_owned(), messages));
+    assert_eq!(counted.points("serialmint.outbox.processed"), processed.into());
 }

@@ -178,42 +178,28 @@ fn counters() -> &'static Counters {
     })
 }
 
-fn address_attribute(address: database::queries::outbox::Address) -> opentelemetry::KeyValue {
-    opentelemetry::KeyValue::new("message.address", address.get())
+fn address_attribute(address: &'static str) -> opentelemetry::KeyValue {
+    opentelemetry::KeyValue::new("message.address", address)
 }
 
 pub fn count_from_zero(address: database::queries::outbox::Address) {
-    let Counters { created, processed } = counters();
-    created.add(0, &[address_attribute(address)]);
+    counters().created.add(0, &[address_attribute(address.get())]);
     for outcome in [Outcome::Handled, Outcome::Dead, Outcome::Expired] {
-        let outcome = opentelemetry::KeyValue::new("message.outcome", outcome.name());
-        processed.add(0, &[address_attribute(address), outcome]);
+        add_processed(address, outcome, 0);
     }
 }
 
-pub fn count_processed(
-    address: Option<database::queries::outbox::Address>,
-    outcome: Outcome,
-    messages: u64,
-) {
-    let mut attributes = vec![opentelemetry::KeyValue::new("message.outcome", outcome.name())];
-    attributes.extend(address.map(address_attribute));
-    counters().processed.add(messages, &attributes);
+pub fn count_processed(address: database::queries::outbox::Address, outcome: Outcome) {
+    add_processed(address, outcome, 1);
 }
 
-fn count_created(
-    connection: &mut database::WriteConnection<'_>,
-    address: database::queries::outbox::Address,
-    messages: u64,
-) {
-    connection.count_on_commit(
-        |address, messages| {
-            let address = opentelemetry::KeyValue::new("message.address", address);
-            counters().created.add(messages, &[address]);
-        },
-        address.get(),
-        messages,
-    );
+fn add_processed(address: database::queries::outbox::Address, outcome: Outcome, messages: u64) {
+    let outcome = opentelemetry::KeyValue::new("message.outcome", outcome.name());
+    counters().processed.add(messages, &[address_attribute(address.get()), outcome]);
+}
+
+fn count_created(address: &'static str) {
+    counters().created.add(1, &[address_attribute(address)]);
 }
 
 pub async fn send(
@@ -229,7 +215,7 @@ pub async fn send(
         outgoing.concurrency,
     )
     .await?;
-    count_created(connection, outgoing.address, 1);
+    connection.count_on_commit(count_created, outgoing.address.get());
     Ok(id)
 }
 

@@ -661,20 +661,20 @@ pub struct Claim {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Maintenance {
     pub expired: Vec<Expired>,
-    pub buried: usize,
+    pub buried: Vec<Address>,
     pub released: usize,
 }
 
 impl Maintenance {
     #[must_use]
     pub const fn swept_any(&self) -> bool {
-        !self.expired.is_empty() || self.buried > 0 || self.released > 0
+        !self.expired.is_empty() || !self.buried.is_empty() || self.released > 0
     }
 
     #[must_use]
     pub fn reached_a_cap(&self) -> bool {
         self.expired.len() == usize::from(EXPIRED_MAX.get())
-            || self.buried == usize::from(BURIED_MAX.get())
+            || self.buried.len() == usize::from(BURIED_MAX.get())
             || self.released == usize::from(RELEASED_MAX.get())
     }
 }
@@ -1018,18 +1018,16 @@ async fn maintain_expire(
                 crate::schema::outbox::claim.eq(None::<crate::types::Uuidv7>),
                 crate::schema::outbox::last_error.eq(last_error),
             ));
-    let expired_rows: Vec<ExpiredRow> = end
-        .returning(ExpiredRow::as_returning())
-        .get_at_most(connection, EXPIRED_MAX.get())
-        .await?;
+    let expired_rows: Vec<EndedRow> =
+        end.returning(EndedRow::as_returning()).get_at_most(connection, EXPIRED_MAX.get()).await?;
     let expired = expired_rows
         .into_iter()
-        .map(|ExpiredRow { id, address }| Expired { id, address: named(id, &address, addresses) });
+        .map(|EndedRow { id, address }| Expired { id, address: named(id, &address, addresses) });
     Ok(expired.collect())
 }
 
 struct LapsedRecovery {
-    buried: usize,
+    buried: Vec<Address>,
     released: usize,
 }
 
@@ -1058,7 +1056,7 @@ async fn maintain_recover_lapsed(
             .for_update()
             .skip_locked()
     };
-    let buried = {
+    let buried_rows: Vec<EndedRow> = {
         let ids =
             base().filter(NotShortOf::new(attempts, tries_max)).limit(i64::from(BURIED_MAX.get()));
         let error =
@@ -1069,9 +1067,14 @@ async fn maintain_recover_lapsed(
                 crate::schema::outbox::claim.eq(None::<crate::types::Uuidv7>),
                 crate::schema::outbox::last_error.eq(Some(error)),
             ))
-            .execute_at_most(connection, usize::from(BURIED_MAX.get()))
+            .returning(EndedRow::as_returning())
+            .get_at_most(connection, BURIED_MAX.get())
             .await?
     };
+    let buried: Vec<_> = buried_rows
+        .into_iter()
+        .map(|EndedRow { id, address }| named(id, &address, addresses))
+        .collect();
     let released = {
         let ids =
             base().filter(ShortOf::new(attempts, tries_max)).limit(i64::from(RELEASED_MAX.get()));
@@ -1085,7 +1088,7 @@ async fn maintain_recover_lapsed(
             .execute_at_most(connection, usize::from(RELEASED_MAX.get()))
             .await?
     };
-    assert!(buried <= usize::from(BURIED_MAX.get()), "{buried} buried");
+    assert!(buried.len() <= usize::from(BURIED_MAX.get()), "{} buried", buried.len());
     assert!(released <= usize::from(RELEASED_MAX.get()), "{released} released");
     Ok(LapsedRecovery { buried, released })
 }
@@ -1182,7 +1185,7 @@ struct HeldAddress {
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::outbox, check_for_backend(diesel::pg::Pg))]
-struct ExpiredRow {
+struct EndedRow {
     id: MessageId,
     address: AddressText,
 }
