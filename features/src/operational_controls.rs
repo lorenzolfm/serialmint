@@ -6,7 +6,22 @@ const _: () = assert!(!REFRESH_INTERVAL.is_zero());
 
 pub const DISABLED_METRIC: &str = "serialmint.operational_controls.disabled";
 
-type CircuitBreakers = [(&'static str, bool); 2];
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Control {
+    Mint,
+    Melt,
+}
+
+impl Control {
+    const ALL: [Self; 2] = [Self::Mint, Self::Melt];
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Mint => "mint",
+            Self::Melt => "melt",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Snapshot {
@@ -16,14 +31,18 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    const fn circuit_breakers(&self) -> CircuitBreakers {
-        [("mint", self.mint_disabled), ("melt", self.melt_disabled)]
+    const fn is_disabled(&self, control: Control) -> bool {
+        let Self { mint_disabled, melt_disabled, motd: _ } = self;
+        match control {
+            Control::Mint => *mint_disabled,
+            Control::Melt => *melt_disabled,
+        }
     }
 
     #[must_use]
     pub fn active_circuit_breakers(&self) -> Vec<&'static str> {
-        let breakers = self.circuit_breakers().into_iter();
-        breakers.filter_map(|(control, disabled)| disabled.then_some(control)).collect()
+        let active = Control::ALL.into_iter().filter(|control| self.is_disabled(*control));
+        active.map(Control::name).collect()
     }
 
     fn from_state(state: database::queries::operational_controls::State) -> Self {
@@ -72,15 +91,19 @@ impl DisabledGauge {
     }
 
     fn record(&self, snapshot: &Snapshot) {
-        for (control, disabled) in snapshot.circuit_breakers() {
-            self.0.record(u64::from(disabled), &[opentelemetry::KeyValue::new("control", control)]);
+        for control in Control::ALL {
+            let disabled = u64::from(snapshot.is_disabled(control));
+            self.0.record(disabled, &[opentelemetry::KeyValue::new("control", control.name())]);
         }
     }
 }
 
-fn log_transitions(before: CircuitBreakers, after: CircuitBreakers, state_version: u64) {
-    for ((control, was_disabled), (_, disabled)) in before.into_iter().zip(after) {
-        match (was_disabled, disabled) {
+fn log_transitions(before: &VersionedSnapshot, after: &VersionedSnapshot) {
+    assert!(before.state_version <= after.state_version);
+    let state_version = after.state_version;
+    for breaker in Control::ALL {
+        let control = breaker.name();
+        match (before.snapshot.is_disabled(breaker), after.snapshot.is_disabled(breaker)) {
             (false, true) => tracing::warn!(control, state_version, "circuit breaker activated"),
             (true, false) => tracing::info!(control, state_version, "circuit breaker cleared"),
             (false, false) | (true, true) => {},
@@ -124,9 +147,7 @@ impl ControlsCache {
     }
 
     pub fn update(&self, next: VersionedSnapshot) {
-        let state_version = next.state_version;
-        let after = next.snapshot.circuit_breakers();
-        let mut before = after;
+        let mut transition = None;
         self.current.send_if_modified(|current| {
             if next.state_version < current.state_version {
                 return false;
@@ -135,11 +156,14 @@ impl ControlsCache {
                 return false;
             }
             self.disabled.record(&next.snapshot);
-            before = current.snapshot.circuit_breakers();
-            *current = next;
+            let after = next.clone();
+            let before = std::mem::replace(current, next);
+            transition = Some((before, after));
             true
         });
-        log_transitions(before, after, state_version);
+        if let Some((before, after)) = transition {
+            log_transitions(&before, &after);
+        }
     }
 }
 

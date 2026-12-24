@@ -955,8 +955,9 @@ histogram also has `_bucket`, `_sum` and `_count` series.
   unpaid quotes are, until `expire-quotes` deletes them.
 - Every pod exports `serialmint_operational_controls_disabled` from its boot on, with `control`
   `mint` (new mint quotes) and `melt` (new melt quotes and new melts). It shows the switches that
-  the pod itself enforces, so a pod that hasn't yet seen a change differs from the others, usually
-  for 30 seconds at most. Alert when
+  the pod has cached, as its `GET /v1/info` does, so a pod that hasn't yet seen a change differs
+  from the others, usually for 30 seconds at most. Even that pod refuses what a new pause stops,
+  because it also checks the database before it stores a quote or starts a melt. Alert when
   `max by (control) (serialmint_operational_controls_disabled) == 1` holds for longer than your
   maintenance takes, such as `for: 1h`. To resume, see `controls set` under
   [gRPC Operator Subcommands](#grpc-operator-subcommands).
