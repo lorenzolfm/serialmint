@@ -48,6 +48,63 @@ fn database_on(url: &str) -> database_runtime::Database {
     database_ahead(url, time::Duration::ZERO)
 }
 
+struct Counted {
+    meters: opentelemetry_sdk::metrics::SdkMeterProvider,
+    exporter: opentelemetry_sdk::metrics::InMemoryMetricExporter,
+}
+
+impl Counted {
+    fn start() -> Self {
+        let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+        let reader = opentelemetry_sdk::metrics::PeriodicReader::builder(exporter.clone()).build();
+        let meters =
+            opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader).build();
+        opentelemetry::global::set_meter_provider(meters.clone());
+        Self { meters, exporter }
+    }
+
+    fn points(&self, name: &str) -> std::collections::BTreeMap<String, u64> {
+        self.meters.force_flush().unwrap();
+        let finished = self.exporter.get_finished_metrics().unwrap();
+        let points = finished
+            .last()
+            .unwrap()
+            .scope_metrics()
+            .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
+            .filter(|metric| metric.name() == name)
+            .flat_map(|metric| {
+                let opentelemetry_sdk::metrics::data::AggregatedMetrics::U64(
+                    opentelemetry_sdk::metrics::data::MetricData::Sum(sum),
+                ) = metric.data()
+                else {
+                    panic!("{name} counts whole numbers");
+                };
+                sum.data_points()
+            });
+        points
+            .map(|point| {
+                let mut labels: Vec<_> =
+                    point.attributes().map(|label| label.value.to_string()).collect();
+                labels.sort();
+                (labels.join(" "), point.value())
+            })
+            .collect()
+    }
+
+    fn expect(&self, address: &str, created: u64, [dead, expired, handled]: [u64; 3]) {
+        let points = self.points("serialmint.outbox.created");
+        assert_eq!(points, [(address.to_owned(), created)].into());
+        let processed = [("dead", dead), ("expired", expired), ("handled", handled)].map(
+            |(outcome, messages)| {
+                let mut labels = [address, outcome];
+                labels.sort_unstable();
+                (labels.join(" "), messages)
+            },
+        );
+        assert_eq!(self.points("serialmint.outbox.processed"), processed.into());
+    }
+}
+
 struct Worker {
     guard: stop::Guard,
     running: tokio::task::JoinHandle<Result<(), stop::Error>>,
@@ -254,6 +311,7 @@ async fn a_rolled_back_send_is_never_handled_and_a_retried_one_once() {
         fn fail_with(sqlstate: diesel::sql_types::Text) -> diesel::sql_types::Integer;
     }
 
+    let counted = Counted::start();
     let (test_database, client) = setup().await;
     client
         .batch_execute(
@@ -300,6 +358,7 @@ async fn a_rolled_back_send_is_never_handled_and_a_retried_one_once() {
     until_empty(&client).await;
     tokio::time::sleep(QUIET).await;
     worker.stop().await;
+    counted.expect(<Ping as serialmint::outbox::Message>::ADDRESS.get(), 1, [0, 0, 1]);
     assert_eq!(pinged(), [id]);
 }
 
@@ -564,6 +623,7 @@ static ONCES: [serialmint::outbox::Handler; 1] = [serialmint::outbox::Handler::o
 
 #[tokio::test]
 async fn a_message_of_one_try_dies_at_its_first_failure_and_revived_is_handled_under_its_id() {
+    let counted = Counted::start();
     let (test_database, client) = setup().await;
     let database = database_on(test_database.url());
     let worker = Worker::start(&ONCES, test_database.url(), database.clone(), HOUR);
@@ -596,6 +656,7 @@ async fn a_message_of_one_try_dies_at_its_first_failure_and_revived_is_handled_u
     assert_eq!(revived, database::queries::outbox::Revival::Revived);
     until_empty(&client).await;
     worker.stop().await;
+    counted.expect(<Once as serialmint::outbox::Message>::ADDRESS.get(), 1, [1, 0, 1]);
     assert_eq!(*ONCE_CALLS.lock().unwrap(), [(id, 1, 0), (id, 1, 1)]);
 }
 
@@ -650,6 +711,7 @@ async fn until_expired(client: &tokio_postgres::Client) -> Row {
 
 #[tokio::test]
 async fn a_failing_handler_s_message_expires_before_its_last_try_and_is_never_tried_again() {
+    let counted = Counted::start();
     let (test_database, client) = setup().await;
     let (microseconds, clock) = set_clock();
     let start = microseconds.load(std::sync::atomic::Ordering::SeqCst);
@@ -682,6 +744,7 @@ async fn a_failing_handler_s_message_expires_before_its_last_try_and_is_never_tr
     microseconds.fetch_add(year, std::sync::atomic::Ordering::SeqCst);
     tokio::time::sleep(QUIET).await;
     worker.stop().await;
+    counted.expect(<Stale as serialmint::outbox::Message>::ADDRESS.get(), 1, [0, 1, 0]);
     assert_eq!(STALE_CALLS.load(std::sync::atomic::Ordering::SeqCst), 3);
     assert_eq!(rows(&client).await, [row]);
 }
@@ -1929,7 +1992,48 @@ static SINGLE_STALE_AND_PING: [serialmint::outbox::Handler; 3] = [
 ];
 
 #[tokio::test]
+async fn a_message_handled_and_not_deleted_counts_once_a_later_delivery_deletes_it() {
+    let counted = Counted::start();
+    let (test_database, client) = setup().await;
+    client
+        .batch_execute(
+            "CREATE FUNCTION refuse() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+             BEGIN
+               RAISE EXCEPTION 'refused';
+             END $$;
+             CREATE TRIGGER refuse BEFORE DELETE ON outbox EXECUTE FUNCTION refuse();",
+        )
+        .await
+        .unwrap();
+    let address = <Ping as serialmint::outbox::Message>::ADDRESS.get();
+    let database = database_on(test_database.url());
+
+    let refused = Worker::start(&PINGS, test_database.url(), database.clone(), HOUR);
+    let id = send(&database, &Ping).await;
+    until("the ping", async || pinged().contains(&id).then_some(())).await;
+    refused.stop().await;
+    let left = rows(&client).await;
+    assert_eq!(left.iter().map(|row| (row.claimed, row.dead)).collect::<Vec<_>>(), [(true, false)]);
+    counted.expect(address, 1, [0, 0, 0]);
+
+    client
+        .batch_execute(
+            "DROP TRIGGER refuse ON outbox;
+             UPDATE outbox SET created_at = now() - INTERVAL '2 seconds',
+               available_at = now() - INTERVAL '1 second'",
+        )
+        .await
+        .unwrap();
+    let worker = Worker::start(&PINGS, test_database.url(), database, HOUR);
+    until_empty(&client).await;
+    worker.stop().await;
+    assert_eq!(pinged(), [id, id]);
+    counted.expect(address, 1, [0, 0, 1]);
+}
+
+#[tokio::test]
 async fn a_notified_claim_sweeps_nothing_and_a_maintenance_tick_expires_buries_and_releases() {
+    let counted = Counted::start();
     let (test_database, client) = setup().await;
     let database = database_on(test_database.url());
     let start = |maintain_every| {
@@ -1992,4 +2096,17 @@ async fn a_notified_claim_sweeps_nothing_and_a_maintenance_tick_expires_buries_a
     states.sort_unstable();
     assert_eq!(states, [(0, false, false, true), (12, false, true, false)]);
     assert_eq!(SINGLES.lock().unwrap().len(), 1);
+    let processed = [
+        ("dead ping", 0),
+        ("dead single", 1),
+        ("dead stale", 0),
+        ("expired ping", 0),
+        ("expired single", 0),
+        ("expired stale", 1),
+        ("handled ping", 4),
+        ("handled single", 1),
+        ("handled stale", 0),
+    ]
+    .map(|(labels, messages)| (labels.to_owned(), messages));
+    assert_eq!(counted.points("serialmint.outbox.processed"), processed.into());
 }

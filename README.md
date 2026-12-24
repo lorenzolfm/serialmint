@@ -895,6 +895,8 @@ histogram also has `_bucket`, `_sum` and `_count` series.
 | `serialmint_cron_run_duration_seconds` | `cron_key`, `cron_outcome` | Claimed cron runs. |
 | `serialmint_cron_errors_total` | `cron_key`, `cron_stage` | Cron runner coordination errors. |
 | `serialmint_outbox` | `message_state`, `message_address` | Messages that the outbox holds. |
+| `serialmint_outbox_created_total` | `message_address` | Messages sent, once committed. |
+| `serialmint_outbox_processed_total` | `message_address`, `message_outcome` | Messages done. |
 | `serialmint_mint_settled_without_quote_total` | | Settled invoices that match no quote. |
 | `admin_logs_unanswered_total` | | Admin requests whose log holds no code. |
 | `db_client_operation_duration_seconds` | operation, call site, `error_type` | SQL statements. |
@@ -921,6 +923,10 @@ histogram also has `_bucket`, `_sum` and `_count` series.
   `serialmint_outbox`. A leader that loses its lock keeps running as a standby and sets them to
   `0`. After a deploy, a former leader's last points linger for a few minutes. So take the `max`
   across pods.
+- `serialmint_outbox_processed_total` counts a message once it is `handled`, `dead` or `expired`,
+  not each failed try. A message that was handled but couldn't be deleted isn't counted yet: it is
+  delivered again, and counts when it ends. A dead message that is revived counts again when it
+  ends.
 - The solvency gauges come from whichever pod last ran `check-solvency`. Any other pod that ran it
   before keeps exporting what it saw then, so with several pods their series can disagree.
 - When the LND reserve check fails, `serialmint_solvency_ledger_anomalies` still updates, because

@@ -79,6 +79,7 @@ impl Mode {
 #[derive(Debug, PartialEq, Eq)]
 enum Delivered {
     Handled,
+    Undeleted,
     Lost,
     Failed(String),
     Undecoded { type_name: &'static str, error: String },
@@ -202,7 +203,7 @@ fn deliver_outside<M: Outside>(
             Ok(false) => Delivered::Lost,
             Err(error) => {
                 tracing::warn!(%error, "an outbox message was handled, and not deleted");
-                Delivered::Handled
+                Delivered::Undeleted
             },
         }
     })
@@ -782,16 +783,21 @@ fn next_maintain_at(
     at
 }
 
-fn log_maintenance(maintenance: &database::queries::outbox::Maintenance) {
+fn report_maintenance(maintenance: &database::queries::outbox::Maintenance) {
     let database::queries::outbox::Maintenance { expired, buried, released } = maintenance;
-    let (buried, released) = (*buried, *released);
-    if buried > 0 {
+    let released = *released;
+    for address in buried {
+        features::outbox::count_processed(*address, features::outbox::Outcome::Dead);
+    }
+    if !buried.is_empty() {
+        let buried = buried.len();
         tracing::error!(buried, "outbox messages are dead, their last try lost");
     }
     if released > 0 {
         tracing::warn!(released, "outbox messages had lapsed claims released");
     }
     for database::queries::outbox::Expired { id, address } in expired {
+        features::outbox::count_processed(*address, features::outbox::Outcome::Expired);
         let (id, address) = (**id, address.get());
         tracing::warn!(message.id = id, message.address = address, "an outbox message expired");
     }
@@ -806,6 +812,9 @@ pub async fn run(
     if outbox.handlers.is_empty() {
         stop.closed().await;
         return Ok(());
+    }
+    for address in outbox.addresses() {
+        features::outbox::count_from_zero(address);
     }
     let writes = Writes {
         database: context.database.clone(),
@@ -870,7 +879,7 @@ pub async fn run(
             let answered = tokio::time::Instant::now();
             maintain_at = match maintained {
                 Ok(maintenance) => {
-                    log_maintenance(&maintenance);
+                    report_maintenance(&maintenance);
                     wanted |= maintenance.swept_any();
                     next_maintain_at(answered, &maintenance, outbox.maintain_every)
                 },
@@ -960,14 +969,19 @@ pub async fn run(
                     );
                     let (context, writes) = (context.clone(), writes.clone());
                     let delivery = async move {
-                        let hold = message.hold();
+                        let (hold, address) = (message.hold(), message.address());
                         let delivery =
                             (handler.deliver)(context, writes.clone(), message, deadline);
                         let due_again = match Caught(Some(delivery)).await {
                             Delivered::Handled => {
+                                features::outbox::count_processed(
+                                    address,
+                                    features::outbox::Outcome::Handled,
+                                );
                                 tracing::debug!("outbox message handled");
                                 None
                             },
+                            Delivered::Undeleted => None,
                             Delivered::Lost => {
                                 tracing::warn!(
                                     "an outbox message's claim had passed to another worker"
@@ -975,11 +989,11 @@ pub async fn run(
                                 None
                             },
                             Delivered::Failed(error) => {
-                                put_back(&writes, hold, &error, &error).await
+                                put_back(&writes, address, hold, &error, &error).await
                             },
                             Delivered::Undecoded { type_name, error } => {
                                 let (recorded, logged) = undecoded(type_name, &error);
-                                put_back(&writes, hold, &recorded, &logged).await
+                                put_back(&writes, address, hold, &recorded, &logged).await
                             },
                         };
                         (slot, due_again.map(|at| at_instant(answered, claim_now, at)))
@@ -1209,6 +1223,7 @@ fn held(
 
 async fn put_back(
     writes: &Writes,
+    address: database::queries::outbox::Address,
     hold: database::queries::outbox::Hold,
     recorded: &str,
     error: &str,
@@ -1223,10 +1238,12 @@ async fn put_back(
             Some(at)
         },
         Ok(database::queries::outbox::PutBack::Dead) => {
+            features::outbox::count_processed(address, features::outbox::Outcome::Dead);
             tracing::error!(error, "an outbox message failed its last try, and is dead");
             None
         },
         Ok(database::queries::outbox::PutBack::Expired) => {
+            features::outbox::count_processed(address, features::outbox::Outcome::Expired);
             tracing::warn!(error, "an outbox message failed, and expired");
             None
         },
@@ -1740,8 +1757,11 @@ mod tests {
         let released_max = usize::from(database::queries::outbox::RELEASED_MAX.get());
         let soon = std::time::Duration::from_millis(20);
         for (released, apart) in [(0, every), (released_max - 1, every), (released_max, soon)] {
-            let maintenance =
-                database::queries::outbox::Maintenance { expired: vec![], buried: 0, released };
+            let maintenance = database::queries::outbox::Maintenance {
+                expired: vec![],
+                buried: vec![],
+                released,
+            };
             let at = crate::outbox::next_maintain_at(answered, &maintenance, every);
             assert_eq!(at, answered + apart, "{released} released");
         }
