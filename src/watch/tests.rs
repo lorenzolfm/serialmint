@@ -685,7 +685,18 @@ async fn operational_controls_refresh_periodically_and_back_off_after_failure() 
 
     let watches = crate::watch::Builder::bounded(STREAMS, crate::watch::IDLE_MAX).build();
     let controls = features::operational_controls::ControlsCache::default();
-    let before = listeners(&client).await;
+    let opening_state = database::queries::operational_controls::State {
+        mint_disabled: false,
+        melt_disabled: false,
+        motd: Some("First refresh".parse().unwrap()),
+    };
+    let written = pool
+        .write(async move |connection| {
+            database::queries::operational_controls::set(connection, &opening_state, admin.id).await
+        })
+        .await
+        .unwrap();
+    assert!(written.is_changed());
     let sessions = sessions_on(test_database.url());
     let (stop, guard) = stop::new();
     let refresh_interval = std::time::Duration::from_secs(2);
@@ -699,17 +710,23 @@ async fn operational_controls_refresh_periodically_and_back_off_after_failure() 
         refresh_interval,
         retry_after,
     ));
-    until_listening(&client, before + 1).await;
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    tokio::time::timeout(WAIT_MAX, async {
+        while controls.snapshot().motd.is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
 
-    let first_state = database::queries::operational_controls::State {
+    let periodic_state = database::queries::operational_controls::State {
         mint_disabled: true,
         melt_disabled: false,
         motd: Some("Periodic refresh".parse().unwrap()),
     };
     let written = pool
         .write(async move |connection| {
-            database::queries::operational_controls::set(connection, &first_state, admin.id).await
+            database::queries::operational_controls::set(connection, &periodic_state, admin.id)
+                .await
         })
         .await
         .unwrap();
