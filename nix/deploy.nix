@@ -20,6 +20,7 @@ pkgs.writeShellApplication {
     pkgs.gnugrep
     pkgs.gnused
     pkgs.jq
+    pkgs.openssh
     pkgs.python3
     pkgs.skopeo
     migrationsGrow
