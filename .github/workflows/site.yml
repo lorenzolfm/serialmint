@@ -337,10 +337,17 @@ jobs:
 
       - name: Push site image
         if: steps.fresh.outputs.fresh == 'true'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
         run: |
           skopeo copy --retry-times 3 --all --preserve-digests \
+            --digestfile "$RUNNER_TEMP/site.digest" \
             "oci-archive:$RUNNER_TEMP/site.tar" \
             "docker://docker.io/lorenzolfm/serialmint-site:$GITHUB_SHA"
+          if [[ "$(<"$RUNNER_TEMP/site.digest")" != "$DIGEST" ]]; then
+            echo "Published site digest differs from the build digest" >&2
+            exit 1
+          fi
 
       - name: Attest build provenance
         if: steps.fresh.outputs.fresh == 'true'

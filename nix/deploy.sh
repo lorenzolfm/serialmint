@@ -99,32 +99,29 @@ keep_build() {
 }
 
 copy_image() {
-  skopeo --tmpdir "$work" copy --quiet --insecure-policy \
-    --retry-times 3 --retry-delay 2s "$@" >&2
+  skopeo --tmpdir "$work" copy --quiet --insecure-policy "$@" >&2
+}
+
+copy_commit_tag() {
+  copy_image --retry-times 3 --retry-delay 2s "$@"
 }
 
 publish_image() {
-  local archive="$1" repository="$2" digest tip newer
-  copy_image --digestfile "$work/digest" "docker-archive:$archive" "docker://$repository:$sha"
+  local archive="$1" repository="$2" digest
+  copy_commit_tag --digestfile "$work/digest" "docker-archive:$archive" "docker://$repository:$sha"
   digest="$(<"$work/digest")"
   if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
     echo "skopeo gave no digest for $repository:$sha: $digest" >&2
     return 1
   fi
   if [ -n "$cosign_private_key" ]; then
-    attest_image "$repository@$digest"
+    write_provenance_predicate
+    retry_registry_write "cosign attest" "$repository" "$digest"
   else
     echo "no COSIGN_PRIVATE_KEY: not signing or attesting $repository@$digest" >&2
   fi
-  copy_image "docker://$repository@$digest" "docker://$repository:sha-$sha"
-
-  tip="$(main_tip)"
-  newer="$(mint_commits "$sha" "$tip")"
-  if [ -z "$newer" ]; then
-    copy_image "docker://$repository@$digest" "docker://$repository:main"
-  else
-    echo "main has moved on to $tip: leaving the main tag alone" >&2
-  fi
+  copy_commit_tag "docker://$repository@$digest" "docker://$repository:sha-$sha"
+  retry_registry_write "main tag" "$repository" "$digest"
   echo "$repository@$digest"
 }
 
@@ -160,20 +157,33 @@ write_provenance_predicate() {
           id: $builder_uri
         }
       }
-    }' >"$1"
+    }' >"$work/slsa-provenance.json"
 }
 
-attest_image() {
-  local predicate="$work/slsa-provenance.json"
-  write_provenance_predicate "$predicate"
-  local delay status log="$work/attest.log"
+retry_registry_write() {
+  local operation="$1" repository="$2" digest="$3" delay status tip newer
+  local log="$work/registry.log"
+  local -a command
   for delay in 1 2 4 0; do
-    if with_cosign_key cosign attest \
-      --yes \
-      --key env://COSIGN_PRIVATE_KEY \
-      --type slsaprovenance1 \
-      --predicate "$predicate" \
-      "$1" >"$log" 2>&1; then
+    case "$operation" in
+      "main tag")
+        tip="$(main_tip)"
+        newer="$(mint_commits "$sha" "$tip")"
+        if [ -n "$newer" ]; then
+          echo "main has moved on to $tip: leaving the main tag alone" >&2
+          return 0
+        fi
+        command=(copy_image "docker://$repository@$digest" "docker://$repository:main")
+        ;;
+      "cosign attest")
+        command=(
+          with_cosign_key cosign attest --yes --key env://COSIGN_PRIVATE_KEY
+          --type slsaprovenance1 --predicate "$work/slsa-provenance.json" "$repository@$digest"
+        )
+        ;;
+      *) stop "unknown registry operation: $operation" ;;
+    esac
+    if "${command[@]}" >"$log" 2>&1; then
       cat "$log" >&2
       return 0
     else
@@ -181,12 +191,14 @@ attest_image() {
     fi
     cat "$log" >&2
     if [ "$delay" -eq 0 ] ||
-      grep -Eiq 'unauthorized|forbidden|denied|invalid credentials|\b(401|403)\b' "$log" ||
-      ! grep -Eiq -e 'timeout|timed out|deadline exceeded|connection reset' \
+      grep -Eiq -e 'unauthorized|forbidden|denied|invalid credentials' \
+        -e 'authentication required|\b(401|403)\b' "$log" ||
+      ! grep -Eiq -e 'timeout|timed out|deadline exceeded|broken pipe' \
+        -e 'connection (reset|refused|aborted)|temporary failure in name resolution' \
         -e '\bEOF\b|\b(429|50[0234])\b' "$log"; then
       return "$status"
     fi
-    echo "retrying cosign attest in ${delay}s" >&2
+    echo "retrying $operation in ${delay}s" >&2
     sleep "$delay"
   done
 }
