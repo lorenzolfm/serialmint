@@ -5,7 +5,8 @@ homelab_token="$HOMELAB_REPO_TOKEN"
 homelab_deploy_key="${HOMELAB_DEPLOY_KEY:-}"
 cosign_private_key="${COSIGN_PRIVATE_KEY:-}"
 cosign_password="${COSIGN_PASSWORD:-}"
-unset GHCR_USERNAME GHCR_TOKEN HOMELAB_REPO_TOKEN HOMELAB_DEPLOY_KEY COSIGN_PRIVATE_KEY COSIGN_PASSWORD
+unset GHCR_USERNAME GHCR_TOKEN HOMELAB_REPO_TOKEN HOMELAB_DEPLOY_KEY
+unset COSIGN_PRIVATE_KEY COSIGN_PASSWORD
 
 repository=ghcr.io/lorenzolfm/serialmint
 admin_repository=ghcr.io/lorenzolfm/serialmint-admin
@@ -283,7 +284,8 @@ for attempt in 1 2 3; do
 
   (
     cd "$homelab"
-    HOMELAB_DEPLOY_KEY="$homelab_deploy_key" with_homelab_token python3 .github/scripts/image_deploy.py \
+    HOMELAB_DEPLOY_KEY="$homelab_deploy_key" with_homelab_token \
+      python3 .github/scripts/image_deploy.py \
       --app serialmint --source lorenzolfm/serialmint --sha "$sha" \
       "${pins[@]}"
   )
