@@ -1055,13 +1055,13 @@ footer {
   margin: calc(var(--d) / -2) 0 0 calc(var(--d) / -2);
 }
 .live .hero .under {
-  will-change: opacity;
+  will-change: transform;
   position: absolute;
   left: 18px;
   right: 18px;
   bottom: 5svh;
   margin: 0 auto;
-  opacity: 0;
+  transform: translateY(calc(100% + 5svh));
 }
 .live .invoice .stage {
   padding-top: 13svh;
