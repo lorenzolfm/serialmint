@@ -99,7 +99,8 @@ keep_build() {
 }
 
 copy_image() {
-  skopeo --tmpdir "$work" copy --quiet --insecure-policy "$@" >&2
+  skopeo --tmpdir "$work" copy --quiet --insecure-policy \
+    --retry-times 3 --retry-delay 2s "$@" >&2
 }
 
 publish_image() {
@@ -165,12 +166,29 @@ write_provenance_predicate() {
 attest_image() {
   local predicate="$work/slsa-provenance.json"
   write_provenance_predicate "$predicate"
-  with_cosign_key cosign attest \
-    --yes \
-    --key env://COSIGN_PRIVATE_KEY \
-    --type slsaprovenance1 \
-    --predicate "$predicate" \
-    "$1" >&2
+  local delay status log="$work/attest.log"
+  for delay in 1 2 4 0; do
+    if with_cosign_key cosign attest \
+      --yes \
+      --key env://COSIGN_PRIVATE_KEY \
+      --type slsaprovenance1 \
+      --predicate "$predicate" \
+      "$1" >"$log" 2>&1; then
+      cat "$log" >&2
+      return 0
+    else
+      status=$?
+    fi
+    cat "$log" >&2
+    if [ "$delay" -eq 0 ] ||
+      grep -Eiq 'unauthorized|forbidden|denied|invalid credentials|\b(401|403)\b' "$log" ||
+      ! grep -Eiq -e 'timeout|timed out|deadline exceeded|connection reset' \
+        -e '\bEOF\b|\b(429|50[0234])\b' "$log"; then
+      return "$status"
+    fi
+    echo "retrying cosign attest in ${delay}s" >&2
+    sleep "$delay"
+  done
 }
 
 for archive in "$IMAGE" "$ADMIN_IMAGE"; do
