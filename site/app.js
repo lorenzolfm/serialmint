@@ -196,7 +196,7 @@
         hero.sun.style.transform = `translateY(${y * H}px) ${facing} scale(${s})`;
         hero.sun.classList.toggle("flat", p > 0.73);
         hero.open.style.transform = `translateY(${-H * 0.75 * span(p, 0.02, 0.56) ** 1.3}px)`;
-        fade(hero.under, span(p, 0.68, 0.8));
+        hero.under.style.setProperty("--below", 1 - span(p, 0.68, 0.8));
         spin(hero.rose, p * 34, 1 + 0.12 * p);
       },
       invoice(p, q) {
