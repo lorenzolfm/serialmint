@@ -255,7 +255,7 @@ impl std::ops::DerefMut for WriteConnection<'_> {
 
 impl sealed::Session for ReadConnection<'_> {
     fn take_on_commit(&mut self) -> Vec<sealed::Counted> {
-        Vec::new()
+        vec![]
     }
 
     fn raw(&mut self) -> &mut crate::Connection {
