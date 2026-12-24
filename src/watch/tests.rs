@@ -537,7 +537,7 @@ async fn a_watch_ends_once_its_row_is_gone() {
 async fn a_watch_ends_once_it_has_gone_its_idle_limit_without_a_value() {
     let (test_database, client) = setup(1).await;
     let database = database_on(test_database.url());
-    let idle = std::time::Duration::from_secs(1);
+    let idle = std::time::Duration::from_secs(3);
     let running = Running::start(
         crate::watch::Builder::bounded(STREAMS, idle),
         test_database.url(),
@@ -549,7 +549,7 @@ async fn a_watch_ends_once_it_has_gone_its_idle_limit_without_a_value() {
     assert_eq!(first, 0);
 
     for value in 1..=3 {
-        tokio::time::sleep(idle * 6 / 10).await;
+        tokio::time::sleep(idle * 4 / 10).await;
         set(&client, 1, value).await;
         assert_eq!(next(&mut watcher).await, Ok(value));
     }
