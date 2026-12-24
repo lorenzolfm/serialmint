@@ -608,6 +608,7 @@ message GetControlsResponse {
   optional string motd = 3;
   OperationalControlsChange last_change = 4;
   OperationalLimits limits = 5;
+  optional string effective_motd = 6;
 }
 
 message SetControlsRequest {
@@ -625,6 +626,7 @@ message SetControlsResponse {
   bool mint_disabled = 1;
   bool melt_disabled = 2;
   optional string motd = 3;
+  optional string effective_motd = 4;
 }
 
 message GetActivityRequest {}

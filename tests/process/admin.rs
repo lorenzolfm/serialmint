@@ -635,14 +635,18 @@ fn disabled_in(json: &[u8]) -> (bool, bool) {
     (controls["mint_disabled"].as_bool().unwrap(), controls["melt_disabled"].as_bool().unwrap())
 }
 
-async fn solo_admin(name: &str, database_url: &str) -> (crate::booted::Booted, AdminCli, String) {
+async fn solo_admin(
+    name: &str,
+    database_url: &str,
+    environment: &[(&str, &str)],
+) -> (crate::booted::Booted, AdminCli, String) {
     let made =
         run_command_args(name, &["create", "--solo"], database_url, KEYS, "admin@example.com\n")
             .await;
     assert!(made.status.success(), "{made:?}");
     let made = String::from_utf8(made.stdout).unwrap();
     let password = shown(&made, "password").to_owned();
-    let booted = crate::booted::Booted::start(name, database_url, &[]).await;
+    let booted = crate::booted::Booted::start(name, database_url, environment).await;
     let cli = AdminCli {
         directory: crate::directory(&format!("{name}_cli")),
         endpoint: booted.admin_address.to_string(),
@@ -655,7 +659,7 @@ async fn solo_admin(name: &str, database_url: &str) -> (crate::booted::Booted, A
 #[tokio::test]
 async fn crons_disable_asks_on_a_terminal_and_needs_yes_without_one() {
     let test_database = database::testing::test_database().await;
-    let (booted, cli, password) = solo_admin("crons_disable_asks", test_database.url()).await;
+    let (booted, cli, password) = solo_admin("crons_disable_asks", test_database.url(), &[]).await;
     let new_password = "correct horse battery staple 42!";
     let change = format!("{password}\n{new_password}\n{new_password}\n\n");
     let changed = cli.piped(&["change-password"], &change).await;
@@ -694,9 +698,85 @@ async fn crons_disable_asks_on_a_terminal_and_needs_yes_without_one() {
 }
 
 #[tokio::test]
+async fn controls_show_the_motd_wallets_see_and_doctor_warns_while_stopped() {
+    let test_database = database::testing::test_database().await;
+    let lnd = crate::lnd::MockLnd::start(crate::LND_MACAROON.1).await;
+    let environment = [
+        ("LND_ENDPOINT", lnd.endpoint()),
+        ("LND_TLS_CERT", lnd.tls_cert_base64()),
+        ("MINT_MOTD", "Welcome"),
+    ];
+    let (booted, cli, password) =
+        solo_admin("controls_effective_motd", test_database.url(), &environment).await;
+    let new_password = "correct horse battery staple 42!";
+    let change = format!("{password}\n{new_password}\n{new_password}\n\n");
+    let changed = cli.piped(&["change-password"], &change).await;
+    assert!(changed.status.success(), "{changed:?}");
+    let proof = format!("{new_password}\n\n");
+    let doctor = async |format: &[&str]| {
+        let mut command =
+            crate::booted::command("controls_doctor", test_database.url(), Some(&lnd), &[]);
+        let output = command.arg("doctor").args(format).output();
+        let output = tokio::time::timeout(crate::WAIT_MAX, output).await.unwrap().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    let from_environment = "motd: <none>\neffective_motd: Welcome (from MINT_MOTD)\n";
+    let enabled = ("pass", "minting and melting are enabled");
+    let stop = ["controls", "set", "--mint-disabled", "true", "--motd", "Paused", "--yes"];
+    let resume = ["controls", "set", "--mint-disabled", "false", "--clear-motd"];
+    for (set, motd, effective, text, (status, detail)) in [
+        (None, None, "Welcome", from_environment, enabled),
+        (
+            Some(&stop[..]),
+            Some("Paused"),
+            "Paused",
+            "motd: Paused\neffective_motd: Paused\n",
+            ("warn", "active circuit breakers: mint_disabled"),
+        ),
+        (Some(&resume[..]), None, "Welcome", from_environment, enabled),
+    ] {
+        let mut reports = Vec::new();
+        if let Some(set) = set {
+            let shown = cli.piped(set, &proof).await;
+            assert!(shown.status.success(), "{shown:?}");
+            let shown = String::from_utf8(shown.stdout).unwrap();
+            assert!(shown.contains(text), "{shown}");
+            reports.push(cli.piped(&[set, &["--json"]].concat(), &proof).await);
+        }
+        let shown = cli.piped(&["controls", "get"], "").await;
+        let shown = String::from_utf8(shown.stdout).unwrap();
+        assert!(shown.contains(text), "{shown}");
+        reports.push(cli.piped(&["controls", "get", "--json"], "").await);
+        for report in reports {
+            assert!(report.status.success(), "{report:?}");
+            let report: serde_json::Value = serde_json::from_slice(&report.stdout).unwrap();
+            assert_eq!(report["motd"], serde_json::json!(motd));
+            assert_eq!(report["effective_motd"], effective);
+        }
+
+        let info = crate::booted::rest(booted.rest_address, "GET", "/v1/info", &[], "").await;
+        assert!(info.contains(&format!("\"motd\":\"{effective}\"")), "{info}");
+
+        let report: serde_json::Value = serde_json::from_str(&doctor(&["--json"]).await).unwrap();
+        assert_eq!(report["ok"], true, "{report}");
+        let mut checks = report["checks"].as_array().unwrap().iter();
+        let check = checks.find(|check| check["name"] == "operational_controls").unwrap();
+        assert_eq!(check["status"], status, "{check}");
+        assert_eq!(check["detail"], detail, "{check}");
+        let line = format!("[{}] operational_controls: {detail}\n", status.to_uppercase());
+        let shown = doctor(&[]).await;
+        assert!(shown.contains(&line), "{shown}");
+    }
+
+    booted.terminate().await.well();
+}
+
+#[tokio::test]
 async fn controls_set_asks_before_it_stops_minting_or_melting() {
     let test_database = database::testing::test_database().await;
-    let (booted, cli, password) = solo_admin("controls_set_asks", test_database.url()).await;
+    let (booted, cli, password) = solo_admin("controls_set_asks", test_database.url(), &[]).await;
     let new_password = "correct horse battery staple 42!";
     let stop_both = ["controls", "set", "--mint-disabled", "true", "--melt-disabled", "true"];
     let early = cli.piped(&stop_both, "").await;

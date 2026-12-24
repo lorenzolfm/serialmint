@@ -166,6 +166,7 @@ impl Served {
         let operational_controls =
             features::operational_controls::ControlsCache::new(initial_controls);
         let trusted_proxies = std::sync::Arc::new(trusted_proxies);
+        let operator_info: std::sync::Arc<features::info::OperatorInfo> = std::sync::Arc::default();
         let admin = handlers::grpc::admin::AdminState {
             commit: None,
             database: pool.clone(),
@@ -180,6 +181,7 @@ impl Served {
             outbox_addresses: serialmint::messages::ADDRESSES,
             reserves,
             paying_account: Some(paying_account),
+            operator_info: std::sync::Arc::clone(&operator_info),
             operational_controls: operational_controls.clone(),
             mint_limits: features::mint::MintLimits::default(),
             melt_limits: features::melt::MeltLimits::default(),
@@ -188,7 +190,7 @@ impl Served {
             database: pool,
             mint_keys: std::sync::Arc::clone(&mint_keys),
             mint_version: env!("CARGO_PKG_VERSION"),
-            operator_info: std::sync::Arc::default(),
+            operator_info,
             operational_controls: operational_controls.clone(),
             mint_limits: features::mint::MintLimits::default(),
             melt_limits: features::melt::MeltLimits::default(),

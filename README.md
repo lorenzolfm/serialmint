@@ -243,9 +243,10 @@ Run `serialmint doctor` with the server's settings. Add `--json` for the overall
 checks configuration (`environment`), cron and outbox registrations and cron switches
 (`cron_and_outbox`), PostgreSQL TLS posture and custom CA dates (`postgres_tls`), PostgreSQL
 capacity, recovery state and write privileges (`postgres_capacity`), pending migrations
-(`migrations`), stored keys and keysets (`encryption_keys`), pinned LND certificate dates
-(`lnd_tls_certificate`), LND access and chain sync, and the stored node identity (`lnd_probe`).
-It opens no listeners, runs no migrations, writes no keys and creates no invoices or payments.
+(`migrations`), stored keys and keysets (`encryption_keys`), the mint and melt circuit breakers
+(`operational_controls`), pinned LND certificate dates (`lnd_tls_certificate`), LND access and
+chain sync, and the stored node identity (`lnd_probe`). It opens no listeners, runs no
+migrations, writes no keys and creates no invoices or payments.
 
 On a migrated database with an empty `lightning_cursor` and no unpaid mint quotes, startup seeds
 the cursor from LND's newest settled invoice, if there is one. `lnd_probe` runs the same discovery
@@ -254,15 +255,17 @@ too.
 
 A failed check returns exit code 1. Pending migrations fail the `migrations` check even on a new
 database. While they are pending, `encryption_keys` warns that stored key checks wait for
-migrations, and `lnd_probe` warns that node identity binding waits for them. If mint tables are
-also missing, `postgres_capacity` warns that their write-privilege checks are skipped, or fails
-when the role lacks the schema `CREATE` privilege needed to create them.
+migrations, and `operational_controls` and `lnd_probe` warn that the circuit breaker checks and
+node identity binding wait for them. If mint tables are also missing, `postgres_capacity` warns
+that their write-privilege checks are skipped, or fails when the role lacks the schema `CREATE`
+privilege needed to create them.
 A warning alone returns 0. Warnings include development keys being allowed, a `localhost` relying
 party, an `http://` origin, `postgres_tls` allowing plaintext (`sslmode=prefer` or
 `sslmode=disable`) on a remote host or a `DATABASE_TLS_CERT` expiring within 30 days,
-`max_pred_locks_per_transaction` below 64, a disabled cron, missing initial key records on a
-migrated database, an unbound LND node, a pinned LND certificate expiring within 30 days, and a
-stale expired certificate remaining pinned alongside a valid one in `lnd_tls_certificate`.
+`max_pred_locks_per_transaction` below 64, a disabled cron, minting or melting stopped by a
+circuit breaker (`operational_controls`), missing initial key records on a migrated database, an
+unbound LND node, a pinned LND certificate expiring within 30 days, and a stale expired
+certificate remaining pinned alongside a valid one in `lnd_tls_certificate`.
 
 ### Admin permission recovery
 

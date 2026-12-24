@@ -19,6 +19,14 @@ impl Snapshot {
             motd: state.motd,
         }
     }
+
+    #[must_use]
+    pub fn effective_motd<'a>(
+        &'a self,
+        operator: &'a crate::info::OperatorInfo,
+    ) -> Option<&'a crate::info::Motd> {
+        self.motd.as_ref().or(operator.motd.as_ref())
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -316,6 +324,25 @@ mod tests {
         cache.update(v2);
         assert_eq!(cache.state_version(), 3);
         assert_eq!(cache.snapshot(), manual_same_version.snapshot);
+    }
+
+    #[test]
+    fn the_effective_motd_is_the_override_or_else_the_operators() {
+        let override_motd: crate::info::Motd = "Paused".parse().unwrap();
+        let operator_motd: crate::info::Motd = "Welcome".parse().unwrap();
+        for (motd, operator, expected) in [
+            (None, None, None),
+            (None, Some(&operator_motd), Some(&operator_motd)),
+            (Some(&override_motd), None, Some(&override_motd)),
+            (Some(&override_motd), Some(&operator_motd), Some(&override_motd)),
+        ] {
+            let snapshot = super::Snapshot { motd: motd.cloned(), ..super::Snapshot::default() };
+            let operator = crate::info::OperatorInfo {
+                motd: operator.cloned(),
+                ..crate::info::OperatorInfo::default()
+            };
+            assert_eq!(snapshot.effective_motd(&operator), expected);
+        }
     }
 
     #[test]

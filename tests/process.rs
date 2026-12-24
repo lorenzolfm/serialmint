@@ -983,14 +983,16 @@ async fn doctor_passes_healthy_stack_and_is_read_only_without_leaking_secrets() 
             "postgres_capacity",
             "migrations",
             "encryption_keys",
+            "operational_controls",
             "lnd_tls_certificate",
             "lnd_probe",
         ]
     );
     assert_eq!(checks[2]["status"], "pass");
     assert_eq!(checks[5]["status"], "warn");
-    assert_eq!(checks[7]["status"], "warn");
-    assert!(checks[7]["detail"].as_str().unwrap().contains("unbound"));
+    assert_eq!(checks[6]["status"], "pass");
+    assert_eq!(checks[8]["status"], "warn");
+    assert!(checks[8]["detail"].as_str().unwrap().contains("unbound"));
     for secret in
         [SENSITIVE.1, REGULAR.1, TOTP.1, ADMIN_LOG.1, BLIND_INDEX.1, MINT_SEED.1, LND_MACAROON.1]
     {
@@ -1024,7 +1026,7 @@ async fn doctor_redacts_invalid_credentials_and_reports_all_skipped_checks() {
     assert_eq!(report["ok"], false);
     assert_eq!(report["status"], "fail");
     let checks = report["checks"].as_array().unwrap();
-    assert_eq!(checks.len(), 8);
+    assert_eq!(checks.len(), 9);
     for (name, _) in environment {
         assert!(checks[0]["detail"].as_str().unwrap().contains(name), "{text}");
     }
@@ -1808,6 +1810,10 @@ async fn doctor_unmigrated_database_reports_preflight_diagnostics_and_schema_cre
     let keys_detail = keys["detail"].as_str().unwrap();
     assert!(!keys_detail.contains("does not exist"), "{keys}");
     assert!(!keys_detail.contains("relation"), "{keys}");
+
+    let controls = find("operational_controls");
+    assert_eq!(controls["status"], "warn", "{controls}");
+    assert_eq!(controls["detail"], "circuit breaker checks wait for migrations");
 
     let lnd_probe = find("lnd_probe");
     assert_eq!(lnd_probe["status"], "warn", "{lnd_probe}");

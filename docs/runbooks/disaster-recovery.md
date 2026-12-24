@@ -95,6 +95,8 @@ Three PostgreSQL tables track the incoming settlement stream. Each holds at most
    the endpoint and the changes first, run the command on its own without `--yes`.
    Every `controls set` also asks for your password and an authenticator or recovery code. The
    admin web page's Controls screen makes the same changes with a passkey.
+   `motd` in the output is the runtime override. `effective_motd` is the message wallets see.
+   While minting or melting is stopped, `serialmint doctor` warns under `operational_controls`.
 
    Pausing blocks new mint quotes (`20003`), new melt quotes, and new melts (`20010`) while
    allowing wallets to claim already-paid mint quotes and replay in-flight melts.
@@ -110,6 +112,9 @@ Three PostgreSQL tables track the incoming settlement stream. Each holds at most
    ```sh
    serialmint admin controls set --mint-disabled false --melt-disabled false --clear-motd
    ```
+
+   Resuming asks for no confirmation. Check that `motd` is `<none>`. `effective_motd` then shows
+   the `MINT_MOTD` that wallets see again, or `<none>` if it isn't set.
 
    Each pod keeps refusing new quotes and melts until its cached controls refresh. That is
    usually immediate, but takes about 30 seconds if the pod misses the notification.
@@ -232,8 +237,9 @@ COMMIT;
 ### Restart Checks
 
 1. Run `serialmint doctor` (or `serialmint doctor --json` in automation) on each pod. Require a
-   matching `lnd_probe`. Check any warnings. If unpaid `mint_quotes` remain while
-   `lightning_cursor` is empty and `settle_index` 1 is unreachable, `lnd_probe` fails because
+   matching `lnd_probe`. Check any warnings. If minting or melting is still stopped,
+   `operational_controls` warns until you re-enable it in step 3. If unpaid `mint_quotes` remain
+   while `lightning_cursor` is empty and `settle_index` 1 is unreachable, `lnd_probe` fails because
    unpaid quotes block automatic tip seeding.
    If `lightning_cursor` is empty and no unpaid `mint_quotes` remain, `lnd_probe` runs startup's
    settled tip discovery without seeding anything. When it fails with `LND tip discovery failed`,

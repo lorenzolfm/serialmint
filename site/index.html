@@ -1042,6 +1042,7 @@ key. A failed check exits with 1, so a deploy can stop there.</p>
 <s>[PASS]</s> postgres_capacity: usable connections meet requirement (49 required)
 <s>[PASS]</s> migrations: no pending migrations
 <s>[PASS]</s> encryption_keys: encryption keys, blind-index key and mint seed match database
+<s>[PASS]</s> operational_controls: minting and melting are enabled
 <s>[PASS]</s> lnd_tls_certificate: certificate valid until 2049-12-31T23:59:59Z
 <s>[PASS]</s> lnd_probe: LND identity matches and macaroon has all required permissions</code></pre>
 </article>
@@ -1074,7 +1075,8 @@ data-breaker="melt"><span>Melting</span><i></i></button></div>
 >$ serialmint admin controls get</b>
 mint_disabled: <span id="mint-out">false</span>
 melt_disabled: <span id="melt-out">false</span>
-motd: &lt;none&gt;</code></pre>
+motd: &lt;none&gt;
+effective_motd: &lt;none&gt;</code></pre>
 <p class="answer" id="answer" role="status">A wallet asking for a quote gets one.</p>
 </article>
 <article>

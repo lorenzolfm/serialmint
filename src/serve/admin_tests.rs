@@ -2238,6 +2238,7 @@ async fn operational_controls_enforce_permissions_circuit_breakers_and_notify_pe
     assert!(paused.mint_disabled);
     assert!(paused.melt_disabled);
     assert_eq!(paused.motd.as_deref(), Some("Maintenance pause"));
+    assert_eq!(paused.effective_motd, paused.motd);
 
     let reported = client
         .get_controls(with_token(crate::proto::admin::GetControlsRequest {}, &token))
@@ -2247,6 +2248,7 @@ async fn operational_controls_enforce_permissions_circuit_breakers_and_notify_pe
     assert!(reported.mint_disabled);
     assert!(reported.melt_disabled);
     assert_eq!(reported.motd.as_deref(), Some("Maintenance pause"));
+    assert_eq!(reported.effective_motd, reported.motd);
     assert!(reported.last_change.is_some());
 
     let info_response = served.rest(get_json("/v1/info")).await;
@@ -2401,6 +2403,7 @@ async fn operational_controls_enforce_permissions_circuit_breakers_and_notify_pe
     assert!(!resumed.mint_disabled);
     assert!(!resumed.melt_disabled);
     assert_eq!(resumed.motd, None);
+    assert_eq!(resumed.effective_motd, None);
 
     let executed_melt = served.rest(post_json("/v1/melt/bolt11", melt_request_body.clone())).await;
     assert_eq!(executed_melt.status(), axum::http::StatusCode::OK);

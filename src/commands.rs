@@ -690,7 +690,7 @@ Usage:
   serialmint admin controls <get|set> [ARGS] [GLOBAL OPTIONS]
 
 Subcommands:
-  get   Show runtime circuit breakers, MOTD override, last change, and configured limits
+  get   Show circuit breakers, MOTD override, effective MOTD, last change, and limits
   set   Update mint/melt circuit breakers or runtime MOTD override
 
 Options:
@@ -700,12 +700,14 @@ Options:
 
 const ADMIN_CONTROLS_GET_HELP: &str = remote_help!(
     "\
-Show runtime circuit breakers, MOTD override, last change, and configured limits
+Show circuit breakers, MOTD override, effective MOTD, last change, and limits
 
 Usage:
   serialmint admin controls get [--json] [GLOBAL OPTIONS]
 
 Requires a signed-in session with a changed password and the GetControls permission.
+The effective MOTD is what wallets see: the runtime override, or else MINT_MOTD.
+With no override, an older server shows <none> here even when MINT_MOTD is set.
 
 Options:
   --json                      Emit a structured JSON response
@@ -723,7 +725,8 @@ Usage:
 
 Requires a signed-in session with a changed password and the SetControls permission.
 At least one change flag must be supplied. Prompts for the password and any second
-factor before it sends the change, even with --yes.
+factor before it sends the change, even with --yes. Then it shows the circuit breakers,
+the MOTD override, and the effective MOTD, which is the override or else MINT_MOTD.
 
 Prompts for yes before it disables minting or melting that is enabled now, when stdin
 and stderr are terminals. Otherwise --yes is required. The prompt shows the endpoint and

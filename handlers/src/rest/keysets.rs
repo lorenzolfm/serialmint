@@ -253,11 +253,7 @@ async fn get_info(
                 })
                 .collect()
         }),
-        motd: controls
-            .motd
-            .as_ref()
-            .or(operator.motd.as_ref())
-            .map(|motd| motd.as_str().to_owned()),
+        motd: controls.effective_motd(operator).map(|motd| motd.as_str().to_owned()),
         icon_url: operator.icon_url.as_ref().map(|icon_url| icon_url.as_str().to_owned()),
         urls: operator
             .urls

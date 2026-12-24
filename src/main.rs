@@ -405,6 +405,7 @@ async fn serve(
         let operational_controls =
             features::operational_controls::ControlsCache::new(initial_controls);
         let trusted_proxies = std::sync::Arc::new(trusted_proxies);
+        let operator_info = std::sync::Arc::new(operator_info);
         let admin = handlers::grpc::admin::AdminState {
             commit,
             database: databases.admin.pool(),
@@ -419,6 +420,7 @@ async fn serve(
             outbox_addresses: serialmint::messages::ADDRESSES,
             reserves,
             paying_account,
+            operator_info: std::sync::Arc::clone(&operator_info),
             operational_controls: operational_controls.clone(),
             mint_limits,
             melt_limits,
@@ -427,7 +429,7 @@ async fn serve(
             database: public_pool,
             mint_keys: std::sync::Arc::clone(&mint_keys),
             mint_version: env!("CARGO_PKG_VERSION"),
-            operator_info: std::sync::Arc::new(operator_info),
+            operator_info,
             operational_controls: operational_controls.clone(),
             mint_limits,
             melt_limits,
