@@ -133,11 +133,94 @@ impl Outgoing {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum Outcome {
+    Handled,
+    Dead,
+    Expired,
+}
+
+impl Outcome {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Handled => "handled",
+            Self::Dead => "dead",
+            Self::Expired => "expired",
+        }
+    }
+}
+
+struct Counters {
+    created: opentelemetry::metrics::Counter<u64>,
+    processed: opentelemetry::metrics::Counter<u64>,
+}
+
+fn counters() -> &'static Counters {
+    static COUNTERS: std::sync::OnceLock<Counters> = std::sync::OnceLock::new();
+    COUNTERS.get_or_init(|| {
+        let meter = opentelemetry::global::meter("serialmint");
+        Counters {
+            created: meter
+                .u64_counter("serialmint.outbox.created")
+                .with_unit("{message}")
+                .with_description("Messages that a committed transaction sent, by address")
+                .build(),
+            processed: meter
+                .u64_counter("serialmint.outbox.processed")
+                .with_unit("{message}")
+                .with_description(
+                    "Messages that the outbox is done with, by address and outcome. A failed try \
+                     that goes back isn't one",
+                )
+                .build(),
+        }
+    })
+}
+
+fn address_attribute(address: database::queries::outbox::Address) -> opentelemetry::KeyValue {
+    opentelemetry::KeyValue::new("message.address", address.get())
+}
+
+pub fn count_from_zero(address: database::queries::outbox::Address) {
+    let Counters { created, processed } = counters();
+    created.add(0, &[address_attribute(address)]);
+    for outcome in [Outcome::Handled, Outcome::Dead, Outcome::Expired] {
+        let outcome = opentelemetry::KeyValue::new("message.outcome", outcome.name());
+        processed.add(0, &[address_attribute(address), outcome]);
+    }
+}
+
+pub fn count_processed(
+    address: Option<database::queries::outbox::Address>,
+    outcome: Outcome,
+    messages: u64,
+) {
+    let mut attributes = vec![opentelemetry::KeyValue::new("message.outcome", outcome.name())];
+    attributes.extend(address.map(address_attribute));
+    counters().processed.add(messages, &attributes);
+}
+
+fn count_created(
+    connection: &mut database::WriteConnection<'_>,
+    address: database::queries::outbox::Address,
+    messages: u64,
+) {
+    connection.count_on_commit(
+        |address, messages| {
+            let address = opentelemetry::KeyValue::new("message.address", address);
+            counters().created.add(messages, &[address]);
+        },
+        address.get(),
+        messages,
+    );
+}
+
 pub async fn send(
     connection: &mut database::WriteConnection<'_>,
     outgoing: &Outgoing,
 ) -> Result<database::queries::outbox::MessageId, database::Error> {
-    database::queries::outbox::send(
+    let id = database::queries::outbox::send(
         connection,
         outgoing.address,
         &outgoing.payload,
@@ -145,7 +228,9 @@ pub async fn send(
         outgoing.policy,
         outgoing.concurrency,
     )
-    .await
+    .await?;
+    count_created(connection, outgoing.address, 1);
+    Ok(id)
 }
 
 #[cfg(test)]

@@ -786,12 +786,15 @@ fn log_maintenance(maintenance: &database::queries::outbox::Maintenance) {
     let database::queries::outbox::Maintenance { expired, buried, released } = maintenance;
     let (buried, released) = (*buried, *released);
     if buried > 0 {
+        let messages = u64::try_from(buried).unwrap_or_else(|_| unreachable!("{}", buried));
+        features::outbox::count_processed(None, features::outbox::Outcome::Dead, messages);
         tracing::error!(buried, "outbox messages are dead, their last try lost");
     }
     if released > 0 {
         tracing::warn!(released, "outbox messages had lapsed claims released");
     }
     for database::queries::outbox::Expired { id, address } in expired {
+        features::outbox::count_processed(Some(*address), features::outbox::Outcome::Expired, 1);
         let (id, address) = (**id, address.get());
         tracing::warn!(message.id = id, message.address = address, "an outbox message expired");
     }
@@ -806,6 +809,9 @@ pub async fn run(
     if outbox.handlers.is_empty() {
         stop.closed().await;
         return Ok(());
+    }
+    for address in outbox.addresses() {
+        features::outbox::count_from_zero(address);
     }
     let writes = Writes {
         database: context.database.clone(),
@@ -960,11 +966,16 @@ pub async fn run(
                     );
                     let (context, writes) = (context.clone(), writes.clone());
                     let delivery = async move {
-                        let hold = message.hold();
+                        let (hold, address) = (message.hold(), message.address());
                         let delivery =
                             (handler.deliver)(context, writes.clone(), message, deadline);
                         let due_again = match Caught(Some(delivery)).await {
                             Delivered::Handled => {
+                                features::outbox::count_processed(
+                                    Some(address),
+                                    features::outbox::Outcome::Handled,
+                                    1,
+                                );
                                 tracing::debug!("outbox message handled");
                                 None
                             },
@@ -975,11 +986,11 @@ pub async fn run(
                                 None
                             },
                             Delivered::Failed(error) => {
-                                put_back(&writes, hold, &error, &error).await
+                                put_back(&writes, address, hold, &error, &error).await
                             },
                             Delivered::Undecoded { type_name, error } => {
                                 let (recorded, logged) = undecoded(type_name, &error);
-                                put_back(&writes, hold, &recorded, &logged).await
+                                put_back(&writes, address, hold, &recorded, &logged).await
                             },
                         };
                         (slot, due_again.map(|at| at_instant(answered, claim_now, at)))
@@ -1209,6 +1220,7 @@ fn held(
 
 async fn put_back(
     writes: &Writes,
+    address: database::queries::outbox::Address,
     hold: database::queries::outbox::Hold,
     recorded: &str,
     error: &str,
@@ -1223,10 +1235,12 @@ async fn put_back(
             Some(at)
         },
         Ok(database::queries::outbox::PutBack::Dead) => {
+            features::outbox::count_processed(Some(address), features::outbox::Outcome::Dead, 1);
             tracing::error!(error, "an outbox message failed its last try, and is dead");
             None
         },
         Ok(database::queries::outbox::PutBack::Expired) => {
+            features::outbox::count_processed(Some(address), features::outbox::Outcome::Expired, 1);
             tracing::warn!(error, "an outbox message failed, and expired");
             None
         },

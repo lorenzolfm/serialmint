@@ -173,18 +173,24 @@ pub(crate) async fn run<M: Mode, T>(
             let one_deep = matches!(depth, Ok(Some(level)) if level.get() == 1);
             assert!(one_deep, "the closure runs in one transaction, not nested: {depth:?}");
 
-            let (result, standing) = {
+            let (result, standing, on_commit) = {
                 let mut session = M::open(connection, now, metrics);
                 let result = body(&mut session).await;
                 if session.standing() == crate::connection::sealed::Standing::InDoubt {
                     let checked = session.raw().batch_execute("SELECT 1").await;
                     drop(crate::connection::settled(&mut session, checked));
                 }
-                (result, session.standing())
+                (result, session.standing(), session.take_on_commit())
             };
             let error = match (result, standing) {
                 (Ok(value), crate::connection::sealed::Standing::Alive) => {
-                    return commit(connection, Ok(value)).await;
+                    let committed = commit(connection, Ok(value)).await;
+                    if matches!(committed, Attempt::Done(Ok(_))) {
+                        for counted in on_commit {
+                            counted.take();
+                        }
+                    }
+                    return committed;
                 },
                 (Err(error), crate::connection::sealed::Standing::Alive) if M::COMMITS_AN_ERROR => {
                     return commit(connection, Err(error)).await;
