@@ -4,6 +4,25 @@ pub const REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs
 
 const _: () = assert!(!REFRESH_INTERVAL.is_zero());
 
+pub const DISABLED_METRIC: &str = "serialmint.operational_controls.disabled";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Control {
+    Mint,
+    Melt,
+}
+
+impl Control {
+    const ALL: [Self; 2] = [Self::Mint, Self::Melt];
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Mint => "mint",
+            Self::Melt => "melt",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Snapshot {
     pub mint_disabled: bool,
@@ -12,6 +31,20 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    const fn is_disabled(&self, control: Control) -> bool {
+        let Self { mint_disabled, melt_disabled, motd: _ } = self;
+        match control {
+            Control::Mint => *mint_disabled,
+            Control::Melt => *melt_disabled,
+        }
+    }
+
+    #[must_use]
+    pub fn active_circuit_breakers(&self) -> Vec<&'static str> {
+        let active = Control::ALL.into_iter().filter(|control| self.is_disabled(*control));
+        active.map(Control::name).collect()
+    }
+
     fn from_state(state: database::queries::operational_controls::State) -> Self {
         Self {
             mint_disabled: state.mint_disabled,
@@ -45,7 +78,44 @@ impl VersionedSnapshot {
 }
 
 #[derive(Clone)]
-pub struct ControlsCache(std::sync::Arc<tokio::sync::watch::Sender<VersionedSnapshot>>);
+struct DisabledGauge(opentelemetry::metrics::Gauge<u64>);
+
+impl DisabledGauge {
+    fn new(meter: &opentelemetry::metrics::Meter) -> Self {
+        let gauge = meter
+            .u64_gauge(DISABLED_METRIC)
+            .with_unit("{state}")
+            .with_description("1 while this pod's circuit breaker stops the control, else 0")
+            .build();
+        Self(gauge)
+    }
+
+    fn record(&self, snapshot: &Snapshot) {
+        for control in Control::ALL {
+            let disabled = u64::from(snapshot.is_disabled(control));
+            self.0.record(disabled, &[opentelemetry::KeyValue::new("control", control.name())]);
+        }
+    }
+}
+
+fn log_transitions(before: &VersionedSnapshot, after: &VersionedSnapshot) {
+    assert!(before.state_version <= after.state_version);
+    let state_version = after.state_version;
+    for breaker in Control::ALL {
+        let control = breaker.name();
+        match (before.snapshot.is_disabled(breaker), after.snapshot.is_disabled(breaker)) {
+            (false, true) => tracing::warn!(control, state_version, "circuit breaker activated"),
+            (true, false) => tracing::info!(control, state_version, "circuit breaker cleared"),
+            (false, false) | (true, true) => {},
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct ControlsCache {
+    current: std::sync::Arc<tokio::sync::watch::Sender<VersionedSnapshot>>,
+    disabled: DisabledGauge,
+}
 
 impl Default for ControlsCache {
     fn default() -> Self {
@@ -56,31 +126,44 @@ impl Default for ControlsCache {
 impl ControlsCache {
     #[must_use]
     pub fn new(initial: VersionedSnapshot) -> Self {
+        Self::with_meter(initial, &opentelemetry::global::meter(crate::SERVICE_NAME))
+    }
+
+    fn with_meter(initial: VersionedSnapshot, meter: &opentelemetry::metrics::Meter) -> Self {
+        let disabled = DisabledGauge::new(meter);
+        disabled.record(&initial.snapshot);
         let (sender, _receiver) = tokio::sync::watch::channel(initial);
-        Self(std::sync::Arc::new(sender))
+        Self { current: std::sync::Arc::new(sender), disabled }
     }
 
     #[must_use]
     pub fn snapshot(&self) -> Snapshot {
-        self.0.borrow().snapshot.clone()
+        self.current.borrow().snapshot.clone()
     }
 
     #[must_use]
     pub fn state_version(&self) -> u64 {
-        self.0.borrow().state_version
+        self.current.borrow().state_version
     }
 
     pub fn update(&self, next: VersionedSnapshot) {
-        self.0.send_if_modified(|current| {
+        let mut transition = None;
+        self.current.send_if_modified(|current| {
             if next.state_version < current.state_version {
                 return false;
             }
             if next.state_version == current.state_version && next.snapshot == current.snapshot {
                 return false;
             }
-            *current = next;
+            self.disabled.record(&next.snapshot);
+            let after = next.clone();
+            let before = std::mem::replace(current, next);
+            transition = Some((before, after));
             true
         });
+        if let Some((before, after)) = transition {
+            log_transitions(&before, &after);
+        }
     }
 }
 
@@ -324,6 +407,181 @@ mod tests {
         cache.update(v2);
         assert_eq!(cache.state_version(), 3);
         assert_eq!(cache.snapshot(), manual_same_version.snapshot);
+    }
+
+    struct GaugeReader {
+        exporter: opentelemetry_sdk::metrics::InMemoryMetricExporter,
+        provider: opentelemetry_sdk::metrics::SdkMeterProvider,
+    }
+
+    impl GaugeReader {
+        fn new() -> Self {
+            let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+            let reader =
+                opentelemetry_sdk::metrics::PeriodicReader::builder(exporter.clone()).build();
+            let provider =
+                opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader).build();
+            Self { exporter, provider }
+        }
+
+        fn cache(&self, initial: super::VersionedSnapshot) -> super::ControlsCache {
+            use opentelemetry::metrics::MeterProvider as _;
+
+            super::ControlsCache::with_meter(initial, &self.provider.meter("test"))
+        }
+
+        fn mint_and_melt(&self) -> (u64, u64) {
+            self.provider.force_flush().unwrap();
+            let exported = self.exporter.get_finished_metrics().unwrap();
+            let metrics: Vec<_> = exported
+                .last()
+                .unwrap()
+                .scope_metrics()
+                .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
+                .collect();
+            assert_eq!(metrics.len(), 1);
+            assert_eq!(metrics[0].name(), "serialmint.operational_controls.disabled");
+            assert_eq!(metrics[0].unit(), "{state}");
+            let opentelemetry_sdk::metrics::data::AggregatedMetrics::U64(
+                opentelemetry_sdk::metrics::data::MetricData::Gauge(gauge),
+            ) = metrics[0].data()
+            else {
+                panic!("{} is a u64 gauge", super::DISABLED_METRIC);
+            };
+            let points: std::collections::BTreeMap<_, _> = gauge
+                .data_points()
+                .map(|point| {
+                    let attributes: Vec<_> = point
+                        .attributes()
+                        .map(|attribute| format!("{}={}", attribute.key, attribute.value))
+                        .collect();
+                    (attributes.join(","), point.value())
+                })
+                .collect();
+            assert_eq!(points.len(), 2, "{points:?}");
+            (points["control=mint"], points["control=melt"])
+        }
+    }
+
+    fn versioned(
+        state_version: u64,
+        mint_disabled: bool,
+        melt_disabled: bool,
+    ) -> super::VersionedSnapshot {
+        let snapshot = super::Snapshot { mint_disabled, melt_disabled, motd: None };
+        super::VersionedSnapshot { state_version, snapshot }
+    }
+
+    #[test]
+    fn the_gauge_shows_the_circuit_breakers_that_a_cache_starts_with() {
+        for (mint_disabled, melt_disabled) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let gauge = GaugeReader::new();
+            let _cache = gauge.cache(versioned(1, mint_disabled, melt_disabled));
+            let expected = (u64::from(mint_disabled), u64::from(melt_disabled));
+            assert_eq!(gauge.mint_and_melt(), expected);
+        }
+    }
+
+    #[test]
+    fn the_gauge_follows_each_update_and_ignores_stale_versions() {
+        let gauge = GaugeReader::new();
+        let cache = gauge.cache(versioned(1, false, false));
+        for (next, expected) in [
+            (versioned(2, true, false), (1, 0)),
+            (versioned(2, true, false), (1, 0)),
+            (versioned(3, false, true), (0, 1)),
+            (versioned(2, true, false), (0, 1)),
+            (versioned(3, true, true), (1, 1)),
+            (versioned(1, false, false), (1, 1)),
+            (versioned(4, false, false), (0, 0)),
+        ] {
+            cache.clone().update(next.clone());
+            assert_eq!(gauge.mint_and_melt(), expected, "{next:?}");
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct EventCapture(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl EventCapture {
+        fn take(&self) -> Vec<String> {
+            std::mem::take(&mut *self.0.lock().unwrap())
+        }
+    }
+
+    struct EventText(String);
+
+    impl tracing::field::Visit for EventText {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            use std::fmt::Write as _;
+
+            write!(self.0, " {}={value:?}", field.name()).unwrap();
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for EventCapture {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _context: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let metadata = event.metadata();
+            if metadata.target() == "features::operational_controls" {
+                let mut text = EventText(metadata.level().to_string());
+                event.record(&mut text);
+                self.0.lock().unwrap().push(text.0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_circuit_breaker_logs_only_when_it_is_activated_or_cleared() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let activated = |control, version| {
+            format!(
+                "WARN message=circuit breaker activated control={control:?} \
+                 state_version={version}"
+            )
+        };
+        let cleared = |control, version| {
+            format!(
+                "INFO message=circuit breaker cleared control={control:?} state_version={version}"
+            )
+        };
+        let logs = EventCapture::default();
+        let subscriber = tracing_subscriber::registry().with(logs.clone());
+        tracing::subscriber::with_default(subscriber, || {
+            let cache = super::ControlsCache::new(versioned(1, true, false));
+            assert_eq!(logs.take(), Vec::<String>::new());
+            for (next, expected) in [
+                (versioned(1, true, false), vec![]),
+                (versioned(2, true, true), vec![activated("melt", 2)]),
+                (versioned(3, true, true), vec![]),
+                (versioned(2, false, false), vec![]),
+                (versioned(4, false, true), vec![cleared("mint", 4)]),
+                (versioned(5, true, false), vec![activated("mint", 5), cleared("melt", 5)]),
+                (versioned(6, false, false), vec![cleared("mint", 6)]),
+            ] {
+                cache.update(next.clone());
+                assert_eq!(logs.take(), expected, "{next:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn active_circuit_breakers_names_each_disabled_control() {
+        for (mint_disabled, melt_disabled, expected) in [
+            (false, false, &[][..]),
+            (true, false, &["mint"]),
+            (false, true, &["melt"]),
+            (true, true, &["mint", "melt"]),
+        ] {
+            let snapshot = versioned(1, mint_disabled, melt_disabled).snapshot;
+            assert_eq!(snapshot.active_circuit_breakers(), expected);
+        }
     }
 
     #[test]

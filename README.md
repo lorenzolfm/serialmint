@@ -414,6 +414,12 @@ melt still refers to the message. See the [stuck melts runbook](docs/runbooks/st
 Pass `false` to `controls set` to resume. The [disaster recovery
 runbook](docs/runbooks/disaster-recovery.md#planned-snapshot) pauses both for maintenance.
 
+The switches survive a restart. A pod that starts with minting or melting stopped logs the warning
+`circuit breakers are active`, with their names in `controls`. A running pod logs
+`circuit breaker activated` at `WARN` and `circuit breaker cleared` at `INFO` when a switch
+changes. To alert on a forgotten pause, use `serialmint_operational_controls_disabled` under
+[Metrics](#metrics).
+
 The `GetSolvency` permission grants access to `admin solvency`. The command and the
 `check-solvency` cron use the same calculation.
 
@@ -884,6 +890,7 @@ histogram also has `_bucket`, `_sum` and `_count` series.
 | `serialmint_settlement_listening` | | 1 while subscribed to LND's settled invoices, else 0. |
 | `serialmint_quotes` | `quote_kind`, `quote_state` | Quotes that have yet to finish. |
 | `serialmint_quote_rate_limited_total` | `endpoint`, `scope` | Rate-limited REST requests. |
+| `serialmint_operational_controls_disabled` | `control` | 1 while the control is stopped, else 0. |
 | `serialmint_cron_runs_total` | `cron_key`, `cron_outcome` | Cron runs that ended. |
 | `serialmint_cron_run_duration_seconds` | `cron_key`, `cron_outcome` | Claimed cron runs. |
 | `serialmint_cron_errors_total` | `cron_key`, `cron_stage` | Cron runner coordination errors. |
@@ -946,6 +953,14 @@ histogram also has `_bucket`, `_sum` and `_count` series.
 - `serialmint_quotes` is counted once a minute, for `mint` quotes `unpaid` or `paid` (and not yet
   fully issued) and `melt` quotes `unpaid` or `pending`. Finished quotes aren't counted. Expired
   unpaid quotes are, until `expire-quotes` deletes them.
+- Every pod exports `serialmint_operational_controls_disabled` from its boot on, with `control`
+  `mint` (new mint quotes) and `melt` (new melt quotes and new melts). It shows the switches that
+  the pod has cached, as its `GET /v1/info` does, so a pod that hasn't yet seen a change differs
+  from the others, usually for 30 seconds at most. Even that pod refuses what a new pause stops,
+  because it also checks the database before it stores a quote or starts a melt. Alert when
+  `max by (control) (serialmint_operational_controls_disabled) == 1` holds for longer than your
+  maintenance takes, such as `for: 1h`. To resume, see `controls set` under
+  [gRPC Operator Subcommands](#grpc-operator-subcommands).
 - A Lightning call that succeeds has no `error_type`. `payment_failed` is a payment that LND gave
   up on, `payment_unavailable` is one that the paying macaroon's account couldn't cover or that
   found litd down, and `cancelled` is a call that its caller stopped waiting for, on a timeout or a

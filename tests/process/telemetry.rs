@@ -428,6 +428,30 @@ fn counter(
     Some(u64::try_from(count).unwrap())
 }
 
+fn disabled_controls(
+    metrics: &[(
+        opentelemetry_proto::tonic::resource::v1::Resource,
+        opentelemetry_proto::tonic::metrics::v1::Metric,
+    )],
+) -> Option<std::collections::BTreeMap<String, i64>> {
+    let name = features::operational_controls::DISABLED_METRIC;
+    let (_, metric) = metrics.iter().rev().find(|(_, metric)| metric.name == name)?;
+    assert_eq!(metric.unit, "{state}");
+    let Some(opentelemetry_proto::tonic::metrics::v1::metric::Data::Gauge(gauge)) = &metric.data
+    else {
+        panic!("{name}: {:?}", metric.data);
+    };
+    let points = gauge.data_points.iter().map(|point| {
+        let Some(opentelemetry_proto::tonic::metrics::v1::number_data_point::Value::AsInt(value)) =
+            point.value
+        else {
+            panic!("{name}: {:?}", point.value);
+        };
+        (attribute(&point.attributes, "control").unwrap(), value)
+    });
+    Some(points.collect())
+}
+
 fn lines_with<'text>(text: &'text str, parts: &[&str]) -> Vec<&'text str> {
     text.lines().filter(|line| parts.iter().all(|part| line.contains(part))).collect()
 }
@@ -1574,4 +1598,69 @@ async fn each_served_pool_and_the_lightning_client_export_their_metrics() {
         attribute(point, "lightning.operation").as_deref() == Some("subscribe_settled")
     });
     assert!(subscribed, "{lightning:?}");
+}
+
+#[tokio::test]
+async fn active_circuit_breakers_are_said_at_boot_and_exported_until_cleared() {
+    let collector = crate::collector::Collector::start().await;
+    let endpoint = collector.endpoint();
+    let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str())];
+    let test_database = database::testing::test_database().await;
+    let name = "active_circuit_breakers";
+    let stdin = format!("{ADMIN_EMAIL}\n");
+    let made = crate::admin::run(name, test_database.url(), crate::admin::KEYS, &stdin).await;
+    assert!(made.status.success(), "{made:?}");
+    let (client, connection) =
+        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    let pause_minting = "INSERT INTO operational_controls
+                           (id, mint_disabled, melt_disabled, state_version, changed_at,
+                            changed_by_admin_user_id)
+                         SELECT TRUE, TRUE, FALSE, 1, now(), id FROM admin_users";
+    assert_eq!(client.execute(pause_minting, &[]).await.unwrap(), 1);
+
+    let booted = crate::booted::Booted::start(name, test_database.url(), &environment).await;
+    let states = |mint, melt| {
+        std::collections::BTreeMap::from([("mint".to_owned(), mint), ("melt".to_owned(), melt)])
+    };
+    let exported = tokio::time::timeout(crate::WAIT_MAX, async {
+        loop {
+            if let Some(exported) = disabled_controls(&collector.metrics()) {
+                return exported;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    });
+    assert_eq!(exported.await.unwrap(), states(1, 0));
+
+    let pause_melting_instead = "UPDATE operational_controls
+                                 SET mint_disabled = FALSE, melt_disabled = TRUE,
+                                     state_version = 2";
+    assert_eq!(client.execute(pause_melting_instead, &[]).await.unwrap(), 1);
+    let channel = database::listen::Channel::Watch.name();
+    let payload = features::operational_controls::NOTIFY_PAYLOAD;
+    client.execute("SELECT pg_notify($1, $2)", &[&channel, &payload]).await.unwrap();
+    booted.line("circuit breaker activated").await;
+    booted.terminate().await.well();
+    assert_eq!(disabled_controls(&collector.metrics()), Some(states(0, 1)));
+
+    let logs = collector.logs();
+    let said: Vec<_> = logs
+        .iter()
+        .map(|(_, record)| {
+            let attributes = ["count", "controls", "control"];
+            let attributes = attributes.map(|key| attribute(&record.attributes, key));
+            (record.severity_text.as_str(), crate::collector::body(record), attributes)
+        })
+        .filter(|(_, body, _)| body.contains("circuit breaker"))
+        .collect();
+    let text = |value: &str| Some(value.to_owned());
+    assert_eq!(
+        said,
+        [
+            ("WARN", "circuit breakers are active".to_owned(), [text("1"), text("mint"), None]),
+            ("INFO", "circuit breaker cleared".to_owned(), [None, None, text("mint")]),
+            ("WARN", "circuit breaker activated".to_owned(), [None, None, text("melt")]),
+        ]
+    );
 }
