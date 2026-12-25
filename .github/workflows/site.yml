@@ -260,7 +260,7 @@ jobs:
       github.actor == 'lorenzolfm' &&
       github.triggering_actor == 'lorenzolfm'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     environment: site-production
     permissions:
       contents: read
