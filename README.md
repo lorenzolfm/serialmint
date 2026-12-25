@@ -665,13 +665,18 @@ it is 5 minutes old. Peers in `TRUSTED_PROXIES` are exempt from both of those li
 reverse proxy or ingress that isn't listed there, all of its clients share the proxy's 64.
 
 The public and admin gRPC listeners each hold at most 512 connections per pod, and 64 per peer
-address, with no exemption for `TRUSTED_PROXIES`. Each closes a connection after 10 seconds with
-no RPC in service. An RPC whose request body is still arriving, or whose response the client isn't
-reading, doesn't count as in service. Each 4096 bytes the client accepts restart the 10 seconds, so
-a slow reader that makes progress stays connected. An RPC fails after 30 seconds. An admin RPC that
-fails this way can still make its change, so check before you repeat it. A connection that is 5
-minutes old gets a GOAWAY, finishes the RPCs it has, and closes. One that ignores the GOAWAY is cut
-off 40 seconds later.
+address. Peers in `TRUSTED_PROXIES` are exempt from the 64, but not from the 512 or from any time
+limit here. Each listener closes a connection after 10 seconds with no RPC in service. An RPC whose
+request body is still arriving, or whose response the client isn't reading, doesn't count as in
+service. Each 4096 bytes the client accepts restart the 10 seconds, so a slow reader that makes
+progress stays connected. An RPC fails after 30 seconds. An admin RPC that fails this way can still
+make its change, so check before you repeat it. A connection that is 5 minutes old gets a GOAWAY,
+finishes the RPCs it has, and closes. One that ignores the GOAWAY is cut off 40 seconds later.
+
+`TRUSTED_PROXIES` applies to REST, public gRPC and admin gRPC alike, so list there the TLS proxy in
+front of any of them. A listener that closes a connection past the 64 counts it in
+`serialmint_listener_connections_rejected_total` and logs a `WARN` with the peer's address, at most
+once a minute. See [Metrics](#metrics) for an alert.
 
 `GET /v1/ws` holds at most 128 connections per pod, and 8 per client address. Past the first cap
 an upgrade gets HTTP 503, and past the second HTTP 429. The rate limits below also use
@@ -921,6 +926,7 @@ histogram also has `_bucket`, `_sum` and `_count` series.
 | `serialmint_settlement_listening` | | 1 while subscribed to LND's settled invoices, else 0. |
 | `serialmint_quotes` | `quote_kind`, `quote_state` | Quotes that have yet to finish. |
 | `serialmint_quote_rate_limited_total` | `endpoint`, `scope` | Rate-limited REST requests. |
+| `serialmint_listener_connections_rejected_total` | `listener`, `reason` | Closed on accept. |
 | `serialmint_operational_controls_disabled` | `control` | 1 while the control is stopped, else 0. |
 | `serialmint_cron_runs_total` | `cron_key`, `cron_outcome` | Cron runs that ended. |
 | `serialmint_cron_run_duration_seconds` | `cron_key`, `cron_outcome` | Claimed cron runs. |
@@ -1023,6 +1029,27 @@ histogram also has `_bucket`, `_sum` and `_count` series.
   `melt_quote`, `melt`, `any`) and `scope` (`per_ip`, `global`). Sustained `scope="per_ip"` spikes
   behind a reverse proxy or ingress usually indicate missing `TRUSTED_PROXIES` CIDRs; check proxy
   forwarding before raising the rate-limit variables.
+- `serialmint_listener_connections_rejected_total` counts the connections that a listener closed as
+  it accepted them, from `0` at boot. `listener` is `rest`, `grpc` or `admin_grpc`. `reason` is
+  `per_ip_cap` for a peer address that already holds 64 connections, or `peer_addr_unavailable` for
+  a client that was gone before a gRPC listener took its connection. A few of those are harmless.
+  Connections past the 512 of a listener wait instead, and aren't counted. Alert on the cap:
+
+  ```promql
+  sum by (listener) (
+    increase(serialmint_listener_connections_rejected_total{reason="per_ip_cap"}[5m])
+  ) > 0
+  ```
+
+  `increase()` misses the connections that a pod closes before its first export, about 10 seconds
+  after it starts, so after a deploy look for the `WARN` too.
+
+  Then find the peer. Each listener logs a `WARN` for each `reason` at most once a minute, with
+  `suppressed`, the rejections since its last one that it didn't log. For `per_ip_cap` it also has
+  `peer`, the address of the connection it closed. If that is your proxy or ingress, add its network
+  to `TRUSTED_PROXIES` and restart. If it isn't, that client opens too many connections, and the cap
+  works as it should. The `suppressed` ones can be from other addresses, so read more than one line
+  before you rule your proxy out.
 
 ## Operations & Disaster Recovery
 

@@ -412,6 +412,7 @@ async fn serve(
         let operational_controls =
             features::operational_controls::ControlsCache::new(initial_controls);
         let trusted_proxies = std::sync::Arc::new(trusted_proxies);
+        let grpc_trusted_proxies = std::sync::Arc::clone(&trusted_proxies);
         let operator_info = std::sync::Arc::new(operator_info);
         let admin = handlers::grpc::admin::AdminState {
             commit,
@@ -468,7 +469,9 @@ async fn serve(
         let mut tasks = stop::Tasks::new();
         let (draining, drain) = stop::Draining::within(&tasks);
         let grpc_draining = draining.clone();
-        tasks.spawn("gRPC", |stop| serve::grpc(grpc, grpc_draining, stop.closed()));
+        tasks.spawn("gRPC", |stop| {
+            serve::grpc(grpc, grpc_trusted_proxies, grpc_draining, stop.closed())
+        });
         let admin_draining = draining.clone();
         tasks.spawn("admin gRPC", |stop| {
             serve::admin_grpc(admin_grpc, admin, admin_draining, stop.closed())
