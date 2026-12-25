@@ -125,7 +125,13 @@
             nativeBuildInputs = [ pkgs.protobuf ];
           };
 
-          deps = craneLib.buildDepsOnly common;
+          deps = craneLib.buildDepsOnly (
+            common
+            // {
+              buildPhaseCargoCommand = "cargoWithProfile build ${common.cargoExtraArgs}";
+              doCheck = false;
+            }
+          );
 
           rustTargetEnv = pkgs.lib.toUpper (
             builtins.replaceStrings [ "-" ] [ "_" ] pkgs.stdenv.hostPlatform.rust.rustcTarget
@@ -286,19 +292,31 @@
             rm -f "$clippy_log"
           '';
 
+          clippyRuns = [ clippyRun ] ++ map (crate: "-p ${crate} --lib") isolatedCrates;
+
+          testOnlyQueriesRun = "--workspace --lib --bins";
+
+          depsCheck = craneLib.buildDepsOnly (
+            common
+            // {
+              pname = "${common.pname}-check";
+              buildPhaseCargoCommand = pkgs.lib.concatMapStringsSep "\n" (
+                run: "cargoWithProfile check --locked ${run}"
+              ) (clippyRuns ++ [ testOnlyQueriesRun ]);
+              doCheck = false;
+            }
+          );
+
           clippy = craneLib.cargoClippy (
             common
             // {
               src = lintSrc;
-              cargoArtifacts = deps;
+              cargoArtifacts = depsCheck;
               buildPhase = ''
                 runHook preBuild
-                ${clippyGated "cargoWithProfile clippy --locked ${clippyRun} -- -D warnings"}
-                for crate in ${pkgs.lib.concatStringsSep " " isolatedCrates}; do
-                  ${clippyGated ''
-                    cargoWithProfile clippy --locked -p "$crate" --lib -- -D warnings
-                  ''}
-                done
+                ${pkgs.lib.concatMapStringsSep "\n" (
+                  run: clippyGated "cargoWithProfile clippy --locked ${run} -- -D warnings"
+                ) clippyRuns}
                 runHook postBuild
               '';
               doCheck = false;
@@ -310,9 +328,9 @@
             common
             // {
               pnameSuffix = "-test-only-queries";
-              cargoArtifacts = deps;
+              cargoArtifacts = depsCheck;
               nativeBuildInputs = common.nativeBuildInputs ++ [
-                (import ./nix/test-only-queries.nix { inherit pkgs; })
+                (import ./nix/test-only-queries.nix { inherit pkgs testOnlyQueriesRun; })
               ];
               buildPhaseCargoCommand = "test-only-queries";
               doCheck = false;
@@ -1070,6 +1088,7 @@
             inherit
               adminWeb
               deps
+              depsCheck
               depsTest
               dev
               serialmint

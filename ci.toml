@@ -3,6 +3,7 @@ systems = ["x86_64-linux"]
 extra_outputs = [
   "packages.{system}.deploy",
   "packages.{system}.deps",
+  "packages.{system}.depsCheck",
   "packages.{system}.depsTest",
 ]
 
@@ -50,6 +51,7 @@ needs = [
   "package",
   "packages.x86_64-linux.deploy",
   "packages.x86_64-linux.deps",
+  "packages.x86_64-linux.depsCheck",
   "packages.x86_64-linux.depsTest",
   "selectExpressionsAreOneValue",
   "testOnlyQueries",

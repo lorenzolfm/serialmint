@@ -188,9 +188,16 @@ skips Nix setup and the cache download. On a miss each job restores a previous c
 builds its Cargo dependencies, and saves the Nix store with a garbage collection target of 3 GiB.
 
 ```sh
-nix build --no-update-lock-file .#deps
+nix build --no-update-lock-file .#deps .#depsCheck
 nix build --no-update-lock-file .#depsTest
 ```
+
+- `deps`: the release build that `.#default` starts from.
+- `depsCheck`: `cargo check` for every package selection that the `clippy` and `testOnlyQueries`
+  checks run. Each selection resolves its own dependency features, so one that is missing here
+  makes those checks compile its dependencies again on every run. `clippyRuns` and
+  `testOnlyQueriesRun` in `flake.nix` set the selections for the checks and for `depsCheck`.
+- `depsTest`: the `dev` profile build that the `tests` check starts from.
 
 `clippy`, `package`, and `.github/workflows/security.yml` (`scan`) restore `nix-deps` in read-only
 mode (`save: false`). `test` restores `nix-test-deps` in read-only mode (`save: false`). `checks`
@@ -288,7 +295,8 @@ follows about tags and signing holds for both images.
 
 - The deploy step's `needs` must list every check, extra output and other step. Add a package to
   `extra_outputs` when neither another job nor the deploy script already builds its derivation.
-  Keep `deps` and `depsTest` there so garimpo uploads these build inputs to its binary cache.
+  Keep `deps`, `depsCheck` and `depsTest` there so garimpo uploads these build inputs to its binary
+  cache.
   The checks and `.#deploy` reject duplicate derivations, uncovered packages, missing gates and
   `allow_failure` on any step (`nix/deploy-gates.nix`).
 - garimpo can run two deploys at once. The script deploys only when the commit homelab pins is in

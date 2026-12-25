@@ -312,7 +312,7 @@ jobs:
 
       - name: Build dependencies
         if: *deps-missing
-        run: nix build -L --no-update-lock-file --out-link result-deps .#deps
+        run: nix build -L --no-update-lock-file --out-link result-deps .#deps .#depsCheck
 
   test-deps-cache:
     if: github.ref == 'refs/heads/main'
