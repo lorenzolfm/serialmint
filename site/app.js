@@ -135,9 +135,9 @@
         k = ease(span(p, a[0], b[0]));
       return a.slice(1).map((v, n) => mix(v, b[n + 1], k));
     };
-    const fade = (el, k) => {
-      el.style.opacity = k;
-      el.style.pointerEvents = k > 0.5 ? "auto" : "none";
+    const slide = (el, offset) => {
+      el.style.setProperty("--slide", offset);
+      el.style.pointerEvents = Math.abs(offset) >= 1 ? "none" : "auto";
     };
     const SPINS = [
       [1, 1],
@@ -204,7 +204,7 @@
         hero.sun.style.transform = `translateY(${y * H}px) ${facing} scale(${s})`;
         hero.sun.classList.toggle("flat", p > 0.73);
         hero.open.style.transform = `translateY(${-H * 0.75 * span(p, 0.02, 0.56) ** 1.3}px)`;
-        hero.under.style.setProperty("--below", 1 - span(p, 0.68, 0.8));
+        slide(hero.under, 1 - span(p, 0.68, 0.8));
         spin(hero.rose, p * 34, 1 + 0.12 * p);
       },
       invoice(p, q) {
@@ -224,8 +224,7 @@
         acts.forEach((el, i) => {
           const come = span(p, at[i][0], at[i][0] + 0.018),
             go = span(p, at[i][1] - 0.014, at[i][1]);
-          fade(el, come * (1 - go));
-          el.style.transform = `translateY(${24 * (1 - come) - 24 * go}px)`;
+          slide(el, 1 - come - go);
         });
         digits.style.clipPath = `inset(0 0 ${100 - Math.ceil(span(p, 0.005, 0.1) * 4) * 25}% 0)`;
         const [shell, inner] = track(p, [
@@ -319,12 +318,8 @@
       again(p) {
         if (!againPinned) return;
         const go = span(p, 0.5, 0.6);
-        one.style.opacity = 1 - span(go, 0, 0.5);
-        one.style.pointerEvents = go > 0.3 ? "none" : "auto";
-        one.style.transform = `translateY(calc(-50% - ${go * 60}px))`;
-        two.style.opacity = span(go, 0.5, 1);
-        two.style.pointerEvents = go > 0.7 ? "auto" : "none";
-        two.style.transform = `translateY(calc(-50% + ${(1 - go) * 60}px))`;
+        slide(one, -span(go, 0, 0.5));
+        slide(two, 1 - span(go, 0.5, 1));
         const k = span(p, 0.74, 0.82);
         spent.style.opacity = span(p, 0.74, 0.765) * 0.95;
         spent.style.transform = `rotate(-11deg) scale(${mix(2.6, 1, k ** 3)})`;
@@ -396,7 +391,7 @@
       }
     };
     one.addEventListener("focusin", () => {
-      if (againPinned && Number(one.style.opacity) < 0.5)
+      if (againPinned && Number(one.style.getPropertyValue("--slide")) !== 0)
         scrollTo({ top: pins.at(-1).top + pins.at(-1).run * 0.25 });
     });
     addEventListener("scroll", ask, { passive: true });
