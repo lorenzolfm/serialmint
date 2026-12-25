@@ -3,7 +3,6 @@ const WARN_INTERVAL: std::time::Duration = std::time::Duration::from_mins(1);
 const _: () = assert!(!WARN_INTERVAL.is_zero());
 
 pub(super) struct Rejections {
-    listener: telemetry::Listener,
     metrics: telemetry::ListenerRejectionMetrics,
     per_ip_cap: Throttle,
     peer_addr_unavailable: Throttle,
@@ -15,7 +14,6 @@ impl Rejections {
         meter: &opentelemetry::metrics::Meter,
     ) -> Self {
         Self {
-            listener,
             metrics: telemetry::ListenerRejectionMetrics::counted_from_zero(meter, listener),
             per_ip_cap: Throttle::default(),
             peer_addr_unavailable: Throttle::default(),
@@ -27,7 +25,7 @@ impl Rejections {
         self.metrics.record_rejection(reason);
         if let Some(suppressed) = self.per_ip_cap.try_take(tokio::time::Instant::now()) {
             tracing::warn!(
-                listener = self.listener.as_str(),
+                listener = self.metrics.listener().as_str(),
                 reason = reason.as_str(),
                 peer = %peer.to_canonical(),
                 suppressed,
@@ -42,7 +40,7 @@ impl Rejections {
         self.metrics.record_rejection(reason);
         if let Some(suppressed) = self.peer_addr_unavailable.try_take(tokio::time::Instant::now()) {
             tracing::warn!(
-                listener = self.listener.as_str(),
+                listener = self.metrics.listener().as_str(),
                 reason = reason.as_str(),
                 %error,
                 suppressed,

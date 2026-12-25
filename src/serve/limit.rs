@@ -1,9 +1,7 @@
 pub(super) struct Limited {
     listener: tokio::net::TcpListener,
     permits: std::sync::Arc<tokio::sync::Semaphore>,
-    peers: std::sync::Arc<crate::serve::peers::PeerConnections>,
-    trusted_proxies: std::sync::Arc<features::forwarded::TrustedProxies>,
-    rejections: crate::serve::rejections::Rejections,
+    admission: crate::serve::peers::Admission,
     client_wait_max: std::time::Duration,
     connection_lifetime_max: std::time::Duration,
 }
@@ -26,9 +24,11 @@ impl Limited {
         Self {
             listener,
             permits: std::sync::Arc::new(tokio::sync::Semaphore::new(connections_max)),
-            peers: crate::serve::peers::PeerConnections::new(connections_per_ip_max),
-            trusted_proxies,
-            rejections: crate::serve::rejections::Rejections::new(telemetry::Listener::Rest, meter),
+            admission: crate::serve::peers::Admission::new(
+                connections_per_ip_max,
+                trusted_proxies,
+                crate::serve::rejections::Rejections::new(telemetry::Listener::Rest, meter),
+            ),
             client_wait_max,
             connection_lifetime_max,
         }
@@ -46,16 +46,16 @@ impl axum::serve::Listener for Limited {
         };
         loop {
             let (stream, address) = axum::serve::Listener::accept(&mut self.listener).await;
-            let peer = if self.trusted_proxies.trusts(address.ip()) {
-                Peer::TrustedProxy
-            } else {
-                let Some(permit) = self.peers.try_acquire(address.ip()) else {
-                    self.rejections.per_ip_cap(address.ip());
-                    drop(stream);
-                    continue;
-                };
-                let lifetime = Box::pin(tokio::time::sleep(self.connection_lifetime_max));
-                Peer::Client { lifetime, _permit: permit }
+            let Some(admitted) = self.admission.admit(address.ip()) else {
+                drop(stream);
+                continue;
+            };
+            let peer = match admitted {
+                crate::serve::peers::Admitted::TrustedProxy => Peer::TrustedProxy,
+                crate::serve::peers::Admitted::Client(permit) => {
+                    let lifetime = Box::pin(tokio::time::sleep(self.connection_lifetime_max));
+                    Peer::Client { lifetime, _permit: permit }
+                },
             };
             if let Err(error) = stream.set_nodelay(true) {
                 tracing::warn!(%error, "REST: TCP_NODELAY");
@@ -303,12 +303,12 @@ mod tests {
             Ok(bytes) => panic!("expected excess connection to close, read {bytes} bytes"),
         }
 
-        assert_eq!(limited.peers.active.lock().unwrap().len(), 2);
+        assert_eq!(limited.admission.peers.active.lock().unwrap().len(), 2);
         assert_eq!(limited.permits.available_permits(), 1);
 
         drop(first_held);
         drop(second_held);
-        assert!(limited.peers.active.lock().unwrap().is_empty());
+        assert!(limited.admission.peers.active.lock().unwrap().is_empty());
         assert_eq!(limited.permits.available_permits(), 3);
     }
 
@@ -355,21 +355,18 @@ mod tests {
         let (held, _) = tokio::time::timeout(WAIT_MAX, limited.accept()).await.unwrap();
 
         let mapped_v6 = std::net::IpAddr::V6(std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped());
-        assert!(limited.peers.try_acquire(mapped_v6).is_none());
+        assert!(limited.admission.admit(mapped_v6).is_none());
 
         drop(held);
-        assert!(limited.peers.active.lock().unwrap().is_empty());
+        assert!(limited.admission.peers.active.lock().unwrap().is_empty());
 
-        let mapped_permit = limited.peers.try_acquire(mapped_v6);
+        let mapped_permit = limited.admission.admit(mapped_v6);
         assert!(mapped_permit.is_some());
         assert!(
-            limited
-                .peers
-                .try_acquire(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
-                .is_none()
+            limited.admission.admit(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)).is_none()
         );
         drop(mapped_permit);
-        assert!(limited.peers.active.lock().unwrap().is_empty());
+        assert!(limited.admission.peers.active.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -384,7 +381,7 @@ mod tests {
         let _third = connect_from(std::net::Ipv4Addr::LOCALHOST, address).await;
         let (held_third, _) = tokio::time::timeout(WAIT_MAX, limited.accept()).await.unwrap();
 
-        assert!(limited.peers.active.lock().unwrap().is_empty());
+        assert!(limited.admission.peers.active.lock().unwrap().is_empty());
         assert_eq!(limited.permits.available_permits(), 0);
 
         let _fourth = connect_from(std::net::Ipv4Addr::LOCALHOST, address).await;

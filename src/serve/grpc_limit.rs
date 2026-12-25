@@ -5,9 +5,7 @@ pub(super) struct LimitedIncoming {
     inner: tonic::transport::server::TcpIncoming,
     permits: tokio_util::sync::PollSemaphore,
     pending_permit: Option<tokio::sync::OwnedSemaphorePermit>,
-    peers: std::sync::Arc<crate::serve::peers::PeerConnections>,
-    trusted_proxies: std::sync::Arc<features::forwarded::TrustedProxies>,
-    rejections: crate::serve::rejections::Rejections,
+    admission: crate::serve::peers::Admission,
     limits: crate::serve::GrpcLimits,
 }
 
@@ -24,8 +22,12 @@ impl LimitedIncoming {
         let permits = tokio_util::sync::PollSemaphore::new(std::sync::Arc::new(
             tokio::sync::Semaphore::new(limits.connections_max.get()),
         ));
-        let peers = crate::serve::peers::PeerConnections::new(limits.connections_per_ip_max);
-        Self { inner, permits, pending_permit: None, peers, trusted_proxies, rejections, limits }
+        let admission = crate::serve::peers::Admission::new(
+            limits.connections_per_ip_max,
+            trusted_proxies,
+            rejections,
+        );
+        Self { inner, permits, pending_permit: None, admission, limits }
     }
 }
 
@@ -53,28 +55,21 @@ impl tonic::codegen::tokio_stream::Stream for LimitedIncoming {
                     return std::task::Poll::Pending;
                 },
                 std::task::Poll::Ready(Some(Ok(stream))) => {
-                    let address = match stream.peer_addr() {
-                        Ok(address) => address.ip(),
+                    let admitted = match stream.peer_addr() {
+                        Ok(address) => this.admission.admit(address.ip()),
                         Err(error) => {
-                            this.rejections.peer_addr_unavailable(&error);
-                            drop(stream);
-                            continue;
+                            this.admission.rejections.peer_addr_unavailable(&error);
+                            None
                         },
                     };
-                    let peer = if this.trusted_proxies.trusts(address) {
-                        Peer::TrustedProxy
-                    } else {
-                        let Some(permit) = this.peers.try_acquire(address) else {
-                            this.rejections.per_ip_cap(address);
-                            drop(stream);
-                            continue;
-                        };
-                        Peer::Client { _permit: permit }
+                    let Some(admitted) = admitted else {
+                        drop(stream);
+                        continue;
                     };
                     return std::task::Poll::Ready(Some(Ok(GrpcStream::new(
                         stream,
                         permit,
-                        peer,
+                        admitted,
                         &this.limits,
                     ))));
                 },
@@ -112,11 +107,6 @@ impl GrpcConnectInfo {
     }
 }
 
-enum Peer {
-    TrustedProxy,
-    Client { _permit: crate::serve::peers::PeerPermit },
-}
-
 enum Handshake {
     Waiting { remaining: std::num::NonZeroUsize },
     Done,
@@ -127,7 +117,7 @@ pub(super) struct GrpcStream {
     handshake: Handshake,
     idle: crate::serve::idle::IdleTimer,
     open_until: std::pin::Pin<Box<tokio::time::Sleep>>,
-    _peer: Peer,
+    _admitted: crate::serve::peers::Admitted,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
@@ -135,7 +125,7 @@ impl GrpcStream {
     fn new(
         stream: tokio::net::TcpStream,
         permit: tokio::sync::OwnedSemaphorePermit,
-        peer: Peer,
+        admitted: crate::serve::peers::Admitted,
         limits: &crate::serve::GrpcLimits,
     ) -> Self {
         Self {
@@ -146,7 +136,7 @@ impl GrpcStream {
                 limits.idle_timeout,
             ),
             open_until: Box::pin(tokio::time::sleep(limits.connection_open_max())),
-            _peer: peer,
+            _admitted: admitted,
             _permit: permit,
         }
     }
@@ -555,7 +545,7 @@ mod tests {
             clients.push(connect_from(std::net::Ipv4Addr::LOCALHOST, address).await);
             held.push(accept(&mut incoming).await);
         }
-        assert!(incoming.peers.active.lock().unwrap().is_empty());
+        assert!(incoming.admission.peers.active.lock().unwrap().is_empty());
 
         clients.push(connect_from(std::net::Ipv4Addr::LOCALHOST, address).await);
         assert!(tokio::time::timeout(WAIT_REFUSED, incoming.next()).await.is_err());
@@ -590,7 +580,7 @@ mod tests {
 
         let peer = proxied_held.connect_info().remote_addr().unwrap().ip();
         assert_eq!(peer, std::net::IpAddr::V4(proxy));
-        assert_eq!(incoming.peers.active.lock().unwrap().len(), 1);
+        assert_eq!(incoming.admission.peers.active.lock().unwrap().len(), 1);
         assert_eq!(observed.rejected("grpc", "per_ip_cap"), u64::try_from(EXCESS).unwrap());
         assert_eq!(observed.rejected("grpc", "peer_addr_unavailable"), 0);
         let warnings = observed.warnings();
@@ -598,7 +588,7 @@ mod tests {
         assert!(warnings[0].contains("peer=127.0.0.1 "), "{warnings:?}");
 
         drop(first_held);
-        assert!(incoming.peers.active.lock().unwrap().is_empty());
+        assert!(incoming.admission.peers.active.lock().unwrap().is_empty());
     }
 
     #[cfg(target_os = "linux")]
@@ -869,12 +859,12 @@ mod tests {
         }
 
         let mapped_v6 = std::net::IpAddr::V6(std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped());
-        assert!(incoming.peers.try_acquire(mapped_v6).is_none());
+        assert!(incoming.admission.admit(mapped_v6).is_none());
 
-        assert_eq!(incoming.peers.active.lock().unwrap().len(), 2);
+        assert_eq!(incoming.admission.peers.active.lock().unwrap().len(), 2);
         drop(first_held);
         drop(second_held);
-        assert!(incoming.peers.active.lock().unwrap().is_empty());
+        assert!(incoming.admission.peers.active.lock().unwrap().is_empty());
     }
 
     struct StubBody {

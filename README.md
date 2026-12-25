@@ -1041,11 +1041,15 @@ histogram also has `_bucket`, `_sum` and `_count` series.
   ) > 0
   ```
 
+  `increase()` misses the connections that a pod closes before its first export, about 10 seconds
+  after it starts, so after a deploy look for the `WARN` too.
+
   Then find the peer. Each listener logs a `WARN` for each `reason` at most once a minute, with
   `suppressed`, the rejections since its last one that it didn't log. For `per_ip_cap` it also has
   `peer`, the address of the connection it closed. If that is your proxy or ingress, add its network
-  to `TRUSTED_PROXIES` and restart. If it isn't, one client opens too many connections, and the cap
-  works as it should.
+  to `TRUSTED_PROXIES` and restart. If it isn't, that client opens too many connections, and the cap
+  works as it should. The `suppressed` ones can be from other addresses, so read more than one line
+  before you rule your proxy out.
 
 ## Operations & Disaster Recovery
 

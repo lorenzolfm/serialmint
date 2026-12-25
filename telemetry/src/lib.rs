@@ -248,7 +248,6 @@ impl ListenerRejectionReason {
     }
 }
 
-#[derive(Clone)]
 pub struct ListenerRejectionMetrics {
     listener: Listener,
     rejected: opentelemetry::metrics::Counter<u64>,
@@ -266,6 +265,11 @@ impl ListenerRejectionMetrics {
         metrics.add(ListenerRejectionReason::PerIpCap, 0);
         metrics.add(ListenerRejectionReason::PeerAddrUnavailable, 0);
         metrics
+    }
+
+    #[must_use]
+    pub const fn listener(&self) -> Listener {
+        self.listener
     }
 
     pub fn record_rejection(&self, reason: ListenerRejectionReason) {

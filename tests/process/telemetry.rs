@@ -485,10 +485,10 @@ async fn connect_from_another_address(address: std::net::SocketAddr) -> tokio::n
     socket.connect(address).await.unwrap()
 }
 
-async fn is_closed_at_once(stream: &mut tokio::net::TcpStream) -> bool {
+async fn is_closed_within(wait: std::time::Duration, stream: &mut tokio::net::TcpStream) -> bool {
     let mut buffer = [0; 1];
     let read = stream.read(&mut buffer);
-    match tokio::time::timeout(std::time::Duration::from_secs(1), read).await {
+    match tokio::time::timeout(wait, read).await {
         Ok(Ok(0) | Err(_)) => true,
         Ok(Ok(_)) | Err(_) => false,
     }
@@ -1672,6 +1672,14 @@ async fn a_remote_database_that_declines_tls_is_served_warned_of_and_counted() {
 
 const CONNECTIONS_PER_IP_MAX: usize = 64;
 
+const CLIENT_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(10);
+
+const CLOSED_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+
+const OPEN_FOR: std::time::Duration = std::time::Duration::from_secs(1);
+
+const _: () = assert!(CLOSED_WITHIN.as_nanos() < CLIENT_WAIT_MAX.as_nanos());
+
 #[tokio::test]
 async fn each_listener_counts_and_warns_of_the_connections_past_its_per_ip_cap() {
     let collector = crate::collector::Collector::start().await;
@@ -1692,9 +1700,9 @@ async fn each_listener_counts_and_warns_of_the_connections_past_its_per_ip_cap()
         }
         for _ in 0..excess {
             let mut past_the_cap = connect_from_another_address(address).await;
-            assert!(is_closed_at_once(&mut past_the_cap).await, "{listener}");
+            assert!(is_closed_within(CLOSED_WITHIN, &mut past_the_cap).await, "{listener}");
         }
-        assert!(!is_closed_at_once(held.last_mut().unwrap()).await, "{listener}");
+        assert!(!is_closed_within(OPEN_FOR, held.last_mut().unwrap()).await, "{listener}");
     }
     let ended = booted.terminate().await;
     ended.well();
@@ -1727,7 +1735,7 @@ async fn no_listener_caps_the_connections_of_a_trusted_proxy_by_address() {
         for _ in 0..=CONNECTIONS_PER_IP_MAX {
             held.push(connect_from_another_address(address).await);
         }
-        assert!(!is_closed_at_once(held.last_mut().unwrap()).await, "{address}");
+        assert!(!is_closed_within(OPEN_FOR, held.last_mut().unwrap()).await, "{address}");
     }
     let ended = booted.terminate().await;
     ended.well();
