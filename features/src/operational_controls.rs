@@ -773,6 +773,15 @@ mod tests {
     }
 
     #[test]
+    fn mint_and_melt_limits_accept_one_fixed_amount() {
+        let quote_life = std::time::Duration::from_mins(1);
+        let mint = crate::mint::MintLimits::new(100, 100, quote_life).unwrap();
+        assert_eq!((mint.min_amount(), mint.max_amount()), (100, 100));
+        let melt = crate::melt::MeltLimits::new(100, 100, quote_life, 2, 100).unwrap();
+        assert_eq!((melt.min_amount(), melt.max_amount()), (100, 100));
+    }
+
+    #[test]
     fn mint_and_melt_limits_errors_give_the_exact_bounds() {
         for (error, expected) in [
             (crate::mint::MintLimitsError::MinAmountZero, "min_amount must be at least 1"),
