@@ -55,7 +55,7 @@ function color(name: string, scheme: Scheme): string {
 
 describe('WCAG 2.2 SC 1.4.11 non-text contrast', () => {
 	const schemes: readonly Scheme[] = ['light', 'dark'];
-	const focusSurfaces = [
+	const surfaces = [
 		'--surface',
 		'--raised',
 		'--page',
@@ -63,11 +63,10 @@ describe('WCAG 2.2 SC 1.4.11 non-text contrast', () => {
 		'--good-wash',
 		'--bad-wash'
 	] as const;
-	const controlSurfaces = ['--page', '--raised', '--surface'] as const;
 
 	test.each(schemes)('--copper focus ring meets 3:1 on all %s surfaces', (scheme) => {
 		const copper = color('--copper', scheme);
-		for (const surface of focusSurfaces) {
+		for (const surface of surfaces) {
 			expect(
 				contrast(copper, color(surface, scheme)),
 				`--copper vs ${surface} (${scheme})`
@@ -75,17 +74,28 @@ describe('WCAG 2.2 SC 1.4.11 non-text contrast', () => {
 		}
 	});
 
-	test('dark navigation rail scopes color-scheme: dark and keeps >= 3:1 focus contrast', () => {
-		expect(frame).toMatch(/aside\s*\{[^}]*color-scheme:\s*dark;/);
-		const darkCopper = color('--copper', 'dark');
-		expect(frame).toMatch(new RegExp(`aside\\s*\\{[^}]*--copper:\\s*${darkCopper};`));
-		expect(contrast(darkCopper, color('--rail', 'dark'))).toBeGreaterThanOrEqual(3);
-		expect(contrast(darkCopper, '#1d4a42')).toBeGreaterThanOrEqual(3);
+	test('the dark navigation rail scopes color-scheme: dark', () => {
+		expect(frame).toMatch(/\taside\s*\{[^}]*color-scheme:\s*dark;/);
+	});
+
+	test.each(['aside', '.skip'])('%s draws its focus ring in --rail-copper', (selector) => {
+		const rule = frame.split(`\n\t${selector} {`)[1]?.split('}')[0];
+		expect(rule).toContain('--copper: var(--rail-copper);');
+	});
+
+	test.each(schemes)('--rail-copper focus ring meets 3:1 on the rail in %s mode', (scheme) => {
+		const copper = color('--rail-copper', scheme);
+		for (const surface of ['--rail', '--rail-raised']) {
+			expect(
+				contrast(copper, color(surface, scheme)),
+				`--rail-copper vs ${surface} (${scheme})`
+			).toBeGreaterThanOrEqual(3);
+		}
 	});
 
 	test.each(schemes)('--control-line meets 3:1 on all %s surfaces', (scheme) => {
 		const line = color('--control-line', scheme);
-		for (const surface of controlSurfaces) {
+		for (const surface of surfaces) {
 			expect(
 				contrast(line, color(surface, scheme)),
 				`--control-line vs ${surface} (${scheme})`

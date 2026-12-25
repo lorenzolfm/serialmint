@@ -38,8 +38,10 @@
 	--bad-wash: light-dark(#fbe3e0, #4d2622);
 	--bad-fill: light-dark(#a32820, #c8463b);
 	--rail: #0a2b27;
+	--rail-raised: #1d4a42;
 	--rail-ink: #e4f1ea;
 	--rail-soft: #a5bfb7;
+	--rail-copper: #d9854e;
 	--copper: light-dark(#a84f17, #d9854e);
 	--radius: 10px;
 	--display: 'Abril Fatface', 'Bodoni 72', Didot, Georgia, serif;
