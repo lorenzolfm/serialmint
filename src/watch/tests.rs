@@ -372,6 +372,62 @@ async fn a_drain_marks_the_key_of_each_notification_that_came_already() {
 }
 
 #[tokio::test]
+async fn a_read_hears_the_notifications_that_come_during_it() {
+    let (test_database, client) = setup(1).await;
+    let database = database_on(test_database.url());
+    let mut builder = crate::watch::Builder::bounded(STREAMS, crate::watch::IDLE_MAX);
+    let hub = builder.hub::<Counted>();
+    let watches = builder.build();
+    let (_, open_one) = open(&hub, &database, 1).await;
+    let sessions = sessions_on(test_database.url());
+    let mut session = crate::listen::ListenSession::new(database::listen::Channel::Watch);
+    let (stop, guard) = stop::new();
+    assert!(session.ensure_listening(&sessions, &stop).await);
+    assert!(!watches.has_changed());
+
+    let read = async {
+        let notify = "SELECT pg_notify('watch', $1)";
+        let payload = features::operational_controls::NOTIFY_PAYLOAD;
+        client.execute(notify, &[&payload]).await.unwrap();
+        set(&client, 1, 1).await;
+        while !watches.has_changed() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        crate::watch::Read::Succeeded
+    };
+    let reading = crate::watch::read_while_listening(&watches, &mut session, &stop, read);
+    let read = tokio::time::timeout(WAIT_MAX, reading).await.unwrap();
+    assert_eq!(read, (crate::watch::Read::Succeeded, true));
+    assert!(session.listener_mut().is_some());
+    drop((open_one, guard));
+}
+
+#[tokio::test]
+async fn a_listener_that_ends_during_a_read_is_given_up_even_if_the_stop_ends_the_read() {
+    let (test_database, client) = setup(1).await;
+    let watches = crate::watch::Builder::bounded(STREAMS, crate::watch::IDLE_MAX).build();
+    let sessions = sessions_on(test_database.url());
+    let mut session = crate::listen::ListenSession::new(database::listen::Channel::Watch);
+    let (stop, guard) = stop::new();
+    assert!(session.ensure_listening(&sessions, &stop).await);
+
+    let read = async {
+        let terminate = "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+                         WHERE application_name = 'watch listener'
+                           AND datname = current_database()";
+        assert_eq!(client.execute(terminate, &[]).await.unwrap(), 1);
+        until_listening(&client, 0).await;
+        tokio::time::sleep(QUIET).await;
+        drop(guard);
+        std::future::pending().await
+    };
+    let reading = crate::watch::read_while_listening(&watches, &mut session, &stop, read);
+    let read = tokio::time::timeout(WAIT_MAX, reading).await.unwrap();
+    assert_eq!(read, (crate::watch::Read::Stopped, false));
+    assert!(session.paused_until().is_some());
+}
+
+#[tokio::test]
 async fn a_watcher_that_reads_slowly_gets_the_latest_value_and_holds_one() {
     let (test_database, client) = setup(1).await;
     let database = database_on(test_database.url());

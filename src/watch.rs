@@ -55,54 +55,27 @@ async fn run_with_intervals(
         let now = tokio::time::Instant::now();
         let mut wake = if controls_dirty || now >= controls_refresh_at {
             if controls_read_at <= now {
-                let mut ended = None;
-                let mut notified = false;
                 let Listening { watches, controls, database, sessions: _, session } =
                     &mut listening;
                 let pool = database.pool();
-                let read = {
-                    let read = tracing::Instrument::instrument(
-                        async {
-                            match database::within(
-                                database::Budget::of(1),
-                                features::operational_controls::refresh(&pool, controls),
-                            )
-                            .await
-                            {
-                                Ok(()) => Read::Succeeded,
-                                Err(error) => {
-                                    tracing::warn!(%error, "operational controls refresh failed");
-                                    Read::Failed
-                                },
-                            }
-                        },
-                        tracing::info_span!("operational controls"),
-                    );
-                    let hearing = async {
-                        if let Some(listener) = session.listener_mut() {
-                            ended = Some(loop {
-                                match listener.next().await {
-                                    Ok(payload) => {
-                                        if heard_payload(watches, &payload) {
-                                            notified = true;
-                                        }
-                                    },
-                                    Err(ended) => break ended,
-                                }
-                            });
+                let read = std::pin::pin!(tracing::Instrument::instrument(
+                    async {
+                        match database::within(
+                            database::Budget::of(1),
+                            features::operational_controls::refresh(&pool, controls),
+                        )
+                        .await
+                        {
+                            Ok(()) => Read::Succeeded,
+                            Err(error) => {
+                                tracing::warn!(%error, "operational controls refresh failed");
+                                Read::Failed
+                            },
                         }
-                        std::future::pending::<std::convert::Infallible>().await
-                    };
-                    tokio::select! {
-                        biased;
-                        () = stop.closed() => Read::Stopped,
-                        read = read => read,
-                        never = hearing => match never {},
-                    }
-                };
-                if let Some(ended) = ended {
-                    listening.session.listen_again(&ended);
-                }
+                    },
+                    tracing::info_span!("operational controls"),
+                ));
+                let (read, notified) = read_while_listening(watches, session, &stop, read).await;
                 match read {
                     Read::Succeeded => {
                         controls_dirty = notified;
@@ -123,41 +96,18 @@ async fn run_with_intervals(
         };
         if listening.watches.has_changed() {
             if read_at <= tokio::time::Instant::now() {
-                let mut ended = None;
                 let Listening { watches, controls: _, database, sessions: _, session } =
                     &mut listening;
                 let pool = database.pool();
-                let read = {
-                    let read = async {
-                        match watches.read_changed(&pool).await {
-                            features::watch::ReadOutcome::Succeeded => Read::Succeeded,
-                            features::watch::ReadOutcome::Failed => Read::Failed,
-                        }
-                    };
-                    let hearing = async {
-                        if let Some(listener) = session.listener_mut() {
-                            ended = Some(loop {
-                                match listener.next().await {
-                                    Ok(payload) => {
-                                        if heard_payload(watches, &payload) {
-                                            controls_dirty = true;
-                                        }
-                                    },
-                                    Err(ended) => break ended,
-                                }
-                            });
-                        }
-                        std::future::pending::<std::convert::Infallible>().await
-                    };
-                    tokio::select! {
-                        biased;
-                        () = stop.closed() => Read::Stopped,
-                        read = read => read,
-                        never = hearing => match never {},
+                let read = std::pin::pin!(async {
+                    match watches.read_changed(&pool).await {
+                        features::watch::ReadOutcome::Succeeded => Read::Succeeded,
+                        features::watch::ReadOutcome::Failed => Read::Failed,
                     }
-                };
-                if let Some(ended) = ended {
-                    listening.session.listen_again(&ended);
+                });
+                let (read, notified) = read_while_listening(watches, session, &stop, read).await;
+                if notified {
+                    controls_dirty = true;
                 }
                 match read {
                     Read::Succeeded => {},
@@ -224,6 +174,43 @@ impl Listening {
             false
         }
     }
+}
+
+async fn read_while_listening(
+    watches: &features::watch::Watches,
+    session: &mut crate::listen::ListenSession,
+    stop: &stop::Stop,
+    read: impl std::future::Future<Output = Read>,
+) -> (Read, bool) {
+    let mut ended = None;
+    let mut notified = false;
+    let read = {
+        let hearing = async {
+            if let Some(listener) = session.listener_mut() {
+                ended = Some(loop {
+                    match listener.next().await {
+                        Ok(payload) => {
+                            if heard_payload(watches, &payload) {
+                                notified = true;
+                            }
+                        },
+                        Err(ended) => break ended,
+                    }
+                });
+            }
+            std::future::pending::<std::convert::Infallible>().await
+        };
+        tokio::select! {
+            biased;
+            () = stop.closed() => Read::Stopped,
+            read = read => read,
+            never = hearing => match never {},
+        }
+    };
+    if let Some(ended) = ended {
+        session.listen_again(&ended);
+    }
+    (read, notified)
 }
 
 fn heard_payload(watches: &features::watch::Watches, payload: &str) -> bool {
