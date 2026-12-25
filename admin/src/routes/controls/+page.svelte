@@ -22,6 +22,7 @@
 	let message = $state('');
 	let mintOff = $derived(controls.data?.mintDisabled ?? false);
 	let meltOff = $derived(controls.data?.meltDisabled ?? false);
+	let effectiveMotd = $derived(controls.data?.effectiveMotd ?? controls.data?.motd);
 	let messageFits = $derived(
 		message.trim() !== '' && new TextEncoder().encode(message).length <= MOTD_BYTES_MAX
 	);
@@ -132,13 +133,24 @@
 				</div>
 
 				<section class="card stack">
-					<h2>Message of the day</h2>
-					{#if now.motd !== undefined}
-						<p class="message">{now.motd}</p>
+					<div class="between">
+						<h2>Message of the day</h2>
+						{#if now.motd !== undefined}
+							<Badge>Override</Badge>
+						{:else if effectiveMotd !== undefined}
+							<Badge>From MINT_MOTD</Badge>
+						{/if}
+					</div>
+					{#if effectiveMotd !== undefined}
+						<p class="message">{effectiveMotd}</p>
+						{#if now.motd === undefined}
+							<p class="small soft">
+								Set in <code>MINT_MOTD</code>. Setting a message here overrides it without
+								redeploying.
+							</p>
+						{/if}
 					{:else}
-						<p class="soft">
-							No message is set here. Wallets see <code>MINT_MOTD</code>, if the mint has one.
-						</p>
+						<p class="soft">No message is shown to wallets.</p>
 					{/if}
 					{#if session.can('SetControls')}
 						<div class="row">
@@ -257,9 +269,20 @@
 				</p>
 				<p>Melts already pending go on.</p>
 			{:else if change === 'motd-clear'}
-				<p>
-					Wallets stop seeing this message. They see <code>MINT_MOTD</code> instead, if the mint has one.
-				</p>
+				{#if controls.data?.configuredMotd !== undefined}
+					<p>Wallets stop seeing this message and will see <code>MINT_MOTD</code> instead:</p>
+					<p class="banner fallback">{controls.data.configuredMotd}</p>
+				{:else if controls.data?.effectiveMotd !== undefined}
+					<p>
+						Wallets stop seeing this message. No <code>MINT_MOTD</code> is set, so wallets will see no
+						message.
+					</p>
+				{:else}
+					<p>
+						Wallets stop seeing this message. They see <code>MINT_MOTD</code> instead, if the mint has
+						one.
+					</p>
+				{/if}
 			{:else}
 				<p>Wallets show this message to everyone who uses the mint. It is public.</p>
 			{/if}
@@ -283,5 +306,9 @@
 		white-space: pre-wrap;
 		overflow-wrap: anywhere;
 		font-size: 17px;
+	}
+	.fallback {
+		white-space: pre-wrap;
+		overflow-wrap: anywhere;
 	}
 </style>

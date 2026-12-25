@@ -1462,6 +1462,31 @@ where
 
 struct Handlers;
 
+fn controls_response(
+    reported: features::operational_controls::Reported,
+    operator_info: &features::info::OperatorInfo,
+    mint_limits: &features::mint::MintLimits,
+    melt_limits: &features::melt::MeltLimits,
+) -> crate::proto::admin::GetControlsResponse {
+    let last_change =
+        reported.last_change.map(|change| crate::proto::admin::OperationalControlsChange {
+            at: Some(timestamp(change.at)),
+            by_public_id: change.by_public_id.to_string(),
+        });
+    let effective_motd = reported.snapshot.effective_motd(operator_info);
+    let effective_motd = effective_motd.map(|motd| motd.as_str().to_owned());
+    let configured_motd = operator_info.motd.as_ref().map(|motd| motd.as_str().to_owned());
+    crate::proto::admin::GetControlsResponse {
+        mint_disabled: reported.snapshot.mint_disabled,
+        melt_disabled: reported.snapshot.melt_disabled,
+        motd: reported.snapshot.motd.map(|motd| motd.as_str().to_owned()),
+        last_change,
+        limits: Some(operational_limits(mint_limits, melt_limits)),
+        effective_motd,
+        configured_motd,
+    }
+}
+
 impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
     type SignInMode = Anonymous<{ logged_transactions(TRANSACTIONS_AROUND_HASH) }>;
 
@@ -2660,21 +2685,12 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
             features::operational_controls::get(connection, permitted).await.map(Ok)
         });
         recorded.await.map(|reported| {
-            let last_change =
-                reported.last_change.map(|change| crate::proto::admin::OperationalControlsChange {
-                    at: Some(timestamp(change.at)),
-                    by_public_id: change.by_public_id.to_string(),
-                });
-            let effective_motd = reported.snapshot.effective_motd(&admin.0.operator_info);
-            let effective_motd = effective_motd.map(|motd| motd.as_str().to_owned());
-            tonic::Response::new(crate::proto::admin::GetControlsResponse {
-                mint_disabled: reported.snapshot.mint_disabled,
-                melt_disabled: reported.snapshot.melt_disabled,
-                motd: reported.snapshot.motd.map(|motd| motd.as_str().to_owned()),
-                last_change,
-                limits: Some(operational_limits(&admin.0.mint_limits, &admin.0.melt_limits)),
-                effective_motd,
-            })
+            tonic::Response::new(controls_response(
+                reported,
+                &admin.0.operator_info,
+                &admin.0.mint_limits,
+                &admin.0.melt_limits,
+            ))
         })
     }
 
@@ -2893,6 +2909,49 @@ mod tests {
         let uncapped =
             crate::grpc::admin::operational_limits(&mint.with_liabilities_max(None), &melt);
         assert_eq!(uncapped.liabilities_max_satoshis, None);
+    }
+
+    #[test]
+    fn get_controls_keeps_configured_motd_populated_while_an_override_is_active() {
+        let minutes = std::time::Duration::from_mins;
+        let mint = features::mint::MintLimits::new(1, 1_000, minutes(10)).unwrap();
+        let melt = features::melt::MeltLimits::new(1, 1_000, minutes(1), 2, 100).unwrap();
+        let motd = |text: &str| features::info::Motd::try_from(text.to_owned()).unwrap();
+        let response = |override_motd: Option<&str>, startup_motd: Option<&str>| {
+            let reported = features::operational_controls::Reported {
+                snapshot: features::operational_controls::Snapshot {
+                    mint_disabled: false,
+                    melt_disabled: false,
+                    motd: override_motd.map(motd),
+                },
+                last_change: None,
+            };
+            let operator = features::info::OperatorInfo {
+                motd: startup_motd.map(motd),
+                ..features::info::OperatorInfo::default()
+            };
+            crate::grpc::admin::controls_response(reported, &operator, &mint, &melt)
+        };
+
+        let overridden = response(Some("Maintenance pause"), Some("Welcome"));
+        assert_eq!(overridden.motd.as_deref(), Some("Maintenance pause"));
+        assert_eq!(overridden.effective_motd.as_deref(), Some("Maintenance pause"));
+        assert_eq!(overridden.configured_motd.as_deref(), Some("Welcome"));
+
+        let fallback = response(None, Some("Welcome"));
+        assert_eq!(fallback.motd, None);
+        assert_eq!(fallback.effective_motd.as_deref(), Some("Welcome"));
+        assert_eq!(fallback.configured_motd.as_deref(), Some("Welcome"));
+
+        let override_only = response(Some("Maintenance pause"), None);
+        assert_eq!(override_only.motd.as_deref(), Some("Maintenance pause"));
+        assert_eq!(override_only.effective_motd.as_deref(), Some("Maintenance pause"));
+        assert_eq!(override_only.configured_motd, None);
+
+        let empty = response(None, None);
+        assert_eq!(empty.motd, None);
+        assert_eq!(empty.effective_motd, None);
+        assert_eq!(empty.configured_motd, None);
     }
 
     #[test]

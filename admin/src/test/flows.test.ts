@@ -213,7 +213,99 @@ test('an admin who cannot change controls sees no switches', async () => {
 	await signedIn(['GetControls'], { getControls: () => ({ motd: 'Hello' }) });
 	render(Controls);
 	expect(await screen.findByText('Hello')).toBeTruthy();
+	expect(screen.getByText('Override')).toBeTruthy();
 	expect(screen.queryAllByRole('button')).toHaveLength(0);
+});
+
+test('controls shows the startup MINT_MOTD with its source and no clear button', async () => {
+	await signedIn(['GetControls', 'SetControls'], {
+		getControls: () => ({
+			effectiveMotd: 'Scheduled maintenance',
+			configuredMotd: 'Scheduled maintenance'
+		})
+	});
+	render(Controls);
+	expect(await screen.findByText('Scheduled maintenance')).toBeTruthy();
+	expect(screen.getByText('From MINT_MOTD')).toBeTruthy();
+	expect(screen.getByText(/overrides it without redeploying/)).toBeTruthy();
+	expect(screen.getByRole('button', { name: 'Set a message' })).toBeTruthy();
+	expect(screen.queryByRole('button', { name: 'Clear message' })).toBeNull();
+});
+
+test('controls shows the empty message state when no MOTD is active', async () => {
+	await signedIn(['GetControls', 'SetControls'], { getControls: () => ({}) });
+	render(Controls);
+	expect(await screen.findByText('No message is shown to wallets.')).toBeTruthy();
+	expect(screen.queryByText('Override')).toBeNull();
+	expect(screen.queryByText('From MINT_MOTD')).toBeNull();
+	expect(screen.getByRole('button', { name: 'Set a message' })).toBeTruthy();
+	expect(screen.queryByRole('button', { name: 'Clear message' })).toBeNull();
+});
+
+test('clearing an override previews configured MINT_MOTD and refreshes to it', async () => {
+	passkey();
+	let override: string | undefined = 'Paused now';
+	const setControls = vi.fn(() => {
+		override = undefined;
+		return {};
+	});
+	await signedIn(['GetControls', 'SetControls'], {
+		getControls: () => ({
+			motd: override,
+			effectiveMotd: override ?? 'Scheduled maintenance',
+			configuredMotd: 'Scheduled maintenance'
+		}),
+		setControls
+	});
+	render(Controls);
+	expect(await screen.findByText('Paused now')).toBeTruthy();
+	expect(screen.getByText('Override')).toBeTruthy();
+	await press('Clear message');
+	expect(dialog().textContent).toContain('will see MINT_MOTD instead');
+	expect(dialog().textContent).toContain('Scheduled maintenance');
+	await submit();
+	await waitFor(() => expect(notice.text).toBe('The message is cleared.'));
+	expect(sent(setControls)).toMatchObject({
+		motdUpdate: { case: 'clear' },
+		proof: PASSKEY_PROOF
+	});
+	expect(await screen.findByText('From MINT_MOTD')).toBeTruthy();
+	expect(screen.getByText('Scheduled maintenance')).toBeTruthy();
+});
+
+test('clearing an override without MINT_MOTD states wallets will see no message', async () => {
+	passkey();
+	let override: string | undefined = 'Paused now';
+	const setControls = vi.fn(() => {
+		override = undefined;
+		return {};
+	});
+	await signedIn(['GetControls', 'SetControls'], {
+		getControls: () => ({ motd: override, effectiveMotd: override }),
+		setControls
+	});
+	render(Controls);
+	expect(await screen.findByText('Paused now')).toBeTruthy();
+	await press('Clear message');
+	expect(dialog().textContent?.replace(/\s+/g, ' ')).toContain(
+		'No MINT_MOTD is set, so wallets will see no message.'
+	);
+	await submit();
+	await waitFor(() => expect(notice.text).toBe('The message is cleared.'));
+	expect(await screen.findByText('No message is shown to wallets.')).toBeTruthy();
+});
+
+test('clearing an override on an older server keeps the legacy fallback warning', async () => {
+	await signedIn(['GetControls', 'SetControls'], {
+		getControls: () => ({ motd: 'Legacy pause' })
+	});
+	render(Controls);
+	expect(await screen.findByText('Legacy pause')).toBeTruthy();
+	expect(screen.getByText('Override')).toBeTruthy();
+	await press('Clear message');
+	expect(dialog().textContent?.replace(/\s+/g, ' ')).toContain(
+		'They see MINT_MOTD instead, if the mint has one.'
+	);
 });
 
 test('a cron is switched off only after a confirmation', async () => {
