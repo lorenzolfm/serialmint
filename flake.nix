@@ -296,8 +296,12 @@
 
           testOnlyQueriesRun = "--workspace --lib --bins";
 
+          checkCommon = common // {
+            RUSTFLAGS = "-Zunstable-options --jobs-frontend=4";
+          };
+
           depsCheck = craneLib.buildDepsOnly (
-            common
+            checkCommon
             // {
               pname = "${common.pname}-check";
               buildPhaseCargoCommand = pkgs.lib.concatMapStringsSep "\n" (
@@ -308,7 +312,7 @@
           );
 
           clippy = craneLib.cargoClippy (
-            common
+            checkCommon
             // {
               src = lintSrc;
               cargoArtifacts = depsCheck;
@@ -325,11 +329,11 @@
           );
 
           testOnlyQueries = craneLib.mkCargoDerivation (
-            common
+            checkCommon
             // {
               pnameSuffix = "-test-only-queries";
               cargoArtifacts = depsCheck;
-              nativeBuildInputs = common.nativeBuildInputs ++ [
+              nativeBuildInputs = checkCommon.nativeBuildInputs ++ [
                 (import ./nix/test-only-queries.nix { inherit pkgs testOnlyQueriesRun; })
               ];
               buildPhaseCargoCommand = "test-only-queries";
