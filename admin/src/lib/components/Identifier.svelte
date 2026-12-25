@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { short } from '#lib/format.ts';
+	import { notice } from '#lib/state/notice.svelte.ts';
 
 	interface Props {
 		value: string;
@@ -11,21 +12,21 @@
 	let copied = $state(false);
 
 	async function copy() {
-		await navigator.clipboard.writeText(value);
-		copied = true;
+		try {
+			await navigator.clipboard.writeText(value);
+			copied = true;
+			notice.announce(`Copied ${label}`);
+		} catch {
+			copied = false;
+			notice.announce(`Could not copy ${label}.`);
+		}
 	}
 </script>
 
 <span class="identifier">
 	<span class={['serial', { whole }]} title={value}>{whole ? value : short(value)}</span>
-	<button
-		type="button"
-		class="quiet"
-		aria-label="Copy {label}"
-		onclick={() => void copy()}
-		onblur={() => (copied = false)}
-	>
-		{copied ? 'Copied' : 'Copy'}
+	<button type="button" class="quiet" onclick={() => void copy()} onblur={() => (copied = false)}>
+		{copied ? 'Copied' : 'Copy'}<span class="hush">{` ${label}`}</span>
 	</button>
 </span>
 

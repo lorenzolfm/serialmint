@@ -1,5 +1,5 @@
 import { Code, ConnectError } from '@connectrpc/connect';
-import { render, screen } from '@testing-library/svelte';
+import { render, screen, within } from '@testing-library/svelte';
 import { createRawSnippet, mount, unmount } from 'svelte';
 import { expect, test, vi } from 'vitest';
 import { api } from '#lib/api/client.ts';
@@ -14,6 +14,10 @@ const children = createRawSnippet(() => ({ render: () => '<p>Inside</p>' }));
 
 function open() {
 	return render(Frame, { children });
+}
+
+function insideMain() {
+	return within(screen.getByRole('main'));
 }
 
 async function signedOut(backend: Parameters<typeof serve>[0]) {
@@ -53,7 +57,9 @@ test('a refused sign-in says why and forgets the password', async () => {
 	await type('Email', 'ada@example.com');
 	await type('Password', 'wrong');
 	await submit(document.body);
-	expect((await screen.findByRole('alert')).textContent).toBe('Wrong email, password or code.');
+	expect((await insideMain().findByRole('alert')).textContent).toBe(
+		'Wrong email, password or code.'
+	);
 	expect((screen.getByLabelText('Password') as HTMLInputElement).value).toBe('');
 	expect(sessionStorage.length).toBe(0);
 });
@@ -76,7 +82,7 @@ test('a dismissed passkey prompt keeps the admin signed out', async () => {
 	get.mockRejectedValueOnce(new DOMException('', 'NotAllowedError'));
 	await signedOut({ beginPasskeySignIn: () => ({}) });
 	await press('Sign in with a passkey');
-	expect((await screen.findByRole('alert')).textContent).toContain('dismissed');
+	expect((await insideMain().findByRole('alert')).textContent).toContain('dismissed');
 	expect(session.status).toBe('signed-out');
 });
 
@@ -96,11 +102,11 @@ test('a password someone else set must be changed before anything else', async (
 	await type(/^New password At least/, 'short');
 	await type('New password again', 'short');
 	await submit(document.body);
-	expect(screen.getByRole('alert').textContent).toContain('at least 15 characters');
+	expect(insideMain().getByRole('alert').textContent).toContain('at least 15 characters');
 	await type(/^New password At least/, 'a long new password');
 	await type('New password again', 'another new password');
 	await submit(document.body);
-	expect(screen.getByRole('alert').textContent).toContain('different');
+	expect(insideMain().getByRole('alert').textContent).toContain('different');
 	expect(changePassword).not.toHaveBeenCalled();
 	await type('New password again', 'a long new password');
 	await submit(document.body);
@@ -130,7 +136,7 @@ test('an unreachable API keeps the session and offers a retry', async () => {
 	let down = true;
 	await signedIn([], { whoAmI: () => (down ? unavailable() : { publicId: ME }) });
 	open();
-	expect(screen.getByRole('alert').textContent).toContain('unavailable');
+	expect(insideMain().getByRole('alert').textContent).toContain('unavailable');
 	expect(sessionStorage.length).toBe(1);
 	down = false;
 	await press('Try again');
@@ -151,7 +157,7 @@ test('a failed sign-out does not pretend the session is over', async () => {
 	await signedIn([], { signOut: unavailable });
 	open();
 	await press('Sign out');
-	const told = await screen.findByText(/You are still signed in/);
+	const told = await insideMain().findByText(/You are still signed in/);
 	expect(told.closest('.banner')?.classList.contains('bad')).toBe(true);
 	expect(session.status).toBe('signed-in');
 });
@@ -163,7 +169,7 @@ test('a failed sign-out is also told before a new password is chosen', async () 
 	});
 	open();
 	await press('Sign out');
-	expect(await screen.findByText(/You are still signed in/)).toBeTruthy();
+	expect(await insideMain().findByText(/You are still signed in/)).toBeTruthy();
 });
 
 test('signing out of a session that already ended never says it is still open', async () => {
@@ -199,7 +205,9 @@ test('a changed password is never reported as unchanged', async () => {
 	await type(/^New password At least/, 'a long new password');
 	await type('New password again', 'a long new password');
 	await submit(document.body);
-	expect((await screen.findByRole('alert')).textContent).toContain('Your password is changed.');
+	expect((await insideMain().findByRole('alert')).textContent).toContain(
+		'Your password is changed.'
+	);
 });
 
 test('the opening and sign-in views each replace the last page title', async () => {
@@ -246,6 +254,6 @@ test('the unreachable view shows a main heading and page title', async () => {
 	await signedIn([], { whoAmI: unavailable });
 	open();
 	expect(screen.getByRole('heading', { level: 1, name: 'Admin unavailable' })).toBeTruthy();
-	expect(screen.getByRole('alert').textContent).toContain('unavailable');
+	expect(insideMain().getByRole('alert').textContent).toContain('unavailable');
 	expect(document.title).toBe('Admin unavailable · serialmint admin');
 });

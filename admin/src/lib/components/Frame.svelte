@@ -46,17 +46,16 @@
 </svelte:head>
 
 {#snippet told()}
-	<div class="told" role="status">
-		{#if notice.told !== null}
-			<p class="banner {notice.told.tone} between">
-				<span>{notice.told.text}</span>
-				<button type="button" class="quiet compact" onclick={() => notice.clear()}>
-					Dismiss
-				</button>
-			</p>
-		{/if}
-	</div>
+	{#if notice.told !== null}
+		<p class="banner {notice.told.tone} between">
+			<span>{notice.told.text}</span>
+			<button type="button" class="quiet compact" onclick={() => notice.clear()}> Dismiss </button>
+		</p>
+	{/if}
 {/snippet}
+
+<div class="hush" role="status" aria-atomic="true">{notice.polite}</div>
+<div class="hush" role="alert" aria-atomic="true">{notice.alert}</div>
 
 {#if session.status === 'signed-in'}
 	<a class="skip" href="#main">Skip to content</a>
@@ -221,12 +220,6 @@
 	}
 	main:focus {
 		outline: none;
-	}
-	.told:empty {
-		display: none;
-	}
-	.told:not(:has(p)) {
-		display: none;
 	}
 	.alone {
 		display: grid;
