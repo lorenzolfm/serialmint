@@ -622,6 +622,10 @@ in
       bash .github/scripts/check-site-drift.sh
     }
 
+    admin_refusal_drift() {
+      bash .github/scripts/check-admin-refusal-drift.sh
+    }
+
     quickstart() {
       gawk '
         BEGIN {
@@ -741,6 +745,7 @@ in
     rule site-biome site_biome
     rule site-html site_html
     rule site-drift site_drift
+    rule admin-refusal-drift admin_refusal_drift
     rule quickstart quickstart
     rule runbooks runbooks
     rule docs-drift docs_drift
