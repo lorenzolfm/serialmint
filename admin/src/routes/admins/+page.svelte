@@ -11,7 +11,7 @@
 	import PageHead from '#lib/components/PageHead.svelte';
 	import PermissionsPanel from '#lib/components/PermissionsPanel.svelte';
 	import { api } from '#lib/api/client.ts';
-	import { dateTime } from '#lib/format.ts';
+	import { dateTime, short } from '#lib/format.ts';
 	import type { Admin } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
 	import { redactText } from '#lib/redact.ts';
 	import { Paged } from '#lib/state/loaded.svelte.ts';
@@ -59,11 +59,13 @@
 					<table>
 						<thead>
 							<tr>
-								<th>Admin</th>
-								<th>Email</th>
-								<th>Status</th>
-								<th>Created</th>
-								{#if session.can('ListPermissions')}<th class="end">Actions</th>{/if}
+								<th scope="col">Admin</th>
+								<th scope="col">Email</th>
+								<th scope="col">Status</th>
+								<th scope="col">Created</th>
+								{#if session.can('ListPermissions')}
+									<th scope="col" class="end">Actions</th>
+								{/if}
 							</tr>
 						</thead>
 						<tbody>
@@ -88,6 +90,7 @@
 											<button
 												type="button"
 												class="compact"
+												aria-label="Permissions for {short(admin.publicId)}"
 												aria-pressed={picked === admin.publicId}
 												onclick={() => pick(admin.publicId)}
 											>

@@ -98,7 +98,7 @@
 					<caption class="hush">Assets and liabilities</caption>
 					<tbody>
 						<tr>
-							<td>In channels</td>
+							<th scope="row">In channels</th>
 							<td class="num">
 								{report.channelBalance.case === 'satoshis'
 									? sats(report.channelBalance.value)
@@ -107,21 +107,21 @@
 						</tr>
 						{#if held}
 							<tr>
-								<td>On-chain, confirmed</td>
+								<th scope="row">On-chain, confirmed</th>
 								<td class="num">{sats(held.onchainConfirmedSatoshis)}</td>
 							</tr>
 							<tr class="soft">
-								<td>On-chain, unconfirmed (not counted)</td>
+								<th scope="row">On-chain, unconfirmed (not counted)</th>
 								<td class="num">{sats(held.onchainUnconfirmedSatoshis)}</td>
 							</tr>
 							<tr class="soft">
-								<td>Channels closing (not counted)</td>
+								<th scope="row">Channels closing (not counted)</th>
 								<td class="num">
 									{held.limbo ? sats(held.limbo.channelLimboSatoshis) : 'Unknown'}
 								</td>
 							</tr>
 							<tr class="soft">
-								<td>Channels opening (not counted)</td>
+								<th scope="row">Channels opening (not counted)</th>
 								<td class="num">
 									{held.channelPendingOpenSatoshis === undefined
 										? 'Unknown'
@@ -129,7 +129,7 @@
 								</td>
 							</tr>
 							<tr class="soft">
-								<td>Payments in flight (not counted)</td>
+								<th scope="row">Payments in flight (not counted)</th>
 								<td class="num">
 									{held.channelUnsettledSatoshis === undefined
 										? 'Unknown'
@@ -138,11 +138,11 @@
 							</tr>
 						{/if}
 						<tr>
-							<td>Ecash out</td>
+							<th scope="row">Ecash out</th>
 							<td class="num">{sats(report.totalOutstandingSatoshis)}</td>
 						</tr>
 						<tr>
-							<td>Paid, not claimed yet</td>
+							<th scope="row">Paid, not claimed yet</th>
 							<td class="num">{sats(report.paidUnmintedSatoshis)}</td>
 						</tr>
 					</tbody>
@@ -153,10 +153,10 @@
 					<caption class="hush">Ecash by keyset</caption>
 					<thead>
 						<tr>
-							<th>Keyset</th>
-							<th class="num">Issued</th>
-							<th class="num">Spent</th>
-							<th class="num">Out</th>
+							<th scope="col">Keyset</th>
+							<th scope="col" class="num">Issued</th>
+							<th scope="col" class="num">Spent</th>
+							<th scope="col" class="num">Out</th>
 						</tr>
 					</thead>
 					<tbody>

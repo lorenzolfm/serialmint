@@ -84,12 +84,12 @@
 					<table>
 						<thead>
 							<tr>
-								<th>Day (UTC)</th>
-								<th class="num">Mints</th>
-								<th class="num">Minted</th>
-								<th class="num">Melts</th>
-								<th class="num">Melted</th>
-								<th class="num">Routing fees</th>
+								<th scope="col">Day (UTC)</th>
+								<th scope="col" class="num">Mints</th>
+								<th scope="col" class="num">Minted</th>
+								<th scope="col" class="num">Melts</th>
+								<th scope="col" class="num">Melted</th>
+								<th scope="col" class="num">Routing fees</th>
 							</tr>
 						</thead>
 						<tbody>

@@ -94,11 +94,13 @@
 					<table>
 						<thead>
 							<tr>
-								<th>Cron</th>
-								<th>Every</th>
-								<th>Last run</th>
-								<th>Switch</th>
-								{#if session.can('SetCronEnabled')}<th class="end">Actions</th>{/if}
+								<th scope="col">Cron</th>
+								<th scope="col">Every</th>
+								<th scope="col">Last run</th>
+								<th scope="col">Switch</th>
+								{#if session.can('SetCronEnabled')}
+									<th scope="col" class="end">Actions</th>
+								{/if}
 							</tr>
 						</thead>
 						<tbody>

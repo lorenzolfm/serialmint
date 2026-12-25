@@ -83,13 +83,13 @@
 					<table>
 						<thead>
 							<tr>
-								<th>Keyset</th>
-								<th>Status</th>
-								<th>Unit</th>
-								<th class="num">Index</th>
-								<th class="num">Input fee</th>
-								<th>Created</th>
-								<th>Deactivated</th>
+								<th scope="col">Keyset</th>
+								<th scope="col">Status</th>
+								<th scope="col">Unit</th>
+								<th scope="col" class="num">Index</th>
+								<th scope="col" class="num">Input fee</th>
+								<th scope="col">Created</th>
+								<th scope="col">Deactivated</th>
 							</tr>
 						</thead>
 						<tbody>

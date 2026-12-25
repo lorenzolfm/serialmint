@@ -50,7 +50,7 @@ test('releasing a melt needs the LND check, a reason and a passkey', async () =>
 	});
 	render(Melts);
 	await screen.findByText('Stuck: retries ran out');
-	await press('Release');
+	await press('Release melt 7');
 	expect(dialog().textContent).toContain('the holder gets the money twice');
 	const go = () => within(dialog()).getByRole('button', { name: /Release ecash/ });
 	expect(go()).toHaveProperty('disabled', true);
@@ -82,7 +82,7 @@ test('settling a melt sends the preimage and the fee and tells the change', asyn
 	});
 	render(Melts);
 	await screen.findByText('Sent, no result yet');
-	await press('Settle');
+	await press('Settle melt 7');
 	await type(/^Payment preimage/, PREIMAGE.toUpperCase(), dialog());
 	await type(/^Routing fee paid/, '12', dialog());
 	await type(/^Reason/, 'paid in LND', dialog());
@@ -107,7 +107,7 @@ test('an answer without an outcome is not told as a release', async () => {
 	});
 	render(Melts);
 	await screen.findByText('Stuck: retries ran out');
-	await press('Release');
+	await press('Release melt 7');
 	await type(/^Reason/, 'failed in LND', dialog());
 	await tick(/this payment failed for good/, dialog());
 	await submit();
@@ -121,7 +121,7 @@ test('a melt that is still being paid offers no release', async () => {
 	});
 	render(Melts);
 	await screen.findByText('Being paid');
-	expect(screen.queryByRole('button', { name: 'Release' })).toBeNull();
+	expect(screen.queryByRole('button', { name: /^Release/ })).toBeNull();
 });
 
 test('an admin who only lists melts gets no actions', async () => {
@@ -130,8 +130,8 @@ test('an admin who only lists melts gets no actions', async () => {
 	});
 	render(Melts);
 	await screen.findByText('Stuck: retries ran out');
-	expect(screen.queryByRole('button', { name: 'Settle' })).toBeNull();
-	expect(screen.queryByRole('button', { name: 'Release' })).toBeNull();
+	expect(screen.queryByRole('button', { name: /^Settle/ })).toBeNull();
+	expect(screen.queryByRole('button', { name: /^Release/ })).toBeNull();
 });
 
 test('more melts load after the ones shown', async () => {
@@ -195,8 +195,7 @@ test('turning minting off changes only minting, after a passkey', async () => {
 	});
 	render(Controls);
 	expect(await screen.findByText('500,000 sat')).toBeTruthy();
-	const [mint] = screen.getAllByRole('button', { name: 'Turn off' });
-	mint?.click();
+	await press('Turn off minting');
 	await screen.findByRole('dialog');
 	expect(dialog().textContent).toContain('refuses every new mint quote');
 	await submit();
@@ -476,7 +475,7 @@ test('an authenticator app shows its key, then the recovery codes once', async (
 	expect(container.textContent).not.toContain('JBSWY3DP');
 	await press('I saved them');
 	expect(container.textContent).not.toContain('aaaa-bbbb');
-	expect(await screen.findByRole('button', { name: 'Remove' })).toBeTruthy();
+	expect(await screen.findByRole('button', { name: 'Remove authenticator app' })).toBeTruthy();
 });
 
 test('the dashboard puts what is owed next to what is held and the cap', async () => {

@@ -127,11 +127,11 @@
 					<table>
 						<thead>
 							<tr>
-								<th>Time</th>
-								<th>Admin</th>
-								<th>Method</th>
-								<th>Result</th>
-								<th>Request</th>
+								<th scope="col">Time</th>
+								<th scope="col">Admin</th>
+								<th scope="col">Method</th>
+								<th scope="col">Result</th>
+								<th scope="col">Request</th>
 							</tr>
 						</thead>
 						<tbody>
