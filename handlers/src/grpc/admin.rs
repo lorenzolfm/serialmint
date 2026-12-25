@@ -3443,4 +3443,22 @@ mod tests {
             assert_eq!(i32::from(i16::from(code)), number);
         }
     }
+
+    #[test]
+    fn a_fixed_budget_accepts_the_logged_minimum_and_max_bounds() {
+        crate::grpc::admin::assert_fixed_budget(crate::grpc::admin::TRANSACTIONS_LOGGED);
+        crate::grpc::admin::assert_fixed_budget(crate::grpc::admin::TRANSACTIONS_MAX);
+    }
+
+    #[test]
+    #[should_panic = "every admin RPC opens and answers a log"]
+    fn a_fixed_budget_rejects_below_the_logged_minimum() {
+        crate::grpc::admin::assert_fixed_budget(crate::grpc::admin::TRANSACTIONS_LOGGED - 1);
+    }
+
+    #[test]
+    #[should_panic = "every admin RPC is within the max budget"]
+    fn a_fixed_budget_rejects_above_the_max() {
+        crate::grpc::admin::assert_fixed_budget(crate::grpc::admin::TRANSACTIONS_MAX + 1);
+    }
 }
