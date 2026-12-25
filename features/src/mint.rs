@@ -1,25 +1,13 @@
-pub const AMOUNT_MIN: u64 = 1;
-
-pub const AMOUNT_MAX: u64 = 1_000_000;
-
-pub const AMOUNT_CAP: u64 = 100 * database::queries::DENOMINATION_MAX;
-
-pub const QUOTE_LIFE: std::time::Duration = std::time::Duration::from_mins(10);
+pub use crate::quote_limits::AMOUNT_CAP;
+pub use crate::quote_limits::AMOUNT_MAX;
+pub use crate::quote_limits::AMOUNT_MIN;
+pub use crate::quote_limits::QUOTE_LIFE;
+pub use crate::quote_limits::QUOTE_LIFE_MAX;
 
 pub const QUOTE_LIFE_MIN: std::time::Duration = std::time::Duration::from_secs(10);
 
-pub const QUOTE_LIFE_MAX: std::time::Duration = std::time::Duration::from_hours(720);
-
-const MILLISATOSHIS_PER_SATOSHI: u64 = 1_000;
-
-const _: () = assert!(AMOUNT_MIN >= 1);
-const _: () = assert!(AMOUNT_MIN <= AMOUNT_MAX);
-const _: () = assert!(AMOUNT_MAX <= AMOUNT_CAP);
-const _: () = assert!(AMOUNT_CAP.checked_mul(MILLISATOSHIS_PER_SATOSHI).is_some());
-const _: () = assert!(AMOUNT_CAP * MILLISATOSHIS_PER_SATOSHI <= i64::MAX.cast_unsigned());
 const _: () = assert!(QUOTE_LIFE_MIN.as_secs() > INVOICE_REQUEST_TIME_TO_LIVE.get().as_secs());
-const _: () = assert!(QUOTE_LIFE_MIN.as_secs() <= QUOTE_LIFE.as_secs());
-const _: () = assert!(QUOTE_LIFE.as_secs() <= QUOTE_LIFE_MAX.as_secs());
+const _: () = assert!(QUOTE_LIFE_MIN.as_secs() <= crate::quote_limits::QUOTE_LIFE.as_secs());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MintLimitsError {
@@ -31,63 +19,51 @@ pub enum MintLimitsError {
 
 impl std::fmt::Display for MintLimitsError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::MinAmountZero => formatter.write_str("min_amount must be at least 1"),
-            Self::MinExceedsMax => formatter.write_str("min_amount must not exceed max_amount"),
-            Self::MaxAmountOverflow => {
-                write!(formatter, "max_amount must not exceed {AMOUNT_CAP}")
-            },
-            Self::QuoteLifeOutOfRange => write!(
-                formatter,
-                "quote lifetime must be between {}s and {}s",
-                QUOTE_LIFE_MIN.as_secs(),
-                QUOTE_LIFE_MAX.as_secs(),
-            ),
-        }
+        let base = match self {
+            Self::MinAmountZero => crate::quote_limits::QuoteLimitsError::MinAmountZero,
+            Self::MinExceedsMax => crate::quote_limits::QuoteLimitsError::MinExceedsMax,
+            Self::MaxAmountOverflow => crate::quote_limits::QuoteLimitsError::MaxAmountOverflow,
+            Self::QuoteLifeOutOfRange => crate::quote_limits::QuoteLimitsError::QuoteLifeOutOfRange,
+        };
+        base.format(formatter, QUOTE_LIFE_MIN)
     }
 }
 
 impl std::error::Error for MintLimitsError {}
 
+impl From<crate::quote_limits::QuoteLimitsError> for MintLimitsError {
+    fn from(error: crate::quote_limits::QuoteLimitsError) -> Self {
+        match error {
+            crate::quote_limits::QuoteLimitsError::MinAmountZero => Self::MinAmountZero,
+            crate::quote_limits::QuoteLimitsError::MinExceedsMax => Self::MinExceedsMax,
+            crate::quote_limits::QuoteLimitsError::MaxAmountOverflow => Self::MaxAmountOverflow,
+            crate::quote_limits::QuoteLimitsError::QuoteLifeOutOfRange => Self::QuoteLifeOutOfRange,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MintLimits {
-    min_amount: u64,
-    max_amount: u64,
-    quote_life: std::time::Duration,
+    base: crate::quote_limits::QuoteLimits,
     liabilities_max: Option<std::num::NonZeroU64>,
 }
 
 impl MintLimits {
-    pub const DEFAULT: Self = Self {
-        min_amount: AMOUNT_MIN,
-        max_amount: AMOUNT_MAX,
-        quote_life: QUOTE_LIFE,
-        liabilities_max: None,
-    };
+    pub const DEFAULT: Self =
+        Self { base: crate::quote_limits::QuoteLimits::DEFAULT, liabilities_max: None };
 
     pub fn new(
         min_amount: u64,
         max_amount: u64,
         quote_life: std::time::Duration,
     ) -> Result<Self, MintLimitsError> {
-        if min_amount < 1 {
-            return Err(MintLimitsError::MinAmountZero);
-        }
-        if min_amount > max_amount {
-            return Err(MintLimitsError::MinExceedsMax);
-        }
-        if max_amount > AMOUNT_CAP {
-            return Err(MintLimitsError::MaxAmountOverflow);
-        }
-        if !(QUOTE_LIFE_MIN..=QUOTE_LIFE_MAX).contains(&quote_life) {
-            return Err(MintLimitsError::QuoteLifeOutOfRange);
-        }
-        let limits = Self { min_amount, max_amount, quote_life, liabilities_max: None };
-        assert!(limits.min_amount >= 1);
-        assert!(limits.min_amount <= limits.max_amount);
-        assert!(limits.max_amount <= AMOUNT_CAP);
-        assert!((QUOTE_LIFE_MIN..=QUOTE_LIFE_MAX).contains(&limits.quote_life));
-        Ok(limits)
+        let base = crate::quote_limits::QuoteLimits::new(
+            min_amount,
+            max_amount,
+            quote_life,
+            QUOTE_LIFE_MIN,
+        )?;
+        Ok(Self { base, liabilities_max: None })
     }
 
     #[must_use]
@@ -102,17 +78,17 @@ impl MintLimits {
 
     #[must_use]
     pub const fn min_amount(&self) -> u64 {
-        self.min_amount
+        self.base.min_amount()
     }
 
     #[must_use]
     pub const fn max_amount(&self) -> u64 {
-        self.max_amount
+        self.base.max_amount()
     }
 
     #[must_use]
     pub const fn quote_life(&self) -> std::time::Duration {
-        self.quote_life
+        self.base.quote_life()
     }
 }
 
@@ -331,16 +307,16 @@ pub async fn quote_with_limits(
     pubkey: Option<cashu::Point>,
     limits: &MintLimits,
 ) -> Result<QuoteOutcome, database::Error> {
-    assert!(limits.min_amount >= 1);
-    assert!(limits.min_amount <= limits.max_amount);
-    if !(limits.min_amount..=limits.max_amount).contains(&amount) {
+    assert!(limits.min_amount() >= 1);
+    assert!(limits.min_amount() <= limits.max_amount());
+    if !(limits.min_amount()..=limits.max_amount()).contains(&amount) {
         return Ok(QuoteOutcome::AmountOutOfRange);
     }
     let amount_i64 =
         i64::try_from(amount).unwrap_or_else(|_| unreachable!("MintLimits max_amount fits in i64"));
     let positive = database::types::PositiveBigint::try_from(amount_i64)
         .unwrap_or_else(|_| unreachable!("MintLimits min_amount is positive"));
-    let quote_life = limits.quote_life;
+    let quote_life = limits.quote_life();
     if let Some(liabilities_max) = limits.liabilities_max
         && !liabilities_leave_room(database, amount, liabilities_max).await?
     {

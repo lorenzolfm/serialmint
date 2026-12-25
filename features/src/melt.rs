@@ -1,20 +1,17 @@
-pub const AMOUNT_MIN: u64 = 1;
+pub use crate::quote_limits::AMOUNT_CAP;
+pub use crate::quote_limits::AMOUNT_MAX;
+pub use crate::quote_limits::AMOUNT_MIN;
+pub use crate::quote_limits::MILLISATOSHIS_PER_SATOSHI;
+pub use crate::quote_limits::QUOTE_LIFE;
+pub use crate::quote_limits::QUOTE_LIFE_MAX;
 
-pub const AMOUNT_MAX: u64 = 1_000_000;
+const AMOUNT_MILLI_SATOSHIS_MIN: u64 =
+    crate::quote_limits::AMOUNT_MIN * crate::quote_limits::MILLISATOSHIS_PER_SATOSHI;
 
-pub const AMOUNT_CAP: u64 = 100 * database::queries::DENOMINATION_MAX;
-
-pub const MILLISATOSHIS_PER_SATOSHI: u64 = 1_000;
-
-const AMOUNT_MILLI_SATOSHIS_MIN: u64 = AMOUNT_MIN * MILLISATOSHIS_PER_SATOSHI;
-
-const AMOUNT_MILLI_SATOSHIS_MAX: u64 = AMOUNT_MAX * MILLISATOSHIS_PER_SATOSHI;
-
-pub const QUOTE_LIFE: std::time::Duration = std::time::Duration::from_mins(10);
+const AMOUNT_MILLI_SATOSHIS_MAX: u64 =
+    crate::quote_limits::AMOUNT_MAX * crate::quote_limits::MILLISATOSHIS_PER_SATOSHI;
 
 pub const QUOTE_LIFE_MIN: std::time::Duration = std::time::Duration::from_secs(1);
-
-pub const QUOTE_LIFE_MAX: std::time::Duration = std::time::Duration::from_hours(720);
 
 pub const PENDING_SETTLE_AGE: std::time::Duration = std::time::Duration::from_secs(15);
 
@@ -36,44 +33,49 @@ pub enum MeltLimitsError {
 
 impl std::fmt::Display for MeltLimitsError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::MinAmountZero => formatter.write_str("min_amount must be at least 1"),
-            Self::MinExceedsMax => formatter.write_str("min_amount must not exceed max_amount"),
-            Self::MaxAmountOverflow => {
-                write!(formatter, "max_amount must not exceed {AMOUNT_CAP}")
-            },
-            Self::QuoteLifeOutOfRange => write!(
-                formatter,
-                "quote lifetime must be between {}s and {}s",
-                QUOTE_LIFE_MIN.as_secs(),
-                QUOTE_LIFE_MAX.as_secs(),
-            ),
+        let base = match self {
+            Self::MinAmountZero => crate::quote_limits::QuoteLimitsError::MinAmountZero,
+            Self::MinExceedsMax => crate::quote_limits::QuoteLimitsError::MinExceedsMax,
+            Self::MaxAmountOverflow => crate::quote_limits::QuoteLimitsError::MaxAmountOverflow,
+            Self::QuoteLifeOutOfRange => crate::quote_limits::QuoteLimitsError::QuoteLifeOutOfRange,
             Self::FeeReserveDivisorZero => {
-                formatter.write_str("fee_reserve_percent_divisor must be non-zero")
+                return formatter.write_str("fee_reserve_percent_divisor must be non-zero");
             },
             Self::FeeReserveOverflow => {
-                write!(formatter, "max_amount + fee_reserve must not exceed {AMOUNT_CAP}")
+                return write!(
+                    formatter,
+                    "max_amount + fee_reserve must not exceed {}",
+                    crate::quote_limits::AMOUNT_CAP
+                );
             },
-        }
+        };
+        base.format(formatter, QUOTE_LIFE_MIN)
     }
 }
 
 impl std::error::Error for MeltLimitsError {}
 
+impl From<crate::quote_limits::QuoteLimitsError> for MeltLimitsError {
+    fn from(error: crate::quote_limits::QuoteLimitsError) -> Self {
+        match error {
+            crate::quote_limits::QuoteLimitsError::MinAmountZero => Self::MinAmountZero,
+            crate::quote_limits::QuoteLimitsError::MinExceedsMax => Self::MinExceedsMax,
+            crate::quote_limits::QuoteLimitsError::MaxAmountOverflow => Self::MaxAmountOverflow,
+            crate::quote_limits::QuoteLimitsError::QuoteLifeOutOfRange => Self::QuoteLifeOutOfRange,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MeltLimits {
-    min_amount: u64,
-    max_amount: u64,
-    quote_life: std::time::Duration,
+    base: crate::quote_limits::QuoteLimits,
     fee_reserve_min: u64,
     fee_reserve_percent_divisor: std::num::NonZeroU64,
 }
 
 impl MeltLimits {
     pub const DEFAULT: Self = Self {
-        min_amount: AMOUNT_MIN,
-        max_amount: AMOUNT_MAX,
-        quote_life: QUOTE_LIFE,
+        base: crate::quote_limits::QuoteLimits::DEFAULT,
         fee_reserve_min: FEE_RESERVE_MIN,
         fee_reserve_percent_divisor: std::num::NonZeroU64::new(FEE_RESERVE_PERCENT_DIVISOR)
             .unwrap(),
@@ -86,64 +88,49 @@ impl MeltLimits {
         fee_reserve_min: u64,
         fee_reserve_percent_divisor: u64,
     ) -> Result<Self, MeltLimitsError> {
-        if min_amount < 1 {
-            return Err(MeltLimitsError::MinAmountZero);
-        }
-        if min_amount > max_amount {
-            return Err(MeltLimitsError::MinExceedsMax);
-        }
-        if max_amount > AMOUNT_CAP {
-            return Err(MeltLimitsError::MaxAmountOverflow);
-        }
-        if !(QUOTE_LIFE_MIN..=QUOTE_LIFE_MAX).contains(&quote_life) {
-            return Err(MeltLimitsError::QuoteLifeOutOfRange);
-        }
+        let base = crate::quote_limits::QuoteLimits::new(
+            min_amount,
+            max_amount,
+            quote_life,
+            QUOTE_LIFE_MIN,
+        )?;
         let Some(fee_reserve_percent_divisor) =
             std::num::NonZeroU64::new(fee_reserve_percent_divisor)
         else {
             return Err(MeltLimitsError::FeeReserveDivisorZero);
         };
-        let limits = Self {
-            min_amount,
-            max_amount,
-            quote_life,
-            fee_reserve_min,
-            fee_reserve_percent_divisor,
-        };
+        let limits = Self { base, fee_reserve_min, fee_reserve_percent_divisor };
         let total_max = max_amount.checked_add(limits.fee_reserve(max_amount));
-        if total_max.is_none_or(|total| total > AMOUNT_CAP) {
+        if total_max.is_none_or(|total| total > crate::quote_limits::AMOUNT_CAP) {
             return Err(MeltLimitsError::FeeReserveOverflow);
         }
-        assert!(limits.min_amount >= 1);
-        assert!(limits.min_amount <= limits.max_amount);
-        assert!(limits.fee_reserve(limits.min_amount) >= 1);
-        assert!((QUOTE_LIFE_MIN..=QUOTE_LIFE_MAX).contains(&limits.quote_life));
+        assert!(limits.fee_reserve(limits.min_amount()) >= 1);
         Ok(limits)
     }
 
     #[must_use]
     pub const fn min_amount(&self) -> u64 {
-        self.min_amount
+        self.base.min_amount()
     }
 
     #[must_use]
     pub const fn max_amount(&self) -> u64 {
-        self.max_amount
+        self.base.max_amount()
     }
 
     #[must_use]
     pub const fn min_milli_satoshis(&self) -> u64 {
-        self.min_amount * MILLISATOSHIS_PER_SATOSHI
+        self.min_amount() * crate::quote_limits::MILLISATOSHIS_PER_SATOSHI
     }
 
     #[must_use]
     pub const fn max_milli_satoshis(&self) -> u64 {
-        self.max_amount * MILLISATOSHIS_PER_SATOSHI
+        self.max_amount() * crate::quote_limits::MILLISATOSHIS_PER_SATOSHI
     }
 
     #[must_use]
     pub const fn quote_life(&self) -> std::time::Duration {
-        self.quote_life
+        self.base.quote_life()
     }
 
     #[must_use]
@@ -174,17 +161,11 @@ impl Default for MeltLimits {
     }
 }
 
-const _: () = assert!(AMOUNT_MIN >= 1);
-const _: () = assert!(AMOUNT_MIN <= AMOUNT_MAX);
-const _: () = assert!(AMOUNT_MAX <= AMOUNT_CAP);
-const _: () = assert!(AMOUNT_CAP.checked_mul(MILLISATOSHIS_PER_SATOSHI).is_some());
-const _: () = assert!(AMOUNT_CAP * MILLISATOSHIS_PER_SATOSHI <= i64::MAX.cast_unsigned());
 const _: () = assert!(AMOUNT_MILLI_SATOSHIS_MIN == 1_000);
 const _: () = assert!(AMOUNT_MILLI_SATOSHIS_MAX == 1_000_000_000);
 const _: () = assert!(AMOUNT_MILLI_SATOSHIS_MAX <= i64::MAX.cast_unsigned());
 const _: () = assert!(QUOTE_LIFE_MIN.as_secs() >= 1);
-const _: () = assert!(QUOTE_LIFE_MIN.as_secs() <= QUOTE_LIFE.as_secs());
-const _: () = assert!(QUOTE_LIFE.as_secs() <= QUOTE_LIFE_MAX.as_secs());
+const _: () = assert!(QUOTE_LIFE_MIN.as_secs() <= crate::quote_limits::QUOTE_LIFE.as_secs());
 const _: () = assert!(
     crate::keysets::ARRAY_LENGTH_MAX == 100
         && crate::keysets::ARRAY_LENGTH_MAX_USIZE == 100
@@ -510,8 +491,9 @@ fn prepare_melt_quote(
                 Some(amount_milli_satoshis),
                 None,
             ) => {
-                let amount_satoshis = amount_milli_satoshis.div_ceil(MILLISATOSHIS_PER_SATOSHI);
-                if !(limits.min_amount..=limits.max_amount).contains(&amount_satoshis) {
+                let amount_satoshis =
+                    amount_milli_satoshis.div_ceil(crate::quote_limits::MILLISATOSHIS_PER_SATOSHI);
+                if !(limits.min_amount()..=limits.max_amount()).contains(&amount_satoshis) {
                     return PrepareQuoteOutcome::Refused(QuoteOutcome::AmountOutOfRange);
                 }
                 (amount_satoshis, database::queries::melt_quotes::MeltRequest::Fixed(invoice))
@@ -537,12 +519,18 @@ fn prepare_melt_quote(
                     {
                         return PrepareQuoteOutcome::Refused(QuoteOutcome::AmountOutOfRange);
                     }
-                    if !amount_milli_satoshis.is_multiple_of(MILLISATOSHIS_PER_SATOSHI) {
+                    if !amount_milli_satoshis
+                        .is_multiple_of(crate::quote_limits::MILLISATOSHIS_PER_SATOSHI)
+                    {
                         return PrepareQuoteOutcome::Refused(QuoteOutcome::AmountNotRepresentable);
                     }
-                    let amount_satoshis = amount_milli_satoshis / MILLISATOSHIS_PER_SATOSHI;
-                    assert_eq!(amount_satoshis * MILLISATOSHIS_PER_SATOSHI, amount_milli_satoshis);
-                    assert!((limits.min_amount..=limits.max_amount).contains(&amount_satoshis));
+                    let amount_satoshis =
+                        amount_milli_satoshis / crate::quote_limits::MILLISATOSHIS_PER_SATOSHI;
+                    assert_eq!(
+                        amount_satoshis * crate::quote_limits::MILLISATOSHIS_PER_SATOSHI,
+                        amount_milli_satoshis
+                    );
+                    assert!((limits.min_amount()..=limits.max_amount()).contains(&amount_satoshis));
                     let amount_milli_satoshis_positive = i64::try_from(amount_milli_satoshis)
                         .ok()
                         .and_then(|value| database::types::PositiveBigint::try_from(value).ok())
@@ -631,7 +619,7 @@ pub async fn quote_with_limits(
         PrepareQuoteOutcome::Prepared(prepared) => prepared,
         PrepareQuoteOutcome::Refused(outcome) => return Ok(outcome),
     };
-    let quote_life = limits.quote_life;
+    let quote_life = limits.quote_life();
 
     database
         .write(async move |connection| {

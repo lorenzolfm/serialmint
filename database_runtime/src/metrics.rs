@@ -3,6 +3,34 @@ const WAIT_BUCKETS: [f64; 14] =
 
 const OPERATION_BUCKETS: [f64; 9] = [0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 5.0, 10.0];
 
+pub(crate) const CONNECTIONS_OPENED_METRIC: &str = "serialmint.database.connections_opened";
+
+pub(crate) fn connection_opened(posture: crate::tls::TlsPosture, transport: crate::tls::Transport) {
+    let (target, ssl_mode) = match posture {
+        crate::tls::TlsPosture::Unix => return,
+        crate::tls::TlsPosture::Loopback(ssl_mode) => ("loopback", ssl_mode),
+        crate::tls::TlsPosture::Remote(ssl_mode) => ("remote", ssl_mode),
+    };
+    let transport = match transport {
+        crate::tls::Transport::Unix => return,
+        crate::tls::Transport::Plaintext => "plaintext",
+        crate::tls::Transport::Tls => "tls",
+    };
+    opentelemetry::global::meter("database")
+        .u64_counter(CONNECTIONS_OPENED_METRIC)
+        .with_description("PostgreSQL connections opened over TCP, by whether they use TLS")
+        .with_unit("{connection}")
+        .build()
+        .add(
+            1,
+            &[
+                opentelemetry::KeyValue::new("connection.target", target),
+                opentelemetry::KeyValue::new("connection.sslmode", ssl_mode.name()),
+                opentelemetry::KeyValue::new("connection.transport", transport),
+            ],
+        );
+}
+
 #[derive(Clone)]
 pub(crate) struct Recorder {
     made: std::sync::Arc<std::sync::OnceLock<Metrics>>,

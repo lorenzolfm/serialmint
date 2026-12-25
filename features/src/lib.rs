@@ -20,6 +20,7 @@ pub mod mint;
 pub mod operational_controls;
 pub mod outbox;
 pub mod ping;
+mod quote_limits;
 pub mod solvency;
 pub mod swap;
 pub mod watch;

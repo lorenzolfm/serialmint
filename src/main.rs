@@ -164,6 +164,7 @@ async fn serve(
         .map_err(|error| format!("outbox: {error}"))?;
 
     let database_tls_certificate = database_url.expose().tls_certificate().cloned();
+    let database_tls_posture = database_url.expose().tls_posture();
     let databases = crate::databases::Databases::build(database_url.expose(), &database_pools);
     drop(database_url);
 
@@ -183,6 +184,9 @@ async fn serve(
     for warning in
         crate::readiness::environment_warnings(allow_tracked_dev_keys, Some(&relying_party))
     {
+        tracing::warn!("{warning}");
+    }
+    if let Some(warning) = crate::readiness::postgres_tls_warning(database_tls_posture) {
         tracing::warn!("{warning}");
     }
     if mint_limits.liabilities_max().is_none() {
@@ -408,6 +412,7 @@ async fn serve(
         let operational_controls =
             features::operational_controls::ControlsCache::new(initial_controls);
         let trusted_proxies = std::sync::Arc::new(trusted_proxies);
+        let grpc_trusted_proxies = std::sync::Arc::clone(&trusted_proxies);
         let operator_info = std::sync::Arc::new(operator_info);
         let admin = handlers::grpc::admin::AdminState {
             commit,
@@ -464,7 +469,9 @@ async fn serve(
         let mut tasks = stop::Tasks::new();
         let (draining, drain) = stop::Draining::within(&tasks);
         let grpc_draining = draining.clone();
-        tasks.spawn("gRPC", |stop| serve::grpc(grpc, grpc_draining, stop.closed()));
+        tasks.spawn("gRPC", |stop| {
+            serve::grpc(grpc, grpc_trusted_proxies, grpc_draining, stop.closed())
+        });
         let admin_draining = draining.clone();
         tasks.spawn("admin gRPC", |stop| {
             serve::admin_grpc(admin_grpc, admin, admin_draining, stop.closed())

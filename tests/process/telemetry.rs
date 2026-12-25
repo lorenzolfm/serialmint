@@ -1,3 +1,5 @@
+use tokio::io::AsyncReadExt as _;
+
 const DURATION_BUCKETS: [f64; 14] =
     [0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0];
 
@@ -450,6 +452,46 @@ fn disabled_controls(
         (attribute(&point.attributes, "control").unwrap(), value)
     });
     Some(points.collect())
+}
+
+fn listener_rejections(
+    metrics: &[(
+        opentelemetry_proto::tonic::resource::v1::Resource,
+        opentelemetry_proto::tonic::metrics::v1::Metric,
+    )],
+) -> std::collections::BTreeMap<(String, String), i64> {
+    let name = telemetry::LISTENER_CONNECTIONS_REJECTED_METRIC;
+    let (_, metric) = metrics.iter().rev().find(|(_, metric)| metric.name == name).unwrap();
+    let Some(opentelemetry_proto::tonic::metrics::v1::metric::Data::Sum(sum)) = &metric.data else {
+        panic!("{name}: {:?}", metric.data);
+    };
+    let points = sum.data_points.iter().map(|point| {
+        let Some(opentelemetry_proto::tonic::metrics::v1::number_data_point::Value::AsInt(value)) =
+            point.value
+        else {
+            panic!("{name}: {:?}", point.value);
+        };
+        assert_eq!(point.attributes.len(), 2, "{:?}", point.attributes);
+        let label = |key| attribute(&point.attributes, key).unwrap();
+        ((label("listener"), label("reason")), value)
+    });
+    points.collect()
+}
+
+async fn connect_from_another_address(address: std::net::SocketAddr) -> tokio::net::TcpStream {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    let source = std::net::Ipv4Addr::new(127, 0, 0, 2);
+    socket.bind(std::net::SocketAddr::from((source, 0))).unwrap();
+    socket.connect(address).await.unwrap()
+}
+
+async fn is_closed_within(wait: std::time::Duration, stream: &mut tokio::net::TcpStream) -> bool {
+    let mut buffer = [0; 1];
+    let read = stream.read(&mut buffer);
+    match tokio::time::timeout(wait, read).await {
+        Ok(Ok(0) | Err(_)) => true,
+        Ok(Ok(_)) | Err(_) => false,
+    }
 }
 
 fn lines_with<'text>(text: &'text str, parts: &[&str]) -> Vec<&'text str> {
@@ -1598,6 +1640,110 @@ async fn each_served_pool_and_the_lightning_client_export_their_metrics() {
         attribute(point, "lightning.operation").as_deref() == Some("subscribe_settled")
     });
     assert!(subscribed, "{lightning:?}");
+}
+
+#[tokio::test]
+async fn a_remote_database_that_declines_tls_is_served_warned_of_and_counted() {
+    let collector = crate::collector::Collector::start().await;
+    let endpoint = collector.endpoint();
+    let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str())];
+    let test_database = database::testing::test_database().await;
+    let tls = crate::postgres::Tls::Declined;
+    let remote = crate::postgres::RemotePostgres::start(test_database.url(), tls).await;
+    let name = "a_remote_database_that_declines_tls";
+    let booted = crate::booted::Booted::start(name, &remote.url("prefer"), &environment).await;
+    let ended = booted.terminate().await;
+    ended.well();
+    let warnings = lines_with(&ended.stdout, &["WARN", "DATABASE_URL has sslmode=prefer"]);
+    assert_eq!(warnings.len(), 1, "{}", ended.stdout);
+
+    let metrics = collector.metrics();
+    let metric = "serialmint.database.connections_opened";
+    for (key, value) in [
+        ("connection.transport", "plaintext"),
+        ("connection.target", "remote"),
+        ("connection.sslmode", "prefer"),
+    ] {
+        let opened = counter(&metrics, metric, key, value);
+        assert!(opened.is_some_and(|opened| opened > 0), "{key}={value}: {opened:?}");
+    }
+    assert_eq!(counter(&metrics, metric, "connection.transport", "tls"), None);
+}
+
+const CONNECTIONS_PER_IP_MAX: usize = 64;
+
+const CLIENT_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(10);
+
+const CLOSED_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+
+const OPEN_FOR: std::time::Duration = std::time::Duration::from_secs(1);
+
+const _: () = assert!(CLOSED_WITHIN.as_nanos() < CLIENT_WAIT_MAX.as_nanos());
+
+#[tokio::test]
+async fn each_listener_counts_and_warns_of_the_connections_past_its_per_ip_cap() {
+    let collector = crate::collector::Collector::start().await;
+    let endpoint = collector.endpoint();
+    let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str())];
+    let name = "each_listener_counts_past_its_per_ip_cap";
+    let booted = crate::booted::Booted::start_on_its_own(name, &environment).await;
+
+    let excess = [
+        ("rest", booted.rest_address, 1),
+        ("grpc", booted.grpc_address, 2),
+        ("admin_grpc", booted.admin_address, 3),
+    ];
+    for (listener, address, excess) in excess {
+        let mut held = Vec::with_capacity(CONNECTIONS_PER_IP_MAX);
+        for _ in 0..CONNECTIONS_PER_IP_MAX {
+            held.push(connect_from_another_address(address).await);
+        }
+        for _ in 0..excess {
+            let mut past_the_cap = connect_from_another_address(address).await;
+            assert!(is_closed_within(CLOSED_WITHIN, &mut past_the_cap).await, "{listener}");
+        }
+        assert!(!is_closed_within(OPEN_FOR, held.last_mut().unwrap()).await, "{listener}");
+    }
+    let ended = booted.terminate().await;
+    ended.well();
+
+    let rejected = listener_rejections(&collector.metrics());
+    let expected = excess.iter().flat_map(|(listener, _, excess)| {
+        [("per_ip_cap", *excess), ("peer_addr_unavailable", 0)]
+            .map(|(reason, count)| (((*listener).to_owned(), reason.to_owned()), count))
+    });
+    assert_eq!(rejected, expected.collect());
+    let warnings = lines_with(&ended.stdout, &[" WARN ", "TRUSTED_PROXIES", "peer=127.0.0.2 "]);
+    assert_eq!(warnings.len(), excess.len(), "{}", ended.stdout);
+    for (listener, _, _) in excess {
+        let named = format!("listener=\"{listener}\" ");
+        assert!(warnings.iter().any(|line| line.contains(&named)), "{warnings:?}");
+    }
+}
+
+#[tokio::test]
+async fn no_listener_caps_the_connections_of_a_trusted_proxy_by_address() {
+    let collector = crate::collector::Collector::start().await;
+    let endpoint = collector.endpoint();
+    let environment =
+        [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str()), ("TRUSTED_PROXIES", "127.0.0.2/32")];
+    let name = "no_listener_caps_a_trusted_proxy";
+    let booted = crate::booted::Booted::start_on_its_own(name, &environment).await;
+
+    for address in [booted.rest_address, booted.grpc_address, booted.admin_address] {
+        let mut held = Vec::with_capacity(CONNECTIONS_PER_IP_MAX + 1);
+        for _ in 0..=CONNECTIONS_PER_IP_MAX {
+            held.push(connect_from_another_address(address).await);
+        }
+        assert!(!is_closed_within(OPEN_FOR, held.last_mut().unwrap()).await, "{address}");
+    }
+    let ended = booted.terminate().await;
+    ended.well();
+
+    let rejected = listener_rejections(&collector.metrics());
+    assert_eq!(rejected.len(), 6, "{rejected:?}");
+    assert!(rejected.values().all(|count| *count == 0), "{rejected:?}");
+    assert_eq!(lines_with(&ended.stdout, &["TRUSTED_PROXIES"]), Vec::<&str>::new());
 }
 
 #[tokio::test]
