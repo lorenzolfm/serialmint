@@ -585,3 +585,77 @@ async fn with_no_provider_a_statement_records_nothing() {
         "{noop}"
     );
 }
+
+#[tokio::test]
+async fn liabilities_satoshis_runs_one_statement_without_scanning_melt_quotes() {
+    let (test_database, database) = setup().await.unwrap();
+    let (client, connection) =
+        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+
+    client
+        .execute(
+            "INSERT INTO melt_quotes (
+               quote_sha256, unit, amount, fee_reserve, request, payment_hash,
+               created_at, expires_at, pending_at, pay_message_id, state_version
+             ) VALUES (
+               decode(repeat('c1', 32), 'hex'), 'sat', 50, 4, 'lnbc500n1p0stmt',
+               decode(repeat('c2', 32), 'hex'),
+               now(), now() + INTERVAL '15 minutes', now(), 1, 1
+             )",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    let recorded = Recorded::start();
+    let liabilities = database
+        .read(async |connection| {
+            database::queries::solvency::liabilities_satoshis(connection).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(liabilities, 0);
+
+    let attempts = recorded.attempts().unwrap();
+    let sites: Vec<_> = attempts
+        .iter()
+        .map(|(name, events)| {
+            let statements: Vec<_> = events
+                .iter()
+                .map(|event| (event.name.as_str(), event.text("code.file.path")))
+                .collect();
+            (name.as_str(), statements)
+        })
+        .collect();
+    assert_eq!(
+        sites,
+        [(
+            "read transaction",
+            vec![("SELECT", Some("database/src/queries/solvency.rs".to_owned()))]
+        )]
+    );
+
+    let plan_lines: Vec<String> = client
+        .query("EXPLAIN (FORMAT TEXT) SELECT outstanding_satoshis(), paid_unminted_satoshis()", &[])
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.get::<_, String>(0))
+        .collect();
+    let plan = plan_lines.join("\n");
+    assert!(!plan.contains("melt_quotes"), "{plan}");
+
+    drop(database);
+    let scans: i64 = client
+        .query_one(
+            "SELECT COALESCE(seq_scan, 0) + COALESCE(idx_scan, 0)
+             FROM pg_stat_user_tables
+             WHERE relname = 'melt_quotes'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(scans, 0);
+}
