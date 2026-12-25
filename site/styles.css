@@ -568,6 +568,7 @@ symbol {
   position: relative;
   flex: none;
   width: calc(var(--s) * 1%);
+  min-width: 24px;
   aspect-ratio: 1;
   container-type: inline-size;
 }
@@ -608,7 +609,7 @@ symbol {
   border-radius: 50%;
   display: grid;
   place-items: center;
-  font: 400 30cqw / 1 var(--display);
+  font: 400 max(12px, 30cqw) / 1 var(--display);
   color: #1d6049;
 }
 .struck {
