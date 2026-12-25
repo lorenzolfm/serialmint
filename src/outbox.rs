@@ -587,6 +587,52 @@ fn report_maintenance(maintenance: &database::queries::outbox::Maintenance) {
     }
 }
 
+enum WriteTurn<'a> {
+    Acquired(tokio::sync::MutexGuard<'a, ()>),
+    Drained,
+    Stopped,
+}
+
+async fn acquire_write_turn<'a>(
+    writes: &'a Writes,
+    deliveries: &mut tokio::task::JoinSet<(SlotId, Option<tokio::time::Instant>)>,
+    loads: &mut Loads,
+    due: &mut Option<tokio::time::Instant>,
+    stop: &stop::Stop,
+) -> WriteTurn<'a> {
+    let turn = tokio::select! {
+        biased;
+        () = stop.closed() => return WriteTurn::Stopped,
+        Some(joined) = deliveries.join_next() => {
+            if let Some(at) = finish_delivery(loads, joined) {
+                *due = Some(due.map_or(at, |due| due.min(at)));
+            }
+            return WriteTurn::Drained;
+        },
+        turn = writes.turn() => turn,
+    };
+    if stop.is_closed() {
+        drop(turn);
+        return WriteTurn::Stopped;
+    }
+    WriteTurn::Acquired(turn)
+}
+
+async fn finish_before_stop<F, W, T>(
+    mut finished_within: std::pin::Pin<&mut F>,
+    mut work: std::pin::Pin<&mut W>,
+) -> Option<T>
+where
+    F: Future<Output = ()>,
+    W: Future<Output = T>,
+{
+    tokio::select! {
+        biased;
+        () = &mut finished_within => None,
+        output = &mut work => Some(output),
+    }
+}
+
 pub async fn run(
     outbox: Outbox,
     context: Context,
@@ -632,33 +678,24 @@ pub async fn run(
             break 'running;
         }
         if maintain_at <= tokio::time::Instant::now() {
-            let turn = tokio::select! {
-                biased;
-                () = stop.closed() => break 'running,
-                Some(joined) = deliveries.join_next() => {
-                    if let Some(at) = finish_delivery(&mut loads, joined) {
-                        due = Some(due.map_or(at, |due| due.min(at)));
-                    }
-                    continue 'running;
-                },
-                turn = writes.turn() => turn,
-            };
-            if stop.is_closed() {
-                drop(turn);
-                break 'running;
-            }
+            let turn =
+                match acquire_write_turn(&writes, &mut deliveries, &mut loads, &mut due, &stop)
+                    .await
+                {
+                    WriteTurn::Acquired(turn) => turn,
+                    WriteTurn::Drained => continue 'running,
+                    WriteTurn::Stopped => break 'running,
+                };
             let span = tracing::info_span!("outbox maintenance");
             let swept = std::sync::Arc::clone(&addresses);
             let maintained = writes.write_with_turn(turn, async move |connection| {
                 database::queries::outbox::maintain(connection, &swept).await
             });
-            let maintained = tokio::select! {
-                biased;
-                () = &mut finished_within => {
-                    tracing::warn!("the outbox's worker stopped before its maintenance ended");
-                    return Ok(());
-                },
-                maintained = maintained.instrument(span) => maintained,
+            let maintained = std::pin::pin!(maintained.instrument(span));
+            let Some(maintained) = finish_before_stop(finished_within.as_mut(), maintained).await
+            else {
+                tracing::warn!("the outbox's worker stopped before its maintenance ended");
+                return Ok(());
             };
             let answered = tokio::time::Instant::now();
             maintain_at = match maintained {
@@ -678,21 +715,14 @@ pub async fn run(
             let now = tokio::time::Instant::now();
             let next_claim = next_claim_at(claim_after, now);
             if next_claim <= now {
-                let turn = tokio::select! {
-                    biased;
-                    () = stop.closed() => break 'running,
-                    Some(joined) = deliveries.join_next() => {
-                        if let Some(at) = finish_delivery(&mut loads, joined) {
-                            due = Some(due.map_or(at, |due| due.min(at)));
-                        }
-                        continue 'running;
-                    },
-                    turn = writes.turn() => turn,
-                };
-                if stop.is_closed() {
-                    drop(turn);
-                    break 'running;
-                }
+                let turn =
+                    match acquire_write_turn(&writes, &mut deliveries, &mut loads, &mut due, &stop)
+                        .await
+                    {
+                        WriteTurn::Acquired(turn) => turn,
+                        WriteTurn::Drained => continue 'running,
+                        WriteTurn::Stopped => break 'running,
+                    };
                 claim_after = Some(tokio::time::Instant::now() + CLAIMS_APART_MIN);
                 let span =
                     tracing::info_span!("outbox claim", outbox.claimed = tracing::field::Empty);
@@ -702,13 +732,11 @@ pub async fn run(
                     let claim = database::queries::outbox::claim(connection, &asked).await?;
                     Ok((claim, began))
                 });
-                let claimed = tokio::select! {
-                    biased;
-                    () = &mut finished_within => {
-                        tracing::warn!("the outbox's worker stopped before its claim ended");
-                        return Ok(());
-                    },
-                    claimed = claimed.instrument(span.clone()) => claimed,
+                let claimed = std::pin::pin!(claimed.instrument(span.clone()));
+                let Some(claimed) = finish_before_stop(finished_within.as_mut(), claimed).await
+                else {
+                    tracing::warn!("the outbox's worker stopped before its claim ended");
+                    return Ok(());
                 };
                 let answered = tokio::time::Instant::now();
                 poll_at = answered + outbox.poll_every();
@@ -1557,5 +1585,90 @@ mod tests {
         assert!(!crate::outbox::Delivery { id, tries: retry, revivals: 0 }.is_first_delivery());
         assert!(!crate::outbox::Delivery { id, tries: first_try, revivals: 1 }.is_first_delivery());
         assert!(!crate::outbox::Delivery { id, tries: retry, revivals: 1 }.is_first_delivery());
+    }
+
+    #[tokio::test]
+    async fn acquire_write_turn_prefers_stop_then_drains_deliveries_before_acquiring() {
+        let url: database_runtime::Url = "postgres://postgres@localhost/unused".parse().unwrap();
+        let connections = std::num::NonZeroU16::new(1).unwrap();
+        let wait = database::WaitTimeout::new(std::time::Duration::from_secs(1)).unwrap();
+        let (database, _close) = database_runtime::Database::build(
+            &url,
+            database_runtime::PoolOptions::new("test", connections, wait),
+        );
+        let writes = crate::outbox::Writes {
+            database,
+            turn: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        };
+        let outbox = crate::outbox::Outbox::new(&UNIQUE).unwrap();
+        let mut loads = outbox.loads();
+        let mut deliveries = tokio::task::JoinSet::new();
+        let mut due = None;
+        let (stop, guard) = stop::new();
+
+        let acquired = crate::outbox::acquire_write_turn(
+            &writes,
+            &mut deliveries,
+            &mut loads,
+            &mut due,
+            &stop,
+        )
+        .await;
+        let crate::outbox::WriteTurn::Acquired(turn) = acquired else {
+            panic!("expected acquired turn");
+        };
+        assert!(writes.turn.try_lock().is_err());
+
+        let base = tokio::time::Instant::now();
+        let later = base + std::time::Duration::from_secs(10);
+        let earlier = base + std::time::Duration::from_secs(5);
+        let latest = base + std::time::Duration::from_secs(20);
+        loads.record_claim(&[First::ADDRESS, First::ADDRESS, First::ADDRESS]);
+        for at in [later, earlier, latest] {
+            deliveries.spawn(async move { (crate::outbox::SlotId::Outside(0), Some(at)) });
+            let drained = crate::outbox::acquire_write_turn(
+                &writes,
+                &mut deliveries,
+                &mut loads,
+                &mut due,
+                &stop,
+            )
+            .await;
+            assert!(matches!(drained, crate::outbox::WriteTurn::Drained));
+        }
+        assert_eq!(loads.in_flight(), 0);
+        assert_eq!(due, Some(earlier));
+
+        drop(turn);
+        drop(guard);
+        let stopped = crate::outbox::acquire_write_turn(
+            &writes,
+            &mut deliveries,
+            &mut loads,
+            &mut due,
+            &stop,
+        )
+        .await;
+        assert!(matches!(stopped, crate::outbox::WriteTurn::Stopped));
+        assert!(writes.turn.try_lock().is_ok());
+    }
+
+    #[tokio::test]
+    async fn finish_before_stop_returns_output_until_deadline_fires() {
+        let (stop, guard) = stop::new();
+        let finished_within = async {
+            stop.closed().await;
+        };
+        let mut finished_within = std::pin::pin!(finished_within);
+
+        let work = std::pin::pin!(async { 42_u32 });
+        assert_eq!(
+            crate::outbox::finish_before_stop(finished_within.as_mut(), work).await,
+            Some(42)
+        );
+
+        drop(guard);
+        let work = std::pin::pin!(async { 99_u32 });
+        assert_eq!(crate::outbox::finish_before_stop(finished_within.as_mut(), work).await, None);
     }
 }
