@@ -1637,6 +1637,7 @@ pub(crate) mod tests {
         let url = setup.test_database.url();
         let database = database::testing::pool(url, connections, CONNECTION_WAIT_MAX).unwrap();
         let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let together = tokio::sync::Barrier::new(2);
         let sign_ins = async |email: &str| {
             let tag = database::queries::admin_users::EmailBlindIndex::generate(&indexes, email);
             let hash = database.read(async |connection| {
@@ -1656,6 +1657,7 @@ pub(crate) mod tests {
                     second,
                 };
                 let digest = crate::admin_sessions::Token::generate().unwrap().digest();
+                together.wait().await;
                 let signed_in = database.write(async |connection| {
                     attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     crate::admin_sessions::record_sign_in(

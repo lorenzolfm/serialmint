@@ -46,6 +46,20 @@ process environment  >  .env.override  >  .env
   assigned to a different setting. Only use `ALLOW_TRACKED_DEV_KEYS=true` for isolated local
   development with disposable data. The default is `false`.
 
+#### Quoting Values
+
+In `.env` and `.env.override`, a value is written in one of three ways:
+
+| Form | Example | Rules |
+| --- | --- | --- |
+| Plain | `MINT_NAME=Example` | No whitespace, `'`, `"`, `#`, `$` or `\`. |
+| Single quotes | `MINT_MOTD='Fees: $0'` | Kept exactly as written. Can't hold a `'`. |
+| Double quotes | `MINT_NAME="Alice's Mint"` | Write `"`, `\` and `$` as `\"`, `\\` and `\$`. |
+
+In double quotes, `\n` is a line break, and any other escape is an error. Variables are never
+expanded, a value stays on one line, and no comment can follow it. Every command that reads these
+files names all their malformed lines at once.
+
 ### Generate Secrets and Boot
 
 Create a `.env.override` file next to the tracked `.env` (when running without `.env`, such as the
@@ -78,6 +92,9 @@ LND_MACAROON=$(od -An -v -tx1 < "$LND_MACAROON_PATH" | tr -d ' \n')
 EOF
 )
 ```
+
+Add other settings, such as `MINT_NAME`, by editing the file afterwards. Inside the command above,
+the shell would read each `$` and `\` first. See [Quoting Values](#quoting-values).
 
 Start the mint:
 
@@ -819,7 +836,9 @@ A paying macaroon that LND refuses doesn't stop the server: startup logs a warni
 
 ### Mint Operator Info (Cashu NUT-06 `/v1/info`)
 
-All operator info variables are optional. When set, they must be non-empty.
+All operator info variables are optional. When set, they must be non-empty. In `.env.override`,
+text with spaces or an apostrophe goes in double quotes, as in `MINT_NAME="Alice's Mint"`. See
+[Quoting Values](#quoting-values).
 
 | Variable | Required | Description |
 | --- | --- | --- |
