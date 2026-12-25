@@ -211,7 +211,9 @@ fn check_postgres_tls(
         },
         crate::environment::OptionalTlsCertificate::Unset => None,
         crate::environment::OptionalTlsCertificate::Valid(bundle) => {
-            let (status, detail) = describe_postgres_ca_bundle(bundle.assess_validity(now));
+            let assessment = bundle.assess_validity(now);
+            let status = tls_bundle_status(assessment);
+            let detail = describe_postgres_ca_bundle(assessment);
             if status == crate::readiness::CheckStatus::Fail {
                 return fail(detail);
             }
@@ -252,50 +254,115 @@ fn check_postgres_tls(
     }
 }
 
-fn describe_postgres_ca_bundle(
+const fn tls_bundle_status(
     assessment: database_runtime::TlsBundleValidity,
-) -> (crate::readiness::CheckStatus, String) {
-    let total = assessment.total();
-    let unusable = |detail: &str| {
-        let detail = format!(
-            "DATABASE_TLS_CERT has no currently valid certificate ({total} in bundle: {detail})"
-        );
-        (crate::readiness::CheckStatus::Fail, detail)
-    };
+) -> crate::readiness::CheckStatus {
     match assessment {
-        database_runtime::TlsBundleValidity::Active { active, expired, not_yet_valid } => {
-            let status = if expired.is_some() || active.soonest.expires_soon() {
+        database_runtime::TlsBundleValidity::Active { active, expired, .. } => {
+            if expired.is_some() || active.soonest.expires_soon() {
                 crate::readiness::CheckStatus::Warn
             } else {
                 crate::readiness::CheckStatus::Pass
-            };
-            if total == 1 {
-                return (
-                    status,
-                    format!("custom CA {}", format_active_certificate(active.soonest)),
-                );
             }
+        },
+        database_runtime::TlsBundleValidity::Expired(_)
+        | database_runtime::TlsBundleValidity::NotYetValid(_)
+        | database_runtime::TlsBundleValidity::ExpiredAndNotYetValid { .. } => {
+            crate::readiness::CheckStatus::Fail
+        },
+    }
+}
+
+fn describe_postgres_ca_bundle(assessment: database_runtime::TlsBundleValidity) -> String {
+    let total = assessment.total();
+    let unusable = |detail: &str| {
+        format!(
+            "DATABASE_TLS_CERT has no currently valid certificate ({total} in bundle: {detail})"
+        )
+    };
+    match assessment {
+        database_runtime::TlsBundleValidity::Active { active, .. } if total == 1 => {
+            format!("custom CA {}", format_active_certificate(active.soonest))
+        },
+        database_runtime::TlsBundleValidity::Active { active, expired, not_yet_valid } => {
             let parts: Vec<String> = expired
                 .map(format_expired_certificates)
                 .into_iter()
                 .chain([format_active_certificates(active)])
                 .chain(not_yet_valid.map(format_not_yet_valid_certificates))
                 .collect();
-            (status, format!("custom CA bundle ({total} certificates): {}", parts.join("; ")))
+            format!("custom CA bundle ({total} certificates): {}", parts.join("; "))
         },
-        database_runtime::TlsBundleValidity::Expired(expired) if total == 1 => (
-            crate::readiness::CheckStatus::Fail,
-            format!("DATABASE_TLS_CERT expired at {}", format_utc(expired.latest_not_after)),
-        ),
+        database_runtime::TlsBundleValidity::Expired(expired) if total == 1 => {
+            format!("DATABASE_TLS_CERT expired at {}", format_utc(expired.latest_not_after))
+        },
         database_runtime::TlsBundleValidity::Expired(expired) => {
             unusable(&format_expired_certificates(expired))
         },
-        database_runtime::TlsBundleValidity::NotYetValid(not_yet_valid) if total == 1 => (
-            crate::readiness::CheckStatus::Fail,
+        database_runtime::TlsBundleValidity::NotYetValid(not_yet_valid) if total == 1 => format!(
+            "DATABASE_TLS_CERT is not valid until {}",
+            format_utc(not_yet_valid.earliest_not_before),
+        ),
+        database_runtime::TlsBundleValidity::NotYetValid(not_yet_valid) => {
+            unusable(&format_not_yet_valid_certificates(not_yet_valid))
+        },
+        database_runtime::TlsBundleValidity::ExpiredAndNotYetValid { expired, not_yet_valid } => {
+            unusable(&format!(
+                "{}; {}",
+                format_expired_certificates(expired),
+                format_not_yet_valid_certificates(not_yet_valid),
+            ))
+        },
+    }
+}
+
+fn describe_pinned_lnd_certificates(assessment: database_runtime::TlsBundleValidity) -> String {
+    let total = assessment.total();
+    let unusable = |detail: &str| {
+        format!("no pinned certificate is currently valid ({total} pinned: {detail})")
+    };
+    match assessment {
+        database_runtime::TlsBundleValidity::Active { active, .. } if total == 1 => {
+            format!("certificate {}", format_active_certificate(active.soonest))
+        },
+        database_runtime::TlsBundleValidity::Active { active, .. }
+            if active.count.get() == total && !active.soonest.expires_soon() =>
+        {
             format!(
-                "DATABASE_TLS_CERT is not valid until {}",
-                format_utc(not_yet_valid.earliest_not_before),
-            ),
+                "{total} pinned certificates valid (soonest expires at {}, latest at {})",
+                format_utc(active.soonest.not_after),
+                format_utc(active.latest_not_after),
+            )
+        },
+        database_runtime::TlsBundleValidity::Active { active, expired, not_yet_valid } => {
+            let label = if active.soonest.expires_soon() { "valid certificate" } else { "1" };
+            let parts: Vec<String> =
+                expired
+                    .map(|expired| {
+                        format!(
+                            "{} expired certificate still pinned (expired at {})",
+                            expired.count,
+                            format_utc(expired.latest_not_after),
+                        )
+                    })
+                    .into_iter()
+                    .chain([format!("{label} {}", format_active_certificate(active.soonest))])
+                    .chain(not_yet_valid.map(format_not_yet_valid_certificates))
+                    .chain((active.count.get() > 1).then(|| {
+                        format!("latest valid until {}", format_utc(active.latest_not_after))
+                    }))
+                    .collect();
+            format!("{total} pinned certificates: {}", parts.join("; "))
+        },
+        database_runtime::TlsBundleValidity::Expired(expired) if total == 1 => {
+            format!("certificate expired at {}", format_utc(expired.latest_not_after))
+        },
+        database_runtime::TlsBundleValidity::Expired(expired) => {
+            unusable(&format_expired_certificates(expired))
+        },
+        database_runtime::TlsBundleValidity::NotYetValid(not_yet_valid) if total == 1 => format!(
+            "certificate is not valid until {}",
+            format_utc(not_yet_valid.earliest_not_before),
         ),
         database_runtime::TlsBundleValidity::NotYetValid(not_yet_valid) => {
             unusable(&format_not_yet_valid_certificates(not_yet_valid))
@@ -477,129 +544,7 @@ fn check_lnd_tls_certificate(
         Ok(assessment) => assessment,
         Err(error) => return result(crate::readiness::CheckStatus::Fail, error.to_string()),
     };
-    match assessment {
-        serialmint::lightning::TlsBundleValidity::SingleNotYetValid { not_before } => result(
-            crate::readiness::CheckStatus::Fail,
-            format!("certificate is not valid until {}", format_utc(not_before)),
-        ),
-        serialmint::lightning::TlsBundleValidity::SingleExpired { expired_at } => result(
-            crate::readiness::CheckStatus::Fail,
-            format!("certificate expired at {}", format_utc(expired_at)),
-        ),
-        serialmint::lightning::TlsBundleValidity::SingleValid(active) => {
-            if active.expires_soon() {
-                result(
-                    crate::readiness::CheckStatus::Warn,
-                    format!(
-                        "certificate expires soon at {} ({} days remaining)",
-                        format_utc(active.not_after),
-                        active.remaining_days(),
-                    ),
-                )
-            } else {
-                result(
-                    crate::readiness::CheckStatus::Pass,
-                    format!("certificate valid until {}", format_utc(active.not_after)),
-                )
-            }
-        },
-        serialmint::lightning::TlsBundleValidity::DualBothExpired { latest_expired } => result(
-            crate::readiness::CheckStatus::Fail,
-            format!(
-                "no pinned certificate is currently valid (2 pinned: 2 expired (latest at {}))",
-                format_utc(latest_expired),
-            ),
-        ),
-        serialmint::lightning::TlsBundleValidity::DualBothNotYetValid { earliest_not_before } => {
-            result(
-                crate::readiness::CheckStatus::Fail,
-                format!(
-                    "no pinned certificate is currently valid (2 pinned: 2 not valid until {})",
-                    format_utc(earliest_not_before),
-                ),
-            )
-        },
-        serialmint::lightning::TlsBundleValidity::ExpiredAndNotYetValid {
-            expired_at,
-            not_before,
-        } => result(
-            crate::readiness::CheckStatus::Fail,
-            format!(
-                "no pinned certificate is currently valid (2 pinned: 1 expired (latest at {}); 1 \
-                 not valid until {})",
-                format_utc(expired_at),
-                format_utc(not_before),
-            ),
-        ),
-        serialmint::lightning::TlsBundleValidity::DualValidAndExpired { active, expired_at } => {
-            let active_detail = if active.expires_soon() {
-                format!(
-                    "valid certificate expires soon at {} ({} days remaining)",
-                    format_utc(active.not_after),
-                    active.remaining_days(),
-                )
-            } else {
-                format!("1 valid until {}", format_utc(active.not_after))
-            };
-            result(
-                crate::readiness::CheckStatus::Warn,
-                format!(
-                    "2 pinned certificates: 1 expired certificate still pinned (expired at {}); \
-                     {active_detail}",
-                    format_utc(expired_at),
-                ),
-            )
-        },
-        serialmint::lightning::TlsBundleValidity::DualValidAndNotYetValid {
-            active,
-            not_before,
-        } => {
-            if active.expires_soon() {
-                result(
-                    crate::readiness::CheckStatus::Warn,
-                    format!(
-                        "2 pinned certificates: valid certificate expires soon at {} ({} days \
-                         remaining); 1 not valid until {}",
-                        format_utc(active.not_after),
-                        active.remaining_days(),
-                        format_utc(not_before),
-                    ),
-                )
-            } else {
-                result(
-                    crate::readiness::CheckStatus::Pass,
-                    format!(
-                        "2 pinned certificates: 1 valid until {}; 1 not valid until {}",
-                        format_utc(active.not_after),
-                        format_utc(not_before),
-                    ),
-                )
-            }
-        },
-        serialmint::lightning::TlsBundleValidity::DualBothValid { soonest, latest_not_after } => {
-            if soonest.expires_soon() {
-                result(
-                    crate::readiness::CheckStatus::Warn,
-                    format!(
-                        "2 pinned certificates: valid certificate expires soon at {} ({} days \
-                         remaining); latest valid until {}",
-                        format_utc(soonest.not_after),
-                        soonest.remaining_days(),
-                        format_utc(latest_not_after),
-                    ),
-                )
-            } else {
-                result(
-                    crate::readiness::CheckStatus::Pass,
-                    format!(
-                        "2 pinned certificates valid (soonest expires at {}, latest at {})",
-                        format_utc(soonest.not_after),
-                        format_utc(latest_not_after),
-                    ),
-                )
-            }
-        },
-    }
+    result(tls_bundle_status(assessment), describe_pinned_lnd_certificates(assessment))
 }
 
 async fn check_lnd_probe(

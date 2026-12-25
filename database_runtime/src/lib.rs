@@ -30,7 +30,7 @@ pub use crate::{
         ActiveCertificate, ActiveCertificates, CertificateValidity, CertificateValidityError,
         ExpiredCertificates, NotYetValidCertificates, SslMode, TLS_CERTIFICATE_BYTES_MAX,
         TLS_CERTIFICATE_EXPIRY_WARNING_SECONDS, TlsBundleValidity, TlsCertificate,
-        TlsCertificateError, TlsPosture, parse_certificate_validity,
+        TlsCertificateError, TlsPosture, assess_certificate_validities, parse_certificate_validity,
     },
     transaction::{ATTEMPTS_END_WITHIN, ATTEMPTS_MAX, Clock},
 };
