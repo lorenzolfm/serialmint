@@ -6116,68 +6116,6 @@ AwEHoUQDQgAEdoiNJIOwyB1JK2w/hc4W75Pv9Vf5YWEmJM2jeOw4q1LwP8ifCQNa
         assert_eq!(*client.discover_settled_tip().await.unwrap().unwrap(), 42);
         server.abort();
 
-        let two_settled = || {
-            std::sync::Arc::new(std::sync::Mutex::new(vec![
-                crate::lightning::lnrpc::Invoice {
-                    r_hash: vec![0x31; 32],
-                    payment_request: "lnbcrt100n1p0a".to_owned(),
-                    value: 100,
-                    amt_paid_sat: 100,
-                    state: crate::lightning::lnrpc::invoice::InvoiceState::Settled.into(),
-                    settle_index: 10,
-                    ..Default::default()
-                },
-                crate::lightning::lnrpc::Invoice {
-                    r_hash: vec![0x32; 32],
-                    payment_request: "lnbcrt100n1p0b".to_owned(),
-                    value: 100,
-                    amt_paid_sat: 100,
-                    state: crate::lightning::lnrpc::invoice::InvoiceState::Settled.into(),
-                    settle_index: 12,
-                    ..Default::default()
-                },
-                crate::lightning::lnrpc::Invoice {
-                    r_hash: vec![0x33; 32],
-                    payment_request: "lnbcrt100n1p0c".to_owned(),
-                    value: 100,
-                    amt_paid_sat: 100,
-                    state: crate::lightning::lnrpc::invoice::InvoiceState::Settled.into(),
-                    settle_index: 11,
-                    ..Default::default()
-                },
-            ]))
-        };
-
-        let mut out_of_order = MockLnd::new(two_settled());
-        out_of_order.subscribe_mode = SubscribeMode::OutOfOrder;
-        let (client, server) = start_mock_lnd(out_of_order).await;
-        let error = client
-            .drain_settled_tip(database::types::PositiveBigint::try_from(10).unwrap())
-            .await
-            .unwrap_err();
-        assert!(matches!(error, crate::lightning::LightningError::InvalidResponse(_)), "{error}");
-        server.abort();
-
-        let mut close_early = MockLnd::new(two_settled());
-        close_early.subscribe_mode = SubscribeMode::CloseAfterSnapshot;
-        let (client, server) = start_mock_lnd(close_early).await;
-        let error = client
-            .drain_settled_tip(database::types::PositiveBigint::try_from(10).unwrap())
-            .await
-            .unwrap_err();
-        assert!(matches!(error, crate::lightning::LightningError::Rpc(_)), "{error}");
-        server.abort();
-
-        let mut stalled = MockLnd::new(two_settled());
-        stalled.subscribe_mode = SubscribeMode::Stall;
-        let (client, server) = start_mock_lnd(stalled).await;
-        let error = client
-            .drain_settled_tip(database::types::PositiveBigint::try_from(10).unwrap())
-            .await
-            .unwrap_err();
-        assert!(matches!(error, crate::lightning::LightningError::Rpc(_)), "{error}");
-        server.abort();
-
         let many_open: Vec<_> = (1_u64..=10_100)
             .map(|index| {
                 let mut hash = [0_u8; 32];
@@ -6198,6 +6136,35 @@ AwEHoUQDQgAEdoiNJIOwyB1JK2w/hc4W75Pv9Vf5YWEmJM2jeOw4q1LwP8ifCQNa
         assert!(matches!(error, crate::lightning::LightningError::Rpc(_)), "{error}");
         assert!(error.to_string().contains("reached bound"), "{error}");
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn drain_settled_tip_says_why_it_stopped_short_of_the_tip() {
+        let out_of_order = crate::lightning::LightningError::InvalidResponse(
+            "SubscribeInvoices delivered non-monotonic settle_index 11 after 12".to_owned(),
+        );
+        let closed = crate::lightning::LightningError::Rpc(
+            "SubscribeInvoices stream closed before reaching settled tip".to_owned(),
+        );
+        let silent = crate::lightning::LightningError::Rpc(
+            "SubscribeInvoices is silent about the invoices settled after 10".to_owned(),
+        );
+        for (subscribe_mode, expected) in [
+            (SubscribeMode::OutOfOrder, out_of_order),
+            (SubscribeMode::CloseAfterSnapshot, closed),
+            (SubscribeMode::Stall, silent),
+        ] {
+            let invoices = [10, 12, 11].map(settled_invoice).to_vec();
+            let mut mock = MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(invoices)));
+            mock.subscribe_mode = subscribe_mode;
+            let (client, server) = start_mock_lnd(mock).await;
+            let start_tip = database::types::PositiveBigint::try_from(10).unwrap();
+            assert_eq!(client.drain_settled_tip(start_tip).await, Err(expected.clone()));
+            if subscribe_mode == SubscribeMode::OutOfOrder {
+                assert_eq!(client.settled_invoices_after(10).await, Err(expected));
+            }
+            server.abort();
+        }
     }
 
     #[test]
