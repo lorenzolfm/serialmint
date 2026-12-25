@@ -157,6 +157,12 @@
 								<span class="small soft">
 									{dateTime(held.revocation.at)} by {short(held.revocation.by)}
 								</span>
+							{:else if held.retired}
+								<Badge>Retired</Badge>
+								<span class="small soft">
+									It allows nothing now. Granted {dateTime(held.grantedAt)}
+									{granter(held)}
+								</span>
 							{:else}
 								<Badge>Expired</Badge>
 								<span class="small soft">{dateTime(expiryOf(held))}</span>

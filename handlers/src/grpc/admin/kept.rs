@@ -1,3 +1,5 @@
+use prost::Message as _;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PersonalData {
     Kept,
@@ -362,32 +364,6 @@ impl Kept for crate::proto::admin::ListAdminsRequest {
     }
 }
 
-impl Kept for crate::proto::admin::ResolvePendingMeltRequest {
-    fn kept_with(&self, personal: PersonalData) -> Self {
-        let Self { quote_digest, expected_state_version, reason, resolution, proof } = self;
-        let resolution = resolution.as_ref().map(|choice| match choice {
-            crate::proto::admin::resolve_pending_melt_request::Resolution::Settle(settle) => {
-                crate::proto::admin::resolve_pending_melt_request::Resolution::Settle(
-                    kept_settlement(settle),
-                )
-            },
-            crate::proto::admin::resolve_pending_melt_request::Resolution::FailDeadRevivals(_)
-            | crate::proto::admin::resolve_pending_melt_request::Resolution::FailExpired(())
-            | crate::proto::admin::resolve_pending_melt_request::Resolution::FailFinished(()) => {
-                choice.clone()
-            },
-        });
-        let proof = proof.as_ref().map(|proof| kept_proof(proof, personal));
-        Self {
-            quote_digest: quote_digest.clone(),
-            expected_state_version: *expected_state_version,
-            reason: reason.clone(),
-            resolution,
-            proof,
-        }
-    }
-}
-
 impl Kept for crate::proto::admin::GetSolvencyRequest {
     fn kept_with(&self, _: PersonalData) -> Self {
         let Self {} = self;
@@ -437,6 +413,22 @@ fn contains_bearer_token(body: &[u8]) -> bool {
     body.windows(needle.len()).any(|window| window.eq_ignore_ascii_case(needle))
 }
 
+fn redact_retired_resolve_pending_melt(body: &[u8], personal: PersonalData) -> Option<Vec<u8>> {
+    type Request = crate::grpc::admin::retired::ResolvePendingMeltRequest;
+    type Resolution = crate::grpc::admin::retired::ResolvePendingMeltResolution;
+    let Request { quote_digest, expected_state_version, resolution, proof, reason } =
+        Request::decode(body).ok()?;
+    let resolution = resolution.map(|choice| match choice {
+        Resolution::Settle(settle) => Resolution::Settle(kept_settlement(&settle)),
+        Resolution::FailDeadRevivals(_)
+        | Resolution::FailExpired(())
+        | Resolution::FailFinished(()) => choice,
+    });
+    let proof = proof.map(|proof| kept_proof(&proof, personal));
+    let kept = Request { quote_digest, expected_state_version, resolution, proof, reason };
+    Some(kept.encode_to_vec())
+}
+
 pub(crate) fn redact_logged_body(
     method: &database::queries::admin_logs::StoredMethod,
     body: &[u8],
@@ -445,10 +437,26 @@ pub(crate) fn redact_logged_body(
     if body.is_empty() {
         return Vec::new();
     }
-    let Some(rpc) = features::admin_permissions::Rpc::named(method.name()) else {
-        return Vec::new();
+    let name = method.name();
+    let redacted = match database::queries::admin_user_permissions::RetiredMethod::named(name) {
+        Some(database::queries::admin_user_permissions::RetiredMethod::ResolvePendingMelt) => {
+            redact_retired_resolve_pending_melt(body, personal)
+        },
+        None => features::admin_permissions::Rpc::named(name)
+            .and_then(|rpc| redact_request(rpc, body, personal)),
     };
-    let redacted = match rpc {
+    match redacted {
+        Some(bytes) if !contains_bearer_token(&bytes) => bytes,
+        Some(_) | None => Vec::new(),
+    }
+}
+
+fn redact_request(
+    rpc: features::admin_permissions::Rpc,
+    body: &[u8],
+    personal: PersonalData,
+) -> Option<Vec<u8>> {
+    match rpc {
         features::admin_permissions::Rpc::SignIn => {
             redact_message::<crate::proto::admin::SignInRequest>(body, personal)
         },
@@ -503,9 +511,6 @@ pub(crate) fn redact_logged_body(
         features::admin_permissions::Rpc::ListAdmins => {
             redact_message::<crate::proto::admin::ListAdminsRequest>(body, personal)
         },
-        features::admin_permissions::Rpc::ResolvePendingMelt => {
-            redact_message::<crate::proto::admin::ResolvePendingMeltRequest>(body, personal)
-        },
         features::admin_permissions::Rpc::SetControls => {
             redact_message::<crate::proto::admin::SetControlsRequest>(body, personal)
         },
@@ -522,10 +527,6 @@ pub(crate) fn redact_logged_body(
         | features::admin_permissions::Rpc::GetSolvency
         | features::admin_permissions::Rpc::GetControls
         | features::admin_permissions::Rpc::GetActivity => None,
-    };
-    match redacted {
-        Some(bytes) if !contains_bearer_token(&bytes) => bytes,
-        Some(_) | None => Vec::new(),
     }
 }
 
@@ -609,19 +610,9 @@ mod tests {
             resolution: Some(
                 crate::proto::admin::reconcile_stuck_melt_request::Resolution::FailFinished(()),
             ),
-            proof: proof.clone(),
-        };
-        assert!(reconcile.kept() == reconcile, "ReconcileStuckMelt keeps the assertion");
-        let resolve = crate::proto::admin::ResolvePendingMeltRequest {
-            reason: "verified on LND".to_owned(),
-            quote_digest: "aa".repeat(32),
-            expected_state_version: 2,
-            resolution: Some(
-                crate::proto::admin::resolve_pending_melt_request::Resolution::FailFinished(()),
-            ),
             proof,
         };
-        assert!(resolve.kept() == resolve, "ResolvePendingMelt keeps the assertion");
+        assert!(reconcile.kept() == reconcile, "ReconcileStuckMelt keeps the assertion");
     }
 
     #[test]
@@ -1148,7 +1139,7 @@ mod tests {
     }
 
     #[test]
-    fn a_kept_resolve_pending_melt_holds_resolution_and_no_password_or_code() {
+    fn a_logged_resolve_pending_melt_is_still_readable_and_holds_no_password_or_code() {
         for (second_factor, kept_factor) in [
             (None, None),
             (
@@ -1171,13 +1162,13 @@ mod tests {
             ),
         ] {
             let resolution =
-                Some(crate::proto::admin::resolve_pending_melt_request::Resolution::Settle(
+                Some(crate::grpc::admin::retired::ResolvePendingMeltResolution::Settle(
                     crate::proto::admin::SettleStuckMelt {
                         preimage: "11".repeat(32),
                         fee_paid_satoshis: Some(3),
                     },
                 ));
-            let resolve = crate::proto::admin::ResolvePendingMeltRequest {
+            let resolve = crate::grpc::admin::retired::ResolvePendingMeltRequest {
                 reason: "verified on LND".to_owned(),
                 quote_digest: "22".repeat(32),
                 expected_state_version: 4,
@@ -1191,15 +1182,14 @@ mod tests {
                     )),
                 }),
             };
-            let kept = resolve.kept();
             let resolution =
-                Some(crate::proto::admin::resolve_pending_melt_request::Resolution::Settle(
+                Some(crate::grpc::admin::retired::ResolvePendingMeltResolution::Settle(
                     crate::proto::admin::SettleStuckMelt {
                         preimage: String::new(),
                         fee_paid_satoshis: Some(3),
                     },
                 ));
-            let expected = crate::proto::admin::ResolvePendingMeltRequest {
+            let expected = crate::grpc::admin::retired::ResolvePendingMeltRequest {
                 reason: "verified on LND".to_owned(),
                 quote_digest: "22".repeat(32),
                 expected_state_version: 4,
@@ -1213,8 +1203,19 @@ mod tests {
                     )),
                 }),
             };
-            assert!(kept == expected, "the kept request is the one expected");
-            holds_no_secret("ResolvePendingMelt", &kept.encode_to_vec());
+            for service in [
+                database::queries::admin_logs::SERVICE,
+                database::queries::admin_logs::LEGACY_SERVICE,
+            ] {
+                let path = format!("/{service}/ResolvePendingMelt");
+                let kept = crate::grpc::admin::kept::redact_logged_body(
+                    &database::queries::admin_logs::StoredMethod::parse(&path).unwrap(),
+                    &resolve.encode_to_vec(),
+                    crate::grpc::admin::kept::PersonalData::Kept,
+                );
+                assert_eq!(kept, expected.encode_to_vec(), "{path}");
+                holds_no_secret("ResolvePendingMelt", &kept);
+            }
         }
     }
 
@@ -1426,18 +1427,6 @@ mod tests {
                 unit: Some(crate::proto::admin::rotate_keyset_request::Unit::Sat(())),
                 input_fee: Some(crate::proto::admin::rotate_keyset_request::InputFee::Zero(())),
                 expected_active_keyset_id: "01aa".to_owned(),
-                proof: proof.clone(),
-            },
-        );
-        check(
-            "ResolvePendingMelt",
-            &crate::proto::admin::ResolvePendingMeltRequest {
-                reason: "verified on LND".to_owned(),
-                quote_digest: "aa".repeat(32),
-                expected_state_version: 2,
-                resolution: Some(
-                    crate::proto::admin::resolve_pending_melt_request::Resolution::FailFinished(()),
-                ),
                 proof: proof.clone(),
             },
         );

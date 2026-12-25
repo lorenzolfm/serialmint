@@ -22,15 +22,7 @@ pub const EXPIRY_MAX: time::Duration = time::Duration::hours(8760);
 
 pub const PAGE_ROWS: std::num::NonZeroU16 = std::num::NonZeroU16::new(100).unwrap();
 
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    diesel::expression::AsExpression,
-    diesel::deserialize::FromSqlRow,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, diesel::expression::AsExpression)]
 #[diesel(sql_type = crate::schema::sql_types::AdminPermissionMethod)]
 pub enum PermissionMethod {
     GrantPermission,
@@ -47,7 +39,6 @@ pub enum PermissionMethod {
     ListKeysets,
     ListAdminLogs,
     ListAdmins,
-    ResolvePendingMelt,
     GetSolvency,
     GetControls,
     SetControls,
@@ -55,7 +46,7 @@ pub enum PermissionMethod {
 }
 
 impl PermissionMethod {
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 18] = [
         Self::GrantPermission,
         Self::RevokePermission,
         Self::ListPermissions,
@@ -70,7 +61,6 @@ impl PermissionMethod {
         Self::ListKeysets,
         Self::ListAdminLogs,
         Self::ListAdmins,
-        Self::ResolvePendingMelt,
         Self::GetSolvency,
         Self::GetControls,
         Self::SetControls,
@@ -94,7 +84,6 @@ impl PermissionMethod {
             Self::ListKeysets => "ListKeysets",
             Self::ListAdminLogs => "ListAdminLogs",
             Self::ListAdmins => "ListAdmins",
-            Self::ResolvePendingMelt => "ResolvePendingMelt",
             Self::GetSolvency => "GetSolvency",
             Self::GetControls => "GetControls",
             Self::SetControls => "SetControls",
@@ -118,8 +107,66 @@ crate::types::sql::format_to_sql!(
     PermissionMethod as crate::schema::sql_types::AdminPermissionMethod
 );
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetiredMethod {
+    ResolvePendingMelt,
+}
+
+impl RetiredMethod {
+    pub const ALL: [Self; 1] = [Self::ResolvePendingMelt];
+
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::ResolvePendingMelt => "ResolvePendingMelt",
+        }
+    }
+
+    #[must_use]
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|method| method.name() == name)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, diesel::deserialize::FromSqlRow)]
+pub enum StoredMethod {
+    Current(PermissionMethod),
+    Retired(RetiredMethod),
+}
+
+impl StoredMethod {
+    const COUNT: usize = PermissionMethod::ALL.len() + RetiredMethod::ALL.len();
+
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Current(method) => method.name(),
+            Self::Retired(method) => method.name(),
+        }
+    }
+
+    #[must_use]
+    pub const fn current(self) -> Option<PermissionMethod> {
+        match self {
+            Self::Current(method) => Some(method),
+            Self::Retired(_) => None,
+        }
+    }
+
+    fn named(name: &str) -> Option<Self> {
+        let current = PermissionMethod::named(name).map(Self::Current);
+        current.or_else(|| RetiredMethod::named(name).map(Self::Retired))
+    }
+}
+
+impl std::fmt::Display for StoredMethod {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "/{}/{}", crate::queries::admin_logs::SERVICE, self.name())
+    }
+}
+
 crate::types::sql::delegate_from_sql!(
-    PermissionMethod as crate::schema::sql_types::AdminPermissionMethod => Text(String),
+    StoredMethod as crate::schema::sql_types::AdminPermissionMethod => Text(String),
     |path| {
         let name = crate::queries::admin_logs::Method::name_of_stored_path(&path);
         let found = name.and_then(Self::named);
@@ -286,12 +333,12 @@ async fn grant_from_host(
 #[derive(Clone, Copy, diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::admin_user_permissions, check_for_backend(diesel::pg::Pg))]
 struct HeldMethod {
-    method: PermissionMethod,
+    method: StoredMethod,
 }
 
-fn methods_count() -> u16 {
-    u16::try_from(PermissionMethod::ALL.len())
-        .unwrap_or_else(|_| unreachable!("PermissionMethod::ALL fits in u16"))
+fn stored_methods_count() -> u16 {
+    u16::try_from(StoredMethod::COUNT)
+        .unwrap_or_else(|_| unreachable!("StoredMethod::COUNT fits in u16"))
 }
 
 pub async fn grant_missing(
@@ -304,11 +351,11 @@ pub async fn grant_missing(
         .filter(crate::schema::admin_user_permissions::admin_user_id.eq(admin_user_id))
         .filter(held(now))
         .select(HeldMethod::as_select())
-        .load_at_most(connection, methods_count())
+        .load_at_most(connection, stored_methods_count())
         .await?;
     let missing: Vec<PermissionMethod> = PermissionMethod::ALL
         .into_iter()
-        .filter(|method| !held_methods.iter().any(|held| held.method == *method))
+        .filter(|method| !held_methods.iter().any(|held| held.method.current() == Some(*method)))
         .collect();
     if !missing.is_empty() {
         let inserted = grant_from_host(connection, admin_user_id, &missing).await?;
@@ -384,9 +431,10 @@ pub async fn live_methods(
         .filter(held(now))
         .filter(crate::schema::admin_user_permissions::granted_at.le(now))
         .select(HeldMethod::as_select())
-        .load_at_most(connection, methods_count())
+        .load_at_most(connection, stored_methods_count())
         .await?;
-    let mut methods: Vec<PermissionMethod> = live.into_iter().map(|held| held.method).collect();
+    let mut methods: Vec<PermissionMethod> =
+        live.into_iter().filter_map(|held| held.method.current()).collect();
     methods.sort_unstable_by_key(|method| method.name());
     methods.dedup();
     Ok(methods)
@@ -449,7 +497,7 @@ pub struct Revocation<Admin> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Grant {
     pub id: crate::types::AdminPermissionId,
-    pub method: PermissionMethod,
+    pub method: StoredMethod,
     pub granted_at: time::OffsetDateTime,
     pub granter: Granter<crate::types::AdminUserId>,
     pub revocation: Option<Revocation<crate::types::AdminUserId>>,
@@ -459,7 +507,7 @@ pub struct Grant {
 #[diesel(table_name = crate::schema::admin_user_permissions, check_for_backend(diesel::pg::Pg))]
 struct Row {
     id: crate::types::AdminPermissionId,
-    method: PermissionMethod,
+    method: StoredMethod,
     granted_at: time::OffsetDateTime,
     #[diesel(select_expression = crate::schema::admin_users::created_at)]
     admin_created_at: time::OffsetDateTime,

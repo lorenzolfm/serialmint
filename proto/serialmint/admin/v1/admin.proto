@@ -34,7 +34,6 @@ service AdminService {
   rpc ListKeysets(ListKeysetsRequest) returns (ListKeysetsResponse);
   rpc ListAdminLogs(ListAdminLogsRequest) returns (ListAdminLogsResponse);
   rpc ListAdmins(ListAdminsRequest) returns (ListAdminsResponse);
-  rpc ResolvePendingMelt(ResolvePendingMeltRequest) returns (ResolvePendingMeltResponse);
   rpc GetSolvency(GetSolvencyRequest) returns (GetSolvencyResponse);
   rpc GetControls(GetControlsRequest) returns (GetControlsResponse);
   rpc SetControls(SetControlsRequest) returns (SetControlsResponse);
@@ -145,6 +144,7 @@ message Permission {
   }
   reserved 4, 5;
   Revocation revocation = 6;
+  bool retired = 9;
 }
 
 message GrantedBy {
@@ -387,7 +387,16 @@ message ReconcileStuckMeltRequest {
   int64 expected_pay_message_id = 7;
 }
 
-message ReconcileStuckMeltResponse {}
+message ReconcileStuckMeltSettled {
+  uint32 change_count = 1;
+}
+
+message ReconcileStuckMeltResponse {
+  oneof outcome {
+    ReconcileStuckMeltSettled settled = 1;
+    google.protobuf.Empty failed = 2;
+  }
+}
 
 message ListDeadMessagesRequest {
   optional string address = 1;
@@ -503,31 +512,6 @@ message Admin {
 message ListAdminsResponse {
   repeated Admin admins = 1;
   optional int64 next_after = 2;
-}
-
-message ResolvePendingMeltRequest {
-  reserved 4;
-  string quote_digest = 1;
-  uint32 expected_state_version = 2;
-  oneof resolution {
-    SettleStuckMelt settle = 3;
-    uint32 fail_dead_revivals = 6;
-    google.protobuf.Empty fail_expired = 7;
-    google.protobuf.Empty fail_finished = 8;
-  }
-  StepUpProof proof = 5;
-  string reason = 9;
-}
-
-message ResolvePendingMeltSettled {
-  uint32 change_count = 1;
-}
-
-message ResolvePendingMeltResponse {
-  oneof outcome {
-    ResolvePendingMeltSettled settled = 1;
-    google.protobuf.Empty failed = 2;
-  }
 }
 
 message GetSolvencyRequest {}

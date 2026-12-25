@@ -93,6 +93,9 @@ async fn root(
     Ok((created, granted))
 }
 
+const METHODS: [database::queries::admin_user_permissions::PermissionMethod; 18] =
+    database::queries::admin_user_permissions::PermissionMethod::ALL;
+
 const GRANT: database::queries::admin_user_permissions::PermissionMethod =
     database::queries::admin_user_permissions::PermissionMethod::GrantPermission;
 
@@ -101,6 +104,12 @@ const REVOKE: database::queries::admin_user_permissions::PermissionMethod =
 
 const LIST: database::queries::admin_user_permissions::PermissionMethod =
     database::queries::admin_user_permissions::PermissionMethod::ListPermissions;
+
+const fn stored(
+    method: database::queries::admin_user_permissions::PermissionMethod,
+) -> database::queries::admin_user_permissions::StoredMethod {
+    database::queries::admin_user_permissions::StoredMethod::Current(method)
+}
 
 fn fresh(
     step_up: database::queries::admin_user_auth_attempts::StepUp,
@@ -400,13 +409,13 @@ async fn an_admin_s_grants_are_paged_by_id_with_their_method() {
     let (page, last, rest) = paged.await.unwrap();
 
     assert_eq!(page.rows().len(), rows);
-    assert!(page.rows().iter().all(|grant| grant.method == LIST));
+    assert!(page.rows().iter().all(|grant| grant.method == stored(LIST)));
     assert!(page.rows().iter().all(|grant| grant.revocation.map(|by| by.by) == Some(first.id)));
     assert_eq!(last, page.rows().last().map(|grant| *grant.id));
     let [granted] = rest.rows() else {
         panic!("{} grants after the page", rest.rows().len());
     };
-    assert_eq!(granted.method, GRANT);
+    assert_eq!(granted.method, stored(GRANT));
     let never = database::queries::admin_user_permissions::Expiry::Never;
     assert_eq!(
         granted.granter,
@@ -423,7 +432,9 @@ fn a_permission_method_is_named_by_one_of_its_names_and_by_nothing_else() {
             database::queries::admin_user_permissions::PermissionMethod::named(method.name());
         assert_eq!(named, Some(method));
     }
-    for name in ["SignIn", "Nothing", "", "ListCron", "ListCronss", "listCrons"] {
+    for name in
+        ["ResolvePendingMelt", "SignIn", "Nothing", "", "ListCron", "ListCronss", "listCrons"]
+    {
         let named = database::queries::admin_user_permissions::PermissionMethod::named(name);
         assert_eq!(named, None, "{name}");
     }
@@ -521,12 +532,12 @@ async fn a_legacy_cashu_mint_grant_is_live_held_listed_and_revocable() {
     let [first_row] = first_page.rows() else {
         panic!("expected 1 grant for first, got {}", first_page.rows().len());
     };
-    assert_eq!(first_row.method, GRANT);
+    assert_eq!(first_row.method, stored(GRANT));
     assert_eq!(first_row.granter, database::queries::admin_user_permissions::Granter::AtCreation);
     let [other_row] = other_page.rows() else {
         panic!("expected 1 grant for other, got {}", other_page.rows().len());
     };
-    assert_eq!(other_row.method, LIST);
+    assert_eq!(other_row.method, stored(LIST));
     assert_eq!(
         other_row.granter,
         database::queries::admin_user_permissions::Granter::Admin {
@@ -550,7 +561,7 @@ async fn a_legacy_cashu_mint_grant_is_live_held_listed_and_revocable() {
     let [revoked_row] = after_revoke.rows() else {
         panic!("expected 1 grant after revoke, got {}", after_revoke.rows().len());
     };
-    assert_eq!(revoked_row.method, LIST);
+    assert_eq!(revoked_row.method, stored(LIST));
     assert_eq!(revoked_row.revocation.map(|revocation| revocation.by), Some(first.id));
 }
 
@@ -586,7 +597,8 @@ async fn grant_missing_inserts_only_unheld_methods_idempotently() {
     for grant in recovered {
         assert_eq!(grant.granter, database::queries::admin_user_permissions::Granter::Host);
         assert_eq!(grant.granted_at, setup.now());
-        assert_eq!(live(&setup, first.id, grant.method).await.unwrap(), Some(grant.id));
+        let method = grant.method.current().unwrap();
+        assert_eq!(live(&setup, first.id, method).await.unwrap(), Some(grant.id));
     }
 
     let rerun = setup
@@ -599,6 +611,60 @@ async fn grant_missing_inserts_only_unheld_methods_idempotently() {
         .await
         .unwrap();
     assert_eq!(rerun, Vec::new());
+}
+
+#[tokio::test]
+async fn a_retired_grant_stays_listed_but_is_not_live_and_never_granted_again() {
+    let retired = database::queries::admin_user_permissions::RetiredMethod::ResolvePendingMelt;
+    let setup = setup().await.unwrap();
+    let (first, _) = root(&setup, "first@example.com").await.unwrap();
+    let recover = async || {
+        setup
+            .database
+            .write(async move |connection| {
+                let admin = database::queries::admin_users::find(connection, first.id).await?;
+                let admin = admin.active().unwrap();
+                database::queries::admin_user_permissions::grant_missing(connection, &admin).await
+            })
+            .await
+            .unwrap()
+    };
+    assert_eq!(recover().await.len(), METHODS.len() - 1);
+    let (client, connection) =
+        tokio_postgres::connect(setup.test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    let connection = tokio::spawn(connection);
+    let path = "/serialmint.admin.v1.AdminService/ResolvePendingMelt";
+    let inserted = client
+        .execute(
+            "INSERT INTO admin_user_permissions (admin_user_id, method, granted_at)
+             VALUES ($1, $2::text, $3)",
+            &[&*first.id, &path, &std::time::SystemTime::from(setup.now())],
+        )
+        .await
+        .unwrap();
+    assert_eq!(inserted, 1);
+
+    let methods = live_methods(&setup, first.id).await.unwrap();
+    assert_eq!(methods.len(), METHODS.len());
+    assert!(METHODS.iter().all(|method| methods.contains(method)), "{methods:?}");
+    assert_eq!(recover().await, []);
+    let page = setup
+        .database
+        .read(async move |connection| {
+            database::queries::admin_user_permissions::list_granted_to(connection, first.id, None)
+                .await
+        })
+        .await
+        .unwrap();
+    let last = page.rows().last().unwrap();
+    assert_eq!(
+        last.method,
+        database::queries::admin_user_permissions::StoredMethod::Retired(retired)
+    );
+    assert_eq!(last.method.to_string(), path);
+    assert_eq!(last.method.current(), None);
+    drop(client);
+    connection.await.unwrap().unwrap();
 }
 
 #[tokio::test]

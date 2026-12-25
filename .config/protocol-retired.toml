@@ -1,3 +1,6 @@
 services = [
   "cashu_mint.v1.SamplesService",
 ]
+rpcs = [
+  "serialmint.admin.v1.AdminService.ResolvePendingMelt",
+]

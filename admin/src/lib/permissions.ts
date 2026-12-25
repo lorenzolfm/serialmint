@@ -29,14 +29,13 @@ const MEANINGS: Readonly<Record<Grantable, string>> = {
 	ListCrons: 'See the mint’s own jobs and their last runs.',
 	RotateKeyset: 'Replace the active keyset and set its input fee.',
 	ListPendingMelts: 'See withdrawals that have not ended.',
-	ReconcileStuckMelt: 'Settle or release a stuck withdrawal, by its ID.',
+	ReconcileStuckMelt: 'Settle or release a stuck withdrawal.',
 	ListDeadMessages: 'See messages the mint gave up on.',
 	ReviveMessage: 'Queue a dead message again.',
 	DismissMessage: 'Delete a dead message.',
 	ListKeysets: 'See every keyset and its fee.',
 	ListAdminLogs: 'Read what every admin did.',
 	ListAdmins: 'See who the admins are.',
-	ResolvePendingMelt: 'Settle or release a stuck withdrawal, by its digest.',
 	GetSolvency: 'See what the mint owes and holds.',
 	GetControls: 'See the mint and melt switches, limits and message.',
 	SetControls: 'Turn minting and melting on and off, and set the message.',
@@ -62,7 +61,7 @@ export function expiryOf(permission: Permission) {
 }
 
 export function isLive(permission: Permission, now: Date = new Date()): boolean {
-	if (permission.revocation !== undefined) return false;
+	if (permission.revocation !== undefined || permission.retired) return false;
 	const expiry = expiryOf(permission);
 	return expiry === undefined || Number(expiry.seconds) * 1000 > now.getTime();
 }

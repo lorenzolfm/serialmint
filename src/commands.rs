@@ -31,7 +31,7 @@ Remote Admin gRPC Commands:
   admin crons             List, enable, or disable scheduled crons
   admin keysets           List or rotate Cashu keysets
   admin logs              List admin audit logs
-  admin melts             List pending melts, reconcile by ID, or resolve by digest
+  admin melts             List pending melts or reconcile a stuck one
   admin messages          List, revive, or dismiss dead outbox messages
   admin solvency          Show liabilities, reserves and ledger anomalies (requires GetSolvency)
   admin activity          Show mints and melts per day and recent errors (requires GetActivity)
@@ -85,7 +85,7 @@ Remote gRPC Commands:
   crons             List, enable, or disable scheduled crons
   keysets           List or rotate Cashu keysets
   logs              List admin audit logs
-  melts             List pending melts, reconcile by ID, or resolve by digest
+  melts             List pending melts or reconcile a stuck one
   messages          List, revive, or dismiss dead outbox messages
   solvency          Show liabilities, reserves and ledger anomalies (requires GetSolvency)
   activity          Show 30 days of mints and melts and recent errors (requires GetActivity)
@@ -310,8 +310,8 @@ An expiry must be in the future and at most 8760 hours after the grant.
 Grantable methods (run `serialmint admin permissions methods` to list):
   GrantPermission, RevokePermission, ListPermissions, SetCronEnabled, ListCrons,
   RotateKeyset, ListPendingMelts, ReconcileStuckMelt, ListDeadMessages, ReviveMessage,
-  DismissMessage, ListKeysets, ListAdminLogs, ListAdmins, ResolvePendingMelt,
-  GetSolvency, GetControls, SetControls, GetActivity
+  DismissMessage, ListKeysets, ListAdminLogs, ListAdmins, GetSolvency, GetControls,
+  SetControls, GetActivity
 
 Options:
   --expires-at <TIMESTAMP>  Expiry as RFC3339 UTC (YYYY-MM-DDTHH:MM:SSZ) or unix seconds
@@ -333,8 +333,8 @@ Pass a short RPC name (ListKeysets) or full path (/serialmint.admin.v1.AdminServ
 Grantable methods (run `serialmint admin permissions methods` to list):
   GrantPermission, RevokePermission, ListPermissions, SetCronEnabled, ListCrons,
   RotateKeyset, ListPendingMelts, ReconcileStuckMelt, ListDeadMessages, ReviveMessage,
-  DismissMessage, ListKeysets, ListAdminLogs, ListAdmins, ResolvePendingMelt,
-  GetSolvency, GetControls, SetControls, GetActivity
+  DismissMessage, ListKeysets, ListAdminLogs, ListAdmins, GetSolvency, GetControls,
+  SetControls, GetActivity
 
 Options:
   --json                    Emit a structured JSON response
@@ -479,15 +479,14 @@ Options:
 
 const ADMIN_MELTS_HELP: &str = remote_help!(
     "\
-Inspect pending Lightning melts, reconcile by ID, or resolve by digest
+List pending Lightning melts or reconcile a stuck one
 
 Usage:
-  serialmint admin melts <list-pending|reconcile|resolve> [OPTIONS] [GLOBAL OPTIONS]
+  serialmint admin melts <list-pending|reconcile> [OPTIONS] [GLOBAL OPTIONS]
 
 Subcommands:
   list-pending  List pending Lightning melt quotes
   reconcile     Settle or fail a verified stuck melt by ID (requires step-up proof)
-  resolve       Resolve a pending melt by quote digest and state version (step-up)
 
 Options:
   -h, --help                Print help
@@ -529,31 +528,6 @@ Options:
   --id <id>                    Positive melt quote ID
   --pay-message-id <id>        Positive outbox payment message ID
   --payment-hash <hex>         64-character hex payment hash
-  --reason <text>              Non-empty audit explanation (at most 1024 bytes)
-  --settle                     Mark the melt settled (prompts for payment preimage)
-  --fee-paid <sat>             Non-negative fee paid in satoshis (required with --settle)
-  --fail <state>               Release proofs (dead:<revivals>, expired, or finished)
-  --yes                        Skip interactive confirmation
-  --json                       Emit a structured JSON response
-  -h, --help                   Print help
-"
-);
-
-const ADMIN_MELTS_RESOLVE_HELP: &str = remote_help!(
-    "\
-Resolve a pending Lightning melt by quote digest and state version
-
-Usage:
-  serialmint admin melts resolve <quote-digest> --state-version <n> --reason <text>
-    (--settle --fee-paid <sat> | --fail <dead:<n>|expired|finished>)
-    [--yes] [--json] [GLOBAL OPTIONS]
-
-Prompts for yes when stdin and stderr are terminals. Otherwise --yes is required.
-Prompts for the password and any second factor, and for the payment preimage with
---settle, even with --yes.
-
-Options:
-  --state-version <n>          Expected positive state version for the melt quote
   --reason <text>              Non-empty audit explanation (at most 1024 bytes)
   --settle                     Mark the melt settled (prompts for payment preimage)
   --fee-paid <sat>             Non-negative fee paid in satoshis (required with --settle)
@@ -773,7 +747,6 @@ pub(crate) enum HelpTopic {
     AdminMelts,
     AdminMeltsListPending,
     AdminMeltsReconcile,
-    AdminMeltsResolve,
     AdminMessages,
     AdminMessagesListDead,
     AdminMessagesRevive,
@@ -786,7 +759,7 @@ pub(crate) enum HelpTopic {
 }
 
 impl HelpTopic {
-    pub(crate) const ALL: [Self; 37] = [
+    pub(crate) const ALL: [Self; 36] = [
         Self::Root,
         Self::Doctor,
         Self::Admin,
@@ -814,7 +787,6 @@ impl HelpTopic {
         Self::AdminMelts,
         Self::AdminMeltsListPending,
         Self::AdminMeltsReconcile,
-        Self::AdminMeltsResolve,
         Self::AdminMessages,
         Self::AdminMessagesListDead,
         Self::AdminMessagesRevive,
@@ -860,7 +832,6 @@ impl HelpTopic {
             Self::AdminMelts => "serialmint admin melts --help",
             Self::AdminMeltsListPending => "serialmint admin melts list-pending --help",
             Self::AdminMeltsReconcile => "serialmint admin melts reconcile --help",
-            Self::AdminMeltsResolve => "serialmint admin melts resolve --help",
             Self::AdminMessages => "serialmint admin messages --help",
             Self::AdminMessagesListDead => "serialmint admin messages list-dead --help",
             Self::AdminMessagesRevive => "serialmint admin messages revive --help",
@@ -1127,7 +1098,6 @@ pub(crate) fn help_text(topic: HelpTopic) -> &'static str {
         HelpTopic::AdminMelts => ADMIN_MELTS_HELP,
         HelpTopic::AdminMeltsListPending => ADMIN_MELTS_LIST_PENDING_HELP,
         HelpTopic::AdminMeltsReconcile => ADMIN_MELTS_RECONCILE_HELP,
-        HelpTopic::AdminMeltsResolve => ADMIN_MELTS_RESOLVE_HELP,
         HelpTopic::AdminMessages => ADMIN_MESSAGES_HELP,
         HelpTopic::AdminMessagesListDead => ADMIN_MESSAGES_LIST_DEAD_HELP,
         HelpTopic::AdminMessagesRevive => ADMIN_MESSAGES_REVIVE_HELP,
@@ -2274,10 +2244,6 @@ mod tests {
                     &["admin", "melts", "reconcile", flag],
                     crate::commands::HelpTopic::AdminMeltsReconcile,
                 ),
-                (
-                    &["admin", "melts", "resolve", flag],
-                    crate::commands::HelpTopic::AdminMeltsResolve,
-                ),
                 (&["admin", "messages", flag], crate::commands::HelpTopic::AdminMessages),
                 (
                     &["admin", "messages", "list-dead", flag],
@@ -2386,7 +2352,6 @@ mod tests {
             crate::commands::HelpTopic::AdminCrons,
             crate::commands::HelpTopic::AdminKeysetsRotate,
             crate::commands::HelpTopic::AdminMeltsReconcile,
-            crate::commands::HelpTopic::AdminMeltsResolve,
             crate::commands::HelpTopic::AdminMessagesRevive,
             crate::commands::HelpTopic::AdminMessagesDismiss,
         ] {
@@ -2449,7 +2414,6 @@ mod tests {
             crate::commands::HelpTopic::AdminPermissionsRevoke,
             crate::commands::HelpTopic::AdminKeysetsRotate,
             crate::commands::HelpTopic::AdminMeltsReconcile,
-            crate::commands::HelpTopic::AdminMeltsResolve,
             crate::commands::HelpTopic::AdminMessagesRevive,
             crate::commands::HelpTopic::AdminMessagesDismiss,
         ] {

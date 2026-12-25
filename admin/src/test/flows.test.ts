@@ -43,10 +43,10 @@ const PASSKEY_PROOF = { by: { case: 'passkey' } };
 
 test('releasing a melt needs the LND check, a reason and a passkey', async () => {
 	passkey();
-	const resolvePendingMelt = vi.fn(() => ({}));
-	await signedIn(['ListPendingMelts', 'ResolvePendingMelt'], {
+	const reconcileStuckMelt = vi.fn(() => ({ outcome: { case: 'failed', value: {} } as const }));
+	await signedIn(['ListPendingMelts', 'ReconcileStuckMelt'], {
 		listPendingMelts: () => ({ melts: [melt(OutboxState.DEAD)] }),
-		resolvePendingMelt
+		reconcileStuckMelt
 	});
 	render(Melts);
 	await screen.findByText('Stuck: retries ran out');
@@ -60,9 +60,10 @@ test('releasing a melt needs the LND check, a reason and a passkey', async () =>
 	expect(go()).toHaveProperty('disabled', false);
 	await submit();
 	await waitFor(() => expect(notice.text).toContain('released'));
-	expect(sent(resolvePendingMelt)).toMatchObject({
-		quoteDigest: DIGEST,
-		expectedStateVersion: 3,
+	expect(sent(reconcileStuckMelt)).toMatchObject({
+		id: 7n,
+		expectedPaymentHash: HASH,
+		expectedPayMessageId: 70n,
 		reason: 'failed in LND',
 		resolution: { case: 'failDeadRevivals', value: 2 },
 		proof: PASSKEY_PROOF
@@ -70,9 +71,11 @@ test('releasing a melt needs the LND check, a reason and a passkey', async () =>
 	expect(screen.queryByRole('dialog')).toBeNull();
 });
 
-test('settling by ID sends the preimage and the fee', async () => {
+test('settling a melt sends the preimage and the fee and tells the change', async () => {
 	passkey();
-	const reconcileStuckMelt = vi.fn(() => ({}));
+	const reconcileStuckMelt = vi.fn(() => ({
+		outcome: { case: 'settled', value: { changeCount: 3 } } as const
+	}));
 	await signedIn(['ListPendingMelts', 'ReconcileStuckMelt'], {
 		listPendingMelts: () => ({ melts: [melt(OutboxState.FINISHED)] }),
 		reconcileStuckMelt
@@ -86,6 +89,7 @@ test('settling by ID sends the preimage and the fee', async () => {
 	await tick(/this payment succeeded/, dialog());
 	await submit();
 	await waitFor(() => expect(notice.text).toContain('settled'));
+	expect(notice.text).toContain('3 change signatures');
 	expect(sent(reconcileStuckMelt)).toMatchObject({
 		id: 7n,
 		expectedPaymentHash: HASH,
@@ -95,8 +99,24 @@ test('settling by ID sends the preimage and the fee', async () => {
 	});
 });
 
+test('an answer without an outcome is not told as a release', async () => {
+	passkey();
+	await signedIn(['ListPendingMelts', 'ReconcileStuckMelt'], {
+		listPendingMelts: () => ({ melts: [melt(OutboxState.DEAD)] }),
+		reconcileStuckMelt: () => ({})
+	});
+	render(Melts);
+	await screen.findByText('Stuck: retries ran out');
+	await press('Release');
+	await type(/^Reason/, 'failed in LND', dialog());
+	await tick(/this payment failed for good/, dialog());
+	await submit();
+	await waitFor(() => expect(notice.text).toContain('didn’t say how melt 7 ended'));
+	expect(notice.text).not.toContain('released');
+});
+
 test('a melt that is still being paid offers no release', async () => {
-	await signedIn(['ListPendingMelts', 'ResolvePendingMelt'], {
+	await signedIn(['ListPendingMelts', 'ReconcileStuckMelt'], {
 		listPendingMelts: () => ({ melts: [melt(OutboxState.LIVE)] })
 	});
 	render(Melts);
@@ -360,6 +380,23 @@ test('a permission is revoked with a passkey', async () => {
 		method: methodPath('SetControls'),
 		proof: PASSKEY_PROOF
 	});
+});
+
+test('a retired permission is a past one that nobody can revoke', async () => {
+	place.url = new URL(`http://localhost/admins?admin=${OTHER}`);
+	await signedIn(ADMINS, {
+		listAdmins: () => ({ admins: [{ publicId: OTHER }] }),
+		listPermissions: () => ({
+			permissions: [
+				{ method: '/serialmint.admin.v1.AdminService/ResolvePendingMelt', retired: true }
+			]
+		})
+	});
+	render(Admins);
+	expect(await screen.findByText('Past permissions (1)')).toBeTruthy();
+	expect(screen.getByText('ResolvePendingMelt')).toBeTruthy();
+	expect(screen.getByText('Retired')).toBeTruthy();
+	expect(screen.queryByRole('button', { name: /^Revoke/ })).toBeNull();
 });
 
 test('admins cannot change their own permissions', async () => {

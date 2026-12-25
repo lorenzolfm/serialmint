@@ -2,6 +2,7 @@ mod audited;
 pub mod floor;
 mod kept;
 pub mod refusal;
+pub mod retired;
 
 use tracing::Instrument as _;
 
@@ -586,24 +587,24 @@ fn dead_messages_response(
     Ok(response)
 }
 
-macro_rules! parse_resolution {
-    ($resolution:expr, $ty:ty) => {{
-        type Resolution = $ty;
-        match $resolution {
-            Resolution::Settle(settle) => parse_settlement(settle),
-            Resolution::FailDeadRevivals(revivals) => {
-                Ok(features::melt::ReconcileResolution::Fail(
-                    features::melt::InactiveDispatch::Dead { revivals },
-                ))
-            },
-            Resolution::FailExpired(()) => Ok(features::melt::ReconcileResolution::Fail(
-                features::melt::InactiveDispatch::Expired,
-            )),
-            Resolution::FailFinished(()) => Ok(features::melt::ReconcileResolution::Fail(
-                features::melt::InactiveDispatch::Finished,
-            )),
-        }
-    }};
+fn parse_resolution(
+    resolution: crate::grpc::whole::admin::reconcile_stuck_melt_request::Resolution,
+) -> Result<features::melt::ReconcileResolution, tonic::Status> {
+    type Resolution = crate::grpc::whole::admin::reconcile_stuck_melt_request::Resolution;
+    match resolution {
+        Resolution::Settle(settle) => parse_settlement(settle),
+        Resolution::FailDeadRevivals(revivals) => {
+            Ok(features::melt::ReconcileResolution::Fail(features::melt::InactiveDispatch::Dead {
+                revivals,
+            }))
+        },
+        Resolution::FailExpired(()) => {
+            Ok(features::melt::ReconcileResolution::Fail(features::melt::InactiveDispatch::Expired))
+        },
+        Resolution::FailFinished(()) => Ok(features::melt::ReconcileResolution::Fail(
+            features::melt::InactiveDispatch::Finished,
+        )),
+    }
 }
 
 fn parse_reconciliation(
@@ -630,12 +631,9 @@ fn parse_reconciliation(
         database::queries::mint_quotes::PaymentHash::from_hex(&expected_payment_hash)
             .map_err(|error| invalid("expected_payment_hash", &error))?;
     check_audit_reason(&reason)?;
-    let resolution = parse_resolution!(
-        resolution,
-        crate::grpc::whole::admin::reconcile_stuck_melt_request::Resolution
-    )?;
+    let resolution = parse_resolution(resolution)?;
     let attempt =
-        features::melt::MeltAttempt::ById { id, expected_pay_message_id, expected_payment_hash };
+        features::melt::MeltAttempt { id, expected_pay_message_id, expected_payment_hash };
     Ok((features::melt::ReconcileStuckMelt { attempt, resolution }, proof))
 }
 
@@ -664,34 +662,6 @@ fn parse_settlement(
     let fee_paid_satoshis = database::types::NonNegativeBigint::try_from(fee)
         .map_err(|error| invalid("resolution.settle.fee_paid_satoshis", &error))?;
     Ok(features::melt::ReconcileResolution::Settle { preimage, fee_paid_satoshis })
-}
-
-fn parse_melt_resolution(
-    request: crate::grpc::whole::admin::ResolvePendingMeltRequest,
-) -> Result<
-    (features::melt::ReconcileStuckMelt, crate::grpc::whole::admin::StepUpProof),
-    tonic::Status,
-> {
-    let crate::grpc::whole::admin::ResolvePendingMeltRequest {
-        quote_digest,
-        expected_state_version,
-        reason,
-        resolution,
-        proof,
-    } = request;
-    let quote_digest = database::queries::mint_quotes::QuoteDigest::from_hex(&quote_digest)
-        .map_err(|error| invalid("quote_digest", &error))?;
-    let version = i32::try_from(expected_state_version)
-        .map_err(|error| invalid("expected_state_version", &error))?;
-    let expected_state_version = database::types::PositiveInteger::try_from(version)
-        .map_err(|error| invalid("expected_state_version", &error))?;
-    check_audit_reason(&reason)?;
-    let resolution = parse_resolution!(
-        resolution,
-        crate::grpc::whole::admin::resolve_pending_melt_request::Resolution
-    )?;
-    let attempt = features::melt::MeltAttempt::ByDigest { quote_digest, expected_state_version };
-    Ok((features::melt::ReconcileStuckMelt { attempt, resolution }, proof))
 }
 
 fn parse_listed_permissions(
@@ -1041,7 +1011,7 @@ impl<S: features::cron::Schedule> Admin<S> {
         &self,
         token: &features::admin_sessions::Token,
         prepared: PreparedStepUp<'_, features::melt::ReconcileStuckMelt>,
-    ) -> Result<crate::proto::admin::resolve_pending_melt_response::Outcome, tonic::Status> {
+    ) -> Result<crate::proto::admin::reconcile_stuck_melt_response::Outcome, tonic::Status> {
         let PreparedStepUp { database, keys, proof, payload: reconcile } = prepared;
         let outcome = features::melt::reconcile_stuck_melt(
             database,
@@ -1076,12 +1046,12 @@ impl<S: features::cron::Schedule> Admin<S> {
             features::melt::ReconcileStuckMeltOutcome::Settled { change_count, .. } => {
                 let change_count = u32::try_from(change_count)
                     .unwrap_or_else(|_| unreachable!("change_count fits in u32"));
-                Ok(crate::proto::admin::resolve_pending_melt_response::Outcome::Settled(
-                    crate::proto::admin::ResolvePendingMeltSettled { change_count },
+                Ok(crate::proto::admin::reconcile_stuck_melt_response::Outcome::Settled(
+                    crate::proto::admin::ReconcileStuckMeltSettled { change_count },
                 ))
             },
             features::melt::ReconcileStuckMeltOutcome::Failed { .. } => {
-                Ok(crate::proto::admin::resolve_pending_melt_response::Outcome::Failed(()))
+                Ok(crate::proto::admin::reconcile_stuck_melt_response::Outcome::Failed(()))
             },
             features::melt::ReconcileStuckMeltOutcome::Refused(refused) => {
                 Err(permission_refused_status(refused))
@@ -1865,7 +1835,7 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
                 .into_iter()
                 .map(|listed| {
                     let features::admin_permissions::Listed {
-                        permission,
+                        method,
                         granted_at,
                         granter,
                         revocation,
@@ -1900,13 +1870,14 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
                         },
                     };
                     crate::proto::admin::Permission {
-                        method: permission.path(),
+                        method: method.to_string(),
                         granted_at: Some(timestamp(granted_at)),
                         granter: Some(granter),
                         revocation: revocation.map(|revocation| crate::proto::admin::Revocation {
                             at: Some(timestamp(revocation.at)),
                             by: revocation.by.to_string(),
                         }),
+                        retired: method.current().is_none(),
                     }
                 })
                 .collect();
@@ -2416,8 +2387,10 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
     ) -> Result<tonic::Response<crate::proto::admin::ReconcileStuckMeltResponse>, tonic::Status>
     {
         let prepared = admin.prepare_step_up(request, parse_reconciliation)?;
-        admin.reconcile_melt(&token, prepared).await?;
-        Ok(tonic::Response::new(crate::proto::admin::ReconcileStuckMeltResponse {}))
+        let outcome = admin.reconcile_melt(&token, prepared).await?;
+        Ok(tonic::Response::new(crate::proto::admin::ReconcileStuckMeltResponse {
+            outcome: Some(outcome),
+        }))
     }
 
     type ListDeadMessagesMode = Audited;
@@ -2583,21 +2556,6 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
             let next_after = page.next_after.map(|id| i64::from(*id));
             tonic::Response::new(crate::proto::admin::ListAdminsResponse { admins, next_after })
         })
-    }
-
-    type ResolvePendingMeltMode = StepUp;
-
-    async fn resolve_pending_melt(
-        admin: std::sync::Arc<Admin<S>>,
-        token: features::admin_sessions::Token,
-        request: tonic::Request<crate::grpc::whole::admin::ResolvePendingMeltRequest>,
-    ) -> Result<tonic::Response<crate::proto::admin::ResolvePendingMeltResponse>, tonic::Status>
-    {
-        let prepared = admin.prepare_step_up(request, parse_melt_resolution)?;
-        let outcome = admin.reconcile_melt(&token, prepared).await?;
-        Ok(tonic::Response::new(crate::proto::admin::ResolvePendingMeltResponse {
-            outcome: Some(outcome),
-        }))
     }
 
     type GetSolvencyMode = Audited;
@@ -2848,22 +2806,6 @@ mod tests {
             let preimage = preimage.to_owned();
             crate::grpc::whole::admin::SettleStuckMelt { preimage, fee_paid_satoshis }
         };
-        let resolve = |quote_digest: &str, expected_state_version| {
-            let paid = settle(&"11".repeat(32), Some(0));
-            let resolution =
-                crate::grpc::whole::admin::resolve_pending_melt_request::Resolution::Settle(paid);
-            crate::grpc::admin::parse_melt_resolution(
-                crate::grpc::whole::admin::ResolvePendingMeltRequest {
-                    quote_digest: quote_digest.to_owned(),
-                    expected_state_version,
-                    reason: "verified".to_owned(),
-                    resolution,
-                    proof: step_up_proof(),
-                },
-            )
-            .err()
-            .unwrap()
-        };
         let hex = "11".repeat(32);
         let settled = || settle(&hex, Some(0));
         let public_id = "hunter2".to_owned();
@@ -2883,9 +2825,6 @@ mod tests {
                 reconcile(1, 1, &hex, "why", settle(&hex, Some(u64::MAX))),
                 "resolution.settle.fee_paid_satoshis",
             ),
-            (resolve("zz", 1), "quote_digest"),
-            (resolve(&hex, 0), "expected_state_version"),
-            (resolve(&hex, u32::MAX), "expected_state_version"),
             (crate::grpc::admin::invalid("set", &"empty"), "set"),
             (unparsed.unwrap_err().into(), "public_id"),
         ];
@@ -3280,81 +3219,6 @@ mod tests {
             crate::grpc::whole::admin::reconcile_stuck_melt_request::Resolution::Settle(
                 crate::grpc::whole::admin::SettleStuckMelt {
                     preimage: "22".repeat(32),
-                    fee_paid_satoshis: None,
-                },
-            ),
-        ))
-        .err()
-        .unwrap();
-        assert_eq!(missing_fee.code(), tonic::Code::InvalidArgument);
-    }
-
-    #[test]
-    fn parse_melt_resolution_maps_all_resolution_variants() {
-        let request = |resolution| crate::grpc::whole::admin::ResolvePendingMeltRequest {
-            quote_digest: "33".repeat(32),
-            expected_state_version: 2,
-            reason: String::from("manual resolve"),
-            resolution,
-            proof: step_up_proof(),
-        };
-        let preimage_hex = "44".repeat(32);
-        let expected_preimage =
-            database::queries::melt_quotes::PaymentPreimage::from_hex(&preimage_hex).unwrap();
-        let expected_fee = database::types::NonNegativeBigint::try_from(0_i64).unwrap();
-
-        let (settled, _) = crate::grpc::admin::parse_melt_resolution(request(
-            crate::grpc::whole::admin::resolve_pending_melt_request::Resolution::Settle(
-                crate::grpc::whole::admin::SettleStuckMelt {
-                    preimage: preimage_hex,
-                    fee_paid_satoshis: Some(0),
-                },
-            ),
-        ))
-        .unwrap();
-        assert_eq!(
-            settled.resolution,
-            features::melt::ReconcileResolution::Settle {
-                preimage: expected_preimage,
-                fee_paid_satoshis: expected_fee,
-            }
-        );
-
-        let (dead, _) = crate::grpc::admin::parse_melt_resolution(request(
-            crate::grpc::whole::admin::resolve_pending_melt_request::Resolution::FailDeadRevivals(
-                4,
-            ),
-        ))
-        .unwrap();
-        assert_eq!(
-            dead.resolution,
-            features::melt::ReconcileResolution::Fail(features::melt::InactiveDispatch::Dead {
-                revivals: 4,
-            })
-        );
-
-        let (expired, _) = crate::grpc::admin::parse_melt_resolution(request(
-            crate::grpc::whole::admin::resolve_pending_melt_request::Resolution::FailExpired(()),
-        ))
-        .unwrap();
-        assert_eq!(
-            expired.resolution,
-            features::melt::ReconcileResolution::Fail(features::melt::InactiveDispatch::Expired)
-        );
-
-        let (finished, _) = crate::grpc::admin::parse_melt_resolution(request(
-            crate::grpc::whole::admin::resolve_pending_melt_request::Resolution::FailFinished(()),
-        ))
-        .unwrap();
-        assert_eq!(
-            finished.resolution,
-            features::melt::ReconcileResolution::Fail(features::melt::InactiveDispatch::Finished)
-        );
-
-        let missing_fee = crate::grpc::admin::parse_melt_resolution(request(
-            crate::grpc::whole::admin::resolve_pending_melt_request::Resolution::Settle(
-                crate::grpc::whole::admin::SettleStuckMelt {
-                    preimage: "44".repeat(32),
                     fee_paid_satoshis: None,
                 },
             ),

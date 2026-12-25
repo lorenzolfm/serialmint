@@ -5,6 +5,8 @@ use std::io::Read as _;
 use std::io::Write as _;
 use std::os::fd::AsFd as _;
 
+mod retired;
+
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -1300,16 +1302,7 @@ fn parse_melts(tail: &[String]) -> Result<ParsedAction, AdminParseError> {
         "reconcile" if contains_help(args) => {
             Ok(ParsedAction::Help(crate::commands::HelpTopic::AdminMeltsReconcile))
         },
-        "reconcile" => parse_melts_reconcile(args, None),
-        "resolve" => {
-            if contains_help(args) {
-                return Ok(ParsedAction::Help(crate::commands::HelpTopic::AdminMeltsResolve));
-            }
-            let (value, args) = take_positional(args, "<quote-digest>")?;
-            let digest = database::queries::mint_quotes::QuoteDigest::from_hex(value)
-                .map_err(|error| format!("quote-digest {value}: {error}"))?;
-            parse_melts_reconcile(args, Some(digest))
-        },
+        "reconcile" => parse_melts_reconcile(args),
         other => Err(AdminParseError::unknown_subcommand(other)),
     }
 }
@@ -1421,11 +1414,7 @@ fn parse_inactive_dispatch(
     .ok_or_else(|| format!("{flag} {value}: expected {INACTIVE_DISPATCH_FORMS}"))
 }
 
-fn parse_melts_reconcile(
-    args: &[String],
-    quote_digest: Option<database::queries::mint_quotes::QuoteDigest>,
-) -> Result<ParsedAction, AdminParseError> {
-    let mut state_version = None;
+fn parse_melts_reconcile(args: &[String]) -> Result<ParsedAction, AdminParseError> {
     let mut iter = args.iter();
     let mut id = None;
     let mut pay_message_id = None;
@@ -1438,19 +1427,19 @@ fn parse_melts_reconcile(
     let mut json = false;
     while let Some(flag) = iter.next() {
         match flag.as_str() {
-            "--id" if quote_digest.is_none() => {
+            "--id" => {
                 take_flag_value(&mut iter, flag, &mut id, "a melt quote id", |value| {
                     database::types::MeltQuoteId::from_positive(parse_i64(flag, value)?)
                         .ok_or_else(|| format!("{flag} {value}: must be positive"))
                 })?;
             },
-            "--pay-message-id" if quote_digest.is_none() => {
+            "--pay-message-id" => {
                 take_flag_value(&mut iter, flag, &mut pay_message_id, "a positive id", |value| {
                     database::queries::outbox::MessageId::parse(value)
                         .ok_or_else(|| format!("{flag} {value}: must be a positive id"))
                 })?;
             },
-            "--payment-hash" if quote_digest.is_none() => {
+            "--payment-hash" => {
                 take_flag_value(
                     &mut iter,
                     flag,
@@ -1458,21 +1447,6 @@ fn parse_melts_reconcile(
                     "a 64-character hex hash",
                     |value| {
                         database::queries::mint_quotes::PaymentHash::from_hex(value)
-                            .map_err(|error| format!("{flag} {value}: {error}"))
-                    },
-                )?;
-            },
-            "--state-version" if quote_digest.is_some() => {
-                take_flag_value(
-                    &mut iter,
-                    flag,
-                    &mut state_version,
-                    "a positive integer",
-                    |value| {
-                        let version = value
-                            .parse::<i32>()
-                            .map_err(|error| format!("{flag} {value}: {error}"))?;
-                        database::types::PositiveInteger::try_from(version)
                             .map_err(|error| format!("{flag} {value}: {error}"))
                     },
                 )?;
@@ -1515,19 +1489,12 @@ fn parse_melts_reconcile(
             other => return Err(AdminParseError::unexpected_secret(other)),
         }
     }
-    let attempt = match quote_digest {
-        Some(quote_digest) => features::melt::MeltAttempt::ByDigest {
-            quote_digest,
-            expected_state_version: state_version
-                .ok_or(AdminParseError::MissingArgument("--state-version"))?,
-        },
-        None => features::melt::MeltAttempt::ById {
-            id: id.ok_or(AdminParseError::MissingArgument("--id"))?,
-            expected_pay_message_id: pay_message_id
-                .ok_or(AdminParseError::MissingArgument("--pay-message-id"))?,
-            expected_payment_hash: payment_hash
-                .ok_or(AdminParseError::MissingArgument("--payment-hash"))?,
-        },
+    let attempt = features::melt::MeltAttempt {
+        id: id.ok_or(AdminParseError::MissingArgument("--id"))?,
+        expected_pay_message_id: pay_message_id
+            .ok_or(AdminParseError::MissingArgument("--pay-message-id"))?,
+        expected_payment_hash: payment_hash
+            .ok_or(AdminParseError::MissingArgument("--payment-hash"))?,
     };
     let reason = reason.ok_or(AdminParseError::MissingArgument("--reason"))?;
     let resolution = match (settle, fail, fee_paid) {
@@ -1556,25 +1523,6 @@ fn parse_melts_reconcile(
         yes,
         json,
     }))
-}
-
-fn pending_melt_resolution(
-    resolution: crate::proto::admin::reconcile_stuck_melt_request::Resolution,
-) -> crate::proto::admin::resolve_pending_melt_request::Resolution {
-    match resolution {
-        crate::proto::admin::reconcile_stuck_melt_request::Resolution::Settle(settle) => {
-            crate::proto::admin::resolve_pending_melt_request::Resolution::Settle(settle)
-        },
-        crate::proto::admin::reconcile_stuck_melt_request::Resolution::FailDeadRevivals(count) => {
-            crate::proto::admin::resolve_pending_melt_request::Resolution::FailDeadRevivals(count)
-        },
-        crate::proto::admin::reconcile_stuck_melt_request::Resolution::FailExpired(()) => {
-            crate::proto::admin::resolve_pending_melt_request::Resolution::FailExpired(())
-        },
-        crate::proto::admin::reconcile_stuck_melt_request::Resolution::FailFinished(()) => {
-            crate::proto::admin::resolve_pending_melt_request::Resolution::FailFinished(())
-        },
-    }
 }
 
 fn fail_resolution(
@@ -2369,25 +2317,16 @@ fn argument_of(rpc: features::admin_permissions::Rpc, field: &str) -> Option<&'s
         (features::admin_permissions::Rpc::ReconcileStuckMelt, "expected_payment_hash") => {
             Some("--payment-hash")
         },
-        (features::admin_permissions::Rpc::ResolvePendingMelt, "quote_digest" | "id") => {
-            Some("<quote-digest>")
-        },
-        (features::admin_permissions::Rpc::ResolvePendingMelt, "expected_state_version") => {
-            Some("--state-version")
-        },
         (
-            features::admin_permissions::Rpc::ReconcileStuckMelt
-            | features::admin_permissions::Rpc::ResolvePendingMelt,
+            features::admin_permissions::Rpc::ReconcileStuckMelt,
             "resolution.settle.preimage" | "preimage",
         ) => Some("--preimage (secret prompt)"),
         (
-            features::admin_permissions::Rpc::ReconcileStuckMelt
-            | features::admin_permissions::Rpc::ResolvePendingMelt,
+            features::admin_permissions::Rpc::ReconcileStuckMelt,
             "resolution.settle.fee_paid_satoshis",
         ) => Some("--fee-paid"),
         (
             features::admin_permissions::Rpc::ReconcileStuckMelt
-            | features::admin_permissions::Rpc::ResolvePendingMelt
             | features::admin_permissions::Rpc::DismissMessage,
             "reason",
         ) => Some("--reason"),
@@ -2420,8 +2359,7 @@ const fn state_command(rpc: features::admin_permissions::Rpc) -> Option<&'static
     match rpc {
         features::admin_permissions::Rpc::SetCronEnabled => Some("serialmint admin crons list"),
         features::admin_permissions::Rpc::RotateKeyset => Some("serialmint admin keysets list"),
-        features::admin_permissions::Rpc::ReconcileStuckMelt
-        | features::admin_permissions::Rpc::ResolvePendingMelt => {
+        features::admin_permissions::Rpc::ReconcileStuckMelt => {
             Some("serialmint admin melts list-pending")
         },
         features::admin_permissions::Rpc::ReviveMessage
@@ -2751,9 +2689,9 @@ fn push_reason(parts: &mut Vec<String>, reason: &str) {
     push_bounded_field(parts, "reason", reason);
 }
 
-fn push_settle_resolution(parts: &mut Vec<String>, settle: &crate::proto::admin::SettleStuckMelt) {
+fn push_settle_resolution(parts: &mut Vec<String>, fee_paid_satoshis: Option<u64>) {
     parts.push("resolution=settle".to_owned());
-    if let Some(fee) = settle.fee_paid_satoshis {
+    if let Some(fee) = fee_paid_satoshis {
         parts.push(format!("fee_paid_satoshis={fee}"));
     }
 }
@@ -2770,7 +2708,7 @@ fn decode_reconcile_stuck_melt(
     if let Some(resolution) = &req.resolution {
         match resolution {
             crate::proto::admin::reconcile_stuck_melt_request::Resolution::Settle(settle) => {
-                push_settle_resolution(parts, settle);
+                push_settle_resolution(parts, settle.fee_paid_satoshis);
             },
             crate::proto::admin::reconcile_stuck_melt_request::Resolution::FailDeadRevivals(
                 revivals,
@@ -2789,48 +2727,37 @@ fn decode_reconcile_stuck_melt(
     push_reason(parts, &req.reason);
 }
 
-fn decode_resolve_pending_melt(
-    parts: &mut Vec<String>,
-    req: &crate::proto::admin::ResolvePendingMeltRequest,
-) {
-    if !req.quote_digest.is_empty() {
-        parts.push(format!("quote_digest={}", log_value(&req.quote_digest)));
+fn undecoded_body(body: &[u8]) -> String {
+    format!("body_bytes={}", body.len())
+}
+
+fn log_summary(parts: &[String], body: &[u8]) -> String {
+    let summary = parts.join(" ");
+    if summary.is_empty() || summary.len() > LOG_SUMMARY_BYTES_MAX {
+        undecoded_body(body)
+    } else {
+        summary
     }
-    parts.push(format!("expected_state_version={}", req.expected_state_version));
-    if let Some(resolution) = &req.resolution {
-        match resolution {
-            crate::proto::admin::resolve_pending_melt_request::Resolution::Settle(settle) => {
-                push_settle_resolution(parts, settle);
-            },
-            crate::proto::admin::resolve_pending_melt_request::Resolution::FailDeadRevivals(
-                revivals,
-            ) => parts.push(format!("resolution=fail_dead_revivals={revivals}")),
-            crate::proto::admin::resolve_pending_melt_request::Resolution::FailExpired(()) => {
-                parts.push("resolution=fail_expired".to_owned());
-            },
-            crate::proto::admin::resolve_pending_melt_request::Resolution::FailFinished(()) => {
-                parts.push("resolution=fail_finished".to_owned());
-            },
-        }
-    }
-    if let Some(kind) = step_up_kind(req.proof.as_ref()) {
-        parts.push(format!("proof={kind}"));
-    }
-    push_reason(parts, &req.reason);
 }
 
 fn decode_request_body(method: &str, body: &[u8]) -> String {
-    let fallback = || format!("body_bytes={}", body.len());
+    let fallback = || undecoded_body(body);
     if body.is_empty() || body.len() > features::admin_logs::BODY_BYTES_MAX {
         return fallback();
     }
     let Some(name) = database::queries::admin_logs::Method::name_of_stored_path(method) else {
         return fallback();
     };
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(method) = database::queries::admin_user_permissions::RetiredMethod::named(name) {
+        return match retired::decode(&mut parts, method, body) {
+            Ok(()) => log_summary(&parts, body),
+            Err(_) => fallback(),
+        };
+    }
     let Some(rpc) = features::admin_permissions::Rpc::named(name) else {
         return fallback();
     };
-    let mut parts: Vec<String> = Vec::new();
     match rpc {
         features::admin_permissions::Rpc::SignIn => {
             let Ok(req) = crate::proto::admin::SignInRequest::decode(body) else {
@@ -3097,12 +3024,6 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
                 parts.push("redact_personal_data=true".to_owned());
             }
         },
-        features::admin_permissions::Rpc::ResolvePendingMelt => {
-            let Ok(req) = crate::proto::admin::ResolvePendingMeltRequest::decode(body) else {
-                return fallback();
-            };
-            decode_resolve_pending_melt(&mut parts, &req);
-        },
         features::admin_permissions::Rpc::SetControls => {
             let Ok(req) = crate::proto::admin::SetControlsRequest::decode(body) else {
                 return fallback();
@@ -3140,8 +3061,7 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
         | features::admin_permissions::Rpc::GetControls
         | features::admin_permissions::Rpc::GetActivity => return fallback(),
     }
-    let summary = parts.join(" ");
-    if summary.is_empty() || summary.len() > LOG_SUMMARY_BYTES_MAX { fallback() } else { summary }
+    log_summary(&parts, body)
 }
 
 type AdminClient =
@@ -3195,7 +3115,6 @@ session_requests!(
     ListAdminLogs => ListAdminLogsRequest,
     ListPendingMelts => ListPendingMeltsRequest,
     ReconcileStuckMelt => ReconcileStuckMeltRequest,
-    ResolvePendingMelt => ResolvePendingMeltRequest,
     ListDeadMessages => ListDeadMessagesRequest,
     ReviveMessage => ReviveMessageRequest,
     DismissMessage => DismissMessageRequest,
@@ -3511,90 +3430,50 @@ async fn run_authenticated(
                 },
                 MeltReconcileResolution::Fail(state) => format!("FAIL (unlock proofs, {state:?})"),
             };
-            let target = match attempt {
-                features::melt::MeltAttempt::ById {
-                    id,
-                    expected_pay_message_id,
-                    expected_payment_hash,
-                } => format!(
-                    "id={} pay_message_id={} payment_hash={}",
+            let features::melt::MeltAttempt { id, expected_pay_message_id, expected_payment_hash } =
+                attempt;
+            io.confirm(
+                yes,
+                &format!(
+                    "Reconcile stuck melt id={} pay_message_id={} payment_hash={} as {summary} \
+                     with reason {reason:?}? Type yes to confirm",
                     *id,
                     *expected_pay_message_id,
                     expected_payment_hash.to_hex()
                 ),
-                features::melt::MeltAttempt::ByDigest { quote_digest, expected_state_version } => {
-                    format!(
-                        "quote_digest={} state_version={}",
-                        quote_digest.to_hex(),
-                        *expected_state_version
-                    )
-                },
-            };
-            io.confirm(
-                yes,
-                &format!(
-                    "Reconcile stuck melt {target} as {summary} with reason {reason:?}? \
-                 Type yes to confirm"
-                ),
                 "melt reconciliation aborted",
             )
             .await?;
-            let (proto_resolution, outcome) = match resolution {
+            let resolution = match resolution {
                 MeltReconcileResolution::Settle { fee_paid_satoshis } => {
                     let secret =
                         io.prompt_secret("Payment preimage (64 lowercase hex digits)").await?;
                     let preimage =
                         database::queries::melt_quotes::PaymentPreimage::from_hex(&secret)
                             .map_err(|error| format!("payment preimage: {error}"))?;
-                    if let features::melt::MeltAttempt::ById { expected_payment_hash, .. } = attempt
-                        && !preimage.matches(expected_payment_hash)
-                    {
+                    if !preimage.matches(expected_payment_hash) {
                         return Err("payment preimage does not match --payment-hash".to_owned());
                     }
-                    let settle = crate::proto::admin::SettleStuckMelt {
-                        preimage: preimage.to_hex(),
-                        fee_paid_satoshis: Some((*fee_paid_satoshis).unsigned_abs()),
-                    };
-                    (
-                        crate::proto::admin::reconcile_stuck_melt_request::Resolution::Settle(
-                            settle,
-                        ),
-                        "settled",
+                    crate::proto::admin::reconcile_stuck_melt_request::Resolution::Settle(
+                        crate::proto::admin::SettleStuckMelt {
+                            preimage: preimage.to_hex(),
+                            fee_paid_satoshis: Some((*fee_paid_satoshis).unsigned_abs()),
+                        },
                     )
                 },
-                MeltReconcileResolution::Fail(state) => (fail_resolution(state), "failed"),
+                MeltReconcileResolution::Fail(state) => fail_resolution(state),
             };
             let proof = prompt_step_up(io).await?;
-            match attempt {
-                features::melt::MeltAttempt::ById {
-                    id,
-                    expected_pay_message_id,
-                    expected_payment_hash,
-                } => {
-                    let request = crate::proto::admin::ReconcileStuckMeltRequest {
-                        id: *id,
-                        expected_pay_message_id: *expected_pay_message_id,
-                        expected_payment_hash: expected_payment_hash.to_hex(),
-                        reason,
-                        resolution: Some(proto_resolution),
-                        proof: Some(proof),
-                    };
-                    session.call(request, AdminClient::reconcile_stuck_melt).await?;
-                    write_melt_reconciled(io.out, *id, outcome, json)?;
-                },
-                features::melt::MeltAttempt::ByDigest { quote_digest, expected_state_version } => {
-                    let quote_digest = quote_digest.to_hex();
-                    let request = crate::proto::admin::ResolvePendingMeltRequest {
-                        quote_digest: quote_digest.clone(),
-                        expected_state_version: (*expected_state_version).unsigned_abs(),
-                        reason,
-                        resolution: Some(pending_melt_resolution(proto_resolution)),
-                        proof: Some(proof),
-                    };
-                    let response = session.call(request, AdminClient::resolve_pending_melt).await?;
-                    write_melt_resolved(io.out, &quote_digest, response, json)?;
-                },
-            }
+            let request = crate::proto::admin::ReconcileStuckMeltRequest {
+                id: *id,
+                expected_pay_message_id: *expected_pay_message_id,
+                expected_payment_hash: expected_payment_hash.to_hex(),
+                reason,
+                resolution: Some(resolution),
+                proof: Some(proof),
+            };
+            let response = session.call(request, AdminClient::reconcile_stuck_melt).await?;
+            write_melt_reconciled(io.out, *id, response, json)?;
         },
         Action::MessagesListDead { address, after, json } => {
             let request = crate::proto::admin::ListDeadMessagesRequest { address, after };
@@ -4017,52 +3896,36 @@ fn write_keyset_rotated(
     )
 }
 
+const NO_RECONCILE_OUTCOME: &str = "the server accepted the reconciliation but didn't say how it \
+     ended; check `serialmint admin melts list-pending`";
+
 fn write_melt_reconciled(
     out: &mut dyn std::io::Write,
     id: i64,
-    outcome: &'static str,
+    response: crate::proto::admin::ReconcileStuckMeltResponse,
     json: bool,
 ) -> Result<(), String> {
+    let (outcome, change_count) = match response.outcome {
+        Some(crate::proto::admin::reconcile_stuck_melt_response::Outcome::Settled(settled)) => {
+            ("settled", Some(settled.change_count))
+        },
+        Some(crate::proto::admin::reconcile_stuck_melt_response::Outcome::Failed(())) => {
+            ("failed", None)
+        },
+        None => return Err(NO_RECONCILE_OUTCOME.to_owned()),
+    };
     if json {
         #[derive(serde::Serialize)]
         struct JsonReconciled {
             id: i64,
             outcome: &'static str,
-        }
-        return write_json(out, &JsonReconciled { id, outcome });
-    }
-    write_line(out, format_args!("melt {id} {outcome}"))
-}
-
-fn write_melt_resolved(
-    out: &mut dyn std::io::Write,
-    quote_digest: &str,
-    response: crate::proto::admin::ResolvePendingMeltResponse,
-    json: bool,
-) -> Result<(), String> {
-    let (outcome, change_count) = match response
-        .outcome
-        .ok_or("server returned empty resolution outcome")?
-    {
-        crate::proto::admin::resolve_pending_melt_response::Outcome::Settled(settled) => {
-            ("settled", Some(settled.change_count))
-        },
-        crate::proto::admin::resolve_pending_melt_response::Outcome::Failed(()) => ("failed", None),
-    };
-    if json {
-        #[derive(serde::Serialize)]
-        struct JsonResolved<'a> {
-            quote_digest: &'a str,
-            outcome: &'static str,
             change_count: Option<u32>,
         }
-        return write_json(out, &JsonResolved { quote_digest, outcome, change_count });
+        return write_json(out, &JsonReconciled { id, outcome, change_count });
     }
     match change_count {
-        Some(count) => {
-            write_line(out, format_args!("melt {quote_digest} {outcome} (change_count={count})"))
-        },
-        None => write_line(out, format_args!("melt {quote_digest} {outcome}")),
+        Some(count) => write_line(out, format_args!("melt {id} {outcome} (change_count={count})")),
+        None => write_line(out, format_args!("melt {id} {outcome}")),
     }
 }
 
@@ -4325,6 +4188,7 @@ fn write_permissions_list(
             expires_at: Option<String>,
             revoked_at: Option<String>,
             revoked_by: Option<&'a str>,
+            retired: bool,
         }
         #[derive(serde::Serialize)]
         struct JsonPermissionsList<'a> {
@@ -4364,6 +4228,7 @@ fn write_permissions_list(
                     expires_at,
                     revoked_at,
                     revoked_by,
+                    retired: permission.retired,
                 }
             })
             .collect();
@@ -4401,8 +4266,13 @@ fn write_permissions_list(
                 ),
                 None => String::new(),
             };
-            writeln!(out, "{} granted_at={granted_at} {granter}{revocation}", permission.method)
-                .map_err(|error| format!("stdout: {error}"))?;
+            let retired = if permission.retired { " retired" } else { "" };
+            writeln!(
+                out,
+                "{} granted_at={granted_at} {granter}{revocation}{retired}",
+                permission.method
+            )
+            .map_err(|error| format!("stdout: {error}"))?;
         }
     }
     if let Some(next_after) = response.next_after {
@@ -5358,7 +5228,7 @@ mod tests {
             assert_eq!(
                 parse_authenticated(&[&args[..], tail].concat()),
                 crate::admin_cli::Action::MeltsReconcile {
-                    attempt: features::melt::MeltAttempt::ById {
+                    attempt: features::melt::MeltAttempt {
                         id: database::types::MeltQuoteId::from_positive(42).unwrap(),
                         expected_pay_message_id: database::queries::outbox::MessageId::parse("17")
                             .unwrap(),
@@ -6030,58 +5900,6 @@ mod tests {
         assert!(crate::admin_cli::parse(&words(&["melts", "list-pending", "--after-id"])).is_err());
         assert!(crate::admin_cli::parse(&words(&["melts", "list-pending", "--extra"])).is_err());
 
-        let digest = "a".repeat(64);
-        let resolve = ["melts", "resolve", &digest, "--reason", "verified on LND"];
-        let parse = |tail: &[&str]| crate::admin_cli::parse(&words(&[&resolve[..], tail].concat()));
-        let attempt = features::melt::MeltAttempt::ByDigest {
-            quote_digest: database::queries::mint_quotes::QuoteDigest::from_hex(&digest).unwrap(),
-            expected_state_version: database::types::PositiveInteger::try_from(2).unwrap(),
-        };
-        for (flags, resolution) in [
-            (
-                &["--fee-paid", "0", "--state-version", "2", "--settle"][..],
-                crate::admin_cli::MeltReconcileResolution::Settle {
-                    fee_paid_satoshis: database::types::NonNegativeBigint::try_from(0).unwrap(),
-                },
-            ),
-            (
-                &["--state-version", "2", "--fail", "dead:3"],
-                crate::admin_cli::MeltReconcileResolution::Fail(
-                    features::melt::InactiveDispatch::Dead { revivals: 3 },
-                ),
-            ),
-        ] {
-            let parsed = parse(flags).unwrap();
-            let crate::admin_cli::Parsed::Request(request) = parsed else {
-                panic!("expected request, got {parsed:?}");
-            };
-            assert_eq!(
-                authenticated(request.operation),
-                crate::admin_cli::Action::MeltsReconcile {
-                    attempt,
-                    reason: "verified on LND".to_owned(),
-                    resolution,
-                    yes: false,
-                    json: false,
-                }
-            );
-        }
-        for invalid in [
-            &["--fail", "finished"][..],
-            &["--state-version", "0", "--fail", "finished"],
-            &["--state-version", "2147483648", "--fail", "finished"],
-            &["--state-version", "2", "--fail"],
-            &["--state-version", "2", "--fail", "live"],
-            &["--state-version", "2", "--id", "1", "--fail", "finished"],
-            &["--state-version", "2", "--payment-hash", &digest, "--fail", "finished"],
-            &["--state-version", "2", "--pay-message-id", "7", "--fail", "finished"],
-            &["--state-version", "2", "--settle"],
-            &["--state-version", "2", "--settle", "--fee-paid", "0", "--preimage", "secret"],
-        ] {
-            assert!(parse(invalid).is_err(), "{invalid:?}");
-        }
-        assert!(crate::admin_cli::parse(&words(&["melts", "resolve"])).is_err());
-        assert!(crate::admin_cli::parse(&words(&["melts", "resolve", "bad"])).is_err());
         assert_eq!(
             parse_authenticated(&["solvency"]),
             crate::admin_cli::Action::Solvency { json: false }
@@ -6203,7 +6021,6 @@ mod tests {
         const PREIMAGE: &str =
             "--preimage is not accepted; enter the payment preimage at the secret prompt";
         let digest = "a".repeat(64);
-        let bad_digest = "quote-digest bad: ";
         for (args, command, reason, help) in [
             ("sign-in", "sign-in", "<email> is required", "sign-in"),
             ("sign-in --bad a@b.c", "sign-in", "unrecognized option '--bad'", "sign-in"),
@@ -6331,27 +6148,14 @@ mod tests {
             ("melts reconcile --preimage 5ec4e7", "melts reconcile", PREIMAGE, "melts reconcile"),
             ("melts reconcile --preimage=5ec4e7", "melts reconcile", PREIMAGE, "melts reconcile"),
             ("melts reconcile --settle 5ec4e7", "melts reconcile", SECRET, "melts reconcile"),
-            ("melts resolve DIGEST --settle 5ec4e7", "melts resolve", SECRET, "melts resolve"),
             (
-                "melts resolve --preimage=5ec4e7",
-                "melts resolve",
-                "expected <quote-digest> before '--preimage'",
-                "melts resolve",
-            ),
-            ("melts resolve", "melts resolve", "<quote-digest> is required", "melts resolve"),
-            ("melts resolve bad", "melts resolve", bad_digest, "melts resolve"),
-            (
-                "melts resolve DIGEST --id 7",
-                "melts resolve",
-                "unrecognized option '--id'",
-                "melts resolve",
-            ),
-            (
-                "melts resolve DIGEST --state-version 1 --reason why --settle",
-                "melts resolve",
+                "melts reconcile --id 7 --pay-message-id 8 --payment-hash DIGEST --reason why \
+                 --settle",
+                "melts reconcile",
                 "--settle requires --fee-paid",
-                "melts resolve",
+                "melts reconcile",
             ),
+            ("melts resolve", "melts", "unknown subcommand 'resolve'", "melts"),
             ("messages", "messages", "missing subcommand", "messages"),
             (
                 "messages list-dead --after 0",
@@ -6394,10 +6198,10 @@ mod tests {
                 "whoami",
             ),
             (
-                "--ca-cert a --ca-cert b melts resolve",
-                "melts resolve",
+                "--ca-cert a --ca-cert b melts reconcile",
+                "melts reconcile",
                 "--ca-cert specified more than once",
-                "melts resolve",
+                "melts reconcile",
             ),
             (
                 "--endpoint bad create",
@@ -6409,13 +6213,7 @@ mod tests {
             let args = args.replace("UID", UID).replace("DIGEST", &digest);
             let args: Vec<&str> = args.split(' ').collect();
             let error = crate::admin_cli::parse(&words(&args)).unwrap_err();
-            if reason == bad_digest {
-                let (message, hint) = error.split_once('\n').unwrap();
-                assert!(message.starts_with(&format!("admin {command}: {reason}")), "{error}");
-                assert_eq!(hint, format!("run 'serialmint admin {help} --help' for usage"));
-            } else {
-                assert_eq!(error, refusal(command, reason, help), "{args:?}");
-            }
+            assert_eq!(error, refusal(command, reason, help), "{args:?}");
         }
     }
 
@@ -6431,13 +6229,11 @@ mod tests {
     fn no_parser_prints_a_control_or_bidi_character_it_was_given() {
         const DIRTY: &str = "bad\n\r\x1b[2J\u{2028}\u{202e}\u{2066}\u{2069}x";
         let uid = "01955555-5555-7555-8555-555555555555";
-        let digest = "a".repeat(64);
         let dirty_flag = format!("--{DIRTY}");
         let dirty_time = format!("{DIRTY}-01-01T00:00:00Z");
         let dirty_fraction = format!("2027-01-01T00:00:00.{DIRTY}");
         let dirty_cursor = format!("1:2:{DIRTY}");
         let grant = ["permissions", "grant", uid, "ListKeysets"];
-        let resolve = ["melts", "resolve", &digest];
         for (command, shows_value) in [
             (&["totp"][..], true),
             (&["permissions"], true),
@@ -6468,8 +6264,6 @@ mod tests {
             (&["logs", "list"], true),
             (&["melts", "list-pending"], true),
             (&["melts", "reconcile"], false),
-            (&["melts", "resolve"], true),
-            (&resolve, false),
             (&["messages", "list-dead"], true),
             (&["messages", "revive"], true),
             (&["messages", "revive", "7"], true),
@@ -6499,7 +6293,6 @@ mod tests {
             (&["melts", "reconcile", "--payment-hash"], true),
             (&["melts", "reconcile", "--fail"], true),
             (&["melts", "reconcile", "--fee-paid"], true),
-            (&[&resolve[..], &["--state-version"]].concat(), true),
             (&["messages", "list-dead", "--after"], true),
         ] {
             let mut cases = vec![(DIRTY, shows_value)];
@@ -6983,10 +6776,10 @@ mod tests {
                  `serialmint admin melts list-pending`",
             ),
             (
-                features::admin_permissions::Rpc::ResolvePendingMelt,
+                features::admin_permissions::Rpc::ReconcileStuckMelt,
                 refused(handlers::grpc::admin::refusal::Refusal::MeltDispatchInProgress),
-                "<quote-digest>: outbox payment delivery is still live; wait or inspect before \
-                 failing; run `serialmint admin melts list-pending`",
+                "--id: outbox payment delivery is still live; wait or inspect before failing; run \
+                 `serialmint admin melts list-pending`",
             ),
             (
                 features::admin_permissions::Rpc::DismissMessage,
@@ -7155,15 +6948,12 @@ mod tests {
         let preimage = database::queries::melt_quotes::PaymentPreimage::new([0x42; 32]);
         let hash = preimage.payment_hash().to_hex();
         let keyset_id = format!("01{}", "a".repeat(64));
-        let digest = "a".repeat(64);
         let rotate =
             ["keysets", "rotate", "--input-fee", "5", "--expected-active-keyset-id", &keyset_id];
         let settle = ["--settle", "--fee-paid", "1", "--reason", "why"];
         let reconcile =
             ["melts", "reconcile", "--id", "7", "--pay-message-id", "8", "--payment-hash", &hash];
         let reconcile = [&reconcile[..], &settle[..]].concat();
-        let resolve = ["melts", "resolve", &digest, "--state-version", "1"];
-        let resolve = [&resolve[..], &settle[..]].concat();
         let settle_input = format!("yes\n{}\npw\n\n", preimage.to_hex());
         let settle_input = settle_input.as_str();
         let credentials = [
@@ -7261,21 +7051,8 @@ mod tests {
                 ],
                 melts,
             ),
-            (
-                &resolve,
-                settle_input,
-                &[
-                    ("quote_digest", "<quote-digest>"),
-                    ("expected_state_version", "--state-version"),
-                    ("resolution.settle.preimage", "--preimage (secret prompt)"),
-                    ("resolution.settle.fee_paid_satoshis", "--fee-paid"),
-                ],
-                melts,
-            ),
             (&reconcile, settle_input, &credentials, ""),
             (&reconcile, settle_input, &[("reason", "--reason")], ""),
-            (&resolve, settle_input, &credentials, ""),
-            (&resolve, settle_input, &[("reason", "--reason")], ""),
             (&["messages", "list-dead"], "", &[("address", "--address"), ("after", "--after")], ""),
             (&["messages", "revive", "7"], "yes\n", &[("id", "<id>")], dead),
             (&dismiss, "yes\n", &[("id", "<id>")], dead),
@@ -7730,24 +7507,25 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                 }
                 let reply_bytes = match path.as_str() {
                     "/serialmint.admin.v1.AdminService/GrantPermission"
-                    | "/serialmint.admin.v1.AdminService/RevokePermission"
-                    | "/serialmint.admin.v1.AdminService/ReconcileStuckMelt" => Vec::new(),
-                    "/serialmint.admin.v1.AdminService/ResolvePendingMelt" => {
+                    | "/serialmint.admin.v1.AdminService/RevokePermission" => Vec::new(),
+                    "/serialmint.admin.v1.AdminService/ReconcileStuckMelt" => {
                         type Resolution =
-                            crate::proto::admin::resolve_pending_melt_request::Resolution;
-                        type Outcome = crate::proto::admin::resolve_pending_melt_response::Outcome;
-                        let decoded: crate::proto::admin::ResolvePendingMeltRequest =
+                            crate::proto::admin::reconcile_stuck_melt_request::Resolution;
+                        type Outcome = crate::proto::admin::reconcile_stuck_melt_response::Outcome;
+                        let decoded: crate::proto::admin::ReconcileStuckMeltRequest =
                             prost::Message::decode(payload).unwrap();
                         let outcome = match decoded.resolution.unwrap() {
                             Resolution::Settle(_) => {
-                                Outcome::Settled(crate::proto::admin::ResolvePendingMeltSettled {
+                                Outcome::Settled(crate::proto::admin::ReconcileStuckMeltSettled {
                                     change_count: 3,
                                 })
                             },
-                            _ => Outcome::Failed(()),
+                            Resolution::FailDeadRevivals(_)
+                            | Resolution::FailExpired(())
+                            | Resolution::FailFinished(()) => Outcome::Failed(()),
                         };
                         prost::Message::encode_to_vec(
-                            &crate::proto::admin::ResolvePendingMeltResponse {
+                            &crate::proto::admin::ReconcileStuckMeltResponse {
                                 outcome: Some(outcome),
                             },
                         )
@@ -8328,23 +8106,10 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         .unwrap_err();
         assert!(missing.contains(handlers::grpc::admin::NO_MELT_QUOTE), "{missing}");
         assert!(!missing.contains(&preimage.to_hex()));
-        let resolve = [
-            "melts",
-            "resolve",
-            &"a".repeat(64),
-            "--state-version",
-            "1",
-            "--reason",
-            "verified on LND",
-            "--fail",
-            "dead:0",
-        ];
-        let aborted = run_cli(&endpoint, &session_path, &resolve, "no\n").await.unwrap_err();
-        assert!(aborted.contains("aborted"), "{aborted}");
-        let missing =
-            run_cli(&endpoint, &session_path, &resolve, &format!("yes\n{new_password}\n\n"))
-                .await
-                .unwrap_err();
+        let fail = [&settle[..10], &["--fail", "dead:0"]].concat();
+        let missing = run_cli(&endpoint, &session_path, &fail, &format!("yes\n{new_password}\n\n"))
+            .await
+            .unwrap_err();
         assert!(missing.contains(handlers::grpc::admin::NO_MELT_QUOTE), "{missing}");
         let (out, _) = run_cli(&endpoint, &session_path, &["totp", "enrol"], "").await.unwrap();
         let uri = out.trim().strip_prefix("otpauth_uri: ").unwrap().to_owned();
@@ -10298,7 +10063,6 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             (vec!["crons", "disable", "a-cron"], true),
             (vec!["keysets", "rotate", "--input-fee", "5"], true),
             ([&reconcile[..], &fail].concat(), true),
-            ([&["melts", "resolve", digest, "--state-version", "1"][..], &fail].concat(), true),
             (vec!["messages", "revive", "7"], true),
             (vec!["messages", "dismiss", "7", "--reason", "why"], true),
         ]
@@ -10438,14 +10202,12 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         let method = "/serialmint.admin.v1.AdminService/ListKeysets";
         let preimage = database::queries::melt_quotes::PaymentPreimage::new([0x42; 32]);
         let hash = preimage.payment_hash().to_hex();
-        let digest = "5a".repeat(32);
         let settle_input = format!("{}\npw\n\n", preimage.to_hex());
         let settle_prompt = format!("{PREIMAGE}{STEP_UP}");
         let settle = ["--settle", "--fee-paid", "1", "--reason", "why"];
         let fail = ["--fail", "finished", "--reason", "why"];
         let reconcile =
             ["melts", "reconcile", "--id", "7", "--pay-message-id", "8", "--payment-hash", &hash];
-        let resolve = ["melts", "resolve", &digest, "--state-version", "1"];
         let rotate = [
             "keysets",
             "rotate",
@@ -10522,36 +10284,16 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                 true,
                 &settle_input,
                 &settle_prompt,
-                serde_json::json!({ "id": 7, "outcome": "settled" }),
-                "melt 7 settled\n".to_owned(),
+                serde_json::json!({ "id": 7, "outcome": "settled", "change_count": 3 }),
+                "melt 7 settled (change_count=3)\n".to_owned(),
             ),
             (
                 [&reconcile[..], &fail].concat(),
                 true,
                 "pw\n\n",
                 STEP_UP,
-                serde_json::json!({ "id": 7, "outcome": "failed" }),
+                serde_json::json!({ "id": 7, "outcome": "failed", "change_count": null }),
                 "melt 7 failed\n".to_owned(),
-            ),
-            (
-                [&resolve[..], &settle].concat(),
-                true,
-                &settle_input,
-                &settle_prompt,
-                serde_json::json!({
-                    "quote_digest": digest, "outcome": "settled", "change_count": 3,
-                }),
-                format!("melt {digest} settled (change_count=3)\n"),
-            ),
-            (
-                [&resolve[..], &fail].concat(),
-                true,
-                "pw\n\n",
-                STEP_UP,
-                serde_json::json!({
-                    "quote_digest": digest, "outcome": "failed", "change_count": null,
-                }),
-                format!("melt {digest} failed\n"),
             ),
             (
                 vec!["messages", "revive", "7"],
@@ -10621,12 +10363,16 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
     }
 
     #[test]
-    fn a_resolution_without_an_outcome_is_an_error_and_an_unknown_unit_is_shown() {
-        let empty = crate::proto::admin::ResolvePendingMeltResponse { outcome: None };
+    fn a_reconciliation_without_an_outcome_is_an_error_and_an_unknown_unit_is_shown() {
+        let empty = crate::proto::admin::ReconcileStuckMeltResponse { outcome: None };
         for json in [false, true] {
             let mut out = Vec::new();
-            let error = crate::admin_cli::write_melt_resolved(&mut out, "aa", empty, json);
-            assert_eq!(error.unwrap_err(), "server returned empty resolution outcome");
+            let error = crate::admin_cli::write_melt_reconciled(&mut out, 7, empty, json);
+            assert_eq!(
+                error.unwrap_err(),
+                "the server accepted the reconciliation but didn't say how it ended; check \
+                 `serialmint admin melts list-pending`"
+            );
             assert_eq!(out, b"");
         }
         let mut out = Vec::new();
@@ -11225,6 +10971,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                     granted_at: Some(ts(1_700_000_000)),
                     granter: Some(crate::proto::admin::permission::Granter::AtCreation(())),
                     revocation: None,
+                    retired: false,
                 },
                 crate::proto::admin::Permission {
                     method: "ListCrons".to_owned(),
@@ -11234,6 +10981,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                         at: Some(ts(1_700_000_010)),
                         by: "revoker@example.com".to_owned(),
                     }),
+                    retired: false,
                 },
                 crate::proto::admin::Permission {
                     method: "RotateKeyset".to_owned(),
@@ -11242,6 +10990,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                         crate::proto::admin::granted_by::Expiry::ExpiresAt(ts(1_700_000_100)),
                     ))),
                     revocation: None,
+                    retired: false,
                 },
                 crate::proto::admin::Permission {
                     method: "GetSolvency".to_owned(),
@@ -11250,6 +10999,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                         crate::proto::admin::granted_by::Expiry::Never(()),
                     ))),
                     revocation: None,
+                    retired: false,
                 },
                 crate::proto::admin::Permission {
                     method: "SetControls".to_owned(),
@@ -11259,12 +11009,21 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                         at: None,
                         by: "revoker2@example.com".to_owned(),
                     }),
+                    retired: false,
                 },
                 crate::proto::admin::Permission {
                     method: "UnknownGranter".to_owned(),
                     granted_at: None,
                     granter: None,
                     revocation: None,
+                    retired: false,
+                },
+                crate::proto::admin::Permission {
+                    method: "ResolvePendingMelt".to_owned(),
+                    granted_at: Some(ts(1_700_000_005)),
+                    granter: Some(crate::proto::admin::permission::Granter::Host(())),
+                    revocation: None,
+                    retired: true,
                 },
             ],
             next_after: Some(42),
@@ -11286,6 +11045,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                     "expires_at": null,
                     "revoked_at": null,
                     "revoked_by": null,
+                    "retired": false,
                 },
                 {
                     "method": "ListCrons",
@@ -11296,6 +11056,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                     "expires_at": null,
                     "revoked_at": "2023-11-14T22:13:30Z",
                     "revoked_by": "revoker@example.com",
+                    "retired": false,
                 },
                 {
                     "method": "RotateKeyset",
@@ -11306,6 +11067,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                     "expires_at": "2023-11-14T22:15:00Z",
                     "revoked_at": null,
                     "revoked_by": null,
+                    "retired": false,
                 },
                 {
                     "method": "GetSolvency",
@@ -11316,6 +11078,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                     "expires_at": null,
                     "revoked_at": null,
                     "revoked_by": null,
+                    "retired": false,
                 },
                 {
                     "method": "SetControls",
@@ -11326,6 +11089,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                     "expires_at": null,
                     "revoked_at": null,
                     "revoked_by": "revoker2@example.com",
+                    "retired": false,
                 },
                 {
                     "method": "UnknownGranter",
@@ -11336,6 +11100,18 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                     "expires_at": null,
                     "revoked_at": null,
                     "revoked_by": null,
+                    "retired": false,
+                },
+                {
+                    "method": "ResolvePendingMelt",
+                    "granted_at": "2023-11-14T22:13:25Z",
+                    "granter": "host",
+                    "granted_by": null,
+                    "expiry": null,
+                    "expires_at": null,
+                    "revoked_at": null,
+                    "revoked_by": null,
+                    "retired": true,
                 },
             ])
         );
@@ -11354,6 +11130,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
              SetControls granted_at=2023-11-14T22:13:24Z by=granter@example.com (unknown) \
              revoked_at=- revoked_by=revoker2@example.com\n\
              UnknownGranter granted_at=- -\n\
+             ResolvePendingMelt granted_at=2023-11-14T22:13:25Z host retired\n\
              next_after: 42\n"
         );
     }
@@ -11697,7 +11474,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                     },
                 ),
             ),
-            proof: Some(password_proof.clone()),
+            proof: Some(password_proof),
         }
         .encode_to_vec();
         let decoded_settle = crate::admin_cli::decode_request_body(
@@ -11775,66 +11552,6 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             );
         }
 
-        let resolve_settle = crate::proto::admin::ResolvePendingMeltRequest {
-            quote_digest: "dd".repeat(4),
-            expected_state_version: 4,
-            resolution: Some(
-                crate::proto::admin::resolve_pending_melt_request::Resolution::Settle(
-                    crate::proto::admin::SettleStuckMelt {
-                        preimage: "resolve-secret-preimage".to_owned(),
-                        fee_paid_satoshis: Some(5),
-                    },
-                ),
-            ),
-            proof: Some(password_proof),
-            reason: "paid on node".to_owned(),
-        }
-        .encode_to_vec();
-        let decoded_resolve = crate::admin_cli::decode_request_body(
-            "/serialmint.admin.v1.AdminService/ResolvePendingMelt",
-            &resolve_settle,
-        );
-        assert_eq!(
-            decoded_resolve,
-            "quote_digest=dddddddd expected_state_version=4 resolution=settle \
-             fee_paid_satoshis=5 proof=password reason=paid\\u{20}on\\u{20}node",
-        );
-        assert!(!decoded_resolve.contains("resolve-secret-preimage"));
-
-        for (resolution, expected) in [
-            (
-                crate::proto::admin::resolve_pending_melt_request::Resolution::FailDeadRevivals(2),
-                "resolution=fail_dead_revivals=2",
-            ),
-            (
-                crate::proto::admin::resolve_pending_melt_request::Resolution::FailExpired(()),
-                "resolution=fail_expired",
-            ),
-            (
-                crate::proto::admin::resolve_pending_melt_request::Resolution::FailFinished(()),
-                "resolution=fail_finished",
-            ),
-        ] {
-            let bytes = crate::proto::admin::ResolvePendingMeltRequest {
-                quote_digest: "ee".repeat(4),
-                expected_state_version: 2,
-                resolution: Some(resolution),
-                proof: Some(passkey_proof.clone()),
-                reason: "failed".to_owned(),
-            }
-            .encode_to_vec();
-            assert_eq!(
-                crate::admin_cli::decode_request_body(
-                    "/serialmint.admin.v1.AdminService/ResolvePendingMelt",
-                    &bytes,
-                ),
-                format!(
-                    "quote_digest=eeeeeeee expected_state_version=2 \
-                     {expected} proof=passkey reason=failed"
-                ),
-            );
-        }
-
         let list_admins_full = crate::proto::admin::ListAdminsRequest {
             after: Some(12),
             active_only: Some(true),
@@ -11871,7 +11588,6 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
 
         for method in [
             "/serialmint.admin.v1.AdminService/ReconcileStuckMelt",
-            "/serialmint.admin.v1.AdminService/ResolvePendingMelt",
             "/serialmint.admin.v1.AdminService/ListAdmins",
             "/serialmint.admin.v1.AdminService/GetSolvency",
             "/serialmint.admin.v1.AdminService/ConfirmTotp",
@@ -11946,7 +11662,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             id: 42,
             expected_pay_message_id: 99,
             expected_payment_hash: "ab".repeat(32),
-            reason: spaced_reason.clone(),
+            reason: spaced_reason,
             resolution: Some(
                 crate::proto::admin::reconcile_stuck_melt_request::Resolution::FailFinished(()),
             ),
@@ -11976,49 +11692,21 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             "{reconcile_summary}",
         );
 
-        let resolve_bytes = crate::proto::admin::ResolvePendingMeltRequest {
-            quote_digest: "cd".repeat(32),
-            expected_state_version: 3,
-            resolution: Some(
-                crate::proto::admin::resolve_pending_melt_request::Resolution::FailExpired(()),
-            ),
-            proof: None,
-            reason: spaced_reason,
-        }
-        .encode_to_vec();
-        let resolve_summary = crate::admin_cli::decode_request_body(
-            "/serialmint.admin.v1.AdminService/ResolvePendingMelt",
-            &resolve_bytes,
-        );
-        assert!(!resolve_summary.starts_with("body_bytes="), "{resolve_summary}");
-        assert!(resolve_summary.len() <= crate::admin_cli::LOG_SUMMARY_BYTES_MAX);
-        assert!(resolve_summary.ends_with("..."), "{resolve_summary}");
-        let resolve_reason = resolve_summary
-            .split(" reason=")
-            .nth(1)
-            .expect("reason field present")
-            .strip_suffix("...")
-            .expect("ellipsis suffix");
-        assert_eq!(
-            resolve_reason.matches("\\u{").count(),
-            resolve_reason.matches('}').count(),
-            "{resolve_summary}",
-        );
-
         let utf8_reason = "é".repeat(512);
         assert_eq!(utf8_reason.len(), 1024);
-        let utf8_bytes = crate::proto::admin::ResolvePendingMeltRequest {
-            quote_digest: "ef".repeat(32),
-            expected_state_version: 1,
+        let utf8_bytes = crate::proto::admin::ReconcileStuckMeltRequest {
+            id: 42,
+            expected_pay_message_id: 99,
+            expected_payment_hash: "ef".repeat(32),
+            reason: utf8_reason,
             resolution: Some(
-                crate::proto::admin::resolve_pending_melt_request::Resolution::FailExpired(()),
+                crate::proto::admin::reconcile_stuck_melt_request::Resolution::FailExpired(()),
             ),
             proof: None,
-            reason: utf8_reason,
         }
         .encode_to_vec();
         let utf8_summary = crate::admin_cli::decode_request_body(
-            "/serialmint.admin.v1.AdminService/ResolvePendingMelt",
+            "/serialmint.admin.v1.AdminService/ReconcileStuckMelt",
             &utf8_bytes,
         );
         assert!(utf8_summary.len() <= crate::admin_cli::LOG_SUMMARY_BYTES_MAX);

@@ -207,27 +207,38 @@ pub struct ListRequest {
     pub mutations_only: bool,
 }
 
+fn is_mutation(name: &str) -> bool {
+    match database::queries::admin_user_permissions::RetiredMethod::named(name) {
+        Some(database::queries::admin_user_permissions::RetiredMethod::ResolvePendingMelt) => true,
+        None => crate::admin_permissions::Rpc::named(name)
+            .is_some_and(crate::admin_permissions::Rpc::is_mutation),
+    }
+}
+
+fn mutations() -> impl Iterator<Item = database::queries::admin_logs::MethodName> {
+    let current = crate::admin_permissions::Rpc::ALL
+        .into_iter()
+        .map(|rpc| database::queries::admin_logs::MethodName::from(rpc.method()));
+    let retired =
+        database::queries::admin_user_permissions::RetiredMethod::ALL.into_iter().map(|method| {
+            let name = method.name();
+            database::queries::admin_logs::MethodName::parse(name)
+                .unwrap_or_else(|error| unreachable!("{name}: {error}"))
+        });
+    current.chain(retired).filter(|method| is_mutation(method.as_str()))
+}
+
 fn expand_methods(
     methods: &[database::queries::admin_logs::MethodName],
     mutations_only: bool,
 ) -> Option<Vec<database::queries::admin_logs::StoredMethod>> {
     if methods.is_empty() {
-        return mutations_only.then(|| {
-            crate::admin_permissions::Rpc::ALL
-                .into_iter()
-                .filter(|rpc| rpc.is_mutation())
-                .flat_map(|rpc| {
-                    database::queries::admin_logs::MethodName::from(rpc.method()).stored_pair()
-                })
-                .collect()
-        });
+        return mutations_only
+            .then(|| mutations().flat_map(|method| method.stored_pair()).collect());
     }
     let mut expanded = Vec::with_capacity(methods.len() * 2);
     for method in methods {
-        if mutations_only
-            && !crate::admin_permissions::Rpc::named(method.as_str())
-                .is_some_and(crate::admin_permissions::Rpc::is_mutation)
-        {
+        if mutations_only && !is_mutation(method.as_str()) {
             continue;
         }
         expanded.extend(method.stored_pair());
@@ -288,6 +299,9 @@ mod tests {
         let mutations = crate::admin_logs::expand_methods(&names, true).unwrap();
         assert_eq!(mutations, [names[1].stored_pair(), names[3].stored_pair()].concat());
         assert_eq!(crate::admin_logs::expand_methods(&names[..1], true), Some(Vec::new()));
+        let every = crate::admin_logs::expand_methods(&[], true).unwrap();
+        assert!(mutations.iter().all(|method| every.contains(method)), "{every:?}");
+        assert!(!every.contains(&names[0].stored_pair()[0]), "{every:?}");
         assert_eq!(crate::admin_logs::expand_methods(&[], false), None);
     }
 

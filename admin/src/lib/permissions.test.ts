@@ -34,6 +34,15 @@ test('a permission is live until it ends or is revoked', () => {
 	expect(isLive(revoked, NOW)).toBe(false);
 });
 
+test('a retired permission is never live and never offered', () => {
+	const method = '/serialmint.admin.v1.AdminService/ResolvePendingMelt';
+	const retired = create(PermissionSchema, { method, retired: true });
+	expect(isLive(retired, NOW)).toBe(false);
+	expect(isLive(create(PermissionSchema, { method }), NOW)).toBe(true);
+	expect(missing([retired])).toEqual(GRANTABLE);
+	expect(GRANTABLE).not.toContain('ResolvePendingMelt');
+});
+
 test('an expired permission can be granted again and a live one cannot', () => {
 	const live = create(PermissionSchema, { method: methodPath('ListKeysets') });
 	const offered = missing([live, until('2000-01-01T00:00:00Z')]);
