@@ -1183,7 +1183,6 @@ footer {
   }
   .live .act {
     position: static;
-    top: auto;
     padding: 0;
   }
   .live .two {
@@ -1253,14 +1252,6 @@ footer {
   .haze {
     padding-left: 14px;
     padding-right: 14px;
-  }
-}
-@media (max-width: 700px) and (max-height: 600px) {
-  .live .pair {
-    margin-top: 8px;
-  }
-  .live .pair .serial {
-    margin-bottom: 6px;
   }
 }
 @media (prefers-reduced-motion: reduce) {
