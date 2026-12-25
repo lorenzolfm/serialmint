@@ -731,6 +731,17 @@ symbol {
   flex: 1 1 420px;
   max-width: 680px;
 }
+.room {
+  display: grid;
+}
+.room > *,
+.room::after {
+  grid-area: 1 / 1;
+}
+.room::after {
+  content: attr(data-room);
+  visibility: hidden;
+}
 #reseal {
   min-height: 56px;
   padding: 12px 26px;
@@ -907,7 +918,6 @@ pre {
 }
 .answer {
   font-family: var(--serial);
-  min-height: 3.1em;
 }
 .nuts {
   font-family: var(--serial);
@@ -935,8 +945,9 @@ pre {
   border-top: 1px solid #4b7f72;
 }
 .cmd {
+  --button: 5em;
   position: relative;
-  padding: 24px 92px 24px 0;
+  padding: 24px calc(var(--button) + 16px) 24px 0;
   border-bottom: 1px solid #4b7f72;
 }
 .cmd code {
@@ -951,7 +962,7 @@ pre {
   position: absolute;
   right: 0;
   top: 18px;
-  min-width: 76px;
+  min-width: var(--button);
   min-height: 44px;
   border: 0;
   background: var(--green);
@@ -1210,6 +1221,14 @@ footer {
   .haze {
     padding-left: 14px;
     padding-right: 14px;
+  }
+}
+@media (max-width: 700px) and (max-height: 600px) {
+  .live .pair {
+    margin-top: 8px;
+  }
+  .live .pair .serial {
+    margin-bottom: 6px;
   }
 }
 @media (prefers-reduced-motion: reduce) {
