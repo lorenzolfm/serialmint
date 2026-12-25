@@ -173,7 +173,6 @@
       H = 0,
       u = 0,
       narrow = false,
-      againPinned = false,
       queued = false;
 
     const hero = { sun: $("#sun"), open: $(".open"), under: $(".under"), rose: $(".hero .rose") };
@@ -204,8 +203,7 @@
       stops = $$(".stop"),
       hands = $(".hands .stage");
     const [one, two] = $$(".act"),
-      spent = $("#spent"),
-      again = $(".again .stage");
+      spent = $("#spent");
     const truth = $(".truth"),
       set = $(".set"),
       farewell = $("footer .rose");
@@ -334,7 +332,6 @@
         });
       },
       again(p) {
-        if (!againPinned) return;
         const go = span(p, 0.5, 0.6);
         slide(one, -span(go, 0, 0.5));
         slide(two, 1 - span(go, 0.5, 1));
@@ -344,9 +341,85 @@
       },
     };
 
+    const short = matchMedia("(max-height: 560px)"),
+      shortAgain = matchMedia("(max-height: 760px)");
+    const invoiceSay = $(".invoice .say"),
+      purseSay = $(".purse .say"),
+      coinsList = $(".coins"),
+      handsSay = $(".hands .say");
+    const need = {
+      hero: () => Math.max(84 + hero.open.offsetHeight, hero.under.offsetHeight + H * 0.05),
+      invoice: () => H * 0.13 + invoiceSay.offsetHeight,
+      press: () => H * (narrow ? 0.07 : 0.08) + Math.max(...acts.map((el) => el.offsetHeight)),
+      purse: () =>
+        H * (narrow ? 0.07 : 0.08) +
+        (coinsList.getBoundingClientRect().bottom - purseSay.getBoundingClientRect().top),
+      hands: () => H * (narrow ? 0.07 : 0.09) + handsSay.offsetHeight,
+      again: () => Math.max(one.offsetHeight, two.offsetHeight),
+    };
+    const clear = {
+      hero() {
+        hero.sun.style.transform = "";
+        hero.sun.classList.remove("flat");
+        hero.open.style.transform = "";
+        hero.under.style.removeProperty("--slide");
+        hero.under.style.pointerEvents = "";
+        for (const el of hero.rose.children) el.style.transform = "";
+      },
+      invoice() {
+        strip.style.transform = "";
+        paid.style.opacity = "";
+        paid.style.transform = "";
+      },
+      press() {
+        for (const el of acts) {
+          el.style.removeProperty("--slide");
+          el.style.pointerEvents = "";
+        }
+        digits.style.clipPath = "";
+        digits.style.opacity = "";
+        for (const el of shells) el.style.transform = "";
+        slip.style.transform = "";
+        slip.style.visibility = "";
+        flap.style.transform = "";
+        flap.style.zIndex = "";
+        lining.style.opacity = "";
+        outer.style.opacity = "";
+        env.style.transform = "";
+        for (const el of machines) {
+          el.style.transform = "";
+          el.style.visibility = "";
+        }
+        shaft.style.transform = "";
+        fore.style.zIndex = "";
+        thread.setAttribute("transform", "translate(0 -260)");
+        shock.style.opacity = "";
+        shock.style.transform = "";
+        seal.style.opacity = "";
+        copy.style.opacity = "";
+        born.style.visibility = "";
+        born.style.transform = "";
+      },
+      purse() {},
+      hands() {
+        road.style.transform = "";
+        roller.style.transform = "";
+        for (const el of stops) el.style.opacity = "";
+      },
+      again() {
+        for (const el of [one, two]) {
+          el.style.removeProperty("--slide");
+          el.style.pointerEvents = "";
+        }
+        spent.style.opacity = "";
+        spent.style.transform = "";
+      },
+    };
     const pins = $$(".pin").map((el) => ({
       el,
+      name: el.dataset.pin,
       draw: scenes[el.dataset.pin],
+      flow: false,
       top: 0,
       run: 1,
       last: -9,
@@ -360,6 +433,14 @@
       W = innerWidth;
       H = innerHeight;
       narrow = W <= 700;
+      for (const pin of pins) {
+        const height = need[pin.name]();
+        const forced = short.matches || (pin.name === "again" && shortAgain.matches);
+        const flow = forced || (pin.flow ? height > H - 48 : height > H - 16);
+        pin.el.classList.toggle("flow", flow);
+        if (flow && !pin.flow) clear[pin.name]();
+        pin.flow = flow;
+      }
       u = rig.offsetWidth / 1200;
       hands.style.setProperty("--r2", `${Math.round(Math.min(W, H) * (narrow ? 0.34 : 0.22))}px`);
       lay = {
@@ -371,8 +452,6 @@
         truth: place(truth),
         footer: place(set.parentElement),
       };
-      againPinned = getComputedStyle(again).position === "sticky";
-      if (!againPinned) for (const el of [one, two, spent]) el.removeAttribute("style");
       for (const pin of pins) {
         pin.top = place(pin.el).top;
         pin.run = Math.max(1, pin.el.offsetHeight - H);
@@ -384,6 +463,7 @@
       queued = false;
       const y = scrollY;
       for (const pin of pins) {
+        if (pin.flow) continue;
         const from = (y - pin.top) / pin.run,
           enter = clamp((y - pin.top + H) / (pin.run + 2 * H));
         if (enter !== pin.last) {
@@ -408,16 +488,46 @@
         requestAnimationFrame(draw);
       }
     };
+    let resizing = false;
+    const scheduleMeasure = () => {
+      if (!resizing) {
+        resizing = true;
+        requestAnimationFrame(() => {
+          resizing = false;
+          measure();
+        });
+      }
+    };
+    if (typeof ResizeObserver === "function") {
+      const ro = new ResizeObserver(scheduleMeasure);
+      const observed = [
+        root,
+        document.body,
+        hero.open,
+        hero.under,
+        invoiceSay,
+        ...acts,
+        purseSay,
+        amount.parentElement,
+        coinsList,
+        handsSay,
+        one,
+        two,
+      ];
+      for (const el of observed) ro.observe(el);
+    }
     one.addEventListener("focusin", ({ target }) => {
+      const againPin = pins.at(-1);
       const moved = Number(one.style.getPropertyValue("--slide")) !== 0;
-      if (againPinned && moved && target.matches(":focus-visible"))
-        scrollTo({ top: pins.at(-1).top + pins.at(-1).run * 0.25 });
+      if (!againPin.flow && moved && target.matches(":focus-visible"))
+        scrollTo({ top: againPin.top + againPin.run * 0.25 });
     });
     addEventListener("scroll", ask, { passive: true });
     addEventListener("resize", measure);
     addEventListener("load", measure);
+    short.addEventListener("change", measure);
+    shortAgain.addEventListener("change", measure);
     document.fonts?.ready.then(measure);
-    new ResizeObserver(measure).observe(document.body);
     still.addEventListener("change", () => location.reload());
     measure();
   }
