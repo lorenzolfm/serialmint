@@ -790,7 +790,7 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
 
         let at_start = crate::doctor::check_lnd_tls_certificate(Some(&cert), validity.not_before);
         assert_eq!(at_start.status, crate::readiness::CheckStatus::Pass, "{at_start:?}");
-        assert!(at_start.detail.contains("2049-12-31T23:59:59Z"), "{at_start:?}");
+        assert_eq!(at_start.detail, "certificate valid until 2049-12-31T23:59:59Z");
 
         let before_warn = crate::doctor::check_lnd_tls_certificate(
             Some(&cert),
@@ -803,11 +803,17 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
             validity.not_after - EXPIRY_WARNING_WINDOW,
         );
         assert_eq!(at_warn.status, crate::readiness::CheckStatus::Warn, "{at_warn:?}");
-        assert!(at_warn.detail.contains("expires soon at 2049-12-31T23:59:59Z"), "{at_warn:?}");
+        assert_eq!(
+            at_warn.detail,
+            "certificate expires soon at 2049-12-31T23:59:59Z (30 days remaining)"
+        );
 
         let at_end = crate::doctor::check_lnd_tls_certificate(Some(&cert), validity.not_after);
         assert_eq!(at_end.status, crate::readiness::CheckStatus::Warn, "{at_end:?}");
-        assert!(at_end.detail.contains("2049-12-31T23:59:59Z"), "{at_end:?}");
+        assert_eq!(
+            at_end.detail,
+            "certificate expires soon at 2049-12-31T23:59:59Z (0 days remaining)"
+        );
 
         let final_second = crate::doctor::check_lnd_tls_certificate(
             Some(&cert),
@@ -820,14 +826,14 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
             validity.not_after + time::Duration::seconds(1),
         );
         assert_eq!(expired.status, crate::readiness::CheckStatus::Fail, "{expired:?}");
-        assert!(expired.detail.contains("expired at 2049-12-31T23:59:59Z"), "{expired:?}");
+        assert_eq!(expired.detail, "certificate expired at 2049-12-31T23:59:59Z");
 
         let not_yet = crate::doctor::check_lnd_tls_certificate(
             Some(&cert),
             validity.not_before - time::Duration::seconds(1),
         );
         assert_eq!(not_yet.status, crate::readiness::CheckStatus::Fail, "{not_yet:?}");
-        assert!(not_yet.detail.contains("not valid until 2020-01-01T00:00:00Z"), "{not_yet:?}");
+        assert_eq!(not_yet.detail, "certificate is not valid until 2020-01-01T00:00:00Z");
 
         let earlier_cert_pem = "\
 -----BEGIN CERTIFICATE-----
@@ -854,24 +860,32 @@ u7DF
 
         let both_valid = crate::doctor::check_lnd_tls_certificate(Some(&dual), earlier.not_before);
         assert_eq!(both_valid.status, crate::readiness::CheckStatus::Pass, "{both_valid:?}");
-        assert!(both_valid.detail.contains("2040-08-27T23:43:41Z"), "{both_valid:?}");
-        assert!(both_valid.detail.contains("2049-12-31T23:59:59Z"), "{both_valid:?}");
+        assert_eq!(
+            both_valid.detail,
+            "2 pinned certificates valid (soonest expires at 2040-08-27T23:43:41Z, latest at \
+             2049-12-31T23:59:59Z)"
+        );
 
         let one_expiring = crate::doctor::check_lnd_tls_certificate(
             Some(&dual),
             earlier.not_after - EXPIRY_WARNING_WINDOW,
         );
         assert_eq!(one_expiring.status, crate::readiness::CheckStatus::Warn, "{one_expiring:?}");
-        assert!(one_expiring.detail.contains("expires soon"), "{one_expiring:?}");
+        assert_eq!(
+            one_expiring.detail,
+            "2 pinned certificates: valid certificate expires soon at 2040-08-27T23:43:41Z (30 \
+             days remaining); latest valid until 2049-12-31T23:59:59Z"
+        );
 
         let stale_expired = crate::doctor::check_lnd_tls_certificate(
             Some(&dual),
             earlier.not_after + time::Duration::seconds(1),
         );
         assert_eq!(stale_expired.status, crate::readiness::CheckStatus::Warn, "{stale_expired:?}");
-        assert!(
-            stale_expired.detail.contains("expired certificate still pinned"),
-            "{stale_expired:?}"
+        assert_eq!(
+            stale_expired.detail,
+            "2 pinned certificates: 1 expired certificate still pinned (expired at \
+             2040-08-27T23:43:41Z); 1 valid until 2049-12-31T23:59:59Z"
         );
 
         let stale_and_expiring = crate::doctor::check_lnd_tls_certificate(
@@ -883,11 +897,12 @@ u7DF
             crate::readiness::CheckStatus::Warn,
             "{stale_and_expiring:?}"
         );
-        assert!(
-            stale_and_expiring.detail.contains("expired certificate still pinned"),
-            "{stale_and_expiring:?}"
+        assert_eq!(
+            stale_and_expiring.detail,
+            "2 pinned certificates: 1 expired certificate still pinned (expired at \
+             2040-08-27T23:43:41Z); valid certificate expires soon at 2049-12-31T23:59:59Z (30 \
+             days remaining)"
         );
-        assert!(stale_and_expiring.detail.contains("expires soon"), "{stale_and_expiring:?}");
 
         let pre_staged_future = crate::doctor::check_lnd_tls_certificate(
             Some(&dual),
@@ -898,7 +913,11 @@ u7DF
             crate::readiness::CheckStatus::Pass,
             "{pre_staged_future:?}"
         );
-        assert!(pre_staged_future.detail.contains("not valid until"), "{pre_staged_future:?}");
+        assert_eq!(
+            pre_staged_future.detail,
+            "2 pinned certificates: 1 valid until 2049-12-31T23:59:59Z; 1 not valid until \
+             2026-12-19T23:43:41Z"
+        );
 
         let at_expiry_boundary =
             crate::doctor::check_lnd_tls_certificate(Some(&dual), later.not_after);
@@ -907,22 +926,34 @@ u7DF
             crate::readiness::CheckStatus::Warn,
             "{at_expiry_boundary:?}"
         );
-        assert!(at_expiry_boundary.detail.contains("expires soon"), "{at_expiry_boundary:?}");
+        assert_eq!(
+            at_expiry_boundary.detail,
+            "2 pinned certificates: 1 expired certificate still pinned (expired at \
+             2040-08-27T23:43:41Z); valid certificate expires soon at 2049-12-31T23:59:59Z (0 days \
+             remaining)"
+        );
 
         let both_expired = crate::doctor::check_lnd_tls_certificate(
             Some(&dual),
             later.not_after + time::Duration::seconds(1),
         );
         assert_eq!(both_expired.status, crate::readiness::CheckStatus::Fail, "{both_expired:?}");
-        assert!(both_expired.detail.contains("2 pinned"), "{both_expired:?}");
-        assert!(both_expired.detail.contains("expired"), "{both_expired:?}");
+        assert_eq!(
+            both_expired.detail,
+            "no pinned certificate is currently valid (2 pinned: 2 expired (latest at \
+             2049-12-31T23:59:59Z))"
+        );
 
         let both_not_yet = crate::doctor::check_lnd_tls_certificate(
             Some(&dual),
             later.not_before - time::Duration::seconds(1),
         );
         assert_eq!(both_not_yet.status, crate::readiness::CheckStatus::Fail, "{both_not_yet:?}");
-        assert!(both_not_yet.detail.contains("not valid until"), "{both_not_yet:?}");
+        assert_eq!(
+            both_not_yet.detail,
+            "no pinned certificate is currently valid (2 pinned: 2 not valid until \
+             2020-01-01T00:00:00Z)"
+        );
 
         let subsecond_warn = crate::doctor::check_lnd_tls_certificate(
             Some(&cert),
@@ -963,10 +994,10 @@ mx1J1A==
             crate::readiness::CheckStatus::Warn,
             "{expiring_with_future:?}"
         );
-        assert!(expiring_with_future.detail.contains("expires soon"), "{expiring_with_future:?}");
-        assert!(
-            expiring_with_future.detail.contains("not valid until 2026-12-19T23:43:41Z"),
-            "{expiring_with_future:?}"
+        assert_eq!(
+            expiring_with_future.detail,
+            "2 pinned certificates: valid certificate expires soon at 2021-01-01T00:00:00Z (10 \
+             days remaining); 1 not valid until 2026-12-19T23:43:41Z"
         );
 
         let expired_and_future = crate::doctor::check_lnd_tls_certificate(
@@ -978,10 +1009,10 @@ mx1J1A==
             crate::readiness::CheckStatus::Fail,
             "{expired_and_future:?}"
         );
-        assert!(expired_and_future.detail.contains("1 expired"), "{expired_and_future:?}");
-        assert!(
-            expired_and_future.detail.contains("1 not valid until 2026-12-19T23:43:41Z"),
-            "{expired_and_future:?}"
+        assert_eq!(
+            expired_and_future.detail,
+            "no pinned certificate is currently valid (2 pinned: 1 expired (latest at \
+             2021-01-01T00:00:00Z); 1 not valid until 2026-12-19T23:43:41Z)"
         );
         assert!(old_cert.not_after < future_cert.not_before);
     }
@@ -1021,7 +1052,10 @@ mx1J1A==
         let req_ca =
             crate::doctor::check_postgres_tls(Some(&remote_require), &valid, validity.not_before);
         assert_eq!(req_ca.status, crate::readiness::CheckStatus::Pass);
-        assert!(req_ca.detail.contains("2049-12-31T23:59:59Z"));
+        assert_eq!(
+            req_ca.detail,
+            "sslmode=require on a remote host; custom CA valid until 2049-12-31T23:59:59Z"
+        );
 
         let soon = crate::doctor::check_postgres_tls(
             Some(&remote_require),
@@ -1029,7 +1063,11 @@ mx1J1A==
             validity.not_after - EXPIRY_WARNING_WINDOW,
         );
         assert_eq!(soon.status, crate::readiness::CheckStatus::Warn);
-        assert!(soon.detail.contains("expires soon"));
+        assert_eq!(
+            soon.detail,
+            "sslmode=require on a remote host; custom CA expires soon at 2049-12-31T23:59:59Z (30 \
+             days remaining)"
+        );
 
         let not_soon = crate::doctor::check_postgres_tls(
             Some(&remote_require),
@@ -1150,10 +1188,10 @@ mx1J1A==
                 earlier_validity.not_before,
             );
             assert_eq!(checked.status, crate::readiness::CheckStatus::Pass);
-            assert!(
-                checked.detail.contains("2040-08-27T23:43:41Z"),
-                "expected earliest expiry, got: {}",
+            assert_eq!(
                 checked.detail,
+                "sslmode=require on a remote host; custom CA bundle (2 certificates): 2 active \
+                 valid (soonest expires at 2040-08-27T23:43:41Z, latest at 2049-12-31T23:59:59Z)"
             );
 
             let active_plus_future = crate::doctor::check_postgres_tls(
@@ -1162,13 +1200,10 @@ mx1J1A==
                 validity.not_before + time::Duration::days(1),
             );
             assert_eq!(active_plus_future.status, crate::readiness::CheckStatus::Pass);
-            assert!(
-                active_plus_future.detail.contains("2049-12-31T23:59:59Z"),
-                "{active_plus_future:?}",
-            );
-            assert!(
-                active_plus_future.detail.contains("2026-12-19T23:43:41Z"),
-                "{active_plus_future:?}",
+            assert_eq!(
+                active_plus_future.detail,
+                "sslmode=require on a remote host; custom CA bundle (2 certificates): 1 active \
+                 valid until 2049-12-31T23:59:59Z; 1 not valid until 2026-12-19T23:43:41Z"
             );
 
             let active_plus_expired = crate::doctor::check_postgres_tls(
@@ -1177,8 +1212,11 @@ mx1J1A==
                 earlier_validity.not_after + time::Duration::seconds(1),
             );
             assert_eq!(active_plus_expired.status, crate::readiness::CheckStatus::Warn);
-            assert!(active_plus_expired.detail.contains("1 expired"), "{active_plus_expired:?}");
-            assert!(active_plus_expired.detail.contains("1 active"), "{active_plus_expired:?}");
+            assert_eq!(
+                active_plus_expired.detail,
+                "sslmode=require on a remote host; custom CA bundle (2 certificates): 1 expired \
+                 (latest at 2040-08-27T23:43:41Z); 1 active valid until 2049-12-31T23:59:59Z"
+            );
 
             let expiring_two_active = crate::doctor::check_postgres_tls(
                 Some(&remote_require),
@@ -1186,12 +1224,11 @@ mx1J1A==
                 earlier_validity.not_after - EXPIRY_WARNING_WINDOW,
             );
             assert_eq!(expiring_two_active.status, crate::readiness::CheckStatus::Warn);
-            assert!(
-                expiring_two_active.detail.contains(
-                    "2 active (soonest expires soon at 2040-08-27T23:43:41Z (30 days remaining), \
-                     latest at 2049-12-31T23:59:59Z)"
-                ),
-                "{expiring_two_active:?}",
+            assert_eq!(
+                expiring_two_active.detail,
+                "sslmode=require on a remote host; custom CA bundle (2 certificates): 2 active \
+                 (soonest expires soon at 2040-08-27T23:43:41Z (30 days remaining), latest at \
+                 2049-12-31T23:59:59Z)"
             );
 
             let expiring_one_active = crate::doctor::check_postgres_tls(
@@ -1200,12 +1237,11 @@ mx1J1A==
                 validity.not_after - EXPIRY_WARNING_WINDOW,
             );
             assert_eq!(expiring_one_active.status, crate::readiness::CheckStatus::Warn);
-            assert!(expiring_one_active.detail.contains("1 expired"), "{expiring_one_active:?}");
-            assert!(
-                expiring_one_active
-                    .detail
-                    .contains("1 active expires soon at 2049-12-31T23:59:59Z (30 days remaining)"),
-                "{expiring_one_active:?}",
+            assert_eq!(
+                expiring_one_active.detail,
+                "sslmode=require on a remote host; custom CA bundle (2 certificates): 1 expired \
+                 (latest at 2040-08-27T23:43:41Z); 1 active expires soon at 2049-12-31T23:59:59Z \
+                 (30 days remaining)"
             );
 
             let all_expired = crate::doctor::check_postgres_tls(
@@ -1214,7 +1250,11 @@ mx1J1A==
                 validity.not_after + time::Duration::seconds(1),
             );
             assert_eq!(all_expired.status, crate::readiness::CheckStatus::Fail);
-            assert!(all_expired.detail.contains("2 expired"), "{all_expired:?}");
+            assert_eq!(
+                all_expired.detail,
+                "DATABASE_TLS_CERT has no currently valid certificate (2 in bundle: 2 expired \
+                 (latest at 2049-12-31T23:59:59Z))"
+            );
 
             let all_future = crate::doctor::check_postgres_tls(
                 Some(&remote_require),
@@ -1222,7 +1262,11 @@ mx1J1A==
                 validity.not_before - time::Duration::seconds(1),
             );
             assert_eq!(all_future.status, crate::readiness::CheckStatus::Fail);
-            assert!(all_future.detail.contains("2 not valid until"), "{all_future:?}");
+            assert_eq!(
+                all_future.detail,
+                "DATABASE_TLS_CERT has no currently valid certificate (2 in bundle: 2 not valid \
+                 until 2020-01-01T00:00:00Z)"
+            );
         }
 
         for gapped_pem in [
@@ -1238,10 +1282,10 @@ mx1J1A==
                 old_validity.not_after + time::Duration::days(1),
             );
             assert_eq!(expired_and_future.status, crate::readiness::CheckStatus::Fail);
-            assert!(expired_and_future.detail.contains("1 expired"), "{expired_and_future:?}");
-            assert!(
-                expired_and_future.detail.contains("1 not valid until 2026-12-19T23:43:41Z"),
-                "{expired_and_future:?}",
+            assert_eq!(
+                expired_and_future.detail,
+                "DATABASE_TLS_CERT has no currently valid certificate (2 in bundle: 1 expired \
+                 (latest at 2021-01-01T00:00:00Z); 1 not valid until 2026-12-19T23:43:41Z)"
             );
         }
 
@@ -1256,9 +1300,12 @@ mx1J1A==
             earlier_validity.not_before + time::Duration::days(1),
         );
         assert_eq!(triple_warn.status, crate::readiness::CheckStatus::Warn);
-        assert!(triple_warn.detail.contains("3 certificates"), "{triple_warn:?}");
-        assert!(triple_warn.detail.contains("1 expired"), "{triple_warn:?}");
-        assert!(triple_warn.detail.contains("2 active"), "{triple_warn:?}");
+        assert_eq!(
+            triple_warn.detail,
+            "sslmode=require on a remote host; custom CA bundle (3 certificates): 1 expired \
+             (latest at 2021-01-01T00:00:00Z); 2 active valid (soonest expires at \
+             2040-08-27T23:43:41Z, latest at 2049-12-31T23:59:59Z)"
+        );
     }
 
     #[tokio::test]

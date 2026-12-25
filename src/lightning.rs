@@ -5840,6 +5840,24 @@ u7DF
             rustls::Error::InvalidCertificate(rustls::CertificateError::Expired)
         );
 
+        for beyond_dates in [i64::MAX.cast_unsigned(), u64::MAX] {
+            let beyond_dates = rustls::pki_types::UnixTime::since_unix_epoch(
+                std::time::Duration::from_secs(beyond_dates),
+            );
+            assert_eq!(
+                pinned_verifier
+                    .verify_server_cert(
+                        &pinned_cert.certificates()[0],
+                        &[],
+                        &server_name,
+                        &[],
+                        beyond_dates,
+                    )
+                    .unwrap_err(),
+                rustls::Error::InvalidCertificate(rustls::CertificateError::Expired)
+            );
+        }
+
         let staggered_bundle: crate::lightning::LndTlsCertificate =
             base64::engine::general_purpose::STANDARD
                 .encode(format!("{PINNED_CERT_PEM}{THIRD_CERT_PEM}"))
