@@ -1,0 +1,351 @@
+use base64::Engine as _;
+
+pub struct Written {
+    pub protocol_version: Option<Vec<u8>>,
+    pub method: Option<Vec<u8>>,
+    pub name: Option<Vec<u8>>,
+    pub body: Vec<u8>,
+}
+
+fn once(value: Option<&[u8]>) -> crate::Header<'_> {
+    value.map_or(crate::Header::Absent, crate::Header::Once)
+}
+
+fn encoded_name(name: &str) -> String {
+    let plain = name.bytes().all(|byte| byte.is_ascii_graphic());
+    let sentinel = name.starts_with(crate::message::BASE64_OPENS)
+        && name.ends_with(crate::message::BASE64_CLOSES);
+    if plain && !sentinel && !name.is_empty() {
+        name.to_owned()
+    } else {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(name);
+        [crate::message::BASE64_OPENS, &encoded, crate::message::BASE64_CLOSES].concat()
+    }
+}
+
+impl Written {
+    #[must_use]
+    pub fn of(message: &crate::Message) -> Self {
+        let revision = message.revision();
+        let method = message.method().name();
+        let (id, mut params) = match message {
+            crate::Message::Discover(asked) => (Some(&asked.id), serde_json::Map::new()),
+            crate::Message::Initialize(initialize) => {
+                let params = serde_json::json!({
+                    "protocolVersion": revision.name(),
+                    "capabilities": {},
+                    "clientInfo": { "name": "a client", "version": "1" },
+                });
+                let serde_json::Value::Object(params) = params else {
+                    unreachable!("an object");
+                };
+                (Some(&initialize.id), params)
+            },
+            crate::Message::Ping(asked) => (Some(&asked.id), serde_json::Map::new()),
+            crate::Message::ListTools(asking) => (Some(asking.id()), serde_json::Map::new()),
+            crate::Message::CallTool(call) => {
+                let mut params = serde_json::Map::new();
+                let arguments = call.arguments.clone().into_members();
+                params.extend([
+                    ("name".to_owned(), serde_json::Value::from(call.name.as_str())),
+                    ("arguments".to_owned(), serde_json::Value::Object(arguments)),
+                ]);
+                (Some(call.asking.id()), params)
+            },
+            crate::Message::Notification(_) => (None, serde_json::Map::new()),
+        };
+        let is_modern = matches!(revision, crate::Revision::Modern(_));
+        if is_modern {
+            let meta = serde_json::json!({
+                "io.modelcontextprotocol/protocolVersion": revision.name(),
+                "io.modelcontextprotocol/clientCapabilities": {},
+            });
+            params.extend([("_meta".to_owned(), meta)]);
+        }
+        let mut body = serde_json::Map::new();
+        body.extend([
+            ("jsonrpc".to_owned(), serde_json::Value::from("2.0")),
+            ("method".to_owned(), serde_json::Value::from(method)),
+            ("params".to_owned(), serde_json::Value::Object(params)),
+        ]);
+        body.extend(id.map(|id| ("id".to_owned(), id.write())));
+        let names_revision = !matches!(message, crate::Message::Initialize(_));
+        let name = match message {
+            crate::Message::CallTool(call) if is_modern => {
+                Some(encoded_name(call.name.as_str()).into_bytes())
+            },
+            _ => None,
+        };
+        Self {
+            protocol_version: names_revision.then(|| revision.name().as_bytes().to_vec()),
+            method: is_modern.then(|| method.as_bytes().to_vec()),
+            name,
+            body: serde_json::Value::Object(body).to_string().into_bytes(),
+        }
+    }
+
+    pub fn parse(&self) -> Result<crate::Message, crate::Refusal> {
+        let headers = crate::Headers {
+            protocol_version: once(self.protocol_version.as_deref()),
+            method: once(self.method.as_deref()),
+            name: once(self.name.as_deref()),
+        };
+        crate::parse(&headers, &self.body)
+    }
+}
+
+#[must_use]
+pub fn arguments(value: serde_json::Value) -> Option<crate::Arguments> {
+    match value {
+        serde_json::Value::Object(members) => Some(crate::Arguments::of(members)),
+        serde_json::Value::Null
+        | serde_json::Value::Bool(_)
+        | serde_json::Value::Number(_)
+        | serde_json::Value::String(_)
+        | serde_json::Value::Array(_) => None,
+    }
+}
+
+struct Piece {
+    characters: Vec<char>,
+    least: usize,
+    most: usize,
+}
+
+struct Pattern(Vec<Piece>);
+
+impl Pattern {
+    fn read(pattern: &str) -> Self {
+        let anchored = pattern.strip_prefix('^').and_then(|rest| rest.strip_suffix('$'));
+        let mut rest = anchored.unwrap_or_else(|| unreachable!("{pattern}: anchored at both ends"));
+        let mut pieces = Vec::new();
+        while let Some(first) = rest.chars().next() {
+            let characters;
+            if first == '[' {
+                let (class, after) = rest[1..]
+                    .split_once(']')
+                    .unwrap_or_else(|| unreachable!("{pattern}: a class that isn't closed"));
+                characters = class_of(class);
+                rest = after;
+            } else {
+                assert!(
+                    first.is_ascii_alphanumeric() || matches!(first, '-' | '_' | ':'),
+                    "{pattern}: '{first}' isn't read here"
+                );
+                characters = vec![first];
+                rest = &rest[1..];
+            }
+            let (least, most) = if let Some(after) = rest.strip_prefix('?') {
+                rest = after;
+                (0, 1)
+            } else if let Some(after) = rest.strip_prefix('{') {
+                let (times, after) = after
+                    .split_once('}')
+                    .unwrap_or_else(|| unreachable!("{pattern}: a count that isn't closed"));
+                rest = after;
+                let (least, most) = times.split_once(',').unwrap_or((times, times));
+                let count = |text: &str| {
+                    text.parse::<usize>().unwrap_or_else(|error| unreachable!("{pattern}: {error}"))
+                };
+                (count(least), count(most))
+            } else {
+                (1, 1)
+            };
+            pieces.push(Piece { characters, least, most });
+        }
+        Self(pieces)
+    }
+
+    fn matches(&self, text: &str) -> bool {
+        let text: Vec<char> = text.chars().collect();
+        let mut ends = std::collections::BTreeSet::from([0]);
+        for piece in &self.0 {
+            let mut next = std::collections::BTreeSet::new();
+            for start in ends {
+                let taken = text[start..]
+                    .iter()
+                    .take(piece.most)
+                    .take_while(|character| piece.characters.contains(character))
+                    .count();
+                next.extend((piece.least..=taken).map(|count| start + count));
+            }
+            ends = next;
+        }
+        ends.contains(&text.len())
+    }
+
+    fn generate(&self, pick: &mut dyn FnMut(usize) -> usize) -> String {
+        let mut text = String::new();
+        for piece in &self.0 {
+            for _ in 0..piece.least + pick(piece.most - piece.least + 1) {
+                text.push(piece.characters[pick(piece.characters.len())]);
+            }
+        }
+        text
+    }
+}
+
+fn class_of(class: &str) -> Vec<char> {
+    let class: Vec<char> = class.chars().collect();
+    let mut characters = Vec::new();
+    let mut rest = class.as_slice();
+    while let [first, after @ ..] = rest {
+        if let ['-', last, after @ ..] = after {
+            characters.extend(*first..=*last);
+            rest = after;
+        } else {
+            characters.push(*first);
+            rest = after;
+        }
+    }
+    characters
+}
+
+fn is_date_time(text: &str) -> bool {
+    let Some((seconds, fraction)) = text.split_at_checked(19) else {
+        return false;
+    };
+    let shape = seconds.chars().zip("0000-00-00T00:00:00".chars());
+    let shaped = shape.into_iter().all(|(given, expected)| {
+        if expected == '0' { given.is_ascii_digit() } else { given == expected }
+    });
+    let fraction_is_digits = |fraction: &str| {
+        fraction.strip_prefix('.').map_or(fraction.is_empty(), |digits| {
+            !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+        })
+    };
+    shaped && fraction.strip_suffix('Z').is_some_and(fraction_is_digits)
+}
+
+fn members(schema: &serde_json::Value) -> &serde_json::Map<String, serde_json::Value> {
+    schema.as_object().unwrap_or_else(|| unreachable!("{schema}: a schema is an object"))
+}
+
+fn count(value: &serde_json::Value) -> usize {
+    value
+        .as_u64()
+        .and_then(|count| usize::try_from(count).ok())
+        .unwrap_or_else(|| unreachable!("{value}: a count"))
+}
+
+fn text_of(value: &serde_json::Value) -> &str {
+    value.as_str().unwrap_or_else(|| unreachable!("{value}: text"))
+}
+
+fn is_of_type(value: &serde_json::Value, kind: &str) -> bool {
+    match kind {
+        "object" => value.is_object(),
+        "array" => value.is_array(),
+        "string" => value.is_string(),
+        "boolean" => value.is_boolean(),
+        "null" => value.is_null(),
+        "integer" => value.as_f64().is_some_and(|number| number.fract() == 0.0),
+        other => unreachable!("{other}: a type this checker doesn't know"),
+    }
+}
+
+pub fn conforms(schema: &serde_json::Value, value: &serde_json::Value) -> Result<(), String> {
+    let schema_members = members(schema);
+    let must = |held: bool, keyword: &str| {
+        if held { Ok(()) } else { Err(format!("{value}: {keyword} of {schema}")) }
+    };
+    for (keyword, rule) in schema_members {
+        match keyword.as_str() {
+            "description" => must(rule.is_string(), keyword)?,
+            "type" => must(is_of_type(value, text_of(rule)), keyword)?,
+            "enum" => {
+                let labels = rule.as_array().unwrap_or_else(|| unreachable!("{rule}: labels"));
+                must(labels.contains(value), keyword)?;
+            },
+            "minimum" => {
+                must(value.as_f64().is_none_or(|number| Some(number) >= rule.as_f64()), keyword)?;
+            },
+            "maximum" => {
+                must(value.as_f64().is_none_or(|number| Some(number) <= rule.as_f64()), keyword)?;
+            },
+            "maxLength" => {
+                let length = value.as_str().map_or(0, |text| text.chars().count());
+                must(length <= count(rule), keyword)?;
+            },
+            "pattern" => {
+                let pattern = Pattern::read(text_of(rule));
+                must(value.as_str().is_none_or(|text| pattern.matches(text)), keyword)?;
+            },
+            "format" => {
+                assert_eq!(rule, "date-time", "the one format this checker knows");
+                must(value.as_str().is_none_or(is_date_time), keyword)?;
+            },
+            "maxItems" => {
+                must(value.as_array().is_none_or(|items| items.len() <= count(rule)), keyword)?;
+            },
+            "items" => {
+                for item in value.as_array().into_iter().flatten() {
+                    conforms(rule, item)?;
+                }
+            },
+            "anyOf" => {
+                let any = rule.as_array().unwrap_or_else(|| unreachable!("{rule}: schemas"));
+                must(any.iter().any(|schema| conforms(schema, value).is_ok()), keyword)?;
+            },
+            "required" => {
+                for name in rule.as_array().unwrap_or_else(|| unreachable!("{rule}: names")) {
+                    let given =
+                        value.as_object().is_none_or(|members| members.contains_key(text_of(name)));
+                    must(given, keyword)?;
+                }
+            },
+            "properties" => {
+                for (name, member) in value.as_object().into_iter().flatten() {
+                    if let Some(schema) = members(rule).get(name) {
+                        conforms(schema, member)?;
+                    }
+                }
+            },
+            "additionalProperties" => {
+                assert_eq!(rule, false, "the one rule this checker knows");
+                let named = schema_members.get("properties").map(members);
+                for name in value.as_object().into_iter().flat_map(serde_json::Map::keys) {
+                    let named = named.is_some_and(|named| named.contains_key(name));
+                    must(named, keyword)?;
+                }
+            },
+            other => unreachable!("{other}: a keyword this checker doesn't know"),
+        }
+    }
+    Ok(())
+}
+
+pub fn generate(
+    schema: &serde_json::Value,
+    pick: &mut dyn FnMut(usize) -> usize,
+) -> serde_json::Value {
+    let schema_members = members(schema);
+    let rule = |keyword: &str| {
+        schema_members.get(keyword).unwrap_or_else(|| unreachable!("{schema}: {keyword} is given"))
+    };
+    match text_of(rule("type")) {
+        "integer" => {
+            let (least, most) = (count(rule("minimum")), count(rule("maximum")));
+            let whole = least + pick(most - least + 1);
+            if pick(4) == 0 {
+                let text = format!("{whole}.0");
+                serde_json::from_str(&text).unwrap_or_else(|error| unreachable!("{text}: {error}"))
+            } else {
+                serde_json::Value::from(whole)
+            }
+        },
+        "boolean" => serde_json::Value::Bool(pick(2) == 0),
+        "string" => serde_json::Value::from(Pattern::read(text_of(rule("pattern"))).generate(pick)),
+        "object" => {
+            let required = rule("required").as_array().unwrap_or_else(|| unreachable!("names"));
+            let mut generated = serde_json::Map::new();
+            for (name, schema) in members(rule("properties")) {
+                if required.iter().any(|required| required == name) || pick(2) == 0 {
+                    generated.extend([(name.clone(), generate(schema, pick))]);
+                }
+            }
+            serde_json::Value::Object(generated)
+        },
+        other => unreachable!("{other}: a type an argument isn't of"),
+    }
+}
