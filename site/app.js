@@ -155,7 +155,6 @@
       W = 0,
       H = 0,
       u = 0,
-      stripWidth = 0,
       narrow = false,
       againPinned = false,
       queued = false;
@@ -191,10 +190,8 @@
       spent = $("#spent"),
       again = $(".again .stage");
     const truth = $(".truth"),
-      truthBox = { top: 0, height: 0 },
-      rolls = $$("article pre").map((el) => ({ el, top: 0, height: 0 })),
+      rolls = $$("article pre"),
       set = $(".set"),
-      footerBox = { top: 0, height: 0 },
       farewell = $("footer .rose");
 
     const scenes = {
@@ -213,7 +210,7 @@
         spin(hero.rose, p * 34, 1 + 0.12 * p);
       },
       invoice(p, q) {
-        strip.style.transform = `translateX(${mix(W * 0.9, -stripWidth * 0.62, q)}px)`;
+        strip.style.transform = `translateX(${mix(W * 0.9, -lay.strip * 0.62, q)}px)`;
         const k = span(p, 0.5, 0.62);
         paid.style.opacity = span(p, 0.5, 0.54);
         paid.style.transform = `rotate(-9deg) scale(${mix(2.6, 1, k * k * k)})`;
@@ -345,36 +342,32 @@
     }));
     const measure = () => {
       const y = scrollY;
+      const place = (el) => {
+        const { top, height } = el.getBoundingClientRect();
+        return { top: top + y, height };
+      };
       W = innerWidth;
       H = innerHeight;
       narrow = W <= 700;
       u = rig.offsetWidth / 1200;
-      stripWidth = strip.offsetWidth;
       hands.style.setProperty("--r2", `${Math.round(Math.min(W, H) * (narrow ? 0.34 : 0.22))}px`);
       lay = {
         g: road.offsetHeight / 560,
         R: roller.offsetWidth / 2,
         top: road.offsetTop,
         last: stops[2].offsetWidth,
+        strip: strip.offsetWidth,
+        truth: place(truth),
+        rolls: rolls.map(place),
+        footer: place(set.parentElement),
       };
       againPinned = getComputedStyle(again).position === "sticky";
       if (!againPinned) for (const el of [one, two, spent]) el.removeAttribute("style");
       for (const pin of pins) {
-        pin.top = pin.el.getBoundingClientRect().top + y;
+        pin.top = place(pin.el).top;
         pin.run = Math.max(1, pin.el.offsetHeight - H);
         pin.last = -9;
       }
-      const truthRect = truth.getBoundingClientRect();
-      truthBox.top = truthRect.top + y;
-      truthBox.height = truthRect.height;
-      for (const roll of rolls) {
-        const rect = roll.el.getBoundingClientRect();
-        roll.top = rect.top + y;
-        roll.height = rect.height;
-      }
-      const footerRect = set.parentElement.getBoundingClientRect();
-      footerBox.top = footerRect.top + y;
-      footerBox.height = footerRect.height;
       draw();
     };
     const draw = () => {
@@ -388,20 +381,21 @@
           pin.draw(clamp(from), enter);
         }
       }
-      const truthTop = truthBox.top - y;
-      if (truthTop < H && truthTop + truthBox.height > 0) {
+      const truthTop = lay.truth.top - y;
+      if (truthTop < H && truthTop + lay.truth.height > 0) {
         spin(truth.firstElementChild, ((H - truthTop) / H) * 22);
       }
-      for (const roll of rolls) {
-        const top = roll.top - y;
+      rolls.forEach((el, i) => {
+        const roll = lay.rolls[i],
+          top = roll.top - y;
         if (top < H && top + roll.height > 0) {
           const printed = span(H * 0.92 - top, 0, Math.min(roll.height, H * 0.5));
-          roll.el.style.clipPath = `inset(0 -10px ${100 - 100 * printed}% -10px)`;
+          el.style.clipPath = `inset(0 -10px ${100 - 100 * printed}% -10px)`;
         }
-      }
-      const footerTop = footerBox.top - y;
+      });
+      const footerTop = lay.footer.top - y;
       if (footerTop < H) {
-        const k = span(H - footerTop, 0, footerBox.height);
+        const k = span(H - footerTop, 0, lay.footer.height);
         set.style.transform = `translateY(${(1 - ease(k)) * 46}%) rotate(${(1 - k) * -26}deg)`;
         spin(farewell, k * 24);
       }
@@ -418,12 +412,9 @@
     });
     addEventListener("scroll", ask, { passive: true });
     addEventListener("resize", measure);
-    addEventListener("orientationchange", measure);
     addEventListener("load", measure);
     document.fonts?.ready.then(measure);
-    if (typeof ResizeObserver !== "undefined") {
-      new ResizeObserver(measure).observe(document.body);
-    }
+    new ResizeObserver(measure).observe(document.body);
     still.addEventListener("change", () => location.reload());
     measure();
   }
