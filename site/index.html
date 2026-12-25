@@ -1111,17 +1111,15 @@ own PostgreSQL 18.</p>
 <div class="sheet">
 <div class="cmd"><code>git clone https://github.com/lorenzolfm/serialmint.git
 cd serialmint
-nix run .#dev -- up</code><button type="button"
-data-copy="git clone https://github.com/lorenzolfm/serialmint.git
-cd serialmint
-nix run .#dev -- up">Copy</button></div>
+nix run .#dev -- up</code><button type="button" aria-label="Copy setup commands"
+>Copy</button></div>
 <details>
 <summary>Then write its settings and keys</summary>
 <p>Point the first two lines at your node’s certificate and macaroon. The macaroon needs <code
 >info:read</code>, read and write on <code>invoices</code> and <code>offchain</code>, permission to
 call <code>CheckMacaroonPermissions</code>, and <code>onchain:read</code> for the solvency check.</p
 >
-<div class="cmd"><code id="env">LND_TLS_CERT_PATH=/path/to/lnd/tls.cert
+<div class="cmd"><code>LND_TLS_CERT_PATH=/path/to/lnd/tls.cert
 LND_MACAROON_PATH=/path/to/lnd/mint.macaroon
 cat "$LND_TLS_CERT_PATH" "$LND_MACAROON_PATH" &gt; /dev/null &amp;&amp;
 (umask 077 &amp;&amp; set -C &amp;&amp; cat &gt; .env.override &lt;&lt;EOF
@@ -1136,15 +1134,16 @@ LND_ENDPOINT=https://127.0.0.1:10009
 LND_TLS_CERT=$(base64 &lt; "$LND_TLS_CERT_PATH" | tr -d '\n')
 LND_MACAROON=$(od -An -v -tx1 &lt; "$LND_MACAROON_PATH" | tr -d ' \n')
 EOF
-)</code><button type="button" data-copy-from="env">Copy</button></div>
+)</code><button type="button" aria-label="Copy settings and keys command">Copy</button></div>
 <p>To name your mint, add <code>MINT_NAME="Alice's Mint"</code> to <code>.env.override</code>
 afterwards. In double quotes, write <code>"</code>, <code>\</code> and <code>$</code> as <code
 >\"</code>, <code>\\</code> and <code>\$</code>. Single quotes keep everything as it is, but can’t
 hold a <code>'</code>.</p>
 </details>
-<div class="cmd"><code>nix run .#dev -- run
-nix run .#dev -- run doctor</code><button type="button" data-copy="nix run .#dev -- run"
->Copy</button></div>
+<div class="cmd"><code>nix run .#dev -- run</code><button type="button"
+aria-label="Copy start command">Copy</button></div>
+<div class="cmd"><code>nix run .#dev -- run doctor</code><button type="button"
+aria-label="Copy doctor command">Copy</button></div>
 </div>
 <p class="lead">The first boot runs the migrations, so <code>doctor</code> comes after it, in a
 second terminal. For production there’s a release build and an OCI image: the <a
