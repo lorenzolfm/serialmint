@@ -1430,7 +1430,7 @@ macro_rules! session_mode {
                 Handler: FnOnce(
                         std::sync::Arc<Admin<S>>,
                         Self::Session,
-                        tonic::Request<$request_ty::Whole>,
+                        tonic::Request<<$request_ty as crate::grpc::whole::Whole>::Whole>,
                     ) -> Handled
                     + Send
                     + 'static,
