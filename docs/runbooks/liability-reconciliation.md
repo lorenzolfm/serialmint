@@ -172,6 +172,22 @@ so rotation happens before the CA expires. PostgreSQL connections check the serv
 dates but not the dates of the CAs in `DATABASE_TLS_CERT`: a CA in the bundle stays trusted after
 it expires, until you remove it.
 
+That gauge says nothing about whether connections use TLS. For that, the server counts the
+PostgreSQL connections it opens over TCP in the OpenTelemetry counter
+`serialmint.database.connections_opened` (unit `{connection}`), which Prometheus shows as
+`serialmint_database_connections_opened_total`. It needs no `DATABASE_TLS_CERT`. Alert when it is
+above `0` for `connection.transport` `plaintext` and `connection.target` `remote`. When
+`DATABASE_URL` allows plaintext to a remote host (`sslmode=prefer` or `sslmode=disable`), the
+server also logs one `WARN` at boot, and `postgres_tls` in `serialmint doctor` warns. With
+`sslmode=prefer`, its detail says what a live connection got:
+
+- `negotiated TLS`: the server offers TLS. Set `sslmode=require` to rule out plaintext.
+- `fell back to plaintext`: the server declined TLS. Enable TLS on it first, because
+  `sslmode=require` can't connect until then.
+- `live TLS state unknown`: the check failed, for the reason it gives. If that is
+  `invalid peer certificate`, the server does offer TLS, but its certificate failed verification.
+  For `UnknownIssuer`, set `DATABASE_TLS_CERT` to a bundle with the CA that signed it.
+
 `DATABASE_TLS_CERT` accepts an arbitrary N-certificate base64-encoded PEM `CERTIFICATE` bundle up
 to 256 KiB. `serialmint doctor` assesses each certificate individually, passing when an active CA
 is paired with a pre-staged future CA, warning when expired legacy CAs remain or an active CA

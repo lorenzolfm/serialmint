@@ -772,6 +772,55 @@ mod tests {
         assert_eq!(zero_min.fee_reserve(51), 2);
     }
 
+    #[test]
+    fn mint_and_melt_limits_accept_one_fixed_amount() {
+        let quote_life = std::time::Duration::from_mins(1);
+        let mint = crate::mint::MintLimits::new(100, 100, quote_life).unwrap();
+        assert_eq!((mint.min_amount(), mint.max_amount()), (100, 100));
+        let melt = crate::melt::MeltLimits::new(100, 100, quote_life, 2, 100).unwrap();
+        assert_eq!((melt.min_amount(), melt.max_amount()), (100, 100));
+    }
+
+    #[test]
+    fn mint_and_melt_limits_errors_give_the_exact_bounds() {
+        for (error, expected) in [
+            (crate::mint::MintLimitsError::MinAmountZero, "min_amount must be at least 1"),
+            (crate::mint::MintLimitsError::MinExceedsMax, "min_amount must not exceed max_amount"),
+            (
+                crate::mint::MintLimitsError::MaxAmountOverflow,
+                "max_amount must not exceed 214748364800",
+            ),
+            (
+                crate::mint::MintLimitsError::QuoteLifeOutOfRange,
+                "quote lifetime must be between 10s and 2592000s",
+            ),
+        ] {
+            assert_eq!(error.to_string(), expected);
+        }
+        for (error, expected) in [
+            (crate::melt::MeltLimitsError::MinAmountZero, "min_amount must be at least 1"),
+            (crate::melt::MeltLimitsError::MinExceedsMax, "min_amount must not exceed max_amount"),
+            (
+                crate::melt::MeltLimitsError::MaxAmountOverflow,
+                "max_amount must not exceed 214748364800",
+            ),
+            (
+                crate::melt::MeltLimitsError::QuoteLifeOutOfRange,
+                "quote lifetime must be between 1s and 2592000s",
+            ),
+            (
+                crate::melt::MeltLimitsError::FeeReserveDivisorZero,
+                "fee_reserve_percent_divisor must be non-zero",
+            ),
+            (
+                crate::melt::MeltLimitsError::FeeReserveOverflow,
+                "max_amount + fee_reserve must not exceed 214748364800",
+            ),
+        ] {
+            assert_eq!(error.to_string(), expected);
+        }
+    }
+
     #[tokio::test]
     async fn load_and_refresh_sync_cache_from_database() {
         use seal::Seal as _;

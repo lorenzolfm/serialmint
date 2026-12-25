@@ -196,16 +196,28 @@ pub(super) async fn start_server_for(
     routes: tonic::service::Routes,
     limits: crate::serve::GrpcLimits,
 ) -> (std::net::SocketAddr, stop::Drain, stop::Tasks) {
+    let trusted_proxies = features::forwarded::TrustedProxies::none();
+    start_server_behind(trusted_proxies, clients, routes, limits).await
+}
+
+async fn start_server_behind(
+    trusted_proxies: features::forwarded::TrustedProxies,
+    clients: crate::serve::Clients,
+    routes: tonic::service::Routes,
+    limits: crate::serve::GrpcLimits,
+) -> (std::net::SocketAddr, stop::Drain, stop::Tasks) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let tasks = stop::Tasks::new();
     let (draining, drain) = stop::Draining::within(&tasks);
     tokio::spawn(crate::serve::serve_routes(
         listener,
+        telemetry::Listener::Grpc,
         handlers::proto::FILE_DESCRIPTOR_SET,
         routes,
         limits,
         clients,
+        std::sync::Arc::new(trusted_proxies),
         draining,
         std::future::pending(),
     ));
@@ -750,6 +762,34 @@ async fn per_ip_cap_rejects_excess_connections_without_blocking_a_second_ip() {
     drop(replacement);
     drop(drain);
     drop(tasks);
+}
+
+#[tokio::test]
+async fn a_trusted_proxy_is_served_past_the_per_ip_cap_up_to_connections_max() {
+    let limits = test_limits_with(3, 1, std::time::Duration::from_secs(5), IDLE_WAIT_DEFAULT, 8);
+    let (address, _drain, _tasks) = start_server_behind(
+        "127.0.0.1/32".parse().unwrap(),
+        crate::serve::Clients::Grpc,
+        tonic::service::Routes::default(),
+        limits,
+    )
+    .await;
+
+    let mut proxied = Vec::new();
+    for _ in 0..3 {
+        let mut client = health_client(address).await;
+        client
+            .check(tonic_health::pb::HealthCheckRequest { service: String::new() })
+            .await
+            .unwrap();
+        proxied.push(client);
+    }
+
+    let blocked = tokio::time::timeout(WAIT_BLOCKED, assert_permit_is_released(address));
+    assert!(blocked.await.is_err(), "a fourth connection was accepted past the cap of 3");
+
+    drop(proxied.pop());
+    assert_permit_is_released(address).await;
 }
 
 #[tokio::test]

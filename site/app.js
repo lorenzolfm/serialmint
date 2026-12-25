@@ -8,13 +8,12 @@
   const span = (x, a, b) => clamp((x - a) / (b - a));
   const ease = (k) => k * k * (3 - 2 * k);
 
-  for (const button of $$("[data-copy], [data-copy-from]")) {
+  for (const button of $$(".cmd button")) {
     button.addEventListener("click", async () => {
       const code = button.parentElement.querySelector("code");
-      const text = button.dataset.copy ?? code.textContent;
       let said = "Copied";
       try {
-        await navigator.clipboard.writeText(text);
+        await navigator.clipboard.writeText(code.textContent);
       } catch {
         getSelection().selectAllChildren(code);
         said = "Selected";
@@ -156,6 +155,7 @@
       H = 0,
       u = 0,
       narrow = false,
+      againPinned = false,
       queued = false;
 
     const hero = { sun: $("#sun"), open: $(".open"), under: $(".under"), rose: $(".hero .rose") };
@@ -186,9 +186,9 @@
       stops = $$(".stop"),
       hands = $(".hands .stage");
     const [one, two] = $$(".act"),
-      spent = $("#spent");
+      spent = $("#spent"),
+      again = $(".again .stage");
     const truth = $(".truth"),
-      rolls = $$("article pre"),
       set = $(".set"),
       farewell = $("footer .rose");
 
@@ -208,8 +208,7 @@
         spin(hero.rose, p * 34, 1 + 0.12 * p);
       },
       invoice(p, q) {
-        const wide = strip.offsetWidth;
-        strip.style.transform = `translateX(${mix(W * 0.9, -wide * 0.62, q)}px)`;
+        strip.style.transform = `translateX(${mix(W * 0.9, -lay.strip * 0.62, q)}px)`;
         const k = span(p, 0.5, 0.62);
         paid.style.opacity = span(p, 0.5, 0.54);
         paid.style.transform = `rotate(-9deg) scale(${mix(2.6, 1, k * k * k)})`;
@@ -318,6 +317,7 @@
         });
       },
       again(p) {
+        if (!againPinned) return;
         const go = span(p, 0.5, 0.6);
         one.style.opacity = 1 - span(go, 0, 0.5);
         one.style.pointerEvents = go > 0.3 ? "none" : "auto";
@@ -339,6 +339,11 @@
       last: -9,
     }));
     const measure = () => {
+      const y = scrollY;
+      const place = (el) => {
+        const { top, height } = el.getBoundingClientRect();
+        return { top: top + y, height };
+      };
       W = innerWidth;
       H = innerHeight;
       narrow = W <= 700;
@@ -349,9 +354,14 @@
         R: roller.offsetWidth / 2,
         top: road.offsetTop,
         last: stops[2].offsetWidth,
+        strip: strip.offsetWidth,
+        truth: place(truth),
+        footer: place(set.parentElement),
       };
+      againPinned = getComputedStyle(again).position === "sticky";
+      if (!againPinned) for (const el of [one, two, spent]) el.removeAttribute("style");
       for (const pin of pins) {
-        pin.top = pin.el.getBoundingClientRect().top + scrollY;
+        pin.top = place(pin.el).top;
         pin.run = Math.max(1, pin.el.offsetHeight - H);
         pin.last = -9;
       }
@@ -368,18 +378,13 @@
           pin.draw(clamp(from), enter);
         }
       }
-      const t = truth.getBoundingClientRect();
-      if (t.top < H && t.bottom > 0) spin(truth.firstElementChild, ((H - t.top) / H) * 22);
-      for (const el of rolls) {
-        const r = el.getBoundingClientRect();
-        if (r.top < H && r.bottom > 0) {
-          const printed = span(H * 0.92 - r.top, 0, Math.min(r.height, H * 0.5));
-          el.style.clipPath = `inset(0 -10px ${100 - 100 * printed}% -10px)`;
-        }
+      const truthTop = lay.truth.top - y;
+      if (truthTop < H && truthTop + lay.truth.height > 0) {
+        spin(truth.firstElementChild, ((H - truthTop) / H) * 22);
       }
-      const f = set.parentElement.getBoundingClientRect();
-      if (f.top < H) {
-        const k = span(H - f.top, 0, f.height);
+      const footerTop = lay.footer.top - y;
+      if (footerTop < H) {
+        const k = span(H - footerTop, 0, lay.footer.height);
         set.style.transform = `translateY(${(1 - ease(k)) * 46}%) rotate(${(1 - k) * -26}deg)`;
         spin(farewell, k * 24);
       }
@@ -391,13 +396,14 @@
       }
     };
     one.addEventListener("focusin", () => {
-      if (Number(one.style.opacity) < 0.5)
+      if (againPinned && Number(one.style.opacity) < 0.5)
         scrollTo({ top: pins.at(-1).top + pins.at(-1).run * 0.25 });
     });
     addEventListener("scroll", ask, { passive: true });
     addEventListener("resize", measure);
     addEventListener("load", measure);
     document.fonts?.ready.then(measure);
+    new ResizeObserver(measure).observe(document.body);
     still.addEventListener("change", () => location.reload());
     measure();
   }

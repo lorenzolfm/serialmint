@@ -22,6 +22,7 @@
   --ink: #0a2b27;
   --paper: #f4f7f1;
   --copper: #d9854e;
+  --focus-ring: var(--ink);
   --display: "Abril Fatface", "Bodoni 72", Didot, Georgia, serif;
   --serial: "Share Tech Mono", ui-monospace, Menlo, Consolas, monospace;
   --text: "Libre Franklin", system-ui, sans-serif;
@@ -107,7 +108,7 @@ button {
   cursor: pointer;
 }
 :focus-visible {
-  outline: 3px solid currentColor;
+  outline: 3px solid var(--focus-ring);
   outline-offset: 4px;
 }
 .defs,
@@ -130,22 +131,31 @@ button {
 .skip:focus {
   top: 12px;
 }
+.skip:focus-visible {
+  box-shadow: 0 0 0 3px var(--paper);
+  outline: 3px solid var(--ink);
+  outline-offset: 3px;
+}
 
 .green {
   background: var(--green);
   color: var(--ink);
+  --focus-ring: var(--ink);
 }
 .paper {
   background: var(--paper);
   color: var(--ink);
+  --focus-ring: var(--ink);
 }
 .ink {
   background: var(--ink);
   color: var(--paper);
+  --focus-ring: var(--paper);
 }
 .copper {
   background: var(--copper);
   color: var(--ink);
+  --focus-ring: var(--ink);
 }
 
 header {
@@ -153,8 +163,10 @@ header {
   z-index: 10;
   inset: 0 0 auto;
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
+  column-gap: 20px;
   padding: 14px clamp(18px, 3.4vw, 52px);
 }
 .mark {
@@ -164,7 +176,8 @@ header {
 }
 nav {
   display: flex;
-  gap: clamp(14px, 2.4vw, 34px);
+  flex-wrap: wrap;
+  column-gap: clamp(14px, 2.4vw, 34px);
   font-weight: 600;
   font-size: 16px;
 }
@@ -827,6 +840,7 @@ symbol {
   margin: 0 auto;
   padding: 60px clamp(18px, 6.4vw, 92px) 120px;
   background: var(--paper);
+  --focus-ring: var(--ink);
   clip-path: polygon(
     0 0,
     100% 0,
@@ -1169,6 +1183,31 @@ footer {
   will-change: transform;
 }
 
+@media (max-height: 760px) {
+  .live .again {
+    height: auto;
+  }
+  .live .again .stage {
+    position: static;
+    height: auto;
+    overflow: visible;
+    display: grid;
+    gap: clamp(56px, 10vh, 96px);
+    padding: clamp(80px, 12vh, 140px) clamp(18px, 5vw, 72px);
+  }
+  .live .act {
+    position: static;
+    padding: 0;
+  }
+  .live .two {
+    opacity: 1;
+    pointer-events: auto;
+  }
+  .live .two .stamp {
+    opacity: 1;
+  }
+}
+
 @media (max-width: 1000px) and (orientation: portrait) {
   .coins {
     flex-wrap: wrap;
@@ -1198,10 +1237,15 @@ footer {
     font-size: clamp(35px, 10vw, 50px);
   }
   header {
-    padding: 10px 18px;
+    padding: 10px 18px 6px;
+    gap: 0 24px;
   }
-  nav a:nth-child(-n + 2) {
-    display: none;
+  .mark {
+    padding: 4px 0;
+  }
+  nav {
+    gap: 0 20px;
+    font-size: 14px;
   }
   .amount {
     font-size: 21vw;
@@ -1229,14 +1273,6 @@ footer {
     padding-right: 14px;
   }
 }
-@media (max-width: 700px) and (max-height: 600px) {
-  .live .pair {
-    margin-top: 8px;
-  }
-  .live .pair .serial {
-    margin-bottom: 6px;
-  }
-}
 @media (prefers-reduced-motion: reduce) {
   html {
     scroll-behavior: auto;
@@ -1245,6 +1281,17 @@ footer {
   .throw i,
   .throw i::after {
     transition: none;
+  }
+}
+@media (max-width: 430px) {
+  header {
+    padding: 6px 18px 0;
+  }
+  .mark {
+    padding: 0;
+  }
+  nav a {
+    padding: 8px 0;
   }
 }
 @media (scripting: none) {
