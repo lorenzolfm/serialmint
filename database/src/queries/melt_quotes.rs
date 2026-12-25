@@ -653,6 +653,82 @@ fn next_state_version(current: u32) -> crate::types::NonNegativeInteger {
     stored_state_version(next)
 }
 
+enum ExpectedPending {
+    Null,
+    NotNull,
+}
+
+#[derive(Default)]
+enum ColumnUpdate<T> {
+    #[default]
+    Keep,
+    Set(Option<T>),
+}
+
+impl<T> ColumnUpdate<T> {
+    fn apply<U>(self, assign: impl FnOnce(Option<T>) -> U) -> Option<U> {
+        match self {
+            Self::Keep => None,
+            Self::Set(value) => Some(assign(value)),
+        }
+    }
+}
+
+#[derive(Default)]
+struct TransitionChanges {
+    pending_at: ColumnUpdate<time::OffsetDateTime>,
+    pay_message_id: ColumnUpdate<crate::types::PositiveBigint>,
+    paid_at: ColumnUpdate<time::OffsetDateTime>,
+    fee_paid: ColumnUpdate<crate::types::NonNegativeBigint>,
+    preimage: ColumnUpdate<PaymentPreimage>,
+    request_digest: ColumnUpdate<crate::queries::RequestDigest>,
+    payment_unavailable_version: ColumnUpdate<crate::types::NonNegativeInteger>,
+}
+
+async fn transition_quote(
+    connection: &mut crate::WriteConnection<'_>,
+    quote: &MeltQuote,
+    expected_pending: ExpectedPending,
+    build_changes: impl FnOnce(crate::types::NonNegativeInteger) -> TransitionChanges,
+) -> Result<Option<MeltQuote>, crate::Error> {
+    let current_version = stored_state_version(quote.state_version());
+    let next_version = next_state_version(quote.state_version());
+    let changes = build_changes(next_version);
+    let set = (
+        changes.pending_at.apply(|value| crate::schema::melt_quotes::pending_at.eq(value)),
+        changes.pay_message_id.apply(|value| crate::schema::melt_quotes::pay_message_id.eq(value)),
+        changes.paid_at.apply(|value| crate::schema::melt_quotes::paid_at.eq(value)),
+        changes.fee_paid.apply(|value| crate::schema::melt_quotes::fee_paid.eq(value)),
+        changes.preimage.apply(|value| crate::schema::melt_quotes::preimage.eq(value)),
+        crate::schema::melt_quotes::state_version.eq(next_version),
+        changes.request_digest.apply(|value| crate::schema::melt_quotes::request_digest.eq(value)),
+        changes
+            .payment_unavailable_version
+            .apply(|value| crate::schema::melt_quotes::payment_unavailable_version.eq(value)),
+    );
+    let target = crate::schema::melt_quotes::table
+        .find(quote.id())
+        .filter(crate::schema::melt_quotes::paid_at.is_null())
+        .filter(crate::schema::melt_quotes::state_version.eq(current_version));
+    let row: Option<Row> = match expected_pending {
+        ExpectedPending::Null => {
+            diesel::update(target.filter(crate::schema::melt_quotes::pending_at.is_null()))
+                .set(set)
+                .returning(Row::as_select())
+                .get_at_most_one(connection)
+                .await?
+        },
+        ExpectedPending::NotNull => {
+            diesel::update(target.filter(crate::schema::melt_quotes::pending_at.is_not_null()))
+                .set(set)
+                .returning(Row::as_select())
+                .get_at_most_one(connection)
+                .await?
+        },
+    };
+    Ok(row.map(Row::into_melt_quote))
+}
+
 pub async fn mark_pending(
     connection: &mut crate::WriteConnection<'_>,
     quote: &MeltQuote,
@@ -665,25 +741,13 @@ pub async fn mark_pending(
     );
     let now = connection.now().get();
     let pending_at = now.max(quote.created_at());
-    let current_version = stored_state_version(quote.state_version());
-    let next_version = next_state_version(quote.state_version());
-    let target = crate::schema::melt_quotes::table
-        .find(quote.id())
-        .filter(crate::schema::melt_quotes::pending_at.is_null())
-        .filter(crate::schema::melt_quotes::paid_at.is_null())
-        .filter(crate::schema::melt_quotes::state_version.eq(current_version));
-    let row: Option<Row> = diesel::update(target)
-        .set((
-            crate::schema::melt_quotes::pending_at.eq(Some(pending_at)),
-            crate::schema::melt_quotes::pay_message_id
-                .eq(Some(pay_message_id.as_positive_bigint())),
-            crate::schema::melt_quotes::state_version.eq(next_version),
-            crate::schema::melt_quotes::request_digest.eq(request_digest),
-        ))
-        .returning(Row::as_select())
-        .get_at_most_one(connection)
-        .await?;
-    Ok(row.map(Row::into_melt_quote))
+    transition_quote(connection, quote, ExpectedPending::Null, |_| TransitionChanges {
+        pending_at: ColumnUpdate::Set(Some(pending_at)),
+        pay_message_id: ColumnUpdate::Set(Some(pay_message_id.as_positive_bigint())),
+        request_digest: ColumnUpdate::Set(request_digest),
+        ..TransitionChanges::default()
+    })
+    .await
 }
 
 pub async fn mark_paid(
@@ -697,25 +761,14 @@ pub async fn mark_paid(
     };
     let now = connection.now().get();
     let paid_at = now.max(pending_at);
-    let current_version = stored_state_version(quote.state_version());
-    let next_version = next_state_version(quote.state_version());
-    let target = crate::schema::melt_quotes::table
-        .find(quote.id())
-        .filter(crate::schema::melt_quotes::pending_at.is_not_null())
-        .filter(crate::schema::melt_quotes::paid_at.is_null())
-        .filter(crate::schema::melt_quotes::state_version.eq(current_version));
-    let row: Option<Row> = diesel::update(target)
-        .set((
-            crate::schema::melt_quotes::pay_message_id.eq(None::<crate::types::PositiveBigint>),
-            crate::schema::melt_quotes::paid_at.eq(Some(paid_at)),
-            crate::schema::melt_quotes::fee_paid.eq(Some(fee_paid)),
-            crate::schema::melt_quotes::preimage.eq(Some(preimage)),
-            crate::schema::melt_quotes::state_version.eq(next_version),
-        ))
-        .returning(Row::as_select())
-        .get_at_most_one(connection)
-        .await?;
-    Ok(row.map(Row::into_melt_quote))
+    transition_quote(connection, quote, ExpectedPending::NotNull, |_| TransitionChanges {
+        pay_message_id: ColumnUpdate::Set(None),
+        paid_at: ColumnUpdate::Set(Some(paid_at)),
+        fee_paid: ColumnUpdate::Set(Some(fee_paid)),
+        preimage: ColumnUpdate::Set(Some(preimage)),
+        ..TransitionChanges::default()
+    })
+    .await
 }
 
 pub async fn clear_pending(
@@ -727,28 +780,19 @@ pub async fn clear_pending(
         matches!(quote.state(), MeltQuoteState::Pending { .. }),
         "clear_pending requires a pending quote"
     );
-    let current_version = stored_state_version(quote.state_version());
-    let next_version = next_state_version(quote.state_version());
-    let target = crate::schema::melt_quotes::table
-        .find(quote.id())
-        .filter(crate::schema::melt_quotes::pending_at.is_not_null())
-        .filter(crate::schema::melt_quotes::paid_at.is_null())
-        .filter(crate::schema::melt_quotes::state_version.eq(current_version));
-    let row: Option<Row> = diesel::update(target)
-        .set((
-            crate::schema::melt_quotes::pending_at.eq(None::<time::OffsetDateTime>),
-            crate::schema::melt_quotes::pay_message_id.eq(None::<crate::types::PositiveBigint>),
-            crate::schema::melt_quotes::state_version.eq(next_version),
-            crate::schema::melt_quotes::request_digest.eq(None::<crate::queries::RequestDigest>),
-            crate::schema::melt_quotes::payment_unavailable_version.eq(match cause {
+    transition_quote(connection, quote, ExpectedPending::NotNull, |next_version| {
+        TransitionChanges {
+            pending_at: ColumnUpdate::Set(None),
+            pay_message_id: ColumnUpdate::Set(None),
+            request_digest: ColumnUpdate::Set(None),
+            payment_unavailable_version: ColumnUpdate::Set(match cause {
                 UnpaidCause::Failed => None,
                 UnpaidCause::PaymentUnavailable => Some(next_version),
             }),
-        ))
-        .returning(Row::as_select())
-        .get_at_most_one(connection)
-        .await?;
-    Ok(row.map(Row::into_melt_quote))
+            ..TransitionChanges::default()
+        }
+    })
+    .await
 }
 
 type PendingQuery = crate::schema::melt_quotes::BoxedQuery<
