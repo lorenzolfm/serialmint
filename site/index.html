@@ -1134,6 +1134,10 @@ LND_TLS_CERT=$(base64 &lt; "$LND_TLS_CERT_PATH" | tr -d '\n')
 LND_MACAROON=$(od -An -v -tx1 &lt; "$LND_MACAROON_PATH" | tr -d ' \n')
 EOF
 )</code><button type="button" data-copy-from="env">Copy</button></div>
+<p>To name your mint, add <code>MINT_NAME="Alice's Mint"</code> to <code>.env.override</code>
+afterwards. In double quotes, write <code>"</code>, <code>\</code> and <code>$</code> as <code
+>\"</code>, <code>\\</code> and <code>\$</code>. Single quotes keep everything as it is, but can’t
+hold a <code>'</code>.</p>
 </details>
 <div class="cmd"><code>nix run .#dev -- run
 nix run .#dev -- run doctor</code><button type="button" data-copy="nix run .#dev -- run"

@@ -213,7 +213,8 @@ async fn reads_the_settings_files_in_its_working_directory() {
         directory.join(".env.override"),
         format!(
             "GRPC_SOCKET=127.0.0.1:3\nREST_SOCKET=127.0.0.1:0\nDATABASE_URL={}\n\
-             LND_ENDPOINT={}\nLND_TLS_CERT={}\n",
+             LND_ENDPOINT={}\nLND_TLS_CERT={}\n\
+             MINT_NAME=\"Alice's Mint\"\nMINT_MOTD=\"Don't reuse tokens\"\n",
             test_database.url(),
             mock_lnd.endpoint(),
             mock_lnd.tls_cert_base64()
@@ -228,6 +229,9 @@ async fn reads_the_settings_files_in_its_working_directory() {
 
     let response = booted::rest(booted.rest_address, "GET", "/healthz", &[], "").await;
     assert!(response.starts_with("HTTP/1.1 204 No Content\r\n"), "{response}");
+    let response = booted::rest(booted.rest_address, "GET", "/v1/info", &[], "").await;
+    assert!(response.contains(r#""name":"Alice's Mint""#), "{response}");
+    assert!(response.contains(r#""motd":"Don't reuse tokens""#), "{response}");
 
     booted.terminate().await.well();
 }
@@ -508,6 +512,51 @@ async fn a_settings_file_that_cant_be_opened_stops_the_boot() {
 
     let stderr = refused(&directory, &[("DATABASE_URL", NO_DATABASE)]).await;
     assert_eq!(stderr, format!(".env.override: {opened}\n"));
+}
+
+#[tokio::test]
+async fn every_command_names_every_wrong_line_of_both_settings_files() {
+    let directory = directory("every_command_names_every_wrong_line_of_both_settings_files");
+    std::fs::write(directory.join(".env"), "RUST_LOG=info # hunter2\n").unwrap();
+    std::fs::write(
+        directory.join(".env.override"),
+        "MINT_NAME='Alice's Mint'\nMINT_URLS=\"https://mint.example.com\"\n\
+         MINT_MOTD=\"$hunter2\"\n",
+    )
+    .unwrap();
+    let errors = [
+        r#".env:1: RUST_LOG: a value with whitespace, ', ", #, $ or \ goes in '...' or "...""#,
+        ".env.override:1: MINT_NAME: a value that starts with ' ends its line with ' and holds no \
+         other ', so one with a ' goes in \"...\"",
+        ".env.override:3: MINT_MOTD: an unescaped $: in \"...\", write \" as \\\", \\ as \\\\, \
+         $ as \\$ and a line break as \\n",
+    ];
+
+    let commands: [&[&str]; 6] = [
+        &[],
+        &["admin", "create"],
+        &["admin", "deactivate"],
+        &["admin", "remove-passkeys"],
+        &["admin", "sync-permissions"],
+        &["admin", "whoami"],
+    ];
+    for arguments in commands {
+        let output = binary(&directory, &[]).args(arguments).output();
+        let output = tokio::time::timeout(WAIT_MAX, output).await.unwrap().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{arguments:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(stderr, format!("{}\n", errors.join("\n")), "{arguments:?}");
+    }
+
+    let output = binary(&directory, &[]).arg("doctor").output();
+    let output = tokio::time::timeout(WAIT_MAX, output).await.unwrap().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(
+        stdout.lines().next().unwrap(),
+        format!("[FAIL] environment: {}", errors.join("; "))
+    );
+    assert!(!stdout.contains("hunter2"), "{stdout}");
 }
 
 #[tokio::test]

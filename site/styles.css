@@ -988,6 +988,9 @@ details {
   max-width: 680px;
   padding-bottom: 6px;
 }
+.start details p:last-child {
+  padding-bottom: 24px;
+}
 details .cmd {
   border: 0;
 }

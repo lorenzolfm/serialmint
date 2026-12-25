@@ -101,10 +101,14 @@ impl std::str::FromStr for AllowTrackedDevKeys {
     }
 }
 
-fn read_files() -> Result<std::collections::BTreeMap<String, Entry>, String> {
-    let base = read_entries(SettingsFile::Base)?;
-    let over = read_entries(SettingsFile::Override)?;
-    Ok(layer(base, over))
+fn read_files() -> Result<std::collections::BTreeMap<String, Entry>, Errors> {
+    match (read_entries(SettingsFile::Base), read_entries(SettingsFile::Override)) {
+        (Ok(base), Ok(over)) => Ok(layer(base, over)),
+        (base, over) => {
+            let failed = [base.err(), over.err()].into_iter().flatten();
+            Err(Errors(failed.flat_map(|errors| errors.0).collect()))
+        },
+    }
 }
 
 #[expect(clippy::disallowed_methods, reason = "this is the one reader of the environment")]
@@ -117,8 +121,20 @@ fn process_var_os(key: &str) -> Option<std::ffi::OsString> {
     std::env::var_os(key)
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Errors(Vec<String>);
+
+impl From<String> for Errors {
+    fn from(error: String) -> Self {
+        Self(vec![error])
+    }
+}
+
+impl From<Errors> for String {
+    fn from(errors: Errors) -> Self {
+        errors.0.join("\n")
+    }
+}
 
 impl Errors {
     fn collect<T>(&mut self, result: Result<T, String>) -> Option<T> {
@@ -136,7 +152,7 @@ impl Errors {
     }
 
     fn finish(self) -> Result<(), String> {
-        if self.0.is_empty() { Ok(()) } else { Err(self.0.join("\n")) }
+        if self.0.is_empty() { Ok(()) } else { Err(self.into()) }
     }
 }
 
@@ -240,8 +256,8 @@ impl DoctorSettings {
     pub(crate) fn read() -> Self {
         match read_files() {
             Ok(files) => Self::from_sources(Sources::new(files, process_var)),
-            Err(error) => Self {
-                errors: vec![error],
+            Err(errors) => Self {
+                errors: errors.0,
                 allow_tracked_dev_keys: false,
                 relying_party: None,
                 database_url: None,
@@ -1108,13 +1124,13 @@ impl<P: Process> Sources<P> {
 
 fn read_entries(
     file: SettingsFile,
-) -> Result<std::collections::BTreeMap<String, zeroize::Zeroizing<String>>, String> {
+) -> Result<std::collections::BTreeMap<String, zeroize::Zeroizing<String>>, Errors> {
     let handle = match std::fs::File::open(std::path::Path::new(file.path())) {
         Ok(handle) => handle,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(std::collections::BTreeMap::new());
         },
-        Err(error) => return Err(format!("{file}: {error}")),
+        Err(error) => return Err(format!("{file}: {error}").into()),
     };
 
     let read_bytes_max = u64::from(FILE_BYTES_MAX) + 1;
@@ -1130,7 +1146,7 @@ fn read_entries(
         .map_err(|error| format!("{file}: {error}"))?;
     assert_eq!(bytes.capacity(), capacity, "{file}: the buffer grew as it was read");
     if bytes.len() > usize::from(FILE_BYTES_MAX) {
-        return Err(format!("{file}: over {FILE_BYTES_MAX} bytes"));
+        return Err(format!("{file}: over {FILE_BYTES_MAX} bytes").into());
     }
     let text = str::from_utf8(&bytes).map_err(|_| format!("{file}: not UTF-8"))?;
     parse(file, text)
@@ -1139,9 +1155,11 @@ fn read_entries(
 fn parse(
     file: SettingsFile,
     text: &str,
-) -> Result<std::collections::BTreeMap<String, zeroize::Zeroizing<String>>, String> {
+) -> Result<std::collections::BTreeMap<String, zeroize::Zeroizing<String>>, Errors> {
     assert!(text.len() <= usize::from(FILE_BYTES_MAX), "{file}: {} bytes", text.len());
 
+    let mut errors = Errors::default();
+    let mut keys = std::collections::BTreeSet::new();
     let mut entries = std::collections::BTreeMap::new();
     for (index, line) in text.lines().enumerate() {
         let number = index + 1;
@@ -1150,7 +1168,8 @@ fn parse(
         }
 
         let Some((key, value)) = line.split_once('=') else {
-            return Err(format!("{file}:{number}: not KEY=value"));
+            errors.push(format!("{file}:{number}: not KEY=value"));
+            continue;
         };
         let mut bytes = key.bytes();
         let first_valid =
@@ -1159,31 +1178,104 @@ fn parse(
             bytes.all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_');
         let key_valid = first_valid && rest_valid;
         if !key_valid {
-            return Err(format!(
+            errors.push(format!(
                 "{file}:{number}: a key is A-Z, 0-9 and _, and doesn't start with a digit"
             ));
+            continue;
         }
-        let unquoted = if let Some(quoted) = value.strip_prefix('\'') {
-            quoted.strip_suffix('\'').filter(|inner| !inner.contains('\''))
-        } else {
-            let special = |character: char| {
-                character.is_whitespace() || matches!(character, '\'' | '"' | '#' | '$' | '\\')
-            };
-            (!value.contains(special)).then_some(value)
-        };
-        let Some(value) = unquoted else {
-            return Err(format!("{file}:{number}: {key}: {VALUE_RULE}"));
-        };
 
-        if entries.insert(key.to_owned(), zeroize::Zeroizing::new(value.to_owned())).is_some() {
-            return Err(format!("{file}:{number}: {key}: set twice"));
+        if !keys.insert(key) {
+            errors.push(format!("{file}:{number}: {key}: set twice"));
+        }
+        match unquote(value) {
+            Ok(value) => drop(entries.insert(key.to_owned(), value)),
+            Err(error) => errors.push(format!("{file}:{number}: {key}: {error}")),
         }
     }
+    if !errors.0.is_empty() {
+        return Err(errors);
+    }
+    assert_eq!(entries.len(), keys.len(), "{file}: a key without its value");
     Ok(entries)
 }
 
-const VALUE_RULE: &str =
-    "a value with whitespace, \", #, $ or \\ goes in '...', and no value can hold a '";
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ValueError {
+    Plain,
+    SingleQuoted,
+    Unclosed,
+    PastQuote,
+    Dollar,
+    Escape,
+}
+
+impl std::fmt::Display for ValueError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let problem = match self {
+            Self::Plain => {
+                return formatter.write_str(
+                    "a value with whitespace, ', \", #, $ or \\ goes in '...' or \"...\"",
+                );
+            },
+            Self::SingleQuoted => {
+                return formatter.write_str(
+                    "a value that starts with ' ends its line with ' and holds no other ', \
+                     so one with a ' goes in \"...\"",
+                );
+            },
+            Self::Unclosed => "no closing \"",
+            Self::PastQuote => "text after the closing \"",
+            Self::Dollar => "an unescaped $",
+            Self::Escape => "an unknown escape",
+        };
+        write!(
+            formatter,
+            "{problem}: in \"...\", write \" as \\\", \\ as \\\\, $ as \\$ and a line break as \\n"
+        )
+    }
+}
+
+fn unquote(raw: &str) -> Result<zeroize::Zeroizing<String>, ValueError> {
+    if let Some(quoted) = raw.strip_prefix('"') {
+        return unescape(quoted);
+    }
+    if let Some(quoted) = raw.strip_prefix('\'') {
+        return quoted
+            .strip_suffix('\'')
+            .filter(|inner| !inner.contains('\''))
+            .map(|inner| zeroize::Zeroizing::new(inner.to_owned()))
+            .ok_or(ValueError::SingleQuoted);
+    }
+    let special = |character: char| {
+        character.is_whitespace() || matches!(character, '\'' | '"' | '#' | '$' | '\\')
+    };
+    if raw.contains(special) {
+        return Err(ValueError::Plain);
+    }
+    Ok(zeroize::Zeroizing::new(raw.to_owned()))
+}
+
+fn unescape(quoted: &str) -> Result<zeroize::Zeroizing<String>, ValueError> {
+    let mut value = zeroize::Zeroizing::new(String::with_capacity(quoted.len()));
+    let capacity = value.capacity();
+    let mut characters = quoted.chars();
+    loop {
+        let character = match characters.next().ok_or(ValueError::Unclosed)? {
+            '"' if characters.as_str().is_empty() => break,
+            '"' => return Err(ValueError::PastQuote),
+            '$' => return Err(ValueError::Dollar),
+            '\\' => match characters.next().ok_or(ValueError::Unclosed)? {
+                escaped @ ('"' | '\\' | '$') => escaped,
+                'n' => '\n',
+                _ => return Err(ValueError::Escape),
+            },
+            literal => literal,
+        };
+        value.push(character);
+    }
+    assert_eq!(value.capacity(), capacity, "the buffer grew as a value was unescaped");
+    Ok(value)
+}
 
 fn layer(
     base: std::collections::BTreeMap<String, zeroize::Zeroizing<String>>,
@@ -1209,7 +1301,7 @@ pub(crate) fn read_admin_grpc_socket() -> Result<std::net::SocketAddr, String> {
 
 fn read_admin_grpc_socket_with(
     process: Result<String, std::env::VarError>,
-    load_files: impl FnOnce() -> Result<std::collections::BTreeMap<String, Entry>, String>,
+    load_files: impl FnOnce() -> Result<std::collections::BTreeMap<String, Entry>, Errors>,
 ) -> Result<std::net::SocketAddr, String> {
     let files = match &process {
         Err(std::env::VarError::NotPresent) => load_files()?,
@@ -1605,6 +1697,33 @@ D=postgres://host/db?options=-c%20x=y
     }
 
     #[test]
+    fn a_double_quoted_value_is_its_text_with_the_escapes_read() {
+        let long = "x".repeat(4096);
+        let read = [
+            (r#""secret""#, "secret"),
+            (r#""""#, ""),
+            (r#""Alice's Mint""#, "Alice's Mint"),
+            (r#""a \"quoted\" \$var \\ path""#, r#"a "quoted" $var \ path"#),
+            (r#"" # not a comment = `é` 🥜 ""#, " # not a comment = `é` 🥜 "),
+            (r#""first\nsecond""#, "first\nsecond"),
+            (r#""\\n""#, r"\n"),
+            (r#""\\""#, r"\"),
+            (r#""\"""#, "\""),
+            (&format!("\"{long}\""), &long),
+        ];
+        for (raw, expected) in read {
+            for ending in ["", "\n", "\r\n"] {
+                let entries = crate::environment::parse(
+                    crate::environment::SettingsFile::Override,
+                    &format!("A={raw}{ending}"),
+                )
+                .unwrap();
+                assert_eq!(entries["A"].as_str(), expected, "{raw}{ending:?}");
+            }
+        }
+    }
+
+    #[test]
     fn a_line_that_could_mean_two_things_is_refused() {
         let refused = [
             ("A", "1: not KEY=value"),
@@ -1618,47 +1737,111 @@ D=postgres://host/db?options=-c%20x=y
         for (line, error) in refused {
             assert_eq!(
                 crate::environment::parse(crate::environment::SettingsFile::Override, line)
-                    .unwrap_err(),
-                format!("{}:{error}", crate::environment::SettingsFile::Override),
+                    .unwrap_err()
+                    .0,
+                [format!("{}:{error}", crate::environment::SettingsFile::Override)],
                 "{line}"
             );
         }
 
-        let value_error =
-            "a value with whitespace, \", #, $ or \\ goes in '...', and no value can hold a '";
-        for value in [
-            "secret ",
-            " secret",
-            "se\tcret",
-            "secret#x",
-            "$secret",
-            "se\\cret",
-            "\"secret\"",
-            "se'cret",
-            "'secret",
-            "secret'",
-            "'sec'ret'",
-            "'",
-        ] {
-            let error = crate::environment::parse(
-                crate::environment::SettingsFile::Override,
-                &format!("# first\nA_1={value}"),
-            )
-            .unwrap_err();
-            assert_eq!(
-                error,
-                format!("{}:2: A_1: {value_error}", crate::environment::SettingsFile::Override),
-                "{value}"
-            );
+        let refused = [
+            ("secret ", crate::environment::ValueError::Plain),
+            (" secret", crate::environment::ValueError::Plain),
+            (" \"secret\"", crate::environment::ValueError::Plain),
+            ("se\tcret", crate::environment::ValueError::Plain),
+            ("secret#x", crate::environment::ValueError::Plain),
+            ("$secret", crate::environment::ValueError::Plain),
+            ("se\\cret", crate::environment::ValueError::Plain),
+            ("se'cret", crate::environment::ValueError::Plain),
+            ("secret'", crate::environment::ValueError::Plain),
+            ("secret\"", crate::environment::ValueError::Plain),
+            ("'secret", crate::environment::ValueError::SingleQuoted),
+            ("'sec'ret'", crate::environment::ValueError::SingleQuoted),
+            ("'secret' # why", crate::environment::ValueError::SingleQuoted),
+            ("'secret\"", crate::environment::ValueError::SingleQuoted),
+            ("'", crate::environment::ValueError::SingleQuoted),
+            ("\"", crate::environment::ValueError::Unclosed),
+            ("\"secret", crate::environment::ValueError::Unclosed),
+            ("\"secret'", crate::environment::ValueError::Unclosed),
+            ("\"secret\\\"", crate::environment::ValueError::Unclosed),
+            ("\"secret\\", crate::environment::ValueError::Unclosed),
+            ("\"sec\"ret\"", crate::environment::ValueError::PastQuote),
+            ("\"secret\" # why", crate::environment::ValueError::PastQuote),
+            ("\"secret\" ", crate::environment::ValueError::PastQuote),
+            ("\"\"\"", crate::environment::ValueError::PastQuote),
+            ("\"$secret\"", crate::environment::ValueError::Dollar),
+            ("\"${SECRET}\"", crate::environment::ValueError::Dollar),
+            ("\"$(secret)\"", crate::environment::ValueError::Dollar),
+            ("\"secret$\"", crate::environment::ValueError::Dollar),
+            ("\"\\\\$secret\"", crate::environment::ValueError::Dollar),
+            ("\"se\\qcret\"", crate::environment::ValueError::Escape),
+            ("\"se\\'cret\"", crate::environment::ValueError::Escape),
+            ("\"se\\Ncret\"", crate::environment::ValueError::Escape),
+            ("\"se\\tcret\"", crate::environment::ValueError::Escape),
+            ("\"se\\rcret\"", crate::environment::ValueError::Escape),
+        ];
+        for (value, error) in refused {
+            assert_eq!(crate::environment::unquote(value).unwrap_err(), error, "{value}");
+            assert!(!error.to_string().contains("cret"), "{error}");
         }
     }
 
     #[test]
+    fn a_refused_value_is_told_how_to_be_written() {
+        let escapes = r#"in "...", write " as \", \ as \\, $ as \$ and a line break as \n"#;
+        for (error, expected) in [
+            (
+                crate::environment::ValueError::Plain,
+                r#"a value with whitespace, ', ", #, $ or \ goes in '...' or "...""#.to_owned(),
+            ),
+            (
+                crate::environment::ValueError::SingleQuoted,
+                "a value that starts with ' ends its line with ' and holds no other ', \
+                 so one with a ' goes in \"...\""
+                    .to_owned(),
+            ),
+            (crate::environment::ValueError::Unclosed, format!("no closing \": {escapes}")),
+            (
+                crate::environment::ValueError::PastQuote,
+                format!("text after the closing \": {escapes}"),
+            ),
+            (crate::environment::ValueError::Dollar, format!("an unescaped $: {escapes}")),
+            (crate::environment::ValueError::Escape, format!("an unknown escape: {escapes}")),
+        ] {
+            assert_eq!(error.to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn every_wrong_line_of_a_file_is_named() {
+        let text = "# first\nA=1\nB=two words\n\nC\nd=4\nE=\"$5\"\nF='6'\nB=7\nE=8 8";
+        let errors = crate::environment::parse(crate::environment::SettingsFile::Override, text)
+            .unwrap_err();
+        let file = crate::environment::SettingsFile::Override;
+        let plain = crate::environment::ValueError::Plain;
+        let dollar = crate::environment::ValueError::Dollar;
+        let expected = [
+            format!("{file}:3: B: {plain}"),
+            format!("{file}:5: not KEY=value"),
+            format!("{file}:6: a key is A-Z, 0-9 and _, and doesn't start with a digit"),
+            format!("{file}:7: E: {dollar}"),
+            format!("{file}:9: B: set twice"),
+            format!("{file}:10: E: set twice"),
+            format!("{file}:10: E: {plain}"),
+        ];
+        assert_eq!(errors.0, expected);
+        assert_eq!(String::from(errors), expected.join("\n"));
+    }
+
+    #[test]
     fn a_key_set_twice_in_a_file_is_refused() {
-        let error =
+        let errors =
             crate::environment::parse(crate::environment::SettingsFile::Base, "A=1\nB=2\nA=1")
                 .unwrap_err();
-        assert_eq!(error, format!("{}:3: A: set twice", crate::environment::SettingsFile::Base));
+        assert_eq!(
+            errors.0,
+            [format!("{}:3: A: set twice", crate::environment::SettingsFile::Base)]
+        );
     }
 
     #[test]
