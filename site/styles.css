@@ -1043,8 +1043,8 @@ footer {
   margin-bottom: calc(min(104svh, 116vw) * -0.33);
 }
 
-.live .truth .rose svg,
 .live footer .rose svg,
+.live .truth .rose svg,
 .live .set {
   will-change: transform;
 }
