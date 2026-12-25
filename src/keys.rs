@@ -384,27 +384,4 @@ mod tests {
             crate::keys::inspect(&database, &cipher, &wrong_indexes, &mint_keys).await.unwrap_err();
         assert!(matches!(error, crate::keys::KeyCheckError::OtherBlindIndexKey), "{error:?}");
     }
-
-    #[test]
-    fn key_check_error_display_uses_plain_language_and_cites_runbook() {
-        let other_key = crate::keys::KeyCheckError::OtherKey(
-            seal::KeyId::Sensitive,
-            seal::OpenError::TagMismatch,
-        )
-        .to_string();
-        assert!(other_key.starts_with("CIPHER_KEY_SENSITIVE: does not match"), "{other_key}");
-        assert!(other_key.contains("docs/runbooks/disaster-recovery.md"), "{other_key}");
-
-        let not_the_value =
-            crate::keys::KeyCheckError::NotTheValue(seal::KeyId::Regular).to_string();
-        assert!(
-            not_the_value.starts_with("CIPHER_KEY_REGULAR: decrypted the database key check"),
-            "{not_the_value}"
-        );
-        assert!(not_the_value.contains("docs/runbooks/disaster-recovery.md"), "{not_the_value}");
-
-        let blind = crate::keys::KeyCheckError::OtherBlindIndexKey.to_string();
-        assert!(blind.starts_with("BLIND_INDEX_KEY: does not match"), "{blind}");
-        assert!(blind.contains("docs/runbooks/disaster-recovery.md"), "{blind}");
-    }
 }

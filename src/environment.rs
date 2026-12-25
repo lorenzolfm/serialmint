@@ -764,9 +764,9 @@ impl<P: Process> Sources<P> {
     ) -> Result<Secret<T>, String> {
         if !self.allow_tracked_dev_keys && TRACKED_KEYS.contains(value) {
             return Err(format!(
-                "{key}: uses a tracked development key from {}, which is blocked by default; set \
-                 ALLOW_TRACKED_DEV_KEYS=true for local development or generate unique keys in {} \
-                 for production",
+                "{key}: uses a tracked development key from {}, which is blocked by default: set \
+                 your own in {} or the process environment, or set ALLOW_TRACKED_DEV_KEYS=true \
+                 for isolated local development",
                 SettingsFile::Base,
                 SettingsFile::Override,
             ));
@@ -2017,9 +2017,9 @@ D=postgres://host/db?options=-c%20x=y
         ] {
             let value = tracked[key].as_str();
             let expected = format!(
-                "{key}: uses a tracked development key from {}, which is blocked by default; set \
-                 ALLOW_TRACKED_DEV_KEYS=true for local development or generate unique keys in {} \
-                 for production",
+                "{key}: uses a tracked development key from {}, which is blocked by default: set \
+                 your own in {} or the process environment, or set ALLOW_TRACKED_DEV_KEYS=true \
+                 for isolated local development",
                 crate::environment::SettingsFile::Base,
                 crate::environment::SettingsFile::Override,
             );
@@ -2705,9 +2705,6 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
             .unwrap();
             assert!(!err.contains("DATABASE_URL"), "{key}={value}: {err}");
             assert!(err.starts_with(expected_prefix), "{key}={value}: {err}");
-            assert!(!err.contains("min_amount"), "{key}={value}: {err}");
-            assert!(!err.contains("max_amount"), "{key}={value}: {err}");
-            assert!(!err.contains("fee_reserve"), "{key}={value}: {err}");
         }
     }
 

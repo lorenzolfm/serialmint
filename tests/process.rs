@@ -317,8 +317,8 @@ async fn a_wrong_setting_stops_the_boot_and_is_named() {
                 ("CIPHER_KEY_SENSITIVE", "XnmfzTlR+QK/vA9cgEemHIUmRaWLYeb8P7EJqUqv0Ps="),
             ],
             error: "CIPHER_KEY_SENSITIVE: uses a tracked development key from .env, which is \
-                    blocked by default; set ALLOW_TRACKED_DEV_KEYS=true for local development or \
-                    generate unique keys in .env.override for production",
+                    blocked by default: set your own in .env.override or the process environment, \
+                    or set ALLOW_TRACKED_DEV_KEYS=true for isolated local development",
         },
         Refused {
             name: "bad",
@@ -1172,7 +1172,7 @@ async fn doctor_redacts_invalid_credentials_and_reports_all_skipped_checks() {
     assert_eq!(checks[1]["status"], "pass");
     for check in &checks[2..] {
         assert_eq!(check["status"], "skip");
-        assert!(check["detail"].as_str().unwrap().starts_with("skipped:"), "{text}");
+        assert!(check["detail"].as_str().unwrap().contains("missing or invalid"), "{text}");
     }
 }
 

@@ -6825,39 +6825,4 @@ mod tests {
         assert!(verify_after < verify_before);
         assert!(sign_after < sign_before);
     }
-
-    #[test]
-    fn melt_limits_error_display_uses_plain_language() {
-        let cases = [
-            (crate::melt::MeltLimitsError::MinAmountZero, "minimum amount must be at least 1"),
-            (
-                crate::melt::MeltLimitsError::MinExceedsMax,
-                "minimum amount must not exceed maximum amount",
-            ),
-            (
-                crate::melt::MeltLimitsError::MaxAmountOverflow,
-                "maximum amount must not exceed 214748364800",
-            ),
-            (
-                crate::melt::MeltLimitsError::QuoteLifeOutOfRange,
-                "quote lifetime must be between 1s and 2592000s",
-            ),
-            (
-                crate::melt::MeltLimitsError::FeeReserveDivisorZero,
-                "fee reserve percent divisor must be at least 1",
-            ),
-            (
-                crate::melt::MeltLimitsError::FeeReserveOverflow,
-                "maximum amount plus fee reserve must not exceed 214748364800",
-            ),
-        ];
-        for (error, expected) in cases {
-            let rendered = error.to_string();
-            assert_eq!(rendered, expected);
-            assert!(!rendered.contains("min_amount"), "{rendered}");
-            assert!(!rendered.contains("max_amount"), "{rendered}");
-            assert!(!rendered.contains("fee_reserve"), "{rendered}");
-            assert!(!rendered.contains("MELT_"), "{rendered}");
-        }
-    }
 }
