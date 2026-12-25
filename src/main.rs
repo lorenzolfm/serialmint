@@ -214,7 +214,9 @@ async fn serve(
             },
             () = tokio::time::sleep(migrate_wait.get()) => {
                 break 'ran failed(&format!(
-                    "MIGRATE_WAIT_SECONDS={}: the migrations' lock was held for all of it",
+                    "MIGRATE_WAIT_SECONDS={}: timed out waiting for the database migration lock: \
+                     another instance may hold it, or the database may not be answering, so check \
+                     both before increasing MIGRATE_WAIT_SECONDS",
                     migrate_wait.get().as_secs(),
                 ))
             },
@@ -240,7 +242,9 @@ async fn serve(
             crate::readiness::CheckStatus::Warn => {
                 tracing::warn!(detail = %postgres.detail, "database readiness warning");
             },
-            crate::readiness::CheckStatus::Fail => break 'ran failed(&postgres.detail),
+            crate::readiness::CheckStatus::Skip | crate::readiness::CheckStatus::Fail => {
+                break 'ran failed(&postgres.detail);
+            },
         }
         let ran = match held.migrate().await {
             Ok(ran) => ran,

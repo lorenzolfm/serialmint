@@ -593,6 +593,10 @@ message GetControlsResponse {
   OperationalControlsChange last_change = 4;
   OperationalLimits limits = 5;
   optional string effective_motd = 6;
+  oneof configured_motd {
+    string configured_motd_text = 7;
+    google.protobuf.Empty configured_motd_unset = 8;
+  }
 }
 
 message SetControlsRequest {

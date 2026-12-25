@@ -109,6 +109,7 @@
 
 <style>
 	.skip {
+		--copper: var(--rail-copper);
 		position: absolute;
 		left: -999px;
 		z-index: 1;
@@ -125,6 +126,8 @@
 		min-height: 100dvh;
 	}
 	aside {
+		color-scheme: dark;
+		--copper: var(--rail-copper);
 		position: sticky;
 		top: 0;
 		display: flex;
@@ -164,7 +167,7 @@
 		color: var(--rail-ink);
 	}
 	nav a[aria-current='page'] {
-		background: #1d4a42;
+		background: var(--rail-raised);
 		color: #ffffff;
 	}
 	.who {
@@ -188,7 +191,7 @@
 		color: var(--rail-ink);
 	}
 	.who button:hover:not(:disabled) {
-		background: #1d4a42;
+		background: var(--rail-raised);
 	}
 	.frame main {
 		display: grid;

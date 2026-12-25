@@ -50,7 +50,7 @@ test('releasing a melt needs the LND check, a reason and a passkey', async () =>
 	});
 	render(Melts);
 	await screen.findByText('Stuck: retries ran out');
-	await press('Release');
+	await press('Release melt 7');
 	expect(dialog().textContent).toContain('the holder gets the money twice');
 	const go = within(dialog()).getByRole('button', { name: /Release ecash/ });
 	expect(go).toHaveProperty('disabled', false);
@@ -93,7 +93,7 @@ test('settling a melt shows inline errors and skips passkey on invalid input', a
 	});
 	render(Melts);
 	await screen.findByText('Sent, no result yet');
-	await press('Settle');
+	await press('Settle melt 7');
 	await type(/^Payment preimage/, 'abcd', dialog());
 	await type(/^Routing fee paid/, 'nope', dialog());
 	await submit();
@@ -119,7 +119,7 @@ test('settling a melt sends the preimage and the fee and tells the change', asyn
 	});
 	render(Melts);
 	await screen.findByText('Sent, no result yet');
-	await press('Settle');
+	await press('Settle melt 7');
 	await type(/^Payment preimage/, PREIMAGE.toUpperCase(), dialog());
 	await type(/^Routing fee paid/, '12', dialog());
 	await type(/^Reason/, 'paid in LND', dialog());
@@ -144,7 +144,7 @@ test('an answer without an outcome is not told as a release', async () => {
 	});
 	render(Melts);
 	await screen.findByText('Stuck: retries ran out');
-	await press('Release');
+	await press('Release melt 7');
 	await type(/^Reason/, 'failed in LND', dialog());
 	await tick(/this payment failed for good/, dialog());
 	await submit();
@@ -158,7 +158,7 @@ test('a melt that is still being paid offers no release', async () => {
 	});
 	render(Melts);
 	await screen.findByText('Being paid');
-	expect(screen.queryByRole('button', { name: 'Release' })).toBeNull();
+	expect(screen.queryByRole('button', { name: /^Release/ })).toBeNull();
 });
 
 test('an admin who only lists melts gets no actions', async () => {
@@ -167,8 +167,8 @@ test('an admin who only lists melts gets no actions', async () => {
 	});
 	render(Melts);
 	await screen.findByText('Stuck: retries ran out');
-	expect(screen.queryByRole('button', { name: 'Settle' })).toBeNull();
-	expect(screen.queryByRole('button', { name: 'Release' })).toBeNull();
+	expect(screen.queryByRole('button', { name: /^Settle/ })).toBeNull();
+	expect(screen.queryByRole('button', { name: /^Release/ })).toBeNull();
 });
 
 test('more melts load after the ones shown', async () => {
@@ -240,8 +240,7 @@ test('turning minting off changes only minting, after a passkey', async () => {
 	});
 	render(Controls);
 	expect(await screen.findByText('500,000 sat')).toBeTruthy();
-	const [mint] = screen.getAllByRole('button', { name: 'Turn off' });
-	mint?.click();
+	await press('Turn off minting');
 	await screen.findByRole('dialog');
 	expect(dialog().textContent).toContain('refuses every new mint quote');
 	await submit();
@@ -259,6 +258,7 @@ test('an admin who cannot change controls sees no switches', async () => {
 	await signedIn(['GetControls'], { getControls: () => ({ motd: 'Hello' }) });
 	render(Controls);
 	expect(await screen.findByText('Hello')).toBeTruthy();
+	expect(screen.getByText('Override')).toBeTruthy();
 	expect(screen.queryAllByRole('button')).toHaveLength(0);
 });
 
@@ -297,6 +297,111 @@ test('setting a message counts UTF-8 bytes and reports invalid input inline', as
 		motdUpdate: { case: 'set', value: 'Hello' },
 		proof: PASSKEY_PROOF
 	});
+});
+
+test('controls shows the startup MINT_MOTD with its source and no clear button', async () => {
+	await signedIn(['GetControls', 'SetControls'], {
+		getControls: () => ({
+			effectiveMotd: 'Scheduled maintenance',
+			configuredMotd: { case: 'configuredMotdText', value: 'Scheduled maintenance' }
+		})
+	});
+	render(Controls);
+	expect(await screen.findByText('Scheduled maintenance')).toBeTruthy();
+	expect(screen.getByText('From MINT_MOTD')).toBeTruthy();
+	expect(screen.getByText(/overrides it without redeploying/)).toBeTruthy();
+	expect(screen.getByRole('button', { name: 'Set a message' })).toBeTruthy();
+	expect(screen.queryByRole('button', { name: 'Clear message' })).toBeNull();
+});
+
+test('controls shows the empty message state when no MOTD is active', async () => {
+	await signedIn(['GetControls', 'SetControls'], {
+		getControls: () => ({ configuredMotd: { case: 'configuredMotdUnset', value: {} } })
+	});
+	render(Controls);
+	expect(await screen.findByText('No message is shown to wallets.')).toBeTruthy();
+	expect(screen.queryByText('Override')).toBeNull();
+	expect(screen.queryByText('From MINT_MOTD')).toBeNull();
+	expect(screen.getByRole('button', { name: 'Set a message' })).toBeTruthy();
+	expect(screen.queryByRole('button', { name: 'Clear message' })).toBeNull();
+});
+
+test('clearing an override previews configured MINT_MOTD and refreshes to it', async () => {
+	passkey();
+	let override: string | undefined = 'Paused now';
+	const setControls = vi.fn(() => {
+		override = undefined;
+		return {};
+	});
+	await signedIn(['GetControls', 'SetControls'], {
+		getControls: () => ({
+			motd: override,
+			effectiveMotd: override ?? 'Scheduled maintenance',
+			configuredMotd: { case: 'configuredMotdText', value: 'Scheduled maintenance' }
+		}),
+		setControls
+	});
+	render(Controls);
+	expect(await screen.findByText('Paused now')).toBeTruthy();
+	expect(screen.getByText('Override')).toBeTruthy();
+	await press('Clear message');
+	expect(dialog().textContent).toContain('will see MINT_MOTD instead');
+	expect(dialog().textContent).toContain('Scheduled maintenance');
+	await submit();
+	await waitFor(() => expect(notice.text).toBe('The message is cleared.'));
+	expect(sent(setControls)).toMatchObject({
+		motdUpdate: { case: 'clear' },
+		proof: PASSKEY_PROOF
+	});
+	expect(await screen.findByText('From MINT_MOTD')).toBeTruthy();
+	expect(screen.getByText('Scheduled maintenance')).toBeTruthy();
+});
+
+test('clearing an override without MINT_MOTD states wallets will see no message', async () => {
+	passkey();
+	let override: string | undefined = 'Paused now';
+	const setControls = vi.fn(() => {
+		override = undefined;
+		return {};
+	});
+	await signedIn(['GetControls', 'SetControls'], {
+		getControls: () => ({
+			motd: override,
+			effectiveMotd: override,
+			configuredMotd: { case: 'configuredMotdUnset', value: {} }
+		}),
+		setControls
+	});
+	render(Controls);
+	expect(await screen.findByText('Paused now')).toBeTruthy();
+	await press('Clear message');
+	expect(dialog().textContent?.replace(/\s+/g, ' ')).toContain(
+		'No MINT_MOTD is set, so wallets will see no message.'
+	);
+	await submit();
+	await waitFor(() => expect(notice.text).toBe('The message is cleared.'));
+	expect(await screen.findByText('No message is shown to wallets.')).toBeTruthy();
+});
+
+test.each([
+	['without the effective message', { motd: 'Legacy pause' }],
+	['without the configured message', { motd: 'Legacy pause', effectiveMotd: 'Legacy pause' }]
+])('clearing an override on an older server %s does not guess the fallback', async (_, answer) => {
+	await signedIn(['GetControls', 'SetControls'], { getControls: () => answer });
+	render(Controls);
+	expect(await screen.findByText('Legacy pause')).toBeTruthy();
+	expect(screen.getByText('Override')).toBeTruthy();
+	await press('Clear message');
+	const told = dialog().textContent?.replace(/\s+/g, ' ');
+	expect(told).toContain('They see MINT_MOTD instead, if the mint has one.');
+	expect(told).not.toContain('No MINT_MOTD is set');
+});
+
+test('an older server that reports no message is not told as showing none', async () => {
+	await signedIn(['GetControls'], { getControls: () => ({}) });
+	render(Controls);
+	expect(await screen.findByText(/No message is set here\./)).toBeTruthy();
+	expect(screen.queryByText('No message is shown to wallets.')).toBeNull();
 });
 
 test('a cron is switched off only after a confirmation', async () => {
@@ -581,7 +686,7 @@ test('an authenticator app shows its key, then the recovery codes once', async (
 	expect(container.textContent).not.toContain('JBSWY3DP');
 	await press('I saved them');
 	expect(container.textContent).not.toContain('aaaa-bbbb');
-	expect(await screen.findByRole('button', { name: 'Remove' })).toBeTruthy();
+	expect(await screen.findByRole('button', { name: 'Remove authenticator app' })).toBeTruthy();
 });
 
 test('the dashboard puts what is owed next to what is held and the cap', async () => {

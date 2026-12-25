@@ -255,15 +255,16 @@ email and prompt for `yes` when stdin and stderr are terminals. If either is red
 
 ### Deployment checks
 
-Run `serialmint doctor` with the server's settings. Add `--json` for the overall `ok` and
-`status` fields and a `checks` array with each check's name, status and detail. The command
-checks configuration (`environment`), cron and outbox registrations and cron switches
-(`cron_and_outbox`), PostgreSQL TLS posture, what `sslmode=prefer` negotiated and custom CA dates
-(`postgres_tls`), PostgreSQL capacity, recovery state and write privileges (`postgres_capacity`),
-pending migrations (`migrations`), stored keys and keysets (`encryption_keys`), the mint and melt
-circuit breakers (`operational_controls`), pinned LND certificate dates (`lnd_tls_certificate`),
-LND access and chain sync, and the stored node identity (`lnd_probe`). It opens no listeners, runs
-no migrations, writes no keys and creates no invoices or payments.
+Run `serialmint doctor` with the server's settings. Add `--json` for the overall `ok` and `status`
+fields and a `checks` array with each check's name, status (`pass`, `warn`, `fail` or `skip`) and
+detail. The command checks configuration (`environment`), cron and outbox registrations and cron
+switches (`cron_and_outbox`), PostgreSQL TLS posture, what `sslmode=prefer` negotiated and custom
+CA dates (`postgres_tls`), PostgreSQL capacity, recovery state and write privileges
+(`postgres_capacity`), pending migrations (`migrations`), stored keys and keysets
+(`encryption_keys`), the mint and melt circuit breakers (`operational_controls`), pinned LND
+certificate dates (`lnd_tls_certificate`), LND access and chain sync, and the stored node identity
+(`lnd_probe`). It opens no listeners, runs no migrations, writes no keys and creates no invoices or
+payments.
 
 On a migrated database with an empty `lightning_cursor` and no unpaid mint quotes, startup seeds
 the cursor from LND's newest settled invoice, if there is one. `lnd_probe` runs the same discovery
@@ -276,6 +277,11 @@ migrations, and `operational_controls` and `lnd_probe` warn that the circuit bre
 node identity binding wait for them. If mint tables are also missing, `postgres_capacity` warns
 that their write-privilege checks are skipped, or fails when the role lacks the schema `CREATE`
 privilege needed to create them.
+
+A check that can't run reports `skip`, and its detail says what blocked it: an invalid setting,
+which fails `environment`, or an unreachable database, which fails `migrations`. A skip says
+nothing about what the check would have found, so fix the failure and run the command again.
+
 A warning alone returns 0. Warnings include development keys being allowed, a `localhost` relying
 party, an `http://` origin, `postgres_tls` allowing plaintext (`sslmode=prefer` or
 `sslmode=disable`) on a remote host or a `DATABASE_TLS_CERT` expiring within 30 days,

@@ -10,6 +10,15 @@ struct DoctorReport {
 }
 
 impl DoctorReport {
+    fn new(checks: [crate::readiness::CheckResult; 9]) -> Self {
+        let any = |status| checks.iter().any(|check| check.status == status);
+        assert!(
+            any(crate::readiness::CheckStatus::Fail) || !any(crate::readiness::CheckStatus::Skip),
+            "a check was skipped, but none failed to block it"
+        );
+        Self { checks }
+    }
+
     fn status(&self) -> crate::readiness::CheckStatus {
         self.checks
             .iter()
@@ -134,8 +143,8 @@ async fn evaluate(settings: crate::environment::DoctorSettings) -> DoctorReport 
             ["postgres_capacity", "migrations", "encryption_keys", "operational_controls"].map(
                 |name| crate::readiness::CheckResult {
                     name,
-                    status: crate::readiness::CheckStatus::Fail,
-                    detail: "skipped: DATABASE_URL is missing or invalid".to_owned(),
+                    status: crate::readiness::CheckStatus::Skip,
+                    detail: "DATABASE_URL is missing or invalid".to_owned(),
                 },
             );
         let lnd = probe(DatabaseState::Unavailable).await;
@@ -143,19 +152,17 @@ async fn evaluate(settings: crate::environment::DoctorSettings) -> DoctorReport 
     };
     let [registrations, postgres_tls, capacity, migrations, keys, controls, lnd] = database_checks;
 
-    DoctorReport {
-        checks: [
-            environment,
-            registrations,
-            postgres_tls,
-            capacity,
-            migrations,
-            keys,
-            controls,
-            tls,
-            lnd,
-        ],
-    }
+    DoctorReport::new([
+        environment,
+        registrations,
+        postgres_tls,
+        capacity,
+        migrations,
+        keys,
+        controls,
+        tls,
+        lnd,
+    ])
 }
 
 async fn check_cron_and_outbox(
@@ -205,10 +212,11 @@ fn check_postgres_tls(
     let result =
         |status, detail| crate::readiness::CheckResult { name: "postgres_tls", status, detail };
     let fail = |detail| result(crate::readiness::CheckStatus::Fail, detail);
+    let skip = |detail| result(crate::readiness::CheckStatus::Skip, detail);
 
     let certificate = match database_tls_certificate {
         crate::environment::OptionalTlsCertificate::Invalid => {
-            return fail("skipped: DATABASE_TLS_CERT is invalid".to_owned());
+            return skip("DATABASE_TLS_CERT is invalid".to_owned());
         },
         crate::environment::OptionalTlsCertificate::Unset => None,
         crate::environment::OptionalTlsCertificate::Valid(bundle) => {
@@ -223,7 +231,7 @@ fn check_postgres_tls(
     };
 
     let Some((posture, connected)) = database else {
-        return fail("skipped: DATABASE_URL is missing or invalid".to_owned());
+        return skip("DATABASE_URL is missing or invalid".to_owned());
     };
 
     let (status, detail) = match posture {
@@ -460,8 +468,8 @@ fn check_postgres_capacity(
     let Some(pools) = pools else {
         return crate::readiness::CheckResult {
             name: "postgres_capacity",
-            status: crate::readiness::CheckStatus::Fail,
-            detail: "skipped: database pool settings are invalid".to_owned(),
+            status: crate::readiness::CheckStatus::Skip,
+            detail: "database pool settings are invalid".to_owned(),
         };
     };
     crate::readiness::evaluate_postgres_capacity(probed, pools, Some(migrations))
@@ -476,9 +484,8 @@ async fn check_encryption_keys(
     let (Some(cipher), Some(indexes), Some(mint_keys)) = (cipher, indexes, mint_keys) else {
         return crate::readiness::CheckResult {
             name: "encryption_keys",
-            status: crate::readiness::CheckStatus::Fail,
-            detail: "skipped: missing or invalid CIPHER_KEY_*, BLIND_INDEX_KEY or MINT_SEED"
-                .to_owned(),
+            status: crate::readiness::CheckStatus::Skip,
+            detail: "missing or invalid CIPHER_KEY_*, BLIND_INDEX_KEY or MINT_SEED".to_owned(),
         };
     };
     let database = match database {
@@ -493,8 +500,8 @@ async fn check_encryption_keys(
         DatabaseState::Unavailable => {
             return crate::readiness::CheckResult {
                 name: "encryption_keys",
-                status: crate::readiness::CheckStatus::Fail,
-                detail: "skipped: database is unavailable to inspect stored keys".to_owned(),
+                status: crate::readiness::CheckStatus::Skip,
+                detail: "database is unavailable to inspect stored keys".to_owned(),
             };
         },
     };
@@ -543,9 +550,11 @@ async fn check_operational_controls(database: DatabaseState<'_>) -> crate::readi
             };
         },
         DatabaseState::Unavailable => {
-            return failed(
-                "skipped: database is unavailable to read the circuit breakers".to_owned(),
-            );
+            return crate::readiness::CheckResult {
+                name: "operational_controls",
+                status: crate::readiness::CheckStatus::Skip,
+                detail: "database is unavailable to read the circuit breakers".to_owned(),
+            };
         },
     };
     let pool = database.pool();
@@ -569,8 +578,8 @@ fn check_lnd_tls_certificate(
     };
     let Some(certificate) = certificate else {
         return result(
-            crate::readiness::CheckStatus::Fail,
-            "skipped: LND_TLS_CERT is missing or invalid".to_owned(),
+            crate::readiness::CheckStatus::Skip,
+            "LND_TLS_CERT is missing or invalid".to_owned(),
         );
     };
     let assessment = match certificate.assess_validity(now) {
@@ -594,9 +603,11 @@ async fn check_lnd_probe(
     };
     let (Some(endpoint), Some(certificate), Some(macaroon)) = (endpoint, certificate, macaroon)
     else {
-        return failed(
-            "skipped: LND_ENDPOINT, LND_TLS_CERT, or LND_MACAROON is missing or invalid".to_owned(),
-        );
+        return crate::readiness::CheckResult {
+            name: "lnd_probe",
+            status: crate::readiness::CheckStatus::Skip,
+            detail: "LND_ENDPOINT, LND_TLS_CERT, or LND_MACAROON is missing or invalid".to_owned(),
+        };
     };
     let client = match serialmint::lightning::LndClient::connect_lazy(
         endpoint,
@@ -1015,11 +1026,11 @@ mx1J1A==
         let invalid = crate::environment::OptionalTlsCertificate::Invalid;
 
         let missing_url = crate::doctor::check_postgres_tls(None, &unset, validity.not_before);
-        assert_eq!(missing_url.status, crate::readiness::CheckStatus::Fail);
+        assert_eq!(missing_url.status, crate::readiness::CheckStatus::Skip);
 
         let bad_cert =
             crate::doctor::check_postgres_tls(Some(remote_require), &invalid, validity.not_before);
-        assert_eq!(bad_cert.status, crate::readiness::CheckStatus::Fail);
+        assert_eq!(bad_cert.status, crate::readiness::CheckStatus::Skip);
         assert!(bad_cert.detail.contains("DATABASE_TLS_CERT"));
 
         let req_sys =
@@ -1362,7 +1373,7 @@ mx1J1A==
             None,
         )
         .await;
-        assert_eq!(missing.status, crate::readiness::CheckStatus::Fail, "{missing:?}");
+        assert_eq!(missing.status, crate::readiness::CheckStatus::Skip, "{missing:?}");
         assert!(missing.detail.contains("missing or invalid"), "{missing:?}");
 
         let cipher = seal::testing::cipher();
@@ -1386,7 +1397,7 @@ mx1J1A==
             Some(&mint_keys),
         )
         .await;
-        assert_eq!(unavailable.status, crate::readiness::CheckStatus::Fail, "{unavailable:?}");
+        assert_eq!(unavailable.status, crate::readiness::CheckStatus::Skip, "{unavailable:?}");
         assert!(unavailable.detail.contains("unavailable"), "{unavailable:?}");
     }
 
@@ -1404,7 +1415,7 @@ mx1J1A==
             crate::doctor::check_operational_controls(crate::doctor::DatabaseState::Unavailable)
                 .await;
         assert_eq!(unavailable.name, "operational_controls");
-        assert_eq!(unavailable.status, crate::readiness::CheckStatus::Fail, "{unavailable:?}");
+        assert_eq!(unavailable.status, crate::readiness::CheckStatus::Skip, "{unavailable:?}");
         assert!(unavailable.detail.contains("unavailable"), "{unavailable:?}");
 
         let (unreachable, _close_pool) = database_runtime::Database::build(
@@ -1457,5 +1468,74 @@ mx1J1A==
         let parsed: serde_json::Value = serde_json::from_slice(&json).unwrap();
         assert_eq!(parsed["status"], "fail");
         assert_eq!(parsed["ok"], false);
+    }
+
+    #[test]
+    fn a_report_shows_each_skip_beside_the_failure_that_blocked_it() {
+        let report = crate::doctor::DoctorReport::new(std::array::from_fn(|index| {
+            let (name, status, detail) = if index == 0 {
+                ("environment", crate::readiness::CheckStatus::Fail, "DATABASE_URL: not set")
+            } else {
+                ("migrations", crate::readiness::CheckStatus::Skip, "DATABASE_URL is missing")
+            };
+            crate::readiness::CheckResult { name, status, detail: detail.to_owned() }
+        }));
+        assert_eq!(report.status(), crate::readiness::CheckStatus::Fail);
+
+        let mut text = Vec::new();
+        report.write_text(&mut text).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        assert!(text.contains("[FAIL] environment: DATABASE_URL: not set\n"), "{text}");
+        assert!(text.contains("[SKIP] migrations: DATABASE_URL is missing\n"), "{text}");
+
+        let mut json = Vec::new();
+        report.write_json(&mut json).unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(parsed["status"], "fail");
+        assert_eq!(parsed["ok"], false);
+        assert_eq!(parsed["checks"][1]["status"], "skip");
+    }
+
+    #[test]
+    #[should_panic = "a check was skipped, but none failed to block it"]
+    fn a_report_of_a_skip_that_no_failure_explains_is_refused() {
+        let _ = crate::doctor::DoctorReport::new(std::array::from_fn(|index| {
+            crate::readiness::CheckResult {
+                name: "migrations",
+                status: if index == 0 {
+                    crate::readiness::CheckStatus::Skip
+                } else {
+                    crate::readiness::CheckStatus::Pass
+                },
+                detail: "DATABASE_URL is missing".to_owned(),
+            }
+        }));
+    }
+
+    #[tokio::test]
+    async fn prerequisite_blocked_checks_report_skip() {
+        let missing_cert =
+            crate::doctor::check_lnd_tls_certificate(None, time::OffsetDateTime::UNIX_EPOCH);
+        assert_eq!(missing_cert.status, crate::readiness::CheckStatus::Skip);
+        assert!(missing_cert.detail.contains("LND_TLS_CERT"), "{missing_cert:?}");
+
+        let missing_lnd = crate::doctor::check_lnd_probe(
+            None,
+            None,
+            None,
+            None,
+            crate::doctor::DatabaseState::Unavailable,
+        )
+        .await;
+        assert_eq!(missing_lnd.status, crate::readiness::CheckStatus::Skip);
+        assert!(missing_lnd.detail.contains("LND_ENDPOINT"), "{missing_lnd:?}");
+
+        let invalid_pools = crate::doctor::check_postgres_capacity(
+            Err("unavailable"),
+            None,
+            &crate::readiness::MigrationState::Unavailable("unavailable".to_owned()),
+        );
+        assert_eq!(invalid_pools.status, crate::readiness::CheckStatus::Skip);
+        assert!(invalid_pools.detail.contains("database pool settings"), "{invalid_pools:?}");
     }
 }

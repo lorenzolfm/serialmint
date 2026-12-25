@@ -784,11 +784,14 @@ mod tests {
     #[test]
     fn mint_and_melt_limits_errors_give_the_exact_bounds() {
         for (error, expected) in [
-            (crate::mint::MintLimitsError::MinAmountZero, "min_amount must be at least 1"),
-            (crate::mint::MintLimitsError::MinExceedsMax, "min_amount must not exceed max_amount"),
+            (crate::mint::MintLimitsError::MinAmountZero, "minimum amount must be at least 1"),
+            (
+                crate::mint::MintLimitsError::MinExceedsMax,
+                "minimum amount must not exceed maximum amount",
+            ),
             (
                 crate::mint::MintLimitsError::MaxAmountOverflow,
-                "max_amount must not exceed 214748364800",
+                "maximum amount must not exceed 214748364800",
             ),
             (
                 crate::mint::MintLimitsError::QuoteLifeOutOfRange,
@@ -798,11 +801,14 @@ mod tests {
             assert_eq!(error.to_string(), expected);
         }
         for (error, expected) in [
-            (crate::melt::MeltLimitsError::MinAmountZero, "min_amount must be at least 1"),
-            (crate::melt::MeltLimitsError::MinExceedsMax, "min_amount must not exceed max_amount"),
+            (crate::melt::MeltLimitsError::MinAmountZero, "minimum amount must be at least 1"),
+            (
+                crate::melt::MeltLimitsError::MinExceedsMax,
+                "minimum amount must not exceed maximum amount",
+            ),
             (
                 crate::melt::MeltLimitsError::MaxAmountOverflow,
-                "max_amount must not exceed 214748364800",
+                "maximum amount must not exceed 214748364800",
             ),
             (
                 crate::melt::MeltLimitsError::QuoteLifeOutOfRange,
@@ -810,11 +816,11 @@ mod tests {
             ),
             (
                 crate::melt::MeltLimitsError::FeeReserveDivisorZero,
-                "fee_reserve_percent_divisor must be non-zero",
+                "fee reserve percent divisor must be at least 1",
             ),
             (
                 crate::melt::MeltLimitsError::FeeReserveOverflow,
-                "max_amount + fee_reserve must not exceed 214748364800",
+                "maximum amount plus fee reserve must not exceed 214748364800",
             ),
         ] {
             assert_eq!(error.to_string(), expected);

@@ -32,10 +32,12 @@ impl QuoteLimitsError {
         quote_life_min: std::time::Duration,
     ) -> std::fmt::Result {
         match self {
-            Self::MinAmountZero => formatter.write_str("min_amount must be at least 1"),
-            Self::MinExceedsMax => formatter.write_str("min_amount must not exceed max_amount"),
+            Self::MinAmountZero => formatter.write_str("minimum amount must be at least 1"),
+            Self::MinExceedsMax => {
+                formatter.write_str("minimum amount must not exceed maximum amount")
+            },
             Self::MaxAmountOverflow => {
-                write!(formatter, "max_amount must not exceed {AMOUNT_CAP}")
+                write!(formatter, "maximum amount must not exceed {AMOUNT_CAP}")
             },
             Self::QuoteLifeOutOfRange => write!(
                 formatter,
