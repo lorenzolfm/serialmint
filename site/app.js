@@ -189,7 +189,6 @@
       spent = $("#spent"),
       again = $(".again .stage");
     const truth = $(".truth"),
-      rolls = $$("article pre"),
       set = $(".set"),
       farewell = $("footer .rose");
 
@@ -357,7 +356,6 @@
         last: stops[2].offsetWidth,
         strip: strip.offsetWidth,
         truth: place(truth),
-        rolls: rolls.map(place),
         footer: place(set.parentElement),
       };
       againPinned = getComputedStyle(again).position === "sticky";
@@ -384,14 +382,6 @@
       if (truthTop < H && truthTop + lay.truth.height > 0) {
         spin(truth.firstElementChild, ((H - truthTop) / H) * 22);
       }
-      rolls.forEach((el, i) => {
-        const roll = lay.rolls[i],
-          top = roll.top - y;
-        if (top < H && top + roll.height > 0) {
-          const printed = span(H * 0.92 - top, 0, Math.min(roll.height, H * 0.5));
-          el.style.clipPath = `inset(0 -10px ${100 - 100 * printed}% -10px)`;
-        }
-      });
       const footerTop = lay.footer.top - y;
       if (footerTop < H) {
         const k = span(H - footerTop, 0, lay.footer.height);
