@@ -125,6 +125,8 @@
 		min-height: 100dvh;
 	}
 	aside {
+		color-scheme: dark;
+		--copper: #d9854e;
 		position: sticky;
 		top: 0;
 		display: flex;

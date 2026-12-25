@@ -23,7 +23,7 @@
 	--surface: light-dark(#ffffff, #10302b);
 	--raised: light-dark(#f4f7f1, #173b35);
 	--line: light-dark(#d3ddd3, #28504a);
-	--control-line: light-dark(#7d918a, #6f938b);
+	--control-line: light-dark(#697d76, #6f938b);
 	--ink: light-dark(#0a2b27, #eaf4ee);
 	--soft: light-dark(#4b635e, #a5bfb7);
 	--accent: light-dark(#0f6a52, #7fd0ae);
@@ -40,7 +40,7 @@
 	--rail: #0a2b27;
 	--rail-ink: #e4f1ea;
 	--rail-soft: #a5bfb7;
-	--copper: #d9854e;
+	--copper: light-dark(#a84f17, #d9854e);
 	--radius: 10px;
 	--display: 'Abril Fatface', 'Bodoni 72', Didot, Georgia, serif;
 	--serial: 'Share Tech Mono', ui-monospace, Menlo, Consolas, monospace;

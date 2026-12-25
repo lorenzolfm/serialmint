@@ -204,6 +204,7 @@
 	}
 	.meter {
 		height: 12px;
+		border: 1px solid var(--control-line);
 		border-radius: 999px;
 		background: var(--track);
 		overflow: hidden;
