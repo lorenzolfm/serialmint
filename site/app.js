@@ -8,7 +8,23 @@
   const span = (x, a, b) => clamp((x - a) / (b - a));
   const ease = (k) => k * k * (3 - 2 * k);
 
+  const status = $("#status");
+  let statusWrite = 0,
+    statusClear = 0;
+  const announceStatus = (message) => {
+    clearTimeout(statusWrite);
+    clearTimeout(statusClear);
+    status.textContent = "";
+    statusWrite = setTimeout(() => {
+      status.textContent = message;
+      statusClear = setTimeout(() => {
+        status.textContent = "";
+      }, 1800);
+    }, 50);
+  };
+
   for (const button of $$(".cmd button")) {
+    let reset = 0;
     button.addEventListener("click", async () => {
       const code = button.parentElement.querySelector("code");
       let said = "Copied";
@@ -19,9 +35,11 @@
         said = "Selected";
       }
       button.textContent = said;
-      $("#status").textContent =
-        said === "Copied" ? "Copied to the clipboard" : "Selected, copy it with your keyboard";
-      setTimeout(() => {
+      announceStatus(
+        said === "Copied" ? "Copied to the clipboard" : "Selected, copy it with your keyboard",
+      );
+      clearTimeout(reset);
+      reset = setTimeout(() => {
         button.textContent = "Copy";
       }, 1800);
     });
@@ -110,6 +128,7 @@
       .reduce((sum, byte) => sum * 256n + BigInt(byte), 0n);
     const signed = encode(add(coinPoint, times(envelope, mintKey)));
     note.textContent = resealed;
+    announceStatus(resealed);
     clearInterval(rolling);
     if (still.matches) {
       gave.textContent = signed;
