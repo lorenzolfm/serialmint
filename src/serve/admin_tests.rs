@@ -1473,6 +1473,7 @@ fn the_oneofs_of_a_response_are_a_permission_s_a_cron_s_and_a_keyset_s_unit() {
             (path("ListKeysets"), "keysets.status".to_owned()),
             (path("GetSolvency"), "channel_balance".to_owned()),
             (path("GetSolvency"), "paying_account".to_owned()),
+            (path("GetControls"), "configured_motd".to_owned()),
         ]
     );
     assert_eq!(public, []);

@@ -11867,6 +11867,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             }),
             limits: None,
             effective_motd: Some("Paused".to_owned()),
+            configured_motd: None,
         };
         crate::admin_cli::write_operational_controls(&mut plain, &get_response, false).unwrap();
         let plain = String::from_utf8(plain).unwrap();
@@ -12138,6 +12139,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             last_change: None,
             limits: None,
             effective_motd: None,
+            configured_motd: None,
         };
         let mint = Some("minting (new mint quotes)");
         let melt = Some("melting (new melt quotes and new melts)");
