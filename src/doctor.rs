@@ -75,6 +75,7 @@ async fn evaluate(settings: crate::environment::DoctorSettings) -> DoctorReport 
         errors,
         allow_tracked_dev_keys,
         relying_party,
+        mint_limits,
         database_url,
         database_tls_certificate,
         database_pools,
@@ -92,6 +93,7 @@ async fn evaluate(settings: crate::environment::DoctorSettings) -> DoctorReport 
         &errors,
         allow_tracked_dev_keys,
         relying_party.as_ref(),
+        mint_limits.as_ref(),
     );
     let certificate = lnd_tls_certificate.as_ref();
     let tls = check_lnd_tls_certificate(certificate, now);
@@ -626,44 +628,39 @@ async fn check_lnd_probe(
     if let Err(error) = client.probe_wallet_balance().await {
         return failed(error.to_string());
     }
-    let database = match database {
-        DatabaseState::Migrated(database) => database,
-        DatabaseState::PendingMigrations => {
-            return crate::readiness::CheckResult {
-                name: "lnd_probe",
-                status: crate::readiness::CheckStatus::Warn,
-                detail: format!(
-                    "LND reachable, synced, and macaroon has all required permissions; \
-                     node identity binding waits for migrations (identity_pubkey {})",
-                    node.identity_pubkey.to_hex(),
-                ),
-            };
+    let pay_macaroon_probe = client.probe_pay_macaroon().await;
+    let checked = match database {
+        DatabaseState::Migrated(database) => {
+            let pool = database.pool();
+            let inspection = database::within(
+                database::Budget::of(1),
+                features::mint::inspect_lightning_node(&pool, node.identity_pubkey),
+            );
+            match tokio::time::timeout(database::TRANSACTION_TIMEOUT, inspection).await {
+                Ok(Ok(
+                    binding @ (features::mint::LightningNodeInspection::Matched
+                    | features::mint::LightningNodeInspection::Unbound),
+                )) => check_cursor_bootstrap(&pool, &client, binding, node.identity_pubkey).await,
+                Ok(Err(error)) => failed(error.to_string()),
+                Err(_) => failed("database LND identity inspection timed out".to_owned()),
+            }
         },
-        DatabaseState::Unavailable => {
-            return crate::readiness::CheckResult {
-                name: "lnd_probe",
-                status: crate::readiness::CheckStatus::Warn,
-                detail: "LND reachable but no database to check the node identity".to_owned(),
-            };
+        DatabaseState::PendingMigrations => crate::readiness::CheckResult {
+            name: "lnd_probe",
+            status: crate::readiness::CheckStatus::Warn,
+            detail: format!(
+                "LND reachable, synced, and macaroon has all required permissions; \
+                 node identity binding waits for migrations (identity_pubkey {})",
+                node.identity_pubkey.to_hex(),
+            ),
+        },
+        DatabaseState::Unavailable => crate::readiness::CheckResult {
+            name: "lnd_probe",
+            status: crate::readiness::CheckStatus::Warn,
+            detail: "LND reachable but no database to check the node identity".to_owned(),
         },
     };
-    let pool = database.pool();
-    let inspection = database::within(
-        database::Budget::of(1),
-        features::mint::inspect_lightning_node(&pool, node.identity_pubkey),
-    );
-    match tokio::time::timeout(database::TRANSACTION_TIMEOUT, inspection).await {
-        Ok(Ok(
-            binding @ (features::mint::LightningNodeInspection::Matched
-            | features::mint::LightningNodeInspection::Unbound),
-        )) => {
-            let checked =
-                check_cursor_bootstrap(&pool, &client, binding, node.identity_pubkey).await;
-            with_pay_macaroon_probe(checked, client.probe_pay_macaroon().await)
-        },
-        Ok(Err(error)) => failed(error.to_string()),
-        Err(_) => failed("database LND identity inspection timed out".to_owned()),
-    }
+    with_pay_macaroon_probe(checked, pay_macaroon_probe)
 }
 
 fn with_pay_macaroon_probe(
