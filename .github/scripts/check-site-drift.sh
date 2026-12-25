@@ -7,6 +7,7 @@ admin_proto="${3:-proto/serialmint/admin/v1/admin.proto}"
 site_js="${4:-site/app.js}"
 readme="${5:-README.md}"
 site_css="${6:-site/styles.css}"
+transaction_rs="${7:-database_runtime/src/transaction.rs}"
 
 if [ ! -f "$site_html" ]; then
   echo "missing site file: ${site_html}" >&2
@@ -23,7 +24,7 @@ if [ ! -f "$admin_proto" ]; then
   exit 1
 fi
 
-for file in "$site_js" "$readme" "$site_css"; do
+for file in "$site_js" "$readme" "$site_css" "$transaction_rs"; do
   if [ ! -f "$file" ]; then
     echo "missing file: ${file}" >&2
     exit 1
@@ -90,6 +91,26 @@ fi
 if ! grep --quiet --fixed-strings 'serialmint doctor' "$site_html"; then
   fail "${site_html} must mention serialmint doctor"
 fi
+
+mapfile -t linked_anchors < <(
+  grep --only-matching --extended-regexp \
+    'href="https://github.com/lorenzolfm/serialmint#[^"]+' "$site_html" | sed 's/.*#//'
+)
+mapfile -t readme_anchors < <(
+  sed -nE 's/^#+ //p' "$readme" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9 _-]//g; s/ /-/g'
+)
+
+for anchor in "${linked_anchors[@]}"; do
+  if ! in_list "$anchor" "${readme_anchors[@]}"; then
+    fail "${site_html} links to #${anchor}, which is not a heading in ${readme}"
+  fi
+done
+
+for anchor in cli-reference admin-methods admin-web-page; do
+  if ! in_list "$anchor" "${linked_anchors[@]}"; then
+    fail "${site_html} does not link to #${anchor} in ${readme}"
+  fi
+done
 
 mapfile -t head_issues < <(
   awk '
@@ -246,6 +267,17 @@ page_says() {
     fail "${site_html} does not say '$1', which is what the code has"
   fi
 }
+
+write_begin="ISOLATION LEVEL SERIALIZABLE READ WRITE NOT DEFERRABLE"
+if ! grep --quiet --fixed-strings "$write_begin" <<< "$(code_above_tests "$transaction_rs")"; then
+  fail "${transaction_rs} no longer begins a write with ${write_begin}"
+fi
+page_says "commit together in one SERIALIZABLE NOT DEFERRABLE PostgreSQL transaction"
+page_says "Unique keys enforce one spent record per proof, \
+one signature per output and one active keyset per unit"
+page_says "BLIND_INDEX_KEY creates lookup tags for encrypted fields"
+page_says "startup checks fail fast before listening if LND_TLS_CERT, \
+which pins the LND end-entity DER certificate, or the LND probe fails"
 
 grouped() {
   sed -E ':group; s/^([0-9]+)([0-9]{3})/\1,\2/; t group' <<< "$1"

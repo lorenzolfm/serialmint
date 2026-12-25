@@ -1005,8 +1005,10 @@ ever signed for 64 sat could have held this coin.</span></span></p>
 </div>
 <div class="act two">
 <h2>It’s good exactly once</h2>
-<p>Marking a coin spent and recording what replaces it commit together, in one serializable
-PostgreSQL transaction. The test mint was handed this coin twice. The second time, it answered:</p>
+<p>Marking a coin spent and recording what replaces it commit together in one
+<code>SERIALIZABLE NOT DEFERRABLE</code> PostgreSQL transaction. Unique keys enforce one spent
+record per proof, one signature per output and one active keyset per unit. The test mint was handed
+this coin twice. The second time, it answered:</p>
 <p class="serial refusal">{"detail":"proofs already spent","code":11001}</p>
 <p>A coin can be swapped for new ones, or handed in with a Lightning invoice for the mint to pay.
 Whatever is left of the routing fee comes back as change.</p>
@@ -1034,7 +1036,9 @@ PostgreSQL 18 and an LND node. Every printout on this roll came from the binary 
 <article>
 <h3>Ask it how it is</h3>
 <p><code>doctor</code> checks a deployment without opening a port, running a migration or writing a
-key. A failed check exits with 1, so a deploy can stop there.</p>
+key. A failed check exits with 1, so a deploy can stop there. On boot, startup checks fail fast
+before listening if <code>LND_TLS_CERT</code>, which pins the LND end-entity DER certificate, or
+the LND probe fails.</p>
 <pre><code><b>$ serialmint doctor</b>
 <s>[PASS]</s> environment: all settings valid
 <s>[PASS]</s> cron_and_outbox: 7 crons and 2 outbox handlers registered
@@ -1081,8 +1085,9 @@ effective_motd: &lt;none&gt;</code></pre>
 <article>
 <h3>Lock the books</h3>
 <p>Admin emails, second-factor secrets and the bodies in the audit log are sealed with AES-256-GCM,
-each kind under its own key, before PostgreSQL sees them. The coin ledger isn’t encrypted. Lose the
-keys or the mint seed and nobody can recover them, so <a
+each kind under its own key, before PostgreSQL sees them, while <code>BLIND_INDEX_KEY</code>
+creates lookup tags for encrypted fields. The coin ledger isn’t encrypted. Lose the keys or the
+mint seed and nobody can recover them, so <a
 href="https://github.com/lorenzolfm/serialmint/blob/main/docs/runbooks/disaster-recovery.md">back
 them up first</a>.</p>
 </article>
@@ -1144,7 +1149,11 @@ nix run .#dev -- run doctor</code><button type="button" data-copy="nix run .#dev
 <p class="lead">The first boot runs the migrations, so <code>doctor</code> comes after it, in a
 second terminal. For production there’s a release build and an OCI image: the <a
 href="https://github.com/lorenzolfm/serialmint#quickstart-single-node-deployment">README</a> covers
-both. serialmint is at version 0.1.0 and still moving.</p>
+both, along with the <a
+href="https://github.com/lorenzolfm/serialmint#cli-reference">CLI reference</a>, <a
+href="https://github.com/lorenzolfm/serialmint#admin-methods">admin methods</a> and <a
+href="https://github.com/lorenzolfm/serialmint#admin-web-page">admin web page</a>. serialmint is at
+version 0.1.0 and still moving.</p>
 <p class="lead">When something goes wrong there are runbooks for <a
 href="https://github.com/lorenzolfm/serialmint/blob/main/docs/runbooks/disaster-recovery.md"
 >disaster recovery</a>, <a
