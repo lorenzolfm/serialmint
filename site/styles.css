@@ -22,6 +22,7 @@
   --ink: #0a2b27;
   --paper: #f4f7f1;
   --copper: #d9854e;
+  --focus-ring: var(--ink);
   --display: "Abril Fatface", "Bodoni 72", Didot, Georgia, serif;
   --serial: "Share Tech Mono", ui-monospace, Menlo, Consolas, monospace;
   --text: "Libre Franklin", system-ui, sans-serif;
@@ -107,7 +108,7 @@ button {
   cursor: pointer;
 }
 :focus-visible {
-  outline: 3px solid currentColor;
+  outline: 3px solid var(--focus-ring);
   outline-offset: 4px;
 }
 .defs,
@@ -130,22 +131,31 @@ button {
 .skip:focus {
   top: 12px;
 }
+.skip:focus-visible {
+  box-shadow: 0 0 0 3px var(--paper);
+  outline: 3px solid var(--ink);
+  outline-offset: 3px;
+}
 
 .green {
   background: var(--green);
   color: var(--ink);
+  --focus-ring: var(--ink);
 }
 .paper {
   background: var(--paper);
   color: var(--ink);
+  --focus-ring: var(--ink);
 }
 .ink {
   background: var(--ink);
   color: var(--paper);
+  --focus-ring: var(--paper);
 }
 .copper {
   background: var(--copper);
   color: var(--ink);
+  --focus-ring: var(--ink);
 }
 
 header {
@@ -830,6 +840,7 @@ symbol {
   margin: 0 auto;
   padding: 60px clamp(18px, 6.4vw, 92px) 120px;
   background: var(--paper);
+  --focus-ring: var(--ink);
   clip-path: polygon(
     0 0,
     100% 0,
