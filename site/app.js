@@ -28,20 +28,25 @@
     });
   }
 
-  const breakers = $$("[data-breaker]");
+  const breakers = $$("[data-breaker]"),
+    answer = $("#answer");
+  const answerWith = (off) => {
+    const refusals = [
+      off[0] && '{"detail":"minting is disabled","code":20003}',
+      off[1] && '{"detail":"melting is disabled","code":20010}',
+    ].filter(Boolean);
+    return refusals.length
+      ? `A wallet asking for a quote gets ${refusals.join(" or ")}`
+      : "A wallet asking for a quote gets one.";
+  };
+  answer.parentElement.dataset.room = answerWith([true, true]);
   for (const breaker of breakers) {
     breaker.addEventListener("click", () => {
       breaker.setAttribute("aria-checked", String(breaker.getAttribute("aria-checked") !== "true"));
       const off = breakers.map((b) => b.getAttribute("aria-checked") === "false");
       $("#mint-out").textContent = off[0];
       $("#melt-out").textContent = off[1];
-      const refusals = [
-        off[0] && '{"detail":"minting is disabled","code":20003}',
-        off[1] && '{"detail":"melting is disabled","code":20010}',
-      ].filter(Boolean);
-      $("#answer").textContent = refusals.length
-        ? `A wallet asking for a quote gets ${refusals.join(" or ")}`
-        : "A wallet asking for a quote gets one.";
+      answer.textContent = answerWith(off);
     });
   }
 
@@ -90,7 +95,11 @@
   const encode = ([x, y]) => (y & 1n ? "03" : "02") + x.toString(16).padStart(64, "0");
 
   const gave = $("#gave"),
-    note = $("#labnote");
+    note = $("#labnote"),
+    room = note.closest(".room"),
+    resealed =
+      "New envelope, new signature, same coin. Your browser just worked it out on the real curve.";
+  room.dataset.room = room.textContent.replace(note.textContent, resealed);
   let coinPoint = null,
     mintKey = null,
     rolling = 0;
@@ -101,8 +110,7 @@
       .getRandomValues(new Uint8Array(32))
       .reduce((sum, byte) => sum * 256n + BigInt(byte), 0n);
     const signed = encode(add(coinPoint, times(envelope, mintKey)));
-    note.textContent =
-      "New envelope, new signature, same coin. Your browser just worked it out on the real curve.";
+    note.textContent = resealed;
     clearInterval(rolling);
     if (still.matches) {
       gave.textContent = signed;
