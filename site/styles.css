@@ -1094,7 +1094,7 @@ footer {
   right: 18px;
   bottom: var(--gap);
   margin: 0 auto;
-  transform: translateY(calc(var(--slide, 1) * (100% + var(--gap))));
+  transform: translateY(calc(var(--slide) * (100% + var(--gap))));
 }
 .live .invoice .stage {
   padding-top: 13svh;

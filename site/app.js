@@ -390,8 +390,9 @@
         requestAnimationFrame(draw);
       }
     };
-    one.addEventListener("focusin", () => {
-      if (againPinned && Number(one.style.getPropertyValue("--slide")) !== 0)
+    one.addEventListener("focusin", ({ target }) => {
+      const moved = Number(one.style.getPropertyValue("--slide")) !== 0;
+      if (againPinned && moved && target.matches(":focus-visible"))
         scrollTo({ top: pins.at(-1).top + pins.at(-1).run * 0.25 });
     });
     addEventListener("scroll", ask, { passive: true });
