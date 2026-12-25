@@ -14,6 +14,15 @@
 	let leaving = $state(false);
 
 	let pages = $derived(PAGES.filter(({ needs }) => needs.every((method) => session.can(method))));
+	let title = $derived(
+		session.status === 'must-change-password'
+			? 'Choose a new password · serialmint admin'
+			: session.status === 'unreachable'
+				? 'Admin unavailable · serialmint admin'
+				: session.status === 'restoring'
+					? 'Opening · serialmint admin'
+					: null
+	);
 
 	async function leave() {
 		leaving = true;
@@ -28,6 +37,12 @@
 		}
 	}
 </script>
+
+<svelte:head>
+	{#if title !== null}
+		<title>{title}</title>
+	{/if}
+</svelte:head>
 
 {#snippet told()}
 	<div class="told" role="status">
@@ -94,6 +109,7 @@
 	<main class="alone">
 		<div class="card stack">
 			<p class="brand">serialmint <span>admin</span></p>
+			<h1>Admin unavailable</h1>
 			<p class="banner bad" role="alert">{session.problem}</p>
 			<div class="row">
 				<button type="button" class="primary" onclick={() => void session.restore()}>
