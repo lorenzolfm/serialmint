@@ -8,6 +8,8 @@ mod collector;
 mod leader;
 #[path = "process/lnd.rs"]
 mod lnd;
+#[path = "process/postgres.rs"]
+mod postgres;
 #[path = "process/shutdown.rs"]
 mod shutdown;
 #[path = "process/telemetry.rs"]
@@ -1048,6 +1050,90 @@ async fn doctor_passes_healthy_stack_and_is_read_only_without_leaking_secrets() 
     {
         assert!(!json_stdout.contains(secret), "doctor leaked secret in JSON: {json_stdout}");
     }
+}
+
+#[tokio::test]
+async fn doctor_reports_the_live_tls_state_of_sslmode_prefer_and_exits_0() {
+    let test_database = database::testing::test_database().await;
+    let lnd = lnd::MockLnd::start(LND_MACAROON.1).await;
+    let ca = postgres::RemotePostgres::ca_base64();
+    for (name, tls, negotiated) in [
+        (
+            "doctor_prefer_encrypted",
+            postgres::Tls::Offered,
+            "sslmode=prefer on a remote host negotiated TLS; ",
+        ),
+        (
+            "doctor_prefer_plaintext",
+            postgres::Tls::Declined,
+            "sslmode=prefer on a remote host fell back to plaintext; ",
+        ),
+    ] {
+        let remote = postgres::RemotePostgres::start(test_database.url(), tls).await;
+        let url = remote.url("prefer");
+        let doctor = async |format: &[&str]| {
+            let mut command =
+                booted::command(name, &url, Some(&lnd), &[("DATABASE_TLS_CERT", ca.as_str())]);
+            let output = command.arg("doctor").args(format).output();
+            let output = tokio::time::timeout(WAIT_MAX, output).await.unwrap().unwrap();
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert_eq!(output.status.code(), Some(0), "{stdout}");
+            stdout
+        };
+
+        let text = doctor(&[]).await;
+        let line = line_of(&text, "postgres_tls");
+        assert!(line.starts_with(&format!("[WARN] postgres_tls: {negotiated}")), "{line}");
+
+        let report: serde_json::Value = serde_json::from_str(&doctor(&["--json"]).await).unwrap();
+        assert_eq!(report["ok"], true, "{report}");
+        let checks = report["checks"].as_array().unwrap();
+        let check = checks.iter().find(|check| check["name"] == "postgres_tls").unwrap();
+        assert_eq!(check["status"], "warn");
+        assert!(check["detail"].as_str().unwrap().starts_with(negotiated), "{check}");
+    }
+}
+
+#[tokio::test]
+async fn doctor_does_not_ask_for_tls_on_a_server_whose_certificate_is_untrusted() {
+    let test_database = database::testing::test_database().await;
+    let tls = postgres::Tls::Offered;
+    let remote = postgres::RemotePostgres::start(test_database.url(), tls).await;
+    let mut command = booted::command("doctor_untrusted_tls", &remote.url("prefer"), None, &[]);
+    let output = tokio::time::timeout(WAIT_MAX, command.arg("doctor").output()).await;
+    let output = output.unwrap().unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    let line = line_of(&stdout, "postgres_tls");
+    assert!(line.starts_with("[WARN] postgres_tls: "), "{line}");
+    assert!(line.contains("live TLS state unknown: "), "{line}");
+    assert!(line.contains("invalid peer certificate: UnknownIssuer"), "{line}");
+    assert!(line.ends_with("; set sslmode=require once a connection negotiates TLS"), "{line}");
+}
+
+#[tokio::test]
+async fn serve_warns_once_at_boot_only_of_a_remote_database_that_allows_plaintext() {
+    let boots = [
+        ("remote_prefer", "0.0.0.0:1", "?sslmode=prefer", Some("sslmode=prefer")),
+        ("remote_disable", "0.0.0.0:1", "?sslmode=disable", Some("sslmode=disable")),
+        ("remote_require", "0.0.0.0:1", "?sslmode=require", None),
+        ("loopback_prefer", "127.0.0.1:1", "?sslmode=prefer", None),
+        ("loopback_disable", "127.0.0.1:1", "?sslmode=disable", None),
+        ("unix", "%2Fnonexistent", "", None),
+    ]
+    .map(async |(name, host, options, warned)| {
+        let name = format!("serve_tls_posture_{name}");
+        let url = format!("postgres://serialmint@{host}/serialmint{options}");
+        let ended = booted::Booted::refused(&name, &url, &[]).await;
+        let warnings: Vec<_> =
+            ended.stdout.lines().filter(|line| line.contains("DATABASE_URL has")).collect();
+        assert_eq!(warnings.len(), usize::from(warned.is_some()), "{name}: {}", ended.stdout);
+        for (warning, sslmode) in warnings.into_iter().zip(warned) {
+            assert!(warning.contains("WARN"), "{warning}");
+            assert!(warning.contains(sslmode), "{warning}");
+        }
+    });
+    futures_util::future::join_all(boots).await;
 }
 
 #[tokio::test]

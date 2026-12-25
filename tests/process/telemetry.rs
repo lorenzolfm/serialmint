@@ -1601,6 +1601,34 @@ async fn each_served_pool_and_the_lightning_client_export_their_metrics() {
 }
 
 #[tokio::test]
+async fn a_remote_database_that_declines_tls_is_served_warned_of_and_counted() {
+    let collector = crate::collector::Collector::start().await;
+    let endpoint = collector.endpoint();
+    let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str())];
+    let test_database = database::testing::test_database().await;
+    let tls = crate::postgres::Tls::Declined;
+    let remote = crate::postgres::RemotePostgres::start(test_database.url(), tls).await;
+    let name = "a_remote_database_that_declines_tls";
+    let booted = crate::booted::Booted::start(name, &remote.url("prefer"), &environment).await;
+    let ended = booted.terminate().await;
+    ended.well();
+    let warnings = lines_with(&ended.stdout, &["WARN", "DATABASE_URL has sslmode=prefer"]);
+    assert_eq!(warnings.len(), 1, "{}", ended.stdout);
+
+    let metrics = collector.metrics();
+    let metric = "serialmint.database.connections_opened";
+    for (key, value) in [
+        ("connection.transport", "plaintext"),
+        ("connection.target", "remote"),
+        ("connection.sslmode", "prefer"),
+    ] {
+        let opened = counter(&metrics, metric, key, value);
+        assert!(opened.is_some_and(|opened| opened > 0), "{key}={value}: {opened:?}");
+    }
+    assert_eq!(counter(&metrics, metric, "connection.transport", "tls"), None);
+}
+
+#[tokio::test]
 async fn active_circuit_breakers_are_said_at_boot_and_exported_until_cleared() {
     let collector = crate::collector::Collector::start().await;
     let endpoint = collector.endpoint();

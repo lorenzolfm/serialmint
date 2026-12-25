@@ -164,6 +164,7 @@ async fn serve(
         .map_err(|error| format!("outbox: {error}"))?;
 
     let database_tls_certificate = database_url.expose().tls_certificate().cloned();
+    let database_tls_posture = database_url.expose().tls_posture();
     let databases = crate::databases::Databases::build(database_url.expose(), &database_pools);
     drop(database_url);
 
@@ -183,6 +184,9 @@ async fn serve(
     for warning in
         crate::readiness::environment_warnings(allow_tracked_dev_keys, Some(&relying_party))
     {
+        tracing::warn!("{warning}");
+    }
+    if let Some(warning) = crate::readiness::postgres_tls_warning(database_tls_posture) {
         tracing::warn!("{warning}");
     }
     if mint_limits.liabilities_max().is_none() {

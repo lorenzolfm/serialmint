@@ -182,6 +182,7 @@ async fn postgres_probe_reports_capacity_recovery_pred_locks_and_privileges() {
     assert!(probe.missing_write_privileges.is_empty(), "{:?}", probe.missing_write_privileges);
     assert!(probe.missing_write_tables.is_empty(), "{:?}", probe.missing_write_tables);
     assert!(probe.can_create_in_schema);
+    assert_eq!(probe.transport, crate::tls::Transport::Unix);
 
     let db_name: String = client.query_one("SELECT current_database()", &[]).await.unwrap().get(0);
     let role = format!("{db_name}_ro");

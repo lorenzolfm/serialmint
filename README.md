@@ -258,12 +258,12 @@ email and prompt for `yes` when stdin and stderr are terminals. If either is red
 Run `serialmint doctor` with the server's settings. Add `--json` for the overall `ok` and
 `status` fields and a `checks` array with each check's name, status and detail. The command
 checks configuration (`environment`), cron and outbox registrations and cron switches
-(`cron_and_outbox`), PostgreSQL TLS posture and custom CA dates (`postgres_tls`), PostgreSQL
-capacity, recovery state and write privileges (`postgres_capacity`), pending migrations
-(`migrations`), stored keys and keysets (`encryption_keys`), the mint and melt circuit breakers
-(`operational_controls`), pinned LND certificate dates (`lnd_tls_certificate`), LND access and
-chain sync, and the stored node identity (`lnd_probe`). It opens no listeners, runs no
-migrations, writes no keys and creates no invoices or payments.
+(`cron_and_outbox`), PostgreSQL TLS posture, what `sslmode=prefer` negotiated and custom CA dates
+(`postgres_tls`), PostgreSQL capacity, recovery state and write privileges (`postgres_capacity`),
+pending migrations (`migrations`), stored keys and keysets (`encryption_keys`), the mint and melt
+circuit breakers (`operational_controls`), pinned LND certificate dates (`lnd_tls_certificate`),
+LND access and chain sync, and the stored node identity (`lnd_probe`). It opens no listeners, runs
+no migrations, writes no keys and creates no invoices or payments.
 
 On a migrated database with an empty `lightning_cursor` and no unpaid mint quotes, startup seeds
 the cursor from LND's newest settled invoice, if there is one. `lnd_probe` runs the same discovery
@@ -780,8 +780,19 @@ certificates, or the PEM CA bundle in `DATABASE_TLS_CERT` when set. This include
 `sslmode=prefer`: when the server offers TLS with a certificate that fails verification, such as a
 self-signed one, the connection fails. Set `DATABASE_TLS_CERT` to trust the server's CA, or
 `sslmode=disable` on a trusted network. When the server declines TLS, `sslmode=prefer` falls back to
-plaintext, which logs a warning over TCP, and `serialmint doctor` flags non-loopback hosts that
-allow it.
+plaintext, and each such TCP connection logs a warning.
+
+`sslmode=prefer` and `sslmode=disable` allow plaintext, so on a host that isn't loopback:
+
+- The server logs one `WARN` at boot that names the mode. It still starts.
+- `serialmint_database_connections_opened_total` counts the connections by `connection_transport`
+  (see [Metrics](#metrics)).
+- `serialmint doctor` warns in `postgres_tls`. A warning alone still exits with 0. With
+  `sslmode=prefer` it connects and says whether the connection `negotiated TLS` or
+  `fell back to plaintext`. If it can't find out, it says `live TLS state unknown` and why.
+
+To require TLS, enable it on the server, check that `postgres_tls` says `negotiated TLS`, and then
+set `sslmode=require`. While the server declines TLS, `sslmode=require` can't connect.
 
 ### Cryptographic Secrets
 
@@ -906,6 +917,7 @@ histogram also has `_bucket`, `_sum` and `_count` series.
 | `serialmint_lightning_call_duration_seconds` | `lightning_operation`, `error_type` | LND calls. |
 | `serialmint_lnd_tls_certificate_remaining_seconds` | | Remaining LND TLS cert validity (s). |
 | `serialmint_database_tls_certificate_remaining_seconds` | | Same for `DATABASE_TLS_CERT` (s). |
+| `serialmint_database_connections_opened_total` | target, sslmode, transport | TCP connections. |
 | `serialmint_settlement_listening` | | 1 while subscribed to LND's settled invoices, else 0. |
 | `serialmint_quotes` | `quote_kind`, `quote_state` | Quotes that have yet to finish. |
 | `serialmint_quote_rate_limited_total` | `endpoint`, `scope` | Rate-limited REST requests. |
@@ -975,6 +987,19 @@ histogram also has `_bucket`, `_sum` and `_count` series.
   unset. Alert below `2592000` (30 days) and page on `== 0`. PostgreSQL connections don't check
   the CAs' own dates, so they go on working after a CA expires. Rotate with the PostgreSQL TLS CA
   section of the [liability reconciliation runbook](docs/runbooks/liability-reconciliation.md).
+- `serialmint_database_connections_opened_total` counts the PostgreSQL connections that a pod opened
+  over TCP. `connection_transport` is `tls` or `plaintext`, `connection_sslmode` is `disable`,
+  `prefer` or `require`, and `connection_target` is `remote` when `DATABASE_URL` names any host that
+  isn't loopback, else `loopback`. Unix sockets aren't counted. Alert on remote plaintext:
+
+  ```promql
+  sum(serialmint_database_connections_opened_total{
+    connection_transport="plaintext", connection_target="remote"
+  }) > 0
+  ```
+
+  Compare the total and not its `increase()`, which misses the connections that a pod opens before
+  its first export. The total starts again with the pod.
 - `serialmint_quotes` is counted once a minute, for `mint` quotes `unpaid` or `paid` (and not yet
   fully issued) and `melt` quotes `unpaid` or `pending`. Finished quotes aren't counted. Expired
   unpaid quotes are, until `expire-quotes` deletes them.
