@@ -3,6 +3,7 @@ pub(super) struct Limited {
     permits: std::sync::Arc<tokio::sync::Semaphore>,
     peers: std::sync::Arc<crate::serve::peers::PeerConnections>,
     trusted_proxies: std::sync::Arc<features::forwarded::TrustedProxies>,
+    rejections: crate::serve::rejections::Rejections,
     client_wait_max: std::time::Duration,
     connection_lifetime_max: std::time::Duration,
 }
@@ -15,6 +16,7 @@ impl Limited {
         client_wait_max: std::time::Duration,
         connection_lifetime_max: std::time::Duration,
         trusted_proxies: std::sync::Arc<features::forwarded::TrustedProxies>,
+        meter: &opentelemetry::metrics::Meter,
     ) -> Self {
         assert!(connections_max > 0);
         assert!(connections_max <= tokio::sync::Semaphore::MAX_PERMITS);
@@ -26,6 +28,7 @@ impl Limited {
             permits: std::sync::Arc::new(tokio::sync::Semaphore::new(connections_max)),
             peers: crate::serve::peers::PeerConnections::new(connections_per_ip_max),
             trusted_proxies,
+            rejections: crate::serve::rejections::Rejections::new(telemetry::Listener::Rest, meter),
             client_wait_max,
             connection_lifetime_max,
         }
@@ -47,6 +50,7 @@ impl axum::serve::Listener for Limited {
                 Peer::TrustedProxy
             } else {
                 let Some(permit) = self.peers.try_acquire(address.ip()) else {
+                    self.rejections.per_ip_cap(address.ip());
                     drop(stream);
                     continue;
                 };
@@ -188,6 +192,18 @@ mod tests {
         connection_lifetime: std::time::Duration,
         trusted_proxies: features::forwarded::TrustedProxies,
     ) -> (crate::serve::limit::Limited, std::net::SocketAddr) {
+        let meter = telemetry::meter();
+        limited_on(permits, per_ip, client_wait, connection_lifetime, trusted_proxies, &meter).await
+    }
+
+    async fn limited_on(
+        permits: usize,
+        per_ip: usize,
+        client_wait: std::time::Duration,
+        connection_lifetime: std::time::Duration,
+        trusted_proxies: features::forwarded::TrustedProxies,
+        meter: &opentelemetry::metrics::Meter,
+    ) -> (crate::serve::limit::Limited, std::net::SocketAddr) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let limited = crate::serve::limit::Limited::new(
@@ -197,6 +213,7 @@ mod tests {
             client_wait,
             connection_lifetime,
             std::sync::Arc::new(trusted_proxies),
+            meter,
         );
         (limited, address)
     }
@@ -293,6 +310,39 @@ mod tests {
         drop(second_held);
         assert!(limited.peers.active.lock().unwrap().is_empty());
         assert_eq!(limited.permits.available_permits(), 3);
+    }
+
+    #[tokio::test]
+    async fn each_connection_past_the_per_ip_cap_is_counted_and_the_first_is_warned_of() {
+        const EXCESS: usize = 5;
+        let observed = crate::testing::Observed::start();
+        let (mut limited, address) = limited_on(
+            2,
+            1,
+            CLIENT_WAIT,
+            WAIT_MAX,
+            features::forwarded::TrustedProxies::none(),
+            &observed.meter(),
+        )
+        .await;
+
+        let _first = connect_from(std::net::Ipv4Addr::LOCALHOST, address).await;
+        let (_first_held, _) = tokio::time::timeout(WAIT_MAX, limited.accept()).await.unwrap();
+        assert_eq!(observed.rejected("rest", "per_ip_cap"), 0);
+
+        let mut excess = Vec::with_capacity(EXCESS);
+        for _ in 0..EXCESS {
+            excess.push(connect_from(std::net::Ipv4Addr::LOCALHOST, address).await);
+        }
+        let _other = connect_from(std::net::Ipv4Addr::new(127, 0, 0, 2), address).await;
+        let (_other_held, _) = tokio::time::timeout(WAIT_MAX, limited.accept()).await.unwrap();
+
+        assert_eq!(observed.rejected("rest", "per_ip_cap"), u64::try_from(EXCESS).unwrap());
+        assert_eq!(observed.rejected("rest", "peer_addr_unavailable"), 0);
+        let warnings = observed.warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("listener=\"rest\""), "{warnings:?}");
+        assert!(warnings[0].contains("peer=127.0.0.1 "), "{warnings:?}");
     }
 
     #[tokio::test]

@@ -6,11 +6,18 @@ pub(super) struct LimitedIncoming {
     permits: tokio_util::sync::PollSemaphore,
     pending_permit: Option<tokio::sync::OwnedSemaphorePermit>,
     peers: std::sync::Arc<crate::serve::peers::PeerConnections>,
+    trusted_proxies: std::sync::Arc<features::forwarded::TrustedProxies>,
+    rejections: crate::serve::rejections::Rejections,
     limits: crate::serve::GrpcLimits,
 }
 
 impl LimitedIncoming {
-    pub(super) fn new(listener: tokio::net::TcpListener, limits: crate::serve::GrpcLimits) -> Self {
+    pub(super) fn new(
+        listener: tokio::net::TcpListener,
+        limits: crate::serve::GrpcLimits,
+        trusted_proxies: std::sync::Arc<features::forwarded::TrustedProxies>,
+        rejections: crate::serve::rejections::Rejections,
+    ) -> Self {
         let inner = tonic::transport::server::TcpIncoming::from(listener)
             .with_nodelay(Some(true))
             .with_keepalive(Some(limits.tcp_keepalive));
@@ -18,7 +25,7 @@ impl LimitedIncoming {
             tokio::sync::Semaphore::new(limits.connections_max.get()),
         ));
         let peers = crate::serve::peers::PeerConnections::new(limits.connections_per_ip_max);
-        Self { inner, permits, pending_permit: None, peers, limits }
+        Self { inner, permits, pending_permit: None, peers, trusted_proxies, rejections, limits }
     }
 }
 
@@ -46,16 +53,28 @@ impl tonic::codegen::tokio_stream::Stream for LimitedIncoming {
                     return std::task::Poll::Pending;
                 },
                 std::task::Poll::Ready(Some(Ok(stream))) => {
-                    let peer_permit =
-                        stream.peer_addr().ok().and_then(|peer| this.peers.try_acquire(peer.ip()));
-                    let Some(peer_permit) = peer_permit else {
-                        drop(stream);
-                        continue;
+                    let address = match stream.peer_addr() {
+                        Ok(address) => address.ip(),
+                        Err(error) => {
+                            this.rejections.peer_addr_unavailable(&error);
+                            drop(stream);
+                            continue;
+                        },
+                    };
+                    let peer = if this.trusted_proxies.trusts(address) {
+                        Peer::TrustedProxy
+                    } else {
+                        let Some(permit) = this.peers.try_acquire(address) else {
+                            this.rejections.per_ip_cap(address);
+                            drop(stream);
+                            continue;
+                        };
+                        Peer::Client { _permit: permit }
                     };
                     return std::task::Poll::Ready(Some(Ok(GrpcStream::new(
                         stream,
                         permit,
-                        peer_permit,
+                        peer,
                         &this.limits,
                     ))));
                 },
@@ -93,6 +112,11 @@ impl GrpcConnectInfo {
     }
 }
 
+enum Peer {
+    TrustedProxy,
+    Client { _permit: crate::serve::peers::PeerPermit },
+}
+
 enum Handshake {
     Waiting { remaining: std::num::NonZeroUsize },
     Done,
@@ -103,7 +127,7 @@ pub(super) struct GrpcStream {
     handshake: Handshake,
     idle: crate::serve::idle::IdleTimer,
     open_until: std::pin::Pin<Box<tokio::time::Sleep>>,
-    _peer_permit: crate::serve::peers::PeerPermit,
+    _peer: Peer,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
@@ -111,7 +135,7 @@ impl GrpcStream {
     fn new(
         stream: tokio::net::TcpStream,
         permit: tokio::sync::OwnedSemaphorePermit,
-        peer_permit: crate::serve::peers::PeerPermit,
+        peer: Peer,
         limits: &crate::serve::GrpcLimits,
     ) -> Self {
         Self {
@@ -122,7 +146,7 @@ impl GrpcStream {
                 limits.idle_timeout,
             ),
             open_until: Box::pin(tokio::time::sleep(limits.connection_open_max())),
-            _peer_permit: peer_permit,
+            _peer: peer,
             _permit: permit,
         }
     }
@@ -440,6 +464,25 @@ mod tests {
         handshake_wait: std::time::Duration,
         idle_wait: std::time::Duration,
     ) -> (crate::serve::grpc_limit::LimitedIncoming, std::net::SocketAddr) {
+        limited_behind(
+            features::forwarded::TrustedProxies::none(),
+            permits,
+            per_ip,
+            handshake_wait,
+            idle_wait,
+            &telemetry::meter(),
+        )
+        .await
+    }
+
+    async fn limited_behind(
+        trusted_proxies: features::forwarded::TrustedProxies,
+        permits: usize,
+        per_ip: usize,
+        handshake_wait: std::time::Duration,
+        idle_wait: std::time::Duration,
+        meter: &opentelemetry::metrics::Meter,
+    ) -> (crate::serve::grpc_limit::LimitedIncoming, std::net::SocketAddr) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let incoming = crate::serve::grpc_limit::LimitedIncoming::new(
@@ -451,6 +494,8 @@ mod tests {
                 idle_timeout: idle_wait,
                 ..crate::serve::GrpcLimits::PUBLIC
             },
+            std::sync::Arc::new(trusted_proxies),
+            crate::serve::rejections::Rejections::new(telemetry::Listener::Grpc, meter),
         );
         (incoming, address)
     }
@@ -489,6 +534,92 @@ mod tests {
 
         drop(held);
         tokio::time::timeout(WAIT_MAX, incoming.next()).await.unwrap().unwrap().unwrap();
+    }
+
+    async fn accept(
+        incoming: &mut crate::serve::grpc_limit::LimitedIncoming,
+    ) -> crate::serve::grpc_limit::GrpcStream {
+        tokio::time::timeout(WAIT_MAX, incoming.next()).await.unwrap().unwrap().unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_trusted_proxy_bypasses_the_per_ip_cap_but_not_connections_max_or_the_timeouts() {
+        let observed = crate::testing::Observed::start();
+        let trusted = "127.0.0.1/32".parse().unwrap();
+        let (mut incoming, address) =
+            limited_behind(trusted, 3, 1, HANDSHAKE_WAIT, IDLE_WAIT, &observed.meter()).await;
+
+        let mut clients = Vec::new();
+        let mut held = Vec::new();
+        for _ in 0..3 {
+            clients.push(connect_from(std::net::Ipv4Addr::LOCALHOST, address).await);
+            held.push(accept(&mut incoming).await);
+        }
+        assert!(incoming.peers.active.lock().unwrap().is_empty());
+
+        clients.push(connect_from(std::net::Ipv4Addr::LOCALHOST, address).await);
+        assert!(tokio::time::timeout(WAIT_REFUSED, incoming.next()).await.is_err());
+
+        let mut first = held.remove(0);
+        let read = tokio::time::timeout(WAIT_MAX, first.read(&mut [0; 1])).await.unwrap();
+        assert_eq!(read.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        drop(first);
+        held.push(accept(&mut incoming).await);
+
+        assert_eq!(observed.rejected("grpc", "per_ip_cap"), 0);
+        assert_eq!(observed.warnings(), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_isn_t_a_trusted_proxy_is_capped_counted_and_warned_of() {
+        const EXCESS: usize = 5;
+        let observed = crate::testing::Observed::start();
+        let trusted = "127.0.0.2/32".parse().unwrap();
+        let (mut incoming, address) =
+            limited_behind(trusted, 2, 1, HANDSHAKE_WAIT, IDLE_WAIT, &observed.meter()).await;
+
+        let _first = connect_from(std::net::Ipv4Addr::LOCALHOST, address).await;
+        let first_held = accept(&mut incoming).await;
+        let mut excess = Vec::with_capacity(EXCESS);
+        for _ in 0..EXCESS {
+            excess.push(connect_from(std::net::Ipv4Addr::LOCALHOST, address).await);
+        }
+        let proxy = std::net::Ipv4Addr::new(127, 0, 0, 2);
+        let _proxied = connect_from(proxy, address).await;
+        let proxied_held = accept(&mut incoming).await;
+
+        let peer = proxied_held.connect_info().remote_addr().unwrap().ip();
+        assert_eq!(peer, std::net::IpAddr::V4(proxy));
+        assert_eq!(incoming.peers.active.lock().unwrap().len(), 1);
+        assert_eq!(observed.rejected("grpc", "per_ip_cap"), u64::try_from(EXCESS).unwrap());
+        assert_eq!(observed.rejected("grpc", "peer_addr_unavailable"), 0);
+        let warnings = observed.warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("peer=127.0.0.1 "), "{warnings:?}");
+
+        drop(first_held);
+        assert!(incoming.peers.active.lock().unwrap().is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_connection_reset_before_it_is_accepted_is_counted_as_one_with_no_peer_address() {
+        let observed = crate::testing::Observed::start();
+        let trusted = features::forwarded::TrustedProxies::none();
+        let (mut incoming, address) =
+            limited_behind(trusted, 1, 1, HANDSHAKE_WAIT, IDLE_WAIT, &observed.meter()).await;
+
+        let reset = tokio::net::TcpStream::connect(address).await.unwrap();
+        reset.set_zero_linger().unwrap();
+        drop(reset);
+        let _client = tokio::net::TcpStream::connect(address).await.unwrap();
+        let _held = accept(&mut incoming).await;
+
+        assert_eq!(observed.rejected("grpc", "peer_addr_unavailable"), 1);
+        assert_eq!(observed.rejected("grpc", "per_ip_cap"), 0);
+        let warnings = observed.warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("reason=\"peer_addr_unavailable\""), "{warnings:?}");
     }
 
     #[tokio::test]

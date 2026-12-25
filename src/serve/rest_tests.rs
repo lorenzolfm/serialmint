@@ -121,6 +121,7 @@ async fn a_connection_waits_on_its_client_and_not_on_the_service() {
         CLIENT_WAIT,
         WAIT_MAX,
         std::sync::Arc::new(features::forwarded::TrustedProxies::none()),
+        &telemetry::meter(),
     );
     tokio::spawn(crate::serve::serve_on(listener, router, std::future::pending()));
 
@@ -163,6 +164,7 @@ async fn a_response_still_being_sent_outlives_the_connection_lifetime() {
         CLIENT_WAIT,
         LIFETIME,
         std::sync::Arc::new(features::forwarded::TrustedProxies::none()),
+        &telemetry::meter(),
     );
     tokio::spawn(crate::serve::serve_on(listener, router, std::future::pending()));
 
@@ -203,6 +205,7 @@ async fn a_websocket_connection_stays_alive_past_client_wait_max_and_releases_pe
         CLIENT_WAIT,
         WAIT_MAX,
         std::sync::Arc::new(features::forwarded::TrustedProxies::none()),
+        &telemetry::meter(),
     );
     tokio::spawn(crate::serve::serve_on(listener, router, std::future::pending()));
 
@@ -320,6 +323,7 @@ async fn ws_global_cap_rejects_excess_with_503_while_probes_and_info_succeed() {
         std::time::Duration::from_secs(5),
         WAIT_MAX,
         trusted_proxies,
+        &telemetry::meter(),
     );
     tokio::spawn(crate::serve::serve_on(listener, router, std::future::pending()));
 
@@ -399,6 +403,7 @@ async fn ws_per_ip_cap_rejects_single_source_with_429_and_honors_trusted_proxies
         std::time::Duration::from_secs(5),
         WAIT_MAX,
         trusted_proxies,
+        &telemetry::meter(),
     );
     tokio::spawn(crate::serve::serve_on(listener, router, std::future::pending()));
 
@@ -504,6 +509,7 @@ async fn quote_rate_limits_enforce_per_ip_and_global_budgets_and_honor_trusted_p
         std::time::Duration::from_secs(5),
         WAIT_MAX,
         trusted_proxies,
+        &telemetry::meter(),
     );
     tokio::spawn(crate::serve::serve_on(listener, router, std::future::pending()));
 
@@ -637,6 +643,7 @@ async fn quote_rate_limits_ignore_untrusted_forwarded_for_header() {
         std::time::Duration::from_secs(5),
         WAIT_MAX,
         trusted_proxies,
+        &telemetry::meter(),
     );
     tokio::spawn(crate::serve::serve_on(listener, router, std::future::pending()));
 
