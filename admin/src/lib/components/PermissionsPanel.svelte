@@ -34,6 +34,14 @@
 	let method = $state<Method | ''>('');
 	let ends = $state(false);
 	let until = $state('');
+	let methodError = $state<string | null>(null);
+	let untilError = $state<string | null>(null);
+
+	const id = $props.id();
+	const methodId = `${id}-method`;
+	const methodErrorId = `${id}-method-error`;
+	const untilId = `${id}-until`;
+	const untilErrorId = `${id}-until-error`;
 
 	let live = $derived(permissions.data?.filter((one) => isLive(one)) ?? []);
 	let past = $derived(permissions.data?.filter((one) => !isLive(one)) ?? []);
@@ -50,12 +58,23 @@
 		method = '';
 		ends = false;
 		until = '';
+		methodError = null;
+		untilError = null;
 		asking = 'grant';
 	}
 
 	function askRevoke(held: Permission) {
 		method = methodName(held.method) as Method;
+		methodError = null;
+		untilError = null;
 		asking = 'revoke';
+	}
+
+	function validate(): boolean {
+		if (asking !== 'grant') return true;
+		methodError = method === '' ? 'Pick a permission to grant.' : null;
+		untilError = ends && expiry === null ? 'Enter when the permission ends in UTC.' : null;
+		return methodError === null && untilError === null;
 	}
 
 	async function confirm(proof: Proof) {
@@ -181,7 +200,7 @@
 		confirmLabel={asking === 'grant' ? 'Grant permission' : 'Revoke permission'}
 		danger={asking === 'revoke'}
 		stepUp="passkey"
-		ready={method !== '' && (!ends || expiry !== null)}
+		{validate}
 		onconfirm={confirm}
 		onclose={() => (asking = null)}
 	>
@@ -204,23 +223,50 @@
 			{/if}
 		{/snippet}
 		{#if asking === 'grant'}
-			<label class="field">
-				<span>Permission</span>
-				<select required bind:value={method}>
+			<div class="field">
+				<label for={methodId}>Permission</label>
+				<select
+					id={methodId}
+					required
+					aria-invalid={methodError !== null ? 'true' : undefined}
+					aria-describedby={methodError !== null ? methodErrorId : undefined}
+					bind:value={method}
+					onchange={() => (methodError = null)}
+				>
 					<option value="" disabled>Pick one</option>
 					{#each grantable as one (one)}<option value={one}>{one}</option>{/each}
 				</select>
+				{#if methodError !== null}
+					<p id={methodErrorId} class="field-error">{methodError}</p>
+				{/if}
 				{#if method !== ''}<small>{meaningOf(method)}</small>{/if}
-			</label>
+			</div>
 			<label class="choice">
-				<input type="checkbox" bind:checked={ends} />
+				<input
+					type="checkbox"
+					bind:checked={ends}
+					onchange={() => {
+						if (!ends) untilError = null;
+					}}
+				/>
 				<span>End it at a set time</span>
 			</label>
 			{#if ends}
-				<label class="field">
-					<span>Ends at (UTC)</span>
-					<input type="datetime-local" required bind:value={until} />
-				</label>
+				<div class="field">
+					<label for={untilId}>Ends at (UTC)</label>
+					<input
+						id={untilId}
+						type="datetime-local"
+						required
+						aria-invalid={untilError !== null ? 'true' : undefined}
+						aria-describedby={untilError !== null ? untilErrorId : undefined}
+						bind:value={until}
+						oninput={() => (untilError = null)}
+					/>
+					{#if untilError !== null}
+						<p id={untilErrorId} class="field-error">{untilError}</p>
+					{/if}
+				</div>
 			{/if}
 		{/if}
 	</ConfirmDialog>

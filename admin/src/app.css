@@ -178,6 +178,7 @@ button.compact {
 	gap: 6px;
 }
 .field > span,
+.field > label:not(.choice),
 .field > legend {
 	font-weight: 600;
 	font-size: 14px;
@@ -198,6 +199,11 @@ textarea {
 	color: var(--ink);
 	font: 400 15px / 1.4 var(--text);
 }
+input[aria-invalid='true'],
+select[aria-invalid='true'],
+textarea[aria-invalid='true'] {
+	border-color: var(--bad);
+}
 input[type='checkbox'],
 input[type='radio'] {
 	width: 18px;
@@ -206,6 +212,15 @@ input[type='radio'] {
 	margin: 0;
 	flex: none;
 	accent-color: var(--accent);
+}
+input[type='checkbox'][aria-invalid='true'],
+input[type='radio'][aria-invalid='true'] {
+	outline: 2px solid var(--bad);
+	outline-offset: 2px;
+}
+.field-error {
+	color: var(--bad);
+	font-size: 13px;
 }
 textarea {
 	min-height: 76px;

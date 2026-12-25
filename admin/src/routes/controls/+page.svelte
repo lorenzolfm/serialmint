@@ -7,7 +7,7 @@
 	import PageHead from '#lib/components/PageHead.svelte';
 	import { api } from '#lib/api/client.ts';
 	import type { Proof } from '#lib/api/webauthn.ts';
-	import { dateTime, duration, sats, short } from '#lib/format.ts';
+	import { dateTime, duration, number, sats, short } from '#lib/format.ts';
 	import { Loaded } from '#lib/state/loaded.svelte.ts';
 	import { notice } from '#lib/state/notice.svelte.ts';
 	import { session } from '#lib/state/session.svelte.ts';
@@ -20,11 +20,14 @@
 
 	let change = $state<Change | null>(null);
 	let message = $state('');
+	let messageError = $state<string | null>(null);
+	const id = $props.id();
+	const motdId = `${id}-motd`;
+	const motdHintId = `${id}-motd-hint`;
+	const motdErrorId = `${id}-motd-error`;
 	let mintOff = $derived(controls.data?.mintDisabled ?? false);
 	let meltOff = $derived(controls.data?.meltDisabled ?? false);
-	let messageFits = $derived(
-		message.trim() !== '' && new TextEncoder().encode(message).length <= MOTD_BYTES_MAX
-	);
+	let messageBytes = $derived(new TextEncoder().encode(message).length);
 
 	onMount(() => {
 		if (session.can('GetControls')) void controls.refresh();
@@ -33,7 +36,22 @@
 
 	function ask(next: Change) {
 		message = controls.data?.motd ?? '';
+		messageError = null;
 		change = next;
+	}
+
+	function validate(): boolean {
+		if (change !== 'motd-set') return true;
+		if (message.trim() === '') {
+			messageError = 'Enter a message to show wallets.';
+			return false;
+		}
+		if (messageBytes > MOTD_BYTES_MAX) {
+			messageError = `Keep the message within ${number(MOTD_BYTES_MAX)} bytes.`;
+			return false;
+		}
+		messageError = null;
+		return true;
 	}
 
 	const words = $derived.by(() => {
@@ -232,7 +250,7 @@
 		confirmLabel={words.label}
 		danger={(change === 'mint' && !mintOff) || (change === 'melt' && !meltOff)}
 		stepUp="passkey"
-		ready={change !== 'motd-set' || messageFits}
+		{validate}
 		onconfirm={apply}
 		onclose={() => (change = null)}
 	>
@@ -259,10 +277,22 @@
 			{/if}
 		{/snippet}
 		{#if change === 'motd-set'}
-			<label class="field">
-				<span>Message</span>
-				<textarea required maxlength={MOTD_BYTES_MAX} bind:value={message}></textarea>
-			</label>
+			<div class="field">
+				<label for={motdId}>Message</label>
+				<textarea
+					id={motdId}
+					required
+					aria-invalid={messageError !== null ? 'true' : undefined}
+					aria-describedby={messageError !== null ? `${motdErrorId} ${motdHintId}` : motdHintId}
+					bind:value={message}
+					oninput={() => (messageError = null)}></textarea>
+				{#if messageError !== null}
+					<p id={motdErrorId} class="field-error">{messageError}</p>
+				{/if}
+				<small id={motdHintId}>
+					{number(messageBytes)} / {number(MOTD_BYTES_MAX)} bytes
+				</small>
+			</div>
 		{/if}
 	</ConfirmDialog>
 {/if}

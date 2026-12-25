@@ -21,6 +21,10 @@
 
 	let picked = $state.raw<{ message: DeadMessage; way: 'revive' | 'dismiss' } | null>(null);
 	let reason = $state('');
+	let reasonError = $state<string | null>(null);
+	const id = $props.id();
+	const reasonId = `${id}-reason`;
+	const reasonErrorId = `${id}-reason-error`;
 
 	onMount(() => {
 		if (session.can('ListDeadMessages')) void messages.refresh();
@@ -29,7 +33,22 @@
 
 	function ask(message: DeadMessage, way: 'revive' | 'dismiss') {
 		reason = '';
+		reasonError = null;
 		picked = { message, way };
+	}
+
+	function validate(): boolean {
+		if (picked?.way !== 'dismiss') return true;
+		if (reason.trim() === '') {
+			reasonError = 'Enter a reason for the admin log.';
+			return false;
+		}
+		if (!reasonGiven(reason)) {
+			reasonError = 'Keep the reason within 1,024 bytes.';
+			return false;
+		}
+		reasonError = null;
+		return true;
 	}
 
 	async function confirm() {
@@ -132,7 +151,7 @@
 		title={way === 'revive' ? `Revive message ${message.id}?` : `Dismiss message ${message.id}?`}
 		confirmLabel={way === 'revive' ? 'Revive message' : 'Delete message'}
 		danger={way === 'dismiss'}
-		ready={way === 'revive' || reasonGiven(reason)}
+		{validate}
 		onconfirm={confirm}
 		onclose={() => (picked = null)}
 	>
@@ -146,10 +165,20 @@
 			{/if}
 		{/snippet}
 		{#if way === 'dismiss'}
-			<label class="field">
-				<span>Reason, kept in the admin log</span>
-				<textarea required maxlength="1024" bind:value={reason}></textarea>
-			</label>
+			<div class="field">
+				<label for={reasonId}>Reason, kept in the admin log</label>
+				<textarea
+					id={reasonId}
+					required
+					maxlength="1024"
+					aria-invalid={reasonError !== null ? 'true' : undefined}
+					aria-describedby={reasonError !== null ? reasonErrorId : undefined}
+					bind:value={reason}
+					oninput={() => (reasonError = null)}></textarea>
+				{#if reasonError !== null}
+					<p id={reasonErrorId} class="field-error">{reasonError}</p>
+				{/if}
+			</div>
 		{/if}
 	</ConfirmDialog>
 {/if}
