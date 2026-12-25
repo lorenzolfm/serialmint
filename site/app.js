@@ -156,6 +156,7 @@
       H = 0,
       u = 0,
       narrow = false,
+      againPinned = false,
       queued = false;
 
     const hero = { sun: $("#sun"), open: $(".open"), under: $(".under"), rose: $(".hero .rose") };
@@ -186,7 +187,8 @@
       stops = $$(".stop"),
       hands = $(".hands .stage");
     const [one, two] = $$(".act"),
-      spent = $("#spent");
+      spent = $("#spent"),
+      again = $(".again .stage");
     const truth = $(".truth"),
       rolls = $$("article pre"),
       set = $(".set"),
@@ -318,6 +320,7 @@
         });
       },
       again(p) {
+        if (!againPinned) return;
         const go = span(p, 0.5, 0.6);
         one.style.opacity = 1 - span(go, 0, 0.5);
         one.style.pointerEvents = go > 0.3 ? "none" : "auto";
@@ -350,6 +353,8 @@
         top: road.offsetTop,
         last: stops[2].offsetWidth,
       };
+      againPinned = getComputedStyle(again).position === "sticky";
+      if (!againPinned) for (const el of [one, two, spent]) el.removeAttribute("style");
       for (const pin of pins) {
         pin.top = pin.el.getBoundingClientRect().top + scrollY;
         pin.run = Math.max(1, pin.el.offsetHeight - H);
@@ -391,7 +396,7 @@
       }
     };
     one.addEventListener("focusin", () => {
-      if (Number(one.style.opacity) < 0.5)
+      if (againPinned && Number(one.style.opacity) < 0.5)
         scrollTo({ top: pins.at(-1).top + pins.at(-1).run * 0.25 });
     });
     addEventListener("scroll", ask, { passive: true });
