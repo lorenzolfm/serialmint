@@ -764,8 +764,11 @@ impl<P: Process> Sources<P> {
     ) -> Result<Secret<T>, String> {
         if !self.allow_tracked_dev_keys && TRACKED_KEYS.contains(value) {
             return Err(format!(
-                "{key}: the public key that {} tracks, where a deployment sets its own",
-                SettingsFile::Base
+                "{key}: uses a tracked development key from {}, which is blocked by default: set \
+                 your own in {} or the process environment, or set ALLOW_TRACKED_DEV_KEYS=true \
+                 for isolated local development",
+                SettingsFile::Base,
+                SettingsFile::Override,
             ));
         }
         value.parse().map(Secret).map_err(|error| format!("{key}: {error}"))
@@ -831,7 +834,17 @@ impl<P: Process> Sources<P> {
         );
         let limits =
             features::mint::MintLimits::new(min_amount, max_amount, quote_life).map_err(|error| {
-                format!("MINT_MIN_AMOUNT, MINT_MAX_AMOUNT, MINT_QUOTE_LIFE_SECONDS: {error}")
+                let setting = match error {
+                    features::mint::MintLimitsError::MinAmountZero => "MINT_MIN_AMOUNT",
+                    features::mint::MintLimitsError::MinExceedsMax => {
+                        "MINT_MIN_AMOUNT, MINT_MAX_AMOUNT"
+                    },
+                    features::mint::MintLimitsError::MaxAmountOverflow => "MINT_MAX_AMOUNT",
+                    features::mint::MintLimitsError::QuoteLifeOutOfRange => {
+                        "MINT_QUOTE_LIFE_SECONDS"
+                    },
+                };
+                format!("{setting}: {error}")
             });
         errors.collect(limits).map(|limits| limits.with_liabilities_max(liabilities_max))
     }
@@ -877,10 +890,23 @@ impl<P: Process> Sources<P> {
                 fee_reserve_percent_divisor,
             )
             .map_err(|error| {
-                format!(
-                    "MELT_MIN_AMOUNT, MELT_MAX_AMOUNT, MELT_QUOTE_LIFE_SECONDS, \
-                     MELT_FEE_RESERVE_MIN, MELT_FEE_RESERVE_PERCENT_DIVISOR: {error}"
-                )
+                let setting = match error {
+                    features::melt::MeltLimitsError::MinAmountZero => "MELT_MIN_AMOUNT",
+                    features::melt::MeltLimitsError::MinExceedsMax => {
+                        "MELT_MIN_AMOUNT, MELT_MAX_AMOUNT"
+                    },
+                    features::melt::MeltLimitsError::MaxAmountOverflow => "MELT_MAX_AMOUNT",
+                    features::melt::MeltLimitsError::QuoteLifeOutOfRange => {
+                        "MELT_QUOTE_LIFE_SECONDS"
+                    },
+                    features::melt::MeltLimitsError::FeeReserveDivisorZero => {
+                        "MELT_FEE_RESERVE_PERCENT_DIVISOR"
+                    },
+                    features::melt::MeltLimitsError::FeeReserveOverflow => {
+                        "MELT_MAX_AMOUNT, MELT_FEE_RESERVE_MIN, MELT_FEE_RESERVE_PERCENT_DIVISOR"
+                    },
+                };
+                format!("{setting}: {error}")
             }),
         )
     }
@@ -1119,7 +1145,7 @@ impl<P: Process> Sources<P> {
 
     fn finish(self, errors: &mut Errors) {
         for (key, Entry { file, .. }) in self.files {
-            errors.push(format!("{file}: {key}: read by nothing"));
+            errors.push(format!("{file}: {key}: unknown or misspelled setting"));
         }
     }
 }
@@ -1954,7 +1980,7 @@ D=postgres://host/db?options=-c%20x=y
             let pairs = [(key, value)];
             let mut sources = crate::environment::Sources::new(files(""), process(&pairs));
             let error = sources.key::<String>(key).unwrap_err();
-            assert!(error.contains("public key"), "{error}");
+            assert!(error.contains("tracked development key"), "{error}");
             assert!(!error.contains(value));
         }
     }
@@ -1991,8 +2017,11 @@ D=postgres://host/db?options=-c%20x=y
         ] {
             let value = tracked[key].as_str();
             let expected = format!(
-                "{key}: the public key that {} tracks, where a deployment sets its own",
-                crate::environment::SettingsFile::Base
+                "{key}: uses a tracked development key from {}, which is blocked by default: set \
+                 your own in {} or the process environment, or set ALLOW_TRACKED_DEV_KEYS=true \
+                 for isolated local development",
+                crate::environment::SettingsFile::Base,
+                crate::environment::SettingsFile::Override,
             );
 
             let pairs = [(key, value)];
@@ -2064,9 +2093,12 @@ D=postgres://host/db?options=-c%20x=y
         assert_eq!(
             errors.finish().unwrap_err().0,
             [
-                format!("{}: UNREAD_BASE: read by nothing", crate::environment::SettingsFile::Base),
                 format!(
-                    "{}: UNREAD_OVERRIDE: read by nothing",
+                    "{}: UNREAD_BASE: unknown or misspelled setting",
+                    crate::environment::SettingsFile::Base
+                ),
+                format!(
+                    "{}: UNREAD_OVERRIDE: unknown or misspelled setting",
                     crate::environment::SettingsFile::Override
                 ),
             ]
@@ -2597,22 +2629,68 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
         assert_eq!(settings.melt_limits.fee_reserve(100), 7);
         assert_eq!(settings.melt_limits.fee_reserve(1_000), 20);
 
-        for (key, value) in [
-            ("MINT_MIN_AMOUNT", "0"),
-            ("MINT_MIN_AMOUNT", "2000000"),
-            ("MINT_MAX_AMOUNT", "214748364801"),
-            ("MINT_LIABILITIES_MAX", "0"),
-            ("MINT_LIABILITIES_MAX", ""),
-            ("MINT_LIABILITIES_MAX", "none"),
-            ("MINT_QUOTE_LIFE_SECONDS", "0"),
-            ("MINT_QUOTE_LIFE_SECONDS", "9"),
-            ("MINT_QUOTE_LIFE_SECONDS", "18446744073709551615"),
-            ("MELT_MIN_AMOUNT", "0"),
-            ("MELT_MAX_AMOUNT", "214748364801"),
-            ("MELT_QUOTE_LIFE_SECONDS", "0"),
-            ("MELT_QUOTE_LIFE_SECONDS", "18446744073709551615"),
-            ("MELT_FEE_RESERVE_MIN", "214748364800"),
-            ("MELT_FEE_RESERVE_PERCENT_DIVISOR", "0"),
+        for (key, value, expected_prefix) in [
+            ("MINT_MIN_AMOUNT", "0", "MINT_MIN_AMOUNT: minimum amount must be at least 1"),
+            (
+                "MINT_MIN_AMOUNT",
+                "2000000",
+                "MINT_MIN_AMOUNT, MINT_MAX_AMOUNT: minimum amount must not exceed maximum amount",
+            ),
+            (
+                "MINT_MAX_AMOUNT",
+                "214748364801",
+                "MINT_MAX_AMOUNT: maximum amount must not exceed 214748364800",
+            ),
+            ("MINT_LIABILITIES_MAX", "0", "MINT_LIABILITIES_MAX: "),
+            ("MINT_LIABILITIES_MAX", "", "MINT_LIABILITIES_MAX: empty"),
+            ("MINT_LIABILITIES_MAX", "none", "MINT_LIABILITIES_MAX: "),
+            (
+                "MINT_QUOTE_LIFE_SECONDS",
+                "0",
+                "MINT_QUOTE_LIFE_SECONDS: quote lifetime must be between 10s and 2592000s",
+            ),
+            (
+                "MINT_QUOTE_LIFE_SECONDS",
+                "9",
+                "MINT_QUOTE_LIFE_SECONDS: quote lifetime must be between 10s and 2592000s",
+            ),
+            (
+                "MINT_QUOTE_LIFE_SECONDS",
+                "18446744073709551615",
+                "MINT_QUOTE_LIFE_SECONDS: quote lifetime must be between 10s and 2592000s",
+            ),
+            ("MELT_MIN_AMOUNT", "0", "MELT_MIN_AMOUNT: minimum amount must be at least 1"),
+            (
+                "MELT_MIN_AMOUNT",
+                "2000000",
+                "MELT_MIN_AMOUNT, MELT_MAX_AMOUNT: minimum amount must not exceed maximum amount",
+            ),
+            (
+                "MELT_MAX_AMOUNT",
+                "214748364801",
+                "MELT_MAX_AMOUNT: maximum amount must not exceed 214748364800",
+            ),
+            (
+                "MELT_QUOTE_LIFE_SECONDS",
+                "0",
+                "MELT_QUOTE_LIFE_SECONDS: quote lifetime must be between 1s and 2592000s",
+            ),
+            (
+                "MELT_QUOTE_LIFE_SECONDS",
+                "18446744073709551615",
+                "MELT_QUOTE_LIFE_SECONDS: quote lifetime must be between 1s and 2592000s",
+            ),
+            (
+                "MELT_FEE_RESERVE_MIN",
+                "214748364800",
+                "MELT_MAX_AMOUNT, MELT_FEE_RESERVE_MIN, MELT_FEE_RESERVE_PERCENT_DIVISOR: \
+                 maximum amount plus fee reserve must not exceed 214748364800",
+            ),
+            (
+                "MELT_FEE_RESERVE_PERCENT_DIVISOR",
+                "0",
+                "MELT_FEE_RESERVE_PERCENT_DIVISOR: fee reserve percent divisor must be at least 1",
+            ),
         ] {
             let invalid = [
                 ("DATABASE_URL", "postgres://localhost/serialmint?sslmode=require"),
@@ -2626,6 +2704,7 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
             .err()
             .unwrap();
             assert!(!err.contains("DATABASE_URL"), "{key}={value}: {err}");
+            assert!(err.starts_with(expected_prefix), "{key}={value}: {err}");
         }
     }
 
@@ -2655,7 +2734,12 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
             "LND_MACAROON, LND_PAY_MACAROON: the same macaroon, so payments aren't separate"
         );
         let tracked = refused("false", "00000000000000000000000000000000");
-        assert!(tracked.contains("LND_PAY_MACAROON: the public key that .env tracks"), "{tracked}");
+        assert!(
+            tracked.contains("LND_PAY_MACAROON: uses a tracked development key from .env"),
+            "{tracked}"
+        );
+        assert!(tracked.contains("ALLOW_TRACKED_DEV_KEYS=true"), "{tracked}");
+        assert!(tracked.contains(".env.override"), "{tracked}");
     }
 
     #[test]

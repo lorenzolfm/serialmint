@@ -39,12 +39,12 @@ impl std::fmt::Display for MeltLimitsError {
             Self::MaxAmountOverflow => crate::quote_limits::QuoteLimitsError::MaxAmountOverflow,
             Self::QuoteLifeOutOfRange => crate::quote_limits::QuoteLimitsError::QuoteLifeOutOfRange,
             Self::FeeReserveDivisorZero => {
-                return formatter.write_str("fee_reserve_percent_divisor must be non-zero");
+                return formatter.write_str("fee reserve percent divisor must be at least 1");
             },
             Self::FeeReserveOverflow => {
                 return write!(
                     formatter,
-                    "max_amount + fee_reserve must not exceed {}",
+                    "maximum amount plus fee reserve must not exceed {}",
                     crate::quote_limits::AMOUNT_CAP
                 );
             },

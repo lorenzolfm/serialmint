@@ -27,23 +27,24 @@ pub(crate) enum KeyCheckError {
 impl std::fmt::Display for KeyCheckError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Database(error) => write!(formatter, "the key checks: {error}"),
+            Self::Database(error) => write!(formatter, "database key check failed: {error}"),
             Self::Keysets(error) => std::fmt::Display::fmt(error, formatter),
-            Self::Seal(error) => write!(formatter, "the key checks: {error}"),
+            Self::Seal(error) => write!(formatter, "key encryption check failed: {error}"),
             Self::OtherKey(id, error) => write!(
                 formatter,
-                "{}: not the key that the database's values are sealed under, as it didn't open \
-                 what the first boot sealed: {error}",
+                "{}: does not match the encryption key used to initialize this database ({error}); \
+                 see docs/runbooks/disaster-recovery.md",
                 crate::environment::key_setting(*id)
             ),
             Self::NotTheValue(id) => write!(
                 formatter,
-                "{}: opens the database's key check to another value, which no boot wrote",
+                "{}: decrypted the database key check to an unexpected value; \
+                 see docs/runbooks/disaster-recovery.md",
                 crate::environment::key_setting(*id)
             ),
             Self::OtherBlindIndexKey => formatter.write_str(
-                "BLIND_INDEX_KEY: not the key that the database's tags are under, as it makes \
-                 another tag of the key check than the first boot did",
+                "BLIND_INDEX_KEY: does not match the blind-index key used to initialize this \
+                 database; see docs/runbooks/disaster-recovery.md",
             ),
         }
     }
@@ -255,8 +256,9 @@ mod tests {
             assert_eq!(
                 error.to_string(),
                 format!(
-                    "{setting}: not the key that the database's values are sealed under, as it \
-                     didn't open what the first boot sealed: a ciphertext whose tag doesn't match"
+                    "{setting}: does not match the encryption key used to initialize this \
+                     database (a ciphertext whose tag doesn't match); see \
+                     docs/runbooks/disaster-recovery.md"
                 ),
             );
         }
@@ -267,8 +269,8 @@ mod tests {
         assert!(matches!(error, crate::keys::KeyCheckError::OtherBlindIndexKey), "{error:?}");
         assert_eq!(
             error.to_string(),
-            "BLIND_INDEX_KEY: not the key that the database's tags are under, as it makes another \
-             tag of the key check than the first boot did",
+            "BLIND_INDEX_KEY: does not match the blind-index key used to initialize this \
+             database; see docs/runbooks/disaster-recovery.md",
         );
 
         let checked =
@@ -300,8 +302,8 @@ mod tests {
         );
         assert_eq!(
             error.to_string(),
-            "CIPHER_KEY_SENSITIVE: opens the database's key check to another value, which no boot \
-             wrote",
+            "CIPHER_KEY_SENSITIVE: decrypted the database key check to an unexpected value; see \
+             docs/runbooks/disaster-recovery.md",
         );
 
         client
@@ -334,8 +336,8 @@ mod tests {
         assert!(matches!(error, crate::keys::KeyCheckError::OtherBlindIndexKey), "{error:?}");
         assert_eq!(
             error.to_string(),
-            "BLIND_INDEX_KEY: not the key that the database's tags are under, as it makes another \
-             tag of the key check than the first boot did",
+            "BLIND_INDEX_KEY: does not match the blind-index key used to initialize this \
+             database; see docs/runbooks/disaster-recovery.md",
         );
     }
 
