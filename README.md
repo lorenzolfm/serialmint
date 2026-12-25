@@ -787,9 +787,9 @@ plaintext, and each such TCP connection logs a warning.
 - The server logs one `WARN` at boot that names the mode. It still starts.
 - `serialmint_database_connections_opened_total` counts the connections by `connection_transport`
   (see [Metrics](#metrics)).
-- `serialmint doctor` warns in `postgres_tls`, and still exits with 0. With `sslmode=prefer` it
-  connects and says whether the connection `negotiated TLS` or `fell back to plaintext`. If it
-  can't connect, it says `live TLS state unknown` and why.
+- `serialmint doctor` warns in `postgres_tls`. A warning alone still exits with 0. With
+  `sslmode=prefer` it connects and says whether the connection `negotiated TLS` or
+  `fell back to plaintext`. If it can't find out, it says `live TLS state unknown` and why.
 
 To require TLS, enable it on the server, check that `postgres_tls` says `negotiated TLS`, and then
 set `sslmode=require`. While the server declines TLS, `sslmode=require` can't connect.

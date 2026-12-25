@@ -248,10 +248,14 @@ fn check_postgres_tls(
             format!(
                 "sslmode=prefer on a remote host {}; {}",
                 describe_preferred_tls(connected),
-                if connected == Ok(database_runtime::Transport::Tls) {
-                    "plaintext fallback is still allowed, so set sslmode=require"
-                } else {
-                    "enable TLS on the server, then set sslmode=require"
+                match connected {
+                    Ok(database_runtime::Transport::Tls) => {
+                        "plaintext fallback is still allowed, so set sslmode=require"
+                    },
+                    Ok(
+                        database_runtime::Transport::Plaintext | database_runtime::Transport::Unix,
+                    ) => "enable TLS on the server, then set sslmode=require",
+                    Err(_) => "set sslmode=require once a connection negotiates TLS",
                 },
             ),
         ),
@@ -1316,7 +1320,7 @@ mx1J1A==
             check(remote, Err("no answer")),
             warn(
                 "sslmode=prefer on a remote host allows plaintext fallback (live TLS state \
-                 unknown: no answer); enable TLS on the server, then set sslmode=require"
+                 unknown: no answer); set sslmode=require once a connection negotiates TLS"
             ),
         );
         assert_eq!(

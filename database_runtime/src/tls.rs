@@ -488,28 +488,33 @@ fn system_roots(native: rustls_native_certs::CertificateResult) -> rustls::RootC
     roots
 }
 
-#[derive(Clone, Default)]
-struct PlaintextHost(std::sync::Arc<std::sync::Mutex<Option<String>>>);
+enum Channel {
+    Raw { host: String },
+    Tls,
+}
 
-impl PlaintextHost {
-    fn set(&self, host: Option<String>) {
-        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = host;
+#[derive(Clone, Default)]
+struct LastAttempt(std::sync::Arc<std::sync::Mutex<Option<Channel>>>);
+
+impl LastAttempt {
+    fn set(&self, channel: Channel) {
+        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(channel);
     }
 
-    fn take(&self) -> Option<String> {
+    fn take(&self) -> Option<Channel> {
         self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
     }
 }
 
 struct MakeRustlsConnect {
     config: std::sync::Arc<rustls::ClientConfig>,
-    plaintext_host: PlaintextHost,
+    last_attempt: LastAttempt,
 }
 
 struct RustlsConnect {
     config: std::sync::Arc<rustls::ClientConfig>,
     domain: String,
-    plaintext_host: PlaintextHost,
+    last_attempt: LastAttempt,
 }
 
 struct RustlsStream<S>(tokio_rustls::client::TlsStream<S>);
@@ -579,11 +584,11 @@ where
     type Error = std::convert::Infallible;
 
     fn make_tls_connect(&mut self, domain: &str) -> Result<Self::TlsConnect, Self::Error> {
-        self.plaintext_host.set(Some(domain.to_owned()));
+        self.last_attempt.set(Channel::Raw { host: domain.to_owned() });
         Ok(RustlsConnect {
             config: std::sync::Arc::clone(&self.config),
             domain: domain.to_owned(),
-            plaintext_host: self.plaintext_host.clone(),
+            last_attempt: self.last_attempt.clone(),
         })
     }
 }
@@ -604,7 +609,7 @@ where
                 .map_err(std::io::Error::other)?;
             let connector = tokio_rustls::TlsConnector::from(self.config);
             let tls_stream = connector.connect(server_name, stream).await?;
-            self.plaintext_host.set(None);
+            self.last_attempt.set(Channel::Tls);
             Ok(RustlsStream(tls_stream))
         })
     }
@@ -614,18 +619,19 @@ pub(crate) async fn connect_postgres(
     config: &tokio_postgres::Config,
     tls: &TlsConfig,
 ) -> Result<(crate::Connection, Transport), diesel::ConnectionError> {
-    let plaintext_host = PlaintextHost::default();
+    let last_attempt = LastAttempt::default();
     let connector = MakeRustlsConnect {
         config: std::sync::Arc::clone(&tls.0),
-        plaintext_host: plaintext_host.clone(),
+        last_attempt: last_attempt.clone(),
     };
     let (client, connection) =
         config.connect(connector).await.map_err(|error| connect_failure(&error))?;
 
-    let transport = match plaintext_host.take() {
-        None => Transport::Tls,
-        Some(host) if is_tcp_target(&host, config) => {
-            if config.get_ssl_mode() == tokio_postgres::config::SslMode::Prefer {
+    let ssl_mode = SslMode::from_postgres(config.get_ssl_mode());
+    let transport = match last_attempt.take() {
+        Some(Channel::Tls) => Transport::Tls,
+        Some(Channel::Raw { host }) if is_tcp_target(&host, config) => {
+            if ssl_mode == SslMode::Prefer {
                 tracing::warn!(
                     sslmode = "prefer",
                     host,
@@ -634,8 +640,14 @@ pub(crate) async fn connect_postgres(
             }
             Transport::Plaintext
         },
-        Some(_) => Transport::Unix,
+        Some(Channel::Raw { .. }) => Transport::Unix,
+        None => unreachable!("tokio-postgres asks for a TLS connector on every attempt"),
     };
+    match ssl_mode {
+        SslMode::Disable => assert_ne!(transport, Transport::Tls, "sslmode=disable"),
+        SslMode::Prefer => {},
+        SslMode::Require => assert_eq!(transport, Transport::Tls, "sslmode=require"),
+    }
     crate::metrics::connection_opened(TlsPosture::from_config(config), transport);
 
     let connection = crate::Connection::try_from_client_and_connection(client, connection).await?;

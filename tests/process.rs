@@ -1095,6 +1095,23 @@ async fn doctor_reports_the_live_tls_state_of_sslmode_prefer_and_exits_0() {
 }
 
 #[tokio::test]
+async fn doctor_does_not_ask_for_tls_on_a_server_whose_certificate_is_untrusted() {
+    let test_database = database::testing::test_database().await;
+    let tls = postgres::Tls::Offered;
+    let remote = postgres::RemotePostgres::start(test_database.url(), tls).await;
+    let mut command = booted::command("doctor_untrusted_tls", &remote.url("prefer"), None, &[]);
+    let output = tokio::time::timeout(WAIT_MAX, command.arg("doctor").output()).await;
+    let output = output.unwrap().unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    let line = line_of(&stdout, "postgres_tls");
+    assert!(line.starts_with("[WARN] postgres_tls: "), "{line}");
+    assert!(line.contains("live TLS state unknown: "), "{line}");
+    assert!(line.contains("invalid peer certificate: UnknownIssuer"), "{line}");
+    assert!(line.ends_with("; set sslmode=require once a connection negotiates TLS"), "{line}");
+}
+
+#[tokio::test]
 async fn serve_warns_once_at_boot_only_of_a_remote_database_that_allows_plaintext() {
     let boots = [
         ("remote_prefer", "0.0.0.0:1", "?sslmode=prefer", Some("sslmode=prefer")),
