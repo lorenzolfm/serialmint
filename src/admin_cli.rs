@@ -3284,6 +3284,23 @@ impl AdminSession<'_> {
     ) -> Result<Reply, String> {
         rpc_reply(Message::RPC, send(&mut self.client, authorized(message, self.bearer)).await)
     }
+
+    async fn confirm(
+        &self,
+        io: &mut Io<'_>,
+        yes: bool,
+        changes: &[(&str, String)],
+        prompt: &str,
+        abort_message: &str,
+    ) -> Result<(), String> {
+        io.ensure_confirmable(yes)?;
+        if yes {
+            return Ok(());
+        }
+        write_requested_changes(io.prompt, self.endpoint, changes)
+            .map_err(|error| format!("prompt: {error}"))?;
+        io.confirm(false, prompt, abort_message).await
+    }
 }
 
 async fn run_with_io(
@@ -3479,15 +3496,16 @@ async fn run_authenticated(
                     (crate::proto::admin::set_cron_enabled_request::Switch::On(()), true)
                 },
                 CronSwitch::Disable { yes } => {
-                    io.confirm(
-                        yes,
-                        &format!(
-                            "Disable scheduled cron {key}? Future runs will stop until \
-                             re-enabled. Type yes to confirm"
-                        ),
-                        "cron disable aborted",
-                    )
-                    .await?;
+                    session
+                        .confirm(
+                            io,
+                            yes,
+                            &[("cron", key.clone()), ("enabled", "false".to_owned())],
+                            "Disable this scheduled cron? Future runs will stop until re-enabled. \
+                             Type yes to confirm",
+                            "cron disable aborted",
+                        )
+                        .await?;
                     (crate::proto::admin::set_cron_enabled_request::Switch::Off(()), false)
                 },
             };
@@ -3506,8 +3524,8 @@ async fn run_authenticated(
         },
         Action::KeysetsRotate { input_fee_ppk, expected_active_keyset_id, yes, json } => {
             io.ensure_confirmable(yes)?;
-            let (keyset_id, details) = if let Some(id) = expected_active_keyset_id {
-                (id, String::new())
+            let (keyset_id, details, mut changes) = if let Some(id) = expected_active_keyset_id {
+                (id, String::new(), vec![("active_keyset_id", id.to_string())])
             } else {
                 let listed = session
                     .call(crate::proto::admin::ListKeysetsRequest {}, AdminClient::list_keysets)
@@ -3527,18 +3545,27 @@ async fn run_authenticated(
                     " (index {}, fee_ppk={})",
                     active.derivation_index, active.input_fee_parts_per_thousand,
                 );
-                (id, details)
+                let changes = vec![
+                    ("active_keyset_id", id.to_string()),
+                    ("active_derivation_index", active.derivation_index.to_string()),
+                    ("active_input_fee_ppk", active.input_fee_parts_per_thousand.to_string()),
+                ];
+                (id, details, changes)
             };
-            io.confirm(
-                yes,
-                &format!(
-                    "Rotate active sat keyset {keyset_id}{details} to new fee_ppk={}? Type yes \
-                 to confirm",
-                    input_fee_ppk.get()
-                ),
-                "keyset rotation aborted",
-            )
-            .await?;
+            changes.push(("new_input_fee_ppk", input_fee_ppk.get().to_string()));
+            session
+                .confirm(
+                    io,
+                    yes,
+                    &changes,
+                    &format!(
+                        "Rotate active sat keyset {keyset_id}{details} to new fee_ppk={}? \
+                         Type yes to confirm",
+                        input_fee_ppk.get()
+                    ),
+                    "keyset rotation aborted",
+                )
+                .await?;
             let proof = prompt_step_up(io).await?;
             let input_fee = if input_fee_ppk.get() == 0 {
                 crate::proto::admin::rotate_keyset_request::InputFee::Zero(())
@@ -3601,24 +3628,29 @@ async fn run_authenticated(
         Action::MeltsReconcile { attempt, reason, resolution, yes, json } => {
             let summary = match &resolution {
                 MeltReconcileResolution::Settle { fee_paid_satoshis } => {
-                    format!("SETTLE (fee_paid={} sats)", **fee_paid_satoshis)
+                    format!("settled (fee_paid={} sats)", **fee_paid_satoshis)
                 },
-                MeltReconcileResolution::Fail(state) => format!("FAIL (unlock proofs, {state:?})"),
+                MeltReconcileResolution::Fail(state) => {
+                    format!("failed (unlock proofs, {state})")
+                },
             };
             let features::melt::MeltAttempt { id, expected_pay_message_id, expected_payment_hash } =
                 attempt;
-            io.confirm(
-                yes,
-                &format!(
-                    "Reconcile stuck melt id={} pay_message_id={} payment_hash={} as {summary} \
-                     with reason {reason:?}? Type yes to confirm",
-                    *id,
-                    *expected_pay_message_id,
-                    expected_payment_hash.to_hex()
-                ),
-                "melt reconciliation aborted",
-            )
-            .await?;
+            session
+                .confirm(
+                    io,
+                    yes,
+                    &[
+                        ("melt_quote_id", (*id).to_string()),
+                        ("pay_message_id", (*expected_pay_message_id).to_string()),
+                        ("payment_hash", expected_payment_hash.to_hex()),
+                        ("resolution", summary),
+                        ("reason", reason.clone()),
+                    ],
+                    "Reconcile this stuck melt? Type yes to confirm",
+                    "melt reconciliation aborted",
+                )
+                .await?;
             let resolution = match resolution {
                 MeltReconcileResolution::Settle { fee_paid_satoshis } => {
                     let secret =
@@ -3656,30 +3688,37 @@ async fn run_authenticated(
             write_messages_list_dead(io.out, &response, json)?;
         },
         Action::MessagesRevive { id, yes, json } => {
-            io.confirm(
-                yes,
-                &format!(
-                    "Revive dead outbox message {id}? Revival can dispatch another Lightning \
-                     payment attempt. Type yes to confirm"
-                ),
-                "message revival aborted",
-            )
-            .await?;
+            session
+                .confirm(
+                    io,
+                    yes,
+                    &[
+                        ("message_id", id.to_string()),
+                        ("action", "revive dead outbox message".to_owned()),
+                    ],
+                    "Revival can dispatch another Lightning payment attempt. Type yes to confirm",
+                    "message revival aborted",
+                )
+                .await?;
             let request = crate::proto::admin::ReviveMessageRequest { id };
             session.call(request, AdminClient::revive_message).await?;
             write_message_outcome(io.out, id, "revived", json)?;
         },
         Action::MessagesDismiss { id, reason, yes, json } => {
             let message_id = *id;
-            io.confirm(
-                yes,
-                &format!(
-                    "Dismiss dead outbox message {message_id}? This permanently deletes the \
-                     message. Type yes to confirm"
-                ),
-                "message dismissal aborted",
-            )
-            .await?;
+            session
+                .confirm(
+                    io,
+                    yes,
+                    &[
+                        ("message_id", message_id.to_string()),
+                        ("action", "dismiss dead outbox message".to_owned()),
+                        ("reason", reason.clone()),
+                    ],
+                    "This permanently deletes the message. Type yes to confirm",
+                    "message dismissal aborted",
+                )
+                .await?;
             let request = crate::proto::admin::DismissMessageRequest { id: message_id, reason };
             session.call(request, AdminClient::dismiss_message).await?;
             write_message_outcome(io.out, message_id, "dismissed", json)?;
@@ -3752,25 +3791,47 @@ fn controls_stop(
     }
 }
 
+fn write_requested_changes(
+    out: &mut dyn std::io::Write,
+    endpoint: &AdminEndpoint,
+    changes: &[(&str, String)],
+) -> std::io::Result<()> {
+    writeln!(out, "Requested changes at {endpoint}")?;
+    for (label, value) in changes {
+        writeln!(out, "  {label}: {}", crate::commands::escape_argument(value))?;
+    }
+    Ok(())
+}
+
+fn controls_changes(
+    update: &features::operational_controls::Update,
+) -> Vec<(&'static str, String)> {
+    let mut changes = Vec::new();
+    if let Some(mint_disabled) = update.mint_disabled() {
+        changes.push(("mint_disabled", mint_disabled.to_string()));
+    }
+    if let Some(melt_disabled) = update.melt_disabled() {
+        changes.push(("melt_disabled", melt_disabled.to_string()));
+    }
+    match update.motd() {
+        features::operational_controls::MotdUpdate::Keep => {},
+        features::operational_controls::MotdUpdate::Clear => {
+            changes.push(("motd", "<none>".to_owned()));
+        },
+        features::operational_controls::MotdUpdate::Set(motd) => {
+            changes.push(("motd", motd.as_str().to_owned()));
+        },
+    }
+    changes
+}
+
+#[cfg(test)]
 fn write_requested_controls(
     out: &mut dyn std::io::Write,
     endpoint: &AdminEndpoint,
     update: &features::operational_controls::Update,
 ) -> std::io::Result<()> {
-    writeln!(out, "Requested changes at {endpoint}")?;
-    if let Some(mint_disabled) = update.mint_disabled() {
-        writeln!(out, "  mint_disabled: {mint_disabled}")?;
-    }
-    if let Some(melt_disabled) = update.melt_disabled() {
-        writeln!(out, "  melt_disabled: {melt_disabled}")?;
-    }
-    match update.motd() {
-        features::operational_controls::MotdUpdate::Keep => Ok(()),
-        features::operational_controls::MotdUpdate::Clear => writeln!(out, "  motd: <none>"),
-        features::operational_controls::MotdUpdate::Set(motd) => {
-            writeln!(out, "  motd: {}", crate::commands::escape_argument(motd.as_str()))
-        },
-    }
+    write_requested_changes(out, endpoint, &controls_changes(update))
 }
 
 async fn confirm_controls_stop(
@@ -3804,16 +3865,18 @@ async fn confirm_controls_stop(
              requires terminal stdin and stderr; pass --yes for non-interactive use"
         ));
     }
-    write_requested_controls(io.prompt, session.endpoint, update)
-        .map_err(|error| format!("prompt: {error}"))?;
-    io.confirm(
-        false,
-        &format!(
-            "This will immediately stop {stopped} for the whole mint.{unread} Type yes to confirm"
-        ),
-        "controls set: aborted; nothing was changed",
-    )
-    .await
+    session
+        .confirm(
+            io,
+            false,
+            &controls_changes(update),
+            &format!(
+                "This will immediately stop {stopped} for the whole mint.{unread} Type yes to \
+                 confirm"
+            ),
+            "controls set: aborted; nothing was changed",
+        )
+        .await
 }
 
 fn write_controls_fields(
@@ -7836,7 +7899,10 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                         .await
                         .unwrap();
                 let payload = if body_bytes.len() >= 5 { &body_bytes[5..] } else { &[] };
-                if !path.ends_with("/WhoAmI") && !path.ends_with("/ListKeysets") {
+                if !path.ends_with("/WhoAmI")
+                    && !path.ends_with("/ListKeysets")
+                    && !path.ends_with("/GetControls")
+                {
                     mutations.lock().unwrap().push(path.clone());
                 }
                 let reply_bytes = match path.as_str() {
@@ -7938,6 +8004,32 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                         prost::Message::encode_to_vec(
                             &crate::proto::admin::DismissMessageResponse {},
                         )
+                    },
+                    "/serialmint.admin.v1.AdminService/GetControls" => {
+                        prost::Message::encode_to_vec(&crate::proto::admin::GetControlsResponse {
+                            mint_disabled: false,
+                            melt_disabled: false,
+                            motd: None,
+                            effective_motd: None,
+                            last_change: None,
+                            limits: None,
+                        })
+                    },
+                    "/serialmint.admin.v1.AdminService/SetControls" => {
+                        let decoded: crate::proto::admin::SetControlsRequest =
+                            prost::Message::decode(payload).unwrap();
+                        let motd = match decoded.motd_update {
+                            Some(crate::proto::admin::set_controls_request::MotdUpdate::Set(
+                                text,
+                            )) => Some(text),
+                            _ => None,
+                        };
+                        prost::Message::encode_to_vec(&crate::proto::admin::SetControlsResponse {
+                            mint_disabled: decoded.mint_disabled.unwrap_or(false),
+                            melt_disabled: decoded.melt_disabled.unwrap_or(false),
+                            motd: motd.clone(),
+                            effective_motd: motd,
+                        })
                     },
                     other => {
                         let response = tonic::Status::unimplemented(other).into_http();
@@ -12721,6 +12813,205 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                 format!("Requested changes at https://mint.example:9443/\n{expected}"),
             );
         }
+    }
+
+    #[tokio::test]
+    async fn remote_confirmations_show_endpoint_escaped_summary_and_plain_melt_state() {
+        let dir = test_directory("remote-confirmations");
+        let token_path = dir.join("session.token");
+        crate::admin_cli::write_session_token(&token_path, "test-token").unwrap();
+        let mock = MockAdminGrpc::default();
+        let mutations = std::sync::Arc::clone(&mock.mutations);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint: crate::admin_cli::AdminEndpoint =
+            listener.local_addr().unwrap().to_string().parse().unwrap();
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        let (shutdown, stopped) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(mock)
+                .serve_with_incoming_shutdown(incoming, async { stopped.await.unwrap() })
+                .await
+        });
+
+        let header = format!("Requested changes at {endpoint}\n");
+        let preimage = database::queries::melt_quotes::PaymentPreimage::new([0x42; 32]);
+        let hash = preimage.payment_hash().to_hex();
+        let settle_input = format!("yes\n{}\npw\n\n", preimage.to_hex());
+        let bad_replies = ["no\n", "\n", "y\n", "YES\n"];
+
+        let mut escaped_cron = Vec::new();
+        crate::admin_cli::write_requested_changes(
+            &mut escaped_cron,
+            &endpoint,
+            &[("cron", "cron\n\x1b[31m\u{202e}fake".to_owned()), ("enabled", "false".to_owned())],
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(escaped_cron).unwrap(),
+            format!("{header}  cron: cron\\n\\u{{1b}}[31m\\u{{202e}}fake\n  enabled: false\n"),
+        );
+
+        let cron_args = ["crons", "disable", "settle-pending-melts"];
+        for bad in bad_replies {
+            let err = run_cli(&endpoint, &token_path, &cron_args, bad).await.unwrap_err();
+            assert_eq!(err, "cron disable aborted", "{bad:?}");
+        }
+        let (_, prompt) = run_cli(&endpoint, &token_path, &cron_args, "yes\n").await.unwrap();
+        assert_eq!(
+            prompt,
+            format!(
+                "{header}  cron: settle-pending-melts\n  enabled: false\n\
+                 Disable this scheduled cron? Future runs will stop until re-enabled. \
+                 Type yes to confirm: "
+            ),
+        );
+
+        let rotate_args = [
+            "keysets",
+            "rotate",
+            "--expected-active-keyset-id",
+            ACTIVE_KEYSET_ID,
+            "--input-fee",
+            "75",
+        ];
+        for bad in bad_replies {
+            let err = run_cli(&endpoint, &token_path, &rotate_args, bad).await.unwrap_err();
+            assert_eq!(err, "keyset rotation aborted", "{bad:?}");
+        }
+        let (_, prompt) =
+            run_cli(&endpoint, &token_path, &rotate_args, "yes\npw\n\n").await.unwrap();
+        assert!(
+            prompt.starts_with(&format!(
+                "{header}  active_keyset_id: {ACTIVE_KEYSET_ID}\n  new_input_fee_ppk: 75\n\
+                 Rotate active sat keyset {ACTIVE_KEYSET_ID} to new fee_ppk=75? \
+                 Type yes to confirm: "
+            )),
+            "{prompt}",
+        );
+
+        let melt_reason = "checked\nLND\u{202e}ok";
+        let melt_dead_3 = [
+            "melts",
+            "reconcile",
+            "--id",
+            "7",
+            "--pay-message-id",
+            "8",
+            "--payment-hash",
+            &hash,
+            "--fail",
+            "dead:3",
+            "--reason",
+            melt_reason,
+        ];
+        for bad in bad_replies {
+            let err = run_cli(&endpoint, &token_path, &melt_dead_3, bad).await.unwrap_err();
+            assert_eq!(err, "melt reconciliation aborted", "{bad:?}");
+        }
+        let (_, prompt) =
+            run_cli(&endpoint, &token_path, &melt_dead_3, "yes\npw\n\n").await.unwrap();
+        assert!(
+            prompt.starts_with(&format!(
+                "{header}  melt_quote_id: 7\n  pay_message_id: 8\n  payment_hash: {hash}\n  \
+                 resolution: failed (unlock proofs, dead after 3 revivals)\n  \
+                 reason: checked\\nLND\\u{{202e}}ok\n\
+                 Reconcile this stuck melt? Type yes to confirm: "
+            )),
+            "{prompt}",
+        );
+        assert!(!prompt.contains("Dead {"), "{prompt}");
+        assert!(!prompt.contains("\"checked"), "{prompt}");
+
+        for (flag_args, expected_resolution, input) in [
+            (
+                vec!["--fail", "dead:1", "--reason", "one"],
+                "failed (unlock proofs, dead after 1 revival)",
+                "yes\npw\n\n",
+            ),
+            (
+                vec!["--fail", "expired", "--reason", "exp"],
+                "failed (unlock proofs, expired)",
+                "yes\npw\n\n",
+            ),
+            (
+                vec!["--fail", "finished", "--reason", "fin"],
+                "failed (unlock proofs, finished)",
+                "yes\npw\n\n",
+            ),
+            (
+                vec!["--settle", "--fee-paid", "1", "--reason", "paid"],
+                "settled (fee_paid=1 sats)",
+                settle_input.as_str(),
+            ),
+        ] {
+            let mut args = vec![
+                "melts",
+                "reconcile",
+                "--id",
+                "7",
+                "--pay-message-id",
+                "8",
+                "--payment-hash",
+                &hash,
+            ];
+            args.extend(flag_args);
+            let (_, prompt) = run_cli(&endpoint, &token_path, &args, input).await.unwrap();
+            assert!(prompt.starts_with(&header), "{prompt}");
+            assert!(prompt.contains(&format!("  resolution: {expected_resolution}\n")), "{prompt}");
+        }
+
+        let revive_args = ["messages", "revive", "42"];
+        for bad in bad_replies {
+            let err = run_cli(&endpoint, &token_path, &revive_args, bad).await.unwrap_err();
+            assert_eq!(err, "message revival aborted", "{bad:?}");
+        }
+        let (_, prompt) = run_cli(&endpoint, &token_path, &revive_args, "yes\n").await.unwrap();
+        assert_eq!(
+            prompt,
+            format!(
+                "{header}  message_id: 42\n  action: revive dead outbox message\n\
+                 Revival can dispatch another Lightning payment attempt. Type yes to confirm: "
+            ),
+        );
+
+        let dismiss_reason = "OPS-42\n\u{202e}drop";
+        let dismiss_args = ["messages", "dismiss", "42", "--reason", dismiss_reason];
+        for bad in bad_replies {
+            let err = run_cli(&endpoint, &token_path, &dismiss_args, bad).await.unwrap_err();
+            assert_eq!(err, "message dismissal aborted", "{bad:?}");
+        }
+        let (_, prompt) = run_cli(&endpoint, &token_path, &dismiss_args, "yes\n").await.unwrap();
+        assert_eq!(
+            prompt,
+            format!(
+                "{header}  message_id: 42\n  action: dismiss dead outbox message\n  \
+                 reason: OPS-42\\n\\u{{202e}}drop\n\
+                 This permanently deletes the message. Type yes to confirm: "
+            ),
+        );
+
+        let controls_args =
+            ["controls", "set", "--mint-disabled", "true", "--motd", "Paused\n\u{202e}ok"];
+        for bad in bad_replies {
+            let err = run_cli(&endpoint, &token_path, &controls_args, bad).await.unwrap_err();
+            assert_eq!(err, "controls set: aborted; nothing was changed", "{bad:?}");
+        }
+        let (_, prompt) =
+            run_cli(&endpoint, &token_path, &controls_args, "yes\npw\n\n").await.unwrap();
+        assert!(
+            prompt.starts_with(&format!(
+                "{header}  mint_disabled: true\n  motd: Paused\\n\\u{{202e}}ok\n\
+                 This will immediately stop minting (new mint quotes) for the whole mint. \
+                 Type yes to confirm: "
+            )),
+            "{prompt}",
+        );
+
+        assert_eq!(mutations.lock().unwrap().len(), 10);
+        shutdown.send(()).unwrap();
+        server.await.unwrap().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
