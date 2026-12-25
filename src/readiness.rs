@@ -354,6 +354,10 @@ mod tests {
         assert_eq!(pass.status, crate::readiness::CheckStatus::Pass);
         assert_eq!(pass.detail, "all settings valid");
 
+        let unparsed = crate::readiness::evaluate_environment(&[], false, Some(&prod_rp), None);
+        assert_eq!(unparsed.status, crate::readiness::CheckStatus::Pass);
+        assert_eq!(unparsed.detail, "all settings valid");
+
         let no_cap =
             crate::readiness::evaluate_environment(&[], false, Some(&prod_rp), Some(&uncapped));
         assert_eq!(no_cap.status, crate::readiness::CheckStatus::Warn);

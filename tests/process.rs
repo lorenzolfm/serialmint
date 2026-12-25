@@ -714,7 +714,8 @@ async fn a_mint_seed_other_than_the_databases_stops_the_boot() {
     assert!(!ended.stdout.contains(other[0].1), "{}", ended.stdout);
 
     let lnd = lnd::MockLnd::start(LND_MACAROON.1).await;
-    for (overrides, expected) in [(&other[..], "fail"), (&[][..], "pass")] {
+    let capped = [("MINT_LIABILITIES_MAX", "1000000")];
+    for (overrides, expected) in [(&other[..], "fail"), (&capped[..], "pass")] {
         let output = tokio::time::timeout(
             WAIT_MAX,
             booted::command("doctor_mint_seed", test_database.url(), Some(&lnd), overrides)
