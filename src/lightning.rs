@@ -1450,73 +1450,33 @@ impl LndClient {
         let start_index = u64::try_from(*start_tip)
             .unwrap_or_else(|_| unreachable!("positive_bigint fits in u64"));
         assert!(start_index > 0);
-        let mut stream = self.open_subscribe_stream(start_index).await?;
+        let mut stream = self.open_listening_stream(start_index).await?;
         if stream.is_silent() {
-            if !self.silence_means_caught_up(start_index).await? {
-                return Err(LightningError::Rpc(format!(
-                    "SubscribeInvoices is silent about the invoices settled after {start_index}"
-                )));
-            }
             return Ok(start_tip);
         }
-        assert!(!stream.is_silent());
-        let start = tokio::time::Instant::now();
-        let deadline = start + TIP_DRAIN_TIMEOUT;
-        let mut idle_deadline = start + STREAM_IDLE_TIMEOUT;
         let mut tip = start_tip;
-        let mut reached_idle = false;
-        for _ in 0..TIP_DRAIN_MESSAGES_MAX {
-            let wait_until = idle_deadline.min(deadline);
-            let waited_for_idle = idle_deadline <= deadline;
-            if tokio::time::Instant::now() >= wait_until {
-                if waited_for_idle {
-                    reached_idle = true;
-                    break;
-                }
-                return Err(LightningError::Rpc(
-                    "SubscribeInvoices timed out before reaching settled tip".to_owned(),
-                ));
-            }
-            match tokio::time::timeout_at(wait_until, stream.message()).await {
-                Ok(Ok(Some(invoice))) => {
-                    if let Some(parsed) = parse_settled_invoice(&invoice, start_index)
-                        .map_err(LightningError::InvalidResponse)?
-                    {
-                        if *parsed.settle_index <= *tip {
-                            return Err(LightningError::InvalidResponse(format!(
-                                "SubscribeInvoices delivered non-monotonic settle_index {} after \
-                                 {}",
-                                *parsed.settle_index, *tip
-                            )));
-                        }
-                        tip = parsed.settle_index;
-                        idle_deadline = tokio::time::Instant::now() + STREAM_IDLE_TIMEOUT;
-                    }
-                },
-                Ok(Ok(None)) => {
-                    return Err(LightningError::Rpc(
-                        "SubscribeInvoices stream closed before reaching settled tip".to_owned(),
-                    ));
-                },
-                Err(_) => {
-                    if waited_for_idle {
-                        reached_idle = true;
-                        break;
-                    }
-                    return Err(LightningError::Rpc(
-                        "SubscribeInvoices timed out before reaching settled tip".to_owned(),
-                    ));
-                },
-                Ok(Err(status)) => return Err(LightningError::Rpc(status.to_string())),
-            }
-        }
-        if !reached_idle {
-            return Err(LightningError::Rpc(
-                "SubscribeInvoices exceeded message bound before reaching settled tip".to_owned(),
-            ));
-        }
+        let drained = Self::drain_settled_stream(
+            &mut stream,
+            start_index,
+            TIP_DRAIN_TIMEOUT,
+            TIP_DRAIN_MESSAGES_MAX,
+            |invoice| {
+                tip = invoice.settle_index;
+                std::ops::ControlFlow::Continue(())
+            },
+        )
+        .await?;
         assert!(*tip >= *start_tip);
-        Ok(tip)
+        let stopped_short = match drained {
+            BoundedInvoiceDrain::Idle => return Ok(tip),
+            BoundedInvoiceDrain::Deadline => "timed out",
+            BoundedInvoiceDrain::StreamClosed => "stream closed",
+            BoundedInvoiceDrain::MessageBound => "exceeded message bound",
+            BoundedInvoiceDrain::Stopped => unreachable!("the tip drain takes every invoice"),
+        };
+        Err(LightningError::Rpc(format!(
+            "SubscribeInvoices {stopped_short} before reaching settled tip"
+        )))
     }
 
     pub async fn discover_settled_tip(
@@ -1583,6 +1543,59 @@ impl LndClient {
         Ok(stream)
     }
 
+    async fn drain_settled_stream(
+        stream: &mut InvoiceStream,
+        after_settle_index: u64,
+        total_timeout: std::time::Duration,
+        messages_max: usize,
+        mut on_settled: impl FnMut(features::mint::SettledInvoice) -> std::ops::ControlFlow<()>,
+    ) -> Result<BoundedInvoiceDrain, LightningError> {
+        assert!(after_settle_index > 0);
+        assert!(!stream.is_silent());
+        let start = tokio::time::Instant::now();
+        let deadline = start + total_timeout;
+        let mut idle_deadline = start + STREAM_IDLE_TIMEOUT;
+        let mut last_settle_index: Option<database::types::PositiveBigint> = None;
+        for _ in 0..messages_max {
+            let wait_until = idle_deadline.min(deadline);
+            let timed_out = if idle_deadline <= deadline {
+                BoundedInvoiceDrain::Idle
+            } else {
+                BoundedInvoiceDrain::Deadline
+            };
+            if tokio::time::Instant::now() >= wait_until {
+                return Ok(timed_out);
+            }
+            let Ok(message) = tokio::time::timeout_at(wait_until, stream.message()).await else {
+                return Ok(timed_out);
+            };
+            let Some(invoice) =
+                message.map_err(|status| LightningError::Rpc(status.to_string()))?
+            else {
+                return Ok(BoundedInvoiceDrain::StreamClosed);
+            };
+            let Some(parsed) = parse_settled_invoice(&invoice, after_settle_index)
+                .map_err(LightningError::InvalidResponse)?
+            else {
+                continue;
+            };
+            if let Some(previous) = last_settle_index
+                && *parsed.settle_index <= *previous
+            {
+                return Err(LightningError::InvalidResponse(format!(
+                    "SubscribeInvoices delivered non-monotonic settle_index {} after {}",
+                    *parsed.settle_index, *previous
+                )));
+            }
+            last_settle_index = Some(parsed.settle_index);
+            if on_settled(parsed).is_break() {
+                return Ok(BoundedInvoiceDrain::Stopped);
+            }
+            idle_deadline = tokio::time::Instant::now() + STREAM_IDLE_TIMEOUT;
+        }
+        Ok(BoundedInvoiceDrain::MessageBound)
+    }
+
     async fn settled_from_start(&self) -> Result<SettledInvoices, LightningError> {
         let Some(first) = self.find_first_settled().await? else {
             return Ok(SettledInvoices { invoices: Vec::new(), caught_up: true });
@@ -1611,47 +1624,23 @@ impl LndClient {
             let caught_up = self.silence_means_caught_up(after_settle_index).await?;
             return Ok(SettledInvoices { invoices: Vec::new(), caught_up });
         }
-        let start = tokio::time::Instant::now();
-        let deadline = start + STREAM_TOTAL_TIMEOUT;
-        let mut idle_deadline = start + STREAM_IDLE_TIMEOUT;
         let mut settled: Vec<features::mint::SettledInvoice> = Vec::with_capacity(batch_max);
-        let mut caught_up = false;
-        for _ in 0..STREAM_MESSAGES_MAX {
-            if settled.len() >= batch_max {
-                break;
-            }
-            let wait_until = idle_deadline.min(deadline);
-            let waited_for_idle = idle_deadline <= deadline;
-            if tokio::time::Instant::now() >= wait_until {
-                caught_up = waited_for_idle;
-                break;
-            }
-            match tokio::time::timeout_at(wait_until, stream.message()).await {
-                Ok(Ok(Some(invoice))) => {
-                    if let Some(parsed) = parse_settled_invoice(&invoice, after_settle_index)
-                        .map_err(LightningError::InvalidResponse)?
-                    {
-                        if let Some(previous) = settled.last()
-                            && *parsed.settle_index <= *previous.settle_index
-                        {
-                            return Err(LightningError::InvalidResponse(format!(
-                                "SubscribeInvoices delivered non-monotonic settle_index {} after \
-                                 {}",
-                                *parsed.settle_index, *previous.settle_index
-                            )));
-                        }
-                        settled.push(parsed);
-                        idle_deadline = tokio::time::Instant::now() + STREAM_IDLE_TIMEOUT;
-                    }
-                },
-                Ok(Ok(None)) => break,
-                Err(_) => {
-                    caught_up = waited_for_idle;
-                    break;
-                },
-                Ok(Err(status)) => return Err(LightningError::Rpc(status.to_string())),
-            }
-        }
+        let drained = Self::drain_settled_stream(
+            &mut stream,
+            after_settle_index,
+            STREAM_TOTAL_TIMEOUT,
+            STREAM_MESSAGES_MAX,
+            |invoice| {
+                settled.push(invoice);
+                if settled.len() < batch_max {
+                    std::ops::ControlFlow::Continue(())
+                } else {
+                    std::ops::ControlFlow::Break(())
+                }
+            },
+        )
+        .await?;
+        let caught_up = drained == BoundedInvoiceDrain::Idle;
         assert!(settled.len() <= batch_max);
         assert!(settled.windows(2).all(|pair| *pair[0].settle_index < *pair[1].settle_index));
         if caught_up {
@@ -1698,6 +1687,15 @@ enum BoundedInvoiceScan<T> {
     Found(T),
     Exhausted,
     BoundReached,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BoundedInvoiceDrain {
+    Idle,
+    Deadline,
+    StreamClosed,
+    MessageBound,
+    Stopped,
 }
 
 fn scan_page_for_first_settled(
@@ -4441,6 +4439,28 @@ mx1J1A==
         server.abort();
     }
 
+    fn answered_stream(
+        messages: impl futures_util::Stream<
+            Item = Result<crate::lightning::lnrpc::Invoice, tonic::Status>,
+        > + Send
+        + 'static,
+    ) -> crate::lightning::InvoiceStream {
+        let body = tonic::codec::EncodeBody::new_server(
+            tonic_prost::ProstEncoder::default(),
+            messages,
+            None,
+            tonic::codec::SingleMessageCompressionOverride::Inherit,
+            None,
+        );
+        crate::lightning::InvoiceStream::Answered(Box::new(tonic::Streaming::new_response(
+            tonic_prost::ProstDecoder::default(),
+            body,
+            axum::http::StatusCode::OK,
+            None,
+            None,
+        )))
+    }
+
     #[tokio::test]
     async fn try_next_bounds_ready_lnd_messages_and_ends_on_a_duplicate() {
         let open = std::iter::repeat_n(
@@ -4454,24 +4474,8 @@ mx1J1A==
             amt_paid_sat: 50,
             ..Default::default()
         });
-        let body = tonic::codec::EncodeBody::new_server(
-            tonic_prost::ProstEncoder::default(),
-            futures_util::stream::iter(open.chain(settled).map(Ok)),
-            None,
-            tonic::codec::SingleMessageCompressionOverride::Inherit,
-            None,
-        );
-        let tail = tonic::Streaming::new_response(
-            tonic_prost::ProstDecoder::default(),
-            body,
-            axum::http::StatusCode::OK,
-            None,
-            None,
-        );
-        let mut stream = crate::lightning::SettledStream::lnd_after(
-            crate::lightning::InvoiceStream::Answered(Box::new(tail)),
-            1,
-        );
+        let tail = answered_stream(futures_util::stream::iter(open.chain(settled).map(Ok)));
+        let mut stream = crate::lightning::SettledStream::lnd_after(tail, 1);
 
         assert!(stream.try_next().is_none());
         assert_eq!(stream.last_settle_index(), 1);
@@ -6165,6 +6169,90 @@ AwEHoUQDQgAEdoiNJIOwyB1JK2w/hc4W75Pv9Vf5YWEmJM2jeOw4q1LwP8ifCQNa
             }
             server.abort();
         }
+    }
+
+    fn every_50_milliseconds(
+        invoices: impl Iterator<Item = crate::lightning::lnrpc::Invoice> + Send + 'static,
+    ) -> crate::lightning::InvoiceStream {
+        let paced =
+            futures_util::StreamExt::then(futures_util::stream::iter(invoices), async |invoice| {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                Ok(invoice)
+            });
+        answered_stream(futures_util::StreamExt::chain(paced, futures_util::stream::pending()))
+    }
+
+    async fn drain_for_a_second(
+        stream: &mut crate::lightning::InvoiceStream,
+        messages_max: usize,
+        settled_max: usize,
+    ) -> (
+        Result<crate::lightning::BoundedInvoiceDrain, crate::lightning::LightningError>,
+        usize,
+        u128,
+    ) {
+        let start = tokio::time::Instant::now();
+        let mut settled = 0;
+        let stop = crate::lightning::LndClient::drain_settled_stream(
+            stream,
+            1,
+            std::time::Duration::from_secs(1),
+            messages_max,
+            |_| {
+                settled += 1;
+                if settled < settled_max {
+                    std::ops::ControlFlow::Continue(())
+                } else {
+                    std::ops::ControlFlow::Break(())
+                }
+            },
+        )
+        .await;
+        (stop, settled, start.elapsed().as_millis())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_settled_drain_ends_at_the_first_bound_it_reaches() {
+        type Stop = crate::lightning::BoundedInvoiceDrain;
+        let open = |count| std::iter::repeat_n(crate::lightning::lnrpc::Invoice::default(), count);
+        let settled = |count| (2..).take(count).map(settled_invoice);
+
+        let mut stream = every_50_milliseconds(open(20));
+        assert_eq!(drain_for_a_second(&mut stream, 20, 20).await, (Ok(Stop::Idle), 0, 150));
+        let mut stream = every_50_milliseconds(settled(17));
+        assert_eq!(drain_for_a_second(&mut stream, 20, 20).await, (Ok(Stop::Idle), 17, 1000));
+        let mut stream = every_50_milliseconds(settled(18));
+        assert_eq!(drain_for_a_second(&mut stream, 20, 20).await, (Ok(Stop::Deadline), 18, 1000));
+
+        let mut stream = every_50_milliseconds(open(1).chain(settled(3)));
+        let bounded = drain_for_a_second(&mut stream, 3, 20).await;
+        assert_eq!(bounded, (Ok(Stop::MessageBound), 2, 150));
+        let mut stream = every_50_milliseconds(settled(4));
+        let stopped = drain_for_a_second(&mut stream, 20, 3).await;
+        assert_eq!(stopped, (Ok(Stop::Stopped), 3, 150));
+        assert_eq!(stream.message().await.unwrap().unwrap().settle_index, 5);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_settled_drain_ends_with_its_stream_or_on_a_repeated_settle_index() {
+        let after = |settle_indexes: &[u8], last| {
+            let invoices: Vec<_> =
+                settle_indexes.iter().map(|&index| Ok(settled_invoice(index))).collect();
+            answered_stream(futures_util::stream::iter(invoices.into_iter().chain(last)))
+        };
+        let closed = drain_for_a_second(&mut after(&[1, 2, 3], None), 20, 20).await;
+        assert_eq!(closed, (Ok(crate::lightning::BoundedInvoiceDrain::StreamClosed), 2, 0));
+
+        let status = tonic::Status::unavailable("LND is restarting");
+        let failed = drain_for_a_second(&mut after(&[2], Some(Err(status.clone()))), 20, 20).await;
+        let error = crate::lightning::LightningError::Rpc(status.to_string());
+        assert_eq!(failed, (Err(error), 1, 0));
+
+        let repeated = drain_for_a_second(&mut after(&[2, 3, 3], None), 20, 20).await;
+        let error = crate::lightning::LightningError::InvalidResponse(
+            "SubscribeInvoices delivered non-monotonic settle_index 3 after 3".to_owned(),
+        );
+        assert_eq!(repeated, (Err(error), 2, 0));
     }
 
     #[test]
