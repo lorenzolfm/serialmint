@@ -388,6 +388,15 @@ or `.github/workflows/site.yml` changed.
   dev lint
   ```
 
+### `deploy` job
+
+The job has 30 minutes (`timeout-minutes`) because homelab's `image_deploy.py` can take over 15.
+When it can't land the pin on homelab's `main` itself, it opens a pull request and waits up to 15
+minutes for it to merge (the default of `--wait`, which homelab sets), then fails with the pull
+request's number and state. The timeout has to cover that wait, the script's tries before it and
+the steps before the script. Otherwise GitHub cancels the job before the script can say what is
+wrong. If homelab raises the default, raise the timeout too.
+
 ## Security Checks (`.github/workflows/security.yml`)
 
 Runs weekly (and on `workflow_dispatch`). Its `scan` job checks dependencies and closures. Its
