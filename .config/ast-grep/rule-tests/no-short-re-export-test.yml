@@ -21,6 +21,8 @@ valid:
   - |
       pub use crate::outbox::Slots;
       enum Error { Slots(u16) }
+  - |
+      fn reads(id: KeyId) -> KeyId { KeyId::from(id) }
 invalid:
   - |
       pub use crate::lock::Error;
@@ -47,3 +49,13 @@ invalid:
           pub use std::time::Duration;
           fn waits(_: Duration) {}
       }
+  - |
+      fn binds() { pub use crate::lock::Error; }
+      fn listens() -> Result<(), Error> { Ok(()) }
+  - |
+      pub /* a /* b */ c */ use crate::lock::Error;
+      fn listens() -> Result<(), Error> { Ok(()) }
+  - |
+      pub // a
+          use crate::lock::Error;
+      fn listens() -> Result<(), Error> { Ok(()) }

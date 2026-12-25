@@ -537,7 +537,7 @@ async fn a_watch_ends_once_its_row_is_gone() {
 async fn a_watch_ends_once_it_has_gone_its_idle_limit_without_a_value() {
     let (test_database, client) = setup(1).await;
     let database = database_on(test_database.url());
-    let idle = std::time::Duration::from_secs(1);
+    let idle = std::time::Duration::from_secs(3);
     let running = Running::start(
         crate::watch::Builder::bounded(STREAMS, idle),
         test_database.url(),
@@ -549,7 +549,7 @@ async fn a_watch_ends_once_it_has_gone_its_idle_limit_without_a_value() {
     assert_eq!(first, 0);
 
     for value in 1..=3 {
-        tokio::time::sleep(idle * 6 / 10).await;
+        tokio::time::sleep(idle * 4 / 10).await;
         set(&client, 1, value).await;
         assert_eq!(next(&mut watcher).await, Ok(value));
     }
@@ -685,11 +685,22 @@ async fn operational_controls_refresh_periodically_and_back_off_after_failure() 
 
     let watches = crate::watch::Builder::bounded(STREAMS, crate::watch::IDLE_MAX).build();
     let controls = features::operational_controls::ControlsCache::default();
-    let before = listeners(&client).await;
+    let opening_state = database::queries::operational_controls::State {
+        mint_disabled: false,
+        melt_disabled: false,
+        motd: Some("First refresh".parse().unwrap()),
+    };
+    let written = pool
+        .write(async move |connection| {
+            database::queries::operational_controls::set(connection, &opening_state, admin.id).await
+        })
+        .await
+        .unwrap();
+    assert!(written.is_changed());
     let sessions = sessions_on(test_database.url());
     let (stop, guard) = stop::new();
-    let refresh_interval = std::time::Duration::from_millis(600);
-    let retry_after = std::time::Duration::from_millis(600);
+    let refresh_interval = std::time::Duration::from_secs(2);
+    let retry_after = std::time::Duration::from_secs(3);
     let task = tokio::spawn(crate::watch::run_with_intervals(
         watches,
         controls.clone(),
@@ -699,17 +710,23 @@ async fn operational_controls_refresh_periodically_and_back_off_after_failure() 
         refresh_interval,
         retry_after,
     ));
-    until_listening(&client, before + 1).await;
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    tokio::time::timeout(WAIT_MAX, async {
+        while controls.snapshot().motd.is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
 
-    let first_state = database::queries::operational_controls::State {
+    let periodic_state = database::queries::operational_controls::State {
         mint_disabled: true,
         melt_disabled: false,
         motd: Some("Periodic refresh".parse().unwrap()),
     };
     let written = pool
         .write(async move |connection| {
-            database::queries::operational_controls::set(connection, &first_state, admin.id).await
+            database::queries::operational_controls::set(connection, &periodic_state, admin.id)
+                .await
         })
         .await
         .unwrap();
@@ -732,7 +749,7 @@ async fn operational_controls_refresh_periodically_and_back_off_after_failure() 
         .batch_execute("ALTER TABLE operational_controls RENAME TO operational_controls_hidden")
         .await
         .unwrap();
-    tokio::time::sleep(refresh_interval + std::time::Duration::from_millis(150)).await;
+    tokio::time::sleep(refresh_interval + retry_after / 3).await;
 
     let restored_at = tokio::time::Instant::now();
     client

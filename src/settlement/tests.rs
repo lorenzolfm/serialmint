@@ -703,7 +703,7 @@ async fn idle_listening_subscriber_periodically_advances_synced_at_via_liveness_
     let (_test_database, database, _sessions) = setup().await;
     let lightning = std::sync::Arc::new(crate::lightning::FakeLightning::new());
     let pool = database.pool();
-    let heartbeat = std::time::Duration::from_millis(400);
+    let heartbeat = std::time::Duration::from_secs(2);
     let quiet_window = std::time::Duration::from_millis(100);
 
     let (stop, guard) = stop::new();

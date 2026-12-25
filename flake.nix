@@ -88,6 +88,8 @@
 
           testTools = [ pkgs.cargo-nextest ];
 
+          threadsMin = toString 8;
+
           doctestLimit = "timeout 10m";
 
           testPostgres = import ./nix/test-postgres.nix { inherit pkgs postgres; };
@@ -162,9 +164,14 @@
                 (
                   trap 'exec 8>&-; test-postgres remove' EXIT
 
+                  test_threads="$NIX_BUILD_CORES"
+                  if [ "$test_threads" -lt ${threadsMin} ]; then
+                    test_threads=${threadsMin}
+                  fi
+
                   ${onTestPostgres ''
                     cargo nextest run --cargo-profile "$CARGO_PROFILE" --profile ci \
-                      --test-threads "$NIX_BUILD_CORES" --locked ${testRun}
+                      --test-threads "$test_threads" --locked ${testRun}
                   ''}
 
                   ${doctestLimit} cargo test --profile "$CARGO_PROFILE" --doc --locked ${testRun}

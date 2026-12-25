@@ -241,7 +241,10 @@ GitHub Actions. It builds every check in `checks.<system>`: the `clippy`, `check
 `test` jobs' builds above, plus these, which stand in for the other gates of a pull request:
 
 - `tests`: workspace nextest on a sandbox Postgres (with SSI check) and doctests, built under the
-  `dev` profile with `CARGO_PROFILE_DEV_DEBUG=0` and `mold` on Linux.
+  `dev` profile with `CARGO_PROFILE_DEV_DEBUG=0` and `mold` on Linux. nextest gets
+  `NIX_BUILD_CORES` threads, and at least `threadsMin` (`flake.nix`), because most tests wait on
+  Postgres and not on the CPU. Put tests that can't run side by side in a nextest test group in
+  `.config/nextest.toml`, and don't lower `threadsMin` for them.
 - `package`: `.#default`, the release binary build.
 - `image` (Linux): `.#image`, its revision label, and its entrypoint run from the unpacked,
   read-only layers, on the loader and libraries they hold, with the image's `Env`, against a
