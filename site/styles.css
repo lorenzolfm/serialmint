@@ -1172,7 +1172,7 @@ footer {
   will-change: transform;
 }
 
-@media (max-height: 700px) {
+@media (max-height: 760px) {
   .live .again {
     height: auto;
   }

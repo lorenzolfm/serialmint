@@ -92,24 +92,23 @@ if ! grep --quiet --fixed-strings 'serialmint doctor' "$site_html"; then
   fail "${site_html} must mention serialmint doctor"
 fi
 
-readme_has_heading() {
-  local heading="$1"
-  grep --quiet --extended-regexp "^#+ ${heading}\$" "$readme"
-}
+mapfile -t linked_anchors < <(
+  grep --only-matching --extended-regexp \
+    'href="https://github.com/lorenzolfm/serialmint#[^"]+' "$site_html" | sed 's/.*#//'
+)
+mapfile -t readme_anchors < <(
+  sed -nE 's/^#+ //p' "$readme" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9 _-]//g; s/ /-/g'
+)
 
-heading_anchor() {
-  tr '[:upper:]' '[:lower:]' <<< "$1" |
-    sed -E 's/[^a-z0-9 -]//g; s/ +/-/g'
-}
-
-readme_link_prefix='href="https://github.com/lorenzolfm/serialmint#'
-for heading in 'CLI Reference' 'Admin Methods' 'Admin Web Page'; do
-  if ! readme_has_heading "$heading"; then
-    fail "${readme} is missing heading '${heading}'"
+for anchor in "${linked_anchors[@]}"; do
+  if ! in_list "$anchor" "${readme_anchors[@]}"; then
+    fail "${site_html} links to #${anchor}, which is not a heading in ${readme}"
   fi
-  anchor="$(heading_anchor "$heading")"
-  if ! grep --quiet --fixed-strings "${readme_link_prefix}${anchor}\"" "$site_html"; then
-    fail "${site_html} does not link to ${readme} #${anchor}"
+done
+
+for anchor in cli-reference admin-methods admin-web-page; do
+  if ! in_list "$anchor" "${linked_anchors[@]}"; then
+    fail "${site_html} does not link to #${anchor} in ${readme}"
   fi
 done
 
@@ -269,22 +268,16 @@ page_says() {
   fi
 }
 
-transaction_code="$(code_above_tests "$transaction_rs")"
-if ! grep --quiet --extended-regexp \
-  'ISOLATION LEVEL SERIALIZABLE .* NOT DEFERRABLE' <<< "$transaction_code"; then
-  fail "${transaction_rs} no longer declares SERIALIZABLE ... NOT DEFERRABLE"
+write_begin="ISOLATION LEVEL SERIALIZABLE READ WRITE NOT DEFERRABLE"
+if ! grep --quiet --fixed-strings "$write_begin" <<< "$(code_above_tests "$transaction_rs")"; then
+  fail "${transaction_rs} no longer begins a write with ${write_begin}"
 fi
-page_says "SERIALIZABLE NOT DEFERRABLE"
-
-if ! grep --quiet --ignore-case --extended-regexp \
-  'BLIND_INDEX_KEY[^.]*lookup|lookup[^.]*BLIND_INDEX_KEY' <<< "$page_text"; then
-  fail "${site_html} must explain BLIND_INDEX_KEY lookup tags"
-fi
-
-if ! grep --quiet --ignore-case --extended-regexp \
-  'LND_TLS_CERT[^.]*pin[^.]*DER|DER[^.]*pin[^.]*LND_TLS_CERT' <<< "$page_text"; then
-  fail "${site_html} must explain LND_TLS_CERT end-entity DER certificate pinning"
-fi
+page_says "commit together in one SERIALIZABLE NOT DEFERRABLE PostgreSQL transaction"
+page_says "Unique keys enforce one spent record per proof, \
+one signature per output and one active keyset per unit"
+page_says "BLIND_INDEX_KEY creates lookup tags for encrypted fields"
+page_says "startup checks fail fast before listening if LND_TLS_CERT, \
+which pins the LND end-entity DER certificate, or the LND probe fails"
 
 grouped() {
   sed -E ':group; s/^([0-9]+)([0-9]{3})/\1,\2/; t group' <<< "$1"
