@@ -560,7 +560,10 @@ test('an MCP token is created with a passkey and shown once', async () => {
 	});
 	await waitFor(() => expect(listMcpTokens).toHaveBeenCalledTimes(2));
 	expect(notice.text ?? '').not.toContain(MCP_TOKEN);
+	const another = screen.getByRole<HTMLButtonElement>('button', { name: 'Create a token' });
+	expect(another.disabled).toBe(true);
 	await press('I saved it');
+	expect(another.disabled).toBe(false);
 	expect(container.textContent).not.toContain(MCP_TOKEN);
 	expect(JSON.stringify({ ...sessionStorage, ...localStorage })).not.toContain(MCP_TOKEN);
 	expect(screen.queryByRole('button', { name: /^Revoke/ })).toBeNull();

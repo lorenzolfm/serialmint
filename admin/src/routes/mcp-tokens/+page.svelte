@@ -65,7 +65,9 @@
 	about="Agents read the mint with these. Each reads what its admin may read, and changes nothing."
 >
 	{#if session.can('CreateMcpToken')}
-		<button type="button" class="primary" onclick={askCreate}>Create a token</button>
+		<button type="button" class="primary" disabled={made !== null} onclick={askCreate}>
+			Create a token
+		</button>
 	{/if}
 </PageHead>
 
