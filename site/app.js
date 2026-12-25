@@ -8,18 +8,17 @@
   const span = (x, a, b) => clamp((x - a) / (b - a));
   const ease = (k) => k * k * (3 - 2 * k);
 
-  const status = $("#status");
-  let statusWrite = 0,
-    statusClear = 0;
+  const feedbackMs = 1800,
+    status = $("#status");
+  let statusTimer = 0;
   const announceStatus = (message) => {
-    clearTimeout(statusWrite);
-    clearTimeout(statusClear);
+    clearTimeout(statusTimer);
     status.textContent = "";
-    statusWrite = setTimeout(() => {
+    statusTimer = setTimeout(() => {
       status.textContent = message;
-      statusClear = setTimeout(() => {
+      statusTimer = setTimeout(() => {
         status.textContent = "";
-      }, 1800);
+      }, feedbackMs);
     }, 50);
   };
 
@@ -41,7 +40,7 @@
       clearTimeout(reset);
       reset = setTimeout(() => {
         button.textContent = "Copy";
-      }, 1800);
+      }, feedbackMs);
     });
   }
 
