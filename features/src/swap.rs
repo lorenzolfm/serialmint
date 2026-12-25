@@ -1285,18 +1285,27 @@ pub async fn watch_proof_states(
     hub.open_many_subscriber(database, hashed_secrets).await
 }
 
-pub async fn check_state(
+async fn read_points_by_compressed_bytes<Row, Query, Key>(
     database: &database::Pool,
-    hashed_secrets: QueryBatch<cashu::Point>,
-) -> Result<Vec<CheckedProofState>, database::Error> {
-    if hashed_secrets.is_empty() {
-        return Ok(Vec::new());
+    points: &QueryBatch<cashu::Point>,
+    query: Query,
+    key: Key,
+) -> Result<std::collections::HashMap<[u8; cashu::POINT_COMPRESSED_BYTES], Row>, database::Error>
+where
+    Query: AsyncFn(
+        &mut database::ReadConnection<'_>,
+        &QueryBatch<cashu::Point>,
+    ) -> Result<Vec<Row>, database::Error>,
+    Key: Fn(&Row) -> cashu::Point,
+{
+    if points.is_empty() {
+        return Ok(std::collections::HashMap::new());
     }
 
-    let requested_count = hashed_secrets.len();
+    let requested_count = points.len();
     let mut unique = Vec::with_capacity(requested_count);
     let mut seen = std::collections::HashSet::with_capacity(requested_count);
-    for point in hashed_secrets.iter() {
+    for point in points.iter() {
         if seen.insert(point.to_compressed_bytes()) {
             unique.push(*point);
         }
@@ -1306,20 +1315,24 @@ pub async fn check_state(
         .unwrap_or_else(|_| unreachable!("deduplicated subset stays within ARRAY_LENGTH_MAX"));
     let unique_count = unique.len();
 
-    let found = database
-        .read(async move |connection| {
-            database::queries::proofs::find_states_by_hashed_secrets(connection, &unique).await
-        })
-        .await?;
+    let found = database.read(async move |connection| query(connection, &unique).await).await?;
     assert!(found.len() <= unique_count);
 
-    let by_point: std::collections::HashMap<
-        [u8; cashu::POINT_COMPRESSED_BYTES],
-        database::queries::proofs::StoredProofState,
-    > = found
-        .into_iter()
-        .map(|proof| (proof.hashed_secret().to_compressed_bytes(), proof))
-        .collect();
+    Ok(found.into_iter().map(|row| (key(&row).to_compressed_bytes(), row)).collect())
+}
+
+pub async fn check_state(
+    database: &database::Pool,
+    hashed_secrets: QueryBatch<cashu::Point>,
+) -> Result<Vec<CheckedProofState>, database::Error> {
+    let requested_count = hashed_secrets.len();
+    let by_point = read_points_by_compressed_bytes(
+        database,
+        &hashed_secrets,
+        database::queries::proofs::find_states_by_hashed_secrets,
+        database::queries::proofs::StoredProofState::hashed_secret,
+    )
+    .await?;
 
     let states: Vec<CheckedProofState> = hashed_secrets
         .into_vec()
@@ -1352,37 +1365,14 @@ pub async fn restore(
     database: &database::Pool,
     blinded_messages: QueryBatch<cashu::Point>,
 ) -> Result<Vec<RestoredEntry>, database::Error> {
-    if blinded_messages.is_empty() {
-        return Ok(Vec::new());
-    }
-
     let requested_count = blinded_messages.len();
-    let mut unique = Vec::with_capacity(requested_count);
-    let mut seen = std::collections::HashSet::with_capacity(requested_count);
-    for blinded_message in blinded_messages.iter() {
-        if seen.insert(blinded_message.to_compressed_bytes()) {
-            unique.push(*blinded_message);
-        }
-    }
-    assert!(unique.len() <= requested_count);
-    let unique = QueryBatch::try_from_vec(unique)
-        .unwrap_or_else(|_| unreachable!("deduplicated subset stays within ARRAY_LENGTH_MAX"));
-    let unique_count = unique.len();
-
-    let found = database
-        .read(async move |connection| {
-            database::queries::blind_signatures::find_by_blinded_messages(connection, &unique).await
-        })
-        .await?;
-    assert!(found.len() <= unique_count);
-
-    let by_point: std::collections::HashMap<
-        [u8; cashu::POINT_COMPRESSED_BYTES],
-        database::queries::blind_signatures::StoredBlindSignature,
-    > = found
-        .into_iter()
-        .map(|signature| (signature.blinded_message().to_compressed_bytes(), signature))
-        .collect();
+    let by_point = read_points_by_compressed_bytes(
+        database,
+        &blinded_messages,
+        database::queries::blind_signatures::find_by_blinded_messages,
+        database::queries::blind_signatures::StoredBlindSignature::blinded_message,
+    )
+    .await?;
 
     let mut restored = Vec::with_capacity(requested_count);
     for blinded_message in blinded_messages.into_vec() {
@@ -1885,6 +1875,124 @@ mod tests {
             .unwrap(),
             Vec::new()
         );
+    }
+
+    #[tokio::test]
+    async fn check_state_and_restore_deduplicate_points_and_preserve_order() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let keys = mint_keys();
+        let crate::keysets::BootOutcome::CreatedInitial(initial) =
+            crate::keysets::boot(&setup.database, &keys).await.unwrap()
+        else {
+            panic!("expected CreatedInitial");
+        };
+
+        let mut spent_proof = mint_proof_directly(&keys, &initial, 8, "dup-spent-8", 41);
+        let witness = database::queries::proofs::ProofWitness::try_from(
+            "{\"signatures\":[\"cafebabe\"]}".to_owned(),
+        )
+        .unwrap();
+        spent_proof.witness = Some(witness.clone());
+        let spent_hashed_secret = cashu::hash_to_curve(b"dup-spent-8").unwrap();
+        let unspent_hashed_secret = cashu::hash_to_curve(b"dup-unspent-8").unwrap();
+        let (first_output, _) = make_output(initial.keyset_id().get(), 4, "dup-out-first", 42);
+        let (second_output, _) = make_output(initial.keyset_id().get(), 4, "dup-out-second", 43);
+        let (unknown_output, _) = make_output(initial.keyset_id().get(), 4, "dup-out-unknown", 44);
+
+        let crate::swap::SwapOutcome::Swapped(signatures) = crate::swap::swap(
+            &setup.database,
+            &keys,
+            swap_batch(vec![spent_proof]),
+            swap_batch(vec![first_output, second_output]),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Swapped");
+        };
+        assert_eq!(signatures.len(), 2);
+
+        let checked = database::within(
+            database::Budget::of(1),
+            crate::swap::check_state(
+                &setup.database,
+                query_batch(vec![
+                    spent_hashed_secret,
+                    unspent_hashed_secret,
+                    spent_hashed_secret,
+                    unspent_hashed_secret,
+                ]),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            checked,
+            vec![
+                crate::swap::CheckedProofState {
+                    hashed_secret: spent_hashed_secret,
+                    state: crate::swap::TokenState::Spent { witness: Some(witness.clone()) },
+                },
+                crate::swap::CheckedProofState {
+                    hashed_secret: unspent_hashed_secret,
+                    state: crate::swap::TokenState::Unspent,
+                },
+                crate::swap::CheckedProofState {
+                    hashed_secret: spent_hashed_secret,
+                    state: crate::swap::TokenState::Spent { witness: Some(witness) },
+                },
+                crate::swap::CheckedProofState {
+                    hashed_secret: unspent_hashed_secret,
+                    state: crate::swap::TokenState::Unspent,
+                },
+            ]
+        );
+
+        let restored = database::within(
+            database::Budget::of(1),
+            crate::swap::restore(
+                &setup.database,
+                query_batch(vec![
+                    first_output.blinded_message,
+                    unknown_output.blinded_message,
+                    second_output.blinded_message,
+                    first_output.blinded_message,
+                    unknown_output.blinded_message,
+                ]),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            restored,
+            vec![
+                crate::swap::RestoredEntry {
+                    blinded_message: first_output.blinded_message,
+                    signature: signatures[0],
+                },
+                crate::swap::RestoredEntry {
+                    blinded_message: second_output.blinded_message,
+                    signature: signatures[1],
+                },
+                crate::swap::RestoredEntry {
+                    blinded_message: first_output.blinded_message,
+                    signature: signatures[0],
+                },
+            ]
+        );
+
+        let deduplicated = super::read_points_by_compressed_bytes(
+            &setup.database,
+            &query_batch(vec![spent_hashed_secret, unspent_hashed_secret, spent_hashed_secret]),
+            async |connection, batch| {
+                assert_eq!(batch.len(), 2);
+                database::queries::proofs::find_states_by_hashed_secrets(connection, batch).await
+            },
+            database::queries::proofs::StoredProofState::hashed_secret,
+        )
+        .await
+        .unwrap();
+        assert_eq!(deduplicated.len(), 1);
+        assert!(deduplicated.contains_key(&spent_hashed_secret.to_compressed_bytes()));
     }
 
     fn multi_connection_pool(setup: &crate::admin_sessions::tests::Setup) -> database::Pool {
