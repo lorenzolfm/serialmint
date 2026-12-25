@@ -417,6 +417,8 @@ impl Served {
             database: self.database.clone(),
             lightning: lightning_client,
             mint_keys: std::sync::Arc::clone(&self.mint_keys),
+            paying_account: None,
+            mint_limits: features::mint::MintLimits::DEFAULT,
         };
         database::within(
             database::Budget::of(2),
@@ -436,6 +438,8 @@ impl Served {
             database: self.database.clone(),
             lightning: lightning_client,
             mint_keys: std::sync::Arc::clone(&self.mint_keys),
+            paying_account: None,
+            mint_limits: features::mint::MintLimits::DEFAULT,
         };
         let (stop, _guard) = stop::new();
         database::within(
@@ -460,6 +464,8 @@ impl Served {
             database: self.database.clone(),
             lightning: lightning_client,
             mint_keys: std::sync::Arc::clone(&self.mint_keys),
+            paying_account: None,
+            mint_limits: features::mint::MintLimits::DEFAULT,
         };
         let (stop, _guard) = stop::new();
         database::within(
@@ -479,6 +485,8 @@ impl Served {
             database: self.database.clone(),
             lightning: lightning_client,
             mint_keys: std::sync::Arc::clone(&self.mint_keys),
+            paying_account: None,
+            mint_limits: features::mint::MintLimits::DEFAULT,
         };
         database::within(database::Budget::of(1), serialmint::crons::check_solvency_once(&context))
             .await
@@ -492,6 +500,8 @@ impl Served {
             database: self.database.clone(),
             lightning: lightning_client,
             mint_keys: std::sync::Arc::clone(&self.mint_keys),
+            paying_account: None,
+            mint_limits: features::mint::MintLimits::DEFAULT,
         };
         let (stop, _guard) = stop::new();
         let claimed = database::within(

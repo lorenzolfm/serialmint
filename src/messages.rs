@@ -1233,6 +1233,8 @@ mod tests {
             database: database.clone(),
             lightning: lightning_client,
             mint_keys: std::sync::Arc::clone(&mint_keys),
+            paying_account: None,
+            mint_limits: features::mint::MintLimits::DEFAULT,
         };
         let (cron_stop, _cron_guard) = stop::new();
         let checked = database::within(

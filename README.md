@@ -1035,6 +1035,7 @@ histogram also has `_bucket`, `_sum` and `_count` series.
 | `serialmint_outbox_created_total` | `message_address` | Messages sent, once committed. |
 | `serialmint_outbox_processed_total` | `message_address`, `message_outcome` | Messages done. |
 | `serialmint_mint_settled_without_quote_total` | | Settled invoices that match no quote. |
+| `serialmint_mint_quote_liabilities_full_total` | | Mint quotes refused at the cap. |
 | `admin_logs_unanswered_total` | | Admin requests whose log holds no code. |
 | `mcp_calls_unanswered_total` | | MCP tool calls whose log holds no outcome. |
 | `db_client_operation_duration_seconds` | operation, call site, `error_type` | SQL statements. |
@@ -1052,6 +1053,9 @@ histogram also has `_bucket`, `_sum` and `_count` series.
 | `serialmint_solvency_ledger_anomalies` | | Keysets where spent proofs exceed issued. |
 | `serialmint_solvency_solvent` | | 1 when solvent, 0 when insolvent. |
 | `serialmint_solvency_reserve_check_errors_total` | `reason` | Failed LND reserve checks. |
+| `serialmint_paying_account_balance_satoshis_sat` | | Paying account balance reported by `litd`. |
+| `serialmint_paying_account_check_errors_total` | | Failed paying account balance checks. |
+| `serialmint_liabilities_max_satoshis_sat` | | Configured `MINT_LIABILITIES_MAX` cap. |
 
 - The solvency and balance series (`serialmint_outstanding_satoshis_sat` through
   `serialmint_solvency_reserve_check_errors_total`) say how much money the mint holds and owes.

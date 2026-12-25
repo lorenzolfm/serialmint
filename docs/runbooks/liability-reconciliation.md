@@ -2,8 +2,10 @@
 
 Use this procedure when `check-solvency` fails, `serialmint.solvency.solvent` reports `0`,
 `serialmint.solvency.uncovered_deficit_satoshis` or `serialmint.solvency.ledger_anomalies` is
-nonzero, `serialmint.solvency.deficit_satoshis` stays elevated during a channel force-close, or
-`serialmint.solvency.reserve_check_errors` increases.
+nonzero, `serialmint.solvency.deficit_satoshis` stays elevated during a channel force-close,
+`serialmint.solvency.reserve_check_errors` increases, `serialmint.paying_account.balance_satoshis`
+approaches exhaustion, `serialmint.paying_account.check_errors` increases, or
+`serialmint.mint.quote.liabilities_full` indicates liability-cap refusals.
 
 Never edit `blind_signatures`, `proofs`, `keyset_balance_deltas`, `mint_quotes`, `melt_quotes`,
 or `outbox` rows directly. Do not run automated reserve rebalancing or automated proof unlocking.
@@ -50,6 +52,10 @@ In `serialmint admin solvency`, inspect each section:
 - `excluded from reserves`: `channel_pending_open`, `channel_unsettled`, `channel_limbo`, and
   `onchain_unconfirmed`. These are excluded from liquid `reserves.total`; `channel_limbo` counts
   only toward `uncovered_deficit` coverage while force-closed channels wait out their timelock.
+- `paying_account`: remaining `litd` paying-account budget (`<N> sat`) when `LND_PAY_MACAROON` is
+  configured and reachable, `unset` when no paying macaroon is configured, or `unavailable` when
+  the `litd` lookup failed.
+- `liabilities_max`: configured `MINT_LIABILITIES_MAX` cap (`<N> sat`), or `<none>` when uncapped.
 - `liabilities`: `outstanding_ecash` plus `paid_unminted_quotes` equals `total`.
 - `pending melts backed by outstanding ecash`: `pending_melt_amount` and
   `pending_melt_fee_reserve`. Pending melts lock proofs that remain in `outstanding_ecash`, so
@@ -277,7 +283,48 @@ If a deficit remains unexplained after sections 2 and 3, or if section 4 confirm
    shows what the pod has cached, and so does its `serialmint.operational_controls.disabled`.
    Check that it is back at `0` for `mint` and `melt` on every pod.
 
-## 6. Verify audit logs
+## 6. Triage paying-account budgets and liability caps
+
+`check-solvency` monitors the optional `litd` paying-account budget (`LND_PAY_MACAROON`) and
+liability cap (`MINT_LIABILITIES_MAX`) every 5 minutes alongside reserve solvency:
+
+- **Paying-account budget drops toward exhaustion**: When `LND_PAY_MACAROON` is configured,
+  `check-solvency` exports `serialmint.paying_account.balance_satoshis`. Alert on low headroom
+  before the budget reaches `0`, when outgoing melts fail with HTTP `503 Service Unavailable`.
+  1. Run `serialmint admin solvency` and inspect `paying_account` alongside `reserves.total` and
+     `liabilities.total`.
+  2. Check pending melts (`serialmint admin melts list-pending`) and recent melt volume to confirm
+     normal outflow versus unexpected drain.
+  3. Inspect and top up or raise the paying account's budget in `litd` (`litcli accounts info` /
+     `litcli accounts update`), then rerun `serialmint admin solvency` and confirm
+     `serialmint.paying_account.balance_satoshis` recovers on the next `check-solvency` run.
+- **Paying-account lookup errors**: If the `litd` account lookup fails while `LND_PAY_MACAROON` is
+  configured, `check-solvency` increments `serialmint.paying_account.check_errors` and logs a
+  warning without failing the cron or setting `serialmint.solvency.solvent` to `0`.
+  `serialmint.paying_account.balance_satoshis` keeps its last exported value until lookups recover.
+  1. Run `serialmint admin solvency` to confirm `paying_account: unavailable` while reserve
+     solvency remains evaluated separately.
+  2. Run `serialmint doctor` and check `litd` / LND health, network reachability, and
+     `LND_PAY_MACAROON` validity and account permissions.
+  3. Once `litd` responds, confirm `serialmint admin solvency` shows `paying_account: <N> sat` and
+     `serialmint.paying_account.check_errors` stops increasing.
+- **Liability-cap utilization and saturation**: When `MINT_LIABILITIES_MAX` is configured,
+  `check-solvency` exports `serialmint.liabilities_max_satoshis` alongside
+  `serialmint.total_liabilities_satoshis` so dashboards and alerts can track cap headroom. Both
+  metric gauges are omitted when unset. Whenever a new mint quote is refused at the cap,
+  `quote_with_limits` increments `serialmint.mint.quote.liabilities_full` and logs a warning.
+  Because both cap saturation (`LiabilitiesFull`) and a manual mint pause (`MintingDisabled`)
+  return HTTP `400` with Cashu error code `20003`, check `serialmint.mint.quote.liabilities_full`
+  against `serialmint.operational_controls.disabled` to distinguish them.
+  1. Run `serialmint admin solvency` and compare `liabilities.total` against `liabilities_max`, and
+     run `serialmint admin controls get` to confirm minting is not manually paused.
+  2. Decide whether the cap is intentionally holding exposure steady while users melt or whether
+     raising `MINT_LIABILITIES_MAX` is appropriate.
+  3. Before raising `MINT_LIABILITIES_MAX`, confirm liquid reserves (`reserves.total`), inbound
+     channel capacity, and paying-account headroom (`paying_account`) can safely back the higher
+     limit, then update configuration and roll pods.
+
+## 7. Verify audit logs
 
 Confirm that your reconciliation queries and any circuit breaker changes were recorded in the
 encrypted admin audit log:
