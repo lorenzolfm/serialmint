@@ -608,6 +608,10 @@ JSON only: no event streams and no sessions. An unknown, expired or revoked toke
 HTTP 401 as one whose admin is deactivated. `serialmint admin mcp-tokens list` says which it is, and
 `serialmint admin mcp-tokens revoke <public_id>` ends a token at once.
 
+A token isn't a session. It keeps working after its admin signs out, changes their password or
+loses their passkeys to `serialmint admin remove-passkeys`. If the machine that holds a token is
+lost, or someone else may have used the account, revoke its tokens too.
+
 ### Day-2 Runbooks
 
 - [Keyset Rotation](docs/runbooks/keyset-rotation.md) covers step-up authentication and
