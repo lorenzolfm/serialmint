@@ -153,8 +153,10 @@ header {
   z-index: 10;
   inset: 0 0 auto;
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
+  column-gap: 20px;
   padding: 14px clamp(18px, 3.4vw, 52px);
 }
 .mark {
@@ -164,7 +166,8 @@ header {
 }
 nav {
   display: flex;
-  gap: clamp(14px, 2.4vw, 34px);
+  flex-wrap: wrap;
+  column-gap: clamp(14px, 2.4vw, 34px);
   font-weight: 600;
   font-size: 16px;
 }
@@ -1225,8 +1228,8 @@ footer {
   header {
     padding: 10px 18px;
   }
-  nav a:nth-child(-n + 2) {
-    display: none;
+  nav {
+    font-size: 15px;
   }
   .amount {
     font-size: 21vw;
@@ -1262,6 +1265,17 @@ footer {
   .throw i,
   .throw i::after {
     transition: none;
+  }
+}
+@media (max-width: 430px) {
+  header {
+    padding: 6px 18px 0;
+  }
+  .mark {
+    padding: 0;
+  }
+  nav a {
+    padding: 8px 0;
   }
 }
 @media (scripting: none) {
