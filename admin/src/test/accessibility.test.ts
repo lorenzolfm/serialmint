@@ -25,6 +25,15 @@ function expectColumnHeaders(table: HTMLElement, names: readonly string[]) {
 	}
 }
 
+function expectRowHeaders(table: HTMLElement, names: readonly string[]) {
+	const headers = within(table).getAllByRole('rowheader');
+	expect(headers.map((header) => header.textContent?.trim())).toEqual(names);
+	for (const header of headers) {
+		expect(header.getAttribute('scope')).toBe('row');
+	}
+	expect(within(table).queryAllByRole('columnheader')).toHaveLength(0);
+}
+
 test('solvency and activity tables expose row and column header scopes', async () => {
 	await signedIn(['GetSolvency', 'GetActivity'], {
 		getSolvency: () => ({
@@ -59,28 +68,26 @@ test('solvency and activity tables expose row and column header scopes', async (
 	await screen.findByText('Solvent');
 	await screen.findByText(/800 sat minted and/);
 
-	const assetsTable = screen.getByRole('table', { name: 'Assets and liabilities' });
-	const rowHeaders = within(assetsTable).getAllByRole('rowheader');
-	expect(rowHeaders.map((header) => header.textContent?.trim())).toEqual([
+	expectRowHeaders(screen.getByRole('table', { name: 'Reserves' }), [
 		'In channels',
-		'On-chain, confirmed',
-		'On-chain, unconfirmed (not counted)',
-		'Channels closing (not counted)',
-		'Channels opening (not counted)',
-		'Payments in flight (not counted)',
+		'On-chain, confirmed'
+	]);
+	expectRowHeaders(screen.getByRole('table', { name: 'Excluded from reserves' }), [
+		'On-chain, unconfirmed',
+		'Channels closing',
+		'Channels opening',
+		'Payments in flight'
+	]);
+	expectRowHeaders(screen.getByRole('table', { name: 'Liabilities' }), [
 		'Ecash out',
 		'Paid, not claimed yet'
 	]);
-	for (const header of rowHeaders) {
-		expect(header.getAttribute('scope')).toBe('row');
-	}
-	expect(within(assetsTable).queryAllByRole('columnheader')).toHaveLength(0);
 
 	const keysetsTable = screen.getByRole('table', { name: 'Ecash by keyset' });
 	expectColumnHeaders(keysetsTable, ['Keyset', 'Issued', 'Spent', 'Out']);
 
 	const tables = screen.getAllByRole('table');
-	const activityTable = tables[2];
+	const activityTable = tables[4];
 	if (activityTable === undefined) throw new Error('missing activity table');
 	expectColumnHeaders(activityTable, [
 		'Day (UTC)',

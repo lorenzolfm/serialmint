@@ -2,7 +2,7 @@ import type {
 	GetSolvencyResponse,
 	SolvencyEvaluation
 } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
-import { sats } from '#lib/format.ts';
+import { sats, short } from '#lib/format.ts';
 
 export interface Verdict {
 	readonly tone: 'good' | 'warn' | 'bad';
@@ -40,13 +40,25 @@ function evaluated(evaluation: SolvencyEvaluation, liabilities: bigint): Verdict
 
 export function verdictOf(report: GetSolvencyResponse): Verdict {
 	if (report.ledgerAnomalies.length > 0) {
+		const affected = report.ledgerAnomalies
+			.map((one) => `${short(one.keysetId)} (${sats(one.excessSpentSatoshis)} excess)`)
+			.join(', ');
 		return {
 			tone: 'bad',
 			title: 'The ledger does not add up',
-			text: 'More ecash was spent than the mint ever issued. Treat this as an incident.'
+			text: `More ecash was spent than issued in ${affected}. Treat this as an incident.`
 		};
 	}
 	if (report.evaluation === undefined || report.totalLiabilitiesSatoshis === undefined) {
+		if (report.channelBalance.case === 'satoshis') {
+			return {
+				tone: 'warn',
+				title: 'Solvency unknown',
+				text:
+					`Channels hold ${sats(report.channelBalance.value)}, ` +
+					'but the on-chain wallet balance is unavailable, so solvency cannot be confirmed.'
+			};
+		}
 		return {
 			tone: 'warn',
 			title: 'Solvency unknown',

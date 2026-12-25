@@ -1,9 +1,11 @@
+import { SvelteDate } from 'svelte/reactivity';
 import { failureOf } from '#lib/api/failure.ts';
 
 export class Loaded<T> {
 	data = $state.raw<T | null>(null);
 	error = $state<string | null>(null);
 	loading = $state(true);
+	loadedAt = $state<Date | null>(null);
 	#load: (signal: AbortSignal) => Promise<T>;
 	#controller: AbortController | null = null;
 
@@ -19,7 +21,10 @@ export class Loaded<T> {
 		this.error = null;
 		try {
 			const data = await this.#load(controller.signal);
-			if (!controller.signal.aborted) this.data = data;
+			if (!controller.signal.aborted) {
+				this.data = data;
+				this.loadedAt = new SvelteDate(Date.now());
+			}
 		} catch (error) {
 			if (!controller.signal.aborted) this.error = failureOf(error).message;
 		} finally {
