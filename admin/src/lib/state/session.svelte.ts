@@ -62,6 +62,11 @@ class Session {
 		this.end(null);
 	}
 
+	setTotpOn(totpOn: boolean): void {
+		if (this.who === null) return;
+		this.who = { ...this.who, totpOn };
+	}
+
 	async identify(): Promise<void> {
 		try {
 			const who = await api().whoAmI({});

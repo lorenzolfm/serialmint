@@ -1,3 +1,4 @@
+import { beforeNavigate } from '$app/navigation';
 import { render, screen, waitFor, within } from '@testing-library/svelte';
 import { expect, test, vi } from 'vitest';
 import { methodPath } from '#lib/api/client.ts';
@@ -14,7 +15,7 @@ import Logs from '../routes/logs/+page.svelte';
 import McpTokens from '../routes/mcp-tokens/+page.svelte';
 import Melts from '../routes/melts/+page.svelte';
 import Messages from '../routes/messages/+page.svelte';
-import { ME, OTHER, at, passkey, sent, signedIn } from './backend.ts';
+import { ME, OTHER, at, passkey, sent, signedIn, unavailable } from './backend.ts';
 import { choose, dialog, press, submit, tick, type } from './page.ts';
 
 const place = vi.hoisted(() => ({ url: new URL('http://localhost/admins') }));
@@ -636,6 +637,21 @@ test('removing the last passkey warns about what it costs', async () => {
 
 test('an authenticator app shows its key, then the recovery codes once', async () => {
 	let totpOn = false;
+	const writeText = vi.fn(() => Promise.resolve());
+	Object.defineProperty(navigator, 'clipboard', {
+		configurable: true,
+		value: { writeText }
+	});
+	const createObjectURL = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:codes');
+	const revokeObjectURL = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+	let downloaded = '';
+	const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (
+		this: HTMLAnchorElement
+	) {
+		downloaded = this.download;
+	});
+	const confirm = vi.fn(() => false);
+	vi.stubGlobal('confirm', confirm);
 	const confirmTotp = vi.fn(() => {
 		totpOn = true;
 		return { recoveryCodes: ['aaaa-bbbb', 'cccc-dddd'] };
@@ -651,15 +667,87 @@ test('an authenticator app shows its key, then the recovery codes once', async (
 	expect(await screen.findByText('JBSWY3DP')).toBeTruthy();
 	const card = screen.getByRole('img').closest('section');
 	if (card === null) throw new Error('no authenticator card');
+	await press('Copy setup key', card);
+	expect(writeText).toHaveBeenCalledWith('JBSWY3DP');
 	await type('Current password', 'secret', card);
 	await type('Code from the app', '123 456', card);
 	await submit(card);
 	expect(await screen.findByText('aaaa-bbbb')).toBeTruthy();
 	expect(sent(confirmTotp)).toMatchObject({ password: 'secret', totpCode: '123456' });
 	expect(container.textContent).not.toContain('JBSWY3DP');
-	await press('I saved them');
+
+	await press('Copy all', card);
+	expect(writeText).toHaveBeenLastCalledWith('aaaa-bbbb\ncccc-dddd');
+	expect(await within(card).findByRole('button', { name: 'Copied' })).toBeTruthy();
+
+	writeText.mockRejectedValueOnce(new Error('denied'));
+	await press('Copied', card);
+	expect((await within(card).findByRole('alert')).textContent).toContain('Could not copy');
+	expect(screen.getByText('aaaa-bbbb')).toBeTruthy();
+
+	await press('Download .txt', card);
+	expect(createObjectURL).toHaveBeenCalledOnce();
+	const blob = createObjectURL.mock.calls[0]?.[0];
+	expect(blob).toBeInstanceOf(Blob);
+	expect((blob as Blob).type).toBe('text/plain');
+	expect(await (blob as Blob).text()).toBe('aaaa-bbbb\ncccc-dddd\n');
+	expect(click).toHaveBeenCalledOnce();
+	expect(downloaded).toBe('serialmint-recovery-codes.txt');
+	expect(revokeObjectURL).toHaveBeenCalledWith('blob:codes');
+
+	const guard = vi.mocked(beforeNavigate).mock.calls.at(-1)?.[0];
+	if (guard === undefined) throw new Error('no beforeNavigate guard');
+	const cancel = vi.fn();
+	guard({ cancel } as never);
+	expect(confirm).toHaveBeenCalledOnce();
+	expect(cancel).toHaveBeenCalledOnce();
+
+	const unload = new Event('beforeunload', { cancelable: true });
+	window.dispatchEvent(unload);
+	expect(unload.defaultPrevented).toBe(true);
+
+	await press('I saved them', card);
 	expect(container.textContent).not.toContain('aaaa-bbbb');
 	expect(await screen.findByRole('button', { name: 'Remove authenticator app' })).toBeTruthy();
+
+	const cancelAfter = vi.fn();
+	guard({ cancel: cancelAfter } as never);
+	expect(cancelAfter).not.toHaveBeenCalled();
+
+	const unloadAfter = new Event('beforeunload', { cancelable: true });
+	window.dispatchEvent(unloadAfter);
+	expect(unloadAfter.defaultPrevented).toBe(false);
+});
+
+test('a refresh error after TOTP keeps status On and recovery codes visible', async () => {
+	let calls = 0;
+	await signedIn([], {
+		listPasskeys: () => ({}),
+		whoAmI: () => {
+			calls += 1;
+			if (calls > 1) unavailable();
+			return { publicId: ME, totpOn: false };
+		},
+		enrolTotp: () => ({ otpauthUri: 'otpauth://totp/serialmint:ada?secret=JBSWY3DP' }),
+		confirmTotp: () => ({ recoveryCodes: ['aaaa-bbbb', 'cccc-dddd'] })
+	});
+	render(Account);
+	await press('Set up an authenticator app');
+	expect(await screen.findByText('JBSWY3DP')).toBeTruthy();
+	const card = screen.getByRole('img').closest('section');
+	if (card === null) throw new Error('no authenticator card');
+	await type('Current password', 'secret', card);
+	await type('Code from the app', '123456', card);
+	await submit(card);
+	expect(await screen.findByText('aaaa-bbbb')).toBeTruthy();
+	expect(within(card).getByText('On')).toBeTruthy();
+	const alert = await within(card).findByRole('alert');
+	expect(alert.textContent).toContain('Your authenticator app is on.');
+	expect(alert.textContent).toContain('LND is down');
+	await press('I saved them', card);
+	expect(
+		await within(card).findByRole('button', { name: 'Remove authenticator app' })
+	).toBeTruthy();
 });
 
 test('the dashboard puts what is owed next to what is held and the cap', async () => {

@@ -1,20 +1,35 @@
 <script lang="ts">
+	import { beforeNavigate } from '$app/navigation';
 	import { encode } from 'uqr';
 	import Badge from '#lib/components/Badge.svelte';
 	import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
+	import Identifier from '#lib/components/Identifier.svelte';
 	import { api } from '#lib/api/client.ts';
 	import { failureOf } from '#lib/api/failure.ts';
 	import type { Proof } from '#lib/api/webauthn.ts';
 	import { notice } from '#lib/state/notice.svelte.ts';
 	import { session } from '#lib/state/session.svelte.ts';
 
+	const LEAVE_PROMPT = 'Leave without saving your recovery codes? They are never shown again.';
+
 	let uri = $state<string | null>(null);
 	let password = $state('');
 	let code = $state('');
 	let recovery = $state.raw<readonly string[]>([]);
+	let copied = $state(false);
 	let busy = $state(false);
 	let error = $state<string | null>(null);
 	let removing = $state(false);
+
+	beforeNavigate((navigation) => {
+		if (recovery.length === 0) return;
+		if (!window.confirm(LEAVE_PROMPT)) navigation.cancel();
+	});
+
+	function guardUnload(event: BeforeUnloadEvent) {
+		if (recovery.length === 0) return;
+		event.preventDefault();
+	}
 
 	let qr = $derived(uri === null ? null : encode(uri, { ecc: 'M', border: 3 }));
 	let squares = $derived(
@@ -49,13 +64,46 @@
 			try {
 				const answer = await api().confirmTotp({ password, totpCode: code.replace(/\s/g, '') });
 				recovery = answer.recoveryCodes;
+				copied = false;
 				uri = null;
+				session.setTotpOn(true);
 			} finally {
 				password = '';
 				code = '';
 			}
-			await session.identify();
+			try {
+				await session.identify();
+			} catch (thrown) {
+				error = `Your authenticator app is on. ${failureOf(thrown).message}`;
+			}
 		});
+	}
+
+	async function copyCodes() {
+		try {
+			await navigator.clipboard.writeText(recovery.join('\n'));
+			copied = true;
+			error = null;
+		} catch {
+			copied = false;
+			error = 'Could not copy the recovery codes. Download them or copy them by hand.';
+		}
+	}
+
+	function downloadCodes() {
+		const blob = new Blob([`${recovery.join('\n')}\n`], { type: 'text/plain' });
+		const url = URL.createObjectURL(blob);
+		const link = document.createElement('a');
+		link.href = url;
+		link.download = 'serialmint-recovery-codes.txt';
+		link.click();
+		URL.revokeObjectURL(url);
+	}
+
+	function dismissRecovery() {
+		recovery = [];
+		copied = false;
+		error = null;
 	}
 
 	async function remove(proof: Proof) {
@@ -65,6 +113,8 @@
 		await session.identify();
 	}
 </script>
+
+<svelte:window onbeforeunload={guardUnload} />
 
 <section class="card stack">
 	<div class="between">
@@ -86,8 +136,12 @@
 		<ul class="codes serial">
 			{#each recovery as one (one)}<li>{one}</li>{/each}
 		</ul>
-		<div>
-			<button type="button" class="primary" onclick={() => (recovery = [])}>I saved them</button>
+		<div class="row">
+			<button type="button" onclick={() => void copyCodes()} onblur={() => (copied = false)}>
+				{copied ? 'Copied' : 'Copy all'}
+			</button>
+			<button type="button" onclick={downloadCodes}>Download .txt</button>
+			<button type="button" class="primary" onclick={dismissRecovery}>I saved them</button>
 		</div>
 	{:else if session.who?.totpOn}
 		<p class="soft">Signing in with your password also asks for a code from your app.</p>
@@ -107,7 +161,7 @@
 			<path d={squares} />
 		</svg>
 		<p class="small soft">
-			Can't scan it? Enter this key: <span class="serial key">{setupKey}</span>
+			Can't scan it? Enter this key: <Identifier value={setupKey} label="setup key" whole />
 		</p>
 		<form class="stack" onsubmit={finish}>
 			<label class="field">
@@ -165,10 +219,6 @@
 	}
 	path {
 		fill: #0a2b27;
-	}
-	.key {
-		color: var(--ink);
-		overflow-wrap: anywhere;
 	}
 	.codes {
 		display: grid;
