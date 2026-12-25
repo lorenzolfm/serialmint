@@ -155,6 +155,7 @@
       W = 0,
       H = 0,
       u = 0,
+      stripWidth = 0,
       narrow = false,
       againPinned = false,
       queued = false;
@@ -190,8 +191,10 @@
       spent = $("#spent"),
       again = $(".again .stage");
     const truth = $(".truth"),
-      rolls = $$("article pre"),
+      truthBox = { top: 0, height: 0 },
+      rolls = $$("article pre").map((el) => ({ el, top: 0, height: 0 })),
       set = $(".set"),
+      footerBox = { top: 0, height: 0 },
       farewell = $("footer .rose");
 
     const scenes = {
@@ -210,8 +213,7 @@
         spin(hero.rose, p * 34, 1 + 0.12 * p);
       },
       invoice(p, q) {
-        const wide = strip.offsetWidth;
-        strip.style.transform = `translateX(${mix(W * 0.9, -wide * 0.62, q)}px)`;
+        strip.style.transform = `translateX(${mix(W * 0.9, -stripWidth * 0.62, q)}px)`;
         const k = span(p, 0.5, 0.62);
         paid.style.opacity = span(p, 0.5, 0.54);
         paid.style.transform = `rotate(-9deg) scale(${mix(2.6, 1, k * k * k)})`;
@@ -342,10 +344,12 @@
       last: -9,
     }));
     const measure = () => {
+      const y = scrollY;
       W = innerWidth;
       H = innerHeight;
       narrow = W <= 700;
       u = rig.offsetWidth / 1200;
+      stripWidth = strip.offsetWidth;
       hands.style.setProperty("--r2", `${Math.round(Math.min(W, H) * (narrow ? 0.34 : 0.22))}px`);
       lay = {
         g: road.offsetHeight / 560,
@@ -356,10 +360,21 @@
       againPinned = getComputedStyle(again).position === "sticky";
       if (!againPinned) for (const el of [one, two, spent]) el.removeAttribute("style");
       for (const pin of pins) {
-        pin.top = pin.el.getBoundingClientRect().top + scrollY;
+        pin.top = pin.el.getBoundingClientRect().top + y;
         pin.run = Math.max(1, pin.el.offsetHeight - H);
         pin.last = -9;
       }
+      const truthRect = truth.getBoundingClientRect();
+      truthBox.top = truthRect.top + y;
+      truthBox.height = truthRect.height;
+      for (const roll of rolls) {
+        const rect = roll.el.getBoundingClientRect();
+        roll.top = rect.top + y;
+        roll.height = rect.height;
+      }
+      const footerRect = set.parentElement.getBoundingClientRect();
+      footerBox.top = footerRect.top + y;
+      footerBox.height = footerRect.height;
       draw();
     };
     const draw = () => {
@@ -373,18 +388,20 @@
           pin.draw(clamp(from), enter);
         }
       }
-      const t = truth.getBoundingClientRect();
-      if (t.top < H && t.bottom > 0) spin(truth.firstElementChild, ((H - t.top) / H) * 22);
-      for (const el of rolls) {
-        const r = el.getBoundingClientRect();
-        if (r.top < H && r.bottom > 0) {
-          const printed = span(H * 0.92 - r.top, 0, Math.min(r.height, H * 0.5));
-          el.style.clipPath = `inset(0 -10px ${100 - 100 * printed}% -10px)`;
+      const truthTop = truthBox.top - y;
+      if (truthTop < H && truthTop + truthBox.height > 0) {
+        spin(truth.firstElementChild, ((H - truthTop) / H) * 22);
+      }
+      for (const roll of rolls) {
+        const top = roll.top - y;
+        if (top < H && top + roll.height > 0) {
+          const printed = span(H * 0.92 - top, 0, Math.min(roll.height, H * 0.5));
+          roll.el.style.clipPath = `inset(0 -10px ${100 - 100 * printed}% -10px)`;
         }
       }
-      const f = set.parentElement.getBoundingClientRect();
-      if (f.top < H) {
-        const k = span(H - f.top, 0, f.height);
+      const footerTop = footerBox.top - y;
+      if (footerTop < H) {
+        const k = span(H - footerTop, 0, footerBox.height);
         set.style.transform = `translateY(${(1 - ease(k)) * 46}%) rotate(${(1 - k) * -26}deg)`;
         spin(farewell, k * 24);
       }
@@ -401,8 +418,12 @@
     });
     addEventListener("scroll", ask, { passive: true });
     addEventListener("resize", measure);
+    addEventListener("orientationchange", measure);
     addEventListener("load", measure);
     document.fonts?.ready.then(measure);
+    if (typeof ResizeObserver !== "undefined") {
+      new ResizeObserver(measure).observe(document.body);
+    }
     still.addEventListener("change", () => location.reload());
     measure();
   }
