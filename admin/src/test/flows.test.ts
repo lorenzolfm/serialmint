@@ -221,7 +221,7 @@ test('controls shows the startup MINT_MOTD with its source and no clear button',
 	await signedIn(['GetControls', 'SetControls'], {
 		getControls: () => ({
 			effectiveMotd: 'Scheduled maintenance',
-			configuredMotd: 'Scheduled maintenance'
+			configuredMotd: { case: 'configuredMotdText', value: 'Scheduled maintenance' }
 		})
 	});
 	render(Controls);
@@ -233,7 +233,9 @@ test('controls shows the startup MINT_MOTD with its source and no clear button',
 });
 
 test('controls shows the empty message state when no MOTD is active', async () => {
-	await signedIn(['GetControls', 'SetControls'], { getControls: () => ({}) });
+	await signedIn(['GetControls', 'SetControls'], {
+		getControls: () => ({ configuredMotd: { case: 'configuredMotdUnset', value: {} } })
+	});
 	render(Controls);
 	expect(await screen.findByText('No message is shown to wallets.')).toBeTruthy();
 	expect(screen.queryByText('Override')).toBeNull();
@@ -253,7 +255,7 @@ test('clearing an override previews configured MINT_MOTD and refreshes to it', a
 		getControls: () => ({
 			motd: override,
 			effectiveMotd: override ?? 'Scheduled maintenance',
-			configuredMotd: 'Scheduled maintenance'
+			configuredMotd: { case: 'configuredMotdText', value: 'Scheduled maintenance' }
 		}),
 		setControls
 	});
@@ -281,7 +283,11 @@ test('clearing an override without MINT_MOTD states wallets will see no message'
 		return {};
 	});
 	await signedIn(['GetControls', 'SetControls'], {
-		getControls: () => ({ motd: override, effectiveMotd: override }),
+		getControls: () => ({
+			motd: override,
+			effectiveMotd: override,
+			configuredMotd: { case: 'configuredMotdUnset', value: {} }
+		}),
 		setControls
 	});
 	render(Controls);
@@ -295,17 +301,25 @@ test('clearing an override without MINT_MOTD states wallets will see no message'
 	expect(await screen.findByText('No message is shown to wallets.')).toBeTruthy();
 });
 
-test('clearing an override on an older server keeps the legacy fallback warning', async () => {
-	await signedIn(['GetControls', 'SetControls'], {
-		getControls: () => ({ motd: 'Legacy pause' })
-	});
+test.each([
+	['without the effective message', { motd: 'Legacy pause' }],
+	['without the configured message', { motd: 'Legacy pause', effectiveMotd: 'Legacy pause' }]
+])('clearing an override on an older server %s does not guess the fallback', async (_, answer) => {
+	await signedIn(['GetControls', 'SetControls'], { getControls: () => answer });
 	render(Controls);
 	expect(await screen.findByText('Legacy pause')).toBeTruthy();
 	expect(screen.getByText('Override')).toBeTruthy();
 	await press('Clear message');
-	expect(dialog().textContent?.replace(/\s+/g, ' ')).toContain(
-		'They see MINT_MOTD instead, if the mint has one.'
-	);
+	const told = dialog().textContent?.replace(/\s+/g, ' ');
+	expect(told).toContain('They see MINT_MOTD instead, if the mint has one.');
+	expect(told).not.toContain('No MINT_MOTD is set');
+});
+
+test('an older server that reports no message is not told as showing none', async () => {
+	await signedIn(['GetControls'], { getControls: () => ({}) });
+	render(Controls);
+	expect(await screen.findByText(/No message is set here\./)).toBeTruthy();
+	expect(screen.queryByText('No message is shown to wallets.')).toBeNull();
 });
 
 test('a cron is switched off only after a confirmation', async () => {

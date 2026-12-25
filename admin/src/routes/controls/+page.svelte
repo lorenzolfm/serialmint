@@ -23,6 +23,7 @@
 	let mintOff = $derived(controls.data?.mintDisabled ?? false);
 	let meltOff = $derived(controls.data?.meltDisabled ?? false);
 	let effectiveMotd = $derived(controls.data?.effectiveMotd ?? controls.data?.motd);
+	let configuredMotd = $derived(controls.data?.configuredMotd);
 	let messageFits = $derived(
 		message.trim() !== '' && new TextEncoder().encode(message).length <= MOTD_BYTES_MAX
 	);
@@ -149,8 +150,12 @@
 								redeploying.
 							</p>
 						{/if}
-					{:else}
+					{:else if configuredMotd?.case === 'configuredMotdUnset'}
 						<p class="soft">No message is shown to wallets.</p>
+					{:else}
+						<p class="soft">
+							No message is set here. Wallets see <code>MINT_MOTD</code>, if the mint has one.
+						</p>
 					{/if}
 					{#if session.can('SetControls')}
 						<div class="row">
@@ -269,10 +274,10 @@
 				</p>
 				<p>Melts already pending go on.</p>
 			{:else if change === 'motd-clear'}
-				{#if controls.data?.configuredMotd !== undefined}
+				{#if configuredMotd?.case === 'configuredMotdText'}
 					<p>Wallets stop seeing this message and will see <code>MINT_MOTD</code> instead:</p>
-					<p class="banner fallback">{controls.data.configuredMotd}</p>
-				{:else if controls.data?.effectiveMotd !== undefined}
+					<p class="banner fallback">{configuredMotd.value}</p>
+				{:else if configuredMotd?.case === 'configuredMotdUnset'}
 					<p>
 						Wallets stop seeing this message. No <code>MINT_MOTD</code> is set, so wallets will see no
 						message.
