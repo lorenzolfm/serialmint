@@ -8,13 +8,12 @@
   const span = (x, a, b) => clamp((x - a) / (b - a));
   const ease = (k) => k * k * (3 - 2 * k);
 
-  for (const button of $$("[data-copy], [data-copy-from]")) {
+  for (const button of $$(".cmd button")) {
     button.addEventListener("click", async () => {
       const code = button.parentElement.querySelector("code");
-      const text = button.dataset.copy || code.textContent;
       let said = "Copied";
       try {
-        await navigator.clipboard.writeText(text);
+        await navigator.clipboard.writeText(code.textContent);
       } catch {
         getSelection().selectAllChildren(code);
         said = "Selected";
