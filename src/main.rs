@@ -41,18 +41,12 @@ const _: () = assert!(telemetry::EXPORT_TIMEOUT.as_nanos() < crate::shutdown::FL
 
 const LND_TLS_EXPIRY_METRIC: &str = "serialmint.lnd.tls_certificate_remaining_seconds";
 
-const LND_TLS_EXPIRY_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_hours(1);
-
-const _: () =
-    assert!(LND_TLS_EXPIRY_CHECK_INTERVAL.as_nanos() >= telemetry::METRICS_INTERVAL.as_nanos());
-
 const DATABASE_TLS_EXPIRY_METRIC: &str = "serialmint.database.tls_certificate_remaining_seconds";
 
-const DATABASE_TLS_EXPIRY_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_hours(1);
+const TLS_EXPIRY_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_hours(1);
 
-const _: () = assert!(
-    DATABASE_TLS_EXPIRY_CHECK_INTERVAL.as_nanos() >= telemetry::METRICS_INTERVAL.as_nanos()
-);
+const _: () =
+    assert!(TLS_EXPIRY_CHECK_INTERVAL.as_nanos() >= telemetry::METRICS_INTERVAL.as_nanos());
 
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
@@ -524,23 +518,21 @@ async fn serve(
             )
         });
         tasks.spawn("LND TLS expiry", |stop| async move {
-            watch_lnd_tls_certificate(
-                lnd_tls_certificate,
-                lnd_tls_expiry_gauge,
-                LND_TLS_EXPIRY_CHECK_INTERVAL,
-                stop,
-            )
+            watch_tls_expiry(TLS_EXPIRY_CHECK_INTERVAL, stop, |now| {
+                observe_lnd_tls_certificate(&lnd_tls_expiry_gauge, &lnd_tls_certificate, now);
+            })
             .await;
             Ok(())
         });
         if let Some((database_tls_certificate, database_tls_expiry_gauge)) = database_tls_watcher {
             tasks.spawn("database TLS expiry", |stop| async move {
-                watch_database_tls_certificate(
-                    database_tls_certificate,
-                    database_tls_expiry_gauge,
-                    DATABASE_TLS_EXPIRY_CHECK_INTERVAL,
-                    stop,
-                )
+                watch_tls_expiry(TLS_EXPIRY_CHECK_INTERVAL, stop, |now| {
+                    observe_database_tls_certificate(
+                        &database_tls_expiry_gauge,
+                        &database_tls_certificate,
+                        now,
+                    );
+                })
                 .await;
                 Ok(())
             });
@@ -763,108 +755,55 @@ fn observe_lnd_tls_certificate(
             return;
         },
     };
-    let warn_if_expiring = |active: serialmint::lightning::ActiveCertificate,
-                            pinned_certificates: usize| {
-        if active.expires_soon() {
-            tracing::warn!(
-                remaining_seconds = active.remaining_seconds,
-                remaining_days = active.remaining_days(),
-                not_after = %active.not_after,
-                pinned_certificates,
-                "LND TLS certificate expires soon"
-            );
-        }
-    };
+    gauge.record(assessment.remaining_seconds(), &[]);
+    let pinned_certificates = assessment.total();
     match assessment {
-        serialmint::lightning::TlsBundleValidity::SingleValid(active) => {
-            gauge.record(active.remaining_seconds, &[]);
-            warn_if_expiring(active, 1);
+        database_runtime::TlsBundleValidity::Active { active, expired, .. } => {
+            let soonest = active.soonest;
+            if soonest.expires_soon() {
+                tracing::warn!(
+                    remaining_seconds = soonest.remaining_seconds,
+                    remaining_days = soonest.remaining_days(),
+                    not_after = %soonest.not_after,
+                    pinned_certificates,
+                    "LND TLS certificate expires soon"
+                );
+            }
+            if let Some(expired) = expired {
+                tracing::warn!(
+                    expired_count = expired.count,
+                    expired_at = %expired.latest_not_after,
+                    remaining_seconds = soonest.remaining_seconds,
+                    not_after = %soonest.not_after,
+                    "expired LND TLS certificate remains pinned alongside a valid certificate"
+                );
+            }
         },
-        serialmint::lightning::TlsBundleValidity::DualBothValid { soonest, .. } => {
-            gauge.record(soonest.remaining_seconds, &[]);
-            warn_if_expiring(soonest, 2);
-        },
-        serialmint::lightning::TlsBundleValidity::DualValidAndNotYetValid { active, .. } => {
-            gauge.record(active.remaining_seconds, &[]);
-            warn_if_expiring(active, 2);
-        },
-        serialmint::lightning::TlsBundleValidity::DualValidAndExpired { active, expired_at } => {
-            gauge.record(active.remaining_seconds, &[]);
-            warn_if_expiring(active, 2);
-            tracing::warn!(
-                expired_count = 1_usize,
-                expired_at = %expired_at,
-                remaining_seconds = active.remaining_seconds,
-                not_after = %active.not_after,
-                "expired LND TLS certificate remains pinned alongside a valid certificate"
-            );
-        },
-        serialmint::lightning::TlsBundleValidity::SingleExpired { expired_at } => {
-            gauge.record(0, &[]);
+        database_runtime::TlsBundleValidity::Expired(expired) => {
             tracing::error!(
                 remaining_seconds = 0_u64,
-                expired_at = %expired_at,
-                pinned_certificates = 1_usize,
+                expired_at = %expired.latest_not_after,
+                pinned_certificates,
                 "LND TLS certificate has expired"
             );
         },
-        serialmint::lightning::TlsBundleValidity::DualBothExpired { latest_expired } => {
-            gauge.record(0, &[]);
+        database_runtime::TlsBundleValidity::NotYetValid(not_yet_valid) => {
             tracing::error!(
                 remaining_seconds = 0_u64,
-                expired_at = %latest_expired,
-                pinned_certificates = 2_usize,
-                "LND TLS certificate has expired"
-            );
-        },
-        serialmint::lightning::TlsBundleValidity::SingleNotYetValid { not_before } => {
-            gauge.record(0, &[]);
-            tracing::error!(
-                remaining_seconds = 0_u64,
-                not_before = %not_before,
-                pinned_certificates = 1_usize,
+                not_before = %not_yet_valid.earliest_not_before,
+                pinned_certificates,
                 "LND TLS certificate is not yet valid"
             );
         },
-        serialmint::lightning::TlsBundleValidity::DualBothNotYetValid { earliest_not_before } => {
-            gauge.record(0, &[]);
+        database_runtime::TlsBundleValidity::ExpiredAndNotYetValid { expired, not_yet_valid } => {
             tracing::error!(
                 remaining_seconds = 0_u64,
-                not_before = %earliest_not_before,
-                pinned_certificates = 2_usize,
-                "LND TLS certificate is not yet valid"
-            );
-        },
-        serialmint::lightning::TlsBundleValidity::ExpiredAndNotYetValid {
-            expired_at,
-            not_before,
-        } => {
-            gauge.record(0, &[]);
-            tracing::error!(
-                remaining_seconds = 0_u64,
-                expired_at = %expired_at,
-                not_before = %not_before,
-                pinned_certificates = 2_usize,
+                expired_at = %expired.latest_not_after,
+                not_before = %not_yet_valid.earliest_not_before,
+                pinned_certificates,
                 "LND TLS certificate has expired and remaining pinned certificate is not yet valid"
             );
         },
-    }
-}
-
-async fn watch_lnd_tls_certificate(
-    certificate: serialmint::lightning::LndTlsCertificate,
-    gauge: opentelemetry::metrics::Gauge<u64>,
-    interval: std::time::Duration,
-    stop: stop::Stop,
-) {
-    assert!(!interval.is_zero(), "LND TLS expiry check interval must be positive");
-    loop {
-        tokio::select! {
-            biased;
-            () = stop.closed() => return,
-            () = tokio::time::sleep(interval) => {},
-        }
-        observe_lnd_tls_certificate(&gauge, &certificate, serialmint::clock::now_utc());
     }
 }
 
@@ -949,20 +888,19 @@ fn observe_database_tls_certificate(
     }
 }
 
-async fn watch_database_tls_certificate(
-    certificate: database_runtime::TlsCertificate,
-    gauge: opentelemetry::metrics::Gauge<u64>,
+async fn watch_tls_expiry(
     interval: std::time::Duration,
     stop: stop::Stop,
+    observe: impl Fn(time::OffsetDateTime),
 ) {
-    assert!(!interval.is_zero(), "database TLS expiry check interval must be positive");
+    assert!(!interval.is_zero(), "TLS expiry check interval must be positive");
     loop {
         tokio::select! {
             biased;
             () = stop.closed() => return,
             () = tokio::time::sleep(interval) => {},
         }
-        observe_database_tls_certificate(&gauge, &certificate, serialmint::clock::now_utc());
+        observe(serialmint::clock::now_utc());
     }
 }
 
@@ -1115,6 +1053,7 @@ u7DF
         };
         let subscriber = tracing_subscriber::fmt()
             .with_ansi(false)
+            .without_time()
             .with_max_level(tracing::Level::WARN)
             .with_writer(make_writer)
             .finish();
@@ -1148,10 +1087,10 @@ u7DF
             );
             assert_eq!(last_lnd_tls_gauge_value(&exporter, &provider), 0);
             let not_yet_logged = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
-            assert!(not_yet_logged.contains("ERROR"), "{not_yet_logged}");
-            assert!(
-                not_yet_logged.contains("LND TLS certificate is not yet valid"),
-                "{not_yet_logged}"
+            assert_eq!(
+                not_yet_logged,
+                "ERROR serialmint: LND TLS certificate is not yet valid remaining_seconds=0 \
+                 not_before=2020-01-01 0:00:00.0 +00:00:00 pinned_certificates=2\n"
             );
 
             buffer.0.lock().unwrap().clear();
@@ -1159,8 +1098,12 @@ u7DF
             crate::observe_lnd_tls_certificate(&gauge, &dual, warning_now);
             assert_eq!(last_lnd_tls_gauge_value(&exporter, &provider), 10 * 86_400);
             let logged = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
-            assert!(logged.contains("WARN"), "{logged}");
-            assert!(logged.contains("LND TLS certificate expires soon"), "{logged}");
+            assert_eq!(
+                logged,
+                " WARN serialmint: LND TLS certificate expires soon remaining_seconds=864000 \
+                 remaining_days=10 not_after=2040-08-27 23:43:41.0 +00:00:00 \
+                 pinned_certificates=2\n"
+            );
 
             buffer.0.lock().unwrap().clear();
             let stale_now = earlier.not_after + time::Duration::seconds(5);
@@ -1170,30 +1113,40 @@ u7DF
                     .unwrap();
             assert_eq!(last_lnd_tls_gauge_value(&exporter, &provider), expected_later);
             let stale_logged = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
-            assert!(stale_logged.contains("WARN"), "{stale_logged}");
-            assert!(
-                stale_logged.contains("expired LND TLS certificate remains pinned"),
-                "{stale_logged}"
+            assert_eq!(
+                stale_logged,
+                format!(
+                    " WARN serialmint: expired LND TLS certificate remains pinned alongside a \
+                     valid certificate expired_count=1 expired_at=2040-08-27 23:43:41.0 +00:00:00 \
+                     remaining_seconds={expected_later} not_after=2049-12-31 23:59:59.0 \
+                     +00:00:00\n"
+                )
             );
 
             buffer.0.lock().unwrap().clear();
             crate::observe_lnd_tls_certificate(&gauge, &dual, later.not_after);
             assert_eq!(last_lnd_tls_gauge_value(&exporter, &provider), 0);
             let boundary_logged = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
-            assert!(boundary_logged.contains("WARN"), "{boundary_logged}");
-            assert!(
-                boundary_logged.contains("LND TLS certificate expires soon"),
-                "{boundary_logged}"
+            assert_eq!(
+                boundary_logged,
+                " WARN serialmint: LND TLS certificate expires soon remaining_seconds=0 \
+                 remaining_days=0 not_after=2049-12-31 23:59:59.0 +00:00:00 \
+                 pinned_certificates=2\n \
+                 WARN serialmint: expired LND TLS certificate remains pinned alongside a valid \
+                 certificate expired_count=1 expired_at=2040-08-27 23:43:41.0 +00:00:00 \
+                 remaining_seconds=0 not_after=2049-12-31 23:59:59.0 +00:00:00\n"
             );
-            assert!(!boundary_logged.contains("ERROR"), "{boundary_logged}");
 
             buffer.0.lock().unwrap().clear();
             let expired_now = later.not_after + time::Duration::seconds(1);
             crate::observe_lnd_tls_certificate(&gauge, &dual, expired_now);
             assert_eq!(last_lnd_tls_gauge_value(&exporter, &provider), 0);
             let expired_logged = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
-            assert!(expired_logged.contains("ERROR"), "{expired_logged}");
-            assert!(expired_logged.contains("LND TLS certificate has expired"), "{expired_logged}");
+            assert_eq!(
+                expired_logged,
+                "ERROR serialmint: LND TLS certificate has expired remaining_seconds=0 \
+                 expired_at=2049-12-31 23:59:59.0 +00:00:00 pinned_certificates=2\n"
+            );
 
             buffer.0.lock().unwrap().clear();
             let single: serialmint::lightning::LndTlsCertificate =
@@ -1204,9 +1157,12 @@ u7DF
             crate::observe_lnd_tls_certificate(&gauge, &single, subsecond_warn_now);
             assert_eq!(last_lnd_tls_gauge_value(&exporter, &provider), 30 * 86_400);
             let single_warn = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
-            assert!(single_warn.contains("remaining_seconds=2592000"), "{single_warn}");
-            assert!(single_warn.contains("remaining_days=30"), "{single_warn}");
-            assert!(single_warn.contains("pinned_certificates=1"), "{single_warn}");
+            assert_eq!(
+                single_warn,
+                " WARN serialmint: LND TLS certificate expires soon remaining_seconds=2592000 \
+                 remaining_days=30 not_after=2040-08-27 23:43:41.0 +00:00:00 \
+                 pinned_certificates=1\n"
+            );
 
             buffer.0.lock().unwrap().clear();
             crate::observe_lnd_tls_certificate(
@@ -1216,11 +1172,11 @@ u7DF
             );
             assert_eq!(last_lnd_tls_gauge_value(&exporter, &provider), 0);
             let single_not_yet = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
-            assert!(
-                single_not_yet.contains("LND TLS certificate is not yet valid"),
-                "{single_not_yet}"
+            assert_eq!(
+                single_not_yet,
+                "ERROR serialmint: LND TLS certificate is not yet valid remaining_seconds=0 \
+                 not_before=2026-12-19 23:43:41.0 +00:00:00 pinned_certificates=1\n"
             );
-            assert!(single_not_yet.contains("pinned_certificates=1"), "{single_not_yet}");
 
             buffer.0.lock().unwrap().clear();
             crate::observe_lnd_tls_certificate(
@@ -1230,8 +1186,11 @@ u7DF
             );
             assert_eq!(last_lnd_tls_gauge_value(&exporter, &provider), 0);
             let single_expired = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
-            assert!(single_expired.contains("LND TLS certificate has expired"), "{single_expired}");
-            assert!(single_expired.contains("pinned_certificates=1"), "{single_expired}");
+            assert_eq!(
+                single_expired,
+                "ERROR serialmint: LND TLS certificate has expired remaining_seconds=0 \
+                 expired_at=2040-08-27 23:43:41.0 +00:00:00 pinned_certificates=1\n"
+            );
 
             let expired_2021_pem = "\
 -----BEGIN CERTIFICATE-----
@@ -1262,9 +1221,11 @@ mx1J1A==
             );
             assert_eq!(last_lnd_tls_gauge_value(&exporter, &provider), 5 * 86_400);
             let future_expiring = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
-            assert!(
-                future_expiring.contains("LND TLS certificate expires soon"),
-                "{future_expiring}"
+            assert_eq!(
+                future_expiring,
+                " WARN serialmint: LND TLS certificate expires soon remaining_seconds=432000 \
+                 remaining_days=5 not_after=2021-01-01 0:00:00.0 +00:00:00 \
+                 pinned_certificates=2\n"
             );
 
             buffer.0.lock().unwrap().clear();
@@ -1275,12 +1236,12 @@ mx1J1A==
             );
             assert_eq!(last_lnd_tls_gauge_value(&exporter, &provider), 0);
             let gapped_logged = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
-            assert!(gapped_logged.contains("ERROR"), "{gapped_logged}");
-            assert!(gapped_logged.contains("expired_at="), "{gapped_logged}");
-            assert!(gapped_logged.contains("not_before="), "{gapped_logged}");
-            assert!(
-                gapped_logged.contains("remaining pinned certificate is not yet valid"),
-                "{gapped_logged}"
+            assert_eq!(
+                gapped_logged,
+                "ERROR serialmint: LND TLS certificate has expired and remaining pinned \
+                 certificate is not yet valid remaining_seconds=0 expired_at=2021-01-01 \
+                 0:00:00.0 +00:00:00 not_before=2026-12-19 23:43:41.0 +00:00:00 \
+                 pinned_certificates=2\n"
             );
 
             buffer.0.lock().unwrap().clear();
@@ -1314,11 +1275,10 @@ mx1J1A==
         let cert: serialmint::lightning::LndTlsCertificate =
             base64::engine::general_purpose::STANDARD.encode(LATER_CERT_PEM).parse().unwrap();
         let (stop, guard) = stop::new();
-        let handle = tokio::spawn(crate::watch_lnd_tls_certificate(
-            cert,
-            gauge,
+        let handle = tokio::spawn(crate::watch_tls_expiry(
             std::time::Duration::from_mins(1),
             stop,
+            move |now| crate::observe_lnd_tls_certificate(&gauge, &cert, now),
         ));
         tokio::task::yield_now().await;
         tokio::time::advance(std::time::Duration::from_secs(61)).await;
@@ -1543,11 +1503,10 @@ mx1J1A==
 
         let cert = database_runtime::TlsCertificate::from_pem(LATER_CERT_PEM).unwrap();
         let (stop, guard) = stop::new();
-        let handle = tokio::spawn(crate::watch_database_tls_certificate(
-            cert,
-            gauge,
+        let handle = tokio::spawn(crate::watch_tls_expiry(
             std::time::Duration::from_mins(1),
             stop,
+            move |now| crate::observe_database_tls_certificate(&gauge, &cert, now),
         ));
         tokio::task::yield_now().await;
         tokio::time::advance(std::time::Duration::from_secs(61)).await;
@@ -1602,6 +1561,36 @@ mx1J1A==
         assert!(started.elapsed() >= std::time::Duration::from_secs(2));
         assert!(started.elapsed() < crate::shutdown::FINISHED_BY);
         assert!(matches!(ran, crate::Ran::Failed { .. }));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_signal_begins_the_drain_and_the_stop_comes_once_the_window_ends() {
+        let mut tasks = stop::Tasks::new();
+        let (draining, drain) = stop::Draining::within(&tasks);
+        let started = tokio::time::Instant::now();
+        let (record, mut moments) = tokio::sync::mpsc::unbounded_channel();
+        tasks.spawn("idle", |stop| async move {
+            draining.begun().await;
+            record.send(started.elapsed()).unwrap();
+            stop.closed().await;
+            record.send(started.elapsed()).unwrap();
+            Ok(())
+        });
+
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut signals = ChannelSignals(rx);
+        tx.send(crate::shutdown::Signal::Terminate).unwrap();
+        let drain_window: crate::shutdown::DrainWindow = "2".parse().unwrap();
+        let ran = crate::wait_for_stop(tasks, drain, drain_window, &mut signals).await;
+
+        let tick = std::time::Duration::from_millis(1);
+        let drained_at = moments.recv().await.unwrap();
+        assert!(drained_at <= tick, "{drained_at:?}");
+        let stopped_at = moments.recv().await.unwrap();
+        assert!(stopped_at >= drain_window.get(), "{stopped_at:?}");
+        assert!(stopped_at <= drain_window.get() + tick, "{stopped_at:?}");
+        assert!(started.elapsed() <= drain_window.get() + tick, "{:?}", started.elapsed());
+        assert!(matches!(ran, crate::Ran::Stopped { .. }));
     }
 
     #[tokio::test(start_paused = true)]

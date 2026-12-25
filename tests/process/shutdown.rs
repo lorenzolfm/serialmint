@@ -92,7 +92,7 @@ async fn sigterm_on_an_idle_server_exits_0_within_the_drain_window() {
     ended.well();
     let window = std::time::Duration::from_secs(1);
     assert!(ended.took >= window, "{:?}", ended.took);
-    assert!(ended.took < window + MARGIN, "{:?}", ended.took);
+    assert!(ended.took < window + crate::booted::EXIT_AFTER_DRAIN_MAX, "{:?}", ended.took);
     let draining = crate::line_of(&ended.stdout, " draining ");
     assert!(draining.contains("signal=\"SIGTERM\" drain_seconds=1"), "{draining}");
 }
@@ -149,7 +149,7 @@ async fn health_watch_is_unimplemented_and_sigterm_exits_0() {
     let ended = booted.ended(signalled).await;
     ended.well();
     assert!(ended.took >= window, "{:?}", ended.took);
-    assert!(ended.took < window + MARGIN, "{:?}", ended.took);
+    assert!(ended.took < window + crate::booted::EXIT_AFTER_DRAIN_MAX, "{:?}", ended.took);
 }
 
 #[tokio::test]

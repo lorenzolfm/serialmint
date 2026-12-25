@@ -138,6 +138,31 @@ impl ActiveCertificate {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CertificateWindow {
+    NotYetValid { not_before: time::OffsetDateTime },
+    Active(ActiveCertificate),
+    Expired { not_after: time::OffsetDateTime },
+}
+
+impl CertificateValidity {
+    #[must_use]
+    pub fn window_at(self, now: time::OffsetDateTime) -> CertificateWindow {
+        let Self { not_before, not_after } = self;
+        assert!(not_before <= not_after);
+        let now_seconds = now.unix_timestamp();
+        if now_seconds < not_before.unix_timestamp() {
+            return CertificateWindow::NotYetValid { not_before };
+        }
+        if now_seconds > not_after.unix_timestamp() {
+            return CertificateWindow::Expired { not_after };
+        }
+        let remaining_seconds = u64::try_from(not_after.unix_timestamp() - now_seconds)
+            .unwrap_or_else(|_| unreachable!("valid certificate not_after >= now"));
+        CertificateWindow::Active(ActiveCertificate { not_after, remaining_seconds })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ActiveCertificates {
     pub count: std::num::NonZeroUsize,
     pub soonest: ActiveCertificate,
@@ -245,6 +270,45 @@ impl TlsBundleValidity {
     }
 }
 
+#[must_use]
+pub fn assess_certificate_validities(
+    validities: &[CertificateValidity],
+    now: time::OffsetDateTime,
+) -> TlsBundleValidity {
+    assert!(!validities.is_empty(), "a TLS bundle holds at least one certificate");
+    let mut active: Option<ActiveCertificates> = None;
+    let mut expired: Option<ExpiredCertificates> = None;
+    let mut not_yet_valid: Option<NotYetValidCertificates> = None;
+
+    for validity in validities {
+        match validity.window_at(now) {
+            CertificateWindow::NotYetValid { not_before } => {
+                not_yet_valid = Some(NotYetValidCertificates::including(not_yet_valid, not_before));
+            },
+            CertificateWindow::Active(certificate) => {
+                active = Some(ActiveCertificates::including(active, certificate));
+            },
+            CertificateWindow::Expired { not_after } => {
+                expired = Some(ExpiredCertificates::including(expired, not_after));
+            },
+        }
+    }
+
+    let assessment = match (active, expired, not_yet_valid) {
+        (Some(active), expired, not_yet_valid) => {
+            TlsBundleValidity::Active { active, expired, not_yet_valid }
+        },
+        (None, Some(expired), Some(not_yet_valid)) => {
+            TlsBundleValidity::ExpiredAndNotYetValid { expired, not_yet_valid }
+        },
+        (None, Some(expired), None) => TlsBundleValidity::Expired(expired),
+        (None, None, Some(not_yet_valid)) => TlsBundleValidity::NotYetValid(not_yet_valid),
+        (None, None, None) => unreachable!("each certificate is in one of the groups"),
+    };
+    assert_eq!(assessment.total(), validities.len());
+    assessment
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TlsCertificateError {
     NotBase64,
@@ -337,38 +401,7 @@ impl TlsCertificate {
 
     #[must_use]
     pub fn assess_validity(&self, now: time::OffsetDateTime) -> TlsBundleValidity {
-        let now_seconds = now.unix_timestamp();
-        let mut active: Option<ActiveCertificates> = None;
-        let mut expired: Option<ExpiredCertificates> = None;
-        let mut not_yet_valid: Option<NotYetValidCertificates> = None;
-
-        for &CertificateValidity { not_before, not_after } in &self.validities {
-            assert!(not_before <= not_after);
-            if now_seconds < not_before.unix_timestamp() {
-                not_yet_valid = Some(NotYetValidCertificates::including(not_yet_valid, not_before));
-            } else if now_seconds > not_after.unix_timestamp() {
-                expired = Some(ExpiredCertificates::including(expired, not_after));
-            } else {
-                let remaining_seconds = u64::try_from(not_after.unix_timestamp() - now_seconds)
-                    .unwrap_or_else(|_| unreachable!("valid certificate not_after >= now"));
-                let certificate = ActiveCertificate { not_after, remaining_seconds };
-                active = Some(ActiveCertificates::including(active, certificate));
-            }
-        }
-
-        let assessment = match (active, expired, not_yet_valid) {
-            (Some(active), expired, not_yet_valid) => {
-                TlsBundleValidity::Active { active, expired, not_yet_valid }
-            },
-            (None, Some(expired), Some(not_yet_valid)) => {
-                TlsBundleValidity::ExpiredAndNotYetValid { expired, not_yet_valid }
-            },
-            (None, Some(expired), None) => TlsBundleValidity::Expired(expired),
-            (None, None, Some(not_yet_valid)) => TlsBundleValidity::NotYetValid(not_yet_valid),
-            (None, None, None) => unreachable!("from_pem rejects a bundle with no certificate"),
-        };
-        assert_eq!(assessment.total(), self.validities.len());
-        assessment
+        assess_certificate_validities(&self.validities, now)
     }
 }
 
@@ -1254,6 +1287,10 @@ u7DF
             !active_at(ca_validity, ca_validity.not_after - warning_window - second).expires_soon()
         );
 
+        let under_one_day =
+            active_at(ca_validity, ca_validity.not_after - time::Duration::days(1) + second);
+        assert_eq!(under_one_day.remaining_days(), 0);
+
         let at_expiry = ca.assess_validity(ca_validity.not_after);
         assert_eq!(
             at_expiry,
@@ -1360,6 +1397,13 @@ u7DF
             crate::tls::TlsBundleValidity::NotYetValid(future_group(3, ca_validity)),
         );
         assert_eq!(all_future.remaining_seconds(), 0);
+    }
+
+    #[test]
+    #[should_panic = "a TLS bundle holds at least one certificate"]
+    fn no_validities_are_no_bundle_to_assess() {
+        let _assessment =
+            crate::tls::assess_certificate_validities(&[], time::OffsetDateTime::UNIX_EPOCH);
     }
 
     fn der_tlv(tag: u8, value: &[u8]) -> Vec<u8> {

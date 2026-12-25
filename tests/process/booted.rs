@@ -7,6 +7,11 @@ pub const SHUTDOWN_MAX: std::time::Duration = std::time::Duration::from_secs(25)
 
 pub const FINISHED_BY: std::time::Duration = std::time::Duration::from_secs(20);
 
+pub const EXIT_AFTER_DRAIN_MAX: std::time::Duration =
+    serialmint::cron::WRITE_AFTER_STOP.checked_add(std::time::Duration::from_secs(1)).unwrap();
+
+const _: () = assert!(EXIT_AFTER_DRAIN_MAX.as_nanos() < serialmint::cron::STOP_WAIT.as_nanos());
+
 pub const VERSION: &str = "1.2.3-test";
 
 const CONNECTION_WAIT_MAX: database::WaitTimeout =

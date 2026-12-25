@@ -908,14 +908,10 @@ static HOLDING: [serialmint::outbox::Handler; 1] = [serialmint::outbox::Handler:
 async fn at_the_stop_the_worker_takes_no_new_message_and_finishes_what_every_slot_holds() {
     let (test_database, client) = setup().await;
     let database = database_on(test_database.url());
-    let Worker { guard, running } = Worker::start(
-        &HOLDING,
-        test_database.url(),
-        database.clone(),
-        std::time::Duration::from_millis(10),
-    );
-    until_listening(&client, 1).await;
     let held = [send(&database, &Held).await, send(&database, &Held).await];
+    let Worker { guard, running } =
+        Worker::start(&HOLDING, test_database.url(), database.clone(), HOUR);
+    until_listening(&client, 1).await;
     until("the handlers", async || {
         (HELD_CALLS.load(std::sync::atomic::Ordering::SeqCst) == 2).then_some(())
     })
@@ -937,7 +933,7 @@ async fn at_the_stop_the_worker_takes_no_new_message_and_finishes_what_every_slo
     assert_eq!(ids, [after.to_string()]);
     assert!(!held.contains(&after));
     assert_eq!((rows[0].attempts, rows[0].claimed), (0, false));
-    assert_eq!(listeners(&client).await, 0);
+    until_listening(&client, 0).await;
 }
 
 static LARGE_SIZE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
