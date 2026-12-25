@@ -207,17 +207,9 @@ pub struct ListRequest {
     pub mutations_only: bool,
 }
 
-const fn is_retired_mutation(
-    method: database::queries::admin_user_permissions::RetiredMethod,
-) -> bool {
-    match method {
-        database::queries::admin_user_permissions::RetiredMethod::ResolvePendingMelt => true,
-    }
-}
-
 fn is_mutation(name: &str) -> bool {
     match database::queries::admin_user_permissions::RetiredMethod::named(name) {
-        Some(retired) => is_retired_mutation(retired),
+        Some(database::queries::admin_user_permissions::RetiredMethod::ResolvePendingMelt) => true,
         None => crate::admin_permissions::Rpc::named(name)
             .is_some_and(crate::admin_permissions::Rpc::is_mutation),
     }
@@ -226,17 +218,14 @@ fn is_mutation(name: &str) -> bool {
 fn mutations() -> impl Iterator<Item = database::queries::admin_logs::MethodName> {
     let current = crate::admin_permissions::Rpc::ALL
         .into_iter()
-        .filter(|rpc| rpc.is_mutation())
         .map(|rpc| database::queries::admin_logs::MethodName::from(rpc.method()));
-    let retired = database::queries::admin_user_permissions::RetiredMethod::ALL
-        .into_iter()
-        .filter(|method| is_retired_mutation(*method))
-        .map(|method| {
+    let retired =
+        database::queries::admin_user_permissions::RetiredMethod::ALL.into_iter().map(|method| {
             let name = method.name();
             database::queries::admin_logs::MethodName::parse(name)
                 .unwrap_or_else(|error| unreachable!("{name}: {error}"))
         });
-    current.chain(retired)
+    current.chain(retired).filter(|method| is_mutation(method.as_str()))
 }
 
 fn expand_methods(
