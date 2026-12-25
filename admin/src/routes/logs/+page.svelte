@@ -12,11 +12,24 @@
 	import { loggedRequest } from '#lib/api/logged-request.ts';
 	import { dateTime, utcTimestamp } from '#lib/format.ts';
 	import type { AdminLog } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
-	import { METHODS } from '#lib/permissions.ts';
+	import { MUTATION_METHODS, READ_METHODS, isReadOnly } from '#lib/permissions.ts';
 	import { Paged } from '#lib/state/loaded.svelte.ts';
 	import { session } from '#lib/state/session.svelte.ts';
 
 	const ERROR_CODES = Object.values(Code).filter((code): code is Code => typeof code === 'number');
+
+	function utcNow(at: Date = new Date()): string {
+		return `${at.toISOString().slice(0, 16).replace('T', ' ')} UTC`;
+	}
+
+	function isInverted(from: string, to: string): boolean {
+		const start = utcTimestamp(from);
+		const end = utcTimestamp(to);
+		if (start === null || end === null) return false;
+		return (
+			start.seconds > end.seconds || (start.seconds === end.seconds && start.nanos > end.nanos)
+		);
+	}
 
 	const blank = {
 		method: '' as Method | '',
@@ -29,6 +42,11 @@
 
 	let form = $state({ ...blank });
 	let used = { ...blank };
+	let now = $state(utcNow());
+	let rangeAlert = $state(false);
+
+	const readOnly = $derived(form.method !== '' && isReadOnly(form.method));
+	const inverted = $derived(isInverted(form.from, form.to));
 
 	const logs = new Paged<AdminLog, bigint>(async (before, signal) => {
 		const answer = await api().listAdminLogs(
@@ -50,18 +68,30 @@
 
 	onMount(() => {
 		if (session.can('ListAdminLogs')) void logs.refresh();
-		return logs.stop;
+		const timer = setInterval(() => {
+			now = utcNow();
+		}, 15_000);
+		return () => {
+			clearInterval(timer);
+			logs.stop();
+		};
 	});
 
 	function search(event: SubmitEvent) {
 		event.preventDefault();
-		used = { ...form };
+		if (inverted) {
+			rangeAlert = true;
+			return;
+		}
+		rangeAlert = false;
+		used = { ...form, changesOnly: !readOnly && form.changesOnly };
 		void logs.refresh();
 	}
 
 	function clear() {
 		form = { ...blank };
 		used = { ...blank };
+		rangeAlert = false;
 		void logs.refresh();
 	}
 
@@ -81,7 +111,16 @@
 			<span>Method</span>
 			<select bind:value={form.method}>
 				<option value="">Any</option>
-				{#each METHODS as method (method)}<option value={method}>{method}</option>{/each}
+				<optgroup label="Changes">
+					{#each MUTATION_METHODS as method (method)}
+						<option value={method}>{method}</option>
+					{/each}
+				</optgroup>
+				<optgroup label="Reads">
+					{#each READ_METHODS as method (method)}
+						<option value={method}>{method}</option>
+					{/each}
+				</optgroup>
 			</select>
 		</label>
 		<label class="field">
@@ -98,19 +137,37 @@
 		</label>
 		<label class="field">
 			<span>From (UTC)</span>
-			<input type="datetime-local" bind:value={form.from} />
+			<input type="datetime-local" max={form.to || undefined} bind:value={form.from} />
 		</label>
 		<label class="field">
 			<span>To (UTC)</span>
-			<input type="datetime-local" bind:value={form.to} />
+			<input type="datetime-local" min={form.from || undefined} bind:value={form.to} />
 		</label>
-		<label class="choice">
-			<input type="checkbox" bind:checked={form.changesOnly} />
-			<span>Only changes, not reads</span>
-		</label>
-		<div class="row">
-			<button type="submit" class="primary">Search</button>
-			<button type="button" class="quiet" onclick={clear}>Clear</button>
+		<p class="full small soft">
+			Times are in UTC · Now: <span class="serial">{now}</span>
+		</p>
+		{#if rangeAlert && inverted}
+			<p class="full banner bad small" role="alert">From (UTC) must be at or before To (UTC).</p>
+		{/if}
+		<div class="full between actions">
+			<div class="scope">
+				<label class={readOnly ? 'choice disabled' : 'choice'}>
+					<input
+						type="checkbox"
+						checked={!readOnly && form.changesOnly}
+						disabled={readOnly}
+						onchange={(event) => (form.changesOnly = event.currentTarget.checked)}
+					/>
+					<span>Only changes, not reads</span>
+				</label>
+				{#if readOnly}
+					<p class="small soft note">Includes reads because this method is read-only.</p>
+				{/if}
+			</div>
+			<div class="row">
+				<button type="submit" class="primary">Search</button>
+				<button type="button" class="quiet" onclick={clear}>Clear</button>
+			</div>
 		</div>
 	</form>
 
@@ -160,8 +217,8 @@
 										{#if sent === null}
 											<span class="soft">Can't be shown</span>
 										{:else}
-											{#each sent as [key, value] (key)}
-												<p><span class="soft">{key}</span> {value}</p>
+											{#each sent as [key, value], index (`${index}:${key}`)}
+												<p><span class="soft">{key}:</span> {value}</p>
 											{:else}
 												<span class="soft">Nothing to show</span>
 											{/each}
@@ -185,8 +242,22 @@
 		align-items: end;
 		gap: 14px;
 	}
-	.filters .choice {
-		min-height: 40px;
+	.full {
+		grid-column: 1 / -1;
+	}
+	.actions {
+		align-items: flex-end;
+	}
+	.scope {
+		display: grid;
+		gap: 4px;
+	}
+	.choice.disabled {
+		color: var(--soft);
+		cursor: not-allowed;
+	}
+	.note {
+		padding-left: 28px;
 	}
 	.sent {
 		min-width: 220px;

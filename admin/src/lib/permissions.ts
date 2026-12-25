@@ -47,6 +47,29 @@ const MEANINGS: Readonly<Record<Grantable, string>> = {
 
 export const METHODS: readonly Method[] = AdminService.methods.map(({ name }) => name as Method);
 
+const READ_ONLY: ReadonlySet<Method> = new Set([
+	'WhoAmI',
+	'ListPasskeys',
+	'ListPermissions',
+	'ListCrons',
+	'ListPendingMelts',
+	'ListDeadMessages',
+	'ListKeysets',
+	'ListAdmins',
+	'GetSolvency',
+	'GetControls',
+	'GetActivity',
+	'ListAdminLogs'
+]);
+
+export function isReadOnly(method: Method): boolean {
+	return READ_ONLY.has(method);
+}
+
+export const READ_METHODS: readonly Method[] = METHODS.filter(isReadOnly);
+
+export const MUTATION_METHODS: readonly Method[] = METHODS.filter((method) => !isReadOnly(method));
+
 function isGrantable(method: Method): method is Grantable {
 	return Object.hasOwn(MEANINGS, method);
 }
