@@ -7,6 +7,7 @@ admin_proto="${3:-proto/serialmint/admin/v1/admin.proto}"
 site_js="${4:-site/app.js}"
 readme="${5:-README.md}"
 site_css="${6:-site/styles.css}"
+transaction_rs="${7:-database_runtime/src/transaction.rs}"
 
 if [ ! -f "$site_html" ]; then
   echo "missing site file: ${site_html}" >&2
@@ -23,7 +24,7 @@ if [ ! -f "$admin_proto" ]; then
   exit 1
 fi
 
-for file in "$site_js" "$readme" "$site_css"; do
+for file in "$site_js" "$readme" "$site_css" "$transaction_rs"; do
   if [ ! -f "$file" ]; then
     echo "missing file: ${file}" >&2
     exit 1
@@ -90,6 +91,27 @@ fi
 if ! grep --quiet --fixed-strings 'serialmint doctor' "$site_html"; then
   fail "${site_html} must mention serialmint doctor"
 fi
+
+readme_has_heading() {
+  local heading="$1"
+  grep --quiet --extended-regexp "^#+ ${heading}\$" "$readme"
+}
+
+heading_anchor() {
+  tr '[:upper:]' '[:lower:]' <<< "$1" |
+    sed -E 's/[^a-z0-9 -]//g; s/ +/-/g'
+}
+
+readme_link_prefix='href="https://github.com/lorenzolfm/serialmint#'
+for heading in 'CLI Reference' 'Admin Methods' 'Admin Web Page'; do
+  if ! readme_has_heading "$heading"; then
+    fail "${readme} is missing heading '${heading}'"
+  fi
+  anchor="$(heading_anchor "$heading")"
+  if ! grep --quiet --fixed-strings "${readme_link_prefix}${anchor}\"" "$site_html"; then
+    fail "${site_html} does not link to ${readme} #${anchor}"
+  fi
+done
 
 mapfile -t head_issues < <(
   awk '
@@ -246,6 +268,23 @@ page_says() {
     fail "${site_html} does not say '$1', which is what the code has"
   fi
 }
+
+transaction_code="$(code_above_tests "$transaction_rs")"
+if ! grep --quiet --extended-regexp \
+  'ISOLATION LEVEL SERIALIZABLE .* NOT DEFERRABLE' <<< "$transaction_code"; then
+  fail "${transaction_rs} no longer declares SERIALIZABLE ... NOT DEFERRABLE"
+fi
+page_says "SERIALIZABLE NOT DEFERRABLE"
+
+if ! grep --quiet --ignore-case --extended-regexp \
+  'BLIND_INDEX_KEY[^.]*lookup|lookup[^.]*BLIND_INDEX_KEY' <<< "$page_text"; then
+  fail "${site_html} must explain BLIND_INDEX_KEY lookup tags"
+fi
+
+if ! grep --quiet --ignore-case --extended-regexp \
+  'LND_TLS_CERT[^.]*pin[^.]*DER|DER[^.]*pin[^.]*LND_TLS_CERT' <<< "$page_text"; then
+  fail "${site_html} must explain LND_TLS_CERT end-entity DER certificate pinning"
+fi
 
 grouped() {
   sed -E ':group; s/^([0-9]+)([0-9]{3})/\1,\2/; t group' <<< "$1"
