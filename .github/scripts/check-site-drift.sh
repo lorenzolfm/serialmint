@@ -251,12 +251,8 @@ grouped() {
   sed -E ':group; s/^([0-9]+)([0-9]{3})/\1,\2/; t group' <<< "$1"
 }
 
-mint_max="$(constant features/src/mint.rs AMOUNT_MAX)"
-melt_max="$(constant features/src/melt.rs AMOUNT_MAX)"
-if [ "$mint_max" != "$melt_max" ]; then
-  fail "the mint and melt maximums differ (${mint_max}, ${melt_max}) but the page gives one"
-fi
-page_says "up to $(grouped "$mint_max") sat at a time"
+amount_max="$(constant features/src/quote_limits.rs AMOUNT_MAX)"
+page_says "up to $(grouped "$amount_max") sat at a time"
 
 denominations="$(constant features/src/keysets.rs DENOMINATION_COUNT)"
 page_says "one key for each value, ${denominations} in all"
