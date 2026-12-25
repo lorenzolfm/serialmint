@@ -2071,6 +2071,31 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn each_method_the_store_takes_is_one_known_method_current_or_retired() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let current = database::queries::admin_user_permissions::PermissionMethod::ALL
+            .map(database::queries::admin_user_permissions::PermissionMethod::name);
+        let retired = database::queries::admin_user_permissions::RetiredMethod::ALL
+            .map(database::queries::admin_user_permissions::RetiredMethod::name);
+        let mut known: Vec<String> =
+            [database::queries::admin_logs::SERVICE, database::queries::admin_logs::LEGACY_SERVICE]
+                .into_iter()
+                .flat_map(|service| {
+                    current.iter().chain(&retired).map(move |name| format!("/{service}/{name}"))
+                })
+                .collect();
+        known.sort_unstable();
+
+        let select = "SELECT pg_get_constraintdef(oid) FROM pg_constraint
+                      WHERE conname = 'admin_permission_method_of_a_permissioned_rpc'";
+        let check: String = setup.client.query_one(select, &[]).await.unwrap().get(0);
+        let mut taken: Vec<&str> = check.split('\'').skip(1).step_by(2).collect();
+        taken.sort_unstable();
+
+        assert_eq!(taken, known);
+    }
+
+    #[tokio::test]
     async fn a_grant_made_before_a_clock_stepped_back_is_already_granted_and_not_yet_live() {
         let setup = crate::admin_sessions::tests::setup().await;
         let first = first(&setup).await;
