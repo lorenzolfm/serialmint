@@ -80,7 +80,6 @@ pub struct Password {
     pub source: Source,
     #[diesel(column_name = password_hash)]
     pub hash: StoredHash,
-    pub set_at: time::OffsetDateTime,
 }
 
 pub(crate) async fn issue_first(
