@@ -98,13 +98,10 @@
 								: 'Anyone can ask for an invoice and turn sats into ecash.'}
 						</p>
 						{#if session.can('SetControls')}
+							{const turn = $derived(now.mintDisabled ? 'Turn on' : 'Turn off')}
 							<div>
-								<button
-									type="button"
-									aria-label="{now.mintDisabled ? 'Turn on' : 'Turn off'} minting"
-									onclick={() => ask('mint')}
-								>
-									{now.mintDisabled ? 'Turn on' : 'Turn off'}
+								<button type="button" aria-label="{turn} minting" onclick={() => ask('mint')}>
+									{turn}
 								</button>
 							</div>
 						{/if}
@@ -124,13 +121,10 @@
 								: 'Anyone with ecash can withdraw it to Lightning.'}
 						</p>
 						{#if session.can('SetControls')}
+							{const turn = $derived(now.meltDisabled ? 'Turn on' : 'Turn off')}
 							<div>
-								<button
-									type="button"
-									aria-label="{now.meltDisabled ? 'Turn on' : 'Turn off'} melting"
-									onclick={() => ask('melt')}
-								>
-									{now.meltDisabled ? 'Turn on' : 'Turn off'}
+								<button type="button" aria-label="{turn} melting" onclick={() => ask('melt')}>
+									{turn}
 								</button>
 							</div>
 						{/if}
