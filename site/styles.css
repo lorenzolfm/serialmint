@@ -108,7 +108,7 @@ button {
   cursor: pointer;
 }
 :focus-visible {
-  outline: 3px solid var(--focus-ring, currentColor);
+  outline: 3px solid var(--focus-ring);
   outline-offset: 4px;
 }
 .defs,
