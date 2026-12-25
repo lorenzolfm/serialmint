@@ -1035,7 +1035,7 @@ PostgreSQL 18 and an LND node. Every printout on this roll came from the binary 
 <h3>Ask it how it is</h3>
 <p><code>doctor</code> checks a deployment without opening a port, running a migration or writing a
 key. A failed check exits with 1, so a deploy can stop there.</p>
-<pre tabindex="0" aria-label="Output of serialmint doctor"><code><b>$ serialmint doctor</b>
+<pre><code><b>$ serialmint doctor</b>
 <s>[PASS]</s> environment: all settings valid
 <s>[PASS]</s> cron_and_outbox: 7 crons and 2 outbox handlers registered
 <s>[PASS]</s> postgres_tls: unix socket
@@ -1051,8 +1051,7 @@ key. A failed check exits with 1, so a deploy can stop there.</p>
 <p>Every five minutes it weighs what it owes against what LND holds, and exports the answer as
 metrics. Coins locked in a payment still count as owed until it settles. These figures come from a
 test.</p>
-<pre tabindex="0" aria-label="Output of serialmint admin solvency, shortened"><code><b
->$ serialmint admin solvency</b>
+<pre><code><b>$ serialmint admin solvency</b>
 status: solvent (reserves=170 sat, liabilities=164 sat, deficit=0 sat)
 reserves:
   channel_local: 120 sat
@@ -1071,8 +1070,7 @@ refuses new payments out. Wallets see the change in <code>/v1/info</code>. Go on
 <div class="throw"><button type="button" role="switch" aria-checked="true" data-breaker="mint"><span
 >Minting</span><i></i></button><button type="button" role="switch" aria-checked="true"
 data-breaker="melt"><span>Melting</span><i></i></button></div>
-<pre tabindex="0" aria-label="Output of serialmint admin controls get"><code><b
->$ serialmint admin controls get</b>
+<pre><code><b>$ serialmint admin controls get</b>
 mint_disabled: <span id="mint-out">false</span>
 melt_disabled: <span id="melt-out">false</span>
 motd: &lt;none&gt;
