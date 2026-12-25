@@ -964,6 +964,8 @@ pre {
   top: 18px;
   min-width: var(--button);
   min-height: 44px;
+  appearance: none;
+  padding: 0;
   border: 0;
   background: var(--green);
   color: var(--ink);
