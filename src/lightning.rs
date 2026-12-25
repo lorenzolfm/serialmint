@@ -933,15 +933,14 @@ impl rustls::client::danger::ServerCertVerifier for PinnedCertificateVerifier {
             .ok()
             .and_then(|seconds| time::OffsetDateTime::from_unix_timestamp(seconds).ok())
             .ok_or(rustls::Error::InvalidCertificate(rustls::CertificateError::Expired))?;
-        match database_runtime::assess_certificate_validities(&[validity], now) {
-            database_runtime::TlsBundleValidity::Active { .. } => {
+        match validity.window_at(now) {
+            database_runtime::CertificateWindow::Active(_) => {
                 Ok(rustls::client::danger::ServerCertVerified::assertion())
             },
-            database_runtime::TlsBundleValidity::NotYetValid(_) => {
+            database_runtime::CertificateWindow::NotYetValid { .. } => {
                 Err(rustls::Error::InvalidCertificate(rustls::CertificateError::NotValidYet))
             },
-            database_runtime::TlsBundleValidity::Expired(_)
-            | database_runtime::TlsBundleValidity::ExpiredAndNotYetValid { .. } => {
+            database_runtime::CertificateWindow::Expired { .. } => {
                 Err(rustls::Error::InvalidCertificate(rustls::CertificateError::Expired))
             },
         }

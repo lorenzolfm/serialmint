@@ -138,6 +138,31 @@ impl ActiveCertificate {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CertificateWindow {
+    NotYetValid { not_before: time::OffsetDateTime },
+    Active(ActiveCertificate),
+    Expired { not_after: time::OffsetDateTime },
+}
+
+impl CertificateValidity {
+    #[must_use]
+    pub fn window_at(self, now: time::OffsetDateTime) -> CertificateWindow {
+        let Self { not_before, not_after } = self;
+        assert!(not_before <= not_after);
+        let now_seconds = now.unix_timestamp();
+        if now_seconds < not_before.unix_timestamp() {
+            return CertificateWindow::NotYetValid { not_before };
+        }
+        if now_seconds > not_after.unix_timestamp() {
+            return CertificateWindow::Expired { not_after };
+        }
+        let remaining_seconds = u64::try_from(not_after.unix_timestamp() - now_seconds)
+            .unwrap_or_else(|_| unreachable!("valid certificate not_after >= now"));
+        CertificateWindow::Active(ActiveCertificate { not_after, remaining_seconds })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ActiveCertificates {
     pub count: std::num::NonZeroUsize,
     pub soonest: ActiveCertificate,
@@ -251,22 +276,21 @@ pub fn assess_certificate_validities(
     now: time::OffsetDateTime,
 ) -> TlsBundleValidity {
     assert!(!validities.is_empty(), "a TLS bundle holds at least one certificate");
-    let now_seconds = now.unix_timestamp();
     let mut active: Option<ActiveCertificates> = None;
     let mut expired: Option<ExpiredCertificates> = None;
     let mut not_yet_valid: Option<NotYetValidCertificates> = None;
 
-    for &CertificateValidity { not_before, not_after } in validities {
-        assert!(not_before <= not_after);
-        if now_seconds < not_before.unix_timestamp() {
-            not_yet_valid = Some(NotYetValidCertificates::including(not_yet_valid, not_before));
-        } else if now_seconds > not_after.unix_timestamp() {
-            expired = Some(ExpiredCertificates::including(expired, not_after));
-        } else {
-            let remaining_seconds = u64::try_from(not_after.unix_timestamp() - now_seconds)
-                .unwrap_or_else(|_| unreachable!("valid certificate not_after >= now"));
-            let certificate = ActiveCertificate { not_after, remaining_seconds };
-            active = Some(ActiveCertificates::including(active, certificate));
+    for validity in validities {
+        match validity.window_at(now) {
+            CertificateWindow::NotYetValid { not_before } => {
+                not_yet_valid = Some(NotYetValidCertificates::including(not_yet_valid, not_before));
+            },
+            CertificateWindow::Active(certificate) => {
+                active = Some(ActiveCertificates::including(active, certificate));
+            },
+            CertificateWindow::Expired { not_after } => {
+                expired = Some(ExpiredCertificates::including(expired, not_after));
+            },
         }
     }
 

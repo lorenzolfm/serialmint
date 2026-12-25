@@ -28,9 +28,10 @@ pub use crate::{
     error::{BuildError, Error, Found, PoolError, PoolOptionsError},
     tls::{
         ActiveCertificate, ActiveCertificates, CertificateValidity, CertificateValidityError,
-        ExpiredCertificates, NotYetValidCertificates, SslMode, TLS_CERTIFICATE_BYTES_MAX,
-        TLS_CERTIFICATE_EXPIRY_WARNING_SECONDS, TlsBundleValidity, TlsCertificate,
-        TlsCertificateError, TlsPosture, assess_certificate_validities, parse_certificate_validity,
+        CertificateWindow, ExpiredCertificates, NotYetValidCertificates, SslMode,
+        TLS_CERTIFICATE_BYTES_MAX, TLS_CERTIFICATE_EXPIRY_WARNING_SECONDS, TlsBundleValidity,
+        TlsCertificate, TlsCertificateError, TlsPosture, assess_certificate_validities,
+        parse_certificate_validity,
     },
     transaction::{ATTEMPTS_END_WITHIN, ATTEMPTS_MAX, Clock},
 };

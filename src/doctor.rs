@@ -335,7 +335,11 @@ fn describe_pinned_lnd_certificates(assessment: database_runtime::TlsBundleValid
             )
         },
         database_runtime::TlsBundleValidity::Active { active, expired, not_yet_valid } => {
-            let label = if active.soonest.expires_soon() { "valid certificate" } else { "1" };
+            let label = if active.soonest.expires_soon() {
+                "valid certificate".to_owned()
+            } else {
+                active.count.to_string()
+            };
             let parts: Vec<String> =
                 expired
                     .map(|expired| {
