@@ -4188,6 +4188,7 @@ fn write_permissions_list(
             expires_at: Option<String>,
             revoked_at: Option<String>,
             revoked_by: Option<&'a str>,
+            retired: bool,
         }
         #[derive(serde::Serialize)]
         struct JsonPermissionsList<'a> {
@@ -4227,6 +4228,7 @@ fn write_permissions_list(
                     expires_at,
                     revoked_at,
                     revoked_by,
+                    retired: permission.retired,
                 }
             })
             .collect();
@@ -4264,8 +4266,13 @@ fn write_permissions_list(
                 ),
                 None => String::new(),
             };
-            writeln!(out, "{} granted_at={granted_at} {granter}{revocation}", permission.method)
-                .map_err(|error| format!("stdout: {error}"))?;
+            let retired = if permission.retired { " retired" } else { "" };
+            writeln!(
+                out,
+                "{} granted_at={granted_at} {granter}{revocation}{retired}",
+                permission.method
+            )
+            .map_err(|error| format!("stdout: {error}"))?;
         }
     }
     if let Some(next_after) = response.next_after {
@@ -10964,6 +10971,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                     granted_at: Some(ts(1_700_000_000)),
                     granter: Some(crate::proto::admin::permission::Granter::AtCreation(())),
                     revocation: None,
+                    retired: false,
                 },
                 crate::proto::admin::Permission {
                     method: "ListCrons".to_owned(),
@@ -10973,6 +10981,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                         at: Some(ts(1_700_000_010)),
                         by: "revoker@example.com".to_owned(),
                     }),
+                    retired: false,
                 },
                 crate::proto::admin::Permission {
                     method: "RotateKeyset".to_owned(),
@@ -10981,6 +10990,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                         crate::proto::admin::granted_by::Expiry::ExpiresAt(ts(1_700_000_100)),
                     ))),
                     revocation: None,
+                    retired: false,
                 },
                 crate::proto::admin::Permission {
                     method: "GetSolvency".to_owned(),
@@ -10989,6 +10999,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                         crate::proto::admin::granted_by::Expiry::Never(()),
                     ))),
                     revocation: None,
+                    retired: false,
                 },
                 crate::proto::admin::Permission {
                     method: "SetControls".to_owned(),
@@ -10998,12 +11009,21 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                         at: None,
                         by: "revoker2@example.com".to_owned(),
                     }),
+                    retired: false,
                 },
                 crate::proto::admin::Permission {
                     method: "UnknownGranter".to_owned(),
                     granted_at: None,
                     granter: None,
                     revocation: None,
+                    retired: false,
+                },
+                crate::proto::admin::Permission {
+                    method: "ResolvePendingMelt".to_owned(),
+                    granted_at: Some(ts(1_700_000_005)),
+                    granter: Some(crate::proto::admin::permission::Granter::Host(())),
+                    revocation: None,
+                    retired: true,
                 },
             ],
             next_after: Some(42),
@@ -11025,6 +11045,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                     "expires_at": null,
                     "revoked_at": null,
                     "revoked_by": null,
+                    "retired": false,
                 },
                 {
                     "method": "ListCrons",
@@ -11035,6 +11056,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                     "expires_at": null,
                     "revoked_at": "2023-11-14T22:13:30Z",
                     "revoked_by": "revoker@example.com",
+                    "retired": false,
                 },
                 {
                     "method": "RotateKeyset",
@@ -11045,6 +11067,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                     "expires_at": "2023-11-14T22:15:00Z",
                     "revoked_at": null,
                     "revoked_by": null,
+                    "retired": false,
                 },
                 {
                     "method": "GetSolvency",
@@ -11055,6 +11078,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                     "expires_at": null,
                     "revoked_at": null,
                     "revoked_by": null,
+                    "retired": false,
                 },
                 {
                     "method": "SetControls",
@@ -11065,6 +11089,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                     "expires_at": null,
                     "revoked_at": null,
                     "revoked_by": "revoker2@example.com",
+                    "retired": false,
                 },
                 {
                     "method": "UnknownGranter",
@@ -11075,6 +11100,18 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                     "expires_at": null,
                     "revoked_at": null,
                     "revoked_by": null,
+                    "retired": false,
+                },
+                {
+                    "method": "ResolvePendingMelt",
+                    "granted_at": "2023-11-14T22:13:25Z",
+                    "granter": "host",
+                    "granted_by": null,
+                    "expiry": null,
+                    "expires_at": null,
+                    "revoked_at": null,
+                    "revoked_by": null,
+                    "retired": true,
                 },
             ])
         );
@@ -11093,6 +11130,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
              SetControls granted_at=2023-11-14T22:13:24Z by=granter@example.com (unknown) \
              revoked_at=- revoked_by=revoker2@example.com\n\
              UnknownGranter granted_at=- -\n\
+             ResolvePendingMelt granted_at=2023-11-14T22:13:25Z host retired\n\
              next_after: 42\n"
         );
     }

@@ -2,7 +2,7 @@ import { create } from '@bufbuild/protobuf';
 import { expect, test } from 'vitest';
 import { methodPath } from '#lib/api/client.ts';
 import { PermissionSchema } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
-import { GRANTABLE, isLive, isRetired, meaningOf, missing } from '#lib/permissions.ts';
+import { GRANTABLE, isLive, meaningOf, missing } from '#lib/permissions.ts';
 import { at } from '../test/backend.ts';
 
 const NOW = new Date('2026-12-23T12:00:00Z');
@@ -35,14 +35,12 @@ test('a permission is live until it ends or is revoked', () => {
 });
 
 test('a retired permission is never live and never offered', () => {
-	const retired = create(PermissionSchema, {
-		method: '/serialmint.admin.v1.AdminService/ResolvePendingMelt'
-	});
-	expect(isRetired(retired)).toBe(true);
+	const method = '/serialmint.admin.v1.AdminService/ResolvePendingMelt';
+	const retired = create(PermissionSchema, { method, retired: true });
 	expect(isLive(retired, NOW)).toBe(false);
+	expect(isLive(create(PermissionSchema, { method }), NOW)).toBe(true);
 	expect(missing([retired])).toEqual(GRANTABLE);
 	expect(GRANTABLE).not.toContain('ResolvePendingMelt');
-	expect(isRetired(until('2026-12-23T12:00:01Z'))).toBe(false);
 });
 
 test('an expired permission can be granted again and a live one cannot', () => {

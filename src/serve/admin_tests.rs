@@ -1317,6 +1317,30 @@ async fn an_admin_grants_lists_and_revokes_over_the_api_each_from_the_next_reque
 }
 
 #[tokio::test]
+async fn a_retired_grant_is_listed_as_such_and_is_none_of_its_admin_s_permissions() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let mut client = client(&served.admin_url).await;
+    let first = changed_as(&served, &mut client, EMAIL).await;
+    let other = changed_as(&served, &mut client, OTHER).await;
+    let other_id = who_am_i(&mut client, &other).await.unwrap();
+    for name in ["ListPermissions", "ReconcileStuckMelt"] {
+        grant(&mut client, &first, &other_id, name).await.unwrap();
+    }
+    let look = served.look().await.unwrap();
+    let retire = "UPDATE admin_user_permissions SET method = $1::text WHERE method = $2::text";
+    let paths = [path("ResolvePendingMelt"), path("ReconcileStuckMelt")];
+    assert_eq!(look.execute(retire, &[&paths[0], &paths[1]]).await.unwrap(), 1);
+
+    let listed = list(&mut client, &other, &other_id).await.unwrap();
+    let who = client.who_am_i(with_token(crate::proto::admin::WhoAmIRequest {}, &other)).await;
+
+    let listed: Vec<_> =
+        listed.into_iter().map(|granted| (granted.method, granted.retired)).collect();
+    assert_eq!(listed, [(path("ListPermissions"), false), (path("ResolvePendingMelt"), true)]);
+    assert_eq!(who.unwrap().into_inner().permissions, [path("ListPermissions")]);
+}
+
+#[tokio::test]
 async fn a_grant_of_no_permission_no_admin_or_an_expiry_out_of_bounds_is_refused_as_such() {
     let served = crate::testing::Served::start().await.unwrap();
     let mut client = client(&served.admin_url).await;

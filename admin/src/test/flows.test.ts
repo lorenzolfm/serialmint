@@ -387,7 +387,9 @@ test('a retired permission is a past one that nobody can revoke', async () => {
 	await signedIn(ADMINS, {
 		listAdmins: () => ({ admins: [{ publicId: OTHER }] }),
 		listPermissions: () => ({
-			permissions: [{ method: '/serialmint.admin.v1.AdminService/ResolvePendingMelt' }]
+			permissions: [
+				{ method: '/serialmint.admin.v1.AdminService/ResolvePendingMelt', retired: true }
+			]
 		})
 	});
 	render(Admins);

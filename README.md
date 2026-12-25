@@ -334,6 +334,8 @@ Keep the plaintext connection to the mint private.
 `admin permissions grant` and `revoke` accept either a short RPC name (such as `ListKeysets`) or a
 full gRPC path (`/serialmint.admin.v1.AdminService/ListKeysets`). Run
 `serialmint admin permissions methods` to list all grantable permission names offline.
+`permissions list` marks a grant `retired` when the mint no longer has its RPC. That grant permits
+nothing, and nobody can revoke it.
 
 Add `--json` to `whoami`, `list`, `permissions list`, `crons list`, `keysets list`, `logs list`,
 `melts list-pending`, `messages list-dead`, `solvency`, `activity` or `controls get` for structured

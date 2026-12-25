@@ -1877,6 +1877,7 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
                             at: Some(timestamp(revocation.at)),
                             by: revocation.by.to_string(),
                         }),
+                        retired: method.current().is_none(),
                     }
                 })
                 .collect();

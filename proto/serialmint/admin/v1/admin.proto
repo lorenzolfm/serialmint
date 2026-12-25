@@ -144,6 +144,7 @@ message Permission {
   }
   reserved 4, 5;
   Revocation revocation = 6;
+  bool retired = 9;
 }
 
 message GrantedBy {

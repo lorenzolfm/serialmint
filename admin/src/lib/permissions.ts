@@ -1,6 +1,6 @@
 import { AdminService } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
 import type { Permission } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
-import { methodName, methodPath } from '#lib/api/client.ts';
+import { methodPath } from '#lib/api/client.ts';
 import type { Method } from '#lib/api/client.ts';
 
 type SelfService =
@@ -42,8 +42,6 @@ const MEANINGS: Readonly<Record<Grantable, string>> = {
 	GetActivity: 'See volume per day and error counts.'
 };
 
-const RETIRED: ReadonlySet<string> = new Set(['ResolvePendingMelt']);
-
 export const METHODS: readonly Method[] = AdminService.methods.map(({ name }) => name as Method);
 
 function isGrantable(method: Method): method is Grantable {
@@ -62,12 +60,8 @@ export function expiryOf(permission: Permission) {
 	return granter.value.expiry.value;
 }
 
-export function isRetired(permission: Permission): boolean {
-	return RETIRED.has(methodName(permission.method));
-}
-
 export function isLive(permission: Permission, now: Date = new Date()): boolean {
-	if (permission.revocation !== undefined || isRetired(permission)) return false;
+	if (permission.revocation !== undefined || permission.retired) return false;
 	const expiry = expiryOf(permission);
 	return expiry === undefined || Number(expiry.seconds) * 1000 > now.getTime();
 }
