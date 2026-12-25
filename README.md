@@ -859,8 +859,8 @@ Swaps and melts go on, and a melt makes room again.
 
 A quote that is already out can always be paid and minted, even past the cap: refusing it would keep
 the payer's money. Unpaid quotes don't count, or anyone could block minting for free. So quotes
-paid within `MINT_QUOTE_LIFE_SECONDS` can together overshoot the cap. Leave a margin for that. The
-server logs a warning at startup when the cap is unset.
+paid within `MINT_QUOTE_LIFE_SECONDS` can together overshoot the cap. Leave a margin for that. When
+the cap is unset, startup logs a warning, and `serialmint doctor` warns under `environment`.
 
 ### Database & Pool Sizing
 

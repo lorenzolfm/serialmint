@@ -29,22 +29,20 @@ pub(crate) struct CheckResult {
 
 pub(crate) fn environment_warnings(
     allow_tracked_dev_keys: bool,
-    relying_party: Option<&webauthn::RelyingParty>,
-    mint_limits: Option<&features::mint::MintLimits>,
+    relying_party: &webauthn::RelyingParty,
+    mint_limits: &features::mint::MintLimits,
 ) -> Vec<&'static str> {
     let mut warnings = Vec::new();
     if allow_tracked_dev_keys {
         warnings.push("ALLOW_TRACKED_DEV_KEYS=true is enabled");
     }
-    if let Some(relying_party) = relying_party {
-        if relying_party.id() == "localhost" {
-            warnings.push("WEBAUTHN_RELYING_PARTY_ID is localhost");
-        }
-        if relying_party.origin().starts_with("http://") {
-            warnings.push("WEBAUTHN_ORIGIN uses plaintext http://");
-        }
+    if relying_party.id() == "localhost" {
+        warnings.push("WEBAUTHN_RELYING_PARTY_ID is localhost");
     }
-    if mint_limits.is_some_and(|limits| limits.liabilities_max().is_none()) {
+    if relying_party.origin().starts_with("http://") {
+        warnings.push("WEBAUTHN_ORIGIN uses plaintext http://");
+    }
+    if mint_limits.liabilities_max().is_none() {
         warnings.push("MINT_LIABILITIES_MAX is unset, so outstanding ecash has no cap");
     }
     warnings
@@ -81,6 +79,9 @@ pub(crate) fn evaluate_environment(
             detail: errors.join("; "),
         };
     }
+    let (Some(relying_party), Some(mint_limits)) = (relying_party, mint_limits) else {
+        unreachable!("errors was empty, so the relying party and mint limits parsed");
+    };
     let warnings = environment_warnings(allow_tracked_dev_keys, relying_party, mint_limits);
     if !warnings.is_empty() {
         return CheckResult {
@@ -354,10 +355,6 @@ mod tests {
         assert_eq!(pass.status, crate::readiness::CheckStatus::Pass);
         assert_eq!(pass.detail, "all settings valid");
 
-        let unparsed = crate::readiness::evaluate_environment(&[], false, Some(&prod_rp), None);
-        assert_eq!(unparsed.status, crate::readiness::CheckStatus::Pass);
-        assert_eq!(unparsed.detail, "all settings valid");
-
         let no_cap =
             crate::readiness::evaluate_environment(&[], false, Some(&prod_rp), Some(&uncapped));
         assert_eq!(no_cap.status, crate::readiness::CheckStatus::Warn);
@@ -412,6 +409,23 @@ mod tests {
         );
         assert_eq!(fail.status, crate::readiness::CheckStatus::Fail);
         assert!(fail.detail.contains("DATABASE_URL: not set"), "{fail:?}");
+
+        let unparsed = crate::readiness::evaluate_environment(
+            &["MINT_LIABILITIES_MAX: empty".to_owned()],
+            false,
+            Some(&prod_rp),
+            None,
+        );
+        assert_eq!(unparsed.status, crate::readiness::CheckStatus::Fail);
+        assert_eq!(unparsed.detail, "MINT_LIABILITIES_MAX: empty");
+    }
+
+    #[test]
+    #[should_panic = "errors was empty, so the relying party and mint limits parsed"]
+    fn an_environment_missing_mint_limits_without_an_error_is_refused() {
+        let relying_party =
+            webauthn::RelyingParty::new("example.com", "https://admin.example.com").unwrap();
+        let _ = crate::readiness::evaluate_environment(&[], false, Some(&relying_party), None);
     }
 
     #[test]

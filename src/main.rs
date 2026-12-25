@@ -182,11 +182,9 @@ async fn serve(
         observe_database_tls_certificate(&gauge, &certificate, serialmint::clock::now_utc());
         (certificate, gauge)
     });
-    for warning in crate::readiness::environment_warnings(
-        allow_tracked_dev_keys,
-        Some(&relying_party),
-        Some(&mint_limits),
-    ) {
+    for warning in
+        crate::readiness::environment_warnings(allow_tracked_dev_keys, &relying_party, &mint_limits)
+    {
         tracing::warn!("{warning}");
     }
     if let Some(warning) = crate::readiness::postgres_tls_warning(database_tls_posture) {
