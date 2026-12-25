@@ -172,12 +172,12 @@
       W = 0,
       H = 0,
       u = 0,
-      narrow = false,
-      queued = false;
+      narrow = false;
 
     const hero = { sun: $("#sun"), open: $(".open"), under: $(".under"), rose: $(".hero .rose") };
     const strip = $(".strip"),
-      paid = $("#paid");
+      paid = $("#paid"),
+      invoiceSay = $(".invoice .say");
     const rig = $(".rig"),
       machines = $$(".machine"),
       fore = $(".fore"),
@@ -197,21 +197,30 @@
       acts = $$(".acts li"),
       digits = $(".slip .serial");
     const amount = $("#amount"),
-      coins = $$(".coins li");
+      authored = Number(amount.textContent),
+      coins = $$(".coins li"),
+      coinsList = $(".coins"),
+      purseSay = $(".purse .say");
     const roller = $(".roller"),
       road = $(".road"),
       stops = $$(".stop"),
-      hands = $(".hands .stage");
+      hands = $(".hands .stage"),
+      handsSay = $(".hands .say");
     const [one, two] = $$(".act"),
       spent = $("#spent");
     const truth = $(".truth"),
       set = $(".set"),
+      footer = set.parentElement,
       farewell = $("footer .rose");
 
+    const count = (value) => {
+      amount.textContent = value;
+      for (const li of coins) li.classList.toggle("on", (value & Number(li.dataset.v)) !== 0);
+    };
     const scenes = {
       hero(p) {
         const [y, s, rx] = track(p, [
-          [0, narrow ? 0.42 : 0.43, 1, 10],
+          [0, lay.dawn, 1, 10],
           [0.62, -0.05, narrow ? 0.92 : 0.84, 0],
           [1, -0.05, narrow ? 0.92 : 0.84, 0],
         ]);
@@ -292,7 +301,7 @@
         }
         shaft.style.transform = `translateY(${fall * 250 * u}px)`;
         fore.style.zIndex = p > 0.41 && p < 0.6 ? 2 : 0;
-        thread.setAttribute("transform", `translate(0 ${-260 + ((fall * 250) % 15) * -1})`);
+        thread.style.transform = `translateY(${-260 - ((fall * 250) % 15)}px)`;
         const wave = span(p, 0.5, 0.585);
         shock.style.opacity = wave > 0 ? (1 - wave) * 0.9 : 0;
         const spread = `scale(${0.5 + wave * 1.9},${0.2 + wave * 0.62})`;
@@ -309,8 +318,7 @@
       purse(p) {
         const value =
           p > 0.86 ? 1000 : Math.max(1, Math.round(Math.exp(Math.log(1000) * span(p, 0.02, 0.86))));
-        amount.textContent = value;
-        for (const li of coins) li.classList.toggle("on", (value & Number(li.dataset.v)) !== 0);
+        count(value);
       },
       hands(p) {
         const { g, R, top, last } = lay,
@@ -341,116 +349,66 @@
       },
     };
 
-    const short = matchMedia("(max-height: 560px)"),
-      shortAgain = matchMedia("(max-height: 760px)");
-    const invoiceSay = $(".invoice .say"),
-      purseSay = $(".purse .say"),
-      coinsList = $(".coins"),
-      handsSay = $(".hands .say");
-    const need = {
-      hero: () => Math.max(84 + hero.open.offsetHeight, hero.under.offsetHeight + H * 0.05),
-      invoice: () => H * 0.13 + invoiceSay.offsetHeight,
-      press: () => H * (narrow ? 0.07 : 0.08) + Math.max(...acts.map((el) => el.offsetHeight)),
-      purse: () =>
-        H * (narrow ? 0.07 : 0.08) +
-        (coinsList.getBoundingClientRect().bottom - purseSay.getBoundingClientRect().top),
-      hands: () => H * (narrow ? 0.07 : 0.09) + handsSay.offsetHeight,
-      again: () => Math.max(one.offsetHeight, two.offsetHeight),
+    const tall = matchMedia("(min-height: 561px)"),
+      taller = matchMedia("(min-height: 761px)");
+    const taleEnd = () => hero.open.offsetTop + hero.open.offsetHeight - 22;
+    const highest = (els) => Math.max(...els.map((el) => el.offsetHeight));
+    const fits = {
+      hero: (room) =>
+        taleEnd() <= room * 0.8 && room * 0.05 + hero.under.offsetHeight <= room - 16,
+      invoice: (room) =>
+        room * 0.13 + invoiceSay.offsetHeight <= room * 0.94 - strip.offsetHeight * 0.9,
+      press: (room) => room * (narrow ? 0.07 : 0.08) + highest(acts) <= room - 756 * u + 8,
+      purse(room) {
+        const { top } = purseSay.getBoundingClientRect(),
+          { bottom } = coinsList.getBoundingClientRect();
+        return room * (narrow ? 0.07 : 0.08) + bottom - top <= room - 16;
+      },
+      hands: (room) => room * (narrow ? 0.07 : 0.09) + handsSay.offsetHeight <= room - 16,
+      again: (room) => highest([one, two]) <= room - 16,
     };
-    const clear = {
-      hero() {
-        hero.sun.style.transform = "";
-        hero.sun.classList.remove("flat");
-        hero.open.style.transform = "";
-        hero.under.style.removeProperty("--slide");
-        hero.under.style.pointerEvents = "";
-        for (const el of hero.rose.children) el.style.transform = "";
-      },
-      invoice() {
-        strip.style.transform = "";
-        paid.style.opacity = "";
-        paid.style.transform = "";
-      },
-      press() {
-        for (const el of acts) {
-          el.style.removeProperty("--slide");
-          el.style.pointerEvents = "";
-        }
-        digits.style.clipPath = "";
-        digits.style.opacity = "";
-        for (const el of shells) el.style.transform = "";
-        slip.style.transform = "";
-        slip.style.visibility = "";
-        flap.style.transform = "";
-        flap.style.zIndex = "";
-        lining.style.opacity = "";
-        outer.style.opacity = "";
-        env.style.transform = "";
-        for (const el of machines) {
-          el.style.transform = "";
-          el.style.visibility = "";
-        }
-        shaft.style.transform = "";
-        fore.style.zIndex = "";
-        thread.setAttribute("transform", "translate(0 -260)");
-        shock.style.opacity = "";
-        shock.style.transform = "";
-        seal.style.opacity = "";
-        copy.style.opacity = "";
-        born.style.visibility = "";
-        born.style.transform = "";
-      },
-      purse() {},
-      hands() {
-        road.style.transform = "";
-        roller.style.transform = "";
-        for (const el of stops) el.style.opacity = "";
-      },
-      again() {
-        for (const el of [one, two]) {
-          el.style.removeProperty("--slide");
-          el.style.pointerEvents = "";
-        }
-        spent.style.opacity = "";
-        spent.style.transform = "";
-      },
+    const unpin = (pin) => {
+      for (const el of pin.el.querySelectorAll("[style]")) el.removeAttribute("style");
+      if (pin.el.contains(hero.sun)) hero.sun.classList.remove("flat");
+      if (pin.el.contains(amount)) count(authored);
     };
     const pins = $$(".pin").map((el) => ({
       el,
-      name: el.dataset.pin,
       draw: scenes[el.dataset.pin],
+      fits: fits[el.dataset.pin],
+      tall: el.dataset.pin === "again" ? taller : tall,
       flow: false,
       top: 0,
       run: 1,
       last: -9,
     }));
     const measure = () => {
-      const y = scrollY;
       const place = (el) => {
         const { top, height } = el.getBoundingClientRect();
-        return { top: top + y, height };
+        return { top: top + scrollY, height };
       };
       W = innerWidth;
       H = innerHeight;
       narrow = W <= 700;
-      for (const pin of pins) {
-        const height = need[pin.name]();
-        const forced = short.matches || (pin.name === "again" && shortAgain.matches);
-        const flow = forced || (pin.flow ? height > H - 48 : height > H - 16);
-        pin.el.classList.toggle("flow", flow);
-        if (flow && !pin.flow) clear[pin.name]();
-        pin.flow = flow;
-      }
       u = rig.offsetWidth / 1200;
+      const room = Number.parseFloat(getComputedStyle(footer).minHeight);
+      const flows = pins.map((pin) => !pin.tall.matches || !pin.fits(room));
+      pins.forEach((pin, i) => {
+        pin.el.classList.toggle("flow", flows[i]);
+        if (flows[i] && !pin.flow) unpin(pin);
+        pin.flow = flows[i];
+      });
       hands.style.setProperty("--r2", `${Math.round(Math.min(W, H) * (narrow ? 0.34 : 0.22))}px`);
+      const clear = taleEnd() + hero.sun.offsetWidth / 2 - room / 2;
       lay = {
+        dawn: Math.max(narrow ? 0.42 : 0.43, clear / H),
         g: road.offsetHeight / 560,
         R: roller.offsetWidth / 2,
         top: road.offsetTop,
         last: stops[2].offsetWidth,
         strip: strip.offsetWidth,
         truth: place(truth),
-        footer: place(set.parentElement),
+        footer: place(footer),
       };
       for (const pin of pins) {
         pin.top = place(pin.el).top;
@@ -460,7 +418,6 @@
       draw();
     };
     const draw = () => {
-      queued = false;
       const y = scrollY;
       for (const pin of pins) {
         if (pin.flow) continue;
@@ -482,51 +439,30 @@
         spin(farewell, k * 24);
       }
     };
-    const ask = () => {
-      if (!queued) {
+    const perFrame = (run) => {
+      let queued = false;
+      return () => {
+        if (queued) return;
         queued = true;
-        requestAnimationFrame(draw);
-      }
-    };
-    let resizing = false;
-    const scheduleMeasure = () => {
-      if (!resizing) {
-        resizing = true;
         requestAnimationFrame(() => {
-          resizing = false;
-          measure();
+          queued = false;
+          run();
         });
-      }
+      };
     };
-    if (typeof ResizeObserver === "function") {
-      const ro = new ResizeObserver(scheduleMeasure);
-      const observed = [
-        root,
-        document.body,
-        hero.open,
-        hero.under,
-        invoiceSay,
-        ...acts,
-        purseSay,
-        amount.parentElement,
-        coinsList,
-        handsSay,
-        one,
-        two,
-      ];
-      for (const el of observed) ro.observe(el);
-    }
+    const resized = new ResizeObserver(perFrame(measure));
+    const copies = [hero.open, hero.under, invoiceSay, ...acts, purseSay, handsSay, one, two];
+    for (const el of [document.body, ...copies, amount.parentElement, coinsList])
+      resized.observe(el);
     one.addEventListener("focusin", ({ target }) => {
       const againPin = pins.at(-1);
       const moved = Number(one.style.getPropertyValue("--slide")) !== 0;
       if (!againPin.flow && moved && target.matches(":focus-visible"))
         scrollTo({ top: againPin.top + againPin.run * 0.25 });
     });
-    addEventListener("scroll", ask, { passive: true });
+    addEventListener("scroll", perFrame(draw), { passive: true });
     addEventListener("resize", measure);
     addEventListener("load", measure);
-    short.addEventListener("change", measure);
-    shortAgain.addEventListener("change", measure);
     document.fonts?.ready.then(measure);
     still.addEventListener("change", () => location.reload());
     measure();

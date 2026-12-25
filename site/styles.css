@@ -68,7 +68,7 @@ h3,
   font-weight: 400;
 }
 h1 {
-  font-size: min(3rem + 11.85vw, 3rem + 21svh);
+  font-size: min(1rem + 14.1vw, 1rem + 25svh);
   line-height: 0.92;
   letter-spacing: -0.012em;
 }
@@ -1048,6 +1048,12 @@ footer {
 .live .set {
   will-change: transform;
 }
+.live .acts {
+  max-width: none;
+}
+.live .act {
+  max-width: calc(1180px - 2 * clamp(18px, 5vw, 72px));
+}
 
 @media (min-height: 561px) {
   .live .pin:not(.flow, .again) .stage {
@@ -1120,7 +1126,6 @@ footer {
     display: grid;
     position: relative;
     z-index: 6;
-    max-width: none;
     overflow: clip;
   }
   .live .press:not(.flow) .acts li {
@@ -1184,10 +1189,10 @@ footer {
   }
   .live .again:not(.flow) .act {
     position: absolute;
-    left: 0;
-    right: 0;
+    left: clamp(18px, 5vw, 72px);
+    right: clamp(18px, 5vw, 72px);
     top: 50%;
-    padding: 0 clamp(18px, 5vw, 72px);
+    width: auto;
     transform: translateY(calc(-50% + var(--slide, 0) * (50svh + 50%)));
     will-change: transform;
   }
@@ -1225,7 +1230,7 @@ footer {
     font-size: 1.0625rem;
   }
   h1 {
-    font-size: calc(2rem + 15.8vw);
+    font-size: min(2rem + 15.8vw, (100vw - 36px) / 3.7);
   }
   h2 {
     font-size: clamp(2.1875rem, 1rem + 5.9vw, 3.125rem);
