@@ -186,7 +186,8 @@
       stops = $$(".stop"),
       hands = $(".hands .stage");
     const [one, two] = $$(".act"),
-      spent = $("#spent");
+      spent = $("#spent"),
+      shortAgain = matchMedia("(max-height: 700px)");
     const truth = $(".truth"),
       rolls = $$("article pre"),
       set = $(".set"),
@@ -318,6 +319,17 @@
         });
       },
       again(p) {
+        if (shortAgain.matches) {
+          one.style.opacity = "";
+          one.style.pointerEvents = "";
+          one.style.transform = "";
+          two.style.opacity = "";
+          two.style.pointerEvents = "";
+          two.style.transform = "";
+          spent.style.opacity = "";
+          spent.style.transform = "";
+          return;
+        }
         const go = span(p, 0.5, 0.6);
         one.style.opacity = 1 - span(go, 0, 0.5);
         one.style.pointerEvents = go > 0.3 ? "none" : "auto";
@@ -391,7 +403,7 @@
       }
     };
     one.addEventListener("focusin", () => {
-      if (Number(one.style.opacity) < 0.5)
+      if (!shortAgain.matches && Number(one.style.opacity) < 0.5)
         scrollTo({ top: pins.at(-1).top + pins.at(-1).run * 0.25 });
     });
     addEventListener("scroll", ask, { passive: true });
@@ -399,6 +411,7 @@
     addEventListener("load", measure);
     document.fonts?.ready.then(measure);
     still.addEventListener("change", () => location.reload());
+    shortAgain.addEventListener("change", measure);
     measure();
   }
 }
