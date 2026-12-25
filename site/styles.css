@@ -156,7 +156,7 @@ header {
   flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
-  gap: 4px 20px;
+  column-gap: 20px;
   padding: 14px clamp(18px, 3.4vw, 52px);
 }
 .mark {
@@ -167,7 +167,7 @@ header {
 nav {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px clamp(14px, 2.4vw, 34px);
+  column-gap: clamp(14px, 2.4vw, 34px);
   font-weight: 600;
   font-size: 16px;
 }
@@ -1227,17 +1227,9 @@ footer {
   }
   header {
     padding: 10px 18px;
-    gap: 2px 16px;
   }
   nav {
-    gap: 4px 16px;
     font-size: 15px;
-  }
-  nav a {
-    padding: 10px 0;
-  }
-  .hero .stage {
-    padding-top: 132px;
   }
   .amount {
     font-size: 21vw;
@@ -1273,6 +1265,17 @@ footer {
   .throw i,
   .throw i::after {
     transition: none;
+  }
+}
+@media (max-width: 430px) {
+  header {
+    padding: 6px 18px 0;
+  }
+  .mark {
+    padding: 0;
+  }
+  nav a {
+    padding: 8px 0;
   }
 }
 @media (scripting: none) {
