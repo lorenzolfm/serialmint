@@ -10,6 +10,7 @@ import Controls from '../routes/controls/+page.svelte';
 import Crons from '../routes/crons/+page.svelte';
 import Keysets from '../routes/keysets/+page.svelte';
 import Logs from '../routes/logs/+page.svelte';
+import McpTokens from '../routes/mcp-tokens/+page.svelte';
 import Melts from '../routes/melts/+page.svelte';
 import { ME, OTHER, at, signedIn } from './backend.ts';
 
@@ -266,6 +267,28 @@ test('keysets, crons, and logs tables set column header scopes', async () => {
 		'Request'
 	]);
 	logs.unmount();
+});
+
+test('MCP tokens table sets column scopes and labels each Revoke button', async () => {
+	await signedIn(['ListMcpTokens', 'RevokeMcpToken'], {
+		listMcpTokens: () => ({
+			tokens: ['laptop', 'server'].map((name) => ({
+				publicId: `id of ${name}`,
+				name,
+				createdBy: ME,
+				state: { case: 'active' as const, value: {} }
+			}))
+		})
+	});
+
+	render(McpTokens);
+	await screen.findByText('laptop');
+
+	expectColumnHeaders(screen.getByRole('table'), ['Token', 'Made', 'Ends', 'Status', 'Actions']);
+	for (const name of ['laptop', 'server']) {
+		const revoke = screen.getByRole('button', { name: `Revoke ${name}` });
+		expect(revoke.textContent?.trim()).toBe('Revoke');
+	}
 });
 
 test('account page distinguishes authenticator and passkey remove buttons', async () => {

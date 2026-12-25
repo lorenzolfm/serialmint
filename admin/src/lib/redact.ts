@@ -6,6 +6,7 @@ const SECRET_KEYS =
 const SECRET_TEXT: readonly RegExp[] = [
 	/cashu[ab][a-z0-9_=-]+/gi,
 	/\bln(?:bc|tb|bcrt|tbs)[a-z0-9]{20,}/gi,
+	/serialmint_mcp_[\w-]+/gi,
 	/bearer\s+\S+/gi
 ];
 

@@ -190,7 +190,8 @@ let
           fi
         }
         expect /healthz 204 no-store
-        for page in / /account /admins /controls /crons /keysets /logs /melts /messages; do
+        for page in / /account /admins /controls /crons /keysets /logs /mcp-tokens /melts \
+          /messages; do
           expect "$page" 200 no-store
           grep --quiet 'http-equiv="content-security-policy"' body
         done
