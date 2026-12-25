@@ -881,6 +881,9 @@ pre {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+.roll pre {
+  scroll-margin-top: 64px;
+}
 .roll b {
   font-weight: 400;
   background: var(--green);

@@ -27,6 +27,13 @@
     });
   }
 
+  const revealed = new WeakSet();
+  const revealRoll = (el) => {
+    if (!el) return;
+    el.style.clipPath = "";
+    revealed.add(el);
+  };
+
   const breakers = $$("[data-breaker]"),
     answer = $("#answer");
   const answerWith = (off) => {
@@ -46,6 +53,7 @@
       $("#mint-out").textContent = off[0];
       $("#melt-out").textContent = off[1];
       answer.textContent = answerWith(off);
+      revealRoll($(".breakers pre"));
     });
   }
 
@@ -385,11 +393,13 @@
         spin(truth.firstElementChild, ((H - truthTop) / H) * 22);
       }
       rolls.forEach((el, i) => {
+        if (revealed.has(el)) return;
         const roll = lay.rolls[i],
           top = roll.top - y;
         if (top < H && top + roll.height > 0) {
-          const printed = span(H * 0.92 - top, 0, Math.min(roll.height, H * 0.5));
-          el.style.clipPath = `inset(0 -10px ${100 - 100 * printed}% -10px)`;
+          const printed = span(H - top, 0, Math.min(roll.height, H * 0.5));
+          if (printed >= 1) revealRoll(el);
+          else el.style.clipPath = `inset(0 -10px ${100 - 100 * printed}% -10px)`;
         }
       });
       const footerTop = lay.footer.top - y;
@@ -405,6 +415,7 @@
         requestAnimationFrame(draw);
       }
     };
+    for (const el of rolls) el.addEventListener("focus", () => revealRoll(el));
     one.addEventListener("focusin", () => {
       if (againPinned && Number(one.style.opacity) < 0.5)
         scrollTo({ top: pins.at(-1).top + pins.at(-1).run * 0.25 });
