@@ -151,6 +151,12 @@ impl Booted {
         waited.await.unwrap_or_else(|_| panic!("no line with {text:?} in:\n{lines}"))
     }
 
+    pub async fn mcp_address(&self) -> std::net::SocketAddr {
+        let line = self.line(" MCP listening address=").await;
+        let (_, address) = line.split_once(" address=").unwrap();
+        address.split_whitespace().next().unwrap().parse().unwrap()
+    }
+
     pub async fn subscribed(&self) {
         let lnd = self.lnd.as_ref().unwrap();
         let waited = tokio::time::timeout(crate::WAIT_MAX, async {

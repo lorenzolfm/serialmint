@@ -207,18 +207,22 @@ async fn look(database_url: &str) -> tokio_postgres::Client {
 async fn waiting(client: &tokio_postgres::Client) -> i64 {
     let waiting = "SELECT count(*) FROM pg_stat_activity \
                    WHERE wait_event_type = 'Lock' AND datname = current_database() \
-                     AND application_name IN ('public', 'admin')";
+                     AND application_name IN ('public', 'admin', 'mcp')";
     client.query_one(waiting, &[]).await.unwrap().get(0)
 }
 
 #[tokio::test]
 async fn requests_in_flight_at_sigterm_finish_and_the_exit_is_0() {
     let test_database = database::testing::test_database().await;
-    let booted =
-        crate::booted::Booted::start("requests_in_flight_at_sigterm", test_database.url(), &[])
-            .await;
+    let booted = crate::booted::Booted::start(
+        "requests_in_flight_at_sigterm",
+        test_database.url(),
+        &[crate::MCP_SOCKET],
+    )
+    .await;
     let (admin_address, grpc_address, rest_address) =
         (booted.admin_address, booted.grpc_address, booted.rest_address);
+    let mcp_address = booted.mcp_address().await;
     let mut admin = crate::admin_proto::admin_service_client::AdminServiceClient::connect(format!(
         "http://{admin_address}"
     ))
@@ -229,7 +233,7 @@ async fn requests_in_flight_at_sigterm_finish_and_the_exit_is_0() {
     tokio::spawn(connection);
     held.batch_execute(
         "BEGIN ISOLATION LEVEL READ COMMITTED;
-         LOCK TABLE proofs, admin_users IN ACCESS EXCLUSIVE MODE",
+         LOCK TABLE proofs, admin_users, mcp_tokens IN ACCESS EXCLUSIVE MODE",
     )
     .await
     .unwrap();
@@ -246,18 +250,26 @@ async fn requests_in_flight_at_sigterm_finish_and_the_exit_is_0() {
         second_factor: Some(crate::admin_proto::sign_in_request::SecondFactor::None(())),
     };
     let signed_in_by_grpc = tokio::spawn(async move { admin.sign_in(request).await });
-    until("both in flight", async || waiting(&look).await == 2).await;
+    let asked_over_mcp = tokio::spawn(async move {
+        let unknown = format!("Bearer serialmint_mcp_{}", "A".repeat(43));
+        let headers = [("Authorization", unknown.as_str())];
+        crate::booted::rest(mcp_address, "POST", "/mcp", &headers, "{}").await
+    });
+    until("each in flight", async || waiting(&look).await == 3).await;
 
     let signalled = booted.signal("TERM").await;
     until("gRPC's listener closed", async || refuses(grpc_address).await).await;
     until("admin gRPC's listener closed", async || refuses(admin_address).await).await;
     until("REST's listener closed", async || refuses(rest_address).await).await;
-    assert_eq!(waiting(&look).await, 2, "both are still in flight at the stop");
+    until("MCP's listener closed", async || refuses(mcp_address).await).await;
+    assert_eq!(waiting(&look).await, 3, "each is still in flight at the stop");
     held.batch_execute("ROLLBACK").await.unwrap();
 
     let checked = checked_by_rest.await.unwrap();
     assert!(checked.starts_with("HTTP/1.1 200 OK\r\n"), "{checked}");
     assert!(checked.contains("\"state\":\"UNSPENT\""), "{checked}");
+    let refused = asked_over_mcp.await.unwrap();
+    assert!(refused.starts_with("HTTP/1.1 401 Unauthorized\r\n"), "{refused}");
     let refused = signed_in_by_grpc.await.unwrap().err().unwrap();
     assert_eq!(refused.code(), tonic::Code::Unauthenticated, "{refused:?}");
     booted.ended(signalled).await.well();

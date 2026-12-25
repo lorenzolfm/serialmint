@@ -67,6 +67,7 @@ enum Kind {
     RotateKeyset,
     ReconcileStuckMelt,
     SetControls,
+    CreateMcpToken,
 }
 
 crate::types::sql::enum_to_sql!(
@@ -83,6 +84,7 @@ crate::types::sql::enum_to_sql!(
         Self::RotateKeyset => "rotate_keyset",
         Self::ReconcileStuckMelt => "reconcile_stuck_melt",
         Self::SetControls => "set_controls",
+        Self::CreateMcpToken => "create_mcp_token",
     },
 );
 
@@ -165,6 +167,7 @@ pub enum StepUp {
     RotateKeyset,
     ReconcileStuckMelt,
     SetControls,
+    CreateMcpToken,
 }
 
 impl StepUp {
@@ -178,6 +181,7 @@ impl StepUp {
             Self::RotateKeyset => Kind::RotateKeyset,
             Self::ReconcileStuckMelt => Kind::ReconcileStuckMelt,
             Self::SetControls => Kind::SetControls,
+            Self::CreateMcpToken => Kind::CreateMcpToken,
         }
     }
 }

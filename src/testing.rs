@@ -96,6 +96,7 @@ pub(crate) struct Served {
     pub(crate) grpc_url: String,
     pub(crate) admin_url: String,
     pub(crate) ws_url: String,
+    pub(crate) mcp_address: std::net::SocketAddr,
     pub(crate) lightning: std::sync::Arc<serialmint::lightning::FakeLightning>,
     pub(crate) mint_quote_watch: features::watch::Hub<features::mint::MintQuoteWatch>,
     mint_keys: std::sync::Arc<features::keysets::MintKeys>,
@@ -244,6 +245,21 @@ impl Served {
         let trusted_proxies = std::sync::Arc::new(trusted_proxies);
         let grpc_trusted_proxies = std::sync::Arc::clone(&trusted_proxies);
         let operator_info: std::sync::Arc<features::info::OperatorInfo> = std::sync::Arc::default();
+        let shared_schedule = std::sync::Arc::clone(&schedule);
+        let shared_schedule: std::sync::Arc<dyn features::cron::Schedule> = shared_schedule;
+        let mcp = handlers::mcp::McpState {
+            commit: None,
+            database: pool.clone(),
+            cipher: std::sync::Arc::clone(&cipher),
+            crons: handlers::mcp::Crons(shared_schedule),
+            reserves: std::sync::Arc::clone(&reserves),
+            paying_account: Some(std::sync::Arc::clone(&paying_account)),
+            operator_info: std::sync::Arc::clone(&operator_info),
+            mint_limits: features::mint::MintLimits::default(),
+            melt_limits: features::melt::MeltLimits::default(),
+            solvency_runs: handlers::mcp::SolvencyRuns::default(),
+        };
+        let mcp_trusted_proxies = std::sync::Arc::clone(&trusted_proxies);
         let admin = handlers::grpc::admin::AdminState {
             commit: None,
             database: pool.clone(),
@@ -340,6 +356,12 @@ impl Served {
         );
         tokio::spawn(serve_admin);
 
+        let mcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let mcp_address: std::net::SocketAddr = mcp_listener.local_addr()?;
+        let serve_mcp =
+            crate::serve::mcp(mcp_listener, mcp, mcp_trusted_proxies, std::future::pending());
+        tokio::spawn(serve_mcp);
+
         let rest_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let rest_address: std::net::SocketAddr = rest_listener.local_addr()?;
         let serve_rest = crate::serve::rest(
@@ -360,6 +382,7 @@ impl Served {
             grpc_url,
             admin_url,
             ws_url,
+            mcp_address,
             lightning,
             mint_quote_watch,
             mint_keys,

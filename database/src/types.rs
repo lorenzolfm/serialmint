@@ -19,6 +19,8 @@ pub use self::ids::AdminTotpEnrolmentId;
 pub use self::ids::AdminTotpId;
 pub use self::ids::AdminUserId;
 pub use self::ids::KeysetRowId;
+pub use self::ids::McpCallId;
+pub use self::ids::McpTokenId;
 pub use self::ids::MeltQuoteId;
 pub use self::ids::MintQuoteId;
 pub use self::integer::Negative;

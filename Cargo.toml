@@ -65,6 +65,7 @@ flate2 = { workspace = true }
 futures-util = { workspace = true }
 handlers = { workspace = true, features = ["testing"] }
 lightning-invoice = { workspace = true }
+mcp = { workspace = true, features = ["testing"] }
 opentelemetry = { workspace = true, features = ["trace"] }
 opentelemetry-proto = { workspace = true }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }

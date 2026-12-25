@@ -114,6 +114,18 @@ pub mod sql_types {
     pub struct KeysetInputFeePartsPerThousand;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "mcp_call_outcome"))]
+    pub struct McpCallOutcome;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "mcp_token_name"))]
+    pub struct McpTokenName;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "mcp_tool"))]
+    pub struct McpTool;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "mint_unit"))]
     pub struct MintUnit;
 
@@ -574,6 +586,53 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::McpCallOutcome;
+
+    mcp_call_answers (mcp_call_id) {
+        mcp_call_id -> Int8,
+        outcome -> McpCallOutcome,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::McpTool;
+    use super::sql_types::SealedAdminLog;
+    use super::sql_types::GitCommit;
+    use super::sql_types::TraceId;
+
+    mcp_calls (id) {
+        id -> Int8,
+        mcp_token_id -> Int4,
+        tool -> McpTool,
+        arguments -> SealedAdminLog,
+        commit -> Nullable<GitCommit>,
+        trace_id -> Nullable<TraceId>,
+        at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::Uuidv7;
+    use super::sql_types::McpTokenName;
+    use super::sql_types::Sha256;
+
+    mcp_tokens (id) {
+        id -> Int4,
+        public_id -> Uuidv7,
+        name -> McpTokenName,
+        token_sha256 -> Nullable<Sha256>,
+        created_at -> Timestamptz,
+        created_by_admin_user_id -> Int4,
+        expires_at -> Timestamptz,
+        revoked_at -> Nullable<Timestamptz>,
+        revoked_by_admin_user_id -> Nullable<Int4>,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     use super::sql_types::PositiveSmallint;
     use super::sql_types::CashuPoint;
 
@@ -747,6 +806,8 @@ diesel::joinable!(blind_signatures -> melt_quotes (melt_quote_id));
 diesel::joinable!(blind_signatures -> mint_quotes (mint_quote_id));
 diesel::joinable!(crons -> admin_users (changed_by_admin_user_id));
 diesel::joinable!(keyset_balance_deltas -> keysets (keyset_id));
+diesel::joinable!(mcp_call_answers -> mcp_calls (mcp_call_id));
+diesel::joinable!(mcp_calls -> mcp_tokens (mcp_token_id));
 diesel::joinable!(melt_change_outputs -> blinded_messages (blinded_message));
 diesel::joinable!(melt_change_outputs -> keysets (keyset_id));
 diesel::joinable!(melt_change_outputs -> melt_quotes (melt_quote_id));

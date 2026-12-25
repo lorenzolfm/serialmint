@@ -166,6 +166,9 @@ tracked_rpcs=(
   GetControls
   SetControls
   GetActivity
+  CreateMcpToken
+  ListMcpTokens
+  RevokeMcpToken
 )
 
 untracked_auth_rpcs=(

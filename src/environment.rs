@@ -31,6 +31,7 @@ pub(crate) struct Settings {
     pub(crate) grpc_socket: std::net::SocketAddr,
     pub(crate) rest_socket: std::net::SocketAddr,
     pub(crate) admin_grpc_socket: std::net::SocketAddr,
+    pub(crate) mcp_socket: Option<std::net::SocketAddr>,
     pub(crate) admin_hasher_slots: std::num::NonZeroU8,
     pub(crate) admin_error_floor: handlers::grpc::admin::floor::ErrorFloor,
     pub(crate) trusted_proxies: features::forwarded::TrustedProxies,
@@ -230,6 +231,7 @@ impl Settings {
             grpc_socket,
             rest_socket,
             admin_grpc_socket,
+            mcp_socket: parsed.mcp_socket,
             admin_hasher_slots,
             admin_error_floor,
             trusted_proxies,
@@ -303,6 +305,7 @@ struct ParsedServerSources {
     grpc_socket: Option<std::net::SocketAddr>,
     rest_socket: Option<std::net::SocketAddr>,
     admin_grpc_socket: Option<std::net::SocketAddr>,
+    mcp_socket: Option<std::net::SocketAddr>,
     admin_hasher_slots: Option<std::num::NonZeroU8>,
     admin_error_floor: Option<handlers::grpc::admin::floor::ErrorFloor>,
     trusted_proxies: Option<features::forwarded::TrustedProxies>,
@@ -333,13 +336,18 @@ fn parse_server_sources<P: Process>(mut sources: Sources<P>) -> ParsedServerSour
     let grpc_socket = errors.collect(sources.parse("GRPC_SOCKET"));
     let rest_socket = errors.collect(sources.parse("REST_SOCKET"));
     let admin_grpc_socket = errors.collect(sources.parse("ADMIN_GRPC_SOCKET"));
+    let mcp_socket = errors.collect(sources.parse_if_set("MCP_SOCKET")).flatten();
     let admin_hasher_slots = errors.collect(sources.parse("ADMIN_HASHER_SLOTS"));
     let admin_error_floor = errors.collect(sources.parse("ADMIN_ERROR_FLOOR_MILLIS"));
     let trusted_proxies = errors.collect(sources.parse("TRUSTED_PROXIES"));
     let quote_limits = sources.quote_limits(&mut errors);
     let relying_party = sources.relying_party(&mut errors);
     let (database_url, database_tls_certificate) = sources.database_url(&mut errors);
-    let database_pools = sources.database_pools(&mut errors);
+    let mcp_pool = match mcp_socket {
+        None => crate::databases::McpPool::Unset,
+        Some(_) => crate::databases::McpPool::Opened,
+    };
+    let database_pools = sources.database_pools(mcp_pool, &mut errors);
     let cipher = sources.cipher(&mut errors);
     let indexes = errors
         .collect(sources.key("BLIND_INDEX_KEY"))
@@ -467,6 +475,7 @@ fn parse_server_sources<P: Process>(mut sources: Sources<P>) -> ParsedServerSour
         grpc_socket,
         rest_socket,
         admin_grpc_socket,
+        mcp_socket,
         admin_hasher_slots,
         admin_error_floor,
         trusted_proxies,
@@ -596,6 +605,7 @@ const _: fn(&Settings, &AdminCreateSettings, &AdminSettings, &DoctorSettings, &E
             grpc_socket: _,
             rest_socket: _,
             admin_grpc_socket: _,
+            mcp_socket: _,
             admin_hasher_slots: _,
             admin_error_floor: _,
             trusted_proxies: _,
@@ -1062,7 +1072,11 @@ impl<P: Process> Sources<P> {
         checked
     }
 
-    fn database_pools(&mut self, errors: &mut Errors) -> Option<crate::databases::PoolSizes> {
+    fn database_pools(
+        &mut self,
+        mcp: crate::databases::McpPool,
+        errors: &mut Errors,
+    ) -> Option<crate::databases::PoolSizes> {
         let pods_max = errors
             .collect(self.parse_if_set::<std::num::NonZeroU16>("PODS_MAX"))
             .map(|value| value.unwrap_or(crate::databases::PODS_MAX_DEFAULT));
@@ -1080,6 +1094,7 @@ impl<P: Process> Sources<P> {
             admin: admin?,
             outbox: outbox?,
             crons: crons?,
+            mcp,
         })
     }
 
@@ -2245,6 +2260,36 @@ D=postgres://host/db?options=-c%20x=y
             )),
             "{error}"
         );
+    }
+
+    #[test]
+    fn the_mcp_listener_and_its_pool_exist_only_where_its_socket_is_set() {
+        let read = |mcp_socket: &[(&'static str, &str)]| {
+            let mut pairs = vec![
+                ("DATABASE_URL", "postgres://localhost/serialmint"),
+                ("ALLOW_TRACKED_DEV_KEYS", "true"),
+            ];
+            pairs.extend_from_slice(mcp_socket);
+            crate::environment::Settings::from_sources(crate::environment::Sources::new(
+                files(include_str!("../.env")),
+                process(&pairs),
+            ))
+        };
+
+        let unset = read(&[]).unwrap();
+        assert_eq!(unset.mcp_socket, None);
+        assert_eq!(unset.database_pools.mcp, crate::databases::McpPool::Unset);
+        let required = unset.database_pools.connections_required();
+
+        let set = read(&[("MCP_SOCKET", "127.0.0.1:4003")]).unwrap();
+        assert_eq!(set.mcp_socket, Some("127.0.0.1:4003".parse().unwrap()));
+        assert_eq!(set.database_pools.mcp, crate::databases::McpPool::Opened);
+        assert_eq!(set.database_pools.connections_required(), required + 2);
+
+        for malformed in ["", "localhost", "127.0.0.1", "mcp:4003"] {
+            let error = read(&[("MCP_SOCKET", malformed)]).err().unwrap();
+            assert!(error.contains("MCP_SOCKET"), "{error}");
+        }
     }
 
     #[test]
