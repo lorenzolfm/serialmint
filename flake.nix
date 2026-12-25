@@ -333,7 +333,7 @@
             // {
               pnameSuffix = "-test-only-queries";
               cargoArtifacts = depsCheck;
-              nativeBuildInputs = common.nativeBuildInputs ++ [
+              nativeBuildInputs = checkCommon.nativeBuildInputs ++ [
                 (import ./nix/test-only-queries.nix { inherit pkgs testOnlyQueriesRun; })
               ];
               buildPhaseCargoCommand = "test-only-queries";
