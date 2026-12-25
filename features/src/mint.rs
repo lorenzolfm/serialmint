@@ -3829,4 +3829,30 @@ mod tests {
         assert_eq!(after.synced_at, Some(recorded));
         assert!(after.read_at >= recorded);
     }
+
+    #[test]
+    fn mint_limits_error_display_uses_plain_language() {
+        let cases = [
+            (crate::mint::MintLimitsError::MinAmountZero, "minimum amount must be at least 1"),
+            (
+                crate::mint::MintLimitsError::MinExceedsMax,
+                "minimum amount must not exceed maximum amount",
+            ),
+            (
+                crate::mint::MintLimitsError::MaxAmountOverflow,
+                "maximum amount must not exceed 214748364800",
+            ),
+            (
+                crate::mint::MintLimitsError::QuoteLifeOutOfRange,
+                "quote lifetime must be between 10s and 2592000s",
+            ),
+        ];
+        for (error, expected) in cases {
+            let rendered = error.to_string();
+            assert_eq!(rendered, expected);
+            assert!(!rendered.contains("min_amount"), "{rendered}");
+            assert!(!rendered.contains("max_amount"), "{rendered}");
+            assert!(!rendered.contains("MINT_"), "{rendered}");
+        }
+    }
 }

@@ -316,8 +316,9 @@ async fn a_wrong_setting_stops_the_boot_and_is_named() {
                 ("DATABASE_URL", NO_DATABASE),
                 ("CIPHER_KEY_SENSITIVE", "XnmfzTlR+QK/vA9cgEemHIUmRaWLYeb8P7EJqUqv0Ps="),
             ],
-            error: "CIPHER_KEY_SENSITIVE: the public key that .env tracks, where a deployment sets \
-                        its own",
+            error: "CIPHER_KEY_SENSITIVE: uses a tracked development key from .env, which is \
+                    blocked by default; set ALLOW_TRACKED_DEV_KEYS=true for local development or \
+                    generate unique keys in .env.override for production",
         },
         Refused {
             name: "bad",
@@ -331,14 +332,14 @@ async fn a_wrong_setting_stops_the_boot_and_is_named() {
             base: Some(settings()),
             over: Some("GRPC_SOKCET=127.0.0.1:3\n"),
             environment: DATABASE,
-            error: ".env.override: GRPC_SOKCET: read by nothing",
+            error: ".env.override: GRPC_SOKCET: unknown or misspelled setting",
         },
         Refused {
             name: "read_by_nothing",
             base: Some(format!("{}DB_POOL=10\n", settings())),
             over: None,
             environment: DATABASE,
-            error: ".env: DB_POOL: read by nothing",
+            error: ".env: DB_POOL: unknown or misspelled setting",
         },
         Refused {
             name: "unparsed",
@@ -666,8 +667,10 @@ async fn a_key_other_than_the_databases_stops_the_boot() {
     let ended = booted::Booted::refused(name, test_database.url(), &other).await;
 
     assert_eq!(ended.stderr, "");
-    let said = "CIPHER_KEY_SENSITIVE: not the key that the database's values are sealed under";
+    let said =
+        "CIPHER_KEY_SENSITIVE: does not match the encryption key used to initialize this database";
     assert!(ended.stdout.contains(said), "{}", ended.stdout);
+    assert!(ended.stdout.contains("docs/runbooks/disaster-recovery.md"), "{}", ended.stdout);
     assert!(!ended.stdout.contains(other[0].1), "{}", ended.stdout);
 }
 
@@ -1168,7 +1171,7 @@ async fn doctor_redacts_invalid_credentials_and_reports_all_skipped_checks() {
     }
     assert_eq!(checks[1]["status"], "pass");
     for check in &checks[2..] {
-        assert_eq!(check["status"], "fail");
+        assert_eq!(check["status"], "skip");
         assert!(check["detail"].as_str().unwrap().starts_with("skipped:"), "{text}");
     }
 }
@@ -1217,9 +1220,11 @@ async fn doctor_and_serve_reject_tracked_dev_keys_across_sources_unless_opted_in
         let serve_stderr = refused(&dir, &extra_env).await;
         assert!(serve_stderr.contains("CIPHER_KEY_SENSITIVE"), "{source}: {serve_stderr}");
         assert!(
-            serve_stderr.contains("the public key that .env tracks"),
+            serve_stderr.contains("uses a tracked development key from .env"),
             "{source}: {serve_stderr}"
         );
+        assert!(serve_stderr.contains("ALLOW_TRACKED_DEV_KEYS=true"), "{source}: {serve_stderr}");
+        assert!(serve_stderr.contains(".env.override"), "{source}: {serve_stderr}");
 
         let doctor_out = tokio::time::timeout(
             WAIT_MAX,
@@ -1561,7 +1566,9 @@ async fn doctor_and_serve_reject_tracked_lnd_tls_cert_placeholder() {
 
     let stderr = refused(&directory, DATABASE).await;
     assert!(stderr.contains("LND_TLS_CERT"), "{stderr}");
-    assert!(stderr.contains("the public key that .env tracks"), "{stderr}");
+    assert!(stderr.contains("uses a tracked development key from .env"), "{stderr}");
+    assert!(stderr.contains("ALLOW_TRACKED_DEV_KEYS=true"), "{stderr}");
+    assert!(stderr.contains(".env.override"), "{stderr}");
 
     let output = tokio::time::timeout(
         WAIT_MAX,
@@ -1940,6 +1947,13 @@ async fn doctor_unmigrated_database_reports_preflight_diagnostics_and_schema_cre
     let migrations = find("migrations");
     assert_eq!(migrations["status"], "fail", "{migrations}");
     assert!(migrations["detail"].as_str().unwrap().contains("pending migrations"), "{migrations}");
+    assert!(
+        migrations["detail"]
+            .as_str()
+            .unwrap()
+            .contains("start serialmint to apply them automatically"),
+        "{migrations}"
+    );
 
     let keys = find("encryption_keys");
     assert_eq!(keys["status"], "warn", "{keys}");

@@ -3,6 +3,7 @@ const PRED_LOCKS_PER_TRANSACTION_MIN: u32 = 64;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum CheckStatus {
+    Skip,
     Pass,
     Warn,
     Fail,
@@ -11,6 +12,7 @@ pub(crate) enum CheckStatus {
 impl CheckStatus {
     pub(crate) const fn label(self) -> &'static str {
         match self {
+            Self::Skip => "SKIP",
             Self::Pass => "PASS",
             Self::Warn => "WARN",
             Self::Fail => "FAIL",
@@ -99,9 +101,12 @@ impl MigrationState {
     pub(crate) fn into_check(self) -> CheckResult {
         let (status, detail) = match self {
             Self::Current => (CheckStatus::Pass, "no pending migrations".to_owned()),
-            Self::Pending(versions) => {
-                (CheckStatus::Fail, format!("pending migrations: {versions}"))
-            },
+            Self::Pending(versions) => (
+                CheckStatus::Fail,
+                format!(
+                    "pending migrations: {versions}; start serialmint to apply them automatically"
+                ),
+            ),
             Self::Unavailable(error) => (CheckStatus::Fail, error),
         };
         CheckResult { name: "migrations", status, detail }
@@ -574,5 +579,29 @@ mod tests {
         assert_eq!(warn.status, crate::readiness::CheckStatus::Warn);
         assert!(warn.detail.contains(schedule.crons()[0].key().get()), "{warn:?}");
         assert!(warn.detail.contains(schedule.crons()[4].key().get()), "{warn:?}");
+    }
+
+    #[test]
+    fn check_status_skip_formats_and_orders_below_pass() {
+        assert_eq!(crate::readiness::CheckStatus::Skip.label(), "SKIP");
+        assert_eq!(
+            serde_json::to_string(&crate::readiness::CheckStatus::Skip).unwrap(),
+            "\"skip\""
+        );
+        assert!(crate::readiness::CheckStatus::Skip < crate::readiness::CheckStatus::Pass);
+        assert!(crate::readiness::CheckStatus::Pass < crate::readiness::CheckStatus::Warn);
+        assert!(crate::readiness::CheckStatus::Warn < crate::readiness::CheckStatus::Fail);
+    }
+
+    #[test]
+    fn migration_state_pending_includes_auto_migration_hint() {
+        let pending =
+            crate::readiness::MigrationState::Pending("2026_add_table".to_owned()).into_check();
+        assert_eq!(pending.name, "migrations");
+        assert_eq!(pending.status, crate::readiness::CheckStatus::Fail);
+        assert_eq!(
+            pending.detail,
+            "pending migrations: 2026_add_table; start serialmint to apply them automatically"
+        );
     }
 }

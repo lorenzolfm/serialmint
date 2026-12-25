@@ -214,7 +214,9 @@ async fn serve(
             },
             () = tokio::time::sleep(migrate_wait.get()) => {
                 break 'ran failed(&format!(
-                    "MIGRATE_WAIT_SECONDS={}: the migrations' lock was held for all of it",
+                    "MIGRATE_WAIT_SECONDS={}: timed out waiting for the database migration lock \
+                     held by another instance; check running instances or increase \
+                     MIGRATE_WAIT_SECONDS",
                     migrate_wait.get().as_secs(),
                 ))
             },
@@ -236,7 +238,7 @@ async fn serve(
             },
         };
         match postgres.status {
-            crate::readiness::CheckStatus::Pass => {},
+            crate::readiness::CheckStatus::Skip | crate::readiness::CheckStatus::Pass => {},
             crate::readiness::CheckStatus::Warn => {
                 tracing::warn!(detail = %postgres.detail, "database readiness warning");
             },

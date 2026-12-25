@@ -39,12 +39,12 @@ impl std::fmt::Display for MeltLimitsError {
             Self::MaxAmountOverflow => crate::quote_limits::QuoteLimitsError::MaxAmountOverflow,
             Self::QuoteLifeOutOfRange => crate::quote_limits::QuoteLimitsError::QuoteLifeOutOfRange,
             Self::FeeReserveDivisorZero => {
-                return formatter.write_str("fee_reserve_percent_divisor must be non-zero");
+                return formatter.write_str("fee reserve percent divisor must be at least 1");
             },
             Self::FeeReserveOverflow => {
                 return write!(
                     formatter,
-                    "max_amount + fee_reserve must not exceed {}",
+                    "maximum amount plus fee reserve must not exceed {}",
                     crate::quote_limits::AMOUNT_CAP
                 );
             },
@@ -6824,5 +6824,40 @@ mod tests {
         println!("sign {count} outputs: one thread {sign_before:?}, melt {sign_after:?}");
         assert!(verify_after < verify_before);
         assert!(sign_after < sign_before);
+    }
+
+    #[test]
+    fn melt_limits_error_display_uses_plain_language() {
+        let cases = [
+            (crate::melt::MeltLimitsError::MinAmountZero, "minimum amount must be at least 1"),
+            (
+                crate::melt::MeltLimitsError::MinExceedsMax,
+                "minimum amount must not exceed maximum amount",
+            ),
+            (
+                crate::melt::MeltLimitsError::MaxAmountOverflow,
+                "maximum amount must not exceed 214748364800",
+            ),
+            (
+                crate::melt::MeltLimitsError::QuoteLifeOutOfRange,
+                "quote lifetime must be between 1s and 2592000s",
+            ),
+            (
+                crate::melt::MeltLimitsError::FeeReserveDivisorZero,
+                "fee reserve percent divisor must be at least 1",
+            ),
+            (
+                crate::melt::MeltLimitsError::FeeReserveOverflow,
+                "maximum amount plus fee reserve must not exceed 214748364800",
+            ),
+        ];
+        for (error, expected) in cases {
+            let rendered = error.to_string();
+            assert_eq!(rendered, expected);
+            assert!(!rendered.contains("min_amount"), "{rendered}");
+            assert!(!rendered.contains("max_amount"), "{rendered}");
+            assert!(!rendered.contains("fee_reserve"), "{rendered}");
+            assert!(!rendered.contains("MELT_"), "{rendered}");
+        }
     }
 }

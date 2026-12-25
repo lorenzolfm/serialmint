@@ -187,7 +187,9 @@ async fn one_that_cant_take_the_migrations_lock_before_its_deadline_exits_1() {
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert_eq!(output.status.code(), Some(1), "{}: {stdout}", output.status);
     assert!(took >= std::time::Duration::from_secs(1), "{took:?}");
-    let line = "stopped error=MIGRATE_WAIT_SECONDS=1: the migrations' lock was held for all of it";
+    let line = "stopped error=MIGRATE_WAIT_SECONDS=1: timed out waiting for the database \
+                migration lock held by another instance; check running instances or increase \
+                MIGRATE_WAIT_SECONDS";
     assert!(stdout.contains(line), "{stdout}");
     assert!(!stdout.contains("listening"), "{stdout}");
     assert_eq!(output.stderr, b"");
