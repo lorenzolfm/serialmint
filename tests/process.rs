@@ -525,7 +525,8 @@ async fn every_command_names_every_wrong_line_of_both_settings_files() {
     )
     .unwrap();
     let errors = [
-        r#".env:1: RUST_LOG: a value with whitespace, ', ", #, $ or \ goes in '...' or "...""#,
+        ".env:1: RUST_LOG: a value with whitespace, \", #, $ or \\ goes in '...', and one with a ' \
+         in \"...\"",
         ".env.override:1: MINT_NAME: a value that starts with ' ends its line with ' and holds no \
          other ', so one with a ' goes in \"...\"",
         ".env.override:3: MINT_MOTD: an unescaped $: in \"...\", write \" as \\\", \\ as \\\\, \

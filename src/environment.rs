@@ -106,7 +106,9 @@ fn read_files() -> Result<std::collections::BTreeMap<String, Entry>, Errors> {
         (Ok(base), Ok(over)) => Ok(layer(base, over)),
         (base, over) => {
             let failed = [base.err(), over.err()].into_iter().flatten();
-            Err(Errors(failed.flat_map(|errors| errors.0).collect()))
+            let errors: Vec<String> = failed.flat_map(|errors| errors.0).collect();
+            assert!(!errors.is_empty(), "a settings file failed without an error");
+            Err(Errors(errors))
         },
     }
 }
@@ -151,8 +153,8 @@ impl Errors {
         self.0.push(error);
     }
 
-    fn finish(self) -> Result<(), String> {
-        if self.0.is_empty() { Ok(()) } else { Err(self.into()) }
+    fn finish(self) -> Result<(), Self> {
+        if self.0.is_empty() { Ok(()) } else { Err(self) }
     }
 }
 
@@ -1192,9 +1194,7 @@ fn parse(
             Err(error) => errors.push(format!("{file}:{number}: {key}: {error}")),
         }
     }
-    if !errors.0.is_empty() {
-        return Err(errors);
-    }
+    errors.finish()?;
     assert_eq!(entries.len(), keys.len(), "{file}: a key without its value");
     Ok(entries)
 }
@@ -1214,7 +1214,8 @@ impl std::fmt::Display for ValueError {
         let problem = match self {
             Self::Plain => {
                 return formatter.write_str(
-                    "a value with whitespace, ', \", #, $ or \\ goes in '...' or \"...\"",
+                    "a value with whitespace, \", #, $ or \\ goes in '...', \
+                     and one with a ' in \"...\"",
                 );
             },
             Self::SingleQuoted => {
@@ -1224,7 +1225,7 @@ impl std::fmt::Display for ValueError {
                 );
             },
             Self::Unclosed => "no closing \"",
-            Self::PastQuote => "text after the closing \"",
+            Self::PastQuote => "text or whitespace after the closing \"",
             Self::Dollar => "an unescaped $",
             Self::Escape => "an unknown escape",
         };
@@ -1531,7 +1532,7 @@ mod tests {
             let mut sources = crate::environment::Sources::new(files(text), process(&[]));
             let mut errors = crate::environment::Errors::default();
             let value = sources.relying_party(&mut errors);
-            errors.finish().map(|()| value.unwrap())
+            errors.finish().map(|()| value.unwrap()).map_err(String::from)
         };
 
         let read = relying_party(
@@ -1651,7 +1652,7 @@ mod tests {
             let mut sources = crate::environment::Sources::new(files(&text), process(&[]));
             let mut errors = crate::environment::Errors::default();
             let value = sources.logs(&mut errors);
-            errors.finish().map(|()| value.unwrap())
+            errors.finish().map(|()| value.unwrap()).map_err(String::from)
         };
         let loki: telemetry::Endpoint = "http://loki/otlp".parse().unwrap();
         assert_eq!(logs("otlp", ""), Ok(telemetry::Logs::Otlp(None)));
@@ -1792,7 +1793,8 @@ D=postgres://host/db?options=-c%20x=y
         for (error, expected) in [
             (
                 crate::environment::ValueError::Plain,
-                r#"a value with whitespace, ', ", #, $ or \ goes in '...' or "...""#.to_owned(),
+                r#"a value with whitespace, ", #, $ or \ goes in '...', and one with a ' in "...""#
+                    .to_owned(),
             ),
             (
                 crate::environment::ValueError::SingleQuoted,
@@ -1803,7 +1805,7 @@ D=postgres://host/db?options=-c%20x=y
             (crate::environment::ValueError::Unclosed, format!("no closing \": {escapes}")),
             (
                 crate::environment::ValueError::PastQuote,
-                format!("text after the closing \": {escapes}"),
+                format!("text or whitespace after the closing \": {escapes}"),
             ),
             (crate::environment::ValueError::Dollar, format!("an unescaped $: {escapes}")),
             (crate::environment::ValueError::Escape, format!("an unknown escape: {escapes}")),
@@ -2059,14 +2061,15 @@ D=postgres://host/db?options=-c%20x=y
         assert_eq!(secret(&mut sources, "READ").unwrap_err(), "READ: not set");
         let mut errors = crate::environment::Errors::default();
         sources.finish(&mut errors);
-        let error = errors.finish().unwrap_err();
         assert_eq!(
-            error,
-            format!(
-                "{}: UNREAD_BASE: read by nothing\n{}: UNREAD_OVERRIDE: read by nothing",
-                crate::environment::SettingsFile::Base,
-                crate::environment::SettingsFile::Override
-            )
+            errors.finish().unwrap_err().0,
+            [
+                format!("{}: UNREAD_BASE: read by nothing", crate::environment::SettingsFile::Base),
+                format!(
+                    "{}: UNREAD_OVERRIDE: read by nothing",
+                    crate::environment::SettingsFile::Override
+                ),
+            ]
         );
 
         let mut sources = crate::environment::Sources::new(files("READ=1"), process(&[]));
