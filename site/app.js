@@ -11,7 +11,7 @@
   for (const button of $$("[data-copy], [data-copy-from]")) {
     button.addEventListener("click", async () => {
       const code = button.parentElement.querySelector("code");
-      const text = button.dataset.copy ?? code.textContent;
+      const text = button.dataset.copy || code.textContent;
       let said = "Copied";
       try {
         await navigator.clipboard.writeText(text);
