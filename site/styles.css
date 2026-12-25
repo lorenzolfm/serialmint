@@ -1086,7 +1086,7 @@ footer {
   margin: calc(var(--d) / -2) 0 0 calc(var(--d) / -2);
 }
 .live .hero .under {
-  --below: 1;
+  --slide: 1;
   --gap: 5svh;
   will-change: transform;
   position: absolute;
@@ -1094,7 +1094,7 @@ footer {
   right: 18px;
   bottom: var(--gap);
   margin: 0 auto;
-  transform: translateY(calc(var(--below) * (100% + var(--gap))));
+  transform: translateY(calc(var(--slide) * (100% + var(--gap))));
 }
 .live .invoice .stage {
   padding-top: 13svh;
@@ -1112,15 +1112,16 @@ footer {
   opacity: 0;
 }
 .live .acts {
-  display: block;
+  display: grid;
   position: relative;
   z-index: 6;
   max-width: none;
+  overflow: clip;
 }
 .live .acts li {
-  position: absolute;
-  inset: 0 0 auto;
-  opacity: 0;
+  grid-area: 1 / 1;
+  transform: translateY(calc(var(--slide, 1) * 100%));
+  will-change: transform;
 }
 .live .press .stage,
 .live .purse .stage {
@@ -1171,9 +1172,11 @@ footer {
   right: 0;
   top: 50%;
   padding: 0 clamp(18px, 5vw, 72px);
+  transform: translateY(calc(-50% + var(--slide, 0) * (50svh + 50%)));
+  will-change: transform;
 }
 .live .two {
-  opacity: 0;
+  --slide: 1;
   pointer-events: none;
 }
 .live .two .stamp {
@@ -1198,9 +1201,10 @@ footer {
   .live .act {
     position: static;
     padding: 0;
+    transform: none;
+    will-change: auto;
   }
   .live .two {
-    opacity: 1;
     pointer-events: auto;
   }
   .live .two .stamp {
