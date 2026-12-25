@@ -216,3 +216,43 @@ test('focus falls back to #main when nothing was focused before opening', async 
 	expect(modal.open).toBe(false);
 	expect(document.activeElement).toBe(main);
 });
+
+function confirmWithRefresh() {
+	const mounted = mountWithOpener();
+	let refreshed = () => {};
+	mounted.onconfirm.mockImplementationOnce(() => {
+		mounted.unmount();
+		return new Promise((resolve) => (refreshed = resolve));
+	});
+	return { ...mounted, refreshed: () => refreshed() };
+}
+
+test('focus falls back to #main when the refresh after a confirm removes the opener', async () => {
+	const { main, opener, refreshed } = confirmWithRefresh();
+	await submit();
+	expect(document.activeElement).toBe(opener);
+	opener.remove();
+	refreshed();
+	await waitFor(() => expect(document.activeElement).toBe(main));
+});
+
+test('focus falls back to #main when the refresh after a confirm disables the opener', async () => {
+	const { main, opener, refreshed } = confirmWithRefresh();
+	await submit();
+	expect(document.activeElement).toBe(opener);
+	opener.disabled = true;
+	refreshed();
+	await waitFor(() => expect(document.activeElement).toBe(main));
+});
+
+test('focus moved during the refresh after a confirm stays where it is', async () => {
+	const { main, opener, refreshed } = confirmWithRefresh();
+	const elsewhere = document.createElement('button');
+	main.append(elsewhere);
+	await submit();
+	elsewhere.focus();
+	opener.remove();
+	refreshed();
+	await new Promise((resolve) => setTimeout(resolve));
+	expect(document.activeElement).toBe(elsewhere);
+});

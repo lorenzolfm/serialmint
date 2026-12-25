@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onMount, tick } from 'svelte';
 	import type { Snippet } from 'svelte';
 	import { failureOf } from '#lib/api/failure.ts';
 	import { passwordProof } from '#lib/api/second-factor.ts';
@@ -35,6 +35,7 @@
 	}: Props = $props();
 
 	let dialog: HTMLDialogElement;
+	let opener: HTMLElement | null = null;
 	let unmounted = false;
 	let busy = $state(false);
 	let error = $state<string | null>(null);
@@ -51,32 +52,19 @@
 		stepUp === 'none' || needsPassword ? confirmLabel : `${confirmLabel} with passkey`
 	);
 
-	function disabled(element: HTMLElement): boolean {
-		return element.matches(':disabled') || element.getAttribute('aria-disabled') === 'true';
-	}
-
-	function restoreFocus(opener: HTMLElement | null) {
-		if (opener !== null && opener.isConnected && !disabled(opener)) {
-			opener.focus();
-			return;
-		}
-		document.getElementById('main')?.focus();
+	function restoreFocus() {
+		if (opener !== null && opener.isConnected && !opener.matches(':disabled')) opener.focus();
+		else document.getElementById('main')?.focus();
 	}
 
 	onMount(() => {
 		const active = document.activeElement;
-		const opener =
-			active instanceof HTMLElement &&
-			active !== document.body &&
-			active !== document.documentElement &&
-			!dialog.contains(active)
-				? active
-				: null;
+		if (active instanceof HTMLElement && active !== document.body) opener = active;
 		dialog.showModal();
 		return () => {
 			unmounted = true;
-			if (dialog.open) dialog.close();
-			restoreFocus(opener);
+			dialog.close();
+			restoreFocus();
 		};
 	});
 
@@ -100,10 +88,17 @@
 			code = '';
 			busy = false;
 		}
+		if (unmounted) await restoreLostFocus();
+	}
+
+	async function restoreLostFocus() {
+		await tick();
+		const active = document.activeElement;
+		if (active === document.body || active === opener) restoreFocus();
 	}
 
 	function dismiss() {
-		if (!busy && dialog.open) dialog.close();
+		if (!busy) dialog.close();
 	}
 
 	function cancel(event: Event) {
