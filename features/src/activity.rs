@@ -11,7 +11,6 @@ pub async fn report_for_admin(
     permitted: &crate::admin_permissions::Permitted,
 ) -> Result<Activity, database::Error> {
     permitted.assert_to(crate::admin_permissions::Permission::GET_ACTIVITY);
-    let days = database::queries::activity::days(connection).await?;
-    let errors = database::queries::activity::errors(connection).await?;
-    Ok(Activity { days, errors })
+    let report = database::queries::activity::report(connection).await?;
+    Ok(Activity { days: report.days, errors: report.errors })
 }

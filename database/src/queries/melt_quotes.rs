@@ -2,7 +2,6 @@ use crate::Run as _;
 use diesel::BoolExpressionMethods as _;
 use diesel::expression::SelectableHelper as _;
 use diesel::expression_methods::ExpressionMethods as _;
-use diesel::expression_methods::NullableExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
 use sha2::Digest as _;
 
@@ -627,16 +626,6 @@ pub async fn find_active_by_payment_hash(
         .load_at_most_one(connection)
         .await?;
     Ok(row.map(Row::into_melt_quote))
-}
-
-type PaymentUnavailableNow = diesel::dsl::Eq<
-    crate::schema::melt_quotes::payment_unavailable_version,
-    diesel::dsl::Nullable<crate::schema::melt_quotes::state_version>,
->;
-
-pub(crate) fn payment_unavailable_now() -> PaymentUnavailableNow {
-    crate::schema::melt_quotes::payment_unavailable_version
-        .eq(crate::schema::melt_quotes::state_version.nullable())
 }
 
 fn stored_state_version(version: u32) -> crate::types::NonNegativeInteger {

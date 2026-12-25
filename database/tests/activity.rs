@@ -1,5 +1,8 @@
 #![expect(clippy::disallowed_types, reason = "integration tests use database_runtime")]
 
+use opentelemetry::trace::TracerProvider as _;
+use tracing_subscriber::layer::SubscriberExt as _;
+
 const CONNECTION_WAIT_MAX: database::WaitTimeout =
     database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
 
@@ -206,4 +209,50 @@ async fn the_errors_are_the_failed_runs_and_payments_of_a_day_and_each_dead_mess
     }
 
     assert_eq!(setup.errors().await.unwrap(), (3, 2, 2));
+}
+
+#[tokio::test]
+async fn a_report_fetches_all_days_and_errors_in_one_statement() {
+    let setup = Setup::new().await.unwrap();
+    let (amount, issued, fee) = (100_i64, 100_i64, 3_i64);
+    assert_eq!(setup.insert(MINT, &[&"mint", &amount, &wall(NOW), &issued]).await.unwrap(), 1);
+    assert_eq!(setup.insert(MELT, &[&"melt", &amount, &wall(NOW), &fee]).await.unwrap(), 1);
+    assert_eq!(setup.insert(RUN, &[&wall(NOW), &"failure", &"failed"]).await.unwrap(), 1);
+    assert_eq!(setup.insert(MESSAGE, &[&wall(NOW), &true]).await.unwrap(), 1);
+    let (version, unavailable) = (2_i32, Some(2_i32));
+    assert_eq!(
+        setup.insert(UNPAID_MELT, &[&"unavail", &wall(NOW), &version, &unavailable]).await.unwrap(),
+        1
+    );
+
+    let spans = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+    let traces = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+        .with_simple_exporter(spans.clone())
+        .build();
+    let layer = tracing_opentelemetry::layer().with_tracer(traces.tracer("test"));
+    let subscriber = tracing_subscriber::registry().with(layer);
+    let _subscriber = tracing::subscriber::set_default(subscriber);
+    tracing::callsite::rebuild_interest_cache();
+    let report = setup
+        .database
+        .pool()
+        .read(async |connection| database::queries::activity::report(connection).await)
+        .await
+        .unwrap();
+
+    assert_eq!(report.days.len(), 30);
+    assert_eq!(totals(report.days.last().unwrap()), [1, 100, 1, 100, 3]);
+    assert_eq!(
+        (
+            report.errors.failed_cron_runs,
+            report.errors.dead_messages,
+            report.errors.unavailable_payments,
+        ),
+        (1, 1, 1)
+    );
+    let finished = spans.get_finished_spans().unwrap();
+    let [span] = finished.as_slice() else { panic!("{finished:?}") };
+    let statements: Vec<_> = span.events.iter().map(|event| event.name.as_ref()).collect();
+    assert_eq!(span.name.as_ref(), "read transaction");
+    assert_eq!(statements, ["SELECT"]);
 }
