@@ -393,7 +393,7 @@ async fn a_read_hears_the_notifications_that_come_during_it() {
         while !watches.has_changed() {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        crate::watch::Read::Succeeded
+        crate::watch::ReadOutcome::Succeeded
     };
     let reading = crate::watch::read_while_listening(&watches, &mut session, &stop, read);
     let read = tokio::time::timeout(WAIT_MAX, reading).await.unwrap();

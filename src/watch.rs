@@ -66,10 +66,10 @@ async fn run_with_intervals(
                         )
                         .await
                         {
-                            Ok(()) => Read::Succeeded,
+                            Ok(()) => features::watch::ReadOutcome::Succeeded,
                             Err(error) => {
                                 tracing::warn!(%error, "operational controls refresh failed");
-                                Read::Failed
+                                features::watch::ReadOutcome::Failed
                             },
                         }
                     },
@@ -99,12 +99,7 @@ async fn run_with_intervals(
                 let Listening { watches, controls: _, database, sessions: _, session } =
                     &mut listening;
                 let pool = database.pool();
-                let read = std::pin::pin!(async {
-                    match watches.read_changed(&pool).await {
-                        features::watch::ReadOutcome::Succeeded => Read::Succeeded,
-                        features::watch::ReadOutcome::Failed => Read::Failed,
-                    }
-                });
+                let read = std::pin::pin!(watches.read_changed(&pool));
                 let (read, notified) = read_while_listening(watches, session, &stop, read).await;
                 if notified {
                     controls_dirty = true;
@@ -180,7 +175,7 @@ async fn read_while_listening(
     watches: &features::watch::Watches,
     session: &mut crate::listen::ListenSession,
     stop: &stop::Stop,
-    read: impl std::future::Future<Output = Read>,
+    read: impl std::future::Future<Output = features::watch::ReadOutcome>,
 ) -> (Read, bool) {
     let mut ended = None;
     let mut notified = false;
@@ -203,7 +198,10 @@ async fn read_while_listening(
         tokio::select! {
             biased;
             () = stop.closed() => Read::Stopped,
-            read = read => read,
+            read = read => match read {
+                features::watch::ReadOutcome::Succeeded => Read::Succeeded,
+                features::watch::ReadOutcome::Failed => Read::Failed,
+            },
             never = hearing => match never {},
         }
     };
