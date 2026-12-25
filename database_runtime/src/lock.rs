@@ -109,6 +109,7 @@ pub struct PostgresProbe {
     pub missing_write_privileges: Vec<String>,
     pub missing_write_tables: Vec<String>,
     pub can_create_in_schema: bool,
+    pub transport: crate::tls::Transport,
 }
 
 #[derive(diesel::deserialize::QueryableByName)]
@@ -175,7 +176,7 @@ pub(crate) async fn probe_postgres(
     if config.get_connect_timeout().is_none() {
         config.connect_timeout(crate::TRANSACTION_TIMEOUT);
     }
-    let mut connection = connect_raw(config, tls).await?;
+    let (mut connection, transport) = connect_raw(config, tls).await?;
     connection.batch_execute(PROBE_SESSION).await.map_err(Error::Query)?;
     let (tables, privileges): (Vec<&str>, Vec<&str>) = CORE_WRITES.into_iter().unzip();
     #[expect(
@@ -199,6 +200,7 @@ pub(crate) async fn probe_postgres(
         missing_write_privileges: row.missing_write_privileges,
         missing_write_tables: row.missing_write_tables,
         can_create_in_schema: row.can_create_in_schema,
+        transport,
     })
 }
 
@@ -206,7 +208,7 @@ pub(crate) async fn connect(
     config: tokio_postgres::Config,
     tls: &crate::tls::TlsConfig,
 ) -> Result<crate::Connection, Error> {
-    let mut connection = connect_raw(config, tls).await?;
+    let (mut connection, _) = connect_raw(config, tls).await?;
     connection.batch_execute(SESSION).await.map_err(Error::Query)?;
     Ok(connection)
 }
@@ -214,7 +216,7 @@ pub(crate) async fn connect(
 async fn connect_raw(
     mut config: tokio_postgres::Config,
     tls: &crate::tls::TlsConfig,
-) -> Result<crate::Connection, Error> {
+) -> Result<(crate::Connection, crate::tls::Transport), Error> {
     config
         .keepalives(true)
         .keepalives_idle(std::time::Duration::from_secs(5))
@@ -300,7 +302,7 @@ pub(crate) async fn pending(
     config: &tokio_postgres::Config,
     tls: &crate::tls::TlsConfig,
 ) -> Result<Vec<String>, MigrateError> {
-    let mut connection =
+    let (mut connection, _) =
         connect_raw(config.clone(), tls).await.map_err(|error| MigrateError(error.into()))?;
     connection.batch_execute(PROBE_SESSION).await.map_err(|error| MigrateError(error.into()))?;
     let recorded = diesel::select(sql::to_regclass(MIGRATIONS_TABLE).is_not_null());

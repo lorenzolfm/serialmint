@@ -87,6 +87,13 @@ impl TlsPosture {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transport {
+    Unix,
+    Plaintext,
+    Tls,
+}
+
 fn is_loopback_host(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost")
         || host.parse::<std::net::IpAddr>().is_ok_and(|address| address.is_loopback())
@@ -606,7 +613,7 @@ where
 pub(crate) async fn connect_postgres(
     config: &tokio_postgres::Config,
     tls: &TlsConfig,
-) -> Result<crate::Connection, diesel::ConnectionError> {
+) -> Result<(crate::Connection, Transport), diesel::ConnectionError> {
     let plaintext_host = PlaintextHost::default();
     let connector = MakeRustlsConnect {
         config: std::sync::Arc::clone(&tls.0),
@@ -615,18 +622,24 @@ pub(crate) async fn connect_postgres(
     let (client, connection) =
         config.connect(connector).await.map_err(|error| connect_failure(&error))?;
 
-    if let Some(host) = plaintext_host.take()
-        && config.get_ssl_mode() == tokio_postgres::config::SslMode::Prefer
-        && is_tcp_target(&host, config)
-    {
-        tracing::warn!(
-            sslmode = "prefer",
-            host,
-            "PostgreSQL server declined TLS; connected in plaintext"
-        );
-    }
+    let transport = match plaintext_host.take() {
+        None => Transport::Tls,
+        Some(host) if is_tcp_target(&host, config) => {
+            if config.get_ssl_mode() == tokio_postgres::config::SslMode::Prefer {
+                tracing::warn!(
+                    sslmode = "prefer",
+                    host,
+                    "PostgreSQL server declined TLS; connected in plaintext"
+                );
+            }
+            Transport::Plaintext
+        },
+        Some(_) => Transport::Unix,
+    };
+    crate::metrics::connection_opened(TlsPosture::from_config(config), transport);
 
-    crate::Connection::try_from_client_and_connection(client, connection).await
+    let connection = crate::Connection::try_from_client_and_connection(client, connection).await?;
+    Ok((connection, transport))
 }
 
 fn is_tcp_target(host: &str, config: &tokio_postgres::Config) -> bool {
@@ -799,41 +812,11 @@ mod tests {
     use tokio::io::AsyncWriteExt as _;
     use tracing_subscriber::layer::SubscriberExt as _;
 
-    const CA_CERT_PEM: &str = "\
------BEGIN CERTIFICATE-----
-MIIBcTCCARigAwIBAgICEAAwCgYIKoZIzj0EAwIwIDEeMBwGA1UEAwwVc2VyaWFs
-bWludC10ZXN0LXBnLWNhMB4XDTIwMDEwMTAwMDAwMFoXDTQ5MTIzMTIzNTk1OVow
-IDEeMBwGA1UEAwwVc2VyaWFsbWludC10ZXN0LXBnLWNhMFkwEwYHKoZIzj0CAQYI
-KoZIzj0DAQcDQgAEY9KbkSpISz3UTCzhFhHNRHcNmzBEzQ5U6qI7YWSTsPedDMiq
-lO1o5eaJGTOqmNH/tDBjQj5h0QPtLz985giyEaNCMEAwDwYDVR0TAQH/BAUwAwEB
-/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFFuxgcbL+ReVTmUzYvj6uxtXop9C
-MAoGCCqGSM49BAMCA0cAMEQCIC3kZJpK2B4GiJMyH+L2xQPO0U2i2zMYzZr1ZrZM
-ctleAiB69BIMDPs9o8ECtAdYJSJ1geI8++N/3x8YAQbnlFojZQ==
------END CERTIFICATE-----
-";
+    const CA_CERT_PEM: &str = crate::testing::TLS_CA_PEM;
 
-    const SERVER_KEY_PEM: &str = "\
------BEGIN EC PRIVATE KEY-----
-MHcCAQEEICKvkgA90Hj+4YitMfP50fFHirgFelRxzJ6dMt6WGgiToAoGCCqGSM49
-AwEHoUQDQgAE10VQXyc2mOX7on6tSmKE55+ZiIKTu2mIO3sX2YuiWb8qtpBxgLz0
-Flqsy6XoQY7mRKzsZ7/1PYCkX/z45m5BdQ==
------END EC PRIVATE KEY-----
-";
+    const SERVER_KEY_PEM: &str = crate::testing::TLS_SERVER_KEY_PEM;
 
-    const SERVER_LOCALHOST_CERT_PEM: &str = "\
------BEGIN CERTIFICATE-----
-MIIBsTCCAVegAwIBAgICEAAwCgYIKoZIzj0EAwIwIDEeMBwGA1UEAwwVc2VyaWFs
-bWludC10ZXN0LXBnLWNhMB4XDTIwMDEwMTAwMDAwMFoXDTQ5MTIzMTIzNTk1OVow
-FDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE
-10VQXyc2mOX7on6tSmKE55+ZiIKTu2mIO3sX2YuiWb8qtpBxgLz0Flqsy6XoQY7m
-RKzsZ7/1PYCkX/z45m5BdaOBjDCBiTAJBgNVHRMEAjAAMAsGA1UdDwQEAwIHgDAT
-BgNVHSUEDDAKBggrBgEFBQcDATAaBgNVHREEEzARgglsb2NhbGhvc3SHBH8AAAEw
-HQYDVR0OBBYEFNn+7cwv3ekV2O4aloFRvy1wTTAzMB8GA1UdIwQYMBaAFFuxgcbL
-+ReVTmUzYvj6uxtXop9CMAoGCCqGSM49BAMCA0gAMEUCIF+cpT4TLOEuHzu9xnVj
-Sn5s2Ig0XgZqOteGtbA6I9CHAiEAkDr4534L0llEdLsudiJLda4npKtKxqKLWkjA
-rB7dojs=
------END CERTIFICATE-----
-";
+    const SERVER_LOCALHOST_CERT_PEM: &str = crate::testing::TLS_SERVER_PEM;
 
     const SERVER_WRONGHOST_CERT_PEM: &str = "\
 -----BEGIN CERTIFICATE-----
@@ -1006,6 +989,10 @@ u7DF
                     }
                     serve_pg_startup(tcp).await;
                 }
+            } else {
+                let (read, write) = tcp.into_split();
+                let read = std::io::Cursor::new(probe).chain(read);
+                serve_pg_startup(tokio::io::join(read, write)).await;
             }
         });
         (port, handle)
@@ -1808,6 +1795,102 @@ u7DF
         }
         assert_eq!(warnings.load(std::sync::atomic::Ordering::SeqCst), 0);
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+    }
+
+    fn connections_opened(
+        exporter: &opentelemetry_sdk::metrics::InMemoryMetricExporter,
+    ) -> Vec<(String, u64)> {
+        let finished = exporter.get_finished_metrics().unwrap();
+        let Some(last) = finished.last() else {
+            return Vec::new();
+        };
+        let mut counted = Vec::new();
+        for scope in last.scope_metrics() {
+            assert_eq!(scope.scope().name(), "database");
+            for metric in scope.metrics() {
+                assert_eq!(metric.name(), crate::metrics::CONNECTIONS_OPENED_METRIC);
+                assert_eq!(metric.unit(), "{connection}");
+                let opentelemetry_sdk::metrics::data::AggregatedMetrics::U64(
+                    opentelemetry_sdk::metrics::data::MetricData::Sum(sum),
+                ) = metric.data()
+                else {
+                    panic!("{:?}", metric.data());
+                };
+                assert!(sum.is_monotonic());
+                for point in sum.data_points() {
+                    let mut labels: Vec<String> = point
+                        .attributes()
+                        .map(|label| format!("{}={}", label.key, label.value))
+                        .collect();
+                    labels.sort_unstable();
+                    counted.push((labels.join(" "), point.value()));
+                }
+            }
+        }
+        counted.sort_unstable();
+        counted
+    }
+
+    #[tokio::test]
+    async fn each_tcp_connection_is_counted_by_target_sslmode_and_transport() {
+        let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+        let meters = opentelemetry_sdk::metrics::SdkMeterProvider::builder()
+            .with_periodic_exporter(exporter.clone())
+            .build();
+        opentelemetry::global::set_meter_provider(meters.clone());
+        let ca = crate::tls::TlsCertificate::from_pem(CA_CERT_PEM).unwrap();
+        let connect = async |options: &str, offers_tls: bool| {
+            let acceptor = offers_tls.then(|| tls_acceptor(SERVER_LOCALHOST_CERT_PEM));
+            let (port, server) = spawn_mock_pg(acceptor).await;
+            let url = format!("postgres://postgres@localhost:{port}/serialmint?{options}");
+            let url = crate::Url::parse(&url).unwrap().with_tls_certificate(ca.clone());
+            let connected = crate::tls::connect_postgres(&url.config(), &url.tls_config()).await;
+            let transport = connected.map(|(_, transport)| transport);
+            tokio::time::timeout(std::time::Duration::from_secs(5), server).await.unwrap().unwrap();
+            transport
+        };
+
+        let refused = connect("hostaddr=0.0.0.0&sslmode=require", false).await;
+        assert!(refused.is_err(), "{refused:?}");
+        let test_database = crate::testing::test_database().await;
+        let url = test_database.database_url();
+        let (connection, transport) =
+            crate::tls::connect_postgres(&url.config(), &url.tls_config()).await.unwrap();
+        drop(connection);
+        assert_eq!(transport, crate::tls::Transport::Unix);
+        meters.force_flush().unwrap();
+        assert_eq!(connections_opened(&exporter), []);
+
+        let (plaintext, tls) = (crate::tls::Transport::Plaintext, crate::tls::Transport::Tls);
+        for (options, offers_tls, transport) in [
+            ("hostaddr=0.0.0.0&sslmode=prefer", false, plaintext),
+            ("hostaddr=0.0.0.0&sslmode=prefer", false, plaintext),
+            ("hostaddr=0.0.0.0&sslmode=prefer", true, tls),
+            ("hostaddr=0.0.0.0&sslmode=disable", true, plaintext),
+            ("hostaddr=0.0.0.0&sslmode=require", true, tls),
+            ("sslmode=prefer", false, plaintext),
+            ("sslmode=disable", false, plaintext),
+        ] {
+            assert_eq!(connect(options, offers_tls).await.unwrap(), transport, "{options}");
+        }
+        meters.force_flush().unwrap();
+        let labels = |target: &str, sslmode: &str, transport: &str| {
+            format!(
+                "connection.sslmode={sslmode} connection.target={target} \
+                 connection.transport={transport}"
+            )
+        };
+        assert_eq!(
+            connections_opened(&exporter),
+            [
+                (labels("loopback", "disable", "plaintext"), 1),
+                (labels("remote", "disable", "plaintext"), 1),
+                (labels("loopback", "prefer", "plaintext"), 1),
+                (labels("remote", "prefer", "plaintext"), 2),
+                (labels("remote", "prefer", "tls"), 1),
+                (labels("remote", "require", "tls"), 1),
+            ],
+        );
     }
 
     #[test]
