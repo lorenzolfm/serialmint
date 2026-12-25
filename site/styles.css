@@ -153,8 +153,10 @@ header {
   z-index: 10;
   inset: 0 0 auto;
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
+  column-gap: 20px;
   padding: 14px clamp(18px, 3.4vw, 52px);
 }
 .mark {
@@ -164,7 +166,8 @@ header {
 }
 nav {
   display: flex;
-  gap: clamp(14px, 2.4vw, 34px);
+  flex-wrap: wrap;
+  column-gap: clamp(14px, 2.4vw, 34px);
   font-weight: 600;
   font-size: 16px;
 }
@@ -1169,6 +1172,31 @@ footer {
   will-change: transform;
 }
 
+@media (max-height: 700px) {
+  .live .again {
+    height: auto;
+  }
+  .live .again .stage {
+    position: static;
+    height: auto;
+    overflow: visible;
+    display: grid;
+    gap: clamp(56px, 10vh, 96px);
+    padding: clamp(80px, 12vh, 140px) clamp(18px, 5vw, 72px);
+  }
+  .live .act {
+    position: static;
+    padding: 0;
+  }
+  .live .two {
+    opacity: 1;
+    pointer-events: auto;
+  }
+  .live .two .stamp {
+    opacity: 1;
+  }
+}
+
 @media (max-width: 1000px) and (orientation: portrait) {
   .coins {
     flex-wrap: wrap;
@@ -1200,8 +1228,8 @@ footer {
   header {
     padding: 10px 18px;
   }
-  nav a:nth-child(-n + 2) {
-    display: none;
+  nav {
+    font-size: 15px;
   }
   .amount {
     font-size: 21vw;
@@ -1229,14 +1257,6 @@ footer {
     padding-right: 14px;
   }
 }
-@media (max-width: 700px) and (max-height: 600px) {
-  .live .pair {
-    margin-top: 8px;
-  }
-  .live .pair .serial {
-    margin-bottom: 6px;
-  }
-}
 @media (prefers-reduced-motion: reduce) {
   html {
     scroll-behavior: auto;
@@ -1245,6 +1265,17 @@ footer {
   .throw i,
   .throw i::after {
     transition: none;
+  }
+}
+@media (max-width: 430px) {
+  header {
+    padding: 6px 18px 0;
+  }
+  .mark {
+    padding: 0;
+  }
+  nav a {
+    padding: 8px 0;
   }
 }
 @media (scripting: none) {
