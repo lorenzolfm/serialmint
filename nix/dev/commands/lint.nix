@@ -4,14 +4,23 @@ let
   retired =
     let
       parsed = builtins.fromTOML (builtins.readFile ../../../.config/protocol-retired.toml);
-      services = parsed.services or null;
+      isName = name: builtins.isString name && name != "";
+      areNames = names: builtins.isList names && pkgs.lib.all isName names;
     in
-    assert pkgs.lib.assertMsg (
-      builtins.attrNames parsed == [ "services" ]
-      && builtins.isList services
-      && pkgs.lib.all (service: builtins.isString service && service != "") services
-    ) ".config/protocol-retired.toml: expected services = [ \"package.Service\" ]";
-    services;
+    assert pkgs.lib.assertMsg
+      (
+        builtins.attrNames parsed == [
+          "rpcs"
+          "services"
+        ]
+        && areNames parsed.rpcs
+        && areNames parsed.services
+      )
+      (
+        ".config/protocol-retired.toml: expected services = [ \"package.Service\" ]"
+        + " and rpcs = [ \"package.Service.Rpc\" ]"
+      );
+    parsed;
   bashNames = [
     ".env"
     ".envrc"
@@ -226,12 +235,14 @@ in
     }
 
     breaking() {
-      local tracked served found unexcused status=0
+      local tracked image served packages found unexcused status=0
       local retired=${pkgs.lib.escapeShellArg (builtins.toJSON retired)}
-      served="$(buf build --exclude-source-info --output '-#format=json' |
-        jq --compact-output --argjson retired "$retired" \
-          '[.file[] | .package as $package | .service[]? | "\($package).\(.name)"
-            | select(IN($retired[]))]')"
+      image="$(buf build --exclude-source-info --output '-#format=json')"
+      served="$(jq --compact-output --argjson retired "$retired" \
+        '[.file[] | .package as $package | .service[]? | "\($package).\(.name)" as $service
+          | ($service | select(IN($retired.services[]))),
+            (.method[]? | "\($service).\(.name)" | select(IN($retired.rpcs[])))]' \
+        <<< "$image")"
       if [ "$served" != "[]" ]; then
         echo "$served" >&2
         echo "each above is in .config/protocol-retired.toml and still served: take it off" \
@@ -253,12 +264,20 @@ in
         100) ;;
         *) return "$status" ;;
       esac
-      unexcused="$(jq --raw-output --argjson retired "$retired" '
-        def deleted: [.message
+      packages="$(jq --compact-output \
+        '[.file[] | {key: "proto/\(.name)", value: .package}] | from_entries' <<< "$image")"
+      unexcused="$(jq --raw-output --argjson retired "$retired" --argjson packages "$packages" '
+        def service: [.message
           | capture("service \"(?<service>.+)\" was deleted from package \"(?<package>.+)\"")
           | "\(.package).\(.service)"];
-        def excused: .type == "PACKAGE_SERVICE_NO_DELETE"
-          and (deleted | length == 1 and (.[0] | IN($retired[])));
+        def rpc: $packages[.path // ""] as $package | [.message
+          | capture("RPC \"(?<rpc>.+)\" on service \"(?<service>.+)\" was deleted")
+          | select($package != null)
+          | "\($package).\(.service).\(.rpc)"];
+        def within(names): length == 1 and (.[0] | IN(names[]));
+        def excused:
+          (.type == "PACKAGE_SERVICE_NO_DELETE" and (service | within($retired.services)))
+          or (.type == "RPC_NO_DELETE" and (rpc | within($retired.rpcs)));
         select(excused | not)
         | "\(.path):\(.start_line):\(.start_column):\(.message)"' <<< "$found")"
       if [ -z "$unexcused" ]; then

@@ -3,11 +3,13 @@
 	import { UserError } from '#lib/api/failure.ts';
 	import type { Proof } from '#lib/api/webauthn.ts';
 	import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
-	import { sats } from '#lib/format.ts';
+	import { plural, sats } from '#lib/format.ts';
 	import { OutboxState } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
-	import type { PendingMelt } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
+	import type {
+		PendingMelt,
+		ReconcileStuckMeltResponse
+	} from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
 	import { hex32, reasonGiven, wholeNumber } from '#lib/parse.ts';
-	import { session } from '#lib/state/session.svelte.ts';
 
 	interface Props {
 		melt: PendingMelt;
@@ -49,31 +51,29 @@
 		return { case: 'settle', value: { preimage: secret, feePaidSatoshis: paid } } as const;
 	}
 
-	async function confirm(proof: Proof) {
-		const resolution = way === 'settle' ? settled() : released();
-		if (session.can('ResolvePendingMelt')) {
-			await api().resolvePendingMelt({
-				quoteDigest: melt.quoteDigest,
-				expectedStateVersion: melt.stateVersion,
-				reason,
-				resolution,
-				proof
-			});
-		} else {
-			await api().reconcileStuckMelt({
-				id: melt.id,
-				expectedPaymentHash: melt.paymentHash,
-				expectedPayMessageId: melt.payMessageId,
-				reason,
-				resolution,
-				proof
-			});
+	function told({ outcome }: ReconcileStuckMeltResponse): string {
+		switch (outcome.case) {
+			case 'settled': {
+				const change = plural(outcome.value.changeCount, 'change signature');
+				return `Melt ${melt.id} is settled. Its ecash is spent, and the mint made ${change}.`;
+			}
+			case 'failed':
+				return `Melt ${melt.id} is released. Its ecash can be spent again.`;
+			default:
+				return `The mint didn’t say how melt ${melt.id} ended. Check the list.`;
 		}
-		await ondone(
-			way === 'settle'
-				? `Melt ${melt.id} is settled. Its ecash is spent.`
-				: `Melt ${melt.id} is released. Its ecash can be spent again.`
-		);
+	}
+
+	async function confirm(proof: Proof) {
+		const answer = await api().reconcileStuckMelt({
+			id: melt.id,
+			expectedPaymentHash: melt.paymentHash,
+			expectedPayMessageId: melt.payMessageId,
+			reason,
+			resolution: way === 'settle' ? settled() : released(),
+			proof
+		});
+		await ondone(told(answer));
 	}
 </script>
 

@@ -9,7 +9,7 @@
 	import type { Proof } from '#lib/api/webauthn.ts';
 	import { dateTime, short, utcTimestamp } from '#lib/format.ts';
 	import type { Permission } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
-	import { expiryOf, isLive, meaningOf, missing } from '#lib/permissions.ts';
+	import { expiryOf, isLive, isRetired, meaningOf, missing } from '#lib/permissions.ts';
 	import { Loaded } from '#lib/state/loaded.svelte.ts';
 	import { notice } from '#lib/state/notice.svelte.ts';
 	import { session } from '#lib/state/session.svelte.ts';
@@ -156,6 +156,12 @@
 								<Badge>Revoked</Badge>
 								<span class="small soft">
 									{dateTime(held.revocation.at)} by {short(held.revocation.by)}
+								</span>
+							{:else if isRetired(held)}
+								<Badge>Retired</Badge>
+								<span class="small soft">
+									It allows nothing now. Granted {dateTime(held.grantedAt)}
+									{granter(held)}
 								</span>
 							{:else}
 								<Badge>Expired</Badge>

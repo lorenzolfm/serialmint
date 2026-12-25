@@ -74,9 +74,6 @@ impl Rpc {
             Self::ListAdmins => {
                 Some(database::queries::admin_user_permissions::PermissionMethod::ListAdmins)
             },
-            Self::ResolvePendingMelt => Some(
-                database::queries::admin_user_permissions::PermissionMethod::ResolvePendingMelt,
-            ),
             Self::GetSolvency => {
                 Some(database::queries::admin_user_permissions::PermissionMethod::GetSolvency)
             },
@@ -129,7 +126,6 @@ impl Rpc {
             | Self::ListKeysets
             | Self::ListAdminLogs
             | Self::ListAdmins
-            | Self::ResolvePendingMelt
             | Self::GetSolvency
             | Self::GetControls
             | Self::SetControls
@@ -184,7 +180,6 @@ impl Rpc {
             | Self::SetCronEnabled
             | Self::RotateKeyset
             | Self::ReconcileStuckMelt
-            | Self::ResolvePendingMelt
             | Self::ReviveMessage
             | Self::DismissMessage
             | Self::SetControls => true,
@@ -268,9 +263,6 @@ impl Permission {
 
     pub const LIST_ADMINS: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::ListAdmins);
-
-    pub const RESOLVE_PENDING_MELT: Self =
-        Self(database::queries::admin_user_permissions::PermissionMethod::ResolvePendingMelt);
 
     pub const GET_SOLVENCY: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::GetSolvency);
@@ -601,7 +593,7 @@ async fn record_revoke(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Listed {
-    pub permission: Permission,
+    pub method: database::queries::admin_user_permissions::StoredMethod,
     pub granted_at: time::OffsetDateTime,
     pub granter: database::queries::admin_user_permissions::Granter<database::types::Uuidv7>,
     pub revocation:
@@ -689,8 +681,7 @@ pub async fn list(
                     by: public_id(revocation.by),
                 }
             });
-            let permission = Permission(method);
-            Listed { permission, granted_at, granter, revocation }
+            Listed { method, granted_at, granter, revocation }
         })
         .collect();
     Ok(ListOutcome::Listed(Page { grants, next_after }))
@@ -710,6 +701,10 @@ pub(crate) mod tests {
 
     fn permission(name: &str) -> crate::admin_permissions::Permission {
         crate::admin_permissions::Permission::from_rpc(rpc(name)).unwrap()
+    }
+
+    fn stored(name: &str) -> database::queries::admin_user_permissions::StoredMethod {
+        database::queries::admin_user_permissions::StoredMethod::Current(permission(name).method())
     }
 
     fn forbidden_to(name: &str) -> crate::admin_permissions::PermissionRefused {
@@ -1044,7 +1039,6 @@ pub(crate) mod tests {
             "ListKeysets",
             "ListAdminLogs",
             "ListAdmins",
-            "ResolvePendingMelt",
             "GetSolvency",
             "GetControls",
             "SetControls",
@@ -1099,10 +1093,6 @@ pub(crate) mod tests {
             crate::admin_permissions::Permission::DISMISS_MESSAGE,
             permission("DismissMessage")
         );
-        assert_eq!(
-            crate::admin_permissions::Permission::RESOLVE_PENDING_MELT,
-            permission("ResolvePendingMelt")
-        );
         assert_eq!(crate::admin_permissions::Permission::GET_SOLVENCY, permission("GetSolvency"));
         assert_eq!(crate::admin_permissions::Permission::GET_CONTROLS, permission("GetControls"));
         assert_eq!(crate::admin_permissions::Permission::SET_CONTROLS, permission("SetControls"));
@@ -1125,7 +1115,6 @@ pub(crate) mod tests {
             "DismissMessage",
             "ListKeysets",
             "ListAdminLogs",
-            "ResolvePendingMelt",
             "GetSolvency",
             "GetControls",
             "SetControls",
@@ -1152,6 +1141,7 @@ pub(crate) mod tests {
             "/serialmint.v1.Serialmint/GrantPermission",
             "/serialmint.admin.v1.AdminServiceX/GrantPermission",
             "/serialmint.admin.v1.AdminService/Nothing",
+            "/serialmint.admin.v1.AdminService/ResolvePendingMelt",
         ] {
             let found = crate::admin_permissions::Permission::from_path(no_rpc);
             assert_eq!(found, Err(crate::admin_permissions::NotAPermission::NoRpc), "{no_rpc}");
@@ -1787,13 +1777,9 @@ pub(crate) mod tests {
 
         let rows = usize::from(database::queries::admin_user_permissions::PAGE_ROWS.get());
         assert_eq!(page.grants.len(), rows);
-        let crate::admin_permissions::Listed {
-            permission: listed,
-            granted_at,
-            granter,
-            revocation,
-        } = &page.grants[0];
-        assert_eq!(*listed, crate::admin_permissions::Permission::GRANT);
+        let crate::admin_permissions::Listed { method, granted_at, granter, revocation } =
+            &page.grants[0];
+        assert_eq!(*method, stored("GrantPermission"));
         assert_eq!(
             *granter,
             database::queries::admin_user_permissions::Granter::Admin {
@@ -1813,7 +1799,7 @@ pub(crate) mod tests {
         };
         assert_eq!(rest.next_after, None);
         assert_eq!(rest.grants.len(), 1);
-        assert!(rest.grants.iter().all(|grant| grant.permission == permission("ListPermissions")));
+        assert!(rest.grants.iter().all(|grant| grant.method == stored("ListPermissions")));
         let first_listed = list(&setup.database, token, first.public_id, None);
         let Ok(crate::admin_permissions::ListOutcome::Listed(first_page)) =
             first_listed.await.unwrap()
@@ -2182,7 +2168,38 @@ pub(crate) mod tests {
         let [row] = page.grants.as_slice() else {
             panic!("expected 1 grant, got {}", page.grants.len())
         };
-        assert_eq!(row.permission.path(), path("ListPermissions"));
+        assert_eq!(row.method.to_string(), path("ListPermissions"));
+    }
+
+    #[tokio::test]
+    async fn a_retired_grant_stays_listed_and_permits_no_reconciliation() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let first = first(&setup).await;
+        let other = other(&setup, OTHER).await;
+        for name in ["ListPermissions", "ReconcileStuckMelt"] {
+            let granted = grant(&setup, &first, other.public_id, name, NEVER).await;
+            assert_eq!(granted, crate::admin_permissions::GrantOutcome::Granted, "{name}");
+        }
+        assert_eq!(check(&setup, &other.token, "ReconcileStuckMelt").await, Ok(()));
+        let retired = setup
+            .client
+            .execute(
+                "UPDATE admin_user_permissions SET method = $1::text WHERE method = $2::text",
+                &[&path("ResolvePendingMelt"), &path("ReconcileStuckMelt")],
+            )
+            .await
+            .unwrap();
+        assert_eq!(retired, 1);
+
+        let refused = check(&setup, &other.token, "ReconcileStuckMelt").await;
+        let listed = list(&setup.database, &other.token, other.public_id, None).await.unwrap();
+
+        assert_eq!(refused, Err(forbidden_to("ReconcileStuckMelt")));
+        let Ok(crate::admin_permissions::ListOutcome::Listed(page)) = listed else {
+            panic!("expected listed page, got {listed:?}")
+        };
+        let methods: Vec<_> = page.grants.iter().map(|grant| grant.method.to_string()).collect();
+        assert_eq!(methods, [path("ListPermissions"), path("ResolvePendingMelt")]);
     }
 
     #[tokio::test]

@@ -141,7 +141,6 @@ tracked_rpcs=(
   DismissMessage
   ListAdminLogs
   ListAdmins
-  ResolvePendingMelt
   GetSolvency
   GetControls
   SetControls

@@ -1,6 +1,6 @@
 import { AdminService } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
 import type { Permission } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
-import { methodPath } from '#lib/api/client.ts';
+import { methodName, methodPath } from '#lib/api/client.ts';
 import type { Method } from '#lib/api/client.ts';
 
 type SelfService =
@@ -29,19 +29,20 @@ const MEANINGS: Readonly<Record<Grantable, string>> = {
 	ListCrons: 'See the mint’s own jobs and their last runs.',
 	RotateKeyset: 'Replace the active keyset and set its input fee.',
 	ListPendingMelts: 'See withdrawals that have not ended.',
-	ReconcileStuckMelt: 'Settle or release a stuck withdrawal, by its ID.',
+	ReconcileStuckMelt: 'Settle or release a stuck withdrawal.',
 	ListDeadMessages: 'See messages the mint gave up on.',
 	ReviveMessage: 'Queue a dead message again.',
 	DismissMessage: 'Delete a dead message.',
 	ListKeysets: 'See every keyset and its fee.',
 	ListAdminLogs: 'Read what every admin did.',
 	ListAdmins: 'See who the admins are.',
-	ResolvePendingMelt: 'Settle or release a stuck withdrawal, by its digest.',
 	GetSolvency: 'See what the mint owes and holds.',
 	GetControls: 'See the mint and melt switches, limits and message.',
 	SetControls: 'Turn minting and melting on and off, and set the message.',
 	GetActivity: 'See volume per day and error counts.'
 };
+
+const RETIRED: ReadonlySet<string> = new Set(['ResolvePendingMelt']);
 
 export const METHODS: readonly Method[] = AdminService.methods.map(({ name }) => name as Method);
 
@@ -61,8 +62,12 @@ export function expiryOf(permission: Permission) {
 	return granter.value.expiry.value;
 }
 
+export function isRetired(permission: Permission): boolean {
+	return RETIRED.has(methodName(permission.method));
+}
+
 export function isLive(permission: Permission, now: Date = new Date()): boolean {
-	if (permission.revocation !== undefined) return false;
+	if (permission.revocation !== undefined || isRetired(permission)) return false;
 	const expiry = expiryOf(permission);
 	return expiry === undefined || Number(expiry.seconds) * 1000 > now.getTime();
 }

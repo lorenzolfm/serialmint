@@ -29,12 +29,11 @@ backlog warrants the inspection below.
 - Check permissions under `/serialmint.admin.v1.AdminService/`. Triage needs
   `ListPendingMelts` and `ListDeadMessages`. Retrying needs `ReviveMessage`. Dismissing a
   non-melt or historical dead message needs `DismissMessage`. Manual recovery needs fresh
-  authentication and either `ReconcileStuckMelt` for recovery by ID or `ResolvePendingMelt`
-  for recovery by digest. Audit verification needs `ListAdminLogs`.
-- `messages revive`, `messages dismiss`, `melts reconcile` and `melts resolve` ask you to type
-  `yes` when stdin and stderr are terminals. If either is redirected, pass `--yes`, or the command
-  stops before it sends a request. `--yes` skips only that question: `melts reconcile` and
-  `melts resolve` still ask for step-up, and for the preimage with `--settle`.
+  authentication and `ReconcileStuckMelt`. Audit verification needs `ListAdminLogs`.
+- `messages revive`, `messages dismiss` and `melts reconcile` ask you to type `yes` when stdin and
+  stderr are terminals. If either is redirected, pass `--yes`, or the command stops before it sends
+  a request. `--yes` skips only that question: `melts reconcile` still asks for step-up, and for
+  the preimage with `--settle`.
 - Add `--json` to any of them for one JSON object on stdout, for example to keep in the incident
   ticket. Prompts and errors stay on stderr. The object's `outcome` is `revived`, `dismissed`,
   `settled` or `failed`. `failed` means that the melt was marked failed and its proofs released.
@@ -156,9 +155,13 @@ serialmint admin melts reconcile \
 
 Type `yes` after checking the confirmation, or pass `--yes` if you checked every value before
 running the command. Enter the 64 lowercase hex digits of
-`payment_preimage` at the hidden prompt. Complete step-up with your password and a fresh
+`payment_preimage` at the hidden prompt. The CLI checks them against `--payment-hash` and stops
+before step-up if they don't match. Complete step-up with your password and a fresh
 second factor if enrolled. The mint verifies the preimage against the hash, signs applicable
 NUT-08 change, spends the proofs, marks the quote paid and notifies watchers.
+
+The command prints `melt <melt_id> settled (change_count=<n>)`, where `<n>` is the number of
+NUT-08 change signatures the mint made for the wallet. With `--json` it is `change_count`.
 
 ### Unlock a definitively failed payment
 
@@ -177,25 +180,8 @@ serialmint admin melts reconcile \
 
 Confirm with `yes`, or pass `--yes`, and complete step-up. The mint checks the attempt and locks
 any remaining outbox row before releasing proofs, deleting pending change, returning the quote to
-unpaid and notifying watchers.
-
-### Resolve by digest and state version
-
-With `ResolvePendingMelt`, use the following form after the same LND verification. Copy both
-values from the pending row. For a failed payment replace `--settle --fee-paid <fee_satoshis>`
-with `--fail dead:<dead_revivals>`, `--fail finished` or `--fail expired` as above. A revival
-can change the dispatch without changing the quote version. Recheck both before confirming.
-
-```sh
-serialmint admin melts resolve <quote_digest> \
-  --state-version <state_version> \
-  --settle --fee-paid <fee_satoshis> \
-  --reason "<ticket or incident summary>"
-```
-
-`--yes` and `--json` work as for `melts reconcile`. With `--json`, `change_count` is the number of
-change signatures, or null for a failed melt. Enter any preimage only at the hidden prompt. If a
-check fails, repeat triage.
+unpaid and notifying watchers. The command prints `melt <melt_id> failed`, and with `--json`,
+`change_count` is null. If a check fails, repeat triage.
 
 ## 5. Verify the result
 
@@ -219,11 +205,11 @@ Then check the pending melts and the audit log:
 
 ```sh
 serialmint admin melts list-pending
-serialmint admin logs list --method ReconcileStuckMelt --method ResolvePendingMelt --page-size 100
+serialmint admin logs list --method ReconcileStuckMelt --page-size 100
 ```
 
 Check all relevant pending pages for the original message ID. The same quote can be retried
-with a new message ID. The log command lists both resolution methods, newest first. Match
+with a new message ID. The log command lists manual reconciliations, newest first. Match
 the session and time of your request and check for `code=OK`. To read older entries, repeat
 the same command with `--before <next_before>` using the cursor printed on the previous page.
 The CLI shows metadata. The encrypted request retains the reason, decision and fee but

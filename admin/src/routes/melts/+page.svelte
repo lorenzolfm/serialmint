@@ -27,7 +27,7 @@
 	]);
 
 	let picked = $state.raw<{ melt: PendingMelt; way: 'settle' | 'release' } | null>(null);
-	let canResolve = $derived(session.can('ResolvePendingMelt') || session.can('ReconcileStuckMelt'));
+	let canReconcile = $derived(session.can('ReconcileStuckMelt'));
 	let stuck = $derived(
 		melts.rows?.filter((melt) => melt.outboxState !== OutboxState.LIVE).length ?? 0
 	);
@@ -92,7 +92,7 @@
 								<th class="num">Fee reserve</th>
 								<th>Pending since</th>
 								<th>State</th>
-								{#if canResolve}<th class="end">Actions</th>{/if}
+								{#if canReconcile}<th class="end">Actions</th>{/if}
 							</tr>
 						</thead>
 						<tbody>
@@ -109,7 +109,7 @@
 										<p class="small soft when">{dateTime(melt.pendingAt)}</p>
 									</td>
 									<td>{@render state(melt)}</td>
-									{#if canResolve}
+									{#if canReconcile}
 										<td class="end">
 											<div class="row acts">
 												<button

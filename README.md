@@ -325,7 +325,7 @@ Keep the plaintext connection to the mint private.
 | `crons` | `serialmint admin crons <list\|enable <key>\|disable <key> [--yes]>` |
 | `keysets` | `serialmint admin keysets <list\|rotate --input-fee <ppk> [--unit sat] ...>` |
 | `logs` | `serialmint admin logs list [--before <id>\|--after <id>] [--order <asc\|desc>] ...` |
-| `melts` | `serialmint admin melts <list-pending\|reconcile\|resolve> ...` |
+| `melts` | `serialmint admin melts <list-pending\|reconcile> ...` |
 | `messages` | `serialmint admin messages <list-dead\|revive <id>\|dismiss <id> --reason <text>>` |
 | `solvency` | `serialmint admin solvency` |
 | `activity` | `serialmint admin activity` |
@@ -338,13 +338,13 @@ full gRPC path (`/serialmint.admin.v1.AdminService/ListKeysets`). Run
 Add `--json` to `whoami`, `list`, `permissions list`, `crons list`, `keysets list`, `logs list`,
 `melts list-pending`, `messages list-dead`, `solvency`, `activity` or `controls get` for structured
 output. The commands that change something take it too: `permissions grant` and `revoke`,
-`crons enable` and `disable`, `keysets rotate`, `melts reconcile` and `resolve`, `messages revive`
-and `dismiss`, and `controls set`. Prompts and errors still go to stderr as text.
+`crons enable` and `disable`, `keysets rotate`, `melts reconcile`, `messages revive` and `dismiss`,
+and `controls set`. Prompts and errors still go to stderr as text.
 
-`crons disable`, `keysets rotate`, `melts reconcile`, `melts resolve`, `messages revive` and
-`messages dismiss` ask you to type `yes` when stdin and stderr are terminals. If either is
-redirected, pass `--yes`. `controls set` does the same when it would stop minting or melting, and
-shows the endpoint and the requested changes above the question.
+`crons disable`, `keysets rotate`, `melts reconcile`, `messages revive` and `messages dismiss` ask
+you to type `yes` when stdin and stderr are terminals. If either is redirected, pass `--yes`.
+`controls set` does the same when it would stop minting or melting, and shows the endpoint and the
+requested changes above the question.
 `--yes` never skips the password, the second factor or the payment preimage.
 
 ```sh
@@ -417,7 +417,6 @@ melts and dead outbox messages, and stop or resume minting and melting, over the
 | --- | --- |
 | `serialmint admin melts list-pending` | List pending melts with outbox ID and state. |
 | `serialmint admin melts reconcile` | Settle or unlock a verified attempt with step-up. |
-| `serialmint admin melts resolve` | Resolve by quote digest and state version with step-up. |
 | `serialmint admin solvency` | Show liabilities, reserves and ledger anomalies. |
 | `serialmint admin messages list-dead` | List dead outbox messages (`--address` filter). |
 | `serialmint admin messages revive <id>` | Retry a dead message (type `yes` or pass `--yes`). |
@@ -473,7 +472,6 @@ permission of the same name. These are the methods that operate the mint:
 | `ListKeysets` | `keysets list` | List keysets with their fees and status. |
 | `ListPendingMelts` | `melts list-pending` | List melts waiting on Lightning. |
 | `ReconcileStuckMelt` | `melts reconcile` | Settle or unlock a verified attempt, with step-up. |
-| `ResolvePendingMelt` | `melts resolve` | Resolve a melt by quote digest, with step-up. |
 | `ListDeadMessages` | `messages list-dead` | List outbox messages that ran out of attempts. |
 | `ReviveMessage` | `messages revive` | Try a dead message again. |
 | `DismissMessage` | `messages dismiss` | Drop a dead message, with a reason. |
