@@ -83,9 +83,9 @@ async fn each_watch_ends_at_the_stop_and_the_exit_is_0() {
     }
     let ended_at = signalled.elapsed();
     assert!(ended_at >= window, "{ended_at:?}");
-    assert!(ended_at < window + std::time::Duration::from_secs(2), "{ended_at:?}");
+    assert!(ended_at < window + crate::booted::EXIT_AFTER_DRAIN_MAX, "{ended_at:?}");
 
     let ended = booted.ended(signalled).await;
     ended.well();
-    assert!(ended.took < window + std::time::Duration::from_secs(2), "{:?}", ended.took);
+    assert!(ended.took < window + crate::booted::EXIT_AFTER_DRAIN_MAX, "{:?}", ended.took);
 }

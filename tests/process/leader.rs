@@ -247,7 +247,7 @@ async fn at_sigterm_to_a_standby_it_exits_within_the_drain_window_and_never_take
     let ended = standby.ended(signalled).await;
     ended.well();
     assert!(ended.took >= drain, "{:?}", ended.took);
-    assert!(ended.took < drain + std::time::Duration::from_secs(2), "{:?}", ended.took);
+    assert!(ended.took < drain + crate::booted::EXIT_AFTER_DRAIN_MAX, "{:?}", ended.took);
     assert!(!ended.stdout.contains(LEADING), "{}", ended.stdout);
 }
 

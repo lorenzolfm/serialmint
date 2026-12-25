@@ -1564,6 +1564,36 @@ mx1J1A==
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_signal_begins_the_drain_and_the_stop_comes_once_the_window_ends() {
+        let mut tasks = stop::Tasks::new();
+        let (draining, drain) = stop::Draining::within(&tasks);
+        let started = tokio::time::Instant::now();
+        let (record, mut moments) = tokio::sync::mpsc::unbounded_channel();
+        tasks.spawn("idle", |stop| async move {
+            draining.begun().await;
+            record.send(started.elapsed()).unwrap();
+            stop.closed().await;
+            record.send(started.elapsed()).unwrap();
+            Ok(())
+        });
+
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut signals = ChannelSignals(rx);
+        tx.send(crate::shutdown::Signal::Terminate).unwrap();
+        let drain_window: crate::shutdown::DrainWindow = "2".parse().unwrap();
+        let ran = crate::wait_for_stop(tasks, drain, drain_window, &mut signals).await;
+
+        let tick = std::time::Duration::from_millis(1);
+        let drained_at = moments.recv().await.unwrap();
+        assert!(drained_at <= tick, "{drained_at:?}");
+        let stopped_at = moments.recv().await.unwrap();
+        assert!(stopped_at >= drain_window.get(), "{stopped_at:?}");
+        assert!(stopped_at <= drain_window.get() + tick, "{stopped_at:?}");
+        assert!(started.elapsed() <= drain_window.get() + tick, "{:?}", started.elapsed());
+        assert!(matches!(ran, crate::Ran::Stopped { .. }));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_signal_during_failure_shutdown_interrupts_the_wait() {
         let mut tasks = stop::Tasks::new();
         let (_draining, drain) = stop::Draining::within(&tasks);
