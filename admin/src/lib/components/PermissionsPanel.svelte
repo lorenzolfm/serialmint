@@ -108,10 +108,12 @@
 				<table>
 					<thead>
 						<tr>
-							<th>Permission</th>
-							<th>Granted</th>
-							<th>Ends</th>
-							{#if !own && session.can('RevokePermission')}<th class="end">Actions</th>{/if}
+							<th scope="col">Permission</th>
+							<th scope="col">Granted</th>
+							<th scope="col">Ends</th>
+							{#if !own && session.can('RevokePermission')}
+								<th scope="col" class="end">Actions</th>
+							{/if}
 						</tr>
 					</thead>
 					<tbody>
