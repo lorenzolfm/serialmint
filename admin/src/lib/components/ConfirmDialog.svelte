@@ -35,6 +35,7 @@
 	}: Props = $props();
 
 	let dialog: HTMLDialogElement;
+	let unmounted = false;
 	let busy = $state(false);
 	let error = $state<string | null>(null);
 	let withPassword = $state(false);
@@ -50,7 +51,34 @@
 		stepUp === 'none' || needsPassword ? confirmLabel : `${confirmLabel} with passkey`
 	);
 
-	onMount(() => dialog.showModal());
+	function disabled(element: HTMLElement): boolean {
+		return element.matches(':disabled') || element.getAttribute('aria-disabled') === 'true';
+	}
+
+	function restoreFocus(opener: HTMLElement | null) {
+		if (opener !== null && opener.isConnected && !disabled(opener)) {
+			opener.focus();
+			return;
+		}
+		document.getElementById('main')?.focus();
+	}
+
+	onMount(() => {
+		const active = document.activeElement;
+		const opener =
+			active instanceof HTMLElement &&
+			active !== document.body &&
+			active !== document.documentElement &&
+			!dialog.contains(active)
+				? active
+				: null;
+		dialog.showModal();
+		return () => {
+			unmounted = true;
+			if (dialog.open) dialog.close();
+			restoreFocus(opener);
+		};
+	});
 
 	async function confirm(event: SubmitEvent) {
 		event.preventDefault();
@@ -74,12 +102,17 @@
 		}
 	}
 
+	function dismiss() {
+		if (!busy && dialog.open) dialog.close();
+	}
+
 	function cancel(event: Event) {
 		event.preventDefault();
-		if (!busy) onclose();
+		dismiss();
 	}
 
 	function closed() {
+		if (unmounted) return;
 		if (busy) dialog.showModal();
 		else onclose();
 	}
@@ -112,7 +145,7 @@
 			<p class="banner bad" role="alert">{error}</p>
 		{/if}
 		<div class="row actions">
-			<button type="button" disabled={busy} onclick={onclose}>Cancel</button>
+			<button type="button" disabled={busy} onclick={dismiss}>Cancel</button>
 			<button type="submit" class={danger ? 'danger' : 'primary'} disabled={busy || !ready}>
 				{busy ? 'Working…' : label}
 			</button>

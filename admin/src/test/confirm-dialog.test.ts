@@ -1,6 +1,6 @@
 import { render, screen, waitFor } from '@testing-library/svelte';
 import { createRawSnippet } from 'svelte';
-import { expect, test, vi } from 'vitest';
+import { expect, onTestFinished, test, vi } from 'vitest';
 import { Code } from '@connectrpc/connect';
 import type { Proof } from '#lib/api/webauthn.ts';
 import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
@@ -128,4 +128,91 @@ test('a failed action stays open with the reason', async () => {
 	await submit();
 	expect((await screen.findByRole('alert')).textContent).toBe('The active keyset has changed.');
 	expect(onclose).not.toHaveBeenCalled();
+});
+
+function mountWithOpener(focusOpener = true) {
+	const main = document.createElement('main');
+	main.id = 'main';
+	main.tabIndex = -1;
+	const opener = document.createElement('button');
+	opener.type = 'button';
+	opener.textContent = 'Open';
+	main.append(opener);
+	document.body.append(main);
+	onTestFinished(() => main.remove());
+
+	if (focusOpener) opener.focus();
+	else document.body.focus();
+
+	let unmount = () => {};
+	const onconfirm = vi.fn(() => {
+		unmount();
+		return Promise.resolve();
+	});
+	const onclose = vi.fn(() => {
+		unmount();
+	});
+	const rendered = render(ConfirmDialog, {
+		title: 'Sure?',
+		confirmLabel: 'Do it',
+		stepUp: 'none',
+		effect,
+		onconfirm,
+		onclose
+	});
+	unmount = rendered.unmount;
+	const modal = dialog() as HTMLDialogElement;
+	return { main, opener, modal, onconfirm, onclose, unmount };
+}
+
+test('clicking cancel closes the dialog and returns focus to the opener', async () => {
+	const { opener, modal, onclose } = mountWithOpener();
+	await press('Cancel');
+	await waitFor(() => expect(onclose).toHaveBeenCalledOnce());
+	expect(modal.open).toBe(false);
+	expect(document.activeElement).toBe(opener);
+});
+
+test('pressing escape closes the dialog and returns focus to the opener', async () => {
+	const { opener, modal, onclose } = mountWithOpener();
+	modal.dispatchEvent(new Event('cancel', { cancelable: true }));
+	await waitFor(() => expect(onclose).toHaveBeenCalledOnce());
+	expect(modal.open).toBe(false);
+	expect(document.activeElement).toBe(opener);
+});
+
+test('confirming closes the dialog without calling onclose and returns focus', async () => {
+	const { opener, modal, onconfirm, onclose } = mountWithOpener();
+	await submit();
+	await waitFor(() => expect(onconfirm).toHaveBeenCalledOnce());
+	expect(modal.open).toBe(false);
+	expect(onclose).not.toHaveBeenCalled();
+	expect(document.activeElement).toBe(opener);
+});
+
+test('focus falls back to #main when the opener is removed before unmount', async () => {
+	const { main, opener, modal, onconfirm, onclose } = mountWithOpener();
+	opener.remove();
+	await submit();
+	await waitFor(() => expect(onconfirm).toHaveBeenCalledOnce());
+	expect(modal.open).toBe(false);
+	expect(onclose).not.toHaveBeenCalled();
+	expect(document.activeElement).toBe(main);
+});
+
+test('focus falls back to #main when the opener is disabled before unmount', async () => {
+	const { main, opener, modal, onclose } = mountWithOpener();
+	opener.disabled = true;
+	await press('Cancel');
+	await waitFor(() => expect(onclose).toHaveBeenCalledOnce());
+	expect(modal.open).toBe(false);
+	expect(document.activeElement).toBe(main);
+});
+
+test('focus falls back to #main when nothing was focused before opening', async () => {
+	const { main, modal, onclose } = mountWithOpener(false);
+	await press('Cancel');
+	await waitFor(() => expect(onclose).toHaveBeenCalledOnce());
+	expect(modal.open).toBe(false);
+	expect(document.activeElement).toBe(main);
 });
