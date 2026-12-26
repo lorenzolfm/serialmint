@@ -1,7 +1,13 @@
-import { render, screen } from '@testing-library/svelte';
+import { create, toBinary } from '@bufbuild/protobuf';
+import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import type { Component } from 'svelte';
 import { describe, expect, test, vi } from 'vitest';
+import { methodPath } from '#lib/api/client.ts';
 import type { Method } from '#lib/api/client.ts';
+import {
+	GrantPermissionRequestSchema,
+	ReconcileStuckMeltRequestSchema
+} from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
 import Dashboard from '../routes/+page.svelte';
 import Account from '../routes/account/+page.svelte';
 import Admins from '../routes/admins/+page.svelte';
@@ -12,9 +18,9 @@ import Logs from '../routes/logs/+page.svelte';
 import McpTokens from '../routes/mcp-tokens/+page.svelte';
 import Melts from '../routes/melts/+page.svelte';
 import Messages from '../routes/messages/+page.svelte';
-import { pending, signedIn, unavailable } from './backend.ts';
+import { at, pending, sent, signedIn, unavailable } from './backend.ts';
 import type { Backend } from './backend.ts';
-import { press } from './page.ts';
+import { choose, press, tick, type } from './page.ts';
 
 vi.mock('$app/state', () => ({ page: { url: new URL('http://localhost/admins') } }));
 
@@ -158,3 +164,136 @@ test.each(CASES.filter(({ needs }) => needs !== null && needs !== 'GetActivity')
 		expect(called).not.toHaveBeenCalled();
 	}
 );
+
+test('logs disable changes-only for read-only methods and restore prior state', async () => {
+	const listAdminLogs = vi.fn(() => ({}));
+	await signedIn(['ListAdminLogs'], { listAdminLogs });
+	render(Logs);
+	await waitFor(() => expect(listAdminLogs).toHaveBeenCalledTimes(1));
+
+	const checkbox = screen.getByLabelText('Only changes, not reads') as HTMLInputElement;
+	expect(checkbox.checked).toBe(true);
+	expect(checkbox.disabled).toBe(false);
+
+	await choose('Method', 'GetSolvency');
+	expect(checkbox.checked).toBe(false);
+	expect(checkbox.disabled).toBe(true);
+	expect(screen.getByText('Includes reads because this method is read-only.')).toBeTruthy();
+
+	await press('Search');
+	await waitFor(() => expect(listAdminLogs).toHaveBeenCalledTimes(2));
+	expect(sent(listAdminLogs, 1)).toMatchObject({
+		methods: [methodPath('GetSolvency')],
+		mutationsOnly: false
+	});
+
+	await choose('Method', 'RotateKeyset');
+	expect(checkbox.disabled).toBe(false);
+	expect(checkbox.checked).toBe(true);
+	expect(screen.queryByText('Includes reads because this method is read-only.')).toBeNull();
+
+	await tick('Only changes, not reads');
+	expect(checkbox.checked).toBe(false);
+	await choose('Method', 'ListKeysets');
+	expect(checkbox.disabled).toBe(true);
+	await choose('Method', '');
+	expect(checkbox.disabled).toBe(false);
+	expect(checkbox.checked).toBe(false);
+});
+
+test('logs block inverted UTC date ranges and show an inline alert', async () => {
+	const listAdminLogs = vi.fn(() => ({}));
+	await signedIn(['ListAdminLogs'], { listAdminLogs });
+	render(Logs);
+	await waitFor(() => expect(listAdminLogs).toHaveBeenCalledTimes(1));
+
+	expect(screen.getByText(/Times are in UTC/)).toBeTruthy();
+
+	const fromInput = screen.getByLabelText('From (UTC)') as HTMLInputElement;
+	const toInput = screen.getByLabelText('To (UTC)') as HTMLInputElement;
+	await type('From (UTC)', '2026-12-24T12:00');
+	await type('To (UTC)', '2026-12-24T10:00');
+	expect(fromInput.max).toBe('2026-12-24T10:00');
+	expect(toInput.min).toBe('2026-12-24T12:00');
+
+	await press('Search');
+	expect(listAdminLogs).toHaveBeenCalledTimes(1);
+	const alert = screen.getByRole('alert');
+	expect(alert.textContent).toContain('From (UTC) must be at or before To (UTC).');
+
+	await type('To (UTC)', '2026-12-24T13:00');
+	expect(screen.queryByRole('alert')).toBeNull();
+	await press('Search');
+	await waitFor(() => expect(listAdminLogs).toHaveBeenCalledTimes(2));
+});
+
+test('logs show the range alert when the browser refuses to submit the form', async () => {
+	await signedIn(['ListAdminLogs'], { listAdminLogs: () => ({}) });
+	render(Logs);
+	const refuse = async () => {
+		const invalid = new Event('invalid', { cancelable: true });
+		await fireEvent(screen.getByLabelText('From (UTC)'), invalid);
+		return invalid.defaultPrevented;
+	};
+
+	expect(await refuse()).toBe(false);
+	expect(screen.queryByRole('alert')).toBeNull();
+
+	await type('From (UTC)', '2026-12-24T12:00');
+	await type('To (UTC)', '2026-12-24T10:00');
+	expect(await refuse()).toBe(true);
+	expect(screen.getByRole('alert').textContent).toContain('From (UTC) must be at or before');
+});
+
+test('logs render formatted labels, oneof empties, and redacted nested fields', async () => {
+	const grantBody = toBinary(
+		GrantPermissionRequestSchema,
+		create(GrantPermissionRequestSchema, {
+			publicId: '0194b701',
+			method: methodPath('GetSolvency'),
+			expiry: { case: 'never', value: {} }
+		})
+	);
+	const settleBody = toBinary(
+		ReconcileStuckMeltRequestSchema,
+		create(ReconcileStuckMeltRequestSchema, {
+			id: 48n,
+			resolution: {
+				case: 'settle',
+				value: { preimage: 'secret-preimage', feePaidSatoshis: 42n }
+			}
+		})
+	);
+	await signedIn(['ListAdminLogs'], {
+		listAdminLogs: () => ({
+			logs: [
+				{
+					id: 2n,
+					at: at('2026-12-24T03:42:18Z'),
+					method: methodPath('GrantPermission'),
+					requestBody: grantBody,
+					responseCode: 0
+				},
+				{
+					id: 1n,
+					at: at('2026-12-24T03:38:04Z'),
+					method: methodPath('ReconcileStuckMelt'),
+					requestBody: settleBody,
+					responseCode: 0
+				}
+			]
+		})
+	});
+	const { container } = render(Logs);
+	expect((await screen.findByText('Public ID:')).parentElement?.textContent).toBe(
+		'Public ID: 0194b701'
+	);
+	expect(screen.getByText('Expiry:').parentElement?.textContent).toBe('Expiry: Never');
+	expect(screen.getByText('Settle · Preimage:').parentElement?.textContent).toBe(
+		'Settle · Preimage: [redacted]'
+	);
+	expect(screen.getByText('Settle · Fee paid satoshis:').parentElement?.textContent).toBe(
+		'Settle · Fee paid satoshis: 42'
+	);
+	expect(container.textContent).not.toContain('secret-preimage');
+});

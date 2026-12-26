@@ -8,7 +8,12 @@ import { secondFactor } from '#lib/api/second-factor.ts';
 import { createPasskey, passkeyProof } from '#lib/api/webauthn.ts';
 import {
 	BeginAddPasskeyResponseSchema,
-	GrantPermissionRequestSchema
+	GetSolvencyRequestSchema,
+	GrantPermissionRequestSchema,
+	ListAdminLogsRequestSchema,
+	ReconcileStuckMeltRequestSchema,
+	SetControlsRequestSchema,
+	SignInRequestSchema
 } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
 import { CHALLENGE, CREDENTIAL, passkey, refusal, signedIn } from '../../test/backend.ts';
 
@@ -126,7 +131,7 @@ test('the bearer token goes with every call once signed in', async () => {
 	expect(sent).toBe('Bearer session-token');
 });
 
-test('a logged request shows its fields and drops its proof', () => {
+test('a logged request shows readable fields, oneof empties, and drops its proof', () => {
 	const body = toBinary(
 		GrantPermissionRequestSchema,
 		create(GrantPermissionRequestSchema, {
@@ -138,10 +143,70 @@ test('a logged request shows its fields and drops its proof', () => {
 	);
 	const shown = loggedRequest(methodPath('GrantPermission'), body);
 	expect(shown).toEqual([
-		['publicId', 'abc'],
-		['method', 'GetSolvency'],
-		['never', '']
+		['Public ID', 'abc'],
+		['Method', 'GetSolvency'],
+		['Expiry', 'Never']
 	]);
 	expect(loggedRequest('/serialmint.admin.v1.AdminService/Gone', body)).toBeNull();
 	expect(loggedRequest(methodPath('GrantPermission'), new Uint8Array([255]))).toBeNull();
+});
+
+test('a logged request flattens nested messages after redaction and formats empty oneofs', () => {
+	const reconcile = toBinary(
+		ReconcileStuckMeltRequestSchema,
+		create(ReconcileStuckMeltRequestSchema, {
+			id: 48n,
+			resolution: {
+				case: 'settle',
+				value: { preimage: 'deadbeef', feePaidSatoshis: 42n }
+			}
+		})
+	);
+	expect(loggedRequest(methodPath('ReconcileStuckMelt'), reconcile)).toEqual([
+		['ID', '48'],
+		['Settle · Preimage', '[redacted]'],
+		['Settle · Fee paid satoshis', '42']
+	]);
+
+	const blankedByServer = toBinary(
+		ReconcileStuckMeltRequestSchema,
+		create(ReconcileStuckMeltRequestSchema, { id: 48n, resolution: { case: 'settle', value: {} } })
+	);
+	expect(loggedRequest(methodPath('ReconcileStuckMelt'), blankedByServer)).toEqual([
+		['ID', '48'],
+		['Resolution', 'Settle']
+	]);
+
+	const signIn = toBinary(
+		SignInRequestSchema,
+		create(SignInRequestSchema, {
+			email: 'a***@example.com',
+			secondFactor: { case: 'totpCode', value: '' }
+		})
+	);
+	expect(loggedRequest(methodPath('SignIn'), signIn)).toEqual([
+		['Email', 'a***@example.com'],
+		['Second factor', 'TOTP code']
+	]);
+
+	const controls = toBinary(
+		SetControlsRequestSchema,
+		create(SetControlsRequestSchema, {
+			mintDisabled: false,
+			motdUpdate: { case: 'keep', value: {} }
+		})
+	);
+	expect(loggedRequest(methodPath('SetControls'), controls)).toEqual([
+		['Mint disabled', 'false'],
+		['MOTD update', 'Keep']
+	]);
+
+	const emptyRead = toBinary(GetSolvencyRequestSchema, create(GetSolvencyRequestSchema, {}));
+	expect(loggedRequest(methodPath('GetSolvency'), emptyRead)).toEqual([]);
+
+	const emptyNested = toBinary(
+		ListAdminLogsRequestSchema,
+		create(ListAdminLogsRequestSchema, { order: {} })
+	);
+	expect(loggedRequest(methodPath('ListAdminLogs'), emptyNested)).toEqual([]);
 });
