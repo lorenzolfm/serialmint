@@ -6,6 +6,7 @@
 	import Loadable from '#lib/components/Loadable.svelte';
 	import MoreRows from '#lib/components/MoreRows.svelte';
 	import PageHead from '#lib/components/PageHead.svelte';
+	import RefreshButton from '#lib/components/RefreshButton.svelte';
 	import { api } from '#lib/api/client.ts';
 	import { ago, dateTime, plural } from '#lib/format.ts';
 	import type { DeadMessage } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
@@ -60,7 +61,13 @@
 	title="Dead messages"
 	about="Work the mint queued for itself and gave up on after too many failed attempts."
 >
-	<button type="button" onclick={() => void messages.refresh()}>Refresh</button>
+	{#if session.can('ListDeadMessages')}
+		<RefreshButton
+			loading={messages.first.loading}
+			loadedAtMilliseconds={messages.first.snapshot?.loadedAtMilliseconds ?? null}
+			onrefresh={messages.refresh}
+		/>
+	{/if}
 </PageHead>
 
 <Gate needs="ListDeadMessages">

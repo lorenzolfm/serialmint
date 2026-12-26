@@ -65,7 +65,7 @@
 		const { token } = await api().createMcpToken({ name, expiresAt, proof });
 		made = { name, token };
 		creating = false;
-		await tokens.refresh();
+		if (session.can('ListMcpTokens')) await tokens.refresh();
 	}
 
 	async function revoke() {
