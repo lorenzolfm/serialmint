@@ -140,7 +140,7 @@ footer {
 .coined .dotless {
   clip-path: inset(0.372em -1em -1em);
 }
-.blank {
+.coined .blank {
   opacity: 0.13;
 }
 .coined .stop {
@@ -359,13 +359,6 @@ footer {
   display: block;
   width: 100%;
   height: auto;
-}
-.admin figcaption {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip-path: inset(50%);
 }
 
 .why {

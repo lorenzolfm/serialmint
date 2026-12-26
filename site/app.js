@@ -54,7 +54,6 @@ function spending() {
     replies.forEach((reply, side) => {
       const won = side === winner;
       reply.textContent = won ? accepted : refused;
-      reply.classList.toggle("won", won);
       reply.classList.toggle("lost", !won);
     });
     till.classList.remove("open");

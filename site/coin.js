@@ -1,5 +1,5 @@
 const VERTEX = `#version 300 es
-in vec2 corner;
+layout(location = 0) in vec2 corner;
 void main() { gl_Position = vec4(corner, 0., 1.); }`;
 
 const FRAGMENT = `#version 300 es
@@ -12,6 +12,10 @@ uniform sampler2D relief;
 out vec4 color;
 const float HALF = .115;
 const float REEDS = 88.;
+const vec2 DROP = vec2(.10, -.13);
+const vec2 DROP_LIFTED = vec2(.55, -1.15);
+const float BLUR = .10;
+const float BLUR_LIFTED = .55;
 
 vec3 room(vec3 d) {
   float key = dot(d, normalize(vec3(-.66, .70, .42)));
@@ -88,13 +92,15 @@ void main() {
   lit = pow(max(lit, 0.), vec3(1. / 2.2));
 
   vec3 axis = turn * vec3(0., 0., 1.);
-  vec2 q = p - vec2(.10 + lift * .55, -.13 - lift * 1.15);
+  float fits = (middle.y / radius - 1. - BLUR + DROP.y) / (BLUR_LIFTED - DROP_LIFTED.y);
+  float high = min(lift, max(fits, 0.));
+  vec2 q = p - DROP - DROP_LIFTED * high;
   float flat_ = length(axis.xy);
   vec2 lean = flat_ > .001 ? axis.xy / flat_ : vec2(1., 0.);
   float thin = max(abs(axis.z), .0) + flat_ * HALF;
   vec2 s = vec2(dot(q, lean) / max(thin, .12), dot(q, vec2(-lean.y, lean.x)));
-  float blur = .10 + lift * .55;
-  float shadow = (1. - smoothstep(1. - blur, 1. + blur, length(s))) * mix(.42, .20, lift);
+  float blur = BLUR + BLUR_LIFTED * high;
+  float shadow = (1. - smoothstep(1. - blur, 1. + blur, length(s))) * mix(.42, .20, high);
 
   float alpha = sum.a + shadow * (1. - sum.a);
   color = vec4(lit * sum.a + vec3(.039, .169, .153) * shadow * (1. - sum.a), alpha);
@@ -197,7 +203,7 @@ function minted(canvas, density) {
   gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
   gl.enableVertexAttribArray(0);
-  gl.vertexAttribPointer(gl.getAttribLocation(program, "corner"), 2, gl.FLOAT, false, 0, 0);
+  gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
   const { edge, pixels } = engraving();
   gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
   gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
@@ -254,6 +260,8 @@ function letters(heading, word) {
     const text = walk.currentNode;
     const start = text.data.indexOf(word);
     if (start < 0) continue;
+    const dot = word.endsWith(".") ? word.length - 1 : word.indexOf("i");
+    if (dot < 0) break;
     const middle = text.splitText(start);
     middle.splitText(word.length);
     const whole = document.createElement("span");
@@ -265,12 +273,11 @@ function letters(heading, word) {
       return part;
     });
     middle.replaceWith(whole);
-    const last = parts.at(-1);
-    const slot = last.textContent === "." ? last : parts.find((part) => part.textContent === "i");
-    slot.classList.add(slot === last ? "stop" : "dotless");
+    const slot = parts[dot];
+    slot.classList.add(word[dot] === "." ? "stop" : "dotless");
     return { slot, parts };
   }
-  return null;
+  throw new Error(`no place for the coin on "${word}" in "${heading.textContent}"`);
 }
 
 function place({ slot }) {
@@ -302,9 +309,9 @@ function press(slot) {
   );
 }
 
-function knock({ slot, parts, step }, force) {
+function knock({ slot, parts, light }, force) {
   if (!parts || slot.classList.contains("stop")) return;
-  if (step) {
+  if (light) {
     press(slot);
     return;
   }
@@ -351,7 +358,7 @@ function throwing(paint, canvas) {
       const part = time / whole;
       const fall = time - up;
       pose.x = mix(from.x, to.x, part);
-      pose.y = apex + 0.5 * pull * fall * fall;
+      pose.y = fall < 0 ? apex + 0.5 * pull * fall * fall : mix(apex, to.y, (fall / down) ** 2);
       pose.lift = up > 0 ? Math.sin(Math.PI * part) : Math.cos((Math.PI / 2) * part);
       pose.lift *= high;
       const near = mix(from.r, to.r, part);
@@ -403,10 +410,14 @@ function throwing(paint, canvas) {
     get busy() {
       return flight !== null;
     },
-    at: () => home,
     settle: () => {
-      if (!home || flight) return;
-      Object.assign(pose, place(home));
+      if (!home) return;
+      const to = place(home);
+      if (flight) {
+        flight.to = to;
+        return;
+      }
+      Object.assign(pose, to);
       show();
     },
     tilt: (yaw, pitch) => {
@@ -414,7 +425,7 @@ function throwing(paint, canvas) {
       aim.pitch = pitch;
       wake();
     },
-    send: (slot, { toss = false, onLand = null, step = false } = {}) => {
+    send: (slot, { toss = false, onLand = null, quick = false } = {}) => {
       land();
       landed = onLand;
       const fresh = home === null;
@@ -436,8 +447,9 @@ function throwing(paint, canvas) {
         from.r = to.r;
       }
       const far = Math.hypot(to.x - from.x, to.y - from.y);
-      const pull = step && !lost ? STEP : PULL;
-      const rise = toss ? innerHeight * 0.42 : clamp(far * 0.3, to.r * (step ? 1.5 : 2.4), 260);
+      const hop = quick && !lost;
+      const pull = hop ? STEP : PULL;
+      const rise = toss ? innerHeight * 0.42 : clamp(far * 0.3, to.r * (quick ? 1.5 : 2.4), 260);
       const dropping = from.y < above + 40;
       const highest = Math.min(from.y, to.y) - rise;
       const apex = dropping ? from.y : Math.max(highest, Math.min(from.y, scrollY + to.r));
@@ -451,7 +463,7 @@ function throwing(paint, canvas) {
         down,
         way: to.x < from.x ? -1 : 1,
         spins: toss ? 3 : Math.max(1, Math.round((up + down) * 1.6)),
-        high: step && !lost ? 0.22 : clamp((up + down) / 0.7, 0.3, 1),
+        high: hop ? 0.22 : clamp((up + down) / 0.7, 0.3, 1),
         pull,
         start: performance.now(),
       };
@@ -461,11 +473,10 @@ function throwing(paint, canvas) {
 }
 
 function walking(coin, heading) {
-  const steps = [];
-  for (const { slot, parts } of heading) {
-    for (const part of parts) steps.push({ slot: part, parts, step: part !== slot });
-  }
-  const rests = steps.flatMap(({ step }, at) => (step ? [] : [at]));
+  const steps = heading.flatMap(({ slot, parts }) =>
+    parts.map((part) => ({ slot: part, parts, rest: part === slot })),
+  );
+  const homeAt = steps.findIndex(({ rest }) => rest);
   let at = -1;
   let trip = 0;
   let timer = 0;
@@ -480,19 +491,15 @@ function walking(coin, heading) {
     const next = (at + 1) % steps.length;
     const around = next === 0 && at > 0;
     at = next;
-    const { slot } = steps[at];
+    const { slot, parts, rest } = steps[at];
     const onLand = () => {
       slot.classList.remove("blank");
       if (mine !== trip) return;
       if (at === steps.length - 1) first = false;
-      if (rests.includes(at) && !first) wait(mine);
+      if (rest && !first) wait(mine);
       else go(mine);
     };
-    const stay = rests.includes(at) && !first;
-    coin.send(stay ? { ...steps[at], step: false } : { ...steps[at], step: true }, {
-      step: !around,
-      onLand,
-    });
+    coin.send({ slot, parts, light: first || !rest }, { quick: !around, onLand });
   };
   const wait = (mine) => {
     timer = setTimeout(() => (document.hidden ? wait(mine) : go(mine)), REST_FOR);
@@ -505,10 +512,10 @@ function walking(coin, heading) {
       clearTimeout(timer);
       if (calm.matches) {
         strike();
-        coin.send({ ...steps[rests[0]], step: false });
+        coin.send(steps[homeAt]);
         return;
       }
-      if (!first) at = rests[0] - 1;
+      if (!first) at = homeAt - 1;
       go(trip);
     },
     leave: () => {
@@ -602,16 +609,15 @@ async function mint() {
   if (!paint) return;
 
   const coin = throwing(paint, canvas);
-  const stops = headings.flatMap((heading) => {
+  const stops = headings.map((heading) => {
     if (heading === till) {
       const slots = [...till.querySelectorAll(".socket")].map((slot) => ({ slot }));
       const pay = (side, options) => coin.send(slots[side], options);
       const arrive = () => till.dispatchEvent(new CustomEvent("arrive", { detail: pay }));
-      return [{ slots, arrive }];
+      return { slots, arrive };
     }
     heading.setAttribute("aria-label", heading.textContent.replace(/\s+/g, " ").trim());
-    const slots = heading.dataset.coin.split(" ").map((word) => letters(heading, word));
-    return [{ slots: slots.filter(Boolean) }];
+    return { slots: heading.dataset.coin.split(" ").map((word) => letters(heading, word)) };
   });
   const stage = document.createElement("div");
   stage.className = "stage";
