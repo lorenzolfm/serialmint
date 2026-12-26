@@ -585,3 +585,51 @@ async fn with_no_provider_a_statement_records_nothing() {
         "{noop}"
     );
 }
+
+#[tokio::test]
+async fn liabilities_satoshis_runs_one_statement_and_never_reads_melt_quotes() {
+    let (test_database, database) = setup().await.unwrap();
+    let (client, connection) =
+        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    client.batch_execute("ALTER TABLE melt_quotes RENAME TO melt_quotes_gone").await.unwrap();
+
+    let recorded = Recorded::start();
+    let liabilities = database
+        .read(async |connection| {
+            database::queries::solvency::liabilities_satoshis(connection).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(liabilities, 0);
+
+    let attempts = recorded.attempts().unwrap();
+    let sites: Vec<_> = attempts
+        .iter()
+        .map(|(name, events)| {
+            let statements: Vec<_> = events
+                .iter()
+                .map(|event| (event.name.as_str(), event.text("code.file.path")))
+                .collect();
+            (name.as_str(), statements)
+        })
+        .collect();
+    assert_eq!(
+        sites,
+        [(
+            "read transaction",
+            vec![("SELECT", Some("database/src/queries/solvency.rs".to_owned()))]
+        )]
+    );
+
+    let snapshot_error = database
+        .read(async |connection| database::queries::solvency::snapshot(connection).await)
+        .await
+        .err()
+        .expect("a snapshot reads melt_quotes, so it fails without the table");
+    let database::Error::Query(diesel::result::Error::DatabaseError(_, refusal)) = &snapshot_error
+    else {
+        panic!("{snapshot_error:?}");
+    };
+    assert_eq!(refusal.message(), "relation \"melt_quotes\" does not exist");
+}

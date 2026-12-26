@@ -280,11 +280,12 @@ async fn liabilities_leave_room(
     amount: u64,
     liabilities_max: std::num::NonZeroU64,
 ) -> Result<bool, database::Error> {
-    let snapshot = database
-        .read(async |connection| database::queries::solvency::snapshot(connection).await)
+    let liabilities = database
+        .read(async |connection| {
+            database::queries::solvency::liabilities_satoshis(connection).await
+        })
         .await?;
-    Ok(snapshot
-        .liabilities_satoshis
+    Ok(liabilities
         .checked_add(amount)
         .is_some_and(|liabilities| liabilities <= liabilities_max.get()))
 }
