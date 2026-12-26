@@ -446,7 +446,7 @@ async fn serve(
             schedule: std::sync::Arc::clone(&schedule),
             outbox_addresses: serialmint::messages::ADDRESSES,
             reserves,
-            paying_account,
+            paying_account: paying_account.clone(),
             operator_info: std::sync::Arc::clone(&operator_info),
             operational_controls: operational_controls.clone(),
             mint_limits,
@@ -514,6 +514,8 @@ async fn serve(
                 database: databases.crons.clone(),
                 lightning: std::sync::Arc::clone(&lightning),
                 mint_keys: std::sync::Arc::clone(&mint_keys),
+                paying_account,
+                mint_limits,
             },
             draining.clone(),
         );

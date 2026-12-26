@@ -107,7 +107,7 @@ Check that litd is up, then check the balance and credit the account:
 
 ```sh
 litcli accounts list
-litcli accounts credit <account_id> <satoshis>
+litcli accounts update credit <account_id> <satoshis>
 ```
 
 Credit it with no more than the mint may lose. Melts work again without a restart. A melt can stay

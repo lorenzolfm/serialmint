@@ -1035,6 +1035,7 @@ histogram also has `_bucket`, `_sum` and `_count` series.
 | `serialmint_outbox_created_total` | `message_address` | Messages sent, once committed. |
 | `serialmint_outbox_processed_total` | `message_address`, `message_outcome` | Messages done. |
 | `serialmint_mint_settled_without_quote_total` | | Settled invoices that match no quote. |
+| `serialmint_mint_quote_liabilities_full_total` | | Mint quotes past the liability cap. |
 | `admin_logs_unanswered_total` | | Admin requests whose log holds no code. |
 | `mcp_calls_unanswered_total` | | MCP tool calls whose log holds no outcome. |
 | `db_client_operation_duration_seconds` | operation, call site, `error_type` | SQL statements. |
@@ -1052,11 +1053,14 @@ histogram also has `_bucket`, `_sum` and `_count` series.
 | `serialmint_solvency_ledger_anomalies` | | Keysets where spent proofs exceed issued. |
 | `serialmint_solvency_solvent` | | 1 when solvent, 0 when insolvent. |
 | `serialmint_solvency_reserve_check_errors_total` | `reason` | Failed LND reserve checks. |
+| `serialmint_paying_account_balance_satoshis_sat` | | Paying account balance reported by `litd`. |
+| `serialmint_paying_account_check_errors_total` | | Failed paying account balance checks. |
+| `serialmint_liabilities_max_satoshis_sat` | | Configured `MINT_LIABILITIES_MAX` cap. |
 
 - The solvency and balance series (`serialmint_outstanding_satoshis_sat` through
-  `serialmint_solvency_reserve_check_errors_total`) say how much money the mint holds and owes.
-  Whoever can read the whole job can read them, so decide that before you share it with a third
-  party.
+  `serialmint_liabilities_max_satoshis_sat`) say how much money the mint holds, owes and can pay
+  out. Whoever can read the whole job can read them, so decide that before you share it with a
+  third party.
 - Only the leader exports `serialmint_settlement_listening`, `serialmint_quotes` and
   `serialmint_outbox`. A leader that loses its lock keeps running as a standby and sets them to
   `0`. After a deploy, a former leader's last points linger for a few minutes. So take the `max`
@@ -1065,12 +1069,20 @@ histogram also has `_bucket`, `_sum` and `_count` series.
   not each failed try. A message that was handled but couldn't be deleted isn't counted yet: it is
   delivered again, and counts when it ends. A dead message that is revived counts again when it
   ends.
-- The solvency gauges come from whichever pod last ran `check-solvency`. Any other pod that ran it
-  before keeps exporting what it saw then, so with several pods their series can disagree.
+- The solvency, paying account and liability cap gauges come from whichever pod last ran
+  `check-solvency`. Any other pod that ran it before keeps exporting what it saw then, so with
+  several pods their series can disagree.
 - When the LND reserve check fails, `serialmint_solvency_ledger_anomalies` still updates, because
   it needs only PostgreSQL. So does `serialmint_channel_balance_satoshis_sat` on
   `wallet_unavailable`. The other solvency gauges keep exporting their last values, so
-  `serialmint_solvency_solvent` can read `1` throughout an LND outage.
+  `serialmint_solvency_solvent` can read `1` throughout an LND outage. The paying account and
+  liability cap series don't depend on that check.
+- `serialmint_liabilities_max_satoshis_sat` is exported only with `MINT_LIABILITIES_MAX` set, and
+  the paying account series only with `LND_PAY_MACAROON` set. When the paying account's balance
+  can't be read, `serialmint_paying_account_check_errors_total` rises and the gauge keeps its last
+  value, so alert on both. The read needs `offchain:read` on `LND_PAY_MACAROON`, which the macaroon
+  of a litd account has. For triage, see the
+  [liability reconciliation runbook](docs/runbooks/liability-reconciliation.md).
 - Solvency alerting: alert on `serialmint_solvency_uncovered_deficit_satoshis_sat > 0` or
   `serialmint_solvency_solvent == 0` for 2+ cron intervals (10+ minutes) to filter transient
   in-flight melt discrepancies. Force-closed channels covered by

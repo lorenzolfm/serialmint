@@ -206,7 +206,7 @@ async fn post_mint_quote(
 
     let deadline = tokio::time::Instant::now() + INVOICE_WAIT_MAX;
     for _ in 0..WATCH_UPDATES_MAX {
-        match tokio::time::timeout_at(deadline, watcher.next()).await {
+        match tokio::time::timeout_at(deadline, watcher.next_without_idle()).await {
             Ok(Ok(updated)) => {
                 if let Some(response) = format_quote_response(quote_id, &updated) {
                     return Ok(axum::Json(response));

@@ -107,6 +107,8 @@ pub const SETTLED_BATCH_MAX: usize = 100;
 
 pub const SETTLED_WITHOUT_QUOTE_METRIC: &str = "serialmint.mint.settled_without_quote";
 
+pub const LIABILITIES_FULL_METRIC: &str = "serialmint.mint.quote.liabilities_full";
+
 const _: () = assert!(!QUOTE_PURGE_GRACE.is_zero());
 const _: () = assert!(QUOTE_PURGE_GRACE.as_secs() > INVOICE_REQUEST_TIME_TO_LIVE.get().as_secs());
 
@@ -321,6 +323,14 @@ pub async fn quote_with_limits(
     if let Some(liabilities_max) = limits.liabilities_max
         && !liabilities_leave_room(database, amount, liabilities_max).await?
     {
+        let counter = opentelemetry::global::meter(crate::SERVICE_NAME)
+            .u64_counter(LIABILITIES_FULL_METRIC)
+            .with_description(
+                "Mint quotes refused because they would take liabilities past MINT_LIABILITIES_MAX",
+            )
+            .with_unit("{quote}")
+            .build();
+        counter.add(1, &[]);
         tracing::warn!(
             liabilities_max_satoshis = liabilities_max.get(),
             amount_satoshis = amount,
@@ -3829,5 +3839,97 @@ mod tests {
         assert_eq!(after.settle_index, 0);
         assert_eq!(after.synced_at, Some(recorded));
         assert!(after.read_at >= recorded);
+    }
+
+    #[tokio::test]
+    async fn quote_with_limits_records_liabilities_full_metric() {
+        let (_test_database, database, _mint_keys, _keyset) = setup(2).await;
+
+        let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+        let reader = opentelemetry_sdk::metrics::PeriodicReader::builder(exporter.clone()).build();
+        let meters =
+            opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader).build();
+        opentelemetry::global::set_meter_provider(meters.clone());
+
+        let read_metric = || {
+            meters.force_flush().unwrap();
+            let finished = exporter.get_finished_metrics().unwrap();
+            finished
+                .last()
+                .into_iter()
+                .flat_map(opentelemetry_sdk::metrics::data::ResourceMetrics::scope_metrics)
+                .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
+                .filter(|metric| metric.name() == crate::mint::LIABILITIES_FULL_METRIC)
+                .flat_map(|metric| {
+                    let opentelemetry_sdk::metrics::data::AggregatedMetrics::U64(
+                        opentelemetry_sdk::metrics::data::MetricData::Sum(sum),
+                    ) = metric.data()
+                    else {
+                        panic!("liabilities_full is a u64 counter sum");
+                    };
+                    sum.data_points()
+                        .map(opentelemetry_sdk::metrics::data::SumDataPoint::value)
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<u64>>()
+        };
+
+        let limits = crate::mint::MintLimits::new(10, 100, crate::mint::QUOTE_LIFE)
+            .unwrap()
+            .with_liabilities_max(std::num::NonZeroU64::new(50));
+
+        let out_of_range = crate::mint::quote_with_limits(
+            &database,
+            database::queries::keysets::MintUnit::Sat,
+            5,
+            None,
+            None,
+            &limits,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(out_of_range, crate::mint::QuoteOutcome::AmountOutOfRange));
+        assert_eq!(read_metric(), Vec::<u64>::new());
+
+        let quoted = crate::mint::quote_with_limits(
+            &database,
+            database::queries::keysets::MintUnit::Sat,
+            30,
+            None,
+            None,
+            &limits,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(quoted, crate::mint::QuoteOutcome::Quoted { .. }));
+        assert_eq!(read_metric(), Vec::<u64>::new());
+
+        let refused = crate::mint::quote_with_limits(
+            &database,
+            database::queries::keysets::MintUnit::Sat,
+            51,
+            None,
+            None,
+            &limits,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(refused, crate::mint::QuoteOutcome::LiabilitiesFull));
+        assert_eq!(read_metric(), vec![1]);
+
+        let refused_again = crate::mint::quote_with_limits(
+            &database,
+            database::queries::keysets::MintUnit::Sat,
+            60,
+            None,
+            None,
+            &limits,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(refused_again, crate::mint::QuoteOutcome::LiabilitiesFull));
+        assert_eq!(read_metric(), vec![2]);
+
+        meters.shutdown().unwrap();
     }
 }

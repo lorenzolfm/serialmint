@@ -2309,6 +2309,7 @@ struct FakeInvoice {
 pub struct FakeLightning {
     state: std::sync::Mutex<FakeState>,
     reserves_held: tokio::sync::RwLock<()>,
+    invoices_held: tokio::sync::RwLock<()>,
 }
 
 #[cfg(feature = "testing")]
@@ -2325,6 +2326,7 @@ impl FakeLightning {
         Self {
             state: std::sync::Mutex::new(FakeState::default()),
             reserves_held: tokio::sync::RwLock::new(()),
+            invoices_held: tokio::sync::RwLock::new(()),
         }
     }
 
@@ -2336,6 +2338,10 @@ impl FakeLightning {
 
     pub async fn hold_reserve_balances(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
         self.reserves_held.write().await
+    }
+
+    pub async fn hold_invoices(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
+        self.invoices_held.write().await
     }
 
     fn lock_state(&self) -> std::sync::MutexGuard<'_, FakeState> {
@@ -2565,6 +2571,7 @@ impl Lightning for FakeLightning {
         Box<dyn Future<Output = Result<AddInvoiceOutcome, LightningError>> + Send + 'client>,
     > {
         Box::pin(async move {
+            drop(self.invoices_held.read().await);
             let mut state = self.lock_state();
             state.check_failure()?;
             let now = state.now_override.unwrap_or_else(crate::clock::now_utc);

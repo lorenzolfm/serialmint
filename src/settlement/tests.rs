@@ -511,6 +511,8 @@ async fn backstop_cron_credits_settlements_while_subscriber_is_down_and_reconnec
         mint_keys: std::sync::Arc::new(
             features::keysets::MintKeys::new(cashu::testing::seed()).unwrap(),
         ),
+        paying_account: None,
+        mint_limits: features::mint::MintLimits::DEFAULT,
     };
     let crate::crons::MintInvoicesSettled::Reconciled(outcome) = database::within(
         database::Budget::of(2),
@@ -579,6 +581,8 @@ async fn subscriber_records_sync_watermark_when_idle_allowing_purge_past_grace()
         mint_keys: std::sync::Arc::new(
             features::keysets::MintKeys::new(cashu::testing::seed()).unwrap(),
         ),
+        paying_account: None,
+        mint_limits: features::mint::MintLimits::DEFAULT,
     };
     let (purge_stop, _purge_guard) = stop::new();
     let before_subscriber = database::within(
