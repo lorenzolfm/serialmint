@@ -448,7 +448,8 @@
             src = sources.fmtRust;
             text = ''
               ${seesEveryTest}
-              cargo fmt --all -- --check
+              RUSTFMT=${import ./nix/rustfmt.nix { inherit pkgs toolchain; }} \
+                cargo fmt --all -- --check
             '';
           };
 
