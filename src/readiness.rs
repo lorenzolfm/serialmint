@@ -268,25 +268,28 @@ pub(crate) fn disabled_cron_keys(
         .collect()
 }
 
+pub(crate) fn format_cron_and_outbox_registrations(
+    crons_count: usize,
+    handlers_count: usize,
+) -> String {
+    let crons = if crons_count == 1 { "cron" } else { "crons" };
+    let handlers = if handlers_count == 1 { "outbox handler" } else { "outbox handlers" };
+    format!("{crons_count} {crons} and {handlers_count} {handlers} registered")
+}
+
 pub(crate) fn evaluate_cron_and_outbox(disabled_crons: &[&'static str]) -> CheckResult {
-    let crons_count = serialmint::crons::CRONS.len();
-    let handlers_count = serialmint::messages::HANDLERS.len();
+    let registered = format_cron_and_outbox_registrations(
+        serialmint::crons::CRONS.len(),
+        serialmint::messages::HANDLERS.len(),
+    );
     if !disabled_crons.is_empty() {
         return CheckResult {
             name: "cron_and_outbox",
             status: CheckStatus::Warn,
-            detail: format!(
-                "{crons_count} crons and {handlers_count} outbox handlers registered \
-                 (disabled crons: {})",
-                disabled_crons.join(", "),
-            ),
+            detail: format!("{registered} (disabled crons: {})", disabled_crons.join(", ")),
         };
     }
-    CheckResult {
-        name: "cron_and_outbox",
-        status: CheckStatus::Pass,
-        detail: format!("{crons_count} crons and {handlers_count} outbox handlers registered"),
-    }
+    CheckResult { name: "cron_and_outbox", status: CheckStatus::Pass, detail: registered }
 }
 
 pub(crate) fn evaluate_operational_controls(
@@ -596,6 +599,21 @@ mod tests {
 
         let pass = crate::readiness::evaluate_cron_and_outbox(&[]);
         assert_eq!(pass.status, crate::readiness::CheckStatus::Pass);
+        assert_eq!(
+            pass.detail,
+            crate::readiness::format_cron_and_outbox_registrations(
+                serialmint::crons::CRONS.len(),
+                serialmint::messages::HANDLERS.len(),
+            ),
+        );
+        assert_eq!(
+            crate::readiness::format_cron_and_outbox_registrations(1, 2),
+            "1 cron and 2 outbox handlers registered",
+        );
+        assert_eq!(
+            crate::readiness::format_cron_and_outbox_registrations(2, 1),
+            "2 crons and 1 outbox handler registered",
+        );
 
         let at = time::OffsetDateTime::UNIX_EPOCH;
         let by_public_id = database::types::Uuidv7::new(database::testing::transaction_at(at));
