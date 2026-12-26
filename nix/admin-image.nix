@@ -1,7 +1,6 @@
 {
   pkgs,
   web,
-  revision,
   source,
 }:
 let
@@ -91,20 +90,22 @@ let
     "${config settings}"
   ];
 
-  image = pkgs.dockerTools.buildLayeredImage {
-    name = "serialmint-admin";
-    tag = "local";
-    extraCommands = "mkdir --mode=1777 tmp";
-    config = {
-      Entrypoint = entrypoint { upstream = "serialmint-admin:50052"; };
-      ExposedPorts."${port}/tcp" = { };
-      User = "65532:65532";
-      Labels = {
-        "org.opencontainers.image.revision" = revision;
-        "org.opencontainers.image.source" = source;
+  imageAt =
+    revision:
+    pkgs.dockerTools.buildLayeredImage {
+      name = "serialmint-admin";
+      tag = "local";
+      extraCommands = "mkdir --mode=1777 tmp";
+      config = {
+        Entrypoint = entrypoint { upstream = "serialmint-admin:50052"; };
+        ExposedPorts."${port}/tcp" = { };
+        User = "65532:65532";
+        Labels = {
+          "org.opencontainers.image.revision" = revision;
+          "org.opencontainers.image.source" = source;
+        };
       };
     };
-  };
 
   upstream = pkgs.writeText "upstream.py" ''
     import http.server
@@ -137,9 +138,17 @@ let
     socketserver.UnixStreamServer(sys.argv[1], Echo).serve_forever()
   '';
 
-  serves =
+  servesAt =
+    revision:
+    let
+      image = imageAt revision;
+    in
     pkgs.runCommand "serialmint-admin-image-serves"
       {
+        builds = [
+          image
+          web
+        ];
         nativeBuildInputs = [
           pkgs.curl
           pkgs.jq
@@ -190,12 +199,16 @@ let
           fi
         }
         expect /healthz 204 no-store
-        for page in / /account /admins /controls /crons /keysets /logs /melts /messages; do
+        for page in / /account /admins /controls /crons /keysets /logs /mcp-tokens /melts \
+          /messages; do
           expect "$page" 200 no-store
           grep --quiet 'http-equiv="content-security-policy"' body
+          test "$(grep --only-matching '<title>' body | wc --lines)" = 1
         done
         expect /nothing 404 ""
         grep --quiet '<html' body
+        test "$(grep --only-matching '<title>.*</title>' body)" = \
+          '<title>serialmint admin</title>'
         expect /fonts/libre-franklin/latin.woff2 200 'public, max-age=86400'
         script="$(cd ${web} && find _app/immutable -name '*.js' | sort | head --lines 1)"
         expect "/$script" 200 'public, max-age=31536000, immutable'
@@ -214,9 +227,10 @@ let
           "http://admin$method")"
         test "$got" = 413
 
-        touch "$out"
+        mkdir "$out"
+        ln --symbolic --target-directory="$out" ${web}
       '';
 in
 {
-  inherit image serves;
+  inherit imageAt servesAt;
 }

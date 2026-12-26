@@ -353,6 +353,7 @@ pub(crate) async fn rest(
     let trusted_proxies = std::sync::Arc::clone(&state.trusted_proxies);
     let listener = crate::serve::limit::Limited::new(
         listener,
+        telemetry::Listener::Rest,
         CLIENT_CONNECTIONS_MAX,
         CLIENT_CONNECTIONS_PER_IP_MAX,
         CLIENT_WAIT_MAX,
@@ -363,6 +364,27 @@ pub(crate) async fn rest(
     let router =
         handlers::rest::router_with::<crate::serve::idle::Serving>(state, draining, quote_limits);
     serve_on(listener, router, shutdown).await
+}
+
+pub(crate) async fn mcp(
+    listener: tokio::net::TcpListener,
+    state: handlers::mcp::McpState,
+    trusted_proxies: std::sync::Arc<features::forwarded::TrustedProxies>,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<(), stop::Error> {
+    let listener = crate::serve::limit::Limited::new(
+        listener,
+        telemetry::Listener::Mcp,
+        CLIENT_CONNECTIONS_MAX,
+        CLIENT_CONNECTIONS_PER_IP_MAX,
+        CLIENT_WAIT_MAX,
+        CLIENT_CONNECTION_LIFETIME_MAX,
+        trusted_proxies,
+        &telemetry::meter(),
+    );
+    handlers::mcp::routes::<crate::serve::idle::Serving>(state)
+        .serve_with(|served| serve_on(listener, served, shutdown))
+        .await
 }
 
 struct PerConnection {
@@ -408,6 +430,8 @@ mod admin_tests;
 mod grpc_limit_tests;
 #[cfg(test)]
 mod grpc_web_tests;
+#[cfg(test)]
+mod mcp_tests;
 #[cfg(test)]
 mod rest_abuse_tests;
 #[cfg(test)]

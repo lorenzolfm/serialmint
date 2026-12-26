@@ -1,0 +1,357 @@
+pub const ARGUMENTS_BYTES_MAX: usize = crate::admin_logs::BODY_BYTES_MAX;
+
+#[derive(Debug)]
+pub enum Error {
+    Database(database::Error),
+    Seal(seal::SealError),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Database(error) => write!(formatter, "an MCP call wasn't logged: {error}"),
+            Self::Seal(error) => {
+                write!(formatter, "an MCP call's arguments weren't sealed for its log: {error}")
+            },
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+#[derive(Debug)]
+#[must_use = "a call is answered once its tool returns"]
+pub struct Opened {
+    id: database::types::McpCallId,
+    answered: bool,
+}
+
+impl Drop for Opened {
+    fn drop(&mut self) {
+        if !self.answered {
+            static UNANSWERED: std::sync::OnceLock<opentelemetry::metrics::Counter<u64>> =
+                std::sync::OnceLock::new();
+            let unanswered = UNANSWERED.get_or_init(|| {
+                opentelemetry::global::meter(crate::SERVICE_NAME)
+                    .u64_counter("mcp.calls.unanswered")
+                    .with_description("MCP tool calls whose outcome their log doesn't hold")
+                    .with_unit("{call}")
+                    .build()
+            });
+            unanswered.add(1, &[]);
+        }
+    }
+}
+
+pub struct Caller<T: crate::mcp_tools::Tool> {
+    permitted: crate::admin_permissions::Permitted,
+    _tool: std::marker::PhantomData<fn() -> T>,
+}
+
+impl<T: crate::mcp_tools::Tool> Caller<T> {
+    #[must_use]
+    pub const fn permitted(&self) -> &crate::admin_permissions::Permitted {
+        &self.permitted
+    }
+}
+
+pub struct Call<'a, Input, Invalid> {
+    pub token: &'a crate::mcp_tokens::Token,
+    pub arguments: &'a [u8],
+    pub input: Result<Input, Invalid>,
+    pub commit: Option<database::queries::admin_logs::Commit>,
+    pub trace_id: Option<database::queries::admin_logs::TraceId>,
+}
+
+#[must_use]
+pub enum OpenOutcome<T: crate::mcp_tools::Tool, Input, Invalid> {
+    Opened { opened: Opened, caller: Caller<T>, input: Input },
+    Invalid(Invalid),
+    Forbidden,
+    NoToken,
+}
+
+enum Recorded<T: crate::mcp_tools::Tool> {
+    Allowed(database::types::McpCallId, Caller<T>),
+    Forbidden,
+    NoToken,
+}
+
+pub async fn open<T: crate::mcp_tools::Tool, Input, Invalid>(
+    database: &database::Pool,
+    cipher: &impl seal::Seal,
+    call: Call<'_, Input, Invalid>,
+) -> Result<OpenOutcome<T, Input, Invalid>, Error> {
+    let Call { token, arguments, input, commit, trace_id } = call;
+    let valid = input.is_ok();
+    assert!(
+        arguments.len() <= ARGUMENTS_BYTES_MAX,
+        "{}: a call's arguments are bounded",
+        arguments.len()
+    );
+    let digest = token.digest();
+    let arguments: seal::Ciphertext<database::queries::mcp_calls::ArgumentsClass> =
+        cipher.seal(arguments).map_err(Error::Seal)?;
+    let recorded = database.write(async move |connection| {
+        let found = crate::mcp_tokens::unended_with_its_admin(connection, &digest).await?;
+        let Some((token, creator)) = found else {
+            return Ok(Recorded::NoToken);
+        };
+        let call = database::queries::mcp_calls::NewCall {
+            token: token.id,
+            tool: T::NAME,
+            arguments: &arguments,
+            commit,
+            trace_id,
+        };
+        let id = database::queries::mcp_calls::create(connection, call).await?;
+        let permitted =
+            crate::admin_permissions::permitted_to(connection, creator, T::PERMISSION).await?;
+        let Ok(permitted) = permitted else {
+            let forbidden = database::queries::mcp_calls::Outcome::Forbidden;
+            database::queries::mcp_calls::answer(connection, id, forbidden).await?;
+            return Ok(Recorded::Forbidden);
+        };
+        if !valid {
+            let invalid = database::queries::mcp_calls::Outcome::InvalidArguments;
+            database::queries::mcp_calls::answer(connection, id, invalid).await?;
+        }
+        Ok(Recorded::Allowed(id, Caller { permitted, _tool: std::marker::PhantomData }))
+    });
+    Ok(match recorded.await.map_err(Error::Database)? {
+        Recorded::Allowed(id, caller) => match input {
+            Ok(input) => {
+                OpenOutcome::Opened { opened: Opened { id, answered: false }, caller, input }
+            },
+            Err(invalid) => OpenOutcome::Invalid(invalid),
+        },
+        Recorded::Forbidden => OpenOutcome::Forbidden,
+        Recorded::NoToken => OpenOutcome::NoToken,
+    })
+}
+
+pub async fn answer(
+    database: &database::Pool,
+    mut opened: Opened,
+    outcome: database::queries::mcp_calls::Outcome,
+) -> Result<(), database::Error> {
+    let id = opened.id;
+    let answered = database.write(async move |connection| {
+        database::queries::mcp_calls::answer(connection, id, outcome).await
+    });
+    let answered = answered.await;
+    opened.answered = answered.is_ok();
+    answered
+}
+
+#[cfg(test)]
+mod tests {
+    use seal::Open as _;
+
+    const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    fn call<'a>(
+        token: &'a crate::mcp_tokens::Token,
+        input: Result<u8, &'static str>,
+    ) -> crate::mcp_calls::Call<'a, u8, &'static str> {
+        crate::mcp_calls::Call {
+            token,
+            arguments: b"{\"one\":1}",
+            input,
+            commit: database::queries::admin_logs::Commit::new(COMMIT).ok(),
+            trace_id: database::queries::admin_logs::TraceId::new([0xab; 16]),
+        }
+    }
+
+    async fn open<T: crate::mcp_tools::Tool>(
+        database: &database::Pool,
+        call: crate::mcp_calls::Call<'_, u8, &'static str>,
+    ) -> crate::mcp_calls::OpenOutcome<T, u8, &'static str> {
+        crate::mcp_calls::open(database, &seal::testing::cipher(), call).await.unwrap()
+    }
+
+    async fn calls(setup: &crate::admin_sessions::tests::Setup) -> Vec<String> {
+        let select = "SELECT concat_ws(' ', name, tool, coalesce(outcome::text, 'unanswered'))
+                      FROM mcp_calls JOIN mcp_tokens ON mcp_tokens.id = mcp_token_id
+                        LEFT JOIN mcp_call_answers ON mcp_call_id = mcp_calls.id
+                      ORDER BY mcp_calls.id";
+        let rows = setup.client.query(select, &[]).await.unwrap();
+        rows.iter().map(|row| row.get(0)).collect()
+    }
+
+    #[tokio::test]
+    async fn a_call_is_logged_before_it_runs_and_answered_after() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let token = crate::mcp_tokens::tests::token(&setup).await;
+
+        let opened =
+            open::<crate::mcp_tools::GetSolvency>(&setup.database, call(&token, Ok(7))).await;
+
+        let crate::mcp_calls::OpenOutcome::Opened { opened, caller, input } = opened else {
+            panic!("a live token whose admin may call the tool");
+        };
+        assert_eq!(input, 7);
+        caller.permitted().assert_to(crate::admin_permissions::Permission::GET_SOLVENCY);
+        assert_eq!(calls(&setup).await, ["a token get_solvency unanswered"]);
+        let select = "SELECT arguments, trace_id::bytea, commit::text FROM mcp_calls";
+        let row = setup.client.query_one(select, &[]).await.unwrap();
+        let sealed: Vec<u8> = row.get(0);
+        let cipher = seal::testing::cipher();
+        let arguments: Vec<u8> =
+            cipher.open::<seal::AdminLog, Vec<u8>, _>(sealed.as_slice()).unwrap();
+        assert_eq!(arguments, b"{\"one\":1}");
+        assert_eq!(row.get::<_, Vec<u8>>(1), [0xab; 16]);
+        assert_eq!(row.get::<_, String>(2), COMMIT);
+
+        let refused = database::queries::mcp_calls::Outcome::Refused;
+        crate::mcp_calls::answer(&setup.database, opened, refused).await.unwrap();
+        assert_eq!(calls(&setup).await, ["a token get_solvency refused"]);
+    }
+
+    async fn forbidden<T: crate::mcp_tools::Tool>(
+        setup: &crate::admin_sessions::tests::Setup,
+        token: &crate::mcp_tokens::Token,
+    ) -> bool {
+        let live = crate::mcp_tokens::authenticate(&setup.database, token).await.unwrap();
+        let crate::mcp_tokens::AuthenticateOutcome::Live(live) = live else {
+            panic!("a live token");
+        };
+        let opened = open::<T>(&setup.database, call(token, Ok(7))).await;
+        let forbidden = matches!(opened, crate::mcp_calls::OpenOutcome::Forbidden);
+        assert_eq!(live.may_call::<T>(), !forbidden, "a listed tool is one that opens");
+        forbidden
+    }
+
+    #[tokio::test]
+    async fn a_call_takes_its_tool_s_own_grant_and_is_logged_forbidden_without_it() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let token = crate::mcp_tokens::tests::token(&setup).await;
+
+        assert!(!forbidden::<crate::mcp_tools::GetSolvency>(&setup, &token).await);
+        assert!(forbidden::<crate::mcp_tools::GetControls>(&setup, &token).await);
+        let invalid = open::<crate::mcp_tools::GetControls>(&setup.database, call(&token, Err("")));
+        assert!(matches!(invalid.await, crate::mcp_calls::OpenOutcome::Forbidden));
+        let invalid = open::<crate::mcp_tools::GetSolvency>(&setup.database, call(&token, Err("")));
+        assert!(matches!(invalid.await, crate::mcp_calls::OpenOutcome::Invalid("")));
+
+        assert_eq!(
+            calls(&setup).await,
+            [
+                "a token get_solvency unanswered",
+                "a token get_controls forbidden",
+                "a token get_controls forbidden",
+                "a token get_solvency invalid_arguments",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_grant_revoked_or_expired_is_gone_from_the_next_call() {
+        for ended in [
+            "revoked_at = clock.now, revoked_by_admin_user_id = granted_by_admin_user_id",
+            "expires_at = clock.now",
+        ] {
+            let setup = crate::admin_sessions::tests::setup().await;
+            let token = crate::mcp_tokens::tests::token(&setup).await;
+            setup.pass(std::time::Duration::from_secs(1));
+            assert!(!forbidden::<crate::mcp_tools::GetSolvency>(&setup, &token).await, "{ended}");
+
+            crate::mcp_tokens::tests::end_grants(&setup, "GetSolvency", ended).await;
+
+            assert!(forbidden::<crate::mcp_tools::GetSolvency>(&setup, &token).await, "{ended}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_admin_whose_password_must_change_calls_no_tool() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let token = crate::mcp_tokens::tests::token(&setup).await;
+        let issue = "UPDATE admin_user_passwords SET source = 'issued'";
+        setup.client.batch_execute(issue).await.unwrap();
+        assert!(forbidden::<crate::mcp_tools::GetSolvency>(&setup, &token).await);
+    }
+
+    #[tokio::test]
+    async fn a_token_no_longer_live_logs_no_call() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let token = crate::mcp_tokens::tests::token(&setup).await;
+        setup.pass(crate::mcp_tokens::tests::DAY);
+        let opened =
+            open::<crate::mcp_tools::GetSolvency>(&setup.database, call(&token, Ok(7))).await;
+        assert!(matches!(opened, crate::mcp_calls::OpenOutcome::NoToken));
+        assert_eq!(calls(&setup).await, Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn calls_of_one_token_at_once_on_two_pods_are_each_logged_and_answered() {
+        const ROUNDS: usize = 50;
+        let setup = crate::admin_sessions::tests::setup().await;
+        let token = crate::mcp_tokens::tests::token(&setup).await;
+        let pods = [
+            crate::admin_permissions::tests::pod(&setup),
+            crate::admin_permissions::tests::pod(&setup),
+        ];
+        let rounds = async |database: &database::Pool| {
+            for _ in 0..ROUNDS {
+                let call = call(&token, Ok(7));
+                let crate::mcp_calls::OpenOutcome::Opened { opened, .. } =
+                    open::<crate::mcp_tools::GetSolvency>(database, call).await
+                else {
+                    panic!("a live token whose admin may call the tool");
+                };
+                let answered = database::queries::mcp_calls::Outcome::Answered;
+                crate::mcp_calls::answer(database, opened, answered).await.unwrap();
+            }
+        };
+
+        tokio::join!(rounds(&pods[0]), rounds(&pods[1]));
+
+        let calls = calls(&setup).await;
+        assert_eq!(calls.len(), 2 * ROUNDS);
+        assert!(calls.iter().all(|call| call == "a token get_solvency answered"), "{calls:?}");
+    }
+
+    #[tokio::test]
+    async fn a_call_whose_outcome_is_not_logged_is_counted() {
+        let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+        let provider = opentelemetry_sdk::metrics::SdkMeterProvider::builder()
+            .with_periodic_exporter(exporter.clone())
+            .build();
+        opentelemetry::global::set_meter_provider(provider.clone());
+        let setup = crate::admin_sessions::tests::setup().await;
+        let token = crate::mcp_tokens::tests::token(&setup).await;
+        for answered in [true, false, false] {
+            let opened =
+                open::<crate::mcp_tools::GetSolvency>(&setup.database, call(&token, Ok(7))).await;
+            let crate::mcp_calls::OpenOutcome::Opened { opened, .. } = opened else {
+                panic!("a live token whose admin may call the tool");
+            };
+            if answered {
+                let outcome = database::queries::mcp_calls::Outcome::Answered;
+                crate::mcp_calls::answer(&setup.database, opened, outcome).await.unwrap();
+            }
+        }
+
+        provider.force_flush().unwrap();
+        let finished = exporter.get_finished_metrics().unwrap();
+        let unanswered: Vec<u64> = finished
+            .last()
+            .unwrap()
+            .scope_metrics()
+            .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
+            .filter(|metric| metric.name() == "mcp.calls.unanswered")
+            .flat_map(|metric| {
+                let opentelemetry_sdk::metrics::data::AggregatedMetrics::U64(
+                    opentelemetry_sdk::metrics::data::MetricData::Sum(sum),
+                ) = metric.data()
+                else {
+                    panic!("mcp.calls.unanswered is a sum of whole numbers");
+                };
+                sum.data_points()
+                    .map(opentelemetry_sdk::metrics::data::SumDataPoint::value)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(unanswered, [2]);
+    }
+}

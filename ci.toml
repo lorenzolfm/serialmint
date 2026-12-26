@@ -1,11 +1,5 @@
 [nix]
 systems = ["x86_64-linux"]
-extra_outputs = [
-  "packages.{system}.deploy",
-  "packages.{system}.deps",
-  "packages.{system}.depsCheck",
-  "packages.{system}.depsTest",
-]
 
 [[steps]]
 name = "deny-live"
@@ -14,15 +8,7 @@ command = ["nix", "run", "--no-update-lock-file", ".#dev", "--", "deny"]
 [[steps]]
 name = "lint-against-base"
 command = [
-  "nix", "develop", "--no-update-lock-file", ".", "--command",
-  "bash", "nix/against-base.sh", "lint",
-]
-
-[[steps]]
-name = "migrations-only-grow"
-command = [
-  "nix", "develop", "--no-update-lock-file", ".", "--command",
-  "bash", "nix/against-base.sh", "migrations-grow",
+  "nix", "develop", "--no-update-lock-file", ".", "--command", "bash", "nix/against-base.sh",
 ]
 
 [[steps]]
@@ -33,31 +19,50 @@ arch = "x86_64-linux"
 timeout_secs = 5400
 needs = [
   "adminImage",
-  "adminWeb",
   "clippy",
-  "deny",
   "deny-live",
-  "dev",
-  "fmtNix",
-  "fmtProto",
-  "fmtRust",
-  "formatter",
   "image",
-  "lineWidth",
   "lint",
   "lint-against-base",
   "migrations",
-  "migrations-only-grow",
-  "package",
-  "packages.x86_64-linux.deploy",
-  "packages.x86_64-linux.deps",
-  "packages.x86_64-linux.depsCheck",
-  "packages.x86_64-linux.depsTest",
-  "selectExpressionsAreOneValue",
   "testOnlyQueries",
   "testPostgres",
   "tests",
-  "vulnixWhitelist",
 ]
 secrets = ["GHCR_USERNAME", "GHCR_TOKEN", "HOMELAB_REPO_TOKEN", "HOMELAB_DEPLOY_KEY"]
 command = ["nix", "run", "--no-update-lock-file", ".#deploy"]
+
+[[steps]]
+name = "filters"
+when.event = ["pull_request", "workflow_dispatch"]
+when.paths = [
+  ".config/nextest.toml",
+  "**/clippy.toml",
+  "admin/buf.gen.yaml",
+  "ci.toml",
+  "database/tests/clippy_canaries.rs",
+  "deny.toml",
+  "diesel.toml",
+  "flake.lock",
+  "flake.nix",
+  "nix/**",
+  "rust-toolchain.toml",
+  "rustfmt.toml",
+]
+arch = "x86_64-linux"
+needs = [
+  "adminImage",
+  "clippy",
+  "image",
+  "lint",
+  "migrations",
+  "testOnlyQueries",
+  "tests",
+]
+timeout_secs = 7200
+command = [
+  "nix", "build", "--no-update-lock-file", "--no-link", "--print-build-logs",
+  "--max-jobs", "2",
+  ".#lib.x86_64-linux.filters",
+  ".#lib.x86_64-linux.oneJobPerBuild",
+]

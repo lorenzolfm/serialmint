@@ -203,6 +203,17 @@ impl Setup {
         Ok(client)
     }
 
+    async fn password_set_at(
+        &self,
+        id: database::types::AdminUserId,
+    ) -> Result<time::OffsetDateTime, tokio_postgres::Error> {
+        let query = "SELECT (extract(epoch FROM set_at) * 1000000)::int8 \
+                     FROM admin_user_passwords \
+                     WHERE admin_user_id = $1";
+        let microseconds: i64 = self.look().await?.query_one(query, &[&*id]).await?.get(0);
+        Ok(at(microseconds))
+    }
+
     async fn touch(&self, id: database::types::AdminSessionId) -> Result<(), database::Error> {
         self.database
             .write(async move |connection| {
@@ -341,7 +352,7 @@ async fn a_new_admin_is_found_by_its_email_s_tag_with_no_failure_lockout_or_deac
     let admin = setup.admin("admin@example.com").await.unwrap();
 
     assert_eq!(admin.created_at, start());
-    assert_eq!(admin.password.set_at, start());
+    assert_eq!(setup.password_set_at(admin.id).await.unwrap(), start());
     assert_eq!(admin.password.source, database::queries::admin_user_passwords::Source::Issued);
     assert_eq!(admin.deactivated_at, None);
     assert_eq!(setup.locked_until(admin.id).await.unwrap(), None);
@@ -615,7 +626,10 @@ async fn a_chosen_password_stores_its_hash_at_the_transaction_s_time() {
 
     let changed = setup.reread(id).await.unwrap();
     assert_eq!(changed.password.hash.as_str(), stored);
-    assert_eq!(changed.password.set_at, start() + std::time::Duration::from_secs(1));
+    assert_eq!(
+        setup.password_set_at(id).await.unwrap(),
+        start() + std::time::Duration::from_secs(1)
+    );
     assert_eq!(changed.password.source, database::queries::admin_user_passwords::Source::Chosen);
     assert_eq!(changed.created_at, start());
 }
@@ -636,7 +650,7 @@ async fn a_rehash_stores_its_hash_and_keeps_when_and_how_the_password_was_set() 
 
     let rehashed = setup.reread(id).await.unwrap();
     assert_eq!(rehashed.password.hash.as_str(), stored);
-    assert_eq!(rehashed.password.set_at, start());
+    assert_eq!(setup.password_set_at(id).await.unwrap(), start());
     assert_eq!(rehashed.password.source, database::queries::admin_user_passwords::Source::Issued);
 }
 
@@ -671,7 +685,10 @@ async fn a_password_is_neither_chosen_nor_rehashed_from_a_hash_it_no_longer_hold
     assert!(matches!(written, database::Error::RowCount { .. }), "{written:?}");
     let kept = setup.reread(id).await.unwrap();
     assert_eq!(kept.password.hash.as_str(), stored);
-    assert_eq!(kept.password.set_at, start() + std::time::Duration::from_secs(1));
+    assert_eq!(
+        setup.password_set_at(id).await.unwrap(),
+        start() + std::time::Duration::from_secs(1)
+    );
 }
 
 #[tokio::test]

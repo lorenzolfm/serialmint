@@ -65,6 +65,7 @@ flate2 = { workspace = true }
 futures-util = { workspace = true }
 handlers = { workspace = true, features = ["testing"] }
 lightning-invoice = { workspace = true }
+mcp = { workspace = true, features = ["testing"] }
 opentelemetry = { workspace = true, features = ["trace"] }
 opentelemetry-proto = { workspace = true }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
@@ -99,6 +100,7 @@ members = [
   "features",
   "handlers",
   "keytext",
+  "mcp",
   "password",
   "seal",
   "stop",
@@ -167,6 +169,7 @@ k256 = { version = "0.14.0", features = [
 ], default-features = false }
 keytext = { path = "keytext" }
 lightning-invoice = { version = "0.34.2", features = ["std"], default-features = false }
+mcp = { path = "mcp" }
 opentelemetry = { version = "0.33.1", default-features = false }
 opentelemetry_sdk = { version = "0.33.1", features = [
   "internal-logs",

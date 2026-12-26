@@ -14,14 +14,6 @@ pub struct Context {
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
-pub trait InDatabase: features::outbox::Message {
-    fn handle(
-        connection: &mut database::WriteConnection<'_>,
-        id: database::queries::outbox::MessageId,
-        message: &Self,
-    ) -> impl Future<Output = Result<(), database::Error>> + Send;
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Delivery {
     pub id: database::queries::outbox::MessageId,
@@ -46,36 +38,6 @@ pub trait Outside: features::outbox::Message {
     ) -> impl Future<Output = Result<(), Error>> + Send;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum InDatabaseMode {
-    PerPod,
-    Serial,
-}
-
-impl InDatabaseMode {
-    const fn stored(self) -> database::queries::outbox::Concurrency {
-        match self {
-            Self::PerPod => database::queries::outbox::Concurrency::Concurrent,
-            Self::Serial => database::queries::outbox::Concurrency::Serial,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Mode {
-    InDatabase(InDatabaseMode),
-    Outside(features::outbox::Concurrency),
-}
-
-impl Mode {
-    const fn handling(self) -> &'static str {
-        match self {
-            Self::InDatabase(_) => "in_database",
-            Self::Outside(_) => "outside",
-        }
-    }
-}
-
 #[derive(Debug, PartialEq, Eq)]
 enum Delivered {
     Handled,
@@ -98,7 +60,7 @@ fn timed_out() -> Delivered {
 
 pub struct Handler {
     address: database::queries::outbox::Address,
-    mode: Mode,
+    concurrency: features::outbox::Concurrency,
     deliver: fn(
         Context,
         Writes,
@@ -109,31 +71,8 @@ pub struct Handler {
 
 impl Handler {
     #[must_use]
-    pub const fn in_database<M: InDatabase>() -> Self {
-        let mode = match M::CONCURRENCY {
-            features::outbox::Concurrency::Serial => InDatabaseMode::Serial,
-            features::outbox::Concurrency::Concurrent(slots) => {
-                assert!(
-                    slots.get().get() == 1,
-                    "an in-database handler runs at most one message at once"
-                );
-                InDatabaseMode::PerPod
-            },
-        };
-        Self {
-            address: M::ADDRESS,
-            mode: Mode::InDatabase(mode),
-            deliver: deliver_in_database::<M>,
-        }
-    }
-
-    #[must_use]
     pub const fn outside<M: Outside>() -> Self {
-        Self {
-            address: M::ADDRESS,
-            mode: Mode::Outside(M::CONCURRENCY),
-            deliver: deliver_outside::<M>,
-        }
+        Self { address: M::ADDRESS, concurrency: M::CONCURRENCY, deliver: deliver_outside::<M> }
     }
 }
 
@@ -144,34 +83,6 @@ fn decoded<M: features::outbox::Message>(
     serde_json::from_value(value).map_err(|error| Delivered::Undecoded {
         type_name: std::any::type_name::<M>(),
         error: error.to_string(),
-    })
-}
-
-fn deliver_in_database<M: InDatabase>(
-    _context: Context,
-    writes: Writes,
-    claimed: database::queries::outbox::Claimed,
-    deadline: tokio::time::Instant,
-) -> DeliveryFuture {
-    Box::pin(async move {
-        let message = match decoded::<M>(&claimed) {
-            Ok(message) => message,
-            Err(failed) => return failed,
-        };
-        let (id, hold, message) = (claimed.id(), claimed.hold(), std::sync::Arc::new(message));
-        let handled = writes.write(async move |connection| {
-            if !database::queries::outbox::finish(connection, hold).await? {
-                return Ok(false);
-            }
-            M::handle(connection, id, &message).await?;
-            Ok(true)
-        });
-        match tokio::time::timeout_at(deadline, handled).await {
-            Err(_elapsed) => timed_out(),
-            Ok(Ok(true)) => Delivered::Handled,
-            Ok(Ok(false)) => Delivered::Lost,
-            Ok(Err(error)) => Delivered::Failed(error.to_string()),
-        }
     })
 }
 
@@ -281,18 +192,11 @@ impl Outbox {
             return Err(HandlersError::TooMany(handlers.len()));
         }
         let mut slots_total: u16 = 0;
-        let mut has_in_database = false;
         for (index, handler) in handlers.iter().enumerate() {
             if handlers[..index].iter().any(|before| before.address == handler.address) {
                 return Err(HandlersError::SameAddress(handler.address));
             }
-            match handler.mode {
-                Mode::InDatabase(_) => has_in_database = true,
-                Mode::Outside(concurrency) => slots_total += concurrency.slots().get(),
-            }
-        }
-        if has_in_database {
-            slots_total += 1;
+            slots_total += handler.concurrency.slots().get();
         }
         if slots_total > features::outbox::SLOTS_MAX {
             return Err(HandlersError::Slots(slots_total));
@@ -512,159 +416,66 @@ impl Load {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum InDatabaseLoad {
-    Idle { backlogged: bool },
-    Running { index: usize },
-}
+struct SlotId(usize);
 
-impl InDatabaseLoad {
-    const fn in_flight(self) -> u16 {
-        match self {
-            Self::Idle { .. } => 0,
-            Self::Running { .. } => 1,
-        }
-    }
-
-    const fn room(self, mode: InDatabaseMode) -> database::queries::outbox::Room {
-        match self {
-            Self::Idle { .. } => database::queries::outbox::Room::Shared(mode.stored()),
-            Self::Running { .. } => database::queries::outbox::Room::Full,
-        }
-    }
-
-    const fn wants_claim(self, wanted: bool) -> bool {
-        match self {
-            Self::Idle { backlogged } => wanted || backlogged,
-            Self::Running { .. } => false,
-        }
-    }
-
-    fn record_claim(&mut self, claimed: Option<usize>) {
-        match self {
-            Self::Idle { backlogged } => {
-                if let Some(index) = claimed {
-                    *self = Self::Running { index };
-                } else {
-                    *backlogged = false;
-                }
-            },
-            Self::Running { .. } => {
-                assert!(claimed.is_none(), "claimed an in-database message while one ran");
-            },
-        }
-    }
-
-    fn finish_one(&mut self, finished: usize) {
-        match *self {
-            Self::Running { index } => {
-                assert_eq!(index, finished, "in-database slot {finished} ended while {index} ran");
-                *self = Self::Idle { backlogged: true };
-            },
-            Self::Idle { .. } => unreachable!("a delivery ended that wasn't in flight"),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SlotId {
-    Outside(usize),
-    InDatabase(usize),
-}
-
-struct OutsideSlot {
+struct Slot {
     handler: &'static Handler,
     load: Load,
 }
 
-struct InDatabaseSlots {
-    handlers: Vec<(&'static Handler, InDatabaseMode)>,
-    load: InDatabaseLoad,
-}
-
 struct Loads {
-    outside: Vec<OutsideSlot>,
-    in_database: Option<InDatabaseSlots>,
+    slots: Vec<Slot>,
 }
 
 impl Loads {
     fn new(handlers: &[&'static Handler]) -> Self {
-        let mut outside = Vec::new();
-        let mut in_database = Vec::new();
-        for &handler in handlers {
-            match handler.mode {
-                Mode::InDatabase(mode) => in_database.push((handler, mode)),
-                Mode::Outside(features::outbox::Concurrency::Concurrent(slots)) => {
-                    outside.push(OutsideSlot {
-                        handler,
-                        load: Load::Concurrent(ConcurrentLoad::empty(slots)),
-                    });
-                },
-                Mode::Outside(features::outbox::Concurrency::Serial) => outside.push(OutsideSlot {
-                    handler,
-                    load: Load::Serial(SerialLoad::Idle { backlogged: false }),
-                }),
-            }
-        }
-        let in_database = (!in_database.is_empty()).then_some(InDatabaseSlots {
-            handlers: in_database,
-            load: InDatabaseLoad::Idle { backlogged: false },
-        });
-        Self { outside, in_database }
+        let slots = handlers
+            .iter()
+            .map(|&handler| {
+                let load = match handler.concurrency {
+                    features::outbox::Concurrency::Concurrent(slots) => {
+                        Load::Concurrent(ConcurrentLoad::empty(slots))
+                    },
+                    features::outbox::Concurrency::Serial => {
+                        Load::Serial(SerialLoad::Idle { backlogged: false })
+                    },
+                };
+                Slot { handler, load }
+            })
+            .collect();
+        Self { slots }
     }
 
     fn in_flight(&self) -> usize {
-        let outside: usize =
-            self.outside.iter().map(|slot| usize::from(slot.load.in_flight())).sum();
-        let in_database =
-            self.in_database.as_ref().map_or(0, |slots| usize::from(slots.load.in_flight()));
-        outside + in_database
+        self.slots.iter().map(|slot| usize::from(slot.load.in_flight())).sum()
     }
 
     fn wants_claim(&self, wanted: bool) -> bool {
-        self.outside.iter().any(|slot| slot.load.wants_claim(wanted))
-            || self.in_database.as_ref().is_some_and(|slots| slots.load.wants_claim(wanted))
+        self.slots.iter().any(|slot| slot.load.wants_claim(wanted))
     }
 
     fn rooms(&self) -> database::queries::outbox::Rooms {
-        let count =
-            self.outside.len() + self.in_database.as_ref().map_or(0, |db| db.handlers.len());
+        let count = self.slots.len();
         assert!(count > 0, "a claim of no address claims nothing");
         assert!(count <= database::queries::outbox::ADDRESSES_MAX);
-        let mut entries = Vec::with_capacity(count);
-        for slot in &self.outside {
-            entries.push(database::queries::outbox::AddressRoom {
+        let entries = self
+            .slots
+            .iter()
+            .map(|slot| database::queries::outbox::AddressRoom {
                 address: slot.handler.address,
                 room: slot.load.room(),
-            });
-        }
-        if let Some(in_database) = &self.in_database {
-            for &(handler, mode) in &in_database.handlers {
-                entries.push(database::queries::outbox::AddressRoom {
-                    address: handler.address,
-                    room: in_database.load.room(mode),
-                });
-            }
-        }
+            })
+            .collect();
         database::queries::outbox::Rooms::new(entries)
             .unwrap_or_else(|error: database::queries::outbox::RoomsError| unreachable!("{error}"))
     }
 
     fn slot_of(&self, address: database::queries::outbox::Address) -> (SlotId, &'static Handler) {
         if let Some((index, slot)) =
-            self.outside.iter().enumerate().find(|(_, slot)| slot.handler.address == address)
+            self.slots.iter().enumerate().find(|(_, slot)| slot.handler.address == address)
         {
             assert_eq!(slot.handler.address, address);
-            return (SlotId::Outside(index), slot.handler);
-        }
-        if let Some(in_database) = &self.in_database
-            && let Some((index, &(handler, _))) = in_database
-                .handlers
-                .iter()
-                .enumerate()
-                .find(|(_, (handler, _))| handler.address == address)
-        {
-            assert_eq!(handler.address, address);
-            return (SlotId::InDatabase(index), handler);
+            return (SlotId(index), slot.handler);
         }
         unreachable!("{address:?}: a claim of the handlers' addresses gave another");
     }
@@ -672,46 +483,19 @@ impl Loads {
     fn record_claim(&mut self, taken: &[database::queries::outbox::Address]) {
         assert!(taken.len() <= usize::from(features::outbox::SLOTS_MAX));
         let mut accounted = 0_usize;
-        for slot in &mut self.outside {
+        for slot in &mut self.slots {
             let took = taken.iter().filter(|address| **address == slot.handler.address).count();
             accounted += took;
             let took = u16::try_from(took).unwrap_or_else(|_| unreachable!("{took}"));
             slot.load.record_claim(took);
         }
-        if let Some(in_database) = &mut self.in_database {
-            let mut claimed = None;
-            for (index, &(handler, _)) in in_database.handlers.iter().enumerate() {
-                let took = taken.iter().filter(|address| **address == handler.address).count();
-                accounted += took;
-                if took > 0 {
-                    assert_eq!(took, 1, "{took} of 1");
-                    assert!(claimed.is_none(), "two in-database messages claimed at once");
-                    claimed = Some(index);
-                }
-            }
-            in_database.load.record_claim(claimed);
-        }
         assert_eq!(accounted, taken.len(), "{accounted} of {} taken", taken.len());
     }
 
     fn finish_one(&mut self, slot: SlotId) {
-        match slot {
-            SlotId::Outside(index) => {
-                assert!(index < self.outside.len(), "slot index {index} of {}", self.outside.len());
-                self.outside[index].load.finish_one();
-            },
-            SlotId::InDatabase(index) => {
-                let Some(in_database) = &mut self.in_database else {
-                    unreachable!("an in-database delivery ended with no in-database handler");
-                };
-                assert!(
-                    index < in_database.handlers.len(),
-                    "in-database slot index {index} of {}",
-                    in_database.handlers.len()
-                );
-                in_database.load.finish_one(index);
-            },
-        }
+        let index = slot.0;
+        assert!(index < self.slots.len(), "slot index {index} of {}", self.slots.len());
+        self.slots[index].load.finish_one();
     }
 }
 
@@ -958,13 +742,12 @@ pub async fn run(
                 let deadline = began + database::queries::outbox::HANDLING_MAX;
                 for message in claim.messages {
                     let (slot, handler) = loads.slot_of(message.address());
-                    let handling = handler.mode.handling();
                     let span = tracing::info_span!(
                         parent: &span,
                         "outbox message",
                         message.id = %*message.id(),
                         message.address = message.address().get(),
-                        message.kind = handling,
+                        message.kind = "outside",
                         message.tries = message.tries().get(),
                     );
                     let (context, writes) = (context.clone(), writes.clone());
@@ -1333,16 +1116,6 @@ mod tests {
         const CONCURRENCY: crate::outbox::Concurrency = crate::outbox::Concurrency::concurrent(1);
     }
 
-    impl crate::outbox::InDatabase for Third {
-        fn handle(
-            _: &mut database::WriteConnection<'_>,
-            _: crate::outbox::MessageId,
-            _: &Self,
-        ) -> impl Future<Output = Result<(), database::Error>> {
-            std::future::ready(Ok(()))
-        }
-    }
-
     #[derive(serde::Serialize, serde::Deserialize)]
     struct Wide<const SLOTS: u16>;
 
@@ -1365,24 +1138,6 @@ mod tests {
         }
     }
 
-    #[derive(serde::Serialize, serde::Deserialize)]
-    struct Alone;
-
-    impl crate::outbox::Message for Alone {
-        const ADDRESS: crate::outbox::Address = crate::outbox::Address::new("alone");
-        const KIND: crate::outbox::Kind = crate::outbox::Kind::Lasting;
-        const CONCURRENCY: crate::outbox::Concurrency = crate::outbox::Concurrency::Serial;
-    }
-
-    impl crate::outbox::InDatabase for Alone {
-        fn handle(
-            _: &mut database::WriteConnection<'_>,
-            _: crate::outbox::MessageId,
-            _: &Self,
-        ) -> impl Future<Output = Result<(), database::Error>> {
-            std::future::ready(Ok(()))
-        }
-    }
     static UNIQUE: [crate::outbox::Handler; 2] =
         [crate::outbox::Handler::outside::<First>(), crate::outbox::Handler::outside::<Second>()];
     static SAME: [crate::outbox::Handler; 3] = [
@@ -1396,8 +1151,8 @@ mod tests {
         let outbox = crate::outbox::Outbox::new(&UNIQUE).unwrap();
         assert_eq!(outbox.addresses(), [First::ADDRESS, Second::ADDRESS]);
         let loads = outbox.loads();
-        assert_eq!(loads.slot_of(First::ADDRESS).0, crate::outbox::SlotId::Outside(0));
-        assert_eq!(loads.slot_of(Second::ADDRESS).0, crate::outbox::SlotId::Outside(1));
+        assert_eq!(loads.slot_of(First::ADDRESS).0, crate::outbox::SlotId(0));
+        assert_eq!(loads.slot_of(Second::ADDRESS).0, crate::outbox::SlotId(1));
         let none: [crate::outbox::Address; 0] = [];
         assert_eq!(crate::outbox::Outbox::new(&[]).unwrap().addresses(), none);
 
@@ -1408,13 +1163,9 @@ mod tests {
 
     static TWELVE_AT_ONCE: [crate::outbox::Handler; 1] =
         [crate::outbox::Handler::outside::<Wide<12>>()];
-    static ONE_IN_DATABASE: [crate::outbox::Handler; 1] =
-        [crate::outbox::Handler::in_database::<Third>()];
-    static SERIAL_IN_DATABASE: [crate::outbox::Handler; 1] =
-        [crate::outbox::Handler::in_database::<Alone>()];
 
     #[test]
-    fn slots_are_one_to_twelve_and_in_database_runs_one_at_most() {
+    fn slots_are_one_to_twelve() {
         for count in [1, 2, 12] {
             assert_eq!(crate::outbox::Slots::new(count).map(|s| s.get().get()), Ok(count));
         }
@@ -1423,25 +1174,21 @@ mod tests {
             assert_eq!(error, crate::outbox::SlotsError(count));
             assert_eq!(error.to_string(), format!("{count} slots, where a handler runs 1 to 12"));
         }
-        for handlers in [&TWELVE_AT_ONCE, &ONE_IN_DATABASE, &SERIAL_IN_DATABASE] {
-            assert!(crate::outbox::Outbox::new(handlers).is_ok());
-        }
+        assert!(crate::outbox::Outbox::new(&TWELVE_AT_ONCE).is_ok());
     }
 
-    static FIVE_IN_ALL: [crate::outbox::Handler; 4] = [
-        crate::outbox::Handler::outside::<First>(),
+    static TWELVE_IN_ALL: [crate::outbox::Handler; 2] = [
+        crate::outbox::Handler::outside::<Wide<11>>(),
         crate::outbox::Handler::outside::<Second>(),
-        crate::outbox::Handler::in_database::<Third>(),
-        crate::outbox::Handler::in_database::<Alone>(),
     ];
     static THIRTEEN_IN_ALL: [crate::outbox::Handler; 2] = [
         crate::outbox::Handler::outside::<Wide<12>>(),
-        crate::outbox::Handler::in_database::<Alone>(),
+        crate::outbox::Handler::outside::<Second>(),
     ];
 
     #[test]
     fn a_pod_runs_twelve_at_once_at_most_of_all_its_addresses() {
-        assert!(crate::outbox::Outbox::new(&FIVE_IN_ALL).is_ok());
+        assert!(crate::outbox::Outbox::new(&TWELVE_IN_ALL).is_ok());
         let error = crate::outbox::Outbox::new(&THIRTEEN_IN_ALL).err().unwrap();
         assert_eq!(error, crate::outbox::HandlersError::Slots(13));
         assert_eq!(error.to_string(), "the handlers run 13 at once, where a pod runs 12 at most");
@@ -1463,10 +1210,6 @@ mod tests {
     const FULL: database::queries::outbox::Room = database::queries::outbox::Room::Full;
     const SERIAL: database::queries::outbox::Room =
         database::queries::outbox::Room::Open(database::queries::outbox::OpenRoom::Serial);
-    const SHARED_CONCURRENT: database::queries::outbox::Room =
-        database::queries::outbox::Room::Shared(database::queries::outbox::Concurrency::Concurrent);
-    const SHARED_SERIAL: database::queries::outbox::Room =
-        database::queries::outbox::Room::Shared(database::queries::outbox::Concurrency::Serial);
 
     #[test]
     fn an_address_tracks_its_room_and_backlog_across_claims_and_finished_deliveries() {
@@ -1495,20 +1238,14 @@ mod tests {
         let now = tokio::time::Instant::now();
         let soon = now + std::time::Duration::from_secs(1);
         assert_eq!(
-            crate::outbox::finish_delivery(
-                &mut loads,
-                Ok((crate::outbox::SlotId::Outside(1), None))
-            ),
+            crate::outbox::finish_delivery(&mut loads, Ok((crate::outbox::SlotId(1), None))),
             None
         );
         assert_eq!(loads.rooms(), expected(FULL, SERIAL));
         assert!(loads.wants_claim(false));
 
         assert_eq!(
-            crate::outbox::finish_delivery(
-                &mut loads,
-                Ok((crate::outbox::SlotId::Outside(0), Some(soon))),
-            ),
+            crate::outbox::finish_delivery(&mut loads, Ok((crate::outbox::SlotId(0), Some(soon)))),
             Some(soon)
         );
         assert_eq!(loads.rooms(), expected(concurrent(1), SERIAL));
@@ -1517,81 +1254,14 @@ mod tests {
         loads.record_claim(&[]);
         assert!(!loads.wants_claim(false));
         assert_eq!(
-            crate::outbox::finish_delivery(
-                &mut loads,
-                Ok((crate::outbox::SlotId::Outside(0), None))
-            ),
+            crate::outbox::finish_delivery(&mut loads, Ok((crate::outbox::SlotId(0), None))),
             None
         );
         assert_eq!(
-            crate::outbox::finish_delivery(
-                &mut loads,
-                Ok((crate::outbox::SlotId::Outside(0), None))
-            ),
+            crate::outbox::finish_delivery(&mut loads, Ok((crate::outbox::SlotId(0), None))),
             None
         );
         assert_eq!(loads.rooms(), expected(concurrent(3), SERIAL));
-    }
-
-    #[test]
-    fn in_database_handlers_share_one_slot_across_all_of_their_addresses() {
-        let outbox = crate::outbox::Outbox::new(&FIVE_IN_ALL).unwrap();
-        let mut loads = outbox.loads();
-        let expected = |first, second, third, alone| {
-            database::queries::outbox::Rooms::new(vec![
-                room(First::ADDRESS, first),
-                room(Second::ADDRESS, second),
-                room(Third::ADDRESS, third),
-                room(Alone::ADDRESS, alone),
-            ])
-            .unwrap()
-        };
-
-        assert_eq!(loads.slot_of(Third::ADDRESS).0, crate::outbox::SlotId::InDatabase(0));
-        assert_eq!(loads.slot_of(Alone::ADDRESS).0, crate::outbox::SlotId::InDatabase(1));
-        assert_eq!(
-            loads.rooms(),
-            expected(concurrent(3), SERIAL, SHARED_CONCURRENT, SHARED_SERIAL)
-        );
-
-        loads.record_claim(&[Third::ADDRESS]);
-        assert_eq!(loads.in_flight(), 1);
-        assert_eq!(loads.rooms(), expected(concurrent(3), SERIAL, FULL, FULL));
-        assert!(!loads.wants_claim(false));
-
-        assert_eq!(
-            crate::outbox::finish_delivery(
-                &mut loads,
-                Ok((crate::outbox::SlotId::InDatabase(0), None)),
-            ),
-            None
-        );
-        assert_eq!(loads.in_flight(), 0);
-        assert!(loads.wants_claim(false));
-        assert_eq!(
-            loads.rooms(),
-            expected(concurrent(3), SERIAL, SHARED_CONCURRENT, SHARED_SERIAL)
-        );
-
-        loads.record_claim(&[]);
-        assert!(!loads.wants_claim(false));
-    }
-
-    #[test]
-    #[should_panic = "two in-database messages claimed at once"]
-    fn a_claim_that_took_two_in_database_addresses_is_a_bug() {
-        let outbox = crate::outbox::Outbox::new(&FIVE_IN_ALL).unwrap();
-        let mut loads = outbox.loads();
-        loads.record_claim(&[Third::ADDRESS, Alone::ADDRESS]);
-    }
-
-    #[test]
-    #[should_panic = "claimed an in-database message while one ran"]
-    fn a_claim_that_took_an_in_database_message_while_one_ran_is_a_bug() {
-        let outbox = crate::outbox::Outbox::new(&FIVE_IN_ALL).unwrap();
-        let mut loads = outbox.loads();
-        loads.record_claim(&[Third::ADDRESS]);
-        loads.record_claim(&[Alone::ADDRESS]);
     }
 
     #[test]
@@ -1646,10 +1316,7 @@ mod tests {
     fn a_delivery_that_ends_with_none_in_flight_is_a_bug() {
         let outbox = crate::outbox::Outbox::new(&UNIQUE).unwrap();
         let mut loads = outbox.loads();
-        let _ = crate::outbox::finish_delivery(
-            &mut loads,
-            Ok((crate::outbox::SlotId::Outside(0), None)),
-        );
+        let _ = crate::outbox::finish_delivery(&mut loads, Ok((crate::outbox::SlotId(0), None)));
     }
 
     #[test]
@@ -1657,10 +1324,7 @@ mod tests {
     fn a_delivery_with_an_out_of_bounds_index_is_a_bug() {
         let outbox = crate::outbox::Outbox::new(&UNIQUE).unwrap();
         let mut loads = outbox.loads();
-        let _ = crate::outbox::finish_delivery(
-            &mut loads,
-            Ok((crate::outbox::SlotId::Outside(2), None)),
-        );
+        let _ = crate::outbox::finish_delivery(&mut loads, Ok((crate::outbox::SlotId(2), None)));
     }
 
     #[test]

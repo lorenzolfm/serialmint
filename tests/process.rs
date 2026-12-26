@@ -8,6 +8,8 @@ mod collector;
 mod leader;
 #[path = "process/lnd.rs"]
 mod lnd;
+#[path = "process/mcp.rs"]
+mod mcp;
 #[path = "process/postgres.rs"]
 mod postgres;
 #[path = "process/shutdown.rs"]
@@ -70,6 +72,7 @@ const LND_TLS_CERT: (&str, &str) = (
 );
 const LND_MACAROON: (&str, &str) = ("LND_MACAROON", "0102030405060708090a0b0c0d0e0f10");
 const ADMIN_SOCKET: (&str, &str) = ("ADMIN_GRPC_SOCKET", "127.0.0.1:0");
+const MCP_SOCKET: (&str, &str) = ("MCP_SOCKET", "127.0.0.1:0");
 const ADMIN_SLOTS: (&str, &str) = ("ADMIN_HASHER_SLOTS", "1");
 const ERROR_FLOOR: (&str, &str) = ("ADMIN_ERROR_FLOOR_MILLIS", "1");
 const TRUSTED: (&str, &str) = ("TRUSTED_PROXIES", "none");
@@ -250,7 +253,7 @@ const DATABASE: &[(&str, &str)] = &[("DATABASE_URL", NO_DATABASE)];
 
 #[tokio::test]
 async fn a_wrong_setting_stops_the_boot_and_is_named() {
-    let refusals: [Refused; 25] = [
+    let refusals: [Refused; 27] = [
         Refused {
             name: "missing",
             base: Some(settings()),
@@ -326,6 +329,20 @@ async fn a_wrong_setting_stops_the_boot_and_is_named() {
             over: None,
             environment: DATABASE,
             error: "GRPC_SOCKET=localhost: invalid socket address syntax",
+        },
+        Refused {
+            name: "mcp_bad",
+            base: Some(settings()),
+            over: Some("MCP_SOCKET=localhost\n"),
+            environment: DATABASE,
+            error: "MCP_SOCKET: invalid socket address syntax",
+        },
+        Refused {
+            name: "mcp_empty",
+            base: Some(settings()),
+            over: None,
+            environment: &[("DATABASE_URL", NO_DATABASE), ("MCP_SOCKET", "")],
+            error: "MCP_SOCKET: empty",
         },
         Refused {
             name: "not_in_base",
@@ -697,7 +714,8 @@ async fn a_mint_seed_other_than_the_databases_stops_the_boot() {
     assert!(!ended.stdout.contains(other[0].1), "{}", ended.stdout);
 
     let lnd = lnd::MockLnd::start(LND_MACAROON.1).await;
-    for (overrides, expected) in [(&other[..], "fail"), (&[][..], "pass")] {
+    let capped = [("MINT_LIABILITIES_MAX", "1000000")];
+    for (overrides, expected) in [(&other[..], "fail"), (&capped[..], "pass")] {
         let output = tokio::time::timeout(
             WAIT_MAX,
             booted::command("doctor_mint_seed", test_database.url(), Some(&lnd), overrides)
@@ -749,7 +767,7 @@ async fn an_undersized_database_stops_the_boot_before_migrating() {
 
 #[tokio::test]
 async fn a_socket_that_cant_be_bound_stops_the_boot_and_is_logged() {
-    for variable in ["GRPC_SOCKET", "REST_SOCKET", "ADMIN_GRPC_SOCKET"] {
+    for variable in ["GRPC_SOCKET", "REST_SOCKET", "ADMIN_GRPC_SOCKET", "MCP_SOCKET"] {
         let collector = collector::Collector::start().await;
         let endpoint = collector.endpoint();
         let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -764,6 +782,7 @@ async fn a_socket_that_cant_be_bound_stops_the_boot_and_is_logged() {
             ("GRPC_SOCKET", grpc),
             ("REST_SOCKET", rest),
             ("ADMIN_GRPC_SOCKET", admin),
+            ("MCP_SOCKET", address("MCP_SOCKET")),
             ADMIN_SLOTS,
             ERROR_FLOOR,
             TRUSTED,
@@ -2022,6 +2041,133 @@ async fn doctor_unmigrated_database_reports_preflight_diagnostics_and_schema_cre
         ))
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn doctor_probes_paying_macaroon_when_database_is_unmigrated_or_unavailable() {
+    const REFUSED: &str = "0f0e0d0c0b0a0908";
+    let unpaying = [
+        ("info", "read"),
+        ("invoices", "read"),
+        ("invoices", "write"),
+        ("offchain", "read"),
+        ("onchain", "read"),
+        ("macaroon", "read"),
+    ];
+    let lnd = lnd::MockLnd::start_with_permissions(LND_MACAROON.1, &unpaying).await;
+    let extra = [("LND_PAY_MACAROON", REFUSED)];
+
+    let empty_database = database::testing::empty_test_database().await;
+    let unmigrated = tokio::time::timeout(
+        WAIT_MAX,
+        booted::command("doctor_unmigrated_pay_macaroon", empty_database.url(), Some(&lnd), &extra)
+            .args(["doctor", "--json"])
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(unmigrated.status.code(), Some(1));
+    assert_eq!(String::from_utf8(unmigrated.stderr).unwrap(), "");
+    let unmigrated_stdout = String::from_utf8(unmigrated.stdout).unwrap();
+    assert!(!unmigrated_stdout.contains(REFUSED), "{unmigrated_stdout}");
+    let unmigrated_report: serde_json::Value = serde_json::from_str(&unmigrated_stdout).unwrap();
+    let unmigrated_probe = unmigrated_report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["name"] == "lnd_probe")
+        .unwrap();
+    assert_eq!(unmigrated_probe["status"], "warn", "{unmigrated_probe}");
+    let unmigrated_detail = unmigrated_probe["detail"].as_str().unwrap();
+    assert!(unmigrated_detail.contains("waits for migrations"), "{unmigrated_probe}");
+    assert!(unmigrated_detail.contains("LND_PAY_MACAROON"), "{unmigrated_probe}");
+
+    let unavailable = tokio::time::timeout(
+        WAIT_MAX,
+        booted::command("doctor_unavailable_pay_macaroon", NO_DATABASE, Some(&lnd), &extra)
+            .args(["doctor", "--json"])
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(unavailable.status.code(), Some(1));
+    assert_eq!(String::from_utf8(unavailable.stderr).unwrap(), "");
+    let unavailable_stdout = String::from_utf8(unavailable.stdout).unwrap();
+    assert!(!unavailable_stdout.contains(REFUSED), "{unavailable_stdout}");
+    let unavailable_report: serde_json::Value = serde_json::from_str(&unavailable_stdout).unwrap();
+    let unavailable_probe = unavailable_report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["name"] == "lnd_probe")
+        .unwrap();
+    assert_eq!(unavailable_probe["status"], "warn", "{unavailable_probe}");
+    let unavailable_detail = unavailable_probe["detail"].as_str().unwrap();
+    assert!(unavailable_detail.contains("no database"), "{unavailable_probe}");
+    assert!(unavailable_detail.contains("LND_PAY_MACAROON"), "{unavailable_probe}");
+}
+
+#[tokio::test]
+async fn doctor_warns_when_mint_liabilities_max_is_unset_and_passes_when_set() {
+    let test_database = database::testing::test_database().await;
+    let lnd = lnd::MockLnd::start(LND_MACAROON.1).await;
+
+    let unset = tokio::time::timeout(
+        WAIT_MAX,
+        booted::command("doctor_liabilities_unset", test_database.url(), Some(&lnd), &[])
+            .args(["doctor", "--json"])
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(unset.status.code(), Some(0));
+    assert_eq!(String::from_utf8(unset.stderr).unwrap(), "");
+    let unset_report: serde_json::Value = serde_json::from_slice(&unset.stdout).unwrap();
+    assert_eq!(unset_report["ok"], true, "{unset_report}");
+    let unset_env = unset_report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["name"] == "environment")
+        .unwrap();
+    assert_eq!(unset_env["status"], "warn", "{unset_env}");
+    assert!(
+        unset_env["detail"]
+            .as_str()
+            .unwrap()
+            .contains("MINT_LIABILITIES_MAX is unset, so outstanding ecash has no cap"),
+        "{unset_env}",
+    );
+
+    let set = tokio::time::timeout(
+        WAIT_MAX,
+        booted::command(
+            "doctor_liabilities_set",
+            test_database.url(),
+            Some(&lnd),
+            &[("MINT_LIABILITIES_MAX", "500000")],
+        )
+        .args(["doctor", "--json"])
+        .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(set.status.code(), Some(0));
+    assert_eq!(String::from_utf8(set.stderr).unwrap(), "");
+    let set_report: serde_json::Value = serde_json::from_slice(&set.stdout).unwrap();
+    assert_eq!(set_report["ok"], true, "{set_report}");
+    let set_env = set_report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["name"] == "environment")
+        .unwrap();
+    assert_eq!(set_env["status"], "pass", "{set_env}");
+    assert_eq!(set_env["detail"], "all settings valid", "{set_env}");
 }
 
 fn line_of<'text>(text: &'text str, part: &str) -> &'text str {

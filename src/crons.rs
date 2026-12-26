@@ -634,6 +634,9 @@ struct SolvencyMetrics {
     ledger_anomalies: opentelemetry::metrics::Gauge<u64>,
     solvent: opentelemetry::metrics::Gauge<u64>,
     reserve_check_errors: opentelemetry::metrics::Counter<u64>,
+    paying_account_balance: opentelemetry::metrics::Gauge<u64>,
+    paying_account_check_errors: opentelemetry::metrics::Counter<u64>,
+    liabilities_max: opentelemetry::metrics::Gauge<u64>,
 }
 
 impl SolvencyMetrics {
@@ -691,6 +694,21 @@ impl SolvencyMetrics {
                 .with_unit("{error}")
                 .with_description("Failed LND reserve balance checks during solvency cron")
                 .build(),
+            paying_account_balance: meter
+                .u64_gauge("serialmint.paying_account.balance_satoshis")
+                .with_unit("sat")
+                .with_description("Remaining paying account balance reported by litd")
+                .build(),
+            paying_account_check_errors: meter
+                .u64_counter("serialmint.paying_account.check_errors")
+                .with_unit("{error}")
+                .with_description("Failed paying account balance checks during solvency cron")
+                .build(),
+            liabilities_max: meter
+                .u64_gauge("serialmint.liabilities_max_satoshis")
+                .with_unit("sat")
+                .with_description("Configured MINT_LIABILITIES_MAX cap")
+                .build(),
         }
     }
 }
@@ -714,9 +732,25 @@ async fn check_solvency_once_with_metrics(
     metrics: &SolvencyMetrics,
 ) -> Result<SolvencyChecked, crate::cron::Error> {
     let pool = context.database.pool();
-    let (report, balances) =
-        tokio::join!(features::solvency::report(&pool), context.lightning.reserve_balances());
+    let (report, balances, paying_account) = tokio::join!(
+        features::solvency::report(&pool),
+        context.lightning.reserve_balances(),
+        features::solvency::paying_account_status(context.paying_account.as_deref()),
+    );
     let report = report?;
+
+    match paying_account {
+        features::solvency::PayingAccountStatus::Available { satoshis } => {
+            metrics.paying_account_balance.record(satoshis, &[]);
+        },
+        features::solvency::PayingAccountStatus::Unavailable => {
+            metrics.paying_account_check_errors.add(1, &[]);
+        },
+        features::solvency::PayingAccountStatus::Unset => {},
+    }
+    if let Some(liabilities_max) = context.mint_limits.liabilities_max() {
+        metrics.liabilities_max.record(liabilities_max.get(), &[]);
+    }
 
     let ledger_anomalies = u64::try_from(report.ledger_anomalies.len())
         .unwrap_or_else(|_| unreachable!("ledger anomalies count fits in u64"));
@@ -931,6 +965,8 @@ mod tests {
             mint_keys: std::sync::Arc::new(
                 features::keysets::MintKeys::new(cashu::testing::seed()).unwrap(),
             ),
+            paying_account: None,
+            mint_limits: features::mint::MintLimits::DEFAULT,
         };
         let (stop, _guard) = stop::new();
 
@@ -1099,6 +1135,8 @@ mod tests {
             mint_keys: std::sync::Arc::new(
                 features::keysets::MintKeys::new(cashu::testing::seed()).unwrap(),
             ),
+            paying_account: None,
+            mint_limits: features::mint::MintLimits::DEFAULT,
         };
         let (stop, _guard) = stop::new();
 
@@ -1247,6 +1285,8 @@ mod tests {
             mint_keys: std::sync::Arc::new(
                 features::keysets::MintKeys::new(cashu::testing::seed()).unwrap(),
             ),
+            paying_account: None,
+            mint_limits: features::mint::MintLimits::DEFAULT,
         };
 
         let (sub_stop, sub_guard) = stop::new();
@@ -1819,6 +1859,8 @@ mod tests {
             database: database.clone(),
             lightning: lightning_client,
             mint_keys: std::sync::Arc::clone(&mint_keys),
+            paying_account: None,
+            mint_limits: features::mint::MintLimits::DEFAULT,
         };
         let (stop, _guard) = stop::new();
 
@@ -1928,6 +1970,8 @@ mod tests {
             database: database.clone(),
             lightning: lightning_client,
             mint_keys: std::sync::Arc::clone(&mint_keys),
+            paying_account: None,
+            mint_limits: features::mint::MintLimits::DEFAULT,
         };
         let (stop, guard) = stop::new();
 
@@ -2017,6 +2061,8 @@ mod tests {
             database: database.clone(),
             lightning: lightning_client,
             mint_keys: std::sync::Arc::clone(&mint_keys),
+            paying_account: None,
+            mint_limits: features::mint::MintLimits::DEFAULT,
         };
         let (stop, _guard) = stop::new();
 
@@ -2056,13 +2102,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn concurrent_pending_melt_tracking_outperforms_sequential_baseline() {
-        use crate::lightning::Lightning as _;
-
+    async fn stalled_pending_melts_are_tracked_at_the_same_time() {
         const START_UNIX: i64 = 1_762_720_000;
         const STALLED_COUNT: usize = 8;
         const HEALTHY_COUNT: usize = 4;
-        const STALL_DELAY: std::time::Duration = std::time::Duration::from_millis(120);
         let test_database = database::testing::test_database().await;
         let current = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(START_UNIX));
         let current_for_clock = std::sync::Arc::clone(&current);
@@ -2075,7 +2118,7 @@ mod tests {
         let (database, _close) = database_runtime::Database::build_with_clock(
             test_database.database_url(),
             database_runtime::PoolOptions::new(
-                "crons-melt-latency-test",
+                "crons-melt-overlap-test",
                 std::num::NonZeroU16::new(2).unwrap(),
                 database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap(),
             ),
@@ -2094,13 +2137,14 @@ mod tests {
         )
         .await;
 
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
         let mut plans = std::collections::HashMap::new();
         for (index, melt) in melts.iter().enumerate() {
             if index < STALLED_COUNT {
                 plans.insert(
                     melt.payment_hash,
-                    TrackPlan::Delayed {
-                        delay: STALL_DELAY,
+                    TrackPlan::Gated {
+                        gate: release_rx.clone(),
                         state: crate::lightning::PaymentState::InFlight,
                     },
                 );
@@ -2115,37 +2159,41 @@ mod tests {
             }
         }
         let lightning = std::sync::Arc::new(StubLightning::new(plans));
-
-        let baseline_start = tokio::time::Instant::now();
-        for melt in &melts {
-            let state = lightning.track_payment(melt.payment_hash).await.unwrap();
-            assert!(!matches!(state, crate::lightning::PaymentState::NotFound));
-        }
-        let sequential_elapsed = baseline_start.elapsed();
-
         let cloned_lightning = std::sync::Arc::clone(&lightning);
         let lightning_client: std::sync::Arc<dyn crate::lightning::Lightning> = cloned_lightning;
         let context = crate::cron::Context {
             database: database.clone(),
             lightning: lightning_client,
             mint_keys: std::sync::Arc::clone(&mint_keys),
+            paying_account: None,
+            mint_limits: features::mint::MintLimits::DEFAULT,
         };
         let (stop, _guard) = stop::new();
 
-        let concurrent_start = tokio::time::Instant::now();
-        let checked = database::within(
-            database::Budget::of(1 + 2 * features::melt::PENDING_SETTLE_BATCH_MAX.get()),
-            crate::crons::settle_pending_melts_once(
-                &context,
-                &stop,
-                features::melt::PENDING_SETTLE_AGE,
-                &crate::crons::PendingMeltsCursor::starting_after(None),
-            ),
+        let task = tokio::spawn(async move {
+            database::within(
+                database::Budget::of(1 + 2 * features::melt::PENDING_SETTLE_BATCH_MAX.get()),
+                crate::crons::settle_pending_melts_once(
+                    &context,
+                    &stop,
+                    features::melt::PENDING_SETTLE_AGE,
+                    &crate::crons::PendingMeltsCursor::starting_after(None),
+                ),
+            )
+            .await
+        });
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            lightning.wait_started(STALLED_COUNT + HEALTHY_COUNT),
         )
         .await
-        .unwrap();
-        let concurrent_elapsed = concurrent_start.elapsed();
+        .expect("every payment is tracked while the stalled ones still wait");
+        assert!(!task.is_finished());
+        assert!(lightning.peak_in_flight() >= STALLED_COUNT);
 
+        release_tx.send(true).unwrap();
+        let checked = task.await.unwrap().unwrap();
         assert_eq!(
             checked,
             crate::crons::PendingMeltsChecked {
@@ -2154,11 +2202,6 @@ mod tests {
                 still_pending: STALLED_COUNT,
                 end: crate::cron::JobEnd::Finished,
             }
-        );
-        assert!(
-            concurrent_elapsed * 2 < sequential_elapsed,
-            "expected concurrent tracking ({concurrent_elapsed:?}) to beat sequential baseline \
-             ({sequential_elapsed:?}) by more than 2x"
         );
     }
 
@@ -2203,7 +2246,13 @@ mod tests {
             })
             .collect();
         let lightning = std::sync::Arc::new(StubLightning::new(plans));
-        let context = crate::cron::Context { database, lightning: lightning.clone(), mint_keys };
+        let context = crate::cron::Context {
+            database,
+            lightning: lightning.clone(),
+            mint_keys,
+            paying_account: None,
+            mint_limits: features::mint::MintLimits::DEFAULT,
+        };
         let (stop, _guard) = stop::new();
         let (pg, connection) =
             tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
@@ -2300,6 +2349,8 @@ mod tests {
             database: database.clone(),
             lightning: lightning_client,
             mint_keys: std::sync::Arc::clone(&mint_keys),
+            paying_account: None,
+            mint_limits: features::mint::MintLimits::DEFAULT,
         };
         let (stop, _guard) = stop::new();
 
@@ -2522,6 +2573,8 @@ mod tests {
             database: database.clone(),
             lightning: lightning_client,
             mint_keys: std::sync::Arc::clone(&mint_keys),
+            paying_account: None,
+            mint_limits: features::mint::MintLimits::DEFAULT,
         };
         let (stop, _guard) = stop::new();
 
@@ -2643,6 +2696,8 @@ mod tests {
             database: database.clone(),
             lightning: hanging_client,
             mint_keys: std::sync::Arc::clone(&mint_keys),
+            paying_account: None,
+            mint_limits: features::mint::MintLimits::DEFAULT,
         };
         let (run_stop, _run_guard) = stop::new();
 
@@ -2726,6 +2781,8 @@ mod tests {
             database: database.clone(),
             lightning: settling_lightning,
             mint_keys: std::sync::Arc::clone(&mint_keys),
+            paying_account: None,
+            mint_limits: features::mint::MintLimits::DEFAULT,
         };
         let resumed = database::within(
             database::Budget::of(1 + 2 * features::melt::PENDING_SETTLE_BATCH_MAX.get()),
@@ -2802,6 +2859,8 @@ mod tests {
             database: database.clone(),
             lightning: std::sync::Arc::new(StubLightning::new(plans)),
             mint_keys,
+            paying_account: None,
+            mint_limits: features::mint::MintLimits::DEFAULT,
         };
         let cursor = std::sync::Arc::new(crate::crons::PendingMeltsCursor::starting_after(None));
         let (stop, _guard) = stop::new();
@@ -2993,7 +3052,13 @@ mod tests {
 
         let lightning = std::sync::Arc::new(StubLightning::with_reserves(reserves));
         let lightning_client: std::sync::Arc<dyn crate::lightning::Lightning> = lightning.clone();
-        let context = crate::cron::Context { database, lightning: lightning_client, mint_keys };
+        let context = crate::cron::Context {
+            database,
+            lightning: lightning_client,
+            mint_keys,
+            paying_account: None,
+            mint_limits: features::mint::MintLimits::DEFAULT,
+        };
         (test_database, context, lightning, keyset, signature_point)
     }
 
@@ -3512,6 +3577,139 @@ mod tests {
         );
     }
 
+    struct StubPayingAccount {
+        result: std::sync::Mutex<Result<u64, features::solvency::ReserveBalanceError>>,
+    }
+
+    impl StubPayingAccount {
+        fn new(result: Result<u64, features::solvency::ReserveBalanceError>) -> Self {
+            Self { result: std::sync::Mutex::new(result) }
+        }
+
+        fn set(&self, result: Result<u64, features::solvency::ReserveBalanceError>) {
+            *self.result.lock().unwrap() = result;
+        }
+    }
+
+    impl features::solvency::PayingAccount for StubPayingAccount {
+        fn balance_satoshis(&self) -> features::solvency::PayingAccountFuture<'_> {
+            let result = self.result.lock().unwrap().clone();
+            Box::pin(async move { result })
+        }
+    }
+
+    #[tokio::test]
+    async fn check_solvency_emits_paying_account_and_liabilities_max_metrics() {
+        let reserves = features::solvency::LndBalances {
+            channel_local_satoshis: 20,
+            ..features::solvency::LndBalances::default()
+        };
+        let (_test_database, mut context, lightning, _keyset, _signature) =
+            setup_solvency_context(Ok(reserves)).await;
+        let (stop, _guard) = stop::new();
+
+        let unset_harness = MetricHarness::new();
+        let unset_checked = database::within(
+            database::Budget::of(1),
+            crate::crons::check_solvency_once_with_metrics(&context, &unset_harness.metrics),
+        )
+        .await
+        .unwrap();
+        assert!(unset_checked.solvent);
+        let unset_collected = unset_harness.collect();
+        assert_eq!(
+            gauge_points(&unset_collected, "serialmint.paying_account.balance_satoshis"),
+            Vec::new()
+        );
+        assert_eq!(
+            counter_points(&unset_collected, "serialmint.paying_account.check_errors"),
+            Vec::new()
+        );
+        assert_eq!(
+            gauge_points(&unset_collected, "serialmint.liabilities_max_satoshis"),
+            Vec::new()
+        );
+
+        let account = std::sync::Arc::new(StubPayingAccount::new(Ok(50_000)));
+        context.paying_account = Some(account.clone());
+        context.mint_limits = features::mint::MintLimits::DEFAULT
+            .with_liabilities_max(std::num::NonZeroU64::new(100_000));
+
+        let configured_harness = MetricHarness::new();
+        let configured_checked = database::within(
+            database::Budget::of(1),
+            crate::crons::check_solvency_once_with_metrics(&context, &configured_harness.metrics),
+        )
+        .await
+        .unwrap();
+        assert!(configured_checked.solvent);
+        let configured_collected = configured_harness.collect();
+        assert_eq!(
+            gauge_points(&configured_collected, "serialmint.paying_account.balance_satoshis")[0].0,
+            50_000
+        );
+        assert_eq!(
+            counter_points(&configured_collected, "serialmint.paying_account.check_errors"),
+            Vec::new()
+        );
+        assert_eq!(
+            gauge_points(&configured_collected, "serialmint.liabilities_max_satoshis")[0].0,
+            100_000
+        );
+
+        lightning.set_reserves(Err(features::solvency::ReserveBalanceError::Unavailable(
+            "lnd offline".to_owned(),
+        )));
+        let offline_harness = MetricHarness::new();
+        let offline_error = database::within(
+            database::Budget::of(1),
+            crate::crons::check_solvency_once_with_metrics(&context, &offline_harness.metrics),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(offline_error.to_string(), "lnd offline");
+        let offline_collected = offline_harness.collect();
+        assert_eq!(
+            gauge_points(&offline_collected, "serialmint.paying_account.balance_satoshis")[0].0,
+            50_000
+        );
+        assert_eq!(
+            gauge_points(&offline_collected, "serialmint.liabilities_max_satoshis")[0].0,
+            100_000
+        );
+
+        lightning.set_reserves(Ok(reserves));
+        account.set(Err(features::solvency::ReserveBalanceError::Unavailable(
+            "litd unreachable".to_owned(),
+        )));
+        let unavailable_harness = MetricHarness::new();
+        let unavailable_checked = database::within(
+            database::Budget::of(1),
+            crate::crons::check_solvency_once_with_metrics(&context, &unavailable_harness.metrics),
+        )
+        .await
+        .unwrap();
+        assert!(unavailable_checked.solvent);
+        let unavailable_collected = unavailable_harness.collect();
+        assert_eq!(
+            gauge_points(&unavailable_collected, "serialmint.paying_account.balance_satoshis"),
+            Vec::new()
+        );
+        let check_errors =
+            counter_points(&unavailable_collected, "serialmint.paying_account.check_errors");
+        assert_eq!(check_errors.len(), 1);
+        assert_eq!(check_errors[0].0, 1);
+        assert_eq!(
+            gauge_points(&unavailable_collected, "serialmint.liabilities_max_satoshis")[0].0,
+            100_000
+        );
+        assert_eq!(gauge_points(&unavailable_collected, "serialmint.solvency.solvent")[0].0, 1);
+        assert_eq!(
+            crate::crons::CHECK_SOLVENCY.run_caught(context, stop).await,
+            database::queries::cron_runs::Ended::Success
+        );
+    }
+
     #[tokio::test]
     async fn prune_expired_outbox_deletes_old_expired_rows_and_keeps_recent_dead_and_live() {
         let test_database = database::testing::test_database().await;
@@ -3532,6 +3730,8 @@ mod tests {
             mint_keys: std::sync::Arc::new(
                 features::keysets::MintKeys::new(cashu::testing::seed()).unwrap(),
             ),
+            paying_account: None,
+            mint_limits: features::mint::MintLimits::DEFAULT,
         };
         let (stop, _guard) = stop::new();
 

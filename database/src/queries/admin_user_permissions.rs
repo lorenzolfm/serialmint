@@ -43,10 +43,13 @@ pub enum PermissionMethod {
     GetControls,
     SetControls,
     GetActivity,
+    CreateMcpToken,
+    ListMcpTokens,
+    RevokeMcpToken,
 }
 
 impl PermissionMethod {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 21] = [
         Self::GrantPermission,
         Self::RevokePermission,
         Self::ListPermissions,
@@ -65,6 +68,9 @@ impl PermissionMethod {
         Self::GetControls,
         Self::SetControls,
         Self::GetActivity,
+        Self::CreateMcpToken,
+        Self::ListMcpTokens,
+        Self::RevokeMcpToken,
     ];
 
     #[must_use]
@@ -88,6 +94,9 @@ impl PermissionMethod {
             Self::GetControls => "GetControls",
             Self::SetControls => "SetControls",
             Self::GetActivity => "GetActivity",
+            Self::CreateMcpToken => "CreateMcpToken",
+            Self::ListMcpTokens => "ListMcpTokens",
+            Self::RevokeMcpToken => "RevokeMcpToken",
         }
     }
 

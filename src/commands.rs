@@ -28,6 +28,7 @@ Remote Admin gRPC Commands:
   admin list              List admins and their email addresses (requires ListAdmins)
   admin totp              Manage TOTP second-factor authentication
   admin permissions       List, grant, or revoke admin permissions
+  admin mcp-tokens        List, create, or revoke the tokens agents read the mint with over MCP
   admin crons             List, enable, or disable scheduled crons
   admin keysets           List or rotate Cashu keysets
   admin logs              List admin audit logs
@@ -82,6 +83,7 @@ Remote gRPC Commands:
   list              List admins and their email addresses (requires ListAdmins)
   totp              Enrol, confirm, or remove TOTP second-factor authentication
   permissions       List, grant, or revoke admin permissions
+  mcp-tokens        List, create, or revoke the tokens agents read the mint with over MCP
   crons             List, enable, or disable scheduled crons
   keysets           List or rotate Cashu keysets
   logs              List admin audit logs
@@ -311,7 +313,7 @@ Grantable methods (run `serialmint admin permissions methods` to list):
   GrantPermission, RevokePermission, ListPermissions, SetCronEnabled, ListCrons,
   RotateKeyset, ListPendingMelts, ReconcileStuckMelt, ListDeadMessages, ReviveMessage,
   DismissMessage, ListKeysets, ListAdminLogs, ListAdmins, GetSolvency, GetControls,
-  SetControls, GetActivity
+  SetControls, GetActivity, CreateMcpToken, ListMcpTokens, RevokeMcpToken
 
 Options:
   --expires-at <TIMESTAMP>  Expiry as RFC3339 UTC (YYYY-MM-DDTHH:MM:SSZ) or unix seconds
@@ -334,7 +336,7 @@ Grantable methods (run `serialmint admin permissions methods` to list):
   GrantPermission, RevokePermission, ListPermissions, SetCronEnabled, ListCrons,
   RotateKeyset, ListPendingMelts, ReconcileStuckMelt, ListDeadMessages, ReviveMessage,
   DismissMessage, ListKeysets, ListAdminLogs, ListAdmins, GetSolvency, GetControls,
-  SetControls, GetActivity
+  SetControls, GetActivity, CreateMcpToken, ListMcpTokens, RevokeMcpToken
 
 Options:
   --json                    Emit a structured JSON response
@@ -351,6 +353,75 @@ Usage:
 Options:
   -h, --help                Print help
 ";
+
+const ADMIN_MCP_TOKENS_HELP: &str = remote_help!(
+    "\
+List, create, or revoke the tokens agents read the mint with over MCP
+
+A token reads what the admin who made it may read, and changes nothing.
+
+Usage:
+  serialmint admin mcp-tokens <list|create|revoke> [ARGS] [GLOBAL OPTIONS]
+
+Subcommands:
+  list     List the tokens of every admin (requires ListMcpTokens)
+  create   Create a token and print it once (requires CreateMcpToken and step-up proof)
+  revoke   Revoke a token of any admin (requires RevokeMcpToken)
+
+Options:
+  -h, --help                Print help
+"
+);
+
+const ADMIN_MCP_TOKENS_LIST_HELP: &str = remote_help!(
+    "\
+List the MCP tokens of every admin, and whether each is active, expired or revoked
+
+Usage:
+  serialmint admin mcp-tokens list [--after <public_id>] [--json] [GLOBAL OPTIONS]
+
+Options:
+  --after <public_id>       Pagination cursor from a previous response
+  --json                    Emit a structured JSON response
+  -h, --help                Print help
+"
+);
+
+const ADMIN_MCP_TOKENS_CREATE_HELP: &str = remote_help!(
+    "\
+Create an MCP token and print it once
+
+Usage:
+  serialmint admin mcp-tokens create <name> --expires-at <TIMESTAMP> [--json] [GLOBAL OPTIONS]
+
+The token reads what you may read, as long as you may, and nobody can see it again.
+<name> is 1 to 64 letters, digits, spaces, '.', '_' or '-', starts with a letter or a digit,
+and is no other token's that isn't revoked. The expiry must be in the future and at most
+720 hours after the creation. Prompts for the password and any second factor.
+
+Options:
+  --expires-at <TIMESTAMP>  Expiry as RFC3339 UTC (YYYY-MM-DDTHH:MM:SSZ) or unix seconds
+  --json                    Emit a structured JSON response, with the token
+  -h, --help                Print help
+"
+);
+
+const ADMIN_MCP_TOKENS_REVOKE_HELP: &str = remote_help!(
+    "\
+Revoke an MCP token of any admin
+
+Usage:
+  serialmint admin mcp-tokens revoke <public_id> [--yes] [--json] [GLOBAL OPTIONS]
+
+Whatever uses the token is refused from its next request on. This can't be undone. Prompts
+for yes when stdin and stderr are terminals. Otherwise --yes is required.
+
+Options:
+  --yes                     Skip interactive confirmation
+  --json                    Emit a structured JSON response
+  -h, --help                Print help
+"
+);
 
 const ADMIN_CRONS_HELP: &str = remote_help!(
     "\
@@ -738,6 +809,10 @@ pub(crate) enum HelpTopic {
     AdminPermissionsGrant,
     AdminPermissionsRevoke,
     AdminPermissionsMethods,
+    AdminMcpTokens,
+    AdminMcpTokensList,
+    AdminMcpTokensCreate,
+    AdminMcpTokensRevoke,
     AdminCrons,
     AdminKeysets,
     AdminKeysetsList,
@@ -759,7 +834,7 @@ pub(crate) enum HelpTopic {
 }
 
 impl HelpTopic {
-    pub(crate) const ALL: [Self; 36] = [
+    pub(crate) const ALL: [Self; 40] = [
         Self::Root,
         Self::Doctor,
         Self::Admin,
@@ -778,6 +853,10 @@ impl HelpTopic {
         Self::AdminPermissionsGrant,
         Self::AdminPermissionsRevoke,
         Self::AdminPermissionsMethods,
+        Self::AdminMcpTokens,
+        Self::AdminMcpTokensList,
+        Self::AdminMcpTokensCreate,
+        Self::AdminMcpTokensRevoke,
         Self::AdminCrons,
         Self::AdminKeysets,
         Self::AdminKeysetsList,
@@ -823,6 +902,10 @@ impl HelpTopic {
             Self::AdminPermissionsGrant => "serialmint admin permissions grant --help",
             Self::AdminPermissionsRevoke => "serialmint admin permissions revoke --help",
             Self::AdminPermissionsMethods => "serialmint admin permissions methods --help",
+            Self::AdminMcpTokens => "serialmint admin mcp-tokens --help",
+            Self::AdminMcpTokensList => "serialmint admin mcp-tokens list --help",
+            Self::AdminMcpTokensCreate => "serialmint admin mcp-tokens create --help",
+            Self::AdminMcpTokensRevoke => "serialmint admin mcp-tokens revoke --help",
             Self::AdminCrons => "serialmint admin crons --help",
             Self::AdminKeysets => "serialmint admin keysets --help",
             Self::AdminKeysetsList => "serialmint admin keysets list --help",
@@ -1089,6 +1172,10 @@ pub(crate) fn help_text(topic: HelpTopic) -> &'static str {
         HelpTopic::AdminPermissionsGrant => ADMIN_PERMISSIONS_GRANT_HELP,
         HelpTopic::AdminPermissionsRevoke => ADMIN_PERMISSIONS_REVOKE_HELP,
         HelpTopic::AdminPermissionsMethods => ADMIN_PERMISSIONS_METHODS_HELP,
+        HelpTopic::AdminMcpTokens => ADMIN_MCP_TOKENS_HELP,
+        HelpTopic::AdminMcpTokensList => ADMIN_MCP_TOKENS_LIST_HELP,
+        HelpTopic::AdminMcpTokensCreate => ADMIN_MCP_TOKENS_CREATE_HELP,
+        HelpTopic::AdminMcpTokensRevoke => ADMIN_MCP_TOKENS_REVOKE_HELP,
         HelpTopic::AdminCrons => ADMIN_CRONS_HELP,
         HelpTopic::AdminKeysets => ADMIN_KEYSETS_HELP,
         HelpTopic::AdminKeysetsList => ADMIN_KEYSETS_LIST_HELP,
@@ -2225,6 +2312,19 @@ mod tests {
                     &["admin", "permissions", "methods", flag],
                     crate::commands::HelpTopic::AdminPermissionsMethods,
                 ),
+                (&["admin", "mcp-tokens", flag], crate::commands::HelpTopic::AdminMcpTokens),
+                (
+                    &["admin", "mcp-tokens", "list", flag],
+                    crate::commands::HelpTopic::AdminMcpTokensList,
+                ),
+                (
+                    &["admin", "mcp-tokens", "create", flag],
+                    crate::commands::HelpTopic::AdminMcpTokensCreate,
+                ),
+                (
+                    &["admin", "mcp-tokens", "revoke", flag],
+                    crate::commands::HelpTopic::AdminMcpTokensRevoke,
+                ),
                 (&["admin", "crons", flag], crate::commands::HelpTopic::AdminCrons),
                 (&["admin", "crons", "list", flag], crate::commands::HelpTopic::AdminCrons),
                 (&["admin", "keysets", flag], crate::commands::HelpTopic::AdminKeysets),
@@ -2402,6 +2502,9 @@ mod tests {
             crate::commands::HelpTopic::AdminWhoAmI,
             crate::commands::HelpTopic::AdminList,
             crate::commands::HelpTopic::AdminPermissionsList,
+            crate::commands::HelpTopic::AdminMcpTokensList,
+            crate::commands::HelpTopic::AdminMcpTokensCreate,
+            crate::commands::HelpTopic::AdminMcpTokensRevoke,
             crate::commands::HelpTopic::AdminCrons,
             crate::commands::HelpTopic::AdminKeysetsList,
             crate::commands::HelpTopic::AdminLogs,

@@ -126,6 +126,7 @@ async fn serve(
         grpc_socket,
         rest_socket,
         admin_grpc_socket,
+        mcp_socket,
         admin_hasher_slots,
         commit,
         admin_error_floor,
@@ -182,15 +183,12 @@ async fn serve(
         (certificate, gauge)
     });
     for warning in
-        crate::readiness::environment_warnings(allow_tracked_dev_keys, Some(&relying_party))
+        crate::readiness::environment_warnings(allow_tracked_dev_keys, &relying_party, &mint_limits)
     {
         tracing::warn!("{warning}");
     }
     if let Some(warning) = crate::readiness::postgres_tls_warning(database_tls_posture) {
         tracing::warn!("{warning}");
-    }
-    if mint_limits.liabilities_max().is_none() {
-        tracing::warn!("MINT_LIABILITIES_MAX is unset, so outstanding ecash has no cap");
     }
     let mut watches = serialmint::watch::Builder::new();
     let mint_quote_watch = watches.hub::<features::mint::MintQuoteWatch>();
@@ -418,6 +416,23 @@ async fn serve(
         let trusted_proxies = std::sync::Arc::new(trusted_proxies);
         let grpc_trusted_proxies = std::sync::Arc::clone(&trusted_proxies);
         let operator_info = std::sync::Arc::new(operator_info);
+        let mcp = databases.mcp.as_ref().map(|database| {
+            let schedule = std::sync::Arc::clone(&schedule);
+            let schedule: std::sync::Arc<dyn features::cron::Schedule> = schedule;
+            handlers::mcp::McpState {
+                commit,
+                database: database.pool(),
+                cipher: std::sync::Arc::clone(&cipher),
+                crons: handlers::mcp::Crons(schedule),
+                reserves: std::sync::Arc::clone(&reserves),
+                paying_account: paying_account.clone(),
+                operator_info: std::sync::Arc::clone(&operator_info),
+                mint_limits,
+                melt_limits,
+                solvency_runs: handlers::mcp::SolvencyRuns::default(),
+            }
+        });
+        let mcp_trusted_proxies = std::sync::Arc::clone(&trusted_proxies);
         let admin = handlers::grpc::admin::AdminState {
             commit,
             database: databases.admin.pool(),
@@ -431,7 +446,7 @@ async fn serve(
             schedule: std::sync::Arc::clone(&schedule),
             outbox_addresses: serialmint::messages::ADDRESSES,
             reserves,
-            paying_account,
+            paying_account: paying_account.clone(),
             operator_info: std::sync::Arc::clone(&operator_info),
             operational_controls: operational_controls.clone(),
             mint_limits,
@@ -456,7 +471,11 @@ async fn serve(
             let grpc = bind("gRPC", "GRPC_SOCKET", grpc_socket).await?;
             let rest = bind("REST", "REST_SOCKET", rest_socket).await?;
             let admin_grpc = bind("admin gRPC", "ADMIN_GRPC_SOCKET", admin_grpc_socket).await?;
-            Ok::<_, Box<dyn std::error::Error>>((grpc, rest, admin_grpc))
+            let mcp = match mcp_socket {
+                None => None,
+                Some(socket) => Some(bind("MCP", "MCP_SOCKET", socket).await?),
+            };
+            Ok::<_, Box<dyn std::error::Error>>((grpc, rest, admin_grpc, mcp))
         };
         let bound = tokio::select! {
             biased;
@@ -465,7 +484,7 @@ async fn serve(
             },
             bound = bind_all => bound,
         };
-        let (grpc, rest, admin_grpc) = match bound {
+        let (grpc, rest, admin_grpc, mcp_listener) = match bound {
             Ok(listeners) => listeners,
             Err(error) => break 'ran failed(&error),
         };
@@ -480,6 +499,12 @@ async fn serve(
         tasks.spawn("admin gRPC", |stop| {
             serve::admin_grpc(admin_grpc, admin, admin_draining, stop.closed())
         });
+        assert_eq!(mcp_listener.is_some(), mcp.is_some(), "MCP has a pool where it has a socket");
+        if let Some((listener, state)) = mcp_listener.zip(mcp) {
+            tasks.spawn("MCP", |stop| {
+                serve::mcp(listener, state, mcp_trusted_proxies, stop.closed())
+            });
+        }
         let (leader_outbox, leader_settlement, leader_sessions) =
             (databases.outbox.clone(), databases.crons.clone(), databases.sessions.clone());
         let (leader_lightning, leader_draining) =
@@ -489,6 +514,8 @@ async fn serve(
                 database: databases.crons.clone(),
                 lightning: std::sync::Arc::clone(&lightning),
                 mint_keys: std::sync::Arc::clone(&mint_keys),
+                paying_account,
+                mint_limits,
             },
             draining.clone(),
         );

@@ -8,7 +8,12 @@ import { secondFactor } from '#lib/api/second-factor.ts';
 import { createPasskey, passkeyProof } from '#lib/api/webauthn.ts';
 import {
 	BeginAddPasskeyResponseSchema,
-	GrantPermissionRequestSchema
+	GetSolvencyRequestSchema,
+	GrantPermissionRequestSchema,
+	ListAdminLogsRequestSchema,
+	ReconcileStuckMeltRequestSchema,
+	SetControlsRequestSchema,
+	SignInRequestSchema
 } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
 import { CHALLENGE, CREDENTIAL, passkey, refusal, signedIn } from '../../test/backend.ts';
 
@@ -24,9 +29,48 @@ test('an unanswered change is never reported as undone', () => {
 	expect(failure.message).toContain('may still have been made');
 });
 
-test('server text becomes a sentence', () => {
+test('server text becomes a sentence that names its field in words', () => {
 	const failure = failureOf(new ConnectError('id: no dead message', Code.NotFound));
 	expect(failure.message).toBe('Id: no dead message.');
+	const same = failureOf(
+		refusal('INVALID_FIELD', 'new_password: the current password', Code.InvalidArgument)
+	);
+	expect(same.message).toBe('New password: the current password.');
+	const dotted = failureOf(
+		refusal(
+			'INVALID_FIELD',
+			'resolution.settle.preimage: must be 64 hex chars',
+			Code.InvalidArgument
+		)
+	);
+	expect(dotted.message).toBe('Preimage: must be 64 hex chars.');
+	const unknown = failureOf(
+		refusal('FUTURE_REASON', 'expected_active_keyset_id: rotated already', Code.FailedPrecondition)
+	);
+	expect(unknown.message).toBe('Expected active keyset id: rotated already.');
+});
+
+test('ACTIVE_KEYSET_CHANGED returns plain operator copy without its raw field prefix', () => {
+	const failure = failureOf(
+		refusal(
+			'ACTIVE_KEYSET_CHANGED',
+			'expected_active_keyset_id: the active keyset has already changed',
+			Code.FailedPrecondition
+		)
+	);
+	expect(failure.reason).toBe('ACTIVE_KEYSET_CHANGED');
+	expect(failure.message).toContain('Reload Keysets');
+	expect(failure.message).not.toContain('expected_active_keyset_id');
+	expect(failure.message).not.toContain('Expected_active_keyset_id');
+});
+
+test('Code.Unknown uses network-neutral connectivity guidance', () => {
+	const failure = failureOf(new ConnectError('', Code.Unknown));
+	expect(failure.message).toBe(
+		'The admin API could not be reached. ' +
+			'Check that the mint is running and reachable from this network.'
+	);
+	expect(failure.message.toLowerCase()).not.toContain('tailnet');
 });
 
 test('a dismissed passkey prompt says nothing changed', () => {
@@ -87,7 +131,7 @@ test('the bearer token goes with every call once signed in', async () => {
 	expect(sent).toBe('Bearer session-token');
 });
 
-test('a logged request shows its fields and drops its proof', () => {
+test('a logged request shows readable fields, oneof empties, and drops its proof', () => {
 	const body = toBinary(
 		GrantPermissionRequestSchema,
 		create(GrantPermissionRequestSchema, {
@@ -99,10 +143,70 @@ test('a logged request shows its fields and drops its proof', () => {
 	);
 	const shown = loggedRequest(methodPath('GrantPermission'), body);
 	expect(shown).toEqual([
-		['publicId', 'abc'],
-		['method', 'GetSolvency'],
-		['never', '']
+		['Public ID', 'abc'],
+		['Method', 'GetSolvency'],
+		['Expiry', 'Never']
 	]);
 	expect(loggedRequest('/serialmint.admin.v1.AdminService/Gone', body)).toBeNull();
 	expect(loggedRequest(methodPath('GrantPermission'), new Uint8Array([255]))).toBeNull();
+});
+
+test('a logged request flattens nested messages after redaction and formats empty oneofs', () => {
+	const reconcile = toBinary(
+		ReconcileStuckMeltRequestSchema,
+		create(ReconcileStuckMeltRequestSchema, {
+			id: 48n,
+			resolution: {
+				case: 'settle',
+				value: { preimage: 'deadbeef', feePaidSatoshis: 42n }
+			}
+		})
+	);
+	expect(loggedRequest(methodPath('ReconcileStuckMelt'), reconcile)).toEqual([
+		['ID', '48'],
+		['Settle · Preimage', '[redacted]'],
+		['Settle · Fee paid satoshis', '42']
+	]);
+
+	const blankedByServer = toBinary(
+		ReconcileStuckMeltRequestSchema,
+		create(ReconcileStuckMeltRequestSchema, { id: 48n, resolution: { case: 'settle', value: {} } })
+	);
+	expect(loggedRequest(methodPath('ReconcileStuckMelt'), blankedByServer)).toEqual([
+		['ID', '48'],
+		['Resolution', 'Settle']
+	]);
+
+	const signIn = toBinary(
+		SignInRequestSchema,
+		create(SignInRequestSchema, {
+			email: 'a***@example.com',
+			secondFactor: { case: 'totpCode', value: '' }
+		})
+	);
+	expect(loggedRequest(methodPath('SignIn'), signIn)).toEqual([
+		['Email', 'a***@example.com'],
+		['Second factor', 'TOTP code']
+	]);
+
+	const controls = toBinary(
+		SetControlsRequestSchema,
+		create(SetControlsRequestSchema, {
+			mintDisabled: false,
+			motdUpdate: { case: 'keep', value: {} }
+		})
+	);
+	expect(loggedRequest(methodPath('SetControls'), controls)).toEqual([
+		['Mint disabled', 'false'],
+		['MOTD update', 'Keep']
+	]);
+
+	const emptyRead = toBinary(GetSolvencyRequestSchema, create(GetSolvencyRequestSchema, {}));
+	expect(loggedRequest(methodPath('GetSolvency'), emptyRead)).toEqual([]);
+
+	const emptyNested = toBinary(
+		ListAdminLogsRequestSchema,
+		create(ListAdminLogsRequestSchema, { order: {} })
+	);
+	expect(loggedRequest(methodPath('ListAdminLogs'), emptyNested)).toEqual([]);
 });

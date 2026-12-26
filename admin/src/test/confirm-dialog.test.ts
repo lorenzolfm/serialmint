@@ -151,8 +151,10 @@ test('a dialog the browser closes while it works opens again with the reason', a
 	(dialog() as HTMLDialogElement).close();
 	await waitFor(() => expect(dialog()).toHaveProperty('open', true));
 	expect(onclose).not.toHaveBeenCalled();
-	fail(refusal('NO_CRON', 'no cron has it', Code.NotFound));
-	expect((await screen.findByRole('alert')).textContent).toBe('No cron has it.');
+	fail(refusal('NO_CRON', 'key: the scheduler runs no cron of that key', Code.NotFound));
+	expect((await screen.findByRole('alert')).textContent).toBe(
+		'The scheduler does not run a cron with that key. Reload Crons to see the available jobs.'
+	);
 	(dialog() as HTMLDialogElement).close();
 	await waitFor(() => expect(onclose).toHaveBeenCalledOnce());
 });
@@ -160,10 +162,19 @@ test('a dialog the browser closes while it works opens again with the reason', a
 test('a failed action stays open with the reason', async () => {
 	const { onconfirm, onclose } = ask('none');
 	onconfirm.mockRejectedValueOnce(
-		refusal('ACTIVE_KEYSET_CHANGED', 'the active keyset has changed', Code.FailedPrecondition)
+		refusal(
+			'ACTIVE_KEYSET_CHANGED',
+			'expected_active_keyset_id: the active keyset has already changed',
+			Code.FailedPrecondition
+		)
 	);
 	await submit();
-	expect((await screen.findByRole('alert')).textContent).toBe('The active keyset has changed.');
+	const alert = (await screen.findByRole('alert')).textContent;
+	expect(alert).toBe(
+		'The keyset you chose to rotate is no longer the active one. ' +
+			'Reload Keysets to check the current active keyset before trying again.'
+	);
+	expect(alert).not.toContain('Expected_active_keyset_id');
 	expect(onclose).not.toHaveBeenCalled();
 });
 

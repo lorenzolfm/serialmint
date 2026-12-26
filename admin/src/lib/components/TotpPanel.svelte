@@ -2,6 +2,8 @@
 	import { encode } from 'uqr';
 	import Badge from '#lib/components/Badge.svelte';
 	import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
+	import Identifier from '#lib/components/Identifier.svelte';
+	import RecoveryCodes from '#lib/components/RecoveryCodes.svelte';
 	import { api } from '#lib/api/client.ts';
 	import { failureOf } from '#lib/api/failure.ts';
 	import type { Proof } from '#lib/api/webauthn.ts';
@@ -50,16 +52,28 @@
 				const answer = await api().confirmTotp({ password, totpCode: code.replace(/\s/g, '') });
 				recovery = answer.recoveryCodes;
 				uri = null;
+				session.setTotpOn(true);
 			} finally {
 				password = '';
 				code = '';
 			}
-			await session.identify();
+			try {
+				await session.identify();
+			} catch (thrown) {
+				const unsaved = recovery.length > 0 ? 'Save your recovery codes before you reload. ' : '';
+				error = `Your authenticator app is on. ${unsaved}${failureOf(thrown).message}`;
+			}
 		});
+	}
+
+	function dismissRecovery() {
+		recovery = [];
+		error = null;
 	}
 
 	async function remove(proof: Proof) {
 		await api().removeTotp({ proof });
+		session.setTotpOn(false);
 		removing = false;
 		notice.show('The authenticator app is removed.');
 		await session.identify();
@@ -77,18 +91,7 @@
 	</div>
 
 	{#if recovery.length > 0}
-		<div class="banner warn">
-			<p>
-				<strong>Save these recovery codes now.</strong> They are never shown again. Each one signs you
-				in once if you lose your authenticator app.
-			</p>
-		</div>
-		<ul class="codes serial">
-			{#each recovery as one (one)}<li>{one}</li>{/each}
-		</ul>
-		<div>
-			<button type="button" class="primary" onclick={() => (recovery = [])}>I saved them</button>
-		</div>
+		<RecoveryCodes codes={recovery} onsaved={dismissRecovery} />
 	{:else if session.who?.totpOn}
 		<p class="soft">Signing in with your password also asks for a code from your app.</p>
 		<div>
@@ -107,7 +110,7 @@
 			<path d={squares} />
 		</svg>
 		<p class="small soft">
-			Can't scan it? Enter this key: <span class="serial key">{setupKey}</span>
+			Can't scan it? Enter this key: <Identifier value={setupKey} label="setup key" whole />
 		</p>
 		<form class="stack" onsubmit={finish}>
 			<label class="field">
@@ -165,18 +168,5 @@
 	}
 	path {
 		fill: #0a2b27;
-	}
-	.key {
-		color: var(--ink);
-		overflow-wrap: anywhere;
-	}
-	.codes {
-		display: grid;
-		grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
-		gap: 8px 20px;
-		padding: 14px 16px;
-		border-radius: 8px;
-		background: var(--raised);
-		font-size: 16px;
 	}
 </style>

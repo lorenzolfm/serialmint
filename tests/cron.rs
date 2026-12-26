@@ -99,6 +99,8 @@ impl Scheduler {
                     mint_keys: std::sync::Arc::new(
                         features::keysets::MintKeys::new(cashu::testing::seed()).unwrap(),
                     ),
+                    paying_account: None,
+                    mint_limits: features::mint::MintLimits::DEFAULT,
                 },
                 draining,
                 stop,
@@ -1065,6 +1067,8 @@ async fn expire_quotes_deletes_the_unpaid_quotes_past_their_life_and_no_other() 
         mint_keys: std::sync::Arc::new(
             features::keysets::MintKeys::new(cashu::testing::seed()).unwrap(),
         ),
+        paying_account: None,
+        mint_limits: features::mint::MintLimits::DEFAULT,
     };
     let serialmint::crons::MintInvoicesSettled::Reconciled(synced) = database::within(
         database::Budget::of(2),

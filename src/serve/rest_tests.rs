@@ -116,6 +116,7 @@ async fn a_connection_waits_on_its_client_and_not_on_the_service() {
     );
     let listener = crate::serve::limit::Limited::new(
         listener,
+        telemetry::Listener::Rest,
         2,
         std::num::NonZeroUsize::new(2).unwrap(),
         CLIENT_WAIT,
@@ -159,6 +160,7 @@ async fn a_response_still_being_sent_outlives_the_connection_lifetime() {
     );
     let listener = crate::serve::limit::Limited::new(
         listener,
+        telemetry::Listener::Rest,
         1,
         std::num::NonZeroUsize::new(1).unwrap(),
         CLIENT_WAIT,
@@ -200,6 +202,7 @@ async fn a_websocket_connection_stays_alive_past_client_wait_max_and_releases_pe
     );
     let listener = crate::serve::limit::Limited::new(
         listener,
+        telemetry::Listener::Rest,
         1,
         std::num::NonZeroUsize::new(1).unwrap(),
         CLIENT_WAIT,
@@ -318,6 +321,7 @@ async fn ws_global_cap_rejects_excess_with_503_while_probes_and_info_succeed() {
     );
     let listener = crate::serve::limit::Limited::new(
         listener,
+        telemetry::Listener::Rest,
         4,
         std::num::NonZeroUsize::new(4).unwrap(),
         std::time::Duration::from_secs(5),
@@ -398,6 +402,7 @@ async fn ws_per_ip_cap_rejects_single_source_with_429_and_honors_trusted_proxies
     );
     let listener = crate::serve::limit::Limited::new(
         listener,
+        telemetry::Listener::Rest,
         6,
         std::num::NonZeroUsize::new(6).unwrap(),
         std::time::Duration::from_secs(5),
@@ -504,6 +509,7 @@ async fn quote_rate_limits_enforce_per_ip_and_global_budgets_and_honor_trusted_p
         handlers::rest::router_with::<crate::serve::idle::Serving>(state, draining, quote_limits);
     let listener = crate::serve::limit::Limited::new(
         listener,
+        telemetry::Listener::Rest,
         16,
         std::num::NonZeroUsize::new(16).unwrap(),
         std::time::Duration::from_secs(5),
@@ -638,6 +644,7 @@ async fn quote_rate_limits_ignore_untrusted_forwarded_for_header() {
         handlers::rest::router_with::<crate::serve::idle::Serving>(state, draining, quote_limits);
     let listener = crate::serve::limit::Limited::new(
         listener,
+        telemetry::Listener::Rest,
         8,
         std::num::NonZeroUsize::new(8).unwrap(),
         std::time::Duration::from_secs(5),

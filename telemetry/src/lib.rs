@@ -219,6 +219,7 @@ pub enum Listener {
     Rest,
     Grpc,
     AdminGrpc,
+    Mcp,
 }
 
 impl Listener {
@@ -228,6 +229,7 @@ impl Listener {
             Self::Rest => "rest",
             Self::Grpc => "grpc",
             Self::AdminGrpc => "admin_grpc",
+            Self::Mcp => "mcp",
         }
     }
 }

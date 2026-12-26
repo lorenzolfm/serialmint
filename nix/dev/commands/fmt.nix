@@ -5,9 +5,7 @@
   ...
 }:
 let
-  rustfmt = pkgs.writeShellScript "rustfmt" ''
-    ${toolchain}/bin/rustfmt "$@" || exit
-  '';
+  rustfmt = import ../../rustfmt.nix { inherit pkgs toolchain; };
 in
 {
   name = "fmt";

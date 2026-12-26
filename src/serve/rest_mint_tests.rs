@@ -401,6 +401,25 @@ async fn a_quote_is_refused_before_it_is_written_while_the_mint_quote_watch_is_f
 }
 
 #[tokio::test]
+async fn a_quote_waits_for_an_invoice_that_takes_longer_than_a_watch_may_be_idle() {
+    let lightning = std::sync::Arc::new(serialmint::lightning::FakeLightning::new());
+    let served = crate::testing::Served::start_with_lightning(std::sync::Arc::clone(&lightning))
+        .await
+        .unwrap();
+    let held = lightning.hold_invoices().await;
+
+    let body = serde_json::json!({ "amount": 10, "unit": "sat" });
+    let release = async {
+        tokio::time::sleep(crate::testing::IDLE_MAX + std::time::Duration::from_secs(1)).await;
+        drop(held);
+    };
+    let ((status, quoted), ()) =
+        tokio::join!(post_json(&served, "/v1/mint/quote/bolt11", &body), release);
+    assert_eq!(status, axum::http::StatusCode::OK, "{quoted}");
+    assert_eq!(quoted["state"], "UNPAID");
+}
+
+#[tokio::test]
 async fn mint_quote_turns_paid_via_settlement_subscriber_and_watch_hub_without_cron() {
     let lightning = std::sync::Arc::new(serialmint::lightning::FakeLightning::new());
     let served = crate::testing::Served::start_with_settlement(std::sync::Arc::clone(&lightning))

@@ -7,6 +7,8 @@ pub struct Context {
     pub database: database_runtime::Database,
     pub lightning: std::sync::Arc<dyn crate::lightning::Lightning>,
     pub mint_keys: std::sync::Arc<features::keysets::MintKeys>,
+    pub paying_account: Option<std::sync::Arc<dyn features::solvency::PayingAccount>>,
+    pub mint_limits: features::mint::MintLimits,
 }
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;

@@ -4,6 +4,12 @@ import { setToken, setTransport } from '#lib/api/client.ts';
 import { notice } from '#lib/state/notice.svelte.ts';
 import { session } from '#lib/state/session.svelte.ts';
 import { silentTransport } from './backend.ts';
+import { beforeNavigate } from './navigation.ts';
+
+vi.mock('$app/navigation', async (original) => ({
+	...(await original<object>()),
+	beforeNavigate
+}));
 
 afterEach(() => {
 	cleanup();

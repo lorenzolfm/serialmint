@@ -8,12 +8,31 @@
 	import { short } from '#lib/format.ts';
 	import { PAGES } from '#lib/pages.ts';
 	import { notice } from '#lib/state/notice.svelte.ts';
+	import type { Told } from '#lib/state/notice.svelte.ts';
 	import { session } from '#lib/state/session.svelte.ts';
+	import type { SessionStatus } from '#lib/state/session.svelte.ts';
+
+	const SPOKEN_FOR_MILLISECONDS = 7_000;
+
+	const TITLES: Readonly<Record<SessionStatus, string | null>> = {
+		restoring: 'Opening',
+		'signed-out': null,
+		'must-change-password': 'Choose a new password',
+		'signed-in': null,
+		unreachable: 'Admin unavailable'
+	};
 
 	let { children }: { children: Snippet } = $props();
 	let leaving = $state(false);
 
 	let pages = $derived(PAGES.filter(({ needs }) => needs.every((method) => session.can(method))));
+	let title = $derived(TITLES[session.status]);
+
+	$effect(() => {
+		if (notice.spoken === null) return;
+		const timer = setTimeout(() => notice.hush(), SPOKEN_FOR_MILLISECONDS);
+		return () => clearTimeout(timer);
+	});
 
 	async function leave() {
 		leaving = true;
@@ -29,18 +48,29 @@
 	}
 </script>
 
+<svelte:head>
+	{#if title !== null}
+		<title>{title} · serialmint admin</title>
+	{/if}
+</svelte:head>
+
 {#snippet told()}
-	<div class="told" role="status">
-		{#if notice.told !== null}
-			<p class="banner {notice.told.tone} between">
-				<span>{notice.told.text}</span>
-				<button type="button" class="quiet compact" onclick={() => notice.clear()}>
-					Dismiss
-				</button>
-			</p>
-		{/if}
-	</div>
+	{#if notice.told !== null}
+		<p class="banner {notice.told.tone} between">
+			<span>{notice.told.text}</span>
+			<button type="button" class="quiet compact" onclick={() => notice.clear()}> Dismiss </button>
+		</p>
+	{/if}
 {/snippet}
+
+{#snippet spoken(tone: Told['tone'])}
+	{#key notice.spoken}
+		{#if notice.spoken?.tone === tone}<p>{notice.spoken.text}</p>{/if}
+	{/key}
+{/snippet}
+
+<div class="hush" role="status" aria-atomic="true">{@render spoken('good')}</div>
+<div class="hush" role="alert" aria-atomic="true">{@render spoken('bad')}</div>
 
 {#if session.status === 'signed-in'}
 	<a class="skip" href="#main">Skip to content</a>
@@ -94,6 +124,7 @@
 	<main class="alone">
 		<div class="card stack">
 			<p class="brand">serialmint <span>admin</span></p>
+			<h1>Admin unavailable</h1>
 			<p class="banner bad" role="alert">{session.problem}</p>
 			<div class="row">
 				<button type="button" class="primary" onclick={() => void session.restore()}>
@@ -204,12 +235,6 @@
 	}
 	main:focus {
 		outline: none;
-	}
-	.told:empty {
-		display: none;
-	}
-	.told:not(:has(p)) {
-		display: none;
 	}
 	.alone {
 		display: grid;

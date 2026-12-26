@@ -262,6 +262,20 @@ pub(crate) enum Action {
         method: features::admin_permissions::Permission,
         json: bool,
     },
+    McpTokensList {
+        after: Option<database::types::Uuidv7>,
+        json: bool,
+    },
+    McpTokensCreate {
+        name: database::queries::mcp_tokens::Name,
+        expires_at: prost_types::Timestamp,
+        json: bool,
+    },
+    McpTokensRevoke {
+        public_id: database::types::Uuidv7,
+        yes: bool,
+        json: bool,
+    },
     CronsList {
         json: bool,
     },
@@ -580,6 +594,7 @@ fn parse_action(
             },
             (action, _) => Ok(action),
         },
+        "mcp-tokens" => parse_mcp_tokens(tail),
         "crons" => parse_crons(tail),
         "keysets" => parse_keysets(tail),
         "logs" => parse_logs(tail),
@@ -822,6 +837,89 @@ fn parse_permissions(tail: &[String]) -> Result<ParsedAction, AdminParseError> {
                 None => Ok(ParsedAction::PermissionsMethods),
                 Some(extra) => Err(AdminParseError::unexpected(extra)),
             }
+        },
+        other => Err(AdminParseError::unknown_subcommand(other)),
+    }
+}
+
+fn parse_mcp_tokens(tail: &[String]) -> Result<ParsedAction, AdminParseError> {
+    let (sub, args) = tail.split_first().ok_or(AdminParseError::MissingSubcommand)?;
+    if crate::commands::is_help(sub) {
+        return Ok(ParsedAction::Help(crate::commands::HelpTopic::AdminMcpTokens));
+    }
+    match sub.as_str() {
+        "list" => {
+            if contains_help(args) {
+                return Ok(ParsedAction::Help(crate::commands::HelpTopic::AdminMcpTokensList));
+            }
+            let mut iter = args.iter();
+            let mut after = None;
+            let mut json = false;
+            while let Some(flag) = iter.next() {
+                match flag.as_str() {
+                    "--after" => {
+                        take_flag_value(&mut iter, flag, &mut after, "a token's id", |value| {
+                            parse_admin_public_id(flag, value)
+                        })?;
+                    },
+                    "--json" => {
+                        set_switch("--json", &mut json)?;
+                    },
+                    other => return Err(AdminParseError::unexpected(other)),
+                }
+            }
+            Ok(ParsedAction::authenticated(Action::McpTokensList { after, json }))
+        },
+        "create" => {
+            if contains_help(args) {
+                return Ok(ParsedAction::Help(crate::commands::HelpTopic::AdminMcpTokensCreate));
+            }
+            let (name, rest) = take_positional(args, "<name>")?;
+            let name = database::queries::mcp_tokens::Name::try_from(name.to_owned())
+                .map_err(|error| format!("<name>: {error}"))?;
+            let mut iter = rest.iter();
+            let mut expires_at = None;
+            let mut json = false;
+            while let Some(flag) = iter.next() {
+                match flag.as_str() {
+                    "--expires-at" => {
+                        take_flag_value(
+                            &mut iter,
+                            flag,
+                            &mut expires_at,
+                            "a timestamp",
+                            |value| parse_timestamp(flag, value),
+                        )?;
+                    },
+                    "--json" => {
+                        set_switch("--json", &mut json)?;
+                    },
+                    other => return Err(AdminParseError::unexpected(other)),
+                }
+            }
+            let expires_at = expires_at.ok_or(AdminParseError::MissingArgument("--expires-at"))?;
+            Ok(ParsedAction::authenticated(Action::McpTokensCreate { name, expires_at, json }))
+        },
+        "revoke" => {
+            if contains_help(args) {
+                return Ok(ParsedAction::Help(crate::commands::HelpTopic::AdminMcpTokensRevoke));
+            }
+            let (public_id, rest) = take_positional(args, "<public_id>")?;
+            let public_id = parse_admin_public_id("public_id", public_id)?;
+            let mut yes = false;
+            let mut json = false;
+            for flag in rest {
+                match flag.as_str() {
+                    "--yes" => {
+                        set_switch("--yes", &mut yes)?;
+                    },
+                    "--json" => {
+                        set_switch("--json", &mut json)?;
+                    },
+                    other => return Err(AdminParseError::unexpected(other)),
+                }
+            }
+            Ok(ParsedAction::authenticated(Action::McpTokensRevoke { public_id, yes, json }))
         },
         other => Err(AdminParseError::unknown_subcommand(other)),
     }
@@ -2009,23 +2107,6 @@ impl Io<'_> {
             .to_owned())
     }
 
-    async fn confirm(
-        &mut self,
-        yes: bool,
-        prompt: &str,
-        abort_message: &str,
-    ) -> Result<(), String> {
-        self.ensure_confirmable(yes)?;
-        if yes {
-            return Ok(());
-        }
-        let confirmation = self.prompt_line(prompt).await?;
-        if confirmation.as_str() != "yes" {
-            return Err(abort_message.to_owned());
-        }
-        Ok(())
-    }
-
     fn write_stdout(
         &mut self,
         write: impl FnOnce(&mut dyn std::io::Write) -> std::io::Result<()>,
@@ -2077,6 +2158,31 @@ second_factor_into!(
     crate::proto::admin::sign_in_request::SecondFactor,
     crate::proto::admin::change_password_request::SecondFactor,
     crate::proto::admin::password_proof::SecondFactor,
+);
+
+trait SecondFactorKind {
+    fn kind(&self) -> &'static str;
+}
+
+macro_rules! second_factor_kind {
+    ($($factor:ty),+ $(,)?) => {
+        $(
+            impl SecondFactorKind for $factor {
+                fn kind(&self) -> &'static str {
+                    match self {
+                        Self::TotpCode(_) => "totp",
+                        Self::RecoveryCode(_) => "recovery",
+                        Self::None(()) => "none",
+                    }
+                }
+            }
+        )+
+    };
+}
+
+second_factor_kind!(
+    crate::proto::admin::sign_in_request::SecondFactor,
+    crate::proto::admin::change_password_request::SecondFactor,
 );
 
 async fn prompt_second_factor(io: &mut Io<'_>) -> Result<SecondFactor, String> {
@@ -2283,7 +2389,8 @@ fn argument_of(rpc: features::admin_permissions::Rpc, field: &str) -> Option<&'s
         (
             features::admin_permissions::Rpc::GrantPermission
             | features::admin_permissions::Rpc::RevokePermission
-            | features::admin_permissions::Rpc::ListPermissions,
+            | features::admin_permissions::Rpc::ListPermissions
+            | features::admin_permissions::Rpc::RevokeMcpToken,
             "public_id",
         ) => Some("<public_id>"),
         (
@@ -2291,12 +2398,18 @@ fn argument_of(rpc: features::admin_permissions::Rpc, field: &str) -> Option<&'s
             | features::admin_permissions::Rpc::RevokePermission,
             "method",
         ) => Some("<method>"),
-        (features::admin_permissions::Rpc::GrantPermission, "expires_at") => Some("--expires-at"),
+        (
+            features::admin_permissions::Rpc::GrantPermission
+            | features::admin_permissions::Rpc::CreateMcpToken,
+            "expires_at",
+        ) => Some("--expires-at"),
+        (features::admin_permissions::Rpc::CreateMcpToken, "name") => Some("<name>"),
         (
             features::admin_permissions::Rpc::ListPermissions
             | features::admin_permissions::Rpc::ListDeadMessages
             | features::admin_permissions::Rpc::ListAdminLogs
-            | features::admin_permissions::Rpc::ListAdmins,
+            | features::admin_permissions::Rpc::ListAdmins
+            | features::admin_permissions::Rpc::ListMcpTokens,
             "after",
         )
         | (features::admin_permissions::Rpc::ListPendingMelts, "after.id" | "after.pending_at") => {
@@ -2416,6 +2529,11 @@ const fn recovery_command(
         handlers::grpc::admin::refusal::Refusal::AlreadyGranted
         | handlers::grpc::admin::refusal::Refusal::NoLiveGrant => {
             Some("serialmint admin permissions list <public_id>")
+        },
+        handlers::grpc::admin::refusal::Refusal::McpTokenNameTaken
+        | handlers::grpc::admin::refusal::Refusal::NoMcpToken
+        | handlers::grpc::admin::refusal::Refusal::McpTokenRevoked => {
+            Some("serialmint admin mcp-tokens list")
         },
         handlers::grpc::admin::refusal::Refusal::MessageHasPendingMelt => {
             Some("serialmint admin melts list-pending")
@@ -2767,14 +2885,7 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
                 parts.push(format!("email={}", log_value(&req.email)));
             }
             if let Some(factor) = req.second_factor {
-                let kind = match factor {
-                    crate::proto::admin::sign_in_request::SecondFactor::TotpCode(_) => "totp",
-                    crate::proto::admin::sign_in_request::SecondFactor::RecoveryCode(_) => {
-                        "recovery"
-                    },
-                    crate::proto::admin::sign_in_request::SecondFactor::None(()) => "none",
-                };
-                parts.push(format!("second_factor={kind}"));
+                parts.push(format!("second_factor={}", factor.kind()));
             }
         },
         features::admin_permissions::Rpc::ChangePassword => {
@@ -2782,16 +2893,7 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
                 return fallback();
             };
             if let Some(factor) = req.second_factor {
-                let kind = match factor {
-                    crate::proto::admin::change_password_request::SecondFactor::TotpCode(_) => {
-                        "totp"
-                    },
-                    crate::proto::admin::change_password_request::SecondFactor::RecoveryCode(_) => {
-                        "recovery"
-                    },
-                    crate::proto::admin::change_password_request::SecondFactor::None(()) => "none",
-                };
-                parts.push(format!("second_factor={kind}"));
+                parts.push(format!("second_factor={}", factor.kind()));
             }
         },
         features::admin_permissions::Rpc::RemoveTotp => {
@@ -2881,6 +2983,36 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
             }
             if let Some(after) = req.after {
                 parts.push(format!("after={after}"));
+            }
+        },
+        features::admin_permissions::Rpc::CreateMcpToken => {
+            let Ok(req) = crate::proto::admin::CreateMcpTokenRequest::decode(body) else {
+                return fallback();
+            };
+            if !req.name.is_empty() {
+                parts.push(format!("name={}", log_value(&req.name)));
+            }
+            if let Some(expires_at) = req.expires_at {
+                parts.push(format!("expires_at={}", format_timestamp(Some(&expires_at))));
+            }
+            if let Some(kind) = step_up_kind(req.proof.as_ref()) {
+                parts.push(format!("proof={kind}"));
+            }
+        },
+        features::admin_permissions::Rpc::ListMcpTokens => {
+            let Ok(req) = crate::proto::admin::ListMcpTokensRequest::decode(body) else {
+                return fallback();
+            };
+            if let Some(after) = req.after {
+                parts.push(format!("after={}", log_value(&after)));
+            }
+        },
+        features::admin_permissions::Rpc::RevokeMcpToken => {
+            let Ok(req) = crate::proto::admin::RevokeMcpTokenRequest::decode(body) else {
+                return fallback();
+            };
+            if !req.public_id.is_empty() {
+                parts.push(format!("public_id={}", log_value(&req.public_id)));
             }
         },
         features::admin_permissions::Rpc::SetCronEnabled => {
@@ -3108,6 +3240,9 @@ session_requests!(
     ListPermissions => ListPermissionsRequest,
     GrantPermission => GrantPermissionRequest,
     RevokePermission => RevokePermissionRequest,
+    ListMcpTokens => ListMcpTokensRequest,
+    CreateMcpToken => CreateMcpTokenRequest,
+    RevokeMcpToken => RevokeMcpTokenRequest,
     ListCrons => ListCronsRequest,
     SetCronEnabled => SetCronEnabledRequest,
     ListKeysets => ListKeysetsRequest,
@@ -3140,6 +3275,27 @@ impl AdminSession<'_> {
         ) -> Result<tonic::Response<Reply>, tonic::Status>,
     ) -> Result<Reply, String> {
         rpc_reply(Message::RPC, send(&mut self.client, authorized(message, self.bearer)).await)
+    }
+
+    async fn confirm(
+        &self,
+        io: &mut Io<'_>,
+        yes: bool,
+        changes: &[(&'static str, String)],
+        prompt: &str,
+        abort_message: &str,
+    ) -> Result<(), String> {
+        io.ensure_confirmable(yes)?;
+        if yes {
+            return Ok(());
+        }
+        write_requested_changes(io.prompt, self.endpoint, changes)
+            .map_err(|error| format!("prompt: {error}"))?;
+        let confirmation = io.prompt_line(prompt).await?;
+        if confirmation.as_str() != "yes" {
+            return Err(abort_message.to_owned());
+        }
+        Ok(())
     }
 }
 
@@ -3292,6 +3448,39 @@ async fn run_authenticated(
             session.call(request, AdminClient::revoke_permission).await?;
             write_permission_revoked(io.out, public_id, method, json)?;
         },
+        Action::McpTokensList { after, json } => {
+            let after = after.map(|after| after.to_string());
+            let request = crate::proto::admin::ListMcpTokensRequest { after };
+            let response = session.call(request, AdminClient::list_mcp_tokens).await?;
+            write_mcp_tokens_list(io.out, &response, json)?;
+        },
+        Action::McpTokensCreate { name, expires_at, json } => {
+            let proof = prompt_step_up(io).await?;
+            let request = crate::proto::admin::CreateMcpTokenRequest {
+                name: name.to_string(),
+                expires_at: Some(expires_at),
+                proof: Some(proof),
+            };
+            let made = session.call(request, AdminClient::create_mcp_token).await?;
+            write_mcp_token_created(io.out, made, &name, &expires_at, json)?;
+        },
+        Action::McpTokensRevoke { public_id, yes, json } => {
+            let public_id = public_id.to_string();
+            session
+                .confirm(
+                    io,
+                    yes,
+                    &[("public_id", public_id.clone()), ("action", "revoke MCP token".to_owned())],
+                    "Whatever uses this token is refused from its next request on, and this can't \
+                     be undone. Type yes to confirm",
+                    "MCP token revocation aborted",
+                )
+                .await?;
+            let request =
+                crate::proto::admin::RevokeMcpTokenRequest { public_id: public_id.clone() };
+            session.call(request, AdminClient::revoke_mcp_token).await?;
+            write_mcp_token_revoked(io.out, &public_id, json)?;
+        },
         Action::CronsList { json } => {
             let response = session
                 .call(crate::proto::admin::ListCronsRequest {}, AdminClient::list_crons)
@@ -3304,15 +3493,16 @@ async fn run_authenticated(
                     (crate::proto::admin::set_cron_enabled_request::Switch::On(()), true)
                 },
                 CronSwitch::Disable { yes } => {
-                    io.confirm(
-                        yes,
-                        &format!(
-                            "Disable scheduled cron {key}? Future runs will stop until \
-                             re-enabled. Type yes to confirm"
-                        ),
-                        "cron disable aborted",
-                    )
-                    .await?;
+                    session
+                        .confirm(
+                            io,
+                            yes,
+                            &[("cron", key.clone()), ("enabled", "false".to_owned())],
+                            "Disable this scheduled cron? Future runs will stop until re-enabled. \
+                             Type yes to confirm",
+                            "cron disable aborted",
+                        )
+                        .await?;
                     (crate::proto::admin::set_cron_enabled_request::Switch::Off(()), false)
                 },
             };
@@ -3331,8 +3521,8 @@ async fn run_authenticated(
         },
         Action::KeysetsRotate { input_fee_ppk, expected_active_keyset_id, yes, json } => {
             io.ensure_confirmable(yes)?;
-            let (keyset_id, details) = if let Some(id) = expected_active_keyset_id {
-                (id, String::new())
+            let (keyset_id, mut changes) = if let Some(id) = expected_active_keyset_id {
+                (id, vec![("active_keyset_id", id.to_string())])
             } else {
                 let listed = session
                     .call(crate::proto::admin::ListKeysetsRequest {}, AdminClient::list_keysets)
@@ -3348,22 +3538,23 @@ async fn run_authenticated(
                     return Err("server returned more than one active sat keyset".to_owned());
                 }
                 let id = parse_active_keyset_id("ListKeysets", &active.keyset_id)?;
-                let details = format!(
-                    " (index {}, fee_ppk={})",
-                    active.derivation_index, active.input_fee_parts_per_thousand,
-                );
-                (id, details)
+                let changes = vec![
+                    ("active_keyset_id", id.to_string()),
+                    ("active_derivation_index", active.derivation_index.to_string()),
+                    ("active_input_fee_ppk", active.input_fee_parts_per_thousand.to_string()),
+                ];
+                (id, changes)
             };
-            io.confirm(
-                yes,
-                &format!(
-                    "Rotate active sat keyset {keyset_id}{details} to new fee_ppk={}? Type yes \
-                 to confirm",
-                    input_fee_ppk.get()
-                ),
-                "keyset rotation aborted",
-            )
-            .await?;
+            changes.push(("new_input_fee_ppk", input_fee_ppk.get().to_string()));
+            session
+                .confirm(
+                    io,
+                    yes,
+                    &changes,
+                    "Rotate the active sat keyset? Type yes to confirm",
+                    "keyset rotation aborted",
+                )
+                .await?;
             let proof = prompt_step_up(io).await?;
             let input_fee = if input_fee_ppk.get() == 0 {
                 crate::proto::admin::rotate_keyset_request::InputFee::Zero(())
@@ -3426,24 +3617,29 @@ async fn run_authenticated(
         Action::MeltsReconcile { attempt, reason, resolution, yes, json } => {
             let summary = match &resolution {
                 MeltReconcileResolution::Settle { fee_paid_satoshis } => {
-                    format!("SETTLE (fee_paid={} sats)", **fee_paid_satoshis)
+                    format!("settled (fee_paid={} sats)", **fee_paid_satoshis)
                 },
-                MeltReconcileResolution::Fail(state) => format!("FAIL (unlock proofs, {state:?})"),
+                MeltReconcileResolution::Fail(state) => {
+                    format!("failed (unlock proofs, {state})")
+                },
             };
             let features::melt::MeltAttempt { id, expected_pay_message_id, expected_payment_hash } =
                 attempt;
-            io.confirm(
-                yes,
-                &format!(
-                    "Reconcile stuck melt id={} pay_message_id={} payment_hash={} as {summary} \
-                     with reason {reason:?}? Type yes to confirm",
-                    *id,
-                    *expected_pay_message_id,
-                    expected_payment_hash.to_hex()
-                ),
-                "melt reconciliation aborted",
-            )
-            .await?;
+            session
+                .confirm(
+                    io,
+                    yes,
+                    &[
+                        ("melt_quote_id", (*id).to_string()),
+                        ("pay_message_id", (*expected_pay_message_id).to_string()),
+                        ("payment_hash", expected_payment_hash.to_hex()),
+                        ("resolution", summary),
+                        ("reason", reason.clone()),
+                    ],
+                    "Reconcile this stuck melt? Type yes to confirm",
+                    "melt reconciliation aborted",
+                )
+                .await?;
             let resolution = match resolution {
                 MeltReconcileResolution::Settle { fee_paid_satoshis } => {
                     let secret =
@@ -3481,30 +3677,37 @@ async fn run_authenticated(
             write_messages_list_dead(io.out, &response, json)?;
         },
         Action::MessagesRevive { id, yes, json } => {
-            io.confirm(
-                yes,
-                &format!(
-                    "Revive dead outbox message {id}? Revival can dispatch another Lightning \
-                     payment attempt. Type yes to confirm"
-                ),
-                "message revival aborted",
-            )
-            .await?;
+            session
+                .confirm(
+                    io,
+                    yes,
+                    &[
+                        ("message_id", id.to_string()),
+                        ("action", "revive dead outbox message".to_owned()),
+                    ],
+                    "Revival can dispatch another Lightning payment attempt. Type yes to confirm",
+                    "message revival aborted",
+                )
+                .await?;
             let request = crate::proto::admin::ReviveMessageRequest { id };
             session.call(request, AdminClient::revive_message).await?;
             write_message_outcome(io.out, id, "revived", json)?;
         },
         Action::MessagesDismiss { id, reason, yes, json } => {
             let message_id = *id;
-            io.confirm(
-                yes,
-                &format!(
-                    "Dismiss dead outbox message {message_id}? This permanently deletes the \
-                     message. Type yes to confirm"
-                ),
-                "message dismissal aborted",
-            )
-            .await?;
+            session
+                .confirm(
+                    io,
+                    yes,
+                    &[
+                        ("message_id", message_id.to_string()),
+                        ("action", "dismiss dead outbox message".to_owned()),
+                        ("reason", reason.clone()),
+                    ],
+                    "This permanently deletes the message. Type yes to confirm",
+                    "message dismissal aborted",
+                )
+                .await?;
             let request = crate::proto::admin::DismissMessageRequest { id: message_id, reason };
             session.call(request, AdminClient::dismiss_message).await?;
             write_message_outcome(io.out, message_id, "dismissed", json)?;
@@ -3577,25 +3780,39 @@ fn controls_stop(
     }
 }
 
-fn write_requested_controls(
+fn write_requested_changes(
     out: &mut dyn std::io::Write,
     endpoint: &AdminEndpoint,
-    update: &features::operational_controls::Update,
+    changes: &[(&'static str, String)],
 ) -> std::io::Result<()> {
+    assert_ne!(changes, []);
     writeln!(out, "Requested changes at {endpoint}")?;
+    for (label, value) in changes {
+        writeln!(out, "  {label}: {}", crate::commands::escape_argument(value))?;
+    }
+    Ok(())
+}
+
+fn controls_changes(
+    update: &features::operational_controls::Update,
+) -> Vec<(&'static str, String)> {
+    let mut changes = Vec::new();
     if let Some(mint_disabled) = update.mint_disabled() {
-        writeln!(out, "  mint_disabled: {mint_disabled}")?;
+        changes.push(("mint_disabled", mint_disabled.to_string()));
     }
     if let Some(melt_disabled) = update.melt_disabled() {
-        writeln!(out, "  melt_disabled: {melt_disabled}")?;
+        changes.push(("melt_disabled", melt_disabled.to_string()));
     }
     match update.motd() {
-        features::operational_controls::MotdUpdate::Keep => Ok(()),
-        features::operational_controls::MotdUpdate::Clear => writeln!(out, "  motd: <none>"),
+        features::operational_controls::MotdUpdate::Keep => {},
+        features::operational_controls::MotdUpdate::Clear => {
+            changes.push(("motd", "<none>".to_owned()));
+        },
         features::operational_controls::MotdUpdate::Set(motd) => {
-            writeln!(out, "  motd: {}", crate::commands::escape_argument(motd.as_str()))
+            changes.push(("motd", motd.as_str().to_owned()));
         },
     }
+    changes
 }
 
 async fn confirm_controls_stop(
@@ -3629,16 +3846,18 @@ async fn confirm_controls_stop(
              requires terminal stdin and stderr; pass --yes for non-interactive use"
         ));
     }
-    write_requested_controls(io.prompt, session.endpoint, update)
-        .map_err(|error| format!("prompt: {error}"))?;
-    io.confirm(
-        false,
-        &format!(
-            "This will immediately stop {stopped} for the whole mint.{unread} Type yes to confirm"
-        ),
-        "controls set: aborted; nothing was changed",
-    )
-    .await
+    session
+        .confirm(
+            io,
+            false,
+            &controls_changes(update),
+            &format!(
+                "This will immediately stop {stopped} for the whole mint.{unread} Type yes to \
+                 confirm"
+            ),
+            "controls set: aborted; nothing was changed",
+        )
+        .await
 }
 
 fn write_controls_fields(
@@ -3842,6 +4061,140 @@ fn write_permission_revoked(
         return write_json(out, &report);
     }
     write_line(out, "permission revoked")
+}
+
+fn write_mcp_token_created(
+    out: &mut dyn std::io::Write,
+    made: crate::proto::admin::CreateMcpTokenResponse,
+    name: &database::queries::mcp_tokens::Name,
+    expires_at: &prost_types::Timestamp,
+    json: bool,
+) -> Result<(), String> {
+    let crate::proto::admin::CreateMcpTokenResponse { public_id, token } = made;
+    let token = zeroize::Zeroizing::new(token);
+    if json {
+        #[derive(serde::Serialize)]
+        struct JsonCreated<'a> {
+            public_id: &'a str,
+            name: &'a str,
+            expires_at: Option<String>,
+            token: &'a str,
+        }
+        let report = JsonCreated {
+            public_id: &public_id,
+            name,
+            expires_at: format_optional_timestamp(Some(expires_at)),
+            token: &token,
+        };
+        return write_json(out, &report);
+    }
+    write_line(
+        out,
+        format_args!("MCP token {public_id} created; it is shown only now:\n{}", token.as_str()),
+    )
+}
+
+fn write_mcp_token_revoked(
+    out: &mut dyn std::io::Write,
+    public_id: &str,
+    json: bool,
+) -> Result<(), String> {
+    if json {
+        #[derive(serde::Serialize)]
+        struct JsonRevoked<'a> {
+            public_id: &'a str,
+            outcome: &'static str,
+        }
+        let report = JsonRevoked { public_id, outcome: "revoked" };
+        return write_json(out, &report);
+    }
+    write_line(out, format_args!("MCP token {public_id} revoked"))
+}
+
+const fn mcp_token_state(
+    token: &crate::proto::admin::McpToken,
+) -> (&'static str, Option<&crate::proto::admin::Revocation>) {
+    match &token.state {
+        Some(crate::proto::admin::mcp_token::State::Active(())) => ("active", None),
+        Some(crate::proto::admin::mcp_token::State::Expired(())) => ("expired", None),
+        Some(crate::proto::admin::mcp_token::State::Revoked(revocation)) => {
+            ("revoked", Some(revocation))
+        },
+        None => ("unknown", None),
+    }
+}
+
+fn write_mcp_tokens_list(
+    out: &mut dyn std::io::Write,
+    response: &crate::proto::admin::ListMcpTokensResponse,
+    json: bool,
+) -> Result<(), String> {
+    if json {
+        #[derive(serde::Serialize)]
+        struct JsonMcpToken<'a> {
+            public_id: &'a str,
+            name: &'a str,
+            state: &'static str,
+            created_at: Option<String>,
+            created_by: &'a str,
+            expires_at: Option<String>,
+            revoked_at: Option<String>,
+            revoked_by: Option<&'a str>,
+        }
+        #[derive(serde::Serialize)]
+        struct JsonMcpTokensList<'a> {
+            tokens: Vec<JsonMcpToken<'a>>,
+            next_after: Option<&'a str>,
+        }
+        let tokens = response
+            .tokens
+            .iter()
+            .map(|token| {
+                let (state, revocation) = mcp_token_state(token);
+                JsonMcpToken {
+                    public_id: &token.public_id,
+                    name: &token.name,
+                    state,
+                    created_at: format_optional_timestamp(token.created_at.as_ref()),
+                    created_by: &token.created_by,
+                    expires_at: format_optional_timestamp(token.expires_at.as_ref()),
+                    revoked_at: revocation
+                        .and_then(|revoked| format_optional_timestamp(revoked.at.as_ref())),
+                    revoked_by: revocation.map(|revoked| revoked.by.as_str()),
+                }
+            })
+            .collect();
+        let next_after = response.next_after.as_deref();
+        return write_json(out, &JsonMcpTokensList { tokens, next_after });
+    }
+    if response.tokens.is_empty() {
+        writeln!(out, "mcp_tokens: none").map_err(|error| format!("stdout: {error}"))?;
+    }
+    for token in &response.tokens {
+        let (state, revocation) = mcp_token_state(token);
+        let revocation = match revocation {
+            Some(revoked) => format!(
+                " revoked_at={} revoked_by={}",
+                format_timestamp(revoked.at.as_ref()),
+                revoked.by
+            ),
+            None => String::new(),
+        };
+        writeln!(
+            out,
+            "{} {state} name={} created_at={} created_by={} expires_at={}{revocation}",
+            token.public_id,
+            log_value(&token.name),
+            format_timestamp(token.created_at.as_ref()),
+            token.created_by,
+            format_timestamp(token.expires_at.as_ref()),
+        )
+        .map_err(|error| format!("stdout: {error}"))?;
+    }
+    if let Some(next_after) = &response.next_after {
+        writeln!(out, "next_after: {next_after}").map_err(|error| format!("stdout: {error}"))?;
+    }
+    out.flush().map_err(|error| format!("stdout: {error}"))
 }
 
 fn write_cron_set(
@@ -6799,6 +7152,23 @@ mod tests {
                  `serialmint admin permissions list <public_id>`",
             ),
             (
+                features::admin_permissions::Rpc::CreateMcpToken,
+                refused(handlers::grpc::admin::refusal::Refusal::McpTokenNameTaken),
+                "<name>: an MCP token not revoked yet has it; run `serialmint admin mcp-tokens \
+                 list`",
+            ),
+            (
+                features::admin_permissions::Rpc::RevokeMcpToken,
+                refused(handlers::grpc::admin::refusal::Refusal::NoMcpToken),
+                "<public_id>: no MCP token has it; run `serialmint admin mcp-tokens list`",
+            ),
+            (
+                features::admin_permissions::Rpc::RevokeMcpToken,
+                refused(handlers::grpc::admin::refusal::Refusal::McpTokenRevoked),
+                "<public_id>: the MCP token is revoked already; run `serialmint admin mcp-tokens \
+                 list`",
+            ),
+            (
                 features::admin_permissions::Rpc::ConfirmTotp,
                 refused(handlers::grpc::admin::refusal::Refusal::NoTotpEnrolment),
                 "not possible now: no TOTP enrolment is pending: enrol first; run `serialmint \
@@ -7006,6 +7376,14 @@ mod tests {
                 "",
             ),
             (&revoke, "pw\n\n", &[("public_id", "<public_id>"), ("method", "<method>")], ""),
+            (&["mcp-tokens", "list"], "", &[("after", "--after")], ""),
+            (
+                &["mcp-tokens", "create", "laptop", "--expires-at", "1800000000"],
+                "pw\n\n",
+                &[("name", "<name>"), ("expires_at", "--expires-at")],
+                "",
+            ),
+            (&["mcp-tokens", "revoke", uid], "yes\n", &[("public_id", "<public_id>")], ""),
             (&["crons", "enable", "a-cron"], "", &[("key", "<key>")], crons),
             (
                 &rotate,
@@ -7502,7 +7880,10 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                         .await
                         .unwrap();
                 let payload = if body_bytes.len() >= 5 { &body_bytes[5..] } else { &[] };
-                if !path.ends_with("/WhoAmI") && !path.ends_with("/ListKeysets") {
+                if !path.ends_with("/WhoAmI")
+                    && !path.ends_with("/ListKeysets")
+                    && !path.ends_with("/GetControls")
+                {
                     mutations.lock().unwrap().push(path.clone());
                 }
                 let reply_bytes = match path.as_str() {
@@ -7527,6 +7908,23 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                         prost::Message::encode_to_vec(
                             &crate::proto::admin::ReconcileStuckMeltResponse {
                                 outcome: Some(outcome),
+                            },
+                        )
+                    },
+                    "/serialmint.admin.v1.AdminService/RevokeMcpToken" => {
+                        prost::Message::encode_to_vec(
+                            &crate::proto::admin::RevokeMcpTokenResponse {},
+                        )
+                    },
+                    "/serialmint.admin.v1.AdminService/CreateMcpToken" => {
+                        let decoded: crate::proto::admin::CreateMcpTokenRequest =
+                            prost::Message::decode(payload).unwrap();
+                        assert_eq!(decoded.name, "laptop");
+                        assert_eq!(decoded.expires_at.unwrap().seconds, 1_800_000_000);
+                        prost::Message::encode_to_vec(
+                            &crate::proto::admin::CreateMcpTokenResponse {
+                                public_id: "01955555-5555-7555-8555-555555555555".to_owned(),
+                                token: "serialmint_mcp_shown_once".to_owned(),
                             },
                         )
                     },
@@ -7587,6 +7985,27 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                         prost::Message::encode_to_vec(
                             &crate::proto::admin::DismissMessageResponse {},
                         )
+                    },
+                    "/serialmint.admin.v1.AdminService/GetControls" => {
+                        prost::Message::encode_to_vec(
+                            &crate::proto::admin::GetControlsResponse::default(),
+                        )
+                    },
+                    "/serialmint.admin.v1.AdminService/SetControls" => {
+                        let decoded: crate::proto::admin::SetControlsRequest =
+                            prost::Message::decode(payload).unwrap();
+                        let motd = match decoded.motd_update {
+                            Some(crate::proto::admin::set_controls_request::MotdUpdate::Set(
+                                text,
+                            )) => Some(text),
+                            _ => None,
+                        };
+                        prost::Message::encode_to_vec(&crate::proto::admin::SetControlsResponse {
+                            mint_disabled: decoded.mint_disabled.unwrap_or(false),
+                            melt_disabled: decoded.melt_disabled.unwrap_or(false),
+                            motd: motd.clone(),
+                            effective_motd: motd,
+                        })
                     },
                     other => {
                         let response = tonic::Status::unimplemented(other).into_http();
@@ -7685,7 +8104,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         assert_eq!(list_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(*rotated_ids.lock().unwrap(), [ACTIVE_KEYSET_ID]);
         assert!(prompt.contains(ACTIVE_KEYSET_ID), "{prompt}");
-        assert!(prompt.contains("fee_ppk=75"), "{prompt}");
+        assert!(prompt.contains("  new_input_fee_ppk: 75\n"), "{prompt}");
         assert!(output.contains(&format!("rotated to {ROTATED_KEYSET_ID}")), "{output}");
 
         let disable_args = ["crons", "disable", "settle-pending-melts"];
@@ -8192,8 +8611,15 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         )
         .await
         .unwrap();
-        assert!(prompt.contains(&initial_keyset_id), "{prompt}");
-        assert!(prompt.contains("(index 0, fee_ppk=0) to new fee_ppk=50?"), "{prompt}");
+        assert!(
+            prompt.starts_with(&format!(
+                "Requested changes at {endpoint}\n  active_keyset_id: {initial_keyset_id}\n  \
+                 active_derivation_index: 0\n  active_input_fee_ppk: 0\n  \
+                 new_input_fee_ppk: 50\n\
+                 Rotate the active sat keyset? Type yes to confirm: "
+            )),
+            "{prompt}",
+        );
         assert!(out.contains("rotated to "), "{out}");
         assert!(out.contains("index=1 fee_ppk=50"), "{out}");
         assert!(!out.contains(new_password), "{out}");
@@ -8210,7 +8636,8 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         )
         .await
         .unwrap();
-        assert!(prompt.contains(&format!("{active_id} to new fee_ppk=0?")), "{prompt}");
+        let summary = format!("  active_keyset_id: {active_id}\n  new_input_fee_ppk: 0\n");
+        assert!(prompt.contains(&summary), "{prompt}");
         assert!(out.contains("rotated to "), "{out}");
         assert!(out.contains("index=2 fee_ppk=0"), "{out}");
         assert!(!out.contains(new_password), "{out}");
@@ -9501,6 +9928,48 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
     }
 
     #[test]
+    fn decoded_sign_ins_and_password_changes_name_the_factor_given_and_never_its_code() {
+        use prost::Message as _;
+
+        type SignIn = crate::proto::admin::sign_in_request::SecondFactor;
+        type ChangePassword = crate::proto::admin::change_password_request::SecondFactor;
+
+        let code = || "123456".to_owned();
+        for (sign_in, change_password, summary) in [
+            (SignIn::TotpCode(code()), ChangePassword::TotpCode(code()), "second_factor=totp"),
+            (
+                SignIn::RecoveryCode(code()),
+                ChangePassword::RecoveryCode(code()),
+                "second_factor=recovery",
+            ),
+            (SignIn::None(()), ChangePassword::None(()), "second_factor=none"),
+        ] {
+            let sign_in = crate::proto::admin::SignInRequest {
+                second_factor: Some(sign_in),
+                ..Default::default()
+            };
+            assert_eq!(
+                crate::admin_cli::decode_request_body(
+                    "/serialmint.admin.v1.AdminService/SignIn",
+                    &sign_in.encode_to_vec(),
+                ),
+                summary,
+            );
+            let change_password = crate::proto::admin::ChangePasswordRequest {
+                second_factor: Some(change_password),
+                ..Default::default()
+            };
+            assert_eq!(
+                crate::admin_cli::decode_request_body(
+                    "/serialmint.admin.v1.AdminService/ChangePassword",
+                    &change_password.encode_to_vec(),
+                ),
+                summary,
+            );
+        }
+    }
+
+    #[test]
     fn decoded_audit_values_cannot_add_fields_lines_or_terminal_commands() {
         use prost::Message as _;
 
@@ -9857,6 +10326,41 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             "public_id=01900000-0000-7000-8000-000000000001 after=5",
         );
 
+        let create_token_bytes = crate::proto::admin::CreateMcpTokenRequest {
+            name: "a laptop".to_owned(),
+            expires_at: Some(prost_types::Timestamp { seconds: 1_800_000_000, nanos: 0 }),
+            proof: None,
+        }
+        .encode_to_vec();
+        assert_eq!(
+            crate::admin_cli::decode_request_body(
+                "/serialmint.admin.v1.AdminService/CreateMcpToken",
+                &create_token_bytes,
+            ),
+            "name=a\\u{20}laptop expires_at=2027-01-15T08:00:00Z",
+        );
+        let uid = "01900000-0000-7000-8000-000000000001";
+        let list_tokens_bytes =
+            crate::proto::admin::ListMcpTokensRequest { after: Some(uid.to_owned()) }
+                .encode_to_vec();
+        assert_eq!(
+            crate::admin_cli::decode_request_body(
+                "/serialmint.admin.v1.AdminService/ListMcpTokens",
+                &list_tokens_bytes,
+            ),
+            format!("after={uid}"),
+        );
+        let revoke_token_bytes =
+            crate::proto::admin::RevokeMcpTokenRequest { public_id: uid.to_owned() }
+                .encode_to_vec();
+        assert_eq!(
+            crate::admin_cli::decode_request_body(
+                "/serialmint.admin.v1.AdminService/RevokeMcpToken",
+                &revoke_token_bytes,
+            ),
+            format!("public_id={uid}"),
+        );
+
         let list_melts_bytes = crate::proto::admin::ListPendingMeltsRequest {
             after: Some(crate::proto::admin::PendingMeltCursor { pending_at: None, id: 42 }),
         }
@@ -10030,6 +10534,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             &["melts", "list-pending", "--json", "--json"],
             &["messages", "list-dead", "--json", "--json"],
             &["solvency", "--json", "--json"],
+            &["mcp-tokens", "list", "--json", "--json"],
         ] {
             let error = crate::admin_cli::parse(&words(duplicate)).unwrap_err();
             assert!(
@@ -10059,6 +10564,8 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         vec![
             (vec!["permissions", "grant", uid, "ListKeysets"], false),
             (vec!["permissions", "revoke", uid, "ListKeysets"], false),
+            (vec!["mcp-tokens", "create", "laptop", "--expires-at", "1800000000"], false),
+            (vec!["mcp-tokens", "revoke", uid], true),
             (vec!["crons", "enable", "a-cron"], false),
             (vec!["crons", "disable", "a-cron"], true),
             (vec!["keysets", "rotate", "--input-fee", "5"], true),
@@ -10072,6 +10579,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         match action {
             crate::admin_cli::Action::PermissionsGrant { json, .. }
             | crate::admin_cli::Action::PermissionsRevoke { json, .. }
+            | crate::admin_cli::Action::McpTokensCreate { json, .. }
             | crate::admin_cli::Action::CronsSet {
                 switch: crate::admin_cli::CronSwitch::Enable,
                 json,
@@ -10085,6 +10593,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             | crate::admin_cli::Action::KeysetsRotate { yes, json, .. }
             | crate::admin_cli::Action::MeltsReconcile { yes, json, .. }
             | crate::admin_cli::Action::MessagesRevive { yes, json, .. }
+            | crate::admin_cli::Action::McpTokensRevoke { yes, json, .. }
             | crate::admin_cli::Action::MessagesDismiss { yes, json, .. } => (*yes, *json),
             other => panic!("not a mutation with flags: {other:?}"),
         }
@@ -10121,6 +10630,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             &["keysets", "list", "--yes"],
             &["melts", "list-pending", "--yes"],
             &["messages", "list-dead", "--yes"],
+            &["mcp-tokens", "list", "--yes"],
             &["whoami", "--yes"],
         ] {
             crate::admin_cli::parse(&words(reads)).unwrap_err();
@@ -10249,6 +10759,29 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                 STEP_UP,
                 serde_json::json!({ "public_id": uid, "method": method, "outcome": "revoked" }),
                 "permission revoked\n".to_owned(),
+            ),
+            (
+                vec!["mcp-tokens", "create", "laptop", "--expires-at", "1800000000"],
+                false,
+                "pw\n\n",
+                STEP_UP,
+                serde_json::json!({
+                    "public_id": uid,
+                    "name": "laptop",
+                    "expires_at": "2027-01-15T08:00:00Z",
+                    "token": "serialmint_mcp_shown_once",
+                }),
+                format!(
+                    "MCP token {uid} created; it is shown only now:\nserialmint_mcp_shown_once\n"
+                ),
+            ),
+            (
+                vec!["mcp-tokens", "revoke", uid],
+                true,
+                "",
+                "",
+                serde_json::json!({ "public_id": uid, "outcome": "revoked" }),
+                format!("MCP token {uid} revoked\n"),
             ),
             (
                 vec!["crons", "enable", "a-cron"],
@@ -10953,6 +11486,105 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                 .map(|key| permission[key].as_str().unwrap_or("null"));
             assert_eq!(actual, expected);
         }
+    }
+
+    #[test]
+    fn mcp_tokens_are_named_by_a_plain_name_and_made_with_an_expiry() {
+        let uid = "01955555-5555-7555-8555-555555555555";
+        let public_id = crate::admin_cli::parse_admin_public_id("public_id", uid).unwrap();
+        assert_eq!(
+            parse_authenticated(&["mcp-tokens", "list", "--after", uid]),
+            crate::admin_cli::Action::McpTokensList { after: Some(public_id), json: false }
+        );
+        assert_eq!(
+            parse_authenticated(&["mcp-tokens", "create", "a laptop", "--expires-at", "5"]),
+            crate::admin_cli::Action::McpTokensCreate {
+                name: "a laptop".to_owned().try_into().unwrap(),
+                expires_at: prost_types::Timestamp { seconds: 5, nanos: 0 },
+                json: false,
+            }
+        );
+        for (args, expected) in [
+            (&["create", "a laptop"][..], "admin mcp-tokens create: --expires-at is required"),
+            (&["create"], "admin mcp-tokens create: <name> is required"),
+            (&["create", "", "--expires-at", "5"], "admin mcp-tokens create: <name>: "),
+            (&["create", "a/b", "--expires-at", "5"], "admin mcp-tokens create: <name>: "),
+            (&["create", "a", "--expires-at", "5", "--write"], "admin mcp-tokens create: unrec"),
+            (&["revoke"], "admin mcp-tokens revoke: <public_id> is required"),
+            (&["revoke", "7"], "admin mcp-tokens revoke: public_id 7: is not a uuid"),
+            (&["list", "--after", "7"], "admin mcp-tokens list: --after 7: is not a uuid"),
+            (&["other"], "admin mcp-tokens: unknown subcommand 'other'"),
+        ] {
+            let args = [&["mcp-tokens"], args].concat();
+            let error = crate::admin_cli::parse(&words(&args)).unwrap_err();
+            assert!(error.starts_with(expected), "{args:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn write_mcp_tokens_list_renders_each_state_in_json_and_text() {
+        type State = crate::proto::admin::mcp_token::State;
+        let ts = |seconds| Some(prost_types::Timestamp { seconds, nanos: 0 });
+        let token = |name: &str, state| crate::proto::admin::McpToken {
+            public_id: format!("id-of-{name}"),
+            name: name.to_owned(),
+            created_at: ts(0),
+            created_by: "a".to_owned(),
+            expires_at: ts(60),
+            state,
+        };
+        let revocation = crate::proto::admin::Revocation { at: ts(30), by: "b".to_owned() };
+        let response = crate::proto::admin::ListMcpTokensResponse {
+            tokens: vec![
+                token("one", Some(State::Active(()))),
+                token("two", Some(State::Expired(()))),
+                token("three", Some(State::Revoked(revocation))),
+                token("four", None),
+            ],
+            next_after: Some("id-of-four".to_owned()),
+        };
+        let mut out = Vec::new();
+        crate::admin_cli::write_mcp_tokens_list(&mut out, &response, false).unwrap();
+        let line = |name: &str, state: &str, rest: &str| {
+            format!(
+                "id-of-{name} {state} name={name} created_at=1970-01-01T00:00:00Z created_by=a \
+                 expires_at=1970-01-01T00:01:00Z{rest}\n"
+            )
+        };
+        let expected = [
+            line("one", "active", ""),
+            line("two", "expired", ""),
+            line("three", "revoked", " revoked_at=1970-01-01T00:00:30Z revoked_by=b"),
+            line("four", "unknown", ""),
+            "next_after: id-of-four\n".to_owned(),
+        ];
+        assert_eq!(String::from_utf8(out).unwrap(), expected.concat());
+
+        let mut out = Vec::new();
+        crate::admin_cli::write_mcp_tokens_list(&mut out, &response, true).unwrap();
+        let shown: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(shown["next_after"], "id-of-four");
+        let states: Vec<_> = shown["tokens"].as_array().unwrap().iter().collect();
+        let states: Vec<_> = states.iter().map(|token| token["state"].as_str().unwrap()).collect();
+        assert_eq!(states, ["active", "expired", "revoked", "unknown"]);
+        assert_eq!(
+            shown["tokens"][2],
+            serde_json::json!({
+                "public_id": "id-of-three",
+                "name": "three",
+                "state": "revoked",
+                "created_at": "1970-01-01T00:00:00Z",
+                "created_by": "a",
+                "expires_at": "1970-01-01T00:01:00Z",
+                "revoked_at": "1970-01-01T00:00:30Z",
+                "revoked_by": "b",
+            })
+        );
+
+        let empty = crate::proto::admin::ListMcpTokensResponse::default();
+        let mut out = Vec::new();
+        crate::admin_cli::write_mcp_tokens_list(&mut out, &empty, false).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "mcp_tokens: none\n");
     }
 
     #[test]
@@ -12201,12 +12833,227 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                 features::operational_controls::Update::new(mint_disabled, melt_disabled, motd)
                     .unwrap();
             let mut out = Vec::new();
-            crate::admin_cli::write_requested_controls(&mut out, &endpoint, &update).unwrap();
+            let changes = crate::admin_cli::controls_changes(&update);
+            crate::admin_cli::write_requested_changes(&mut out, &endpoint, &changes).unwrap();
             assert_eq!(
                 String::from_utf8(out).unwrap(),
                 format!("Requested changes at https://mint.example:9443/\n{expected}"),
             );
         }
+    }
+
+    #[tokio::test]
+    async fn remote_confirmations_show_endpoint_escaped_summary_and_plain_melt_state() {
+        let dir = test_directory("remote-confirmations");
+        let token_path = dir.join("session.token");
+        crate::admin_cli::write_session_token(&token_path, "test-token").unwrap();
+        let mock = MockAdminGrpc::default();
+        let mutations = std::sync::Arc::clone(&mock.mutations);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint: crate::admin_cli::AdminEndpoint =
+            listener.local_addr().unwrap().to_string().parse().unwrap();
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        let (shutdown, stopped) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(mock)
+                .serve_with_incoming_shutdown(incoming, async { stopped.await.unwrap() })
+                .await
+        });
+
+        let header = format!("Requested changes at {endpoint}\n");
+        let preimage = database::queries::melt_quotes::PaymentPreimage::new([0x42; 32]);
+        let hash = preimage.payment_hash().to_hex();
+        let settle_input = format!("yes\n{}\npw\n\n", preimage.to_hex());
+        let bad_replies = ["no\n", "\n", "y\n", "YES\n"];
+
+        let mut escaped_cron = Vec::new();
+        crate::admin_cli::write_requested_changes(
+            &mut escaped_cron,
+            &endpoint,
+            &[("cron", "cron\n\x1b[31m\u{202e}fake".to_owned()), ("enabled", "false".to_owned())],
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(escaped_cron).unwrap(),
+            format!("{header}  cron: cron\\n\\u{{1b}}[31m\\u{{202e}}fake\n  enabled: false\n"),
+        );
+
+        let cron_args = ["crons", "disable", "settle-pending-melts"];
+        for bad in bad_replies {
+            let err = run_cli(&endpoint, &token_path, &cron_args, bad).await.unwrap_err();
+            assert_eq!(err, "cron disable aborted", "{bad:?}");
+        }
+        let (_, prompt) = run_cli(&endpoint, &token_path, &cron_args, "yes\n").await.unwrap();
+        assert_eq!(
+            prompt,
+            format!(
+                "{header}  cron: settle-pending-melts\n  enabled: false\n\
+                 Disable this scheduled cron? Future runs will stop until re-enabled. \
+                 Type yes to confirm: "
+            ),
+        );
+
+        let token_id = "01955555-5555-7555-8555-555555555555";
+        let revoke_args = ["mcp-tokens", "revoke", token_id];
+        for bad in bad_replies {
+            let err = run_cli(&endpoint, &token_path, &revoke_args, bad).await.unwrap_err();
+            assert_eq!(err, "MCP token revocation aborted", "{bad:?}");
+        }
+        let (_, prompt) = run_cli(&endpoint, &token_path, &revoke_args, "yes\n").await.unwrap();
+        assert_eq!(
+            prompt,
+            format!(
+                "{header}  public_id: {token_id}\n  action: revoke MCP token\n\
+                 Whatever uses this token is refused from its next request on, and this can't be \
+                 undone. Type yes to confirm: "
+            ),
+        );
+
+        let rotate_args = [
+            "keysets",
+            "rotate",
+            "--expected-active-keyset-id",
+            ACTIVE_KEYSET_ID,
+            "--input-fee",
+            "75",
+        ];
+        for bad in bad_replies {
+            let err = run_cli(&endpoint, &token_path, &rotate_args, bad).await.unwrap_err();
+            assert_eq!(err, "keyset rotation aborted", "{bad:?}");
+        }
+        let (_, prompt) =
+            run_cli(&endpoint, &token_path, &rotate_args, "yes\npw\n\n").await.unwrap();
+        assert!(
+            prompt.starts_with(&format!(
+                "{header}  active_keyset_id: {ACTIVE_KEYSET_ID}\n  new_input_fee_ppk: 75\n\
+                 Rotate the active sat keyset? Type yes to confirm: "
+            )),
+            "{prompt}",
+        );
+
+        let melt_reason = "checked\nLND\u{202e}ok";
+        let melt_dead_3 = [
+            "melts",
+            "reconcile",
+            "--id",
+            "7",
+            "--pay-message-id",
+            "8",
+            "--payment-hash",
+            &hash,
+            "--fail",
+            "dead:3",
+            "--reason",
+            melt_reason,
+        ];
+        for bad in bad_replies {
+            let err = run_cli(&endpoint, &token_path, &melt_dead_3, bad).await.unwrap_err();
+            assert_eq!(err, "melt reconciliation aborted", "{bad:?}");
+        }
+        let (_, prompt) =
+            run_cli(&endpoint, &token_path, &melt_dead_3, "yes\npw\n\n").await.unwrap();
+        assert!(
+            prompt.starts_with(&format!(
+                "{header}  melt_quote_id: 7\n  pay_message_id: 8\n  payment_hash: {hash}\n  \
+                 resolution: failed (unlock proofs, dead after 3 revivals)\n  \
+                 reason: checked\\nLND\\u{{202e}}ok\n\
+                 Reconcile this stuck melt? Type yes to confirm: "
+            )),
+            "{prompt}",
+        );
+        assert!(!prompt.contains("Dead {"), "{prompt}");
+        assert!(!prompt.contains("\"checked"), "{prompt}");
+
+        for (flag_args, expected_resolution, input) in [
+            (
+                vec!["--fail", "dead:1", "--reason", "one"],
+                "failed (unlock proofs, dead after 1 revival)",
+                "yes\npw\n\n",
+            ),
+            (
+                vec!["--fail", "expired", "--reason", "exp"],
+                "failed (unlock proofs, expired)",
+                "yes\npw\n\n",
+            ),
+            (
+                vec!["--fail", "finished", "--reason", "fin"],
+                "failed (unlock proofs, finished)",
+                "yes\npw\n\n",
+            ),
+            (
+                vec!["--settle", "--fee-paid", "1", "--reason", "paid"],
+                "settled (fee_paid=1 sats)",
+                settle_input.as_str(),
+            ),
+        ] {
+            let mut args = vec![
+                "melts",
+                "reconcile",
+                "--id",
+                "7",
+                "--pay-message-id",
+                "8",
+                "--payment-hash",
+                &hash,
+            ];
+            args.extend(flag_args);
+            let (_, prompt) = run_cli(&endpoint, &token_path, &args, input).await.unwrap();
+            assert!(prompt.starts_with(&header), "{prompt}");
+            assert!(prompt.contains(&format!("  resolution: {expected_resolution}\n")), "{prompt}");
+        }
+
+        let revive_args = ["messages", "revive", "42"];
+        for bad in bad_replies {
+            let err = run_cli(&endpoint, &token_path, &revive_args, bad).await.unwrap_err();
+            assert_eq!(err, "message revival aborted", "{bad:?}");
+        }
+        let (_, prompt) = run_cli(&endpoint, &token_path, &revive_args, "yes\n").await.unwrap();
+        assert_eq!(
+            prompt,
+            format!(
+                "{header}  message_id: 42\n  action: revive dead outbox message\n\
+                 Revival can dispatch another Lightning payment attempt. Type yes to confirm: "
+            ),
+        );
+
+        let dismiss_reason = "OPS-42\n\u{202e}drop";
+        let dismiss_args = ["messages", "dismiss", "42", "--reason", dismiss_reason];
+        for bad in bad_replies {
+            let err = run_cli(&endpoint, &token_path, &dismiss_args, bad).await.unwrap_err();
+            assert_eq!(err, "message dismissal aborted", "{bad:?}");
+        }
+        let (_, prompt) = run_cli(&endpoint, &token_path, &dismiss_args, "yes\n").await.unwrap();
+        assert_eq!(
+            prompt,
+            format!(
+                "{header}  message_id: 42\n  action: dismiss dead outbox message\n  \
+                 reason: OPS-42\\n\\u{{202e}}drop\n\
+                 This permanently deletes the message. Type yes to confirm: "
+            ),
+        );
+
+        let controls_args =
+            ["controls", "set", "--mint-disabled", "true", "--motd", "Paused\n\u{202e}ok"];
+        for bad in bad_replies {
+            let err = run_cli(&endpoint, &token_path, &controls_args, bad).await.unwrap_err();
+            assert_eq!(err, "controls set: aborted; nothing was changed", "{bad:?}");
+        }
+        let (_, prompt) =
+            run_cli(&endpoint, &token_path, &controls_args, "yes\npw\n\n").await.unwrap();
+        assert!(
+            prompt.starts_with(&format!(
+                "{header}  mint_disabled: true\n  motd: Paused\\n\\u{{202e}}ok\n\
+                 This will immediately stop minting (new mint quotes) for the whole mint. \
+                 Type yes to confirm: "
+            )),
+            "{prompt}",
+        );
+
+        assert_eq!(mutations.lock().unwrap().len(), 11);
+        shutdown.send(()).unwrap();
+        server.await.unwrap().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

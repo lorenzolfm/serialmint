@@ -213,7 +213,7 @@ jobs:
       - name: Line width
         run: >-
           nix build -L --no-update-lock-file --out-link result-line-width
-          .#checks.x86_64-linux.lineWidth
+          .#checks.x86_64-linux.lint.lineWidth
 
       - name: Lint
         run: nix run --no-update-lock-file .#dev -- lint --against HEAD^1

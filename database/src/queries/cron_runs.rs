@@ -242,12 +242,6 @@ fn open() -> diesel::dsl::IsNull<crate::schema::cron_runs::finished_at> {
     crate::schema::cron_runs::finished_at.is_null()
 }
 
-type Failed = diesel::dsl::EqAny<crate::schema::cron_runs::outcome, [Outcome; 2]>;
-
-pub(crate) fn failed() -> Failed {
-    crate::schema::cron_runs::outcome.eq_any([Outcome::Failure, Outcome::Abandoned])
-}
-
 pub async fn claim(
     connection: &mut crate::WriteConnection<'_>,
     key: Key,

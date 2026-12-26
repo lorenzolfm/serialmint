@@ -10,6 +10,7 @@ import Controls from '../routes/controls/+page.svelte';
 import Crons from '../routes/crons/+page.svelte';
 import Keysets from '../routes/keysets/+page.svelte';
 import Logs from '../routes/logs/+page.svelte';
+import McpTokens from '../routes/mcp-tokens/+page.svelte';
 import Melts from '../routes/melts/+page.svelte';
 import { ME, OTHER, at, signedIn } from './backend.ts';
 
@@ -22,6 +23,15 @@ function expectColumnHeaders(table: HTMLElement, names: readonly string[]) {
 	for (const header of headers) {
 		expect(header.getAttribute('scope')).toBe('col');
 	}
+}
+
+function expectRowHeaders(table: HTMLElement, names: readonly string[]) {
+	const headers = within(table).getAllByRole('rowheader');
+	expect(headers.map((header) => header.textContent?.trim())).toEqual(names);
+	for (const header of headers) {
+		expect(header.getAttribute('scope')).toBe('row');
+	}
+	expect(within(table).queryAllByRole('columnheader')).toHaveLength(0);
 }
 
 test('solvency and activity tables expose row and column header scopes', async () => {
@@ -58,28 +68,26 @@ test('solvency and activity tables expose row and column header scopes', async (
 	await screen.findByText('Solvent');
 	await screen.findByText(/800 sat minted and/);
 
-	const assetsTable = screen.getByRole('table', { name: 'Assets and liabilities' });
-	const rowHeaders = within(assetsTable).getAllByRole('rowheader');
-	expect(rowHeaders.map((header) => header.textContent?.trim())).toEqual([
+	expectRowHeaders(screen.getByRole('table', { name: 'Reserves' }), [
 		'In channels',
-		'On-chain, confirmed',
-		'On-chain, unconfirmed (not counted)',
-		'Channels closing (not counted)',
-		'Channels opening (not counted)',
-		'Payments in flight (not counted)',
+		'On-chain, confirmed'
+	]);
+	expectRowHeaders(screen.getByRole('table', { name: 'Excluded from reserves' }), [
+		'On-chain, unconfirmed',
+		'Channels closing',
+		'Channels opening',
+		'Payments in flight'
+	]);
+	expectRowHeaders(screen.getByRole('table', { name: 'Liabilities' }), [
 		'Ecash out',
 		'Paid, not claimed yet'
 	]);
-	for (const header of rowHeaders) {
-		expect(header.getAttribute('scope')).toBe('row');
-	}
-	expect(within(assetsTable).queryAllByRole('columnheader')).toHaveLength(0);
 
 	const keysetsTable = screen.getByRole('table', { name: 'Ecash by keyset' });
 	expectColumnHeaders(keysetsTable, ['Keyset', 'Issued', 'Spent', 'Out']);
 
 	const tables = screen.getAllByRole('table');
-	const activityTable = tables[2];
+	const activityTable = tables[4];
 	if (activityTable === undefined) throw new Error('missing activity table');
 	expectColumnHeaders(activityTable, [
 		'Day (UTC)',
@@ -266,6 +274,28 @@ test('keysets, crons, and logs tables set column header scopes', async () => {
 		'Request'
 	]);
 	logs.unmount();
+});
+
+test('MCP tokens table sets column scopes and labels each Revoke button', async () => {
+	await signedIn(['ListMcpTokens', 'RevokeMcpToken'], {
+		listMcpTokens: () => ({
+			tokens: ['laptop', 'server'].map((name) => ({
+				publicId: `id of ${name}`,
+				name,
+				createdBy: ME,
+				state: { case: 'active' as const, value: {} }
+			}))
+		})
+	});
+
+	render(McpTokens);
+	await screen.findByText('laptop');
+
+	expectColumnHeaders(screen.getByRole('table'), ['Token', 'Made', 'Ends', 'Status', 'Actions']);
+	for (const name of ['laptop', 'server']) {
+		const revoke = screen.getByRole('button', { name: `Revoke ${name}` });
+		expect(revoke.textContent?.trim()).toBe('Revoke');
+	}
 });
 
 test('account page distinguishes authenticator and passkey remove buttons', async () => {

@@ -1,5 +1,4 @@
 use database::Run as _;
-use diesel::expression_methods::ExpressionMethods as _;
 
 const CONNECTION_WAIT_MAX: database::WaitTimeout =
     database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
@@ -362,35 +361,6 @@ async fn a_rolled_back_send_is_never_handled_and_a_retried_one_once() {
     assert_eq!(pinged(), [id]);
 }
 
-diesel::table! {
-    applied (message) {
-        message -> BigInt,
-    }
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-struct Applied {
-    index: u32,
-}
-
-impl serialmint::outbox::Message for Applied {
-    const ADDRESS: serialmint::outbox::Address = serialmint::outbox::Address::new("applied");
-    const KIND: serialmint::outbox::Kind = serialmint::outbox::Kind::Lasting;
-    const CONCURRENCY: serialmint::outbox::Concurrency =
-        serialmint::outbox::Concurrency::concurrent(1);
-}
-
-impl serialmint::outbox::InDatabase for Applied {
-    async fn handle(
-        connection: &mut database::WriteConnection<'_>,
-        id: serialmint::outbox::MessageId,
-        _: &Self,
-    ) -> Result<(), database::Error> {
-        let insert = diesel::insert_into(applied::table).values(applied::message.eq(*id));
-        insert.execute_one(connection).await
-    }
-}
-
 static TOUCHING: std::sync::Mutex<std::collections::BTreeSet<serialmint::outbox::MessageId>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 static OVERLAPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -436,50 +406,45 @@ impl serialmint::outbox::Outside for Touched {
     }
 }
 
-static BOTH: [serialmint::outbox::Handler; 2] = [
-    serialmint::outbox::Handler::in_database::<Applied>(),
-    serialmint::outbox::Handler::outside::<Touched>(),
-];
+static TOUCHING_HANDLERS: [serialmint::outbox::Handler; 1] =
+    [serialmint::outbox::Handler::outside::<Touched>()];
 
 #[tokio::test]
 async fn two_workers_apply_each_message_once_and_never_claim_one_both() {
     const MESSAGES: u32 = 200;
     let (test_database, client) = setup().await;
-    client.batch_execute("CREATE TABLE applied (message BIGINT NOT NULL)").await.unwrap();
     let database = database_on(test_database.url());
     let workers: Vec<_> = (0..2)
-        .map(|_| Worker::start(&BOTH, test_database.url(), database_on(test_database.url()), HOUR))
+        .map(|_| {
+            Worker::start(
+                &TOUCHING_HANDLERS,
+                test_database.url(),
+                database_on(test_database.url()),
+                HOUR,
+            )
+        })
         .collect();
     until_listening(&client, 2).await;
 
-    let applied: Vec<_> = (0..MESSAGES)
-        .map(|index| serialmint::outbox::Outgoing::new(&Applied { index }).unwrap())
-        .collect();
     let touched: Vec<_> = (0..MESSAGES)
         .map(|index| serialmint::outbox::Outgoing::new(&Touched { index }).unwrap())
         .collect();
     let sent = database::within(
         database::Budget::of(1),
         database.write(async |connection| {
-            let (mut applied_ids, mut touched_ids) = (Vec::new(), Vec::new());
-            for (applied, touched) in applied.iter().zip(&touched) {
-                applied_ids.push(serialmint::outbox::send(connection, applied).await?);
+            let mut touched_ids = Vec::new();
+            for touched in &touched {
                 touched_ids.push(serialmint::outbox::send(connection, touched).await?);
             }
-            Ok((applied_ids, touched_ids))
+            Ok(touched_ids)
         }),
     );
-    let (applied_ids, touched_ids) = sent.await.unwrap();
+    let touched_ids = sent.await.unwrap();
     until_empty(&client).await;
     for worker in workers {
         worker.stop().await;
     }
 
-    let rows = client.query("SELECT message::text FROM applied", &[]).await.unwrap();
-    let rows: Vec<String> = rows.iter().map(|row| row.get(0)).collect();
-    let once: std::collections::BTreeSet<_> = rows.iter().cloned().collect();
-    assert_eq!(once.len(), rows.len(), "a message applied twice");
-    assert_eq!(once, applied_ids.iter().map(|id| id.to_string()).collect());
     let touched = TOUCHED.lock().unwrap().clone();
     let touched_once: std::collections::BTreeSet<_> = touched.iter().copied().collect();
     assert_eq!(touched_once.len(), touched.len(), "a message handled twice");
@@ -1138,77 +1103,10 @@ async fn a_handler_past_its_deadline_is_dropped_and_its_message_goes_back() {
     );
 }
 
-#[diesel::expression::functions::declare_sql_function]
-extern "SQL" {
-    fn slept(seconds: diesel::sql_types::Double) -> diesel::sql_types::Integer;
-}
-
-async fn create_slept(client: &tokio_postgres::Client) {
-    client
-        .batch_execute(
-            "CREATE FUNCTION slept(seconds FLOAT8) RETURNS INT LANGUAGE plpgsql AS $$
-             BEGIN
-               PERFORM pg_sleep(seconds);
-               RETURN 1;
-             END $$",
-        )
-        .await
-        .unwrap();
-}
-
-static SLOW_STARTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-#[derive(serde::Serialize, serde::Deserialize)]
-struct Slow;
-
-impl serialmint::outbox::Message for Slow {
-    const ADDRESS: serialmint::outbox::Address = serialmint::outbox::Address::new("slow");
-    const KIND: serialmint::outbox::Kind = serialmint::outbox::Kind::Lasting;
-    const CONCURRENCY: serialmint::outbox::Concurrency =
-        serialmint::outbox::Concurrency::concurrent(1);
-}
-
-impl serialmint::outbox::InDatabase for Slow {
-    async fn handle(
-        connection: &mut database::WriteConnection<'_>,
-        _: serialmint::outbox::MessageId,
-        _: &Self,
-    ) -> Result<(), database::Error> {
-        SLOW_STARTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        diesel::select(slept(4.0)).load_one::<i32>(connection).await.map(drop)
-    }
-}
-
-static SLOWS: [serialmint::outbox::Handler; 1] =
-    [serialmint::outbox::Handler::in_database::<Slow>()];
-
-#[tokio::test]
-async fn in_database_messages_are_claimed_one_at_a_time_so_none_runs_out_another_s_deadline() {
-    let (test_database, client) = setup().await;
-    create_slept(&client).await;
-    let database = database_on(test_database.url());
-    let worker = Worker::start(&SLOWS, test_database.url(), database.clone(), HOUR);
-    until_listening(&client, 1).await;
-    let slows: Vec<_> = (0..3).map(|_| serialmint::outbox::Outgoing::new(&Slow).unwrap()).collect();
-    database::within(
-        database::Budget::of(1),
-        database.write(async |connection| {
-            for slow in &slows {
-                serialmint::outbox::send(connection, slow).await?;
-            }
-            Ok(())
-        }),
-    )
-    .await
-    .unwrap();
-
-    until_empty(&client).await;
-    tokio::time::sleep(QUIET).await;
-    worker.stop().await;
-    assert_eq!(SLOW_STARTS.load(std::sync::atomic::Ordering::SeqCst), 3);
-}
-
 static QUICK_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static QUICK_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+static STUCK_STARTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static STUCK_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Quick;
@@ -1228,7 +1126,7 @@ impl serialmint::outbox::Outside for Quick {
         _: serialmint::outbox::Delivery,
         _: Self,
     ) -> Result<(), serialmint::outbox::Error> {
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        QUICK_GATE.acquire().await?.forget();
         QUICK_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
@@ -1241,31 +1139,52 @@ impl serialmint::outbox::Message for Stuck {
     const ADDRESS: serialmint::outbox::Address = serialmint::outbox::Address::new("stuck");
     const KIND: serialmint::outbox::Kind = serialmint::outbox::Kind::Lasting;
     const CONCURRENCY: serialmint::outbox::Concurrency =
-        serialmint::outbox::Concurrency::concurrent(1);
+        serialmint::outbox::Concurrency::concurrent(6);
 }
 
-impl serialmint::outbox::InDatabase for Stuck {
+impl serialmint::outbox::Outside for Stuck {
+    const TRANSACTIONS: database::Budget = database::Budget::of(0);
+
     async fn handle(
-        connection: &mut database::WriteConnection<'_>,
-        _: serialmint::outbox::MessageId,
-        _: &Self,
-    ) -> Result<(), database::Error> {
-        for _ in 0..3 {
-            diesel::select(slept(4.0)).load_one::<i32>(connection).await?;
-        }
+        _: serialmint::outbox::Context,
+        _: serialmint::outbox::Delivery,
+        _: Self,
+    ) -> Result<(), serialmint::outbox::Error> {
+        STUCK_STARTED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        STUCK_GATE.acquire().await?.forget();
         Ok(())
     }
 }
 
 static QUICK_AND_STUCK: [serialmint::outbox::Handler; 2] = [
     serialmint::outbox::Handler::outside::<Quick>(),
-    serialmint::outbox::Handler::in_database::<Stuck>(),
+    serialmint::outbox::Handler::outside::<Stuck>(),
 ];
+
+async fn until_lock_waiting(client: &tokio_postgres::Client) {
+    until("a write waiting on the row lock", async || {
+        let waiting = client
+            .query(
+                "SELECT 1 FROM pg_stat_activity
+                 WHERE datname = current_database()
+                   AND wait_event_type = 'Lock'
+                   AND wait_event = 'transactionid'",
+                &[],
+            )
+            .await
+            .unwrap();
+        (!waiting.is_empty()).then_some(())
+    })
+    .await;
+}
 
 #[tokio::test]
 async fn an_outside_message_s_delete_waits_past_its_deadline_and_it_is_not_put_back() {
+    const BLOCKERS: usize = 6;
     let (test_database, client) = setup().await;
-    create_slept(&client).await;
+    let (locker, locker_connection) =
+        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(locker_connection);
     let database = database_on(test_database.url());
     let worker = Worker::start(&QUICK_AND_STUCK, test_database.url(), database.clone(), HOUR);
     until_listening(&client, 1).await;
@@ -1274,21 +1193,38 @@ async fn an_outside_message_s_delete_waits_past_its_deadline_and_it_is_not_put_b
         serialmint::outbox::Outgoing::new(&Stuck).unwrap(),
     );
     let sent = tokio::time::Instant::now();
-    let quick = database::within(
+    let (quick, stuck_ids) = database::within(
         database::Budget::of(1),
         database.write(async |connection| {
-            let stuck = serialmint::outbox::send(connection, &stuck).await?;
+            let mut stuck_ids = Vec::with_capacity(BLOCKERS);
+            for _ in 0..BLOCKERS {
+                stuck_ids.push(*serialmint::outbox::send(connection, &stuck).await?);
+            }
             let quick = serialmint::outbox::send(connection, &quick).await?;
-            Ok((quick, stuck))
+            Ok((quick, stuck_ids))
         }),
     )
     .await
-    .unwrap()
-    .0;
+    .unwrap();
+
+    until("all stuck handlers started", async || {
+        (STUCK_STARTED.load(std::sync::atomic::Ordering::SeqCst) == BLOCKERS).then_some(())
+    })
+    .await;
+    locker.batch_execute("BEGIN").await.unwrap();
+    locker
+        .query("SELECT 1 FROM outbox WHERE id = ANY($1) FOR UPDATE", &[&stuck_ids])
+        .await
+        .unwrap();
+    STUCK_GATE.add_permits(BLOCKERS);
+    until_lock_waiting(&client).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    QUICK_GATE.add_permits(1);
 
     let gone = async || rows(&client).await.iter().all(|row| row.id != quick.to_string());
     until("the quick message deleted", async || gone().await.then_some(())).await;
     let took = sent.elapsed();
+    locker.batch_execute("ROLLBACK").await.unwrap();
     assert_eq!(QUICK_CALLS.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert!(took >= std::time::Duration::from_secs(10), "it didn't wait for the turn: {took:?}");
     worker.stop().await;
@@ -1731,106 +1667,8 @@ async fn a_failed_claim_keeps_a_full_address_s_backlog_across_another_address_s_
     assert_eq!(*PEER_DONE.lock().unwrap(), [peer]);
 }
 
-static MULTI_DB_STARTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-#[derive(serde::Serialize, serde::Deserialize)]
-struct SlowOne;
-
-impl serialmint::outbox::Message for SlowOne {
-    const ADDRESS: serialmint::outbox::Address = serialmint::outbox::Address::new("slow-one");
-    const KIND: serialmint::outbox::Kind = serialmint::outbox::Kind::Lasting;
-    const CONCURRENCY: serialmint::outbox::Concurrency =
-        serialmint::outbox::Concurrency::concurrent(1);
-}
-
-impl serialmint::outbox::InDatabase for SlowOne {
-    async fn handle(
-        connection: &mut database::WriteConnection<'_>,
-        _: serialmint::outbox::MessageId,
-        _: &Self,
-    ) -> Result<(), database::Error> {
-        MULTI_DB_STARTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        diesel::select(slept(4.0)).load_one::<i32>(connection).await.map(drop)
-    }
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-struct SlowTwo;
-
-impl serialmint::outbox::Message for SlowTwo {
-    const ADDRESS: serialmint::outbox::Address = serialmint::outbox::Address::new("slow-two");
-    const KIND: serialmint::outbox::Kind = serialmint::outbox::Kind::Lasting;
-    const CONCURRENCY: serialmint::outbox::Concurrency = serialmint::outbox::Concurrency::Serial;
-}
-
-impl serialmint::outbox::InDatabase for SlowTwo {
-    async fn handle(
-        connection: &mut database::WriteConnection<'_>,
-        _: serialmint::outbox::MessageId,
-        _: &Self,
-    ) -> Result<(), database::Error> {
-        MULTI_DB_STARTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        diesel::select(slept(4.0)).load_one::<i32>(connection).await.map(drop)
-    }
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-struct SlowThree;
-
-impl serialmint::outbox::Message for SlowThree {
-    const ADDRESS: serialmint::outbox::Address = serialmint::outbox::Address::new("slow-three");
-    const KIND: serialmint::outbox::Kind = serialmint::outbox::Kind::Lasting;
-    const CONCURRENCY: serialmint::outbox::Concurrency =
-        serialmint::outbox::Concurrency::concurrent(1);
-}
-
-impl serialmint::outbox::InDatabase for SlowThree {
-    async fn handle(
-        connection: &mut database::WriteConnection<'_>,
-        _: serialmint::outbox::MessageId,
-        _: &Self,
-    ) -> Result<(), database::Error> {
-        MULTI_DB_STARTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        diesel::select(slept(4.0)).load_one::<i32>(connection).await.map(drop)
-    }
-}
-
-static MULTI_SLOW_IN_DATABASE: [serialmint::outbox::Handler; 3] = [
-    serialmint::outbox::Handler::in_database::<SlowOne>(),
-    serialmint::outbox::Handler::in_database::<SlowTwo>(),
-    serialmint::outbox::Handler::in_database::<SlowThree>(),
-];
-
-#[tokio::test]
-async fn in_database_handlers_of_different_addresses_run_one_at_a_time_and_none_times_out() {
-    let (test_database, client) = setup().await;
-    create_slept(&client).await;
-    let database = database_on(test_database.url());
-    let worker =
-        Worker::start(&MULTI_SLOW_IN_DATABASE, test_database.url(), database.clone(), HOUR);
-    until_listening(&client, 1).await;
-    let one = serialmint::outbox::Outgoing::new(&SlowOne).unwrap();
-    let two = serialmint::outbox::Outgoing::new(&SlowTwo).unwrap();
-    let three = serialmint::outbox::Outgoing::new(&SlowThree).unwrap();
-    database::within(
-        database::Budget::of(1),
-        database.write(async |connection| {
-            serialmint::outbox::send(connection, &one).await?;
-            serialmint::outbox::send(connection, &two).await?;
-            serialmint::outbox::send(connection, &three).await?;
-            Ok(())
-        }),
-    )
-    .await
-    .unwrap();
-
-    until_empty(&client).await;
-    tokio::time::sleep(QUIET).await;
-    worker.stop().await;
-    assert_eq!(MULTI_DB_STARTS.load(std::sync::atomic::Ordering::SeqCst), 3);
-}
-
 static HOLD_TURN_STARTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static HOLD_TURN_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
 static AFTER_STOP_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -1843,14 +1681,17 @@ impl serialmint::outbox::Message for HoldTurn {
         serialmint::outbox::Concurrency::concurrent(1);
 }
 
-impl serialmint::outbox::InDatabase for HoldTurn {
+impl serialmint::outbox::Outside for HoldTurn {
+    const TRANSACTIONS: database::Budget = database::Budget::of(0);
+
     async fn handle(
-        connection: &mut database::WriteConnection<'_>,
-        _: serialmint::outbox::MessageId,
-        _: &Self,
-    ) -> Result<(), database::Error> {
+        _: serialmint::outbox::Context,
+        _: serialmint::outbox::Delivery,
+        _: Self,
+    ) -> Result<(), serialmint::outbox::Error> {
         HOLD_TURN_STARTED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        diesel::select(slept(1.5)).load_one::<i32>(connection).await.map(drop)
+        HOLD_TURN_GATE.acquire().await?.forget();
+        Ok(())
     }
 }
 
@@ -1878,27 +1719,37 @@ impl serialmint::outbox::Outside for AfterStop {
 }
 
 static HOLD_AND_AFTER_STOP: [serialmint::outbox::Handler; 2] = [
-    serialmint::outbox::Handler::in_database::<HoldTurn>(),
+    serialmint::outbox::Handler::outside::<HoldTurn>(),
     serialmint::outbox::Handler::outside::<AfterStop>(),
 ];
 
 #[tokio::test]
 async fn a_stop_while_a_claim_waits_for_the_turn_claims_nothing_more() {
     let (test_database, client) = setup().await;
-    create_slept(&client).await;
+    let (locker, locker_connection) =
+        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(locker_connection);
     let database = database_on(test_database.url());
     let worker = Worker::start(&HOLD_AND_AFTER_STOP, test_database.url(), database.clone(), HOUR);
     until_listening(&client, 1).await;
 
-    send(&database, &HoldTurn).await;
-    until("the in-database handler holding the turn", async || {
+    let hold_id = send(&database, &HoldTurn).await;
+    until("the handler started", async || {
         (HOLD_TURN_STARTED.load(std::sync::atomic::Ordering::SeqCst) == 1).then_some(())
     })
     .await;
+    locker.batch_execute("BEGIN").await.unwrap();
+    locker.query("SELECT 1 FROM outbox WHERE id = $1 FOR UPDATE", &[&*hold_id]).await.unwrap();
+    HOLD_TURN_GATE.add_permits(1);
+    until_lock_waiting(&client).await;
 
     let waiting = send(&database, &AfterStop).await;
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    worker.stop().await;
+    let release = async {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        locker.batch_execute("ROLLBACK").await.unwrap();
+    };
+    tokio::join!(worker.stop(), release);
 
     assert_eq!(AFTER_STOP_CALLS.load(std::sync::atomic::Ordering::SeqCst), 0);
     let remaining = rows(&client).await;

@@ -1,15 +1,12 @@
-{ pkgs, source }:
+{
+  pkgs,
+  source,
+  src,
+}:
 pkgs.buildNpmPackage {
   pname = "serialmint-admin-web";
   version = "0.0.1";
-  src = pkgs.lib.fileset.toSource {
-    root = ../.;
-    fileset = pkgs.lib.fileset.unions [
-      ../admin
-      ../proto
-      ../buf.yaml
-    ];
-  };
+  inherit src;
   sourceRoot = "source/admin";
   nodejs = pkgs.nodejs_24;
   npmDepsHash = "sha256-gnqPCzYQ+eGh31aEG+ZwW7ideNHIor0xufHTqumNfuk=";

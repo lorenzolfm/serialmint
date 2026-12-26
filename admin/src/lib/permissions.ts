@@ -39,10 +39,59 @@ const MEANINGS: Readonly<Record<Grantable, string>> = {
 	GetSolvency: 'See what the mint owes and holds.',
 	GetControls: 'See the mint and melt switches, limits and message.',
 	SetControls: 'Turn minting and melting on and off, and set the message.',
-	GetActivity: 'See volume per day and error counts.'
+	GetActivity: 'See volume per day and error counts.',
+	CreateMcpToken: 'Make tokens that let agents read what this admin may read.',
+	ListMcpTokens: 'See the tokens agents read the mint with.',
+	RevokeMcpToken: 'Stop any token agents read the mint with.'
 };
 
 export const METHODS: readonly Method[] = AdminService.methods.map(({ name }) => name as Method);
+
+const EFFECTS: Readonly<Record<Method, 'read' | 'change'>> = {
+	SignIn: 'change',
+	SignOut: 'change',
+	ChangePassword: 'change',
+	WhoAmI: 'read',
+	EnrolTotp: 'change',
+	ConfirmTotp: 'change',
+	RemoveTotp: 'change',
+	BeginAddPasskey: 'change',
+	FinishAddPasskey: 'change',
+	ListPasskeys: 'read',
+	RemovePasskey: 'change',
+	BeginPasskeySignIn: 'change',
+	FinishPasskeySignIn: 'change',
+	BeginPasskeyStepUp: 'change',
+	GrantPermission: 'change',
+	RevokePermission: 'change',
+	ListPermissions: 'read',
+	SetCronEnabled: 'change',
+	ListCrons: 'read',
+	RotateKeyset: 'change',
+	ListPendingMelts: 'read',
+	ReconcileStuckMelt: 'change',
+	ListDeadMessages: 'read',
+	ReviveMessage: 'change',
+	DismissMessage: 'change',
+	ListKeysets: 'read',
+	ListAdminLogs: 'read',
+	ListAdmins: 'read',
+	GetSolvency: 'read',
+	GetControls: 'read',
+	SetControls: 'change',
+	GetActivity: 'read',
+	CreateMcpToken: 'change',
+	ListMcpTokens: 'read',
+	RevokeMcpToken: 'change'
+};
+
+export function isReadOnly(method: Method): boolean {
+	return EFFECTS[method] === 'read';
+}
+
+export const READ_METHODS: readonly Method[] = METHODS.filter(isReadOnly);
+
+export const MUTATION_METHODS: readonly Method[] = METHODS.filter((method) => !isReadOnly(method));
 
 function isGrantable(method: Method): method is Grantable {
 	return Object.hasOwn(MEANINGS, method);

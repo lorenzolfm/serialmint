@@ -899,72 +899,13 @@ async fn a_claim_updates_a_row_s_concurrency_when_an_address_changes_mode() {
     );
 }
 
-const SHARED_SERIAL: database::queries::outbox::Room =
-    database::queries::outbox::Room::Shared(database::queries::outbox::Concurrency::Serial);
-
-#[tokio::test]
-async fn shared_addresses_claim_one_row_oldest_first_across_all_and_skip_held_serial() {
-    const THIRD: database::queries::outbox::Address =
-        database::queries::outbox::Address::new("third-message");
-    const SHARED_CONCURRENT: database::queries::outbox::Room =
-        database::queries::outbox::Room::Shared(database::queries::outbox::Concurrency::Concurrent);
-
-    let setup = Setup::new().await.unwrap();
-    setup.at(0);
-    let serial_first = setup.send_serial(OTHER, serde_json::json!(0)).await.unwrap();
-    setup.at(1);
-    let serial_second = setup.send_serial(OTHER, serde_json::json!(1)).await.unwrap();
-    setup.at(2);
-    let concurrent_first = setup.send(ADDRESS, serde_json::json!(2)).await.unwrap();
-    setup.at(3);
-    let third_first = setup.send_serial(THIRD, serde_json::json!(3)).await.unwrap();
-
-    let all_shared =
-        [room(ADDRESS, SHARED_CONCURRENT), room(OTHER, SHARED_SERIAL), room(THIRD, SHARED_SERIAL)];
-    let first = one(setup.claim_of(&all_shared).await.unwrap()).unwrap();
-    assert_eq!((first.id(), first.address()), (serial_first, OTHER));
-
-    let second = one(setup.claim_of(&all_shared).await.unwrap()).unwrap();
-    assert_eq!((second.id(), second.address()), (concurrent_first, ADDRESS));
-
-    let third = one(setup.claim_of(&all_shared).await.unwrap()).unwrap();
-    assert_eq!((third.id(), third.address()), (third_first, THIRD));
-
-    assert_eq!(setup.claim_of(&all_shared).await.unwrap().messages, []);
-
-    assert!(setup.finish(first.hold()).await.unwrap());
-    let only_serial = [room(OTHER, SHARED_SERIAL), room(THIRD, SHARED_SERIAL)];
-    let fourth = one(setup.claim_of(&only_serial).await.unwrap()).unwrap();
-    assert_eq!((fourth.id(), fourth.address()), (serial_second, OTHER));
-    assert_eq!(setup.claim_of(&only_serial).await.unwrap().messages, []);
-
-    assert!(setup.finish(second.hold()).await.unwrap());
-    assert!(setup.finish(third.hold()).await.unwrap());
-    assert!(setup.finish(fourth.hold()).await.unwrap());
-
-    setup.at(4);
-    let concurrent_second = setup.send(ADDRESS, serde_json::json!(4)).await.unwrap();
-    let only_concurrent = [room(ADDRESS, SHARED_CONCURRENT)];
-    let fifth_claim = setup.claim_of(&only_concurrent).await.unwrap();
-    assert_eq!(fifth_claim.next_due, Some(at(4) + database::queries::outbox::CLAIM_FOR));
-    let fifth = one(fifth_claim).unwrap();
-    assert_eq!((fifth.id(), fifth.address()), (concurrent_second, ADDRESS));
-    assert_eq!(
-        setup.row(concurrent_second).await.unwrap().available_at,
-        4 + microseconds(database::queries::outbox::CLAIM_FOR)
-    );
-    assert!(setup.finish(fifth.hold()).await.unwrap());
-    assert_eq!(setup.rows().await.unwrap(), []);
-}
-
 #[tokio::test]
 async fn two_workers_claiming_different_rows_of_a_serial_address_retry_and_take_one() {
     let setup = Setup::new().await.unwrap();
     setup.at(0);
-    let first = setup.send_serial(ADDRESS, serde_json::json!(1)).await.unwrap();
+    let first = setup.send_kind(ADDRESS, serde_json::json!(1), EXPIRING_IN_A_SECOND).await.unwrap();
     setup.at(1);
     let second = setup.send_serial(ADDRESS, serde_json::json!(2)).await.unwrap();
-    setup.at(2);
 
     let b_claimed = std::sync::Arc::new(tokio::sync::Notify::new());
     let a_blocked = std::sync::Arc::new(tokio::sync::Notify::new());
@@ -979,10 +920,9 @@ async fn two_workers_claiming_different_rows_of_a_serial_address_retry_and_take_
         async move {
             db_b.write(async move |connection| {
                 let attempt = b_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let shared =
-                    database::queries::outbox::Rooms::new(vec![room(ADDRESS, SHARED_SERIAL)])
-                        .unwrap();
-                let claim = database::queries::outbox::claim(connection, &shared).await?;
+                let serial =
+                    database::queries::outbox::Rooms::new(vec![room(ADDRESS, SERIAL)]).unwrap();
+                let claim = database::queries::outbox::claim(connection, &serial).await?;
                 if attempt == 0 {
                     b_claimed.notify_one();
                     a_blocked.notified().await;
@@ -994,6 +934,7 @@ async fn two_workers_claiming_different_rows_of_a_serial_address_retry_and_take_
     });
 
     tokio::time::timeout(WAIT_MAX, b_claimed.notified()).await.unwrap();
+    setup.at(microseconds(SECOND.get()));
 
     let db_a = database_at(&setup.test_database, &setup.microseconds, std::num::NonZeroU16::MIN);
     let worker_a = tokio::spawn({
@@ -1001,10 +942,9 @@ async fn two_workers_claiming_different_rows_of_a_serial_address_retry_and_take_
         async move {
             db_a.write(async move |connection| {
                 a_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let shared =
-                    database::queries::outbox::Rooms::new(vec![room(ADDRESS, SHARED_SERIAL)])
-                        .unwrap();
-                database::queries::outbox::claim(connection, &shared).await
+                let serial =
+                    database::queries::outbox::Rooms::new(vec![room(ADDRESS, SERIAL)]).unwrap();
+                database::queries::outbox::claim(connection, &serial).await
             })
             .await
         }
@@ -1046,7 +986,7 @@ async fn two_workers_claiming_different_rows_of_a_serial_address_retry_and_take_
     assert_eq!(ids(&claim_b), [first]);
     assert_eq!(claim_a.messages, []);
     assert!(setup.finish(claim_b.messages[0].hold()).await.unwrap());
-    let next = one(setup.claim_of(&[room(ADDRESS, SHARED_SERIAL)]).await.unwrap()).unwrap();
+    let next = one(setup.claim_of(&[room(ADDRESS, SERIAL)]).await.unwrap()).unwrap();
     assert_eq!(next.id(), second);
 }
 
