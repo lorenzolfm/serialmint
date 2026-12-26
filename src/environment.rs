@@ -31,6 +31,7 @@ pub(crate) struct Settings {
     pub(crate) grpc_socket: std::net::SocketAddr,
     pub(crate) rest_socket: std::net::SocketAddr,
     pub(crate) admin_grpc_socket: std::net::SocketAddr,
+    pub(crate) mcp_socket: Option<std::net::SocketAddr>,
     pub(crate) admin_hasher_slots: std::num::NonZeroU8,
     pub(crate) admin_error_floor: handlers::grpc::admin::floor::ErrorFloor,
     pub(crate) trusted_proxies: features::forwarded::TrustedProxies,
@@ -230,6 +231,7 @@ impl Settings {
             grpc_socket,
             rest_socket,
             admin_grpc_socket,
+            mcp_socket: parsed.mcp_socket,
             admin_hasher_slots,
             admin_error_floor,
             trusted_proxies,
@@ -303,6 +305,7 @@ struct ParsedServerSources {
     grpc_socket: Option<std::net::SocketAddr>,
     rest_socket: Option<std::net::SocketAddr>,
     admin_grpc_socket: Option<std::net::SocketAddr>,
+    mcp_socket: Option<std::net::SocketAddr>,
     admin_hasher_slots: Option<std::num::NonZeroU8>,
     admin_error_floor: Option<handlers::grpc::admin::floor::ErrorFloor>,
     trusted_proxies: Option<features::forwarded::TrustedProxies>,
@@ -333,13 +336,18 @@ fn parse_server_sources<P: Process>(mut sources: Sources<P>) -> ParsedServerSour
     let grpc_socket = errors.collect(sources.parse("GRPC_SOCKET"));
     let rest_socket = errors.collect(sources.parse("REST_SOCKET"));
     let admin_grpc_socket = errors.collect(sources.parse("ADMIN_GRPC_SOCKET"));
+    let mcp_socket = errors.collect(sources.parse_if_set("MCP_SOCKET")).flatten();
     let admin_hasher_slots = errors.collect(sources.parse("ADMIN_HASHER_SLOTS"));
     let admin_error_floor = errors.collect(sources.parse("ADMIN_ERROR_FLOOR_MILLIS"));
     let trusted_proxies = errors.collect(sources.parse("TRUSTED_PROXIES"));
     let quote_limits = sources.quote_limits(&mut errors);
     let relying_party = sources.relying_party(&mut errors);
     let (database_url, database_tls_certificate) = sources.database_url(&mut errors);
-    let database_pools = sources.database_pools(&mut errors);
+    let mcp_pool = match mcp_socket {
+        None => crate::databases::McpPool::Unset,
+        Some(_) => crate::databases::McpPool::Opened,
+    };
+    let database_pools = sources.database_pools(mcp_pool, &mut errors);
     let cipher = sources.cipher(&mut errors);
     let indexes = errors
         .collect(sources.key("BLIND_INDEX_KEY"))
@@ -467,6 +475,7 @@ fn parse_server_sources<P: Process>(mut sources: Sources<P>) -> ParsedServerSour
         grpc_socket,
         rest_socket,
         admin_grpc_socket,
+        mcp_socket,
         admin_hasher_slots,
         admin_error_floor,
         trusted_proxies,
@@ -596,6 +605,7 @@ const _: fn(&Settings, &AdminCreateSettings, &AdminSettings, &DoctorSettings, &E
             grpc_socket: _,
             rest_socket: _,
             admin_grpc_socket: _,
+            mcp_socket: _,
             admin_hasher_slots: _,
             admin_error_floor: _,
             trusted_proxies: _,
@@ -764,8 +774,11 @@ impl<P: Process> Sources<P> {
     ) -> Result<Secret<T>, String> {
         if !self.allow_tracked_dev_keys && TRACKED_KEYS.contains(value) {
             return Err(format!(
-                "{key}: the public key that {} tracks, where a deployment sets its own",
-                SettingsFile::Base
+                "{key}: uses a tracked development key from {}, which is blocked by default: set \
+                 your own in {} or the process environment, or set ALLOW_TRACKED_DEV_KEYS=true \
+                 for isolated local development",
+                SettingsFile::Base,
+                SettingsFile::Override,
             ));
         }
         value.parse().map(Secret).map_err(|error| format!("{key}: {error}"))
@@ -831,7 +844,17 @@ impl<P: Process> Sources<P> {
         );
         let limits =
             features::mint::MintLimits::new(min_amount, max_amount, quote_life).map_err(|error| {
-                format!("MINT_MIN_AMOUNT, MINT_MAX_AMOUNT, MINT_QUOTE_LIFE_SECONDS: {error}")
+                let setting = match error {
+                    features::mint::MintLimitsError::MinAmountZero => "MINT_MIN_AMOUNT",
+                    features::mint::MintLimitsError::MinExceedsMax => {
+                        "MINT_MIN_AMOUNT, MINT_MAX_AMOUNT"
+                    },
+                    features::mint::MintLimitsError::MaxAmountOverflow => "MINT_MAX_AMOUNT",
+                    features::mint::MintLimitsError::QuoteLifeOutOfRange => {
+                        "MINT_QUOTE_LIFE_SECONDS"
+                    },
+                };
+                format!("{setting}: {error}")
             });
         errors.collect(limits).map(|limits| limits.with_liabilities_max(liabilities_max))
     }
@@ -877,10 +900,23 @@ impl<P: Process> Sources<P> {
                 fee_reserve_percent_divisor,
             )
             .map_err(|error| {
-                format!(
-                    "MELT_MIN_AMOUNT, MELT_MAX_AMOUNT, MELT_QUOTE_LIFE_SECONDS, \
-                     MELT_FEE_RESERVE_MIN, MELT_FEE_RESERVE_PERCENT_DIVISOR: {error}"
-                )
+                let setting = match error {
+                    features::melt::MeltLimitsError::MinAmountZero => "MELT_MIN_AMOUNT",
+                    features::melt::MeltLimitsError::MinExceedsMax => {
+                        "MELT_MIN_AMOUNT, MELT_MAX_AMOUNT"
+                    },
+                    features::melt::MeltLimitsError::MaxAmountOverflow => "MELT_MAX_AMOUNT",
+                    features::melt::MeltLimitsError::QuoteLifeOutOfRange => {
+                        "MELT_QUOTE_LIFE_SECONDS"
+                    },
+                    features::melt::MeltLimitsError::FeeReserveDivisorZero => {
+                        "MELT_FEE_RESERVE_PERCENT_DIVISOR"
+                    },
+                    features::melt::MeltLimitsError::FeeReserveOverflow => {
+                        "MELT_MAX_AMOUNT, MELT_FEE_RESERVE_MIN, MELT_FEE_RESERVE_PERCENT_DIVISOR"
+                    },
+                };
+                format!("{setting}: {error}")
             }),
         )
     }
@@ -1036,7 +1072,11 @@ impl<P: Process> Sources<P> {
         checked
     }
 
-    fn database_pools(&mut self, errors: &mut Errors) -> Option<crate::databases::PoolSizes> {
+    fn database_pools(
+        &mut self,
+        mcp: crate::databases::McpPool,
+        errors: &mut Errors,
+    ) -> Option<crate::databases::PoolSizes> {
         let pods_max = errors
             .collect(self.parse_if_set::<std::num::NonZeroU16>("PODS_MAX"))
             .map(|value| value.unwrap_or(crate::databases::PODS_MAX_DEFAULT));
@@ -1054,6 +1094,7 @@ impl<P: Process> Sources<P> {
             admin: admin?,
             outbox: outbox?,
             crons: crons?,
+            mcp,
         })
     }
 
@@ -1119,7 +1160,7 @@ impl<P: Process> Sources<P> {
 
     fn finish(self, errors: &mut Errors) {
         for (key, Entry { file, .. }) in self.files {
-            errors.push(format!("{file}: {key}: read by nothing"));
+            errors.push(format!("{file}: {key}: unknown or misspelled setting"));
         }
     }
 }
@@ -1954,7 +1995,7 @@ D=postgres://host/db?options=-c%20x=y
             let pairs = [(key, value)];
             let mut sources = crate::environment::Sources::new(files(""), process(&pairs));
             let error = sources.key::<String>(key).unwrap_err();
-            assert!(error.contains("public key"), "{error}");
+            assert!(error.contains("tracked development key"), "{error}");
             assert!(!error.contains(value));
         }
     }
@@ -1991,8 +2032,11 @@ D=postgres://host/db?options=-c%20x=y
         ] {
             let value = tracked[key].as_str();
             let expected = format!(
-                "{key}: the public key that {} tracks, where a deployment sets its own",
-                crate::environment::SettingsFile::Base
+                "{key}: uses a tracked development key from {}, which is blocked by default: set \
+                 your own in {} or the process environment, or set ALLOW_TRACKED_DEV_KEYS=true \
+                 for isolated local development",
+                crate::environment::SettingsFile::Base,
+                crate::environment::SettingsFile::Override,
             );
 
             let pairs = [(key, value)];
@@ -2064,9 +2108,12 @@ D=postgres://host/db?options=-c%20x=y
         assert_eq!(
             errors.finish().unwrap_err().0,
             [
-                format!("{}: UNREAD_BASE: read by nothing", crate::environment::SettingsFile::Base),
                 format!(
-                    "{}: UNREAD_OVERRIDE: read by nothing",
+                    "{}: UNREAD_BASE: unknown or misspelled setting",
+                    crate::environment::SettingsFile::Base
+                ),
+                format!(
+                    "{}: UNREAD_OVERRIDE: unknown or misspelled setting",
                     crate::environment::SettingsFile::Override
                 ),
             ]
@@ -2213,6 +2260,36 @@ D=postgres://host/db?options=-c%20x=y
             )),
             "{error}"
         );
+    }
+
+    #[test]
+    fn the_mcp_listener_and_its_pool_exist_only_where_its_socket_is_set() {
+        let read = |mcp_socket: &[(&'static str, &str)]| {
+            let mut pairs = vec![
+                ("DATABASE_URL", "postgres://localhost/serialmint"),
+                ("ALLOW_TRACKED_DEV_KEYS", "true"),
+            ];
+            pairs.extend_from_slice(mcp_socket);
+            crate::environment::Settings::from_sources(crate::environment::Sources::new(
+                files(include_str!("../.env")),
+                process(&pairs),
+            ))
+        };
+
+        let unset = read(&[]).unwrap();
+        assert_eq!(unset.mcp_socket, None);
+        assert_eq!(unset.database_pools.mcp, crate::databases::McpPool::Unset);
+        let required = unset.database_pools.connections_required();
+
+        let set = read(&[("MCP_SOCKET", "127.0.0.1:4003")]).unwrap();
+        assert_eq!(set.mcp_socket, Some("127.0.0.1:4003".parse().unwrap()));
+        assert_eq!(set.database_pools.mcp, crate::databases::McpPool::Opened);
+        assert_eq!(set.database_pools.connections_required(), required + 2);
+
+        for malformed in ["", "localhost", "127.0.0.1", "mcp:4003"] {
+            let error = read(&[("MCP_SOCKET", malformed)]).err().unwrap();
+            assert!(error.contains("MCP_SOCKET"), "{error}");
+        }
     }
 
     #[test]
@@ -2597,22 +2674,68 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
         assert_eq!(settings.melt_limits.fee_reserve(100), 7);
         assert_eq!(settings.melt_limits.fee_reserve(1_000), 20);
 
-        for (key, value) in [
-            ("MINT_MIN_AMOUNT", "0"),
-            ("MINT_MIN_AMOUNT", "2000000"),
-            ("MINT_MAX_AMOUNT", "214748364801"),
-            ("MINT_LIABILITIES_MAX", "0"),
-            ("MINT_LIABILITIES_MAX", ""),
-            ("MINT_LIABILITIES_MAX", "none"),
-            ("MINT_QUOTE_LIFE_SECONDS", "0"),
-            ("MINT_QUOTE_LIFE_SECONDS", "9"),
-            ("MINT_QUOTE_LIFE_SECONDS", "18446744073709551615"),
-            ("MELT_MIN_AMOUNT", "0"),
-            ("MELT_MAX_AMOUNT", "214748364801"),
-            ("MELT_QUOTE_LIFE_SECONDS", "0"),
-            ("MELT_QUOTE_LIFE_SECONDS", "18446744073709551615"),
-            ("MELT_FEE_RESERVE_MIN", "214748364800"),
-            ("MELT_FEE_RESERVE_PERCENT_DIVISOR", "0"),
+        for (key, value, expected_prefix) in [
+            ("MINT_MIN_AMOUNT", "0", "MINT_MIN_AMOUNT: minimum amount must be at least 1"),
+            (
+                "MINT_MIN_AMOUNT",
+                "2000000",
+                "MINT_MIN_AMOUNT, MINT_MAX_AMOUNT: minimum amount must not exceed maximum amount",
+            ),
+            (
+                "MINT_MAX_AMOUNT",
+                "214748364801",
+                "MINT_MAX_AMOUNT: maximum amount must not exceed 214748364800",
+            ),
+            ("MINT_LIABILITIES_MAX", "0", "MINT_LIABILITIES_MAX: "),
+            ("MINT_LIABILITIES_MAX", "", "MINT_LIABILITIES_MAX: empty"),
+            ("MINT_LIABILITIES_MAX", "none", "MINT_LIABILITIES_MAX: "),
+            (
+                "MINT_QUOTE_LIFE_SECONDS",
+                "0",
+                "MINT_QUOTE_LIFE_SECONDS: quote lifetime must be between 10s and 2592000s",
+            ),
+            (
+                "MINT_QUOTE_LIFE_SECONDS",
+                "9",
+                "MINT_QUOTE_LIFE_SECONDS: quote lifetime must be between 10s and 2592000s",
+            ),
+            (
+                "MINT_QUOTE_LIFE_SECONDS",
+                "18446744073709551615",
+                "MINT_QUOTE_LIFE_SECONDS: quote lifetime must be between 10s and 2592000s",
+            ),
+            ("MELT_MIN_AMOUNT", "0", "MELT_MIN_AMOUNT: minimum amount must be at least 1"),
+            (
+                "MELT_MIN_AMOUNT",
+                "2000000",
+                "MELT_MIN_AMOUNT, MELT_MAX_AMOUNT: minimum amount must not exceed maximum amount",
+            ),
+            (
+                "MELT_MAX_AMOUNT",
+                "214748364801",
+                "MELT_MAX_AMOUNT: maximum amount must not exceed 214748364800",
+            ),
+            (
+                "MELT_QUOTE_LIFE_SECONDS",
+                "0",
+                "MELT_QUOTE_LIFE_SECONDS: quote lifetime must be between 1s and 2592000s",
+            ),
+            (
+                "MELT_QUOTE_LIFE_SECONDS",
+                "18446744073709551615",
+                "MELT_QUOTE_LIFE_SECONDS: quote lifetime must be between 1s and 2592000s",
+            ),
+            (
+                "MELT_FEE_RESERVE_MIN",
+                "214748364800",
+                "MELT_MAX_AMOUNT, MELT_FEE_RESERVE_MIN, MELT_FEE_RESERVE_PERCENT_DIVISOR: \
+                 maximum amount plus fee reserve must not exceed 214748364800",
+            ),
+            (
+                "MELT_FEE_RESERVE_PERCENT_DIVISOR",
+                "0",
+                "MELT_FEE_RESERVE_PERCENT_DIVISOR: fee reserve percent divisor must be at least 1",
+            ),
         ] {
             let invalid = [
                 ("DATABASE_URL", "postgres://localhost/serialmint?sslmode=require"),
@@ -2626,6 +2749,7 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
             .err()
             .unwrap();
             assert!(!err.contains("DATABASE_URL"), "{key}={value}: {err}");
+            assert!(err.starts_with(expected_prefix), "{key}={value}: {err}");
         }
     }
 
@@ -2655,7 +2779,12 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
             "LND_MACAROON, LND_PAY_MACAROON: the same macaroon, so payments aren't separate"
         );
         let tracked = refused("false", "00000000000000000000000000000000");
-        assert!(tracked.contains("LND_PAY_MACAROON: the public key that .env tracks"), "{tracked}");
+        assert!(
+            tracked.contains("LND_PAY_MACAROON: uses a tracked development key from .env"),
+            "{tracked}"
+        );
+        assert!(tracked.contains("ALLOW_TRACKED_DEV_KEYS=true"), "{tracked}");
+        assert!(tracked.contains(".env.override"), "{tracked}");
     }
 
     #[test]

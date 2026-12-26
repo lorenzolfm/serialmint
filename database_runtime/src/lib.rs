@@ -30,7 +30,7 @@ pub use crate::{
         ActiveCertificate, ActiveCertificates, CertificateValidity, CertificateValidityError,
         CertificateWindow, ExpiredCertificates, NotYetValidCertificates, SslMode,
         TLS_CERTIFICATE_BYTES_MAX, TLS_CERTIFICATE_EXPIRY_WARNING_SECONDS, TlsBundleValidity,
-        TlsCertificate, TlsCertificateError, TlsPosture, assess_certificate_validities,
+        TlsCertificate, TlsCertificateError, TlsPosture, Transport, assess_certificate_validities,
         parse_certificate_validity,
     },
     transaction::{ATTEMPTS_END_WITHIN, ATTEMPTS_MAX, Clock},
@@ -339,7 +339,7 @@ async fn connect(
     config: std::sync::Arc<tokio_postgres::Config>,
     tls: crate::tls::TlsConfig,
 ) -> Result<Connection, diesel::ConnectionError> {
-    let mut connection = crate::tls::connect_postgres(&config, &tls).await?;
+    let (mut connection, _) = crate::tls::connect_postgres(&config, &tls).await?;
     let set = connection.batch_execute(SESSION).await;
     set.map_err(diesel::ConnectionError::CouldntSetupConfiguration)?;
     Ok(connection)

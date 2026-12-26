@@ -274,6 +274,7 @@
             "features"
             "handlers"
             "keytext"
+            "mcp"
             "password"
             "seal"
             "stop"

@@ -1,12 +1,13 @@
 import { Code, ConnectError } from '@connectrpc/connect';
 import { render, screen } from '@testing-library/svelte';
-import { createRawSnippet } from 'svelte';
+import { createRawSnippet, mount, unmount } from 'svelte';
 import { expect, test, vi } from 'vitest';
 import { api } from '#lib/api/client.ts';
 import Frame from '#lib/components/Frame.svelte';
+import PageHead from '#lib/components/PageHead.svelte';
 import { notice } from '#lib/state/notice.svelte.ts';
 import { session } from '#lib/state/session.svelte.ts';
-import { ME, passkey, sent, serve, signedIn, unavailable } from './backend.ts';
+import { ME, passkey, pending, sent, serve, signedIn, unavailable } from './backend.ts';
 import { press, submit, type } from './page.ts';
 
 const children = createRawSnippet(() => ({ render: () => '<p>Inside</p>' }));
@@ -199,4 +200,52 @@ test('a changed password is never reported as unchanged', async () => {
 	await type('New password again', 'a long new password');
 	await submit(document.body);
 	expect((await screen.findByRole('alert')).textContent).toContain('Your password is changed.');
+});
+
+test('the opening and sign-in views each replace the last page title', async () => {
+	document.title = 'Dashboard · serialmint admin';
+	serve({ whoAmI: pending });
+	sessionStorage.setItem('serialmint-admin-session', 'stored');
+	void session.restore();
+	open();
+	expect(document.title).toBe('Opening · serialmint admin');
+
+	session.end(null);
+	expect(await screen.findByRole('heading', { level: 1, name: 'Sign in' })).toBeTruthy();
+	expect(document.title).toBe('Sign in · serialmint admin');
+});
+
+test('a signed-in page replaces the opening title with its own', async () => {
+	const dashboard = createRawSnippet(() => ({
+		render: () => '<div></div>',
+		setup: (target) => {
+			const head = mount(PageHead, { target, props: { title: 'Dashboard', about: 'The mint.' } });
+			return () => void unmount(head);
+		}
+	}));
+	serve({ whoAmI: pending });
+	sessionStorage.setItem('serialmint-admin-session', 'stored');
+	void session.restore();
+	render(Frame, { children: dashboard });
+	expect(document.title).toBe('Opening · serialmint admin');
+
+	await signedIn([]);
+	expect(await screen.findByRole('heading', { level: 1, name: 'Dashboard' })).toBeTruthy();
+	expect(document.title).toBe('Dashboard · serialmint admin');
+});
+
+test('the password-change wall sets its own page title', async () => {
+	await signedIn([], { whoAmI: () => ({ publicId: ME, passwordMustChange: true }) });
+	open();
+	expect(screen.getByRole('heading', { level: 1, name: 'Choose a new password' })).toBeTruthy();
+	expect(document.title).toBe('Choose a new password · serialmint admin');
+});
+
+test('the unreachable view shows a main heading and page title', async () => {
+	document.title = 'Dashboard · serialmint admin';
+	await signedIn([], { whoAmI: unavailable });
+	open();
+	expect(screen.getByRole('heading', { level: 1, name: 'Admin unavailable' })).toBeTruthy();
+	expect(screen.getByRole('alert').textContent).toContain('unavailable');
+	expect(document.title).toBe('Admin unavailable · serialmint admin');
 });

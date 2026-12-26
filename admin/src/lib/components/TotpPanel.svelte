@@ -91,7 +91,11 @@
 		</div>
 	{:else if session.who?.totpOn}
 		<p class="soft">Signing in with your password also asks for a code from your app.</p>
-		<div><button type="button" onclick={() => (removing = true)}>Remove</button></div>
+		<div>
+			<button type="button" aria-label="Remove authenticator app" onclick={() => (removing = true)}>
+				Remove
+			</button>
+		</div>
 	{:else if uri !== null && qr !== null}
 		<p>Scan this with your authenticator app, then enter the code it shows.</p>
 		<svg

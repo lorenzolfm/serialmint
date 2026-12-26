@@ -1,8 +1,8 @@
 pub(super) struct Limited {
     listener: tokio::net::TcpListener,
+    name: telemetry::Listener,
     permits: std::sync::Arc<tokio::sync::Semaphore>,
-    peers: std::sync::Arc<crate::serve::peers::PeerConnections>,
-    trusted_proxies: std::sync::Arc<features::forwarded::TrustedProxies>,
+    admission: crate::serve::peers::Admission,
     client_wait_max: std::time::Duration,
     connection_lifetime_max: std::time::Duration,
 }
@@ -10,11 +10,13 @@ pub(super) struct Limited {
 impl Limited {
     pub(super) fn new(
         listener: tokio::net::TcpListener,
+        name: telemetry::Listener,
         connections_max: usize,
         connections_per_ip_max: std::num::NonZeroUsize,
         client_wait_max: std::time::Duration,
         connection_lifetime_max: std::time::Duration,
         trusted_proxies: std::sync::Arc<features::forwarded::TrustedProxies>,
+        meter: &opentelemetry::metrics::Meter,
     ) -> Self {
         assert!(connections_max > 0);
         assert!(connections_max <= tokio::sync::Semaphore::MAX_PERMITS);
@@ -23,9 +25,13 @@ impl Limited {
         assert!(connection_lifetime_max >= client_wait_max);
         Self {
             listener,
+            name,
             permits: std::sync::Arc::new(tokio::sync::Semaphore::new(connections_max)),
-            peers: crate::serve::peers::PeerConnections::new(connections_per_ip_max),
-            trusted_proxies,
+            admission: crate::serve::peers::Admission::new(
+                connections_per_ip_max,
+                trusted_proxies,
+                crate::serve::rejections::Rejections::new(name, meter),
+            ),
             client_wait_max,
             connection_lifetime_max,
         }
@@ -43,18 +49,19 @@ impl axum::serve::Listener for Limited {
         };
         loop {
             let (stream, address) = axum::serve::Listener::accept(&mut self.listener).await;
-            let peer = if self.trusted_proxies.trusts(address.ip()) {
-                Peer::TrustedProxy
-            } else {
-                let Some(permit) = self.peers.try_acquire(address.ip()) else {
-                    drop(stream);
-                    continue;
-                };
-                let lifetime = Box::pin(tokio::time::sleep(self.connection_lifetime_max));
-                Peer::Client { lifetime, _permit: permit }
+            let Some(admitted) = self.admission.admit(address.ip()) else {
+                drop(stream);
+                continue;
+            };
+            let peer = match admitted {
+                crate::serve::peers::Admitted::TrustedProxy => Peer::TrustedProxy,
+                crate::serve::peers::Admitted::Client(permit) => {
+                    let lifetime = Box::pin(tokio::time::sleep(self.connection_lifetime_max));
+                    Peer::Client { lifetime, _permit: permit }
+                },
             };
             if let Err(error) = stream.set_nodelay(true) {
-                tracing::warn!(%error, "REST: TCP_NODELAY");
+                tracing::warn!(%error, listener = self.name.as_str(), "TCP_NODELAY");
             }
             let held = Held {
                 stream,
@@ -188,15 +195,29 @@ mod tests {
         connection_lifetime: std::time::Duration,
         trusted_proxies: features::forwarded::TrustedProxies,
     ) -> (crate::serve::limit::Limited, std::net::SocketAddr) {
+        let meter = telemetry::meter();
+        limited_on(permits, per_ip, client_wait, connection_lifetime, trusted_proxies, &meter).await
+    }
+
+    async fn limited_on(
+        permits: usize,
+        per_ip: usize,
+        client_wait: std::time::Duration,
+        connection_lifetime: std::time::Duration,
+        trusted_proxies: features::forwarded::TrustedProxies,
+        meter: &opentelemetry::metrics::Meter,
+    ) -> (crate::serve::limit::Limited, std::net::SocketAddr) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let limited = crate::serve::limit::Limited::new(
             listener,
+            telemetry::Listener::Rest,
             permits,
             std::num::NonZeroUsize::new(per_ip).unwrap(),
             client_wait,
             connection_lifetime,
             std::sync::Arc::new(trusted_proxies),
+            meter,
         );
         (limited, address)
     }
@@ -286,13 +307,46 @@ mod tests {
             Ok(bytes) => panic!("expected excess connection to close, read {bytes} bytes"),
         }
 
-        assert_eq!(limited.peers.active.lock().unwrap().len(), 2);
+        assert_eq!(limited.admission.peers.active.lock().unwrap().len(), 2);
         assert_eq!(limited.permits.available_permits(), 1);
 
         drop(first_held);
         drop(second_held);
-        assert!(limited.peers.active.lock().unwrap().is_empty());
+        assert!(limited.admission.peers.active.lock().unwrap().is_empty());
         assert_eq!(limited.permits.available_permits(), 3);
+    }
+
+    #[tokio::test]
+    async fn each_connection_past_the_per_ip_cap_is_counted_and_the_first_is_warned_of() {
+        const EXCESS: usize = 5;
+        let observed = crate::testing::Observed::start();
+        let (mut limited, address) = limited_on(
+            2,
+            1,
+            CLIENT_WAIT,
+            WAIT_MAX,
+            features::forwarded::TrustedProxies::none(),
+            &observed.meter(),
+        )
+        .await;
+
+        let _first = connect_from(std::net::Ipv4Addr::LOCALHOST, address).await;
+        let (_first_held, _) = tokio::time::timeout(WAIT_MAX, limited.accept()).await.unwrap();
+        assert_eq!(observed.rejected("rest", "per_ip_cap"), 0);
+
+        let mut excess = Vec::with_capacity(EXCESS);
+        for _ in 0..EXCESS {
+            excess.push(connect_from(std::net::Ipv4Addr::LOCALHOST, address).await);
+        }
+        let _other = connect_from(std::net::Ipv4Addr::new(127, 0, 0, 2), address).await;
+        let (_other_held, _) = tokio::time::timeout(WAIT_MAX, limited.accept()).await.unwrap();
+
+        assert_eq!(observed.rejected("rest", "per_ip_cap"), u64::try_from(EXCESS).unwrap());
+        assert_eq!(observed.rejected("rest", "peer_addr_unavailable"), 0);
+        let warnings = observed.warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("listener=\"rest\""), "{warnings:?}");
+        assert!(warnings[0].contains("peer=127.0.0.1 "), "{warnings:?}");
     }
 
     #[tokio::test]
@@ -305,21 +359,18 @@ mod tests {
         let (held, _) = tokio::time::timeout(WAIT_MAX, limited.accept()).await.unwrap();
 
         let mapped_v6 = std::net::IpAddr::V6(std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped());
-        assert!(limited.peers.try_acquire(mapped_v6).is_none());
+        assert!(limited.admission.admit(mapped_v6).is_none());
 
         drop(held);
-        assert!(limited.peers.active.lock().unwrap().is_empty());
+        assert!(limited.admission.peers.active.lock().unwrap().is_empty());
 
-        let mapped_permit = limited.peers.try_acquire(mapped_v6);
+        let mapped_permit = limited.admission.admit(mapped_v6);
         assert!(mapped_permit.is_some());
         assert!(
-            limited
-                .peers
-                .try_acquire(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
-                .is_none()
+            limited.admission.admit(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)).is_none()
         );
         drop(mapped_permit);
-        assert!(limited.peers.active.lock().unwrap().is_empty());
+        assert!(limited.admission.peers.active.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -334,7 +385,7 @@ mod tests {
         let _third = connect_from(std::net::Ipv4Addr::LOCALHOST, address).await;
         let (held_third, _) = tokio::time::timeout(WAIT_MAX, limited.accept()).await.unwrap();
 
-        assert!(limited.peers.active.lock().unwrap().is_empty());
+        assert!(limited.admission.peers.active.lock().unwrap().is_empty());
         assert_eq!(limited.permits.available_permits(), 0);
 
         let _fourth = connect_from(std::net::Ipv4Addr::LOCALHOST, address).await;

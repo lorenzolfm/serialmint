@@ -262,6 +262,20 @@ pub(crate) enum Action {
         method: features::admin_permissions::Permission,
         json: bool,
     },
+    McpTokensList {
+        after: Option<database::types::Uuidv7>,
+        json: bool,
+    },
+    McpTokensCreate {
+        name: database::queries::mcp_tokens::Name,
+        expires_at: prost_types::Timestamp,
+        json: bool,
+    },
+    McpTokensRevoke {
+        public_id: database::types::Uuidv7,
+        yes: bool,
+        json: bool,
+    },
     CronsList {
         json: bool,
     },
@@ -580,6 +594,7 @@ fn parse_action(
             },
             (action, _) => Ok(action),
         },
+        "mcp-tokens" => parse_mcp_tokens(tail),
         "crons" => parse_crons(tail),
         "keysets" => parse_keysets(tail),
         "logs" => parse_logs(tail),
@@ -822,6 +837,89 @@ fn parse_permissions(tail: &[String]) -> Result<ParsedAction, AdminParseError> {
                 None => Ok(ParsedAction::PermissionsMethods),
                 Some(extra) => Err(AdminParseError::unexpected(extra)),
             }
+        },
+        other => Err(AdminParseError::unknown_subcommand(other)),
+    }
+}
+
+fn parse_mcp_tokens(tail: &[String]) -> Result<ParsedAction, AdminParseError> {
+    let (sub, args) = tail.split_first().ok_or(AdminParseError::MissingSubcommand)?;
+    if crate::commands::is_help(sub) {
+        return Ok(ParsedAction::Help(crate::commands::HelpTopic::AdminMcpTokens));
+    }
+    match sub.as_str() {
+        "list" => {
+            if contains_help(args) {
+                return Ok(ParsedAction::Help(crate::commands::HelpTopic::AdminMcpTokensList));
+            }
+            let mut iter = args.iter();
+            let mut after = None;
+            let mut json = false;
+            while let Some(flag) = iter.next() {
+                match flag.as_str() {
+                    "--after" => {
+                        take_flag_value(&mut iter, flag, &mut after, "a token's id", |value| {
+                            parse_admin_public_id(flag, value)
+                        })?;
+                    },
+                    "--json" => {
+                        set_switch("--json", &mut json)?;
+                    },
+                    other => return Err(AdminParseError::unexpected(other)),
+                }
+            }
+            Ok(ParsedAction::authenticated(Action::McpTokensList { after, json }))
+        },
+        "create" => {
+            if contains_help(args) {
+                return Ok(ParsedAction::Help(crate::commands::HelpTopic::AdminMcpTokensCreate));
+            }
+            let (name, rest) = take_positional(args, "<name>")?;
+            let name = database::queries::mcp_tokens::Name::try_from(name.to_owned())
+                .map_err(|error| format!("<name>: {error}"))?;
+            let mut iter = rest.iter();
+            let mut expires_at = None;
+            let mut json = false;
+            while let Some(flag) = iter.next() {
+                match flag.as_str() {
+                    "--expires-at" => {
+                        take_flag_value(
+                            &mut iter,
+                            flag,
+                            &mut expires_at,
+                            "a timestamp",
+                            |value| parse_timestamp(flag, value),
+                        )?;
+                    },
+                    "--json" => {
+                        set_switch("--json", &mut json)?;
+                    },
+                    other => return Err(AdminParseError::unexpected(other)),
+                }
+            }
+            let expires_at = expires_at.ok_or(AdminParseError::MissingArgument("--expires-at"))?;
+            Ok(ParsedAction::authenticated(Action::McpTokensCreate { name, expires_at, json }))
+        },
+        "revoke" => {
+            if contains_help(args) {
+                return Ok(ParsedAction::Help(crate::commands::HelpTopic::AdminMcpTokensRevoke));
+            }
+            let (public_id, rest) = take_positional(args, "<public_id>")?;
+            let public_id = parse_admin_public_id("public_id", public_id)?;
+            let mut yes = false;
+            let mut json = false;
+            for flag in rest {
+                match flag.as_str() {
+                    "--yes" => {
+                        set_switch("--yes", &mut yes)?;
+                    },
+                    "--json" => {
+                        set_switch("--json", &mut json)?;
+                    },
+                    other => return Err(AdminParseError::unexpected(other)),
+                }
+            }
+            Ok(ParsedAction::authenticated(Action::McpTokensRevoke { public_id, yes, json }))
         },
         other => Err(AdminParseError::unknown_subcommand(other)),
     }
@@ -2283,7 +2381,8 @@ fn argument_of(rpc: features::admin_permissions::Rpc, field: &str) -> Option<&'s
         (
             features::admin_permissions::Rpc::GrantPermission
             | features::admin_permissions::Rpc::RevokePermission
-            | features::admin_permissions::Rpc::ListPermissions,
+            | features::admin_permissions::Rpc::ListPermissions
+            | features::admin_permissions::Rpc::RevokeMcpToken,
             "public_id",
         ) => Some("<public_id>"),
         (
@@ -2291,12 +2390,18 @@ fn argument_of(rpc: features::admin_permissions::Rpc, field: &str) -> Option<&'s
             | features::admin_permissions::Rpc::RevokePermission,
             "method",
         ) => Some("<method>"),
-        (features::admin_permissions::Rpc::GrantPermission, "expires_at") => Some("--expires-at"),
+        (
+            features::admin_permissions::Rpc::GrantPermission
+            | features::admin_permissions::Rpc::CreateMcpToken,
+            "expires_at",
+        ) => Some("--expires-at"),
+        (features::admin_permissions::Rpc::CreateMcpToken, "name") => Some("<name>"),
         (
             features::admin_permissions::Rpc::ListPermissions
             | features::admin_permissions::Rpc::ListDeadMessages
             | features::admin_permissions::Rpc::ListAdminLogs
-            | features::admin_permissions::Rpc::ListAdmins,
+            | features::admin_permissions::Rpc::ListAdmins
+            | features::admin_permissions::Rpc::ListMcpTokens,
             "after",
         )
         | (features::admin_permissions::Rpc::ListPendingMelts, "after.id" | "after.pending_at") => {
@@ -2416,6 +2521,11 @@ const fn recovery_command(
         handlers::grpc::admin::refusal::Refusal::AlreadyGranted
         | handlers::grpc::admin::refusal::Refusal::NoLiveGrant => {
             Some("serialmint admin permissions list <public_id>")
+        },
+        handlers::grpc::admin::refusal::Refusal::McpTokenNameTaken
+        | handlers::grpc::admin::refusal::Refusal::NoMcpToken
+        | handlers::grpc::admin::refusal::Refusal::McpTokenRevoked => {
+            Some("serialmint admin mcp-tokens list")
         },
         handlers::grpc::admin::refusal::Refusal::MessageHasPendingMelt => {
             Some("serialmint admin melts list-pending")
@@ -2883,6 +2993,36 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
                 parts.push(format!("after={after}"));
             }
         },
+        features::admin_permissions::Rpc::CreateMcpToken => {
+            let Ok(req) = crate::proto::admin::CreateMcpTokenRequest::decode(body) else {
+                return fallback();
+            };
+            if !req.name.is_empty() {
+                parts.push(format!("name={}", log_value(&req.name)));
+            }
+            if let Some(expires_at) = req.expires_at {
+                parts.push(format!("expires_at={}", format_timestamp(Some(&expires_at))));
+            }
+            if let Some(kind) = step_up_kind(req.proof.as_ref()) {
+                parts.push(format!("proof={kind}"));
+            }
+        },
+        features::admin_permissions::Rpc::ListMcpTokens => {
+            let Ok(req) = crate::proto::admin::ListMcpTokensRequest::decode(body) else {
+                return fallback();
+            };
+            if let Some(after) = req.after {
+                parts.push(format!("after={}", log_value(&after)));
+            }
+        },
+        features::admin_permissions::Rpc::RevokeMcpToken => {
+            let Ok(req) = crate::proto::admin::RevokeMcpTokenRequest::decode(body) else {
+                return fallback();
+            };
+            if !req.public_id.is_empty() {
+                parts.push(format!("public_id={}", log_value(&req.public_id)));
+            }
+        },
         features::admin_permissions::Rpc::SetCronEnabled => {
             let Ok(req) = crate::proto::admin::SetCronEnabledRequest::decode(body) else {
                 return fallback();
@@ -3108,6 +3248,9 @@ session_requests!(
     ListPermissions => ListPermissionsRequest,
     GrantPermission => GrantPermissionRequest,
     RevokePermission => RevokePermissionRequest,
+    ListMcpTokens => ListMcpTokensRequest,
+    CreateMcpToken => CreateMcpTokenRequest,
+    RevokeMcpToken => RevokeMcpTokenRequest,
     ListCrons => ListCronsRequest,
     SetCronEnabled => SetCronEnabledRequest,
     ListKeysets => ListKeysetsRequest,
@@ -3291,6 +3434,38 @@ async fn run_authenticated(
             };
             session.call(request, AdminClient::revoke_permission).await?;
             write_permission_revoked(io.out, public_id, method, json)?;
+        },
+        Action::McpTokensList { after, json } => {
+            let after = after.map(|after| after.to_string());
+            let request = crate::proto::admin::ListMcpTokensRequest { after };
+            let response = session.call(request, AdminClient::list_mcp_tokens).await?;
+            write_mcp_tokens_list(io.out, &response, json)?;
+        },
+        Action::McpTokensCreate { name, expires_at, json } => {
+            let proof = prompt_step_up(io).await?;
+            let request = crate::proto::admin::CreateMcpTokenRequest {
+                name: name.to_string(),
+                expires_at: Some(expires_at),
+                proof: Some(proof),
+            };
+            let made = session.call(request, AdminClient::create_mcp_token).await?;
+            write_mcp_token_created(io.out, made, &name, &expires_at, json)?;
+        },
+        Action::McpTokensRevoke { public_id, yes, json } => {
+            let public_id = public_id.to_string();
+            io.confirm(
+                yes,
+                &format!(
+                    "Revoke MCP token {public_id}? Whatever uses it is refused from its next \
+                     request on, and this can't be undone. Type yes to confirm"
+                ),
+                "MCP token revocation aborted",
+            )
+            .await?;
+            let request =
+                crate::proto::admin::RevokeMcpTokenRequest { public_id: public_id.clone() };
+            session.call(request, AdminClient::revoke_mcp_token).await?;
+            write_mcp_token_revoked(io.out, &public_id, json)?;
         },
         Action::CronsList { json } => {
             let response = session
@@ -3842,6 +4017,140 @@ fn write_permission_revoked(
         return write_json(out, &report);
     }
     write_line(out, "permission revoked")
+}
+
+fn write_mcp_token_created(
+    out: &mut dyn std::io::Write,
+    made: crate::proto::admin::CreateMcpTokenResponse,
+    name: &database::queries::mcp_tokens::Name,
+    expires_at: &prost_types::Timestamp,
+    json: bool,
+) -> Result<(), String> {
+    let crate::proto::admin::CreateMcpTokenResponse { public_id, token } = made;
+    let token = zeroize::Zeroizing::new(token);
+    if json {
+        #[derive(serde::Serialize)]
+        struct JsonCreated<'a> {
+            public_id: &'a str,
+            name: &'a str,
+            expires_at: Option<String>,
+            token: &'a str,
+        }
+        let report = JsonCreated {
+            public_id: &public_id,
+            name,
+            expires_at: format_optional_timestamp(Some(expires_at)),
+            token: &token,
+        };
+        return write_json(out, &report);
+    }
+    write_line(
+        out,
+        format_args!("MCP token {public_id} created; it is shown only now:\n{}", token.as_str()),
+    )
+}
+
+fn write_mcp_token_revoked(
+    out: &mut dyn std::io::Write,
+    public_id: &str,
+    json: bool,
+) -> Result<(), String> {
+    if json {
+        #[derive(serde::Serialize)]
+        struct JsonRevoked<'a> {
+            public_id: &'a str,
+            outcome: &'static str,
+        }
+        let report = JsonRevoked { public_id, outcome: "revoked" };
+        return write_json(out, &report);
+    }
+    write_line(out, format_args!("MCP token {public_id} revoked"))
+}
+
+const fn mcp_token_state(
+    token: &crate::proto::admin::McpToken,
+) -> (&'static str, Option<&crate::proto::admin::Revocation>) {
+    match &token.state {
+        Some(crate::proto::admin::mcp_token::State::Active(())) => ("active", None),
+        Some(crate::proto::admin::mcp_token::State::Expired(())) => ("expired", None),
+        Some(crate::proto::admin::mcp_token::State::Revoked(revocation)) => {
+            ("revoked", Some(revocation))
+        },
+        None => ("unknown", None),
+    }
+}
+
+fn write_mcp_tokens_list(
+    out: &mut dyn std::io::Write,
+    response: &crate::proto::admin::ListMcpTokensResponse,
+    json: bool,
+) -> Result<(), String> {
+    if json {
+        #[derive(serde::Serialize)]
+        struct JsonMcpToken<'a> {
+            public_id: &'a str,
+            name: &'a str,
+            state: &'static str,
+            created_at: Option<String>,
+            created_by: &'a str,
+            expires_at: Option<String>,
+            revoked_at: Option<String>,
+            revoked_by: Option<&'a str>,
+        }
+        #[derive(serde::Serialize)]
+        struct JsonMcpTokensList<'a> {
+            tokens: Vec<JsonMcpToken<'a>>,
+            next_after: Option<&'a str>,
+        }
+        let tokens = response
+            .tokens
+            .iter()
+            .map(|token| {
+                let (state, revocation) = mcp_token_state(token);
+                JsonMcpToken {
+                    public_id: &token.public_id,
+                    name: &token.name,
+                    state,
+                    created_at: format_optional_timestamp(token.created_at.as_ref()),
+                    created_by: &token.created_by,
+                    expires_at: format_optional_timestamp(token.expires_at.as_ref()),
+                    revoked_at: revocation
+                        .and_then(|revoked| format_optional_timestamp(revoked.at.as_ref())),
+                    revoked_by: revocation.map(|revoked| revoked.by.as_str()),
+                }
+            })
+            .collect();
+        let next_after = response.next_after.as_deref();
+        return write_json(out, &JsonMcpTokensList { tokens, next_after });
+    }
+    if response.tokens.is_empty() {
+        writeln!(out, "mcp_tokens: none").map_err(|error| format!("stdout: {error}"))?;
+    }
+    for token in &response.tokens {
+        let (state, revocation) = mcp_token_state(token);
+        let revocation = match revocation {
+            Some(revoked) => format!(
+                " revoked_at={} revoked_by={}",
+                format_timestamp(revoked.at.as_ref()),
+                revoked.by
+            ),
+            None => String::new(),
+        };
+        writeln!(
+            out,
+            "{} {state} name={} created_at={} created_by={} expires_at={}{revocation}",
+            token.public_id,
+            log_value(&token.name),
+            format_timestamp(token.created_at.as_ref()),
+            token.created_by,
+            format_timestamp(token.expires_at.as_ref()),
+        )
+        .map_err(|error| format!("stdout: {error}"))?;
+    }
+    if let Some(next_after) = &response.next_after {
+        writeln!(out, "next_after: {next_after}").map_err(|error| format!("stdout: {error}"))?;
+    }
+    out.flush().map_err(|error| format!("stdout: {error}"))
 }
 
 fn write_cron_set(
@@ -6799,6 +7108,23 @@ mod tests {
                  `serialmint admin permissions list <public_id>`",
             ),
             (
+                features::admin_permissions::Rpc::CreateMcpToken,
+                refused(handlers::grpc::admin::refusal::Refusal::McpTokenNameTaken),
+                "<name>: an MCP token not revoked yet has it; run `serialmint admin mcp-tokens \
+                 list`",
+            ),
+            (
+                features::admin_permissions::Rpc::RevokeMcpToken,
+                refused(handlers::grpc::admin::refusal::Refusal::NoMcpToken),
+                "<public_id>: no MCP token has it; run `serialmint admin mcp-tokens list`",
+            ),
+            (
+                features::admin_permissions::Rpc::RevokeMcpToken,
+                refused(handlers::grpc::admin::refusal::Refusal::McpTokenRevoked),
+                "<public_id>: the MCP token is revoked already; run `serialmint admin mcp-tokens \
+                 list`",
+            ),
+            (
                 features::admin_permissions::Rpc::ConfirmTotp,
                 refused(handlers::grpc::admin::refusal::Refusal::NoTotpEnrolment),
                 "not possible now: no TOTP enrolment is pending: enrol first; run `serialmint \
@@ -7006,6 +7332,14 @@ mod tests {
                 "",
             ),
             (&revoke, "pw\n\n", &[("public_id", "<public_id>"), ("method", "<method>")], ""),
+            (&["mcp-tokens", "list"], "", &[("after", "--after")], ""),
+            (
+                &["mcp-tokens", "create", "laptop", "--expires-at", "1800000000"],
+                "pw\n\n",
+                &[("name", "<name>"), ("expires_at", "--expires-at")],
+                "",
+            ),
+            (&["mcp-tokens", "revoke", uid], "yes\n", &[("public_id", "<public_id>")], ""),
             (&["crons", "enable", "a-cron"], "", &[("key", "<key>")], crons),
             (
                 &rotate,
@@ -7527,6 +7861,23 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                         prost::Message::encode_to_vec(
                             &crate::proto::admin::ReconcileStuckMeltResponse {
                                 outcome: Some(outcome),
+                            },
+                        )
+                    },
+                    "/serialmint.admin.v1.AdminService/RevokeMcpToken" => {
+                        prost::Message::encode_to_vec(
+                            &crate::proto::admin::RevokeMcpTokenResponse {},
+                        )
+                    },
+                    "/serialmint.admin.v1.AdminService/CreateMcpToken" => {
+                        let decoded: crate::proto::admin::CreateMcpTokenRequest =
+                            prost::Message::decode(payload).unwrap();
+                        assert_eq!(decoded.name, "laptop");
+                        assert_eq!(decoded.expires_at.unwrap().seconds, 1_800_000_000);
+                        prost::Message::encode_to_vec(
+                            &crate::proto::admin::CreateMcpTokenResponse {
+                                public_id: "01955555-5555-7555-8555-555555555555".to_owned(),
+                                token: "serialmint_mcp_shown_once".to_owned(),
                             },
                         )
                     },
@@ -9857,6 +10208,41 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             "public_id=01900000-0000-7000-8000-000000000001 after=5",
         );
 
+        let create_token_bytes = crate::proto::admin::CreateMcpTokenRequest {
+            name: "a laptop".to_owned(),
+            expires_at: Some(prost_types::Timestamp { seconds: 1_800_000_000, nanos: 0 }),
+            proof: None,
+        }
+        .encode_to_vec();
+        assert_eq!(
+            crate::admin_cli::decode_request_body(
+                "/serialmint.admin.v1.AdminService/CreateMcpToken",
+                &create_token_bytes,
+            ),
+            "name=a\\u{20}laptop expires_at=2027-01-15T08:00:00Z",
+        );
+        let uid = "01900000-0000-7000-8000-000000000001";
+        let list_tokens_bytes =
+            crate::proto::admin::ListMcpTokensRequest { after: Some(uid.to_owned()) }
+                .encode_to_vec();
+        assert_eq!(
+            crate::admin_cli::decode_request_body(
+                "/serialmint.admin.v1.AdminService/ListMcpTokens",
+                &list_tokens_bytes,
+            ),
+            format!("after={uid}"),
+        );
+        let revoke_token_bytes =
+            crate::proto::admin::RevokeMcpTokenRequest { public_id: uid.to_owned() }
+                .encode_to_vec();
+        assert_eq!(
+            crate::admin_cli::decode_request_body(
+                "/serialmint.admin.v1.AdminService/RevokeMcpToken",
+                &revoke_token_bytes,
+            ),
+            format!("public_id={uid}"),
+        );
+
         let list_melts_bytes = crate::proto::admin::ListPendingMeltsRequest {
             after: Some(crate::proto::admin::PendingMeltCursor { pending_at: None, id: 42 }),
         }
@@ -10030,6 +10416,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             &["melts", "list-pending", "--json", "--json"],
             &["messages", "list-dead", "--json", "--json"],
             &["solvency", "--json", "--json"],
+            &["mcp-tokens", "list", "--json", "--json"],
         ] {
             let error = crate::admin_cli::parse(&words(duplicate)).unwrap_err();
             assert!(
@@ -10059,6 +10446,8 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         vec![
             (vec!["permissions", "grant", uid, "ListKeysets"], false),
             (vec!["permissions", "revoke", uid, "ListKeysets"], false),
+            (vec!["mcp-tokens", "create", "laptop", "--expires-at", "1800000000"], false),
+            (vec!["mcp-tokens", "revoke", uid], true),
             (vec!["crons", "enable", "a-cron"], false),
             (vec!["crons", "disable", "a-cron"], true),
             (vec!["keysets", "rotate", "--input-fee", "5"], true),
@@ -10072,6 +10461,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         match action {
             crate::admin_cli::Action::PermissionsGrant { json, .. }
             | crate::admin_cli::Action::PermissionsRevoke { json, .. }
+            | crate::admin_cli::Action::McpTokensCreate { json, .. }
             | crate::admin_cli::Action::CronsSet {
                 switch: crate::admin_cli::CronSwitch::Enable,
                 json,
@@ -10085,6 +10475,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             | crate::admin_cli::Action::KeysetsRotate { yes, json, .. }
             | crate::admin_cli::Action::MeltsReconcile { yes, json, .. }
             | crate::admin_cli::Action::MessagesRevive { yes, json, .. }
+            | crate::admin_cli::Action::McpTokensRevoke { yes, json, .. }
             | crate::admin_cli::Action::MessagesDismiss { yes, json, .. } => (*yes, *json),
             other => panic!("not a mutation with flags: {other:?}"),
         }
@@ -10121,6 +10512,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             &["keysets", "list", "--yes"],
             &["melts", "list-pending", "--yes"],
             &["messages", "list-dead", "--yes"],
+            &["mcp-tokens", "list", "--yes"],
             &["whoami", "--yes"],
         ] {
             crate::admin_cli::parse(&words(reads)).unwrap_err();
@@ -10249,6 +10641,29 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                 STEP_UP,
                 serde_json::json!({ "public_id": uid, "method": method, "outcome": "revoked" }),
                 "permission revoked\n".to_owned(),
+            ),
+            (
+                vec!["mcp-tokens", "create", "laptop", "--expires-at", "1800000000"],
+                false,
+                "pw\n\n",
+                STEP_UP,
+                serde_json::json!({
+                    "public_id": uid,
+                    "name": "laptop",
+                    "expires_at": "2027-01-15T08:00:00Z",
+                    "token": "serialmint_mcp_shown_once",
+                }),
+                format!(
+                    "MCP token {uid} created; it is shown only now:\nserialmint_mcp_shown_once\n"
+                ),
+            ),
+            (
+                vec!["mcp-tokens", "revoke", uid],
+                true,
+                "",
+                "",
+                serde_json::json!({ "public_id": uid, "outcome": "revoked" }),
+                format!("MCP token {uid} revoked\n"),
             ),
             (
                 vec!["crons", "enable", "a-cron"],
@@ -10953,6 +11368,105 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                 .map(|key| permission[key].as_str().unwrap_or("null"));
             assert_eq!(actual, expected);
         }
+    }
+
+    #[test]
+    fn mcp_tokens_are_named_by_a_plain_name_and_made_with_an_expiry() {
+        let uid = "01955555-5555-7555-8555-555555555555";
+        let public_id = crate::admin_cli::parse_admin_public_id("public_id", uid).unwrap();
+        assert_eq!(
+            parse_authenticated(&["mcp-tokens", "list", "--after", uid]),
+            crate::admin_cli::Action::McpTokensList { after: Some(public_id), json: false }
+        );
+        assert_eq!(
+            parse_authenticated(&["mcp-tokens", "create", "a laptop", "--expires-at", "5"]),
+            crate::admin_cli::Action::McpTokensCreate {
+                name: "a laptop".to_owned().try_into().unwrap(),
+                expires_at: prost_types::Timestamp { seconds: 5, nanos: 0 },
+                json: false,
+            }
+        );
+        for (args, expected) in [
+            (&["create", "a laptop"][..], "admin mcp-tokens create: --expires-at is required"),
+            (&["create"], "admin mcp-tokens create: <name> is required"),
+            (&["create", "", "--expires-at", "5"], "admin mcp-tokens create: <name>: "),
+            (&["create", "a/b", "--expires-at", "5"], "admin mcp-tokens create: <name>: "),
+            (&["create", "a", "--expires-at", "5", "--write"], "admin mcp-tokens create: unrec"),
+            (&["revoke"], "admin mcp-tokens revoke: <public_id> is required"),
+            (&["revoke", "7"], "admin mcp-tokens revoke: public_id 7: is not a uuid"),
+            (&["list", "--after", "7"], "admin mcp-tokens list: --after 7: is not a uuid"),
+            (&["other"], "admin mcp-tokens: unknown subcommand 'other'"),
+        ] {
+            let args = [&["mcp-tokens"], args].concat();
+            let error = crate::admin_cli::parse(&words(&args)).unwrap_err();
+            assert!(error.starts_with(expected), "{args:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn write_mcp_tokens_list_renders_each_state_in_json_and_text() {
+        type State = crate::proto::admin::mcp_token::State;
+        let ts = |seconds| Some(prost_types::Timestamp { seconds, nanos: 0 });
+        let token = |name: &str, state| crate::proto::admin::McpToken {
+            public_id: format!("id-of-{name}"),
+            name: name.to_owned(),
+            created_at: ts(0),
+            created_by: "a".to_owned(),
+            expires_at: ts(60),
+            state,
+        };
+        let revocation = crate::proto::admin::Revocation { at: ts(30), by: "b".to_owned() };
+        let response = crate::proto::admin::ListMcpTokensResponse {
+            tokens: vec![
+                token("one", Some(State::Active(()))),
+                token("two", Some(State::Expired(()))),
+                token("three", Some(State::Revoked(revocation))),
+                token("four", None),
+            ],
+            next_after: Some("id-of-four".to_owned()),
+        };
+        let mut out = Vec::new();
+        crate::admin_cli::write_mcp_tokens_list(&mut out, &response, false).unwrap();
+        let line = |name: &str, state: &str, rest: &str| {
+            format!(
+                "id-of-{name} {state} name={name} created_at=1970-01-01T00:00:00Z created_by=a \
+                 expires_at=1970-01-01T00:01:00Z{rest}\n"
+            )
+        };
+        let expected = [
+            line("one", "active", ""),
+            line("two", "expired", ""),
+            line("three", "revoked", " revoked_at=1970-01-01T00:00:30Z revoked_by=b"),
+            line("four", "unknown", ""),
+            "next_after: id-of-four\n".to_owned(),
+        ];
+        assert_eq!(String::from_utf8(out).unwrap(), expected.concat());
+
+        let mut out = Vec::new();
+        crate::admin_cli::write_mcp_tokens_list(&mut out, &response, true).unwrap();
+        let shown: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(shown["next_after"], "id-of-four");
+        let states: Vec<_> = shown["tokens"].as_array().unwrap().iter().collect();
+        let states: Vec<_> = states.iter().map(|token| token["state"].as_str().unwrap()).collect();
+        assert_eq!(states, ["active", "expired", "revoked", "unknown"]);
+        assert_eq!(
+            shown["tokens"][2],
+            serde_json::json!({
+                "public_id": "id-of-three",
+                "name": "three",
+                "state": "revoked",
+                "created_at": "1970-01-01T00:00:00Z",
+                "created_by": "a",
+                "expires_at": "1970-01-01T00:01:00Z",
+                "revoked_at": "1970-01-01T00:00:30Z",
+                "revoked_by": "b",
+            })
+        );
+
+        let empty = crate::proto::admin::ListMcpTokensResponse::default();
+        let mut out = Vec::new();
+        crate::admin_cli::write_mcp_tokens_list(&mut out, &empty, false).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "mcp_tokens: none\n");
     }
 
     #[test]
@@ -11867,6 +12381,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             }),
             limits: None,
             effective_motd: Some("Paused".to_owned()),
+            configured_motd: None,
         };
         crate::admin_cli::write_operational_controls(&mut plain, &get_response, false).unwrap();
         let plain = String::from_utf8(plain).unwrap();
@@ -12138,6 +12653,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             last_change: None,
             limits: None,
             effective_motd: None,
+            configured_motd: None,
         };
         let mint = Some("minting (new mint quotes)");
         let melt = Some("melting (new melt quotes and new melts)");

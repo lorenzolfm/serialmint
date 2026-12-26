@@ -22,6 +22,8 @@
 	let message = $state('');
 	let mintOff = $derived(controls.data?.mintDisabled ?? false);
 	let meltOff = $derived(controls.data?.meltDisabled ?? false);
+	let effectiveMotd = $derived(controls.data?.effectiveMotd ?? controls.data?.motd);
+	let configuredMotd = $derived(controls.data?.configuredMotd);
 	let messageFits = $derived(
 		message.trim() !== '' && new TextEncoder().encode(message).length <= MOTD_BYTES_MAX
 	);
@@ -98,9 +100,10 @@
 								: 'Anyone can ask for an invoice and turn sats into ecash.'}
 						</p>
 						{#if session.can('SetControls')}
+							{const turn = $derived(now.mintDisabled ? 'Turn on' : 'Turn off')}
 							<div>
-								<button type="button" onclick={() => ask('mint')}>
-									{now.mintDisabled ? 'Turn on' : 'Turn off'}
+								<button type="button" aria-label="{turn} minting" onclick={() => ask('mint')}>
+									{turn}
 								</button>
 							</div>
 						{/if}
@@ -120,9 +123,10 @@
 								: 'Anyone with ecash can withdraw it to Lightning.'}
 						</p>
 						{#if session.can('SetControls')}
+							{const turn = $derived(now.meltDisabled ? 'Turn on' : 'Turn off')}
 							<div>
-								<button type="button" onclick={() => ask('melt')}>
-									{now.meltDisabled ? 'Turn on' : 'Turn off'}
+								<button type="button" aria-label="{turn} melting" onclick={() => ask('melt')}>
+									{turn}
 								</button>
 							</div>
 						{/if}
@@ -130,9 +134,24 @@
 				</div>
 
 				<section class="card stack">
-					<h2>Message of the day</h2>
-					{#if now.motd !== undefined}
-						<p class="message">{now.motd}</p>
+					<div class="between">
+						<h2>Message of the day</h2>
+						{#if now.motd !== undefined}
+							<Badge>Override</Badge>
+						{:else if effectiveMotd !== undefined}
+							<Badge>From MINT_MOTD</Badge>
+						{/if}
+					</div>
+					{#if effectiveMotd !== undefined}
+						<p class="message">{effectiveMotd}</p>
+						{#if now.motd === undefined}
+							<p class="small soft">
+								Set in <code>MINT_MOTD</code>. Setting a message here overrides it without
+								redeploying.
+							</p>
+						{/if}
+					{:else if configuredMotd?.case === 'configuredMotdUnset'}
+						<p class="soft">No message is shown to wallets.</p>
 					{:else}
 						<p class="soft">
 							No message is set here. Wallets see <code>MINT_MOTD</code>, if the mint has one.
@@ -163,7 +182,11 @@
 						<div class="scroll">
 							<table>
 								<thead>
-									<tr><th>Limit</th><th class="num">Value</th><th>Variable</th></tr>
+									<tr>
+										<th scope="col">Limit</th>
+										<th scope="col" class="num">Value</th>
+										<th scope="col">Variable</th>
+									</tr>
 								</thead>
 								<tbody>
 									<tr>
@@ -251,9 +274,20 @@
 				</p>
 				<p>Melts already pending go on.</p>
 			{:else if change === 'motd-clear'}
-				<p>
-					Wallets stop seeing this message. They see <code>MINT_MOTD</code> instead, if the mint has one.
-				</p>
+				{#if configuredMotd?.case === 'configuredMotdText'}
+					<p>Wallets stop seeing this message and will see <code>MINT_MOTD</code> instead:</p>
+					<p class="banner fallback">{configuredMotd.value}</p>
+				{:else if configuredMotd?.case === 'configuredMotdUnset'}
+					<p>
+						Wallets stop seeing this message. No <code>MINT_MOTD</code> is set, so wallets will see no
+						message.
+					</p>
+				{:else}
+					<p>
+						Wallets stop seeing this message. They see <code>MINT_MOTD</code> instead, if the mint has
+						one.
+					</p>
+				{/if}
 			{:else}
 				<p>Wallets show this message to everyone who uses the mint. It is public.</p>
 			{/if}
@@ -277,5 +311,9 @@
 		white-space: pre-wrap;
 		overflow-wrap: anywhere;
 		font-size: 17px;
+	}
+	.fallback {
+		white-space: pre-wrap;
+		overflow-wrap: anywhere;
 	}
 </style>

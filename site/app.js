@@ -8,23 +8,39 @@
   const span = (x, a, b) => clamp((x - a) / (b - a));
   const ease = (k) => k * k * (3 - 2 * k);
 
-  for (const button of $$("[data-copy], [data-copy-from]")) {
+  const feedbackMs = 1800,
+    status = $("#status");
+  let statusTimer = 0;
+  const announceStatus = (message) => {
+    clearTimeout(statusTimer);
+    status.textContent = "";
+    statusTimer = setTimeout(() => {
+      status.textContent = message;
+      statusTimer = setTimeout(() => {
+        status.textContent = "";
+      }, feedbackMs);
+    }, 50);
+  };
+
+  for (const button of $$(".cmd button")) {
+    let reset = 0;
     button.addEventListener("click", async () => {
       const code = button.parentElement.querySelector("code");
-      const text = button.dataset.copy ?? code.textContent;
       let said = "Copied";
       try {
-        await navigator.clipboard.writeText(text);
+        await navigator.clipboard.writeText(code.textContent);
       } catch {
         getSelection().selectAllChildren(code);
         said = "Selected";
       }
       button.textContent = said;
-      $("#status").textContent =
-        said === "Copied" ? "Copied to the clipboard" : "Selected, copy it with your keyboard";
-      setTimeout(() => {
+      announceStatus(
+        said === "Copied" ? "Copied to the clipboard" : "Selected, copy it with your keyboard",
+      );
+      clearTimeout(reset);
+      reset = setTimeout(() => {
         button.textContent = "Copy";
-      }, 1800);
+      }, feedbackMs);
     });
   }
 
@@ -111,6 +127,7 @@
       .reduce((sum, byte) => sum * 256n + BigInt(byte), 0n);
     const signed = encode(add(coinPoint, times(envelope, mintKey)));
     note.textContent = resealed;
+    announceStatus(resealed);
     clearInterval(rolling);
     if (still.matches) {
       gave.textContent = signed;
@@ -136,9 +153,9 @@
         k = ease(span(p, a[0], b[0]));
       return a.slice(1).map((v, n) => mix(v, b[n + 1], k));
     };
-    const fade = (el, k) => {
-      el.style.opacity = k;
-      el.style.pointerEvents = k > 0.5 ? "auto" : "none";
+    const slide = (el, offset) => {
+      el.style.setProperty("--slide", offset);
+      el.style.pointerEvents = Math.abs(offset) >= 1 ? "none" : "auto";
     };
     const SPINS = [
       [1, 1],
@@ -155,12 +172,12 @@
       W = 0,
       H = 0,
       u = 0,
-      narrow = false,
-      queued = false;
+      narrow = false;
 
     const hero = { sun: $("#sun"), open: $(".open"), under: $(".under"), rose: $(".hero .rose") };
     const strip = $(".strip"),
-      paid = $("#paid");
+      paid = $("#paid"),
+      invoiceSay = $(".invoice .say");
     const rig = $(".rig"),
       machines = $$(".machine"),
       fore = $(".fore"),
@@ -180,22 +197,30 @@
       acts = $$(".acts li"),
       digits = $(".slip .serial");
     const amount = $("#amount"),
-      coins = $$(".coins li");
+      authored = Number(amount.textContent),
+      coins = $$(".coins li"),
+      coinsList = $(".coins"),
+      purseSay = $(".purse .say");
     const roller = $(".roller"),
       road = $(".road"),
       stops = $$(".stop"),
-      hands = $(".hands .stage");
+      hands = $(".hands .stage"),
+      handsSay = $(".hands .say");
     const [one, two] = $$(".act"),
       spent = $("#spent");
     const truth = $(".truth"),
-      rolls = $$("article pre"),
       set = $(".set"),
+      footer = set.parentElement,
       farewell = $("footer .rose");
 
+    const count = (value) => {
+      amount.textContent = value;
+      for (const li of coins) li.classList.toggle("on", (value & Number(li.dataset.v)) !== 0);
+    };
     const scenes = {
       hero(p) {
         const [y, s, rx] = track(p, [
-          [0, narrow ? 0.42 : 0.43, 1, 10],
+          [0, lay.dawn, 1, 10],
           [0.62, -0.05, narrow ? 0.92 : 0.84, 0],
           [1, -0.05, narrow ? 0.92 : 0.84, 0],
         ]);
@@ -204,12 +229,11 @@
         hero.sun.style.transform = `translateY(${y * H}px) ${facing} scale(${s})`;
         hero.sun.classList.toggle("flat", p > 0.73);
         hero.open.style.transform = `translateY(${-H * 0.75 * span(p, 0.02, 0.56) ** 1.3}px)`;
-        hero.under.style.setProperty("--below", 1 - span(p, 0.68, 0.8));
+        slide(hero.under, 1 - span(p, 0.68, 0.8));
         spin(hero.rose, p * 34, 1 + 0.12 * p);
       },
       invoice(p, q) {
-        const wide = strip.offsetWidth;
-        strip.style.transform = `translateX(${mix(W * 0.9, -wide * 0.62, q)}px)`;
+        strip.style.transform = `translateX(${mix(W * 0.9, -lay.strip * 0.62, q)}px)`;
         const k = span(p, 0.5, 0.62);
         paid.style.opacity = span(p, 0.5, 0.54);
         paid.style.transform = `rotate(-9deg) scale(${mix(2.6, 1, k * k * k)})`;
@@ -225,8 +249,7 @@
         acts.forEach((el, i) => {
           const come = span(p, at[i][0], at[i][0] + 0.018),
             go = span(p, at[i][1] - 0.014, at[i][1]);
-          fade(el, come * (1 - go));
-          el.style.transform = `translateY(${24 * (1 - come) - 24 * go}px)`;
+          slide(el, 1 - come - go);
         });
         digits.style.clipPath = `inset(0 0 ${100 - Math.ceil(span(p, 0.005, 0.1) * 4) * 25}% 0)`;
         const [shell, inner] = track(p, [
@@ -278,7 +301,7 @@
         }
         shaft.style.transform = `translateY(${fall * 250 * u}px)`;
         fore.style.zIndex = p > 0.41 && p < 0.6 ? 2 : 0;
-        thread.setAttribute("transform", `translate(0 ${-260 + ((fall * 250) % 15) * -1})`);
+        thread.style.transform = `translateY(${-260 - ((fall * 250) % 15)}px)`;
         const wave = span(p, 0.5, 0.585);
         shock.style.opacity = wave > 0 ? (1 - wave) * 0.9 : 0;
         const spread = `scale(${0.5 + wave * 1.9},${0.2 + wave * 0.62})`;
@@ -295,8 +318,7 @@
       purse(p) {
         const value =
           p > 0.86 ? 1000 : Math.max(1, Math.round(Math.exp(Math.log(1000) * span(p, 0.02, 0.86))));
-        amount.textContent = value;
-        for (const li of coins) li.classList.toggle("on", (value & Number(li.dataset.v)) !== 0);
+        count(value);
       },
       hands(p) {
         const { g, R, top, last } = lay,
@@ -319,48 +341,86 @@
       },
       again(p) {
         const go = span(p, 0.5, 0.6);
-        one.style.opacity = 1 - span(go, 0, 0.5);
-        one.style.pointerEvents = go > 0.3 ? "none" : "auto";
-        one.style.transform = `translateY(calc(-50% - ${go * 60}px))`;
-        two.style.opacity = span(go, 0.5, 1);
-        two.style.pointerEvents = go > 0.7 ? "auto" : "none";
-        two.style.transform = `translateY(calc(-50% + ${(1 - go) * 60}px))`;
+        slide(one, -span(go, 0, 0.5));
+        slide(two, 1 - span(go, 0.5, 1));
         const k = span(p, 0.74, 0.82);
         spent.style.opacity = span(p, 0.74, 0.765) * 0.95;
         spent.style.transform = `rotate(-11deg) scale(${mix(2.6, 1, k ** 3)})`;
       },
     };
 
+    const tall = matchMedia("(min-height: 561px)"),
+      taller = matchMedia("(min-height: 761px)");
+    const taleEnd = () => hero.open.offsetTop + hero.open.offsetHeight - 22;
+    const highest = (els) => Math.max(...els.map((el) => el.offsetHeight));
+    const fits = {
+      hero: (room) =>
+        taleEnd() <= room * 0.8 && room * 0.05 + hero.under.offsetHeight <= room - 16,
+      invoice: (room) =>
+        room * 0.13 + invoiceSay.offsetHeight <= room * 0.94 - strip.offsetHeight * 0.9,
+      press: (room) => room * (narrow ? 0.07 : 0.08) + highest(acts) <= room - 756 * u + 8,
+      purse(room) {
+        const { top } = purseSay.getBoundingClientRect(),
+          { bottom } = coinsList.getBoundingClientRect();
+        return room * (narrow ? 0.07 : 0.08) + bottom - top <= room - 16;
+      },
+      hands: (room) => room * (narrow ? 0.07 : 0.09) + handsSay.offsetHeight <= room - 16,
+      again: (room) => highest([one, two]) <= room - 16,
+    };
+    const unpin = (pin) => {
+      for (const el of pin.el.querySelectorAll("[style]")) el.removeAttribute("style");
+      if (pin.el.contains(hero.sun)) hero.sun.classList.remove("flat");
+      if (pin.el.contains(amount)) count(authored);
+    };
     const pins = $$(".pin").map((el) => ({
       el,
       draw: scenes[el.dataset.pin],
+      fits: fits[el.dataset.pin],
+      tall: el.dataset.pin === "again" ? taller : tall,
+      flow: false,
       top: 0,
       run: 1,
       last: -9,
     }));
     const measure = () => {
+      const place = (el) => {
+        const { top, height } = el.getBoundingClientRect();
+        return { top: top + scrollY, height };
+      };
       W = innerWidth;
       H = innerHeight;
       narrow = W <= 700;
       u = rig.offsetWidth / 1200;
+      const room = Number.parseFloat(getComputedStyle(footer).minHeight);
+      const flows = pins.map((pin) => !pin.tall.matches || !pin.fits(room));
+      pins.forEach((pin, i) => {
+        pin.el.classList.toggle("flow", flows[i]);
+        if (flows[i] && !pin.flow) unpin(pin);
+        pin.flow = flows[i];
+      });
       hands.style.setProperty("--r2", `${Math.round(Math.min(W, H) * (narrow ? 0.34 : 0.22))}px`);
+      const clear = taleEnd() + hero.sun.offsetWidth / 2 - room / 2;
       lay = {
+        dawn: Math.max(narrow ? 0.42 : 0.43, clear / H),
         g: road.offsetHeight / 560,
         R: roller.offsetWidth / 2,
         top: road.offsetTop,
         last: stops[2].offsetWidth,
+        strip: strip.offsetWidth,
+        truth: place(truth),
+        footer: place(footer),
       };
       for (const pin of pins) {
-        pin.top = pin.el.getBoundingClientRect().top + scrollY;
+        pin.top = place(pin.el).top;
         pin.run = Math.max(1, pin.el.offsetHeight - H);
         pin.last = -9;
       }
       draw();
     };
     const draw = () => {
-      queued = false;
       const y = scrollY;
       for (const pin of pins) {
+        if (pin.flow) continue;
         const from = (y - pin.top) / pin.run,
           enter = clamp((y - pin.top + H) / (pin.run + 2 * H));
         if (enter !== pin.last) {
@@ -368,33 +428,39 @@
           pin.draw(clamp(from), enter);
         }
       }
-      const t = truth.getBoundingClientRect();
-      if (t.top < H && t.bottom > 0) spin(truth.firstElementChild, ((H - t.top) / H) * 22);
-      for (const el of rolls) {
-        const r = el.getBoundingClientRect();
-        if (r.top < H && r.bottom > 0) {
-          const printed = span(H * 0.92 - r.top, 0, Math.min(r.height, H * 0.5));
-          el.style.clipPath = `inset(0 -10px ${100 - 100 * printed}% -10px)`;
-        }
+      const truthTop = lay.truth.top - y;
+      if (truthTop < H && truthTop + lay.truth.height > 0) {
+        spin(truth.firstElementChild, ((H - truthTop) / H) * 22);
       }
-      const f = set.parentElement.getBoundingClientRect();
-      if (f.top < H) {
-        const k = span(H - f.top, 0, f.height);
+      const footerTop = lay.footer.top - y;
+      if (footerTop < H) {
+        const k = span(H - footerTop, 0, lay.footer.height);
         set.style.transform = `translateY(${(1 - ease(k)) * 46}%) rotate(${(1 - k) * -26}deg)`;
         spin(farewell, k * 24);
       }
     };
-    const ask = () => {
-      if (!queued) {
+    const perFrame = (run) => {
+      let queued = false;
+      return () => {
+        if (queued) return;
         queued = true;
-        requestAnimationFrame(draw);
-      }
+        requestAnimationFrame(() => {
+          queued = false;
+          run();
+        });
+      };
     };
-    one.addEventListener("focusin", () => {
-      if (Number(one.style.opacity) < 0.5)
-        scrollTo({ top: pins.at(-1).top + pins.at(-1).run * 0.25 });
+    const resized = new ResizeObserver(perFrame(measure));
+    const copies = [hero.open, hero.under, invoiceSay, ...acts, purseSay, handsSay, one, two];
+    for (const el of [document.body, ...copies, amount.parentElement, coinsList])
+      resized.observe(el);
+    one.addEventListener("focusin", ({ target }) => {
+      const againPin = pins.at(-1);
+      const moved = Number(one.style.getPropertyValue("--slide")) !== 0;
+      if (!againPin.flow && moved && target.matches(":focus-visible"))
+        scrollTo({ top: againPin.top + againPin.run * 0.25 });
     });
-    addEventListener("scroll", ask, { passive: true });
+    addEventListener("scroll", perFrame(draw), { passive: true });
     addEventListener("resize", measure);
     addEventListener("load", measure);
     document.fonts?.ready.then(measure);

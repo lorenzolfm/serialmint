@@ -1,3 +1,4 @@
+use opentelemetry::metrics::MeterProvider as _;
 use tower::ServiceExt as _;
 
 const WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(10);
@@ -15,11 +16,87 @@ pub(crate) fn relying_party() -> webauthn::RelyingParty {
     webauthn::RelyingParty::new(RELYING_PARTY_ID, ORIGIN).unwrap()
 }
 
+#[derive(Clone, Default)]
+struct Lines(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Lines {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(crate) struct Observed {
+    exporter: opentelemetry_sdk::metrics::InMemoryMetricExporter,
+    provider: opentelemetry_sdk::metrics::SdkMeterProvider,
+    lines: Lines,
+    _subscriber: tracing::subscriber::DefaultGuard,
+}
+
+impl Observed {
+    pub(crate) fn start() -> Self {
+        let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+        let reader = opentelemetry_sdk::metrics::PeriodicReader::builder(exporter.clone()).build();
+        let provider =
+            opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader).build();
+        let lines = Lines::default();
+        let writer = lines.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || writer.clone())
+            .finish();
+        let subscriber = tracing::subscriber::set_default(subscriber);
+        Self { exporter, provider, lines, _subscriber: subscriber }
+    }
+
+    pub(crate) fn meter(&self) -> opentelemetry::metrics::Meter {
+        self.provider.meter("test")
+    }
+
+    pub(crate) fn warnings(&self) -> Vec<String> {
+        let text = String::from_utf8(self.lines.0.lock().unwrap().clone()).unwrap();
+        text.lines().map(str::to_owned).collect()
+    }
+
+    pub(crate) fn rejected(&self, listener: &str, reason: &str) -> u64 {
+        self.provider.force_flush().unwrap();
+        let exported = self.exporter.get_finished_metrics().unwrap();
+        let metric = exported
+            .last()
+            .unwrap()
+            .scope_metrics()
+            .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
+            .find(|metric| metric.name() == telemetry::LISTENER_CONNECTIONS_REJECTED_METRIC)
+            .unwrap();
+        let opentelemetry_sdk::metrics::data::AggregatedMetrics::U64(
+            opentelemetry_sdk::metrics::data::MetricData::Sum(sum),
+        ) = metric.data()
+        else {
+            panic!("{} is a u64 counter", metric.name());
+        };
+        let expected = [("listener", listener), ("reason", reason)];
+        let point = sum.data_points().find(|point| {
+            point.attributes().count() == expected.len()
+                && point.attributes().all(|label| {
+                    expected.contains(&(label.key.as_str(), label.value.as_str().as_ref()))
+                })
+        });
+        point.unwrap_or_else(|| panic!("no point for {listener} and {reason}")).value()
+    }
+}
+
 pub(crate) struct Served {
     pub(crate) test_database: database::testing::TestDatabase,
     pub(crate) grpc_url: String,
     pub(crate) admin_url: String,
     pub(crate) ws_url: String,
+    pub(crate) mcp_address: std::net::SocketAddr,
     pub(crate) lightning: std::sync::Arc<serialmint::lightning::FakeLightning>,
     pub(crate) mint_quote_watch: features::watch::Hub<features::mint::MintQuoteWatch>,
     mint_keys: std::sync::Arc<features::keysets::MintKeys>,
@@ -166,7 +243,23 @@ impl Served {
         let operational_controls =
             features::operational_controls::ControlsCache::new(initial_controls);
         let trusted_proxies = std::sync::Arc::new(trusted_proxies);
+        let grpc_trusted_proxies = std::sync::Arc::clone(&trusted_proxies);
         let operator_info: std::sync::Arc<features::info::OperatorInfo> = std::sync::Arc::default();
+        let shared_schedule = std::sync::Arc::clone(&schedule);
+        let shared_schedule: std::sync::Arc<dyn features::cron::Schedule> = shared_schedule;
+        let mcp = handlers::mcp::McpState {
+            commit: None,
+            database: pool.clone(),
+            cipher: std::sync::Arc::clone(&cipher),
+            crons: handlers::mcp::Crons(shared_schedule),
+            reserves: std::sync::Arc::clone(&reserves),
+            paying_account: Some(std::sync::Arc::clone(&paying_account)),
+            operator_info: std::sync::Arc::clone(&operator_info),
+            mint_limits: features::mint::MintLimits::default(),
+            melt_limits: features::melt::MeltLimits::default(),
+            solvency_runs: handlers::mcp::SolvencyRuns::default(),
+        };
+        let mcp_trusted_proxies = std::sync::Arc::clone(&trusted_proxies);
         let admin = handlers::grpc::admin::AdminState {
             commit: None,
             database: pool.clone(),
@@ -246,7 +339,12 @@ impl Served {
             });
         }
         let (draining, drain) = stop::Draining::within(&tasks);
-        let serve = crate::serve::grpc(listener, draining.clone(), std::future::pending());
+        let serve = crate::serve::grpc(
+            listener,
+            grpc_trusted_proxies,
+            draining.clone(),
+            std::future::pending(),
+        );
         tokio::spawn(serve);
         let admin_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let admin_address: std::net::SocketAddr = admin_listener.local_addr()?;
@@ -257,6 +355,12 @@ impl Served {
             std::future::pending(),
         );
         tokio::spawn(serve_admin);
+
+        let mcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let mcp_address: std::net::SocketAddr = mcp_listener.local_addr()?;
+        let serve_mcp =
+            crate::serve::mcp(mcp_listener, mcp, mcp_trusted_proxies, std::future::pending());
+        tokio::spawn(serve_mcp);
 
         let rest_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let rest_address: std::net::SocketAddr = rest_listener.local_addr()?;
@@ -278,6 +382,7 @@ impl Served {
             grpc_url,
             admin_url,
             ws_url,
+            mcp_address,
             lightning,
             mint_quote_watch,
             mint_keys,

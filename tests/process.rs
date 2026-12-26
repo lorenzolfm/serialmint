@@ -8,6 +8,10 @@ mod collector;
 mod leader;
 #[path = "process/lnd.rs"]
 mod lnd;
+#[path = "process/mcp.rs"]
+mod mcp;
+#[path = "process/postgres.rs"]
+mod postgres;
 #[path = "process/shutdown.rs"]
 mod shutdown;
 #[path = "process/telemetry.rs"]
@@ -68,6 +72,7 @@ const LND_TLS_CERT: (&str, &str) = (
 );
 const LND_MACAROON: (&str, &str) = ("LND_MACAROON", "0102030405060708090a0b0c0d0e0f10");
 const ADMIN_SOCKET: (&str, &str) = ("ADMIN_GRPC_SOCKET", "127.0.0.1:0");
+const MCP_SOCKET: (&str, &str) = ("MCP_SOCKET", "127.0.0.1:0");
 const ADMIN_SLOTS: (&str, &str) = ("ADMIN_HASHER_SLOTS", "1");
 const ERROR_FLOOR: (&str, &str) = ("ADMIN_ERROR_FLOOR_MILLIS", "1");
 const TRUSTED: (&str, &str) = ("TRUSTED_PROXIES", "none");
@@ -248,7 +253,7 @@ const DATABASE: &[(&str, &str)] = &[("DATABASE_URL", NO_DATABASE)];
 
 #[tokio::test]
 async fn a_wrong_setting_stops_the_boot_and_is_named() {
-    let refusals: [Refused; 25] = [
+    let refusals: [Refused; 27] = [
         Refused {
             name: "missing",
             base: Some(settings()),
@@ -314,8 +319,9 @@ async fn a_wrong_setting_stops_the_boot_and_is_named() {
                 ("DATABASE_URL", NO_DATABASE),
                 ("CIPHER_KEY_SENSITIVE", "XnmfzTlR+QK/vA9cgEemHIUmRaWLYeb8P7EJqUqv0Ps="),
             ],
-            error: "CIPHER_KEY_SENSITIVE: the public key that .env tracks, where a deployment sets \
-                        its own",
+            error: "CIPHER_KEY_SENSITIVE: uses a tracked development key from .env, which is \
+                    blocked by default: set your own in .env.override or the process environment, \
+                    or set ALLOW_TRACKED_DEV_KEYS=true for isolated local development",
         },
         Refused {
             name: "bad",
@@ -325,18 +331,32 @@ async fn a_wrong_setting_stops_the_boot_and_is_named() {
             error: "GRPC_SOCKET=localhost: invalid socket address syntax",
         },
         Refused {
+            name: "mcp_bad",
+            base: Some(settings()),
+            over: Some("MCP_SOCKET=localhost\n"),
+            environment: DATABASE,
+            error: "MCP_SOCKET: invalid socket address syntax",
+        },
+        Refused {
+            name: "mcp_empty",
+            base: Some(settings()),
+            over: None,
+            environment: &[("DATABASE_URL", NO_DATABASE), ("MCP_SOCKET", "")],
+            error: "MCP_SOCKET: empty",
+        },
+        Refused {
             name: "not_in_base",
             base: Some(settings()),
             over: Some("GRPC_SOKCET=127.0.0.1:3\n"),
             environment: DATABASE,
-            error: ".env.override: GRPC_SOKCET: read by nothing",
+            error: ".env.override: GRPC_SOKCET: unknown or misspelled setting",
         },
         Refused {
             name: "read_by_nothing",
             base: Some(format!("{}DB_POOL=10\n", settings())),
             over: None,
             environment: DATABASE,
-            error: ".env: DB_POOL: read by nothing",
+            error: ".env: DB_POOL: unknown or misspelled setting",
         },
         Refused {
             name: "unparsed",
@@ -664,8 +684,10 @@ async fn a_key_other_than_the_databases_stops_the_boot() {
     let ended = booted::Booted::refused(name, test_database.url(), &other).await;
 
     assert_eq!(ended.stderr, "");
-    let said = "CIPHER_KEY_SENSITIVE: not the key that the database's values are sealed under";
+    let said =
+        "CIPHER_KEY_SENSITIVE: does not match the encryption key used to initialize this database";
     assert!(ended.stdout.contains(said), "{}", ended.stdout);
+    assert!(ended.stdout.contains("docs/runbooks/disaster-recovery.md"), "{}", ended.stdout);
     assert!(!ended.stdout.contains(other[0].1), "{}", ended.stdout);
 }
 
@@ -744,7 +766,7 @@ async fn an_undersized_database_stops_the_boot_before_migrating() {
 
 #[tokio::test]
 async fn a_socket_that_cant_be_bound_stops_the_boot_and_is_logged() {
-    for variable in ["GRPC_SOCKET", "REST_SOCKET", "ADMIN_GRPC_SOCKET"] {
+    for variable in ["GRPC_SOCKET", "REST_SOCKET", "ADMIN_GRPC_SOCKET", "MCP_SOCKET"] {
         let collector = collector::Collector::start().await;
         let endpoint = collector.endpoint();
         let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -759,6 +781,7 @@ async fn a_socket_that_cant_be_bound_stops_the_boot_and_is_logged() {
             ("GRPC_SOCKET", grpc),
             ("REST_SOCKET", rest),
             ("ADMIN_GRPC_SOCKET", admin),
+            ("MCP_SOCKET", address("MCP_SOCKET")),
             ADMIN_SLOTS,
             ERROR_FLOOR,
             TRUSTED,
@@ -1051,6 +1074,90 @@ async fn doctor_passes_healthy_stack_and_is_read_only_without_leaking_secrets() 
 }
 
 #[tokio::test]
+async fn doctor_reports_the_live_tls_state_of_sslmode_prefer_and_exits_0() {
+    let test_database = database::testing::test_database().await;
+    let lnd = lnd::MockLnd::start(LND_MACAROON.1).await;
+    let ca = postgres::RemotePostgres::ca_base64();
+    for (name, tls, negotiated) in [
+        (
+            "doctor_prefer_encrypted",
+            postgres::Tls::Offered,
+            "sslmode=prefer on a remote host negotiated TLS; ",
+        ),
+        (
+            "doctor_prefer_plaintext",
+            postgres::Tls::Declined,
+            "sslmode=prefer on a remote host fell back to plaintext; ",
+        ),
+    ] {
+        let remote = postgres::RemotePostgres::start(test_database.url(), tls).await;
+        let url = remote.url("prefer");
+        let doctor = async |format: &[&str]| {
+            let mut command =
+                booted::command(name, &url, Some(&lnd), &[("DATABASE_TLS_CERT", ca.as_str())]);
+            let output = command.arg("doctor").args(format).output();
+            let output = tokio::time::timeout(WAIT_MAX, output).await.unwrap().unwrap();
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert_eq!(output.status.code(), Some(0), "{stdout}");
+            stdout
+        };
+
+        let text = doctor(&[]).await;
+        let line = line_of(&text, "postgres_tls");
+        assert!(line.starts_with(&format!("[WARN] postgres_tls: {negotiated}")), "{line}");
+
+        let report: serde_json::Value = serde_json::from_str(&doctor(&["--json"]).await).unwrap();
+        assert_eq!(report["ok"], true, "{report}");
+        let checks = report["checks"].as_array().unwrap();
+        let check = checks.iter().find(|check| check["name"] == "postgres_tls").unwrap();
+        assert_eq!(check["status"], "warn");
+        assert!(check["detail"].as_str().unwrap().starts_with(negotiated), "{check}");
+    }
+}
+
+#[tokio::test]
+async fn doctor_does_not_ask_for_tls_on_a_server_whose_certificate_is_untrusted() {
+    let test_database = database::testing::test_database().await;
+    let tls = postgres::Tls::Offered;
+    let remote = postgres::RemotePostgres::start(test_database.url(), tls).await;
+    let mut command = booted::command("doctor_untrusted_tls", &remote.url("prefer"), None, &[]);
+    let output = tokio::time::timeout(WAIT_MAX, command.arg("doctor").output()).await;
+    let output = output.unwrap().unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    let line = line_of(&stdout, "postgres_tls");
+    assert!(line.starts_with("[WARN] postgres_tls: "), "{line}");
+    assert!(line.contains("live TLS state unknown: "), "{line}");
+    assert!(line.contains("invalid peer certificate: UnknownIssuer"), "{line}");
+    assert!(line.ends_with("; set sslmode=require once a connection negotiates TLS"), "{line}");
+}
+
+#[tokio::test]
+async fn serve_warns_once_at_boot_only_of_a_remote_database_that_allows_plaintext() {
+    let boots = [
+        ("remote_prefer", "0.0.0.0:1", "?sslmode=prefer", Some("sslmode=prefer")),
+        ("remote_disable", "0.0.0.0:1", "?sslmode=disable", Some("sslmode=disable")),
+        ("remote_require", "0.0.0.0:1", "?sslmode=require", None),
+        ("loopback_prefer", "127.0.0.1:1", "?sslmode=prefer", None),
+        ("loopback_disable", "127.0.0.1:1", "?sslmode=disable", None),
+        ("unix", "%2Fnonexistent", "", None),
+    ]
+    .map(async |(name, host, options, warned)| {
+        let name = format!("serve_tls_posture_{name}");
+        let url = format!("postgres://serialmint@{host}/serialmint{options}");
+        let ended = booted::Booted::refused(&name, &url, &[]).await;
+        let warnings: Vec<_> =
+            ended.stdout.lines().filter(|line| line.contains("DATABASE_URL has")).collect();
+        assert_eq!(warnings.len(), usize::from(warned.is_some()), "{name}: {}", ended.stdout);
+        for (warning, sslmode) in warnings.into_iter().zip(warned) {
+            assert!(warning.contains("WARN"), "{warning}");
+            assert!(warning.contains(sslmode), "{warning}");
+        }
+    });
+    futures_util::future::join_all(boots).await;
+}
+
+#[tokio::test]
 async fn doctor_redacts_invalid_credentials_and_reports_all_skipped_checks() {
     let dir = directory("doctor_invalid_credentials");
     let environment = [
@@ -1082,8 +1189,8 @@ async fn doctor_redacts_invalid_credentials_and_reports_all_skipped_checks() {
     }
     assert_eq!(checks[1]["status"], "pass");
     for check in &checks[2..] {
-        assert_eq!(check["status"], "fail");
-        assert!(check["detail"].as_str().unwrap().starts_with("skipped:"), "{text}");
+        assert_eq!(check["status"], "skip");
+        assert!(check["detail"].as_str().unwrap().contains("missing or invalid"), "{text}");
     }
 }
 
@@ -1131,9 +1238,11 @@ async fn doctor_and_serve_reject_tracked_dev_keys_across_sources_unless_opted_in
         let serve_stderr = refused(&dir, &extra_env).await;
         assert!(serve_stderr.contains("CIPHER_KEY_SENSITIVE"), "{source}: {serve_stderr}");
         assert!(
-            serve_stderr.contains("the public key that .env tracks"),
+            serve_stderr.contains("uses a tracked development key from .env"),
             "{source}: {serve_stderr}"
         );
+        assert!(serve_stderr.contains("ALLOW_TRACKED_DEV_KEYS=true"), "{source}: {serve_stderr}");
+        assert!(serve_stderr.contains(".env.override"), "{source}: {serve_stderr}");
 
         let doctor_out = tokio::time::timeout(
             WAIT_MAX,
@@ -1475,7 +1584,9 @@ async fn doctor_and_serve_reject_tracked_lnd_tls_cert_placeholder() {
 
     let stderr = refused(&directory, DATABASE).await;
     assert!(stderr.contains("LND_TLS_CERT"), "{stderr}");
-    assert!(stderr.contains("the public key that .env tracks"), "{stderr}");
+    assert!(stderr.contains("uses a tracked development key from .env"), "{stderr}");
+    assert!(stderr.contains("ALLOW_TRACKED_DEV_KEYS=true"), "{stderr}");
+    assert!(stderr.contains(".env.override"), "{stderr}");
 
     let output = tokio::time::timeout(
         WAIT_MAX,
@@ -1854,6 +1965,13 @@ async fn doctor_unmigrated_database_reports_preflight_diagnostics_and_schema_cre
     let migrations = find("migrations");
     assert_eq!(migrations["status"], "fail", "{migrations}");
     assert!(migrations["detail"].as_str().unwrap().contains("pending migrations"), "{migrations}");
+    assert!(
+        migrations["detail"]
+            .as_str()
+            .unwrap()
+            .contains("start serialmint to apply them automatically"),
+        "{migrations}"
+    );
 
     let keys = find("encryption_keys");
     assert_eq!(keys["status"], "warn", "{keys}");

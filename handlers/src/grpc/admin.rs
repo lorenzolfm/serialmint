@@ -74,6 +74,12 @@ pub const NOT_A_CRON_KEY: &str = "key: a cron's key is lowercase words joined by
 
 pub const NO_CRON: &str = "key: the scheduler runs no cron of that key";
 
+pub const MCP_TOKEN_NAME_TAKEN: &str = "name: an MCP token not revoked yet has it";
+
+pub const NO_MCP_TOKEN: &str = "public_id: no MCP token has it";
+
+pub const MCP_TOKEN_REVOKED: &str = "public_id: the MCP token is revoked already";
+
 pub const NO_ACTIVE_KEYSET: &str = "unit: no active keyset exists to rotate";
 
 pub const ACTIVE_KEYSET_CHANGED: &str =
@@ -408,6 +414,42 @@ fn permission_of(method: &str) -> Result<features::admin_permissions::Permission
         .map_err(|error| invalid("method", &error))
 }
 
+fn mcp_token_of(
+    token: database::queries::mcp_tokens::Token<database::types::Uuidv7>,
+) -> crate::proto::admin::McpToken {
+    let database::queries::mcp_tokens::Token {
+        id: _,
+        public_id,
+        name,
+        created_at,
+        creator,
+        expires_at,
+        state,
+    } = token;
+    let state = match state {
+        database::queries::mcp_tokens::State::Active => {
+            crate::proto::admin::mcp_token::State::Active(())
+        },
+        database::queries::mcp_tokens::State::Expired => {
+            crate::proto::admin::mcp_token::State::Expired(())
+        },
+        database::queries::mcp_tokens::State::Revoked { at, by } => {
+            crate::proto::admin::mcp_token::State::Revoked(crate::proto::admin::Revocation {
+                at: Some(timestamp(at)),
+                by: by.to_string(),
+            })
+        },
+    };
+    crate::proto::admin::McpToken {
+        public_id: public_id.to_string(),
+        name: name.to_string(),
+        created_at: Some(timestamp(created_at)),
+        created_by: creator.to_string(),
+        expires_at: Some(timestamp(expires_at)),
+        state: Some(state),
+    }
+}
+
 const NANOSECONDS_PER_MICROSECOND: u32 = 1_000;
 
 const NANOSECONDS_PER_SECOND: u32 = 1_000_000_000;
@@ -669,6 +711,21 @@ fn parse_listed_permissions(
 ) -> Result<(database::types::Uuidv7, Option<i64>), tonic::Status> {
     let crate::grpc::whole::admin::ListPermissionsRequest { public_id, after } = request;
     Ok((crate::parse::parse!(public_id)?, after))
+}
+
+fn parse_listed_mcp_tokens(
+    request: crate::grpc::whole::admin::ListMcpTokensRequest,
+) -> Result<Option<database::types::Uuidv7>, tonic::Status> {
+    let crate::grpc::whole::admin::ListMcpTokensRequest { after } = request;
+    let Some(after) = after else { return Ok(None) };
+    Ok(Some(crate::parse::parse!(after)?))
+}
+
+fn parse_revoked_mcp_token(
+    request: crate::grpc::whole::admin::RevokeMcpTokenRequest,
+) -> Result<database::types::Uuidv7, tonic::Status> {
+    let crate::grpc::whole::admin::RevokeMcpTokenRequest { public_id } = request;
+    Ok(crate::parse::parse!(public_id)?)
 }
 
 fn parse_cron_switch<S: features::cron::Schedule>(
@@ -978,6 +1035,43 @@ fn operational_limits(
         melt_max_satoshis: melt.max_amount(),
         melt_quote_life: Some(duration(melt.quote_life())),
         liabilities_max_satoshis: mint.liabilities_max().map(std::num::NonZeroU64::get),
+    }
+}
+
+fn configured_motd_of(
+    motd: Option<&features::info::Motd>,
+) -> crate::proto::admin::get_controls_response::ConfiguredMotd {
+    match motd {
+        Some(motd) => {
+            crate::proto::admin::get_controls_response::ConfiguredMotd::ConfiguredMotdText(
+                motd.as_str().to_owned(),
+            )
+        },
+        None => crate::proto::admin::get_controls_response::ConfiguredMotd::ConfiguredMotdUnset(()),
+    }
+}
+
+fn controls_response(
+    reported: features::operational_controls::Reported,
+    operator_info: &features::info::OperatorInfo,
+    mint_limits: &features::mint::MintLimits,
+    melt_limits: &features::melt::MeltLimits,
+) -> crate::proto::admin::GetControlsResponse {
+    let last_change =
+        reported.last_change.map(|change| crate::proto::admin::OperationalControlsChange {
+            at: Some(timestamp(change.at)),
+            by_public_id: change.by_public_id.to_string(),
+        });
+    let effective_motd = reported.snapshot.effective_motd(operator_info);
+    let effective_motd = effective_motd.map(|motd| motd.as_str().to_owned());
+    crate::proto::admin::GetControlsResponse {
+        mint_disabled: reported.snapshot.mint_disabled,
+        melt_disabled: reported.snapshot.melt_disabled,
+        motd: reported.snapshot.motd.map(|motd| motd.as_str().to_owned()),
+        last_change,
+        limits: Some(operational_limits(mint_limits, melt_limits)),
+        effective_motd,
+        configured_motd: Some(configured_motd_of(operator_info.motd.as_ref())),
     }
 }
 
@@ -1970,6 +2064,93 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         })
     }
 
+    type CreateMcpTokenMode = StepUp;
+
+    async fn create_mcp_token(
+        admin: std::sync::Arc<Admin<S>>,
+        token: features::admin_sessions::Token,
+        request: tonic::Request<crate::grpc::whole::admin::CreateMcpTokenRequest>,
+    ) -> Result<tonic::Response<crate::proto::admin::CreateMcpTokenResponse>, tonic::Status> {
+        let PreparedStepUp { database, keys, proof, payload: create } =
+            admin.prepare_step_up(request, |request| {
+                let crate::grpc::whole::admin::CreateMcpTokenRequest { name, expires_at, proof } =
+                    request;
+                let name = database::queries::mcp_tokens::Name::try_from(name)
+                    .map_err(|error| invalid("name", &error))?;
+                let expires_at = parse_timestamp("expires_at", expires_at)?;
+                Ok((features::mcp_tokens::Create { name, expires_at }, proof))
+            })?;
+        let outcome = features::mcp_tokens::create(database, &keys, &token, proof, create)
+            .await
+            .map_err(|error| session_status(&error))?;
+        match outcome {
+            features::mcp_tokens::CreateOutcome::Created(created) => {
+                let features::mcp_tokens::Created { public_id, token } = created;
+                Ok(tonic::Response::new(crate::proto::admin::CreateMcpTokenResponse {
+                    public_id: public_id.to_string(),
+                    token: token.to_text().to_string(),
+                }))
+            },
+            features::mcp_tokens::CreateOutcome::Refused(refused) => {
+                Err(permission_refused_status(refused))
+            },
+            features::mcp_tokens::CreateOutcome::NameTaken => {
+                Err(crate::grpc::admin::refusal::Refusal::McpTokenNameTaken.status())
+            },
+            features::mcp_tokens::CreateOutcome::Expiry(error) => {
+                Err(invalid("expires_at", &error))
+            },
+        }
+    }
+
+    type ListMcpTokensMode = Audited;
+
+    async fn list_mcp_tokens(
+        _: std::sync::Arc<Admin<S>>,
+        call: crate::grpc::admin::audited::PermittedCall,
+        request: tonic::Request<crate::grpc::whole::admin::ListMcpTokensRequest>,
+    ) -> Recorded<crate::proto::admin::ListMcpTokensResponse> {
+        let recorded = call.run(
+            parse_listed_mcp_tokens(request.into_inner()),
+            async |connection, permitted, &after| {
+                features::mcp_tokens::list(connection, permitted, after).await.map(Ok)
+            },
+        );
+        recorded.await.map(|features::mcp_tokens::Page { tokens, next_after }| {
+            tonic::Response::new(crate::proto::admin::ListMcpTokensResponse {
+                tokens: tokens.into_iter().map(mcp_token_of).collect(),
+                next_after: next_after.map(|after| after.to_string()),
+            })
+        })
+    }
+
+    type RevokeMcpTokenMode = Audited;
+
+    async fn revoke_mcp_token(
+        _: std::sync::Arc<Admin<S>>,
+        call: crate::grpc::admin::audited::PermittedCall,
+        request: tonic::Request<crate::grpc::whole::admin::RevokeMcpTokenRequest>,
+    ) -> Recorded<crate::proto::admin::RevokeMcpTokenResponse> {
+        let recorded = call.run(
+            parse_revoked_mcp_token(request.into_inner()),
+            async |connection, permitted, &public_id| {
+                let revoked = features::mcp_tokens::revoke(connection, permitted, public_id);
+                Ok(match revoked.await? {
+                    features::mcp_tokens::RevokeOutcome::Revoked => Ok(()),
+                    features::mcp_tokens::RevokeOutcome::NotFound => {
+                        Err(crate::grpc::admin::refusal::Refusal::NoMcpToken.status())
+                    },
+                    features::mcp_tokens::RevokeOutcome::AlreadyRevoked => {
+                        Err(crate::grpc::admin::refusal::Refusal::McpTokenRevoked.status())
+                    },
+                })
+            },
+        );
+        recorded
+            .await
+            .map(|()| tonic::Response::new(crate::proto::admin::RevokeMcpTokenResponse {}))
+    }
+
     type BeginAddPasskeyMode = SignedIn<{ logged_transactions(1) }>;
 
     async fn begin_add_passkey(
@@ -2660,21 +2841,12 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
             features::operational_controls::get(connection, permitted).await.map(Ok)
         });
         recorded.await.map(|reported| {
-            let last_change =
-                reported.last_change.map(|change| crate::proto::admin::OperationalControlsChange {
-                    at: Some(timestamp(change.at)),
-                    by_public_id: change.by_public_id.to_string(),
-                });
-            let effective_motd = reported.snapshot.effective_motd(&admin.0.operator_info);
-            let effective_motd = effective_motd.map(|motd| motd.as_str().to_owned());
-            tonic::Response::new(crate::proto::admin::GetControlsResponse {
-                mint_disabled: reported.snapshot.mint_disabled,
-                melt_disabled: reported.snapshot.melt_disabled,
-                motd: reported.snapshot.motd.map(|motd| motd.as_str().to_owned()),
-                last_change,
-                limits: Some(operational_limits(&admin.0.mint_limits, &admin.0.melt_limits)),
-                effective_motd,
-            })
+            tonic::Response::new(controls_response(
+                reported,
+                &admin.0.operator_info,
+                &admin.0.mint_limits,
+                &admin.0.melt_limits,
+            ))
         })
     }
 
@@ -2893,6 +3065,56 @@ mod tests {
         let uncapped =
             crate::grpc::admin::operational_limits(&mint.with_liabilities_max(None), &melt);
         assert_eq!(uncapped.liabilities_max_satoshis, None);
+    }
+
+    #[test]
+    fn get_controls_reports_the_configured_motd_or_its_absence_under_any_override() {
+        let minutes = std::time::Duration::from_mins;
+        let mint = features::mint::MintLimits::new(1, 1_000, minutes(10)).unwrap();
+        let melt = features::melt::MeltLimits::new(1, 1_000, minutes(1), 2, 100).unwrap();
+        let motd = |text: &str| features::info::Motd::try_from(text.to_owned()).unwrap();
+        let response = |override_motd: Option<&str>, startup_motd: Option<&str>| {
+            let reported = features::operational_controls::Reported {
+                snapshot: features::operational_controls::Snapshot {
+                    mint_disabled: false,
+                    melt_disabled: false,
+                    motd: override_motd.map(motd),
+                },
+                last_change: None,
+            };
+            let operator = features::info::OperatorInfo {
+                motd: startup_motd.map(motd),
+                ..features::info::OperatorInfo::default()
+            };
+            crate::grpc::admin::controls_response(reported, &operator, &mint, &melt)
+        };
+        let text = |text: &str| {
+            crate::proto::admin::get_controls_response::ConfiguredMotd::ConfiguredMotdText(
+                text.to_owned(),
+            )
+        };
+        let unset =
+            crate::proto::admin::get_controls_response::ConfiguredMotd::ConfiguredMotdUnset(());
+
+        let overridden = response(Some("Maintenance pause"), Some("Welcome"));
+        assert_eq!(overridden.motd.as_deref(), Some("Maintenance pause"));
+        assert_eq!(overridden.effective_motd.as_deref(), Some("Maintenance pause"));
+        assert!(overridden.configured_motd == Some(text("Welcome")));
+
+        let fallback = response(None, Some("Welcome"));
+        assert_eq!(fallback.motd, None);
+        assert_eq!(fallback.effective_motd.as_deref(), Some("Welcome"));
+        assert!(fallback.configured_motd == Some(text("Welcome")));
+
+        let override_only = response(Some("Maintenance pause"), None);
+        assert_eq!(override_only.motd.as_deref(), Some("Maintenance pause"));
+        assert_eq!(override_only.effective_motd.as_deref(), Some("Maintenance pause"));
+        assert!(override_only.configured_motd == Some(unset.clone()));
+
+        let empty = response(None, None);
+        assert_eq!(empty.motd, None);
+        assert_eq!(empty.effective_motd, None);
+        assert!(empty.configured_motd == Some(unset));
     }
 
     #[test]

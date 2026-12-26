@@ -190,12 +190,16 @@ let
           fi
         }
         expect /healthz 204 no-store
-        for page in / /account /admins /controls /crons /keysets /logs /melts /messages; do
+        for page in / /account /admins /controls /crons /keysets /logs /mcp-tokens /melts \
+          /messages; do
           expect "$page" 200 no-store
           grep --quiet 'http-equiv="content-security-policy"' body
+          test "$(grep --only-matching '<title>' body | wc --lines)" = 1
         done
         expect /nothing 404 ""
         grep --quiet '<html' body
+        test "$(grep --only-matching '<title>.*</title>' body)" = \
+          '<title>serialmint admin</title>'
         expect /fonts/libre-franklin/latin.woff2 200 'public, max-age=86400'
         script="$(cd ${web} && find _app/immutable -name '*.js' | sort | head --lines 1)"
         expect "/$script" 200 'public, max-age=31536000, immutable'

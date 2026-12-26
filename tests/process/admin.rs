@@ -183,8 +183,10 @@ async fn admin_create_refuses_keys_other_than_the_databases() {
 
     assert_eq!(refused.status.code(), Some(1));
     let stderr = String::from_utf8(refused.stderr).unwrap();
-    let said = "CIPHER_KEY_SENSITIVE: not the key that the database's values are sealed under";
+    let said =
+        "CIPHER_KEY_SENSITIVE: does not match the encryption key used to initialize this database";
     assert!(stderr.contains(said), "{stderr}");
+    assert!(stderr.contains("docs/runbooks/disaster-recovery.md"), "{stderr}");
     assert!(!stderr.contains(other.1), "{stderr}");
     assert_eq!(admins(&client(test_database.url()).await).await.len(), 1);
 }

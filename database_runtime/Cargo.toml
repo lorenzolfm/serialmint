@@ -30,6 +30,7 @@ zeroize = { workspace = true }
 database_runtime = { path = ".", features = ["testing"] }
 deadpool = { workspace = true, features = ["managed"] }
 opentelemetry = { workspace = true, features = ["metrics", "trace"] }
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = [
   "io-util",
   "macros",

@@ -999,14 +999,16 @@ stranger</span></div>
 <div class="lab">
 <button type="button" id="reseal">Seal it in another envelope</button>
 <p class="room"><span>The key is the same, so the mint knows its own work. The numbers aren’t, and
-only the wallet knew what lay between them. <span id="labnote" role="status">Any envelope the mint
+only the wallet knew what lay between them. <span id="labnote">Any envelope the mint
 ever signed for 64 sat could have held this coin.</span></span></p>
 </div>
 </div>
 <div class="act two">
 <h2>It’s good exactly once</h2>
-<p>Marking a coin spent and recording what replaces it commit together, in one serializable
-PostgreSQL transaction. The test mint was handed this coin twice. The second time, it answered:</p>
+<p>Marking a coin spent and recording what replaces it commit together in one
+<code>SERIALIZABLE NOT DEFERRABLE</code> PostgreSQL transaction. Unique keys enforce one spent
+record per proof, one signature per output and one active keyset per unit. The test mint was handed
+this coin twice. The second time, it answered:</p>
 <p class="serial refusal">{"detail":"proofs already spent","code":11001}</p>
 <p>A coin can be swapped for new ones, or handed in with a Lightning invoice for the mint to pay.
 Whatever is left of the routing fee comes back as change.</p>
@@ -1034,8 +1036,10 @@ PostgreSQL 18 and an LND node. Every printout on this roll came from the binary 
 <article>
 <h3>Ask it how it is</h3>
 <p><code>doctor</code> checks a deployment without opening a port, running a migration or writing a
-key. A failed check exits with 1, so a deploy can stop there.</p>
-<pre tabindex="0" aria-label="Output of serialmint doctor"><code><b>$ serialmint doctor</b>
+key. A failed check exits with 1, so a deploy can stop there. On boot, startup checks fail fast
+before listening if <code>LND_TLS_CERT</code>, which pins the LND end-entity DER certificate, or
+the LND probe fails.</p>
+<pre><code><b>$ serialmint doctor</b>
 <s>[PASS]</s> environment: all settings valid
 <s>[PASS]</s> cron_and_outbox: 7 crons and 2 outbox handlers registered
 <s>[PASS]</s> postgres_tls: unix socket
@@ -1050,9 +1054,8 @@ key. A failed check exits with 1, so a deploy can stop there.</p>
 <h3>Count the drawer</h3>
 <p>Every five minutes it weighs what it owes against what LND holds, and exports the answer as
 metrics. Coins locked in a payment still count as owed until it settles. These figures come from a
-test.</p>
-<pre tabindex="0" aria-label="Output of serialmint admin solvency, shortened"><code><b
->$ serialmint admin solvency</b>
+test, and the printout is shortened.</p>
+<pre><code><b>$ serialmint admin solvency</b>
 status: solvent (reserves=170 sat, liabilities=164 sat, deficit=0 sat)
 reserves:
   channel_local: 120 sat
@@ -1071,8 +1074,7 @@ refuses new payments out. Wallets see the change in <code>/v1/info</code>. Go on
 <div class="throw"><button type="button" role="switch" aria-checked="true" data-breaker="mint"><span
 >Minting</span><i></i></button><button type="button" role="switch" aria-checked="true"
 data-breaker="melt"><span>Melting</span><i></i></button></div>
-<pre tabindex="0" aria-label="Output of serialmint admin controls get"><code><b
->$ serialmint admin controls get</b>
+<pre><code><b>$ serialmint admin controls get</b>
 mint_disabled: <span id="mint-out">false</span>
 melt_disabled: <span id="melt-out">false</span>
 motd: &lt;none&gt;
@@ -1083,8 +1085,9 @@ effective_motd: &lt;none&gt;</code></pre>
 <article>
 <h3>Lock the books</h3>
 <p>Admin emails, second-factor secrets and the bodies in the audit log are sealed with AES-256-GCM,
-each kind under its own key, before PostgreSQL sees them. The coin ledger isn’t encrypted. Lose the
-keys or the mint seed and nobody can recover them, so <a
+each kind under its own key, before PostgreSQL sees them, while <code>BLIND_INDEX_KEY</code>
+creates lookup tags for encrypted fields. The coin ledger isn’t encrypted. Lose the keys or the
+mint seed and nobody can recover them, so <a
 href="https://github.com/lorenzolfm/serialmint/blob/main/docs/runbooks/disaster-recovery.md">back
 them up first</a>.</p>
 </article>
@@ -1108,17 +1111,15 @@ own PostgreSQL 18.</p>
 <div class="sheet">
 <div class="cmd"><code>git clone https://github.com/lorenzolfm/serialmint.git
 cd serialmint
-nix run .#dev -- up</code><button type="button"
-data-copy="git clone https://github.com/lorenzolfm/serialmint.git
-cd serialmint
-nix run .#dev -- up">Copy</button></div>
+nix run .#dev -- up</code><button type="button" aria-label="Copy setup commands"
+>Copy</button></div>
 <details>
 <summary>Then write its settings and keys</summary>
 <p>Point the first two lines at your node’s certificate and macaroon. The macaroon needs <code
 >info:read</code>, read and write on <code>invoices</code> and <code>offchain</code>, permission to
 call <code>CheckMacaroonPermissions</code>, and <code>onchain:read</code> for the solvency check.</p
 >
-<div class="cmd"><code id="env">LND_TLS_CERT_PATH=/path/to/lnd/tls.cert
+<div class="cmd"><code>LND_TLS_CERT_PATH=/path/to/lnd/tls.cert
 LND_MACAROON_PATH=/path/to/lnd/mint.macaroon
 cat "$LND_TLS_CERT_PATH" "$LND_MACAROON_PATH" &gt; /dev/null &amp;&amp;
 (umask 077 &amp;&amp; set -C &amp;&amp; cat &gt; .env.override &lt;&lt;EOF
@@ -1133,20 +1134,25 @@ LND_ENDPOINT=https://127.0.0.1:10009
 LND_TLS_CERT=$(base64 &lt; "$LND_TLS_CERT_PATH" | tr -d '\n')
 LND_MACAROON=$(od -An -v -tx1 &lt; "$LND_MACAROON_PATH" | tr -d ' \n')
 EOF
-)</code><button type="button" data-copy-from="env">Copy</button></div>
+)</code><button type="button" aria-label="Copy settings and keys command">Copy</button></div>
 <p>To name your mint, add <code>MINT_NAME="Alice's Mint"</code> to <code>.env.override</code>
 afterwards. In double quotes, write <code>"</code>, <code>\</code> and <code>$</code> as <code
 >\"</code>, <code>\\</code> and <code>\$</code>. Single quotes keep everything as it is, but can’t
 hold a <code>'</code>.</p>
 </details>
-<div class="cmd"><code>nix run .#dev -- run
-nix run .#dev -- run doctor</code><button type="button" data-copy="nix run .#dev -- run"
->Copy</button></div>
+<div class="cmd"><code>nix run .#dev -- run</code><button type="button"
+aria-label="Copy start command">Copy</button></div>
+<div class="cmd"><code>nix run .#dev -- run doctor</code><button type="button"
+aria-label="Copy doctor command">Copy</button></div>
 </div>
 <p class="lead">The first boot runs the migrations, so <code>doctor</code> comes after it, in a
 second terminal. For production there’s a release build and an OCI image: the <a
 href="https://github.com/lorenzolfm/serialmint#quickstart-single-node-deployment">README</a> covers
-both. serialmint is at version 0.1.0 and still moving.</p>
+both, along with the <a
+href="https://github.com/lorenzolfm/serialmint#cli-reference">CLI reference</a>, <a
+href="https://github.com/lorenzolfm/serialmint#admin-methods">admin methods</a> and <a
+href="https://github.com/lorenzolfm/serialmint#admin-web-page">admin web page</a>. serialmint is at
+version 0.1.0 and still moving.</p>
 <p class="lead">When something goes wrong there are runbooks for <a
 href="https://github.com/lorenzolfm/serialmint/blob/main/docs/runbooks/disaster-recovery.md"
 >disaster recovery</a>, <a

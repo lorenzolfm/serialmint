@@ -3,6 +3,7 @@ const PRED_LOCKS_PER_TRANSACTION_MIN: u32 = 64;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum CheckStatus {
+    Skip,
     Pass,
     Warn,
     Fail,
@@ -11,6 +12,7 @@ pub(crate) enum CheckStatus {
 impl CheckStatus {
     pub(crate) const fn label(self) -> &'static str {
         match self {
+            Self::Skip => "SKIP",
             Self::Pass => "PASS",
             Self::Warn => "WARN",
             Self::Fail => "FAIL",
@@ -42,6 +44,24 @@ pub(crate) fn environment_warnings(
         }
     }
     warnings
+}
+
+pub(crate) const fn postgres_tls_warning(
+    posture: database_runtime::TlsPosture,
+) -> Option<&'static str> {
+    match posture {
+        database_runtime::TlsPosture::Remote(database_runtime::SslMode::Prefer) => Some(
+            "DATABASE_URL has sslmode=prefer on a remote host, which allows plaintext PostgreSQL \
+             connections; enable TLS on the server, then set sslmode=require",
+        ),
+        database_runtime::TlsPosture::Remote(database_runtime::SslMode::Disable) => Some(
+            "DATABASE_URL has sslmode=disable on a remote host, so PostgreSQL connections are in \
+             plaintext; enable TLS on the server, then set sslmode=require",
+        ),
+        database_runtime::TlsPosture::Remote(database_runtime::SslMode::Require)
+        | database_runtime::TlsPosture::Loopback(_)
+        | database_runtime::TlsPosture::Unix => None,
+    }
 }
 
 pub(crate) fn evaluate_environment(
@@ -81,9 +101,12 @@ impl MigrationState {
     pub(crate) fn into_check(self) -> CheckResult {
         let (status, detail) = match self {
             Self::Current => (CheckStatus::Pass, "no pending migrations".to_owned()),
-            Self::Pending(versions) => {
-                (CheckStatus::Fail, format!("pending migrations: {versions}"))
-            },
+            Self::Pending(versions) => (
+                CheckStatus::Fail,
+                format!(
+                    "pending migrations: {versions}; start serialmint to apply them automatically"
+                ),
+            ),
             Self::Unavailable(error) => (CheckStatus::Fail, error),
         };
         CheckResult { name: "migrations", status, detail }
@@ -186,28 +209,41 @@ pub(crate) async fn check_postgres_with_migrations(
     sizes: &crate::databases::PoolSizes,
     migrations: Option<&MigrationState>,
 ) -> CheckResult {
-    let waited =
-        tokio::time::timeout(crate::databases::CAPACITY_WAIT_MAX, sessions.probe_postgres()).await;
-    let Ok(probed) = waited else {
-        return CheckResult {
-            name: "postgres_capacity",
-            status: CheckStatus::Fail,
-            detail: format!(
-                "the database readiness probe: no answer within {:?}",
-                crate::databases::CAPACITY_WAIT_MAX,
-            ),
-        };
-    };
-    match probed {
+    let probed = probe_postgres(sessions).await;
+    match &probed {
         Ok(probe) if migrations.is_none() && !probe.missing_write_tables.is_empty() => {
             let state = check_migrations(sessions).await;
-            evaluate_postgres_probe(&probe, sizes, Some(&state))
+            evaluate_postgres_probe(probe, sizes, Some(&state))
         },
-        Ok(probe) => evaluate_postgres_probe(&probe, sizes, migrations),
+        _ => {
+            let probed = probed.as_ref().map_err(String::as_str);
+            evaluate_postgres_capacity(probed, sizes, migrations)
+        },
+    }
+}
+
+pub(crate) async fn probe_postgres(
+    sessions: &database_runtime::Sessions,
+) -> Result<database_runtime::lock::PostgresProbe, String> {
+    const WAIT_MAX: std::time::Duration = crate::databases::CAPACITY_WAIT_MAX;
+    match tokio::time::timeout(WAIT_MAX, sessions.probe_postgres()).await {
+        Ok(Ok(probe)) => Ok(probe),
+        Ok(Err(error)) => Err(format!("the database readiness probe: {error}")),
+        Err(_) => Err(format!("the database readiness probe: no answer within {WAIT_MAX:?}")),
+    }
+}
+
+pub(crate) fn evaluate_postgres_capacity(
+    probed: Result<&database_runtime::lock::PostgresProbe, &str>,
+    sizes: &crate::databases::PoolSizes,
+    migrations: Option<&MigrationState>,
+) -> CheckResult {
+    match probed {
+        Ok(probe) => evaluate_postgres_probe(probe, sizes, migrations),
         Err(error) => CheckResult {
             name: "postgres_capacity",
             status: CheckStatus::Fail,
-            detail: format!("the database readiness probe: {error}"),
+            detail: error.to_owned(),
         },
     }
 }
@@ -347,6 +383,27 @@ mod tests {
     }
 
     #[test]
+    fn postgres_tls_warning_is_for_remote_hosts_that_allow_plaintext() {
+        let warning = |url: &str| {
+            let url = database_runtime::Url::parse(url).unwrap();
+            crate::readiness::postgres_tls_warning(url.tls_posture())
+        };
+        let prefer = warning("postgres://u@db.example.com/db").unwrap();
+        assert!(prefer.contains("sslmode=prefer on a remote host"), "{prefer}");
+        let disable = warning("postgres://u@db.example.com/db?sslmode=disable").unwrap();
+        assert!(disable.contains("sslmode=disable on a remote host"), "{disable}");
+        for quiet in [
+            "postgres://u@db.example.com/db?sslmode=require",
+            "postgres://u@localhost/db?sslmode=disable",
+            "postgres://u@localhost/db?sslmode=prefer",
+            "postgres://u@localhost/db?sslmode=require",
+            "postgres://u@%2Fvar%2Frun%2Fpostgresql/db",
+        ] {
+            assert_eq!(warning(quiet), None, "{quiet}");
+        }
+    }
+
+    #[test]
     fn evaluate_postgres_probe_checks_recovery_privileges_capacity_and_pred_locks() {
         let sizes = crate::databases::PoolSizes::default();
         let required = sizes.connections_required();
@@ -358,6 +415,7 @@ mod tests {
             missing_write_privileges: Vec::new(),
             missing_write_tables: Vec::new(),
             can_create_in_schema: true,
+            transport: database_runtime::Transport::Unix,
         };
         let pass = crate::readiness::evaluate_postgres_probe(&healthy, &sizes, None);
         assert_eq!(pass.status, crate::readiness::CheckStatus::Pass, "{pass:?}");
@@ -521,5 +579,29 @@ mod tests {
         assert_eq!(warn.status, crate::readiness::CheckStatus::Warn);
         assert!(warn.detail.contains(schedule.crons()[0].key().get()), "{warn:?}");
         assert!(warn.detail.contains(schedule.crons()[4].key().get()), "{warn:?}");
+    }
+
+    #[test]
+    fn check_status_skip_formats_and_orders_below_pass() {
+        assert_eq!(crate::readiness::CheckStatus::Skip.label(), "SKIP");
+        assert_eq!(
+            serde_json::to_string(&crate::readiness::CheckStatus::Skip).unwrap(),
+            "\"skip\""
+        );
+        assert!(crate::readiness::CheckStatus::Skip < crate::readiness::CheckStatus::Pass);
+        assert!(crate::readiness::CheckStatus::Pass < crate::readiness::CheckStatus::Warn);
+        assert!(crate::readiness::CheckStatus::Warn < crate::readiness::CheckStatus::Fail);
+    }
+
+    #[test]
+    fn migration_state_pending_includes_auto_migration_hint() {
+        let pending =
+            crate::readiness::MigrationState::Pending("2026_add_table".to_owned()).into_check();
+        assert_eq!(pending.name, "migrations");
+        assert_eq!(pending.status, crate::readiness::CheckStatus::Fail);
+        assert_eq!(
+            pending.detail,
+            "pending migrations: 2026_add_table; start serialmint to apply them automatically"
+        );
     }
 }

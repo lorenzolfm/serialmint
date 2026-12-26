@@ -86,6 +86,15 @@ impl Rpc {
             Self::GetActivity => {
                 Some(database::queries::admin_user_permissions::PermissionMethod::GetActivity)
             },
+            Self::CreateMcpToken => {
+                Some(database::queries::admin_user_permissions::PermissionMethod::CreateMcpToken)
+            },
+            Self::ListMcpTokens => {
+                Some(database::queries::admin_user_permissions::PermissionMethod::ListMcpTokens)
+            },
+            Self::RevokeMcpToken => {
+                Some(database::queries::admin_user_permissions::PermissionMethod::RevokeMcpToken)
+            },
         }
     }
 
@@ -129,7 +138,10 @@ impl Rpc {
             | Self::GetSolvency
             | Self::GetControls
             | Self::SetControls
-            | Self::GetActivity => Session::Required,
+            | Self::GetActivity
+            | Self::CreateMcpToken
+            | Self::ListMcpTokens
+            | Self::RevokeMcpToken => Session::Required,
         }
     }
 
@@ -162,6 +174,7 @@ impl Rpc {
             | Self::GetSolvency
             | Self::GetControls
             | Self::GetActivity
+            | Self::ListMcpTokens
             | Self::ListAdminLogs => false,
             Self::SignIn
             | Self::SignOut
@@ -182,7 +195,9 @@ impl Rpc {
             | Self::ReconcileStuckMelt
             | Self::ReviveMessage
             | Self::DismissMessage
-            | Self::SetControls => true,
+            | Self::SetControls
+            | Self::CreateMcpToken
+            | Self::RevokeMcpToken => true,
         }
     }
 
@@ -275,6 +290,15 @@ impl Permission {
 
     pub const GET_ACTIVITY: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::GetActivity);
+
+    pub const CREATE_MCP_TOKEN: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::CreateMcpToken);
+
+    pub const LIST_MCP_TOKENS: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::ListMcpTokens);
+
+    pub const REVOKE_MCP_TOKEN: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::RevokeMcpToken);
 
     #[must_use]
     pub const fn from_rpc(rpc: Rpc) -> Option<Self> {
@@ -381,13 +405,42 @@ fn permitted(
     permission: Permission,
 ) -> Result<Permitted, PermissionRefused> {
     let (admin, grant) = open.into_parts();
+    permitted_with(admin, grant.is_some(), permission)
+}
+
+fn permitted_with(
+    admin: database::queries::admin_users::ActiveAdmin,
+    granted: bool,
+    permission: Permission,
+) -> Result<Permitted, PermissionRefused> {
     if crate::admin_sessions::password_must_change(admin.password()) {
         return Err(PermissionRefused::MustChangePassword);
     }
-    if grant.is_none() {
+    if !granted {
         return Err(PermissionRefused::Forbidden(permission));
     }
     Ok(Permitted { admin, permission })
+}
+
+pub(crate) async fn permitted_to(
+    connection: &mut database::ReadConnection<'_>,
+    admin: database::queries::admin_users::ActiveAdmin,
+    permission: Permission,
+) -> Result<Result<Permitted, PermissionRefused>, database::Error> {
+    let method = permission.method();
+    let live = database::queries::admin_user_permissions::live(connection, admin.id(), method);
+    let granted = live.await?.is_some();
+    Ok(permitted_with(admin, granted, permission))
+}
+
+pub(crate) async fn of_active(
+    connection: &mut database::ReadConnection<'_>,
+    admin: &database::queries::admin_users::ActiveAdmin,
+) -> Result<Vec<database::queries::admin_user_permissions::PermissionMethod>, database::Error> {
+    if crate::admin_sessions::password_must_change(admin.password()) {
+        return Ok(Vec::new());
+    }
+    database::queries::admin_user_permissions::live_methods(connection, admin.id()).await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1043,6 +1096,9 @@ pub(crate) mod tests {
             "GetControls",
             "SetControls",
             "GetActivity",
+            "CreateMcpToken",
+            "ListMcpTokens",
+            "RevokeMcpToken",
         ];
 
         let names: Vec<&str> =
@@ -1119,6 +1175,9 @@ pub(crate) mod tests {
             "GetControls",
             "SetControls",
             "GetActivity",
+            "CreateMcpToken",
+            "ListMcpTokens",
+            "RevokeMcpToken",
         ] {
             let found = crate::admin_permissions::Permission::from_path(&path(name));
             assert_eq!(found, Ok(permission(name)), "{name}");

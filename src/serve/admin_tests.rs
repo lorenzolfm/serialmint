@@ -39,14 +39,14 @@ async fn admin_of(served: &crate::testing::Served, email: &str) -> String {
     password
 }
 
-type Client =
+pub(crate) type Client =
     crate::proto::admin::admin_service_client::AdminServiceClient<tonic::transport::Channel>;
 
-async fn client(url: &str) -> Client {
+pub(crate) async fn client(url: &str) -> Client {
     Client::connect(url.to_owned()).await.unwrap()
 }
 
-fn with_token<T>(message: T, token: &str) -> tonic::Request<T> {
+pub(crate) fn with_token<T>(message: T, token: &str) -> tonic::Request<T> {
     let mut request = tonic::Request::new(message);
     let value = format!("{}{token}", handlers::grpc::admin::BEARER).parse().unwrap();
     request.metadata_mut().insert("authorization", value);
@@ -66,13 +66,13 @@ async fn sign_in(
     client.sign_in(request).await.map(tonic::Response::into_inner)
 }
 
-async fn who_am_i(client: &mut Client, token: &str) -> Result<String, tonic::Status> {
+pub(crate) async fn who_am_i(client: &mut Client, token: &str) -> Result<String, tonic::Status> {
     let request = with_token(crate::proto::admin::WhoAmIRequest {}, token);
     let response = client.who_am_i(request).await?;
     Ok(response.into_inner().public_id)
 }
 
-fn assert_status(
+pub(crate) fn assert_status(
     result: Result<impl Sized, tonic::Status>,
     code: tonic::Code,
     message: &str,
@@ -369,7 +369,11 @@ async fn sign_in_with(
     client.sign_in(request).await.map(tonic::Response::into_inner)
 }
 
-async fn changed_as(served: &crate::testing::Served, client: &mut Client, email: &str) -> String {
+pub(crate) async fn changed_as(
+    served: &crate::testing::Served,
+    client: &mut Client,
+    email: &str,
+) -> String {
     let password = admin_of(served, email).await;
     let token = sign_in(client, email, &password).await.unwrap().session_token;
     let change = crate::proto::admin::ChangePasswordRequest {
@@ -406,7 +410,7 @@ fn by_password(
     crate::proto::admin::PasswordProof { password: NEW.to_owned(), second_factor }
 }
 
-fn password_proof() -> crate::proto::admin::StepUpProof {
+pub(crate) fn password_proof() -> crate::proto::admin::StepUpProof {
     let password = by_password(NO_FACTOR_TO_STEP_UP);
     crate::proto::admin::StepUpProof {
         by: Some(crate::proto::admin::step_up_proof::By::Password(password)),
@@ -815,7 +819,7 @@ async fn logs(served: &crate::testing::Served) -> Vec<(Option<i64>, String, Opti
     rows.iter().map(|row| (row.get(0), row.get(1), row.get(2))).collect()
 }
 
-async fn bodies(served: &crate::testing::Served) -> Vec<(String, Vec<u8>)> {
+pub(crate) async fn bodies(served: &crate::testing::Served) -> Vec<(String, Vec<u8>)> {
     let look = served.look().await.unwrap();
     let rows = look.query("SELECT method, body FROM admin_logs ORDER BY id", &[]).await;
     let cipher = seal::testing::cipher();
@@ -861,7 +865,7 @@ async fn each_method_of_the_service_writes_one_log_answered_with_its_code() {
         answered.push((None, format!("/{method}"), Some(code_of(&result))));
     }
 
-    assert_eq!(methods.len(), 32, "{methods:?}");
+    assert_eq!(methods.len(), 35, "{methods:?}");
     assert_eq!(logs(&served).await, answered);
     assert!(answered.iter().any(|(_, _, code)| *code != Some(0)), "{answered:?}");
 }
@@ -897,7 +901,7 @@ async fn each_method_that_takes_a_session_logs_the_session_of_its_token() {
         logged.push((named, path, Some(code_of(&result))));
     }
 
-    assert_eq!(methods.len(), 32, "{methods:?}");
+    assert_eq!(methods.len(), 35, "{methods:?}");
     assert_eq!(logs(&served).await, logged);
 }
 
@@ -1125,7 +1129,7 @@ async fn a_request_over_the_bound_is_refused_before_decoding_and_writes_no_log()
 
 const OTHER: &str = "other@example.com";
 
-fn path(name: &str) -> String {
+pub(crate) fn path(name: &str) -> String {
     format!("/{}/{name}", database::queries::admin_logs::SERVICE)
 }
 
@@ -1155,7 +1159,7 @@ fn grant_request(
     }
 }
 
-async fn grant(
+pub(crate) async fn grant(
     client: &mut Client,
     token: &str,
     public_id: &str,
@@ -1473,6 +1477,8 @@ fn the_oneofs_of_a_response_are_a_permission_s_a_cron_s_and_a_keyset_s_unit() {
             (path("ListKeysets"), "keysets.status".to_owned()),
             (path("GetSolvency"), "channel_balance".to_owned()),
             (path("GetSolvency"), "paying_account".to_owned()),
+            (path("GetControls"), "configured_motd".to_owned()),
+            (path("ListMcpTokens"), "tokens.state".to_owned()),
         ]
     );
     assert_eq!(public, []);
@@ -2670,7 +2676,7 @@ fn traced<T>(message: T, token: &str, trace: &str) -> tonic::Request<T> {
     request
 }
 
-async fn grant_all(served: &crate::testing::Served, email: &str) {
+pub(crate) async fn grant_all(served: &crate::testing::Served, email: &str) {
     let email = features::admins::Email::try_from(email.to_owned()).unwrap();
     let (database, indexes) = (served.database_pool(), blind_index::testing::indexes());
     let sync = features::admins::sync_permissions(&database, &indexes, &email);

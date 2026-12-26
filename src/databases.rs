@@ -22,6 +22,12 @@ const CRONS: database_runtime::PoolOptions = database_runtime::PoolOptions::new(
     database::WaitTimeout::new(std::time::Duration::from_secs(5)).unwrap(),
 );
 
+const MCP: database_runtime::PoolOptions = database_runtime::PoolOptions::new(
+    "mcp",
+    std::num::NonZeroU16::new(2).unwrap(),
+    database::WaitTimeout::new(std::time::Duration::from_secs(5)).unwrap(),
+);
+
 pub(crate) const COMMAND: database_runtime::PoolOptions = database_runtime::PoolOptions::new(
     "command",
     std::num::NonZeroU16::MIN,
@@ -74,11 +80,12 @@ const SERVED: [database_runtime::PoolOptions; ServedPool::COUNT] = [
     ServedPool::Crons.options(),
 ];
 
-const ALL: [database_runtime::PoolOptions; ServedPool::COUNT + 1] = [
+const ALL: [database_runtime::PoolOptions; ServedPool::COUNT + 2] = [
     ServedPool::Public.options(),
     ServedPool::Admin.options(),
     ServedPool::Outbox.options(),
     ServedPool::Crons.options(),
+    MCP,
     COMMAND,
 ];
 
@@ -192,7 +199,10 @@ const _: () = {
     let Some(pooled) = max_pool.checked_mul(4) else {
         unreachable!();
     };
-    let Some(per_pod) = pooled.checked_add(SESSIONS_OUTSIDE_POOLS as u32) else {
+    let Some(with_mcp) = pooled.checked_add(MCP.connections_max().get() as u32) else {
+        unreachable!();
+    };
+    let Some(per_pod) = with_mcp.checked_add(SESSIONS_OUTSIDE_POOLS as u32) else {
         unreachable!();
     };
     let Some(all_pods) = per_pod.checked_mul(u16::MAX as u32) else {
@@ -258,6 +268,22 @@ impl<const MIN: u16> PoolSize<MIN> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum McpPool {
+    #[default]
+    Unset,
+    Opened,
+}
+
+impl McpPool {
+    fn connections(self) -> u32 {
+        match self {
+            Self::Unset => 0,
+            Self::Opened => u32::from(MCP.connections_max().get()),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PoolSizes {
     pub(crate) pods_max: std::num::NonZeroU16,
@@ -265,6 +291,7 @@ pub(crate) struct PoolSizes {
     pub(crate) admin: PoolSize<ADMIN_MIN>,
     pub(crate) outbox: PoolSize<OUTBOX_MIN>,
     pub(crate) crons: PoolSize<CRONS_MIN>,
+    pub(crate) mcp: McpPool,
 }
 
 impl Default for PoolSizes {
@@ -275,6 +302,7 @@ impl Default for PoolSizes {
             admin: ADMIN_DEFAULT,
             outbox: OUTBOX_DEFAULT,
             crons: CRONS_DEFAULT,
+            mcp: McpPool::default(),
         }
     }
 }
@@ -284,7 +312,8 @@ impl PoolSizes {
         let pooled = u32::from(self.public.get().get())
             + u32::from(self.admin.get().get())
             + u32::from(self.outbox.get().get())
-            + u32::from(self.crons.get().get());
+            + u32::from(self.crons.get().get())
+            + self.mcp.connections();
         let per_pod = pooled + u32::from(SESSIONS_OUTSIDE_POOLS);
         per_pod * u32::from(self.pods_max.get()) + u32::from(COMMAND.connections_max().get())
     }
@@ -321,8 +350,10 @@ pub(crate) struct Databases {
     pub(crate) admin: database_runtime::Database,
     pub(crate) outbox: database_runtime::Database,
     pub(crate) crons: database_runtime::Database,
+    pub(crate) mcp: Option<database_runtime::Database>,
     pub(crate) sessions: database_runtime::Sessions,
     closers: [database_runtime::Closer; ServedPool::COUNT + 1],
+    close_mcp: Option<database_runtime::Closer>,
 }
 
 impl Databases {
@@ -331,20 +362,38 @@ impl Databases {
         let (admin, close_admin) = database_runtime::Database::build(url, sizes.admin_options());
         let (outbox, close_outbox) = database_runtime::Database::build(url, sizes.outbox_options());
         let (crons, close_crons) = database_runtime::Database::build(url, sizes.crons_options());
+        let (mcp, close_mcp) = match sizes.mcp {
+            McpPool::Unset => (None, None),
+            McpPool::Opened => {
+                let (mcp, close_mcp) = database_runtime::Database::build(url, MCP);
+                (Some(mcp), Some(close_mcp))
+            },
+        };
         let (sessions, close_sessions) = database_runtime::Sessions::new(url);
         Self {
             public,
             admin,
             outbox,
             crons,
+            mcp,
             sessions,
             closers: [close_public, close_admin, close_outbox, close_crons, close_sessions],
+            close_mcp,
         }
     }
 
     pub(crate) fn close(self) {
-        let Self { public: _, admin: _, outbox: _, crons: _, sessions: _, closers } = self;
-        for closer in closers {
+        let Self {
+            public: _,
+            admin: _,
+            outbox: _,
+            crons: _,
+            mcp: _,
+            sessions: _,
+            closers,
+            close_mcp,
+        } = self;
+        for closer in closers.into_iter().chain(close_mcp) {
             closer.close();
         }
     }
@@ -381,6 +430,11 @@ mod tests {
             ..crate::databases::PoolSizes::default()
         };
         assert_eq!(two_pods.connections_required(), 97);
+        let with_mcp =
+            |sizes| crate::databases::PoolSizes { mcp: crate::databases::McpPool::Opened, ..sizes };
+        assert_eq!(with_mcp(two_pods).connections_required(), 101);
+        let one_pod = with_mcp(crate::databases::PoolSizes::default());
+        assert_eq!(one_pod.connections_required(), 51);
         let minimal = crate::databases::PoolSizes {
             pods_max: std::num::NonZeroU16::MIN,
             public: crate::databases::PoolSize::new(std::num::NonZeroU16::MIN),
@@ -391,6 +445,7 @@ mod tests {
             crons: crate::databases::PoolSize::new(
                 std::num::NonZeroU16::new(crate::databases::CRONS_MIN).unwrap(),
             ),
+            mcp: crate::databases::McpPool::Unset,
         };
         assert_eq!(minimal.connections_required(), 40);
         assert_eq!(
@@ -516,6 +571,7 @@ mod tests {
             crons: crate::databases::PoolSize::new(
                 std::num::NonZeroU16::new(crate::databases::CRONS_MIN).unwrap(),
             ),
+            mcp: crate::databases::McpPool::Unset,
         };
         client
             .batch_execute(
@@ -670,6 +726,69 @@ mod tests {
                 )))
             ),
             "{public:?}"
+        );
+        databases.close();
+    }
+
+    #[tokio::test]
+    async fn a_full_mcp_pool_leaves_every_other_pool_its_own() {
+        let test_database = database::testing::test_database().await;
+        let sizes = crate::databases::PoolSizes {
+            mcp: crate::databases::McpPool::Opened,
+            ..crate::databases::PoolSizes::default()
+        };
+        let databases = crate::databases::Databases::build(test_database.database_url(), &sizes);
+        let mcp = databases.mcp.clone().unwrap();
+        let holders = usize::from(crate::databases::MCP.connections_max().get());
+        let held = std::sync::Arc::new(tokio::sync::Barrier::new(holders + 1));
+        let gate = std::sync::Arc::new(tokio::sync::RwLock::new(()));
+        let closed = std::sync::Arc::clone(&gate).write_owned().await;
+        let mut holding = tokio::task::JoinSet::new();
+        let one = database::Budget::of(1);
+        for _ in 0..holders {
+            let (mcp, held, gate) = (mcp.clone(), held.clone(), gate.clone());
+            holding.spawn(async move {
+                database::within(
+                    one,
+                    mcp.read(async move |_connection| {
+                        held.wait().await;
+                        drop(gate.read().await);
+                        Ok(())
+                    }),
+                )
+                .await
+            });
+        }
+        held.wait().await;
+
+        for (pool, options) in [
+            (&databases.public, crate::databases::PUBLIC),
+            (&databases.admin, crate::databases::ADMIN),
+            (&databases.outbox, crate::databases::OUTBOX),
+            (&databases.crons, crate::databases::CRONS),
+        ] {
+            let began = tokio::time::Instant::now();
+            let read =
+                database::within(one, pool.read(async |connection| Ok(connection.now()))).await;
+            let took = began.elapsed();
+            read.unwrap();
+            assert!(took < options.wait_max().get(), "{}: {took:?}", options.name().get());
+        }
+        let refused =
+            database::within(one, mcp.read(async |connection| Ok(connection.now()))).await;
+        drop(closed);
+        while let Some(ended) = holding.join_next().await {
+            let outcome = ended.unwrap();
+            assert!(matches!(outcome, Err(database::Error::CommitUnknown(_))), "{outcome:?}");
+        }
+        assert!(
+            matches!(
+                refused,
+                Err(database::Error::Pool(database::PoolError::Timeout(
+                    deadpool::managed::TimeoutType::Wait
+                )))
+            ),
+            "{refused:?}"
         );
         databases.close();
     }

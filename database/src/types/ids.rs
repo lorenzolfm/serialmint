@@ -36,6 +36,8 @@ diesel_ids!(
     KeysetRowId(i32) as Integer,
     MintQuoteId(i64) as BigInt,
     MeltQuoteId(i64) as BigInt,
+    McpTokenId(i32) as Integer,
+    McpCallId(i64) as BigInt,
 );
 
 impl AdminUserId {

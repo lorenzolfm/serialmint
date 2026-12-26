@@ -4,6 +4,7 @@ mod grpc_limit;
 mod idle;
 mod limit;
 mod peers;
+mod rejections;
 
 const CLIENT_CONNECTIONS_MAX: usize = 512;
 
@@ -177,16 +178,19 @@ fn names(services: &[String]) -> impl Iterator<Item = &str> {
 
 pub(crate) async fn grpc(
     listener: tokio::net::TcpListener,
+    trusted_proxies: std::sync::Arc<features::forwarded::TrustedProxies>,
     draining: stop::Draining,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), stop::Error> {
     let routes = handlers::grpc::routes();
     serve_routes(
         listener,
+        telemetry::Listener::Grpc,
         handlers::proto::FILE_DESCRIPTOR_SET,
         routes,
         GrpcLimits::PUBLIC,
         Clients::Grpc,
+        trusted_proxies,
         draining,
         shutdown,
     )
@@ -200,14 +204,17 @@ pub(crate) async fn admin_grpc(
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), stop::Error> {
     let descriptors = handlers::proto::admin::FILE_DESCRIPTOR_SET;
+    let trusted_proxies = std::sync::Arc::clone(&state.trusted_proxies);
     handlers::grpc::admin::routes(state)
         .serve_with(|routes| {
             serve_routes(
                 listener,
+                telemetry::Listener::AdminGrpc,
                 descriptors,
                 routes,
                 GrpcLimits::ADMIN,
                 Clients::GrpcAndGrpcWeb,
+                trusted_proxies,
                 draining,
                 shutdown,
             )
@@ -217,10 +224,12 @@ pub(crate) async fn admin_grpc(
 
 async fn serve_routes(
     listener: tokio::net::TcpListener,
+    listener_name: telemetry::Listener,
     descriptors: &'static [u8],
     routes: tonic::service::Routes,
     limits: GrpcLimits,
     clients: Clients,
+    trusted_proxies: std::sync::Arc<features::forwarded::TrustedProxies>,
     draining: stop::Draining,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), stop::Error> {
@@ -250,9 +259,15 @@ async fn serve_routes(
 
     assert!(!limits.http2_keepalive_interval.is_zero());
     assert!(!limits.http2_keepalive_timeout.is_zero());
-    let incoming = crate::serve::grpc_limit::LimitedIncoming::new(listener, limits);
+    let meter = telemetry::meter();
+    let incoming = crate::serve::grpc_limit::LimitedIncoming::new(
+        listener,
+        limits,
+        trusted_proxies,
+        crate::serve::rejections::Rejections::new(listener_name, &meter),
+    );
 
-    let requests = telemetry::Requests::grpc(&telemetry::meter(), methods(&served));
+    let requests = telemetry::Requests::grpc(&meter, methods(&served));
     let builder = tonic::transport::Server::builder()
         .timeout(limits.rpc_timeout)
         .max_connection_age(limits.connection_lifetime_max)
@@ -338,15 +353,38 @@ pub(crate) async fn rest(
     let trusted_proxies = std::sync::Arc::clone(&state.trusted_proxies);
     let listener = crate::serve::limit::Limited::new(
         listener,
+        telemetry::Listener::Rest,
         CLIENT_CONNECTIONS_MAX,
         CLIENT_CONNECTIONS_PER_IP_MAX,
         CLIENT_WAIT_MAX,
         CLIENT_CONNECTION_LIFETIME_MAX,
         trusted_proxies,
+        &telemetry::meter(),
     );
     let router =
         handlers::rest::router_with::<crate::serve::idle::Serving>(state, draining, quote_limits);
     serve_on(listener, router, shutdown).await
+}
+
+pub(crate) async fn mcp(
+    listener: tokio::net::TcpListener,
+    state: handlers::mcp::McpState,
+    trusted_proxies: std::sync::Arc<features::forwarded::TrustedProxies>,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<(), stop::Error> {
+    let listener = crate::serve::limit::Limited::new(
+        listener,
+        telemetry::Listener::Mcp,
+        CLIENT_CONNECTIONS_MAX,
+        CLIENT_CONNECTIONS_PER_IP_MAX,
+        CLIENT_WAIT_MAX,
+        CLIENT_CONNECTION_LIFETIME_MAX,
+        trusted_proxies,
+        &telemetry::meter(),
+    );
+    handlers::mcp::routes::<crate::serve::idle::Serving>(state)
+        .serve_with(|served| serve_on(listener, served, shutdown))
+        .await
 }
 
 struct PerConnection {
@@ -392,6 +430,8 @@ mod admin_tests;
 mod grpc_limit_tests;
 #[cfg(test)]
 mod grpc_web_tests;
+#[cfg(test)]
+mod mcp_tests;
 #[cfg(test)]
 mod rest_abuse_tests;
 #[cfg(test)]

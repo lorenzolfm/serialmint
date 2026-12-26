@@ -126,6 +126,7 @@ async fn serve(
         grpc_socket,
         rest_socket,
         admin_grpc_socket,
+        mcp_socket,
         admin_hasher_slots,
         commit,
         admin_error_floor,
@@ -164,6 +165,7 @@ async fn serve(
         .map_err(|error| format!("outbox: {error}"))?;
 
     let database_tls_certificate = database_url.expose().tls_certificate().cloned();
+    let database_tls_posture = database_url.expose().tls_posture();
     let databases = crate::databases::Databases::build(database_url.expose(), &database_pools);
     drop(database_url);
 
@@ -183,6 +185,9 @@ async fn serve(
     for warning in
         crate::readiness::environment_warnings(allow_tracked_dev_keys, Some(&relying_party))
     {
+        tracing::warn!("{warning}");
+    }
+    if let Some(warning) = crate::readiness::postgres_tls_warning(database_tls_posture) {
         tracing::warn!("{warning}");
     }
     if mint_limits.liabilities_max().is_none() {
@@ -210,7 +215,9 @@ async fn serve(
             },
             () = tokio::time::sleep(migrate_wait.get()) => {
                 break 'ran failed(&format!(
-                    "MIGRATE_WAIT_SECONDS={}: the migrations' lock was held for all of it",
+                    "MIGRATE_WAIT_SECONDS={}: timed out waiting for the database migration lock: \
+                     another instance may hold it, or the database may not be answering, so check \
+                     both before increasing MIGRATE_WAIT_SECONDS",
                     migrate_wait.get().as_secs(),
                 ))
             },
@@ -236,7 +243,9 @@ async fn serve(
             crate::readiness::CheckStatus::Warn => {
                 tracing::warn!(detail = %postgres.detail, "database readiness warning");
             },
-            crate::readiness::CheckStatus::Fail => break 'ran failed(&postgres.detail),
+            crate::readiness::CheckStatus::Skip | crate::readiness::CheckStatus::Fail => {
+                break 'ran failed(&postgres.detail);
+            },
         }
         let ran = match held.migrate().await {
             Ok(ran) => ran,
@@ -408,7 +417,25 @@ async fn serve(
         let operational_controls =
             features::operational_controls::ControlsCache::new(initial_controls);
         let trusted_proxies = std::sync::Arc::new(trusted_proxies);
+        let grpc_trusted_proxies = std::sync::Arc::clone(&trusted_proxies);
         let operator_info = std::sync::Arc::new(operator_info);
+        let mcp = databases.mcp.as_ref().map(|database| {
+            let schedule = std::sync::Arc::clone(&schedule);
+            let schedule: std::sync::Arc<dyn features::cron::Schedule> = schedule;
+            handlers::mcp::McpState {
+                commit,
+                database: database.pool(),
+                cipher: std::sync::Arc::clone(&cipher),
+                crons: handlers::mcp::Crons(schedule),
+                reserves: std::sync::Arc::clone(&reserves),
+                paying_account: paying_account.clone(),
+                operator_info: std::sync::Arc::clone(&operator_info),
+                mint_limits,
+                melt_limits,
+                solvency_runs: handlers::mcp::SolvencyRuns::default(),
+            }
+        });
+        let mcp_trusted_proxies = std::sync::Arc::clone(&trusted_proxies);
         let admin = handlers::grpc::admin::AdminState {
             commit,
             database: databases.admin.pool(),
@@ -447,7 +474,11 @@ async fn serve(
             let grpc = bind("gRPC", "GRPC_SOCKET", grpc_socket).await?;
             let rest = bind("REST", "REST_SOCKET", rest_socket).await?;
             let admin_grpc = bind("admin gRPC", "ADMIN_GRPC_SOCKET", admin_grpc_socket).await?;
-            Ok::<_, Box<dyn std::error::Error>>((grpc, rest, admin_grpc))
+            let mcp = match mcp_socket {
+                None => None,
+                Some(socket) => Some(bind("MCP", "MCP_SOCKET", socket).await?),
+            };
+            Ok::<_, Box<dyn std::error::Error>>((grpc, rest, admin_grpc, mcp))
         };
         let bound = tokio::select! {
             biased;
@@ -456,7 +487,7 @@ async fn serve(
             },
             bound = bind_all => bound,
         };
-        let (grpc, rest, admin_grpc) = match bound {
+        let (grpc, rest, admin_grpc, mcp_listener) = match bound {
             Ok(listeners) => listeners,
             Err(error) => break 'ran failed(&error),
         };
@@ -464,11 +495,19 @@ async fn serve(
         let mut tasks = stop::Tasks::new();
         let (draining, drain) = stop::Draining::within(&tasks);
         let grpc_draining = draining.clone();
-        tasks.spawn("gRPC", |stop| serve::grpc(grpc, grpc_draining, stop.closed()));
+        tasks.spawn("gRPC", |stop| {
+            serve::grpc(grpc, grpc_trusted_proxies, grpc_draining, stop.closed())
+        });
         let admin_draining = draining.clone();
         tasks.spawn("admin gRPC", |stop| {
             serve::admin_grpc(admin_grpc, admin, admin_draining, stop.closed())
         });
+        assert_eq!(mcp_listener.is_some(), mcp.is_some(), "MCP has a pool where it has a socket");
+        if let Some((listener, state)) = mcp_listener.zip(mcp) {
+            tasks.spawn("MCP", |stop| {
+                serve::mcp(listener, state, mcp_trusted_proxies, stop.closed())
+            });
+        }
         let (leader_outbox, leader_settlement, leader_sessions) =
             (databases.outbox.clone(), databases.crons.clone(), databases.sessions.clone());
         let (leader_lightning, leader_draining) =

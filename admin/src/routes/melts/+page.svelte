@@ -87,12 +87,12 @@
 					<table>
 						<thead>
 							<tr>
-								<th>Payment hash</th>
-								<th class="num">Amount</th>
-								<th class="num">Fee reserve</th>
-								<th>Pending since</th>
-								<th>State</th>
-								{#if canReconcile}<th class="end">Actions</th>{/if}
+								<th scope="col">Payment hash</th>
+								<th scope="col" class="num">Amount</th>
+								<th scope="col" class="num">Fee reserve</th>
+								<th scope="col">Pending since</th>
+								<th scope="col">State</th>
+								{#if canReconcile}<th scope="col" class="end">Actions</th>{/if}
 							</tr>
 						</thead>
 						<tbody>
@@ -115,6 +115,7 @@
 												<button
 													type="button"
 													class="compact"
+													aria-label="Settle melt {melt.id}"
 													onclick={() => (picked = { melt, way: 'settle' })}
 												>
 													Settle
@@ -123,6 +124,7 @@
 													<button
 														type="button"
 														class="compact"
+														aria-label="Release melt {melt.id}"
 														onclick={() => (picked = { melt, way: 'release' })}
 													>
 														Release

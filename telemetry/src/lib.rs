@@ -212,6 +212,83 @@ impl QuoteRateLimitMetrics {
     }
 }
 
+pub const LISTENER_CONNECTIONS_REJECTED_METRIC: &str = "serialmint.listener.connections_rejected";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Listener {
+    Rest,
+    Grpc,
+    AdminGrpc,
+    Mcp,
+}
+
+impl Listener {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rest => "rest",
+            Self::Grpc => "grpc",
+            Self::AdminGrpc => "admin_grpc",
+            Self::Mcp => "mcp",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListenerRejectionReason {
+    PerIpCap,
+    PeerAddrUnavailable,
+}
+
+impl ListenerRejectionReason {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PerIpCap => "per_ip_cap",
+            Self::PeerAddrUnavailable => "peer_addr_unavailable",
+        }
+    }
+}
+
+pub struct ListenerRejectionMetrics {
+    listener: Listener,
+    rejected: opentelemetry::metrics::Counter<u64>,
+}
+
+impl ListenerRejectionMetrics {
+    #[must_use]
+    pub fn counted_from_zero(meter: &opentelemetry::metrics::Meter, listener: Listener) -> Self {
+        let rejected = meter
+            .u64_counter(LISTENER_CONNECTIONS_REJECTED_METRIC)
+            .with_description("Connections that a listener closed as it accepted them")
+            .with_unit("{connection}")
+            .build();
+        let metrics = Self { listener, rejected };
+        metrics.add(ListenerRejectionReason::PerIpCap, 0);
+        metrics.add(ListenerRejectionReason::PeerAddrUnavailable, 0);
+        metrics
+    }
+
+    #[must_use]
+    pub const fn listener(&self) -> Listener {
+        self.listener
+    }
+
+    pub fn record_rejection(&self, reason: ListenerRejectionReason) {
+        self.add(reason, 1);
+    }
+
+    fn add(&self, reason: ListenerRejectionReason, connections: u64) {
+        self.rejected.add(
+            connections,
+            &[
+                opentelemetry::KeyValue::new("listener", self.listener.as_str()),
+                opentelemetry::KeyValue::new("reason", reason.as_str()),
+            ],
+        );
+    }
+}
+
 #[must_use]
 pub fn meter() -> opentelemetry::metrics::Meter {
     opentelemetry::global::meter("telemetry")
@@ -768,5 +845,64 @@ mod tests {
                 (("melt_quote".to_owned(), "global".to_owned()), 1),
             ])
         );
+    }
+
+    #[test]
+    fn listener_rejections_count_from_zero_by_listener_and_reason() {
+        use opentelemetry::metrics::MeterProvider as _;
+
+        let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+        let reader = opentelemetry_sdk::metrics::PeriodicReader::builder(exporter.clone()).build();
+        let provider =
+            opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader).build();
+        let meter = provider.meter("test");
+        let counted =
+            |listener| crate::ListenerRejectionMetrics::counted_from_zero(&meter, listener);
+        let _rest = counted(crate::Listener::Rest);
+        let grpc = counted(crate::Listener::Grpc);
+        let admin_grpc = counted(crate::Listener::AdminGrpc);
+        grpc.record_rejection(crate::ListenerRejectionReason::PerIpCap);
+        grpc.record_rejection(crate::ListenerRejectionReason::PerIpCap);
+        admin_grpc.record_rejection(crate::ListenerRejectionReason::PeerAddrUnavailable);
+        provider.force_flush().unwrap();
+
+        let finished = exporter.get_finished_metrics().unwrap();
+        let metrics: Vec<_> = finished
+            .iter()
+            .flat_map(opentelemetry_sdk::metrics::data::ResourceMetrics::scope_metrics)
+            .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
+            .collect();
+        let [metric] = metrics.as_slice() else {
+            panic!("the listeners share one metric: {metrics:?}");
+        };
+        assert_eq!(metric.name(), "serialmint.listener.connections_rejected");
+        assert_eq!(metric.unit(), "{connection}");
+        let opentelemetry_sdk::metrics::data::AggregatedMetrics::U64(
+            opentelemetry_sdk::metrics::data::MetricData::Sum(sum),
+        ) = metric.data()
+        else {
+            panic!("the listener rejection metric must be a u64 counter sum");
+        };
+        let mut recorded: Vec<_> = sum
+            .data_points()
+            .map(|point| {
+                let mut labels: Vec<_> = point
+                    .attributes()
+                    .map(|label| format!("{}={}", label.key, label.value))
+                    .collect();
+                labels.sort();
+                (labels.join(" "), point.value())
+            })
+            .collect();
+        recorded.sort();
+        let expected = [
+            ("listener=admin_grpc reason=peer_addr_unavailable", 1),
+            ("listener=admin_grpc reason=per_ip_cap", 0),
+            ("listener=grpc reason=peer_addr_unavailable", 0),
+            ("listener=grpc reason=per_ip_cap", 2),
+            ("listener=rest reason=peer_addr_unavailable", 0),
+            ("listener=rest reason=per_ip_cap", 0),
+        ];
+        assert_eq!(recorded, expected.map(|(labels, count)| (labels.to_owned(), count)));
     }
 }

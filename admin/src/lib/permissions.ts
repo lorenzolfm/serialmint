@@ -39,7 +39,10 @@ const MEANINGS: Readonly<Record<Grantable, string>> = {
 	GetSolvency: 'See what the mint owes and holds.',
 	GetControls: 'See the mint and melt switches, limits and message.',
 	SetControls: 'Turn minting and melting on and off, and set the message.',
-	GetActivity: 'See volume per day and error counts.'
+	GetActivity: 'See volume per day and error counts.',
+	CreateMcpToken: 'Make tokens that let agents read what this admin may read.',
+	ListMcpTokens: 'See the tokens agents read the mint with.',
+	RevokeMcpToken: 'Stop any token agents read the mint with.'
 };
 
 export const METHODS: readonly Method[] = AdminService.methods.map(({ name }) => name as Method);
