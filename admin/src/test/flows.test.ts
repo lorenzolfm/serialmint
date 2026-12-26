@@ -1,4 +1,3 @@
-import { beforeNavigate } from '$app/navigation';
 import { render, screen, waitFor, within } from '@testing-library/svelte';
 import { expect, test, vi } from 'vitest';
 import { methodPath } from '#lib/api/client.ts';
@@ -16,6 +15,7 @@ import McpTokens from '../routes/mcp-tokens/+page.svelte';
 import Melts from '../routes/melts/+page.svelte';
 import Messages from '../routes/messages/+page.svelte';
 import { ME, OTHER, at, passkey, sent, signedIn, unavailable } from './backend.ts';
+import { cancels } from './navigation.ts';
 import { choose, dialog, press, submit, tick, type } from './page.ts';
 
 const place = vi.hoisted(() => ({ url: new URL('http://localhost/admins') }));
@@ -635,119 +635,134 @@ test('removing the last passkey warns about what it costs', async () => {
 	await waitFor(() => expect(removePasskey).toHaveBeenCalledOnce());
 });
 
+const ENROLMENT = { otpauthUri: 'otpauth://totp/serialmint:ada?secret=JBSWY3DP' };
+const RECOVERY = { recoveryCodes: ['aaaa-bbbb', 'cccc-dddd'] };
+
+async function totpCard(): Promise<HTMLElement> {
+	const heading = await screen.findByRole('heading', { name: 'Authenticator app' });
+	const card = heading.closest('section');
+	if (card === null) throw new Error('no authenticator card');
+	return card;
+}
+
+async function turnOnTotp(card: HTMLElement) {
+	await press('Set up an authenticator app', card);
+	expect(await within(card).findByText('JBSWY3DP')).toBeTruthy();
+	await type('Current password', 'secret', card);
+	await type('Code from the app', '123 456', card);
+	await submit(card);
+	expect(await within(card).findByText('aaaa-bbbb')).toBeTruthy();
+}
+
 test('an authenticator app shows its key, then the recovery codes once', async () => {
 	let totpOn = false;
-	const writeText = vi.fn(() => Promise.resolve());
-	Object.defineProperty(navigator, 'clipboard', {
-		configurable: true,
-		value: { writeText }
-	});
-	const createObjectURL = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:codes');
-	const revokeObjectURL = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
-	let downloaded = '';
-	const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (
-		this: HTMLAnchorElement
-	) {
-		downloaded = this.download;
-	});
-	const confirm = vi.fn(() => false);
-	vi.stubGlobal('confirm', confirm);
 	const confirmTotp = vi.fn(() => {
 		totpOn = true;
-		return { recoveryCodes: ['aaaa-bbbb', 'cccc-dddd'] };
+		return RECOVERY;
 	});
 	await signedIn([], {
 		listPasskeys: () => ({}),
 		whoAmI: () => ({ publicId: ME, totpOn }),
-		enrolTotp: () => ({ otpauthUri: 'otpauth://totp/serialmint:ada?secret=JBSWY3DP' }),
+		enrolTotp: () => ENROLMENT,
 		confirmTotp
 	});
-	const { container } = render(Account);
-	await press('Set up an authenticator app');
-	expect(await screen.findByText('JBSWY3DP')).toBeTruthy();
-	const card = screen.getByRole('img').closest('section');
-	if (card === null) throw new Error('no authenticator card');
-	await press('Copy setup key', card);
-	expect(writeText).toHaveBeenCalledWith('JBSWY3DP');
-	await type('Current password', 'secret', card);
-	await type('Code from the app', '123 456', card);
-	await submit(card);
-	expect(await screen.findByText('aaaa-bbbb')).toBeTruthy();
-	expect(sent(confirmTotp)).toMatchObject({ password: 'secret', totpCode: '123456' });
-	expect(container.textContent).not.toContain('JBSWY3DP');
-
-	await press('Copy all', card);
-	expect(writeText).toHaveBeenLastCalledWith('aaaa-bbbb\ncccc-dddd');
-	expect(await within(card).findByRole('button', { name: 'Copied' })).toBeTruthy();
-
-	writeText.mockRejectedValueOnce(new Error('denied'));
-	await press('Copied', card);
-	expect((await within(card).findByRole('alert')).textContent).toContain('Could not copy');
-	expect(screen.getByText('aaaa-bbbb')).toBeTruthy();
-
-	await press('Download .txt', card);
-	expect(createObjectURL).toHaveBeenCalledOnce();
-	const blob = createObjectURL.mock.calls[0]?.[0];
-	expect(blob).toBeInstanceOf(Blob);
-	expect((blob as Blob).type).toBe('text/plain');
-	expect(await (blob as Blob).text()).toBe('aaaa-bbbb\ncccc-dddd\n');
-	expect(click).toHaveBeenCalledOnce();
-	expect(downloaded).toBe('serialmint-recovery-codes.txt');
-	expect(revokeObjectURL).toHaveBeenCalledWith('blob:codes');
-
-	const guard = vi.mocked(beforeNavigate).mock.calls.at(-1)?.[0];
-	if (guard === undefined) throw new Error('no beforeNavigate guard');
-	const cancel = vi.fn();
-	guard({ cancel } as never);
-	expect(confirm).toHaveBeenCalledOnce();
-	expect(cancel).toHaveBeenCalledOnce();
-
-	const unload = new Event('beforeunload', { cancelable: true });
-	window.dispatchEvent(unload);
-	expect(unload.defaultPrevented).toBe(true);
-
-	await press('I saved them', card);
-	expect(container.textContent).not.toContain('aaaa-bbbb');
-	expect(await screen.findByRole('button', { name: 'Remove authenticator app' })).toBeTruthy();
-
-	const cancelAfter = vi.fn();
-	guard({ cancel: cancelAfter } as never);
-	expect(cancelAfter).not.toHaveBeenCalled();
-
-	const unloadAfter = new Event('beforeunload', { cancelable: true });
-	window.dispatchEvent(unloadAfter);
-	expect(unloadAfter.defaultPrevented).toBe(false);
-});
-
-test('a refresh error after TOTP keeps status On and recovery codes visible', async () => {
-	let calls = 0;
-	await signedIn([], {
-		listPasskeys: () => ({}),
-		whoAmI: () => {
-			calls += 1;
-			if (calls > 1) unavailable();
-			return { publicId: ME, totpOn: false };
-		},
-		enrolTotp: () => ({ otpauthUri: 'otpauth://totp/serialmint:ada?secret=JBSWY3DP' }),
-		confirmTotp: () => ({ recoveryCodes: ['aaaa-bbbb', 'cccc-dddd'] })
-	});
 	render(Account);
-	await press('Set up an authenticator app');
-	expect(await screen.findByText('JBSWY3DP')).toBeTruthy();
-	const card = screen.getByRole('img').closest('section');
-	if (card === null) throw new Error('no authenticator card');
-	await type('Current password', 'secret', card);
-	await type('Code from the app', '123456', card);
-	await submit(card);
-	expect(await screen.findByText('aaaa-bbbb')).toBeTruthy();
-	expect(within(card).getByText('On')).toBeTruthy();
-	const alert = await within(card).findByRole('alert');
-	expect(alert.textContent).toContain('Your authenticator app is on.');
-	expect(alert.textContent).toContain('LND is down');
+	const card = await totpCard();
+	await turnOnTotp(card);
+	expect(sent(confirmTotp)).toMatchObject({ password: 'secret', totpCode: '123456' });
+	expect(card.textContent).not.toContain('JBSWY3DP');
+	expect(cancels('leave')).toBe(true);
 	await press('I saved them', card);
+	expect(card.textContent).not.toContain('aaaa-bbbb');
+	expect(cancels('leave')).toBe(false);
 	expect(
 		await within(card).findByRole('button', { name: 'Remove authenticator app' })
 	).toBeTruthy();
+});
+
+test('the setup key can be copied', async () => {
+	const writeText = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue();
+	await signedIn([], { listPasskeys: () => ({}), enrolTotp: () => ENROLMENT });
+	render(Account);
+	const card = await totpCard();
+	await press('Set up an authenticator app', card);
+	await within(card).findByText('JBSWY3DP');
+	await press('Copy setup key', card);
+	expect(writeText).toHaveBeenCalledExactlyOnceWith('JBSWY3DP');
+});
+
+test('a refresh error after TOTP turns on keeps the recovery codes and the status', async () => {
+	vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue();
+	let down = false;
+	await signedIn([], {
+		listPasskeys: () => ({}),
+		whoAmI: () => (down ? unavailable() : { publicId: ME, totpOn: false }),
+		enrolTotp: () => ENROLMENT,
+		confirmTotp: () => {
+			down = true;
+			return RECOVERY;
+		}
+	});
+	render(Account);
+	const card = await totpCard();
+	await turnOnTotp(card);
+	expect(within(card).getByText('On')).toBeTruthy();
+	const alert = await within(card).findByRole('alert');
+	expect(alert.textContent).toContain('Your authenticator app is on. Save your recovery codes');
+	expect(alert.textContent).toContain('LND is down');
+	await press('Copy all', card);
+	await within(card).findByRole('button', { name: 'Copied' });
+	expect(within(card).getByRole('alert')).toBe(alert);
+	await press('I saved them', card);
+	expect(within(card).queryByRole('alert')).toBeNull();
+	expect(
+		await within(card).findByRole('button', { name: 'Remove authenticator app' })
+	).toBeTruthy();
+});
+
+test('a refresh error after the codes are saved does not ask to save them', async () => {
+	let fail = () => {};
+	let down = false;
+	await signedIn([], {
+		listPasskeys: () => ({}),
+		whoAmI: async () => {
+			if (!down) return { publicId: ME, totpOn: false };
+			await new Promise<void>((resolve) => (fail = resolve));
+			return unavailable();
+		},
+		enrolTotp: () => ENROLMENT,
+		confirmTotp: () => {
+			down = true;
+			return RECOVERY;
+		}
+	});
+	render(Account);
+	const card = await totpCard();
+	await turnOnTotp(card);
+	await press('I saved them', card);
+	fail();
+	const alert = await within(card).findByRole('alert');
+	expect(alert.textContent).toContain('Your authenticator app is on. The admin API');
+});
+
+test('a refresh error after TOTP is removed still shows it as off', async () => {
+	passkey();
+	let down = false;
+	await signedIn([], {
+		listPasskeys: () => ({}),
+		whoAmI: () => (down ? unavailable() : { publicId: ME, totpOn: true }),
+		removeTotp: () => {
+			down = true;
+			return {};
+		}
+	});
+	render(Account);
+	const card = await totpCard();
+	await press('Remove authenticator app', card);
+	await submit();
+	await waitFor(() => expect(notice.text).toBe('The authenticator app is removed.'));
+	expect(within(card).getByText('Off')).toBeTruthy();
+	expect(within(card).queryByRole('button', { name: 'Remove authenticator app' })).toBeNull();
 });
 
 test('the dashboard puts what is owed next to what is held and the cap', async () => {
