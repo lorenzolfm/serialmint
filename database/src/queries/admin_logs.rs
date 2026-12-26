@@ -984,4 +984,106 @@ mod tests {
         .to_string();
         assert!(full_sql.contains("\"admin_logs\".\"body\""), "{full_sql}");
     }
+
+    fn invariant_row(
+        id: i64,
+        unix_seconds: i64,
+    ) -> (crate::types::AdminLogId, Option<super::LoggedSession>, time::OffsetDateTime) {
+        (
+            crate::types::AdminLogId::from_positive(id).unwrap(),
+            None,
+            time::OffsetDateTime::from_unix_timestamp(unix_seconds).unwrap(),
+        )
+    }
+
+    fn base_list_query(order: super::Order, page_size: u32) -> super::ListQuery<'static> {
+        super::ListQuery {
+            order,
+            page_size: super::PageSize::new(page_size).unwrap(),
+            methods: None,
+            admin_public_id: None,
+            codes: &[],
+            time_range: super::TimeRange::default(),
+        }
+    }
+
+    #[test]
+    fn check_list_invariants_accepts_valid_asc_and_desc_pages() {
+        let asc_rows = [invariant_row(2, 1_700_000_010), invariant_row(3, 1_700_000_020)];
+        let mut asc_query = base_list_query(
+            super::Order::Asc { after: Some(crate::types::AdminLogId::from_positive(1).unwrap()) },
+            2,
+        );
+        asc_query.time_range = super::TimeRange {
+            from: Some(time::OffsetDateTime::from_unix_timestamp(1_700_000_010).unwrap()),
+            to: Some(time::OffsetDateTime::from_unix_timestamp(1_700_000_020).unwrap()),
+        };
+        super::check_list_invariants(&asc_rows, asc_query, |row| *row);
+
+        let desc_rows = [invariant_row(3, 1_700_000_020), invariant_row(2, 1_700_000_010)];
+        let desc_query = base_list_query(
+            super::Order::Desc {
+                before: Some(crate::types::AdminLogId::from_positive(4).unwrap()),
+            },
+            2,
+        );
+        super::check_list_invariants(&desc_rows, desc_query, |row| *row);
+    }
+
+    #[test]
+    #[should_panic(expected = "rows.len() <= usize::from(page_size.get().get())")]
+    fn check_list_invariants_rejects_rows_exceeding_page_size() {
+        let rows = [invariant_row(1, 1_700_000_010), invariant_row(2, 1_700_000_020)];
+        let query = base_list_query(super::Order::Asc { after: None }, 1);
+        super::check_list_invariants(&rows, query, |row| *row);
+    }
+
+    #[test]
+    #[should_panic(expected = "*row_id > *id")]
+    fn check_list_invariants_rejects_non_ascending_ids() {
+        let rows = [invariant_row(2, 1_700_000_010), invariant_row(2, 1_700_000_020)];
+        let query = base_list_query(super::Order::Asc { after: None }, 2);
+        super::check_list_invariants(&rows, query, |row| *row);
+    }
+
+    #[test]
+    #[should_panic(expected = "*row_id < *id")]
+    fn check_list_invariants_rejects_non_descending_ids() {
+        let rows = [invariant_row(2, 1_700_000_010), invariant_row(3, 1_700_000_020)];
+        let query = base_list_query(super::Order::Desc { before: None }, 2);
+        super::check_list_invariants(&rows, query, |row| *row);
+    }
+
+    #[test]
+    #[should_panic(expected = "admin_public_id.is_none_or")]
+    fn check_list_invariants_rejects_missing_admin_session_for_admin_filter() {
+        let at = database_runtime::testing::transaction_at(
+            time::OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap(),
+        );
+        let expected = crate::types::Uuidv7::new(at);
+        let rows = [invariant_row(1, 1_700_000_010)];
+        let mut query = base_list_query(super::Order::Asc { after: None }, 1);
+        query.admin_public_id = Some(expected);
+        super::check_list_invariants(&rows, query, |row| *row);
+    }
+
+    #[test]
+    #[should_panic(expected = "time_range.from.is_none_or")]
+    fn check_list_invariants_rejects_timestamp_before_from() {
+        let rows = [invariant_row(1, 1_700_000_009)];
+        let mut query = base_list_query(super::Order::Asc { after: None }, 1);
+        query.time_range.from =
+            Some(time::OffsetDateTime::from_unix_timestamp(1_700_000_010).unwrap());
+        super::check_list_invariants(&rows, query, |row| *row);
+    }
+
+    #[test]
+    #[should_panic(expected = "time_range.to.is_none_or")]
+    fn check_list_invariants_rejects_timestamp_after_to() {
+        let rows = [invariant_row(1, 1_700_000_021)];
+        let mut query = base_list_query(super::Order::Asc { after: None }, 1);
+        query.time_range.to =
+            Some(time::OffsetDateTime::from_unix_timestamp(1_700_000_020).unwrap());
+        super::check_list_invariants(&rows, query, |row| *row);
+    }
 }
