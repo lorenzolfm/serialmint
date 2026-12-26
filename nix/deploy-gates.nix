@@ -1,8 +1,7 @@
 {
   lib,
   ci,
-  system,
-  checks,
+  jobs,
   packages,
 }:
 let
@@ -10,22 +9,18 @@ let
     step: step.name == "deploy"
   ) (throw "ci.toml has no deploy step") (throw "ci.toml has two deploy steps") ci.steps;
 
-  outputs = lib.mapAttrs' (name: lib.nameValuePair "packages.${system}.${name}") packages;
-  built = map (lib.replaceStrings [ "{system}" ] [ system ]) ci.nix.extra_outputs;
-  gates = lib.attrNames checks ++ built ++ lib.remove "deploy" (map (step: step.name) ci.steps);
+  names = map (step: step.name);
+  needed = lib.filter (step: step.name != "deploy") ci.steps;
+  gates = lib.attrNames jobs ++ names needed;
 
-  extra = name: outputs.${name} or (throw "ci.toml: unknown extra output ${name}");
-  jobs = lib.attrValues checks ++ map extra built;
-  paths = map (job: job.drvPath) jobs;
+  jobList = lib.attrValues jobs;
+  paths = map (job: job.drvPath) jobList;
   distinct = lib.assertMsg (lib.allUnique paths) "ci.toml: two jobs build the same derivation";
 
-  deployed = lib.attrNames (builtins.getContext packages.deploy.text);
+  built = map (package: package.drvPath) (lib.concatMap (job: job.builds or [ ]) jobList);
   covered =
     name: package:
-    lib.assertMsg (
-      builtins.elem package.drvPath paths
-      || (builtins.elem packages.deploy.drvPath paths && builtins.elem package.drvPath deployed)
-    ) "ci.toml: no gate builds ${name}";
+    lib.assertMsg (lib.elem package.drvPath (paths ++ built)) "ci.toml: no gate builds ${name}";
 
   same =
     list: listed: expected:
@@ -38,13 +33,18 @@ let
       + " and has the unknown [${lib.concatStringsSep ", " unknown}]"
     );
 
-  mayFail = map (step: step.name) (lib.filter (step: step.allow_failure or false) ci.steps);
-  noneMayFail = lib.assertMsg (mayFail == [ ]) (
-    "ci.toml: the deploy would pass over a failure of [${lib.concatStringsSep ", " mayFail}]:"
-    + " remove allow_failure"
+  noneOf =
+    why: steps:
+    lib.assertMsg (steps == [ ]) "ci.toml: ${why} [${lib.concatStringsSep ", " (names steps)}]";
+  noneMayFail = noneOf "remove allow_failure, or the deploy passes over a failure of" (
+    lib.filter (step: step.allow_failure or false) ci.steps
+  );
+  noneMaySkip = noneOf "remove when, or the deploy is skipped along with" (
+    lib.filter (step: step ? when) needed
   );
 in
 noneMayFail
+&& noneMaySkip
 && distinct
-&& lib.all lib.id (lib.mapAttrsToList covered outputs)
+&& lib.all lib.id (lib.mapAttrsToList covered packages)
 && same "the deploy step's needs" deploy.needs gates

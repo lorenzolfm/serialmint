@@ -1,11 +1,5 @@
 [nix]
 systems = ["x86_64-linux"]
-extra_outputs = [
-  "packages.{system}.deploy",
-  "packages.{system}.deps",
-  "packages.{system}.depsCheck",
-  "packages.{system}.depsTest",
-]
 
 [[steps]]
 name = "deny-live"
@@ -33,10 +27,10 @@ arch = "x86_64-linux"
 timeout_secs = 5400
 needs = [
   "adminImage",
-  "adminWeb",
   "clippy",
   "deny",
   "deny-live",
+  "deployScript",
   "dev",
   "fmtNix",
   "fmtProto",
@@ -48,11 +42,6 @@ needs = [
   "lint-against-base",
   "migrations",
   "migrations-only-grow",
-  "package",
-  "packages.x86_64-linux.deploy",
-  "packages.x86_64-linux.deps",
-  "packages.x86_64-linux.depsCheck",
-  "packages.x86_64-linux.depsTest",
   "selectExpressionsAreOneValue",
   "testOnlyQueries",
   "testPostgres",
