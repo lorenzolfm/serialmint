@@ -9,11 +9,14 @@ const SCHEME: &[u8] = b"Bearer ";
 
 pub const CHALLENGE: &str = "Bearer realm=\"serialmint-mcp\"";
 
-pub const UNAUTHORIZED: &str = "an MCP token is asked for, and an admin makes one";
+pub const UNAUTHORIZED: &str = "a valid Authorization: Bearer MCP token is required; \
+    the token may be missing, invalid, expired, revoked, or inactive";
 
-pub const ORIGIN_REFUSED: &str = "a browser's request isn't answered";
+pub const ORIGIN_REFUSED: &str =
+    "requests with an Origin header are rejected; remove the Origin header and retry";
 
-pub const RATE_REFUSED: &str = "the token asked too much: try again later";
+pub const RATE_REFUSED: &str =
+    "MCP rate limit exceeded for this token; wait for the Retry-After header before retrying";
 
 const TRANSACTIONS_TO_AUTHENTICATE: u16 = 1;
 

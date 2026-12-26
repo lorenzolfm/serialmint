@@ -266,6 +266,7 @@ async fn whatever_is_wrong_with_a_token_the_answer_is_one_401() {
 
     assert_eq!(refused[0].status, 401);
     assert_eq!(refused[0].header("www-authenticate"), Some(handlers::mcp::CHALLENGE));
+    assert!(handlers::mcp::UNAUTHORIZED.contains("Authorization: Bearer"));
     let message = serde_json::json!({ "message": handlers::mcp::UNAUTHORIZED });
     assert_eq!(refused[0].json(), message);
     for answer in &refused {
@@ -280,6 +281,7 @@ async fn an_origin_another_method_or_a_body_too_large_is_refused() {
     let bearer = format!("Bearer {token}");
     let token = ("Authorization", bearer.as_str());
     let version = ("MCP-Protocol-Version", LEGACY);
+    assert!(handlers::mcp::ORIGIN_REFUSED.contains("Origin"));
     for origin in ["https://example.com", "null", "http://localhost"] {
         for headers in [&[token, version, ("Origin", origin)][..], &[("Origin", origin)]] {
             let refused = setup.post(headers, PING).await;
@@ -312,6 +314,7 @@ async fn a_token_asks_60_times_a_minute_and_another_is_not_held_to_it() {
     assert_eq!(refused.status, 429);
     let after: u64 = refused.header("retry-after").unwrap().parse().unwrap();
     assert!((1..=60).contains(&after), "{after}");
+    assert!(handlers::mcp::RATE_REFUSED.contains("Retry-After"));
     let message = serde_json::json!({ "message": handlers::mcp::RATE_REFUSED });
     assert_eq!(refused.json(), message);
     assert_eq!(ping(&other).await.status, 200);
