@@ -24,9 +24,48 @@ test('an unanswered change is never reported as undone', () => {
 	expect(failure.message).toContain('may still have been made');
 });
 
-test('server text becomes a sentence', () => {
+test('server text becomes a sentence that names its field in words', () => {
 	const failure = failureOf(new ConnectError('id: no dead message', Code.NotFound));
 	expect(failure.message).toBe('Id: no dead message.');
+	const same = failureOf(
+		refusal('INVALID_FIELD', 'new_password: the current password', Code.InvalidArgument)
+	);
+	expect(same.message).toBe('New password: the current password.');
+	const dotted = failureOf(
+		refusal(
+			'INVALID_FIELD',
+			'resolution.settle.preimage: must be 64 hex chars',
+			Code.InvalidArgument
+		)
+	);
+	expect(dotted.message).toBe('Preimage: must be 64 hex chars.');
+	const unknown = failureOf(
+		refusal('FUTURE_REASON', 'expected_active_keyset_id: rotated already', Code.FailedPrecondition)
+	);
+	expect(unknown.message).toBe('Expected active keyset id: rotated already.');
+});
+
+test('ACTIVE_KEYSET_CHANGED returns plain operator copy without its raw field prefix', () => {
+	const failure = failureOf(
+		refusal(
+			'ACTIVE_KEYSET_CHANGED',
+			'expected_active_keyset_id: the active keyset has already changed',
+			Code.FailedPrecondition
+		)
+	);
+	expect(failure.reason).toBe('ACTIVE_KEYSET_CHANGED');
+	expect(failure.message).toContain('Reload Keysets');
+	expect(failure.message).not.toContain('expected_active_keyset_id');
+	expect(failure.message).not.toContain('Expected_active_keyset_id');
+});
+
+test('Code.Unknown uses network-neutral connectivity guidance', () => {
+	const failure = failureOf(new ConnectError('', Code.Unknown));
+	expect(failure.message).toBe(
+		'The admin API could not be reached. ' +
+			'Check that the mint is running and reachable from this network.'
+	);
+	expect(failure.message.toLowerCase()).not.toContain('tailnet');
 });
 
 test('a dismissed passkey prompt says nothing changed', () => {
