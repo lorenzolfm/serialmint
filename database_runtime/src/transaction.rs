@@ -242,25 +242,34 @@ pub(crate) async fn run<M: Mode, T>(
     }
 }
 
+fn map_commit_error(error: diesel::result::Error) -> crate::Error {
+    match error {
+        diesel::result::Error::DatabaseError(
+            diesel::result::DatabaseErrorKind::SerializationFailure
+            | diesel::result::DatabaseErrorKind::UniqueViolation
+            | diesel::result::DatabaseErrorKind::ForeignKeyViolation
+            | diesel::result::DatabaseErrorKind::ExclusionViolation
+            | diesel::result::DatabaseErrorKind::CheckViolation
+            | diesel::result::DatabaseErrorKind::NotNullViolation
+            | diesel::result::DatabaseErrorKind::RestrictViolation,
+            _,
+        ) => crate::Error::Query(error),
+        diesel::result::Error::DatabaseError(
+            diesel::result::DatabaseErrorKind::Unknown,
+            ref info,
+        ) if crate::error::is_idle_in_transaction_timeout(info.as_ref()) => {
+            crate::Error::Query(error)
+        },
+        unknown => crate::Error::CommitUnknown(unknown),
+    }
+}
+
 async fn commit<T>(
     connection: &mut crate::Connection,
     result: Result<T, crate::Error>,
 ) -> Attempt<T> {
     if let Err(error) = diesel_async::AnsiTransactionManager::commit_transaction(connection).await {
-        let error = match error {
-            diesel::result::Error::DatabaseError(
-                diesel::result::DatabaseErrorKind::SerializationFailure
-                | diesel::result::DatabaseErrorKind::UniqueViolation
-                | diesel::result::DatabaseErrorKind::ForeignKeyViolation
-                | diesel::result::DatabaseErrorKind::ExclusionViolation
-                | diesel::result::DatabaseErrorKind::CheckViolation
-                | diesel::result::DatabaseErrorKind::NotNullViolation
-                | diesel::result::DatabaseErrorKind::RestrictViolation,
-                _,
-            ) => crate::Error::Query(error),
-            unknown => crate::Error::CommitUnknown(unknown),
-        };
-        return Attempt::ended(Err(error));
+        return Attempt::ended(Err(map_commit_error(error)));
     }
 
     let depth = transaction_depth(connection);
@@ -311,5 +320,38 @@ mod tests {
             crate::transaction::ATTEMPTS_END_WITHIN,
             std::time::Duration::from_millis(100_540)
         );
+    }
+
+    #[test]
+    fn commit_maps_idle_in_transaction_timeout_to_query_and_preserves_commit_unknown() {
+        let timeout = diesel::result::Error::DatabaseError(
+            diesel::result::DatabaseErrorKind::Unknown,
+            Box::new("terminating connection due to idle-in-transaction timeout".to_owned()),
+        );
+        assert!(matches!(crate::transaction::map_commit_error(timeout), crate::Error::Query(_)));
+
+        let admin_kill = diesel::result::Error::DatabaseError(
+            diesel::result::DatabaseErrorKind::Unknown,
+            Box::new("terminating connection due to administrator command".to_owned()),
+        );
+        assert!(matches!(
+            crate::transaction::map_commit_error(admin_kill),
+            crate::Error::CommitUnknown(_)
+        ));
+
+        let closed = diesel::result::Error::DatabaseError(
+            diesel::result::DatabaseErrorKind::ClosedConnection,
+            Box::new(String::new()),
+        );
+        assert!(matches!(
+            crate::transaction::map_commit_error(closed),
+            crate::Error::CommitUnknown(_)
+        ));
+
+        let unique = diesel::result::Error::DatabaseError(
+            diesel::result::DatabaseErrorKind::UniqueViolation,
+            Box::new(String::new()),
+        );
+        assert!(matches!(crate::transaction::map_commit_error(unique), crate::Error::Query(_)));
     }
 }

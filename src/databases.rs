@@ -630,6 +630,28 @@ mod tests {
         drop(listener);
     }
 
+    async fn hold_until_released(
+        connection: &mut database::ReadConnection<'_>,
+        held: &tokio::sync::Barrier,
+        gate: &tokio::sync::RwLock<()>,
+    ) -> Result<(), database::Error> {
+        held.wait().await;
+        let mut keep_alive = tokio::time::interval(std::time::Duration::from_secs(2));
+        keep_alive.tick().await;
+        loop {
+            tokio::select! {
+                biased;
+                guard = gate.read() => {
+                    drop(guard);
+                    return Ok(());
+                },
+                _ = keep_alive.tick() => {
+                    let _ = database::queries::lightning_cursor::read_node(connection).await?;
+                },
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_full_public_pool_leaves_the_admin_the_outbox_and_the_crons_their_own() {
         let test_database = database::testing::test_database().await;
@@ -646,10 +668,8 @@ mod tests {
             holding.spawn(async move {
                 database::within(
                     one,
-                    public.read(async move |_connection| {
-                        held.wait().await;
-                        drop(gate.read().await);
-                        Ok(())
+                    public.read(async move |connection| {
+                        hold_until_released(connection, &held, &gate).await
                     }),
                 )
                 .await
@@ -708,7 +728,7 @@ mod tests {
         drop(closed);
         for _ in 0..holders {
             let outcome = holding.join_next().await.unwrap().unwrap();
-            assert!(matches!(outcome, Err(database::Error::CommitUnknown(_))), "{outcome:?}");
+            outcome.unwrap();
         }
         assert!(holding.join_next().await.is_none());
 
@@ -750,10 +770,8 @@ mod tests {
             holding.spawn(async move {
                 database::within(
                     one,
-                    mcp.read(async move |_connection| {
-                        held.wait().await;
-                        drop(gate.read().await);
-                        Ok(())
+                    mcp.read(async move |connection| {
+                        hold_until_released(connection, &held, &gate).await
                     }),
                 )
                 .await
@@ -779,7 +797,7 @@ mod tests {
         drop(closed);
         while let Some(ended) = holding.join_next().await {
             let outcome = ended.unwrap();
-            assert!(matches!(outcome, Err(database::Error::CommitUnknown(_))), "{outcome:?}");
+            outcome.unwrap();
         }
         assert!(
             matches!(

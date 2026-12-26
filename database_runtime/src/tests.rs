@@ -110,8 +110,8 @@ async fn every_connection_limits_its_statements_lock_waits_idling_and_transactio
         .write(async |connection: &mut crate::WriteConnection<'_>| show(connection, &names).await)
         .await;
 
-    assert_eq!(read.unwrap(), ["5s", "2s", "1s", "10s"]);
-    assert_eq!(write.unwrap(), ["5s", "2s", "1s", "10s"]);
+    assert_eq!(read.unwrap(), ["5s", "2s", "5s", "10s"]);
+    assert_eq!(write.unwrap(), ["5s", "2s", "5s", "10s"]);
     assert_eq!(format!("{}s", crate::TRANSACTION_TIMEOUT.as_secs()), "10s");
 }
 

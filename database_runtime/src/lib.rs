@@ -40,7 +40,7 @@ type Connection = diesel_async::AsyncPgConnection;
 
 const SESSION: &str = "SET SESSION statement_timeout = '5s'; \
                        SET SESSION lock_timeout = '2s'; \
-                       SET SESSION idle_in_transaction_session_timeout = '1s'; \
+                       SET SESSION idle_in_transaction_session_timeout = '5s'; \
                        SET SESSION transaction_timeout = '10s'";
 
 pub const TRANSACTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);

@@ -32,6 +32,7 @@ pub(crate) enum ErrorType {
     ExclusionViolation,
     ClosedConnection,
     InFailedSqlTransaction,
+    IdleInTransactionTimeout,
     Unknown,
     QueryBuilder,
     Serialization,
@@ -43,8 +44,14 @@ pub(crate) enum ErrorType {
 impl ErrorType {
     pub(crate) fn classify(refusal: &crate::error::Refusal) -> Self {
         match refusal {
-            crate::error::Refusal::Query(diesel::result::Error::DatabaseError(kind, _)) => {
-                Self::refused(*kind)
+            crate::error::Refusal::Query(diesel::result::Error::DatabaseError(kind, info)) => {
+                if *kind == diesel::result::DatabaseErrorKind::Unknown
+                    && crate::error::is_idle_in_transaction_timeout(info.as_ref())
+                {
+                    Self::IdleInTransactionTimeout
+                } else {
+                    Self::refused(*kind)
+                }
             },
             crate::error::Refusal::Query(diesel::result::Error::QueryBuilderError(_)) => {
                 Self::QueryBuilder
@@ -94,6 +101,7 @@ impl ErrorType {
             Self::ExclusionViolation => "exclusion_violation",
             Self::ClosedConnection => "closed_connection",
             Self::InFailedSqlTransaction => "in_failed_sql_transaction",
+            Self::IdleInTransactionTimeout => "idle_in_transaction_timeout",
             Self::Unknown => "unknown",
             Self::QueryBuilder => "query_builder",
             Self::Serialization => "serialization",
@@ -225,5 +233,30 @@ mod tests {
         ] {
             assert_eq!(crate::call::ErrorType::classify(&refusal).name(), kind, "{refusal:?}");
         }
+    }
+
+    #[test]
+    fn idle_in_transaction_timeout_is_classified_distinctly_from_unknown() {
+        let refused = |message: &str| {
+            crate::error::Refusal::Query(diesel::result::Error::DatabaseError(
+                diesel::result::DatabaseErrorKind::Unknown,
+                Box::new(message.to_owned()),
+            ))
+        };
+
+        let timeout = refused("terminating connection due to idle-in-transaction timeout");
+        assert_eq!(
+            crate::call::ErrorType::classify(&timeout).name(),
+            "idle_in_transaction_timeout"
+        );
+
+        let other = refused("canceling statement due to statement timeout");
+        assert_eq!(crate::call::ErrorType::classify(&other).name(), "unknown");
+
+        let closed = crate::error::Refusal::Query(diesel::result::Error::DatabaseError(
+            diesel::result::DatabaseErrorKind::ClosedConnection,
+            Box::new("terminating connection due to idle-in-transaction timeout".to_owned()),
+        ));
+        assert_eq!(crate::call::ErrorType::classify(&closed).name(), "closed_connection");
     }
 }

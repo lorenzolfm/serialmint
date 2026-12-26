@@ -192,6 +192,14 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+const IDLE_IN_TRANSACTION_TIMEOUT_MESSAGE: &str = "idle-in-transaction timeout";
+
+pub(crate) fn is_idle_in_transaction_timeout(
+    info: &dyn diesel::result::DatabaseErrorInformation,
+) -> bool {
+    info.message().contains(IDLE_IN_TRANSACTION_TIMEOUT_MESSAGE)
+}
+
 #[derive(Debug)]
 pub enum Refusal {
     Query(diesel::result::Error),
