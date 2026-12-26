@@ -200,11 +200,10 @@ nix build --no-update-lock-file .#depsTest
   checks run. Each selection resolves its own dependency features, so one that is missing here
   makes those checks compile its dependencies again on every run. `clippyRuns` and
   `testOnlyQueriesRun` in `flake.nix` set the selections for the checks and for `depsCheck`.
-  `checkCommon` gives all three the same `RUSTFLAGS`, which run rustc's front end on 4 threads.
-  With different flags, cargo would compile the dependencies again. `package` and `tests` don't
-  use the flag: the deployed binary stays as it was, and the tests build isn't faster with it.
-  Both rely on rustc's default of 1 thread. From `nightly-2026-11-14` the default is 2, so with a
-  newer `rust-toolchain.toml` both need `-Zunstable-options --jobs-frontend=1` to stay as they are.
+  All three take their flags from `common`: with different flags, cargo would compile the
+  dependencies again. They rely on rustc's default of 1 front end thread, and so do `package` and
+  `tests`. From `nightly-2026-11-14` the default is 2, so with a newer `rust-toolchain.toml` all of
+  these builds need `-Zunstable-options --jobs-frontend=1` to stay as they are.
 - `depsTest`: the `dev` profile build that the `tests` check starts from.
 
 `clippy`, `package`, and `.github/workflows/security.yml` (`scan`) restore `nix-deps` in read-only
