@@ -13,6 +13,8 @@ const _: () = assert!(
         > database::queries::outbox::HANDLING_MAX.as_nanos()
             + crate::lightning::CONNECTION_SILENCE_MAX.as_nanos()
 );
+const _: () =
+    assert!(database::queries::outbox::CLAIM_FOR.as_nanos() >= DISPATCH_SETTLE_AGE.as_nanos());
 const _: () = assert!(features::melt::PayRequested::RETRY.tries_max() > 1);
 
 #[derive(Debug)]
@@ -36,6 +38,15 @@ impl std::fmt::Display for DispatchUnconfirmedError {
 }
 
 impl std::error::Error for DispatchUnconfirmedError {}
+
+fn earlier_dispatches_settled(
+    tries: database::queries::outbox::Try,
+) -> Result<(), DispatchUnconfirmedError> {
+    match tries.pause_before() {
+        Some(pause) if pause < DISPATCH_SETTLE_AGE => Err(DispatchUnconfirmedError),
+        Some(_) | None => Ok(()),
+    }
+}
 
 impl crate::outbox::Outside for features::mint::InvoiceRequested {
     const TRANSACTIONS: database::Budget = database::Budget::of(2);
@@ -144,6 +155,7 @@ impl crate::outbox::Outside for features::melt::PayRequested {
                     return handle_settle_outcome(id, &outcome);
                 },
                 crate::lightning::PaymentState::InFlight => {
+                    earlier_dispatches_settled(delivery.tries)?;
                     tracing::info!(
                         message.id = %*id,
                         "melt payment already in flight; leaving to settle-pending-melts"
@@ -196,6 +208,7 @@ impl crate::outbox::Outside for features::melt::PayRequested {
                 handle_settle_outcome(id, &outcome)?;
             },
             crate::lightning::PaymentOutcome::Failed => {
+                earlier_dispatches_settled(delivery.tries)?;
                 let outcome =
                     features::melt::failed(&pool, quote_digest, payment.state_version).await?;
                 tracing::info!(
@@ -220,6 +233,7 @@ impl crate::outbox::Outside for features::melt::PayRequested {
                 );
             },
             crate::lightning::PaymentOutcome::InFlight => {
+                earlier_dispatches_settled(delivery.tries)?;
                 tracing::info!(
                     message.id = %*id,
                     "melt payment still in flight after cap; leaving to settle-pending-melts"
@@ -283,6 +297,30 @@ mod tests {
         assert_eq!(test_delivery(1, last, 0).tries.pause(), None);
         let pause = test_delivery(1, last - 1, 0).tries.pause().unwrap();
         assert!(pause >= crate::messages::DISPATCH_SETTLE_AGE);
+    }
+
+    #[test]
+    fn earlier_dispatches_settle_once_the_pause_before_a_try_outlasts_them() {
+        for (tries, settled) in [(1, true), (2, false), (7, false), (8, true), (12, true)] {
+            assert_eq!(
+                crate::messages::earlier_dispatches_settled(test_delivery(1, tries, 0).tries)
+                    .is_ok(),
+                settled,
+                "try {tries}"
+            );
+        }
+
+        let settle_age = crate::messages::DISPATCH_SETTLE_AGE;
+        let almost = settle_age.checked_sub(std::time::Duration::from_millis(1)).unwrap();
+        for (pause, settled) in [(almost, false), (settle_age, true)] {
+            let policy = database::queries::outbox::Policy::new_or_panic(2, pause, pause);
+            let retry = database::queries::outbox::Try::new(2, policy).unwrap();
+            assert_eq!(
+                crate::messages::earlier_dispatches_settled(retry).is_ok(),
+                settled,
+                "{pause:?}"
+            );
+        }
     }
 
     #[test]
@@ -631,6 +669,18 @@ mod tests {
     type TrackedOf =
         fn(database::queries::melt_quotes::PaymentPreimage) -> crate::lightning::PaymentState;
 
+    type PaysAs = fn(
+        database::queries::melt_quotes::PaymentPreimage,
+    ) -> crate::lightning::FakePaymentBehavior;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Handled {
+        Paid,
+        Failed,
+        LeftToCron,
+        Held,
+    }
+
     #[tokio::test]
     async fn pay_requested_tracks_redeliveries_alone_and_never_repays_one_in_flight_or_paid() {
         use crate::outbox::Outside as _;
@@ -674,21 +724,41 @@ mod tests {
         let in_flight = |_| crate::lightning::PaymentState::InFlight;
         let failed = |_| crate::lightning::PaymentState::Failed { created_at: None };
         let not_found = |_| crate::lightning::PaymentState::NotFound;
-        let cases: [(i16, u32, TrackedOf, u32, u32, bool); 9] = [
-            (1, 0, not_found, 0, 1, true),
-            (2, 0, succeeded, 1, 0, true),
-            (2, 0, in_flight, 1, 0, false),
-            (2, 0, failed, 1, 1, true),
-            (2, 0, not_found, 1, 1, true),
-            (1, 1, succeeded, 1, 0, true),
-            (1, 1, in_flight, 1, 0, false),
-            (1, 1, failed, 1, 1, true),
-            (1, 1, not_found, 1, 1, true),
+        let pays = |preimage| crate::lightning::FakePaymentBehavior::Succeed {
+            preimage,
+            fee_paid_satoshis: 1,
+        };
+        let fails = |_| crate::lightning::FakePaymentBehavior::Fail;
+        let hangs = |_| crate::lightning::FakePaymentBehavior::HangInFlight;
+        let cases: [(i16, u32, TrackedOf, PaysAs, u32, u32, Handled); 20] = [
+            (1, 0, not_found, pays, 0, 1, Handled::Paid),
+            (1, 0, not_found, fails, 0, 1, Handled::Failed),
+            (1, 0, not_found, hangs, 0, 1, Handled::LeftToCron),
+            (2, 0, succeeded, pays, 1, 0, Handled::Paid),
+            (2, 0, in_flight, pays, 1, 0, Handled::Held),
+            (2, 0, failed, pays, 1, 1, Handled::Paid),
+            (2, 0, not_found, pays, 1, 1, Handled::Paid),
+            (2, 0, not_found, fails, 1, 1, Handled::Held),
+            (2, 0, not_found, hangs, 1, 1, Handled::Held),
+            (7, 0, in_flight, pays, 1, 0, Handled::Held),
+            (7, 0, not_found, fails, 1, 1, Handled::Held),
+            (8, 0, in_flight, pays, 1, 0, Handled::LeftToCron),
+            (8, 0, not_found, fails, 1, 1, Handled::Failed),
+            (8, 0, not_found, hangs, 1, 1, Handled::LeftToCron),
+            (1, 1, succeeded, pays, 1, 0, Handled::Paid),
+            (1, 1, in_flight, pays, 1, 0, Handled::LeftToCron),
+            (1, 1, failed, pays, 1, 1, Handled::Paid),
+            (1, 1, not_found, pays, 1, 1, Handled::Paid),
+            (1, 1, not_found, fails, 1, 1, Handled::Failed),
+            (2, 1, not_found, fails, 1, 1, Handled::Held),
         ];
-        for (index, (tries, revivals, tracked, tracks, payments, paid)) in (0_u8..).zip(cases) {
+        for (index, (tries, revivals, tracked, behavior, tracks, payments, expected)) in
+            (0_u8..).zip(cases)
+        {
             let preimage = database::queries::melt_quotes::PaymentPreimage::new([0x81 + index; 32]);
             let tracked = tracked(preimage);
-            let case = format!("try {tries}, revivals {revivals}, {tracked:?}");
+            let behavior = behavior(preimage);
+            let case = format!("case {index}: try {tries}, revivals {revivals}, {tracked:?}");
             let invoice = signed_melt_invoice(preimage, u64::try_from(START_UNIX).unwrap(), 120);
             let features::melt::QuoteOutcome::Quoted { quote_id, quote } = database::within(
                 database::Budget::of(1),
@@ -715,12 +785,9 @@ mod tests {
                 panic!("expected Sent");
             };
             lightning.set_tracked_payment(preimage.payment_hash(), tracked);
-            lightning.set_payment_behavior(
-                preimage.payment_hash(),
-                crate::lightning::FakePaymentBehavior::Succeed { preimage, fee_paid_satoshis: 1 },
-            );
+            lightning.set_payment_behavior(preimage.payment_hash(), behavior);
 
-            database::within(
+            let handled = database::within(
                 features::melt::PayRequested::TRANSACTIONS,
                 features::melt::PayRequested::handle(
                     context.clone(),
@@ -731,8 +798,7 @@ mod tests {
                     },
                 ),
             )
-            .await
-            .unwrap();
+            .await;
 
             assert_eq!(lightning.track_attempts(preimage.payment_hash()), tracks, "{case}");
             assert_eq!(lightning.payment_attempts(preimage.payment_hash()), payments, "{case}");
@@ -744,17 +810,22 @@ mod tests {
             .unwrap() else {
                 panic!("expected Found");
             };
-            match found.quote.state() {
-                database::queries::melt_quotes::MeltQuoteState::Paid { .. } => {
-                    assert!(paid, "{case}");
+            let actual = match (handled, found.quote.state()) {
+                (Ok(()), database::queries::melt_quotes::MeltQuoteState::Paid { .. }) => {
+                    Handled::Paid
                 },
-                database::queries::melt_quotes::MeltQuoteState::Pending { .. } => {
-                    assert!(!paid, "{case}");
+                (Ok(()), database::queries::melt_quotes::MeltQuoteState::Unpaid) => Handled::Failed,
+                (Ok(()), database::queries::melt_quotes::MeltQuoteState::Pending { .. }) => {
+                    Handled::LeftToCron
                 },
-                database::queries::melt_quotes::MeltQuoteState::Unpaid => {
-                    panic!("{case}: unpaid");
+                (Err(error), database::queries::melt_quotes::MeltQuoteState::Pending { .. })
+                    if error.is::<crate::messages::DispatchUnconfirmedError>() =>
+                {
+                    Handled::Held
                 },
-            }
+                (handled, state) => panic!("{case}: {handled:?}, {state:?}"),
+            };
+            assert_eq!(actual, expected, "{case}");
         }
     }
 
@@ -1184,6 +1255,108 @@ mod tests {
             database::queries::melt_quotes::MeltQuoteState::Paid { .. }
         ));
 
+        let cron_context = crate::cron::Context {
+            database: database.clone(),
+            lightning: std::sync::Arc::clone(&lightning_client),
+            mint_keys: std::sync::Arc::clone(&mint_keys),
+            paying_account: None,
+            mint_limits: features::mint::MintLimits::DEFAULT,
+        };
+        let (cron_stop, _cron_guard) = stop::new();
+        let settle_pending_melts = async || {
+            database::within(
+                database::Budget::of(1 + 2 * features::melt::PENDING_SETTLE_BATCH_MAX.get()),
+                crate::crons::settle_pending_melts_once(
+                    &cron_context,
+                    &cron_stop,
+                    features::melt::PENDING_SETTLE_AGE,
+                    &crate::crons::PendingMeltsCursor::starting_after(None),
+                ),
+            )
+            .await
+            .unwrap()
+        };
+        let token_state = async |hashed_secret| {
+            let mut states = database::within(
+                database::Budget::of(1),
+                features::swap::check_state(
+                    &pool,
+                    features::swap::QueryBatch::try_from_vec(vec![hashed_secret]).unwrap(),
+                ),
+            )
+            .await
+            .unwrap();
+            assert_eq!(states.len(), 1);
+            states.remove(0).state
+        };
+
+        for (seed, label, second_dispatch) in [
+            (0x95, "failed-after-timeout", crate::lightning::PaymentOutcome::Failed),
+            (0x96, "in-flight-after-timeout", crate::lightning::PaymentOutcome::InFlight),
+        ] {
+            let preimage = database::queries::melt_quotes::PaymentPreimage::new([seed; 32]);
+            let hash = preimage.payment_hash();
+            let timed_out = crate::lightning::LightningError::Rpc(
+                "SendPaymentV2 timed out before confirming payment".to_owned(),
+            );
+            lightning.push_pay_outcomes(hash, [Err(timed_out), Ok(second_dispatch)]);
+            let (quote_id, msg_id, hashed_secret) = start_melt(preimage, label).await;
+            wait_until("first dispatch timed out", async || {
+                (outbox_row(&pg, msg_id).await == Some((1, false, false))).then_some(())
+            })
+            .await;
+            let _ = current.fetch_add(20, std::sync::atomic::Ordering::SeqCst);
+            wait_until("second dispatch answered", async || {
+                matches!(outbox_row(&pg, msg_id).await, None | Some((2, false, false)))
+                    .then_some(())
+            })
+            .await;
+            assert_eq!(lightning.calls_for(hash), vec!["pay", "track", "pay"], "{label}");
+
+            lightning.inner.set_tracked_payment(
+                hash,
+                crate::lightning::PaymentState::Failed { created_at: None },
+            );
+            let _ = settle_pending_melts().await;
+            assert_eq!(
+                token_state(hashed_secret).await,
+                features::swap::TokenState::Pending,
+                "{label}: the first dispatch may still reach the lightning node"
+            );
+
+            lightning.inner.set_tracked_payment(
+                hash,
+                crate::lightning::PaymentState::Succeeded { preimage, fee_paid_satoshis: 1 },
+            );
+            let _ = current.fetch_add(900, std::sync::atomic::Ordering::SeqCst);
+            wait_until("late payment settled", async || {
+                outbox_row(&pg, msg_id).await.is_none().then_some(())
+            })
+            .await;
+            let features::melt::FindQuoteOutcome::Found(found) = database::within(
+                database::Budget::of(1),
+                features::melt::find_quote(&pool, quote_id),
+            )
+            .await
+            .unwrap() else {
+                panic!("{label}: expected Found");
+            };
+            assert!(
+                matches!(
+                    found.quote.state(),
+                    database::queries::melt_quotes::MeltQuoteState::Paid { .. }
+                ),
+                "{label}"
+            );
+            assert!(
+                matches!(
+                    token_state(hashed_secret).await,
+                    features::swap::TokenState::Spent { .. }
+                ),
+                "{label}"
+            );
+        }
+
         let (inflight_quote_id, inflight_msg_id, _) =
             start_melt(inflight_preimage, "confirmed-inflight").await;
         wait_until("confirmed inflight outbox finished", async || {
@@ -1229,25 +1402,7 @@ mod tests {
             i64::try_from(features::melt::PENDING_SETTLE_AGE.as_secs()).unwrap() + 5,
             std::sync::atomic::Ordering::SeqCst,
         );
-        let cron_context = crate::cron::Context {
-            database: database.clone(),
-            lightning: lightning_client,
-            mint_keys: std::sync::Arc::clone(&mint_keys),
-            paying_account: None,
-            mint_limits: features::mint::MintLimits::DEFAULT,
-        };
-        let (cron_stop, _cron_guard) = stop::new();
-        let checked = database::within(
-            database::Budget::of(1 + 2 * features::melt::PENDING_SETTLE_BATCH_MAX.get()),
-            crate::crons::settle_pending_melts_once(
-                &cron_context,
-                &cron_stop,
-                features::melt::PENDING_SETTLE_AGE,
-                &crate::crons::PendingMeltsCursor::starting_after(None),
-            ),
-        )
-        .await
-        .unwrap();
+        let checked = settle_pending_melts().await;
         assert_eq!(checked.settled, 0);
         assert_eq!(checked.failed, 1);
         assert_eq!(checked.still_pending, 1);
@@ -1264,17 +1419,7 @@ mod tests {
             dead_found.quote.state(),
             database::queries::melt_quotes::MeltQuoteState::Unpaid
         ));
-        let states = database::within(
-            database::Budget::of(1),
-            features::swap::check_state(
-                &pool,
-                features::swap::QueryBatch::try_from_vec(vec![dead_y]).unwrap(),
-            ),
-        )
-        .await
-        .unwrap();
-        assert_eq!(states.len(), 1);
-        assert_eq!(states[0].state, features::swap::TokenState::Unspent);
+        assert_eq!(token_state(dead_y).await, features::swap::TokenState::Unspent);
 
         let features::melt::FindQuoteOutcome::Found(inflight_found) = database::within(
             database::Budget::of(1),

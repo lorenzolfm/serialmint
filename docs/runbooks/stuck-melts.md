@@ -89,8 +89,11 @@ lncli trackpayment --json <payment_hash>
   the same revival count. A retry or revival during lookup requires a fresh check.
 - A dispatch that LND did not confirm within four seconds is retried, and each retry looks the
   payment up first. The last try only looks it up, so a message never dies right after a dispatch.
+  LND can fail one dispatch and still receive an earlier one, so a retry that finds the payment
+  failed or in flight keeps the message `live` until a try that follows a pause of one minute or
+  more. That takes about two minutes, and the proofs stay locked meanwhile.
   Once the invoice expires, retries stop paying and release the proofs one minute after expiry
-  if LND reports `NotFound` or `FAILED`. Both waits record the error `an earlier melt payment
+  if LND reports `NotFound` or `FAILED`. These waits record the error `an earlier melt payment
   dispatch may still reach the lightning node`. Find the original LND error in the logs.
 - A payment with status `UNKNOWN` stays pending even when the message is dead. Investigate
   missing history, lookup errors, mismatched preimages and stale failures on the node.

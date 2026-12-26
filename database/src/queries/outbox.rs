@@ -317,6 +317,14 @@ impl Try {
         assert!(pause >= pause_first && pause <= pause_max, "{pause:?}");
         Some(pause)
     }
+
+    #[must_use]
+    pub fn pause_before(self) -> Option<std::time::Duration> {
+        let previous = Self::new(self.tries - 1, self.policy)?;
+        let pause = previous.pause();
+        assert!(pause.is_some(), "{previous:?} is the last, and {self:?} follows it");
+        pause
+    }
 }
 
 #[derive(
@@ -1656,6 +1664,23 @@ mod tests {
                 )
             );
             assert_eq!(crate::queries::outbox::Policy::from_columns(id, tries, first, max), policy);
+        }
+    }
+
+    #[test]
+    fn the_pause_before_a_try_is_the_one_after_the_try_before_it() {
+        for policy in [policy(1, 1, 1), policy(4, 3, 10), crate::queries::outbox::Policy::DEFAULT] {
+            let last = i16::try_from(policy.tries_max()).unwrap();
+            let before: Vec<_> = (1..=last)
+                .map(|tries| {
+                    crate::queries::outbox::Try::new(tries, policy)
+                        .unwrap()
+                        .pause_before()
+                        .map(|pause| pause.as_millis())
+                })
+                .collect();
+            let after = pauses(policy);
+            assert_eq!(before, [&[None][..], &after[..after.len() - 1]].concat(), "{policy:?}");
         }
     }
 
