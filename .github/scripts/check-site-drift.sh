@@ -276,8 +276,7 @@ for tool in "${page_tools[@]}"; do
     fail "${site_html} calls ${tool}, which ${readme} does not list under MCP Server"
   fi
 done
-if ! grep --quiet --extended-regexp '^  hashed_secret cashu_point PRIMARY KEY,$' \
-  migrations/*_proofs_and_blind_signatures/up.sql; then
+if ! grep --quiet --extended-regexp '^    proofs \(hashed_secret\) \{$' database/src/schema.rs; then
   fail "a coin is no longer the primary key of its row, as ${site_html} says"
 fi
 
@@ -287,7 +286,7 @@ nuts_under() {
     $0 == caption { inside = 1 }
     /^<\/table>$/ { inside = 0 }
     inside
-  ' "$site_html" | sed -nE 's/^href="[^"]+">([0-9]+)<\/a><\/th>$/\1/p'
+  ' "$site_html" | sed -nE 's/^href="[^"]+\/([0-9]+)\.md">\1<\/a><\/th>$/\1/p'
 }
 mapfile -t shown_nuts < <(nuts_under "Works today")
 if [ "${shown_nuts[*]}" != "${documented_nuts[*]}" ]; then
