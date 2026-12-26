@@ -143,7 +143,8 @@ describe.each(CASES)('$name', ({ screen: Screen, needs, call, what, nothing }) =
 		down = false;
 		await press('Try again', alert);
 		expect(await screen.findByText(nothing ?? '')).toBeTruthy();
-		expect(screen.queryByRole('alert')).toBeNull();
+		expect(alert.isConnected).toBe(false);
+		expect(screen.queryByText(`Could not load ${what}.`, { exact: false })).toBeNull();
 	});
 });
 
