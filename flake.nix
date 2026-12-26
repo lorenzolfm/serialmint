@@ -13,7 +13,7 @@
   };
 
   outputs =
-    {
+    inputs@{
       self,
       nixpkgs,
       rust-overlay,
@@ -45,35 +45,36 @@
             _: prev: { writeTOML = prev.writeTOMLViaRemarshal; }
           );
 
-          cargoFiles = pkgs.lib.fileset.unions [
-            (craneLib.fileset.cargoTomlAndLock ./.)
-            (craneLib.fileset.rust ./.)
-            ./proto
-            ./lnd_proto
-            ./.env
-            ./migrations
-          ];
-
-          src = pkgs.lib.fileset.toSource {
+          files = import ./nix/files.nix {
+            inherit (pkgs) lib;
             root = ./.;
-            fileset = cargoFiles;
           };
+          inherit (files) sources;
 
-          lintSrc = pkgs.lib.fileset.toSource {
-            root = ./.;
-            fileset = pkgs.lib.fileset.unions [
-              cargoFiles
-              (pkgs.lib.fileset.fileFilter (file: file.name == "clippy.toml") ./.)
-            ];
-          };
+          integrationTests = pkgs.writeText "serialmint-integration-tests" (
+            pkgs.lib.concatMapStrings (file: "${file}\n") (
+              pkgs.lib.sort builtins.lessThan files.integrationTests
+            )
+          );
+          seesEveryTest = ''
+            cargo metadata --no-deps --offline --format-version 1 |
+              ${pkgs.lib.getExe pkgs.jq} --raw-output '
+                (.workspace_root + "/") as $root
+                | .packages[].targets[] | select(.kind == ["test"])
+                | "./" + (.src_path | ltrimstr($root))
+              ' | LC_ALL=C sort > "$NIX_BUILD_TOP/integration-tests"
+            if ! diff -u ${integrationTests} "$NIX_BUILD_TOP/integration-tests"; then
+              echo "cargo sees other integration tests here than the repository holds" >&2
+              exit 1
+            fi
+          '';
 
-          testSrc = pkgs.lib.fileset.toSource {
-            root = ./.;
-            fileset = pkgs.lib.fileset.unions [
-              cargoFiles
-              ./.config/nextest.toml
-            ];
-          };
+          failsWithoutA = name: ''
+            if [ -z "$(find . -type f -name '${name}' -print -quit)" ]; then
+              echo "there is no ${name} here to check" >&2
+              exit 1
+            fi
+          '';
 
           buildTools = [
             toolchain
@@ -119,7 +120,8 @@
 
           common = {
             pname = "serialmint";
-            inherit version src;
+            inherit version;
+            src = sources.serialmint;
             strictDeps = true;
             cargoExtraArgs = "--locked --workspace";
             nativeBuildInputs = [ pkgs.protobuf ];
@@ -148,16 +150,64 @@
               "CARGO_TARGET_${rustTargetEnv}_RUSTFLAGS" = "-C link-arg=-fuse-ld=mold";
             };
 
-          depsTest = craneLib.buildDepsOnly (testCommon // { pname = "${common.pname}-test"; });
+          onDeps = deps: {
+            cargoArtifacts = deps;
+            doCheck = false;
+            doInstallCargoArtifacts = false;
+            preBuild = ''
+              touch "$NIX_BUILD_TOP/deps-unpacked"
+            '';
+            preInstall = ''
+              cargo metadata --no-deps --offline --format-version 1 |
+                ${pkgs.lib.getExe pkgs.jq} --raw-output '.packages[].name' |
+                LC_ALL=C sort > "$NIX_BUILD_TOP/own-packages"
+              find target/*/build -name invoked.timestamp \
+                -newer "$NIX_BUILD_TOP/deps-unpacked" -printf '%P\n' |
+                cut --delimiter=/ --fields=1 |
+                LC_ALL=C sort --unique > "$NIX_BUILD_TOP/built-packages"
+              LC_ALL=C comm -12 "$NIX_BUILD_TOP/own-packages" "$NIX_BUILD_TOP/built-packages" \
+                > "$NIX_BUILD_TOP/own-packages-built"
+              if [ ! -s "$NIX_BUILD_TOP/own-packages-built" ]; then
+                echo "cargo's timestamps show no package of the workspace as built," \
+                  "so they don't show what was built again either" >&2
+                exit 1
+              fi
+              LC_ALL=C comm -13 "$NIX_BUILD_TOP/own-packages" "$NIX_BUILD_TOP/built-packages" \
+                > "$NIX_BUILD_TOP/packages-built-again"
+              if [ -s "$NIX_BUILD_TOP/packages-built-again" ]; then
+                cat "$NIX_BUILD_TOP/packages-built-again" >&2
+                echo "${deps.name} leaves out a build of each package above, so every commit" \
+                  "builds it again: add what this runs to its cargo commands" >&2
+                exit 1
+              fi
+            '';
+          };
+
+          keeping = deps: {
+            builds = [ deps ];
+            postInstall = ''
+              ln --symbolic --target-directory="$out" ${deps}
+            '';
+          };
+
+          depsTest = craneLib.buildDepsOnly (
+            testCommon
+            // {
+              pname = "${common.pname}-test";
+              buildPhaseCargoCommand = ''
+                cargoWithProfile test --no-run --locked ${testRun}
+              '';
+              doCheck = false;
+            }
+          );
 
           tests = craneLib.mkCargoDerivation (
             testCommon
+            // onDeps depsTest
+            // keeping depsTest
             // {
               pnameSuffix = "-tests";
-              src = testSrc;
-              cargoArtifacts = depsTest;
-              doCheck = false;
-              doInstallCargoArtifacts = false;
+              src = sources.tests;
               nativeBuildInputs = testCommon.nativeBuildInputs ++ [
                 pkgs.cargo-nextest
                 sandboxTestPostgres
@@ -167,6 +217,7 @@
 
               NEXTEST_SHOW_PROGRESS = "counter";
               buildPhaseCargoCommand = ''
+                ${seesEveryTest}
                 (
                   trap 'exec 8>&-; test-postgres remove' EXIT
 
@@ -188,10 +239,8 @@
 
           serialmint = craneLib.buildPackage (
             common
+            // onDeps deps
             // {
-              cargoArtifacts = deps;
-              doCheck = false;
-
               meta = {
                 description = "Bolt11 Cashu mint";
                 homepage = "https://github.com/lorenzolfm/serialmint";
@@ -203,66 +252,76 @@
 
           binary = pkgs.lib.getExe serialmint;
 
-          revision = self.rev or "dirty";
-          uncheckedImage = pkgs.dockerTools.buildLayeredImage {
-            name = common.pname;
-            tag = "local";
-            contents = [ pkgs.dockerTools.caCertificates ];
-            config = {
-              Entrypoint = [ binary ];
-              Env = pkgs.lib.optional (self ? rev) "SERIALMINT_COMMIT=${revision}" ++ [
-                "SERVICE_VERSION=${revision}"
-                "RUST_LOG=info"
-                "DRAIN_SECONDS=4"
-                "MIGRATE_WAIT_SECONDS=60"
-                "ADMIN_HASHER_SLOTS=2"
-                "ADMIN_ERROR_FLOOR_MILLIS=1000"
-                "TRUSTED_PROXIES=none"
-              ];
-              User = "65532:65532";
-              Labels = {
-                "org.opencontainers.image.revision" = revision;
-                "org.opencontainers.image.source" = serialmint.meta.homepage;
+          revisionOf = commit: if commit == null then "dirty" else commit;
+          imageAt =
+            commit:
+            let
+              revision = revisionOf commit;
+              uncheckedImage = pkgs.dockerTools.buildLayeredImage {
+                name = common.pname;
+                tag = "local";
+                contents = [ pkgs.dockerTools.caCertificates ];
+                config = {
+                  Entrypoint = [ binary ];
+                  Env = pkgs.lib.optional (commit != null) "SERIALMINT_COMMIT=${revision}" ++ [
+                    "SERVICE_VERSION=${revision}"
+                    "RUST_LOG=info"
+                    "DRAIN_SECONDS=4"
+                    "MIGRATE_WAIT_SECONDS=60"
+                    "ADMIN_HASHER_SLOTS=2"
+                    "ADMIN_ERROR_FLOOR_MILLIS=1000"
+                    "TRUSTED_PROXIES=none"
+                  ];
+                  User = "65532:65532";
+                  Labels = {
+                    "org.opencontainers.image.revision" = revision;
+                    "org.opencontainers.image.source" = serialmint.meta.homepage;
+                  };
+                };
               };
-            };
-          };
+            in
+            pkgs.runCommand "serialmint-image.tar.gz" { nativeBuildInputs = [ pkgs.jq ]; } ''
+              tar -xzf ${uncheckedImage}
 
-          image = pkgs.runCommand "serialmint-image.tar.gz" { nativeBuildInputs = [ pkgs.jq ]; } ''
-            tar -xzf ${uncheckedImage}
+              config=$(jq -r '.[0].Config' manifest.json)
+              user=$(jq -r '.config.User // ""' "$config")
+              case "''${user%%:*}" in
+                "" | 0 | root)
+                  echo "the image would run as root" >&2
+                  exit 1
+                  ;;
+              esac
 
-            config=$(jq -r '.[0].Config' manifest.json)
-            user=$(jq -r '.config.User // ""' "$config")
-            case "''${user%%:*}" in
-              "" | 0 | root)
-                echo "the image would run as root" >&2
+              jq -r '.[0].Layers[]' manifest.json | while read -r layer; do
+                tar --list --absolute-names --file "$layer"
+              done > files
+              if grep -E '(^|/)s?bin/.' files | grep -vxF '${binary}'; then
+                echo "the image holds the programs above, and it should hold only ${binary}" >&2
                 exit 1
-                ;;
-            esac
+              fi
+              if ! grep -qE '^(\./|/)?etc/ssl/certs/ca-bundle\.crt$' files; then
+                echo "the image has no system root certificates, so its TLS trusts no server" >&2
+                exit 1
+              fi
 
-            jq -r '.[0].Layers[]' manifest.json | while read -r layer; do
-              tar --list --absolute-names --file "$layer"
-            done > files
-            if grep -E '(^|/)s?bin/.' files | grep -vxF '${binary}'; then
-              echo "the image holds the programs above, and it should hold only ${binary}" >&2
-              exit 1
-            fi
-            if ! grep -qE '^(\./|/)?etc/ssl/certs/ca-bundle\.crt$' files; then
-              echo "the image has no system root certificates, so its TLS trusts no server" >&2
-              exit 1
-            fi
-
-            ln -s ${uncheckedImage} "$out"
-          '';
+              ln -s ${uncheckedImage} "$out"
+            '';
 
           adminWeb = import ./nix/admin-web.nix {
             inherit pkgs;
+            src = sources.adminWeb;
             source = serialmint.meta.homepage;
           };
 
           adminImage = import ./nix/admin-image.nix {
-            inherit pkgs revision;
+            inherit pkgs;
             web = adminWeb;
             source = serialmint.meta.homepage;
+          };
+
+          shippedAt = commit: {
+            image = imageAt commit;
+            adminImage = adminImage.imageAt (revisionOf commit);
           };
 
           clippyRun = "--all-targets --workspace";
@@ -310,32 +369,31 @@
 
           clippy = craneLib.cargoClippy (
             common
+            // onDeps depsCheck
+            // keeping depsCheck
             // {
-              src = lintSrc;
-              cargoArtifacts = depsCheck;
+              src = sources.clippy;
               buildPhase = ''
                 runHook preBuild
+                ${seesEveryTest}
                 ${pkgs.lib.concatMapStringsSep "\n" (
                   run: clippyGated "cargoWithProfile clippy --locked ${run} -- -D warnings"
                 ) clippyRuns}
                 runHook postBuild
               '';
-              doCheck = false;
-              doInstallCargoArtifacts = false;
             }
           );
 
           testOnlyQueries = craneLib.mkCargoDerivation (
             common
+            // onDeps depsCheck
             // {
               pnameSuffix = "-test-only-queries";
-              cargoArtifacts = depsCheck;
+              src = sources.testOnlyQueries;
               nativeBuildInputs = common.nativeBuildInputs ++ [
                 (import ./nix/test-only-queries.nix { inherit pkgs testOnlyQueriesRun; })
               ];
               buildPhaseCargoCommand = "test-only-queries";
-              doCheck = false;
-              doInstallCargoArtifacts = false;
             }
           );
 
@@ -347,13 +405,7 @@
             common
             // {
               pnameSuffix = "-deny";
-              src = pkgs.lib.fileset.toSource {
-                root = ./.;
-                fileset = pkgs.lib.fileset.unions [
-                  cargoFiles
-                  ./deny.toml
-                ];
-              };
+              src = sources.deny;
               cargoArtifacts = null;
               nativeBuildInputs = [
                 pkgs.cargo-deny
@@ -373,6 +425,11 @@
                 sed --expression '/^\[advisories\]$/a db-path = "${advisoryDbs}"' \
                   --expression 's/^yanked = .*$/yanked = "allow"/' \
                   deny.toml > "$NIX_BUILD_TOP/deny.toml"
+
+                find . -name Cargo.toml -printf '%h/src\n' | while read -r crate; do
+                  mkdir --parents "$crate"
+                  touch "$crate/lib.rs"
+                done
                 cargo deny --offline --config "$NIX_BUILD_TOP/deny.toml" ${denyRun}
               '';
               doCheck = false;
@@ -382,13 +439,8 @@
 
           fmtRust = craneLib.cargoFmt {
             inherit (common) pname version;
-            src = pkgs.lib.fileset.toSource {
-              root = ./.;
-              fileset = pkgs.lib.fileset.unions [
-                cargoFiles
-                ./rustfmt.toml
-              ];
-            };
+            src = sources.fmtRust;
+            preBuild = seesEveryTest;
             cargoExtraArgs = "--all";
             doInstallCargoArtifacts = false;
           };
@@ -397,13 +449,12 @@
             pkgs.runCommand "serialmint-fmt-nix"
               {
                 nativeBuildInputs = [ pkgs.nixfmt ];
-                src = pkgs.lib.fileset.toSource {
-                  root = ./.;
-                  fileset = pkgs.lib.fileset.fileFilter (file: file.hasExt "nix") ./.;
-                };
+                src = sources.fmtNix;
               }
               ''
-                find "$src" -name '*.nix' -exec nixfmt --check {} +
+                cd "$src"
+                ${failsWithoutA "*.nix"}
+                find . -name '*.nix' -exec nixfmt --check {} +
                 touch "$out"
               '';
 
@@ -411,13 +462,7 @@
             pkgs.runCommand "serialmint-fmt-proto"
               {
                 nativeBuildInputs = [ pkgs.buf ];
-                src = pkgs.lib.fileset.toSource {
-                  root = ./.;
-                  fileset = pkgs.lib.fileset.unions [
-                    ./buf.yaml
-                    ./proto
-                  ];
-                };
+                src = sources.fmtProto;
               }
               ''
                 cd "$src"
@@ -539,13 +584,11 @@
                   lineWidth
                   pkgs.findutils
                 ];
-                src = pkgs.lib.fileset.toSource {
-                  root = ./.;
-                  fileset = ./.;
-                };
+                src = sources.lineWidth;
               }
               ''
                 cd "$src"
+                ${failsWithoutA "*"}
                 find . -type f -print0 | xargs --null line-width
                 touch "$out"
               '';
@@ -603,13 +646,11 @@
             pkgs.runCommand "serialmint-select-expressions"
               {
                 nativeBuildInputs = [ pkgs.gnugrep ];
-                src = pkgs.lib.fileset.toSource {
-                  root = ./.;
-                  fileset = pkgs.lib.fileset.fileFilter (file: file.hasExt "rs") ./.;
-                };
+                src = sources.selectExpressionsAreOneValue;
               }
               ''
                 cd "$src"
+                ${failsWithoutA "*.rs"}
                 status=0
                 found="$(grep --recursive --files-with-matches --null-data --perl-regexp \
                   'select_expression\s*=\s*\(' .)" || status=$?
@@ -646,15 +687,7 @@
                   pkgs.gawk
                   postgres.postgresql
                 ];
-                src = pkgs.lib.fileset.toSource {
-                  root = ./.;
-                  fileset = pkgs.lib.fileset.unions [
-                    ./.config/migrations-last-release.toml
-                    ./database/src/schema.rs
-                    ./diesel.toml
-                    ./migrations
-                  ];
-                };
+                src = sources.migrations;
 
                 __darwinAllowLocalNetworking = true;
               }
@@ -938,10 +971,7 @@
                   dev
                   pkgs.git
                 ];
-                src = pkgs.lib.fileset.toSource {
-                  root = ./.;
-                  fileset = ./.;
-                };
+                src = sources.lint;
               }
               ''
                 checkout="$NIX_BUILD_TOP/checkout"
@@ -956,9 +986,17 @@
                 touch "$out"
               '';
 
+          checkedCommit = "0123456789abcdef0123456789abcdef01234567";
+          checkedImage = imageAt checkedCommit;
+
           imageStarts =
             pkgs.runCommand "serialmint-image-starts"
               {
+                builds = [
+                  checkedImage
+                  deps
+                  serialmint
+                ];
                 nativeBuildInputs = [
                   (postgres.cluster {
                     directory = ''"$NIX_BUILD_TOP/postgres"'';
@@ -975,12 +1013,12 @@
                 ];
               }
               ''
-                tar -xzf ${image}
+                tar -xzf ${checkedImage}
                 config=$(jq -r '.[0].Config' manifest.json)
 
                 label=$(jq -r '.config.Labels["org.opencontainers.image.revision"]' "$config")
-                if [ "$label" != ${pkgs.lib.escapeShellArg revision} ]; then
-                  echo "the image's label says $label and this build is of ${revision}" >&2
+                if [ "$label" != ${checkedCommit} ]; then
+                  echo "the image's label says $label and this build is of ${checkedCommit}" >&2
                   exit 1
                 fi
 
@@ -994,7 +1032,7 @@
                   (.config.Env | map(select(startswith("SERVICE_VERSION=")))) ==
                     ["SERVICE_VERSION=" + $rev] and
                   (.config.Env | map(select(startswith("SERIALMINT_COMMIT=")))) ==
-                    (if $rev == "dirty" then [] else ["SERIALMINT_COMMIT=" + $rev] end)
+                    ["SERIALMINT_COMMIT=" + $rev]
                 ' "$config" > /dev/null; then
                   echo "the image environment disagrees with its revision" >&2
                   exit 1
@@ -1082,34 +1120,31 @@
                   exit 1
                 fi
 
-                touch "$out"
+                mkdir "$out"
+                ln --symbolic --target-directory="$out" ${deps} ${serialmint}
               '';
 
-          packages = {
-            inherit
-              adminWeb
-              deps
-              depsCheck
-              depsTest
-              dev
-              serialmint
-              ;
-            default = serialmint;
-          }
-          // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-            inherit image;
-            adminImage = adminImage.image;
-          }
-          // pkgs.lib.optionalAttrs deploys {
-            deploy = import ./nix/deploy.nix {
-              inherit pkgs image;
-              adminImage = adminImage.image;
+          packagesAt =
+            commit:
+            {
+              inherit
+                adminWeb
+                deps
+                depsCheck
+                depsTest
+                dev
+                serialmint
+                ;
+              default = serialmint;
+            }
+            // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux (shippedAt commit)
+            // pkgs.lib.optionalAttrs deploys {
+              deploy = import ./nix/deploy.nix (shippedAt commit // { inherit pkgs; });
             };
-          };
+          packages = packagesAt (self.rev or null);
 
           checks = {
             inherit
-              adminWeb
               clippy
               fmtRust
               fmtNix
@@ -1126,21 +1161,60 @@
               lint
               tests
               ;
-            package = serialmint;
           }
-          // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-            adminImage = adminImage.serves;
-            image = imageStarts;
+          // (
+            if pkgs.stdenv.hostPlatform.isLinux then
+              {
+                adminImage = adminImage.servesAt checkedCommit;
+                deployScript = import ./nix/deploy.nix {
+                  inherit pkgs;
+                  image = "/image";
+                  adminImage = "/admin-image";
+                };
+                image = imageStarts;
+              }
+            else
+              {
+                inherit adminWeb;
+                package = serialmint;
+              }
+          );
+
+          ci = pkgs.lib.importTOML ./ci.toml;
+          outputOf = pkgs.lib.removePrefix "packages.{system}.";
+          jobs =
+            checks
+            // pkgs.lib.listToAttrs (
+              map (output: {
+                name = pkgs.lib.replaceStrings [ "{system}" ] [ system ] output;
+                value = packages.${outputOf output};
+              }) (ci.nix.extra_outputs or [ ])
+            );
+
+          filters = import ./nix/filters.nix {
+            inherit
+              pkgs
+              system
+              inputs
+              files
+              jobs
+              ;
+            root = ./.;
+            builds = { inherit adminWeb serialmint; };
           };
+
+          oneJobPerBuild = import ./nix/one-job-per-build.nix { inherit pkgs sources jobs; };
 
           deploys = system == "x86_64-linux";
           deployWaitsForEveryGate = import ./nix/deploy-gates.nix {
-            inherit system checks packages;
+            inherit ci jobs;
             inherit (pkgs) lib;
-            ci = builtins.fromTOML (builtins.readFile ./ci.toml);
+            packages = removeAttrs (packagesAt checkedCommit) [ "deploy" ];
           };
         in
         {
+          inherit filters jobs oneJobPerBuild;
+
           packages =
             packages
             // pkgs.lib.optionalAttrs deploys {
@@ -1204,5 +1278,9 @@
       checks = nixpkgs.lib.mapAttrs (_: built: built.checks) bySystem;
 
       formatter = nixpkgs.lib.mapAttrs (_: built: built.formatter) bySystem;
+
+      lib = nixpkgs.lib.mapAttrs (_: built: {
+        inherit (built) filters jobs oneJobPerBuild;
+      }) bySystem;
     };
 }

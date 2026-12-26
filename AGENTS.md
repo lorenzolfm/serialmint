@@ -174,7 +174,7 @@ checkout is gone, even with idle cleanup disabled. Use `dev test-stop` for immed
   ```sh
   dev admin install
   ```
-- **Type-check, lint, test and build**, as `.#checks.<system>.adminWeb` does:
+- **Type-check, lint, test and build**, as `.#adminWeb` does:
   ```sh
   dev admin check
   ```
@@ -207,6 +207,9 @@ nix build --no-update-lock-file .#depsTest
   `RUSTFLAGS` in `common`, add `-C link-arg=-fuse-ld=mold` to it in `testCommon` on Linux: cargo
   ignores `CARGO_TARGET_*_RUSTFLAGS`, which gives the tests `mold`, when `RUSTFLAGS` is set.
 - `depsTest`: the `dev` profile build that the `tests` check starts from.
+
+`clippy`, `testOnlyQueries`, `tests` and the server's build fail, and name the package, when they
+compile a third-party package that their dependency build leaves out (`onDeps` in `flake.nix`).
 
 `clippy`, `package`, and `.github/workflows/security.yml` (`scan`) restore `nix-deps` in read-only
 mode (`save: false`). `test` restores `nix-test-deps` in read-only mode (`save: false`). `checks`
@@ -253,24 +256,27 @@ and `mutants` matched on pull requests (`skipped` on pushes to `main`).
 ## Flake Checks (`nix flake check`)
 
 garimpo, the homelab CI, runs `nix flake check` on every push and pull request alongside
-GitHub Actions. It builds every check in `checks.<system>`: the `clippy`, `checks`, and
-`test` jobs' builds above, plus these, which stand in for the other gates of a pull request:
+GitHub Actions. It builds every check in `checks.<system>`, each as a job of its own that can run on
+another worker: the `clippy`, `checks`, and `test` jobs' builds above, plus these, which stand in
+for the other gates of a pull request:
 
 - `tests`: workspace nextest on a sandbox Postgres (with SSI check) and doctests, built under the
   `dev` profile with `CARGO_PROFILE_DEV_DEBUG=0` and `mold` on Linux. nextest gets
   `NIX_BUILD_CORES` threads, and at least `threadsMin` (`flake.nix`), because most tests wait on
   Postgres and not on the CPU. Put tests that can't run side by side in a nextest test group in
   `.config/nextest.toml`, and don't lower `threadsMin` for them.
-- `package`: `.#default`, the release binary build.
-- `image` (Linux): `.#image`, its revision label, and its entrypoint run from the unpacked,
-  read-only layers, on the loader and libraries they hold, with the image's `Env`, against a
-  sandbox Postgres with no LND: it logs the migrations, then exits with status 1 within 60
-  seconds because LND is unreachable, and never listens. garimpo's Nix daemon has no sandbox and
-  no user namespaces, so this starts no container, and because builds there share one network it
-  takes no fixed port: Postgres is on a Unix socket and the kernel picks the listeners' ports.
-- `adminWeb`: the admin page's types, lint, tests and build.
-- `adminImage` (Linux): `.#adminImage`, its user and revision label, and its nginx config on Unix
+- `image` (Linux): `.#default`, the release binary build, then the image around it with a made-up
+  commit, its revision label, and its entrypoint run from the unpacked, read-only layers, on the
+  loader and libraries they hold, with the image's `Env`, against a sandbox Postgres with no LND: it
+  logs the migrations, then exits with status 1 within 60 seconds because LND is unreachable, and
+  never listens. garimpo's Nix daemon has no sandbox and no user namespaces, so this starts no
+  container, and because builds there share one network it takes no fixed port: Postgres is on a
+  Unix socket and the kernel picks the listeners' ports.
+- `adminImage` (Linux): `.#adminWeb`, the admin page's types, lint, tests and build, then the
+  image around it with a made-up commit, its user and revision label, and its nginx config on Unix
   sockets: every page, the cache and security headers, and the gRPC-web proxy.
+- `package` and `adminWeb` (macOS, which builds no image): `.#default` and `.#adminWeb`.
+- `deployScript` (Linux): `nix/deploy.sh` under `shellcheck`, without the images it pushes.
 - `deny`: `dev deny`'s checks offline, on the RustSec database pinned as the `advisory-db`
   flake input. Yanked crates need the live crates.io index, so only `dev deny` checks them.
   Offline, cargo-deny never calls the pinned database stale: the weekly `security` workflow
@@ -291,8 +297,42 @@ leaves out, on every garimpo run:
 The lint step also runs `bash nix/check-package-revision.sh`. It compares the package's derivation
 across two commits in a temporary clone that differ only in `README.md`.
 
+One more step, `filters`, runs on pull requests that change how the checks are built (its
+`when.paths`) and in manual runs. It never runs on a push, so no deploy waits for it. GitHub runs
+the same two builds every night on `main` (`.github/workflows/filters.yml`), because garimpo takes a
+schedule only from a `garimpo.toml` with a fuzz or mutation target, and this repository has none.
+See [What each check reads](#what-each-check-reads).
+
 These stay on GitHub only: `dev mutants --in-diff`, the image's start under Docker with a read-only
 root as a non-root user, the site's container build, and the scheduled `security` workflow.
+
+### What each check reads
+
+A job is built again only when its derivation changes, so each one gets only the files it reads.
+
+- `nix/files.nix` lists the files of each check, in named parts. Only `lint` and `lineWidth` read
+  the whole tree. A file that no check lists stops the evaluation, which names it: add it to the
+  checks that read it, or to `unread` when only those two do. A file on both a check's list and
+  `unread` stops it too. A file that Nix itself reads goes in `readByNix`.
+- Take a check's `src` from `sources.<check>`, never `./.` or `self`.
+- Keep `self.rev` out of the checks: it changes with every commit. The checks build the images with
+  the made-up `checkedCommit`. Only `packages.<system>`, which the deploy step builds, carries the
+  real commit.
+- Two jobs can run on two workers, which don't share what a pull request builds. So let one job
+  build the server and one build the admin page, and check more about them in that job.
+
+Two guards in `lib.<system>` check this. The `filters` step builds both:
+
+```sh
+nix build --no-update-lock-file --max-jobs 2 .#lib.<system>.filters .#lib.<system>.oneJobPerBuild
+```
+
+- `filters`: every check fails without any one of its parts, so no list holds a part its check
+  passes without. For `clippy`, `tests` and the server's build it leaves out the parts that
+  `testOnlyQueries` has too, as each of them compiles at least what that check does. It stops if a
+  check's `src` isn't `sources.<check>`. It also evaluates the flake as another commit without the
+  `unread` files, where every job but `lint` and `lineWidth` has to be the same derivation.
+- `oneJobPerBuild`: no two jobs need the same build of the repository's files.
 
 ## Deploying from garimpo (`ci.toml`, `nix/deploy.sh`)
 
@@ -302,12 +342,15 @@ pins them in homelab with homelab's `image_deploy.py`. It pins the admin image o
 manifest names it, so the first pin there is made by hand. Until then it only publishes it. What
 follows about tags and signing holds for both images.
 
-- The deploy step's `needs` must list every check, extra output and other step. Add a package to
-  `extra_outputs` when neither another job nor the deploy script already builds its derivation.
-  Keep `deps`, `depsCheck` and `depsTest` there so garimpo uploads these build inputs to its binary
-  cache.
-  The checks and `.#deploy` reject duplicate derivations, uncovered packages, missing gates and
-  `allow_failure` on any step (`nix/deploy-gates.nix`).
+- The deploy step's `needs` must list every check and every other step but `filters`.
+  `nix/deploy-gates.nix` stops the evaluation of the checks and of `.#deploy` on a missing gate, on
+  `allow_failure`, on a `when` on a step that the deploy needs, on duplicate derivations, and on a
+  package that no job builds. A job names the packages it builds in its `builds`.
+- On `main`, garimpo uploads what the outputs of the jobs link to. So `tests`, `clippy` and `image`
+  link their dependency builds (`depsTest`, `depsCheck` and `deps`), and pull requests download
+  them.
+- No check builds the images with the real commit. The deploy step does, from the same server and
+  admin page, and `nix/deploy.sh` checks the revision label before it pushes.
 - garimpo can run two deploys at once. The script deploys only when the commit homelab pins is in
   this commit's history, and reads homelab again after the merge. When anything about homelab or
   the commit is unclear, it stops before it pushes.

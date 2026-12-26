@@ -1,7 +1,6 @@
 {
   pkgs,
   web,
-  revision,
   source,
 }:
 let
@@ -91,20 +90,22 @@ let
     "${config settings}"
   ];
 
-  image = pkgs.dockerTools.buildLayeredImage {
-    name = "serialmint-admin";
-    tag = "local";
-    extraCommands = "mkdir --mode=1777 tmp";
-    config = {
-      Entrypoint = entrypoint { upstream = "serialmint-admin:50052"; };
-      ExposedPorts."${port}/tcp" = { };
-      User = "65532:65532";
-      Labels = {
-        "org.opencontainers.image.revision" = revision;
-        "org.opencontainers.image.source" = source;
+  imageAt =
+    revision:
+    pkgs.dockerTools.buildLayeredImage {
+      name = "serialmint-admin";
+      tag = "local";
+      extraCommands = "mkdir --mode=1777 tmp";
+      config = {
+        Entrypoint = entrypoint { upstream = "serialmint-admin:50052"; };
+        ExposedPorts."${port}/tcp" = { };
+        User = "65532:65532";
+        Labels = {
+          "org.opencontainers.image.revision" = revision;
+          "org.opencontainers.image.source" = source;
+        };
       };
     };
-  };
 
   upstream = pkgs.writeText "upstream.py" ''
     import http.server
@@ -137,9 +138,17 @@ let
     socketserver.UnixStreamServer(sys.argv[1], Echo).serve_forever()
   '';
 
-  serves =
+  servesAt =
+    revision:
+    let
+      image = imageAt revision;
+    in
     pkgs.runCommand "serialmint-admin-image-serves"
       {
+        builds = [
+          image
+          web
+        ];
         nativeBuildInputs = [
           pkgs.curl
           pkgs.jq
@@ -218,9 +227,10 @@ let
           "http://admin$method")"
         test "$got" = 413
 
-        touch "$out"
+        mkdir "$out"
+        ln --symbolic --target-directory="$out" ${web}
       '';
 in
 {
-  inherit image serves;
+  inherit imageAt servesAt;
 }
