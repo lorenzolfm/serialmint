@@ -263,7 +263,7 @@ code_above_tests() {
   awk '/^#\[cfg\(test\)\]/ { exit } { print }' "$1"
 }
 
-page_text="$(tr '\n' ' ' < "$site_html" | sed -E 's/<[^>]*>//g; s/[[:space:]]+/ /g')"
+page_text="$(tr '\n' ' ' < "$site_html" | sed -E 's/<[^>]*>//g; s/&nbsp;/ /g; s/[[:space:]]+/ /g')"
 
 page_says() {
   if ! grep --quiet --fixed-strings -- "$1" <<< "$page_text"; then
@@ -275,7 +275,9 @@ write_begin="ISOLATION LEVEL SERIALIZABLE READ WRITE NOT DEFERRABLE"
 if ! grep --quiet --fixed-strings "$write_begin" <<< "$(code_above_tests "$transaction_rs")"; then
   fail "${transaction_rs} no longer begins a write with ${write_begin}"
 fi
-page_says "commit together in one SERIALIZABLE NOT DEFERRABLE PostgreSQL transaction"
+page_says "BEGIN TRANSACTION ${write_begin}"
+attempts_max="$(constant "$transaction_rs" ATTEMPTS_MAX)"
+page_says "up to ${attempts_max} attempts in all"
 page_says "Unique keys enforce one spent record per proof, \
 one signature per output and one active keyset per unit"
 page_says "BLIND_INDEX_KEY creates lookup tags for encrypted fields"
@@ -289,9 +291,45 @@ grouped() {
 amount_max="$(constant features/src/quote_limits.rs AMOUNT_MAX)"
 page_says "up to $(grouped "$amount_max") sat at a time"
 
-denominations="$(constant features/src/keysets.rs DENOMINATION_COUNT)"
-page_says "one key for each value, ${denominations} in all"
-page_says "from 1 sat up to $(grouped "$((1 << (denominations - 1)))")"
+within() {
+  local value
+  value="$(awk -v start="$2" 'index($0, start) { inside = 1 } inside' "$1" |
+    grep --max-count=1 --only-matching --perl-regexp "$3" || true)"
+  if [ -z "$value" ]; then
+    echo "site drift: nothing matches '$3' after '$2' in $1" >&2
+    exit 1
+  fi
+  printf '%s\n' "$value"
+}
+
+racers="$(within features/src/swap.rs 'fn concurrent_double_spend_behind_barrier' \
+  'const RACERS: usize = \K[0-9]+')"
+page_says "The tests race ${racers} real swaps of one coin, and 1 gets through"
+
+tries_max="$(within database/src/queries/outbox.rs 'pub const DEFAULT: Self' '^ +\K[0-9]+(?=,$)')"
+page_says "${tries_max} tries in all"
+pay_address="$(within features/src/melt.rs 'for PayRequested' 'Address::new\("\K[^"]+')"
+page_says "$pay_address"
+
+comment_refusal="$(within .config/ast-grep/comments/rules/no-rust-comments.yml 'message: >-' \
+  '^ +\K.+')"
+page_says "error[no-rust-comments]: ${comment_refusal}"
+
+mapfile -t with_default_features < <(
+  awk '
+    /^\[/ { inside = ($0 == "[workspace.dependencies]"); entry = ""; next }
+    !inside || !NF { next }
+    { entry = entry $0 }
+    /[}"]$/ {
+      if (entry !~ /path = / && entry !~ /default-features = false/) print entry
+      entry = ""
+    }
+  ' Cargo.toml
+)
+page_says "default-features = false"
+for dependency in "${with_default_features[@]}"; do
+  fail "${site_html} says every dependency has default-features = false, but not: ${dependency}"
+done
 
 entries() {
   awk -v start="$2" '
@@ -305,6 +343,25 @@ entries() {
 crons="$(entries src/crons.rs 'pub static CRONS:')"
 handlers="$(entries src/messages.rs 'pub static HANDLERS:')"
 page_says "cron_and_outbox: ${crons} crons and ${handlers} outbox handlers registered"
+
+mapfile -t cron_schedule < <(
+  awk '
+    /^#+ / { inside = ($0 == "### Background Crons") }
+    inside && /^\| `/ {
+      split($0, cells, "|")
+      gsub(/^ +| +$|`/, "", cells[2])
+      gsub(/^ +| +$/, "", cells[3])
+      if (cells[3] ~ /^[0-9]+[smh]$/) print cells[2] " every " cells[3]
+    }
+  ' "$readme"
+)
+if [ "${#cron_schedule[@]}" -ne "$((crons + 1))" ]; then
+  fail "${readme} lists ${#cron_schedule[@]} crons with an interval, the code runs $((crons + 1))"
+fi
+page_says "There are ${#cron_schedule[@]} crons"
+for scheduled in "${cron_schedule[@]}"; do
+  page_says "$scheduled"
+done
 
 refusal_code() {
   number handlers/src/rest/cashu.rs "^ *Self::$1 => ([0-9]+),\$"

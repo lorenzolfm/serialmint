@@ -60,7 +60,7 @@ ul {
 h1,
 h2,
 h3,
-.amount,
+.clock,
 .stamp,
 .stop,
 .mark {
@@ -325,12 +325,21 @@ symbol {
 }
 
 .strip {
-  font: clamp(150px, min(44vh, 62vw), 460px) / 1 var(--serial);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  font: min(15vw, 22svh) / 1 var(--serial);
   white-space: nowrap;
   letter-spacing: -0.02em;
-  color: var(--ink);
+  color: var(--green);
   overflow: hidden;
   margin: 0 calc(clamp(18px, 5vw, 72px) * -1) 40px;
+}
+.strip span:first-child {
+  justify-self: end;
+}
+.strip b {
+  font-weight: 400;
+  color: var(--paper);
 }
 .stamp {
   display: inline-block;
@@ -341,14 +350,13 @@ symbol {
   line-height: 1;
   transform: rotate(-9deg);
 }
-.invoice .stamp {
-  position: absolute;
+.isolation .stamp {
+  display: block;
   z-index: 2;
-  left: 50%;
-  top: 120px;
-  margin-left: -1.1em;
-  color: #a84f1f;
-  background: var(--paper);
+  width: fit-content;
+  margin: 60px auto 0;
+  font-size: clamp(64px, min(11vw, 17svh), 190px);
+  color: var(--copper);
 }
 
 .acts {
@@ -562,9 +570,9 @@ symbol {
   top: 50%;
 }
 
-.amount {
+.clock {
   text-align: center;
-  font-size: clamp(76px, 17vw, 260px);
+  font-size: clamp(76px, min(17vw, 36svh - 100px), 260px);
   line-height: 1;
   margin: 5vh 0 4vh;
   white-space: nowrap;
@@ -575,7 +583,7 @@ symbol {
   justify-content: center;
   align-items: center;
   gap: .7%;
-  max-width: 1320px;
+  max-width: clamp(640px, 140svh, 1320px);
   margin: 0 auto;
 }
 .coins li {
@@ -586,35 +594,17 @@ symbol {
   aspect-ratio: 1;
   container-type: inline-size;
 }
-.coins li:nth-child(1) {
-  --s: 16.4;
-}
-.coins li:nth-child(2) {
-  --s: 14.6;
-}
-.coins li:nth-child(3) {
-  --s: 12.8;
-}
-.coins li:nth-child(4) {
-  --s: 11.2;
-}
-.coins li:nth-child(5) {
+.coins li {
   --s: 9.6;
 }
-.coins li:nth-child(6) {
-  --s: 8.2;
+.coins li:nth-child(-n + 3) {
+  --s: 15;
 }
-.coins li:nth-child(7) {
-  --s: 7;
+.coins li:nth-child(4) {
+  --s: 12;
 }
-.coins li:nth-child(8) {
-  --s: 5.9;
-}
-.coins li:nth-child(9) {
-  --s: 4.9;
-}
-.coins li:nth-child(10) {
-  --s: 4;
+.coins li:last-child {
+  --s: 7.6;
 }
 .slot {
   position: absolute;
@@ -668,16 +658,38 @@ symbol {
   fill: #3b170b;
 }
 
-.hands {
-  --g: clamp(0.56px, 0.0694vw, 1.25px);
+.roster {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 4px 26px;
+  max-width: 1080px;
+  margin: 20px auto 0;
+  font-size: clamp(14px, 1.25vw, 18px);
 }
-.hands .stage {
+.roster li {
+  position: relative;
+  color: #1d6049;
+}
+.roster .on {
+  color: var(--ink);
+  text-decoration: underline;
+  text-decoration-thickness: 2px;
+  text-underline-offset: 0.3em;
+}
+
+.postgres {
+  --g: clamp(0.56px, min(0.0694vw, 0.11svh), 1.25px);
+  --sign: calc(var(--g) * 104);
+}
+.postgres .stage {
   padding-bottom: 0;
 }
 .road {
   position: relative;
   height: calc(var(--g) * 560);
   margin: 210px calc(clamp(18px, 5vw, 72px) * -1) 0;
+  transform: translateX(calc(50vw - var(--g) * 3300));
 }
 .ground {
   position: absolute;
@@ -691,7 +703,7 @@ symbol {
 }
 .stop {
   position: absolute;
-  font-size: calc(var(--g) * 104);
+  font-size: var(--sign);
   line-height: 1;
   white-space: nowrap;
   transform: translate(-50%, -100%);
@@ -708,14 +720,14 @@ symbol {
 }
 .roller {
   position: absolute;
-  left: calc(var(--g) * 480);
-  bottom: calc(var(--g) * 494);
+  left: 50%;
+  bottom: calc(var(--g) * 442 + var(--sign) * 0.84);
   width: 190px;
   height: 190px;
   margin-left: -95px;
 }
 
-.again .stage {
+.verdict .stage {
   display: grid;
   gap: 110px;
 }
@@ -728,7 +740,7 @@ symbol {
   margin-top: 4vh;
 }
 .pair .serial {
-  font-size: clamp(23px, 4.05vw, 54px);
+  font-size: clamp(20px, 2.75vw, 40px);
   line-height: 1.1;
   overflow-wrap: anywhere;
   margin: 4px 0 3vh;
@@ -757,7 +769,7 @@ symbol {
   content: attr(data-room);
   visibility: hidden;
 }
-#reseal {
+#race {
   min-height: 56px;
   padding: 12px 26px;
   border: 0;
@@ -765,10 +777,10 @@ symbol {
   color: var(--paper);
   font-weight: 600;
 }
-#reseal:hover {
+#race:hover {
   background: #154a41;
 }
-#reseal:active {
+#race:active {
   transform: translateY(2px);
 }
 .two {
@@ -779,11 +791,10 @@ symbol {
   max-width: 620px;
   margin: 20px auto 0;
 }
-.refusal {
-  font-size: clamp(21px, 3.3vw, 46px);
+.line {
+  font-size: clamp(21px, 4.4vw, 64px);
   line-height: 1.15;
   margin: 34px 0;
-  overflow-wrap: anywhere;
 }
 .two .stamp {
   margin-top: 44px;
@@ -1056,7 +1067,7 @@ footer {
 }
 
 @media (min-height: 561px) {
-  .live .pin:not(.flow, .again) .stage {
+  .live .pin:not(.flow, .verdict) .stage {
     position: sticky;
     top: 0;
     height: 100svh;
@@ -1066,27 +1077,27 @@ footer {
   .live .hero:not(.flow) {
     height: 260svh;
   }
-  .live .invoice:not(.flow) {
+  .live .isolation:not(.flow) {
     height: 230svh;
   }
-  .live .press:not(.flow) {
+  .live .outbox:not(.flow) {
     height: 900svh;
   }
-  .live .purse:not(.flow) {
+  .live .crons:not(.flow) {
     height: 330svh;
   }
-  .live .hands:not(.flow) {
+  .live .postgres:not(.flow) {
     height: 380svh;
   }
   .live .pin:not(.flow) .rose svg,
   .live .pin:not(.flow) .coin,
   .live .hero:not(.flow) .open,
-  .live .invoice:not(.flow) .strip,
-  .live .press:not(.flow) .env,
-  .live .press:not(.flow) .shaft,
-  .live .press:not(.flow) .machine,
-  .live .hands:not(.flow) .roller,
-  .live .hands:not(.flow) .road {
+  .live .isolation:not(.flow) .strip,
+  .live .outbox:not(.flow) .env,
+  .live .outbox:not(.flow) .shaft,
+  .live .outbox:not(.flow) .machine,
+  .live .postgres:not(.flow) .roller,
+  .live .postgres:not(.flow) .road {
     will-change: transform;
   }
   .live .hero:not(.flow) .coin {
@@ -1107,63 +1118,66 @@ footer {
     margin: 0 auto;
     transform: translateY(calc(var(--slide) * (100% + var(--gap))));
   }
-  .live .invoice:not(.flow) .stage {
+  .live .isolation:not(.flow) .stage {
     padding-top: 13svh;
   }
-  .live .invoice:not(.flow) .strip {
+  .live .isolation:not(.flow) .strip {
     position: absolute;
     left: 0;
-    bottom: 6svh;
+    right: 0;
+    bottom: 34svh;
     margin: 0;
     overflow: visible;
   }
-  .live .invoice:not(.flow) .stamp {
-    top: auto;
-    bottom: 14svh;
+  .live .isolation:not(.flow) .stamp {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 7svh;
     opacity: 0;
   }
-  .live .press:not(.flow) .acts {
+  .live .outbox:not(.flow) .acts {
     display: grid;
     position: relative;
     z-index: 6;
     overflow: clip;
   }
-  .live .press:not(.flow) .acts li {
+  .live .outbox:not(.flow) .acts li {
     grid-area: 1 / 1;
     transform: translateY(calc(var(--slide, 1) * 100%));
     will-change: transform;
   }
-  .live .press:not(.flow) .stage,
-  .live .purse:not(.flow) .stage {
+  .live .outbox:not(.flow) .stage,
+  .live .crons:not(.flow) .stage {
     padding-top: 8svh;
   }
-  .live .press:not(.flow) .rig {
+  .live .outbox:not(.flow) .rig {
     position: absolute;
     bottom: 0;
     margin-top: 0;
   }
-  .live .press:not(.flow) .rig .coin {
+  .live .outbox:not(.flow) .rig .coin {
     display: block;
   }
-  .live .press:not(.flow) .slip {
+  .live .outbox:not(.flow) .slip {
     opacity: 1;
   }
-  .live .press:not(.flow) .lining {
+  .live .outbox:not(.flow) .lining {
     opacity: 1;
   }
-  .live .hands:not(.flow) .stage {
+  .live .postgres:not(.flow) .stage {
     padding-top: 9svh;
   }
-  .live .hands:not(.flow) .road {
+  .live .postgres:not(.flow) .road {
     position: absolute;
     left: 0;
     bottom: calc(var(--g) * -190);
     margin: 0;
   }
-  .live .hands:not(.flow) .stop {
+  .live .postgres:not(.flow) .stop {
     opacity: 0;
   }
-  .live .hands:not(.flow) .roller {
+  .live .postgres:not(.flow) .roller {
     left: 0;
     top: 0;
     bottom: auto;
@@ -1174,10 +1188,10 @@ footer {
 }
 
 @media (min-height: 761px) {
-  .live .again:not(.flow) {
+  .live .verdict:not(.flow) {
     height: 380svh;
   }
-  .live .again:not(.flow) .stage {
+  .live .verdict:not(.flow) .stage {
     position: sticky;
     top: 0;
     height: 100svh;
@@ -1187,7 +1201,7 @@ footer {
     padding-top: 0;
     padding-bottom: 0;
   }
-  .live .again:not(.flow) .act {
+  .live .verdict:not(.flow) .act {
     position: absolute;
     left: clamp(18px, 5vw, 72px);
     right: clamp(18px, 5vw, 72px);
@@ -1196,11 +1210,11 @@ footer {
     transform: translateY(calc(-50% + var(--slide, 0) * (50svh + 50%)));
     will-change: transform;
   }
-  .live .again:not(.flow) .two {
+  .live .verdict:not(.flow) .two {
     --slide: 1;
     pointer-events: none;
   }
-  .live .again:not(.flow) .two .stamp {
+  .live .verdict:not(.flow) .two .stamp {
     opacity: 0;
   }
 }
@@ -1211,18 +1225,16 @@ footer {
     gap: 8px 1.6%;
   }
   .coins li {
-    width: calc(var(--s) * 1.68%);
+    width: calc(var(--s) * 1.5%);
   }
-  .hands {
+  .postgres {
     --g: clamp(0.56px, 0.11vw, 1px);
-  }
-  .stop {
-    font-size: 7.6vw;
+    --sign: 7.6vw;
   }
 }
 @media (min-height: 561px) and (max-width: 1000px) and (orientation: portrait) {
-  .live .hands:not(.flow) .road {
-    bottom: 0;
+  .live .postgres:not(.flow) .road {
+    bottom: calc(var(--g) * -110);
   }
 }
 @media (max-width: 700px) {
@@ -1230,7 +1242,7 @@ footer {
     font-size: 1.0625rem;
   }
   h1 {
-    font-size: min(2rem + 15.8vw, (100vw - 36px) / 3.7);
+    font-size: calc((100vw - 36px) / 5.95);
   }
   h2 {
     font-size: clamp(2.1875rem, 1rem + 5.9vw, 3.125rem);
@@ -1246,8 +1258,13 @@ footer {
     gap: 0 20px;
     font-size: 14px;
   }
-  .amount {
+  .clock {
+    margin: 3vh 0;
     font-size: 21vw;
+  }
+  .roster {
+    gap: 2px 16px;
+    font-size: 13px;
   }
   .cmd {
     padding-right: 0;
@@ -1259,8 +1276,8 @@ footer {
   .lab p {
     flex-basis: 100%;
   }
-  .stop {
-    font-size: 34px;
+  .postgres {
+    --sign: 34px;
   }
   .haze {
     padding-left: 14px;
@@ -1268,9 +1285,9 @@ footer {
   }
 }
 @media (min-height: 561px) and (max-width: 700px) {
-  .live .press:not(.flow) .stage,
-  .live .purse:not(.flow) .stage,
-  .live .hands:not(.flow) .stage {
+  .live .outbox:not(.flow) .stage,
+  .live .crons:not(.flow) .stage,
+  .live .postgres:not(.flow) .stage {
     padding-top: 7svh;
   }
 }
@@ -1297,7 +1314,7 @@ footer {
 }
 @media (scripting: none) {
   .cmd button,
-  #reseal {
+  #race {
     display: none;
   }
 }
