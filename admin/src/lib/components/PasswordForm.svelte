@@ -2,6 +2,7 @@
 	import { api } from '#lib/api/client.ts';
 	import { failureOf } from '#lib/api/failure.ts';
 	import { secondFactor } from '#lib/api/second-factor.ts';
+	import { session } from '#lib/state/session.svelte.ts';
 
 	const SHORTEST = 15;
 
@@ -13,6 +14,11 @@
 	let code = $state('');
 	let busy = $state(false);
 	let error = $state<string | null>(null);
+	let totpOn = $derived(session.who?.totpOn ?? false);
+
+	$effect(() => {
+		if (!totpOn) code = '';
+	});
 
 	async function change(event: SubmitEvent) {
 		event.preventDefault();
@@ -26,12 +32,17 @@
 			error = 'The two new passwords are different.';
 			return;
 		}
+		const factor = secondFactor(totpOn ? code : '');
+		if (totpOn && factor.case === 'none') {
+			error = 'Enter a code from your authenticator app or a recovery code.';
+			return;
+		}
 		busy = true;
 		try {
 			await api().changePassword({
 				currentPassword: current,
 				newPassword: next,
-				secondFactor: secondFactor(code)
+				secondFactor: factor
 			});
 			current = '';
 			next = '';
@@ -64,11 +75,13 @@
 		<span>New password again</span>
 		<input type="password" autocomplete="new-password" required bind:value={again} />
 	</label>
-	<label class="field">
-		<span>Authenticator or recovery code</span>
-		<input type="text" autocomplete="one-time-code" bind:value={code} />
-		<small>Leave it empty if you have no authenticator app set up.</small>
-	</label>
+	{#if totpOn}
+		<label class="field">
+			<span>Authenticator or recovery code</span>
+			<input type="text" autocomplete="one-time-code" required bind:value={code} />
+			<small>Enter a 6-digit code from your authenticator app or a recovery code.</small>
+		</label>
+	{/if}
 	{#if error !== null}
 		<p class="banner bad" role="alert">{error}</p>
 	{/if}
