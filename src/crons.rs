@@ -2056,13 +2056,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn concurrent_pending_melt_tracking_outperforms_sequential_baseline() {
-        use crate::lightning::Lightning as _;
-
+    async fn stalled_pending_melts_are_tracked_at_the_same_time() {
         const START_UNIX: i64 = 1_762_720_000;
         const STALLED_COUNT: usize = 8;
         const HEALTHY_COUNT: usize = 4;
-        const STALL_DELAY: std::time::Duration = std::time::Duration::from_millis(120);
         let test_database = database::testing::test_database().await;
         let current = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(START_UNIX));
         let current_for_clock = std::sync::Arc::clone(&current);
@@ -2075,7 +2072,7 @@ mod tests {
         let (database, _close) = database_runtime::Database::build_with_clock(
             test_database.database_url(),
             database_runtime::PoolOptions::new(
-                "crons-melt-latency-test",
+                "crons-melt-overlap-test",
                 std::num::NonZeroU16::new(2).unwrap(),
                 database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap(),
             ),
@@ -2094,13 +2091,14 @@ mod tests {
         )
         .await;
 
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
         let mut plans = std::collections::HashMap::new();
         for (index, melt) in melts.iter().enumerate() {
             if index < STALLED_COUNT {
                 plans.insert(
                     melt.payment_hash,
-                    TrackPlan::Delayed {
-                        delay: STALL_DELAY,
+                    TrackPlan::Gated {
+                        gate: release_rx.clone(),
                         state: crate::lightning::PaymentState::InFlight,
                     },
                 );
@@ -2115,14 +2113,6 @@ mod tests {
             }
         }
         let lightning = std::sync::Arc::new(StubLightning::new(plans));
-
-        let baseline_start = tokio::time::Instant::now();
-        for melt in &melts {
-            let state = lightning.track_payment(melt.payment_hash).await.unwrap();
-            assert!(!matches!(state, crate::lightning::PaymentState::NotFound));
-        }
-        let sequential_elapsed = baseline_start.elapsed();
-
         let cloned_lightning = std::sync::Arc::clone(&lightning);
         let lightning_client: std::sync::Arc<dyn crate::lightning::Lightning> = cloned_lightning;
         let context = crate::cron::Context {
@@ -2132,20 +2122,30 @@ mod tests {
         };
         let (stop, _guard) = stop::new();
 
-        let concurrent_start = tokio::time::Instant::now();
-        let checked = database::within(
-            database::Budget::of(1 + 2 * features::melt::PENDING_SETTLE_BATCH_MAX.get()),
-            crate::crons::settle_pending_melts_once(
-                &context,
-                &stop,
-                features::melt::PENDING_SETTLE_AGE,
-                &crate::crons::PendingMeltsCursor::starting_after(None),
-            ),
+        let task = tokio::spawn(async move {
+            database::within(
+                database::Budget::of(1 + 2 * features::melt::PENDING_SETTLE_BATCH_MAX.get()),
+                crate::crons::settle_pending_melts_once(
+                    &context,
+                    &stop,
+                    features::melt::PENDING_SETTLE_AGE,
+                    &crate::crons::PendingMeltsCursor::starting_after(None),
+                ),
+            )
+            .await
+        });
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            lightning.wait_started(STALLED_COUNT + HEALTHY_COUNT),
         )
         .await
-        .unwrap();
-        let concurrent_elapsed = concurrent_start.elapsed();
+        .expect("every payment is tracked while the stalled ones still wait");
+        assert!(!task.is_finished());
+        assert!(lightning.peak_in_flight() >= STALLED_COUNT);
 
+        release_tx.send(true).unwrap();
+        let checked = task.await.unwrap().unwrap();
         assert_eq!(
             checked,
             crate::crons::PendingMeltsChecked {
@@ -2154,11 +2154,6 @@ mod tests {
                 still_pending: STALLED_COUNT,
                 end: crate::cron::JobEnd::Finished,
             }
-        );
-        assert!(
-            concurrent_elapsed * 2 < sequential_elapsed,
-            "expected concurrent tracking ({concurrent_elapsed:?}) to beat sequential baseline \
-             ({sequential_elapsed:?}) by more than 2x"
         );
     }
 
