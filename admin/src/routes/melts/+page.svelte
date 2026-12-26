@@ -106,7 +106,7 @@
 							{#each page.rows as melt (melt.id)}
 								<tr>
 									<td>
-										<Identifier value={melt.paymentHash} label="payment hash" />
+										<Identifier value={melt.paymentHash} label="payment hash for melt {melt.id}" />
 										<p class="small soft">Melt {melt.id}, message {melt.payMessageId}</p>
 									</td>
 									<td class="num">{sats(melt.amount)}</td>
