@@ -203,7 +203,9 @@ nix build --no-update-lock-file .#depsTest
   All three take their flags from `common`: with different flags, cargo would compile the
   dependencies again. They rely on rustc's default of 1 front end thread, and so do `package` and
   `tests`. From `nightly-2026-11-14` the default is 2, so with a newer `rust-toolchain.toml` all of
-  these builds need `-Zunstable-options --jobs-frontend=1` to stay as they are.
+  these builds need `-Zunstable-options --jobs-frontend=1` to stay as they are. If you set that as
+  `RUSTFLAGS` in `common`, add `-C link-arg=-fuse-ld=mold` to it in `testCommon` on Linux: cargo
+  ignores `CARGO_TARGET_*_RUSTFLAGS`, which gives the tests `mold`, when `RUSTFLAGS` is set.
 - `depsTest`: the `dev` profile build that the `tests` check starts from.
 
 `clippy`, `package`, and `.github/workflows/security.yml` (`scan`) restore `nix-deps` in read-only
