@@ -11,7 +11,7 @@ import {
 	short,
 	utcTimestamp
 } from '#lib/format.ts';
-import { hex32, reasonGiven, wholeNumber } from '#lib/parse.ts';
+import { hex32, reasonProblem, wholeNumber } from '#lib/parse.ts';
 import { at } from '../test/backend.ts';
 
 test('amounts past 2^53 keep every digit', () => {
@@ -69,9 +69,10 @@ test('a preimage is 32 bytes of hex', () => {
 });
 
 test('a reason is not blank and fits in 1024 bytes', () => {
-	expect(reasonGiven('paid by hand')).toBe(true);
-	expect(reasonGiven('  ')).toBe(false);
-	expect(reasonGiven('é'.repeat(513))).toBe(false);
+	expect(reasonProblem('paid by hand')).toBeNull();
+	expect(reasonProblem('é'.repeat(512))).toBeNull();
+	expect(reasonProblem('  ')).toBe('Enter a reason for the admin log.');
+	expect(reasonProblem('é'.repeat(513))).toBe('Keep the reason within 1,024 bytes.');
 });
 
 test('a chart scale ends on a round number at or above the largest value', () => {

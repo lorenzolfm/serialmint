@@ -1,5 +1,6 @@
 import { render, screen, waitFor } from '@testing-library/svelte';
 import { createRawSnippet } from 'svelte';
+import type { Snippet } from 'svelte';
 import { expect, onTestFinished, test, vi } from 'vitest';
 import { Code } from '@connectrpc/connect';
 import type { Proof } from '#lib/api/webauthn.ts';
@@ -11,7 +12,12 @@ const effect = createRawSnippet(() => ({ render: () => '<p>It does this.</p>' })
 
 type StepUp = 'none' | 'passkey' | 'password' | 'passkey-or-password';
 
-function ask(stepUp: StepUp, ready = true) {
+interface Options {
+	validate?: () => boolean;
+	children?: Snippet;
+}
+
+function ask(stepUp: StepUp, options: Options = {}) {
 	const onconfirm = vi.fn((proof?: Proof) => {
 		void proof;
 		return Promise.resolve();
@@ -21,7 +27,8 @@ function ask(stepUp: StepUp, ready = true) {
 		title: 'Sure?',
 		confirmLabel: 'Do it',
 		...(stepUp === 'none' ? { stepUp, onconfirm } : { stepUp, onconfirm }),
-		ready,
+		validate: options.validate,
+		children: options.children,
 		effect,
 		onclose
 	});
@@ -88,11 +95,41 @@ test('account actions also take the password with a second factor', async () => 
 	expect((screen.getByLabelText('Current password') as HTMLInputElement).value).toBe('');
 });
 
-test('an action that is not ready cannot be confirmed', async () => {
-	const { onconfirm } = ask('none', false);
-	expect(screen.getByRole('button', { name: 'Do it' })).toHaveProperty('disabled', true);
+test('invalid input stops before passkey step-up and focuses the first invalid field', async () => {
+	await signedIn([]);
+	const { get } = passkey();
+	const fields = createRawSnippet(() => ({
+		render: () =>
+			'<div><input aria-label="First" /><input aria-label="Second" aria-invalid="true" /></div>'
+	}));
+	const validate = vi.fn(() => false);
+	const { onconfirm } = ask('passkey', { validate, children: fields });
+	expect(screen.getByRole('button', { name: 'Do it with passkey' })).toHaveProperty(
+		'disabled',
+		false
+	);
+	await submit();
+	expect(validate).toHaveBeenCalledOnce();
+	expect(get).not.toHaveBeenCalled();
+	expect(onconfirm).not.toHaveBeenCalled();
+	expect(document.activeElement).toBe(screen.getByLabelText('Second'));
+});
+
+test('password step-up shows an inline error when the current password is empty', async () => {
+	const { onconfirm } = ask('password');
 	await submit();
 	expect(onconfirm).not.toHaveBeenCalled();
+	const password = screen.getByLabelText('Current password');
+	expect(password.getAttribute('aria-invalid')).toBe('true');
+	expect(document.activeElement).toBe(password);
+	const describedBy = password.getAttribute('aria-describedby');
+	expect(describedBy).toBeTruthy();
+	expect(document.getElementById(describedBy ?? '')?.textContent).toBe(
+		'Enter your current password.'
+	);
+	await type('Current password', 'secret');
+	expect(password.getAttribute('aria-invalid')).toBeNull();
+	expect(password.getAttribute('aria-describedby')).toBeNull();
 });
 
 test('while it works, it takes neither a second confirm nor a cancel', async () => {

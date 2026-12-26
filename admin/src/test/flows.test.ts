@@ -43,8 +43,13 @@ function melt(outboxState: OutboxState) {
 
 const PASSKEY_PROOF = { by: { case: 'passkey' } };
 
+function descriptionOf(control: HTMLElement): string[] {
+	const ids = control.getAttribute('aria-describedby')?.split(' ') ?? [];
+	return ids.map((id) => document.getElementById(id)?.textContent ?? `nothing has the ID ${id}`);
+}
+
 test('releasing a melt needs the LND check, a reason and a passkey', async () => {
-	passkey();
+	const { get } = passkey();
 	const reconcileStuckMelt = vi.fn(() => ({ outcome: { case: 'failed', value: {} } as const }));
 	await signedIn(['ListPendingMelts', 'ReconcileStuckMelt'], {
 		listPendingMelts: () => ({ melts: [melt(OutboxState.DEAD)] }),
@@ -54,12 +59,25 @@ test('releasing a melt needs the LND check, a reason and a passkey', async () =>
 	await screen.findByText('Stuck: retries ran out');
 	await press('Release melt 7');
 	expect(dialog().textContent).toContain('the holder gets the money twice');
-	const go = () => within(dialog()).getByRole('button', { name: /Release ecash/ });
-	expect(go()).toHaveProperty('disabled', true);
+	const go = within(dialog()).getByRole('button', { name: /Release ecash/ });
+	expect(go).toHaveProperty('disabled', false);
+	await submit();
+	expect(get).not.toHaveBeenCalled();
+	expect(reconcileStuckMelt).not.toHaveBeenCalled();
+	const reason = within(dialog()).getByLabelText(/^Reason/);
+	const check = within(dialog()).getByLabelText(/this payment failed for good/);
+	expect(reason.getAttribute('aria-invalid')).toBe('true');
+	expect(document.activeElement).toBe(reason);
+	expect(within(dialog()).getByText('Enter a reason for the admin log.')).toBeTruthy();
+	expect(check.getAttribute('aria-invalid')).toBe('true');
+	expect(within(dialog()).getByText('Confirm that you checked this payment in LND.')).toBeTruthy();
 	await type(/^Reason/, 'failed in LND', dialog());
-	expect(go()).toHaveProperty('disabled', true);
+	expect(reason.getAttribute('aria-invalid')).toBeNull();
+	await submit();
+	expect(get).not.toHaveBeenCalled();
+	expect(document.activeElement).toBe(check);
 	await tick(/this payment failed for good/, dialog());
-	expect(go()).toHaveProperty('disabled', false);
+	expect(check.getAttribute('aria-invalid')).toBeNull();
 	await submit();
 	await waitFor(() => expect(notice.text).toContain('released'));
 	expect(sent(reconcileStuckMelt)).toMatchObject({
@@ -71,6 +89,32 @@ test('releasing a melt needs the LND check, a reason and a passkey', async () =>
 		proof: PASSKEY_PROOF
 	});
 	expect(screen.queryByRole('dialog')).toBeNull();
+});
+
+test('settling a melt shows inline errors and skips passkey on invalid input', async () => {
+	const { get } = passkey();
+	const reconcileStuckMelt = vi.fn(() => ({}));
+	await signedIn(['ListPendingMelts', 'ReconcileStuckMelt'], {
+		listPendingMelts: () => ({ melts: [melt(OutboxState.FINISHED)] }),
+		reconcileStuckMelt
+	});
+	render(Melts);
+	await screen.findByText('Sent, no result yet');
+	await press('Settle melt 7');
+	const preimage = within(dialog()).getByLabelText('Payment preimage');
+	const fee = within(dialog()).getByLabelText('Routing fee paid, in sat');
+	const preimageHint = '64 hex characters, from the settled payment in LND.';
+	expect(descriptionOf(preimage)).toEqual([preimageHint]);
+	await type('Payment preimage', 'abcd', dialog());
+	await type('Routing fee paid, in sat', 'nope', dialog());
+	await submit();
+	expect(get).not.toHaveBeenCalled();
+	expect(reconcileStuckMelt).not.toHaveBeenCalled();
+	expect(preimage.getAttribute('aria-invalid')).toBe('true');
+	expect(document.activeElement).toBe(preimage);
+	expect(descriptionOf(preimage)).toEqual(['Enter 64 hex characters.', preimageHint]);
+	expect(fee.getAttribute('aria-invalid')).toBe('true');
+	expect(descriptionOf(fee)[0]).toBe('Enter a whole number of satoshis.');
 });
 
 test('settling a melt sends the preimage and the fee and tells the change', async () => {
@@ -153,7 +197,7 @@ test('more melts load after the ones shown', async () => {
 });
 
 test('rotating names the keyset it saw and the new fee', async () => {
-	passkey();
+	const { get } = passkey();
 	const rotateKeyset = vi.fn(() => ({ keysetId: '00new' }));
 	await signedIn(['ListKeysets', 'RotateKeyset'], {
 		listKeysets: () => ({
@@ -175,9 +219,17 @@ test('rotating names the keyset it saw and the new fee', async () => {
 	await type(/^Input fee/, '100001', dialog());
 	expect(within(dialog()).getByRole('button', { name: /^Rotate/ })).toHaveProperty(
 		'disabled',
-		true
+		false
 	);
+	await submit();
+	expect(get).not.toHaveBeenCalled();
+	expect(rotateKeyset).not.toHaveBeenCalled();
+	const fee = within(dialog()).getByLabelText(/^Input fee/);
+	expect(fee.getAttribute('aria-invalid')).toBe('true');
+	expect(document.activeElement).toBe(fee);
+	expect(within(dialog()).getByText('Enter a whole number from 0 to 100,000.')).toBeTruthy();
 	await type(/^Input fee/, '0', dialog());
+	expect(fee.getAttribute('aria-invalid')).toBeNull();
 	await submit();
 	await waitFor(() => expect(notice.text).toContain('00new'));
 	expect(sent(rotateKeyset)).toMatchObject({
@@ -217,6 +269,44 @@ test('an admin who cannot change controls sees no switches', async () => {
 	expect(await screen.findByText('Hello')).toBeTruthy();
 	expect(screen.getByText('Override')).toBeTruthy();
 	expect(screen.queryAllByRole('button')).toHaveLength(0);
+});
+
+test('setting a message counts UTF-8 bytes and reports invalid input inline', async () => {
+	const { get } = passkey();
+	const setControls = vi.fn(() => ({}));
+	await signedIn(['GetControls', 'SetControls'], {
+		getControls: () => ({}),
+		setControls
+	});
+	render(Controls);
+	await screen.findByText(/No message is set here/);
+	await press('Set a message');
+	expect(within(dialog()).getByText('0 / 1,024 bytes')).toBeTruthy();
+	const field = within(dialog()).getByLabelText('Message');
+	expect(field.getAttribute('maxlength')).toBeNull();
+	await submit();
+	expect(get).not.toHaveBeenCalled();
+	expect(setControls).not.toHaveBeenCalled();
+	expect(field.getAttribute('aria-invalid')).toBe('true');
+	expect(document.activeElement).toBe(field);
+	expect(within(dialog()).getByText('Enter a message to show wallets.')).toBeTruthy();
+	await type('Message', '😀'.repeat(257), dialog());
+	expect(within(dialog()).getByText('1,028 / 1,024 bytes')).toBeTruthy();
+	await submit();
+	expect(get).not.toHaveBeenCalled();
+	expect(setControls).not.toHaveBeenCalled();
+	expect(field.getAttribute('aria-invalid')).toBe('true');
+	expect(document.activeElement).toBe(field);
+	expect(within(dialog()).getByText('Keep the message within 1,024 bytes.')).toBeTruthy();
+	const longest = '😀'.repeat(256);
+	await type('Message', ` ${longest}\n`, dialog());
+	expect(descriptionOf(field)).toEqual(['1,024 / 1,024 bytes']);
+	await submit();
+	await waitFor(() => expect(notice.text).toBe('The message is set.'));
+	expect(sent(setControls)).toMatchObject({
+		motdUpdate: { case: 'set', value: longest },
+		proof: PASSKEY_PROOF
+	});
 });
 
 test('controls shows the startup MINT_MOTD with its source and no clear button', async () => {
@@ -384,7 +474,12 @@ test('dismissing a message needs a reason', async () => {
 	await press('Dismiss message 4');
 	await submit();
 	expect(dismissMessage).not.toHaveBeenCalled();
+	const reason = within(dialog()).getByLabelText(/^Reason/);
+	expect(reason.getAttribute('aria-invalid')).toBe('true');
+	expect(document.activeElement).toBe(reason);
+	expect(within(dialog()).getByText('Enter a reason for the admin log.')).toBeTruthy();
 	await type(/^Reason/, 'stale', dialog());
+	expect(reason.getAttribute('aria-invalid')).toBeNull();
 	await submit();
 	await waitFor(() => expect(dismissMessage).toHaveBeenCalledOnce());
 	expect(sent(dismissMessage)).toMatchObject({ id: 4n, reason: 'stale' });
@@ -434,7 +529,7 @@ const ADMINS: readonly Method[] = [
 ];
 
 test('a permission is granted with a passkey and an end', async () => {
-	passkey();
+	const { get } = passkey();
 	place.url = new URL(`http://localhost/admins?admin=${OTHER}`);
 	const grantPermission = vi.fn(() => ({}));
 	await signedIn(ADMINS, {
@@ -451,8 +546,17 @@ test('a permission is granted with a passkey and an end', async () => {
 	await press('Grant a permission');
 	const offered = within(dialog()).getByLabelText('Permission') as HTMLSelectElement;
 	expect([...offered.options].map(({ value }) => value)).not.toContain('ListKeysets');
-	await choose('Permission', 'GetSolvency', dialog());
 	await tick('End it at a set time', dialog());
+	await submit();
+	expect(get).not.toHaveBeenCalled();
+	expect(grantPermission).not.toHaveBeenCalled();
+	expect(offered.getAttribute('aria-invalid')).toBe('true');
+	expect(document.activeElement).toBe(offered);
+	expect(within(dialog()).getByText('Pick a permission to grant.')).toBeTruthy();
+	const until = within(dialog()).getByLabelText('Ends at (UTC)');
+	expect(until.getAttribute('aria-invalid')).toBe('true');
+	expect(within(dialog()).getByText('Enter when the permission ends in UTC.')).toBeTruthy();
+	await choose('Permission', 'GetSolvency', dialog());
 	await type('Ends at (UTC)', '2030-01-01T00:00', dialog());
 	await submit();
 	await waitFor(() => expect(notice.text).toBe('GetSolvency is granted.'));
@@ -539,19 +643,32 @@ function mcpToken(name: string, state: typeof ACTIVE | typeof EXPIRED | typeof R
 }
 
 test('an MCP token is created with a passkey and shown once', async () => {
-	passkey();
+	const { get } = passkey();
 	const createMcpToken = vi.fn(() => ({ publicId: 'id-of-laptop', token: MCP_TOKEN }));
 	const listMcpTokens = vi.fn(() => ({ tokens: [mcpToken('laptop', ACTIVE)] }));
 	await signedIn(['ListMcpTokens', 'CreateMcpToken'], { listMcpTokens, createMcpToken });
 	const { container } = render(McpTokens);
 	await screen.findByText('Active');
 	await press('Create a token');
-	const go = () => within(dialog()).getByRole('button', { name: /^Create token/ });
-	expect(go()).toHaveProperty('disabled', true);
-	await type(/^Name/, 'laptop', dialog());
-	expect(go()).toHaveProperty('disabled', true);
-	await type(/^Ends at/, '2030-01-01T00:00', dialog());
-	expect(go()).toHaveProperty('disabled', false);
+	const name = within(dialog()).getByLabelText('Name');
+	const until = within(dialog()).getByLabelText('Ends at (UTC)');
+	await submit();
+	expect(document.activeElement).toBe(name);
+	expect(descriptionOf(name)[0]).toBe('Enter a name for this token.');
+	expect(descriptionOf(until)).toEqual([
+		'Enter when the token ends in UTC.',
+		'At most 30 days from now.'
+	]);
+	await type('Ends at (UTC)', '2030-01-01T00:00', dialog());
+	expect(until.getAttribute('aria-invalid')).toBeNull();
+	for (const bad of [' laptop', '-laptop', 'lap/top', 'läptop', 'a'.repeat(65)]) {
+		await type('Name', bad, dialog());
+		await submit();
+		expect(descriptionOf(name)[0], bad).toMatch(/^Start with a letter or digit/);
+	}
+	expect(get).not.toHaveBeenCalled();
+	expect(createMcpToken).not.toHaveBeenCalled();
+	await type('Name', 'laptop', dialog());
 	await submit();
 	expect(await screen.findByText(MCP_TOKEN)).toBeTruthy();
 	expect(sent(createMcpToken)).toMatchObject({
@@ -606,6 +723,15 @@ test('the first passkey is added with the password', async () => {
 	render(Account);
 	await screen.findByText('You have no passkey yet.');
 	await press('Add a passkey');
+	await submit();
+	expect(finishAddPasskey).not.toHaveBeenCalled();
+	const name = within(dialog()).getByLabelText(/^Name/);
+	const password = within(dialog()).getByLabelText('Current password');
+	expect(name.getAttribute('aria-invalid')).toBe('true');
+	expect(document.activeElement).toBe(name);
+	expect(within(dialog()).getByText('Enter a name for this passkey.')).toBeTruthy();
+	expect(password.getAttribute('aria-invalid')).toBe('true');
+	expect(within(dialog()).getByText('Enter your current password.')).toBeTruthy();
 	await type(/^Name/, ' laptop ', dialog());
 	await type('Current password', 'secret', dialog());
 	await submit();

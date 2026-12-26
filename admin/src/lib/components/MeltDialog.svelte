@@ -3,13 +3,14 @@
 	import { UserError } from '#lib/api/failure.ts';
 	import type { Proof } from '#lib/api/webauthn.ts';
 	import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
+	import Field from '#lib/components/Field.svelte';
 	import { plural, sats } from '#lib/format.ts';
 	import { OutboxState } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
 	import type {
 		PendingMelt,
 		ReconcileStuckMeltResponse
 	} from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
-	import { hex32, reasonGiven, wholeNumber } from '#lib/parse.ts';
+	import { hex32, reasonProblem, wholeNumber } from '#lib/parse.ts';
 
 	interface Props {
 		melt: PendingMelt;
@@ -24,12 +25,24 @@
 	let fee = $state('');
 	let reason = $state('');
 	let checked = $state(false);
+	let preimageError = $state<string | null>(null);
+	let feeError = $state<string | null>(null);
+	let reasonError = $state<string | null>(null);
+	let checkedError = $state<string | null>(null);
 
-	let ready = $derived(
-		checked &&
-			reasonGiven(reason) &&
-			(way === 'release' || (hex32(preimage) !== null && wholeNumber(fee) !== null))
-	);
+	const checkedErrorId = $props.id();
+
+	function validate(): boolean {
+		if (way === 'settle') {
+			preimageError = hex32(preimage) === null ? 'Enter 64 hex characters.' : null;
+			feeError = wholeNumber(fee) === null ? 'Enter a whole number of satoshis.' : null;
+		}
+		reasonError = reasonProblem(reason);
+		checkedError = checked ? null : 'Confirm that you checked this payment in LND.';
+		return (
+			preimageError === null && feeError === null && reasonError === null && checkedError === null
+		);
+	}
 
 	function released() {
 		switch (melt.outboxState) {
@@ -82,7 +95,7 @@
 	confirmLabel={way === 'settle' ? 'Settle melt' : 'Release ecash'}
 	danger
 	stepUp="passkey"
-	{ready}
+	{validate}
 	onconfirm={confirm}
 	{onclose}
 >
@@ -105,36 +118,71 @@
 		</p>
 	{/snippet}
 	{#if way === 'settle'}
-		<label class="field">
-			<span>Payment preimage</span>
-			<input
-				type="text"
-				class="serial"
-				autocomplete="off"
-				spellcheck="false"
-				required
-				bind:value={preimage}
-			/>
-			<small>64 hex characters, from the settled payment in LND.</small>
-		</label>
-		<label class="field">
-			<span>Routing fee paid, in sat</span>
-			<input type="text" inputmode="numeric" autocomplete="off" required bind:value={fee} />
-			<small>Round millisats up. The reserve was {sats(melt.feeReserve)}.</small>
-		</label>
+		<Field
+			label="Payment preimage"
+			error={preimageError}
+			hint="64 hex characters, from the settled payment in LND."
+		>
+			{#snippet children(control)}
+				<input
+					{...control}
+					type="text"
+					class="serial"
+					autocomplete="off"
+					spellcheck="false"
+					required
+					bind:value={preimage}
+					oninput={() => (preimageError = null)}
+				/>
+			{/snippet}
+		</Field>
+		<Field
+			label="Routing fee paid, in sat"
+			error={feeError}
+			hint="Round millisats up. The reserve was {sats(melt.feeReserve)}."
+		>
+			{#snippet children(control)}
+				<input
+					{...control}
+					type="text"
+					inputmode="numeric"
+					autocomplete="off"
+					required
+					bind:value={fee}
+					oninput={() => (feeError = null)}
+				/>
+			{/snippet}
+		</Field>
 	{/if}
-	<label class="field">
-		<span>Reason, kept in the admin log</span>
-		<textarea required maxlength="1024" bind:value={reason}></textarea>
-	</label>
-	<label class="choice">
-		<input type="checkbox" bind:checked />
-		<span>
-			{way === 'settle'
-				? 'I checked in LND that this payment succeeded.'
-				: 'I checked in LND that this payment failed for good.'}
-		</span>
-	</label>
+	<Field label="Reason, kept in the admin log" error={reasonError}>
+		{#snippet children(control)}
+			<textarea
+				{...control}
+				required
+				maxlength="1024"
+				bind:value={reason}
+				oninput={() => (reasonError = null)}></textarea>
+		{/snippet}
+	</Field>
+	<div class="field">
+		<label class="choice">
+			<input
+				type="checkbox"
+				aria-invalid={checkedError !== null ? 'true' : undefined}
+				aria-describedby={checkedError !== null ? checkedErrorId : undefined}
+				bind:checked
+				onchange={() => (checkedError = null)}
+			/>
+			<span>
+				{way === 'settle'
+					? 'I checked in LND that this payment succeeded.'
+					: 'I checked in LND that this payment failed for good.'}
+			</span>
+		</label>
+		{#if checkedError !== null}
+			<p id={checkedErrorId} class="field-error">{checkedError}</p>
+		{/if}
+	</div>
 </ConfirmDialog>
 
 <style>

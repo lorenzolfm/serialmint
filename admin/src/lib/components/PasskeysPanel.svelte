@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
+	import Field from '#lib/components/Field.svelte';
 	import Loadable from '#lib/components/Loadable.svelte';
 	import { api } from '#lib/api/client.ts';
 	import { createPasskey } from '#lib/api/webauthn.ts';
@@ -17,6 +18,7 @@
 	let adding = $state(false);
 	let removing = $state.raw<Passkey | null>(null);
 	let name = $state('');
+	let nameError = $state<string | null>(null);
 	let first = $derived((passkeys.data?.length ?? 0) === 0);
 
 	onMount(() => {
@@ -26,7 +28,13 @@
 
 	function askAdd() {
 		name = '';
+		nameError = null;
 		adding = true;
+	}
+
+	function validateAdd(): boolean {
+		nameError = name.trim() === '' ? 'Enter a name for this passkey.' : null;
+		return nameError === null;
 	}
 
 	async function add(proof: Proof) {
@@ -93,18 +101,26 @@
 		title="Add a passkey?"
 		confirmLabel="Add"
 		stepUp={first ? 'password' : 'passkey-or-password'}
-		ready={name.trim() !== ''}
+		validate={validateAdd}
 		onconfirm={add}
 		onclose={() => (adding = false)}
 	>
 		{#snippet effect()}
 			<p>Whoever holds this passkey can sign in as you and approve actions that move money.</p>
 		{/snippet}
-		<label class="field">
-			<span>Name</span>
-			<input type="text" maxlength="64" autocomplete="off" required bind:value={name} />
-			<small>For example, the device it lives on.</small>
-		</label>
+		<Field label="Name" error={nameError} hint="For example, the device it lives on.">
+			{#snippet children(control)}
+				<input
+					{...control}
+					type="text"
+					maxlength="64"
+					autocomplete="off"
+					required
+					bind:value={name}
+					oninput={() => (nameError = null)}
+				/>
+			{/snippet}
+		</Field>
 	</ConfirmDialog>
 {/if}
 

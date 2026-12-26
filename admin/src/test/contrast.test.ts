@@ -111,6 +111,13 @@ describe('WCAG 2.2 SC 1.4.11 non-text contrast', () => {
 		expect(contrast(color('--mark', scheme), color('--track', scheme))).toBeGreaterThanOrEqual(3);
 	});
 
+	test('an invalid checkbox or radio still shows the focus ring', () => {
+		const rule = appCss.split('outline: 2px solid var(--bad)')[0]?.split('}').at(-1) ?? '';
+		const selectors = rule.split('{')[0]?.split(',') ?? [];
+		expect(selectors).toHaveLength(2);
+		for (const selector of selectors) expect(selector).toMatch(/:not\(:focus-visible\)\s*$/);
+	});
+
 	test('focus-visible outlines use 3px solid var(--copper) with 2px offset', () => {
 		const ring = 'outline:\\s*3px solid var\\(--copper\\);\\s*outline-offset:\\s*2px;';
 		expect(appCss).toMatch(new RegExp(`:focus-visible\\s*\\{\\s*${ring}\\s*\\}`));

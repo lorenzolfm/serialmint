@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
+	import Field from '#lib/components/Field.svelte';
 	import Gate from '#lib/components/Gate.svelte';
 	import Loadable from '#lib/components/Loadable.svelte';
 	import MoreRows from '#lib/components/MoreRows.svelte';
@@ -8,7 +9,7 @@
 	import { api } from '#lib/api/client.ts';
 	import { ago, dateTime, plural } from '#lib/format.ts';
 	import type { DeadMessage } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
-	import { reasonGiven } from '#lib/parse.ts';
+	import { reasonProblem } from '#lib/parse.ts';
 	import { redactJson, redactText } from '#lib/redact.ts';
 	import { Paged } from '#lib/state/loaded.svelte.ts';
 	import { notice } from '#lib/state/notice.svelte.ts';
@@ -21,6 +22,7 @@
 
 	let picked = $state.raw<{ message: DeadMessage; way: 'revive' | 'dismiss' } | null>(null);
 	let reason = $state('');
+	let reasonError = $state<string | null>(null);
 
 	onMount(() => {
 		if (session.can('ListDeadMessages')) void messages.refresh();
@@ -29,7 +31,14 @@
 
 	function ask(message: DeadMessage, way: 'revive' | 'dismiss') {
 		reason = '';
+		reasonError = null;
 		picked = { message, way };
+	}
+
+	function validate(): boolean {
+		if (picked?.way !== 'dismiss') return true;
+		reasonError = reasonProblem(reason);
+		return reasonError === null;
 	}
 
 	async function confirm() {
@@ -132,7 +141,7 @@
 		title={way === 'revive' ? `Revive message ${message.id}?` : `Dismiss message ${message.id}?`}
 		confirmLabel={way === 'revive' ? 'Revive message' : 'Delete message'}
 		danger={way === 'dismiss'}
-		ready={way === 'revive' || reasonGiven(reason)}
+		{validate}
 		onconfirm={confirm}
 		onclose={() => (picked = null)}
 	>
@@ -146,10 +155,16 @@
 			{/if}
 		{/snippet}
 		{#if way === 'dismiss'}
-			<label class="field">
-				<span>Reason, kept in the admin log</span>
-				<textarea required maxlength="1024" bind:value={reason}></textarea>
-			</label>
+			<Field label="Reason, kept in the admin log" error={reasonError}>
+				{#snippet children(control)}
+					<textarea
+						{...control}
+						required
+						maxlength="1024"
+						bind:value={reason}
+						oninput={() => (reasonError = null)}></textarea>
+				{/snippet}
+			</Field>
 		{/if}
 	</ConfirmDialog>
 {/if}

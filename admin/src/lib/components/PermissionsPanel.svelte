@@ -2,6 +2,7 @@
 	import { onMount } from 'svelte';
 	import Badge from '#lib/components/Badge.svelte';
 	import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
+	import Field from '#lib/components/Field.svelte';
 	import Loadable from '#lib/components/Loadable.svelte';
 	import { api, methodName, methodPath } from '#lib/api/client.ts';
 	import type { Method } from '#lib/api/client.ts';
@@ -34,6 +35,8 @@
 	let method = $state<Method | ''>('');
 	let ends = $state(false);
 	let until = $state('');
+	let methodError = $state<string | null>(null);
+	let untilError = $state<string | null>(null);
 
 	let live = $derived(permissions.data?.filter((one) => isLive(one)) ?? []);
 	let past = $derived(permissions.data?.filter((one) => !isLive(one)) ?? []);
@@ -50,12 +53,21 @@
 		method = '';
 		ends = false;
 		until = '';
+		methodError = null;
+		untilError = null;
 		asking = 'grant';
 	}
 
 	function askRevoke(held: Permission) {
 		method = methodName(held.method) as Method;
 		asking = 'revoke';
+	}
+
+	function validate(): boolean {
+		if (asking !== 'grant') return true;
+		methodError = method === '' ? 'Pick a permission to grant.' : null;
+		untilError = ends && expiry === null ? 'Enter when the permission ends in UTC.' : null;
+		return methodError === null && untilError === null;
 	}
 
 	async function confirm(proof: Proof) {
@@ -183,7 +195,7 @@
 		confirmLabel={asking === 'grant' ? 'Grant permission' : 'Revoke permission'}
 		danger={asking === 'revoke'}
 		stepUp="passkey"
-		ready={method !== '' && (!ends || expiry !== null)}
+		{validate}
 		onconfirm={confirm}
 		onclose={() => (asking = null)}
 	>
@@ -206,23 +218,34 @@
 			{/if}
 		{/snippet}
 		{#if asking === 'grant'}
-			<label class="field">
-				<span>Permission</span>
-				<select required bind:value={method}>
-					<option value="" disabled>Pick one</option>
-					{#each grantable as one (one)}<option value={one}>{one}</option>{/each}
-				</select>
-				{#if method !== ''}<small>{meaningOf(method)}</small>{/if}
-			</label>
+			<Field
+				label="Permission"
+				error={methodError}
+				hint={method === '' ? undefined : meaningOf(method)}
+			>
+				{#snippet children(control)}
+					<select {...control} required bind:value={method} onchange={() => (methodError = null)}>
+						<option value="" disabled>Pick one</option>
+						{#each grantable as one (one)}<option value={one}>{one}</option>{/each}
+					</select>
+				{/snippet}
+			</Field>
 			<label class="choice">
-				<input type="checkbox" bind:checked={ends} />
+				<input type="checkbox" bind:checked={ends} onchange={() => (untilError = null)} />
 				<span>End it at a set time</span>
 			</label>
 			{#if ends}
-				<label class="field">
-					<span>Ends at (UTC)</span>
-					<input type="datetime-local" required bind:value={until} />
-				</label>
+				<Field label="Ends at (UTC)" error={untilError}>
+					{#snippet children(control)}
+						<input
+							{...control}
+							type="datetime-local"
+							required
+							bind:value={until}
+							oninput={() => (untilError = null)}
+						/>
+					{/snippet}
+				</Field>
 			{/if}
 		{/if}
 	</ConfirmDialog>

@@ -2,6 +2,7 @@
 	import { onMount } from 'svelte';
 	import Badge from '#lib/components/Badge.svelte';
 	import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
+	import Field from '#lib/components/Field.svelte';
 	import Gate from '#lib/components/Gate.svelte';
 	import Identifier from '#lib/components/Identifier.svelte';
 	import Loadable from '#lib/components/Loadable.svelte';
@@ -23,6 +24,7 @@
 
 	let rotating = $state.raw<Keyset | null>(null);
 	let fee = $state('');
+	let feeError = $state<string | null>(null);
 	let active = $derived(keysets.data?.find(({ status }) => status.case === 'active'));
 	let newFee = $derived.by(() => {
 		const parsed = wholeNumber(fee);
@@ -36,7 +38,21 @@
 
 	function open(keyset: Keyset) {
 		fee = String(keyset.inputFeePartsPerThousand);
+		feeError = null;
 		rotating = keyset;
+	}
+
+	function validateFee(): boolean {
+		if (fee.trim() === '') {
+			feeError = 'Enter an input fee in ppk.';
+			return false;
+		}
+		if (newFee === null) {
+			feeError = `Enter a whole number from 0 to ${number(FEE_MAX)}.`;
+			return false;
+		}
+		feeError = null;
+		return true;
 	}
 
 	async function rotate(proof: Proof) {
@@ -130,7 +146,7 @@
 		confirmLabel="Rotate keyset"
 		danger
 		stepUp="passkey"
-		ready={newFee !== null}
+		validate={validateFee}
 		onconfirm={rotate}
 		onclose={() => (rotating = null)}
 	>
@@ -142,12 +158,22 @@
 			</p>
 			<p>Ecash already out stays spendable, at the fee it was made with.</p>
 		{/snippet}
-		<label class="field">
-			<span>Input fee for the new keyset, in ppk</span>
-			<input type="text" inputmode="numeric" autocomplete="off" required bind:value={fee} />
-			<small>
-				From 0 to {number(FEE_MAX)}. It is {number(rotating.inputFeePartsPerThousand)} ppk now.
-			</small>
-		</label>
+		<Field
+			label="Input fee for the new keyset, in ppk"
+			error={feeError}
+			hint="From 0 to {number(FEE_MAX)}. It is {number(rotating.inputFeePartsPerThousand)} ppk now."
+		>
+			{#snippet children(control)}
+				<input
+					{...control}
+					type="text"
+					inputmode="numeric"
+					autocomplete="off"
+					required
+					bind:value={fee}
+					oninput={() => (feeError = null)}
+				/>
+			{/snippet}
+		</Field>
 	</ConfirmDialog>
 {/if}

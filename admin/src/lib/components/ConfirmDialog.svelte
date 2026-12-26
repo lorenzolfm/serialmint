@@ -5,6 +5,7 @@
 	import { passwordProof } from '#lib/api/second-factor.ts';
 	import { passkeyProof } from '#lib/api/webauthn.ts';
 	import type { Proof } from '#lib/api/webauthn.ts';
+	import Field from '#lib/components/Field.svelte';
 
 	type Approval =
 		| { stepUp?: 'none'; onconfirm: () => Promise<void> }
@@ -17,7 +18,7 @@
 		title: string;
 		confirmLabel: string;
 		danger?: boolean;
-		ready?: boolean;
+		validate?: () => boolean;
 		effect: Snippet;
 		children?: Snippet;
 		onclose: () => void;
@@ -27,7 +28,7 @@
 		title,
 		confirmLabel,
 		danger = false,
-		ready = true,
+		validate,
 		effect,
 		children,
 		onclose,
@@ -39,6 +40,7 @@
 	let unmounted = false;
 	let busy = $state(false);
 	let error = $state<string | null>(null);
+	let passwordError = $state<string | null>(null);
 	let withPassword = $state(false);
 	let password = $state('');
 	let code = $state('');
@@ -70,9 +72,16 @@
 
 	async function confirm(event: SubmitEvent) {
 		event.preventDefault();
-		if (busy || !ready) return;
-		busy = true;
+		if (busy) return;
 		error = null;
+		const fieldsValid = validate?.() ?? true;
+		passwordError = needsPassword && password === '' ? 'Enter your current password.' : null;
+		if (!fieldsValid || passwordError !== null) {
+			await tick();
+			dialog.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus();
+			return;
+		}
+		busy = true;
 		try {
 			if (approval.stepUp === undefined || approval.stepUp === 'none') {
 				await approval.onconfirm();
@@ -101,6 +110,11 @@
 		if (!busy) dialog.close();
 	}
 
+	function togglePassword() {
+		withPassword = !withPassword;
+		passwordError = null;
+	}
+
 	function cancel(event: Event) {
 		event.preventDefault();
 		dismiss();
@@ -114,15 +128,23 @@
 </script>
 
 <dialog bind:this={dialog} aria-labelledby={heading} oncancel={cancel} onclose={closed}>
-	<form class="stack" onsubmit={(event) => void confirm(event)}>
+	<form class="stack" novalidate onsubmit={(event) => void confirm(event)}>
 		<h2 id={heading}>{title}</h2>
 		<div class="effect stack">{@render effect()}</div>
 		{@render children?.()}
 		{#if needsPassword}
-			<label class="field">
-				<span>Current password</span>
-				<input type="password" autocomplete="current-password" required bind:value={password} />
-			</label>
+			<Field label="Current password" error={passwordError}>
+				{#snippet children(control)}
+					<input
+						{...control}
+						type="password"
+						autocomplete="current-password"
+						required
+						bind:value={password}
+						oninput={() => (passwordError = null)}
+					/>
+				{/snippet}
+			</Field>
 			<label class="field">
 				<span>Authenticator or recovery code</span>
 				<input type="text" autocomplete="one-time-code" bind:value={code} />
@@ -132,7 +154,7 @@
 			<p class="small soft">Your browser will ask for your passkey to approve this.</p>
 		{/if}
 		{#if stepUp === 'passkey-or-password'}
-			<button type="button" class="quiet compact" onclick={() => (withPassword = !withPassword)}>
+			<button type="button" class="quiet compact" onclick={togglePassword}>
 				{withPassword ? 'Use a passkey instead' : 'Use your password instead'}
 			</button>
 		{/if}
@@ -141,7 +163,7 @@
 		{/if}
 		<div class="row actions">
 			<button type="button" disabled={busy} onclick={dismiss}>Cancel</button>
-			<button type="submit" class={danger ? 'danger' : 'primary'} disabled={busy || !ready}>
+			<button type="submit" class={danger ? 'danger' : 'primary'} disabled={busy}>
 				{busy ? 'Working…' : label}
 			</button>
 		</div>
