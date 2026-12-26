@@ -485,7 +485,7 @@ async fn post_melt(
 
     let deadline = tokio::time::Instant::now() + MELT_WAIT_MAX;
     for _ in 0..WATCH_UPDATES_MAX {
-        match tokio::time::timeout_at(deadline, watcher.next()).await {
+        match tokio::time::timeout_at(deadline, watcher.next_without_idle()).await {
             Ok(Ok(updated)) => {
                 if updated.quote.paid_at().is_some() {
                     return Ok(axum::Json(format_quote_response(
