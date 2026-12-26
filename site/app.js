@@ -66,82 +66,38 @@
     });
   }
 
-  const P = 2n ** 256n - 2n ** 32n - 977n;
-  const mod = (a) => ((a % P) + P) % P;
-  const invert = (a) => {
-    let [r, s, x, y] = [P, mod(a), 0n, 1n];
-    while (s) {
-      const q = r / s;
-      [r, s, x, y] = [s, r - q * s, y, x - q * y];
-    }
-    return mod(x);
-  };
-  const power = (base, exponent) => {
-    let result = 1n;
-    for (let b = base, e = exponent; e; e >>= 1n) {
-      if (e & 1n) result = mod(result * b);
-      b = mod(b * b);
-    }
-    return result;
-  };
-  const add = (a, b) => {
-    if (!a) return b;
-    if (!b) return a;
-    if (a[0] === b[0] && a[1] !== b[1]) return null;
-    const m =
-      a[0] === b[0]
-        ? mod(3n * a[0] * a[0] * invert(2n * a[1]))
-        : mod((b[1] - a[1]) * invert(b[0] - a[0]));
-    const x = mod(m * m - a[0] - b[0]);
-    return [x, mod(m * (a[0] - x) - a[1])];
-  };
-  const times = (scalar, point) => {
-    let result = null;
-    for (let k = scalar, p = point; k; k >>= 1n) {
-      if (k & 1n) result = add(result, p);
-      p = add(p, p);
-    }
-    return result;
-  };
-  const decode = (hex) => {
-    const x = BigInt(`0x${hex.slice(2)}`),
-      y = power(mod(x * x * x + 7n), (P + 1n) / 4n);
-    return [x, (y & 1n) === BigInt(Number(hex.slice(0, 2)) - 2) ? y : P - y];
-  };
-  const encode = ([x, y]) => (y & 1n ? "03" : "02") + x.toString(16).padStart(64, "0");
-
-  const gave = $("#gave"),
+  const replies = $$("[data-reply]"),
+    signed = replies[0].textContent,
+    refused = replies[1].textContent,
     note = $("#labnote"),
-    room = note.closest(".room"),
-    resealed =
-      "New envelope, new signature, same coin. Your browser just worked it out on the real curve.";
-  room.dataset.room = room.textContent.replace(note.textContent, resealed);
-  let coinPoint = null,
-    mintKey = null,
-    rolling = 0;
-  $("#reseal").addEventListener("click", () => {
-    coinPoint ??= decode($("#came").textContent);
-    mintKey ??= decode("03139f288330098a85f9748130ac0c9cc59c2ed6e314d19c76f8ac54b536cf3cf8");
-    const envelope = crypto
-      .getRandomValues(new Uint8Array(32))
-      .reduce((sum, byte) => sum * 256n + BigInt(byte), 0n);
-    const signed = encode(add(coinPoint, times(envelope, mintKey)));
-    note.textContent = resealed;
-    announceStatus(resealed);
-    clearInterval(rolling);
+    noteRoom = note.closest(".room"),
+    names = ["A", "B"];
+  const verdict = (winner) =>
+    `Wallet ${names[winner]} got there first. Wallet ${names[1 - winner]} is told why it didn’t.`;
+  for (const reply of replies) reply.parentElement.dataset.room = refused;
+  noteRoom.dataset.room = noteRoom.textContent;
+  let racing = 0;
+  $("#race").addEventListener("click", () => {
+    const winner = crypto.getRandomValues(new Uint8Array(1))[0] & 1;
+    const show = (wallet) => {
+      replies[wallet].textContent = wallet === winner ? signed : refused;
+    };
+    const finish = () => {
+      show(1 - winner);
+      note.textContent = verdict(winner);
+      announceStatus(verdict(winner));
+    };
+    clearTimeout(racing);
     if (still.matches) {
-      gave.textContent = signed;
+      show(winner);
+      finish();
       return;
     }
-    let shown = 0;
-    rolling = setInterval(() => {
-      shown += 6;
-      const rest = [...crypto.getRandomValues(new Uint8Array(66))]
-        .map((byte) => (byte & 15).toString(16))
-        .join("");
-      gave.textContent = signed.slice(0, shown) + rest.slice(Math.min(shown, 66));
-      if (shown >= 66) clearInterval(rolling);
-    }, 40);
+    for (const reply of replies) reply.textContent = "…";
+    racing = setTimeout(() => {
+      show(winner);
+      racing = setTimeout(finish, 350);
+    }, 450);
   });
 
   if (root.classList.contains("live")) {
@@ -176,8 +132,8 @@
 
     const hero = { sun: $("#sun"), open: $(".open"), under: $(".under"), rose: $(".hero .rose") };
     const strip = $(".strip"),
-      paid = $("#paid"),
-      invoiceSay = $(".invoice .say");
+      always = $("#always"),
+      isolationSay = $(".isolation .say");
     const rig = $(".rig"),
       machines = $$(".machine"),
       fore = $(".fore"),
@@ -196,26 +152,35 @@
     const shells = [$(".env .back"), $(".env .front"), out],
       acts = $$(".acts li"),
       digits = $(".slip .serial");
-    const amount = $("#amount"),
-      authored = Number(amount.textContent),
+    const clock = $("#clock"),
+      noon = 12 * 3600,
+      clockFrom = noon - 90,
+      struckFor = 4,
+      jobs = $$(".roster li"),
       coins = $$(".coins li"),
-      coinsList = $(".coins"),
-      purseSay = $(".purse .say");
+      roster = $(".roster"),
+      cronsSay = $(".crons .say");
     const roller = $(".roller"),
       road = $(".road"),
       stops = $$(".stop"),
-      hands = $(".hands .stage"),
-      handsSay = $(".hands .say");
+      postgres = $(".postgres .stage"),
+      postgresSay = $(".postgres .say");
     const [one, two] = $$(".act"),
-      spent = $("#spent");
+      inhouse = $("#inhouse");
     const truth = $(".truth"),
       set = $(".set"),
       footer = set.parentElement,
       farewell = $("footer .rose");
 
-    const count = (value) => {
-      amount.textContent = value;
-      for (const li of coins) li.classList.toggle("on", (value & Number(li.dataset.v)) !== 0);
+    const tell = (seconds) => {
+      clock.textContent = [seconds / 3600, (seconds / 60) % 60, seconds % 60]
+        .map((part) => String(Math.floor(part)).padStart(2, "0"))
+        .join(":");
+      coins.forEach((coin, i) => {
+        const struck = seconds % Number(coin.dataset.every) < struckFor;
+        coin.classList.toggle("on", struck);
+        jobs[i].classList.toggle("on", struck);
+      });
     };
     const scenes = {
       hero(p) {
@@ -232,13 +197,13 @@
         slide(hero.under, 1 - span(p, 0.68, 0.8));
         spin(hero.rose, p * 34, 1 + 0.12 * p);
       },
-      invoice(p, q) {
-        strip.style.transform = `translateX(${mix(W * 0.9, -lay.strip * 0.62, q)}px)`;
+      isolation(p, q) {
+        strip.style.transform = `translateX(${mix(lay.strip, 0, span(q, 0, 0.54))}px)`;
         const k = span(p, 0.5, 0.62);
-        paid.style.opacity = span(p, 0.5, 0.54);
-        paid.style.transform = `rotate(-9deg) scale(${mix(2.6, 1, k * k * k)})`;
+        always.style.opacity = span(p, 0.5, 0.54);
+        always.style.transform = `rotate(-9deg) scale(${mix(2.6, 1, k * k * k)})`;
       },
-      press(p) {
+      outbox(p) {
         const at = [
           [-1, 0.13],
           [0.155, 0.29],
@@ -251,7 +216,8 @@
             go = span(p, at[i][1] - 0.014, at[i][1]);
           slide(el, 1 - come - go);
         });
-        digits.style.clipPath = `inset(0 0 ${100 - Math.ceil(span(p, 0.005, 0.1) * 4) * 25}% 0)`;
+        const written = Math.ceil(span(p, 0.005, 0.1) * 3) / 3;
+        digits.style.clipPath = `inset(0 0 ${100 - written * 100}% 0)`;
         const [shell, inner] = track(p, [
           [0.13, 620, 0],
           [0.17, 620, -30],
@@ -315,12 +281,10 @@
         const face = mix(-90, 0, 1 - (1 - coin) ** 3);
         born.style.transform = `rotateY(${face}deg) scale(${mix(0.6, 1, ease(coin))})`;
       },
-      purse(p) {
-        const value =
-          p > 0.86 ? 1000 : Math.max(1, Math.round(Math.exp(Math.log(1000) * span(p, 0.02, 0.86))));
-        count(value);
+      crons(p) {
+        tell(Math.floor(mix(clockFrom, noon, span(p, 0.02, 0.86))));
       },
-      hands(p) {
+      postgres(p) {
         const { g, R, top, last } = lay,
           k = (Math.PI * 2) / 1200,
           A = 70;
@@ -339,44 +303,50 @@
           el.style.opacity = span(world, 930 + i * 1200, 1200 + i * 1200);
         });
       },
-      again(p) {
+      verdict(p) {
         const go = span(p, 0.5, 0.6);
         slide(one, -span(go, 0, 0.5));
         slide(two, 1 - span(go, 0.5, 1));
         const k = span(p, 0.74, 0.82);
-        spent.style.opacity = span(p, 0.74, 0.765) * 0.95;
-        spent.style.transform = `rotate(-11deg) scale(${mix(2.6, 1, k ** 3)})`;
+        inhouse.style.opacity = span(p, 0.74, 0.765) * 0.95;
+        inhouse.style.transform = `rotate(-11deg) scale(${mix(2.6, 1, k ** 3)})`;
       },
     };
 
     const tall = matchMedia("(min-height: 561px)"),
-      taller = matchMedia("(min-height: 761px)");
+      taller = matchMedia("(min-height: 761px)"),
+      upright = matchMedia("(max-width: 1000px) and (orientation: portrait)");
+    const rollerAcross = () => Math.round(Math.min(W, H) * (narrow ? 0.3 : 0.22));
     const taleEnd = () => hero.open.offsetTop + hero.open.offsetHeight - 22;
     const highest = (els) => Math.max(...els.map((el) => el.offsetHeight));
     const fits = {
       hero: (room) =>
         taleEnd() <= room * 0.8 && room * 0.05 + hero.under.offsetHeight <= room - 16,
-      invoice: (room) =>
-        room * 0.13 + invoiceSay.offsetHeight <= room * 0.94 - strip.offsetHeight * 0.9,
-      press: (room) => room * (narrow ? 0.07 : 0.08) + highest(acts) <= room - 756 * u + 8,
-      purse(room) {
-        const { top } = purseSay.getBoundingClientRect(),
-          { bottom } = coinsList.getBoundingClientRect();
+      isolation: (room) =>
+        room * 0.13 + isolationSay.offsetHeight <= room * 0.66 - strip.offsetHeight,
+      outbox: (room) => room * (narrow ? 0.07 : 0.08) + highest(acts) <= room - 756 * u + 8,
+      crons(room) {
+        const { top } = cronsSay.getBoundingClientRect(),
+          { bottom } = roster.getBoundingClientRect();
         return room * (narrow ? 0.07 : 0.08) + bottom - top <= room - 16;
       },
-      hands: (room) => room * (narrow ? 0.07 : 0.09) + handsSay.offsetHeight <= room - 16,
-      again: (room) => highest([one, two]) <= room - 16,
+      postgres(room) {
+        const crest = ((upright.matches ? 410 : 330) * road.offsetHeight) / 560;
+        const said = room * (narrow ? 0.07 : 0.09) + postgresSay.offsetHeight;
+        return said <= room - crest - rollerAcross();
+      },
+      verdict: (room) => highest([one, two]) <= room - 16,
     };
     const unpin = (pin) => {
       for (const el of pin.el.querySelectorAll("[style]")) el.removeAttribute("style");
       if (pin.el.contains(hero.sun)) hero.sun.classList.remove("flat");
-      if (pin.el.contains(amount)) count(authored);
+      if (pin.el.contains(clock)) tell(noon);
     };
     const pins = $$(".pin").map((el) => ({
       el,
       draw: scenes[el.dataset.pin],
       fits: fits[el.dataset.pin],
-      tall: el.dataset.pin === "again" ? taller : tall,
+      tall: el.dataset.pin === "verdict" ? taller : tall,
       flow: false,
       top: 0,
       run: 1,
@@ -398,7 +368,7 @@
         if (flows[i] && !pin.flow) unpin(pin);
         pin.flow = flows[i];
       });
-      hands.style.setProperty("--r2", `${Math.round(Math.min(W, H) * (narrow ? 0.34 : 0.22))}px`);
+      postgres.style.setProperty("--r2", `${rollerAcross()}px`);
       const clear = taleEnd() + hero.sun.offsetWidth / 2 - room / 2;
       lay = {
         dawn: Math.max(narrow ? 0.42 : 0.43, clear / H),
@@ -406,7 +376,7 @@
         R: roller.offsetWidth / 2,
         top: road.offsetTop,
         last: stops[2].offsetWidth,
-        strip: strip.offsetWidth,
+        strip: strip.firstElementChild.offsetWidth + W * 0.4,
         truth: place(truth),
         footer: place(footer),
       };
@@ -451,14 +421,13 @@
       };
     };
     const resized = new ResizeObserver(perFrame(measure));
-    const copies = [hero.open, hero.under, invoiceSay, ...acts, purseSay, handsSay, one, two];
-    for (const el of [document.body, ...copies, amount.parentElement, coinsList])
-      resized.observe(el);
+    const copies = [hero.open, hero.under, isolationSay, ...acts, cronsSay, postgresSay, one, two];
+    for (const el of [document.body, ...copies, clock, roster]) resized.observe(el);
     one.addEventListener("focusin", ({ target }) => {
-      const againPin = pins.at(-1);
+      const verdictPin = pins.find((pin) => pin.el.contains(one));
       const moved = Number(one.style.getPropertyValue("--slide")) !== 0;
-      if (!againPin.flow && moved && target.matches(":focus-visible"))
-        scrollTo({ top: againPin.top + againPin.run * 0.25 });
+      if (!verdictPin.flow && moved && target.matches(":focus-visible"))
+        scrollTo({ top: verdictPin.top + verdictPin.run * 0.25 });
     });
     addEventListener("scroll", perFrame(draw), { passive: true });
     addEventListener("resize", measure);

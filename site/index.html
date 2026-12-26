@@ -3,25 +3,25 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>serialmint, a Cashu mint</title>
+<title>serialmint, an opinionated Cashu mint</title>
 <meta name="description"
-content="A self-hosted Cashu mint: ecash over Lightning that can't be traced back to you.">
+content="A Cashu mint with the big choices made: Postgres only, every transaction serializable.">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="serialmint">
 <meta property="og:url" content="https://serialmint.lorenzo.sh/">
-<meta property="og:title" content="Struck blind: serialmint, a Cashu mint">
+<meta property="og:title" content="serialmint, an opinionated Cashu mint">
 <meta property="og:description"
-content="Pay over Lightning, get ecash the mint can't trace back to you.">
+content="Postgres only, every transaction serializable, crons and outbox written in-house.">
 <meta property="og:image" content="https://serialmint.lorenzo.sh/share.jpg">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="A copper coin under the words Struck blind">
+<meta property="og:image:alt" content="A copper coin under the word Opinionated">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="Struck blind: serialmint, a Cashu mint">
+<meta name="twitter:title" content="serialmint, an opinionated Cashu mint">
 <meta name="twitter:description"
-content="Pay over Lightning, get ecash the mint can't trace back to you.">
+content="Postgres only, every transaction serializable, crons and outbox written in-house.">
 <meta name="twitter:image" content="https://serialmint.lorenzo.sh/share.jpg">
-<meta name="twitter:image:alt" content="A copper coin under the words Struck blind">
+<meta name="twitter:image:alt" content="A copper coin under the word Opinionated">
 <meta name="theme-color" content="#9ad9bd">
 <link rel="canonical" href="https://serialmint.lorenzo.sh/">
 <link rel="icon" type="image/svg+xml" href="favicon.svg">
@@ -153,163 +153,23 @@ href="https://github.com/lorenzolfm/serialmint">GitHub</a></nav>
 <div class="rose dawn" aria-hidden="true"><svg class="a"><use href="#r1"/></svg><svg class="b"><use
 href="#r4"/></svg></div>
 <div class="open">
-<h1>Struck blind</h1>
-<p class="haze tale">serialmint is a Cashu mint. Pay it over Lightning and it strikes you digital
-coins. When one comes back, it knows the coin is good. It can't tell that it was yours.</p>
+<h1>Opinionated</h1>
+<p class="haze tale">serialmint is an opinionated Cashu mint. It issues ecash over Lightning, and
+the big choices are already made: one database, one isolation level, one kind of node.</p>
 </div>
 <div class="coin" id="sun" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><img
 class="obverse" fetchpriority="high" src="coin-eye.svg" alt="" width="1000" height="1000"><img
 class="reverse" src="coin-64.svg" alt="" width="1000" height="1000"></div>
-<p class="haze under">Follow one coin through the press. It’s real: a test mint struck it for this
-page, and the numbers you’ll see are its own.</p>
+<p class="haze under">Heads, it’s Postgres. Tails, it’s Postgres. Some things here aren’t
+settings.</p>
 </div>
 </section>
-
-<section class="pin invoice paper" data-pin="invoice">
+<section class="pin postgres paper" data-pin="postgres">
 <div class="stage">
-<p class="strip" aria-hidden="true"><span
->lnbcrt640n1pmnt9qqdqhvys8qun0vdjhxueqw3jhxaqpp5qurswpc8qurswpc8qurswpc8qurswpc8qurswpc8</span><span
->qurswpc8qurssp5venxvenxvenxvenxvenxvenxvenxvenx</span></p>
-<div class="say"><h2>Someone pays</h2><p>A wallet asks the mint for 64 sat and gets a Lightning
-invoice. Once it’s paid, the mint owes 64 sat worth of signatures.</p></div>
-<p class="stamp" id="paid" aria-hidden="true">Paid</p>
-</div>
-</section>
-
-<section class="pin press ink" data-pin="press">
-<div class="stage">
-<ol class="acts">
-<li><h2>The wallet makes up a secret</h2><p>A long random number, written on a slip of paper. The
-mint doesn’t get to see it.</p></li>
-<li><h2>It seals the secret in an envelope</h2><p>David Chaum’s own picture, from 1983: an envelope
-lined with carbon paper. Here the envelope is a second random number, mixed in with curve
-arithmetic.</p></li>
-<li><h2>The press comes down</h2><p>The mint signs the outside with its key for 64 sat, and the
-carbon carries the mark through. All it ever saw was a sealed envelope.</p></li>
-<li><h2>Only the wallet can open it</h2><p>Take the second number away and the signature is left on
-the secret itself.</p></li>
-<li><h2>That’s a coin</h2><p>A secret, and a signature only the mint could have made. It’s worth 64
-sat to whoever holds it.</p></li>
-</ol>
-<div class="rig" aria-hidden="true">
-<svg class="shock"><use href="#r1"/></svg>
-<div class="machine"><svg class="frame" viewBox="0 0 1200 800" aria-hidden="true"><g class="m2"
-><rect x="262" y="130" width="66" height="530"/><rect x="872" y="130" width="66" height="530"/></g
-><path class="ln" d="M262.1 150V640M262.8 150V640M264.1 150V640M266 150V640M268.6 150V640M271.7 150
-V640M275.2 150V640M279.2 150V640M283.5 150V640M288 150V640M292.6 150V640M297.4 150V640M302 150V640
-M306.5 150V640M310.8 150V640M314.8 150V640M318.3 150V640M321.4 150V640M324 150V640M325.9 150V640
-M327.2 150V640M327.9 150V640M872.1 150V640M872.8 150V640M874.1 150V640M876 150V640M878.6 150V640
-M881.7 150V640M885.2 150V640M889.2 150V640M893.5 150V640M898 150V640M902.6 150V640M907.4 150V640M912
-150V640M916.5 150V640M920.8 150V640M924.8 150V640M928.3 150V640M931.4 150V640M934 150V640M935.9 150
-V640M937.2 150V640M937.9 150V640"/><g class="m3"><path d="M248 640H342V622H336V610H254V622H248Z"
-/><path d="M858 640H952V622H946V610H864V622H858Z"/></g><path class="ln" d="M250 614H340M250 619H340
-M250 624H340M250 629H340M250 634H340M860 614H950M860 619H950M860 624H950M860 629H950M860 634H950"
-/><path class="m3" d="M236 640H964L1010 690H190Z"/><path class="ln fine" d="M231.4 645H968.6M226.6
-650.2H973.4M221.8 655.4H978.2M217 660.6H983M212.3 665.8H987.7M207.5 671H992.5M202.7 676.2H997.3
-M197.9 681.4H1002.1M193.1 686.6H1006.9"/><path class="m2" d="M190 690H1010V738H190Z"/><path
-class="ln" d="M190 694H1010M190 697.2H1010M190 700.7H1010M190 704.5H1010M190 708.6H1010M190 713.2
-H1010M190 718.1H1010M190 723.4H1010M190 729.3H1010M190 735.7H1010"/><path class="m1" d="M222 738H978
-V800H222Z"/><path class="ln fine" d="M222 742H978M222 745H978M222 748.4H978M222 752.1H978M222 756.3
-H978M222 761.1H978M222 766.3H978M222 772.3H978M222 778.9H978M222 786.3H978M222 794.6H978"/></svg
-></div>
-<div class="env">
-<div class="back shell"></div>
-<div class="slip"><span class="serial"><b>c68c4855</b><b>d37caa08</b><b>00e21722</b><b>6ef7ab1a</b
-></span><svg class="copy"><use href="#r3"/><use href="#r2"/></svg></div>
-<div class="front shell"><svg viewBox="0 0 440 290"><path class="side" d="M0 0L220 168L0 290ZM440 0
-L220 168L440 290Z"/><path class="fold" d="M0 290L196 142Q220 126 244 142L440 290Z"/><path class="el"
-d="M0 0L200 150M440 0L240 150M0 290L196 142Q220 126 244 142L440 290"/></svg></div>
-<div class="flap shell"><svg viewBox="0 0 440 180"><path class="lining" d="M0 0H440L240 164Q220 180
-200 164Z"/><path class="outer" d="M0 0H440L240 164Q220 180 200 164Z"/><path class="el" d="M0 0L200
-164Q220 180 240 164L440 0"/></svg></div>
-<p class="serial out shell">030cf5d6…4d3850cd</p>
-<img class="seal shell" src="coin-eye.svg" alt="" width="1000" height="1000">
-</div>
-<div class="machine fore"><div class="shaft"><svg class="ram" viewBox="0 0 1200 800"
-aria-hidden="true"><g transform="translate(0 60)"><clipPath id="bolt"><rect x="572" y="-90"
-width="56" height="300"/></clipPath><rect class="m2" x="572" y="-90" width="56" height="300"/><g
-clip-path="url(#bolt)"><path class="thread" transform="translate(0 -260)" d="M572 -10C574 -1 626 -7
-628 2M572 5C574 14 626 8 628 17M572 20C574 29 626 23 628 32M572 35C574 44 626 38 628 47M572 50C574
-59 626 53 628 62M572 65C574 74 626 68 628 77M572 80C574 89 626 83 628 92M572 95C574 104 626 98 628
-107M572 110C574 119 626 113 628 122M572 125C574 134 626 128 628 137M572 140C574 149 626 143 628 152
-M572 155C574 164 626 158 628 167M572 170C574 179 626 173 628 182M572 185C574 194 626 188 628 197M572
-200C574 209 626 203 628 212M572 215C574 224 626 218 628 227M572 230C574 239 626 233 628 242M572 245
-C574 254 626 248 628 257M572 260C574 269 626 263 628 272M572 275C574 284 626 278 628 287M572 290C574
-299 626 293 628 302M572 305C574 314 626 308 628 317M572 320C574 329 626 323 628 332M572 335C574 344
-626 338 628 347M572 350C574 359 626 353 628 362M572 365C574 374 626 368 628 377M572 380C574 389 626
-383 628 392M572 395C574 404 626 398 628 407M572 410C574 419 626 413 628 422M572 425C574 434 626 428
-628 437M572 440C574 449 626 443 628 452M572 455C574 464 626 458 628 467"/></g><path class="m2"
-d="M520 205H680L700 226H500Z"/><path class="ln fine" d="M512 209H688M512 213H688M512 217H688M512 221
-H688M512 225H688"/><rect class="m3" x="372" y="226" width="456" height="64"/><path class="ln"
-d="M372 230H828M372 232.6H828M372 235.5H828M372 238.6H828M372 242.1H828M372 245.9H828M372 250.1H828
-M372 254.7H828M372 259.7H828M372 265.3H828M372 271.4H828M372 278.2H828M372 285.6H828"/><rect
-class="cu" x="404" y="290" width="392" height="20"/><path class="cl" d="M404 293H796M404 296.4H796
-M404 299.8H796M404 303.2H796M404 306.6H796M404 310H796"/></g></svg></div><svg class="beam"
-viewBox="0 0 1200 800" aria-hidden="true"><g transform="translate(0 60)"><path class="m3" d="M230
-150V84Q230 66 248 66H470Q520 66 540 40H660Q680 66 730 66H952Q970 66 970 84V150Z"/><path class="ln"
-d="M232 88H968M232 91.2H968M232 94.7H968M232 98.4H968M232 102.4H968M232 106.8H968M232 111.5H968M232
-116.6H968M232 122H968M232 128H968M232 134.4H968M232 141.3H968"/><path class="ln fine" d="M248 78H952
-M516 60H684M530 52H670"/><path class="m2" d="M540 150H660V172H540Z"/><path class="ln" d="M540.1 150
-V172M540.7 150V172M542 150V172M544 150V172M546.5 150V172M549.7 150V172M553.4 150V172M557.6 150V172
-M562.2 150V172M567.3 150V172M572.8 150V172M578.5 150V172M584.5 150V172M590.6 150V172M596.9 150V172
-M603.1 150V172M609.4 150V172M615.5 150V172M621.5 150V172M627.2 150V172M632.7 150V172M637.8 150V172
-M642.4 150V172M646.6 150V172M650.3 150V172M653.5 150V172M656 150V172M658 150V172M659.3 150V172M659.9
-150V172"/></g></svg></div>
-<div class="coin" id="born"><i></i><i></i><i></i><i></i><i></i><i></i><img class="obverse"
-src="coin-64.svg" alt="" width="1000" height="1000"><img class="reverse" src="coin-eye.svg" alt=""
-width="1000" height="1000"></div>
-</div>
-</div>
-</section>
-
-<section class="pin purse green" data-pin="purse">
-<div class="stage">
-<div class="say"><h2>Every coin is a power of two</h2><p>The mint keeps one key for each value, 32
-in all, from 1 sat up to 2,147,483,648. Any amount is a handful of coins.</p></div>
-<p class="amount" aria-hidden="true"><span id="amount">100</span> sat</p>
-<ul class="coins" aria-hidden="true"><li data-v="512"><span class="slot">512</span><span
-class="struck"><svg viewBox="-50 -50 100 100"><circle r="48.6" class="cu"/><circle r="42.5"
-class="bd"/><g class="ro"><use href="#r2" x="-41" y="-41" width="82" height="82"/></g><circle r="30"
-class="cu"/><text y="10.9" font-size="31">512</text></svg></span></li><li data-v="256"><span
-class="slot">256</span><span class="struck"><svg viewBox="-50 -50 100 100"><circle r="48.6"
-class="cu"/><circle r="42.5" class="bd"/><g class="ro"><use href="#r2" x="-41" y="-41" width="82"
-height="82"/></g><circle r="30" class="cu"/><text y="10.9" font-size="31">256</text></svg></span
-></li><li data-v="128"><span class="slot">128</span><span class="struck"><svg viewBox="-50 -50 100
-100"><circle r="48.6" class="cu"/><circle r="42.5" class="bd"/><g class="ro"><use href="#r2" x="-41"
-y="-41" width="82" height="82"/></g><circle r="30" class="cu"/><text y="10.9" font-size="31"
->128</text></svg></span></li><li data-v="64" class="on"><span class="slot">64</span><span
-class="struck"><svg viewBox="-50 -50 100 100"><circle r="48.6" class="cu"/><circle r="42.5"
-class="bd"/><g class="ro"><use href="#r2" x="-41" y="-41" width="82" height="82"/></g><circle r="27"
-class="cu"/><text y="14.7" font-size="42">64</text></svg></span></li><li data-v="32" class="on"
-><span class="slot">32</span><span class="struck"><svg viewBox="-50 -50 100 100"><circle r="48.6"
-class="cu"/><circle r="42.5" class="bd"/><g class="ro"><use href="#r2" x="-41" y="-41" width="82"
-height="82"/></g><circle r="27" class="cu"/><text y="14.7" font-size="42">32</text></svg></span></li
-><li data-v="16"><span class="slot">16</span><span class="struck"><svg viewBox="-50 -50 100 100"
-><circle r="48.6" class="cu"/><circle r="42.5" class="bd"/><g class="ro"><use href="#r2" x="-41"
-y="-41" width="82" height="82"/></g><circle r="27" class="cu"/><text y="14.7" font-size="42"
->16</text></svg></span></li><li data-v="8"><span class="slot">8</span><span class="struck"><svg
-viewBox="-50 -50 100 100"><circle r="48.6" class="cu"/><circle r="42.5" class="bd"/><g class="ro"
-><use href="#r2" x="-41" y="-41" width="82" height="82"/></g><circle r="27" class="cu"/><text
-y="17.5" font-size="50">8</text></svg></span></li><li data-v="4" class="on"><span class="slot"
->4</span><span class="struck"><svg viewBox="-50 -50 100 100"><circle r="48.6" class="cu"/><circle
-r="42.5" class="bd"/><g class="ro"><use href="#r2" x="-41" y="-41" width="82" height="82"/></g
-><circle r="27" class="cu"/><text y="17.5" font-size="50">4</text></svg></span></li><li data-v="2"
-><span class="slot">2</span><span class="struck"><svg viewBox="-50 -50 100 100"><circle r="48.6"
-class="cu"/><circle r="42.5" class="bd"/><g class="ro"><use href="#r2" x="-41" y="-41" width="82"
-height="82"/></g><circle r="27" class="cu"/><text y="17.5" font-size="50">2</text></svg></span></li
-><li data-v="1"><span class="slot">1</span><span class="struck"><svg viewBox="-50 -50 100 100"
-><circle r="48.6" class="cu"/><circle r="42.5" class="bd"/><g class="ro"><use href="#r2" x="-41"
-y="-41" width="82" height="82"/></g><circle r="27" class="cu"/><text y="17.5" font-size="50">1</text
-></svg></span></li></ul>
-</div>
-</section>
-
-<section class="pin hands paper" data-pin="hands">
-<div class="stage">
-<div class="say"><h2>It passes from hand to hand</h2><p>The mint isn’t there. A coin is only text,
-so a chat message or a QR code can carry it. Whoever receives one should swap it at the mint for a
-fresh coin straight away: a copy spends as well as the original, and the first one in wins.</p></div
->
+<div class="say"><h2>Postgres or nothing</h2><p>The mint runs on PostgreSQL 18, with no
+adapter for anything else. So it can lean on it: domains refuse a malformed curve point, unique keys
+refuse a second spend, <code>LISTEN</code> wakes the workers. If you’d rather run SQLite, this isn’t
+your mint.</p></div>
 <div class="road" aria-hidden="true"><svg class="ground" viewBox="0 0 4800 560"
 preserveAspectRatio="none" aria-hidden="true"><path d="M0 110C20 102.7 40 95.3 60 88.4C80 81.4 100
 74.8 120 68.9C140 62.9 160 57.7 180 53.4C200 49.1 220 45.7 240 43.4C260 41.2 280 40 300 40C320 40
@@ -980,40 +840,184 @@ C3740 669.1 3760 671.3 3780 673C3800 674.7 3820 676 3840 676.7C3860 677.4 3880 6
 627.7 4300 624.8 4320 622.2C4340 619.7 4360 617.5 4380 615.8C4400 614 4420 612.8 4440 612.1C4460
 611.4 4480 611.2 4500 611.6C4520 612 4540 612.9 4560 614.3C4580 615.7 4600 617.6 4620 619.9C4640
 622.3 4660 625 4680 628C4700 631 4720 634.3 4740 637.6C4760 641 4780 644.5 4800 647.9"/></svg><span
-class="stop">to a friend</span><span class="stop">to a bakery</span><span class="stop">to a
-stranger</span></div>
+class="stop">not SQLite</span><span class="stop">not MySQL</span><span
+class="stop">PostgreSQL</span></div>
 <img class="roller" src="coin-64.svg" alt="" width="1000" height="1000" aria-hidden="true">
 </div>
 </section>
-
-<section class="pin again copper" data-pin="again">
+<section class="pin isolation ink" data-pin="isolation">
+<div class="stage">
+<p class="strip" aria-hidden="true"><span>BEGIN TRANSACTION ISOLATION LEVEL&nbsp;</span
+><b>SERIALIZABLE</b><span>&nbsp;READ WRITE NOT DEFERRABLE</span></p>
+<div class="say"><h2>One isolation level</h2><p>Every transaction is <code>SERIALIZABLE</code>, even
+the reads. PostgreSQL lets them overlap only if running one at a time could have ended the same.
+Those it refuses run again, up to 10 attempts in all.</p></div>
+<p class="stamp" id="always" aria-hidden="true">Always</p>
+</div>
+</section>
+<section class="pin verdict copper" data-pin="verdict">
 <div class="stage">
 <div class="act one">
-<h2>One day it comes back</h2>
+<h2>The database gets the last word</h2>
 <div class="pair">
-<p class="label">The signature the mint gave</p>
-<p class="serial" id="gave">026e64efe281eb837f44b9fd40ad34fa7e06fa6dff485d4522a8e2034855c4bec2</p>
-<p class="label">The signature that came back</p>
-<p class="serial" id="came">0282d6adb5893680c177c57ba0042836fcd4de6c12afaf02b256dc9d04223be676</p>
+<p class="label">Wallet A hands in a coin</p>
+<p class="serial room"><span data-reply>{"signatures":[…]}</span></p>
+<p class="label">Wallet B hands in the same coin</p>
+<p class="serial room"><span data-reply>{"detail":"proofs already spent","code":11001}</span></p>
 </div>
 <div class="lab">
-<button type="button" id="reseal">Seal it in another envelope</button>
-<p class="room"><span>The key is the same, so the mint knows its own work. The numbers aren’t, and
-only the wallet knew what lay between them. <span id="labnote">Any envelope the mint
-ever signed for 64 sat could have held this coin.</span></span></p>
+<button type="button" id="race">Race them again</button>
+<p class="room"><span>Unique keys enforce one spent record per proof, one signature per output and
+one active keyset per unit, so the rule isn’t left to the Rust alone. <span id="labnote">Here your
+browser picks the winner. The tests race 8 real swaps of one coin, and 1 gets through.</span></span
+></p>
 </div>
 </div>
 <div class="act two">
-<h2>It’s good exactly once</h2>
-<p>Marking a coin spent and recording what replaces it commit together in one
-<code>SERIALIZABLE NOT DEFERRABLE</code> PostgreSQL transaction. Unique keys enforce one spent
-record per proof, one signature per output and one active keyset per unit. The test mint was handed
-this coin twice. The second time, it answered:</p>
-<p class="serial refusal">{"detail":"proofs already spent","code":11001}</p>
-<p>A coin can be swapped for new ones, or handed in with a Lightning invoice for the mint to pay.
-Whatever is left of the routing fee comes back as change.</p>
-<p class="stamp" id="spent" aria-hidden="true">Spent</p>
+<h2>It writes its own</h2>
+<p>The crons, the outbox, the Cashu protocol, passkeys, one-time codes, the MCP server: all of it is
+in the repository. A dependency is someone else’s code next to the money, so they’re kept to a
+minimum, and each one carries this line:</p>
+<p class="serial line">default-features = false</p>
+<p>Curves, ciphers and hashes do come from crates. They’re the last thing to write yourself.</p>
+<p class="stamp" id="inhouse" aria-hidden="true">In-house</p>
 </div>
+</div>
+</section>
+<section class="pin outbox ink" data-pin="outbox">
+<div class="stage">
+<ol class="acts">
+<li><h2>Take the outbox</h2><p>To pay someone, the mint has to call its Lightning node. It doesn’t
+call straight away. It writes a note first.</p></li>
+<li><h2>The note goes in with the money</h2><p>The transaction that locks the coins also puts the
+note in a table called <code>outbox</code>. Both are saved, or neither is.</p></li>
+<li><h2>The commit comes down</h2><p>There’s no message broker to keep in step. The queue and the
+money are in the same PostgreSQL, so one commit covers both.</p></li>
+<li><h2>Only now does anyone open it</h2><p>A worker takes the note and calls the node. If the call
+fails, the note stays: 12 tries in all, each after a longer pause.</p></li>
+<li><h2>A crash loses nothing</h2><p>If the mint stops halfway, the note is still there when it
+comes back. It asks the node what became of the payment before it tries again.</p></li>
+</ol>
+<div class="rig" aria-hidden="true">
+<svg class="shock"><use href="#r1"/></svg>
+<div class="machine"><svg class="frame" viewBox="0 0 1200 800" aria-hidden="true"><g class="m2"
+><rect x="262" y="130" width="66" height="530"/><rect x="872" y="130" width="66" height="530"/></g
+><path class="ln" d="M262.1 150V640M262.8 150V640M264.1 150V640M266 150V640M268.6 150V640M271.7 150
+V640M275.2 150V640M279.2 150V640M283.5 150V640M288 150V640M292.6 150V640M297.4 150V640M302 150V640
+M306.5 150V640M310.8 150V640M314.8 150V640M318.3 150V640M321.4 150V640M324 150V640M325.9 150V640
+M327.2 150V640M327.9 150V640M872.1 150V640M872.8 150V640M874.1 150V640M876 150V640M878.6 150V640
+M881.7 150V640M885.2 150V640M889.2 150V640M893.5 150V640M898 150V640M902.6 150V640M907.4 150V640M912
+150V640M916.5 150V640M920.8 150V640M924.8 150V640M928.3 150V640M931.4 150V640M934 150V640M935.9 150
+V640M937.2 150V640M937.9 150V640"/><g class="m3"><path d="M248 640H342V622H336V610H254V622H248Z"
+/><path d="M858 640H952V622H946V610H864V622H858Z"/></g><path class="ln" d="M250 614H340M250 619H340
+M250 624H340M250 629H340M250 634H340M860 614H950M860 619H950M860 624H950M860 629H950M860 634H950"
+/><path class="m3" d="M236 640H964L1010 690H190Z"/><path class="ln fine" d="M231.4 645H968.6M226.6
+650.2H973.4M221.8 655.4H978.2M217 660.6H983M212.3 665.8H987.7M207.5 671H992.5M202.7 676.2H997.3
+M197.9 681.4H1002.1M193.1 686.6H1006.9"/><path class="m2" d="M190 690H1010V738H190Z"/><path
+class="ln" d="M190 694H1010M190 697.2H1010M190 700.7H1010M190 704.5H1010M190 708.6H1010M190 713.2
+H1010M190 718.1H1010M190 723.4H1010M190 729.3H1010M190 735.7H1010"/><path class="m1" d="M222 738H978
+V800H222Z"/><path class="ln fine" d="M222 742H978M222 745H978M222 748.4H978M222 752.1H978M222 756.3
+H978M222 761.1H978M222 766.3H978M222 772.3H978M222 778.9H978M222 786.3H978M222 794.6H978"/></svg
+></div>
+<div class="env">
+<div class="back shell"></div>
+<div class="slip"><span class="serial"><b>pay this</b><b>invoice:</b><b>64 sat</b></span><svg
+class="copy"><use href="#r3"/><use href="#r2"/></svg></div>
+<div class="front shell"><svg viewBox="0 0 440 290"><path class="side" d="M0 0L220 168L0 290ZM440 0
+L220 168L440 290Z"/><path class="fold" d="M0 290L196 142Q220 126 244 142L440 290Z"/><path class="el"
+d="M0 0L200 150M440 0L240 150M0 290L196 142Q220 126 244 142L440 290"/></svg></div>
+<div class="flap shell"><svg viewBox="0 0 440 180"><path class="lining" d="M0 0H440L240 164Q220 180
+200 164Z"/><path class="outer" d="M0 0H440L240 164Q220 180 200 164Z"/><path class="el" d="M0 0L200
+164Q220 180 240 164L440 0"/></svg></div>
+<p class="serial out shell">melt-pay-requested</p>
+<img class="seal shell" src="coin-eye.svg" alt="" width="1000" height="1000">
+</div>
+<div class="machine fore"><div class="shaft"><svg class="ram" viewBox="0 0 1200 800"
+aria-hidden="true"><g transform="translate(0 60)"><clipPath id="bolt"><rect x="572" y="-90"
+width="56" height="300"/></clipPath><rect class="m2" x="572" y="-90" width="56" height="300"/><g
+clip-path="url(#bolt)"><path class="thread" transform="translate(0 -260)" d="M572 -10C574 -1 626 -7
+628 2M572 5C574 14 626 8 628 17M572 20C574 29 626 23 628 32M572 35C574 44 626 38 628 47M572 50C574
+59 626 53 628 62M572 65C574 74 626 68 628 77M572 80C574 89 626 83 628 92M572 95C574 104 626 98 628
+107M572 110C574 119 626 113 628 122M572 125C574 134 626 128 628 137M572 140C574 149 626 143 628 152
+M572 155C574 164 626 158 628 167M572 170C574 179 626 173 628 182M572 185C574 194 626 188 628 197M572
+200C574 209 626 203 628 212M572 215C574 224 626 218 628 227M572 230C574 239 626 233 628 242M572 245
+C574 254 626 248 628 257M572 260C574 269 626 263 628 272M572 275C574 284 626 278 628 287M572 290C574
+299 626 293 628 302M572 305C574 314 626 308 628 317M572 320C574 329 626 323 628 332M572 335C574 344
+626 338 628 347M572 350C574 359 626 353 628 362M572 365C574 374 626 368 628 377M572 380C574 389 626
+383 628 392M572 395C574 404 626 398 628 407M572 410C574 419 626 413 628 422M572 425C574 434 626 428
+628 437M572 440C574 449 626 443 628 452M572 455C574 464 626 458 628 467"/></g><path class="m2"
+d="M520 205H680L700 226H500Z"/><path class="ln fine" d="M512 209H688M512 213H688M512 217H688M512 221
+H688M512 225H688"/><rect class="m3" x="372" y="226" width="456" height="64"/><path class="ln"
+d="M372 230H828M372 232.6H828M372 235.5H828M372 238.6H828M372 242.1H828M372 245.9H828M372 250.1H828
+M372 254.7H828M372 259.7H828M372 265.3H828M372 271.4H828M372 278.2H828M372 285.6H828"/><rect
+class="cu" x="404" y="290" width="392" height="20"/><path class="cl" d="M404 293H796M404 296.4H796
+M404 299.8H796M404 303.2H796M404 306.6H796M404 310H796"/></g></svg></div><svg class="beam"
+viewBox="0 0 1200 800" aria-hidden="true"><g transform="translate(0 60)"><path class="m3" d="M230
+150V84Q230 66 248 66H470Q520 66 540 40H660Q680 66 730 66H952Q970 66 970 84V150Z"/><path class="ln"
+d="M232 88H968M232 91.2H968M232 94.7H968M232 98.4H968M232 102.4H968M232 106.8H968M232 111.5H968M232
+116.6H968M232 122H968M232 128H968M232 134.4H968M232 141.3H968"/><path class="ln fine" d="M248 78H952
+M516 60H684M530 52H670"/><path class="m2" d="M540 150H660V172H540Z"/><path class="ln" d="M540.1 150
+V172M540.7 150V172M542 150V172M544 150V172M546.5 150V172M549.7 150V172M553.4 150V172M557.6 150V172
+M562.2 150V172M567.3 150V172M572.8 150V172M578.5 150V172M584.5 150V172M590.6 150V172M596.9 150V172
+M603.1 150V172M609.4 150V172M615.5 150V172M621.5 150V172M627.2 150V172M632.7 150V172M637.8 150V172
+M642.4 150V172M646.6 150V172M650.3 150V172M653.5 150V172M656 150V172M658 150V172M659.3 150V172M659.9
+150V172"/></g></svg></div>
+<div class="coin" id="born"><i></i><i></i><i></i><i></i><i></i><i></i><img class="obverse"
+src="coin-64.svg" alt="" width="1000" height="1000"><img class="reverse" src="coin-eye.svg" alt=""
+width="1000" height="1000"></div>
+</div>
+</div>
+</section>
+<section class="pin crons green" data-pin="crons">
+<div class="stage">
+<div class="say"><h2>Crons are a table too</h2><p>There are 8 crons and no scheduler beside the
+mint. A run claims its slot in <code>cron_runs</code> first, so however many copies of the mint are
+up, no slot runs twice.</p></div>
+<p class="clock" id="clock" aria-hidden="true">12:00:00</p>
+<ul class="coins" aria-hidden="true">
+<li data-every="3600" class="on"><span class="slot">1h</span><span class="struck"
+><svg viewBox="-50 -50 100 100"><circle r="48.6" class="cu"/><circle r="42.5" class="bd"/><g
+class="ro"><use href="#r2" x="-41" y="-41" width="82" height="82"/></g><circle r="27" class="cu"
+/><text y="14.7" font-size="42">1h</text></svg></span></li>
+<li data-every="3600" class="on"><span class="slot">1h</span><span class="struck"
+><svg viewBox="-50 -50 100 100"><circle r="48.6" class="cu"/><circle r="42.5" class="bd"/><g
+class="ro"><use href="#r2" x="-41" y="-41" width="82" height="82"/></g><circle r="27" class="cu"
+/><text y="14.7" font-size="42">1h</text></svg></span></li>
+<li data-every="3600" class="on"><span class="slot">1h</span><span class="struck"
+><svg viewBox="-50 -50 100 100"><circle r="48.6" class="cu"/><circle r="42.5" class="bd"/><g
+class="ro"><use href="#r2" x="-41" y="-41" width="82" height="82"/></g><circle r="27" class="cu"
+/><text y="14.7" font-size="42">1h</text></svg></span></li>
+<li data-every="300" class="on"><span class="slot">5m</span><span class="struck"
+><svg viewBox="-50 -50 100 100"><circle r="48.6" class="cu"/><circle r="42.5" class="bd"/><g
+class="ro"><use href="#r2" x="-41" y="-41" width="82" height="82"/></g><circle r="27" class="cu"
+/><text y="14.7" font-size="42">5m</text></svg></span></li>
+<li data-every="60" class="on"><span class="slot">1m</span><span class="struck"
+><svg viewBox="-50 -50 100 100"><circle r="48.6" class="cu"/><circle r="42.5" class="bd"/><g
+class="ro"><use href="#r2" x="-41" y="-41" width="82" height="82"/></g><circle r="27" class="cu"
+/><text y="14.7" font-size="42">1m</text></svg></span></li>
+<li data-every="60" class="on"><span class="slot">1m</span><span class="struck"
+><svg viewBox="-50 -50 100 100"><circle r="48.6" class="cu"/><circle r="42.5" class="bd"/><g
+class="ro"><use href="#r2" x="-41" y="-41" width="82" height="82"/></g><circle r="27" class="cu"
+/><text y="14.7" font-size="42">1m</text></svg></span></li>
+<li data-every="60" class="on"><span class="slot">1m</span><span class="struck"
+><svg viewBox="-50 -50 100 100"><circle r="48.6" class="cu"/><circle r="42.5" class="bd"/><g
+class="ro"><use href="#r2" x="-41" y="-41" width="82" height="82"/></g><circle r="27" class="cu"
+/><text y="14.7" font-size="42">1m</text></svg></span></li>
+<li data-every="10" class="on"><span class="slot">10s</span><span class="struck"
+><svg viewBox="-50 -50 100 100"><circle r="48.6" class="cu"/><circle r="42.5" class="bd"/><g
+class="ro"><use href="#r2" x="-41" y="-41" width="82" height="82"/></g><circle r="30" class="cu"
+/><text y="10.9" font-size="31">10s</text></svg></span></li>
+</ul>
+<ul class="roster serial">
+<li class="on">prune-cron-runs<span class="hush"> every 1h</span></li>
+<li class="on">expire-quotes<span class="hush"> every 1h</span></li>
+<li class="on">prune-expired-outbox<span class="hush"> every 1h</span></li>
+<li class="on">check-solvency<span class="hush"> every 5m</span></li>
+<li class="on">settle-mint-invoices<span class="hush"> every 1m</span></li>
+<li class="on">expire-totp-enrolments<span class="hush"> every 1m</span></li>
+<li class="on">expire-passkey-challenges<span class="hush"> every 1m</span></li>
+<li class="on">settle-pending-melts<span class="hush"> every 10s</span></li>
+</ul>
 </div>
 </section>
 
@@ -1021,24 +1025,25 @@ Whatever is left of the routing fee comes back as change.</p>
 <div class="rose" aria-hidden="true"><svg class="a"><use href="#r1"/></svg><svg class="c"><use
 href="#r2"/></svg></div>
 <h2>The operator holds the sats</h2>
-<p>A mint is custodial. Your coins are a claim on whoever runs it, and if they vanish, or lie, the
-money goes with them. Blind signatures protect your privacy. They don’t protect your balance.</p>
+<p>One opinion isn’t about code: say this before anyone pays in. A mint is custodial. Your coins are
+a claim on whoever runs it, and if they vanish, or lie, the money goes with them. Blind signatures
+protect your privacy. They don’t protect your balance.</p>
 <p>The mint also still sees amounts, times and the address you connect from. When few people use it,
 that can be enough to guess.</p>
 </section>
 
 <section class="operator green" id="operator">
 <div class="say"><h2>For whoever runs the press</h2><p>serialmint is one Rust binary beside
-PostgreSQL 18 and an LND node. Every printout on this roll came from the binary or its tests.</p
-></div>
+PostgreSQL 18 and an LND node. It has opinions about running it too. Every printout on this roll
+came from the binary, its tests or its linter.</p></div>
 <div class="roller-bar" aria-hidden="true"></div>
 <div class="roll">
 <article>
-<h3>Ask it how it is</h3>
+<h3>Fail before the deploy</h3>
 <p><code>doctor</code> checks a deployment without opening a port, running a migration or writing a
-key. A failed check exits with 1, so a deploy can stop there. On boot, startup checks fail fast
-before listening if <code>LND_TLS_CERT</code>, which pins the LND end-entity DER certificate, or
-the LND probe fails.</p>
+key. A failed check exits with 1, so a deploy can stop there. The mint won’t limp along either: on
+boot, startup checks fail fast before listening if <code>LND_TLS_CERT</code>, which pins the LND
+end-entity DER certificate, or the LND probe fails.</p>
 <pre><code><b>$ serialmint doctor</b>
 <s>[PASS]</s> environment: all settings valid
 <s>[PASS]</s> cron_and_outbox: 7 crons and 2 outbox handlers registered
@@ -1051,7 +1056,7 @@ the LND probe fails.</p>
 <s>[PASS]</s> lnd_probe: LND identity matches and macaroon has all required permissions</code></pre>
 </article>
 <article>
-<h3>Count the drawer</h3>
+<h3>Know if you’re broke</h3>
 <p>Every five minutes it weighs what it owes against what LND holds, and exports the answer as
 metrics. Coins locked in a payment still count as owed until it settles. These figures come from a
 test, and the printout is shortened.</p>
@@ -1068,7 +1073,7 @@ liabilities:
 ledger_anomalies: none</code></pre>
 </article>
 <article class="breakers">
-<h3>Stop the press</h3>
+<h3>Every press needs a brake</h3>
 <p>Two circuit breakers work while the mint runs. Minting off refuses new mint quotes; melting off
 refuses new payments out. Wallets see the change in <code>/v1/info</code>. Go on, throw one.</p>
 <div class="throw"><button type="button" role="switch" aria-checked="true" data-breaker="mint"><span
@@ -1083,7 +1088,7 @@ effective_motd: &lt;none&gt;</code></pre>
 ></p>
 </article>
 <article>
-<h3>Lock the books</h3>
+<h3>Postgres doesn’t get to read it all</h3>
 <p>Admin emails, second-factor secrets and the bodies in the audit log are sealed with AES-256-GCM,
 each kind under its own key, before PostgreSQL sees them, while <code>BLIND_INDEX_KEY</code>
 creates lookup tags for encrypted fields. The coin ledger isn’t encrypted. Lose the keys or the
@@ -1092,13 +1097,25 @@ href="https://github.com/lorenzolfm/serialmint/blob/main/docs/runbooks/disaster-
 them up first</a>.</p>
 </article>
 <article>
-<h3>What wallets can ask for</h3>
-<p>Mint and melt over Bolt11, up to 1,000,000 sat at a time. Swap. Restore a lost wallet. Lock coins
-to a key, to several keys, to a hash or to a date. Lock a quote to its owner. Follow quotes and
-coins over a WebSocket. Retry safely after a dropped connection. Every signature comes with a proof
-(DLEQ) that the mint used its public key, so it can’t mark your coins with a key of their own.</p>
-<p>Not there: paying one invoice from several mints at once, units other than sat, and Lightning
-nodes other than LND.</p>
+<h3>No comments in the code</h3>
+<p>If a line needs explaining, a better name, type or test should do it, so the linter refuses every
+comment. The compiler forbids <code>unsafe</code>, and integer overflow is checked in the release
+build too. A request handler may not open a socket: calling the node is the outbox’s job. The
+printout is shortened.</p>
+<pre><code><b>$ dev lint</b>
+error[no-rust-comments]: No comments. Say it in the code: a name, a type, a test.
+Error: 1 error(s) found in code.
+failed: comments</code></pre>
+</article>
+<article>
+<h3>Sat, Bolt11 and LND</h3>
+<p>One unit, one kind of invoice, one kind of node. There’s no other unit, no other Lightning node,
+and no paying one invoice from several mints at once.</p>
+<p>What’s left: mint and melt, up to 1,000,000 sat at a time. Swap. Restore a lost
+wallet. Lock coins to a key, to several keys, to a hash or to a date. Lock a quote to its owner.
+Follow quotes and coins over a WebSocket. Retry safely after a dropped connection. Every signature
+comes with a proof (DLEQ) that the mint used its public key, so it can’t mark your coins with a key
+of their own.</p>
 <p class="nuts">NUT 00 to 12, 14, 17, 19, 20 and 23</p>
 </article>
 </div>
@@ -1171,7 +1188,9 @@ fees</a>.</p>
 <footer class="green" data-pin="end">
 <div class="rose dawn dusk" aria-hidden="true"><svg class="a"><use href="#r1"/></svg><svg class="b"
 ><use href="#r4"/></svg><svg class="c"><use href="#r2"/></svg></div>
-<p class="haze bye">Open source, under the <a
+<p class="haze bye">Disagree with all of it? <a
+href="https://github.com/cashubtc/awesome-cashu#mints">awesome-cashu</a> lists plenty of other
+mints. serialmint is open source, under the <a
 href="https://github.com/lorenzolfm/serialmint/blob/main/LICENSE">MIT license</a>. Made by <a
 href="https://github.com/lorenzolfm">Lorenzo Maturano</a>. The protocol is <a
 href="https://github.com/cashubtc/nuts">Cashu</a>.</p>
