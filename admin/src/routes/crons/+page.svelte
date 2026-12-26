@@ -5,6 +5,7 @@
 	import Gate from '#lib/components/Gate.svelte';
 	import Loadable from '#lib/components/Loadable.svelte';
 	import PageHead from '#lib/components/PageHead.svelte';
+	import RefreshButton from '#lib/components/RefreshButton.svelte';
 	import { api } from '#lib/api/client.ts';
 	import { ago, dateTime, duration, short } from '#lib/format.ts';
 	import { CronRunOutcome } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
@@ -78,7 +79,13 @@
 {/snippet}
 
 <PageHead title="Crons" about="Jobs the mint runs on its own, and how the last run of each went.">
-	<button type="button" onclick={() => void crons.refresh()}>Refresh</button>
+	{#if session.can('ListCrons')}
+		<RefreshButton
+			loading={crons.loading}
+			loadedAtMilliseconds={crons.snapshot?.loadedAtMilliseconds ?? null}
+			onrefresh={crons.refresh}
+		/>
+	{/if}
 </PageHead>
 
 <Gate needs="ListCrons">

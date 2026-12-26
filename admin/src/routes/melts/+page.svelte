@@ -7,6 +7,7 @@
 	import MeltDialog from '#lib/components/MeltDialog.svelte';
 	import MoreRows from '#lib/components/MoreRows.svelte';
 	import PageHead from '#lib/components/PageHead.svelte';
+	import RefreshButton from '#lib/components/RefreshButton.svelte';
 	import { api } from '#lib/api/client.ts';
 	import { ago, dateTime, plural, sats } from '#lib/format.ts';
 	import { OutboxState } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
@@ -65,7 +66,13 @@
 	title="Melts"
 	about="Withdrawals to Lightning that hold their ecash until the payment ends one way or the other."
 >
-	<button type="button" onclick={() => void melts.refresh()}>Refresh</button>
+	{#if session.can('ListPendingMelts')}
+		<RefreshButton
+			loading={melts.first.loading}
+			loadedAtMilliseconds={melts.first.snapshot?.loadedAtMilliseconds ?? null}
+			onrefresh={melts.refresh}
+		/>
+	{/if}
 </PageHead>
 
 <Gate needs="ListPendingMelts">

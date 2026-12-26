@@ -8,6 +8,7 @@
 	import Loadable from '#lib/components/Loadable.svelte';
 	import MoreRows from '#lib/components/MoreRows.svelte';
 	import PageHead from '#lib/components/PageHead.svelte';
+	import RefreshButton from '#lib/components/RefreshButton.svelte';
 	import { api } from '#lib/api/client.ts';
 	import { UserError } from '#lib/api/failure.ts';
 	import type { Proof } from '#lib/api/webauthn.ts';
@@ -81,6 +82,13 @@
 	title="MCP tokens"
 	about="Agents read the mint with these. Each reads what its admin may read, and changes nothing."
 >
+	{#if session.can('ListMcpTokens')}
+		<RefreshButton
+			loading={tokens.first.loading}
+			loadedAtMilliseconds={tokens.first.snapshot?.loadedAtMilliseconds ?? null}
+			onrefresh={tokens.refresh}
+		/>
+	{/if}
 	{#if session.can('CreateMcpToken')}
 		<button type="button" class="primary" disabled={made !== null} onclick={askCreate}>
 			Create a token
