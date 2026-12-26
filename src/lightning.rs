@@ -273,6 +273,8 @@ impl std::error::Error for LndTlsCertificateError {}
 
 const PAY_PERMISSION: (&str, &str) = ("offchain", "write");
 
+const PAY_MACAROON_PERMISSIONS: [(&str, &str); 2] = [PAY_PERMISSION, ("offchain", "read")];
+
 const UNPAYING_MACAROON_PERMISSIONS: [(&str, &str); 4] =
     [("info", "read"), ("invoices", "read"), ("invoices", "write"), ("offchain", "read")];
 
@@ -281,8 +283,9 @@ pub const REQUIRED_MACAROON_PERMISSIONS: [(&str, &str); 5] = {
     [info, invoices_read, invoices_write, offchain_read, PAY_PERMISSION]
 };
 
-const REFUSED_BEFORE_DISPATCH: [&str; 2] =
-    ["account balance insufficient", "cannot accept macaroon with custom caveat"];
+const CUSTOM_CAVEAT_REFUSAL: &str = "cannot accept macaroon with custom caveat";
+
+const REFUSED_BEFORE_DISPATCH: [&str; 2] = ["account balance insufficient", CUSTOM_CAVEAT_REFUSAL];
 
 const MACAROON_PERMISSION_DENIED: &str = "permission denied";
 
@@ -1091,19 +1094,47 @@ impl LndClient {
             return Ok(());
         };
         let mut client = lnrpc::lightning_client::LightningClient::new(self.channel.clone());
-        let bytes = pay_macaroon.to_bytes();
-        let scopes = [PAY_PERMISSION];
-        let checked = self.check_permissions(&mut client, &bytes, &scopes);
-        let accepted = tokio::time::timeout(PROBE_TIMEOUT, checked).await.map_err(|_| {
+        let permissions = self.check_pay_macaroon_permissions(&mut client, pay_macaroon);
+        tokio::time::timeout(PROBE_TIMEOUT, permissions).await.map_err(|_| {
             LightningError::Rpc("CheckMacaroonPermissions probe timed out".to_owned())
         })??;
-        if accepted {
+        channel_balances(self.channel.clone(), pay_macaroon)
+            .await
+            .map(drop)
+            .map_err(pay_macaroon_balance_error)
+    }
+
+    async fn check_pay_macaroon_permissions(
+        &self,
+        client: &mut lnrpc::lightning_client::LightningClient<tonic::transport::Channel>,
+        pay_macaroon: &LndMacaroon,
+    ) -> Result<(), LightningError> {
+        let bytes = pay_macaroon.to_bytes();
+        if self.check_permissions(client, &bytes, &PAY_MACAROON_PERMISSIONS).await? {
             return Ok(());
         }
-        Err(LightningError::InvalidConfiguration(
-            "LND does not accept LND_PAY_MACAROON for offchain:write, so melts can't be paid"
-                .to_owned(),
-        ))
+        let mut missing = Vec::new();
+        for &(entity, action) in &PAY_MACAROON_PERMISSIONS {
+            if !self.check_permissions(client, &bytes, &[(entity, action)]).await? {
+                missing.push(format!("{entity}:{action}"));
+            }
+        }
+        if missing.is_empty() {
+            return Err(LightningError::InvalidResponse(
+                "CheckMacaroonPermissions rejected combined scopes for LND_PAY_MACAROON but \
+                 accepted each individually"
+                    .to_owned(),
+            ));
+        }
+        let impact = match missing.as_slice() {
+            [only] if only == "offchain:write" => "melts can't be paid",
+            [only] if only == "offchain:read" => "paying-account balance checks can't run",
+            _ => "melts and paying-account balance checks can't run",
+        };
+        Err(LightningError::InvalidConfiguration(format!(
+            "LND does not accept LND_PAY_MACAROON for {}, so {impact}",
+            missing.join(", ")
+        )))
     }
 
     pub async fn probe(&self) -> Result<features::melt::LightningNodeInfo, LightningError> {
@@ -2058,6 +2089,28 @@ impl features::solvency::ReserveBalance for LndClient {
     }
 }
 
+fn pay_macaroon_balance_error(error: LightningError) -> LightningError {
+    match error {
+        LightningError::Rpc(message) if message.contains(CUSTOM_CAVEAT_REFUSAL) => {
+            LightningError::InvalidConfiguration(
+                "LND_PAY_MACAROON failed live ChannelBalance because LND rejected its custom \
+                 caveat (no litd account middleware registered); verify litd is running and \
+                 LND_ENDPOINT reaches it"
+                    .to_owned(),
+            )
+        },
+        LightningError::InvalidConfiguration(message) => LightningError::InvalidConfiguration(
+            format!("LND_PAY_MACAROON failed live ChannelBalance: {message}"),
+        ),
+        LightningError::InvalidResponse(message) => LightningError::InvalidResponse(format!(
+            "LND_PAY_MACAROON failed live ChannelBalance: {message}"
+        )),
+        LightningError::Rpc(message) => {
+            LightningError::Rpc(format!("LND_PAY_MACAROON failed live ChannelBalance: {message}"))
+        },
+    }
+}
+
 fn is_refused_before_dispatch(status: &tonic::Status) -> bool {
     status.code() == tonic::Code::Unknown
         && REFUSED_BEFORE_DISPATCH.iter().any(|refusal| status.message().contains(refusal))
@@ -2872,6 +2925,8 @@ mx1J1A==
 
     struct MockLnd {
         expected_macaroon: String,
+        expected_pay_macaroon: Option<String>,
+        pay_channel_balance_error: Option<tonic::Status>,
         invoices: std::sync::Arc<std::sync::Mutex<Vec<crate::lightning::lnrpc::Invoice>>>,
         list_calls: std::sync::Arc<std::sync::Mutex<Vec<(u64, bool)>>>,
         live: tokio::sync::broadcast::Sender<Result<crate::lightning::lnrpc::Invoice, tonic::Code>>,
@@ -2901,6 +2956,8 @@ mx1J1A==
                 .collect();
             Self {
                 expected_macaroon: "deadbeef".to_owned(),
+                expected_pay_macaroon: None,
+                pay_channel_balance_error: None,
                 invoices,
                 list_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 live,
@@ -3119,7 +3176,16 @@ mx1J1A==
             request: tonic::Request<crate::lightning::lnrpc::ChannelBalanceRequest>,
         ) -> Result<tonic::Response<crate::lightning::lnrpc::ChannelBalanceResponse>, tonic::Status>
         {
-            self.check_macaroon(&request)?;
+            let actual = request.metadata().get("macaroon").and_then(|value| value.to_str().ok());
+            let is_pay = self.expected_pay_macaroon.as_deref().is_some()
+                && actual == self.expected_pay_macaroon.as_deref();
+            if is_pay {
+                if let Some(status) = &self.pay_channel_balance_error {
+                    return Err(status.clone());
+                }
+            } else {
+                self.check_macaroon(&request)?;
+            }
             if !self.has_permission("offchain", "read") {
                 return Err(tonic::Status::unknown("permission denied"));
             }
@@ -5411,8 +5477,108 @@ mx1J1A==
         assert!(error.to_string().contains("LND_PAY_MACAROON"), "{error}");
         server.abort();
 
-        let (client, server) = start_mock_lnd(mock()).await;
+        let mut paying_mock = mock();
+        paying_mock.expected_pay_macaroon = Some("0a0b0c0d".to_owned());
+        let (client, server) = start_mock_lnd(paying_mock).await;
         let client = client.with_pay_macaroon(Some("0a0b0c0d".parse().unwrap()));
+        client.probe_pay_macaroon().await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn probe_pay_macaroon_checks_both_scopes_and_live_channel_balance() {
+        const PAY_MACAROON_HEX: &str = "0a0b0c0d";
+        const SECRET_CAVEAT_ID: &str = "acct-secret-id-998877";
+        let mock = || {
+            let mut mock = MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+            mock.expected_pay_macaroon = Some(PAY_MACAROON_HEX.to_owned());
+            mock
+        };
+
+        let mut no_write = mock();
+        no_write
+            .granted_permissions
+            .retain(|(entity, action)| !(entity == "offchain" && action == "write"));
+        let (client, server) = start_mock_lnd(no_write).await;
+        let client = client.with_pay_macaroon(Some(PAY_MACAROON_HEX.parse().unwrap()));
+        let error = client.probe_pay_macaroon().await.unwrap_err();
+        assert!(
+            matches!(error, crate::lightning::LightningError::InvalidConfiguration(_)),
+            "{error}"
+        );
+        let text = error.to_string();
+        assert!(text.contains("LND_PAY_MACAROON"), "{text}");
+        assert!(text.contains("offchain:write"), "{text}");
+        assert!(!text.contains("offchain:read"), "{text}");
+        assert!(!text.contains(PAY_MACAROON_HEX), "{text}");
+        server.abort();
+
+        let mut no_read = mock();
+        no_read
+            .granted_permissions
+            .retain(|(entity, action)| !(entity == "offchain" && action == "read"));
+        let (client, server) = start_mock_lnd(no_read).await;
+        let client = client.with_pay_macaroon(Some(PAY_MACAROON_HEX.parse().unwrap()));
+        let error = client.probe_pay_macaroon().await.unwrap_err();
+        assert!(
+            matches!(error, crate::lightning::LightningError::InvalidConfiguration(_)),
+            "{error}"
+        );
+        let text = error.to_string();
+        assert!(text.contains("LND_PAY_MACAROON"), "{text}");
+        assert!(text.contains("offchain:read"), "{text}");
+        assert!(!text.contains("offchain:write"), "{text}");
+        assert!(!text.contains(PAY_MACAROON_HEX), "{text}");
+        server.abort();
+
+        let mut neither = mock();
+        neither.granted_permissions.retain(|(entity, _)| entity != "offchain");
+        let (client, server) = start_mock_lnd(neither).await;
+        let client = client.with_pay_macaroon(Some(PAY_MACAROON_HEX.parse().unwrap()));
+        let error = client.probe_pay_macaroon().await.unwrap_err();
+        assert!(
+            matches!(error, crate::lightning::LightningError::InvalidConfiguration(_)),
+            "{error}"
+        );
+        let text = error.to_string();
+        assert!(text.contains("offchain:write"), "{text}");
+        assert!(text.contains("offchain:read"), "{text}");
+        server.abort();
+
+        let mut caveat_rejected = mock();
+        caveat_rejected.pay_channel_balance_error = Some(tonic::Status::unknown(format!(
+            "cannot accept macaroon with custom caveat 'account' ({SECRET_CAVEAT_ID}), \
+             no middleware registered to handle it"
+        )));
+        let (client, server) = start_mock_lnd(caveat_rejected).await;
+        let client = client.with_pay_macaroon(Some(PAY_MACAROON_HEX.parse().unwrap()));
+        let error = client.probe_pay_macaroon().await.unwrap_err();
+        assert!(
+            matches!(error, crate::lightning::LightningError::InvalidConfiguration(_)),
+            "{error}"
+        );
+        let text = error.to_string();
+        assert!(text.contains("LND_PAY_MACAROON"), "{text}");
+        assert!(text.contains("ChannelBalance"), "{text}");
+        assert!(text.contains("custom caveat"), "{text}");
+        assert!(text.contains("litd"), "{text}");
+        assert!(!text.contains(SECRET_CAVEAT_ID), "{text}");
+        assert!(!text.contains(PAY_MACAROON_HEX), "{text}");
+        server.abort();
+
+        let mut transient_rpc = mock();
+        transient_rpc.pay_channel_balance_error = Some(tonic::Status::unavailable("litd offline"));
+        let (client, server) = start_mock_lnd(transient_rpc).await;
+        let client = client.with_pay_macaroon(Some(PAY_MACAROON_HEX.parse().unwrap()));
+        let error = client.probe_pay_macaroon().await.unwrap_err();
+        assert!(matches!(error, crate::lightning::LightningError::Rpc(_)), "{error}");
+        let text = error.to_string();
+        assert!(text.contains("LND_PAY_MACAROON"), "{text}");
+        assert!(text.contains("ChannelBalance"), "{text}");
+        server.abort();
+
+        let (client, server) = start_mock_lnd(mock()).await;
+        let client = client.with_pay_macaroon(Some(PAY_MACAROON_HEX.parse().unwrap()));
         client.probe_pay_macaroon().await.unwrap();
         server.abort();
     }

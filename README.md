@@ -929,10 +929,11 @@ rotation; see the LND TLS rotation section of the
 
 #### Separate Paying Macaroon
 
-Without `LND_PAY_MACAROON`, `LND_MACAROON` does everything. With it, `LND_PAY_MACAROON` only sends
-payments (`offchain:write`), and `LND_MACAROON` does the rest: invoices, node info, balances and
-payment lookups. `LND_MACAROON` then doesn't need `offchain:write`, and without it can't spend.
-Startup fails if the two are the same.
+Without `LND_PAY_MACAROON`, `LND_MACAROON` does everything. With it, `LND_PAY_MACAROON` sends
+payments (`offchain:write`) and reads its own balance (`offchain:read` via `ChannelBalance`), and
+`LND_MACAROON` does the rest: invoices, node info, node balances and payment lookups.
+`LND_MACAROON` then doesn't need `offchain:write`, and without it can't spend. Startup fails if the
+two are the same.
 
 `LND_PAY_MACAROON` can be the macaroon of a litd account, whose balance then caps what the mint can
 spend. Invoices that wallets pay don't refill the account, so it only goes down until you credit
@@ -941,8 +942,9 @@ it. When the balance can't cover a melt and its fee reserve, or litd is down, th
 again, and mints go on. See
 [the stuck melts runbook](docs/runbooks/stuck-melts.md#the-paying-account-is-empty) to credit it.
 
-A paying macaroon that LND refuses doesn't stop the server: startup logs a warning, and
-`serialmint doctor` warns under `lnd_probe`.
+A paying macaroon that LND refuses doesn't stop the server: startup logs a warning and keeps
+booting. `serialmint doctor` checks `offchain:write`, `offchain:read`, and a live `ChannelBalance`
+read with `LND_PAY_MACAROON`, and fails `lnd_probe` on error.
 
 ### Lifecycle
 

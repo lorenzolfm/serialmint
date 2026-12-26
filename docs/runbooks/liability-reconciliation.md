@@ -310,9 +310,12 @@ changes the solvency status.
   recover, so don't read it as current.
   1. Run `serialmint admin solvency` to confirm `paying_account: unavailable`. If `reserves` is
      unavailable too, start with section 3.
-  2. Run `serialmint doctor` and check `litd` / LND health and network reachability.
-  3. Check that `LND_PAY_MACAROON` grants `offchain:read`. The macaroon of a `litd` account does.
-     `serialmint doctor` checks only its `offchain:write`, so it can pass while every lookup fails.
+  2. Run `serialmint doctor` and check `litd` / LND health and network reachability. `serialmint
+     doctor` verifies `offchain:write`, `offchain:read`, and a live `ChannelBalance` read with
+     `LND_PAY_MACAROON`, and fails `lnd_probe` on error.
+  3. If `lnd_probe` reports missing scopes, grant both `offchain:write` and `offchain:read` on
+     `LND_PAY_MACAROON` (the macaroon of a `litd` account includes both). If it reports a custom
+     caveat middleware rejection, verify `litd` is running and `LND_ENDPOINT` reaches it.
   4. Once `litd` responds, confirm `serialmint admin solvency` shows `paying_account: <N> sat` and
      `serialmint.paying_account.check_errors` stops increasing.
 - **Liability-cap utilization and saturation**: `check-solvency` exports the cap as
