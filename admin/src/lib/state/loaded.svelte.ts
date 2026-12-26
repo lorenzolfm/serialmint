@@ -50,19 +50,16 @@ export interface Page<Row, Cursor> {
 
 export class Paged<Row, Cursor> {
 	#fetch: (after: Cursor | undefined, signal: AbortSignal) => Promise<Page<Row, Cursor>>;
-	#after: Cursor | undefined;
+	#moreController: AbortController | null = null;
 	first: Loaded<Page<Row, Cursor>>;
 	more = $state(false);
+	moreError = $state<string | null>(null);
 
 	constructor(
 		fetch: (after: Cursor | undefined, signal: AbortSignal) => Promise<Page<Row, Cursor>>
 	) {
 		this.#fetch = fetch;
-		this.first = new Loaded(async (signal) => {
-			const page = await this.#fetch(this.#after, signal);
-			const kept = this.#after === undefined ? [] : (this.first.data?.rows ?? []);
-			return { rows: [...kept, ...page.rows], next: page.next };
-		});
+		this.first = new Loaded((signal) => this.#fetch(undefined, signal));
 	}
 
 	get rows(): readonly Row[] | null {
@@ -74,20 +71,42 @@ export class Paged<Row, Cursor> {
 	}
 
 	refresh = async (): Promise<void> => {
-		this.#after = undefined;
+		this.#moreController?.abort();
+		this.#moreController = null;
 		this.more = false;
+		this.moreError = null;
 		await this.first.refresh();
 	};
 
 	next = async (): Promise<void> => {
-		this.#after = this.first.data?.next;
-		if (this.#after === undefined) return;
+		if (this.first.loading || this.more) return;
+		const after = this.first.data?.next;
+		if (after === undefined) return;
+		this.#moreController?.abort();
+		const controller = new AbortController();
+		this.#moreController = controller;
 		this.more = true;
-		await this.first.refresh();
-		this.more = false;
+		this.moreError = null;
+		try {
+			const page = await this.#fetch(after, controller.signal);
+			if (!controller.signal.aborted) {
+				const existing = this.first.data?.rows ?? [];
+				this.first.snapshot = {
+					data: { rows: [...existing, ...page.rows], next: page.next },
+					loadedAtMilliseconds: Date.now()
+				};
+			}
+		} catch (error) {
+			if (!controller.signal.aborted) this.moreError = failureOf(error).message;
+		} finally {
+			if (!controller.signal.aborted) this.more = false;
+			if (this.#moreController === controller) this.#moreController = null;
+		}
 	};
 
 	stop = (): void => {
 		this.first.stop();
+		this.#moreController?.abort();
+		this.#moreController = null;
 	};
 }
