@@ -14,7 +14,8 @@ import Logs from '../routes/logs/+page.svelte';
 import McpTokens from '../routes/mcp-tokens/+page.svelte';
 import Melts from '../routes/melts/+page.svelte';
 import Messages from '../routes/messages/+page.svelte';
-import { ME, OTHER, at, passkey, sent, signedIn } from './backend.ts';
+import { ME, OTHER, at, passkey, sent, signedIn, unavailable } from './backend.ts';
+import { cancels } from './navigation.ts';
 import { choose, dialog, press, submit, tick, type } from './page.ts';
 
 const place = vi.hoisted(() => ({ url: new URL('http://localhost/admins') }));
@@ -634,32 +635,134 @@ test('removing the last passkey warns about what it costs', async () => {
 	await waitFor(() => expect(removePasskey).toHaveBeenCalledOnce());
 });
 
+const ENROLMENT = { otpauthUri: 'otpauth://totp/serialmint:ada?secret=JBSWY3DP' };
+const RECOVERY = { recoveryCodes: ['aaaa-bbbb', 'cccc-dddd'] };
+
+async function totpCard(): Promise<HTMLElement> {
+	const heading = await screen.findByRole('heading', { name: 'Authenticator app' });
+	const card = heading.closest('section');
+	if (card === null) throw new Error('no authenticator card');
+	return card;
+}
+
+async function turnOnTotp(card: HTMLElement) {
+	await press('Set up an authenticator app', card);
+	expect(await within(card).findByText('JBSWY3DP')).toBeTruthy();
+	await type('Current password', 'secret', card);
+	await type('Code from the app', '123 456', card);
+	await submit(card);
+	expect(await within(card).findByText('aaaa-bbbb')).toBeTruthy();
+}
+
 test('an authenticator app shows its key, then the recovery codes once', async () => {
 	let totpOn = false;
 	const confirmTotp = vi.fn(() => {
 		totpOn = true;
-		return { recoveryCodes: ['aaaa-bbbb', 'cccc-dddd'] };
+		return RECOVERY;
 	});
 	await signedIn([], {
 		listPasskeys: () => ({}),
 		whoAmI: () => ({ publicId: ME, totpOn }),
-		enrolTotp: () => ({ otpauthUri: 'otpauth://totp/serialmint:ada?secret=JBSWY3DP' }),
+		enrolTotp: () => ENROLMENT,
 		confirmTotp
 	});
-	const { container } = render(Account);
-	await press('Set up an authenticator app');
-	expect(await screen.findByText('JBSWY3DP')).toBeTruthy();
-	const card = screen.getByRole('img').closest('section');
-	if (card === null) throw new Error('no authenticator card');
-	await type('Current password', 'secret', card);
-	await type('Code from the app', '123 456', card);
-	await submit(card);
-	expect(await screen.findByText('aaaa-bbbb')).toBeTruthy();
+	render(Account);
+	const card = await totpCard();
+	await turnOnTotp(card);
 	expect(sent(confirmTotp)).toMatchObject({ password: 'secret', totpCode: '123456' });
-	expect(container.textContent).not.toContain('JBSWY3DP');
-	await press('I saved them');
-	expect(container.textContent).not.toContain('aaaa-bbbb');
-	expect(await screen.findByRole('button', { name: 'Remove authenticator app' })).toBeTruthy();
+	expect(card.textContent).not.toContain('JBSWY3DP');
+	expect(cancels('leave')).toBe(true);
+	await press('I saved them', card);
+	expect(card.textContent).not.toContain('aaaa-bbbb');
+	expect(cancels('leave')).toBe(false);
+	expect(
+		await within(card).findByRole('button', { name: 'Remove authenticator app' })
+	).toBeTruthy();
+});
+
+test('the setup key can be copied', async () => {
+	const writeText = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue();
+	await signedIn([], { listPasskeys: () => ({}), enrolTotp: () => ENROLMENT });
+	render(Account);
+	const card = await totpCard();
+	await press('Set up an authenticator app', card);
+	await within(card).findByText('JBSWY3DP');
+	await press('Copy setup key', card);
+	expect(writeText).toHaveBeenCalledExactlyOnceWith('JBSWY3DP');
+});
+
+test('a refresh error after TOTP turns on keeps the recovery codes and the status', async () => {
+	vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue();
+	let down = false;
+	await signedIn([], {
+		listPasskeys: () => ({}),
+		whoAmI: () => (down ? unavailable() : { publicId: ME, totpOn: false }),
+		enrolTotp: () => ENROLMENT,
+		confirmTotp: () => {
+			down = true;
+			return RECOVERY;
+		}
+	});
+	render(Account);
+	const card = await totpCard();
+	await turnOnTotp(card);
+	expect(within(card).getByText('On')).toBeTruthy();
+	const alert = await within(card).findByRole('alert');
+	expect(alert.textContent).toContain('Your authenticator app is on. Save your recovery codes');
+	expect(alert.textContent).toContain('LND is down');
+	await press('Copy all', card);
+	await within(card).findByRole('button', { name: 'Copied' });
+	expect(within(card).getByRole('alert')).toBe(alert);
+	await press('I saved them', card);
+	expect(within(card).queryByRole('alert')).toBeNull();
+	expect(
+		await within(card).findByRole('button', { name: 'Remove authenticator app' })
+	).toBeTruthy();
+});
+
+test('a refresh error after the codes are saved does not ask to save them', async () => {
+	let fail = () => {};
+	let down = false;
+	await signedIn([], {
+		listPasskeys: () => ({}),
+		whoAmI: async () => {
+			if (!down) return { publicId: ME, totpOn: false };
+			await new Promise<void>((resolve) => (fail = resolve));
+			return unavailable();
+		},
+		enrolTotp: () => ENROLMENT,
+		confirmTotp: () => {
+			down = true;
+			return RECOVERY;
+		}
+	});
+	render(Account);
+	const card = await totpCard();
+	await turnOnTotp(card);
+	await press('I saved them', card);
+	fail();
+	const alert = await within(card).findByRole('alert');
+	expect(alert.textContent).toContain('Your authenticator app is on. The admin API');
+});
+
+test('a refresh error after TOTP is removed still shows it as off', async () => {
+	passkey();
+	let down = false;
+	await signedIn([], {
+		listPasskeys: () => ({}),
+		whoAmI: () => (down ? unavailable() : { publicId: ME, totpOn: true }),
+		removeTotp: () => {
+			down = true;
+			return {};
+		}
+	});
+	render(Account);
+	const card = await totpCard();
+	await press('Remove authenticator app', card);
+	await submit();
+	await waitFor(() => expect(notice.text).toBe('The authenticator app is removed.'));
+	expect(within(card).getByText('Off')).toBeTruthy();
+	expect(within(card).queryByRole('button', { name: 'Remove authenticator app' })).toBeNull();
 });
 
 test('the dashboard puts what is owed next to what is held and the cap', async () => {
