@@ -843,17 +843,9 @@ mcp::output! {
     }
 }
 
-fn admin_log_answer(entry: features::admin_logs::DecryptedLog) -> Option<AdminLogAnswer> {
-    let features::admin_logs::DecryptedLog {
-        id,
-        session,
-        method,
-        body: _,
-        commit,
-        trace_id,
-        at,
-        code,
-    } = entry;
+fn admin_log_answer(entry: features::admin_logs::LogMetadata) -> Option<AdminLogAnswer> {
+    let features::admin_logs::LogMetadata { id, session, method, commit, trace_id, at, code } =
+        entry;
     let session_id = match &session {
         None => None,
         Some(session) => Some(crate::mcp::tools::members::RowId::of(*session.id)?),
@@ -875,7 +867,7 @@ fn admin_log_answer(entry: features::admin_logs::DecryptedLog) -> Option<AdminLo
 }
 
 fn admin_logs_answer(
-    listed: database::Page<features::admin_logs::DecryptedLog>,
+    listed: database::Page<features::admin_logs::LogMetadata>,
 ) -> Option<ListAdminLogsOutput> {
     let next_before = match listed.more_after() {
         None => None,
@@ -915,16 +907,12 @@ impl crate::mcp::tools::Tool for features::mcp_tools::ListAdminLogs {
             time_range: database::queries::admin_logs::TimeRange::default(),
             mutations_only: mutations_only == Some(true),
         };
-        let cipher = std::sync::Arc::clone(&state.cipher);
         let listed = state.database.read(async move |connection| {
-            features::admin_logs::list(connection, caller.permitted(), &*cipher, &request).await
+            features::admin_logs::list_without_bodies(connection, caller.permitted(), &request)
+                .await
         });
         match listed.await {
-            Ok(Ok(listed)) => answered(admin_logs_answer(listed)),
-            Ok(Err(error)) => {
-                tracing::error!(%error, "an admin log's body didn't open");
-                crate::mcp::tools::Called::Failed(crate::failure::INTERNAL)
-            },
+            Ok(listed) => answered(admin_logs_answer(listed)),
             Err(error) => failed(&error),
         }
     }
@@ -1402,11 +1390,10 @@ mod tests {
 
     #[test]
     fn an_admin_log_leaves_out_what_its_request_held() {
-        let entry = |code| features::admin_logs::DecryptedLog {
+        let entry = |code| features::admin_logs::LogMetadata {
             id: database::types::AdminLogId::from_positive(7).unwrap(),
             session: None,
             method: database::queries::admin_logs::StoredMethod::parse(DISMISS).unwrap(),
-            body: MARK.as_bytes().to_vec(),
             commit: Some(database::queries::admin_logs::Commit::new(&"a".repeat(40)).unwrap()),
             trace_id: database::queries::admin_logs::TraceId::new([0xab; 16]),
             at: AT,
@@ -1421,7 +1408,8 @@ mod tests {
             let output =
                 crate::mcp::tools::answers::ListAdminLogsOutput { logs, next_before: None };
             let written = matches::<features::mcp_tools::ListAdminLogs>(output);
-            assert!(!written.to_string().contains(MARK), "{written}");
+            assert!(written["logs"][0].get("body").is_none(), "{written}");
+            assert!(written["logs"][0].get("request_body").is_none(), "{written}");
             let log = &written["logs"][0];
             assert_eq!((&log["method"], &log["response_code"]), (&DISMISS.into(), &expected));
             assert_eq!((&log["admin_public_id"], &log["id"]), (&().into(), &"7".into()));
