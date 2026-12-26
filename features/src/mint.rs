@@ -292,6 +292,7 @@ async fn liabilities_leave_room(
         .is_some_and(|liabilities| liabilities <= liabilities_max.get()))
 }
 
+#[cfg(any(test, feature = "testing"))]
 pub async fn quote(
     database: &database::Pool,
     unit: database::queries::keysets::MintUnit,

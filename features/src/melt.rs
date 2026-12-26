@@ -580,6 +580,7 @@ fn prepare_melt_quote(
     })
 }
 
+#[cfg(any(test, feature = "testing"))]
 pub async fn quote(
     database: &database::Pool,
     unit: database::queries::keysets::MintUnit,
