@@ -315,20 +315,30 @@ comment_refusal="$(within .config/ast-grep/comments/rules/no-rust-comments.yml '
   '^ +\K.+')"
 page_says "error[no-rust-comments]: ${comment_refusal}"
 
-mapfile -t with_default_features < <(
+mapfile -t third_party < <(
   awk '
-    /^\[/ { inside = ($0 == "[workspace.dependencies]"); entry = ""; next }
+    /^\[/ {
+      inside = /dependencies\]$/
+      entry = ""
+      if (/dependencies\./) print
+      next
+    }
     !inside || !NF { next }
     { entry = entry $0 }
     /[}"]$/ {
-      if (entry !~ /path = / && entry !~ /default-features = false/) print entry
+      if (entry !~ /path = / && entry !~ /workspace = true/) print entry
       entry = ""
     }
-  ' Cargo.toml
+  ' Cargo.toml ./*/Cargo.toml
 )
+if [ "${#third_party[@]}" -eq 0 ]; then
+  fail "no third-party dependencies parsed from Cargo.toml"
+fi
 page_says "default-features = false"
-for dependency in "${with_default_features[@]}"; do
-  fail "${site_html} says every dependency has default-features = false, but not: ${dependency}"
+for dependency in "${third_party[@]}"; do
+  if [[ "$dependency" != *"default-features = false"* ]]; then
+    fail "${site_html} says each dependency has default-features = false, but not: ${dependency}"
+  fi
 done
 
 entries() {
@@ -344,7 +354,29 @@ crons="$(entries src/crons.rs 'pub static CRONS:')"
 handlers="$(entries src/messages.rs 'pub static HANDLERS:')"
 page_says "cron_and_outbox: ${crons} crons and ${handlers} outbox handlers registered"
 
-mapfile -t cron_schedule < <(
+interval_of() {
+  local file="$1" interval="$2"
+  if [[ "$interval" =~ ^[A-Z_]+$ ]]; then
+    interval="$(sed -nE "s/^const ${interval}: std::time::Duration = (.*);\$/\1/p" "$file")"
+  fi
+  if [[ ! "$interval" =~ ^std::time::Duration::from_(hours|mins|secs)\(([0-9]+)\)$ ]]; then
+    echo "site drift: no interval parsed from '$2' in $file" >&2
+    exit 1
+  fi
+  printf '%s%s\n' "${BASH_REMATCH[2]}" "${BASH_REMATCH[1]:0:1}"
+}
+
+cron_schedule=()
+for file in src/cron.rs src/crons.rs; do
+  while read -r key interval; do
+    interval="$(interval_of "$file" "$interval")"
+    cron_schedule+=("${key} every ${interval}")
+  done < <(
+    code_above_tests "$file" | tr '\n' ' ' |
+      grep --only-matching --perl-regexp 'Cron::new\( *"\K[^"]+", *[^,]+' | sed 's/", */ /'
+  )
+done
+mapfile -t documented_schedule < <(
   awk '
     /^#+ / { inside = ($0 == "### Background Crons") }
     inside && /^\| `/ {
@@ -355,13 +387,37 @@ mapfile -t cron_schedule < <(
     }
   ' "$readme"
 )
-if [ "${#cron_schedule[@]}" -ne "$((crons + 1))" ]; then
-  fail "${readme} lists ${#cron_schedule[@]} crons with an interval, the code runs $((crons + 1))"
-fi
+mapfile -t page_schedule < <(
+  grep --only-matching --extended-regexp '[a-z-]+ every [0-9]+[smh]\b' <<< "$page_text"
+)
 page_says "There are ${#cron_schedule[@]} crons"
-for scheduled in "${cron_schedule[@]}"; do
-  page_says "$scheduled"
+
+same_schedule() {
+  local where="$1"
+  shift
+  if ! diff <(printf '%s\n' "${cron_schedule[@]}" | sort) <(printf '%s\n' "$@" | sort) >&2; then
+    fail "the crons in ${where} are not the ones in src/cron.rs and src/crons.rs"
+  fi
+}
+
+same_schedule "$readme" "${documented_schedule[@]}"
+same_schedule "$site_html" "${page_schedule[@]}"
+
+declare -A unit_seconds=([s]=1 [m]=60 [h]=3600)
+schedule_coins=()
+for scheduled in "${page_schedule[@]}"; do
+  interval="${scheduled##* }"
+  seconds="$((${interval%?} * unit_seconds[${interval: -1}]))"
+  schedule_coins+=("${seconds} ${interval} ${interval}")
 done
+mapfile -t page_coins < <(
+  tr '\n' ' ' < "$site_html" | grep --only-matching --perl-regexp '<li data-every=.*?</li>' |
+    sed -E 's/.*data-every="([0-9]+)".*"slot">([^<]+)<.*<text[^>]*>([^<]+)<.*/\1 \2 \3/'
+)
+if [ "${page_coins[*]}" != "${schedule_coins[*]}" ]; then
+  fail "the coins in ${site_html} are not the intervals of the crons listed under them, in order"
+  diff <(printf '%s\n' "${schedule_coins[@]}") <(printf '%s\n' "${page_coins[@]}") >&2 || true
+fi
 
 refusal_code() {
   number handlers/src/rest/cashu.rs "^ *Self::$1 => ([0-9]+),\$"

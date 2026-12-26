@@ -82,8 +82,8 @@ site-only pull requests; always `true` on pushes to `main`). Downstream `clippy`
   doctests, migrations, module layout, layer boundaries, `clippy.toml` parity, `actionlint` with
   `shellcheck` for workflows, `shellcheck` for standalone shell scripts, `hadolint` for
   Dockerfiles, `biome` for `site/` JS and CSS, `superhtml` for `site/` HTML, `site-drift`
-  (`.github/scripts/check-site-drift.sh`: the facts on the page and the endpoint, NUT and admin
-  method tables in `README.md` against the code), `admin-refusal-drift`
+  (`.github/scripts/check-site-drift.sh`: the facts on the page and the endpoint, NUT, cron
+  interval and admin method tables in `README.md` against the code), `admin-refusal-drift`
   (`.github/scripts/check-admin-refusal-drift.sh`: the reasons in
   `handlers/src/grpc/admin/refusal.rs` against the messages in `admin/src/lib/api/failure.ts`),
   the guarded `.env.override` snippet in `README.md` and `site/index.html`, the

@@ -587,15 +587,13 @@ symbol {
   margin: 0 auto;
 }
 .coins li {
+  --s: 9.6;
   position: relative;
   flex: none;
   width: calc(var(--s) * 1%);
   min-width: 24px;
   aspect-ratio: 1;
   container-type: inline-size;
-}
-.coins li {
-  --s: 9.6;
 }
 .coins li:nth-child(-n + 3) {
   --s: 15;
