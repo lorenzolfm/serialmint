@@ -326,7 +326,7 @@ pub async fn quote_with_limits(
         let counter = opentelemetry::global::meter(crate::SERVICE_NAME)
             .u64_counter(LIABILITIES_FULL_METRIC)
             .with_description(
-                "Mint quotes refused because liabilities reached MINT_LIABILITIES_MAX",
+                "Mint quotes refused because they would take liabilities past MINT_LIABILITIES_MAX",
             )
             .with_unit("{quote}")
             .build();

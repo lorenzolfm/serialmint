@@ -3604,7 +3604,7 @@ mod tests {
             channel_local_satoshis: 20,
             ..features::solvency::LndBalances::default()
         };
-        let (_test_database, mut context, _lightning, _keyset, _signature) =
+        let (_test_database, mut context, lightning, _keyset, _signature) =
             setup_solvency_context(Ok(reserves)).await;
         let (stop, _guard) = stop::new();
 
@@ -3657,6 +3657,28 @@ mod tests {
             100_000
         );
 
+        lightning.set_reserves(Err(features::solvency::ReserveBalanceError::Unavailable(
+            "lnd offline".to_owned(),
+        )));
+        let offline_harness = MetricHarness::new();
+        let offline_error = database::within(
+            database::Budget::of(1),
+            crate::crons::check_solvency_once_with_metrics(&context, &offline_harness.metrics),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(offline_error.to_string(), "lnd offline");
+        let offline_collected = offline_harness.collect();
+        assert_eq!(
+            gauge_points(&offline_collected, "serialmint.paying_account.balance_satoshis")[0].0,
+            50_000
+        );
+        assert_eq!(
+            gauge_points(&offline_collected, "serialmint.liabilities_max_satoshis")[0].0,
+            100_000
+        );
+
+        lightning.set_reserves(Ok(reserves));
         account.set(Err(features::solvency::ReserveBalanceError::Unavailable(
             "litd unreachable".to_owned(),
         )));
