@@ -9,20 +9,21 @@
 	import { PAGES } from '#lib/pages.ts';
 	import { notice } from '#lib/state/notice.svelte.ts';
 	import { session } from '#lib/state/session.svelte.ts';
+	import type { SessionStatus } from '#lib/state/session.svelte.ts';
+
+	const TITLES: Readonly<Record<SessionStatus, string | null>> = {
+		restoring: 'Opening',
+		'signed-out': null,
+		'must-change-password': 'Choose a new password',
+		'signed-in': null,
+		unreachable: 'Admin unavailable'
+	};
 
 	let { children }: { children: Snippet } = $props();
 	let leaving = $state(false);
 
 	let pages = $derived(PAGES.filter(({ needs }) => needs.every((method) => session.can(method))));
-	let title = $derived(
-		session.status === 'must-change-password'
-			? 'Choose a new password · serialmint admin'
-			: session.status === 'unreachable'
-				? 'Admin unavailable · serialmint admin'
-				: session.status === 'restoring'
-					? 'Opening · serialmint admin'
-					: null
-	);
+	let title = $derived(TITLES[session.status]);
 
 	async function leave() {
 		leaving = true;
@@ -40,7 +41,7 @@
 
 <svelte:head>
 	{#if title !== null}
-		<title>{title}</title>
+		<title>{title} · serialmint admin</title>
 	{/if}
 </svelte:head>
 
