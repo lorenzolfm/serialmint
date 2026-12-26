@@ -183,15 +183,12 @@ async fn serve(
         (certificate, gauge)
     });
     for warning in
-        crate::readiness::environment_warnings(allow_tracked_dev_keys, Some(&relying_party))
+        crate::readiness::environment_warnings(allow_tracked_dev_keys, &relying_party, &mint_limits)
     {
         tracing::warn!("{warning}");
     }
     if let Some(warning) = crate::readiness::postgres_tls_warning(database_tls_posture) {
         tracing::warn!("{warning}");
-    }
-    if mint_limits.liabilities_max().is_none() {
-        tracing::warn!("MINT_LIABILITIES_MAX is unset, so outstanding ecash has no cap");
     }
     let mut watches = serialmint::watch::Builder::new();
     let mint_quote_watch = watches.hub::<features::mint::MintQuoteWatch>();

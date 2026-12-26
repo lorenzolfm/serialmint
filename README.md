@@ -283,10 +283,10 @@ which fails `environment`, or an unreachable database, which fails `migrations`.
 nothing about what the check would have found, so fix the failure and run the command again.
 
 A warning alone returns 0. Warnings include development keys being allowed, a `localhost` relying
-party, an `http://` origin, `postgres_tls` allowing plaintext (`sslmode=prefer` or
-`sslmode=disable`) on a remote host or a `DATABASE_TLS_CERT` expiring within 30 days,
-`max_pred_locks_per_transaction` below 64, a disabled cron, minting or melting stopped by a
-circuit breaker (`operational_controls`), missing initial key records on a migrated database, an
+party, an `http://` origin, an unset `MINT_LIABILITIES_MAX`, `postgres_tls` allowing plaintext
+(`sslmode=prefer` or `sslmode=disable`) on a remote host or a `DATABASE_TLS_CERT` expiring within
+30 days, `max_pred_locks_per_transaction` below 64, a disabled cron, minting or melting stopped by
+a circuit breaker (`operational_controls`), missing initial key records on a migrated database, an
 unbound LND node, a pinned LND certificate expiring within 30 days, and a stale expired
 certificate remaining pinned alongside a valid one in `lnd_tls_certificate`.
 
@@ -859,8 +859,8 @@ Swaps and melts go on, and a melt makes room again.
 
 A quote that is already out can always be paid and minted, even past the cap: refusing it would keep
 the payer's money. Unpaid quotes don't count, or anyone could block minting for free. So quotes
-paid within `MINT_QUOTE_LIFE_SECONDS` can together overshoot the cap. Leave a margin for that. The
-server logs a warning at startup when the cap is unset.
+paid within `MINT_QUOTE_LIFE_SECONDS` can together overshoot the cap. Leave a margin for that. When
+the cap is unset, startup logs a warning, and `serialmint doctor` warns under `environment`.
 
 ### Database & Pool Sizing
 
