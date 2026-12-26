@@ -1,0 +1,548 @@
+const VERTEX = `#version 300 es
+in vec2 corner;
+void main() { gl_Position = vec4(corner, 0., 1.); }`;
+
+const FRAGMENT = `#version 300 es
+precision highp float;
+uniform vec2 middle;
+uniform float radius;
+uniform float lift;
+uniform mat3 turn;
+uniform sampler2D relief;
+out vec4 color;
+const float HALF = .115;
+const float REEDS = 88.;
+
+vec3 room(vec3 d) {
+  float key = dot(d, normalize(vec3(-.66, .70, .42)));
+  vec3 c = mix(vec3(.05, .055, .05), vec3(.62, .70, .66), smoothstep(-.8, .9, d.y - d.x * .35));
+  c += vec3(2.7, 2.5, 2.2) * smoothstep(.70, 1., key);
+  c += vec3(2.6, 2.5, 2.3) * smoothstep(.93, .985, key);
+  c += vec3(.9, 1.15, 1.05) * smoothstep(.86, .97, dot(d, normalize(vec3(.92, -.18, .36))));
+  return c;
+}
+float level(vec2 q, float side) {
+  vec4 s = texture(relief, q * .5 + .5);
+  return side > 0. ? s.r : s.g;
+}
+vec4 strike(vec2 p) {
+  vec3 eye = vec3(0., 0., 7.) * turn;
+  vec3 ray = normalize(vec3(p, -7.)) * turn;
+  float near = 1e9;
+  vec3 n = vec3(0.);
+  float shade = 1.;
+  float side = ray.z < 0. ? 1. : -1.;
+  float t = (side * HALF - eye.z) / ray.z;
+  vec3 at = eye + ray * t;
+  float away = length(at.xy);
+  if (away <= 1.) {
+    near = t;
+    vec2 q = vec2(at.x * side, at.y);
+    float e = max(.004, .75 / radius);
+    float h = level(q, side);
+    vec2 slope = vec2(level(q + vec2(e, 0.), side) - level(q - vec2(e, 0.), side),
+      level(q + vec2(0., e), side) - level(q - vec2(0., e), side)) / (2. * e);
+    n = normalize(vec3(at.x * .20 - slope.x * side * .13, at.y * .20 - slope.y * .13, 1.));
+    n = normalize(n + vec3(at.xy * side / max(away, .001), 0.) * smoothstep(.955, 1., away) * .9);
+    n.z *= side;
+    shade = mix(.62, 1., smoothstep(.30, .80, h));
+  }
+  float a = dot(ray.xy, ray.xy), b = dot(eye.xy, ray.xy), c = dot(eye.xy, eye.xy) - 1.;
+  float disc = b * b - a * c;
+  if (disc > 0.) {
+    float s = (-b - sqrt(disc)) / a;
+    vec3 rim = eye + ray * s;
+    if (abs(rim.z) <= HALF && s < near) {
+      near = s;
+      float fine = smoothstep(26., 60., radius);
+      float reed = sin(atan(rim.y, rim.x) * REEDS);
+      vec2 tangent = vec2(-rim.y, rim.x);
+      n = normalize(vec3(rim.xy + tangent * reed * .55 * fine,
+        sign(rim.z) * smoothstep(HALF * .62, HALF, abs(rim.z)) * .9));
+      shade = mix(.92, .66 + .34 * reed, fine);
+    }
+  }
+  if (near > 1e8) return vec4(0.);
+  vec3 N = turn * n, V = -(turn * ray);
+  float facing = max(dot(N, V), 0.);
+  vec3 copper = vec3(.97, .365, .155);
+  vec3 tint = copper + (1. - copper) * pow(1. - facing, 5.);
+  vec3 L = normalize(vec3(-.55, .75, .60));
+  vec3 lit = room(reflect(-V, N)) * tint * .70
+    + copper * (.10 + .42 * max(dot(N, L), 0.));
+  lit *= shade;
+  return vec4(lit, 1.);
+}
+void main() {
+  vec2 p = (gl_FragCoord.xy - middle) / radius;
+  vec4 sum = vec4(0.);
+  if (length(p) < 1.25) {
+    for (int i = 0; i < 9; i++) {
+      vec2 o = mat2(.949, .316, -.316, .949) * (vec2(i % 3, i / 3) - 1.) * .36;
+      sum += strike(p + o / radius);
+    }
+    sum /= 9.;
+  }
+  vec3 lit = sum.rgb / max(sum.a, .001);
+  lit = lit * (1. + lit * .10) / (1. + lit * .55);
+  lit = pow(max(lit, 0.), vec3(1. / 2.2));
+
+  vec3 axis = turn * vec3(0., 0., 1.);
+  vec2 q = p - vec2(.10 + lift * .55, -.13 - lift * 1.15);
+  float flat_ = length(axis.xy);
+  vec2 lean = flat_ > .001 ? axis.xy / flat_ : vec2(1., 0.);
+  float thin = max(abs(axis.z), .0) + flat_ * HALF;
+  vec2 s = vec2(dot(q, lean) / max(thin, .12), dot(q, vec2(-lean.y, lean.x)));
+  float blur = .10 + lift * .55;
+  float shadow = (1. - smoothstep(1. - blur, 1. + blur, length(s))) * mix(.42, .20, lift);
+
+  float alpha = sum.a + shadow * (1. - sum.a);
+  color = vec4(lit * sum.a + vec3(.039, .169, .153) * shadow * (1. - sum.a), alpha);
+}`;
+
+const SPAN = 600;
+const PULL = 2700;
+const SETTLE = 1.5;
+const REST = { yaw: -0.38, pitch: -0.2 };
+const BOX = { baseline: 0.8835, radius: 0.15, stem: 0.476, i: 0.158, stop: 0.16 };
+
+const calm = matchMedia("(prefers-reduced-motion: reduce)");
+const clamp = (value, low, high) => Math.min(high, Math.max(low, value));
+const mix = (from, to, part) => from + (to - from) * part;
+
+function engraving() {
+  const edge = 512;
+  const blank = () => {
+    const sheet = document.createElement("canvas");
+    sheet.width = edge;
+    sheet.height = edge;
+    return sheet.getContext("2d", { willReadFrequently: true });
+  };
+  const face = (text, size, drop) => {
+    const pen = blank();
+    pen.fillStyle = "#555";
+    pen.fillRect(0, 0, edge, edge);
+    pen.strokeStyle = "#fff";
+    pen.fillStyle = "#fff";
+    pen.lineWidth = 30;
+    pen.beginPath();
+    pen.arc(edge / 2, edge / 2, edge / 2 - 15, 0, 7);
+    pen.stroke();
+    for (let bead = 0; bead < 56; bead += 1) {
+      const angle = (bead / 56) * Math.PI * 2;
+      pen.beginPath();
+      pen.arc(256 + Math.cos(angle) * 206, 256 + Math.sin(angle) * 206, 6.5, 0, 7);
+      pen.fill();
+    }
+    pen.font = `${size}px "Abril Fatface"`;
+    pen.textAlign = "center";
+    pen.fillText(text, edge / 2, edge / 2 + drop);
+    const soft = blank();
+    soft.filter = "blur(2.2px)";
+    soft.drawImage(pen.canvas, 0, 0);
+    return soft.getImageData(0, 0, edge, edge).data;
+  };
+  const front = face("1", 390, 138);
+  const back = face("sat", 190, 50);
+  const pixels = new Uint8Array(edge * edge * 4);
+  for (let at = 0; at < pixels.length; at += 4) {
+    pixels[at] = front[at];
+    pixels[at + 1] = back[at];
+    pixels[at + 3] = 255;
+  }
+  return { edge, pixels };
+}
+
+function turning({ yaw, pitch, roll }) {
+  const [a, b, c, d, e, f] = [yaw, pitch, roll].flatMap((x) => [Math.cos(x), Math.sin(x)]);
+  return [
+    a * e + b * d * f, c * f, a * d * f - b * e,
+    b * d * e - a * f, c * e, b * f + a * d * e,
+    b * c, -d, a * c,
+  ];
+}
+
+function minted(canvas, density) {
+  const gl = canvas.getContext("webgl2", { premultipliedAlpha: true, antialias: false });
+  if (!gl) return null;
+  const program = gl.createProgram();
+  for (const [kind, source] of [
+    [gl.VERTEX_SHADER, VERTEX],
+    [gl.FRAGMENT_SHADER, FRAGMENT],
+  ]) {
+    const shader = gl.createShader(kind);
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    gl.attachShader(program, shader);
+  }
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+    console.error(gl.getProgramInfoLog(program));
+    return null;
+  }
+  gl.useProgram(program);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(gl.getAttribLocation(program, "corner"), 2, gl.FLOAT, false, 0, 0);
+  const { edge, pixels } = engraving();
+  gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, edge, edge, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+  gl.generateMipmap(gl.TEXTURE_2D);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+  const to = (name) => gl.getUniformLocation(program, name);
+  const [middle, radius, lift, turn] = ["middle", "radius", "lift", "turn"].map(to);
+  gl.uniform2f(middle, canvas.width / 2, canvas.height / 2);
+  return (pose) => {
+    gl.uniform1f(radius, pose.r * density);
+    gl.uniform1f(lift, pose.lift);
+    gl.uniformMatrix3fv(turn, false, turning(pose));
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  };
+}
+
+function drawn(canvas, density) {
+  const pen = canvas.getContext("2d");
+  if (!pen) return null;
+  return (pose) => {
+    const matrix = turning(pose);
+    const wide = Math.max(Math.abs(matrix[8]), 0.12);
+    const { r } = pose;
+    pen.setTransform(density, 0, 0, density, canvas.width / 2, canvas.height / 2);
+    pen.clearRect(-SPAN / 2, -SPAN / 2, SPAN, SPAN);
+    pen.rotate(Math.atan2(-matrix[7], matrix[6]));
+    pen.scale(wide, 1);
+    pen.rotate(-Math.atan2(-matrix[7], matrix[6]));
+    const copper = pen.createLinearGradient(-r, -r, r, r);
+    copper.addColorStop(0, "#f3b48b");
+    copper.addColorStop(0.5, "#cf7b46");
+    copper.addColorStop(1, "#8b4219");
+    pen.fillStyle = copper;
+    pen.beginPath();
+    pen.arc(0, 0, r, 0, 7);
+    pen.fill();
+    pen.fillStyle = "#7a3712";
+    pen.font = `${r * 1.5}px "Abril Fatface"`;
+    pen.textAlign = "center";
+    pen.fillText(matrix[8] > 0 ? "1" : "", 0, r * 0.53);
+    pen.lineWidth = r * 0.06;
+    pen.strokeStyle = "#7a3712";
+    pen.beginPath();
+    pen.arc(0, 0, r * 0.86, 0, 7);
+    pen.stroke();
+  };
+}
+
+function letters(heading, word) {
+  const walk = document.createTreeWalker(heading, NodeFilter.SHOW_TEXT);
+  while (walk.nextNode()) {
+    const text = walk.currentNode;
+    const start = text.data.indexOf(word);
+    if (start < 0) continue;
+    const middle = text.splitText(start);
+    middle.splitText(word.length);
+    const whole = document.createElement("span");
+    whole.className = "word";
+    const parts = [...word].map((letter) => {
+      const part = document.createElement("span");
+      part.textContent = letter;
+      whole.append(part);
+      return part;
+    });
+    middle.replaceWith(whole);
+    const last = parts.at(-1);
+    const slot = last.textContent === "." ? last : parts.find((part) => part.textContent === "i");
+    slot.classList.add(slot === last ? "stop" : "dotless");
+    return { slot, parts };
+  }
+  return null;
+}
+
+function place({ slot }) {
+  const box = slot.getBoundingClientRect();
+  const left = box.left + scrollX;
+  const top = box.top + scrollY;
+  if (slot.classList.contains("socket")) {
+    return { x: left + box.width / 2, y: top + box.height / 2, r: box.width / 2 - 7 };
+  }
+  const em = Number.parseFloat(getComputedStyle(slot).fontSize);
+  const r = em * BOX.radius;
+  return slot.classList.contains("stop")
+    ? { x: left + em * BOX.stop, y: top + em * BOX.baseline - r, r }
+    : { x: left + em * BOX.i, y: top + em * (BOX.baseline - BOX.stem - 0.008) - r, r };
+}
+
+function knock({ slot, parts }, force) {
+  if (!parts || slot.classList.contains("stop")) return;
+  const hit = parts.indexOf(slot);
+  parts.forEach((part, at) => {
+    const away = Math.abs(at - hit);
+    const push = (force * 0.05) / (1 + away * 0.9);
+    part.animate(
+      [
+        { transform: "none", easing: "ease-out" },
+        { transform: `translateY(${push}em)`, offset: 0.22, easing: "ease-in-out" },
+        { transform: `translateY(${-push * 0.42}em)`, offset: 0.55, easing: "ease-in-out" },
+        { transform: "none" },
+      ],
+      { duration: 420, delay: away * 34 },
+    );
+  });
+}
+
+function throwing(paint, canvas) {
+  const pose = { x: 0, y: 0, r: 20, lift: 0, ...REST, roll: 0 };
+  const aim = { yaw: 0, pitch: 0 };
+  const lean = { yaw: 0, pitch: 0 };
+  let flight = null;
+  let home = null;
+  let ticking = 0;
+  let landed = null;
+
+  const show = () => {
+    canvas.style.transform = `translate(${pose.x - SPAN / 2}px, ${pose.y - SPAN / 2}px)`;
+    paint({ ...pose, yaw: pose.yaw + lean.yaw, pitch: pose.pitch + lean.pitch });
+  };
+  const land = () => {
+    const tell = landed;
+    landed = null;
+    tell?.();
+  };
+  const fly = (now) => {
+    const { from, to, apex, up, down, start, spins, way, high } = flight;
+    const time = (now - start) / 1000;
+    const whole = up + down;
+    if (time < whole) {
+      const part = time / whole;
+      const fall = time - up;
+      pose.x = mix(from.x, to.x, part);
+      pose.y = apex + 0.5 * PULL * fall * fall;
+      pose.lift = up > 0 ? Math.sin(Math.PI * part) : Math.cos((Math.PI / 2) * part);
+      pose.lift *= high;
+      const near = mix(from.r, to.r, part);
+      pose.r = near * (1 + pose.lift * 1.35 * Math.min(1, 56 / near));
+      pose.pitch = REST.pitch + Math.PI * 2 * spins * part;
+      pose.roll = way * Math.sin(Math.PI * part) * 0.5;
+      pose.yaw = REST.yaw;
+      return true;
+    }
+    if (!flight.down_) {
+      flight.down_ = true;
+      knock(home, clamp((PULL * down) / 1500, 0.35, 1));
+      land();
+    }
+    const after = time - whole;
+    const settle = Math.min(after / SETTLE, 1);
+    let bounce = PULL * down * 0.27;
+    let clock = after;
+    while (bounce > 30 && clock > (2 * bounce) / PULL) {
+      clock -= (2 * bounce) / PULL;
+      bounce *= 0.36;
+    }
+    pose.x = to.x;
+    pose.y = to.y - (bounce > 30 ? bounce * clock - 0.5 * PULL * clock * clock : 0);
+    pose.r = to.r;
+    pose.lift = 0;
+    pose.pitch = REST.pitch;
+    pose.roll = 0;
+    pose.yaw = REST.yaw + way * Math.PI * 2 * (1 - (1 - settle) ** 3);
+    return settle < 1;
+  };
+  const tick = (now) => {
+    ticking = 0;
+    const flying = flight !== null && fly(now);
+    if (!flying) flight = null;
+    lean.yaw += (aim.yaw - lean.yaw) * 0.12;
+    lean.pitch += (aim.pitch - lean.pitch) * 0.12;
+    show();
+    const leaning = Math.abs(aim.yaw - lean.yaw) + Math.abs(aim.pitch - lean.pitch) > 0.004;
+    if (flying || leaning) wake();
+  };
+  const wake = () => {
+    if (!ticking) ticking = requestAnimationFrame(tick);
+  };
+
+  return {
+    get busy() {
+      return flight !== null;
+    },
+    at: () => home,
+    settle: () => {
+      if (!home || flight) return;
+      Object.assign(pose, place(home));
+      show();
+    },
+    tilt: (yaw, pitch) => {
+      aim.yaw = yaw;
+      aim.pitch = pitch;
+      wake();
+    },
+    send: (slot, { toss = false, onLand = null } = {}) => {
+      land();
+      landed = onLand;
+      const fresh = home === null;
+      home = slot;
+      const to = place(slot);
+      if (calm.matches) {
+        Object.assign(pose, to, REST, { lift: 0, roll: 0 });
+        show();
+        land();
+        return;
+      }
+      const from = { x: pose.x, y: pose.y, r: flight ? to.r : pose.r };
+      const above = scrollY - 120;
+      const below = scrollY + innerHeight + 120;
+      const lost = fresh || from.y < above || from.y > below;
+      if (lost) {
+        from.x = to.x + (to.x > innerWidth / 2 ? -1 : 1) * innerWidth * 0.12;
+        from.y = !fresh && from.y > below ? below : above;
+        from.r = to.r;
+      }
+      const far = Math.hypot(to.x - from.x, to.y - from.y);
+      const rise = toss ? innerHeight * 0.42 : clamp(far * 0.3, to.r * 2.4, 260);
+      const dropping = from.y < above + 40;
+      const highest = Math.min(from.y, to.y) - rise;
+      const apex = dropping ? from.y : Math.max(highest, Math.min(from.y, scrollY + to.r));
+      const up = Math.sqrt((2 * Math.max(from.y - apex, 0)) / PULL);
+      const down = Math.sqrt((2 * Math.max(to.y - apex, 1)) / PULL);
+      flight = {
+        from,
+        to,
+        apex,
+        up,
+        down,
+        way: to.x < from.x ? -1 : 1,
+        spins: toss ? 3 : Math.max(1, Math.round((up + down) * 1.6)),
+        high: clamp((up + down) / 0.7, 0.3, 1),
+        start: performance.now(),
+      };
+      wake();
+    },
+  };
+}
+
+function follow(coin, stops, hero) {
+  let stop = null;
+  let turn = 0;
+  let hop = 0;
+  let queued = false;
+
+  const wanted = () => {
+    if (scrollY + innerHeight >= document.documentElement.scrollHeight - 4) return stops.at(-1);
+    const line = innerHeight * 0.64;
+    return stops.findLast(({ slots }) => slots[0].slot.getBoundingClientRect().top < line);
+  };
+  const again = () => {
+    clearTimeout(hop);
+    if (calm.matches || stop !== stops[0]) return;
+    hop = setTimeout(() => {
+      if (!document.hidden && !coin.busy) swap(1 - turn);
+      again();
+    }, 3400);
+  };
+  const swap = (to) => {
+    if (stop !== stops[0] || to === turn || coin.busy) return;
+    turn = to;
+    coin.send(stop.slots[turn]);
+    again();
+  };
+  const look = () => {
+    queued = false;
+    const next = wanted() ?? stops[0];
+    if (next === stop) return;
+    stop = next;
+    if (stop.arrive) stop.arrive();
+    else coin.send(stop.slots[stop === stops[0] ? turn : 0]);
+    again();
+  };
+  const soon = () => {
+    if (queued) return;
+    queued = true;
+    requestAnimationFrame(look);
+  };
+
+  look();
+  addEventListener("scroll", soon, { passive: true });
+  new ResizeObserver(() => {
+    coin.settle();
+    soon();
+  }).observe(document.body);
+  hero.addEventListener("pointermove", (event) => {
+    if (event.pointerType !== "mouse") return;
+    const [first, second] = stops[0].slots.map(({ slot }) => slot.getBoundingClientRect());
+    const near = Math.hypot(event.clientX - first.left, event.clientY - first.top);
+    const far = Math.hypot(event.clientX - second.left, event.clientY - second.top);
+    if (Math.min(near, far) < Math.max(140, first.width * 2)) swap(near < far ? 0 : 1);
+  });
+  hero.addEventListener("pointerdown", (event) => {
+    if (!event.target.closest("a, button")) swap(1 - turn);
+  });
+  addEventListener(
+    "pointermove",
+    (event) => {
+      if (event.pointerType !== "mouse" || calm.matches) return;
+      coin.tilt(
+        (event.clientX / innerWidth - 0.5) * 0.9,
+        (event.clientY / innerHeight - 0.5) * 0.7,
+      );
+    },
+    { passive: true },
+  );
+}
+
+async function mint() {
+  const root = document.documentElement;
+  const hero = document.querySelector(".hero");
+  const till = document.getElementById("till");
+  const headings = [...document.querySelectorAll("[data-coin]")];
+  if (!hero || headings.length === 0) return;
+  await document.fonts.load('100px "Abril Fatface"', "1sat");
+
+  const density = Math.min(devicePixelRatio || 1, 2);
+  const sheet = () => {
+    const canvas = document.createElement("canvas");
+    canvas.className = "coin";
+    canvas.setAttribute("aria-hidden", "true");
+    canvas.width = SPAN * density;
+    canvas.height = SPAN * density;
+    return canvas;
+  };
+  let canvas = sheet();
+  let paint = minted(canvas, density);
+  if (!paint) {
+    canvas = sheet();
+    paint = drawn(canvas, density);
+  }
+  if (!paint) return;
+
+  const coin = throwing(paint, canvas);
+  const stops = headings.flatMap((heading) => {
+    if (heading === till) {
+      const slots = [...till.querySelectorAll(".socket")].map((slot) => ({ slot }));
+      const pay = (side, options) => coin.send(slots[side], options);
+      const arrive = () => till.dispatchEvent(new CustomEvent("arrive", { detail: pay }));
+      return [{ slots, arrive }];
+    }
+    heading.setAttribute("aria-label", heading.textContent.replace(/\s+/g, " ").trim());
+    const slots = heading.dataset.coin.split(" ").map((word) => letters(heading, word));
+    return [{ slots: slots.filter(Boolean) }];
+  });
+  const stage = document.createElement("div");
+  stage.className = "stage";
+  stage.append(canvas);
+  document.body.append(stage);
+  root.classList.add("coined");
+  canvas.addEventListener("webglcontextlost", () => {
+    stage.remove();
+    root.classList.remove("coined");
+  });
+  follow(coin, stops, hero);
+}
+
+mint().catch((error) => {
+  document.documentElement.classList.remove("coined");
+  document.querySelector(".stage")?.remove();
+  console.error(error);
+});

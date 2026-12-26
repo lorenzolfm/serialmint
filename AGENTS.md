@@ -444,7 +444,7 @@ or `.github/workflows/site.yml` changed.
   nginx on an ephemeral host port mapped to container port 8080, verify HTTP 200, byte-for-byte
   bodies matching `site/`, and content types for `/`, the SVGs, the WebPs, `/share.jpg` and every
   font, and check nginx logs for errors or warnings). `site/inline.awk` puts `styles.css`,
-  `wordmark.js` and `app.js` into `index.html` when the image is built, so that no cache can pair a
+  `app.js` and `coin.js` into `index.html` when the image is built, so that no cache can pair a
   page with the scripts or styles of another version:
   ```sh
   docker buildx build --platform linux/amd64 --load -t serialmint-site:smoke \

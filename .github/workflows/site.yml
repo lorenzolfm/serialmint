@@ -177,7 +177,6 @@ jobs:
 
           check_asset / "$page" text/html
           check_asset /favicon.svg site/favicon.svg image/svg+xml
-          check_asset /coin-64.svg site/coin-64.svg image/svg+xml
           check_asset /admin.webp site/admin.webp image/webp
           check_asset /admin-phone.webp site/admin-phone.webp image/webp
           check_asset /share.jpg site/share.jpg image/jpeg

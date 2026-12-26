@@ -14,9 +14,10 @@ content="An opinionated Cashu mint, with MCP support and an admin panel built in
 <meta property="og:image" content="https://serialmint.lorenzo.sh/share.jpg">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="serialmint in polished copper, set in mint green enamel">
+<meta property="og:image:alt"
+content="serialmint in heavy dark letters on mint green. One copper coin dots one of its two i’s.">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="theme-color" content="#0a2b27">
+<meta name="theme-color" content="#9ad9bd">
 <link rel="canonical" href="https://serialmint.lorenzo.sh/">
 <link rel="icon" type="image/svg+xml" href="favicon.svg">
 <link rel="preload" href="fonts/abril-fatface/regular.woff2" as="font" type="font/woff2" crossorigin
@@ -28,28 +29,28 @@ content="An opinionated Cashu mint, with MCP support and an admin panel built in
 <a class="skip" href="#main">Skip to the content</a>
 
 <header class="hero">
-<canvas aria-hidden="true"></canvas>
 <nav class="top" aria-label="Page">
 <a href="#mcp">MCP</a>
 <a href="#admin">Admin panel</a>
 <a href="https://github.com/lorenzolfm/serialmint">GitHub</a>
 </nav>
-<h1><span>serial</span><span>mint</span></h1>
-</header>
-
-<main id="main" tabindex="-1">
-
-<section class="intro">
+<h1 data-coin="serial mint"><span>serial</span><span>mint</span></h1>
+<div class="intro">
 <p class="lead">An opinionated Cashu mint, with MCP support and an admin panel built in.</p>
+<div>
 <p>It issues ecash over Lightning: one Rust binary, PostgreSQL and your LND node.</p>
 <p class="actions">
 <a class="button" href="#run">Run it</a>
 <a class="button quiet" href="https://github.com/lorenzolfm/serialmint">Read the code</a>
 </p>
-</section>
+</div>
+</div>
+</header>
+
+<main id="main" tabindex="-1">
 
 <section class="mcp" id="mcp">
-<h2>Ask your mint</h2>
+<h2 data-coin="mint">Ask your mint</h2>
 <p class="say">The MCP server is already in there. Point Claude Code or another MCP client at it,
 and ask.
 </p>
@@ -112,7 +113,7 @@ be made that could. Every call is logged before it runs. The figures here are sa
 </section>
 
 <section class="admin" id="admin">
-<h2>Or open the admin panel</h2>
+<h2 data-coin="admin">Or open the admin panel</h2>
 <p class="say">See what the mint owes and holds, which payments are waiting, and who did what. It’s
 also where you stop minting or melting, and that takes a passkey.</p>
 <figure>
@@ -126,10 +127,10 @@ alt="The admin dashboard. The mint is solvent: it holds 385,784 sat more than it
 </section>
 
 <section class="why" id="why">
-<h2>Why opinionated?</h2>
+<h2 data-coin="opinionated">Why opinionated?</h2>
 <p class="say">Because the big choices are already made, and they aren’t settings.</p>
 
-<h3 class="only"><s>SQLite</s> <s>MySQL</s> <s>Redis</s> <s>Kafka</s>
+<h3 class="only" data-coin="only."><s>SQLite</s> <s>MySQL</s> <s>Redis</s> <s>Kafka</s>
 <strong>Postgres only.</strong></h3>
 <p>PostgreSQL 18 holds the coins, the message queue and the crons. There’s no adapter for anything
 else, so the mint can lean on it. A bad curve point or a second spend is refused by the database
@@ -137,7 +138,7 @@ itself.</p>
 </section>
 
 <section class="poster">
-<h3>
+<h3 data-coin="death.">
 <span>Give me strict</span>
 <span>serializability</span>
 <span>or <br>give me</span>
@@ -151,32 +152,33 @@ it from Patrick Henry.</p>
 </section>
 
 <section class="twice">
-<h3>Try to spend a coin twice</h3>
-<div class="till" id="till">
-<div class="side" data-side="a">
-<img src="coin-64.svg" width="180" height="180" alt="" loading="lazy">
+<h3 data-coin="coin">Try to spend a coin twice</h3>
+<div class="till" id="till" data-coin="socket">
+<div class="side">
+<div class="socket"></div>
 <p class="owner">Wallet A</p>
 <p class="reply won"><code>{"signatures":[…]}</code></p>
 </div>
-<div class="slot">
+<div class="ledger">
 <p class="cell table"><code>proofs</code></p>
 <p class="cell record"><code>02a9…5c1e</code> <span class="state">spent</span></p>
 <button class="button" id="spend" type="button" hidden>Spend it twice</button>
 </div>
-<div class="side" data-side="b">
-<img src="coin-64.svg" width="180" height="180" alt="" loading="lazy">
+<div class="side">
+<div class="socket"></div>
 <p class="owner">Wallet B</p>
 <p class="reply lost"><code>{"detail":"proofs already spent",<wbr>"code":11001}</code></p>
 </div>
 </div>
 <p class="hush" id="outcome" role="status"></p>
-<p>A coin gets one row, and the coin itself is the primary key. It’s been that way since the first
-table that held one. So even if the code above it were wrong, the second spend would have nowhere
-to go. The tests race 8 real swaps of one coin, and 1 gets through.</p>
+<p>There’s one coin on this page, and it’s only ever in one place. The mint works the same way: a
+coin gets one row, and the coin itself is the primary key. It’s been that way since the first table
+that held one. So even if the code above it were wrong, the second spend would have nowhere to go.
+The tests race 8 real swaps of one coin, and 1 gets through.</p>
 </section>
 
 <section class="house">
-<h3>Everything in-house</h3>
+<h3 data-coin="in-house">Everything in-house</h3>
 <dl>
 <div><dt>Messages</dt>
 <dd>An outbox table, not a broker. The message commits with the money, or neither does.</dd></div>
@@ -194,7 +196,7 @@ many copies of the mint are up.</dd></div>
 </section>
 
 <section class="run" id="run">
-<h2>Run it</h2>
+<h2 data-coin="it">Run it</h2>
 <div class="copy">
 <pre class="commands" id="commands"><code>git clone https://github.com/lorenzolfm/serialmint.git
 cd serialmint
@@ -222,7 +224,7 @@ don’t keep much there.</p>
 </ul>
 <p>Made by <a href="https://lorenzo.sh">Lorenzo Maturano</a>.</p>
 </footer>
-<script src="wordmark.js"></script>
 <script src="app.js"></script>
+<script src="coin.js"></script>
 </body>
 </html>

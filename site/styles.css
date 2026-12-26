@@ -21,8 +21,6 @@
   --green: #9ad9bd;
   --ink: #0a2b27;
   --paper: #f4f7f1;
-  --copper: #d9854e;
-  --rust: #8f3f14;
   --gutter: max(5vw, 20px, calc((100vw - 1240px) / 2));
   --display: "Abril Fatface", "Bodoni 72", Didot, Georgia, serif;
   --serial: "Share Tech Mono", ui-monospace, Menlo, Consolas, monospace;
@@ -39,6 +37,7 @@ html {
   -webkit-text-size-adjust: 100%;
 }
 body {
+  position: relative;
   margin: 0;
   overflow-x: clip;
   font: 400 1.125rem / 1.55 var(--text);
@@ -78,7 +77,7 @@ a:hover {
   text-decoration-thickness: 2px;
 }
 :focus-visible {
-  outline: 3px solid var(--copper);
+  outline: 3px solid currentcolor;
   outline-offset: 4px;
 }
 code,
@@ -116,32 +115,42 @@ footer {
   white-space: nowrap;
 }
 
-.hero {
-  position: relative;
-  display: grid;
-  grid-template-rows: auto 1fr;
-  height: max(60svh, 27vw + 110px);
-  overflow: hidden;
-  background: repeating-conic-gradient(from 0deg at 50% 62%, #8ccdb0 0 0.5deg, #a2dec4 1deg);
-}
-.hero::after {
-  content: "";
+.stage {
   position: absolute;
-  inset: auto 0 0;
-  height: 15px;
-  background: repeating-linear-gradient(90deg, #7a3512 0, #e9a274 3px, #7a3512 7px);
-}
-.hero canvas {
-  position: absolute;
+  z-index: 3;
   inset: 0;
-  width: 100%;
-  height: 100%;
-  opacity: 0;
-  transition: opacity 0.5s;
+  overflow: clip;
+  pointer-events: none;
+}
+.coin {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 600px;
+  height: 600px;
+}
+.word {
+  white-space: nowrap;
+}
+.word > span {
+  display: inline-block;
+  line-height: 1;
+}
+.coined .dotless {
+  clip-path: inset(0.372em -1em -1em);
+}
+.coined .stop {
+  clip-path: inset(100%);
+}
+
+.hero {
+  --gutter: max(3.3vw, 20px);
+  display: grid;
+  grid-template-rows: auto 1fr auto;
+  min-height: max(100svh, 33vw + 300px);
+  background: var(--green);
 }
 .top {
-  position: relative;
-  z-index: 1;
   display: flex;
   justify-content: flex-end;
   gap: clamp(18px, 3vw, 36px);
@@ -159,82 +168,69 @@ footer {
   text-decoration: underline;
 }
 .hero h1 {
-  position: relative;
-  align-self: center;
-  padding-bottom: 28px;
-  font: 400 19.4vw / 1 var(--display);
-  letter-spacing: -0.005em;
+  align-self: end;
+  font: 400 19.9vw / 1 var(--display);
+  font-kerning: none;
+  letter-spacing: -0.008em;
   text-align: center;
   white-space: nowrap;
-  color: var(--rust);
-  transition: color 0.5s;
-}
-.struck .hero canvas {
-  opacity: 1;
-}
-.struck .hero h1 {
-  color: transparent;
-}
-.struck .hero::after {
-  content: none;
-}
-
-.intro,
-.mcp,
-.run,
-footer {
-  background: var(--ink);
-  color: var(--paper);
 }
 .intro {
-  padding-block: clamp(30px, 3.6vw, 64px) clamp(24px, 4vw, 56px);
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr);
+  align-items: end;
+  gap: 32px 64px;
+  padding: clamp(16px, 2vw, 32px) var(--gutter) clamp(32px, 4.4vw, 64px);
 }
 .lead {
-  max-width: 21em;
-  font-size: clamp(1.7rem, 3.5vw, 3.1rem);
+  max-width: 17em;
+  font-size: clamp(1.6rem, 3.1vw, 3.8rem);
   font-weight: 600;
-  line-height: 1.16;
-  letter-spacing: -0.015em;
-}
-.lead + p {
-  margin-top: 1.1em;
-  color: #b9cfc6;
+  line-height: 1.14;
+  letter-spacing: -0.018em;
+  text-wrap: balance;
 }
 .actions {
   display: flex;
   flex-wrap: wrap;
   gap: 12px;
-  margin-top: 1.7em;
+  margin-top: 1.3em;
 }
 .button {
   display: inline-flex;
   align-items: center;
   min-height: 50px;
   padding: 0 26px;
-  border: 2px solid var(--copper);
+  border: 2px solid var(--ink);
   border-radius: 999px;
-  background: var(--copper);
-  color: var(--ink);
+  background: var(--ink);
+  color: var(--paper);
   font: 600 1.0625rem / 1 var(--text);
   text-decoration: none;
   cursor: pointer;
 }
 .button:hover {
-  background: #e99b67;
-  border-color: #e99b67;
+  background: #14463f;
+  border-color: #14463f;
 }
 .button.quiet {
   background: none;
-  border-color: #47665f;
-  color: var(--paper);
+  color: var(--ink);
 }
 .button.quiet:hover {
-  border-color: var(--paper);
+  background: rgb(10 43 39 / 0.1);
+  border-color: var(--ink);
 }
 .button[hidden] {
   display: none;
 }
 
+.mcp,
+.run,
+footer {
+  background: var(--ink);
+  color: var(--paper);
+}
 .mcp h2 {
   font-size: clamp(3.2rem, 11.5vw, 10rem);
   line-height: 0.95;
@@ -282,8 +278,8 @@ footer {
   width: 0.62em;
   height: 0.62em;
   background:
-    linear-gradient(var(--copper), var(--copper)) center / 100% 3px no-repeat,
-    linear-gradient(var(--copper), var(--copper)) center / 3px 100% no-repeat;
+    linear-gradient(var(--green), var(--green)) center / 100% 3px no-repeat,
+    linear-gradient(var(--green), var(--green)) center / 3px 100% no-repeat;
   transition: transform 0.3s;
 }
 .asks details[open] > summary::after {
@@ -298,7 +294,7 @@ footer {
 }
 .call {
   font-size: 1.125rem;
-  color: var(--copper);
+  color: var(--green);
 }
 .call::before {
   content: "";
@@ -361,7 +357,7 @@ footer {
 
 .admin {
   padding-bottom: 0;
-  background: var(--copper);
+  background: var(--green);
 }
 .admin figure {
   margin-top: clamp(40px, 5vw, 72px);
@@ -397,10 +393,19 @@ footer {
   text-wrap: wrap;
 }
 .only s {
+  position: relative;
+  display: inline-block;
   margin-right: 0.18em;
-  color: #7b9187;
+  color: #9fb0a7;
   text-decoration: none;
-  background: linear-gradient(var(--copper), var(--copper)) 0 58% / 100% 0.085em no-repeat;
+}
+.only s::after {
+  content: "";
+  position: absolute;
+  inset: 0.58em -0.03em auto;
+  height: 0.07em;
+  background: var(--ink);
+  transform-origin: left;
 }
 .only s:last-of-type {
   margin-right: 0;
@@ -412,25 +417,26 @@ footer {
   font-size: 15.7cqi;
   line-height: 1.12;
 }
-.only.armed s {
-  background-size: 0 0.085em;
+.only.armed s::after {
+  transform: scaleX(0);
 }
-.only.seen s {
-  background-size: 100% 0.085em;
-  transition: background-size 0.32s cubic-bezier(0.6, 0, 0.3, 1);
+.only.seen s::after {
+  transform: none;
+  transition: transform 0.32s cubic-bezier(0.6, 0, 0.3, 1);
 }
-.only.seen s:nth-of-type(2) {
+.only.seen s:nth-of-type(2)::after {
   transition-delay: 0.28s;
 }
-.only.seen s:nth-of-type(3) {
+.only.seen s:nth-of-type(3)::after {
   transition-delay: 0.56s;
 }
-.only.seen s:nth-of-type(4) {
+.only.seen s:nth-of-type(4)::after {
   transition-delay: 0.84s;
 }
 
 .poster {
-  background: var(--green);
+  background: var(--ink);
+  color: var(--green);
 }
 .poster h3 {
   display: grid;
@@ -439,48 +445,48 @@ footer {
   container-type: inline-size;
   letter-spacing: 0;
 }
-.poster h3 span {
+.poster h3 > span {
   grid-column: 1 / -1;
   width: max-content;
   padding-bottom: 0.3em;
   margin-bottom: -0.3em;
-  background: linear-gradient(var(--ink), var(--ink)) 0 0 / 100% 100% no-repeat
-    rgb(10 43 39 / 0.13);
+  background: linear-gradient(var(--green), var(--green)) 0 0 / 100% 100% no-repeat
+    rgb(154 217 189 / 0.14);
   background-clip: text;
   -webkit-background-clip: text;
   color: transparent;
   font-size: 15.8cqi;
   line-height: 0.98;
 }
-.poster h3 span:nth-child(2) {
+.poster h3 > span:nth-child(2) {
   font-size: 15.45cqi;
   line-height: 1.04;
 }
-.poster h3 span:nth-child(3) {
+.poster h3 > span:nth-child(3) {
   grid-column: 1;
   align-self: end;
   font-size: 9.6cqi;
   line-height: 0.86;
 }
-.poster h3 span:nth-child(4) {
+.poster h3 > span:nth-child(4) {
   grid-column: 2;
   font-size: 21.6cqi;
   line-height: 0.96;
 }
-.poster h3.armed span {
+.poster h3.armed > span {
   background-size: 0 100%;
 }
-.poster h3.seen span {
+.poster h3.seen > span {
   background-size: 100% 100%;
   transition: background-size 0.55s cubic-bezier(0.5, 0, 0.2, 1);
 }
-.poster h3.seen span:nth-child(2) {
+.poster h3.seen > span:nth-child(2) {
   transition-delay: 0.4s;
 }
-.poster h3.seen span:nth-child(3) {
+.poster h3.seen > span:nth-child(3) {
   transition-delay: 0.8s;
 }
-.poster h3.seen span:nth-child(4) {
+.poster h3.seen > span:nth-child(4) {
   transition-delay: 1.35s;
   transition-duration: 0.25s;
 }
@@ -509,12 +515,12 @@ footer {
   display: grid;
   justify-items: center;
 }
-.side img {
-  position: relative;
-  z-index: 1;
-  width: clamp(96px, 14vw, 180px);
-  height: auto;
-  margin-bottom: 14px;
+.socket {
+  width: clamp(120px, 15vw, 196px);
+  aspect-ratio: 1;
+  margin-bottom: 18px;
+  border: 2px dashed var(--ink);
+  border-radius: 50%;
 }
 .owner {
   font-weight: 600;
@@ -528,12 +534,12 @@ footer {
 .reply.lost {
   color: #a32820;
 }
-.slot {
+.ledger {
   display: grid;
   align-self: start;
   margin-top: clamp(12px, 3.4vw, 46px);
 }
-.slot .button {
+.ledger .button {
   justify-self: center;
   margin-top: 26px;
 }
@@ -644,40 +650,46 @@ footer {
   min-height: 44px;
 }
 
-@media (max-width: 700px) {
-  .hero {
-    height: max(56svh, 27vw + 110px);
+@media (max-width: 700px), (max-aspect-ratio: 1) {
+  .hero h1 {
+    font-size: 37vw;
+    line-height: 0.8;
   }
+  .hero h1 > span {
+    display: block;
+  }
+  .hero h1 > span + span {
+    font-size: 1.165em;
+    line-height: 0.82;
+  }
+}
+@media (max-width: 700px) {
   .poster h3 {
     display: block;
   }
   .poster h3 br {
     display: none;
   }
-  .poster h3 span {
+  .poster h3 > span {
     display: block;
   }
-  .poster h3 span:nth-child(2) {
+  .poster h3 > span:nth-child(2) {
     line-height: 1.1;
   }
-  .poster h3 span:nth-child(3) {
+  .poster h3 > span:nth-child(3) {
     font-size: 21.4cqi;
     line-height: 1.08;
   }
-  .poster h3 span:nth-child(4) {
+  .poster h3 > span:nth-child(4) {
     font-size: 34.1cqi;
     line-height: 0.9;
   }
   .only {
     font-size: 13cqi;
   }
-  .hero h1 {
-    padding-bottom: 14px;
-    font-size: 35.5vw;
-    line-height: 0.86;
-  }
-  .hero h1 span {
-    display: block;
+  .intro {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 20px;
   }
   .admin picture {
     max-height: 150vw;
@@ -687,7 +699,7 @@ footer {
     align-items: start;
     gap: 28px 16px;
   }
-  .slot {
+  .ledger {
     grid-column: 1 / -1;
     grid-row: 1;
     margin-top: 0;
@@ -710,18 +722,12 @@ footer {
   .asks details[open] .answer > * {
     animation: none;
   }
-  .hero canvas,
-  .hero h1,
   .asks details::details-content {
     transition: none;
   }
 }
 @media (forced-colors: active) {
-  .hero canvas {
-    display: none;
-  }
-  .struck .hero h1,
-  .poster h3 span {
+  .poster h3 > span {
     color: CanvasText;
   }
 }
