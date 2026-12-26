@@ -41,6 +41,32 @@ fn blank<T>(_: &T) -> String {
     String::new()
 }
 
+trait KeptSecondFactor {
+    fn kept(&self) -> Self;
+}
+
+macro_rules! kept_second_factor {
+    ($($factor:ty),+ $(,)?) => {
+        $(
+            impl KeptSecondFactor for $factor {
+                fn kept(&self) -> Self {
+                    match self {
+                        Self::TotpCode(code) => Self::TotpCode(blank(code)),
+                        Self::RecoveryCode(code) => Self::RecoveryCode(blank(code)),
+                        Self::None(()) => Self::None(()),
+                    }
+                }
+            }
+        )+
+    };
+}
+
+kept_second_factor!(
+    crate::proto::admin::password_proof::SecondFactor,
+    crate::proto::admin::sign_in_request::SecondFactor,
+    crate::proto::admin::change_password_request::SecondFactor,
+);
+
 fn kept_proof(
     proof: &crate::proto::admin::StepUpProof,
     personal: PersonalData,
@@ -49,17 +75,7 @@ fn kept_proof(
     let by = by.as_ref().map(|by| match by {
         crate::proto::admin::step_up_proof::By::Password(proof) => {
             let crate::proto::admin::PasswordProof { password, second_factor } = proof;
-            let second_factor = second_factor.as_ref().map(|given| match given {
-                crate::proto::admin::password_proof::SecondFactor::TotpCode(code) => {
-                    crate::proto::admin::password_proof::SecondFactor::TotpCode(blank(code))
-                },
-                crate::proto::admin::password_proof::SecondFactor::RecoveryCode(code) => {
-                    crate::proto::admin::password_proof::SecondFactor::RecoveryCode(blank(code))
-                },
-                crate::proto::admin::password_proof::SecondFactor::None(()) => {
-                    crate::proto::admin::password_proof::SecondFactor::None(())
-                },
-            });
+            let second_factor = second_factor.as_ref().map(KeptSecondFactor::kept);
             crate::proto::admin::step_up_proof::By::Password(crate::proto::admin::PasswordProof {
                 password: blank(password),
                 second_factor,
@@ -75,17 +91,7 @@ fn kept_proof(
 impl Kept for crate::proto::admin::SignInRequest {
     fn kept_with(&self, personal: PersonalData) -> Self {
         let Self { email, password, second_factor } = self;
-        let second_factor = second_factor.as_ref().map(|given| match given {
-            crate::proto::admin::sign_in_request::SecondFactor::TotpCode(code) => {
-                crate::proto::admin::sign_in_request::SecondFactor::TotpCode(blank(code))
-            },
-            crate::proto::admin::sign_in_request::SecondFactor::RecoveryCode(code) => {
-                crate::proto::admin::sign_in_request::SecondFactor::RecoveryCode(blank(code))
-            },
-            crate::proto::admin::sign_in_request::SecondFactor::None(()) => {
-                crate::proto::admin::sign_in_request::SecondFactor::None(())
-            },
-        });
+        let second_factor = second_factor.as_ref().map(KeptSecondFactor::kept);
         Self { email: personal.email(email), password: blank(password), second_factor }
     }
 }
@@ -100,19 +106,7 @@ impl Kept for crate::proto::admin::SignOutRequest {
 impl Kept for crate::proto::admin::ChangePasswordRequest {
     fn kept_with(&self, _: PersonalData) -> Self {
         let Self { current_password, new_password, second_factor } = self;
-        let second_factor = second_factor.as_ref().map(|given| match given {
-            crate::proto::admin::change_password_request::SecondFactor::TotpCode(code) => {
-                crate::proto::admin::change_password_request::SecondFactor::TotpCode(blank(code))
-            },
-            crate::proto::admin::change_password_request::SecondFactor::RecoveryCode(code) => {
-                crate::proto::admin::change_password_request::SecondFactor::RecoveryCode(blank(
-                    code,
-                ))
-            },
-            crate::proto::admin::change_password_request::SecondFactor::None(()) => {
-                crate::proto::admin::change_password_request::SecondFactor::None(())
-            },
-        });
+        let second_factor = second_factor.as_ref().map(KeptSecondFactor::kept);
         Self {
             current_password: blank(current_password),
             new_password: blank(new_password),
