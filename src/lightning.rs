@@ -284,6 +284,8 @@ pub const REQUIRED_MACAROON_PERMISSIONS: [(&str, &str); 5] = {
 const REFUSED_BEFORE_DISPATCH: [&str; 2] =
     ["account balance insufficient", "cannot accept macaroon with custom caveat"];
 
+const MACAROON_PERMISSION_DENIED: &str = "permission denied";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PinnedCertificates {
     One([rustls::pki_types::CertificateDer<'static>; 1]),
@@ -2061,6 +2063,14 @@ fn is_refused_before_dispatch(status: &tonic::Status) -> bool {
         && REFUSED_BEFORE_DISPATCH.iter().any(|refusal| status.message().contains(refusal))
 }
 
+fn is_macaroon_permission_denied(status: &tonic::Status) -> bool {
+    match status.code() {
+        tonic::Code::PermissionDenied => true,
+        tonic::Code::Unknown => status.message() == MACAROON_PERMISSION_DENIED,
+        _ => false,
+    }
+}
+
 const fn is_permanent_pay_rejection(code: tonic::Code) -> bool {
     matches!(code, tonic::Code::InvalidArgument)
 }
@@ -2077,12 +2087,13 @@ fn lnd_rpc_error(
     status: &tonic::Status,
     detail: ErrorDetail,
 ) -> LightningError {
-    let code = status.code();
-    if code == tonic::Code::PermissionDenied {
+    if is_macaroon_permission_denied(status) {
         return LightningError::InvalidConfiguration(format!(
-            "{rpc} failed ({code}, requires {scope})"
+            "{rpc} failed ({}, requires {scope})",
+            tonic::Code::PermissionDenied
         ));
     }
+    let code = status.code();
     let message = match detail {
         ErrorDetail::Include => match status.message().trim() {
             "" => format!("{rpc} failed ({code})"),
@@ -2923,7 +2934,7 @@ mx1J1A==
         {
             self.check_macaroon(&request)?;
             if !self.has_permission("info", "read") {
-                return Err(tonic::Status::permission_denied("missing info:read"));
+                return Err(tonic::Status::unknown("permission denied"));
             }
             Ok(tonic::Response::new(crate::lightning::lnrpc::GetInfoResponse {
                 identity_pubkey:
@@ -3103,7 +3114,7 @@ mx1J1A==
         {
             self.check_macaroon(&request)?;
             if !self.has_permission("offchain", "read") {
-                return Err(tonic::Status::permission_denied("missing offchain:read"));
+                return Err(tonic::Status::unknown("permission denied"));
             }
             let sat = *self
                 .channel_balance_satoshis
@@ -3137,7 +3148,7 @@ mx1J1A==
         {
             self.check_macaroon(&request)?;
             if !self.has_permission("onchain", "read") {
-                return Err(tonic::Status::permission_denied("echoed deadbeef"));
+                return Err(tonic::Status::unknown("permission denied"));
             }
             let confirmed_balance = *self
                 .wallet_confirmed_balance
@@ -3159,7 +3170,7 @@ mx1J1A==
         ) -> Result<tonic::Response<super::lnrpc::PendingChannelsResponse>, tonic::Status> {
             self.check_macaroon(&request)?;
             if !self.has_permission("offchain", "read") {
-                return Err(tonic::Status::permission_denied("missing offchain:read"));
+                return Err(tonic::Status::unknown("permission denied"));
             }
             let total_limbo_balance = *self
                 .pending_channels_limbo_balance
@@ -3519,8 +3530,7 @@ mx1J1A==
                 ..
             }
         ));
-        assert!(error.to_string().contains("onchain:read"));
-        assert!(!error.to_string().contains("deadbeef"));
+        assert!(error.to_string().contains("onchain:read"), "{error}");
         server.abort();
     }
 
@@ -6024,78 +6034,55 @@ AwEHoUQDQgAEdoiNJIOwyB1JK2w/hc4W75Pv9Vf5YWEmJM2jeOw4q1LwP8ifCQNa
         }
     }
 
+    #[test]
+    fn lnd_rpc_errors_name_the_scope_of_a_denial_and_the_detail_of_any_other_failure() {
+        let format = |status: &tonic::Status, detail| {
+            crate::lightning::lnd_rpc_error("GetInfo", "info:read", status, detail)
+        };
+
+        for status in [
+            tonic::Status::permission_denied("echoed deadbeef"),
+            tonic::Status::unknown("permission denied"),
+        ] {
+            for detail in
+                [crate::lightning::ErrorDetail::Include, crate::lightning::ErrorDetail::Redact]
+            {
+                assert_eq!(
+                    format(&status, detail),
+                    crate::lightning::LightningError::InvalidConfiguration(format!(
+                        "GetInfo failed ({}, requires info:read)",
+                        tonic::Code::PermissionDenied
+                    ))
+                );
+            }
+        }
+
+        for (code, message, shown) in [
+            (tonic::Code::Unknown, "  echoed deadbeef  ", ": echoed deadbeef"),
+            (
+                tonic::Code::Unknown,
+                "open tls.key: permission denied",
+                ": open tls.key: permission denied",
+            ),
+            (tonic::Code::Unavailable, "permission denied", ": permission denied"),
+            (tonic::Code::Cancelled, "echoed deadbeef", ": echoed deadbeef"),
+            (tonic::Code::Unavailable, "", ""),
+            (tonic::Code::Unavailable, "   \t\n ", ""),
+        ] {
+            let status = tonic::Status::new(code, message);
+            assert_eq!(
+                format(&status, crate::lightning::ErrorDetail::Include),
+                crate::lightning::LightningError::Rpc(format!("GetInfo failed ({code}{shown})"))
+            );
+            assert_eq!(
+                format(&status, crate::lightning::ErrorDetail::Redact),
+                crate::lightning::LightningError::Rpc(format!("GetInfo failed ({code})"))
+            );
+        }
+    }
+
     #[tokio::test]
     async fn probe_rejects_readonly_and_invoice_macaroons_naming_missing_scopes() {
-        for detail in
-            [crate::lightning::ErrorDetail::Include, crate::lightning::ErrorDetail::Redact]
-        {
-            let status = tonic::Status::permission_denied("echoed deadbeef");
-            let error = crate::lightning::lnd_rpc_error(
-                "CheckMacaroonPermissions",
-                "macaroon:read",
-                &status,
-                detail,
-            );
-            assert_eq!(
-                error,
-                crate::lightning::LightningError::InvalidConfiguration(format!(
-                    "CheckMacaroonPermissions failed ({}, requires macaroon:read)",
-                    tonic::Code::PermissionDenied
-                ))
-            );
-            assert!(!error.to_string().contains("deadbeef"), "{error}");
-        }
-
-        for code in [tonic::Code::Unknown, tonic::Code::Cancelled, tonic::Code::Unavailable] {
-            let status = tonic::Status::new(code, "  echoed deadbeef  ");
-            let included = crate::lightning::lnd_rpc_error(
-                "GetInfo",
-                "info:read",
-                &status,
-                crate::lightning::ErrorDetail::Include,
-            );
-            assert_eq!(
-                included,
-                crate::lightning::LightningError::Rpc(format!(
-                    "GetInfo failed ({code}: echoed deadbeef)"
-                ))
-            );
-            assert!(!included.to_string().contains("info:read"), "{included}");
-
-            let redacted = crate::lightning::lnd_rpc_error(
-                "CheckMacaroonPermissions",
-                "macaroon:read",
-                &status,
-                crate::lightning::ErrorDetail::Redact,
-            );
-            assert_eq!(
-                redacted,
-                crate::lightning::LightningError::Rpc(format!(
-                    "CheckMacaroonPermissions failed ({code})"
-                ))
-            );
-            assert!(!redacted.to_string().contains("deadbeef"), "{redacted}");
-            assert!(!redacted.to_string().contains("macaroon:read"), "{redacted}");
-        }
-
-        for raw in ["", "   \t\n "] {
-            let status = tonic::Status::new(tonic::Code::Unavailable, raw);
-            let error = crate::lightning::lnd_rpc_error(
-                "ChannelBalance",
-                "offchain:read",
-                &status,
-                crate::lightning::ErrorDetail::Include,
-            );
-            assert_eq!(
-                error,
-                crate::lightning::LightningError::Rpc(format!(
-                    "ChannelBalance failed ({})",
-                    tonic::Code::Unavailable
-                ))
-            );
-            assert!(!error.to_string().contains("offchain:read"), "{error}");
-        }
-
         let balance_error = crate::lightning::balance_rpc::<()>(
             "WalletBalance",
             "onchain:read",
