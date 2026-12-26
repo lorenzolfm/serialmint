@@ -580,17 +580,9 @@ pub struct LoggedMetadataRow {
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::admin_logs, check_for_backend(diesel::pg::Pg))]
 struct LogRow {
-    id: crate::types::AdminLogId,
-    admin_session_id: Option<crate::types::AdminSessionId>,
-    method: StoredMethod,
+    #[diesel(embed)]
+    metadata: LogMetadataRow,
     body: Option<crate::types::SealedBytea<BodyClass>>,
-    commit: Option<Commit>,
-    trace_id: Option<TraceId>,
-    at: time::OffsetDateTime,
-    #[diesel(embed)]
-    answer: Option<AnswerRow>,
-    #[diesel(embed)]
-    session: Option<SessionRow>,
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
@@ -606,6 +598,36 @@ struct LogMetadataRow {
     answer: Option<AnswerRow>,
     #[diesel(embed)]
     session: Option<SessionRow>,
+}
+
+impl LogMetadataRow {
+    fn into_logged(self) -> LoggedMetadataRow {
+        let session = self
+            .session
+            .map(|SessionRow { id, admin_public_id }| LoggedSession { id, admin_public_id });
+        assert_eq!(
+            session.map(|session| session.id),
+            self.admin_session_id,
+            "a log is joined to its own session",
+        );
+        LoggedMetadataRow {
+            id: self.id,
+            session,
+            method: self.method,
+            commit: self.commit,
+            trace_id: self.trace_id,
+            at: self.at,
+            code: self.answer.map(|answer| answer.code),
+        }
+    }
+}
+
+impl LogRow {
+    fn into_logged(self) -> LoggedRow {
+        let LoggedMetadataRow { id, session, method, commit, trace_id, at, code } =
+            self.metadata.into_logged();
+        LoggedRow { id, session, method, body: self.body, commit, trace_id, at, code }
+    }
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
@@ -738,7 +760,7 @@ where
     crate::schema::admin_users::public_id: diesel::expression::AppearsOnTable<From>,
     crate::schema::admin_log_answers::code: diesel::expression::AppearsOnTable<From>,
 {
-    let ListQuery { order, methods, admin_public_id, codes, time_range, .. } = list_query;
+    let ListQuery { order, page_size: _, methods, admin_public_id, codes, time_range } = list_query;
     let mut query = query.filter(PlannedForItsValues);
     match order {
         Order::Asc { after } => {
@@ -777,88 +799,100 @@ where
     query
 }
 
-fn map_session(
-    session: Option<SessionRow>,
-    admin_session_id: Option<crate::types::AdminSessionId>,
-) -> Option<LoggedSession> {
-    let session =
-        session.map(|SessionRow { id, admin_public_id }| LoggedSession { id, admin_public_id });
-    assert_eq!(
-        session.map(|session| session.id),
-        admin_session_id,
-        "a log is joined to its own session",
-    );
-    session
+struct RowInvariants<'a> {
+    id: crate::types::AdminLogId,
+    session: Option<LoggedSession>,
+    method: &'a StoredMethod,
+    at: time::OffsetDateTime,
+    code: Option<Code>,
 }
 
-fn check_list_invariants<Row, F>(rows: &[Row], list_query: ListQuery<'_>, fields: F)
+fn check_list_invariants<Row, F>(rows: &[Row], has_more: bool, list_query: ListQuery<'_>, fields: F)
 where
-    F: Fn(&Row) -> (crate::types::AdminLogId, Option<LoggedSession>, time::OffsetDateTime),
+    F: Fn(&Row) -> RowInvariants<'_>,
 {
-    let ListQuery { order, page_size, admin_public_id, time_range, .. } = list_query;
-    assert!(rows.len() <= usize::from(page_size.get().get()));
+    let ListQuery { order, page_size, methods, admin_public_id, codes, time_range } = list_query;
+    let page_rows_max = usize::from(page_size.get().get());
+    assert!(rows.len() <= page_rows_max);
+    if has_more {
+        assert_eq!(rows.len(), page_rows_max);
+    }
     let mut previous = match order {
         Order::Asc { after } => after,
         Order::Desc { before } => before,
     };
     for row in rows {
-        let (row_id, session, at) = fields(row);
+        let RowInvariants { id: row_id, session, method, at, code } = fields(row);
         if let Some(id) = previous {
             match order {
                 Order::Asc { .. } => assert!(*row_id > *id),
                 Order::Desc { .. } => assert!(*row_id < *id),
             }
         }
-        assert!(admin_public_id.is_none_or(|public_id| {
-            session.is_some_and(|session| session.admin_public_id == public_id)
-        }));
-        assert!(time_range.from.is_none_or(|from| at >= from));
-        assert!(time_range.to.is_none_or(|to| at <= to));
+        if let Some(methods) = methods {
+            assert!(methods.contains(method));
+        }
+        if let Some(public_id) = admin_public_id {
+            assert!(session.is_some_and(|session| session.admin_public_id == public_id));
+        }
+        if !codes.is_empty() {
+            assert!(code.is_some_and(|code| codes.contains(&code)));
+        }
+        if let Some(from) = time_range.from {
+            assert!(at >= from);
+        }
+        if let Some(to) = time_range.to {
+            assert!(at <= to);
+        }
         previous = Some(row_id);
     }
 }
 
+type BoxedListQuery<'a, Row> = diesel::dsl::IntoBoxed<
+    'a,
+    diesel::dsl::Select<ListSource, diesel::dsl::AsSelect<Row, diesel::pg::Pg>>,
+    diesel::pg::Pg,
+>;
+
+fn list_query(list_query: ListQuery<'_>) -> BoxedListQuery<'_, LogRow> {
+    apply_list_filters(list_source().select(LogRow::as_select()).into_boxed(), list_query)
+}
+
+fn list_without_bodies_query(list_query: ListQuery<'_>) -> BoxedListQuery<'_, LogMetadataRow> {
+    apply_list_filters(list_source().select(LogMetadataRow::as_select()).into_boxed(), list_query)
+}
+
 pub async fn list(
     connection: &mut crate::ReadConnection<'_>,
-    list_query: ListQuery<'_>,
+    query: ListQuery<'_>,
 ) -> Result<crate::Page<LoggedRow>, crate::Error> {
-    let query =
-        apply_list_filters(list_source().select(LogRow::as_select()).into_boxed(), list_query);
-    let page: crate::Page<LogRow> = query.load_page(connection, list_query.page_size.get()).await?;
-    let page = page.map(|log| LoggedRow {
-        id: log.id,
-        session: map_session(log.session, log.admin_session_id),
-        method: log.method,
-        body: log.body,
-        commit: log.commit,
-        trace_id: log.trace_id,
-        at: log.at,
-        code: log.answer.map(|answer| answer.code),
+    let page: crate::Page<LogRow> =
+        list_query(query).load_page(connection, query.page_size.get()).await?;
+    let page = page.map(LogRow::into_logged);
+    check_list_invariants(page.rows(), page.more_after().is_some(), query, |row| RowInvariants {
+        id: row.id,
+        session: row.session,
+        method: &row.method,
+        at: row.at,
+        code: row.code,
     });
-    check_list_invariants(page.rows(), list_query, |row| (row.id, row.session, row.at));
     Ok(page)
 }
 
 pub async fn list_without_bodies(
     connection: &mut crate::ReadConnection<'_>,
-    list_query: ListQuery<'_>,
+    query: ListQuery<'_>,
 ) -> Result<crate::Page<LoggedMetadataRow>, crate::Error> {
-    let query = apply_list_filters(
-        list_source().select(LogMetadataRow::as_select()).into_boxed(),
-        list_query,
-    );
     let page: crate::Page<LogMetadataRow> =
-        query.load_page(connection, list_query.page_size.get()).await?;
-    let page = page.map(|log| LoggedMetadataRow {
-        id: log.id,
-        session: map_session(log.session, log.admin_session_id),
-        method: log.method,
-        commit: log.commit,
-        trace_id: log.trace_id,
-        at: log.at,
-        code: log.answer.map(|answer| answer.code),
+        list_without_bodies_query(query).load_page(connection, query.page_size.get()).await?;
+    let page = page.map(LogMetadataRow::into_logged);
+    check_list_invariants(page.rows(), page.more_after().is_some(), query, |row| RowInvariants {
+        id: row.id,
+        session: row.session,
+        method: &row.method,
+        at: row.at,
+        code: row.code,
     });
-    check_list_invariants(page.rows(), list_query, |row| (row.id, row.session, row.at));
     Ok(page)
 }
 
@@ -943,9 +977,6 @@ mod tests {
 
     #[test]
     fn list_without_bodies_omits_body_column_from_sql_projection() {
-        use diesel::expression::SelectableHelper as _;
-        use diesel::query_dsl::QueryDsl as _;
-
         let query = super::ListQuery {
             order: super::Order::Desc { before: None },
             page_size: super::PageSize::DEFAULT,
@@ -954,11 +985,9 @@ mod tests {
             codes: &[],
             time_range: super::TimeRange::default(),
         };
-        let metadata_sql = diesel::debug_query::<diesel::pg::Pg, _>(&super::apply_list_filters(
-            super::list_source().select(super::LogMetadataRow::as_select()).into_boxed(),
-            query,
-        ))
-        .to_string();
+        let metadata_sql =
+            diesel::debug_query::<diesel::pg::Pg, _>(&super::list_without_bodies_query(query))
+                .to_string();
         assert!(
             !metadata_sql.contains("\"body\""),
             "unexpected body column in SQL: {metadata_sql}"
@@ -977,23 +1006,31 @@ mod tests {
             assert!(metadata_sql.contains(expected), "missing {expected} in SQL: {metadata_sql}");
         }
 
-        let full_sql = diesel::debug_query::<diesel::pg::Pg, _>(&super::apply_list_filters(
-            super::list_source().select(super::LogRow::as_select()).into_boxed(),
-            query,
-        ))
-        .to_string();
+        let full_sql =
+            diesel::debug_query::<diesel::pg::Pg, _>(&super::list_query(query)).to_string();
         assert!(full_sql.contains("\"admin_logs\".\"body\""), "{full_sql}");
     }
 
-    fn invariant_row(
-        id: i64,
-        unix_seconds: i64,
-    ) -> (crate::types::AdminLogId, Option<super::LoggedSession>, time::OffsetDateTime) {
-        (
-            crate::types::AdminLogId::from_positive(id).unwrap(),
-            None,
-            time::OffsetDateTime::from_unix_timestamp(unix_seconds).unwrap(),
-        )
+    fn invariant_row(id: i64, unix_seconds: i64) -> super::LoggedMetadataRow {
+        super::LoggedMetadataRow {
+            id: crate::types::AdminLogId::from_positive(id).unwrap(),
+            session: None,
+            method: super::StoredMethod::parse("/serialmint.admin.v1.AdminService/WhoAmI").unwrap(),
+            commit: None,
+            trace_id: None,
+            at: time::OffsetDateTime::from_unix_timestamp(unix_seconds).unwrap(),
+            code: Some(super::Code::Ok),
+        }
+    }
+
+    fn row_invariants(row: &super::LoggedMetadataRow) -> super::RowInvariants<'_> {
+        super::RowInvariants {
+            id: row.id,
+            session: row.session,
+            method: &row.method,
+            at: row.at,
+            code: row.code,
+        }
     }
 
     fn base_list_query(order: super::Order, page_size: u32) -> super::ListQuery<'static> {
@@ -1009,16 +1046,21 @@ mod tests {
 
     #[test]
     fn check_list_invariants_accepts_valid_asc_and_desc_pages() {
+        let methods =
+            [super::StoredMethod::parse("/serialmint.admin.v1.AdminService/WhoAmI").unwrap()];
+        let codes = [super::Code::Ok];
         let asc_rows = [invariant_row(2, 1_700_000_010), invariant_row(3, 1_700_000_020)];
         let mut asc_query = base_list_query(
             super::Order::Asc { after: Some(crate::types::AdminLogId::from_positive(1).unwrap()) },
             2,
         );
+        asc_query.methods = Some(&methods);
+        asc_query.codes = &codes;
         asc_query.time_range = super::TimeRange {
             from: Some(time::OffsetDateTime::from_unix_timestamp(1_700_000_010).unwrap()),
             to: Some(time::OffsetDateTime::from_unix_timestamp(1_700_000_020).unwrap()),
         };
-        super::check_list_invariants(&asc_rows, asc_query, |row| *row);
+        super::check_list_invariants(&asc_rows, true, asc_query, row_invariants);
 
         let desc_rows = [invariant_row(3, 1_700_000_020), invariant_row(2, 1_700_000_010)];
         let desc_query = base_list_query(
@@ -1027,15 +1069,23 @@ mod tests {
             },
             2,
         );
-        super::check_list_invariants(&desc_rows, desc_query, |row| *row);
+        super::check_list_invariants(&desc_rows, false, desc_query, row_invariants);
     }
 
     #[test]
-    #[should_panic(expected = "rows.len() <= usize::from(page_size.get().get())")]
+    #[should_panic(expected = "rows.len() <= page_rows_max")]
     fn check_list_invariants_rejects_rows_exceeding_page_size() {
         let rows = [invariant_row(1, 1_700_000_010), invariant_row(2, 1_700_000_020)];
         let query = base_list_query(super::Order::Asc { after: None }, 1);
-        super::check_list_invariants(&rows, query, |row| *row);
+        super::check_list_invariants(&rows, false, query, row_invariants);
+    }
+
+    #[test]
+    #[should_panic(expected = "assertion `left == right` failed")]
+    fn check_list_invariants_rejects_more_after_on_short_page() {
+        let rows = [invariant_row(1, 1_700_000_010)];
+        let query = base_list_query(super::Order::Asc { after: None }, 2);
+        super::check_list_invariants(&rows, true, query, row_invariants);
     }
 
     #[test]
@@ -1043,7 +1093,7 @@ mod tests {
     fn check_list_invariants_rejects_non_ascending_ids() {
         let rows = [invariant_row(2, 1_700_000_010), invariant_row(2, 1_700_000_020)];
         let query = base_list_query(super::Order::Asc { after: None }, 2);
-        super::check_list_invariants(&rows, query, |row| *row);
+        super::check_list_invariants(&rows, false, query, row_invariants);
     }
 
     #[test]
@@ -1051,11 +1101,23 @@ mod tests {
     fn check_list_invariants_rejects_non_descending_ids() {
         let rows = [invariant_row(2, 1_700_000_010), invariant_row(3, 1_700_000_020)];
         let query = base_list_query(super::Order::Desc { before: None }, 2);
-        super::check_list_invariants(&rows, query, |row| *row);
+        super::check_list_invariants(&rows, false, query, row_invariants);
     }
 
     #[test]
-    #[should_panic(expected = "admin_public_id.is_none_or")]
+    #[should_panic(expected = "methods.contains(method)")]
+    fn check_list_invariants_rejects_unmatched_method() {
+        let allowed =
+            [super::StoredMethod::parse("/serialmint.admin.v1.AdminService/SetCronEnabled")
+                .unwrap()];
+        let rows = [invariant_row(1, 1_700_000_010)];
+        let mut query = base_list_query(super::Order::Asc { after: None }, 1);
+        query.methods = Some(&allowed);
+        super::check_list_invariants(&rows, false, query, row_invariants);
+    }
+
+    #[test]
+    #[should_panic(expected = "session.admin_public_id == public_id")]
     fn check_list_invariants_rejects_missing_admin_session_for_admin_filter() {
         let at = database_runtime::testing::transaction_at(
             time::OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap(),
@@ -1064,26 +1126,36 @@ mod tests {
         let rows = [invariant_row(1, 1_700_000_010)];
         let mut query = base_list_query(super::Order::Asc { after: None }, 1);
         query.admin_public_id = Some(expected);
-        super::check_list_invariants(&rows, query, |row| *row);
+        super::check_list_invariants(&rows, false, query, row_invariants);
     }
 
     #[test]
-    #[should_panic(expected = "time_range.from.is_none_or")]
+    #[should_panic(expected = "codes.contains(&code)")]
+    fn check_list_invariants_rejects_unmatched_code() {
+        let allowed = [super::Code::PermissionDenied];
+        let rows = [invariant_row(1, 1_700_000_010)];
+        let mut query = base_list_query(super::Order::Asc { after: None }, 1);
+        query.codes = &allowed;
+        super::check_list_invariants(&rows, false, query, row_invariants);
+    }
+
+    #[test]
+    #[should_panic(expected = "at >= from")]
     fn check_list_invariants_rejects_timestamp_before_from() {
         let rows = [invariant_row(1, 1_700_000_009)];
         let mut query = base_list_query(super::Order::Asc { after: None }, 1);
         query.time_range.from =
             Some(time::OffsetDateTime::from_unix_timestamp(1_700_000_010).unwrap());
-        super::check_list_invariants(&rows, query, |row| *row);
+        super::check_list_invariants(&rows, false, query, row_invariants);
     }
 
     #[test]
-    #[should_panic(expected = "time_range.to.is_none_or")]
+    #[should_panic(expected = "at <= to")]
     fn check_list_invariants_rejects_timestamp_after_to() {
         let rows = [invariant_row(1, 1_700_000_021)];
         let mut query = base_list_query(super::Order::Asc { after: None }, 1);
         query.time_range.to =
             Some(time::OffsetDateTime::from_unix_timestamp(1_700_000_020).unwrap());
-        super::check_list_invariants(&rows, query, |row| *row);
+        super::check_list_invariants(&rows, false, query, row_invariants);
     }
 }

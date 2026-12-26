@@ -843,9 +843,18 @@ mcp::output! {
     }
 }
 
-fn admin_log_answer(entry: features::admin_logs::LogMetadata) -> Option<AdminLogAnswer> {
-    let features::admin_logs::LogMetadata { id, session, method, commit, trace_id, at, code } =
-        entry;
+fn admin_log_answer(
+    entry: database::queries::admin_logs::LoggedMetadataRow,
+) -> Option<AdminLogAnswer> {
+    let database::queries::admin_logs::LoggedMetadataRow {
+        id,
+        session,
+        method,
+        commit,
+        trace_id,
+        at,
+        code,
+    } = entry;
     let session_id = match &session {
         None => None,
         Some(session) => Some(crate::mcp::tools::members::RowId::of(*session.id)?),
@@ -867,7 +876,7 @@ fn admin_log_answer(entry: features::admin_logs::LogMetadata) -> Option<AdminLog
 }
 
 fn admin_logs_answer(
-    listed: database::Page<features::admin_logs::LogMetadata>,
+    listed: database::Page<database::queries::admin_logs::LoggedMetadataRow>,
 ) -> Option<ListAdminLogsOutput> {
     let next_before = match listed.more_after() {
         None => None,
@@ -1390,7 +1399,7 @@ mod tests {
 
     #[test]
     fn an_admin_log_leaves_out_what_its_request_held() {
-        let entry = |code| features::admin_logs::LogMetadata {
+        let entry = |code| database::queries::admin_logs::LoggedMetadataRow {
             id: database::types::AdminLogId::from_positive(7).unwrap(),
             session: None,
             method: database::queries::admin_logs::StoredMethod::parse(DISMISS).unwrap(),

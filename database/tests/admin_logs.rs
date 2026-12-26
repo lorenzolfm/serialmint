@@ -800,6 +800,9 @@ async fn list_without_bodies_matches_list_metadata_filters_and_pagination() {
         .unwrap()
         .stored_pair()
         .to_vec();
+    let legacy_at = time::OffsetDateTime::from_unix_timestamp(1_794_268_800).unwrap();
+    let legacy_window =
+        database::queries::admin_logs::TimeRange::new(Some(legacy_at), Some(legacy_at)).unwrap();
     let cases = [
         (
             database::queries::admin_logs::Order::Desc { before: None },
@@ -807,6 +810,7 @@ async fn list_without_bodies_matches_list_metadata_filters_and_pagination() {
             None,
             None,
             Vec::new(),
+            database::queries::admin_logs::TimeRange::default(),
         ),
         (
             database::queries::admin_logs::Order::Desc { before: Some(without_body_or_answer) },
@@ -814,13 +818,15 @@ async fn list_without_bodies_matches_list_metadata_filters_and_pagination() {
             None,
             None,
             Vec::new(),
+            database::queries::admin_logs::TimeRange::default(),
         ),
         (
-            database::queries::admin_logs::Order::Asc { after: None },
+            database::queries::admin_logs::Order::Asc { after: Some(with_body) },
             database::queries::admin_logs::PageSize::DEFAULT,
             Some(set_cron),
             None,
             Vec::new(),
+            database::queries::admin_logs::TimeRange::default(),
         ),
         (
             database::queries::admin_logs::Order::Desc { before: None },
@@ -828,10 +834,11 @@ async fn list_without_bodies_matches_list_metadata_filters_and_pagination() {
             None,
             Some(admin_public_id),
             vec![database::queries::admin_logs::Code::PermissionDenied],
+            legacy_window,
         ),
     ];
 
-    for (order, page_size, methods, admin_filter, codes) in cases {
+    for (order, page_size, methods, admin_filter, codes, time_range) in cases {
         let (full, metadata) = setup
             .database
             .read(async move |connection| {
@@ -841,7 +848,7 @@ async fn list_without_bodies_matches_list_metadata_filters_and_pagination() {
                     methods: methods.as_deref(),
                     admin_public_id: admin_filter,
                     codes: &codes,
-                    time_range: database::queries::admin_logs::TimeRange::default(),
+                    time_range,
                 };
                 let full = database::queries::admin_logs::list(connection, query).await?;
                 let metadata =

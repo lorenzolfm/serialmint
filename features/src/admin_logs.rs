@@ -197,17 +197,6 @@ pub struct DecryptedLog {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LogMetadata {
-    pub id: database::types::AdminLogId,
-    pub session: Option<database::queries::admin_logs::LoggedSession>,
-    pub method: database::queries::admin_logs::StoredMethod,
-    pub commit: Option<database::queries::admin_logs::Commit>,
-    pub trace_id: Option<database::queries::admin_logs::TraceId>,
-    pub at: time::OffsetDateTime,
-    pub code: Option<database::queries::admin_logs::Code>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListRequest {
     pub order: database::queries::admin_logs::Order,
     pub page_size: database::queries::admin_logs::PageSize,
@@ -257,17 +246,48 @@ fn expand_methods(
     Some(expanded)
 }
 
-fn list_query<'a>(
+struct PreparedListQuery<'a> {
     request: &'a ListRequest,
-    stored_methods: Option<&'a [database::queries::admin_logs::StoredMethod]>,
-) -> database::queries::admin_logs::ListQuery<'a> {
-    database::queries::admin_logs::ListQuery {
-        order: request.order,
-        page_size: request.page_size,
-        methods: stored_methods,
-        admin_public_id: request.admin_public_id,
-        codes: &request.codes,
-        time_range: request.time_range,
+    stored_methods: Option<Vec<database::queries::admin_logs::StoredMethod>>,
+}
+
+impl<'a> PreparedListQuery<'a> {
+    fn new(request: &'a ListRequest) -> Self {
+        let stored_methods = expand_methods(&request.methods, request.mutations_only);
+        assert_eq!(
+            stored_methods.is_some(),
+            !request.methods.is_empty() || request.mutations_only,
+            "method and mutation filters are expanded before querying",
+        );
+        if request.mutations_only {
+            assert!(
+                stored_methods
+                    .as_deref()
+                    .is_some_and(|stored| stored.iter().all(|method| is_mutation(method.name()))),
+                "mutations_only filters only to mutation methods",
+            );
+        }
+        Self { request, stored_methods }
+    }
+
+    fn as_query(&self) -> database::queries::admin_logs::ListQuery<'_> {
+        let ListRequest {
+            order,
+            page_size,
+            methods: _,
+            admin_public_id,
+            codes,
+            time_range,
+            mutations_only: _,
+        } = self.request;
+        database::queries::admin_logs::ListQuery {
+            order: *order,
+            page_size: *page_size,
+            methods: self.stored_methods.as_deref(),
+            admin_public_id: *admin_public_id,
+            codes,
+            time_range: *time_range,
+        }
     }
 }
 
@@ -278,9 +298,8 @@ pub async fn list(
     request: &ListRequest,
 ) -> Result<Result<database::Page<DecryptedLog>, seal::OpenError>, database::Error> {
     permitted.assert_to(crate::admin_permissions::Permission::LIST_ADMIN_LOGS);
-    let stored_methods = expand_methods(&request.methods, request.mutations_only);
-    let query = list_query(request, stored_methods.as_deref());
-    let page = database::queries::admin_logs::list(connection, query).await?;
+    let prepared = PreparedListQuery::new(request);
+    let page = database::queries::admin_logs::list(connection, prepared.as_query()).await?;
     Ok(page.try_map(|row| {
         let body = match row.body {
             Some(sealed) => cipher.open::<seal::AdminLog, Vec<u8>, _>(&sealed)?,
@@ -303,20 +322,10 @@ pub async fn list_without_bodies(
     connection: &mut database::ReadConnection<'_>,
     permitted: &crate::admin_permissions::Permitted,
     request: &ListRequest,
-) -> Result<database::Page<LogMetadata>, database::Error> {
+) -> Result<database::Page<database::queries::admin_logs::LoggedMetadataRow>, database::Error> {
     permitted.assert_to(crate::admin_permissions::Permission::LIST_ADMIN_LOGS);
-    let stored_methods = expand_methods(&request.methods, request.mutations_only);
-    let query = list_query(request, stored_methods.as_deref());
-    let page = database::queries::admin_logs::list_without_bodies(connection, query).await?;
-    Ok(page.map(|row| LogMetadata {
-        id: row.id,
-        session: row.session,
-        method: row.method,
-        commit: row.commit,
-        trace_id: row.trace_id,
-        at: row.at,
-        code: row.code,
-    }))
+    let prepared = PreparedListQuery::new(request);
+    database::queries::admin_logs::list_without_bodies(connection, prepared.as_query()).await
 }
 
 #[cfg(test)]
@@ -963,7 +972,7 @@ mod tests {
         token: &crate::admin_sessions::Token,
         request: crate::admin_logs::ListRequest,
     ) -> Result<
-        database::Page<crate::admin_logs::LogMetadata>,
+        database::Page<database::queries::admin_logs::LoggedMetadataRow>,
         crate::admin_permissions::PermissionRefused,
     > {
         let permission = crate::admin_permissions::Permission::LIST_ADMIN_LOGS;
@@ -1010,6 +1019,12 @@ mod tests {
         assert!(matches!(no_session, Err(crate::admin_permissions::PermissionRefused::NoSession)));
 
         let token = setup.signed_in(setup.password.expose()).await.token;
+        let must_change =
+            list_without_bodies(&setup.database, &token, base_request(None, 10, false)).await;
+        assert!(matches!(
+            must_change,
+            Err(crate::admin_permissions::PermissionRefused::MustChangePassword)
+        ));
         *setup.clock.lock().unwrap() += time::Duration::seconds(1);
         let changed = setup
             .change_with(
@@ -1089,7 +1104,7 @@ mod tests {
         let expected: Vec<_> = full
             .into_rows()
             .into_iter()
-            .map(|row| crate::admin_logs::LogMetadata {
+            .map(|row| database::queries::admin_logs::LoggedMetadataRow {
                 id: row.id,
                 session: row.session,
                 method: row.method,
