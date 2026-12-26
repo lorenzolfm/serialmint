@@ -13,6 +13,8 @@ const _: () = assert!(
         > database::queries::outbox::HANDLING_MAX.as_nanos()
             + crate::lightning::CONNECTION_SILENCE_MAX.as_nanos()
 );
+const _: () =
+    assert!(database::queries::outbox::CLAIM_FOR.as_nanos() >= DISPATCH_SETTLE_AGE.as_nanos());
 const _: () = assert!(features::melt::PayRequested::RETRY.tries_max() > 1);
 
 #[derive(Debug)]
@@ -40,8 +42,7 @@ impl std::error::Error for DispatchUnconfirmedError {}
 fn earlier_dispatches_settled(
     tries: database::queries::outbox::Try,
 ) -> Result<(), DispatchUnconfirmedError> {
-    let previous = database::queries::outbox::Try::new(tries.get() - 1, tries.policy());
-    match previous.and_then(database::queries::outbox::Try::pause) {
+    match tries.pause_before() {
         Some(pause) if pause < DISPATCH_SETTLE_AGE => Err(DispatchUnconfirmedError),
         Some(_) | None => Ok(()),
     }
@@ -300,20 +301,12 @@ mod tests {
 
     #[test]
     fn earlier_dispatches_settle_once_the_pause_before_a_try_outlasts_them() {
-        for (tries, revivals, settled) in [
-            (1, 0, true),
-            (1, 1, true),
-            (2, 0, false),
-            (2, 1, false),
-            (7, 0, false),
-            (8, 0, true),
-            (12, 0, true),
-        ] {
-            let delivery = test_delivery(1, tries, revivals);
+        for (tries, settled) in [(1, true), (2, false), (7, false), (8, true), (12, true)] {
             assert_eq!(
-                crate::messages::earlier_dispatches_settled(delivery.tries).is_ok(),
+                crate::messages::earlier_dispatches_settled(test_delivery(1, tries, 0).tries)
+                    .is_ok(),
                 settled,
-                "try {tries}, revivals {revivals}"
+                "try {tries}"
             );
         }
 
