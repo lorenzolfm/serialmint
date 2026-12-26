@@ -1,16 +1,23 @@
-import { SvelteDate } from 'svelte/reactivity';
 import { failureOf } from '#lib/api/failure.ts';
 
+interface Snapshot<T> {
+	readonly data: T;
+	readonly loadedAtMilliseconds: number;
+}
+
 export class Loaded<T> {
-	data = $state.raw<T | null>(null);
+	snapshot = $state.raw<Snapshot<T> | null>(null);
 	error = $state<string | null>(null);
 	loading = $state(true);
-	loadedAt = $state<Date | null>(null);
 	#load: (signal: AbortSignal) => Promise<T>;
 	#controller: AbortController | null = null;
 
 	constructor(load: (signal: AbortSignal) => Promise<T>) {
 		this.#load = load;
+	}
+
+	get data(): T | null {
+		return this.snapshot === null ? null : this.snapshot.data;
 	}
 
 	refresh = async (): Promise<void> => {
@@ -22,8 +29,7 @@ export class Loaded<T> {
 		try {
 			const data = await this.#load(controller.signal);
 			if (!controller.signal.aborted) {
-				this.data = data;
-				this.loadedAt = new SvelteDate(Date.now());
+				this.snapshot = { data, loadedAtMilliseconds: Date.now() };
 			}
 		} catch (error) {
 			if (!controller.signal.aborted) this.error = failureOf(error).message;

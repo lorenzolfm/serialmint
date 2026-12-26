@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { timestampFromDate } from '@bufbuild/protobuf/wkt';
+	import { timestampFromMs } from '@bufbuild/protobuf/wkt';
 	import { onMount } from 'svelte';
 	import ActivityPanel from '#lib/components/ActivityPanel.svelte';
 	import Loadable from '#lib/components/Loadable.svelte';
@@ -18,13 +18,13 @@
 	let refreshing = $derived(
 		(seesSolvency && solvency.loading) || (seesActivity && activity.loading)
 	);
-	let refreshedAt = $derived.by(() => {
-		const times = [
-			seesSolvency ? solvency.loadedAt : null,
-			seesActivity ? activity.loadedAt : null
-		].filter((one): one is Date => one !== null);
-		if (times.length === 0) return null;
-		return new Date(Math.max(...times.map((one) => one.getTime())));
+	let oldest = $derived.by(() => {
+		const shown = [
+			seesSolvency ? solvency.snapshot : null,
+			seesActivity ? activity.snapshot : null
+		].filter((one) => one !== null);
+		if (shown.length === 0) return null;
+		return timestampFromMs(Math.min(...shown.map((one) => one.loadedAtMilliseconds)));
 	});
 
 	function refresh() {
@@ -43,8 +43,8 @@
 
 <PageHead title="Dashboard" about="What the mint owes, what it holds, and how it is being used.">
 	{#if seesSolvency || seesActivity}
-		{#if refreshedAt !== null}
-			<span class="soft small when">Updated {dateTime(timestampFromDate(refreshedAt))}</span>
+		{#if oldest !== null}
+			<span class="soft small when">Updated {dateTime(oldest)}</span>
 		{/if}
 		<button type="button" disabled={refreshing} onclick={refresh}>
 			{refreshing ? 'Refreshing…' : 'Refresh'}

@@ -1,8 +1,12 @@
 import type {
 	GetSolvencyResponse,
+	KeysetLedgerAnomaly,
+	KeysetSolvency,
 	SolvencyEvaluation
 } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
-import { sats, short } from '#lib/format.ts';
+import { plural, sats, short } from '#lib/format.ts';
+
+const KEYSETS_NAMED_MAX = 3;
 
 export interface Verdict {
 	readonly tone: 'good' | 'warn' | 'bad';
@@ -38,15 +42,23 @@ function evaluated(evaluation: SolvencyEvaluation, liabilities: bigint): Verdict
 	};
 }
 
+function affected(anomalies: readonly KeysetLedgerAnomaly[]): string {
+	const named = anomalies
+		.slice(0, KEYSETS_NAMED_MAX)
+		.map((one) => `${short(one.keysetId)} (${sats(one.excessSpentSatoshis)} excess)`)
+		.join(', ');
+	const unnamed = anomalies.length - KEYSETS_NAMED_MAX;
+	return unnamed > 0 ? `${named} and ${plural(unnamed, 'more keyset')}` : named;
+}
+
 export function verdictOf(report: GetSolvencyResponse): Verdict {
 	if (report.ledgerAnomalies.length > 0) {
-		const affected = report.ledgerAnomalies
-			.map((one) => `${short(one.keysetId)} (${sats(one.excessSpentSatoshis)} excess)`)
-			.join(', ');
 		return {
 			tone: 'bad',
 			title: 'The ledger does not add up',
-			text: `More ecash was spent than issued in ${affected}. Treat this as an incident.`
+			text:
+				`More ecash was spent than issued in ${affected(report.ledgerAnomalies)}. ` +
+				'Treat this as an incident.'
 		};
 	}
 	if (report.evaluation === undefined || report.totalLiabilitiesSatoshis === undefined) {
@@ -66,6 +78,11 @@ export function verdictOf(report: GetSolvencyResponse): Verdict {
 		};
 	}
 	return evaluated(report.evaluation, report.totalLiabilitiesSatoshis);
+}
+
+export function balancedKeysets(report: GetSolvencyResponse): readonly KeysetSolvency[] {
+	const overspent = new Set(report.ledgerAnomalies.map(({ keysetId }) => keysetId));
+	return report.keysets.filter(({ keysetId }) => !overspent.has(keysetId));
 }
 
 export function owed(report: GetSolvencyResponse): bigint {

@@ -6,7 +6,7 @@
 	import Stat from '#lib/components/Stat.svelte';
 	import { percent, sats } from '#lib/format.ts';
 	import type { GetSolvencyResponse } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
-	import { owed, verdictOf } from '#lib/solvency.ts';
+	import { balancedKeysets, owed, verdictOf } from '#lib/solvency.ts';
 	import type { Verdict } from '#lib/solvency.ts';
 	import { session } from '#lib/state/session.svelte.ts';
 
@@ -18,9 +18,13 @@
 	let debt = $derived(owed(report));
 	let cap = $derived(report.liabilitiesMaxSatoshis);
 	let used = $derived(cap === undefined ? null : percent(debt, cap));
-	let capTone = $derived<'good' | 'warn' | 'bad'>(
-		used === null ? 'warn' : used >= 100 ? 'bad' : used >= NEARLY_FULL ? 'warn' : 'good'
-	);
+	let room = $derived.by(() => {
+		if (used === null) return { tone: 'warn', label: 'No cap set' } as const;
+		if (used >= 100) return { tone: 'bad', label: 'Cap reached' } as const;
+		if (used >= NEARLY_FULL) return { tone: 'warn', label: 'Nearly full' } as const;
+		return { tone: 'good', label: 'Room left' } as const;
+	});
+	let balanced = $derived(balancedKeysets(report));
 	let held = $derived(report.evaluation);
 	let canControls = $derived(session.can('GetControls'));
 	let canMelts = $derived(session.can('ListPendingMelts'));
@@ -114,26 +118,18 @@
 	<section class="card stack">
 		<div class="between">
 			<h2>Liabilities against the cap</h2>
-			{#if used === null}
-				<Badge tone="warn">No cap set</Badge>
-			{:else if used >= 100}
-				<Badge tone="bad">Cap reached</Badge>
-			{:else if used >= NEARLY_FULL}
-				<Badge tone="warn">Nearly full</Badge>
-			{:else}
-				<Badge tone="good">Room left</Badge>
-			{/if}
+			<Badge tone={room.tone}>{room.label}</Badge>
 		</div>
 		{#if used !== null && cap !== undefined}
 			<div
-				class="meter {capTone}"
+				class="meter {room.tone}"
 				role="meter"
 				aria-valuemin="0"
 				aria-valuemax="100"
 				aria-valuenow={Math.min(used, 100)}
 				aria-label="Share of the liability cap in use"
 			>
-				<div class={capTone} style:width="{Math.min(used, 100)}%"></div>
+				<div class={room.tone} style:width="{Math.min(used, 100)}%"></div>
 			</div>
 			<p>
 				<strong>{sats(debt)}</strong> of {sats(cap)}, {used}%.
@@ -236,7 +232,7 @@
 			</div>
 			<section class="group">
 				<h3>Ecash by keyset</h3>
-				{#if report.keysets.length === 0 && report.ledgerAnomalies.length === 0}
+				{#if balanced.length === 0 && report.ledgerAnomalies.length === 0}
 					<p class="soft small empty">No keysets have issued ecash yet.</p>
 				{:else}
 					<div class="scroll">
@@ -251,7 +247,7 @@
 								</tr>
 							</thead>
 							<tbody>
-								{#each report.keysets as keyset (keyset.keysetId)}
+								{#each balanced as keyset (keyset.keysetId)}
 									<tr>
 										<td><Identifier value={keyset.keysetId} label="keyset ID" /></td>
 										<td class="num">{sats(keyset.issuedSatoshis)}</td>

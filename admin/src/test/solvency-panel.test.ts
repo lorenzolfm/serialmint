@@ -5,7 +5,8 @@ import { expect, test, vi } from 'vitest';
 import SolvencyPanel from '#lib/components/SolvencyPanel.svelte';
 import { GetSolvencyResponseSchema } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
 import Dashboard from '../routes/+page.svelte';
-import { signedIn } from './backend.ts';
+import { signedIn, unavailable } from './backend.ts';
+import { press } from './page.ts';
 
 type Report = Exclude<MessageInitShape<typeof GetSolvencyResponseSchema>, { $typeName: string }>;
 
@@ -129,6 +130,28 @@ test('Assets tile distinguishes ChannelOnly from Unavailable', async () => {
 	expect(tile()?.querySelector('dd.bad')?.textContent).toContain('Unknown');
 });
 
+test('an overspent keyset has one row, which shows the excess', async () => {
+	await signedIn(['GetSolvency']);
+	render(SolvencyPanel, {
+		report: report({
+			keysets: [
+				{ keysetId: '00aa', issuedSatoshis: 10n, spentSatoshis: 15n, outstandingSatoshis: 0n },
+				{ keysetId: '00bb', issuedSatoshis: 10n, spentSatoshis: 4n, outstandingSatoshis: 6n }
+			],
+			ledgerAnomalies: [
+				{ keysetId: '00aa', issuedSatoshis: 10n, spentSatoshis: 15n, excessSpentSatoshis: 5n }
+			]
+		})
+	});
+
+	const table = within(screen.getByRole('table', { name: 'Ecash by keyset' }));
+	expect(table.getAllByText('00aa')).toHaveLength(1);
+	expect(table.getAllByText('00bb')).toHaveLength(1);
+	const overspent = table.getByText('00aa').closest('tr');
+	expect(overspent?.textContent).toContain('Overspent');
+	expect(overspent?.querySelector('td:last-child')?.textContent).toBe('−5 sat');
+});
+
 test('manual disclosure toggle persists on refresh and opens on new incident', async () => {
 	await signedIn(['GetSolvency']);
 	const bad = report({
@@ -192,6 +215,34 @@ test('dashboard header shows UTC snapshot timestamp and Refreshing state', async
 		await waitFor(() => {
 			expect(screen.getByText('Updated 2026-12-25 09:50:00 UTC')).toBeTruthy();
 		});
+	} finally {
+		vi.useRealTimers();
+	}
+});
+
+test('dashboard header keeps the time of the oldest figures on screen', async () => {
+	vi.useFakeTimers({ toFake: ['Date'] });
+	vi.setSystemTime(new Date('2026-12-25T09:45:12Z'));
+	try {
+		let down = false;
+		await signedIn(['GetSolvency', 'GetActivity'], {
+			getSolvency: () => (down ? unavailable() : report()),
+			getActivity: () => ({})
+		});
+		render(Dashboard);
+		expect(await screen.findByRole('button', { name: 'Refresh' })).toBeTruthy();
+		expect(screen.getByText('Updated 2026-12-25 09:45:12 UTC')).toBeTruthy();
+
+		down = true;
+		vi.setSystemTime(new Date('2026-12-25T09:50:00Z'));
+		await press('Refresh');
+		expect(await screen.findByText(/Could not load solvency/)).toBeTruthy();
+		expect(await screen.findByRole('button', { name: 'Refresh' })).toBeTruthy();
+		expect(screen.getByText('Updated 2026-12-25 09:45:12 UTC')).toBeTruthy();
+
+		down = false;
+		await press('Refresh');
+		expect(await screen.findByText('Updated 2026-12-25 09:50:00 UTC')).toBeTruthy();
 	} finally {
 		vi.useRealTimers();
 	}
