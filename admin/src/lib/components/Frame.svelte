@@ -9,11 +9,21 @@
 	import { PAGES } from '#lib/pages.ts';
 	import { notice } from '#lib/state/notice.svelte.ts';
 	import { session } from '#lib/state/session.svelte.ts';
+	import type { SessionStatus } from '#lib/state/session.svelte.ts';
+
+	const TITLES: Readonly<Record<SessionStatus, string | null>> = {
+		restoring: 'Opening',
+		'signed-out': null,
+		'must-change-password': 'Choose a new password',
+		'signed-in': null,
+		unreachable: 'Admin unavailable'
+	};
 
 	let { children }: { children: Snippet } = $props();
 	let leaving = $state(false);
 
 	let pages = $derived(PAGES.filter(({ needs }) => needs.every((method) => session.can(method))));
+	let title = $derived(TITLES[session.status]);
 
 	async function leave() {
 		leaving = true;
@@ -28,6 +38,12 @@
 		}
 	}
 </script>
+
+<svelte:head>
+	{#if title !== null}
+		<title>{title} · serialmint admin</title>
+	{/if}
+</svelte:head>
 
 {#snippet told()}
 	<div class="told" role="status">
@@ -94,6 +110,7 @@
 	<main class="alone">
 		<div class="card stack">
 			<p class="brand">serialmint <span>admin</span></p>
+			<h1>Admin unavailable</h1>
 			<p class="banner bad" role="alert">{session.problem}</p>
 			<div class="row">
 				<button type="button" class="primary" onclick={() => void session.restore()}>
