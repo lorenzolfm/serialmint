@@ -284,6 +284,8 @@ pub const REQUIRED_MACAROON_PERMISSIONS: [(&str, &str); 5] = {
 const REFUSED_BEFORE_DISPATCH: [&str; 2] =
     ["account balance insufficient", "cannot accept macaroon with custom caveat"];
 
+const MACAROON_PERMISSION_DENIED: &str = "permission denied";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PinnedCertificates {
     One([rustls::pki_types::CertificateDer<'static>; 1]),
@@ -860,7 +862,7 @@ async fn balance_rpc<T>(
     let response = tokio::time::timeout(PROBE_TIMEOUT, request)
         .await
         .map_err(|_| LightningError::Rpc(format!("{name} timed out")))?
-        .map_err(|status| probe_rpc_error(name, permission, &status))?;
+        .map_err(|status| lnd_rpc_error(name, permission, &status, ErrorDetail::Include))?;
     Ok(response.into_inner())
 }
 
@@ -1118,7 +1120,9 @@ impl LndClient {
         let response = tokio::time::timeout(PROBE_TIMEOUT, client.list_invoices(request))
             .await
             .map_err(|_| LightningError::Rpc("ListInvoices probe timed out".to_owned()))?
-            .map_err(|status| probe_rpc_error("ListInvoices", "invoices:read", &status))?
+            .map_err(|status| {
+                lnd_rpc_error("ListInvoices", "invoices:read", &status, ErrorDetail::Include)
+            })?
             .into_inner();
         if response.invoices.len() > 1 {
             return Err(LightningError::InvalidResponse(format!(
@@ -1201,10 +1205,11 @@ impl LndClient {
         match client.check_macaroon_permissions(request).await {
             Ok(response) => Ok(response.into_inner().valid),
             Err(status) if status.code() == tonic::Code::InvalidArgument => Ok(false),
-            Err(status) => Err(probe_rpc_error(
+            Err(status) => Err(lnd_rpc_error(
                 "CheckMacaroonPermissions",
                 "uri:/lnrpc.Lightning/CheckMacaroonPermissions or macaroon:read",
                 &status,
+                ErrorDetail::Redact,
             )),
         }
     }
@@ -2012,7 +2017,9 @@ impl Lightning for LndClient {
             let response = tokio::time::timeout(PROBE_TIMEOUT, client.get_info(request))
                 .await
                 .map_err(|_| LightningError::Rpc("GetInfo timed out".to_owned()))?
-                .map_err(|status| probe_rpc_error("GetInfo", "info:read", &status))?
+                .map_err(|status| {
+                    lnd_rpc_error("GetInfo", "info:read", &status, ErrorDetail::Include)
+                })?
                 .into_inner();
             parse_node_info(&response)
         })
@@ -2056,16 +2063,44 @@ fn is_refused_before_dispatch(status: &tonic::Status) -> bool {
         && REFUSED_BEFORE_DISPATCH.iter().any(|refusal| status.message().contains(refusal))
 }
 
+fn is_macaroon_permission_denied(status: &tonic::Status) -> bool {
+    match status.code() {
+        tonic::Code::PermissionDenied => true,
+        tonic::Code::Unknown => status.message() == MACAROON_PERMISSION_DENIED,
+        _ => false,
+    }
+}
+
 const fn is_permanent_pay_rejection(code: tonic::Code) -> bool {
     matches!(code, tonic::Code::InvalidArgument)
 }
 
-fn probe_rpc_error(rpc: &str, scope: &str, status: &tonic::Status) -> LightningError {
-    let code = status.code();
-    let message = format!("{rpc} probe failed ({code}, requires {scope})");
-    if code == tonic::Code::PermissionDenied {
-        return LightningError::InvalidConfiguration(message);
+#[derive(Clone, Copy)]
+enum ErrorDetail {
+    Include,
+    Redact,
+}
+
+fn lnd_rpc_error(
+    rpc: &str,
+    scope: &str,
+    status: &tonic::Status,
+    detail: ErrorDetail,
+) -> LightningError {
+    if is_macaroon_permission_denied(status) {
+        return LightningError::InvalidConfiguration(format!(
+            "{rpc} failed ({}, requires {scope})",
+            tonic::Code::PermissionDenied
+        ));
     }
+    let code = status.code();
+    let message = match detail {
+        ErrorDetail::Include => match status.message().trim() {
+            "" => format!("{rpc} failed ({code})"),
+            text => format!("{rpc} failed ({code}: {text})"),
+        },
+        ErrorDetail::Redact => format!("{rpc} failed ({code})"),
+    };
     LightningError::Rpc(message)
 }
 
@@ -2899,7 +2934,7 @@ mx1J1A==
         {
             self.check_macaroon(&request)?;
             if !self.has_permission("info", "read") {
-                return Err(tonic::Status::permission_denied("missing info:read"));
+                return Err(tonic::Status::unknown("permission denied"));
             }
             Ok(tonic::Response::new(crate::lightning::lnrpc::GetInfoResponse {
                 identity_pubkey:
@@ -3079,7 +3114,7 @@ mx1J1A==
         {
             self.check_macaroon(&request)?;
             if !self.has_permission("offchain", "read") {
-                return Err(tonic::Status::permission_denied("missing offchain:read"));
+                return Err(tonic::Status::unknown("permission denied"));
             }
             let sat = *self
                 .channel_balance_satoshis
@@ -3113,7 +3148,7 @@ mx1J1A==
         {
             self.check_macaroon(&request)?;
             if !self.has_permission("onchain", "read") {
-                return Err(tonic::Status::permission_denied("echoed deadbeef"));
+                return Err(tonic::Status::unknown("permission denied"));
             }
             let confirmed_balance = *self
                 .wallet_confirmed_balance
@@ -3135,7 +3170,7 @@ mx1J1A==
         ) -> Result<tonic::Response<super::lnrpc::PendingChannelsResponse>, tonic::Status> {
             self.check_macaroon(&request)?;
             if !self.has_permission("offchain", "read") {
-                return Err(tonic::Status::permission_denied("missing offchain:read"));
+                return Err(tonic::Status::unknown("permission denied"));
             }
             let total_limbo_balance = *self
                 .pending_channels_limbo_balance
@@ -3495,8 +3530,7 @@ mx1J1A==
                 ..
             }
         ));
-        assert!(error.to_string().contains("onchain:read"));
-        assert!(!error.to_string().contains("deadbeef"));
+        assert!(error.to_string().contains("onchain:read"), "{error}");
         server.abort();
     }
 
@@ -6000,19 +6034,104 @@ AwEHoUQDQgAEdoiNJIOwyB1JK2w/hc4W75Pv9Vf5YWEmJM2jeOw4q1LwP8ifCQNa
         }
     }
 
+    #[test]
+    fn lnd_rpc_errors_name_the_scope_of_a_denial_and_the_detail_of_any_other_failure() {
+        let format = |status: &tonic::Status, detail| {
+            crate::lightning::lnd_rpc_error("GetInfo", "info:read", status, detail)
+        };
+
+        for status in [
+            tonic::Status::permission_denied("echoed deadbeef"),
+            tonic::Status::unknown("permission denied"),
+        ] {
+            for detail in
+                [crate::lightning::ErrorDetail::Include, crate::lightning::ErrorDetail::Redact]
+            {
+                assert_eq!(
+                    format(&status, detail),
+                    crate::lightning::LightningError::InvalidConfiguration(format!(
+                        "GetInfo failed ({}, requires info:read)",
+                        tonic::Code::PermissionDenied
+                    ))
+                );
+            }
+        }
+
+        for (code, message, shown) in [
+            (tonic::Code::Unknown, "  echoed deadbeef  ", ": echoed deadbeef"),
+            (
+                tonic::Code::Unknown,
+                "open tls.key: permission denied",
+                ": open tls.key: permission denied",
+            ),
+            (tonic::Code::Unavailable, "permission denied", ": permission denied"),
+            (tonic::Code::Cancelled, "echoed deadbeef", ": echoed deadbeef"),
+            (tonic::Code::Unavailable, "", ""),
+            (tonic::Code::Unavailable, "   \t\n ", ""),
+        ] {
+            let status = tonic::Status::new(code, message);
+            assert_eq!(
+                format(&status, crate::lightning::ErrorDetail::Include),
+                crate::lightning::LightningError::Rpc(format!("GetInfo failed ({code}{shown})"))
+            );
+            assert_eq!(
+                format(&status, crate::lightning::ErrorDetail::Redact),
+                crate::lightning::LightningError::Rpc(format!("GetInfo failed ({code})"))
+            );
+        }
+    }
+
     #[tokio::test]
     async fn probe_rejects_readonly_and_invoice_macaroons_naming_missing_scopes() {
-        for code in [tonic::Code::Unknown, tonic::Code::PermissionDenied] {
-            let status = tonic::Status::new(code, "echoed deadbeef");
-            let error = crate::lightning::probe_rpc_error(
-                "CheckMacaroonPermissions",
-                "macaroon:read",
-                &status,
-            );
-            let message = error.to_string();
-            assert!(message.contains("macaroon:read"), "{message}");
-            assert!(!message.contains("deadbeef"), "{message}");
-        }
+        let balance_error = crate::lightning::balance_rpc::<()>(
+            "WalletBalance",
+            "onchain:read",
+            std::future::ready(Err(tonic::Status::unavailable("backend restarting"))),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            balance_error,
+            crate::lightning::LightningError::Rpc(format!(
+                "WalletBalance failed ({}: backend restarting)",
+                tonic::Code::Unavailable
+            ))
+        );
+
+        let mut unauthenticated_mock =
+            MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+        unauthenticated_mock.expected_macaroon = "other".to_owned();
+        let (client, server) = start_mock_lnd(unauthenticated_mock).await;
+        let probe_error = client.probe().await.unwrap_err();
+        assert_eq!(
+            probe_error,
+            crate::lightning::LightningError::Rpc(format!(
+                "ListInvoices failed ({}: wrong macaroon)",
+                tonic::Code::Unauthenticated
+            ))
+        );
+        let node_info_error = client.node_info().await.unwrap_err();
+        assert_eq!(
+            node_info_error,
+            crate::lightning::LightningError::Rpc(format!(
+                "GetInfo failed ({}: wrong macaroon)",
+                tonic::Code::Unauthenticated
+            ))
+        );
+        let mut rpc_client =
+            crate::lightning::lnrpc::lightning_client::LightningClient::new(client.channel.clone());
+        let permissions_error = client
+            .check_permissions(&mut rpc_client, b"secret", &[("info", "read")])
+            .await
+            .unwrap_err();
+        assert_eq!(
+            permissions_error,
+            crate::lightning::LightningError::Rpc(format!(
+                "CheckMacaroonPermissions failed ({})",
+                tonic::Code::Unauthenticated
+            ))
+        );
+        server.abort();
         let mut readonly_mock =
             MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
         readonly_mock.granted_permissions = vec![
