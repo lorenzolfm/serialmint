@@ -41,6 +41,7 @@ service AdminService {
   rpc CreateMcpToken(CreateMcpTokenRequest) returns (CreateMcpTokenResponse);
   rpc ListMcpTokens(ListMcpTokensRequest) returns (ListMcpTokensResponse);
   rpc RevokeMcpToken(RevokeMcpTokenRequest) returns (RevokeMcpTokenResponse);
+  rpc ListMcpCalls(ListMcpCallsRequest) returns (ListMcpCallsResponse);
 }
 
 message SignInRequest {
@@ -680,3 +681,44 @@ message RevokeMcpTokenRequest {
 }
 
 message RevokeMcpTokenResponse {}
+
+message McpCallOutcome {
+  oneof kind {
+    google.protobuf.Empty answered = 1;
+    google.protobuf.Empty invalid_arguments = 2;
+    google.protobuf.Empty refused = 3;
+    google.protobuf.Empty forbidden = 4;
+    google.protobuf.Empty failed = 5;
+  }
+}
+
+message ListMcpCallsRequest {
+  optional int64 after = 1;
+  optional uint32 page_size = 2;
+  optional int64 before = 3;
+  optional AdminLogOrder order = 4;
+  optional string token_public_id = 5;
+  repeated string tools = 6;
+  repeated McpCallOutcome outcomes = 7;
+  optional google.protobuf.Timestamp from = 8;
+  optional google.protobuf.Timestamp to = 9;
+}
+
+message McpCall {
+  int64 id = 1;
+  string token_public_id = 2;
+  string token_name = 3;
+  string admin_public_id = 4;
+  string tool = 5;
+  bytes arguments = 6;
+  optional string commit = 7;
+  optional bytes trace_id = 8;
+  google.protobuf.Timestamp at = 9;
+  McpCallOutcome outcome = 10;
+}
+
+message ListMcpCallsResponse {
+  repeated McpCall calls = 1;
+  optional int64 next_after = 2;
+  optional int64 next_before = 3;
+}

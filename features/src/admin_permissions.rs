@@ -95,6 +95,9 @@ impl Rpc {
             Self::RevokeMcpToken => {
                 Some(database::queries::admin_user_permissions::PermissionMethod::RevokeMcpToken)
             },
+            Self::ListMcpCalls => {
+                Some(database::queries::admin_user_permissions::PermissionMethod::ListMcpCalls)
+            },
         }
     }
 
@@ -141,7 +144,8 @@ impl Rpc {
             | Self::GetActivity
             | Self::CreateMcpToken
             | Self::ListMcpTokens
-            | Self::RevokeMcpToken => Session::Required,
+            | Self::RevokeMcpToken
+            | Self::ListMcpCalls => Session::Required,
         }
     }
 
@@ -175,6 +179,7 @@ impl Rpc {
             | Self::GetControls
             | Self::GetActivity
             | Self::ListMcpTokens
+            | Self::ListMcpCalls
             | Self::ListAdminLogs => false,
             Self::SignIn
             | Self::SignOut
@@ -299,6 +304,9 @@ impl Permission {
 
     pub const REVOKE_MCP_TOKEN: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::RevokeMcpToken);
+
+    pub const LIST_MCP_CALLS: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::ListMcpCalls);
 
     #[must_use]
     pub const fn from_rpc(rpc: Rpc) -> Option<Self> {
@@ -1099,6 +1107,7 @@ pub(crate) mod tests {
             "CreateMcpToken",
             "ListMcpTokens",
             "RevokeMcpToken",
+            "ListMcpCalls",
         ];
 
         let names: Vec<&str> =
@@ -1178,6 +1187,7 @@ pub(crate) mod tests {
             "CreateMcpToken",
             "ListMcpTokens",
             "RevokeMcpToken",
+            "ListMcpCalls",
         ] {
             let found = crate::admin_permissions::Permission::from_path(&path(name));
             assert_eq!(found, Ok(permission(name)), "{name}");

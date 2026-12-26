@@ -652,8 +652,8 @@ pub enum Order {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TimeRange {
-    from: Option<time::OffsetDateTime>,
-    to: Option<time::OffsetDateTime>,
+    pub(crate) from: Option<time::OffsetDateTime>,
+    pub(crate) to: Option<time::OffsetDateTime>,
 }
 
 impl TimeRange {
@@ -671,13 +671,13 @@ impl TimeRange {
     }
 }
 
-fn microsecond_floor(at: time::OffsetDateTime) -> time::OffsetDateTime {
+pub(crate) fn microsecond_floor(at: time::OffsetDateTime) -> time::OffsetDateTime {
     let remainder = at.nanosecond() % 1_000;
     at - time::Duration::nanoseconds(i64::from(remainder))
 }
 
 #[derive(Debug, Clone, Copy, diesel::expression::ValidGrouping)]
-struct PlannedForItsValues;
+pub(crate) struct PlannedForItsValues;
 
 impl diesel::expression::Expression for PlannedForItsValues {
     type SqlType = diesel::sql_types::Bool;

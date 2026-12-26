@@ -323,7 +323,11 @@ creator's public ID and revoke each:
 ```sh
 serialmint admin mcp-tokens list
 serialmint admin mcp-tokens revoke <public_id>
+serialmint admin mcp-calls list --token-id <public_id> --order desc
 ```
+
+Reviewing `mcp-calls list` (requires `ListMcpCalls`) shows the timestamps, tool names, outcomes,
+trace IDs and decrypted JSON arguments of every tool call that token made before revocation.
 
 If only the TOTP device is lost, try an unused recovery code at the second-factor prompt for
 `serialmint admin sign-in admin@example.com`. Use a separate unused code for step-up with

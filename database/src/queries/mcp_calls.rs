@@ -1,9 +1,89 @@
 use crate::Run as _;
+use diesel::expression::SelectableHelper as _;
 use diesel::expression_methods::ExpressionMethods as _;
+use diesel::query_dsl::JoinOnDsl as _;
+use diesel::query_dsl::QueryDsl as _;
+
+impl diesel::query_source::TableNotEqual<crate::schema::mcp_call_answers::table>
+    for crate::schema::mcp_calls::table
+{
+}
+
+impl diesel::query_source::TableNotEqual<crate::schema::mcp_calls::table>
+    for crate::schema::mcp_call_answers::table
+{
+}
+
+impl diesel::query_source::TableNotEqual<crate::schema::mcp_tokens::table>
+    for crate::schema::mcp_calls::table
+{
+}
+
+impl diesel::query_source::TableNotEqual<crate::schema::mcp_calls::table>
+    for crate::schema::mcp_tokens::table
+{
+}
+
+impl diesel::query_source::TableNotEqual<crate::schema::mcp_tokens::table>
+    for crate::schema::mcp_call_answers::table
+{
+}
+
+impl diesel::query_source::TableNotEqual<crate::schema::mcp_call_answers::table>
+    for crate::schema::mcp_tokens::table
+{
+}
+
+impl diesel::query_source::TableNotEqual<crate::schema::mcp_tokens::table>
+    for crate::schema::admin_users::table
+{
+}
+
+impl diesel::query_source::TableNotEqual<crate::schema::admin_users::table>
+    for crate::schema::mcp_tokens::table
+{
+}
+
+impl diesel::query_source::TableNotEqual<crate::schema::mcp_calls::table>
+    for crate::schema::admin_users::table
+{
+}
+
+impl diesel::query_source::TableNotEqual<crate::schema::admin_users::table>
+    for crate::schema::mcp_calls::table
+{
+}
+
+impl diesel::query_source::TableNotEqual<crate::schema::mcp_call_answers::table>
+    for crate::schema::admin_users::table
+{
+}
+
+impl diesel::query_source::TableNotEqual<crate::schema::admin_users::table>
+    for crate::schema::mcp_call_answers::table
+{
+}
 
 pub type ArgumentsClass = crate::queries::admin_logs::BodyClass;
 
 pub const TOOL_BYTES_MAX: usize = 64;
+
+const fn is_valid_tool(name: &str) -> bool {
+    let [first, rest @ ..] = name.as_bytes() else {
+        return false;
+    };
+    if !first.is_ascii_lowercase() || rest.len() > TOOL_BYTES_MAX - 1 {
+        return false;
+    }
+    let mut index = 0;
+    while index < rest.len() {
+        if !matches!(rest[index], b'a'..=b'z' | b'0'..=b'9' | b'_') {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, diesel::expression::AsExpression)]
 #[diesel(sql_type = crate::schema::sql_types::McpTool)]
@@ -27,20 +107,7 @@ impl std::error::Error for NotATool {}
 
 impl Tool {
     pub const fn new(name: &'static str) -> Result<Self, NotATool> {
-        let [first, rest @ ..] = name.as_bytes() else {
-            return Err(NotATool);
-        };
-        if !first.is_ascii_lowercase() || rest.len() > TOOL_BYTES_MAX - 1 {
-            return Err(NotATool);
-        }
-        let mut index = 0;
-        while index < rest.len() {
-            if !matches!(rest[index], b'a'..=b'z' | b'0'..=b'9' | b'_') {
-                return Err(NotATool);
-            }
-            index += 1;
-        }
-        Ok(Self(name))
+        if is_valid_tool(name) { Ok(Self(name)) } else { Err(NotATool) }
     }
 
     #[must_use]
@@ -51,7 +118,69 @@ impl Tool {
 
 crate::types::sql::enum_to_sql!(Tool as crate::schema::sql_types::McpTool, |tool| tool.0);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, diesel::expression::AsExpression)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = crate::schema::sql_types::McpTool)]
+pub struct ToolName(String);
+
+impl ToolName {
+    pub fn parse(name: &str) -> Result<Self, NotATool> {
+        if is_valid_tool(name) { Ok(Self(name.to_owned())) } else { Err(NotATool) }
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<Tool> for ToolName {
+    fn from(tool: Tool) -> Self {
+        Self(tool.0.to_owned())
+    }
+}
+
+impl TryFrom<String> for ToolName {
+    type Error = NotATool;
+
+    fn try_from(name: String) -> Result<Self, Self::Error> {
+        if is_valid_tool(&name) { Ok(Self(name)) } else { Err(NotATool) }
+    }
+}
+
+impl std::fmt::Display for ToolName {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+crate::types::sql::delegate_to_sql!(
+    ToolName as crate::schema::sql_types::McpTool => Text,
+    |value| value.0.as_str(),
+);
+
+crate::types::sql::delegate_from_sql!(
+    ToolName as crate::schema::sql_types::McpTool => Text(String),
+    try_from "an mcp_tool:",
+);
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
 #[diesel(sql_type = crate::schema::sql_types::McpCallOutcome)]
 pub enum Outcome {
     Answered,
@@ -62,6 +191,9 @@ pub enum Outcome {
 }
 
 impl Outcome {
+    pub const ALL: [Self; 5] =
+        [Self::Answered, Self::InvalidArguments, Self::Refused, Self::Forbidden, Self::Failed];
+
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
@@ -72,11 +204,29 @@ impl Outcome {
             Self::Failed => "failed",
         }
     }
+
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|outcome| outcome.label() == text)
+    }
 }
 
 crate::types::sql::enum_to_sql!(Outcome as crate::schema::sql_types::McpCallOutcome, |outcome| {
     outcome.label()
 },);
+
+crate::types::sql::enum_from_sql!(
+    Outcome as crate::schema::sql_types::McpCallOutcome,
+    [
+        Outcome::Answered,
+        Outcome::InvalidArguments,
+        Outcome::Refused,
+        Outcome::Forbidden,
+        Outcome::Failed,
+    ],
+    |outcome| outcome.label(),
+    "an mcp_call_outcome:",
+);
 
 pub struct NewCall<'a> {
     pub token: crate::types::McpTokenId,
@@ -118,4 +268,177 @@ pub async fn answer(
         ))
         .execute_one(connection)
         .await
+}
+
+#[derive(Debug, Clone)]
+pub struct LoggedCall {
+    pub id: crate::types::McpCallId,
+    pub token_public_id: crate::types::Uuidv7,
+    pub token_name: crate::queries::mcp_tokens::Name,
+    pub admin_public_id: crate::types::Uuidv7,
+    pub tool: ToolName,
+    pub arguments: crate::types::SealedBytea<ArgumentsClass>,
+    pub commit: Option<crate::queries::admin_logs::Commit>,
+    pub trace_id: Option<crate::queries::admin_logs::TraceId>,
+    pub at: time::OffsetDateTime,
+    pub outcome: Option<Outcome>,
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::mcp_calls, check_for_backend(diesel::pg::Pg))]
+struct CallRow {
+    id: crate::types::McpCallId,
+    tool: ToolName,
+    arguments: crate::types::SealedBytea<ArgumentsClass>,
+    commit: Option<crate::queries::admin_logs::Commit>,
+    trace_id: Option<crate::queries::admin_logs::TraceId>,
+    at: time::OffsetDateTime,
+    #[diesel(embed)]
+    answer: Option<AnswerRow>,
+    #[diesel(embed)]
+    token: TokenRow,
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::mcp_call_answers, check_for_backend(diesel::pg::Pg))]
+struct AnswerRow {
+    outcome: Outcome,
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::mcp_tokens, check_for_backend(diesel::pg::Pg))]
+struct TokenRow {
+    public_id: crate::types::Uuidv7,
+    name: crate::queries::mcp_tokens::Name,
+    #[diesel(select_expression = crate::schema::admin_users::public_id)]
+    admin_public_id: crate::types::Uuidv7,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Order {
+    Asc { after: Option<crate::types::McpCallId> },
+    Desc { before: Option<crate::types::McpCallId> },
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ListQuery<'a> {
+    pub order: Order,
+    pub page_size: crate::queries::admin_logs::PageSize,
+    pub token_public_id: Option<crate::types::Uuidv7>,
+    pub tools: &'a [ToolName],
+    pub outcomes: &'a [Outcome],
+    pub time_range: crate::queries::admin_logs::TimeRange,
+}
+
+pub async fn list(
+    connection: &mut crate::ReadConnection<'_>,
+    list_query: ListQuery<'_>,
+) -> Result<crate::Page<LoggedCall>, crate::Error> {
+    let ListQuery { order, page_size, token_public_id, tools, outcomes, time_range } = list_query;
+    let mut query = crate::schema::mcp_calls::table
+        .left_join(crate::schema::mcp_call_answers::table)
+        .inner_join(
+            crate::schema::mcp_tokens::table.inner_join(
+                crate::schema::admin_users::table.on(crate::schema::admin_users::id
+                    .eq(crate::schema::mcp_tokens::created_by_admin_user_id)),
+            ),
+        )
+        .select(CallRow::as_select())
+        .filter(crate::queries::admin_logs::PlannedForItsValues)
+        .into_boxed();
+    match order {
+        Order::Asc { after } => {
+            query = query.order(crate::schema::mcp_calls::id.asc());
+            if let Some(id) = after {
+                query = query.filter(crate::schema::mcp_calls::id.gt(id));
+            }
+        },
+        Order::Desc { before } => {
+            query = query.order(crate::schema::mcp_calls::id.desc());
+            if let Some(id) = before {
+                query = query.filter(crate::schema::mcp_calls::id.lt(id));
+            }
+        },
+    }
+    if let Some(public_id) = token_public_id {
+        query = query.filter(crate::schema::mcp_tokens::public_id.eq(public_id));
+    }
+    if !tools.is_empty() {
+        query = query.filter(crate::schema::mcp_calls::tool.eq_any(tools));
+    }
+    if !outcomes.is_empty() {
+        query = query.filter(crate::schema::mcp_call_answers::outcome.eq_any(outcomes));
+    }
+    if let Some(from) = time_range.from {
+        let floor = crate::queries::admin_logs::microsecond_floor(from);
+        query = if from == floor {
+            query.filter(crate::schema::mcp_calls::at.ge(from))
+        } else {
+            query.filter(crate::schema::mcp_calls::at.gt(floor))
+        };
+    }
+    if let Some(to) = time_range.to {
+        let floor = crate::queries::admin_logs::microsecond_floor(to);
+        query = query.filter(crate::schema::mcp_calls::at.le(floor));
+    }
+    let page: crate::Page<CallRow> = query.load_page(connection, page_size.get()).await?;
+    assert!(page.rows().len() <= usize::from(page_size.get().get()));
+    let page = page.map(|call| LoggedCall {
+        id: call.id,
+        token_public_id: call.token.public_id,
+        token_name: call.token.name,
+        admin_public_id: call.token.admin_public_id,
+        tool: call.tool,
+        arguments: call.arguments,
+        commit: call.commit,
+        trace_id: call.trace_id,
+        at: call.at,
+        outcome: call.answer.map(|answer| answer.outcome),
+    });
+    let mut previous = match order {
+        Order::Asc { after } => after,
+        Order::Desc { before } => before,
+    };
+    for row in page.rows() {
+        if let Some(id) = previous {
+            match order {
+                Order::Asc { .. } => assert!(*row.id > *id),
+                Order::Desc { .. } => assert!(*row.id < *id),
+            }
+        }
+        assert!(token_public_id.is_none_or(|public_id| row.token_public_id == public_id));
+        assert!(tools.is_empty() || tools.contains(&row.tool));
+        assert!(outcomes.is_empty() || row.outcome.is_some_and(|out| outcomes.contains(&out)));
+        assert!(time_range.from.is_none_or(|from| row.at >= from));
+        assert!(time_range.to.is_none_or(|to| row.at <= to));
+        previous = Some(row.id);
+    }
+    Ok(page)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn tool_name_and_outcome_parse_valid_values_and_reject_others() {
+        assert_eq!(
+            crate::queries::mcp_calls::ToolName::parse("get_solvency").unwrap().as_str(),
+            "get_solvency",
+        );
+        assert_eq!(
+            crate::queries::mcp_calls::ToolName::parse(""),
+            Err(crate::queries::mcp_calls::NotATool),
+        );
+        assert_eq!(
+            crate::queries::mcp_calls::ToolName::parse("GetSolvency"),
+            Err(crate::queries::mcp_calls::NotATool),
+        );
+        assert_eq!(
+            crate::queries::mcp_calls::ToolName::parse(&"a".repeat(65)),
+            Err(crate::queries::mcp_calls::NotATool),
+        );
+        for outcome in crate::queries::mcp_calls::Outcome::ALL {
+            assert_eq!(crate::queries::mcp_calls::Outcome::parse(outcome.label()), Some(outcome));
+        }
+        assert_eq!(crate::queries::mcp_calls::Outcome::parse("unknown"), None);
+    }
 }

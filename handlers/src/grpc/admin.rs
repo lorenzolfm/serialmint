@@ -613,6 +613,27 @@ fn admin_logs_response(
     Ok(response)
 }
 
+fn mcp_calls_response(
+    rows: impl ExactSizeIterator<Item = crate::proto::admin::McpCall>,
+    order: database::queries::mcp_calls::Order,
+    more: bool,
+) -> Result<crate::proto::admin::ListMcpCallsResponse, tonic::Status> {
+    let (calls, truncated) = pack_page(
+        rows,
+        usize::from(database::queries::admin_logs::PAGE_ROWS_MAX.get()),
+        3,
+        "MCP call exceeds the response size limit",
+    )?;
+    let next = calls.last().filter(|_| more || truncated).map(|call| call.id);
+    let (next_after, next_before) = match order {
+        database::queries::mcp_calls::Order::Asc { .. } => (next, None),
+        database::queries::mcp_calls::Order::Desc { .. } => (None, next),
+    };
+    let response = crate::proto::admin::ListMcpCallsResponse { calls, next_after, next_before };
+    assert!(prost::Message::encoded_len(&response) <= PAGE_RESPONSE_BYTES_MAX);
+    Ok(response)
+}
+
 fn dead_messages_response(
     rows: impl ExactSizeIterator<Item = crate::proto::admin::DeadMessage>,
     next_after: Option<i64>,
@@ -941,6 +962,158 @@ fn admin_logs_page_response(
         }
     });
     admin_logs_response(logs, order, more)
+}
+
+fn proto_mcp_call_outcome(
+    outcome: database::queries::mcp_calls::Outcome,
+) -> crate::proto::admin::McpCallOutcome {
+    let kind = match outcome {
+        database::queries::mcp_calls::Outcome::Answered => {
+            crate::proto::admin::mcp_call_outcome::Kind::Answered(())
+        },
+        database::queries::mcp_calls::Outcome::InvalidArguments => {
+            crate::proto::admin::mcp_call_outcome::Kind::InvalidArguments(())
+        },
+        database::queries::mcp_calls::Outcome::Refused => {
+            crate::proto::admin::mcp_call_outcome::Kind::Refused(())
+        },
+        database::queries::mcp_calls::Outcome::Forbidden => {
+            crate::proto::admin::mcp_call_outcome::Kind::Forbidden(())
+        },
+        database::queries::mcp_calls::Outcome::Failed => {
+            crate::proto::admin::mcp_call_outcome::Kind::Failed(())
+        },
+    };
+    crate::proto::admin::McpCallOutcome { kind: Some(kind) }
+}
+
+fn parse_mcp_call_outcome(
+    outcome: &crate::grpc::whole::admin::McpCallOutcome,
+) -> database::queries::mcp_calls::Outcome {
+    match outcome.kind {
+        crate::grpc::whole::admin::mcp_call_outcome::Kind::Answered(()) => {
+            database::queries::mcp_calls::Outcome::Answered
+        },
+        crate::grpc::whole::admin::mcp_call_outcome::Kind::InvalidArguments(()) => {
+            database::queries::mcp_calls::Outcome::InvalidArguments
+        },
+        crate::grpc::whole::admin::mcp_call_outcome::Kind::Refused(()) => {
+            database::queries::mcp_calls::Outcome::Refused
+        },
+        crate::grpc::whole::admin::mcp_call_outcome::Kind::Forbidden(()) => {
+            database::queries::mcp_calls::Outcome::Forbidden
+        },
+        crate::grpc::whole::admin::mcp_call_outcome::Kind::Failed(()) => {
+            database::queries::mcp_calls::Outcome::Failed
+        },
+    }
+}
+
+fn parse_mcp_call_page(
+    request: crate::grpc::whole::admin::ListMcpCallsRequest,
+) -> Result<features::mcp_calls::ListRequest, tonic::Status> {
+    let crate::grpc::whole::admin::ListMcpCallsRequest {
+        after,
+        page_size,
+        before,
+        order,
+        token_public_id,
+        tools,
+        outcomes,
+        from,
+        to,
+    } = request;
+    if after.is_some() && before.is_some() {
+        return Err(invalid("before", &"cannot be set together with after"));
+    }
+    let order = match order.map(|order| order.direction) {
+        None | Some(crate::grpc::whole::admin::admin_log_order::Direction::Asc(())) => {
+            if before.is_some() {
+                return Err(invalid("before", &"requires DESC order"));
+            }
+            let after = after
+                .map(|id| {
+                    database::types::McpCallId::from_positive(id)
+                        .ok_or_else(|| invalid("after", &"must be positive"))
+                })
+                .transpose()?;
+            database::queries::mcp_calls::Order::Asc { after }
+        },
+        Some(crate::grpc::whole::admin::admin_log_order::Direction::Desc(())) => {
+            if after.is_some() {
+                return Err(invalid("after", &"cannot be used with DESC order"));
+            }
+            let before = before
+                .map(|id| {
+                    database::types::McpCallId::from_positive(id)
+                        .ok_or_else(|| invalid("before", &"must be positive"))
+                })
+                .transpose()?;
+            database::queries::mcp_calls::Order::Desc { before }
+        },
+    };
+    let page_size = match page_size {
+        None => database::queries::admin_logs::PageSize::DEFAULT,
+        Some(value) => database::queries::admin_logs::PageSize::new(value)
+            .map_err(|error| invalid("page_size", &error))?,
+    };
+    let token_public_id = token_public_id
+        .map(|value| crate::parse::parse_field("token_public_id", value))
+        .transpose()?;
+    let mut parsed_tools = Vec::with_capacity(tools.len());
+    for raw in tools {
+        let parsed = database::queries::mcp_calls::ToolName::parse(&raw)
+            .map_err(|error| invalid("tools", &error))?;
+        parsed_tools.push(parsed);
+    }
+    parsed_tools.sort();
+    parsed_tools.dedup();
+    let mut parsed_outcomes = Vec::with_capacity(outcomes.len());
+    for raw in &outcomes {
+        let outcome = parse_mcp_call_outcome(raw);
+        if !parsed_outcomes.contains(&outcome) {
+            parsed_outcomes.push(outcome);
+        }
+    }
+    let parse_bound = |field: &str, ts| {
+        let at = parse_exact_timestamp(field, ts)?;
+        if at.year() < 1 {
+            return Err(invalid(field, &"must be in year 1 or later"));
+        }
+        Ok(at)
+    };
+    let from = from.map(|ts| parse_bound("from", ts)).transpose()?;
+    let to = to.map(|ts| parse_bound("to", ts)).transpose()?;
+    let time_range = database::queries::admin_logs::TimeRange::new(from, to)
+        .ok_or_else(|| invalid("from", &"must not be after to"))?;
+    Ok(features::mcp_calls::ListRequest {
+        order,
+        page_size,
+        token_public_id,
+        tools: parsed_tools,
+        outcomes: parsed_outcomes,
+        time_range,
+    })
+}
+
+fn mcp_calls_page_response(
+    page: database::Page<features::mcp_calls::DecryptedCall>,
+    order: database::queries::mcp_calls::Order,
+) -> Result<crate::proto::admin::ListMcpCallsResponse, tonic::Status> {
+    let more = page.more_after().is_some();
+    let calls = page.into_rows().into_iter().map(|entry| crate::proto::admin::McpCall {
+        id: *entry.id,
+        token_public_id: entry.token_public_id.to_string(),
+        token_name: entry.token_name.to_string(),
+        admin_public_id: entry.admin_public_id.to_string(),
+        tool: entry.tool.as_str().to_owned(),
+        arguments: entry.arguments,
+        commit: entry.commit.map(|commit| commit.as_str().to_owned()),
+        trace_id: entry.trace_id.map(|trace| trace.as_bytes().to_vec()),
+        at: Some(timestamp(entry.at)),
+        outcome: entry.outcome.map(proto_mcp_call_outcome),
+    });
+    mcp_calls_response(calls, order, more)
 }
 
 struct AdminPage {
@@ -2140,6 +2313,28 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         recorded
             .await
             .map(|()| tonic::Response::new(crate::proto::admin::RevokeMcpTokenResponse {}))
+    }
+
+    type ListMcpCallsMode = Audited;
+
+    async fn list_mcp_calls(
+        admin: std::sync::Arc<Admin<S>>,
+        call: crate::grpc::admin::audited::PermittedCall,
+        request: tonic::Request<crate::grpc::whole::admin::ListMcpCallsRequest>,
+    ) -> Recorded<crate::proto::admin::ListMcpCallsResponse> {
+        let request = parse_mcp_call_page(request.into_inner());
+        let cipher = std::sync::Arc::clone(&admin.0.cipher);
+        let recorded = call.run(request, async move |connection, permitted, request| {
+            let listed = features::mcp_calls::list(connection, permitted, &*cipher, request);
+            Ok(match listed.await? {
+                Ok(page) => mcp_calls_page_response(page, request.order),
+                Err(error) => {
+                    tracing::error!(%error, "an MCP call's arguments didn't open");
+                    Err(tonic::Status::internal("the request failed"))
+                },
+            })
+        });
+        recorded.await.map(tonic::Response::new)
     }
 
     type BeginAddPasskeyMode = SignedIn<{ logged_transactions(1) }>;
@@ -3469,5 +3664,86 @@ mod tests {
     #[should_panic = "every admin RPC is within the max budget"]
     fn a_fixed_budget_rejects_above_the_max() {
         crate::grpc::admin::fixed_budget(crate::grpc::admin::TRANSACTIONS_MAX + 1);
+    }
+
+    #[test]
+    fn parse_mcp_call_page_validates_cursors_and_filters() {
+        let valid = crate::grpc::admin::parse_mcp_call_page(
+            crate::grpc::whole::admin::ListMcpCallsRequest {
+                after: None,
+                page_size: Some(10),
+                before: Some(42),
+                order: Some(crate::grpc::whole::admin::AdminLogOrder {
+                    direction: crate::grpc::whole::admin::admin_log_order::Direction::Desc(()),
+                }),
+                token_public_id: Some("01955555-5555-7555-8555-555555555555".to_owned()),
+                tools: vec!["get_solvency".to_owned(), "get_solvency".to_owned()],
+                outcomes: vec![
+                    crate::grpc::whole::admin::McpCallOutcome {
+                        kind: crate::grpc::whole::admin::mcp_call_outcome::Kind::Forbidden(()),
+                    },
+                    crate::grpc::whole::admin::McpCallOutcome {
+                        kind: crate::grpc::whole::admin::mcp_call_outcome::Kind::Forbidden(()),
+                    },
+                ],
+                from: Some(prost_types::Timestamp { seconds: 1_700_000_000, nanos: 0 }),
+                to: Some(prost_types::Timestamp { seconds: 1_700_000_100, nanos: 0 }),
+            },
+        )
+        .unwrap();
+        assert_eq!(valid.tools.len(), 1);
+        assert_eq!(valid.outcomes, vec![database::queries::mcp_calls::Outcome::Forbidden]);
+        assert!(matches!(
+            valid.order,
+            database::queries::mcp_calls::Order::Desc { before: Some(id) } if *id == 42
+        ));
+
+        let both = crate::grpc::admin::parse_mcp_call_page(
+            crate::grpc::whole::admin::ListMcpCallsRequest {
+                after: Some(1),
+                page_size: None,
+                before: Some(2),
+                order: None,
+                token_public_id: None,
+                tools: Vec::new(),
+                outcomes: Vec::new(),
+                from: None,
+                to: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(both.code(), tonic::Code::InvalidArgument);
+
+        let before_asc = crate::grpc::admin::parse_mcp_call_page(
+            crate::grpc::whole::admin::ListMcpCallsRequest {
+                after: None,
+                page_size: None,
+                before: Some(2),
+                order: None,
+                token_public_id: None,
+                tools: Vec::new(),
+                outcomes: Vec::new(),
+                from: None,
+                to: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(before_asc.code(), tonic::Code::InvalidArgument);
+
+        let bad_tool = crate::grpc::admin::parse_mcp_call_page(
+            crate::grpc::whole::admin::ListMcpCallsRequest {
+                after: None,
+                page_size: None,
+                before: None,
+                order: None,
+                token_public_id: None,
+                tools: vec!["not a tool".to_owned()],
+                outcomes: Vec::new(),
+                from: None,
+                to: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(bad_tool.code(), tonic::Code::InvalidArgument);
     }
 }

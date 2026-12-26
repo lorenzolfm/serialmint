@@ -202,6 +202,24 @@ impl Kept for crate::proto::admin::RevokeMcpTokenRequest {
     }
 }
 
+impl Kept for crate::proto::admin::ListMcpCallsRequest {
+    fn kept_with(&self, _: PersonalData) -> Self {
+        let Self { after, page_size, before, order, token_public_id, tools, outcomes, from, to } =
+            self;
+        Self {
+            after: *after,
+            page_size: *page_size,
+            before: *before,
+            order: *order,
+            token_public_id: token_public_id.clone(),
+            tools: tools.clone(),
+            outcomes: outcomes.clone(),
+            from: *from,
+            to: *to,
+        }
+    }
+}
+
 impl Kept for crate::proto::admin::BeginAddPasskeyRequest {
     fn kept_with(&self, _: PersonalData) -> Self {
         let Self {} = self;
@@ -538,6 +556,9 @@ fn redact_request(
         },
         features::admin_permissions::Rpc::RevokeMcpToken => {
             redact_message::<crate::proto::admin::RevokeMcpTokenRequest>(body, personal)
+        },
+        features::admin_permissions::Rpc::ListMcpCalls => {
+            redact_message::<crate::proto::admin::ListMcpCallsRequest>(body, personal)
         },
         features::admin_permissions::Rpc::SignOut
         | features::admin_permissions::Rpc::WhoAmI
@@ -1149,6 +1170,24 @@ mod tests {
         assert!(list_logs.kept() == list_logs);
         holds_no_secret("ListAdminLogs", &list_logs.kept().encode_to_vec());
 
+        let list_mcp_calls = crate::proto::admin::ListMcpCallsRequest {
+            after: None,
+            page_size: Some(25),
+            before: Some(50),
+            order: Some(crate::proto::admin::AdminLogOrder {
+                direction: Some(crate::proto::admin::admin_log_order::Direction::Desc(())),
+            }),
+            token_public_id: Some("01900000-0000-7000-8000-000000000000".to_owned()),
+            tools: vec!["get_solvency".to_owned()],
+            outcomes: vec![crate::proto::admin::McpCallOutcome {
+                kind: Some(crate::proto::admin::mcp_call_outcome::Kind::Forbidden(())),
+            }],
+            from: Some(prost_types::Timestamp { seconds: 1_700_000_000, nanos: 0 }),
+            to: Some(prost_types::Timestamp { seconds: 1_800_000_000, nanos: 0 }),
+        };
+        assert!(list_mcp_calls.kept() == list_mcp_calls);
+        holds_no_secret("ListMcpCalls", &list_mcp_calls.kept().encode_to_vec());
+
         let solvency = crate::proto::admin::GetSolvencyRequest {};
         assert!(solvency.kept() == solvency);
         holds_no_secret("GetSolvency", &solvency.kept().encode_to_vec());
@@ -1556,6 +1595,24 @@ mod tests {
                 to: Some(prost_types::Timestamp { seconds: 1_800_000_000, nanos: 0 }),
                 mutations_only: Some(true),
                 redact_personal_data: Some(true),
+            },
+        );
+        check(
+            "ListMcpCalls",
+            &crate::proto::admin::ListMcpCallsRequest {
+                after: Some(5),
+                page_size: Some(25),
+                before: None,
+                order: Some(crate::proto::admin::AdminLogOrder {
+                    direction: Some(crate::proto::admin::admin_log_order::Direction::Asc(())),
+                }),
+                token_public_id: Some("01900000-0000-7000-8000-000000000000".to_owned()),
+                tools: vec!["get_solvency".to_owned()],
+                outcomes: vec![crate::proto::admin::McpCallOutcome {
+                    kind: Some(crate::proto::admin::mcp_call_outcome::Kind::Answered(())),
+                }],
+                from: Some(prost_types::Timestamp { seconds: 1_700_000_000, nanos: 0 }),
+                to: Some(prost_types::Timestamp { seconds: 1_800_000_000, nanos: 0 }),
             },
         );
         check(

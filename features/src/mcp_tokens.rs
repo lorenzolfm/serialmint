@@ -302,7 +302,7 @@ pub(crate) mod tests {
         *setup.clock.lock().unwrap() + life
     }
 
-    async fn granted(
+    pub(crate) async fn granted(
         setup: &crate::admin_sessions::tests::Setup,
     ) -> crate::admin_permissions::tests::Signed {
         let first = crate::admin_permissions::tests::first(setup).await;
@@ -368,7 +368,7 @@ pub(crate) mod tests {
         created.unwrap()
     }
 
-    async fn made(
+    pub(crate) async fn made(
         setup: &crate::admin_sessions::tests::Setup,
         by: &crate::admin_permissions::tests::Signed,
         text: &str,
