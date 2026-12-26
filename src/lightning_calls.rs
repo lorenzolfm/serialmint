@@ -133,6 +133,10 @@ impl<L: crate::lightning::Lightning> crate::lightning::Lightning for Measured<L>
     fn node_info(&self) -> Call<'_, features::melt::LightningNodeInfo> {
         Box::pin(self.measure("node_info", never, self.inner.node_info()))
     }
+
+    fn node_liveness(&self) -> Call<'_, crate::lightning::NodeLiveness> {
+        Box::pin(self.measure("node_liveness", never, self.inner.node_liveness()))
+    }
 }
 
 impl<L: features::solvency::ReserveBalance> features::solvency::ReserveBalance for Measured<L> {
@@ -226,7 +230,7 @@ mod tests {
 
     async fn call_each(
         lightning: &crate::lightning_calls::Measured<crate::lightning::FakeLightning>,
-    ) -> [bool; 7] {
+    ) -> [bool; 8] {
         [
             lightning.add_invoice(invoice_request()).await.is_ok(),
             lightning.settled_invoices_after(0).await.is_ok(),
@@ -234,35 +238,53 @@ mod tests {
             lightning.pay_invoice(pay_request()).await.is_ok(),
             lightning.subscribe_settled(0).await.is_ok(),
             lightning.node_info().await.is_ok(),
+            lightning.node_liveness().await.is_ok(),
             lightning.reserve_balances().await.is_ok(),
         ]
     }
 
-    const OPERATIONS: [(&str, &str); 7] = [
+    const OPERATIONS: [(&str, &str); 8] = [
         ("add_invoice", "rpc"),
         ("settled_invoices_after", "rpc"),
         ("track_payment", "rpc"),
         ("pay_invoice", "rpc"),
         ("subscribe_settled", "rpc"),
         ("node_info", "rpc"),
+        ("node_liveness", "rpc"),
         ("reserve_balances", "unavailable"),
     ];
 
     #[tokio::test]
     async fn each_call_is_counted_once_under_its_operation_and_its_error() {
         let (lightning, recorded) = measured();
-        assert_eq!(call_each(&lightning).await, [true; 7]);
+        assert_eq!(call_each(&lightning).await, [true; 8]);
         let mut expected: std::collections::BTreeMap<_, _> =
             OPERATIONS.map(|(operation, _)| ((operation.to_owned(), None), 1)).into();
         assert_eq!(recorded.calls(), expected);
 
         lightning.inner.set_failure("LND is down");
-        assert_eq!(call_each(&lightning).await, [false; 7]);
+        assert_eq!(call_each(&lightning).await, [false; 8]);
         expected.extend(
             OPERATIONS
                 .map(|(operation, error)| ((operation.to_owned(), Some(error.to_owned())), 1)),
         );
         assert_eq!(recorded.calls(), expected);
+    }
+
+    #[tokio::test]
+    async fn unsynced_node_liveness_is_not_recorded_as_an_rpc_error() {
+        let (lightning, recorded) = measured();
+        lightning.inner.set_synced_to_chain(false);
+        let liveness = lightning.node_liveness().await.unwrap();
+        assert!(!liveness.synced_to_chain);
+        assert!(lightning.node_info().await.is_err());
+        assert_eq!(
+            recorded.calls(),
+            std::collections::BTreeMap::from([
+                (("node_info".to_owned(), Some("rpc".to_owned())), 1),
+                (("node_liveness".to_owned(), None), 1),
+            ])
+        );
     }
 
     #[tokio::test]

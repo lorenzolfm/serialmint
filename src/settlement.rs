@@ -467,23 +467,35 @@ impl Subscribing {
                 () = stop.closed() => return SyncRefresh::Stopped,
                 info = tokio::time::timeout(
                     self.subscriber.open_wait_max(),
-                    self.lightning.node_info(),
+                    self.lightning.node_liveness(),
                 ) => info,
             };
-            let error = match liveness {
-                Ok(Ok(_info)) => None,
-                Ok(Err(error)) => Some(error.to_string()),
-                Err(_elapsed) => Some(format!(
-                    "GetInfo did not respond within {:?}",
-                    self.subscriber.open_wait_max()
-                )),
+            let liveness = match liveness {
+                Ok(Ok(liveness)) => liveness,
+                Ok(Err(error)) => {
+                    tracing::warn!(
+                        error = %error,
+                        "the settlement subscriber couldn't confirm LND is alive, and tries again"
+                    );
+                    return SyncRefresh::Failed;
+                },
+                Err(_elapsed) => {
+                    let error = format!(
+                        "GetInfo did not respond within {:?}",
+                        self.subscriber.open_wait_max()
+                    );
+                    tracing::warn!(
+                        error,
+                        "the settlement subscriber couldn't confirm LND is alive, and tries again"
+                    );
+                    return SyncRefresh::Failed;
+                },
             };
-            if let Some(error) = error {
+            if !liveness.synced_to_chain {
                 tracing::warn!(
-                    error,
-                    "the settlement subscriber couldn't confirm LND is alive, and tries again"
+                    synced_to_chain = liveness.synced_to_chain,
+                    "LND is lagging the chain tip; keeping settlement subscription active"
                 );
-                return SyncRefresh::Failed;
             }
             let Session::Listening { stream, .. } = &mut self.session else {
                 unreachable!("heartbeat runs only while listening");

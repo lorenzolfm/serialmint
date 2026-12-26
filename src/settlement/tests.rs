@@ -663,22 +663,30 @@ async fn subscriber_records_sync_watermark_when_idle_allowing_purge_past_grace()
     tokio::time::timeout(WAIT_MAX, task).await.unwrap().unwrap().unwrap();
 }
 
-#[tokio::test]
-async fn the_listening_gauge_is_one_on_a_stream_and_zero_paused_or_stopped() {
-    let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
-    let reader = opentelemetry_sdk::metrics::PeriodicReader::builder(exporter.clone()).build();
-    let meters =
-        opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader).build();
-    opentelemetry::global::set_meter_provider(meters.clone());
-    let listening = || {
-        meters.force_flush().unwrap();
-        let finished = exporter.get_finished_metrics().unwrap();
+struct ListeningMetrics {
+    exporter: opentelemetry_sdk::metrics::InMemoryMetricExporter,
+    meters: opentelemetry_sdk::metrics::SdkMeterProvider,
+}
+
+impl ListeningMetrics {
+    fn install() -> Self {
+        let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+        let reader = opentelemetry_sdk::metrics::PeriodicReader::builder(exporter.clone()).build();
+        let meters =
+            opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader).build();
+        opentelemetry::global::set_meter_provider(meters.clone());
+        Self { exporter, meters }
+    }
+
+    fn values(&self) -> Vec<u64> {
+        self.meters.force_flush().unwrap();
+        let finished = self.exporter.get_finished_metrics().unwrap();
         let metrics = finished
             .last()
             .into_iter()
             .flat_map(opentelemetry_sdk::metrics::data::ResourceMetrics::scope_metrics)
             .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics);
-        let values: Vec<u64> = metrics
+        metrics
             .filter(|metric| metric.name() == "serialmint.settlement.listening")
             .flat_map(|metric| {
                 let opentelemetry_sdk::metrics::data::AggregatedMetrics::U64(
@@ -689,18 +697,23 @@ async fn the_listening_gauge_is_one_on_a_stream_and_zero_paused_or_stopped() {
                 };
                 gauge.data_points().map(opentelemetry_sdk::metrics::data::GaugeDataPoint::value)
             })
-            .collect();
-        values
-    };
-    let until = async |expected: u64| {
+            .collect()
+    }
+
+    async fn wait_for(&self, expected: u64) {
         let waited = tokio::time::timeout(WAIT_MAX, async {
-            while listening() != [expected] {
+            while self.values() != [expected] {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         })
         .await;
-        assert!(waited.is_ok(), "listening stayed at {:?}, expected {expected}", listening());
-    };
+        assert!(waited.is_ok(), "listening stayed at {:?}, expected {expected}", self.values());
+    }
+}
+
+#[tokio::test]
+async fn the_listening_gauge_is_one_on_a_stream_and_zero_paused_or_stopped() {
+    let metrics = ListeningMetrics::install();
 
     let (_test_database, database, _sessions) = setup().await;
     let lightning = std::sync::Arc::new(crate::lightning::FakeLightning::new());
@@ -714,18 +727,18 @@ async fn the_listening_gauge_is_one_on_a_stream_and_zero_paused_or_stopped() {
         as_lightning(&lightning),
         stop,
     ));
-    until(0).await;
+    metrics.wait_for(0).await;
     assert_eq!(lightning.subscriber_count(), 0);
-    until(1).await;
+    metrics.wait_for(1).await;
     assert_eq!(lightning.subscriber_count(), 1);
 
     lightning.fail_streams("stream reset");
-    until(0).await;
-    until(1).await;
+    metrics.wait_for(0).await;
+    metrics.wait_for(1).await;
 
     drop(guard);
     tokio::time::timeout(WAIT_MAX, task).await.unwrap().unwrap().unwrap();
-    assert_eq!(listening(), [0]);
+    assert_eq!(metrics.values(), [0]);
 }
 
 #[tokio::test]
@@ -764,7 +777,7 @@ async fn idle_listening_subscriber_periodically_advances_synced_at_via_liveness_
     .unwrap();
 
     tokio::time::sleep(quiet_window).await;
-    assert_eq!(lightning.node_info_calls(), 0);
+    assert_eq!(lightning.node_liveness_calls(), 0);
 
     let second_sync = tokio::time::timeout(WAIT_MAX, async {
         loop {
@@ -784,7 +797,7 @@ async fn idle_listening_subscriber_periodically_advances_synced_at_via_liveness_
     .unwrap();
 
     tokio::time::sleep(quiet_window).await;
-    assert_eq!(lightning.node_info_calls(), 1);
+    assert_eq!(lightning.node_liveness_calls(), 1);
 
     let third_sync = tokio::time::timeout(WAIT_MAX, async {
         loop {
@@ -805,7 +818,7 @@ async fn idle_listening_subscriber_periodically_advances_synced_at_via_liveness_
 
     assert!(second_sync > first_sync);
     assert!(third_sync > second_sync);
-    assert!(lightning.node_info_calls() >= 2);
+    assert!(lightning.node_liveness_calls() >= 2);
     assert_eq!(read_cursor(&database).await, 0);
     assert_eq!(lightning.subscribe_cursors(), vec![0]);
 
@@ -874,7 +887,7 @@ async fn failed_liveness_probe_does_not_advance_synced_at_and_pauses_subscriber(
     })
     .await;
     assert!(paused.is_ok(), "subscriber did not pause after failed GetInfo liveness check");
-    assert!(lightning.node_info_calls() >= 1);
+    assert!(lightning.node_liveness_calls() >= 1);
 
     let after = database::within(database::Budget::of(1), features::mint::read_cursor(&pool))
         .await
@@ -883,4 +896,128 @@ async fn failed_liveness_probe_does_not_advance_synced_at_and_pauses_subscriber(
 
     drop(guard);
     tokio::time::timeout(WAIT_MAX, task).await.unwrap().unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn unsynced_heartbeat_keeps_subscriber_listening_and_advances_synced_at() {
+    let metrics = ListeningMetrics::install();
+    let (_test_database, database, _sessions) = setup().await;
+    let lightning = std::sync::Arc::new(crate::lightning::FakeLightning::new());
+    lightning.set_synced_to_chain(false);
+    let pool = database.pool();
+
+    let (stop, guard) = stop::new();
+    let task = tokio::spawn(crate::settlement::run(
+        crate::settlement::Subscriber::new()
+            .with_retry_after(FAST_RETRY)
+            .with_open_wait_max(FAST_OPEN_WAIT)
+            .with_sync_heartbeat(FAST_HEARTBEAT),
+        database.clone(),
+        as_lightning(&lightning),
+        stop,
+    ));
+    wait_for_subscribers(&lightning, 1).await;
+    metrics.wait_for(1).await;
+
+    let first_sync = tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let snapshot =
+                database::within(database::Budget::of(1), features::mint::read_cursor(&pool))
+                    .await
+                    .unwrap();
+            if let Some(synced_at) = snapshot.synced_at {
+                return synced_at;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let second_sync = tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let snapshot =
+                database::within(database::Budget::of(1), features::mint::read_cursor(&pool))
+                    .await
+                    .unwrap();
+            if let Some(synced_at) = snapshot.synced_at
+                && synced_at > first_sync
+                && lightning.node_liveness_calls() >= 1
+            {
+                return synced_at;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    assert!(second_sync > first_sync);
+    assert!(lightning.node_liveness_calls() >= 1);
+    assert_eq!(lightning.subscriber_count(), 1);
+    assert_eq!(lightning.subscribe_cursors(), vec![0]);
+    assert_eq!(metrics.values(), [1]);
+
+    drop(guard);
+    tokio::time::timeout(WAIT_MAX, task).await.unwrap().unwrap().unwrap();
+    assert_eq!(metrics.values(), [0]);
+}
+
+#[tokio::test]
+async fn heartbeat_transport_timeout_and_invalid_response_pause_and_drop_listening_gauge() {
+    enum FailureMode {
+        Transport,
+        Timeout,
+        InvalidResponse,
+    }
+
+    let metrics = ListeningMetrics::install();
+    let (_test_database, database, _sessions) = setup().await;
+
+    for mode in [FailureMode::Transport, FailureMode::Timeout, FailureMode::InvalidResponse] {
+        let lightning = std::sync::Arc::new(crate::lightning::FakeLightning::new());
+        let (stop, guard) = stop::new();
+        let task = tokio::spawn(crate::settlement::run(
+            crate::settlement::Subscriber::new()
+                .with_retry_after(std::time::Duration::from_secs(10))
+                .with_open_wait_max(FAST_OPEN_WAIT)
+                .with_sync_heartbeat(FAST_HEARTBEAT),
+            database.clone(),
+            as_lightning(&lightning),
+            stop,
+        ));
+        wait_for_subscribers(&lightning, 1).await;
+        metrics.wait_for(1).await;
+
+        match mode {
+            FailureMode::Transport => {
+                lightning.set_node_liveness_error(Some(crate::lightning::LightningError::Rpc(
+                    "GetInfo failed (Unavailable: transport dead)".to_owned(),
+                )));
+            },
+            FailureMode::Timeout => {
+                lightning.set_stall_node_liveness(true);
+            },
+            FailureMode::InvalidResponse => {
+                lightning.set_node_liveness_error(Some(
+                    crate::lightning::LightningError::InvalidResponse(
+                        "GetInfo invalid identity_pubkey".to_owned(),
+                    ),
+                ));
+            },
+        }
+
+        let paused = tokio::time::timeout(WAIT_MAX, async {
+            while lightning.subscriber_count() != 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(paused.is_ok(), "subscriber did not pause after heartbeat failure");
+        assert!(lightning.node_liveness_calls() >= 1);
+        metrics.wait_for(0).await;
+
+        drop(guard);
+        tokio::time::timeout(WAIT_MAX, task).await.unwrap().unwrap().unwrap();
+    }
 }
