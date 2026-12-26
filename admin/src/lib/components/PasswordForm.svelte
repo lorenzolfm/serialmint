@@ -16,6 +16,10 @@
 	let error = $state<string | null>(null);
 	let totpOn = $derived(session.who?.totpOn ?? false);
 
+	$effect(() => {
+		if (!totpOn) code = '';
+	});
+
 	async function change(event: SubmitEvent) {
 		event.preventDefault();
 		if (busy) return;
@@ -28,12 +32,17 @@
 			error = 'The two new passwords are different.';
 			return;
 		}
+		const factor = secondFactor(totpOn ? code : '');
+		if (totpOn && factor.case === 'none') {
+			error = 'Enter a code from your authenticator app or a recovery code.';
+			return;
+		}
 		busy = true;
 		try {
 			await api().changePassword({
 				currentPassword: current,
 				newPassword: next,
-				secondFactor: secondFactor(totpOn ? code : '')
+				secondFactor: factor
 			});
 			current = '';
 			next = '';

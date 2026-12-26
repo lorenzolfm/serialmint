@@ -10,14 +10,17 @@
 	import { notice } from '#lib/state/notice.svelte.ts';
 	import { session } from '#lib/state/session.svelte.ts';
 
-	let uri = $state<string | null>(null);
-	let password = $state('');
-	let code = $state('');
-	let recovery = $state.raw<readonly string[]>([]);
+	type Stage =
+		| { kind: 'idle' }
+		| { kind: 'enrolling'; uri: string; password: string; code: string }
+		| { kind: 'recovery'; codes: readonly [string, ...string[]] };
+
+	let stage = $state<Stage>({ kind: 'idle' });
 	let busy = $state(false);
 	let error = $state<string | null>(null);
 	let removing = $state(false);
 
+	let uri = $derived(stage.kind === 'enrolling' ? stage.uri : null);
 	let qr = $derived(uri === null ? null : encode(uri, { ecc: 'M', border: 3 }));
 	let squares = $derived(
 		qr?.data
@@ -25,6 +28,10 @@
 			.join('') ?? ''
 	);
 	let setupKey = $derived(uri === null ? '' : (new URL(uri).searchParams.get('secret') ?? ''));
+
+	$effect(() => {
+		if (session.who?.totpOn && stage.kind === 'enrolling') stage = { kind: 'idle' };
+	});
 
 	async function attempt(work: () => Promise<void>) {
 		if (busy) return;
@@ -41,40 +48,50 @@
 
 	function start() {
 		void attempt(async () => {
-			uri = (await api().enrolTotp({})).otpauthUri;
+			stage = {
+				kind: 'enrolling',
+				uri: (await api().enrolTotp({})).otpauthUri,
+				password: '',
+				code: ''
+			};
 		});
 	}
 
 	function finish(event: SubmitEvent) {
 		event.preventDefault();
 		void attempt(async () => {
+			if (stage.kind !== 'enrolling') return;
 			try {
-				const answer = await api().confirmTotp({ password, totpCode: code.replace(/\s/g, '') });
-				recovery = answer.recoveryCodes;
-				uri = null;
-				password = '';
+				const answer = await api().confirmTotp({
+					password: stage.password,
+					totpCode: stage.code.replace(/\s/g, '')
+				});
+				const [first, ...rest] = answer.recoveryCodes;
+				stage =
+					first === undefined ? { kind: 'idle' } : { kind: 'recovery', codes: [first, ...rest] };
 				session.setTotpOn(true);
-			} finally {
-				code = '';
+			} catch (thrown) {
+				if (stage.kind === 'enrolling') stage.code = '';
+				throw thrown;
 			}
 			try {
 				await session.identify();
 			} catch (thrown) {
-				const unsaved = recovery.length > 0 ? 'Save your recovery codes before you reload. ' : '';
+				const unsaved =
+					stage.kind === 'recovery' ? 'Save your recovery codes before you reload. ' : '';
 				error = `Your authenticator app is on. ${unsaved}${failureOf(thrown).message}`;
 			}
 		});
 	}
 
 	function cancel() {
-		uri = null;
-		password = '';
-		code = '';
+		if (busy) return;
+		stage = { kind: 'idle' };
 		error = null;
 	}
 
 	function dismissRecovery() {
-		recovery = [];
+		stage = { kind: 'idle' };
 		error = null;
 	}
 
@@ -97,8 +114,8 @@
 		{/if}
 	</div>
 
-	{#if recovery.length > 0}
-		<RecoveryCodes codes={recovery} onsaved={dismissRecovery} />
+	{#if stage.kind === 'recovery'}
+		<RecoveryCodes codes={stage.codes} onsaved={dismissRecovery} />
 	{:else if session.who?.totpOn}
 		<p class="soft">Signing in with your password also asks for a code from your app.</p>
 		<div>
@@ -106,7 +123,7 @@
 				Remove
 			</button>
 		</div>
-	{:else if uri !== null && qr !== null}
+	{:else if stage.kind === 'enrolling' && qr !== null}
 		<p>Scan this with your authenticator app, then enter the code it shows.</p>
 		<svg
 			viewBox="0 0 {qr.size} {qr.size}"
@@ -122,7 +139,12 @@
 		<form class="stack" onsubmit={finish}>
 			<label class="field">
 				<span>Current password</span>
-				<input type="password" autocomplete="current-password" required bind:value={password} />
+				<input
+					type="password"
+					autocomplete="current-password"
+					required
+					bind:value={stage.password}
+				/>
 			</label>
 			<label class="field">
 				<span>Code from the app</span>
@@ -131,7 +153,7 @@
 					inputmode="numeric"
 					autocomplete="one-time-code"
 					required
-					bind:value={code}
+					bind:value={stage.code}
 				/>
 			</label>
 			<div class="row">

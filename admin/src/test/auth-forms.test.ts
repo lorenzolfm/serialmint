@@ -171,3 +171,60 @@ test('PasswordForm reacts to session.setTotpOn and never sends a stale code', as
 		secondFactor: { case: 'none' }
 	});
 });
+
+test('PasswordForm clears a typed code when TOTP turns off and back on', async () => {
+	await signedIn([], { whoAmI: () => ({ publicId: ME, totpOn: true }) });
+	render(PasswordForm, { onchanged: async () => {} });
+	await type(/^Authenticator or recovery code/, '123456');
+
+	session.setTotpOn(false);
+	await waitFor(() =>
+		expect(screen.queryByLabelText(/^Authenticator or recovery code/)).toBeNull()
+	);
+
+	session.setTotpOn(true);
+	const codeInput = (await screen.findByLabelText(
+		/^Authenticator or recovery code/
+	)) as HTMLInputElement;
+	expect(codeInput.value).toBe('');
+});
+
+test('PasswordForm rejects a blank second-factor code when TOTP is on', async () => {
+	const changePassword = vi.fn(() => ({}));
+	await signedIn([], {
+		whoAmI: () => ({ publicId: ME, totpOn: true }),
+		changePassword
+	});
+	render(PasswordForm, { onchanged: async () => {} });
+	await type('Current password', 'old long password');
+	await type(/^New password At least/, 'a brand new password');
+	await type('New password again', 'a brand new password');
+	await type(/^Authenticator or recovery code/, '   ');
+	await submit(document.body);
+	expect(screen.getByRole('alert').textContent).toContain('authenticator app or a recovery code');
+	expect(changePassword).not.toHaveBeenCalled();
+	expect((screen.getByLabelText('Current password') as HTMLInputElement).value).toBe(
+		'old long password'
+	);
+});
+
+test('external TOTP activation clears an in-progress setup and its password', async () => {
+	await signedIn([], { enrolTotp: () => ENROLMENT });
+	render(TotpPanel);
+	await press('Set up an authenticator app');
+	await screen.findByText('JBSWY3DP');
+	await type('Current password', 'correct horse battery');
+	await type('Code from the app', '123456');
+
+	session.setTotpOn(true);
+	await screen.findByRole('button', { name: 'Remove authenticator app' });
+
+	session.setTotpOn(false);
+	await screen.findByRole('button', { name: 'Set up an authenticator app' });
+	expect(screen.queryByText('JBSWY3DP')).toBeNull();
+
+	await press('Set up an authenticator app');
+	await screen.findByText('JBSWY3DP');
+	expect((screen.getByLabelText('Current password') as HTMLInputElement).value).toBe('');
+	expect((screen.getByLabelText('Code from the app') as HTMLInputElement).value).toBe('');
+});
