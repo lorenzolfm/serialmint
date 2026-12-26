@@ -1285,12 +1285,12 @@ pub async fn watch_proof_states(
     hub.open_many_subscriber(database, hashed_secrets).await
 }
 
-async fn read_points_by_compressed_bytes<Row, Query, Key>(
+async fn read_rows_by_point<Row, Query, Key>(
     database: &database::Pool,
     points: &QueryBatch<cashu::Point>,
     query: Query,
     key: Key,
-) -> Result<std::collections::HashMap<[u8; cashu::POINT_COMPRESSED_BYTES], Row>, database::Error>
+) -> Result<std::collections::HashMap<cashu::Point, Row>, database::Error>
 where
     Query: AsyncFn(
         &mut database::ReadConnection<'_>,
@@ -1304,10 +1304,10 @@ where
 
     let requested_count = points.len();
     let mut unique = Vec::with_capacity(requested_count);
-    let mut seen = std::collections::HashSet::with_capacity(requested_count);
-    for point in points.iter() {
-        if seen.insert(point.to_compressed_bytes()) {
-            unique.push(*point);
+    let mut requested = std::collections::HashSet::with_capacity(requested_count);
+    for &point in points.iter() {
+        if requested.insert(point) {
+            unique.push(point);
         }
     }
     assert!(unique.len() <= requested_count);
@@ -1318,7 +1318,13 @@ where
     let found = database.read(async move |connection| query(connection, &unique).await).await?;
     assert!(found.len() <= unique_count);
 
-    Ok(found.into_iter().map(|row| (key(&row).to_compressed_bytes(), row)).collect())
+    let mut by_point = std::collections::HashMap::with_capacity(found.len());
+    for row in found {
+        let point = key(&row);
+        assert!(requested.contains(&point), "a row answers a point nobody requested");
+        assert!(by_point.insert(point, row).is_none(), "two rows answer one point");
+    }
+    Ok(by_point)
 }
 
 pub async fn check_state(
@@ -1326,7 +1332,7 @@ pub async fn check_state(
     hashed_secrets: QueryBatch<cashu::Point>,
 ) -> Result<Vec<CheckedProofState>, database::Error> {
     let requested_count = hashed_secrets.len();
-    let by_point = read_points_by_compressed_bytes(
+    let by_point = read_rows_by_point(
         database,
         &hashed_secrets,
         database::queries::proofs::find_states_by_hashed_secrets,
@@ -1337,7 +1343,7 @@ pub async fn check_state(
     let states: Vec<CheckedProofState> = hashed_secrets
         .into_vec()
         .into_iter()
-        .map(|hashed_secret| match by_point.get(&hashed_secret.to_compressed_bytes()) {
+        .map(|hashed_secret| match by_point.get(&hashed_secret) {
             Some(proof) => match proof.state() {
                 database::queries::proofs::ProofState::Pending => {
                     CheckedProofState { hashed_secret, state: TokenState::Pending }
@@ -1366,7 +1372,7 @@ pub async fn restore(
     blinded_messages: QueryBatch<cashu::Point>,
 ) -> Result<Vec<RestoredEntry>, database::Error> {
     let requested_count = blinded_messages.len();
-    let by_point = read_points_by_compressed_bytes(
+    let by_point = read_rows_by_point(
         database,
         &blinded_messages,
         database::queries::blind_signatures::find_by_blinded_messages,
@@ -1376,7 +1382,7 @@ pub async fn restore(
 
     let mut restored = Vec::with_capacity(requested_count);
     for blinded_message in blinded_messages.into_vec() {
-        if let Some(stored) = by_point.get(&blinded_message.to_compressed_bytes()) {
+        if let Some(stored) = by_point.get(&blinded_message) {
             assert_eq!(stored.blinded_message(), blinded_message);
             restored.push(RestoredEntry {
                 blinded_message: stored.blinded_message(),
@@ -1980,7 +1986,7 @@ mod tests {
             ]
         );
 
-        let deduplicated = super::read_points_by_compressed_bytes(
+        let deduplicated = super::read_rows_by_point(
             &setup.database,
             &query_batch(vec![spent_hashed_secret, unspent_hashed_secret, spent_hashed_secret]),
             async |connection, batch| {
@@ -1992,7 +1998,37 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(deduplicated.len(), 1);
-        assert!(deduplicated.contains_key(&spent_hashed_secret.to_compressed_bytes()));
+        assert!(deduplicated.contains_key(&spent_hashed_secret));
+    }
+
+    #[tokio::test]
+    #[should_panic = "a row answers a point nobody requested"]
+    async fn read_rows_by_point_rejects_a_row_keyed_by_another_point() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let requested = cashu::hash_to_curve(b"requested-point").unwrap();
+        let other = cashu::hash_to_curve(b"other-point").unwrap();
+        let _ = super::read_rows_by_point(
+            &setup.database,
+            &query_batch(vec![requested]),
+            async |_, _| Ok(vec![other]),
+            |row| *row,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[should_panic = "two rows answer one point"]
+    async fn read_rows_by_point_rejects_two_rows_for_one_point() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let first = cashu::hash_to_curve(b"first-point").unwrap();
+        let second = cashu::hash_to_curve(b"second-point").unwrap();
+        let _ = super::read_rows_by_point(
+            &setup.database,
+            &query_batch(vec![first, second]),
+            async |_, _| Ok(vec![first, first]),
+            |row| *row,
+        )
+        .await;
     }
 
     fn multi_connection_pool(setup: &crate::admin_sessions::tests::Setup) -> database::Pool {
