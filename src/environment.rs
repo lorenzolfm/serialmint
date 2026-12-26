@@ -332,6 +332,43 @@ struct ParsedServerSources {
     telemetry: Option<telemetry::Settings>,
 }
 
+fn sockets_collide(left: std::net::SocketAddr, right: std::net::SocketAddr) -> bool {
+    if left.port() == 0 || left.port() != right.port() {
+        return false;
+    }
+    match (left.ip(), right.ip()) {
+        (std::net::IpAddr::V4(left), std::net::IpAddr::V4(right)) => {
+            left == right || left.is_unspecified() || right.is_unspecified()
+        },
+        (std::net::IpAddr::V6(left), std::net::IpAddr::V6(right)) => {
+            left == right || left.is_unspecified() || right.is_unspecified()
+        },
+        (std::net::IpAddr::V6(v6), std::net::IpAddr::V4(_))
+        | (std::net::IpAddr::V4(_), std::net::IpAddr::V6(v6)) => v6.is_unspecified(),
+    }
+}
+
+fn check_listener_socket_collisions(
+    listeners: [(&str, Option<std::net::SocketAddr>); 4],
+    errors: &mut Errors,
+) {
+    for (index, (left_var, left_addr)) in listeners.iter().enumerate() {
+        let Some(left_addr) = left_addr else {
+            continue;
+        };
+        for (right_var, right_addr) in &listeners[index + 1..] {
+            let Some(right_addr) = right_addr else {
+                continue;
+            };
+            if sockets_collide(*left_addr, *right_addr) {
+                errors.push(format!(
+                    "{left_var}={left_addr}, {right_var}={right_addr}: listener sockets collide"
+                ));
+            }
+        }
+    }
+}
+
 fn parse_server_sources<P: Process>(mut sources: Sources<P>) -> ParsedServerSources {
     let mut errors = Errors::default();
     sources.read_allow_tracked_dev_keys(&mut errors);
@@ -340,6 +377,15 @@ fn parse_server_sources<P: Process>(mut sources: Sources<P>) -> ParsedServerSour
     let rest_socket = errors.collect(sources.parse("REST_SOCKET"));
     let admin_grpc_socket = errors.collect(sources.parse("ADMIN_GRPC_SOCKET"));
     let mcp_socket = errors.collect(sources.parse_if_set("MCP_SOCKET")).flatten();
+    check_listener_socket_collisions(
+        [
+            ("GRPC_SOCKET", grpc_socket),
+            ("REST_SOCKET", rest_socket),
+            ("ADMIN_GRPC_SOCKET", admin_grpc_socket),
+            ("MCP_SOCKET", mcp_socket),
+        ],
+        &mut errors,
+    );
     let admin_hasher_slots = errors.collect(sources.parse("ADMIN_HASHER_SLOTS"));
     let admin_error_floor = errors.collect(sources.parse("ADMIN_ERROR_FLOOR_MILLIS"));
     let trusted_proxies = errors.collect(sources.parse("TRUSTED_PROXIES"));
@@ -2896,5 +2942,117 @@ olkbfWkBjr3YAr4CIQD0rAqMtNNuA77AXRtPtbWz1IBQtBs9ihqjzFU6P0vIVg==
             )),
             "{err}"
         );
+    }
+
+    #[test]
+    fn listener_socket_collisions_are_rejected_and_distinct_bindings_are_allowed() {
+        let base = [
+            ("DATABASE_URL", "postgres://localhost/serialmint"),
+            ("ALLOW_TRACKED_DEV_KEYS", "true"),
+        ];
+        let settings_with = |overrides: &[(&str, &str)]| {
+            let pairs: Vec<_> = base.iter().chain(overrides).copied().collect();
+            crate::environment::Settings::from_sources(crate::environment::Sources::new(
+                files(include_str!("../.env")),
+                process(&pairs),
+            ))
+        };
+        let doctor_with = |overrides: &[(&str, &str)]| {
+            let pairs: Vec<_> = base.iter().chain(overrides).copied().collect();
+            crate::environment::DoctorSettings::from_sources(crate::environment::Sources::new(
+                files(include_str!("../.env")),
+                process(&pairs),
+            ))
+        };
+
+        let colliding_cases: [(&[(&str, &str)], &str); 9] = [
+            (
+                &[("GRPC_SOCKET", "127.0.0.1:8080"), ("REST_SOCKET", "127.0.0.1:8080")],
+                "GRPC_SOCKET=127.0.0.1:8080, REST_SOCKET=127.0.0.1:8080: listener sockets collide",
+            ),
+            (
+                &[("GRPC_SOCKET", "[::1]:8080"), ("REST_SOCKET", "[::1]:8080")],
+                "GRPC_SOCKET=[::1]:8080, REST_SOCKET=[::1]:8080: listener sockets collide",
+            ),
+            (
+                &[("GRPC_SOCKET", "0.0.0.0:8080"), ("REST_SOCKET", "127.0.0.1:8080")],
+                "GRPC_SOCKET=0.0.0.0:8080, REST_SOCKET=127.0.0.1:8080: listener sockets collide",
+            ),
+            (
+                &[("GRPC_SOCKET", "127.0.0.1:8080"), ("REST_SOCKET", "0.0.0.0:8080")],
+                "GRPC_SOCKET=127.0.0.1:8080, REST_SOCKET=0.0.0.0:8080: listener sockets collide",
+            ),
+            (
+                &[("GRPC_SOCKET", "[::]:8080"), ("REST_SOCKET", "[::1]:8080")],
+                "GRPC_SOCKET=[::]:8080, REST_SOCKET=[::1]:8080: listener sockets collide",
+            ),
+            (
+                &[("GRPC_SOCKET", "[::1]:8080"), ("REST_SOCKET", "[::]:8080")],
+                "GRPC_SOCKET=[::1]:8080, REST_SOCKET=[::]:8080: listener sockets collide",
+            ),
+            (
+                &[("GRPC_SOCKET", "[::]:8080"), ("REST_SOCKET", "127.0.0.1:8080")],
+                "GRPC_SOCKET=[::]:8080, REST_SOCKET=127.0.0.1:8080: listener sockets collide",
+            ),
+            (
+                &[("GRPC_SOCKET", "127.0.0.1:8080"), ("REST_SOCKET", "[::]:8080")],
+                "GRPC_SOCKET=127.0.0.1:8080, REST_SOCKET=[::]:8080: listener sockets collide",
+            ),
+            (
+                &[("ADMIN_GRPC_SOCKET", "127.0.0.1:50052"), ("MCP_SOCKET", "0.0.0.0:50052")],
+                "ADMIN_GRPC_SOCKET=127.0.0.1:50052, MCP_SOCKET=0.0.0.0:50052: \
+                 listener sockets collide",
+            ),
+        ];
+
+        for (overrides, expected) in colliding_cases {
+            let err = settings_with(overrides).err().unwrap();
+            assert_eq!(err, expected, "{overrides:?}");
+            let doctor = doctor_with(overrides);
+            assert_eq!(doctor.errors, vec![expected.to_owned()], "{overrides:?}");
+        }
+
+        let syntax_and_collision = [
+            ("GRPC_SOCKET", "not-a-socket"),
+            ("REST_SOCKET", "127.0.0.1:50052"),
+            ("ADMIN_GRPC_SOCKET", "127.0.0.1:50052"),
+        ];
+        let err = settings_with(&syntax_and_collision).err().unwrap();
+        assert!(err.contains("GRPC_SOCKET=not-a-socket:"), "{err}");
+        assert!(
+            err.contains(
+                "REST_SOCKET=127.0.0.1:50052, ADMIN_GRPC_SOCKET=127.0.0.1:50052: \
+                 listener sockets collide"
+            ),
+            "{err}"
+        );
+        let doctor = doctor_with(&syntax_and_collision);
+        assert_eq!(doctor.errors.len(), 2, "{:?}", doctor.errors);
+        assert!(doctor.errors[0].starts_with("GRPC_SOCKET=not-a-socket:"), "{:?}", doctor.errors);
+        assert_eq!(
+            doctor.errors[1],
+            "REST_SOCKET=127.0.0.1:50052, ADMIN_GRPC_SOCKET=127.0.0.1:50052: \
+             listener sockets collide"
+        );
+
+        let allowed_cases: [&[(&str, &str)]; 6] = [
+            &[
+                ("GRPC_SOCKET", "127.0.0.1:0"),
+                ("REST_SOCKET", "127.0.0.1:0"),
+                ("ADMIN_GRPC_SOCKET", "0.0.0.0:0"),
+                ("MCP_SOCKET", "[::]:0"),
+            ],
+            &[("GRPC_SOCKET", "127.0.0.1:8080"), ("REST_SOCKET", "[::1]:8080")],
+            &[("GRPC_SOCKET", "[::1]:8080"), ("REST_SOCKET", "127.0.0.1:8080")],
+            &[("GRPC_SOCKET", "0.0.0.0:8080"), ("REST_SOCKET", "[::1]:8080")],
+            &[("GRPC_SOCKET", "127.0.0.1:8080"), ("REST_SOCKET", "127.0.0.2:8080")],
+            &[("GRPC_SOCKET", "[::1]:8080"), ("REST_SOCKET", "[::2]:8080")],
+        ];
+
+        for overrides in allowed_cases {
+            assert!(settings_with(overrides).is_ok(), "{overrides:?}");
+            let doctor = doctor_with(overrides);
+            assert!(doctor.errors.is_empty(), "{overrides:?}: {:?}", doctor.errors);
+        }
     }
 }
