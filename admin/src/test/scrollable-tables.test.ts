@@ -1,0 +1,123 @@
+import { create } from '@bufbuild/protobuf';
+import { render, screen, within } from '@testing-library/svelte';
+import { expect, test } from 'vitest';
+import ActivityPanel from '#lib/components/ActivityPanel.svelte';
+import {
+	CronRunOutcome,
+	GetActivityResponseSchema
+} from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
+import Crons from '../routes/crons/+page.svelte';
+import { at, signedIn } from './backend.ts';
+
+test('ActivityPanel daily volume table scroll wrapper is a focusable named region', async () => {
+	await signedIn(['GetActivity']);
+	render(ActivityPanel, {
+		activity: create(GetActivityResponseSchema, {
+			days: [
+				{
+					start: at('2026-12-23T00:00:00Z'),
+					mints: 2n,
+					mintedSatoshis: 800n,
+					melts: 1n,
+					meltedSatoshis: 300n,
+					meltFeesSatoshis: 5n
+				}
+			]
+		})
+	});
+
+	const region = screen.getByRole('region', { name: 'Daily volume table' });
+	expect(region.classList.contains('scroll')).toBe(true);
+	expect(region.getAttribute('tabindex')).toBe('0');
+
+	const table = within(region).getByRole('table');
+	const headers = within(table).getAllByRole('columnheader');
+	expect(headers.map((header) => header.textContent?.trim())).toEqual([
+		'Day (UTC)',
+		'Mints',
+		'Minted',
+		'Melts',
+		'Melted',
+		'Routing fees'
+	]);
+});
+
+test('ActivityPanel omits the daily volume scroll region when there is no volume', async () => {
+	await signedIn(['GetActivity']);
+	render(ActivityPanel, {
+		activity: create(GetActivityResponseSchema, {
+			days: [{ start: at('2026-12-23T00:00:00Z'), mintedSatoshis: 0n, meltedSatoshis: 0n }]
+		})
+	});
+
+	expect(screen.getByText('Nobody minted or melted in this time.')).toBeTruthy();
+	expect(screen.queryByRole('region', { name: 'Daily volume table' })).toBeNull();
+});
+
+test('crons table scroll wrapper is focusable without SetCronEnabled', async () => {
+	await signedIn(['ListCrons'], {
+		listCrons: () => ({
+			enabledByDefault: true,
+			crons: [
+				{
+					key: 'check-solvency',
+					switch: { case: 'neverChanged', value: {} },
+					latestRun: { outcome: CronRunOutcome.SUCCESS }
+				}
+			]
+		})
+	});
+
+	render(Crons);
+	await screen.findByText('check-solvency');
+
+	const cardRegion = screen.getByRole('region', { name: 'All crons' });
+	const tableRegion = screen.getByRole('region', { name: 'Crons table' });
+	expect(cardRegion.contains(tableRegion)).toBe(true);
+	expect(tableRegion.classList.contains('scroll')).toBe(true);
+	expect(tableRegion.getAttribute('tabindex')).toBe('0');
+
+	const table = within(tableRegion).getByRole('table');
+	const headers = within(table).getAllByRole('columnheader');
+	expect(headers.map((header) => header.textContent?.trim())).toEqual([
+		'Cron',
+		'Every',
+		'Last run',
+		'Switch'
+	]);
+	expect(within(tableRegion).queryAllByRole('button')).toHaveLength(0);
+});
+
+test('crons table scroll wrapper stays focusable with SetCronEnabled', async () => {
+	await signedIn(['ListCrons', 'SetCronEnabled'], {
+		listCrons: () => ({
+			enabledByDefault: true,
+			crons: [
+				{
+					key: 'check-solvency',
+					switch: { case: 'neverChanged', value: {} },
+					latestRun: { outcome: CronRunOutcome.SUCCESS }
+				}
+			]
+		})
+	});
+
+	render(Crons);
+	await screen.findByText('check-solvency');
+
+	const tableRegion = screen.getByRole('region', { name: 'Crons table' });
+	expect(tableRegion.classList.contains('scroll')).toBe(true);
+	expect(tableRegion.getAttribute('tabindex')).toBe('0');
+	expect(within(tableRegion).getByRole('button', { name: 'Turn off check-solvency' })).toBeTruthy();
+});
+
+test('crons page omits the crons table scroll region when there are no crons', async () => {
+	await signedIn(['ListCrons'], {
+		listCrons: () => ({ crons: [] })
+	});
+
+	render(Crons);
+	await screen.findByText('The mint has no crons to run.');
+
+	expect(screen.queryByRole('region', { name: 'Crons table' })).toBeNull();
+});

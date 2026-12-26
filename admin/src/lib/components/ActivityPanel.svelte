@@ -6,6 +6,8 @@
 	import type { GetActivityResponse } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
 	import { session } from '#lib/state/session.svelte.ts';
 
+	const focusableScrollRegion = { tabindex: 0 } as const;
+
 	let { activity }: { activity: GetActivityResponse } = $props();
 
 	let top = $derived(
@@ -80,7 +82,12 @@
 			</div>
 			<details>
 				<summary>Show as a table</summary>
-				<div class="scroll">
+				<div
+					class="scroll"
+					role="region"
+					aria-label="Daily volume table"
+					{...focusableScrollRegion}
+				>
 					<table>
 						<thead>
 							<tr>

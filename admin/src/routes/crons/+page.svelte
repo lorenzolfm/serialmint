@@ -26,6 +26,8 @@
 		'check-solvency': 'Compares what the mint owes with what it holds.'
 	};
 
+	const focusableScrollRegion = { tabindex: 0 } as const;
+
 	const crons = new Loaded((signal) => api().listCrons({}, { signal }));
 
 	let picked = $state.raw<{ cron: Cron; on: boolean } | null>(null);
@@ -97,7 +99,7 @@
 			nothing="The mint has no crons to run."
 		>
 			{#snippet children(all)}
-				<div class="scroll">
+				<div class="scroll" role="region" aria-label="Crons table" {...focusableScrollRegion}>
 					<table>
 						<thead>
 							<tr>
