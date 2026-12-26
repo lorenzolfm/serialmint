@@ -93,6 +93,7 @@ footer {
   font-size: clamp(1.2rem, 1.9vw, 1.6rem);
   line-height: 1.42;
   max-width: 30em;
+  text-wrap: balance;
 }
 .skip {
   position: absolute;
@@ -139,6 +140,9 @@ footer {
 .coined .dotless {
   clip-path: inset(0.372em -1em -1em);
 }
+.blank {
+  opacity: 0.13;
+}
 .coined .stop {
   clip-path: inset(100%);
 }
@@ -147,16 +151,24 @@ footer {
   --gutter: max(3.3vw, 20px);
   display: grid;
   grid-template-rows: auto 1fr auto;
-  min-height: max(100svh, 33vw + 300px);
+  min-height: max(100svh, 22vw + 340px);
   background: var(--green);
 }
 .top {
   display: flex;
-  justify-content: flex-end;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px 32px;
+  padding: clamp(14px, 1.8vw, 28px) var(--gutter);
+}
+.top nav {
+  display: flex;
   gap: clamp(18px, 3vw, 36px);
-  padding: 14px var(--gutter);
   font-size: 1rem;
   font-weight: 600;
+}
+.motto {
+  font: 400 clamp(1.5rem, 3.1vw, 3.6rem) / 1.05 var(--display);
 }
 .top a {
   display: inline-flex;
@@ -293,29 +305,11 @@ footer {
   padding: 4px 0 clamp(28px, 3vw, 44px);
 }
 .call {
-  font-size: 1.125rem;
-  color: var(--green);
-}
-.call::before {
-  content: "";
-  display: inline-block;
-  width: 0.62em;
-  height: 0.62em;
-  margin-right: 0.6em;
-  border-radius: 50%;
-  background: currentColor;
-}
-.answer pre {
-  margin: 12px 0 22px;
-  padding-left: 1.22em;
-  overflow-x: auto;
-  font-size: clamp(0.94rem, 1.4vw, 1.0625rem);
-  line-height: 1.5;
+  margin-top: 0.9em;
   color: #a9c4ba;
 }
 .told {
-  max-width: 24em;
-  margin-top: 0.3em;
+  max-width: 26em;
   font-size: clamp(1.35rem, 2.7vw, 2.4rem);
   font-weight: 600;
   line-height: 1.2;
@@ -324,20 +318,12 @@ footer {
 .asks details[open] .answer > * {
   animation: come 0.5s cubic-bezier(0.2, 0.8, 0.2, 1) both;
 }
-.asks details[open] .answer > pre {
-  animation-delay: 0.4s;
-}
-.asks details[open] .answer > .told {
-  animation-delay: 0.95s;
+.asks details[open] .answer > .call {
+  animation-delay: 0.35s;
 }
 @media (min-width: 900px) {
   .answer {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-    column-gap: 48px;
-  }
-  .call {
-    grid-column: 1 / -1;
+    padding-right: 20%;
   }
 }
 .asks.armed:not(.seen) .answer > * {
@@ -526,6 +512,7 @@ footer {
   font-weight: 600;
 }
 .reply {
+  max-width: 14em;
   min-height: 3.2em;
   margin-top: 6px;
   font-weight: 400;
@@ -551,6 +538,7 @@ footer {
 .table {
   background: var(--ink);
   color: var(--green);
+  font-weight: 600;
 }
 .record {
   display: flex;
@@ -561,11 +549,7 @@ footer {
   background: #fff;
   font-size: 1.25rem;
 }
-.state {
-  font-weight: 600;
-}
-.till.open .record code,
-.till.open .state,
+.till.open .record span,
 .till.open .reply {
   visibility: hidden;
 }
@@ -594,6 +578,69 @@ footer {
 .house dd {
   max-width: 34em;
   font-size: clamp(1.0625rem, 1.5vw, 1.25rem);
+}
+
+.nuts {
+  background: var(--green);
+}
+.support {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  align-items: start;
+  gap: 48px clamp(32px, 6vw, 96px);
+  margin-top: clamp(40px, 5vw, 72px);
+}
+.support table {
+  width: 100%;
+  border-collapse: collapse;
+  border-bottom: 2px solid var(--ink);
+}
+.support caption {
+  padding-bottom: 0.45em;
+  font: 400 clamp(1.6rem, 2.7vw, 2.4rem) / 1.1 var(--display);
+  text-align: left;
+}
+.support tr {
+  border-top: 1px solid rgb(10 43 39 / 0.35);
+}
+.support tbody tr:first-child {
+  border-top: 2px solid var(--ink);
+}
+.support th,
+.support td {
+  padding: 0.5em 0;
+  text-align: left;
+  vertical-align: baseline;
+  font-weight: 400;
+  line-height: 1.35;
+}
+.support th {
+  width: 4.6em;
+  white-space: nowrap;
+}
+.support tbody th::before {
+  content: "";
+  display: inline-block;
+  width: 0.72em;
+  height: 0.72em;
+  margin-right: 0.75em;
+  border: 2px solid var(--ink);
+  border-radius: 50%;
+  background: var(--ink);
+}
+.support .missing tbody th::before {
+  border: 1.5px dashed var(--ink);
+  background: none;
+}
+.number {
+  display: inline-block;
+  padding: 0.3em 0.4em;
+  margin: -0.3em -0.4em;
+  font-family: var(--serial);
+  font-size: 1.1em;
+}
+.support table + p {
+  margin-top: 1.5em;
 }
 
 .run {
@@ -703,6 +750,12 @@ footer {
     grid-column: 1 / -1;
     grid-row: 1;
     margin-top: 0;
+  }
+  .support {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .top {
+    flex-direction: column-reverse;
   }
   .reply {
     min-height: 4.8em;

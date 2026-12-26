@@ -29,16 +29,20 @@ content="serialmint in heavy dark letters on mint green. One copper coin dots on
 <a class="skip" href="#main">Skip to the content</a>
 
 <header class="hero">
-<nav class="top" aria-label="Page">
+<div class="top">
+<p class="motto">One at a time. No exceptions.</p>
+<nav aria-label="Page">
 <a href="#mcp">MCP</a>
 <a href="#admin">Admin panel</a>
 <a href="https://github.com/lorenzolfm/serialmint">GitHub</a>
 </nav>
+</div>
 <h1 data-coin="serial mint"><span>serial</span><span>mint</span></h1>
 <div class="intro">
 <p class="lead">An opinionated Cashu mint, with MCP support and an admin panel built in.</p>
 <div>
-<p>It issues ecash over Lightning: one Rust binary, PostgreSQL and your LND node.</p>
+<p>Cashu is digital cash backed by bitcoin. A mint makes the coins and pays them out. This is the
+software to run your own.</p>
 <p class="actions">
 <a class="button" href="#run">Run it</a>
 <a class="button quiet" href="https://github.com/lorenzolfm/serialmint">Read the code</a>
@@ -51,90 +55,67 @@ content="serialmint in heavy dark letters on mint green. One copper coin dots on
 
 <section class="mcp" id="mcp">
 <h2 data-coin="mint">Ask your mint</h2>
-<p class="say">The MCP server is already in there. Point Claude Code or another MCP client at it,
-and ask.
-</p>
+<p class="say">MCP lets an AI assistant, such as Claude, talk to other software. It’s built in
+here, so you can ask about your mint in your own words.</p>
 <div class="asks" id="asks">
 <details name="ask" open>
-<summary>Are we solvent?</summary>
+<summary>Can we pay everyone back?</summary>
 <div class="answer">
-<p class="call"><code>get_solvency</code></p>
-<pre><code>{
-  "total_liabilities_satoshis": 2464216,
-  "reserves": {
-    "total_reserves_satoshis": 2850000,
-    "verdict": "solvent"
-  }
-}</code></pre>
 <p class="told">Yes. The mint owes 2,464,216 sat and holds 2,850,000.</p>
+<p class="call">Looked up with <code>get_solvency</code></p>
 </div>
 </details>
 <details name="ask">
 <summary>Is any payment stuck?</summary>
 <div class="answer">
-<p class="call"><code>list_pending_melts</code></p>
-<pre><code>{
-  "amount_satoshis": 21000,
-  "pending_at": "2026-12-26T18:46:10Z",
-  "outbox_state": "live"
-}</code></pre>
-<p class="told">One is still waiting, for 21,000 sat. The mint hasn’t given up on it.</p>
+<p class="told">One payment of 21,000 sat is still on its way. The mint is working on it.</p>
+<p class="call">Looked up with <code>list_pending_melts</code></p>
 </div>
 </details>
 <details name="ask">
-<summary>Did the crons run?</summary>
+<summary>Did last night’s jobs run?</summary>
 <div class="answer">
-<p class="call"><code>list_crons</code></p>
-<pre><code>{
-  "key": "settle-pending-melts",
-  "interval_milliseconds": 10000,
-  "latest_run": { "outcome": "success" }
-}</code></pre>
-<p class="told">All of them did, and every latest run succeeded.</p>
+<p class="told">Yes, all of them, and none failed.</p>
+<p class="call">Looked up with <code>list_crons</code></p>
 </div>
 </details>
 <details name="ask">
-<summary>Who touched the switches?</summary>
+<summary>Who changed the settings?</summary>
 <div class="answer">
-<p class="call"><code>get_controls</code></p>
-<pre><code>{
-  "mint_disabled": false,
-  "melt_disabled": false,
-  "changed_at": "2026-12-25T09:12:04Z",
-  "changed_by": "7c1f0a9be2d84c6fa35b9d10c4e7f826"
-}</code></pre>
-<p class="told">Admin 7c1f…f826, on 25 December. Minting and melting are both on.</p>
+<p class="told">An admin did, on 25 December. People can still buy coins and cash them in.</p>
+<p class="call">Looked up with <code>get_controls</code></p>
 </div>
 </details>
 </div>
-<p class="fine">There are 8 tools, and all of them read. None can change the mint, and no token can
-be made that could. Every call is logged before it runs. The figures here are samples.</p>
-<p><a href="https://github.com/lorenzolfm/serialmint#connect-an-agent">Connect an agent</a></p>
+<p class="fine">The assistant can only look. It can’t move money or change a setting, and the mint
+keeps a record of everything it looks up. These answers are examples. A sat is a tiny piece of a
+bitcoin: 100 million of them make one.</p>
+<p><a href="https://github.com/lorenzolfm/serialmint#connect-an-agent">Connect your
+assistant</a></p>
 </section>
 
 <section class="admin" id="admin">
 <h2 data-coin="admin">Or open the admin panel</h2>
-<p class="say">See what the mint owes and holds, which payments are waiting, and who did what. It’s
-also where you stop minting or melting, and that takes a passkey.</p>
+<p class="say">See what the mint owes, what it holds, and which payments are waiting. You can also
+stop new coins or payouts from here. That takes a passkey, like your fingerprint or face.</p>
 <figure>
 <picture>
 <source media="(max-width: 640px)" srcset="admin-phone.webp" width="780" height="1500">
 <img src="admin.webp" width="2720" height="1560" loading="lazy" decoding="async"
 alt="The admin dashboard. The mint is solvent: it holds 385,784 sat more than it owes.">
 </picture>
-<figcaption>The real panel, with sample figures.</figcaption>
+<figcaption>The real panel, with example figures.</figcaption>
 </figure>
 </section>
 
 <section class="why" id="why">
 <h2 data-coin="opinionated">Why opinionated?</h2>
-<p class="say">Because the big choices are already made, and they aren’t settings.</p>
+<p class="say">Because we’ve made the big choices for you. You won’t find a setting for them.</p>
 
 <h3 class="only" data-coin="only."><s>SQLite</s> <s>MySQL</s> <s>Redis</s> <s>Kafka</s>
 <strong>Postgres only.</strong></h3>
-<p>PostgreSQL 18 holds the coins, the message queue and the crons. There’s no adapter for anything
-else, so the mint can lean on it. A bad curve point or a second spend is refused by the database
-itself.</p>
+<p>Postgres is a database: it’s where the mint keeps its books. We picked one and use it for
+everything, so there’s less to install and less to look after.</p>
 </section>
 
 <section class="poster">
@@ -144,55 +125,158 @@ itself.</p>
 <span>or <br>give me</span>
 <span>death.</span>
 </h3>
-<p class="level">Every transaction runs at <code>SERIALIZABLE</code>, reads too. That’s the
-strictest level Postgres has. When two of them clash, one starts over, up to 10 attempts in all.</p>
+<p class="level">It’s a long name for a simple rule: payments happen one at a time, in order, even
+when they all arrive at once. The mint always runs Postgres on its strictest setting.</p>
 <p class="fine">Stolen from <a
-href="https://tigerbeetle.com/blog/2026-03-19-a-trillion-transactions/">TigerBeetle</a>, who stole
-it from Patrick Henry.</p>
+href="https://tigerbeetle.com/blog/2026-03-19-a-trillion-transactions/">TigerBeetle</a>, another
+database, who stole it from Patrick Henry.</p>
 </section>
 
 <section class="twice">
 <h3 data-coin="coin">Try to spend a coin twice</h3>
+<p class="say">Anything digital can be copied, so a mint has to catch the copies. Here, two wallets
+send in the same coin at the same moment.</p>
 <div class="till" id="till" data-coin="socket">
 <div class="side">
 <div class="socket"></div>
 <p class="owner">Wallet A</p>
-<p class="reply won"><code>{"signatures":[…]}</code></p>
+<p class="reply won">Paid</p>
 </div>
 <div class="ledger">
-<p class="cell table"><code>proofs</code></p>
-<p class="cell record"><code>02a9…5c1e</code> <span class="state">spent</span></p>
+<p class="cell table">Spent coins</p>
+<p class="cell record"><span>Coin <code>02a9…5c1e</code></span></p>
 <button class="button" id="spend" type="button" hidden>Spend it twice</button>
 </div>
 <div class="side">
 <div class="socket"></div>
 <p class="owner">Wallet B</p>
-<p class="reply lost"><code>{"detail":"proofs already spent",<wbr>"code":11001}</code></p>
+<p class="reply lost">Refused. This coin was already spent.</p>
 </div>
 </div>
 <p class="hush" id="outcome" role="status"></p>
-<p>There’s one coin on this page, and it’s only ever in one place. The mint works the same way: a
-coin gets one row, and the coin itself is the primary key. It’s been that way since the first table
-that held one. So even if the code above it were wrong, the second spend would have nowhere to go.
-The tests race 8 real swaps of one coin, and 1 gets through.</p>
+<p>There’s one coin on this page, and it’s only ever in one place. The mint works the same way. It
+writes every coin it takes in a list, and the list can’t hold the same coin twice. That’s been true
+since day one. Our tests send one coin in 8 times at once, and it goes through once.</p>
 </section>
 
 <section class="house">
 <h3 data-coin="in-house">Everything in-house</h3>
+<p class="say">We wrote these parts ourselves, so there’s no other service to set up for them.</p>
 <dl>
 <div><dt>Messages</dt>
-<dd>An outbox table, not a broker. The message commits with the money, or neither does.</dd></div>
+<dd>The mint’s to-do list, such as an invoice to pay. A task is saved together with the money it’s
+about, or not at all.</dd></div>
 <div><dt>Crons</dt>
-<dd>There are 8 crons, in a table too. A run claims its slot first, so no slot runs twice, however
-many copies of the mint are up.</dd></div>
+<dd>Jobs that run on a timer, such as checking that the mint can pay everyone back. Run two copies
+of the mint, and each job still runs once.</dd></div>
 <div><dt>MCP</dt>
-<dd>The server is our own Rust, written from the spec. No SDK.</dd></div>
+<dd>The part that talks to your AI assistant.</dd></div>
 <div><dt>Sign-in</dt>
-<dd>Passkeys and one-time codes, in the same repository.</dd></div>
+<dd>Passkeys and one-time codes for the people who run the mint.</dd></div>
 <div><dt>Cashu</dt>
-<dd>The protocol itself: NUT 00 to 12, 14, 17, 19, 20 and 23.</dd></div>
+<dd>The digital cash itself, written from the public rules.</dd></div>
 </dl>
-<p>Curves, ciphers and hashes do come from crates. They’re the last thing to write yourself.</p>
+<p>We don’t write our own basic cryptography. That comes from open-source libraries, and it
+should.</p>
+</section>
+
+<section class="nuts" id="nuts">
+<h2 data-coin="it">Which NUTs does it support?</h2>
+<p class="say">NUTs are the numbered rules of Cashu. When a wallet and a mint follow the same ones,
+they work together.</p>
+<div class="support">
+<table>
+<caption>Works today</caption>
+<thead class="hush"><tr><th scope="col">NUT</th><th scope="col">What it’s for</th></tr></thead>
+<tbody>
+<tr><th scope="row"><a class="number"
+href="https://github.com/cashubtc/nuts/blob/main/00.md">00</a></th>
+<td>Making coins the mint can’t trace back to you</td></tr>
+<tr><th scope="row"><a class="number"
+href="https://github.com/cashubtc/nuts/blob/main/01.md">01</a></th>
+<td>Showing the mint’s public keys</td></tr>
+<tr><th scope="row"><a class="number"
+href="https://github.com/cashubtc/nuts/blob/main/02.md">02</a></th>
+<td>Changing keys over time, and small fees</td></tr>
+<tr><th scope="row"><a class="number"
+href="https://github.com/cashubtc/nuts/blob/main/03.md">03</a></th>
+<td>Swapping coins for new ones</td></tr>
+<tr><th scope="row"><a class="number"
+href="https://github.com/cashubtc/nuts/blob/main/04.md">04</a></th>
+<td>Buying coins</td></tr>
+<tr><th scope="row"><a class="number"
+href="https://github.com/cashubtc/nuts/blob/main/05.md">05</a></th>
+<td>Cashing coins in to pay an invoice</td></tr>
+<tr><th scope="row"><a class="number"
+href="https://github.com/cashubtc/nuts/blob/main/06.md">06</a></th>
+<td>Showing the mint’s name, contacts and limits</td></tr>
+<tr><th scope="row"><a class="number"
+href="https://github.com/cashubtc/nuts/blob/main/07.md">07</a></th>
+<td>Checking if a coin was spent</td></tr>
+<tr><th scope="row"><a class="number"
+href="https://github.com/cashubtc/nuts/blob/main/08.md">08</a></th>
+<td>Getting back the Lightning fee you didn’t use</td></tr>
+<tr><th scope="row"><a class="number"
+href="https://github.com/cashubtc/nuts/blob/main/09.md">09</a></th>
+<td>Restoring a lost wallet</td></tr>
+<tr><th scope="row"><a class="number"
+href="https://github.com/cashubtc/nuts/blob/main/10.md">10</a></th>
+<td>Coins with conditions on who can spend them</td></tr>
+<tr><th scope="row"><a class="number"
+href="https://github.com/cashubtc/nuts/blob/main/11.md">11</a></th>
+<td>Coins locked to one person or a group</td></tr>
+<tr><th scope="row"><a class="number"
+href="https://github.com/cashubtc/nuts/blob/main/12.md">12</a></th>
+<td>Proof that a coin is genuine, even offline</td></tr>
+<tr><th scope="row"><a class="number"
+href="https://github.com/cashubtc/nuts/blob/main/14.md">14</a></th>
+<td>Coins locked with a secret and a deadline</td></tr>
+<tr><th scope="row"><a class="number"
+href="https://github.com/cashubtc/nuts/blob/main/17.md">17</a></th>
+<td>Live updates, without asking again and again</td></tr>
+<tr><th scope="row"><a class="number"
+href="https://github.com/cashubtc/nuts/blob/main/19.md">19</a></th>
+<td>Trying again safely when the connection drops</td></tr>
+<tr><th scope="row"><a class="number"
+href="https://github.com/cashubtc/nuts/blob/main/20.md">20</a></th>
+<td>Only the buyer can collect the coins they paid for</td></tr>
+<tr><th scope="row"><a class="number"
+href="https://github.com/cashubtc/nuts/blob/main/23.md">23</a></th>
+<td>Paying in and out with Lightning invoices</td></tr>
+</tbody>
+</table>
+<div>
+<table class="missing">
+<caption>Not yet</caption>
+<thead class="hush"><tr><th scope="col">NUT</th><th scope="col">What it’s for</th></tr></thead>
+<tbody>
+<tr><th scope="row"><a class="number"
+href="https://github.com/cashubtc/nuts/blob/main/02.md">02</a></th>
+<td>The newest kind of key, version 3, from December 2026</td></tr>
+<tr><th scope="row"><a class="number"
+href="https://github.com/cashubtc/nuts/blob/main/15.md">15</a></th>
+<td>Paying one invoice from several mints</td></tr>
+<tr><th scope="row"><a class="number"
+href="https://github.com/cashubtc/nuts/blob/main/21.md">21</a></th>
+<td>Mints that ask you to log in</td></tr>
+<tr><th scope="row"><a class="number"
+href="https://github.com/cashubtc/nuts/blob/main/22.md">22</a></th>
+<td>Logging in without being tracked</td></tr>
+<tr><th scope="row"><a class="number"
+href="https://github.com/cashubtc/nuts/blob/main/25.md">25</a></th>
+<td>Reusable Lightning invoices (BOLT12)</td></tr>
+<tr><th scope="row"><a class="number"
+href="https://github.com/cashubtc/nuts/blob/main/29.md">29</a></th>
+<td>Collecting several purchases at once</td></tr>
+<tr><th scope="row"><a class="number"
+href="https://github.com/cashubtc/nuts/blob/main/30.md">30</a></th>
+<td>Paying in and out straight on the Bitcoin blockchain</td></tr>
+</tbody>
+</table>
+<p>The other NUTs (13, 16, 18, 24, 26, 27 and 28) are for wallets and other apps. A mint has
+nothing to do for them.</p>
+</div>
+</div>
 </section>
 
 <section class="run" id="run">
@@ -203,17 +287,18 @@ cd serialmint
 nix run .#dev -- up</code></pre>
 <button type="button" data-copy="commands" hidden>Copy</button>
 </div>
-<p>That starts a PostgreSQL 18 for you. Then give it your LND node and its keys, as
-<a href="https://github.com/lorenzolfm/serialmint#generate-secrets-and-boot">the README shows</a>,
-and
-<code>serialmint doctor</code> tells you what’s missing. There’s an OCI image too.</p>
+<p>This part is for whoever sets it up. You need Nix, and a Bitcoin Lightning node that runs LND.
+These commands download serialmint and start its database.
+<a href="https://github.com/lorenzolfm/serialmint#generate-secrets-and-boot">The README</a> has the
+next steps, and <code>serialmint doctor</code> tells you what’s missing. There’s a container image
+too.</p>
 </section>
 
 </main>
 
 <footer>
-<p>A mint is custodial. Your coins are a claim on whoever runs it, so choose someone you trust and
-don’t keep much there.</p>
+<p>A mint holds other people’s money. If you use one, choose someone you trust, and don’t keep much
+there.</p>
 <ul class="links">
 <li><a href="https://github.com/lorenzolfm/serialmint#cli-reference">CLI</a></li>
 <li><a href="https://github.com/lorenzolfm/serialmint#admin-methods">Admin API</a></li>

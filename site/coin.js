@@ -102,9 +102,22 @@ void main() {
 
 const SPAN = 600;
 const PULL = 2700;
+const STEP = 6200;
+const REST_FOR = 2600;
 const SETTLE = 1.5;
 const REST = { yaw: -0.38, pitch: -0.2 };
 const BOX = { baseline: 0.8835, radius: 0.15, stem: 0.476, i: 0.158, stop: 0.16 };
+
+const PERCH = {
+  s: [0.22, 0.486],
+  e: [0.26, 0.486],
+  r: [0.2, 0.476],
+  a: [0.27, 0.486],
+  l: [0.158, 0.75],
+  m: [0.36, 0.483],
+  n: [0.37, 0.484],
+  t: [0.2, 0.639],
+};
 
 const calm = matchMedia("(prefers-reduced-motion: reduce)");
 const clamp = (value, low, high) => Math.min(high, Math.max(low, value));
@@ -269,13 +282,32 @@ function place({ slot }) {
   }
   const em = Number.parseFloat(getComputedStyle(slot).fontSize);
   const r = em * BOX.radius;
+  const perch = PERCH[slot.textContent];
+  if (perch) {
+    return { x: left + em * perch[0], y: top + em * (BOX.baseline - perch[1] - 0.008) - r, r };
+  }
   return slot.classList.contains("stop")
     ? { x: left + em * BOX.stop, y: top + em * BOX.baseline - r, r }
     : { x: left + em * BOX.i, y: top + em * (BOX.baseline - BOX.stem - 0.008) - r, r };
 }
 
-function knock({ slot, parts }, force) {
+function press(slot) {
+  slot.animate(
+    [
+      { transform: "none", easing: "ease-out" },
+      { transform: "translateY(0.045em)", offset: 0.25, easing: "ease-in-out" },
+      { transform: "none" },
+    ],
+    { duration: 260 },
+  );
+}
+
+function knock({ slot, parts, step }, force) {
   if (!parts || slot.classList.contains("stop")) return;
+  if (step) {
+    press(slot);
+    return;
+  }
   const hit = parts.indexOf(slot);
   parts.forEach((part, at) => {
     const away = Math.abs(at - hit);
@@ -311,14 +343,15 @@ function throwing(paint, canvas) {
     tell?.();
   };
   const fly = (now) => {
-    const { from, to, apex, up, down, start, spins, way, high } = flight;
+    const mine = flight;
+    const { from, to, apex, up, down, start, spins, way, high, pull } = mine;
     const time = (now - start) / 1000;
     const whole = up + down;
     if (time < whole) {
       const part = time / whole;
       const fall = time - up;
       pose.x = mix(from.x, to.x, part);
-      pose.y = apex + 0.5 * PULL * fall * fall;
+      pose.y = apex + 0.5 * pull * fall * fall;
       pose.lift = up > 0 ? Math.sin(Math.PI * part) : Math.cos((Math.PI / 2) * part);
       pose.lift *= high;
       const near = mix(from.r, to.r, part);
@@ -328,10 +361,12 @@ function throwing(paint, canvas) {
       pose.yaw = REST.yaw;
       return true;
     }
-    if (!flight.down_) {
-      flight.down_ = true;
-      knock(home, clamp((PULL * down) / 1500, 0.35, 1));
+    if (!mine.over) {
+      mine.over = true;
+      Object.assign(pose, to, REST, { lift: 0, roll: 0 });
+      knock(home, clamp((pull * down) / 1500, 0.35, 1));
       land();
+      if (flight !== mine) return true;
     }
     const after = time - whole;
     const settle = Math.min(after / SETTLE, 1);
@@ -379,7 +414,7 @@ function throwing(paint, canvas) {
       aim.pitch = pitch;
       wake();
     },
-    send: (slot, { toss = false, onLand = null } = {}) => {
+    send: (slot, { toss = false, onLand = null, step = false } = {}) => {
       land();
       landed = onLand;
       const fresh = home === null;
@@ -401,12 +436,13 @@ function throwing(paint, canvas) {
         from.r = to.r;
       }
       const far = Math.hypot(to.x - from.x, to.y - from.y);
-      const rise = toss ? innerHeight * 0.42 : clamp(far * 0.3, to.r * 2.4, 260);
+      const pull = step && !lost ? STEP : PULL;
+      const rise = toss ? innerHeight * 0.42 : clamp(far * 0.3, to.r * (step ? 1.5 : 2.4), 260);
       const dropping = from.y < above + 40;
       const highest = Math.min(from.y, to.y) - rise;
       const apex = dropping ? from.y : Math.max(highest, Math.min(from.y, scrollY + to.r));
-      const up = Math.sqrt((2 * Math.max(from.y - apex, 0)) / PULL);
-      const down = Math.sqrt((2 * Math.max(to.y - apex, 1)) / PULL);
+      const up = Math.sqrt((2 * Math.max(from.y - apex, 0)) / pull);
+      const down = Math.sqrt((2 * Math.max(to.y - apex, 1)) / pull);
       flight = {
         from,
         to,
@@ -415,7 +451,8 @@ function throwing(paint, canvas) {
         down,
         way: to.x < from.x ? -1 : 1,
         spins: toss ? 3 : Math.max(1, Math.round((up + down) * 1.6)),
-        high: clamp((up + down) / 0.7, 0.3, 1),
+        high: step && !lost ? 0.22 : clamp((up + down) / 0.7, 0.3, 1),
+        pull,
         start: performance.now(),
       };
       wake();
@@ -423,10 +460,74 @@ function throwing(paint, canvas) {
   };
 }
 
+function walking(coin, heading) {
+  const steps = [];
+  for (const { slot, parts } of heading) {
+    for (const part of parts) steps.push({ slot: part, parts, step: part !== slot });
+  }
+  const rests = steps.flatMap(({ step }, at) => (step ? [] : [at]));
+  let at = -1;
+  let trip = 0;
+  let timer = 0;
+  let first = true;
+
+  const strike = () => {
+    for (const { slot } of steps) slot.classList.remove("blank");
+    first = false;
+  };
+  const go = (mine) => {
+    if (mine !== trip) return;
+    const next = (at + 1) % steps.length;
+    const around = next === 0 && at > 0;
+    at = next;
+    const { slot } = steps[at];
+    const onLand = () => {
+      slot.classList.remove("blank");
+      if (mine !== trip) return;
+      if (at === steps.length - 1) first = false;
+      if (rests.includes(at) && !first) wait(mine);
+      else go(mine);
+    };
+    const stay = rests.includes(at) && !first;
+    coin.send(stay ? { ...steps[at], step: false } : { ...steps[at], step: true }, {
+      step: !around,
+      onLand,
+    });
+  };
+  const wait = (mine) => {
+    timer = setTimeout(() => (document.hidden ? wait(mine) : go(mine)), REST_FOR);
+  };
+
+  if (!calm.matches) for (const { slot } of steps) slot.classList.add("blank");
+  return {
+    start: () => {
+      trip += 1;
+      clearTimeout(timer);
+      if (calm.matches) {
+        strike();
+        coin.send({ ...steps[rests[0]], step: false });
+        return;
+      }
+      if (!first) at = rests[0] - 1;
+      go(trip);
+    },
+    leave: () => {
+      trip += 1;
+      clearTimeout(timer);
+      strike();
+    },
+    hurry: () => {
+      if (first || coin.busy || calm.matches) return;
+      trip += 1;
+      clearTimeout(timer);
+      go(trip);
+    },
+  };
+}
+
 function follow(coin, stops, hero) {
+  const walk = walking(coin, stops[0].slots);
   let stop = null;
-  let turn = 0;
-  let hop = 0;
   let queued = false;
 
   const wanted = () => {
@@ -434,28 +535,18 @@ function follow(coin, stops, hero) {
     const line = innerHeight * 0.64;
     return stops.findLast(({ slots }) => slots[0].slot.getBoundingClientRect().top < line);
   };
-  const again = () => {
-    clearTimeout(hop);
-    if (calm.matches || stop !== stops[0]) return;
-    hop = setTimeout(() => {
-      if (!document.hidden && !coin.busy) swap(1 - turn);
-      again();
-    }, 3400);
-  };
-  const swap = (to) => {
-    if (stop !== stops[0] || to === turn || coin.busy) return;
-    turn = to;
-    coin.send(stop.slots[turn]);
-    again();
-  };
   const look = () => {
     queued = false;
     const next = wanted() ?? stops[0];
     if (next === stop) return;
     stop = next;
+    if (stop === stops[0]) {
+      walk.start();
+      return;
+    }
+    walk.leave();
     if (stop.arrive) stop.arrive();
-    else coin.send(stop.slots[stop === stops[0] ? turn : 0]);
-    again();
+    else coin.send(stop.slots[0]);
   };
   const soon = () => {
     if (queued) return;
@@ -469,15 +560,8 @@ function follow(coin, stops, hero) {
     coin.settle();
     soon();
   }).observe(document.body);
-  hero.addEventListener("pointermove", (event) => {
-    if (event.pointerType !== "mouse") return;
-    const [first, second] = stops[0].slots.map(({ slot }) => slot.getBoundingClientRect());
-    const near = Math.hypot(event.clientX - first.left, event.clientY - first.top);
-    const far = Math.hypot(event.clientX - second.left, event.clientY - second.top);
-    if (Math.min(near, far) < Math.max(140, first.width * 2)) swap(near < far ? 0 : 1);
-  });
   hero.addEventListener("pointerdown", (event) => {
-    if (!event.target.closest("a, button")) swap(1 - turn);
+    if (stop === stops[0] && !event.target.closest("a, button")) walk.hurry();
   });
   addEventListener(
     "pointermove",

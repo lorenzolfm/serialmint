@@ -188,20 +188,6 @@ for rpc in "${proto_rpcs[@]}"; do
   fi
 done
 
-number() {
-  local value
-  value="$(sed -nE "s/$2/\1/p" "$1" | tr -d _)"
-  if [[ ! "$value" =~ ^[0-9]+$ ]]; then
-    echo "site drift: no single number matches '$2' in $1" >&2
-    exit 1
-  fi
-  printf '%s\n' "$value"
-}
-
-constant() {
-  number "$1" "^[a-z ]*const $2: [a-z0-9]+ = ([0-9_]+);\$"
-}
-
 code_above_tests() {
   awk '/^#\[cfg\(test\)\]/ { exit } { print }' "$1"
 }
@@ -222,9 +208,7 @@ read_begin="ISOLATION LEVEL SERIALIZABLE READ ONLY NOT DEFERRABLE"
 if ! grep --quiet --fixed-strings "$read_begin" <<< "$(code_above_tests "$transaction_rs")"; then
   fail "${transaction_rs} no longer begins a read with ${read_begin}"
 fi
-page_says "Every transaction runs at SERIALIZABLE, reads too"
-attempts_max="$(constant "$transaction_rs" ATTEMPTS_MAX)"
-page_says "up to ${attempts_max} attempts in all"
+page_says "The mint always runs Postgres on its strictest setting"
 
 within() {
   local value
@@ -239,7 +223,7 @@ within() {
 
 racers="$(within features/src/swap.rs 'fn concurrent_double_spend_behind_barrier' \
   'const RACERS: usize = \K[0-9]+')"
-page_says "The tests race ${racers} real swaps of one coin, and 1 gets through"
+page_says "Our tests send one coin in ${racers} times at once, and it goes through once"
 
 interval_of() {
   local file="$1" interval="$2"
@@ -274,7 +258,6 @@ mapfile -t documented_schedule < <(
     }
   ' "$readme"
 )
-page_says "There are ${#cron_schedule[@]} crons"
 
 if ! diff <(printf '%s\n' "${cron_schedule[@]}" | sort) \
   <(printf '%s\n' "${documented_schedule[@]}" | sort) >&2; then
@@ -282,9 +265,8 @@ if ! diff <(printf '%s\n' "${cron_schedule[@]}" | sort) \
 fi
 
 mapfile -t documented_tools < <(section_rows '### MCP Server')
-page_says "There are ${#documented_tools[@]} tools, and all of them read"
 mapfile -t page_tools < <(
-  sed -nE 's/^<p class="call"><code>([a-z_]+)<\/code><\/p>$/\1/p' "$site_html"
+  sed -nE 's/^<p class="call">Looked up with <code>([a-z_]+)<\/code><\/p>$/\1/p' "$site_html"
 )
 if [ "${#page_tools[@]}" -eq 0 ]; then
   fail "no MCP tools parsed from ${site_html}"
@@ -294,46 +276,34 @@ for tool in "${page_tools[@]}"; do
     fail "${site_html} calls ${tool}, which ${readme} does not list under MCP Server"
   fi
 done
-mapfile -t page_members < <(
-  awk '/<div class="answer">/ { inside = 1 } inside; /<\/pre>/ { inside = 0 }' "$site_html" |
-    grep --only-matching --perl-regexp '"\K[a-z_]+(?=":)' | sort --unique
-)
-if [ "${#page_members[@]}" -eq 0 ]; then
-  fail "no members of an MCP answer parsed from ${site_html}"
-fi
-answers_rs="handlers/src/mcp/tools/answers.rs"
-for member in "${page_members[@]}"; do
-  if ! grep --quiet --extended-regexp "^        ${member}: " "$answers_rs"; then
-    fail "${site_html} shows ${member} in an MCP answer, which ${answers_rs} does not have"
-  fi
-done
-
-refusal_code() {
-  number handlers/src/rest/cashu.rs "^ *Self::$1 => ([0-9]+),\$"
-}
-
-spent_code="$(refusal_code ProofsAlreadySpent)"
-page_says "{\"detail\":\"proofs already spent\",\"code\":${spent_code}}"
-
 if ! grep --quiet --extended-regexp '^  hashed_secret cashu_point PRIMARY KEY,$' \
   migrations/*_proofs_and_blind_signatures/up.sql; then
   fail "a coin is no longer the primary key of its row, as ${site_html} says"
 fi
 
 mapfile -t documented_nuts < <(section_rows '### Supported NUTs')
-page_nuts="$(sed -nE 's/.*NUT 00 to ([0-9]+), ([0-9, ]+) and ([0-9]+).*/\1 \2 \3/p' \
-  <<< "$page_text" | tr -d ,)"
-read -r -a page_numbers <<< "$page_nuts"
-if [ "${#page_numbers[@]}" -eq 0 ]; then
-  fail "no list of NUTs parsed from ${site_html}"
-else
-  mapfile -t shown_nuts < <(
-    seq -f %02g 0 "${page_numbers[0]}"
-    printf '%s\n' "${page_numbers[@]:1}"
-  )
-  if [ "${shown_nuts[*]}" != "${documented_nuts[*]}" ]; then
-    fail "${site_html} shows NUTs ${shown_nuts[*]}, ${readme} lists ${documented_nuts[*]}"
+nuts_under() {
+  awk -v caption="<caption>$1</caption>" '
+    $0 == caption { inside = 1 }
+    /^<\/table>$/ { inside = 0 }
+    inside
+  ' "$site_html" | sed -nE 's/^href="[^"]+">([0-9]+)<\/a><\/th>$/\1/p'
+}
+mapfile -t shown_nuts < <(nuts_under "Works today")
+if [ "${shown_nuts[*]}" != "${documented_nuts[*]}" ]; then
+  fail "${site_html} shows NUTs ${shown_nuts[*]}, ${readme} lists ${documented_nuts[*]}"
+fi
+mapfile -t missing_nuts < <(nuts_under "Not yet")
+if [ "${#missing_nuts[@]}" -eq 0 ]; then
+  fail "no missing NUTs parsed from ${site_html}"
+fi
+for nut in "${missing_nuts[@]}"; do
+  if [ "$nut" != 02 ] && in_list "$nut" "${documented_nuts[@]}"; then
+    fail "${site_html} says NUT ${nut} is missing, and ${readme} lists it as supported"
   fi
+done
+if grep --quiet --extended-regexp '^const VERSION_V3\b' cashu/src/keyset_id.rs; then
+  fail "${site_html} says version 3 keys are missing, and cashu/src/keyset_id.rs has them"
 fi
 
 mapfile -t announced_nuts < <(

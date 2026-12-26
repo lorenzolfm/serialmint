@@ -47,19 +47,19 @@ function spending() {
   const replies = [...(till?.querySelectorAll(".reply") ?? [])];
   if (!till || !button || !outcome || replies.length !== 2) return;
 
-  const [accepted, refused] = replies.map((reply) => reply.innerHTML);
+  const [accepted, refused] = replies.map((reply) => reply.textContent);
   let winner = null;
 
   const settle = () => {
     replies.forEach((reply, side) => {
       const won = side === winner;
-      reply.innerHTML = won ? accepted : refused;
+      reply.textContent = won ? accepted : refused;
       reply.classList.toggle("won", won);
       reply.classList.toggle("lost", !won);
     });
     till.classList.remove("open");
     const [first, second] = winner === 0 ? ["A", "B"] : ["B", "A"];
-    outcome.textContent = `Wallet ${first} got its signatures. Wallet ${second} was refused.`;
+    outcome.textContent = `Wallet ${first} was paid. Wallet ${second} was refused.`;
   };
   const race = (pay, toss) => {
     winner = Math.random() < 0.5 ? 0 : 1;
