@@ -2390,7 +2390,6 @@ struct FakeState {
     node_info_error: Option<LightningError>,
     stall_node_liveness: bool,
     settled_poll_calls: usize,
-    node_info_calls: usize,
     node_liveness_calls: usize,
     reserve_balance_calls: usize,
     paying_account_calls: usize,
@@ -2625,11 +2624,6 @@ impl FakeLightning {
     #[must_use]
     pub fn settled_poll_calls(&self) -> usize {
         self.lock_state().settled_poll_calls
-    }
-
-    #[must_use]
-    pub fn node_info_calls(&self) -> usize {
-        self.lock_state().node_info_calls
     }
 
     #[must_use]
@@ -2906,8 +2900,7 @@ impl Lightning for FakeLightning {
         >,
     > {
         Box::pin(async move {
-            let mut state = self.lock_state();
-            state.node_info_calls += 1;
+            let state = self.lock_state();
             let liveness = state.node_liveness_result()?;
             if !liveness.synced_to_chain {
                 return Err(LightningError::Rpc("LND is not synced to chain".to_owned()));
