@@ -704,7 +704,6 @@ impl OpenRoom {
 pub enum Room {
     Full,
     Open(OpenRoom),
-    Shared(Concurrency),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -756,7 +755,6 @@ impl Rooms {
             return Err(RoomsError::TooManyAddresses(entries.len()));
         }
         let mut requested = 0_usize;
-        let mut has_shared = false;
         let mut seen = Vec::with_capacity(entries.len());
         for entry in &entries {
             if seen.contains(&entry.address) {
@@ -766,11 +764,7 @@ impl Rooms {
             match entry.room {
                 Room::Full => {},
                 Room::Open(open) => requested += usize::from(open.rows_max().get()),
-                Room::Shared(_) => has_shared = true,
             }
-        }
-        if has_shared {
-            requested += 1;
         }
         if requested == 0 {
             return Err(RoomsError::AllFull);
@@ -834,20 +828,9 @@ pub async fn claim(
             ))
             .order((available_at, due.field(crate::schema::outbox::id)))
     };
-    let mut shared_concurrent = Vec::new();
-    let mut shared_serial = Vec::new();
     for &AddressRoom { address, room } in &rooms.entries {
-        let open = match room {
-            Room::Full => continue,
-            Room::Open(open) => open,
-            Room::Shared(Concurrency::Concurrent) => {
-                shared_concurrent.push(address);
-                continue;
-            },
-            Room::Shared(Concurrency::Serial) => {
-                shared_serial.push(address);
-                continue;
-            },
+        let Room::Open(open) = room else {
+            continue;
         };
         let rows_max = open.rows_max();
         let due_ids = due_base()
@@ -884,71 +867,7 @@ pub async fn claim(
                     .map_err(map_serial_claim_conflict)?
             },
         };
-        messages.extend(
-            claimed
-                .into_iter()
-                .map(|row| claimed_message(row, token, std::slice::from_ref(&address))),
-        );
-    }
-
-    let open_serial = if shared_serial.is_empty() {
-        Vec::new()
-    } else {
-        let max = u16::try_from(shared_serial.len()).unwrap_or_else(|_| unreachable!());
-        let held: Vec<HeldAddress> = crate::schema::outbox::table
-            .select(HeldAddress::as_select())
-            .distinct()
-            .filter(crate::schema::outbox::address.eq_any(&shared_serial))
-            .filter(crate::schema::outbox::claim.is_not_null())
-            .filter(live())
-            .load_at_most(connection, max)
-            .await?;
-        shared_serial
-            .iter()
-            .copied()
-            .filter(|address| !held.iter().any(|row| row.address.0 == address.get()))
-            .collect()
-    };
-    let mut claimable = Vec::with_capacity(shared_concurrent.len() + open_serial.len());
-    claimable.extend_from_slice(&shared_concurrent);
-    claimable.extend_from_slice(&open_serial);
-    if !claimable.is_empty() {
-        let ids = due_base()
-            .filter(due.field(crate::schema::outbox::address).eq_any(&claimable))
-            .limit(1)
-            .for_update()
-            .skip_locked();
-        let target = crate::schema::outbox::table.filter(crate::schema::outbox::id.eq_any(ids));
-        let claimed: Vec<ClaimedRow> = match (shared_concurrent.is_empty(), open_serial.is_empty())
-        {
-            (false, true) => {
-                let take =
-                    diesel::update(target).set(claim_update(now, token, Concurrency::Concurrent));
-                take.returning(ClaimedRow::as_returning()).get_at_most(connection, 1).await?
-            },
-            (true, false) => {
-                let take =
-                    diesel::update(target).set(claim_update(now, token, Concurrency::Serial));
-                take.returning(ClaimedRow::as_returning())
-                    .get_at_most(connection, 1)
-                    .await
-                    .map_err(map_serial_claim_conflict)?
-            },
-            (false, false) => {
-                let concurrency = diesel::dsl::case_when(
-                    crate::schema::outbox::address.eq_any(&open_serial),
-                    Concurrency::Serial.into_sql::<crate::schema::sql_types::OutboxConcurrency>(),
-                )
-                .otherwise(Concurrency::Concurrent);
-                let take = diesel::update(target).set(claim_update(now, token, concurrency));
-                take.returning(ClaimedRow::as_returning())
-                    .get_at_most(connection, 1)
-                    .await
-                    .map_err(map_serial_claim_conflict)?
-            },
-            (true, true) => unreachable!(),
-        };
-        messages.extend(claimed.into_iter().map(|row| claimed_message(row, token, &claimable)));
+        messages.extend(claimed.into_iter().map(|row| claimed_message(row, token, address)));
     }
 
     let next_due = {
@@ -1093,7 +1012,7 @@ async fn maintain_recover_lapsed(
     Ok(LapsedRecovery { buried, released })
 }
 
-type ClaimUpdate<C> = (
+type ClaimUpdate = (
     diesel::dsl::Eq<
         crate::schema::outbox::attempts,
         PlusSmallint<
@@ -1106,17 +1025,14 @@ type ClaimUpdate<C> = (
     >,
     diesel::dsl::Eq<crate::schema::outbox::available_at, time::OffsetDateTime>,
     diesel::dsl::Eq<crate::schema::outbox::claim, Option<crate::types::Uuidv7>>,
-    diesel::dsl::Eq<crate::schema::outbox::concurrency, C>,
+    diesel::dsl::Eq<crate::schema::outbox::concurrency, Concurrency>,
 );
 
-fn claim_update<C>(
+fn claim_update(
     now: crate::TransactionAt,
     token: crate::types::Uuidv7,
-    concurrency: C,
-) -> ClaimUpdate<C>
-where
-    C: diesel::expression::AsExpression<crate::schema::sql_types::OutboxConcurrency>,
-{
+    concurrency: Concurrency,
+) -> ClaimUpdate {
     assert!(token.holds_millisecond_of(now.get()), "claim token {token:?} is not at {}", now.get());
     let one = crate::types::NonNegativeSmallint::try_from(1).unwrap_or_else(|_| unreachable!());
     let until = now.get() + CLAIM_FOR;
@@ -1132,7 +1048,7 @@ where
     )
 }
 
-fn claimed_message(row: ClaimedRow, token: crate::types::Uuidv7, addresses: &[Address]) -> Claimed {
+fn claimed_message(row: ClaimedRow, token: crate::types::Uuidv7, address: Address) -> Claimed {
     let ClaimedRow {
         id,
         address: text,
@@ -1146,13 +1062,13 @@ fn claimed_message(row: ClaimedRow, token: crate::types::Uuidv7, addresses: &[Ad
         kind,
     } = row;
     let expiry = Expiry::from_columns(id, kind, expires_at);
-    let named = named(id, &text, addresses);
+    assert_eq!(text.0, address.get(), "{id:?}: a claim of one address took another's message");
     let policy = Policy::from_columns(id, tries_max, pause_first_ms, pause_max_ms);
     let Some(tries) = Try::new(*attempts, policy) else {
         unreachable!("{id:?}: try {}", *attempts);
     };
     let revivals = (*revivals).unsigned_abs();
-    Claimed { id, address: named, payload, revivals, hold: Hold { id, token, tries, expiry } }
+    Claimed { id, address, payload, revivals, hold: Hold { id, token, tries, expiry } }
 }
 
 fn map_serial_claim_conflict(error: crate::Error) -> crate::Error {
@@ -1175,12 +1091,6 @@ fn named(id: MessageId, address: &AddressText, addresses: &[Address]) -> Address
         unreachable!("{id:?}: a statement of {addresses:?} took a message to {:?}", address.0);
     };
     named
-}
-
-#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::outbox, check_for_backend(diesel::pg::Pg))]
-struct HeldAddress {
-    address: AddressText,
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
@@ -1783,17 +1693,12 @@ mod tests {
     fn rooms_are_unique_non_empty_addresses_with_room_within_the_claim_bounds() {
         let first = crate::queries::outbox::Address::new("first");
         let second = crate::queries::outbox::Address::new("second");
-        let third = crate::queries::outbox::Address::new("third");
         let concurrent = |rows: u16| {
             crate::queries::outbox::Room::Open(crate::queries::outbox::OpenRoom::Concurrent(
                 std::num::NonZeroU16::new(rows).unwrap(),
             ))
         };
         let serial = crate::queries::outbox::Room::Open(crate::queries::outbox::OpenRoom::Serial);
-        let shared_concurrent =
-            crate::queries::outbox::Room::Shared(crate::queries::outbox::Concurrency::Concurrent);
-        let shared_serial =
-            crate::queries::outbox::Room::Shared(crate::queries::outbox::Concurrency::Serial);
         let full = crate::queries::outbox::Room::Full;
         let entry = |address, room| crate::queries::outbox::AddressRoom { address, room };
 
@@ -1801,14 +1706,6 @@ mod tests {
         assert!(
             crate::queries::outbox::Rooms::new(vec![entry(first, serial), entry(second, full)])
                 .is_ok()
-        );
-        assert!(
-            crate::queries::outbox::Rooms::new(vec![
-                entry(first, concurrent(63)),
-                entry(second, shared_concurrent),
-                entry(third, shared_serial),
-            ])
-            .is_ok()
         );
         let refused = [
             (
@@ -1833,11 +1730,6 @@ mod tests {
             ),
             (
                 vec![entry(first, concurrent(64)), entry(second, serial)],
-                crate::queries::outbox::RoomsError::TooManyRows(65),
-                "65 rows requested, past 64",
-            ),
-            (
-                vec![entry(first, concurrent(64)), entry(second, shared_concurrent)],
                 crate::queries::outbox::RoomsError::TooManyRows(65),
                 "65 rows requested, past 64",
             ),
