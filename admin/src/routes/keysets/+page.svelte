@@ -2,6 +2,7 @@
 	import { onMount } from 'svelte';
 	import Badge from '#lib/components/Badge.svelte';
 	import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
+	import Field from '#lib/components/Field.svelte';
 	import Gate from '#lib/components/Gate.svelte';
 	import Identifier from '#lib/components/Identifier.svelte';
 	import Loadable from '#lib/components/Loadable.svelte';
@@ -24,9 +25,6 @@
 	let rotating = $state.raw<Keyset | null>(null);
 	let fee = $state('');
 	let feeError = $state<string | null>(null);
-	const id = $props.id();
-	const feeId = `${id}-fee`;
-	const feeErrorId = `${id}-fee-error`;
 	let active = $derived(keysets.data?.find(({ status }) => status.case === 'active'));
 	let newFee = $derived.by(() => {
 		const parsed = wholeNumber(fee);
@@ -160,25 +158,22 @@
 			</p>
 			<p>Ecash already out stays spendable, at the fee it was made with.</p>
 		{/snippet}
-		<div class="field">
-			<label for={feeId}>Input fee for the new keyset, in ppk</label>
-			<input
-				id={feeId}
-				type="text"
-				inputmode="numeric"
-				autocomplete="off"
-				required
-				aria-invalid={feeError !== null ? 'true' : undefined}
-				aria-describedby={feeError !== null ? feeErrorId : undefined}
-				bind:value={fee}
-				oninput={() => (feeError = null)}
-			/>
-			{#if feeError !== null}
-				<p id={feeErrorId} class="field-error">{feeError}</p>
-			{/if}
-			<small>
-				From 0 to {number(FEE_MAX)}. It is {number(rotating.inputFeePartsPerThousand)} ppk now.
-			</small>
-		</div>
+		<Field
+			label="Input fee for the new keyset, in ppk"
+			error={feeError}
+			hint="From 0 to {number(FEE_MAX)}. It is {number(rotating.inputFeePartsPerThousand)} ppk now."
+		>
+			{#snippet children(control)}
+				<input
+					{...control}
+					type="text"
+					inputmode="numeric"
+					autocomplete="off"
+					required
+					bind:value={fee}
+					oninput={() => (feeError = null)}
+				/>
+			{/snippet}
+		</Field>
 	</ConfirmDialog>
 {/if}

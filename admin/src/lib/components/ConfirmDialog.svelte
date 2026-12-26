@@ -5,6 +5,7 @@
 	import { passwordProof } from '#lib/api/second-factor.ts';
 	import { passkeyProof } from '#lib/api/webauthn.ts';
 	import type { Proof } from '#lib/api/webauthn.ts';
+	import Field from '#lib/components/Field.svelte';
 
 	type Approval =
 		| { stepUp?: 'none'; onconfirm: () => Promise<void> }
@@ -45,8 +46,6 @@
 	let code = $state('');
 
 	const heading = $props.id();
-	const passwordId = `${heading}-password`;
-	const passwordErrorId = `${heading}-password-error`;
 	let stepUp = $derived(approval.stepUp ?? 'none');
 	let needsPassword = $derived(
 		stepUp === 'password' || (stepUp === 'passkey-or-password' && withPassword)
@@ -76,9 +75,8 @@
 		if (busy) return;
 		error = null;
 		const fieldsValid = validate?.() ?? true;
-		const passwordValid = !needsPassword || password !== '';
-		passwordError = passwordValid ? null : 'Enter your current password.';
-		if (!fieldsValid || !passwordValid) {
+		passwordError = needsPassword && password === '' ? 'Enter your current password.' : null;
+		if (!fieldsValid || passwordError !== null) {
 			await tick();
 			dialog.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus();
 			return;
@@ -135,22 +133,18 @@
 		<div class="effect stack">{@render effect()}</div>
 		{@render children?.()}
 		{#if needsPassword}
-			<div class="field">
-				<label for={passwordId}>Current password</label>
-				<input
-					id={passwordId}
-					type="password"
-					autocomplete="current-password"
-					required
-					aria-invalid={passwordError !== null ? 'true' : undefined}
-					aria-describedby={passwordError !== null ? passwordErrorId : undefined}
-					bind:value={password}
-					oninput={() => (passwordError = null)}
-				/>
-				{#if passwordError !== null}
-					<p id={passwordErrorId} class="field-error">{passwordError}</p>
-				{/if}
-			</div>
+			<Field label="Current password" error={passwordError}>
+				{#snippet children(control)}
+					<input
+						{...control}
+						type="password"
+						autocomplete="current-password"
+						required
+						bind:value={password}
+						oninput={() => (passwordError = null)}
+					/>
+				{/snippet}
+			</Field>
 			<label class="field">
 				<span>Authenticator or recovery code</span>
 				<input type="text" autocomplete="one-time-code" bind:value={code} />

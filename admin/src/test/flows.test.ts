@@ -41,6 +41,11 @@ function melt(outboxState: OutboxState) {
 
 const PASSKEY_PROOF = { by: { case: 'passkey' } };
 
+function descriptionOf(control: HTMLElement): string[] {
+	const ids = control.getAttribute('aria-describedby')?.split(' ') ?? [];
+	return ids.map((id) => document.getElementById(id)?.textContent ?? `nothing has the ID ${id}`);
+}
+
 test('releasing a melt needs the LND check, a reason and a passkey', async () => {
 	const { get } = passkey();
 	const reconcileStuckMelt = vi.fn(() => ({ outcome: { case: 'failed', value: {} } as const }));
@@ -94,18 +99,20 @@ test('settling a melt shows inline errors and skips passkey on invalid input', a
 	render(Melts);
 	await screen.findByText('Sent, no result yet');
 	await press('Settle melt 7');
-	await type(/^Payment preimage/, 'abcd', dialog());
-	await type(/^Routing fee paid/, 'nope', dialog());
+	const preimage = within(dialog()).getByLabelText('Payment preimage');
+	const fee = within(dialog()).getByLabelText('Routing fee paid, in sat');
+	const preimageHint = '64 hex characters, from the settled payment in LND.';
+	expect(descriptionOf(preimage)).toEqual([preimageHint]);
+	await type('Payment preimage', 'abcd', dialog());
+	await type('Routing fee paid, in sat', 'nope', dialog());
 	await submit();
 	expect(get).not.toHaveBeenCalled();
 	expect(reconcileStuckMelt).not.toHaveBeenCalled();
-	const preimage = within(dialog()).getByLabelText(/^Payment preimage/);
-	const fee = within(dialog()).getByLabelText(/^Routing fee paid/);
 	expect(preimage.getAttribute('aria-invalid')).toBe('true');
 	expect(document.activeElement).toBe(preimage);
-	expect(within(dialog()).getByText('Enter 64 hex characters.')).toBeTruthy();
+	expect(descriptionOf(preimage)).toEqual(['Enter 64 hex characters.', preimageHint]);
 	expect(fee.getAttribute('aria-invalid')).toBe('true');
-	expect(within(dialog()).getByText('Enter a whole number of satoshis.')).toBeTruthy();
+	expect(descriptionOf(fee)[0]).toBe('Enter a whole number of satoshis.');
 });
 
 test('settling a melt sends the preimage and the fee and tells the change', async () => {
@@ -289,12 +296,13 @@ test('setting a message counts UTF-8 bytes and reports invalid input inline', as
 	expect(field.getAttribute('aria-invalid')).toBe('true');
 	expect(document.activeElement).toBe(field);
 	expect(within(dialog()).getByText('Keep the message within 1,024 bytes.')).toBeTruthy();
-	await type('Message', 'Hello', dialog());
-	expect(within(dialog()).getByText('5 / 1,024 bytes')).toBeTruthy();
+	const longest = '😀'.repeat(256);
+	await type('Message', ` ${longest}\n`, dialog());
+	expect(descriptionOf(field)).toEqual(['1,024 / 1,024 bytes']);
 	await submit();
 	await waitFor(() => expect(notice.text).toBe('The message is set.'));
 	expect(sent(setControls)).toMatchObject({
-		motdUpdate: { case: 'set', value: 'Hello' },
+		motdUpdate: { case: 'set', value: longest },
 		proof: PASSKEY_PROOF
 	});
 });

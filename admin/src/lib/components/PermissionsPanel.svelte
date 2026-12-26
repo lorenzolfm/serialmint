@@ -2,6 +2,7 @@
 	import { onMount } from 'svelte';
 	import Badge from '#lib/components/Badge.svelte';
 	import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
+	import Field from '#lib/components/Field.svelte';
 	import Loadable from '#lib/components/Loadable.svelte';
 	import { api, methodName, methodPath } from '#lib/api/client.ts';
 	import type { Method } from '#lib/api/client.ts';
@@ -37,12 +38,6 @@
 	let methodError = $state<string | null>(null);
 	let untilError = $state<string | null>(null);
 
-	const id = $props.id();
-	const methodId = `${id}-method`;
-	const methodErrorId = `${id}-method-error`;
-	const untilId = `${id}-until`;
-	const untilErrorId = `${id}-until-error`;
-
 	let live = $derived(permissions.data?.filter((one) => isLive(one)) ?? []);
 	let past = $derived(permissions.data?.filter((one) => !isLive(one)) ?? []);
 	let grantable = $derived(missing(permissions.data ?? []));
@@ -65,8 +60,6 @@
 
 	function askRevoke(held: Permission) {
 		method = methodName(held.method) as Method;
-		methodError = null;
-		untilError = null;
 		asking = 'revoke';
 	}
 
@@ -225,50 +218,34 @@
 			{/if}
 		{/snippet}
 		{#if asking === 'grant'}
-			<div class="field">
-				<label for={methodId}>Permission</label>
-				<select
-					id={methodId}
-					required
-					aria-invalid={methodError !== null ? 'true' : undefined}
-					aria-describedby={methodError !== null ? methodErrorId : undefined}
-					bind:value={method}
-					onchange={() => (methodError = null)}
-				>
-					<option value="" disabled>Pick one</option>
-					{#each grantable as one (one)}<option value={one}>{one}</option>{/each}
-				</select>
-				{#if methodError !== null}
-					<p id={methodErrorId} class="field-error">{methodError}</p>
-				{/if}
-				{#if method !== ''}<small>{meaningOf(method)}</small>{/if}
-			</div>
+			<Field
+				label="Permission"
+				error={methodError}
+				hint={method === '' ? undefined : meaningOf(method)}
+			>
+				{#snippet children(control)}
+					<select {...control} required bind:value={method} onchange={() => (methodError = null)}>
+						<option value="" disabled>Pick one</option>
+						{#each grantable as one (one)}<option value={one}>{one}</option>{/each}
+					</select>
+				{/snippet}
+			</Field>
 			<label class="choice">
-				<input
-					type="checkbox"
-					bind:checked={ends}
-					onchange={() => {
-						if (!ends) untilError = null;
-					}}
-				/>
+				<input type="checkbox" bind:checked={ends} onchange={() => (untilError = null)} />
 				<span>End it at a set time</span>
 			</label>
 			{#if ends}
-				<div class="field">
-					<label for={untilId}>Ends at (UTC)</label>
-					<input
-						id={untilId}
-						type="datetime-local"
-						required
-						aria-invalid={untilError !== null ? 'true' : undefined}
-						aria-describedby={untilError !== null ? untilErrorId : undefined}
-						bind:value={until}
-						oninput={() => (untilError = null)}
-					/>
-					{#if untilError !== null}
-						<p id={untilErrorId} class="field-error">{untilError}</p>
-					{/if}
-				</div>
+				<Field label="Ends at (UTC)" error={untilError}>
+					{#snippet children(control)}
+						<input
+							{...control}
+							type="datetime-local"
+							required
+							bind:value={until}
+							oninput={() => (untilError = null)}
+						/>
+					{/snippet}
+				</Field>
 			{/if}
 		{/if}
 	</ConfirmDialog>

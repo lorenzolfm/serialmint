@@ -215,8 +215,8 @@ input[type='radio'] {
 	flex: none;
 	accent-color: var(--accent);
 }
-input[type='checkbox'][aria-invalid='true'],
-input[type='radio'][aria-invalid='true'] {
+input[type='checkbox'][aria-invalid='true']:not(:focus-visible),
+input[type='radio'][aria-invalid='true']:not(:focus-visible) {
 	outline: 2px solid var(--bad);
 	outline-offset: 2px;
 }

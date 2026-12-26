@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
+	import Field from '#lib/components/Field.svelte';
 	import Loadable from '#lib/components/Loadable.svelte';
 	import { api } from '#lib/api/client.ts';
 	import { createPasskey } from '#lib/api/webauthn.ts';
@@ -18,9 +19,6 @@
 	let removing = $state.raw<Passkey | null>(null);
 	let name = $state('');
 	let nameError = $state<string | null>(null);
-	const id = $props.id();
-	const nameId = `${id}-name`;
-	const nameErrorId = `${id}-name-error`;
 	let first = $derived((passkeys.data?.length ?? 0) === 0);
 
 	onMount(() => {
@@ -35,12 +33,8 @@
 	}
 
 	function validateAdd(): boolean {
-		if (name.trim() === '') {
-			nameError = 'Enter a name for this passkey.';
-			return false;
-		}
-		nameError = null;
-		return true;
+		nameError = name.trim() === '' ? 'Enter a name for this passkey.' : null;
+		return nameError === null;
 	}
 
 	async function add(proof: Proof) {
@@ -114,24 +108,19 @@
 		{#snippet effect()}
 			<p>Whoever holds this passkey can sign in as you and approve actions that move money.</p>
 		{/snippet}
-		<div class="field">
-			<label for={nameId}>Name</label>
-			<input
-				id={nameId}
-				type="text"
-				maxlength="64"
-				autocomplete="off"
-				required
-				aria-invalid={nameError !== null ? 'true' : undefined}
-				aria-describedby={nameError !== null ? nameErrorId : undefined}
-				bind:value={name}
-				oninput={() => (nameError = null)}
-			/>
-			{#if nameError !== null}
-				<p id={nameErrorId} class="field-error">{nameError}</p>
-			{/if}
-			<small>For example, the device it lives on.</small>
-		</div>
+		<Field label="Name" error={nameError} hint="For example, the device it lives on.">
+			{#snippet children(control)}
+				<input
+					{...control}
+					type="text"
+					maxlength="64"
+					autocomplete="off"
+					required
+					bind:value={name}
+					oninput={() => (nameError = null)}
+				/>
+			{/snippet}
+		</Field>
 	</ConfirmDialog>
 {/if}
 

@@ -3,13 +3,14 @@
 	import { UserError } from '#lib/api/failure.ts';
 	import type { Proof } from '#lib/api/webauthn.ts';
 	import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
+	import Field from '#lib/components/Field.svelte';
 	import { plural, sats } from '#lib/format.ts';
 	import { OutboxState } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
 	import type {
 		PendingMelt,
 		ReconcileStuckMeltResponse
 	} from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
-	import { hex32, reasonGiven, wholeNumber } from '#lib/parse.ts';
+	import { hex32, reasonProblem, wholeNumber } from '#lib/parse.ts';
 
 	interface Props {
 		melt: PendingMelt;
@@ -29,26 +30,14 @@
 	let reasonError = $state<string | null>(null);
 	let checkedError = $state<string | null>(null);
 
-	const id = $props.id();
-	const preimageId = `${id}-preimage`;
-	const preimageErrorId = `${id}-preimage-error`;
-	const feeId = `${id}-fee`;
-	const feeErrorId = `${id}-fee-error`;
-	const reasonId = `${id}-reason`;
-	const reasonErrorId = `${id}-reason-error`;
-	const checkedErrorId = `${id}-checked-error`;
+	const checkedErrorId = $props.id();
 
 	function validate(): boolean {
 		if (way === 'settle') {
 			preimageError = hex32(preimage) === null ? 'Enter 64 hex characters.' : null;
 			feeError = wholeNumber(fee) === null ? 'Enter a whole number of satoshis.' : null;
-		} else {
-			preimageError = null;
-			feeError = null;
 		}
-		if (reason.trim() === '') reasonError = 'Enter a reason for the admin log.';
-		else if (!reasonGiven(reason)) reasonError = 'Keep the reason within 1,024 bytes.';
-		else reasonError = null;
+		reasonError = reasonProblem(reason);
 		checkedError = checked ? null : 'Confirm that you checked this payment in LND.';
 		return (
 			preimageError === null && feeError === null && reasonError === null && checkedError === null
@@ -129,58 +118,52 @@
 		</p>
 	{/snippet}
 	{#if way === 'settle'}
-		<div class="field">
-			<label for={preimageId}>Payment preimage</label>
-			<input
-				id={preimageId}
-				type="text"
-				class="serial"
-				autocomplete="off"
-				spellcheck="false"
-				required
-				aria-invalid={preimageError !== null ? 'true' : undefined}
-				aria-describedby={preimageError !== null ? preimageErrorId : undefined}
-				bind:value={preimage}
-				oninput={() => (preimageError = null)}
-			/>
-			{#if preimageError !== null}
-				<p id={preimageErrorId} class="field-error">{preimageError}</p>
-			{/if}
-			<small>64 hex characters, from the settled payment in LND.</small>
-		</div>
-		<div class="field">
-			<label for={feeId}>Routing fee paid, in sat</label>
-			<input
-				id={feeId}
-				type="text"
-				inputmode="numeric"
-				autocomplete="off"
-				required
-				aria-invalid={feeError !== null ? 'true' : undefined}
-				aria-describedby={feeError !== null ? feeErrorId : undefined}
-				bind:value={fee}
-				oninput={() => (feeError = null)}
-			/>
-			{#if feeError !== null}
-				<p id={feeErrorId} class="field-error">{feeError}</p>
-			{/if}
-			<small>Round millisats up. The reserve was {sats(melt.feeReserve)}.</small>
-		</div>
+		<Field
+			label="Payment preimage"
+			error={preimageError}
+			hint="64 hex characters, from the settled payment in LND."
+		>
+			{#snippet children(control)}
+				<input
+					{...control}
+					type="text"
+					class="serial"
+					autocomplete="off"
+					spellcheck="false"
+					required
+					bind:value={preimage}
+					oninput={() => (preimageError = null)}
+				/>
+			{/snippet}
+		</Field>
+		<Field
+			label="Routing fee paid, in sat"
+			error={feeError}
+			hint="Round millisats up. The reserve was {sats(melt.feeReserve)}."
+		>
+			{#snippet children(control)}
+				<input
+					{...control}
+					type="text"
+					inputmode="numeric"
+					autocomplete="off"
+					required
+					bind:value={fee}
+					oninput={() => (feeError = null)}
+				/>
+			{/snippet}
+		</Field>
 	{/if}
-	<div class="field">
-		<label for={reasonId}>Reason, kept in the admin log</label>
-		<textarea
-			id={reasonId}
-			required
-			maxlength="1024"
-			aria-invalid={reasonError !== null ? 'true' : undefined}
-			aria-describedby={reasonError !== null ? reasonErrorId : undefined}
-			bind:value={reason}
-			oninput={() => (reasonError = null)}></textarea>
-		{#if reasonError !== null}
-			<p id={reasonErrorId} class="field-error">{reasonError}</p>
-		{/if}
-	</div>
+	<Field label="Reason, kept in the admin log" error={reasonError}>
+		{#snippet children(control)}
+			<textarea
+				{...control}
+				required
+				maxlength="1024"
+				bind:value={reason}
+				oninput={() => (reasonError = null)}></textarea>
+		{/snippet}
+	</Field>
 	<div class="field">
 		<label class="choice">
 			<input

@@ -2,12 +2,14 @@
 	import { onMount } from 'svelte';
 	import Badge from '#lib/components/Badge.svelte';
 	import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
+	import Field from '#lib/components/Field.svelte';
 	import Gate from '#lib/components/Gate.svelte';
 	import Loadable from '#lib/components/Loadable.svelte';
 	import PageHead from '#lib/components/PageHead.svelte';
 	import { api } from '#lib/api/client.ts';
 	import type { Proof } from '#lib/api/webauthn.ts';
 	import { dateTime, duration, number, sats, short } from '#lib/format.ts';
+	import { utf8Bytes } from '#lib/parse.ts';
 	import { Loaded } from '#lib/state/loaded.svelte.ts';
 	import { notice } from '#lib/state/notice.svelte.ts';
 	import { session } from '#lib/state/session.svelte.ts';
@@ -21,13 +23,10 @@
 	let change = $state<Change | null>(null);
 	let message = $state('');
 	let messageError = $state<string | null>(null);
-	const id = $props.id();
-	const motdId = `${id}-motd`;
-	const motdHintId = `${id}-motd-hint`;
-	const motdErrorId = `${id}-motd-error`;
 	let mintOff = $derived(controls.data?.mintDisabled ?? false);
 	let meltOff = $derived(controls.data?.meltDisabled ?? false);
-	let messageBytes = $derived(new TextEncoder().encode(message).length);
+	let motd = $derived(message.trim());
+	let motdBytes = $derived(utf8Bytes(motd));
 	let effectiveMotd = $derived(controls.data?.effectiveMotd ?? controls.data?.motd);
 	let configuredMotd = $derived(controls.data?.configuredMotd);
 
@@ -44,11 +43,11 @@
 
 	function validate(): boolean {
 		if (change !== 'motd-set') return true;
-		if (message.trim() === '') {
+		if (motd === '') {
 			messageError = 'Enter a message to show wallets.';
 			return false;
 		}
-		if (messageBytes > MOTD_BYTES_MAX) {
+		if (motdBytes > MOTD_BYTES_MAX) {
 			messageError = `Keep the message within ${number(MOTD_BYTES_MAX)} bytes.`;
 			return false;
 		}
@@ -84,7 +83,7 @@
 			...(change === 'melt' ? { meltDisabled: !meltOff } : {}),
 			motdUpdate:
 				change === 'motd-set'
-					? { case: 'set', value: message.trim() }
+					? { case: 'set', value: motd }
 					: change === 'motd-clear'
 						? { case: 'clear', value: {} }
 						: { case: 'keep', value: {} },
@@ -311,22 +310,16 @@
 			{/if}
 		{/snippet}
 		{#if change === 'motd-set'}
-			<div class="field">
-				<label for={motdId}>Message</label>
-				<textarea
-					id={motdId}
-					required
-					aria-invalid={messageError !== null ? 'true' : undefined}
-					aria-describedby={messageError !== null ? `${motdErrorId} ${motdHintId}` : motdHintId}
-					bind:value={message}
-					oninput={() => (messageError = null)}></textarea>
-				{#if messageError !== null}
-					<p id={motdErrorId} class="field-error">{messageError}</p>
-				{/if}
-				<small id={motdHintId}>
-					{number(messageBytes)} / {number(MOTD_BYTES_MAX)} bytes
-				</small>
-			</div>
+			<Field
+				label="Message"
+				error={messageError}
+				hint="{number(motdBytes)} / {number(MOTD_BYTES_MAX)} bytes"
+			>
+				{#snippet children(control)}
+					<textarea {...control} required bind:value={message} oninput={() => (messageError = null)}
+					></textarea>
+				{/snippet}
+			</Field>
 		{/if}
 	</ConfirmDialog>
 {/if}
