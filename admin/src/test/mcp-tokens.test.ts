@@ -1,13 +1,19 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
+import { createRawSnippet } from 'svelte';
 import { afterEach, expect, test, vi } from 'vitest';
+import { methodPath } from '#lib/api/client.ts';
+import type { Method } from '#lib/api/client.ts';
+import Frame from '#lib/components/Frame.svelte';
 import { notice } from '#lib/state/notice.svelte.ts';
+import { session } from '#lib/state/session.svelte.ts';
 import McpTokens from '../routes/mcp-tokens/+page.svelte';
-import { at, passkey, sent, signedIn } from './backend.ts';
+import { at, ME, passkey, sent, signedIn } from './backend.ts';
 import { cancels } from './navigation.ts';
 import { dialog, press, submit, type } from './page.ts';
 
 const NOW = new Date('2026-12-26T08:45:00Z');
 const MCP_TOKEN = `serialmint_mcp_${'9'.repeat(32)}`;
+const children = createRawSnippet(() => ({ render: () => '<p>Inside</p>' }));
 
 function descriptionOf(control: HTMLElement): string[] {
 	const ids = control.getAttribute('aria-describedby')?.split(' ') ?? [];
@@ -268,4 +274,114 @@ test('UTC clock interval runs only while the create dialog is open', async () =>
 
 	await press('Cancel', dialog());
 	expect(vi.getTimerCount()).toBe(0);
+});
+
+test('creating an MCP token announces status safely and moves focus to #made', async () => {
+	passkey();
+	const createMcpToken = vi.fn(() => ({ publicId: 'id-of-laptop', token: MCP_TOKEN }));
+	const listMcpTokens = vi.fn(() => ({ tokens: [] }));
+	await signedIn(['ListMcpTokens', 'CreateMcpToken'], { listMcpTokens, createMcpToken });
+	render(Frame, { children });
+	render(McpTokens);
+	await screen.findByText('Nobody has made an MCP token yet.');
+
+	const opener = screen.getByRole<HTMLButtonElement>('button', { name: 'Create a token' });
+	opener.focus();
+	await press('Create a token');
+	await type('Name', 'laptop', dialog());
+	await submit();
+
+	await waitFor(() => expect(listMcpTokens).toHaveBeenCalledTimes(2));
+	const heading = screen.getByRole('heading', { name: 'The token laptop' });
+	expect(heading.id).toBe('made');
+	expect(heading.getAttribute('tabindex')).toBe('-1');
+	await waitFor(() => expect(document.activeElement).toBe(heading));
+
+	const statusRegions = screen.getAllByRole('status');
+	expect(statusRegions).toHaveLength(1);
+	const status = statusRegions[0];
+	expect(status?.textContent).toContain('laptop');
+	expect(status?.textContent).toContain('Save it now');
+	expect(status?.textContent).not.toContain(MCP_TOKEN);
+	expect(notice.text ?? '').not.toContain(MCP_TOKEN);
+	expect(JSON.stringify({ ...sessionStorage, ...localStorage })).not.toContain(MCP_TOKEN);
+	expect(opener.disabled).toBe(true);
+
+	await press('I saved it');
+	await waitFor(() => expect(document.activeElement).toBe(opener));
+	expect(opener.disabled).toBe(false);
+	expect(screen.queryByRole('heading', { name: 'The token laptop' })).toBeNull();
+});
+
+test('dismissing a revealed token falls back to #main when Create a token is absent', async () => {
+	passkey();
+	let canCreate = true;
+	const createMcpToken = vi.fn(() => ({ publicId: 'id-of-laptop', token: MCP_TOKEN }));
+	const listMcpTokens = vi.fn(() => ({ tokens: [] }));
+	await signedIn(['ListMcpTokens', 'CreateMcpToken'], {
+		whoAmI: () => {
+			const methods: readonly Method[] = canCreate
+				? ['ListMcpTokens', 'CreateMcpToken']
+				: ['ListMcpTokens'];
+			return { publicId: ME, permissions: methods.map(methodPath), totpOn: false };
+		},
+		listMcpTokens,
+		createMcpToken
+	});
+	render(Frame, { children });
+	render(McpTokens);
+	await screen.findByText('Nobody has made an MCP token yet.');
+
+	const opener = screen.getByRole('button', { name: 'Create a token' });
+	opener.focus();
+	await press('Create a token');
+	await type('Name', 'laptop', dialog());
+	await submit();
+
+	const heading = await screen.findByRole('heading', { name: 'The token laptop' });
+	await waitFor(() => expect(document.activeElement).toBe(heading));
+
+	canCreate = false;
+	await session.identify();
+	await waitFor(() => expect(screen.queryByRole('button', { name: 'Create a token' })).toBeNull());
+
+	await press('I saved it');
+	const main = screen.getByRole('main');
+	await waitFor(() => expect(document.activeElement).toBe(main));
+});
+
+test('invalid MCP token inputs show inline errors without running passkey step-up', async () => {
+	vi.useFakeTimers({ toFake: ['Date'] });
+	vi.setSystemTime(NOW);
+	const { get, createMcpToken } = await openCreateDialog();
+
+	const confirmButton = within(dialog()).getByRole<HTMLButtonElement>('button', {
+		name: 'Create token with passkey'
+	});
+	expect(confirmButton.disabled).toBe(false);
+
+	const nameInput = within(dialog()).getByLabelText('Name');
+	const untilInput = within(dialog()).getByLabelText('Ends at (UTC)');
+	await type('Ends at (UTC)', '', dialog());
+	await submit();
+
+	expect(get).not.toHaveBeenCalled();
+	expect(createMcpToken).not.toHaveBeenCalled();
+	expect(nameInput.getAttribute('aria-invalid')).toBe('true');
+	expect(untilInput.getAttribute('aria-invalid')).toBe('true');
+	expect(document.activeElement).toBe(nameInput);
+	expect(descriptionOf(nameInput)[0]).toBe('Enter a name for this token.');
+	expect(descriptionOf(untilInput)[0]).toBe('Enter when the token ends in UTC.');
+
+	await type('Name', '-bad', dialog());
+	expect(nameInput.getAttribute('aria-invalid')).toBeNull();
+	await type('Ends at (UTC)', '2027-01-02T08:45', dialog());
+	expect(untilInput.getAttribute('aria-invalid')).toBeNull();
+
+	await submit();
+	expect(get).not.toHaveBeenCalled();
+	expect(createMcpToken).not.toHaveBeenCalled();
+	expect(nameInput.getAttribute('aria-invalid')).toBe('true');
+	expect(document.activeElement).toBe(nameInput);
+	expect(descriptionOf(nameInput)[0]).toMatch(/^Start with a letter or digit/);
 });

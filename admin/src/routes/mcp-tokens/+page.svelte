@@ -2,7 +2,7 @@
 	import { beforeNavigate } from '$app/navigation';
 	import { timestampDate } from '@bufbuild/protobuf/wkt';
 	import type { Timestamp } from '@bufbuild/protobuf/wkt';
-	import { onMount } from 'svelte';
+	import { onMount, tick } from 'svelte';
 	import Badge from '#lib/components/Badge.svelte';
 	import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
 	import Field from '#lib/components/Field.svelte';
@@ -131,6 +131,8 @@
 
 	let revoking = $state.raw<McpToken | null>(null);
 	let flow = $state<TokenFlow>({ kind: 'idle' });
+	let createButton = $state.raw<HTMLButtonElement | null>(null);
+	let madeHeading = $state.raw<HTMLHeadingElement | null>(null);
 
 	let expiry = $derived(flow.kind === 'creating' ? checkExpiry(flow.until, flow.nowMs) : null);
 	let untilRangeError = $derived(expiry?.kind === 'invalid' ? expiry.message : null);
@@ -216,6 +218,9 @@
 			token,
 			configCopy: 'idle'
 		};
+		notice.show(`Token ${name} is created. Save it now. It is never shown again.`);
+		await tick();
+		madeHeading?.focus();
 		if (session.can('ListMcpTokens')) await tokens.refresh();
 	}
 
@@ -239,8 +244,15 @@
 		if (flow.kind === 'revealed' && flow.configCopy === 'copied') flow.configCopy = 'idle';
 	}
 
-	function markSaved() {
-		if (flow.kind === 'revealed') flow = { kind: 'idle' };
+	async function markSaved() {
+		if (flow.kind !== 'revealed') return;
+		flow = { kind: 'idle' };
+		await tick();
+		if (createButton !== null && createButton.isConnected && !createButton.disabled) {
+			createButton.focus();
+		} else {
+			document.getElementById('main')?.focus();
+		}
 	}
 
 	async function revoke() {
@@ -265,7 +277,13 @@
 		/>
 	{/if}
 	{#if session.can('CreateMcpToken')}
-		<button type="button" class="primary" disabled={flow.kind !== 'idle'} onclick={askCreate}>
+		<button
+			bind:this={createButton}
+			type="button"
+			class="primary"
+			disabled={flow.kind !== 'idle'}
+			onclick={askCreate}
+		>
 			Create a token
 		</button>
 	{/if}
@@ -273,7 +291,7 @@
 
 {#if flow.kind === 'revealed'}
 	<section class="card stack" aria-labelledby="made">
-		<h2 id="made">The token {flow.name}</h2>
+		<h2 bind:this={madeHeading} id="made" tabindex="-1">The token {flow.name}</h2>
 		<p class="banner warn">
 			<strong>Save this token now.</strong> It is never shown again. Whoever has it can read what you
 			may read.
@@ -314,7 +332,7 @@
 			{/if}
 		</div>
 		<div class="row">
-			<button type="button" class="primary" onclick={markSaved}>I saved it</button>
+			<button type="button" class="primary" onclick={() => void markSaved()}>I saved it</button>
 			<span class="small soft">
 				Leaving this page asks for confirmation until you save the token.
 			</span>
