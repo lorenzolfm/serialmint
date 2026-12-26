@@ -312,8 +312,8 @@ A job is built again only when its derivation changes, so each one gets only the
 
 - `nix/files.nix` lists the files of each check, in named parts. Only `lint` and `lineWidth` read
   the whole tree. A file that no check lists stops the evaluation, which names it: add it to the
-  checks that read it, or to `unread` when only those two do. A file that Nix itself reads goes in
-  `readByNix`.
+  checks that read it, or to `unread` when only those two do. A file on both a check's list and
+  `unread` stops it too. A file that Nix itself reads goes in `readByNix`.
 - Take a check's `src` from `sources.<check>`, never `./.` or `self`.
 - Keep `self.rev` out of the checks: it changes with every commit. The checks build the images with
   the made-up `checkedCommit`. Only `packages.<system>`, which the deploy step builds, carries the
@@ -329,9 +329,9 @@ nix build --no-update-lock-file --max-jobs 2 .#lib.<system>.filters .#lib.<syste
 
 - `filters`: every check fails without any one of its parts, so no list holds a part its check
   passes without. For `clippy`, `tests` and the server's build it leaves out the parts that
-  `testOnlyQueries` has too, as each of them compiles at least what that check does. It also
-  evaluates the flake as another commit without the `unread` files, where every job but `lint` and
-  `lineWidth` has to be the same derivation.
+  `testOnlyQueries` has too, as each of them compiles at least what that check does. It stops if a
+  check's `src` isn't `sources.<check>`. It also evaluates the flake as another commit without the
+  `unread` files, where every job but `lint` and `lineWidth` has to be the same derivation.
 - `oneJobPerBuild`: no two jobs need the same build of the repository's files.
 
 ## Deploying from garimpo (`ci.toml`, `nix/deploy.sh`)

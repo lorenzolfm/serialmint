@@ -10,10 +10,17 @@
 let
   inherit (pkgs) lib;
 
+  built = jobs // builds;
+  readsItsOwn =
+    check: source:
+    lib.assertMsg (
+      "${built.${check}.src}" == "${source}"
+    ) "flake.nix: the src of ${check} isn't sources.${check}, so nothing proves what it reads";
+
   failsWithout =
     check: part:
     pkgs.testers.testBuildFailure (
-      (jobs // builds).${check}.overrideAttrs { src = files.sourceWithout check part; }
+      built.${check}.overrideAttrs { src = files.sourceWithout check part; }
     );
   compileAllThatTestOnlyQueriesDoes = [
     "clippy"
@@ -61,6 +68,7 @@ let
     '') rebuilt
   );
 in
+assert lib.all lib.id (lib.mapAttrsToList readsItsOwn files.sources);
 pkgs.runCommand "serialmint-filters"
   {
     inherit report;

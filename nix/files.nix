@@ -103,18 +103,19 @@ let
   ]);
 
   wholeTreeNames = lib.attrNames wholeTree;
-  claimed = lib.concatMap lib.attrValues (lib.attrValues (removeAttrs reads wholeTreeNames));
+  claimed = fileset.unions (
+    lib.concatMap lib.attrValues (lib.attrValues (removeAttrs reads wholeTreeNames))
+  );
   unclaimed = namesIn (
     fileset.difference root (
-      fileset.unions (
+      fileset.unions [
         claimed
-        ++ [
-          readByNix
-          unread
-        ]
-      )
+        readByNix
+        unread
+      ]
     )
   );
+  contradictory = namesIn (fileset.intersection claimed unread);
 
   sourceOf =
     parts:
@@ -135,6 +136,10 @@ in
     assert lib.assertMsg (unclaimed == [ ]) (
       "nix/files.nix: no check says that it reads these. Add each to reads, or to unread "
       + "if only ${lib.concatStringsSep " and " wholeTreeNames} do: ${toString unclaimed}"
+    );
+    assert lib.assertMsg (contradictory == [ ]) (
+      "nix/files.nix: a check reads these, and unread lists them too. Take each out of one: "
+      + toString contradictory
     );
     lib.mapAttrs (_: sourceOf) reads;
 

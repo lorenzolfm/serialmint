@@ -208,10 +208,6 @@
             // {
               pnameSuffix = "-tests";
               src = sources.tests;
-              preBuild = ''
-                ${seesEveryTest}
-                touch "$NIX_BUILD_TOP/deps-unpacked"
-              '';
               nativeBuildInputs = testCommon.nativeBuildInputs ++ [
                 pkgs.cargo-nextest
                 sandboxTestPostgres
@@ -221,6 +217,7 @@
 
               NEXTEST_SHOW_PROGRESS = "counter";
               buildPhaseCargoCommand = ''
+                ${seesEveryTest}
                 (
                   trap 'exec 8>&-; test-postgres remove' EXIT
 
@@ -1144,6 +1141,7 @@
             // pkgs.lib.optionalAttrs deploys {
               deploy = import ./nix/deploy.nix (shippedAt commit // { inherit pkgs; });
             };
+          packages = packagesAt (self.rev or null);
 
           checks = {
             inherit
@@ -1189,7 +1187,7 @@
             // pkgs.lib.listToAttrs (
               map (output: {
                 name = pkgs.lib.replaceStrings [ "{system}" ] [ system ] output;
-                value = (packagesAt checkedCommit).${outputOf output};
+                value = packages.${outputOf output};
               }) (ci.nix.extra_outputs or [ ])
             );
 
@@ -1218,9 +1216,6 @@
           inherit filters jobs oneJobPerBuild;
 
           packages =
-            let
-              packages = packagesAt (self.rev or null);
-            in
             packages
             // pkgs.lib.optionalAttrs deploys {
               deploy =
