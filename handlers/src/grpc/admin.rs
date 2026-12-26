@@ -1260,9 +1260,10 @@ const fn logged_transactions(handled: u16) -> u16 {
 
 const TRANSACTIONS_MAX: u16 = logged_transactions(TRANSACTIONS_AROUND_HASH);
 
-const fn assert_fixed_budget(transactions: u16) {
+const fn fixed_budget(transactions: u16) -> database::Budget {
     assert!(transactions >= TRANSACTIONS_LOGGED, "every admin RPC opens and answers a log");
     assert!(transactions <= TRANSACTIONS_MAX, "every admin RPC is within the max budget");
+    database::Budget::of(transactions)
 }
 
 const _: () = {
@@ -1383,45 +1384,59 @@ impl<S: features::cron::Schedule + 'static, H> Logged<S, H> {
         })
         .await
     }
+
+    async fn run_audited<Q, R, Handler, Handled>(
+        &self,
+        request: tonic::Request<Q>,
+        handler: Handler,
+    ) -> Result<R, tonic::Status>
+    where
+        Q: kept::Kept + crate::grpc::whole::Whole + 'static,
+        R: Send + 'static,
+        Handler: FnOnce(
+                std::sync::Arc<Admin<S>>,
+                crate::grpc::admin::audited::PermittedCall,
+                tonic::Request<Q::Whole>,
+            ) -> Handled
+            + Send
+            + 'static,
+        Handled: Future<Output = crate::grpc::admin::audited::Recorded<R>> + Send,
+    {
+        let admin = std::sync::Arc::clone(&self.admin);
+        let budget = database::Budget::of(crate::grpc::admin::audited::TRANSACTIONS);
+        self.run(budget, async move {
+            let call = crate::grpc::admin::audited::PermittedCall::from_request(&admin, &request)?;
+            let recorded = match crate::grpc::whole::request(request) {
+                Ok(request) => handler(admin, call, request).await,
+                Err(status) => call.refuse(status).await,
+            };
+            recorded.into_result()
+        })
+        .await
+    }
 }
 
 macro_rules! session_mode {
     (
         $mode:ident $(<const $transactions:ident: u16>)?,
-        $request_ty:ident: $bound:path,
+        $message:ident: $bound:path,
         session = $session:ty,
+        answer<$answered:ident> = $answer:ty,
         check = { $($check:tt)* },
         call($logged:ident, $request:ident, $handler:ident) => $body:expr $(,)?
     ) => {
-        session_mode!(
-            $mode $(<const $transactions: u16>)?,
-            $request_ty: $bound,
-            session = $session,
-            answer<R> = Result<R, tonic::Status>,
-            check = { $($check)* },
-            call($logged, $request, $handler) => $body
-        );
-    };
-    (
-        $mode:ident $(<const $transactions:ident: u16>)?,
-        $request_ty:ident: $bound:path,
-        session = $session:ty,
-        answer<$answer_r:ident> = $answer:ty,
-        check = { $($check:tt)* },
-        call($logged:ident, $request:ident, $handler:ident) => $body:expr $(,)?
-    ) => {
-        impl<$(const $transactions: u16,)? $request_ty> SessionMode<$request_ty>
+        impl<$(const $transactions: u16,)? $message> SessionMode<$message>
             for $mode $(<$transactions>)?
         where
-            $request_ty: kept::Kept + $bound + crate::grpc::whole::Whole + 'static,
+            $message: kept::Kept + $bound + crate::grpc::whole::Whole + 'static,
         {
             type Session = $session;
 
-            type Answer<$answer_r: Send + 'static> = $answer;
+            type Answer<$answered: Send + 'static> = $answer;
 
             fn call<S, H, R, Handler, Handled>(
                 $logged: &Logged<S, H>,
-                $request: tonic::Request<$request_ty>,
+                $request: tonic::Request<$message>,
                 $handler: Handler,
             ) -> impl Future<Output = Result<R, tonic::Status>> + Send
             where
@@ -1430,7 +1445,7 @@ macro_rules! session_mode {
                 Handler: FnOnce(
                         std::sync::Arc<Admin<S>>,
                         Self::Session,
-                        tonic::Request<<$request_ty as crate::grpc::whole::Whole>::Whole>,
+                        tonic::Request<<$message as crate::grpc::whole::Whole>::Whole>,
                     ) -> Handled
                     + Send
                     + 'static,
@@ -1451,6 +1466,7 @@ session_mode!(
     Anonymous<const TRANSACTIONS: u16>,
     Q: FixedBudget,
     session = (),
+    answer<R> = Result<R, tonic::Status>,
     check = {
         assert!(
             matches!(Q::RPC.session(), features::admin_permissions::Session::None),
@@ -1460,10 +1476,9 @@ session_mode!(
             matches!(Q::RPC.access(), features::admin_permissions::Access::SelfService),
             "an RPC called without a session is one every admin may call"
         );
-        assert_fixed_budget(TRANSACTIONS);
     },
     call(logged, request, handler) =>
-        logged.without_session(database::Budget::of(TRANSACTIONS), request, handler),
+        logged.without_session(const { fixed_budget(TRANSACTIONS) }, request, handler),
 );
 
 struct SignedIn<const TRANSACTIONS: u16>;
@@ -1472,6 +1487,7 @@ session_mode!(
     SignedIn<const TRANSACTIONS: u16>,
     Q: FixedBudget,
     session = features::admin_sessions::Token,
+    answer<R> = Result<R, tonic::Status>,
     check = {
         assert!(
             matches!(Q::RPC.session(), features::admin_permissions::Session::Required),
@@ -1481,10 +1497,9 @@ session_mode!(
             matches!(Q::RPC.access(), features::admin_permissions::Access::SelfService),
             "a permissioned RPC of one step runs in the transaction of its log"
         );
-        assert_fixed_budget(TRANSACTIONS);
     },
     call(logged, request, handler) =>
-        logged.run_with_session(database::Budget::of(TRANSACTIONS), request, handler),
+        logged.run_with_session(const { fixed_budget(TRANSACTIONS) }, request, handler),
 );
 
 struct Audited;
@@ -1508,18 +1523,7 @@ session_mode!(
             "a permissioned RPC of one step runs in one transaction"
         );
     },
-    call(logged, request, handler) => {
-        let admin = std::sync::Arc::clone(&logged.admin);
-        let budget = database::Budget::of(crate::grpc::admin::audited::TRANSACTIONS);
-        logged.run(budget, async move {
-            let call = crate::grpc::admin::audited::PermittedCall::from_request(&admin, &request)?;
-            let recorded = match crate::grpc::whole::request(request) {
-                Ok(request) => handler(admin, call, request).await,
-                Err(status) => call.refuse(status).await,
-            };
-            recorded.into_result()
-        })
-    },
+    call(logged, request, handler) => logged.run_audited(request, handler),
 );
 
 struct StepUp;
@@ -1528,6 +1532,7 @@ session_mode!(
     StepUp,
     Q: SteppedUp,
     session = features::admin_sessions::Token,
+    answer<R> = Result<R, tonic::Status>,
     check = {
         assert!(
             matches!(Q::RPC.session(), features::admin_permissions::Session::Required),
@@ -3445,20 +3450,24 @@ mod tests {
     }
 
     #[test]
-    fn a_fixed_budget_accepts_the_logged_minimum_and_max_bounds() {
-        crate::grpc::admin::assert_fixed_budget(crate::grpc::admin::TRANSACTIONS_LOGGED);
-        crate::grpc::admin::assert_fixed_budget(crate::grpc::admin::TRANSACTIONS_MAX);
+    fn a_fixed_budget_holds_the_transactions_it_is_made_of_up_to_each_bound() {
+        for transactions in
+            [crate::grpc::admin::TRANSACTIONS_LOGGED, crate::grpc::admin::TRANSACTIONS_MAX]
+        {
+            let budget = crate::grpc::admin::fixed_budget(transactions);
+            assert_eq!(budget.transactions(), transactions);
+        }
     }
 
     #[test]
     #[should_panic = "every admin RPC opens and answers a log"]
     fn a_fixed_budget_rejects_below_the_logged_minimum() {
-        crate::grpc::admin::assert_fixed_budget(crate::grpc::admin::TRANSACTIONS_LOGGED - 1);
+        crate::grpc::admin::fixed_budget(crate::grpc::admin::TRANSACTIONS_LOGGED - 1);
     }
 
     #[test]
     #[should_panic = "every admin RPC is within the max budget"]
     fn a_fixed_budget_rejects_above_the_max() {
-        crate::grpc::admin::assert_fixed_budget(crate::grpc::admin::TRANSACTIONS_MAX + 1);
+        crate::grpc::admin::fixed_budget(crate::grpc::admin::TRANSACTIONS_MAX + 1);
     }
 }
