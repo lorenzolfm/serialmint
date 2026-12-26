@@ -2376,6 +2376,17 @@ pub enum InactiveDispatch {
     Finished,
 }
 
+impl std::fmt::Display for InactiveDispatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::Dead { revivals: 1 } => f.write_str("dead after 1 revival"),
+            Self::Dead { revivals } => write!(f, "dead after {revivals} revivals"),
+            Self::Expired => f.write_str("expired"),
+            Self::Finished => f.write_str("finished"),
+        }
+    }
+}
+
 impl InactiveDispatch {
     fn from_state(state: database::queries::outbox::MessageState) -> Option<Self> {
         match state {

@@ -72,13 +72,18 @@ serialmint admin keysets rotate --input-fee 50 --expected-active-keyset-id "$act
    of 50 ppk at index 1, the prompt looks like this with the ID shortened.
 
    ```text
-   Rotate active sat keyset 01... (index 1, fee_ppk=50) to new fee_ppk=50? Type yes to confirm:
+   Requested changes at https://mint.example.com:443/
+     active_keyset_id: 01...
+     active_derivation_index: 1
+     active_input_fee_ppk: 50
+     new_input_fee_ppk: 50
+   Rotate the active sat keyset? Type yes to confirm:
    ```
 
-   With an explicit ID the prompt shows only that ID and the new fee. Compare the values
-   with your plan. A rotation since your pre-flight check can change the current fee.
-   Type `yes` only if everything matches. Any other answer stops before the CLI calls
-   `RotateKeyset`. With `--yes` there is no such prompt.
+   With an explicit ID the changes list only that ID and the new fee. Compare the endpoint
+   and the values with your plan. A rotation since your pre-flight check can change the
+   current fee. Type `yes` only if everything matches. Any other answer stops before the CLI
+   calls `RotateKeyset`. With `--yes` there is no such prompt.
 
 2. Enter your password. If enrolled, use a fresh six-digit TOTP or an unused recovery code.
    If you just signed in with TOTP, wait for the next code. Leave the second prompt blank
