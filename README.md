@@ -358,10 +358,9 @@ Add `--json` to `whoami`, `list`, `permissions list`, `mcp-tokens list`, `crons 
 and errors still go to stderr as text.
 
 `mcp-tokens revoke`, `crons disable`, `keysets rotate`, `melts reconcile`, `messages revive` and
-`messages dismiss` ask you to type `yes` when stdin and stderr are terminals. If either is
-redirected, pass `--yes`.
-`controls set` does the same when it would stop minting or melting, and shows the endpoint and the
-requested changes above the question.
+`messages dismiss` show the endpoint and the requested changes, then ask you to type `yes` when
+stdin and stderr are terminals. If either is redirected, pass `--yes`. `controls set` does the same
+when it would stop minting or melting.
 `--yes` never skips the password, the second factor or the payment preimage.
 
 ```sh

@@ -2107,23 +2107,6 @@ impl Io<'_> {
             .to_owned())
     }
 
-    async fn confirm(
-        &mut self,
-        yes: bool,
-        prompt: &str,
-        abort_message: &str,
-    ) -> Result<(), String> {
-        self.ensure_confirmable(yes)?;
-        if yes {
-            return Ok(());
-        }
-        let confirmation = self.prompt_line(prompt).await?;
-        if confirmation.as_str() != "yes" {
-            return Err(abort_message.to_owned());
-        }
-        Ok(())
-    }
-
     fn write_stdout(
         &mut self,
         write: impl FnOnce(&mut dyn std::io::Write) -> std::io::Result<()>,
@@ -3289,7 +3272,7 @@ impl AdminSession<'_> {
         &self,
         io: &mut Io<'_>,
         yes: bool,
-        changes: &[(&str, String)],
+        changes: &[(&'static str, String)],
         prompt: &str,
         abort_message: &str,
     ) -> Result<(), String> {
@@ -3299,7 +3282,11 @@ impl AdminSession<'_> {
         }
         write_requested_changes(io.prompt, self.endpoint, changes)
             .map_err(|error| format!("prompt: {error}"))?;
-        io.confirm(false, prompt, abort_message).await
+        let confirmation = io.prompt_line(prompt).await?;
+        if confirmation.as_str() != "yes" {
+            return Err(abort_message.to_owned());
+        }
+        Ok(())
     }
 }
 
@@ -3470,15 +3457,16 @@ async fn run_authenticated(
         },
         Action::McpTokensRevoke { public_id, yes, json } => {
             let public_id = public_id.to_string();
-            io.confirm(
-                yes,
-                &format!(
-                    "Revoke MCP token {public_id}? Whatever uses it is refused from its next \
-                     request on, and this can't be undone. Type yes to confirm"
-                ),
-                "MCP token revocation aborted",
-            )
-            .await?;
+            session
+                .confirm(
+                    io,
+                    yes,
+                    &[("public_id", public_id.clone()), ("action", "revoke MCP token".to_owned())],
+                    "Whatever uses this token is refused from its next request on, and this can't \
+                     be undone. Type yes to confirm",
+                    "MCP token revocation aborted",
+                )
+                .await?;
             let request =
                 crate::proto::admin::RevokeMcpTokenRequest { public_id: public_id.clone() };
             session.call(request, AdminClient::revoke_mcp_token).await?;
@@ -3524,8 +3512,8 @@ async fn run_authenticated(
         },
         Action::KeysetsRotate { input_fee_ppk, expected_active_keyset_id, yes, json } => {
             io.ensure_confirmable(yes)?;
-            let (keyset_id, details, mut changes) = if let Some(id) = expected_active_keyset_id {
-                (id, String::new(), vec![("active_keyset_id", id.to_string())])
+            let (keyset_id, mut changes) = if let Some(id) = expected_active_keyset_id {
+                (id, vec![("active_keyset_id", id.to_string())])
             } else {
                 let listed = session
                     .call(crate::proto::admin::ListKeysetsRequest {}, AdminClient::list_keysets)
@@ -3541,16 +3529,12 @@ async fn run_authenticated(
                     return Err("server returned more than one active sat keyset".to_owned());
                 }
                 let id = parse_active_keyset_id("ListKeysets", &active.keyset_id)?;
-                let details = format!(
-                    " (index {}, fee_ppk={})",
-                    active.derivation_index, active.input_fee_parts_per_thousand,
-                );
                 let changes = vec![
                     ("active_keyset_id", id.to_string()),
                     ("active_derivation_index", active.derivation_index.to_string()),
                     ("active_input_fee_ppk", active.input_fee_parts_per_thousand.to_string()),
                 ];
-                (id, details, changes)
+                (id, changes)
             };
             changes.push(("new_input_fee_ppk", input_fee_ppk.get().to_string()));
             session
@@ -3558,11 +3542,7 @@ async fn run_authenticated(
                     io,
                     yes,
                     &changes,
-                    &format!(
-                        "Rotate active sat keyset {keyset_id}{details} to new fee_ppk={}? \
-                         Type yes to confirm",
-                        input_fee_ppk.get()
-                    ),
+                    "Rotate the active sat keyset? Type yes to confirm",
                     "keyset rotation aborted",
                 )
                 .await?;
@@ -3794,8 +3774,9 @@ fn controls_stop(
 fn write_requested_changes(
     out: &mut dyn std::io::Write,
     endpoint: &AdminEndpoint,
-    changes: &[(&str, String)],
+    changes: &[(&'static str, String)],
 ) -> std::io::Result<()> {
+    assert_ne!(changes, []);
     writeln!(out, "Requested changes at {endpoint}")?;
     for (label, value) in changes {
         writeln!(out, "  {label}: {}", crate::commands::escape_argument(value))?;
@@ -3823,15 +3804,6 @@ fn controls_changes(
         },
     }
     changes
-}
-
-#[cfg(test)]
-fn write_requested_controls(
-    out: &mut dyn std::io::Write,
-    endpoint: &AdminEndpoint,
-    update: &features::operational_controls::Update,
-) -> std::io::Result<()> {
-    write_requested_changes(out, endpoint, &controls_changes(update))
 }
 
 async fn confirm_controls_stop(
@@ -8006,14 +7978,9 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                         )
                     },
                     "/serialmint.admin.v1.AdminService/GetControls" => {
-                        prost::Message::encode_to_vec(&crate::proto::admin::GetControlsResponse {
-                            mint_disabled: false,
-                            melt_disabled: false,
-                            motd: None,
-                            effective_motd: None,
-                            last_change: None,
-                            limits: None,
-                        })
+                        prost::Message::encode_to_vec(
+                            &crate::proto::admin::GetControlsResponse::default(),
+                        )
                     },
                     "/serialmint.admin.v1.AdminService/SetControls" => {
                         let decoded: crate::proto::admin::SetControlsRequest =
@@ -8128,7 +8095,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         assert_eq!(list_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(*rotated_ids.lock().unwrap(), [ACTIVE_KEYSET_ID]);
         assert!(prompt.contains(ACTIVE_KEYSET_ID), "{prompt}");
-        assert!(prompt.contains("fee_ppk=75"), "{prompt}");
+        assert!(prompt.contains("  new_input_fee_ppk: 75\n"), "{prompt}");
         assert!(output.contains(&format!("rotated to {ROTATED_KEYSET_ID}")), "{output}");
 
         let disable_args = ["crons", "disable", "settle-pending-melts"];
@@ -8635,8 +8602,15 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         )
         .await
         .unwrap();
-        assert!(prompt.contains(&initial_keyset_id), "{prompt}");
-        assert!(prompt.contains("(index 0, fee_ppk=0) to new fee_ppk=50?"), "{prompt}");
+        assert!(
+            prompt.starts_with(&format!(
+                "Requested changes at {endpoint}\n  active_keyset_id: {initial_keyset_id}\n  \
+                 active_derivation_index: 0\n  active_input_fee_ppk: 0\n  \
+                 new_input_fee_ppk: 50\n\
+                 Rotate the active sat keyset? Type yes to confirm: "
+            )),
+            "{prompt}",
+        );
         assert!(out.contains("rotated to "), "{out}");
         assert!(out.contains("index=1 fee_ppk=50"), "{out}");
         assert!(!out.contains(new_password), "{out}");
@@ -8653,7 +8627,8 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         )
         .await
         .unwrap();
-        assert!(prompt.contains(&format!("{active_id} to new fee_ppk=0?")), "{prompt}");
+        let summary = format!("  active_keyset_id: {active_id}\n  new_input_fee_ppk: 0\n");
+        assert!(prompt.contains(&summary), "{prompt}");
         assert!(out.contains("rotated to "), "{out}");
         assert!(out.contains("index=2 fee_ppk=0"), "{out}");
         assert!(!out.contains(new_password), "{out}");
@@ -12807,7 +12782,8 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                 features::operational_controls::Update::new(mint_disabled, melt_disabled, motd)
                     .unwrap();
             let mut out = Vec::new();
-            crate::admin_cli::write_requested_controls(&mut out, &endpoint, &update).unwrap();
+            let changes = crate::admin_cli::controls_changes(&update);
+            crate::admin_cli::write_requested_changes(&mut out, &endpoint, &changes).unwrap();
             assert_eq!(
                 String::from_utf8(out).unwrap(),
                 format!("Requested changes at https://mint.example:9443/\n{expected}"),
@@ -12867,6 +12843,22 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             ),
         );
 
+        let token_id = "01955555-5555-7555-8555-555555555555";
+        let revoke_args = ["mcp-tokens", "revoke", token_id];
+        for bad in bad_replies {
+            let err = run_cli(&endpoint, &token_path, &revoke_args, bad).await.unwrap_err();
+            assert_eq!(err, "MCP token revocation aborted", "{bad:?}");
+        }
+        let (_, prompt) = run_cli(&endpoint, &token_path, &revoke_args, "yes\n").await.unwrap();
+        assert_eq!(
+            prompt,
+            format!(
+                "{header}  public_id: {token_id}\n  action: revoke MCP token\n\
+                 Whatever uses this token is refused from its next request on, and this can't be \
+                 undone. Type yes to confirm: "
+            ),
+        );
+
         let rotate_args = [
             "keysets",
             "rotate",
@@ -12884,8 +12876,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         assert!(
             prompt.starts_with(&format!(
                 "{header}  active_keyset_id: {ACTIVE_KEYSET_ID}\n  new_input_fee_ppk: 75\n\
-                 Rotate active sat keyset {ACTIVE_KEYSET_ID} to new fee_ppk=75? \
-                 Type yes to confirm: "
+                 Rotate the active sat keyset? Type yes to confirm: "
             )),
             "{prompt}",
         );
@@ -13008,7 +12999,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             "{prompt}",
         );
 
-        assert_eq!(mutations.lock().unwrap().len(), 10);
+        assert_eq!(mutations.lock().unwrap().len(), 11);
         shutdown.send(()).unwrap();
         server.await.unwrap().unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
