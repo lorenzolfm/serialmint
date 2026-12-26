@@ -49,9 +49,7 @@ fn satoshis(total: i64) -> Result<u64, crate::Error> {
     u64::try_from(total).map_err(|_| invalid_total())
 }
 
-fn sum_liabilities(outstanding: i64, paid_unminted: i64) -> Result<u64, crate::Error> {
-    let outstanding = satoshis(outstanding)?;
-    let paid_unminted = satoshis(paid_unminted)?;
+fn sum_liabilities(outstanding: u64, paid_unminted: u64) -> Result<u64, crate::Error> {
     outstanding.checked_add(paid_unminted).ok_or_else(invalid_total)
 }
 
@@ -61,7 +59,7 @@ pub async fn liabilities_satoshis(
     let totals = diesel::select(LiabilitiesTotals::as_select())
         .load_one::<LiabilitiesTotals>(connection)
         .await?;
-    sum_liabilities(totals.outstanding, totals.paid_unminted)
+    sum_liabilities(satoshis(totals.outstanding)?, satoshis(totals.paid_unminted)?)
 }
 
 pub async fn snapshot(
@@ -83,8 +81,7 @@ pub async fn snapshot(
         }
     }
     let paid_unminted_satoshis = satoshis(quotes.paid_unminted)?;
-    let liabilities_satoshis =
-        outstanding_satoshis.checked_add(paid_unminted_satoshis).ok_or_else(invalid_total)?;
+    let liabilities_satoshis = sum_liabilities(outstanding_satoshis, paid_unminted_satoshis)?;
     Ok(Snapshot {
         balances,
         outstanding_satoshis,
@@ -98,16 +95,24 @@ pub async fn snapshot(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn sum_liabilities_adds_non_negative_totals_and_rejects_negative_values() {
+    fn satoshis_takes_zero_and_above_and_refuses_a_negative_total() {
+        assert_eq!(super::satoshis(0).unwrap(), 0);
+        assert_eq!(super::satoshis(i64::MAX).unwrap(), i64::MAX.cast_unsigned());
+        for negative in [-1, i64::MIN] {
+            assert!(matches!(
+                super::satoshis(negative),
+                Err(crate::Error::Query(diesel::result::Error::DeserializationError(_)))
+            ));
+        }
+    }
+
+    #[test]
+    fn sum_liabilities_adds_up_to_the_largest_total_and_refuses_an_overflow() {
         assert_eq!(super::sum_liabilities(0, 0).unwrap(), 0);
         assert_eq!(super::sum_liabilities(120, 45).unwrap(), 165);
-        assert_eq!(super::sum_liabilities(i64::MAX, i64::MAX).unwrap(), u64::MAX - 1);
+        assert_eq!(super::sum_liabilities(u64::MAX - 1, 1).unwrap(), u64::MAX);
         assert!(matches!(
-            super::sum_liabilities(-1, 10),
-            Err(crate::Error::Query(diesel::result::Error::DeserializationError(_)))
-        ));
-        assert!(matches!(
-            super::sum_liabilities(10, -1),
+            super::sum_liabilities(u64::MAX, 1),
             Err(crate::Error::Query(diesel::result::Error::DeserializationError(_)))
         ));
     }

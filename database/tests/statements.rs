@@ -587,26 +587,12 @@ async fn with_no_provider_a_statement_records_nothing() {
 }
 
 #[tokio::test]
-async fn liabilities_satoshis_runs_one_statement_without_scanning_melt_quotes() {
+async fn liabilities_satoshis_runs_one_statement_and_never_reads_melt_quotes() {
     let (test_database, database) = setup().await.unwrap();
     let (client, connection) =
         tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
     tokio::spawn(connection);
-
-    client
-        .execute(
-            "INSERT INTO melt_quotes (
-               quote_sha256, unit, amount, fee_reserve, request, payment_hash,
-               created_at, expires_at, pending_at, pay_message_id, state_version
-             ) VALUES (
-               decode(repeat('c1', 32), 'hex'), 'sat', 50, 4, 'lnbc500n1p0stmt',
-               decode(repeat('c2', 32), 'hex'),
-               now(), now() + INTERVAL '15 minutes', now(), 1, 1
-             )",
-            &[],
-        )
-        .await
-        .unwrap();
+    client.batch_execute("ALTER TABLE melt_quotes RENAME TO melt_quotes_gone").await.unwrap();
 
     let recorded = Recorded::start();
     let liabilities = database
@@ -636,26 +622,14 @@ async fn liabilities_satoshis_runs_one_statement_without_scanning_melt_quotes() 
         )]
     );
 
-    let plan_lines: Vec<String> = client
-        .query("EXPLAIN (FORMAT TEXT) SELECT outstanding_satoshis(), paid_unminted_satoshis()", &[])
+    let snapshot_error = database
+        .read(async |connection| database::queries::solvency::snapshot(connection).await)
         .await
-        .unwrap()
-        .into_iter()
-        .map(|row| row.get::<_, String>(0))
-        .collect();
-    let plan = plan_lines.join("\n");
-    assert!(!plan.contains("melt_quotes"), "{plan}");
-
-    drop(database);
-    let scans: i64 = client
-        .query_one(
-            "SELECT COALESCE(seq_scan, 0) + COALESCE(idx_scan, 0)
-             FROM pg_stat_user_tables
-             WHERE relname = 'melt_quotes'",
-            &[],
-        )
-        .await
-        .unwrap()
-        .get(0);
-    assert_eq!(scans, 0);
+        .err()
+        .expect("a snapshot reads melt_quotes, so it fails without the table");
+    let database::Error::Query(diesel::result::Error::DatabaseError(_, refusal)) = &snapshot_error
+    else {
+        panic!("{snapshot_error:?}");
+    };
+    assert_eq!(refusal.message(), "relation \"melt_quotes\" does not exist");
 }
