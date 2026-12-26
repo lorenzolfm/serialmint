@@ -2,33 +2,46 @@ use tracing::Instrument as _;
 
 pub const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
 
-pub const RETRY_AFTER_MIN: std::time::Duration = std::time::Duration::from_millis(1);
+#[cfg(test)]
+pub(crate) const RETRY_AFTER_MIN: std::time::Duration = std::time::Duration::from_millis(1);
 
-pub const RETRY_AFTER_MAX: std::time::Duration = std::time::Duration::from_mins(5);
+#[cfg(test)]
+pub(crate) const RETRY_AFTER_MAX: std::time::Duration = std::time::Duration::from_mins(5);
 
 pub const OPEN_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(10);
 
-pub const OPEN_WAIT_MIN: std::time::Duration = std::time::Duration::from_millis(1);
+#[cfg(test)]
+pub(crate) const OPEN_WAIT_MIN: std::time::Duration = std::time::Duration::from_millis(1);
 
 pub const SYNC_HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(45);
 
-pub const SYNC_HEARTBEAT_MIN: std::time::Duration = std::time::Duration::from_millis(1);
+#[cfg(test)]
+pub(crate) const SYNC_HEARTBEAT_MIN: std::time::Duration = std::time::Duration::from_millis(1);
 
-pub const SYNC_HEARTBEAT_MAX: std::time::Duration = std::time::Duration::from_mins(5);
+#[cfg(test)]
+pub(crate) const SYNC_HEARTBEAT_MAX: std::time::Duration = std::time::Duration::from_mins(5);
 
 const IDLE_SYNC_DELAY: std::time::Duration = crate::lightning::STREAM_IDLE_TIMEOUT;
 
+#[cfg(test)]
 const _: () = assert!(!RETRY_AFTER_MIN.is_zero());
 const _: () = assert!(!RETRY_AFTER.is_zero());
+#[cfg(test)]
 const _: () = assert!(RETRY_AFTER_MIN.as_nanos() <= RETRY_AFTER.as_nanos());
+#[cfg(test)]
 const _: () = assert!(RETRY_AFTER.as_nanos() <= RETRY_AFTER_MAX.as_nanos());
+#[cfg(test)]
 const _: () = assert!(!OPEN_WAIT_MIN.is_zero());
+#[cfg(test)]
 const _: () = assert!(OPEN_WAIT_MIN.as_nanos() <= OPEN_WAIT_MAX.as_nanos());
 const _: () =
     assert!(crate::lightning::SUBSCRIBE_OPEN_TIMEOUT_MAX.as_nanos() < OPEN_WAIT_MAX.as_nanos());
+#[cfg(test)]
 const _: () = assert!(!SYNC_HEARTBEAT_MIN.is_zero());
 const _: () = assert!(!SYNC_HEARTBEAT.is_zero());
+#[cfg(test)]
 const _: () = assert!(SYNC_HEARTBEAT_MIN.as_nanos() <= SYNC_HEARTBEAT.as_nanos());
+#[cfg(test)]
 const _: () = assert!(SYNC_HEARTBEAT.as_nanos() <= SYNC_HEARTBEAT_MAX.as_nanos());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,9 +66,12 @@ impl Subscriber {
             sync_heartbeat: SYNC_HEARTBEAT,
         }
     }
+}
 
+#[cfg(test)]
+impl Subscriber {
     #[must_use]
-    pub const fn retry_after(self, after: std::time::Duration) -> Self {
+    pub(crate) const fn retry_after(self, after: std::time::Duration) -> Self {
         assert!(after.as_nanos() >= RETRY_AFTER_MIN.as_nanos(), "a retry pause of 1ms at least");
         assert!(
             after.as_nanos() <= RETRY_AFTER_MAX.as_nanos(),
@@ -65,7 +81,7 @@ impl Subscriber {
     }
 
     #[must_use]
-    pub const fn open_wait_max(self, wait: std::time::Duration) -> Self {
+    pub(crate) const fn open_wait_max(self, wait: std::time::Duration) -> Self {
         assert!(
             wait.as_nanos() >= OPEN_WAIT_MIN.as_nanos(),
             "a stream-open timeout of 1ms at least"
@@ -78,7 +94,7 @@ impl Subscriber {
     }
 
     #[must_use]
-    pub const fn sync_heartbeat(self, interval: std::time::Duration) -> Self {
+    pub(crate) const fn sync_heartbeat(self, interval: std::time::Duration) -> Self {
         assert!(
             interval.as_nanos() >= SYNC_HEARTBEAT_MIN.as_nanos(),
             "a sync heartbeat of 1ms at least"
