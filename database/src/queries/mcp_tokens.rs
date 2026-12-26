@@ -2,7 +2,6 @@ use crate::Run as _;
 use diesel::expression::SelectableHelper as _;
 use diesel::expression_methods::ExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
-use sha2::Digest as _;
 
 pub const LIFE_MAX: time::Duration = time::Duration::hours(720);
 
@@ -10,33 +9,7 @@ pub const NAME_BYTES_MAX: usize = 64;
 
 pub const PAGE_ROWS: std::num::NonZeroU16 = std::num::NonZeroU16::new(100).unwrap();
 
-pub const TOKEN_BYTES: usize = 32;
-
-pub const DIGEST_BYTES: usize = 32;
-
-const _: () = assert!(size_of::<sha2::digest::Output<sha2::Sha256>>() == DIGEST_BYTES);
-
-#[derive(diesel::expression::AsExpression)]
-#[diesel(sql_type = crate::schema::sql_types::Sha256)]
-pub struct TokenDigest([u8; DIGEST_BYTES]);
-
-impl std::fmt::Debug for TokenDigest {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("TokenDigest(..)")
-    }
-}
-
-impl TokenDigest {
-    #[must_use]
-    pub fn digest(token: &[u8; TOKEN_BYTES]) -> Self {
-        Self(sha2::Sha256::digest(token).into())
-    }
-}
-
-crate::types::sql::delegate_to_sql!(
-    TokenDigest as crate::schema::sql_types::Sha256 => Binary,
-    |value| value.0.as_slice(),
-);
+crate::types::sql::sql_token_digest!();
 
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::expression::AsExpression, diesel::deserialize::FromSqlRow,

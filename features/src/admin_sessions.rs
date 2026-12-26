@@ -1,69 +1,9 @@
-use base64::Engine as _;
-
-pub const TOKEN_TEXT_BYTES: usize = 43;
-
-const _: () =
-    assert!(TOKEN_TEXT_BYTES == (database::queries::admin_sessions::TOKEN_BYTES * 4).div_ceil(3));
-
-type TokenBytes = [u8; database::queries::admin_sessions::TOKEN_BYTES];
-
-pub struct Token(Box<zeroize::Zeroizing<TokenBytes>>);
-
-impl zeroize::ZeroizeOnDrop for Token {}
-
-const _: fn(&Token) = |token| wipes(&*token.0);
-const _: () = assert!(size_of::<Token>() == size_of::<usize>());
-
-const fn wipes<T: zeroize::ZeroizeOnDrop>(_: &T) {}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct NotAToken;
-
-impl std::fmt::Display for NotAToken {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "a session token is {TOKEN_TEXT_BYTES} characters of unpadded base64url")
-    }
-}
-
-impl std::error::Error for NotAToken {}
-
-impl Token {
-    pub(crate) fn generate() -> Result<Self, getrandom::Error> {
-        let mut bytes = Box::new(zeroize::Zeroizing::new([0; _]));
-        getrandom::fill(&mut **bytes)?;
-        Ok(Self(bytes))
-    }
-
-    pub fn from_text(text: &str) -> Result<Self, NotAToken> {
-        if text.len() != TOKEN_TEXT_BYTES {
-            return Err(NotAToken);
-        }
-        let mut bytes = Box::new(zeroize::Zeroizing::new([0; _]));
-        let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode_slice(text, &mut **bytes)
-            .map_err(|_| NotAToken)?;
-        assert_eq!(
-            decoded,
-            database::queries::admin_sessions::TOKEN_BYTES,
-            "a token's text is whole"
-        );
-        Ok(Self(bytes))
-    }
-
-    #[must_use]
-    pub fn to_text(&self) -> zeroize::Zeroizing<String> {
-        let mut text = zeroize::Zeroizing::new(String::with_capacity(TOKEN_TEXT_BYTES));
-        base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode_string(self.0.as_slice(), &mut text);
-        assert_eq!(text.len(), TOKEN_TEXT_BYTES);
-        assert_eq!(text.capacity(), TOKEN_TEXT_BYTES);
-        text
-    }
-
-    pub(crate) fn digest(&self) -> database::queries::admin_sessions::TokenDigest {
-        database::queries::admin_sessions::TokenDigest::digest(&self.0)
-    }
-}
+crate::bearer_token::bearer_token!(
+    prefix: "",
+    generate: pub(crate),
+    not_a_token: "a session token is 43 characters of unpadded base64url",
+    digest: database::queries::admin_sessions::TokenDigest,
+);
 
 #[derive(Debug)]
 pub enum Error {
