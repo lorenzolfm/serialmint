@@ -1625,8 +1625,7 @@ mod tests {
         let latest = base + std::time::Duration::from_secs(20);
         for at in [later, earlier, latest] {
             loads.record_claim(&[First::ADDRESS]);
-            let delivery =
-                deliveries.spawn(async move { (crate::outbox::SlotId::Outside(0), Some(at)) });
+            let delivery = deliveries.spawn(async move { (crate::outbox::SlotId(0), Some(at)) });
             tokio::task::yield_now().await;
             assert!(delivery.is_finished());
             let drained = crate::outbox::acquire_write_turn(
@@ -1643,7 +1642,7 @@ mod tests {
         assert_eq!(due, Some(earlier));
 
         loads.record_claim(&[First::ADDRESS]);
-        let delivery = deliveries.spawn(async { (crate::outbox::SlotId::Outside(0), None) });
+        let delivery = deliveries.spawn(async { (crate::outbox::SlotId(0), None) });
         tokio::task::yield_now().await;
         assert!(delivery.is_finished());
         drop(guard);
