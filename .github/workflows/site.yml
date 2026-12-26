@@ -97,9 +97,10 @@ jobs:
         run: |
           set -o errexit -o nounset -o pipefail
           body=$(mktemp)
+          page=$(mktemp)
           container=""
           cleanup() {
-            rm -f "$body"
+            rm -f "$body" "$page"
             if [ -n "$container" ]; then
               docker rm --force "$container" > /dev/null 2>&1 || true
             fi
@@ -136,10 +137,12 @@ jobs:
             exit 1
           fi
 
+          (cd site && awk -f inline.awk index.html) > "$page"
+
           check_asset() {
             local path="$1" file="$2" expected_type="$3" result status content_type size
-            if [ ! -s "site/${file}" ]; then
-              echo "site/${file}: missing or empty source file" >&2
+            if [ ! -s "$file" ]; then
+              echo "${file}: missing or empty source file" >&2
               return 1
             fi
             result=$(curl --silent --show-error --connect-timeout 2 --max-time 5 \
@@ -166,21 +169,20 @@ jobs:
                 return 1
                 ;;
             esac
-            if ! cmp --silent "$body" "site/${file}"; then
-              echo "${path}: response body did not match site/${file}" >&2
+            if ! cmp --silent "$body" "$file"; then
+              echo "${path}: response body did not match ${file}" >&2
               return 1
             fi
           }
 
-          check_asset / index.html text/html
-          check_asset /app.js app.js application/javascript
-          check_asset /styles.css styles.css text/css
-          check_asset /favicon.svg favicon.svg image/svg+xml
-          check_asset /coin-eye.svg coin-eye.svg image/svg+xml
-          check_asset /coin-64.svg coin-64.svg image/svg+xml
-          check_asset /share.jpg share.jpg image/jpeg
+          check_asset / "$page" text/html
+          check_asset /favicon.svg site/favicon.svg image/svg+xml
+          check_asset /coin-64.svg site/coin-64.svg image/svg+xml
+          check_asset /admin.webp site/admin.webp image/webp
+          check_asset /admin-phone.webp site/admin-phone.webp image/webp
+          check_asset /share.jpg site/share.jpg image/jpeg
           for font in site/fonts/*/*.woff2; do
-            check_asset "/${font#site/}" "${font#site/}" font/woff2
+            check_asset "/${font#site/}" "$font" font/woff2
           done
 
           logs=$(docker logs "$container" 2>&1)

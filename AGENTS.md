@@ -86,11 +86,10 @@ site-only pull requests; always `true` on pushes to `main`). Downstream `clippy`
   interval and admin method tables in `README.md` against the code), `admin-refusal-drift`
   (`.github/scripts/check-admin-refusal-drift.sh`: the reasons in
   `handlers/src/grpc/admin/refusal.rs` against the messages in `admin/src/lib/api/failure.ts`),
-  the guarded `.env.override` snippet in `README.md` and `site/index.html`, the
-  `Day-2 Runbooks` index in `README.md`, and `docs-drift`
-  (`.github/scripts/check-docs-drift.sh`: the environment variables, `serialmint.*` metrics,
-  crons, `doctor` checks and admin subcommands in the code against `README.md`, `.env` and the
-  top-level help)):
+  the guarded `.env.override` snippet and the `Day-2 Runbooks` index in `README.md`, and
+  `docs-drift` (`.github/scripts/check-docs-drift.sh`: the environment variables, `serialmint.*`
+  metrics, crons, `doctor` checks and admin subcommands in the code against `README.md`, `.env`
+  and the top-level help)):
   ```sh
   dev lint
   ```
@@ -443,8 +442,10 @@ or `.github/workflows/site.yml` changed.
   ```
 - **Smoke test site container image** (build native `linux/amd64` image with `--load`, start
   nginx on an ephemeral host port mapped to container port 8080, verify HTTP 200, byte-for-byte
-  bodies matching `site/`, and content types for `/`, `/app.js`, `/styles.css`, the SVGs,
-  `/share.jpg` and every font, and check nginx logs for errors or warnings):
+  bodies matching `site/`, and content types for `/`, the SVGs, the WebPs, `/share.jpg` and every
+  font, and check nginx logs for errors or warnings). `site/inline.awk` puts `styles.css`,
+  `wordmark.js` and `app.js` into `index.html` when the image is built, so that no cache can pair a
+  page with the scripts or styles of another version:
   ```sh
   docker buildx build --platform linux/amd64 --load -t serialmint-site:smoke \
     -f site/Dockerfile site
