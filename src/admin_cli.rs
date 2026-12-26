@@ -2183,7 +2183,6 @@ macro_rules! second_factor_kind {
 second_factor_kind!(
     crate::proto::admin::sign_in_request::SecondFactor,
     crate::proto::admin::change_password_request::SecondFactor,
-    crate::proto::admin::password_proof::SecondFactor,
 );
 
 async fn prompt_second_factor(io: &mut Io<'_>) -> Result<SecondFactor, String> {
@@ -2886,7 +2885,7 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
                 parts.push(format!("email={}", log_value(&req.email)));
             }
             if let Some(factor) = req.second_factor {
-                parts.push(format!("second_factor={}", SecondFactorKind::kind(&factor)));
+                parts.push(format!("second_factor={}", factor.kind()));
             }
         },
         features::admin_permissions::Rpc::ChangePassword => {
@@ -2894,7 +2893,7 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
                 return fallback();
             };
             if let Some(factor) = req.second_factor {
-                parts.push(format!("second_factor={}", SecondFactorKind::kind(&factor)));
+                parts.push(format!("second_factor={}", factor.kind()));
             }
         },
         features::admin_permissions::Rpc::RemoveTotp => {
@@ -9925,6 +9924,48 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             "2026-01-01T00:00:00.+1Z",
         ] {
             assert!(crate::admin_cli::parse_log_timestamp("--until", value).is_err());
+        }
+    }
+
+    #[test]
+    fn decoded_sign_ins_and_password_changes_name_the_factor_given_and_never_its_code() {
+        use prost::Message as _;
+
+        type SignIn = crate::proto::admin::sign_in_request::SecondFactor;
+        type ChangePassword = crate::proto::admin::change_password_request::SecondFactor;
+
+        let code = || "123456".to_owned();
+        for (sign_in, change_password, summary) in [
+            (SignIn::TotpCode(code()), ChangePassword::TotpCode(code()), "second_factor=totp"),
+            (
+                SignIn::RecoveryCode(code()),
+                ChangePassword::RecoveryCode(code()),
+                "second_factor=recovery",
+            ),
+            (SignIn::None(()), ChangePassword::None(()), "second_factor=none"),
+        ] {
+            let sign_in = crate::proto::admin::SignInRequest {
+                second_factor: Some(sign_in),
+                ..Default::default()
+            };
+            assert_eq!(
+                crate::admin_cli::decode_request_body(
+                    "/serialmint.admin.v1.AdminService/SignIn",
+                    &sign_in.encode_to_vec(),
+                ),
+                summary,
+            );
+            let change_password = crate::proto::admin::ChangePasswordRequest {
+                second_factor: Some(change_password),
+                ..Default::default()
+            };
+            assert_eq!(
+                crate::admin_cli::decode_request_body(
+                    "/serialmint.admin.v1.AdminService/ChangePassword",
+                    &change_password.encode_to_vec(),
+                ),
+                summary,
+            );
         }
     }
 
