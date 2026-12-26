@@ -338,34 +338,49 @@ const fn tls_bundle_status(
     }
 }
 
-fn describe_postgres_ca_bundle(assessment: database_runtime::TlsBundleValidity) -> String {
+struct TlsBundleWording {
+    single_active_prefix: &'static str,
+    single_unusable_prefix: &'static str,
+    unusable_prefix: &'static str,
+    count_unit: &'static str,
+}
+
+fn describe_tls_bundle(
+    assessment: database_runtime::TlsBundleValidity,
+    wording: &TlsBundleWording,
+    describe_multi_active: impl FnOnce(
+        usize,
+        database_runtime::ActiveCertificates,
+        Option<database_runtime::ExpiredCertificates>,
+        Option<database_runtime::NotYetValidCertificates>,
+    ) -> String,
+) -> String {
     let total = assessment.total();
     let unusable = |detail: &str| {
-        format!(
-            "DATABASE_TLS_CERT has no currently valid certificate ({total} in bundle: {detail})"
-        )
+        format!("{} ({total} {}: {detail})", wording.unusable_prefix, wording.count_unit)
     };
     match assessment {
         database_runtime::TlsBundleValidity::Active { active, .. } if total == 1 => {
-            format!("custom CA {}", format_active_certificate(active.soonest))
+            format!(
+                "{} {}",
+                wording.single_active_prefix,
+                format_active_certificate(active.soonest)
+            )
         },
         database_runtime::TlsBundleValidity::Active { active, expired, not_yet_valid } => {
-            let parts: Vec<String> = expired
-                .map(format_expired_certificates)
-                .into_iter()
-                .chain([format_active_certificates(active)])
-                .chain(not_yet_valid.map(format_not_yet_valid_certificates))
-                .collect();
-            format!("custom CA bundle ({total} certificates): {}", parts.join("; "))
+            describe_multi_active(total, active, expired, not_yet_valid)
         },
-        database_runtime::TlsBundleValidity::Expired(expired) if total == 1 => {
-            format!("DATABASE_TLS_CERT expired at {}", format_utc(expired.latest_not_after))
-        },
+        database_runtime::TlsBundleValidity::Expired(expired) if total == 1 => format!(
+            "{} expired at {}",
+            wording.single_unusable_prefix,
+            format_utc(expired.latest_not_after),
+        ),
         database_runtime::TlsBundleValidity::Expired(expired) => {
             unusable(&format_expired_certificates(expired))
         },
         database_runtime::TlsBundleValidity::NotYetValid(not_yet_valid) if total == 1 => format!(
-            "DATABASE_TLS_CERT is not valid until {}",
+            "{} is not valid until {}",
+            wording.single_unusable_prefix,
             format_utc(not_yet_valid.earliest_not_before),
         ),
         database_runtime::TlsBundleValidity::NotYetValid(not_yet_valid) => {
@@ -381,25 +396,44 @@ fn describe_postgres_ca_bundle(assessment: database_runtime::TlsBundleValidity) 
     }
 }
 
+fn describe_postgres_ca_bundle(assessment: database_runtime::TlsBundleValidity) -> String {
+    describe_tls_bundle(
+        assessment,
+        &TlsBundleWording {
+            single_active_prefix: "custom CA",
+            single_unusable_prefix: "DATABASE_TLS_CERT",
+            unusable_prefix: "DATABASE_TLS_CERT has no currently valid certificate",
+            count_unit: "in bundle",
+        },
+        |total, active, expired, not_yet_valid| {
+            let parts: Vec<String> = expired
+                .map(format_expired_certificates)
+                .into_iter()
+                .chain([format_active_certificates(active)])
+                .chain(not_yet_valid.map(format_not_yet_valid_certificates))
+                .collect();
+            format!("custom CA bundle ({total} certificates): {}", parts.join("; "))
+        },
+    )
+}
+
 fn describe_pinned_lnd_certificates(assessment: database_runtime::TlsBundleValidity) -> String {
-    let total = assessment.total();
-    let unusable = |detail: &str| {
-        format!("no pinned certificate is currently valid ({total} pinned: {detail})")
-    };
-    match assessment {
-        database_runtime::TlsBundleValidity::Active { active, .. } if total == 1 => {
-            format!("certificate {}", format_active_certificate(active.soonest))
+    describe_tls_bundle(
+        assessment,
+        &TlsBundleWording {
+            single_active_prefix: "certificate",
+            single_unusable_prefix: "certificate",
+            unusable_prefix: "no pinned certificate is currently valid",
+            count_unit: "pinned",
         },
-        database_runtime::TlsBundleValidity::Active { active, .. }
-            if active.count.get() == total && !active.soonest.expires_soon() =>
-        {
-            format!(
-                "{total} pinned certificates valid (soonest expires at {}, latest at {})",
-                format_utc(active.soonest.not_after),
-                format_utc(active.latest_not_after),
-            )
-        },
-        database_runtime::TlsBundleValidity::Active { active, expired, not_yet_valid } => {
+        |total, active, expired, not_yet_valid| {
+            if active.count.get() == total && !active.soonest.expires_soon() {
+                return format!(
+                    "{total} pinned certificates valid (soonest expires at {}, latest at {})",
+                    format_utc(active.soonest.not_after),
+                    format_utc(active.latest_not_after),
+                );
+            }
             let label = if active.soonest.expires_soon() {
                 "valid certificate".to_owned()
             } else {
@@ -423,27 +457,7 @@ fn describe_pinned_lnd_certificates(assessment: database_runtime::TlsBundleValid
                     .collect();
             format!("{total} pinned certificates: {}", parts.join("; "))
         },
-        database_runtime::TlsBundleValidity::Expired(expired) if total == 1 => {
-            format!("certificate expired at {}", format_utc(expired.latest_not_after))
-        },
-        database_runtime::TlsBundleValidity::Expired(expired) => {
-            unusable(&format_expired_certificates(expired))
-        },
-        database_runtime::TlsBundleValidity::NotYetValid(not_yet_valid) if total == 1 => format!(
-            "certificate is not valid until {}",
-            format_utc(not_yet_valid.earliest_not_before),
-        ),
-        database_runtime::TlsBundleValidity::NotYetValid(not_yet_valid) => {
-            unusable(&format_not_yet_valid_certificates(not_yet_valid))
-        },
-        database_runtime::TlsBundleValidity::ExpiredAndNotYetValid { expired, not_yet_valid } => {
-            unusable(&format!(
-                "{}; {}",
-                format_expired_certificates(expired),
-                format_not_yet_valid_certificates(not_yet_valid),
-            ))
-        },
-    }
+    )
 }
 
 fn format_active_certificate(certificate: database_runtime::ActiveCertificate) -> String {
