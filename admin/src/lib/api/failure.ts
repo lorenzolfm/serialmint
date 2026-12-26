@@ -33,51 +33,7 @@ function reasonIn(error: ConnectError): string | null {
 	return null;
 }
 
-type RefusalReason =
-	| 'FORBIDDEN'
-	| 'NOT_AN_OUTBOX_ADDRESS'
-	| 'NO_SESSION'
-	| 'MUST_CHANGE_PASSWORD'
-	| 'LOCKED_OUT'
-	| 'CHANGED_MEANWHILE'
-	| 'TOTP_ON'
-	| 'TOTP_OFF'
-	| 'NO_TOTP_ENROLMENT'
-	| 'TOTP_ENROLMENT_EXPIRED'
-	| 'NO_ADMIN'
-	| 'NO_ACTIVE_ADMIN'
-	| 'GRANT_TO_ONESELF'
-	| 'REVOKE_OF_ONESELF'
-	| 'ALREADY_GRANTED'
-	| 'NO_LIVE_GRANT'
-	| 'PASSKEYS_FULL'
-	| 'NO_CHALLENGE'
-	| 'CHALLENGE_EXPIRED'
-	| 'PASSKEY_NAME_TAKEN'
-	| 'CREDENTIAL_TAKEN'
-	| 'NO_PASSKEY'
-	| 'NO_LIVE_PASSKEY'
-	| 'NO_STEP_UP_CHALLENGE'
-	| 'STEP_UP_EXPIRED'
-	| 'NOT_A_CRON_KEY'
-	| 'NO_CRON'
-	| 'NO_ACTIVE_KEYSET'
-	| 'ACTIVE_KEYSET_CHANGED'
-	| 'DERIVATION_INDEX_EXHAUSTED'
-	| 'NO_DEAD_MESSAGE'
-	| 'DEAD_MESSAGE_EXPIRED'
-	| 'MESSAGE_NOT_DEAD'
-	| 'MESSAGE_HAS_PENDING_MELT'
-	| 'NO_MELT_QUOTE'
-	| 'MELT_PAYMENT_HASH_MISMATCH'
-	| 'MELT_ALREADY_PAID'
-	| 'MELT_NOT_PENDING'
-	| 'MELT_PREIMAGE_MISMATCH'
-	| 'MELT_DISPATCH_IN_PROGRESS'
-	| 'MELT_ATTEMPT_CHANGED'
-	| 'NO_CONTROL_CHANGE';
-
-const REFUSALS: Record<RefusalReason, string> = {
+const REFUSALS = {
 	FORBIDDEN:
 		'You do not have permission for this action. Ask another admin to grant it under Admins.',
 	NOT_AN_OUTBOX_ADDRESS:
@@ -87,7 +43,7 @@ const REFUSALS: Record<RefusalReason, string> = {
 		'You must change your initial password before continuing. Update it now to proceed.',
 	LOCKED_OUT:
 		'This account is temporarily locked after too many failed sign-ins. ' +
-		'Wait a few minutes and try again.',
+		'The lock can last up to an hour: wait, then try again.',
 	CHANGED_MEANWHILE:
 		'Your password or second factor changed during this request. ' +
 		'Retry the action with your current credentials.',
@@ -122,7 +78,7 @@ const REFUSALS: Record<RefusalReason, string> = {
 	PASSKEY_NAME_TAKEN:
 		'You already have a passkey with that name. Choose a different name and try again.',
 	CREDENTIAL_TAKEN:
-		'This authenticator is already registered as a passkey on your account. ' +
+		'This authenticator already holds a passkey that an admin of this mint uses. ' +
 		'Use a different authenticator.',
 	NO_PASSKEY:
 		'That passkey is no longer on your account. Reload Account to see your current passkeys.',
@@ -140,15 +96,16 @@ const REFUSALS: Record<RefusalReason, string> = {
 	NO_ACTIVE_KEYSET:
 		'There is no active keyset to rotate for this unit. Reload Keysets to check the current state.',
 	ACTIVE_KEYSET_CHANGED:
-		'Another admin rotated the active keyset while this dialog was open. ' +
+		'The keyset you chose to rotate is no longer the active one. ' +
 		'Reload Keysets to check the current active keyset before trying again.',
 	DERIVATION_INDEX_EXHAUSTED:
-		'No more keyset derivation indexes are available for this unit. ' +
-		'Check the mint key configuration before retrying.',
+		'This unit has used its last keyset derivation index, so its keyset cannot be rotated again. ' +
+		'The current keyset stays active.',
 	NO_DEAD_MESSAGE:
-		'That dead message no longer exists. Reload Dead messages to see the current queue.',
+		'That message is no longer dead, or this mint does not handle its address. ' +
+		'Reload Dead messages to see the current queue.',
 	DEAD_MESSAGE_EXPIRED:
-		'That dead message has expired and can no longer be replayed. ' +
+		'That dead message has expired and can no longer be revived. ' +
 		'Reload Dead messages to inspect the remaining items.',
 	MESSAGE_NOT_DEAD:
 		'That message is not in the dead-letter queue. Reload Dead messages to check its current state.',
@@ -158,7 +115,7 @@ const REFUSALS: Record<RefusalReason, string> = {
 	NO_MELT_QUOTE:
 		'No matching melt quote was found. Reload Melts to check the current pending quotes.',
 	MELT_PAYMENT_HASH_MISMATCH:
-		'The quote payment hash changed before your action ran. ' +
+		'The payment hash sent does not match this melt quote. ' +
 		'Reload Melts and verify the quote before trying again.',
 	MELT_ALREADY_PAID:
 		'This melt quote is already marked as paid. Reload Melts to see its updated status.',
@@ -168,17 +125,30 @@ const REFUSALS: Record<RefusalReason, string> = {
 		'That preimage does not match the melt quote payment hash. ' +
 		'Double-check the Lightning payment preimage and try again.',
 	MELT_DISPATCH_IN_PROGRESS:
-		'Outbox payment delivery is still in progress for this melt. ' +
-		'Wait for delivery to finish or inspect it before failing the quote.',
+		'The mint is still paying this melt, so its ecash stays locked. ' +
+		'Wait for the payment to finish, then reload Melts to check its state.',
 	MELT_ATTEMPT_CHANGED:
 		'The payment attempt changed while you were reviewing this melt. ' +
 		'Reload Melts and verify the payment state before trying again.',
+	MCP_TOKEN_NAME_TAKEN:
+		'An MCP token that is not revoked already has that name. ' +
+		'Choose a different name, or revoke that token first.',
+	NO_MCP_TOKEN: 'No MCP token matches that ID. Reload MCP tokens to see the current list.',
+	MCP_TOKEN_REVOKED:
+		'That MCP token is already revoked. Reload MCP tokens to see its current status.',
 	NO_CONTROL_CHANGE:
 		'No operational control changes were selected. Change at least one setting before saving.'
 };
 
-function stripFieldPrefix(text: string): string {
-	return text.replace(/^[a-z][a-z0-9_.]*:\s*/, '');
+function isRefusal(reason: string): reason is keyof typeof REFUSALS {
+	return Object.hasOwn(REFUSALS, reason);
+}
+
+function fieldInWords(text: string): string {
+	return text.replace(
+		/^(?:[a-z][a-z0-9_]*\.)*([a-z][a-z0-9_]*): /,
+		(_, field: string) => `${field.replaceAll('_', ' ')}: `
+	);
 }
 
 function sentence(text: string): string {
@@ -189,10 +159,8 @@ function sentence(text: string): string {
 }
 
 function messageOf(error: ConnectError, reason: string | null): string {
-	if (reason === 'INVALID_FIELD') return sentence(stripFieldPrefix(error.rawMessage));
-	if (reason !== null && Object.hasOwn(REFUSALS, reason)) {
-		return REFUSALS[reason as RefusalReason];
-	}
+	if (reason === 'INVALID_FIELD') return sentence(fieldInWords(error.rawMessage));
+	if (reason !== null && isRefusal(reason)) return REFUSALS[reason];
 	switch (error.code) {
 		case Code.Unavailable:
 			return error.rawMessage
@@ -207,7 +175,7 @@ function messageOf(error: ConnectError, reason: string | null): string {
 				'Check that the mint is running and reachable from this network.'
 			);
 		default:
-			return sentence(stripFieldPrefix(error.rawMessage));
+			return sentence(fieldInWords(error.rawMessage));
 	}
 }
 

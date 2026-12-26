@@ -43,20 +43,10 @@ each_missing() {
 backend_reasons="$(
   awk '
     /^#\[cfg\(test\)\]/ { exit }
-    /^const [A-Z0-9_]+: &str = "[A-Z][A-Z0-9_]*";$/ {
-      line = $0
-      sub(/^[^"]*"/, "", line)
-      sub(/".*$/, "", line)
-      print line
-      next
-    }
-    /^refusals! \{/ { inside = 1; next }
-    inside && /^\}/ { inside = 0; next }
-    inside {
-      rest = $0
-      while (match(rest, /"[A-Z][A-Z0-9_]*"/)) {
-        print substr(rest, RSTART + 1, RLENGTH - 2)
-        rest = substr(rest, RSTART + RLENGTH)
+    {
+      while (match($0, /"[A-Z][A-Z0-9_]*"/)) {
+        print substr($0, RSTART + 1, RLENGTH - 2)
+        $0 = substr($0, RSTART + RLENGTH)
       }
     }
   ' "$refusal_rs"
@@ -65,22 +55,14 @@ parsed "refusal reasons in ${refusal_rs}" "$backend_reasons"
 
 frontend_reasons="$(
   awk '
-    /^const REFUSALS: Record<RefusalReason, string> = \{/ { inside = 1; next }
-    inside && /^\};/ { inside = 0; next }
-    inside && /^[[:space:]]*[A-Z][A-Z0-9_]*:/ {
-      key = $0
-      sub(/^[[:space:]]*/, "", key)
-      sub(/:.*$/, "", key)
-      print key
-      next
+    /^const REFUSALS = \{$/ { inside = 1; next }
+    /^\};$/ { inside = 0 }
+    inside && match($0, /^\t[A-Z][A-Z0-9_]*:/) {
+      print substr($0, 2, RLENGTH - 2)
     }
-    /reason === \x27[A-Z][A-Z0-9_]*\x27/ {
-      rest = $0
-      while (match(rest, /reason === \x27[A-Z][A-Z0-9_]*\x27/)) {
-        item = substr(rest, RSTART + 12, RLENGTH - 13)
-        print item
-        rest = substr(rest, RSTART + RLENGTH)
-      }
+    match($0, /^\tif \(reason === \x27[A-Z][A-Z0-9_]*\x27\) return /) {
+      split($0, quoted, "\x27")
+      print quoted[2]
     }
   ' "$failure_ts"
 )"

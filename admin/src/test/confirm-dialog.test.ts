@@ -134,7 +134,7 @@ test('a failed action stays open with the reason', async () => {
 	await submit();
 	const alert = (await screen.findByRole('alert')).textContent;
 	expect(alert).toBe(
-		'Another admin rotated the active keyset while this dialog was open. ' +
+		'The keyset you chose to rotate is no longer the active one. ' +
 			'Reload Keysets to check the current active keyset before trying again.'
 	);
 	expect(alert).not.toContain('Expected_active_keyset_id');

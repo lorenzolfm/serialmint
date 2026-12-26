@@ -24,9 +24,13 @@ test('an unanswered change is never reported as undone', () => {
 	expect(failure.message).toContain('may still have been made');
 });
 
-test('server text becomes a sentence without raw field prefixes', () => {
+test('server text becomes a sentence that names its field in words', () => {
 	const failure = failureOf(new ConnectError('id: no dead message', Code.NotFound));
-	expect(failure.message).toBe('No dead message.');
+	expect(failure.message).toBe('Id: no dead message.');
+	const same = failureOf(
+		refusal('INVALID_FIELD', 'new_password: the current password', Code.InvalidArgument)
+	);
+	expect(same.message).toBe('New password: the current password.');
 	const dotted = failureOf(
 		refusal(
 			'INVALID_FIELD',
@@ -34,11 +38,11 @@ test('server text becomes a sentence without raw field prefixes', () => {
 			Code.InvalidArgument
 		)
 	);
-	expect(dotted.message).toBe('Must be 64 hex chars.');
+	expect(dotted.message).toBe('Preimage: must be 64 hex chars.');
 	const unknown = failureOf(
 		refusal('FUTURE_REASON', 'expected_active_keyset_id: rotated already', Code.FailedPrecondition)
 	);
-	expect(unknown.message).toBe('Rotated already.');
+	expect(unknown.message).toBe('Expected active keyset id: rotated already.');
 });
 
 test('ACTIVE_KEYSET_CHANGED returns plain operator copy without its raw field prefix', () => {
