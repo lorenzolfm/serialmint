@@ -1,9 +1,3 @@
-DROP FUNCTION melt_fees_satoshis_by_day(TIMESTAMPTZ, INTEGER);
-DROP FUNCTION melted_satoshis_by_day(TIMESTAMPTZ, INTEGER);
-DROP FUNCTION melts_by_day(TIMESTAMPTZ, INTEGER);
-DROP FUNCTION minted_satoshis_by_day(TIMESTAMPTZ, INTEGER);
-DROP FUNCTION mints_by_day(TIMESTAMPTZ, INTEGER);
-
 CREATE FUNCTION admin_activity(
   first_day TIMESTAMPTZ,
   days INTEGER,
@@ -17,8 +11,8 @@ CREATE FUNCTION admin_activity(
     mint_days AS (
       SELECT
         FLOOR(EXTRACT(EPOCH FROM (issued_at - first_day)) / 86400)::INTEGER AS day,
-        COUNT(*)::BIGINT AS mints,
-        COALESCE(SUM(amount_issued), 0)::BIGINT AS minted_satoshis
+        COUNT(*) AS mints,
+        SUM(amount_issued)::BIGINT AS minted_satoshis
       FROM mint_quotes
       WHERE unit = 'sat'
         AND issued_at >= first_day
@@ -27,23 +21,17 @@ CREATE FUNCTION admin_activity(
     ),
     mint_arrays AS (
       SELECT
-        COALESCE(
-          ARRAY_AGG(COALESCE(mint_days.mints, 0) ORDER BY series.day),
-          ARRAY[]::BIGINT[]
-        ) AS mints,
-        COALESCE(
-          ARRAY_AGG(COALESCE(mint_days.minted_satoshis, 0) ORDER BY series.day),
-          ARRAY[]::BIGINT[]
-        ) AS minted_satoshis
+        ARRAY_AGG(COALESCE(mints, 0) ORDER BY day) AS mints,
+        ARRAY_AGG(COALESCE(minted_satoshis, 0) ORDER BY day) AS minted_satoshis
       FROM series
       LEFT JOIN mint_days USING (day)
     ),
     melt_days AS (
       SELECT
         FLOOR(EXTRACT(EPOCH FROM (paid_at - first_day)) / 86400)::INTEGER AS day,
-        COUNT(*)::BIGINT AS melts,
-        COALESCE(SUM(amount), 0)::BIGINT AS melted_satoshis,
-        COALESCE(SUM(fee_paid), 0)::BIGINT AS melt_fees_satoshis
+        COUNT(*) AS melts,
+        SUM(amount)::BIGINT AS melted_satoshis,
+        SUM(fee_paid)::BIGINT AS melt_fees_satoshis
       FROM melt_quotes
       WHERE unit = 'sat'
         AND paid_at >= first_day
@@ -52,18 +40,9 @@ CREATE FUNCTION admin_activity(
     ),
     melt_arrays AS (
       SELECT
-        COALESCE(
-          ARRAY_AGG(COALESCE(melt_days.melts, 0) ORDER BY series.day),
-          ARRAY[]::BIGINT[]
-        ) AS melts,
-        COALESCE(
-          ARRAY_AGG(COALESCE(melt_days.melted_satoshis, 0) ORDER BY series.day),
-          ARRAY[]::BIGINT[]
-        ) AS melted_satoshis,
-        COALESCE(
-          ARRAY_AGG(COALESCE(melt_days.melt_fees_satoshis, 0) ORDER BY series.day),
-          ARRAY[]::BIGINT[]
-        ) AS melt_fees_satoshis
+        ARRAY_AGG(COALESCE(melts, 0) ORDER BY day) AS melts,
+        ARRAY_AGG(COALESCE(melted_satoshis, 0) ORDER BY day) AS melted_satoshis,
+        ARRAY_AGG(COALESCE(melt_fees_satoshis, 0) ORDER BY day) AS melt_fees_satoshis
       FROM series
       LEFT JOIN melt_days USING (day)
     )

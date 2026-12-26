@@ -39,5 +39,4 @@ migrations = [
   "2026-12-23-140000-0000_melt_quote_payment_unavailable",
   "2026-12-23-150000-0000_admin_activity",
   "2026-12-25-120000-0000_mcp",
-  "2026-12-25-130000-0000_admin_activity_single_pass",
 ]

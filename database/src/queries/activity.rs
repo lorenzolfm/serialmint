@@ -4,9 +4,8 @@ pub const DAYS: std::num::NonZeroU8 = std::num::NonZeroU8::new(30).unwrap();
 
 pub const ERRORS_WITHIN: time::Duration = time::Duration::hours(24);
 
-const DAY_SERIES: usize = 5;
-
-const ERROR_COUNTS: usize = 3;
+#[expect(clippy::as_conversions, reason = "a u8 to a usize, which widens")]
+const DAY_COUNT: usize = DAYS.get() as usize;
 
 #[diesel::expression::functions::declare_sql_function]
 extern "SQL" {
@@ -50,10 +49,6 @@ fn out_of_range() -> crate::Error {
 }
 
 fn totals(values: Vec<i64>) -> Result<Vec<u64>, crate::Error> {
-    let expected = DAY_SERIES * usize::from(DAYS.get()) + ERROR_COUNTS;
-    if values.len() != expected {
-        return Err(out_of_range());
-    }
     values.into_iter().map(|value| u64::try_from(value).map_err(|_| out_of_range())).collect()
 }
 
@@ -65,14 +60,13 @@ pub async fn report(connection: &mut crate::ReadConnection<'_>) -> Result<Report
     let since = now - ERRORS_WITHIN;
     let query = diesel::select(admin_activity(first_day, days_count, since));
     let values = totals(query.load_one(connection).await?)?;
-    let day_len = usize::from(DAYS.get());
-    let (day_values, error_values) = values.split_at(DAY_SERIES * day_len);
-    let mut series = day_values.chunks_exact(day_len);
-    let mints = series.next().ok_or_else(out_of_range)?;
-    let minted = series.next().ok_or_else(out_of_range)?;
-    let melts = series.next().ok_or_else(out_of_range)?;
-    let melted = series.next().ok_or_else(out_of_range)?;
-    let fees = series.next().ok_or_else(out_of_range)?;
+    let (series, errors) = values.as_chunks::<DAY_COUNT>();
+    let [mints, minted, melts, melted, fees] = series else {
+        return Err(out_of_range());
+    };
+    let &[failed_cron_runs, dead_messages, unavailable_payments] = errors else {
+        return Err(out_of_range());
+    };
     let mints = mints.iter().copied().zip(minted.iter().copied());
     let melts = melts.iter().copied().zip(melted.iter().copied()).zip(fees.iter().copied());
     let days: Vec<Day> = (0_i64..)
@@ -88,21 +82,8 @@ pub async fn report(connection: &mut crate::ReadConnection<'_>) -> Result<Report
             }
         })
         .collect();
-    assert_eq!(days.len(), day_len);
+    assert_eq!(days.len(), DAY_COUNT);
     assert_eq!(days.last().map(|day| day.start), Some(today), "the last day is today");
-    let &[failed_cron_runs, dead_messages, unavailable_payments] = error_values else {
-        return Err(out_of_range());
-    };
     let errors = Errors { failed_cron_runs, dead_messages, unavailable_payments };
     Ok(Report { days, errors })
-}
-
-#[cfg(feature = "testing")]
-pub async fn days(connection: &mut crate::ReadConnection<'_>) -> Result<Vec<Day>, crate::Error> {
-    Ok(report(connection).await?.days)
-}
-
-#[cfg(feature = "testing")]
-pub async fn errors(connection: &mut crate::ReadConnection<'_>) -> Result<Errors, crate::Error> {
-    Ok(report(connection).await?.errors)
 }

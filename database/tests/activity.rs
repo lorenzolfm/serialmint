@@ -94,20 +94,11 @@ impl Setup {
         self.client.execute(sql, values).await
     }
 
-    async fn days(&self) -> Result<Vec<database::queries::activity::Day>, database::Error> {
+    async fn report(&self) -> Result<database::queries::activity::Report, database::Error> {
         self.database
             .pool()
-            .read(async |connection| database::queries::activity::days(connection).await)
+            .read(async |connection| database::queries::activity::report(connection).await)
             .await
-    }
-
-    async fn errors(&self) -> Result<(u64, u64, u64), database::Error> {
-        let errors = self
-            .database
-            .pool()
-            .read(async |connection| database::queries::activity::errors(connection).await)
-            .await?;
-        Ok((errors.failed_cron_runs, errors.dead_messages, errors.unavailable_payments))
     }
 }
 
@@ -119,18 +110,22 @@ fn totals(day: &database::queries::activity::Day) -> [u64; 5] {
     [day.mints, day.minted_satoshis, day.melts, day.melted_satoshis, day.melt_fees_satoshis]
 }
 
+fn counts(errors: database::queries::activity::Errors) -> [u64; 3] {
+    [errors.failed_cron_runs, errors.dead_messages, errors.unavailable_payments]
+}
+
 #[tokio::test]
 async fn a_mint_with_no_activity_has_thirty_days_of_zeros_that_end_today() {
     let setup = Setup::new().await.unwrap();
 
-    let days = setup.days().await.unwrap();
+    let report = setup.report().await.unwrap();
 
-    assert_eq!(days.len(), 30);
-    for (day, before_today) in days.iter().zip((0..30).rev()) {
+    assert_eq!(report.days.len(), 30);
+    for (day, before_today) in report.days.iter().zip((0..30).rev()) {
         assert_eq!(day.start, TODAY - time::Duration::days(before_today));
         assert_eq!(totals(day), [0; 5]);
     }
-    assert_eq!(setup.errors().await.unwrap(), (0, 0, 0));
+    assert_eq!(counts(report.errors), [0; 3]);
 }
 
 #[tokio::test]
@@ -164,9 +159,10 @@ async fn each_mint_and_melt_counts_on_the_utc_day_it_was_issued_or_paid() {
         1
     );
 
-    let days = setup.days().await.unwrap();
+    let report = setup.report().await.unwrap();
 
-    let active: Vec<_> = days
+    let active: Vec<_> = report
+        .days
         .iter()
         .filter(|day| totals(day) != [0; 5])
         .map(|day| (day.start, totals(day)))
@@ -192,7 +188,13 @@ async fn the_errors_are_the_failed_runs_and_payments_of_a_day_and_each_dead_mess
     ] {
         assert_eq!(setup.insert(RUN, &[&wall(at), &outcome, &key]).await.unwrap(), 1);
     }
-    for (at, dead) in [(NOW, true), (NOW - time::Duration::days(90), true), (NOW, false)] {
+    for (at, dead) in [
+        (NOW, true),
+        (recent, true),
+        (day_ago, true),
+        (NOW - time::Duration::days(90), true),
+        (NOW, false),
+    ] {
         assert_eq!(setup.insert(MESSAGE, &[&wall(at), &dead]).await.unwrap(), 1);
     }
     for (name, at, version, unavailable) in [
@@ -208,7 +210,7 @@ async fn the_errors_are_the_failed_runs_and_payments_of_a_day_and_each_dead_mess
         );
     }
 
-    assert_eq!(setup.errors().await.unwrap(), (3, 2, 2));
+    assert_eq!(counts(setup.report().await.unwrap().errors), [3, 4, 2]);
 }
 
 #[tokio::test]
@@ -233,23 +235,11 @@ async fn a_report_fetches_all_days_and_errors_in_one_statement() {
     let subscriber = tracing_subscriber::registry().with(layer);
     let _subscriber = tracing::subscriber::set_default(subscriber);
     tracing::callsite::rebuild_interest_cache();
-    let report = setup
-        .database
-        .pool()
-        .read(async |connection| database::queries::activity::report(connection).await)
-        .await
-        .unwrap();
+    let report = setup.report().await.unwrap();
 
     assert_eq!(report.days.len(), 30);
     assert_eq!(totals(report.days.last().unwrap()), [1, 100, 1, 100, 3]);
-    assert_eq!(
-        (
-            report.errors.failed_cron_runs,
-            report.errors.dead_messages,
-            report.errors.unavailable_payments,
-        ),
-        (1, 1, 1)
-    );
+    assert_eq!(counts(report.errors), [1; 3]);
     let finished = spans.get_finished_spans().unwrap();
     let [span] = finished.as_slice() else { panic!("{finished:?}") };
     let statements: Vec<_> = span.events.iter().map(|event| event.name.as_ref()).collect();
