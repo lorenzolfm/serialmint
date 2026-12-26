@@ -600,6 +600,7 @@ async fn acquire_write_turn<'a>(
     due: &mut Option<tokio::time::Instant>,
     stop: &stop::Stop,
 ) -> WriteTurn<'a> {
+    assert_eq!(deliveries.len(), loads.in_flight());
     let turn = tokio::select! {
         biased;
         () = stop.closed() => return WriteTurn::Stopped,
@@ -618,7 +619,7 @@ async fn acquire_write_turn<'a>(
     WriteTurn::Acquired(turn)
 }
 
-async fn finish_before_stop<F, W, T>(
+async fn finish_within<F, W, T>(
     mut finished_within: std::pin::Pin<&mut F>,
     mut work: std::pin::Pin<&mut W>,
 ) -> Option<T>
@@ -692,8 +693,7 @@ pub async fn run(
                 database::queries::outbox::maintain(connection, &swept).await
             });
             let maintained = std::pin::pin!(maintained.instrument(span));
-            let Some(maintained) = finish_before_stop(finished_within.as_mut(), maintained).await
-            else {
+            let Some(maintained) = finish_within(finished_within.as_mut(), maintained).await else {
                 tracing::warn!("the outbox's worker stopped before its maintenance ended");
                 return Ok(());
             };
@@ -733,8 +733,7 @@ pub async fn run(
                     Ok((claim, began))
                 });
                 let claimed = std::pin::pin!(claimed.instrument(span.clone()));
-                let Some(claimed) = finish_before_stop(finished_within.as_mut(), claimed).await
-                else {
+                let Some(claimed) = finish_within(finished_within.as_mut(), claimed).await else {
                     tracing::warn!("the outbox's worker stopped before its claim ended");
                     return Ok(());
                 };
@@ -1618,14 +1617,18 @@ mod tests {
             panic!("expected acquired turn");
         };
         assert!(writes.turn.try_lock().is_err());
+        drop(turn);
 
         let base = tokio::time::Instant::now();
         let later = base + std::time::Duration::from_secs(10);
         let earlier = base + std::time::Duration::from_secs(5);
         let latest = base + std::time::Duration::from_secs(20);
-        loads.record_claim(&[First::ADDRESS, First::ADDRESS, First::ADDRESS]);
         for at in [later, earlier, latest] {
-            deliveries.spawn(async move { (crate::outbox::SlotId::Outside(0), Some(at)) });
+            loads.record_claim(&[First::ADDRESS]);
+            let delivery =
+                deliveries.spawn(async move { (crate::outbox::SlotId::Outside(0), Some(at)) });
+            tokio::task::yield_now().await;
+            assert!(delivery.is_finished());
             let drained = crate::outbox::acquire_write_turn(
                 &writes,
                 &mut deliveries,
@@ -1635,11 +1638,14 @@ mod tests {
             )
             .await;
             assert!(matches!(drained, crate::outbox::WriteTurn::Drained));
+            assert_eq!(loads.in_flight(), 0);
         }
-        assert_eq!(loads.in_flight(), 0);
         assert_eq!(due, Some(earlier));
 
-        drop(turn);
+        loads.record_claim(&[First::ADDRESS]);
+        let delivery = deliveries.spawn(async { (crate::outbox::SlotId::Outside(0), None) });
+        tokio::task::yield_now().await;
+        assert!(delivery.is_finished());
         drop(guard);
         let stopped = crate::outbox::acquire_write_turn(
             &writes,
@@ -1650,11 +1656,13 @@ mod tests {
         )
         .await;
         assert!(matches!(stopped, crate::outbox::WriteTurn::Stopped));
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(loads.in_flight(), 1);
         assert!(writes.turn.try_lock().is_ok());
     }
 
     #[tokio::test]
-    async fn finish_before_stop_returns_output_until_deadline_fires() {
+    async fn finish_within_returns_the_output_until_the_deadline_fires() {
         let (stop, guard) = stop::new();
         let finished_within = async {
             stop.closed().await;
@@ -1662,13 +1670,10 @@ mod tests {
         let mut finished_within = std::pin::pin!(finished_within);
 
         let work = std::pin::pin!(async { 42_u32 });
-        assert_eq!(
-            crate::outbox::finish_before_stop(finished_within.as_mut(), work).await,
-            Some(42)
-        );
+        assert_eq!(crate::outbox::finish_within(finished_within.as_mut(), work).await, Some(42));
 
         drop(guard);
         let work = std::pin::pin!(async { 99_u32 });
-        assert_eq!(crate::outbox::finish_before_stop(finished_within.as_mut(), work).await, None);
+        assert_eq!(crate::outbox::finish_within(finished_within.as_mut(), work).await, None);
     }
 }
