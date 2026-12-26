@@ -48,19 +48,41 @@ test('a password and an authenticator code sign in', async () => {
 	expect(sessionStorage.getItem('serialmint-admin-session')).toBe('fresh');
 });
 
-test('a refused sign-in says why and forgets the password', async () => {
+test('a refused sign-in keeps the password and clears the code', async () => {
 	await signedOut({
 		signIn: () => {
 			throw new ConnectError('wrong email, password or code', Code.Unauthenticated);
 		}
 	});
 	await type('Email', 'ada@example.com');
-	await type('Password', 'wrong');
+	await type('Password', 'correct horse battery');
+	await type(/^Authenticator or recovery code/, '123456');
 	await submit(document.body);
 	expect((await insideMain().findByRole('alert')).textContent).toBe(
 		'Wrong email, password or code.'
 	);
-	expect((screen.getByLabelText('Password') as HTMLInputElement).value).toBe('');
+	expect((screen.getByLabelText('Password') as HTMLInputElement).value).toBe(
+		'correct horse battery'
+	);
+	expect((screen.getByLabelText(/^Authenticator or recovery code/) as HTMLInputElement).value).toBe(
+		''
+	);
+	expect(sessionStorage.length).toBe(0);
+});
+
+test('an unavailable API during sign-in keeps the password and clears the code', async () => {
+	await signedOut({ signIn: unavailable });
+	await type('Email', 'ada@example.com');
+	await type('Password', 'correct horse battery');
+	await type(/^Authenticator or recovery code/, '123456');
+	await submit(document.body);
+	expect((await insideMain().findByRole('alert')).textContent).toContain('unavailable');
+	expect((screen.getByLabelText('Password') as HTMLInputElement).value).toBe(
+		'correct horse battery'
+	);
+	expect((screen.getByLabelText(/^Authenticator or recovery code/) as HTMLInputElement).value).toBe(
+		''
+	);
 	expect(sessionStorage.length).toBe(0);
 });
 
@@ -77,13 +99,21 @@ test('a passkey signs in without a password', async () => {
 	expect(finish).toHaveBeenCalledOnce();
 });
 
-test('a dismissed passkey prompt keeps the admin signed out', async () => {
+test('a dismissed passkey prompt keeps the admin signed out and keeps inputs', async () => {
 	const { get } = passkey();
 	get.mockRejectedValueOnce(new DOMException('', 'NotAllowedError'));
 	await signedOut({ beginPasskeySignIn: () => ({}) });
+	await type('Password', 'correct horse battery');
+	await type(/^Authenticator or recovery code/, '123456');
 	await press('Sign in with a passkey');
 	expect((await insideMain().findByRole('alert')).textContent).toContain('dismissed');
 	expect(session.status).toBe('signed-out');
+	expect((screen.getByLabelText('Password') as HTMLInputElement).value).toBe(
+		'correct horse battery'
+	);
+	expect((screen.getByLabelText(/^Authenticator or recovery code/) as HTMLInputElement).value).toBe(
+		'123456'
+	);
 });
 
 test('a password someone else set must be changed before anything else', async () => {

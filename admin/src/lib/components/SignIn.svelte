@@ -22,10 +22,11 @@
 		try {
 			if (way === 'passkey') await session.signInWithPasskey();
 			else await session.signIn(email, password, code);
-		} catch (thrown) {
-			error = failureOf(thrown).message;
 			password = '';
 			code = '';
+		} catch (thrown) {
+			error = failureOf(thrown).message;
+			if (way === 'password') code = '';
 		} finally {
 			busy = null;
 		}

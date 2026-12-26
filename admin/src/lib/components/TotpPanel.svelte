@@ -52,9 +52,9 @@
 				const answer = await api().confirmTotp({ password, totpCode: code.replace(/\s/g, '') });
 				recovery = answer.recoveryCodes;
 				uri = null;
+				password = '';
 				session.setTotpOn(true);
 			} finally {
-				password = '';
 				code = '';
 			}
 			try {
@@ -64,6 +64,13 @@
 				error = `Your authenticator app is on. ${unsaved}${failureOf(thrown).message}`;
 			}
 		});
+	}
+
+	function cancel() {
+		uri = null;
+		password = '';
+		code = '';
+		error = null;
 	}
 
 	function dismissRecovery() {
@@ -131,7 +138,7 @@
 				<button type="submit" class="primary" disabled={busy}>
 					{busy ? 'Checking…' : 'Turn on'}
 				</button>
-				<button type="button" disabled={busy} onclick={() => (uri = null)}>Cancel</button>
+				<button type="button" disabled={busy} onclick={cancel}>Cancel</button>
 			</div>
 		</form>
 	{:else}
