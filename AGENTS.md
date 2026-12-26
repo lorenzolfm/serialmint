@@ -64,19 +64,16 @@ site-only pull requests; always `true` on pushes to `main`). Downstream `clippy`
 
 ### `checks` job
 
-- **Formatting and line width** (`rustfmt`, `nixfmt`, `buf format`, 100-char line width):
+- **Every check that only reads the source**, as [one check](#the-lint-check):
+  ```sh
+  nix build -L --no-update-lock-file .#checks.<system>.lint
+  ```
+- **Formatting and line width** (`rustfmt`, `nixfmt`, `buf format`, 100-char line width), which
+  `lint` checks too:
   ```sh
   dev fmt --check
   ```
   Run `dev fmt` without `--check` to format Rust, Nix, and Protobuf files in place.
-- **Select expressions are one value**:
-  ```sh
-  nix build --no-update-lock-file .#checks.<system>.selectExpressionsAreOneValue
-  ```
-- **`vulnix.toml` whitelist entries**:
-  ```sh
-  nix build --no-update-lock-file .#checks.<system>.vulnixWhitelist
-  ```
 - **Cargo Deny** (advisories, bans, sources):
   ```sh
   dev deny
@@ -98,9 +95,12 @@ site-only pull requests; always `true` on pushes to `main`). Downstream `clippy`
   dev lint
   ```
   Without `--against`, `dev lint` compares with the merge base of `HEAD` and `origin/main`,
-  which is what CI compares with. CI runs `dev lint --against HEAD^1` because it checks out
-  the pull request's merge commit, whose first parent is `main`. On a local branch `HEAD^1` is
-  only the previous commit, so `buf breaking` and `one-migration` would miss earlier commits.
+  which is what CI compares with. Two rules need that commit, `breaking` (`buf breaking`) and
+  `one-migration`. `dev lint --compare-only <commit>` runs only those, and
+  `dev lint --without-base` runs only the others, as the `lint` check does. CI runs
+  `dev lint --compare-only HEAD^1` because it checks out the pull request's merge commit, whose
+  first parent is `main`. On a local branch `HEAD^1` is only the previous commit, so the two
+  rules would miss earlier commits.
   When there is no merge base with `origin/main`, name the base commit:
   ```sh
   dev lint --against origin/main
@@ -276,26 +276,17 @@ for the other gates of a pull request:
   image around it with a made-up commit, its user and revision label, and its nginx config on Unix
   sockets: every page, the cache and security headers, and the gRPC-web proxy.
 - `package` and `adminWeb` (macOS, which builds no image): `.#default` and `.#adminWeb`.
-- `deployScript` (Linux): `nix/deploy.sh` under `shellcheck`, without the images it pushes.
-- `deny`: `dev deny`'s checks offline, on the RustSec database pinned as the `advisory-db`
-  flake input. Yanked crates need the live crates.io index, so only `dev deny` checks them.
-  Offline, cargo-deny never calls the pinned database stale: the weekly `security` workflow
-  opens a pull request that moves only `advisory-db`, apart from the one for `nixpkgs`, and you
-  can refresh it locally with `nix flake update advisory-db`.
-- `lint`: `dev lint --against HEAD` in a throwaway git repository of the source tree.
-- `dev` and `formatter`: the builds of `.#dev` and `.#formatter.<system>`.
 
 A flake check sees one commit and no base, and no network. The steps in `ci.toml` cover what that
 leaves out, on every garimpo run:
 
 - `deny-live`: `dev deny`, with the live advisories and the crates.io index.
-- `lint-against-base` and `migrations-only-grow`: `dev lint` and `dev migrations-grow` against the
-  run's base (`nix/against-base.sh`): the merge base with the pull request's target or with the
-  commit the branch was at before the push. The first push of a branch has no base, so it compares
-  with `HEAD^1`.
-
-The lint step also runs `bash nix/check-package-revision.sh`. It compares the package's derivation
-across two commits in a temporary clone that differ only in `README.md`.
+- `lint-against-base` (`nix/against-base.sh`): `dev lint --compare-only` and `dev migrations-grow`
+  against the run's base: the merge base with the pull request's target or with the commit the
+  branch was at before the push. The first push of a branch has no base, so it compares with
+  `HEAD^1`. It also runs `bash nix/check-package-revision.sh`, which compares the package's
+  derivation across two commits in a temporary clone that differ only in `README.md`. All three
+  run even if one fails, and the log ends with the names of those that failed.
 
 One more step, `filters`, runs on pull requests that change how the checks are built (its
 `when.paths`) and in manual runs. It never runs on a push, so no deploy waits for it. GitHub runs
@@ -306,14 +297,46 @@ See [What each check reads](#what-each-check-reads).
 These stay on GitHub only: `dev mutants --in-diff`, the image's start under Docker with a read-only
 root as a non-root user, the site's container build, and the scheduled `security` workflow.
 
+### The `lint` check
+
+Every job waits for a build slot of its own, so the checks that only read the source are one job.
+They run side by side (`nix/side-by-side.nix`). The report has one line for each, then the logs of
+the ones that failed, and ends with their names. `dev lint` reports its rules the same way. Run one
+check alone with `nix build -L --no-update-lock-file .#checks.<system>.lint.<name>`:
+
+| `<name>` | Checks | Also run by |
+| --- | --- | --- |
+| `deny` | advisories, bans and sources, offline | `dev deny`, live |
+| `deployScript` (Linux) | `nix/deploy.sh` under `shellcheck`, without the images it pushes | |
+| `devLint` | each rule of `dev lint` that needs no base commit | `dev lint --without-base` |
+| `fmtNix`, `fmtProto`, `fmtRust` | formatting | `dev fmt --check` |
+| `formatter` | `.#dev` and `.#formatter.<system>` build, and `dev` starts | `nix fmt` |
+| `lineWidth` | no line over 100 characters | `dev fmt --check` |
+| `selectExpressionsAreOneValue` | no `select_expression` of several values | |
+| `vulnixWhitelist` | the entries of `vulnix.toml` | |
+
+- Nix builds the scripts of these checks and of `dev` before `lint` starts, with `shellcheck`. If
+  one of them fails, there is no report: Nix names the script and shows its log.
+- `deny` reads the RustSec database pinned as the `advisory-db` flake input. Yanked crates need the
+  live crates.io index, so only `dev deny` checks them. Offline, cargo-deny never calls the pinned
+  database stale: the weekly `security` workflow opens a pull request that moves only
+  `advisory-db`, apart from the one for `nixpkgs`, and you can refresh it locally with
+  `nix flake update advisory-db`.
+- Add a check to `lint` in `flake.nix` if it only reads the source and takes a few seconds. Keep one
+  that compiles, starts Postgres, sends signals or has deadlines as a job of its own, as
+  `migrations` and `testPostgres` are.
+- garimpo refuses a step with the name of a flake check, and `nix/deploy-gates.nix` stops the
+  evaluation on one.
+
 ### What each check reads
 
 A job is built again only when its derivation changes, so each one gets only the files it reads.
 
-- `nix/files.nix` lists the files of each check, in named parts. Only `lint` and `lineWidth` read
-  the whole tree. A file that no check lists stops the evaluation, which names it: add it to the
-  checks that read it, or to `unread` when only those two do. A file on both a check's list and
-  `unread` stops it too. A file that Nix itself reads goes in `readByNix`.
+- `nix/files.nix` lists the files of each check, in named parts, also of each one in `lint`. Only
+  `devLint` and `lineWidth` read the whole tree, so `lint` runs again on every change. A file that
+  no check lists stops the evaluation, which names it: add it to the checks that read it, or to
+  `unread` when only those two do. A file on both a check's list and `unread` stops it too. A file
+  that Nix itself reads goes in `readByNix`.
 - Take a check's `src` from `sources.<check>`, never `./.` or `self`.
 - Keep `self.rev` out of the checks: it changes with every commit. The checks build the images with
   the made-up `checkedCommit`. Only `packages.<system>`, which the deploy step builds, carries the
@@ -331,7 +354,8 @@ nix build --no-update-lock-file --max-jobs 2 .#lib.<system>.filters .#lib.<syste
   passes without. For `clippy`, `tests` and the server's build it leaves out the parts that
   `testOnlyQueries` has too, as each of them compiles at least what that check does. It stops if a
   check's `src` isn't `sources.<check>`. It also evaluates the flake as another commit without the
-  `unread` files, where every job but `lint` and `lineWidth` has to be the same derivation.
+  `unread` files, where every check but `devLint` and `lineWidth` has to be the same derivation.
+  Both take each check in `lint` on its own.
 - `oneJobPerBuild`: no two jobs need the same build of the repository's files.
 
 ## Deploying from garimpo (`ci.toml`, `nix/deploy.sh`)
@@ -348,15 +372,15 @@ follows about tags and signing holds for both images.
   package that no job builds. A job names the packages it builds in its `builds`.
 - On `main`, garimpo uploads what the outputs of the jobs link to. So `tests`, `clippy` and `image`
   link their dependency builds (`depsTest`, `depsCheck` and `deps`), and pull requests download
-  them.
+  them. `lint` links `dev`, and with it the Rust toolchain, which cache.nixos.org doesn't have.
 - No check builds the images with the real commit. The deploy step does, from the same server and
   admin page, and `nix/deploy.sh` checks the revision label before it pushes.
 - garimpo can run two deploys at once. The script deploys only when the commit homelab pins is in
   this commit's history, and reads homelab again after the merge. When anything about homelab or
   the commit is unclear, it stops before it pushes.
 - The script also runs the `migrations-grow` check against the commit homelab pins. The
-  `migrations-only-grow` step compares with the push before, so it passes on the push after one
-  that failed it.
+  `lint-against-base` step compares with the push before, so it passes on the push after one that
+  failed it.
 - The step has 90 minutes (`timeout_secs`), not garimpo's default 30: the worker that deploys has
   its own Nix store and may have to build the image and its dependencies from nothing.
 - `image_deploy.py` pushes the pins to homelab's `main` with `HOMELAB_DEPLOY_KEY`, homelab's write
@@ -427,7 +451,7 @@ or `.github/workflows/site.yml` changed.
   ```
 - **Line width check**:
   ```sh
-  nix build --no-update-lock-file .#checks.<system>.lineWidth
+  nix build --no-update-lock-file .#checks.<system>.lint.lineWidth
   ```
 - **Repository lint** (CI passes `--against HEAD^1` on the merge commit; locally the default
   base matches it):

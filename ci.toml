@@ -8,15 +8,7 @@ command = ["nix", "run", "--no-update-lock-file", ".#dev", "--", "deny"]
 [[steps]]
 name = "lint-against-base"
 command = [
-  "nix", "develop", "--no-update-lock-file", ".", "--command",
-  "bash", "nix/against-base.sh", "lint",
-]
-
-[[steps]]
-name = "migrations-only-grow"
-command = [
-  "nix", "develop", "--no-update-lock-file", ".", "--command",
-  "bash", "nix/against-base.sh", "migrations-grow",
+  "nix", "develop", "--no-update-lock-file", ".", "--command", "bash", "nix/against-base.sh",
 ]
 
 [[steps]]
@@ -28,25 +20,14 @@ timeout_secs = 5400
 needs = [
   "adminImage",
   "clippy",
-  "deny",
   "deny-live",
-  "deployScript",
-  "dev",
-  "fmtNix",
-  "fmtProto",
-  "fmtRust",
-  "formatter",
   "image",
-  "lineWidth",
   "lint",
   "lint-against-base",
   "migrations",
-  "migrations-only-grow",
-  "selectExpressionsAreOneValue",
   "testOnlyQueries",
   "testPostgres",
   "tests",
-  "vulnixWhitelist",
 ]
 secrets = ["GHCR_USERNAME", "GHCR_TOKEN", "HOMELAB_REPO_TOKEN", "HOMELAB_DEPLOY_KEY"]
 command = ["nix", "run", "--no-update-lock-file", ".#deploy"]
@@ -72,15 +53,9 @@ arch = "x86_64-linux"
 needs = [
   "adminImage",
   "clippy",
-  "deny",
-  "fmtNix",
-  "fmtProto",
-  "fmtRust",
   "image",
-  "lineWidth",
   "lint",
   "migrations",
-  "selectExpressionsAreOneValue",
   "testOnlyQueries",
   "tests",
 ]

@@ -2,6 +2,7 @@
   pkgs,
   image,
   adminImage,
+  checkPhase ? null,
 }:
 let
   grow = import ./dev/commands/migrations-grow.nix { inherit pkgs; };
@@ -12,6 +13,7 @@ let
 in
 pkgs.writeShellApplication {
   name = "deploy";
+  inherit checkPhase;
   runtimeInputs = [
     pkgs.coreutils
     pkgs.cosign

@@ -103,24 +103,11 @@ jobs:
             'flake.lock', 'nix/**', 'rust-toolchain.toml') }}
           restore-prefixes-first-match: nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-
 
-      - name: Formatting
+      - name: Lint
         if: ${{ !cancelled() }}
         run: >-
-          nix build -L --no-update-lock-file --keep-going --out-link result-fmt
-          .#checks.x86_64-linux.fmtRust .#checks.x86_64-linux.fmtNix
-          .#checks.x86_64-linux.fmtProto .#checks.x86_64-linux.lineWidth
-
-      - name: Select expressions are one value
-        if: ${{ !cancelled() }}
-        run: >-
-          nix build -L --no-update-lock-file --out-link result-select-expressions
-          .#checks.x86_64-linux.selectExpressionsAreOneValue
-
-      - name: vulnix.toml entries
-        if: ${{ !cancelled() }}
-        run: >-
-          nix build -L --no-update-lock-file --out-link result-vulnix-whitelist
-          .#checks.x86_64-linux.vulnixWhitelist
+          nix build -L --no-update-lock-file --out-link result-lint
+          .#checks.x86_64-linux.lint
 
       - name: Build the dev CLI and the formatter
         id: dev
@@ -131,9 +118,9 @@ jobs:
         if: ${{ !cancelled() && steps.dev.outcome == 'success' }}
         run: nix run --no-update-lock-file .#dev -- deny
 
-      - name: Lint
+      - name: Lint against the base
         if: ${{ !cancelled() && steps.dev.outcome == 'success' }}
-        run: nix run --no-update-lock-file .#dev -- lint --against HEAD^1
+        run: nix run --no-update-lock-file .#dev -- lint --compare-only HEAD^1
 
       - name: Migrations only grow
         if: ${{ !cancelled() && steps.dev.outcome == 'success' }}
