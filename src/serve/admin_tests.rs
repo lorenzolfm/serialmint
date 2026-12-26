@@ -2771,7 +2771,7 @@ async fn a_permissioned_rpc_of_one_step_runs_in_one_transaction_of_few_statement
         counted,
         [
             ("get_controls", 0, 1, 4),
-            ("get_activity", 0, 1, 11),
+            ("get_activity", 0, 1, 4),
             ("list_keysets", 0, 1, 4),
             ("list_admins", 0, 1, 4),
             ("list_dead_messages", 0, 1, 4),
