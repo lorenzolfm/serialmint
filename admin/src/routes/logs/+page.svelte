@@ -46,6 +46,7 @@
 	let rangeAlert = $state(false);
 
 	const readOnly = $derived(form.method !== '' && isReadOnly(form.method));
+	const changesOnly = $derived(!readOnly && form.changesOnly);
 	const inverted = $derived(isInverted(form.from, form.to));
 
 	const logs = new Paged<AdminLog, bigint>(async (before, signal) => {
@@ -77,6 +78,12 @@
 		};
 	});
 
+	function refuseInverted(event: Event) {
+		if (!inverted) return;
+		event.preventDefault();
+		rangeAlert = true;
+	}
+
 	function search(event: SubmitEvent) {
 		event.preventDefault();
 		if (inverted) {
@@ -84,7 +91,7 @@
 			return;
 		}
 		rangeAlert = false;
-		used = { ...form, changesOnly: !readOnly && form.changesOnly };
+		used = { ...form, changesOnly };
 		void logs.refresh();
 	}
 
@@ -106,7 +113,12 @@
 />
 
 <Gate needs="ListAdminLogs">
-	<form class="card filters" aria-label="Search the logs" onsubmit={search}>
+	<form
+		class="card filters"
+		aria-label="Search the logs"
+		oninvalidcapture={refuseInverted}
+		onsubmit={search}
+	>
 		<label class="field">
 			<span>Method</span>
 			<select bind:value={form.method}>
@@ -154,7 +166,7 @@
 				<label class={readOnly ? 'choice disabled' : 'choice'}>
 					<input
 						type="checkbox"
-						checked={!readOnly && form.changesOnly}
+						checked={changesOnly}
 						disabled={readOnly}
 						onchange={(event) => (form.changesOnly = event.currentTarget.checked)}
 					/>

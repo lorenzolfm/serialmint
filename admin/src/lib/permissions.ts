@@ -47,23 +47,46 @@ const MEANINGS: Readonly<Record<Grantable, string>> = {
 
 export const METHODS: readonly Method[] = AdminService.methods.map(({ name }) => name as Method);
 
-const READ_ONLY: ReadonlySet<Method> = new Set([
-	'WhoAmI',
-	'ListPasskeys',
-	'ListPermissions',
-	'ListCrons',
-	'ListPendingMelts',
-	'ListDeadMessages',
-	'ListKeysets',
-	'ListAdmins',
-	'GetSolvency',
-	'GetControls',
-	'GetActivity',
-	'ListAdminLogs'
-]);
+const EFFECTS: Readonly<Record<Method, 'read' | 'change'>> = {
+	SignIn: 'change',
+	SignOut: 'change',
+	ChangePassword: 'change',
+	WhoAmI: 'read',
+	EnrolTotp: 'change',
+	ConfirmTotp: 'change',
+	RemoveTotp: 'change',
+	BeginAddPasskey: 'change',
+	FinishAddPasskey: 'change',
+	ListPasskeys: 'read',
+	RemovePasskey: 'change',
+	BeginPasskeySignIn: 'change',
+	FinishPasskeySignIn: 'change',
+	BeginPasskeyStepUp: 'change',
+	GrantPermission: 'change',
+	RevokePermission: 'change',
+	ListPermissions: 'read',
+	SetCronEnabled: 'change',
+	ListCrons: 'read',
+	RotateKeyset: 'change',
+	ListPendingMelts: 'read',
+	ReconcileStuckMelt: 'change',
+	ListDeadMessages: 'read',
+	ReviveMessage: 'change',
+	DismissMessage: 'change',
+	ListKeysets: 'read',
+	ListAdminLogs: 'read',
+	ListAdmins: 'read',
+	GetSolvency: 'read',
+	GetControls: 'read',
+	SetControls: 'change',
+	GetActivity: 'read',
+	CreateMcpToken: 'change',
+	ListMcpTokens: 'read',
+	RevokeMcpToken: 'change'
+};
 
 export function isReadOnly(method: Method): boolean {
-	return READ_ONLY.has(method);
+	return EFFECTS[method] === 'read';
 }
 
 export const READ_METHODS: readonly Method[] = METHODS.filter(isReadOnly);

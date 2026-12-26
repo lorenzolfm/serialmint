@@ -1,5 +1,5 @@
 import { create, toBinary } from '@bufbuild/protobuf';
-import { render, screen, waitFor } from '@testing-library/svelte';
+import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import type { Component } from 'svelte';
 import { describe, expect, test, vi } from 'vitest';
 import { methodPath } from '#lib/api/client.ts';
@@ -225,6 +225,24 @@ test('logs block inverted UTC date ranges and show an inline alert', async () =>
 	expect(screen.queryByRole('alert')).toBeNull();
 	await press('Search');
 	await waitFor(() => expect(listAdminLogs).toHaveBeenCalledTimes(2));
+});
+
+test('logs show the range alert when the browser refuses to submit the form', async () => {
+	await signedIn(['ListAdminLogs'], { listAdminLogs: () => ({}) });
+	render(Logs);
+	const refuse = async () => {
+		const invalid = new Event('invalid', { cancelable: true });
+		await fireEvent(screen.getByLabelText('From (UTC)'), invalid);
+		return invalid.defaultPrevented;
+	};
+
+	expect(await refuse()).toBe(false);
+	expect(screen.queryByRole('alert')).toBeNull();
+
+	await type('From (UTC)', '2026-12-24T12:00');
+	await type('To (UTC)', '2026-12-24T10:00');
+	expect(await refuse()).toBe(true);
+	expect(screen.getByRole('alert').textContent).toContain('From (UTC) must be at or before');
 });
 
 test('logs render formatted labels, oneof empties, and redacted nested fields', async () => {

@@ -12,7 +12,8 @@ import {
 	GrantPermissionRequestSchema,
 	ListAdminLogsRequestSchema,
 	ReconcileStuckMeltRequestSchema,
-	SetControlsRequestSchema
+	SetControlsRequestSchema,
+	SignInRequestSchema
 } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
 import { CHALLENGE, CREDENTIAL, passkey, refusal, signedIn } from '../../test/backend.ts';
 
@@ -165,6 +166,27 @@ test('a logged request flattens nested messages after redaction and formats empt
 		['ID', '48'],
 		['Settle · Preimage', '[redacted]'],
 		['Settle · Fee paid satoshis', '42']
+	]);
+
+	const blankedByServer = toBinary(
+		ReconcileStuckMeltRequestSchema,
+		create(ReconcileStuckMeltRequestSchema, { id: 48n, resolution: { case: 'settle', value: {} } })
+	);
+	expect(loggedRequest(methodPath('ReconcileStuckMelt'), blankedByServer)).toEqual([
+		['ID', '48'],
+		['Resolution', 'Settle']
+	]);
+
+	const signIn = toBinary(
+		SignInRequestSchema,
+		create(SignInRequestSchema, {
+			email: 'a***@example.com',
+			secondFactor: { case: 'totpCode', value: '' }
+		})
+	);
+	expect(loggedRequest(methodPath('SignIn'), signIn)).toEqual([
+		['Email', 'a***@example.com'],
+		['Second factor', 'TOTP code']
 	]);
 
 	const controls = toBinary(

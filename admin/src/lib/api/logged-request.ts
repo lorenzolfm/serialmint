@@ -5,8 +5,7 @@ import { AdminService } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
 import { redactValue } from '#lib/redact.ts';
 
 const DROPPED = new Set(['proof', 'assertion', 'challenge', 'clientDataJson', 'attestationObject']);
-const ACRONYMS = new Set(['id', 'motd', 'totp', 'json', 'utc']);
-const EMPTY_TYPE = 'google.protobuf.Empty';
+const ACRONYMS = new Set(['id', 'motd', 'totp']);
 
 export type LoggedRequest = readonly (readonly [string, string])[];
 
@@ -42,36 +41,34 @@ function shownScalar(value: unknown): string {
 	return text === '{}' || text === '[]' ? '' : text;
 }
 
-function collect(
+function shownList(value: unknown): string {
+	if (!Array.isArray(value)) return shownScalar(value);
+	return value
+		.map(shownScalar)
+		.filter((part) => part !== '')
+		.join(', ');
+}
+
+function entriesOf(
 	record: Record<string, unknown>,
 	schema: DescMessage | undefined,
-	prefix: readonly string[],
-	entries: [string, string][]
-): void {
-	for (const [key, value] of Object.entries(record)) {
-		if (DROPPED.has(key)) continue;
+	prefix: readonly string[]
+): LoggedRequest {
+	return Object.entries(record).flatMap(([key, value]): LoggedRequest => {
+		if (DROPPED.has(key)) return [];
 		const field = schema?.fields.find((candidate) => candidate.jsonName === key);
+		const label = humanize(key);
 		if (isRecord(value)) {
-			const isEmptyMessage =
-				field?.fieldKind === 'message' && field.message.typeName === EMPTY_TYPE;
-			if (isEmptyMessage && Object.keys(value).length === 0) {
-				if (field.oneof !== undefined) {
-					entries.push([joinLabel(prefix, humanize(field.oneof.name)), humanize(key)]);
-				}
-				continue;
-			}
-			const nextSchema = field?.fieldKind === 'message' ? field.message : undefined;
-			collect(value, nextSchema, [...prefix, humanize(key)], entries);
-			continue;
+			const inner = field?.fieldKind === 'message' ? field.message : undefined;
+			const entries = entriesOf(value, inner, [...prefix, label]);
+			if (entries.length > 0) return entries;
+		} else {
+			const text = shownList(value);
+			if (text !== '') return [[joinLabel(prefix, label), text]];
 		}
-		if (Array.isArray(value)) {
-			const parts = value.map(shownScalar).filter((part) => part !== '');
-			if (parts.length > 0) entries.push([joinLabel(prefix, humanize(key)), parts.join(', ')]);
-			continue;
-		}
-		const text = shownScalar(value);
-		if (text !== '') entries.push([joinLabel(prefix, humanize(key)), text]);
-	}
+		if (field?.oneof === undefined) return [];
+		return [[joinLabel(prefix, humanize(field.oneof.name)), label]];
+	});
 }
 
 export function loggedRequest(path: string, body: Uint8Array): LoggedRequest | null {
@@ -80,10 +77,7 @@ export function loggedRequest(path: string, body: Uint8Array): LoggedRequest | n
 	if (method === undefined) return null;
 	try {
 		const json = redactValue(toJson(method.input, fromBinary(method.input, body)));
-		if (!isRecord(json)) return null;
-		const entries: [string, string][] = [];
-		collect(json, method.input, [], entries);
-		return entries;
+		return isRecord(json) ? entriesOf(json, method.input, []) : null;
 	} catch {
 		return null;
 	}
