@@ -24,7 +24,8 @@ pkgs.writeShellApplication {
     if ! LC_ALL=C awk -v width=${toString width} '
       FILENAME ~ /(^|\/)\.env$/ && /^[A-Z_][A-Z0-9_]*=/ { next }
       FILENAME ~ /(^|\/)package-lock\.json$/ { next }
-      FILENAME ~ /(^|\/)Dockerfile$/ && /^FROM [^[:space:]]+@sha256:[0-9a-f]{64}$/ { next }
+      FILENAME ~ /(^|\/)Dockerfile$/ &&
+        /^FROM (--platform=[^[:space:]]+ )?[^[:space:]]+@sha256:[0-9a-f]{64}( AS [a-z]+)?$/ { next }
       {
         line = $0
         gsub(/[\200-\277]/, "", line)

@@ -55,6 +55,7 @@ let
       "md"
       "pub"
       "svg"
+      "webp"
       "woff2"
     ];
     names = [
@@ -628,12 +629,6 @@ in
         {
           previous = FNR == 1 ? "" : line
           line = $0
-          if (FILENAME ~ /\.html$/) {
-            gsub(/<[^>]*>/, "", line)
-            gsub(/&lt;/, "<", line)
-            gsub(/&gt;/, ">", line)
-            gsub(/&amp;/, "\\&", line)
-          }
         }
         index(line, guard) {
           if (previous == read_guard) {
@@ -664,7 +659,7 @@ in
           }
           exit status
         }
-      ' README.md site/index.html
+      ' README.md
     }
 
     runbooks() {
