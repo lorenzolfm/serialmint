@@ -10,7 +10,11 @@
 let
   inherit (pkgs) lib;
 
-  built = jobs // builds;
+  eachAlone =
+    grouped: lib.attrsets.unionOfDisjoint (removeAttrs grouped [ "lint" ]) grouped.lint.passthru;
+  alone = eachAlone jobs;
+
+  built = alone // builds;
   readsItsOwn =
     check: source:
     lib.assertMsg (
@@ -56,9 +60,9 @@ let
   );
 
   derivationOf = job: builtins.unsafeDiscardStringContext job.drvPath;
-  there = other.lib.${system}.jobs;
+  there = eachAlone other.lib.${system}.jobs;
   rebuilt = lib.filterAttrs (name: job: derivationOf job != derivationOf there.${name}) (
-    removeAttrs jobs files.wholeTreeNames
+    removeAttrs alone files.wholeTreeNames
   );
   report = lib.concatStrings (
     lib.mapAttrsToList (name: job: ''

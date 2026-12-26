@@ -23,6 +23,12 @@ let
   ) ci.steps;
   gates = lib.attrNames jobs ++ names needed;
 
+  shared = lib.intersectLists (names ci.steps) (lib.attrNames jobs);
+  namesApart = lib.assertMsg (shared == [ ]) (
+    "ci.toml: garimpo refuses a step with the name of a flake check: "
+    + lib.concatStringsSep ", " shared
+  );
+
   jobList = lib.attrValues jobs;
   paths = map (job: job.drvPath) jobList;
   distinct = lib.assertMsg (lib.allUnique paths) "ci.toml: two jobs build the same derivation";
@@ -63,6 +69,7 @@ in
 noneMayFail
 && noneMaySkip
 && filtersNeverOnPush
+&& namesApart
 && distinct
 && lib.all lib.id (lib.mapAttrsToList covered packages)
 && same "the deploy step's needs" deploy.needs gates

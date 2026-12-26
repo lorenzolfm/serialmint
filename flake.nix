@@ -399,77 +399,79 @@
 
           denyRun = "--locked --workspace check advisories bans sources";
 
-          advisoryDbs = "$NIX_BUILD_TOP/advisory-dbs";
+          deny = {
+            tools = [
+              toolchain
+              pkgs.cargo-deny
+              pkgs.coreutils
+              pkgs.findutils
+              pkgs.git
+              pkgs.gnused
+            ];
+            src = sources.deny;
+            text = ''
+              export CARGO_HOME="$HOME/cargo"
+              mkdir "$CARGO_HOME"
+              cp ${craneLib.vendorCargoDeps { src = sources.deny; }}/config.toml "$CARGO_HOME"
 
-          deny = craneLib.mkCargoDerivation (
-            common
-            // {
-              pnameSuffix = "-deny";
-              src = sources.deny;
-              cargoArtifacts = null;
-              nativeBuildInputs = [
-                pkgs.cargo-deny
-                pkgs.git
-              ];
-              buildPhaseCargoCommand = ''
-                database="${advisoryDbs}/advisory-db-3157b0e258782691"
-                mkdir --parents "${advisoryDbs}"
-                cp --recursive --no-preserve=mode ${advisory-db} "$database"
-                export GIT_AUTHOR_DATE="@${toString advisory-db.lastModified}"
-                export GIT_COMMITTER_DATE="$GIT_AUTHOR_DATE"
-                git -C "$database" -c init.defaultBranch=main init --quiet
-                git -C "$database" add --all
-                git -C "$database" -c user.name=nix -c user.email=nix@localhost \
-                  commit --quiet --message ${advisory-db.rev}
+              databases="$HOME/advisory-dbs"
+              database="$databases/advisory-db-3157b0e258782691"
+              mkdir "$databases"
+              cp --recursive --no-preserve=mode ${advisory-db} "$database"
+              export GIT_AUTHOR_DATE="@${toString advisory-db.lastModified}"
+              export GIT_COMMITTER_DATE="$GIT_AUTHOR_DATE"
+              git -C "$database" -c init.defaultBranch=main init --quiet
+              git -C "$database" add --all
+              git -C "$database" -c user.name=nix -c user.email=nix@localhost \
+                commit --quiet --message ${advisory-db.rev}
 
-                sed --expression '/^\[advisories\]$/a db-path = "${advisoryDbs}"' \
-                  --expression 's/^yanked = .*$/yanked = "allow"/' \
-                  deny.toml > "$NIX_BUILD_TOP/deny.toml"
+              sed --expression "/^\[advisories\]$/a db-path = \"$databases\"" \
+                --expression 's/^yanked = .*$/yanked = "allow"/' \
+                deny.toml > "$HOME/deny.toml"
 
-                find . -name Cargo.toml -printf '%h/src\n' | while read -r crate; do
-                  mkdir --parents "$crate"
-                  touch "$crate/lib.rs"
-                done
-                cargo deny --offline --config "$NIX_BUILD_TOP/deny.toml" ${denyRun}
-              '';
-              doCheck = false;
-              doInstallCargoArtifacts = false;
-            }
-          );
-
-          fmtRust = craneLib.cargoFmt {
-            inherit (common) pname version;
-            src = sources.fmtRust;
-            preBuild = seesEveryTest;
-            cargoExtraArgs = "--all";
-            doInstallCargoArtifacts = false;
+              cp --recursive --no-preserve=mode . "$HOME/repository"
+              cd "$HOME/repository"
+              find . -name Cargo.toml -printf '%h/src\n' | while read -r crate; do
+                mkdir --parents "$crate"
+                touch "$crate/lib.rs"
+              done
+              cargo deny --offline --config "$HOME/deny.toml" ${denyRun}
+            '';
           };
 
-          fmtNix =
-            pkgs.runCommand "serialmint-fmt-nix"
-              {
-                nativeBuildInputs = [ pkgs.nixfmt ];
-                src = sources.fmtNix;
-              }
-              ''
-                cd "$src"
-                ${failsWithoutA "*.nix"}
-                find . -name '*.nix' -exec nixfmt --check {} +
-                touch "$out"
-              '';
+          fmtRust = {
+            tools = [
+              toolchain
+              pkgs.coreutils
+              pkgs.diffutils
+            ];
+            src = sources.fmtRust;
+            text = ''
+              ${seesEveryTest}
+              cargo fmt --all -- --check
+            '';
+          };
 
-          fmtProto =
-            pkgs.runCommand "serialmint-fmt-proto"
-              {
-                nativeBuildInputs = [ pkgs.buf ];
-                src = sources.fmtProto;
-              }
-              ''
-                cd "$src"
-                export BUF_CACHE_DIR="$NIX_BUILD_TOP/buf"
-                buf format --diff --exit-code
-                touch "$out"
-              '';
+          fmtNix = {
+            tools = [
+              pkgs.findutils
+              pkgs.nixfmt
+            ];
+            src = sources.fmtNix;
+            text = ''
+              ${failsWithoutA "*.nix"}
+              find . -name '*.nix' -exec nixfmt --check {} +
+            '';
+          };
+
+          fmtProto = {
+            tools = [
+              pkgs.buf
+              pkgs.diffutils
+            ];
+            src = sources.fmtProto;
+            text = "buf format --diff --exit-code";
+          };
 
           rustfmtConfig = builtins.fromTOML (builtins.readFile ./rustfmt.toml);
           width = rustfmtConfig.max_width;
@@ -577,21 +579,35 @@
 
           lineWidth = import ./nix/line-width.nix { inherit pkgs width; };
 
-          lineWidthCheck =
-            pkgs.runCommand "serialmint-line-width"
-              {
-                nativeBuildInputs = [
-                  lineWidth
-                  pkgs.findutils
-                ];
-                src = sources.lineWidth;
-              }
-              ''
-                cd "$src"
-                ${failsWithoutA "*"}
-                find . -type f -print0 | xargs --null line-width
-                touch "$out"
+          lineWidthCheck = {
+            tools = [
+              lineWidth
+              pkgs.findutils
+            ];
+            src = sources.lineWidth;
+            text = ''
+              ${failsWithoutA "*"}
+              find . -type f -print0 | xargs --null line-width
+            '';
+          };
+
+          devLint =
+            let
+              command = import ./nix/dev/commands/lint.nix { inherit pkgs; };
+            in
+            {
+              inherit (command) tools;
+              src = sources.devLint;
+              text = ''
+                cp --recursive . "$HOME/repository"
+                chmod --recursive u+w "$HOME/repository"
+                cd "$HOME/repository"
+                git init --quiet
+                git add --force .
+                set -- --without-base
+                ${command.text}
               '';
+            };
 
           vulnixWhitelist =
             let
@@ -622,49 +638,58 @@
               + "and nothing else: "
               + toString (builtins.attrNames wrong)
             );
-            pkgs.runCommand "serialmint-vulnix-whitelist" { } ''
-              latest=$(date --utc --date 'today + 6 months' +%F)
-              check_until() {
-                if [ "$(date --utc --date "$2" +%F 2>/dev/null)" != "$2" ]; then
-                  echo "vulnix.toml: $1's until, $2, is no day of the calendar" >&2
-                  exit 1
-                fi
-                if [[ "$2" > "$latest" ]]; then
-                  echo "vulnix.toml: $1's until, $2, is past $latest, 6 months from today" >&2
-                  exit 1
-                fi
-              }
-              ${lib.concatStrings (
-                lib.mapAttrsToList (name: entry: ''
-                  check_until ${lib.escapeShellArg name} ${lib.escapeShellArg entry.until}
-                '') entries
-              )}
-              touch "$out"
-            '';
-
-          selectExpressionsAreOneValue =
-            pkgs.runCommand "serialmint-select-expressions"
-              {
-                nativeBuildInputs = [ pkgs.gnugrep ];
-                src = sources.selectExpressionsAreOneValue;
-              }
-              ''
-                cd "$src"
-                ${failsWithoutA "*.rs"}
-                status=0
-                found="$(grep --recursive --files-with-matches --null-data --perl-regexp \
-                  'select_expression\s*=\s*\(' .)" || status=$?
-                case "$status" in
-                  0)
-                    printf '%s\n' "$found" >&2
-                    echo "a select_expression is one value: give each column a field of its own" >&2
+            {
+              tools = [ pkgs.coreutils ];
+              text = ''
+                latest="$(date --utc --date 'today + 6 months' +%F)"
+                entries=(${
+                  lib.escapeShellArgs (
+                    lib.concatLists (
+                      lib.mapAttrsToList (name: entry: [
+                        name
+                        entry.until
+                      ]) entries
+                    )
+                  )
+                })
+                for ((index = 0; index < ''${#entries[@]}; index += 2)); do
+                  name="''${entries[index]}"
+                  until="''${entries[index + 1]}"
+                  if [ "$(date --utc --date "$until" +%F 2>/dev/null)" != "$until" ]; then
+                    echo "vulnix.toml: $name's until, $until, is no day of the calendar" >&2
                     exit 1
-                    ;;
-                  1) ;;
-                  *) exit "$status" ;;
-                esac
-                touch "$out"
+                  fi
+                  if [[ "$until" > "$latest" ]]; then
+                    echo "vulnix.toml: $name's until, $until, is past $latest," \
+                      "6 months from today" >&2
+                    exit 1
+                  fi
+                done
               '';
+            };
+
+          selectExpressionsAreOneValue = {
+            tools = [
+              pkgs.findutils
+              pkgs.gnugrep
+            ];
+            src = sources.selectExpressionsAreOneValue;
+            text = ''
+              ${failsWithoutA "*.rs"}
+              status=0
+              found="$(grep --recursive --files-with-matches --null-data --perl-regexp \
+                'select_expression\s*=\s*\(' .)" || status=$?
+              case "$status" in
+                0)
+                  printf '%s\n' "$found" >&2
+                  echo "a select_expression is one value: give each column a field of its own" >&2
+                  exit 1
+                  ;;
+                1) ;;
+                *) exit "$status" ;;
+              esac
+            '';
+          };
 
           attestedLastRelease =
             let
@@ -964,27 +989,44 @@
             '';
           };
 
-          lint =
-            pkgs.runCommand "serialmint-lint"
-              {
-                nativeBuildInputs = [
-                  dev
-                  pkgs.git
-                ];
-                src = sources.lint;
-              }
-              ''
-                checkout="$NIX_BUILD_TOP/checkout"
-                cp --recursive "$src" "$checkout"
-                chmod --recursive u+w "$checkout"
-                cd "$checkout"
-                export HOME="$NIX_BUILD_TOP" BUF_CACHE_DIR="$NIX_BUILD_TOP/buf"
-                git -c init.defaultBranch=main init --quiet
-                git add --all --force
-                git -c user.name=nix -c user.email=nix@localhost commit --quiet --message tree
-                dev lint --against HEAD
-                touch "$out"
-              '';
+          deployScript =
+            let
+              script = import ./nix/deploy.nix {
+                inherit pkgs;
+                image = "/image";
+                adminImage = "/admin-image";
+                checkPhase = "";
+              };
+            in
+            {
+              tools = [ pkgs.shellcheck ];
+              text = "shellcheck ${pkgs.lib.getExe script}";
+            };
+
+          lint = import ./nix/lint.nix {
+            inherit pkgs;
+            builds = [ dev ];
+            checks = {
+              inherit
+                deny
+                devLint
+                fmtNix
+                fmtProto
+                fmtRust
+                selectExpressionsAreOneValue
+                vulnixWhitelist
+                ;
+              formatter = {
+                tools = [ dev ];
+                text = ''
+                  dev help > /dev/null
+                  test -x ${pkgs.lib.getExe formatter}
+                '';
+              };
+              lineWidth = lineWidthCheck;
+            }
+            // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux { inherit deployScript; };
+          };
 
           checkedCommit = "0123456789abcdef0123456789abcdef01234567";
           checkedImage = imageAt checkedCommit;
@@ -1146,31 +1188,17 @@
           checks = {
             inherit
               clippy
-              fmtRust
-              fmtNix
-              fmtProto
-              migrations
-              ;
-            lineWidth = lineWidthCheck;
-            inherit selectExpressionsAreOneValue testOnlyQueries vulnixWhitelist;
-            testPostgres = testPostgresCheck;
-            inherit
-              deny
-              dev
-              formatter
               lint
+              migrations
+              testOnlyQueries
               tests
               ;
+            testPostgres = testPostgresCheck;
           }
           // (
             if pkgs.stdenv.hostPlatform.isLinux then
               {
                 adminImage = adminImage.servesAt checkedCommit;
-                deployScript = import ./nix/deploy.nix {
-                  inherit pkgs;
-                  image = "/image";
-                  adminImage = "/admin-image";
-                };
                 image = imageStarts;
               }
             else

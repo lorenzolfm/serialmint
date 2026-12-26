@@ -33,12 +33,12 @@ let
   };
 
   wholeTree = {
+    devLint.tree = root;
     lineWidth.tree = root;
-    lint.tree = root;
   };
 
   reads = {
-    inherit (wholeTree) lineWidth lint;
+    inherit (wholeTree) devLint lineWidth;
     adminWeb = {
       admin = at "admin";
       proto = at "proto/serialmint/admin/v1/admin.proto";
