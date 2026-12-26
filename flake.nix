@@ -13,7 +13,7 @@
   };
 
   outputs =
-    {
+    inputs@{
       self,
       nixpkgs,
       rust-overlay,
@@ -1193,6 +1193,20 @@
               }) (ci.nix.extra_outputs or [ ])
             );
 
+          filters = import ./nix/filters.nix {
+            inherit
+              pkgs
+              system
+              inputs
+              files
+              jobs
+              ;
+            root = ./.;
+            builds = { inherit adminWeb serialmint; };
+          };
+
+          oneJobPerBuild = import ./nix/one-job-per-build.nix { inherit pkgs sources jobs; };
+
           deploys = system == "x86_64-linux";
           deployWaitsForEveryGate = import ./nix/deploy-gates.nix {
             inherit ci jobs;
@@ -1201,6 +1215,8 @@
           };
         in
         {
+          inherit filters jobs oneJobPerBuild;
+
           packages =
             let
               packages = packagesAt (self.rev or null);
@@ -1267,5 +1283,9 @@
       checks = nixpkgs.lib.mapAttrs (_: built: built.checks) bySystem;
 
       formatter = nixpkgs.lib.mapAttrs (_: built: built.formatter) bySystem;
+
+      lib = nixpkgs.lib.mapAttrs (_: built: {
+        inherit (built) filters jobs oneJobPerBuild;
+      }) bySystem;
     };
 }

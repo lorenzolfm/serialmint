@@ -297,6 +297,12 @@ leaves out, on every garimpo run:
 The lint step also runs `bash nix/check-package-revision.sh`. It compares the package's derivation
 across two commits in a temporary clone that differ only in `README.md`.
 
+One more step, `filters`, runs on pull requests that change how the checks are built (its
+`when.paths`) and in manual runs. It never runs on a push, so no deploy waits for it. GitHub runs
+the same two builds every night on `main` (`.github/workflows/filters.yml`), because garimpo takes a
+schedule only from a `garimpo.toml` with a fuzz or mutation target, and this repository has none.
+See [What each check reads](#what-each-check-reads).
+
 These stay on GitHub only: `dev mutants --in-diff`, the image's start under Docker with a read-only
 root as a non-root user, the site's container build, and the scheduled `security` workflow.
 
@@ -315,6 +321,19 @@ A job is built again only when its derivation changes, so each one gets only the
 - Two jobs can run on two workers, which don't share what a pull request builds. So let one job
   build the server and one build the admin page, and check more about them in that job.
 
+Two guards in `lib.<system>` check this. The `filters` step builds both:
+
+```sh
+nix build --no-update-lock-file --max-jobs 2 .#lib.<system>.filters .#lib.<system>.oneJobPerBuild
+```
+
+- `filters`: every check fails without any one of its parts, so no list holds a part its check
+  passes without. For `clippy`, `tests` and the server's build it leaves out the parts that
+  `testOnlyQueries` has too, as each of them compiles at least what that check does. It also
+  evaluates the flake as another commit without the `unread` files, where every job but `lint` and
+  `lineWidth` has to be the same derivation.
+- `oneJobPerBuild`: no two jobs need the same build of the repository's files.
+
 ## Deploying from garimpo (`ci.toml`, `nix/deploy.sh`)
 
 On a push to `main`, after every gate passes, the `deploy` step pushes `.#image` to
@@ -323,7 +342,7 @@ pins them in homelab with homelab's `image_deploy.py`. It pins the admin image o
 manifest names it, so the first pin there is made by hand. Until then it only publishes it. What
 follows about tags and signing holds for both images.
 
-- The deploy step's `needs` must list every check and every other step.
+- The deploy step's `needs` must list every check and every other step but `filters`.
   `nix/deploy-gates.nix` stops the evaluation of the checks and of `.#deploy` on a missing gate, on
   `allow_failure`, on a `when` on a step that the deploy needs, on duplicate derivations, and on a
   package that no job builds. A job names the packages it builds in its `builds`.

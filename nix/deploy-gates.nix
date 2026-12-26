@@ -5,12 +5,22 @@
   packages,
 }:
 let
-  deploy = lib.findSingle (
-    step: step.name == "deploy"
-  ) (throw "ci.toml has no deploy step") (throw "ci.toml has two deploy steps") ci.steps;
+  stepNamed =
+    name:
+    lib.findSingle (
+      step: step.name == name
+    ) (throw "ci.toml has no ${name} step") (throw "ci.toml has two ${name} steps") ci.steps;
+  deploy = stepNamed "deploy";
+  filters = stepNamed "filters";
 
   names = map (step: step.name);
-  needed = lib.filter (step: step.name != "deploy") ci.steps;
+  needed = lib.filter (
+    step:
+    !(lib.elem step.name [
+      deploy.name
+      filters.name
+    ])
+  ) ci.steps;
   gates = lib.attrNames jobs ++ names needed;
 
   jobList = lib.attrValues jobs;
@@ -42,9 +52,17 @@ let
   noneMaySkip = noneOf "remove when, or the deploy is skipped along with" (
     lib.filter (step: step ? when) needed
   );
+
+  filtersNeverOnPush = lib.assertMsg (
+    filters.when.event == [
+      "pull_request"
+      "workflow_dispatch"
+    ]
+  ) "ci.toml: filters must run on pull requests and in manual runs, never on a push";
 in
 noneMayFail
 && noneMaySkip
+&& filtersNeverOnPush
 && distinct
 && lib.all lib.id (lib.mapAttrsToList covered packages)
 && same "the deploy step's needs" deploy.needs gates

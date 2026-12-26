@@ -124,7 +124,12 @@ let
     };
 in
 {
-  inherit integrationTests;
+  inherit
+    integrationTests
+    reads
+    unread
+    wholeTreeNames
+    ;
 
   sources =
     assert lib.assertMsg (unclaimed == [ ]) (
@@ -132,4 +137,6 @@ in
       + "if only ${lib.concatStringsSep " and " wholeTreeNames} do: ${toString unclaimed}"
     );
     lib.mapAttrs (_: sourceOf) reads;
+
+  sourceWithout = check: part: sourceOf (removeAttrs reads.${check} [ part ]);
 }

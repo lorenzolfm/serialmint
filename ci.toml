@@ -50,3 +50,44 @@ needs = [
 ]
 secrets = ["GHCR_USERNAME", "GHCR_TOKEN", "HOMELAB_REPO_TOKEN", "HOMELAB_DEPLOY_KEY"]
 command = ["nix", "run", "--no-update-lock-file", ".#deploy"]
+
+[[steps]]
+name = "filters"
+when.event = ["pull_request", "workflow_dispatch"]
+when.paths = [
+  ".config/nextest.toml",
+  "**/clippy.toml",
+  "admin/buf.gen.yaml",
+  "ci.toml",
+  "database/tests/clippy_canaries.rs",
+  "deny.toml",
+  "diesel.toml",
+  "flake.lock",
+  "flake.nix",
+  "nix/**",
+  "rust-toolchain.toml",
+  "rustfmt.toml",
+]
+arch = "x86_64-linux"
+needs = [
+  "adminImage",
+  "clippy",
+  "deny",
+  "fmtNix",
+  "fmtProto",
+  "fmtRust",
+  "image",
+  "lineWidth",
+  "lint",
+  "migrations",
+  "selectExpressionsAreOneValue",
+  "testOnlyQueries",
+  "tests",
+]
+timeout_secs = 7200
+command = [
+  "nix", "build", "--no-update-lock-file", "--no-link", "--print-build-logs",
+  "--max-jobs", "2",
+  ".#lib.x86_64-linux.filters",
+  ".#lib.x86_64-linux.oneJobPerBuild",
+]
