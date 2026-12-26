@@ -8,6 +8,11 @@ test('ecash tokens, invoices and bearer tokens are hidden in free text', () => {
 	expect(shown).toBe(`spent ${HIDDEN} for ${HIDDEN} with ${HIDDEN}`);
 });
 
+test('an MCP token is hidden in free text', () => {
+	const token = `serialmint_mcp_${'aB3_-'.repeat(8)}xyz`;
+	expect(redactText(`refused ${token}.`)).toBe(`refused ${HIDDEN}.`);
+});
+
 test('an email keeps only its first letter and its domain', () => {
 	expect(redactText('ada@example.com')).toBe('a***@example.com');
 });

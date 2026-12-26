@@ -11,6 +11,7 @@ import Controls from '../routes/controls/+page.svelte';
 import Crons from '../routes/crons/+page.svelte';
 import Keysets from '../routes/keysets/+page.svelte';
 import Logs from '../routes/logs/+page.svelte';
+import McpTokens from '../routes/mcp-tokens/+page.svelte';
 import Melts from '../routes/melts/+page.svelte';
 import Messages from '../routes/messages/+page.svelte';
 import { ME, OTHER, at, passkey, sent, signedIn } from './backend.ts';
@@ -514,6 +515,83 @@ test('admins cannot change their own permissions', async () => {
 	await screen.findByText('SetControls');
 	expect(screen.getByText(/Only another admin can change them/)).toBeTruthy();
 	expect(screen.queryByRole('button', { name: /Grant|Revoke/ })).toBeNull();
+});
+
+const MCP_TOKEN = 'serialmint_mcp_shown-once';
+
+const ACTIVE = { case: 'active', value: {} } as const;
+const EXPIRED = { case: 'expired', value: {} } as const;
+const REVOKED = {
+	case: 'revoked',
+	value: { at: at('2026-12-02T03:04:05Z'), by: OTHER }
+} as const;
+
+function mcpToken(name: string, state: typeof ACTIVE | typeof EXPIRED | typeof REVOKED) {
+	return {
+		publicId: `id-of-${name}`,
+		name,
+		createdAt: at('2026-12-01T00:00:00Z'),
+		createdBy: state === ACTIVE ? ME : OTHER,
+		expiresAt: at('2026-12-20T00:00:00Z'),
+		state
+	};
+}
+
+test('an MCP token is created with a passkey and shown once', async () => {
+	passkey();
+	const createMcpToken = vi.fn(() => ({ publicId: 'id-of-laptop', token: MCP_TOKEN }));
+	const listMcpTokens = vi.fn(() => ({ tokens: [mcpToken('laptop', ACTIVE)] }));
+	await signedIn(['ListMcpTokens', 'CreateMcpToken'], { listMcpTokens, createMcpToken });
+	const { container } = render(McpTokens);
+	await screen.findByText('Active');
+	await press('Create a token');
+	const go = () => within(dialog()).getByRole('button', { name: /^Create token/ });
+	expect(go()).toHaveProperty('disabled', true);
+	await type(/^Name/, 'laptop', dialog());
+	expect(go()).toHaveProperty('disabled', true);
+	await type(/^Ends at/, '2030-01-01T00:00', dialog());
+	expect(go()).toHaveProperty('disabled', false);
+	await submit();
+	expect(await screen.findByText(MCP_TOKEN)).toBeTruthy();
+	expect(sent(createMcpToken)).toMatchObject({
+		name: 'laptop',
+		expiresAt: at('2030-01-01T00:00:00Z'),
+		proof: PASSKEY_PROOF
+	});
+	await waitFor(() => expect(listMcpTokens).toHaveBeenCalledTimes(2));
+	expect(notice.text ?? '').not.toContain(MCP_TOKEN);
+	const another = screen.getByRole<HTMLButtonElement>('button', { name: 'Create a token' });
+	expect(another.disabled).toBe(true);
+	await press('I saved it');
+	expect(another.disabled).toBe(false);
+	expect(container.textContent).not.toContain(MCP_TOKEN);
+	expect(JSON.stringify({ ...sessionStorage, ...localStorage })).not.toContain(MCP_TOKEN);
+	expect(screen.queryByRole('button', { name: /^Revoke/ })).toBeNull();
+});
+
+test('an MCP token that is not revoked yet can be revoked', async () => {
+	const revokeMcpToken = vi.fn(() => ({}));
+	await signedIn(['ListMcpTokens', 'RevokeMcpToken'], {
+		listMcpTokens: ({ after }) =>
+			after === undefined
+				? { tokens: [mcpToken('one', ACTIVE), mcpToken('two', EXPIRED)], nextAfter: 'two' }
+				: { tokens: [mcpToken('three', REVOKED)] },
+		revokeMcpToken
+	});
+	render(McpTokens);
+	await screen.findByText('Expired');
+	expect(screen.getAllByText('You')).toHaveLength(1);
+	expect(screen.queryByRole('button', { name: 'Create a token' })).toBeNull();
+	await press('Load more');
+	expect((await screen.findByText(/^2026-12-02 03:04:05 UTC by/)).textContent).toContain('b…b');
+	expect(screen.queryByRole('button', { name: 'Revoke three' })).toBeNull();
+	expect(screen.getByRole('button', { name: 'Revoke one' })).toBeTruthy();
+	await press('Revoke two');
+	expect(dialog().textContent).toContain("can't be undone");
+	expect(revokeMcpToken).not.toHaveBeenCalled();
+	await submit();
+	await waitFor(() => expect(notice.text).toBe('two is revoked.'));
+	expect(sent(revokeMcpToken)).toMatchObject({ publicId: 'id-of-two' });
 });
 
 test('the first passkey is added with the password', async () => {

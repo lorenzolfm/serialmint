@@ -2273,6 +2273,7 @@ struct FakeInvoice {
 #[cfg(feature = "testing")]
 pub struct FakeLightning {
     state: std::sync::Mutex<FakeState>,
+    reserves_held: tokio::sync::RwLock<()>,
 }
 
 #[cfg(feature = "testing")]
@@ -2286,13 +2287,20 @@ impl Default for FakeLightning {
 impl FakeLightning {
     #[must_use]
     pub fn new() -> Self {
-        Self { state: std::sync::Mutex::new(FakeState::default()) }
+        Self {
+            state: std::sync::Mutex::new(FakeState::default()),
+            reserves_held: tokio::sync::RwLock::new(()),
+        }
     }
 
     #[must_use]
     pub fn failing(message: impl Into<String>) -> Self {
         let state = FakeState { fail_with: Some(message.into()), ..FakeState::default() };
-        Self { state: std::sync::Mutex::new(state) }
+        Self { state: std::sync::Mutex::new(state), ..Self::new() }
+    }
+
+    pub async fn hold_reserve_balances(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
+        self.reserves_held.write().await
     }
 
     fn lock_state(&self) -> std::sync::MutexGuard<'_, FakeState> {
@@ -2707,8 +2715,9 @@ impl Lightning for FakeLightning {
 impl features::solvency::ReserveBalance for FakeLightning {
     fn reserve_balances(&self) -> features::solvency::ReserveBalanceFuture<'_> {
         Box::pin(async move {
-            let mut state = self.lock_state();
-            state.reserve_balance_calls += 1;
+            self.lock_state().reserve_balance_calls += 1;
+            drop(self.reserves_held.read().await);
+            let state = self.lock_state();
             state.check_failure().map_err(|error| {
                 features::solvency::ReserveBalanceError::Unavailable(error.to_string())
             })?;

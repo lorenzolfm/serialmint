@@ -74,6 +74,12 @@ pub const NOT_A_CRON_KEY: &str = "key: a cron's key is lowercase words joined by
 
 pub const NO_CRON: &str = "key: the scheduler runs no cron of that key";
 
+pub const MCP_TOKEN_NAME_TAKEN: &str = "name: an MCP token not revoked yet has it";
+
+pub const NO_MCP_TOKEN: &str = "public_id: no MCP token has it";
+
+pub const MCP_TOKEN_REVOKED: &str = "public_id: the MCP token is revoked already";
+
 pub const NO_ACTIVE_KEYSET: &str = "unit: no active keyset exists to rotate";
 
 pub const ACTIVE_KEYSET_CHANGED: &str =
@@ -408,6 +414,42 @@ fn permission_of(method: &str) -> Result<features::admin_permissions::Permission
         .map_err(|error| invalid("method", &error))
 }
 
+fn mcp_token_of(
+    token: database::queries::mcp_tokens::Token<database::types::Uuidv7>,
+) -> crate::proto::admin::McpToken {
+    let database::queries::mcp_tokens::Token {
+        id: _,
+        public_id,
+        name,
+        created_at,
+        creator,
+        expires_at,
+        state,
+    } = token;
+    let state = match state {
+        database::queries::mcp_tokens::State::Active => {
+            crate::proto::admin::mcp_token::State::Active(())
+        },
+        database::queries::mcp_tokens::State::Expired => {
+            crate::proto::admin::mcp_token::State::Expired(())
+        },
+        database::queries::mcp_tokens::State::Revoked { at, by } => {
+            crate::proto::admin::mcp_token::State::Revoked(crate::proto::admin::Revocation {
+                at: Some(timestamp(at)),
+                by: by.to_string(),
+            })
+        },
+    };
+    crate::proto::admin::McpToken {
+        public_id: public_id.to_string(),
+        name: name.to_string(),
+        created_at: Some(timestamp(created_at)),
+        created_by: creator.to_string(),
+        expires_at: Some(timestamp(expires_at)),
+        state: Some(state),
+    }
+}
+
 const NANOSECONDS_PER_MICROSECOND: u32 = 1_000;
 
 const NANOSECONDS_PER_SECOND: u32 = 1_000_000_000;
@@ -669,6 +711,21 @@ fn parse_listed_permissions(
 ) -> Result<(database::types::Uuidv7, Option<i64>), tonic::Status> {
     let crate::grpc::whole::admin::ListPermissionsRequest { public_id, after } = request;
     Ok((crate::parse::parse!(public_id)?, after))
+}
+
+fn parse_listed_mcp_tokens(
+    request: crate::grpc::whole::admin::ListMcpTokensRequest,
+) -> Result<Option<database::types::Uuidv7>, tonic::Status> {
+    let crate::grpc::whole::admin::ListMcpTokensRequest { after } = request;
+    let Some(after) = after else { return Ok(None) };
+    Ok(Some(crate::parse::parse!(after)?))
+}
+
+fn parse_revoked_mcp_token(
+    request: crate::grpc::whole::admin::RevokeMcpTokenRequest,
+) -> Result<database::types::Uuidv7, tonic::Status> {
+    let crate::grpc::whole::admin::RevokeMcpTokenRequest { public_id } = request;
+    Ok(crate::parse::parse!(public_id)?)
 }
 
 fn parse_cron_switch<S: features::cron::Schedule>(
@@ -2005,6 +2062,93 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
                 enabled_by_default: database::queries::crons::ENABLED_BY_DEFAULT,
             })
         })
+    }
+
+    type CreateMcpTokenMode = StepUp;
+
+    async fn create_mcp_token(
+        admin: std::sync::Arc<Admin<S>>,
+        token: features::admin_sessions::Token,
+        request: tonic::Request<crate::grpc::whole::admin::CreateMcpTokenRequest>,
+    ) -> Result<tonic::Response<crate::proto::admin::CreateMcpTokenResponse>, tonic::Status> {
+        let PreparedStepUp { database, keys, proof, payload: create } =
+            admin.prepare_step_up(request, |request| {
+                let crate::grpc::whole::admin::CreateMcpTokenRequest { name, expires_at, proof } =
+                    request;
+                let name = database::queries::mcp_tokens::Name::try_from(name)
+                    .map_err(|error| invalid("name", &error))?;
+                let expires_at = parse_timestamp("expires_at", expires_at)?;
+                Ok((features::mcp_tokens::Create { name, expires_at }, proof))
+            })?;
+        let outcome = features::mcp_tokens::create(database, &keys, &token, proof, create)
+            .await
+            .map_err(|error| session_status(&error))?;
+        match outcome {
+            features::mcp_tokens::CreateOutcome::Created(created) => {
+                let features::mcp_tokens::Created { public_id, token } = created;
+                Ok(tonic::Response::new(crate::proto::admin::CreateMcpTokenResponse {
+                    public_id: public_id.to_string(),
+                    token: token.to_text().to_string(),
+                }))
+            },
+            features::mcp_tokens::CreateOutcome::Refused(refused) => {
+                Err(permission_refused_status(refused))
+            },
+            features::mcp_tokens::CreateOutcome::NameTaken => {
+                Err(crate::grpc::admin::refusal::Refusal::McpTokenNameTaken.status())
+            },
+            features::mcp_tokens::CreateOutcome::Expiry(error) => {
+                Err(invalid("expires_at", &error))
+            },
+        }
+    }
+
+    type ListMcpTokensMode = Audited;
+
+    async fn list_mcp_tokens(
+        _: std::sync::Arc<Admin<S>>,
+        call: crate::grpc::admin::audited::PermittedCall,
+        request: tonic::Request<crate::grpc::whole::admin::ListMcpTokensRequest>,
+    ) -> Recorded<crate::proto::admin::ListMcpTokensResponse> {
+        let recorded = call.run(
+            parse_listed_mcp_tokens(request.into_inner()),
+            async |connection, permitted, &after| {
+                features::mcp_tokens::list(connection, permitted, after).await.map(Ok)
+            },
+        );
+        recorded.await.map(|features::mcp_tokens::Page { tokens, next_after }| {
+            tonic::Response::new(crate::proto::admin::ListMcpTokensResponse {
+                tokens: tokens.into_iter().map(mcp_token_of).collect(),
+                next_after: next_after.map(|after| after.to_string()),
+            })
+        })
+    }
+
+    type RevokeMcpTokenMode = Audited;
+
+    async fn revoke_mcp_token(
+        _: std::sync::Arc<Admin<S>>,
+        call: crate::grpc::admin::audited::PermittedCall,
+        request: tonic::Request<crate::grpc::whole::admin::RevokeMcpTokenRequest>,
+    ) -> Recorded<crate::proto::admin::RevokeMcpTokenResponse> {
+        let recorded = call.run(
+            parse_revoked_mcp_token(request.into_inner()),
+            async |connection, permitted, &public_id| {
+                let revoked = features::mcp_tokens::revoke(connection, permitted, public_id);
+                Ok(match revoked.await? {
+                    features::mcp_tokens::RevokeOutcome::Revoked => Ok(()),
+                    features::mcp_tokens::RevokeOutcome::NotFound => {
+                        Err(crate::grpc::admin::refusal::Refusal::NoMcpToken.status())
+                    },
+                    features::mcp_tokens::RevokeOutcome::AlreadyRevoked => {
+                        Err(crate::grpc::admin::refusal::Refusal::McpTokenRevoked.status())
+                    },
+                })
+            },
+        );
+        recorded
+            .await
+            .map(|()| tonic::Response::new(crate::proto::admin::RevokeMcpTokenResponse {}))
     }
 
     type BeginAddPasskeyMode = SignedIn<{ logged_transactions(1) }>;

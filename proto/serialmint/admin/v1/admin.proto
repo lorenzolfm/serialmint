@@ -38,6 +38,9 @@ service AdminService {
   rpc GetControls(GetControlsRequest) returns (GetControlsResponse);
   rpc SetControls(SetControlsRequest) returns (SetControlsResponse);
   rpc GetActivity(GetActivityRequest) returns (GetActivityResponse);
+  rpc CreateMcpToken(CreateMcpTokenRequest) returns (CreateMcpTokenResponse);
+  rpc ListMcpTokens(ListMcpTokensRequest) returns (ListMcpTokensResponse);
+  rpc RevokeMcpToken(RevokeMcpTokenRequest) returns (RevokeMcpTokenResponse);
 }
 
 message SignInRequest {
@@ -638,3 +641,42 @@ message GetActivityResponse {
   repeated ActivityDay days = 1;
   ActivityErrors errors = 2;
 }
+
+message CreateMcpTokenRequest {
+  string name = 1;
+  google.protobuf.Timestamp expires_at = 2;
+  StepUpProof proof = 3;
+}
+
+message CreateMcpTokenResponse {
+  string public_id = 1;
+  string token = 2;
+}
+
+message ListMcpTokensRequest {
+  optional string after = 1;
+}
+
+message ListMcpTokensResponse {
+  repeated McpToken tokens = 1;
+  optional string next_after = 2;
+}
+
+message McpToken {
+  string public_id = 1;
+  string name = 2;
+  google.protobuf.Timestamp created_at = 3;
+  string created_by = 4;
+  google.protobuf.Timestamp expires_at = 5;
+  oneof state {
+    google.protobuf.Empty active = 6;
+    google.protobuf.Empty expired = 7;
+    Revocation revoked = 8;
+  }
+}
+
+message RevokeMcpTokenRequest {
+  string public_id = 1;
+}
+
+message RevokeMcpTokenResponse {}

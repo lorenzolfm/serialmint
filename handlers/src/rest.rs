@@ -374,6 +374,18 @@ pub fn served<S: Clone + Send + Sync + 'static, C: InService + Clone>(
     }
 }
 
+pub(crate) fn served_unread<S: Clone + Send + Sync + 'static, C: InService + Clone>(
+    routes: budgeted::BudgetedRouter<S>,
+    outermost: impl FnOnce(axum::Router<S>) -> axum::Router<S>,
+) -> Served<C, S> {
+    let inner = routes
+        .into_router(std::convert::identity)
+        .fallback(fallback_no_route)
+        .method_not_allowed_fallback(fallback_no_method);
+    let requests = telemetry::Requests::http(&telemetry::meter(), matched_route);
+    Served { router: outermost(inner).layer(requests), _connection: std::marker::PhantomData }
+}
+
 fn matched_route(extensions: &axum::http::Extensions) -> Option<&str> {
     extensions.get::<axum::extract::MatchedPath>().map(axum::extract::MatchedPath::as_str)
 }
@@ -414,6 +426,14 @@ async fn read_body(
     next.run(axum::extract::Request::from_parts(parts, axum::body::Body::from(whole))).await
 }
 
+pub(crate) fn enter<C: InService + Clone>(extensions: &axum::http::Extensions) -> Option<C::Guard> {
+    let Some(Tracked(serving)) = extensions.get::<Tracked<C>>() else {
+        tracing::error!("a request arrived with no InService tracker");
+        return None;
+    };
+    Some(serving.enter())
+}
+
 async fn in_service<C: InService + Clone>(
     request: axum::extract::Request,
     next: axum::middleware::Next,
@@ -424,12 +444,10 @@ async fn in_service<C: InService + Clone>(
         Ok(whole) => whole,
         Err(response) => return response,
     };
-    let Some(Tracked(serving)) = parts.extensions.get::<Tracked<C>>() else {
-        tracing::error!("a REST request arrived with no InService tracker");
+    let Some(in_service) = enter::<C>(&parts.extensions) else {
         return boundary.internal();
     };
     assert!(parts.extensions.get::<UpgradeHold>().is_some());
-    let in_service = serving.enter();
     let response =
         next.run(axum::extract::Request::from_parts(parts, axum::body::Body::from(whole))).await;
     drop(in_service);
@@ -448,20 +466,20 @@ async fn healthz() -> axum::http::StatusCode {
     axum::http::StatusCode::NO_CONTENT
 }
 
-struct Refusal {
+pub(crate) struct Refusal {
     status: axum::http::StatusCode,
     message: String,
 }
 
 impl Refusal {
-    fn new(status: axum::http::StatusCode, message: impl Into<String>) -> Self {
+    pub(crate) fn new(status: axum::http::StatusCode, message: impl Into<String>) -> Self {
         let message = message.into();
         assert!(status.is_client_error() || status.is_server_error());
         assert_ne!(message, "");
         Self { status, message }
     }
 
-    fn internal() -> Self {
+    pub(crate) fn internal() -> Self {
         Self::new(axum::http::StatusCode::INTERNAL_SERVER_ERROR, crate::failure::INTERNAL)
     }
 }

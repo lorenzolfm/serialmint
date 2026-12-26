@@ -308,10 +308,16 @@ With `ListAdmins`, run `serialmint admin list` to see up to 100 admins and their
 Add `--active-only` to omit deactivated accounts. Pass the printed `next_after` value to
 `--after` on the next call and keep the same filter.
 
+An admin made before a release added a method doesn't hold its permission. Run
+`serialmint admin sync-permissions` for them, or have another admin grant it. So an admin made
+before the [MCP server](#mcp-server) needs that for `CreateMcpToken`, `ListMcpTokens` and
+`RevokeMcpToken`.
+
 Upgrade all servers before granting `ListAdmins` or running recovery. Older servers cannot
 decode that permission in grant history. Once the database contains a `ListAdmins` grant,
 even a revoked one, the previous permission constraint cannot be restored without losing
-history. Keep the expanded schema and roll forward.
+history. Keep the expanded schema and roll forward. The same holds for the three MCP token
+permissions.
 
 ### gRPC Operator Subcommands
 
@@ -328,6 +334,7 @@ Keep the plaintext connection to the mint private.
 | `list` | `serialmint admin list [--after <id>] [--active-only]` |
 | `totp` | `serialmint admin totp <enrol\|confirm\|remove>` |
 | `permissions` | `serialmint admin permissions <list\|grant\|revoke\|methods> ...` |
+| `mcp-tokens` | `serialmint admin mcp-tokens <list\|create <name>\|revoke <public_id>> ...` |
 | `crons` | `serialmint admin crons <list\|enable <key>\|disable <key> [--yes]>` |
 | `keysets` | `serialmint admin keysets <list\|rotate --input-fee <ppk> [--unit sat] ...>` |
 | `logs` | `serialmint admin logs list [--before <id>\|--after <id>] [--order <asc\|desc>] ...` |
@@ -343,14 +350,16 @@ full gRPC path (`/serialmint.admin.v1.AdminService/ListKeysets`). Run
 `permissions list` marks a grant `retired` when the mint no longer has its RPC. That grant permits
 nothing, and nobody can revoke it.
 
-Add `--json` to `whoami`, `list`, `permissions list`, `crons list`, `keysets list`, `logs list`,
-`melts list-pending`, `messages list-dead`, `solvency`, `activity` or `controls get` for structured
-output. The commands that change something take it too: `permissions grant` and `revoke`,
-`crons enable` and `disable`, `keysets rotate`, `melts reconcile`, `messages revive` and `dismiss`,
-and `controls set`. Prompts and errors still go to stderr as text.
+Add `--json` to `whoami`, `list`, `permissions list`, `mcp-tokens list`, `crons list`,
+`keysets list`, `logs list`, `melts list-pending`, `messages list-dead`, `solvency`, `activity` or
+`controls get` for structured output. The commands that change something take it too:
+`permissions grant` and `revoke`, `mcp-tokens create` and `revoke`, `crons enable` and `disable`,
+`keysets rotate`, `melts reconcile`, `messages revive` and `dismiss`, and `controls set`. Prompts
+and errors still go to stderr as text.
 
-`crons disable`, `keysets rotate`, `melts reconcile`, `messages revive` and `messages dismiss` ask
-you to type `yes` when stdin and stderr are terminals. If either is redirected, pass `--yes`.
+`mcp-tokens revoke`, `crons disable`, `keysets rotate`, `melts reconcile`, `messages revive` and
+`messages dismiss` ask you to type `yes` when stdin and stderr are terminals. If either is
+redirected, pass `--yes`.
 `controls set` does the same when it would stop minting or melting, and shows the endpoint and the
 requested changes above the question.
 `--yes` never skips the password, the second factor or the payment preimage.
@@ -489,6 +498,9 @@ permission of the same name. These are the methods that operate the mint:
 | `GetActivity` | `activity` | Show volume per day and error counts. |
 | `ListAdminLogs` | `logs list` | Read the record of admin calls. |
 | `ListAdmins` | `list` | List admins. |
+| `CreateMcpToken` | `mcp-tokens create` | Make a token for an agent, with step-up. |
+| `ListMcpTokens` | `mcp-tokens list` | List the MCP tokens of every admin. |
+| `RevokeMcpToken` | `mcp-tokens revoke` | Revoke an MCP token of any admin. |
 
 The other methods cover signing in, passkeys, TOTP, permissions and cron switches. Run
 `serialmint admin permissions methods` for every name that can be granted.
@@ -497,14 +509,15 @@ The other methods cover signing in, passkeys, TOTP, permissions and cron switche
 
 `admin/` holds a web page for the same admin API, for people who would rather not use the CLI. It
 shows solvency, volume and errors, pending melts, keysets, controls, crons, dead messages, the
-admin logs, the admins with their permissions, and your own account. Each admin sees only what
-their permissions allow, and the server checks every call again.
+admin logs, the admins with their permissions, the MCP tokens, and your own account. Each admin
+sees only what their permissions allow, and the server checks every call again.
 
 - Every action asks for confirmation and says what it does. Settling or releasing a melt, rotating
-  a keyset, changing the controls, and granting or revoking a permission also need a passkey. Add
-  the first one under Account with your password.
-- The page never shows proof secrets or full tokens, and it masks email addresses. It shows an
-  authenticator key and its recovery codes once, while you set them up.
+  a keyset, changing the controls, granting or revoking a permission, and making an MCP token also
+  need a passkey. Add the first one under Account with your password.
+- The page never shows proof secrets or full ecash tokens, and it masks email addresses. It shows
+  an authenticator key and its recovery codes once, while you set them up, and an MCP token once,
+  when you make it.
 - The limits and `MINT_LIABILITIES_MAX` come from the environment, so the page only shows them.
 - The session token stays in the browser tab and goes away with it.
 
@@ -523,6 +536,81 @@ To work on it, run `dev admin install` once. Then `dev admin run` serves it on
 `http://localhost:5173` against the server at `SERIALMINT_ADMIN_GRPC` (by default
 `http://127.0.0.1:50052`), and `dev admin check` runs its checks. For passkeys there, set
 `WEBAUTHN_ORIGIN=http://localhost:5173`.
+
+### MCP Server
+
+With `MCP_SOCKET` set, the mint answers the
+[Model Context Protocol](https://modelcontextprotocol.io) on `POST /mcp`, so that an agent such as
+Claude Code can read what an operator reads. Every tool only reads. Nothing here can change the
+mint, and no token can be made that could. Without `MCP_SOCKET` there is no listener and no pool.
+
+A token reads what the admin who made it may read at that moment. Each tool needs the permission of
+the admin method it mirrors:
+
+| Tool | Permission | Reads |
+| --- | --- | --- |
+| `get_solvency` | `GetSolvency` | What the mint owes against what its node holds. |
+| `get_activity` | `GetActivity` | Volume per day, and what is failing now. |
+| `list_pending_melts` | `ListPendingMelts` | Melts waiting on Lightning, without their invoices. |
+| `list_keysets` | `ListKeysets` | Keysets with their fees and status. |
+| `list_crons` | `ListCrons` | Crons and their latest run, without its error. |
+| `list_dead_messages` | `ListDeadMessages` | Dead messages, without their payload and error. |
+| `list_admin_logs` | `ListAdminLogs` | Who called which admin method, without the request. |
+| `get_controls` | `GetControls` | The switches, the message of the day and the limits. |
+
+- An agent sees only the tools whose permission the admin holds. Revoking the permission, or its
+  expiry, takes the tool away on the next request. A token whose admin must change their password
+  has no tools.
+- No answer holds an email address, a proof, a secret, a preimage, an invoice, a macaroon or a
+  token. Why a cron or a message failed is left out because it can quote LND, which can quote an
+  invoice. Read those with the CLI.
+- Amounts are in satoshis, and each one's name says so. A balance that the node didn't answer is
+  `null`, never 0.
+- Every `tools/call` to a tool there is gets a row in `mcp_calls` before the tool runs, with its
+  token, its arguments (encrypted with `CIPHER_KEY_ADMIN_LOG`) and the trace. How it ended goes to
+  `mcp_call_answers`. A call without the permission is logged `forbidden`. The database refuses to
+  change or delete either.
+- A token has 60 requests a minute, and then gets HTTP 429 with `Retry-After`. At most two
+  `get_solvency` calls ask LND at once in a pod. A third is told to try again. A request with an
+  `Origin` header, which a browser sends, gets HTTP 403.
+
+#### Connect an Agent
+
+1. Set `MCP_SOCKET` on the server. It is plaintext HTTP, so keep it private: serve it over HTTPS on
+   a tailnet or the like, and never give it a public route. List that proxy in `TRUSTED_PROXIES`.
+2. Make a token, with the CLI or on the admin page under MCP tokens. It lasts 720 hours at most,
+   and the server shows it once. Its name must be new among the tokens that aren't revoked.
+3. Give both to the client. For Claude Code, put this in a file such as `serialmint-mcp.json`:
+
+```sh
+serialmint admin mcp-tokens create laptop --expires-at 2027-01-31T00:00:00Z
+```
+
+```json
+{
+  "mcpServers": {
+    "serialmint": {
+      "type": "http",
+      "url": "http://127.0.0.1:50053/mcp",
+      "headers": { "Authorization": "Bearer ${SERIALMINT_MCP_TOKEN}" }
+    }
+  }
+}
+```
+
+```sh
+export SERIALMINT_MCP_TOKEN=serialmint_mcp_...
+claude --mcp-config serialmint-mcp.json
+```
+
+The server speaks the protocol's revisions `2026-07-28`, `2025-11-25` and `2025-06-18`, and answers
+JSON only: no event streams and no sessions. An unknown, expired or revoked token gets the same
+HTTP 401 as one whose admin is deactivated. `serialmint admin mcp-tokens list` says which it is, and
+`serialmint admin mcp-tokens revoke <public_id>` ends a token at once.
+
+A token isn't a session. It keeps working after its admin signs out, changes their password or
+loses their passkeys to `serialmint admin remove-passkeys`. If the machine that holds a token is
+lost, or someone else may have used the account, revoke its tokens too.
 
 ### Day-2 Runbooks
 
@@ -622,12 +710,13 @@ On upgraded servers, unconfigured jobs appear as `enabled (default)`.
 
 ## Single-Node Database Sizing
 
-Each pod opens four connection pools (`public`, `admin`, `outbox`, `crons`) plus 3 non-pooled
+Each pod opens four connection pools (`public`, `admin`, `outbox`, `crons`), a fifth (`mcp`) of 2
+connections where `MCP_SOCKET` is set, plus 3 non-pooled
 sessions (2 `LISTEN` channels + 1 leader advisory lock). One additional connection is reserved
 for admin CLI commands:
 
 ```text
-required_connections = (public + admin + outbox + crons + 3) * PODS_MAX + 1
+required_connections = (public + admin + outbox + crons + mcp + 3) * PODS_MAX + 1
 ```
 
 Defaults:
@@ -639,7 +728,8 @@ Defaults:
 - `DB_POOL_CRONS_MAX=10` (minimum `10`)
 
 With defaults and `PODS_MAX=1`, startup requires `49` usable PostgreSQL connections (compared to
-`97` with `PODS_MAX=2`). For tighter single-node databases (for example, a 40-connection limit),
+`97` with `PODS_MAX=2`). `MCP_SOCKET` adds 2 per pod, so `51` and `101`, and startup fails if the
+database hasn't got them. For tighter single-node databases (for example, a 40-connection limit),
 set the optional pool overrides down to their minimums (`40` required connections):
 
 ```sh
@@ -659,6 +749,7 @@ DB_POOL_CRONS_MAX=10
 | `GRPC_SOCKET` | Yes | `127.0.0.1:50051` | Public gRPC bind address (`ip:port`). |
 | `REST_SOCKET` | Yes | `127.0.0.1:8080` | Cashu REST/WebSocket bind address (`ip:port`). |
 | `ADMIN_GRPC_SOCKET` | Yes | `127.0.0.1:50052` | Admin gRPC bind address (`ip:port`). |
+| `MCP_SOCKET` | No | *(unset)* | [MCP](#mcp-server) bind address (`ip:port`). Unset: no MCP. |
 | `ADMIN_HASHER_SLOTS` | Yes | `2` | Concurrent Argon2 password hashing slots (`1..=255`). |
 | `ADMIN_ERROR_FLOOR_MILLIS` | Yes | `1000` | Min auth error delay in ms (`0..=5000`). |
 | `TRUSTED_PROXIES` | Yes | `none` | Comma-separated CIDRs of trusted proxies, or `none`. |
@@ -679,8 +770,10 @@ progress stays connected. An RPC fails after 30 seconds. An admin RPC that fails
 make its change, so check before you repeat it. A connection that is 5 minutes old gets a GOAWAY,
 finishes the RPCs it has, and closes. One that ignores the GOAWAY is cut off 40 seconds later.
 
-`TRUSTED_PROXIES` applies to REST, public gRPC and admin gRPC alike, so list there the TLS proxy in
-front of any of them. A listener that closes a connection past the 64 counts it in
+The MCP listener has the REST listener's limits, with caps of its own.
+
+`TRUSTED_PROXIES` applies to REST, public gRPC, admin gRPC and MCP alike, so list there the TLS
+proxy in front of any of them. A listener that closes a connection past the 64 counts it in
 `serialmint_listener_connections_rejected_total` and logs a `WARN` with the peer's address, at most
 once a minute. See [Metrics](#metrics) for an alert.
 
@@ -925,6 +1018,8 @@ histogram also has `_bucket`, `_sum` and `_count` series.
 | --- | --- | --- |
 | `http_server_request_duration_seconds` | method, route, status | REST requests. |
 | `rpc_server_call_duration_seconds` | method, status | gRPC calls. |
+| `mcp_server_operation_duration_seconds` | method, revision, tool, outcome | MCP requests. |
+| `mcp_tools_unknown_total` | | MCP calls to a tool that there isn't. |
 | `serialmint_lightning_call_duration_seconds` | `lightning_operation`, `error_type` | LND calls. |
 | `serialmint_lnd_tls_certificate_remaining_seconds` | | Remaining LND TLS cert validity (s). |
 | `serialmint_database_tls_certificate_remaining_seconds` | | Same for `DATABASE_TLS_CERT` (s). |
@@ -942,6 +1037,7 @@ histogram also has `_bucket`, `_sum` and `_count` series.
 | `serialmint_outbox_processed_total` | `message_address`, `message_outcome` | Messages done. |
 | `serialmint_mint_settled_without_quote_total` | | Settled invoices that match no quote. |
 | `admin_logs_unanswered_total` | | Admin requests whose log holds no code. |
+| `mcp_calls_unanswered_total` | | MCP tool calls whose log holds no outcome. |
 | `db_client_operation_duration_seconds` | operation, call site, `error_type` | SQL statements. |
 | `db_client_connection_wait_time_seconds` | pool | Waits for a pooled connection. |
 | `db_client_connection_count` | pool, state | Pooled connections. |
@@ -1036,9 +1132,10 @@ histogram also has `_bucket`, `_sum` and `_count` series.
   behind a reverse proxy or ingress usually indicate missing `TRUSTED_PROXIES` CIDRs; check proxy
   forwarding before raising the rate-limit variables.
 - `serialmint_listener_connections_rejected_total` counts the connections that a listener closed as
-  it accepted them, from `0` at boot. `listener` is `rest`, `grpc` or `admin_grpc`. `reason` is
-  `per_ip_cap` for a peer address that already holds 64 connections, or `peer_addr_unavailable` for
-  a client that was gone before a gRPC listener took its connection. A few of those are harmless.
+  it accepted them, from `0` at boot. `listener` is `rest`, `grpc`, `admin_grpc` or, with
+  `MCP_SOCKET` set, `mcp`. `reason` is `per_ip_cap` for a peer address that already holds 64
+  connections, or `peer_addr_unavailable` for a client that was gone before a gRPC listener took
+  its connection. A few of those are harmless.
   Connections past the 512 of a listener wait instead, and aren't counted. Alert on the cap:
 
   ```promql

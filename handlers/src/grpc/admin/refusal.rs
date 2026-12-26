@@ -101,6 +101,9 @@ refusals! {
     MeltDispatchInProgress, "MELT_DISPATCH_IN_PROGRESS", FailedPrecondition, Some("id"),
         MELT_DISPATCH_IN_PROGRESS;
     MeltAttemptChanged, "MELT_ATTEMPT_CHANGED", FailedPrecondition, None, MELT_ATTEMPT_CHANGED;
+    McpTokenNameTaken, "MCP_TOKEN_NAME_TAKEN", AlreadyExists, Some("name"), MCP_TOKEN_NAME_TAKEN;
+    NoMcpToken, "NO_MCP_TOKEN", NotFound, Some("public_id"), NO_MCP_TOKEN;
+    McpTokenRevoked, "MCP_TOKEN_REVOKED", FailedPrecondition, Some("public_id"), MCP_TOKEN_REVOKED;
     NoControlChange, "NO_CONTROL_CHANGE", InvalidArgument, None, NO_CONTROL_CHANGE;
 }
 

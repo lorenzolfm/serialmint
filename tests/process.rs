@@ -8,6 +8,8 @@ mod collector;
 mod leader;
 #[path = "process/lnd.rs"]
 mod lnd;
+#[path = "process/mcp.rs"]
+mod mcp;
 #[path = "process/postgres.rs"]
 mod postgres;
 #[path = "process/shutdown.rs"]
@@ -70,6 +72,7 @@ const LND_TLS_CERT: (&str, &str) = (
 );
 const LND_MACAROON: (&str, &str) = ("LND_MACAROON", "0102030405060708090a0b0c0d0e0f10");
 const ADMIN_SOCKET: (&str, &str) = ("ADMIN_GRPC_SOCKET", "127.0.0.1:0");
+const MCP_SOCKET: (&str, &str) = ("MCP_SOCKET", "127.0.0.1:0");
 const ADMIN_SLOTS: (&str, &str) = ("ADMIN_HASHER_SLOTS", "1");
 const ERROR_FLOOR: (&str, &str) = ("ADMIN_ERROR_FLOOR_MILLIS", "1");
 const TRUSTED: (&str, &str) = ("TRUSTED_PROXIES", "none");
@@ -250,7 +253,7 @@ const DATABASE: &[(&str, &str)] = &[("DATABASE_URL", NO_DATABASE)];
 
 #[tokio::test]
 async fn a_wrong_setting_stops_the_boot_and_is_named() {
-    let refusals: [Refused; 25] = [
+    let refusals: [Refused; 27] = [
         Refused {
             name: "missing",
             base: Some(settings()),
@@ -326,6 +329,20 @@ async fn a_wrong_setting_stops_the_boot_and_is_named() {
             over: None,
             environment: DATABASE,
             error: "GRPC_SOCKET=localhost: invalid socket address syntax",
+        },
+        Refused {
+            name: "mcp_bad",
+            base: Some(settings()),
+            over: Some("MCP_SOCKET=localhost\n"),
+            environment: DATABASE,
+            error: "MCP_SOCKET: invalid socket address syntax",
+        },
+        Refused {
+            name: "mcp_empty",
+            base: Some(settings()),
+            over: None,
+            environment: &[("DATABASE_URL", NO_DATABASE), ("MCP_SOCKET", "")],
+            error: "MCP_SOCKET: empty",
         },
         Refused {
             name: "not_in_base",
@@ -749,7 +766,7 @@ async fn an_undersized_database_stops_the_boot_before_migrating() {
 
 #[tokio::test]
 async fn a_socket_that_cant_be_bound_stops_the_boot_and_is_logged() {
-    for variable in ["GRPC_SOCKET", "REST_SOCKET", "ADMIN_GRPC_SOCKET"] {
+    for variable in ["GRPC_SOCKET", "REST_SOCKET", "ADMIN_GRPC_SOCKET", "MCP_SOCKET"] {
         let collector = collector::Collector::start().await;
         let endpoint = collector.endpoint();
         let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -764,6 +781,7 @@ async fn a_socket_that_cant_be_bound_stops_the_boot_and_is_logged() {
             ("GRPC_SOCKET", grpc),
             ("REST_SOCKET", rest),
             ("ADMIN_GRPC_SOCKET", admin),
+            ("MCP_SOCKET", address("MCP_SOCKET")),
             ADMIN_SLOTS,
             ERROR_FLOOR,
             TRUSTED,

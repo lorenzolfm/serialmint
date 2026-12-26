@@ -292,6 +292,15 @@ from the host. This also ends its active sessions. Interactive runs prompt for `
 printf 'admin@example.com\n' | serialmint admin remove-passkeys --yes
 ```
 
+This doesn't end the [MCP tokens](../../README.md#mcp-server) that the account made. If one was on
+the lost device, or someone else may have used the account, sign in again, find its tokens by their
+creator's public ID and revoke each:
+
+```sh
+serialmint admin mcp-tokens list
+serialmint admin mcp-tokens revoke <public_id>
+```
+
 If only the TOTP device is lost, try an unused recovery code at the second-factor prompt for
 `serialmint admin sign-in admin@example.com`. Use a separate unused code for step-up with
 `serialmint admin totp remove`, then enrol and confirm a new device as below.
@@ -299,9 +308,9 @@ If only the TOTP device is lost, try an unused recovery code at the second-facto
 ### Lost Password or No Usable Second Factor
 
 There is no offline password or TOTP reset. Check for a working admin with `GrantPermission`
-before deactivating a locked account. Deactivation ends sessions and preserves audit history.
-The email stays reserved. Use a distinct email for the replacement. Interactive runs prompt
-for `yes`; pass `--yes` when piping the email on stdin.
+before deactivating a locked account. Deactivation ends sessions, stops the account's MCP tokens
+and preserves audit history. The email stays reserved. Use a distinct email for the replacement.
+Interactive runs prompt for `yes`; pass `--yes` when piping the email on stdin.
 
 ```sh
 printf 'locked-admin@example.com\n' | serialmint admin deactivate --yes

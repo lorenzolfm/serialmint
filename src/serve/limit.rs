@@ -1,5 +1,6 @@
 pub(super) struct Limited {
     listener: tokio::net::TcpListener,
+    name: telemetry::Listener,
     permits: std::sync::Arc<tokio::sync::Semaphore>,
     admission: crate::serve::peers::Admission,
     client_wait_max: std::time::Duration,
@@ -9,6 +10,7 @@ pub(super) struct Limited {
 impl Limited {
     pub(super) fn new(
         listener: tokio::net::TcpListener,
+        name: telemetry::Listener,
         connections_max: usize,
         connections_per_ip_max: std::num::NonZeroUsize,
         client_wait_max: std::time::Duration,
@@ -23,11 +25,12 @@ impl Limited {
         assert!(connection_lifetime_max >= client_wait_max);
         Self {
             listener,
+            name,
             permits: std::sync::Arc::new(tokio::sync::Semaphore::new(connections_max)),
             admission: crate::serve::peers::Admission::new(
                 connections_per_ip_max,
                 trusted_proxies,
-                crate::serve::rejections::Rejections::new(telemetry::Listener::Rest, meter),
+                crate::serve::rejections::Rejections::new(name, meter),
             ),
             client_wait_max,
             connection_lifetime_max,
@@ -58,7 +61,7 @@ impl axum::serve::Listener for Limited {
                 },
             };
             if let Err(error) = stream.set_nodelay(true) {
-                tracing::warn!(%error, "REST: TCP_NODELAY");
+                tracing::warn!(%error, listener = self.name.as_str(), "TCP_NODELAY");
             }
             let held = Held {
                 stream,
@@ -208,6 +211,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let limited = crate::serve::limit::Limited::new(
             listener,
+            telemetry::Listener::Rest,
             permits,
             std::num::NonZeroUsize::new(per_ip).unwrap(),
             client_wait,

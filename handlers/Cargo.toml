@@ -13,6 +13,8 @@ blind_index = { workspace = true }
 cashu = { workspace = true }
 database = { workspace = true }
 features = { workspace = true }
+mcp = { workspace = true }
+opentelemetry = { workspace = true, features = ["metrics"] }
 password = { workspace = true }
 prost = { workspace = true }
 prost-types = { workspace = true }
@@ -41,6 +43,9 @@ deadpool = { workspace = true, features = ["managed"] }
 diesel = { workspace = true }
 features = { workspace = true, features = ["testing"] }
 handlers = { path = ".", features = ["testing"] }
+mcp = { workspace = true, features = ["testing"] }
+proptest = { workspace = true }
+seal = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util", "time"] }
 tower = { workspace = true, features = ["util"] }
 
