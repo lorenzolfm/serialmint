@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { tick } from 'svelte';
 	import { encode } from 'uqr';
 	import Badge from '#lib/components/Badge.svelte';
 	import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
@@ -19,6 +20,10 @@
 	let busy = $state(false);
 	let error = $state<string | null>(null);
 	let removing = $state(false);
+	let setupPrompt = $state<HTMLParagraphElement>();
+	let setupButton = $state<HTMLButtonElement>();
+	let removeButton = $state<HTMLButtonElement>();
+	let recoveryView = $state<RecoveryCodes>();
 
 	let uri = $derived(stage.kind === 'enrolling' ? stage.uri : null);
 	let qr = $derived(uri === null ? null : encode(uri, { ecc: 'M', border: 3 }));
@@ -54,6 +59,8 @@
 				password: '',
 				code: ''
 			};
+			await tick();
+			setupPrompt?.focus();
 		});
 	}
 
@@ -70,29 +77,39 @@
 				stage =
 					first === undefined ? { kind: 'idle' } : { kind: 'recovery', codes: [first, ...rest] };
 				session.setTotpOn(true);
+				notice.show('Your authenticator app is on.');
 			} catch (thrown) {
 				if (stage.kind === 'enrolling') stage.code = '';
 				throw thrown;
 			}
-			try {
-				await session.identify();
-			} catch (thrown) {
+			const refresh = session.identify().then(
+				() => null,
+				(thrown: unknown) => thrown
+			);
+			await tick();
+			recoveryView?.focus();
+			const refreshError = await refresh;
+			if (refreshError !== null) {
 				const unsaved =
 					stage.kind === 'recovery' ? 'Save your recovery codes before you reload. ' : '';
-				error = `Your authenticator app is on. ${unsaved}${failureOf(thrown).message}`;
+				error = `Your authenticator app is on. ${unsaved}${failureOf(refreshError).message}`;
 			}
 		});
 	}
 
-	function cancel() {
+	async function cancel() {
 		if (busy) return;
 		stage = { kind: 'idle' };
 		error = null;
+		await tick();
+		setupButton?.focus();
 	}
 
-	function dismissRecovery() {
+	async function dismissRecovery() {
 		stage = { kind: 'idle' };
 		error = null;
+		await tick();
+		removeButton?.focus();
 	}
 
 	async function remove(proof: Proof) {
@@ -115,16 +132,27 @@
 	</div>
 
 	{#if stage.kind === 'recovery'}
-		<RecoveryCodes codes={stage.codes} onsaved={dismissRecovery} />
+		<RecoveryCodes
+			bind:this={recoveryView}
+			codes={stage.codes}
+			onsaved={() => void dismissRecovery()}
+		/>
 	{:else if session.who?.totpOn}
 		<p class="soft">Signing in with your password also asks for a code from your app.</p>
 		<div>
-			<button type="button" aria-label="Remove authenticator app" onclick={() => (removing = true)}>
+			<button
+				type="button"
+				aria-label="Remove authenticator app"
+				bind:this={removeButton}
+				onclick={() => (removing = true)}
+			>
 				Remove
 			</button>
 		</div>
 	{:else if stage.kind === 'enrolling' && qr !== null}
-		<p>Scan this with your authenticator app, then enter the code it shows.</p>
+		<p tabindex="-1" bind:this={setupPrompt}>
+			Scan this with your authenticator app, then enter the code it shows.
+		</p>
 		<svg
 			viewBox="0 0 {qr.size} {qr.size}"
 			role="img"
@@ -160,13 +188,15 @@
 				<button type="submit" class="primary" disabled={busy}>
 					{busy ? 'Checking…' : 'Turn on'}
 				</button>
-				<button type="button" disabled={busy} onclick={cancel}>Cancel</button>
+				<button type="button" disabled={busy} onclick={() => void cancel()}>Cancel</button>
 			</div>
 		</form>
 	{:else}
 		<p class="soft">Add a second step to signing in with your password.</p>
 		<div>
-			<button type="button" disabled={busy} onclick={start}>Set up an authenticator app</button>
+			<button type="button" disabled={busy} bind:this={setupButton} onclick={start}>
+				Set up an authenticator app
+			</button>
 		</div>
 	{/if}
 	{#if error !== null}<p class="banner bad" role="alert">{error}</p>{/if}

@@ -10,12 +10,18 @@
 
 	let { codes, onsaved }: Props = $props();
 	let copy = $state<'idle' | 'copied' | 'failed'>('idle');
+	let warning: HTMLDivElement | undefined;
+
+	export function focus() {
+		warning?.focus();
+	}
 
 	beforeNavigate((navigation) => {
 		if (navigation.type === 'leave' || !window.confirm(LEAVE_PROMPT)) navigation.cancel();
 	});
 
 	async function copyAll() {
+		copy = 'idle';
 		try {
 			await navigator.clipboard.writeText(codes.join('\n'));
 			copy = 'copied';
@@ -39,7 +45,7 @@
 	}
 </script>
 
-<div class="banner warn">
+<div class="banner warn" tabindex="-1" bind:this={warning}>
 	<p>
 		<strong>Save these recovery codes now.</strong> They are never shown again. Each one signs you in
 		once if you lose your authenticator app.
@@ -55,6 +61,9 @@
 	<button type="button" onclick={download}>Download .txt</button>
 	<button type="button" class="primary" onclick={onsaved}>I saved them</button>
 </div>
+<p class="hush" role="status" aria-atomic="true">
+	{copy === 'copied' ? 'Recovery codes copied.' : ''}
+</p>
 {#if copy === 'failed'}
 	<p class="banner bad" role="alert">
 		Could not copy the recovery codes. Download them or copy them by hand.

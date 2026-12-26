@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/svelte';
+import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { expect, test, vi } from 'vitest';
 import RecoveryCodes from '#lib/components/RecoveryCodes.svelte';
 import { cancels } from './navigation.ts';
@@ -6,8 +6,11 @@ import { press } from './page.ts';
 
 function show() {
 	const onsaved = vi.fn();
-	const { unmount } = render(RecoveryCodes, { codes: ['aaaa-bbbb', 'cccc-dddd'], onsaved });
-	return { onsaved, unmount };
+	const { component, unmount } = render(RecoveryCodes, {
+		codes: ['aaaa-bbbb', 'cccc-dddd'],
+		onsaved
+	});
+	return { component, onsaved, unmount };
 }
 
 test('all the codes are copied, one on each line', async () => {
@@ -78,4 +81,39 @@ test('saving the codes is told once', async () => {
 	const { onsaved } = show();
 	await press('I saved them');
 	expect(onsaved).toHaveBeenCalledOnce();
+});
+
+test('copying announces success in a persistent status region and resets on repeat', async () => {
+	let finishSecond = () => {};
+	const writeText = vi.spyOn(navigator.clipboard, 'writeText');
+	writeText
+		.mockResolvedValueOnce()
+		.mockReturnValueOnce(new Promise<void>((resolve) => (finishSecond = resolve)));
+	show();
+
+	const status = screen.getByRole('status');
+	expect(status.classList.contains('hush')).toBe(true);
+	expect(status.getAttribute('aria-atomic')).toBe('true');
+	expect(status.textContent?.trim()).toBe('');
+
+	await press('Copy all');
+	const copied = await screen.findByRole('button', { name: 'Copied' });
+	expect(screen.getByRole('status')).toBe(status);
+	expect(status.textContent?.trim()).toBe('Recovery codes copied.');
+
+	await fireEvent.click(copied);
+	expect(status.textContent?.trim()).toBe('');
+	finishSecond();
+	await waitFor(() => expect(status.textContent?.trim()).toBe('Recovery codes copied.'));
+
+	await fireEvent.blur(screen.getByRole('button', { name: 'Copied' }));
+	expect(status.textContent?.trim()).toBe('');
+});
+
+test('focus moves keyboard focus to the warning banner', () => {
+	const { component } = show();
+	component.focus();
+	const active = document.activeElement;
+	expect(active?.getAttribute('tabindex')).toBe('-1');
+	expect(active?.textContent).toContain('Save these recovery codes now.');
 });
