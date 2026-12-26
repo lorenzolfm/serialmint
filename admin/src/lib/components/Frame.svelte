@@ -8,8 +8,11 @@
 	import { short } from '#lib/format.ts';
 	import { PAGES } from '#lib/pages.ts';
 	import { notice } from '#lib/state/notice.svelte.ts';
+	import type { Told } from '#lib/state/notice.svelte.ts';
 	import { session } from '#lib/state/session.svelte.ts';
 	import type { SessionStatus } from '#lib/state/session.svelte.ts';
+
+	const SPOKEN_FOR_MILLISECONDS = 7_000;
 
 	const TITLES: Readonly<Record<SessionStatus, string | null>> = {
 		restoring: 'Opening',
@@ -24,6 +27,12 @@
 
 	let pages = $derived(PAGES.filter(({ needs }) => needs.every((method) => session.can(method))));
 	let title = $derived(TITLES[session.status]);
+
+	$effect(() => {
+		if (notice.spoken === null) return;
+		const timer = setTimeout(() => notice.hush(), SPOKEN_FOR_MILLISECONDS);
+		return () => clearTimeout(timer);
+	});
 
 	async function leave() {
 		leaving = true;
@@ -54,8 +63,14 @@
 	{/if}
 {/snippet}
 
-<div class="hush" role="status" aria-atomic="true">{notice.polite}</div>
-<div class="hush" role="alert" aria-atomic="true">{notice.alert}</div>
+{#snippet spoken(tone: Told['tone'])}
+	{#key notice.spoken}
+		{#if notice.spoken?.tone === tone}<p>{notice.spoken.text}</p>{/if}
+	{/key}
+{/snippet}
+
+<div class="hush" role="status" aria-atomic="true">{@render spoken('good')}</div>
+<div class="hush" role="alert" aria-atomic="true">{@render spoken('bad')}</div>
 
 {#if session.status === 'signed-in'}
 	<a class="skip" href="#main">Skip to content</a>

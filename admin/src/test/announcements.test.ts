@@ -63,33 +63,44 @@ test('notice.show and notice.fail update live regions without Dismiss text', asy
 	expect(alert.textContent).toBe('');
 });
 
-test('repeated announcements clear and re-insert text, cancelling stale timers', async () => {
+test('a repeated announcement replaces its element, so screen readers hear it again', async () => {
+	await signedIn([]);
+	render(Frame, { children });
+	const status = screen.getByRole('status');
+
+	flushSync(() => notice.announce({ tone: 'good', text: 'Copied keyset ID' }));
+	const first = status.firstElementChild;
+	expect(first?.textContent).toBe('Copied keyset ID');
+
+	flushSync(() => notice.announce({ tone: 'good', text: 'Copied keyset ID' }));
+	expect(status.textContent).toBe('Copied keyset ID');
+	expect(status.firstElementChild).not.toBe(first);
+	expect(first?.isConnected).toBe(false);
+});
+
+test('a spoken message leaves its live region after 7 seconds and its banner stays', async () => {
 	vi.useFakeTimers();
 	try {
 		await signedIn([]);
 		render(Frame, { children });
-
 		const status = screen.getByRole('status');
+		const alert = screen.getByRole('alert');
 
-		flushSync(() => notice.announce('Copied keyset ID'));
-		expect(status.textContent).toBe('Copied keyset ID');
-
-		flushSync(() => notice.announce('Copied keyset ID'));
-		expect(status.textContent).toBe('');
-
-		vi.advanceTimersByTime(0);
+		flushSync(() => notice.show('Melt 7 is settled.'));
+		vi.advanceTimersByTime(6_999);
 		flushSync();
-		expect(status.textContent).toBe('Copied keyset ID');
+		expect(status.textContent).toBe('Melt 7 is settled.');
 
-		flushSync(() => notice.announce('Copied keyset ID'));
-		expect(status.textContent).toBe('');
-
-		flushSync(() => notice.announce('Copied admin ID'));
-		expect(status.textContent).toBe('Copied admin ID');
-
-		vi.advanceTimersByTime(0);
+		flushSync(() => notice.fail('You are still signed in.'));
+		vi.advanceTimersByTime(6_999);
 		flushSync();
-		expect(status.textContent).toBe('Copied admin ID');
+		expect(status.textContent).toBe('');
+		expect(alert.textContent).toBe('You are still signed in.');
+
+		vi.advanceTimersByTime(1);
+		flushSync();
+		expect(alert.textContent).toBe('');
+		expect(within(screen.getByRole('main')).getByText('You are still signed in.')).toBeTruthy();
 	} finally {
 		vi.useRealTimers();
 	}
@@ -120,26 +131,30 @@ test('Identifier aligns Label in Name and announces copy feedback via Frame', as
 	expect(screen.getByRole('button', { name: 'Copy keyset ID' })).toBe(button);
 });
 
-test('Identifier re-announces repeated copies and reports clipboard failures', async () => {
-	let fail = false;
-	stubClipboard(() => (fail ? Promise.reject(new Error('denied')) : Promise.resolve()));
+test('Identifier shows and announces a refused copy until the button loses focus', async () => {
+	let refused = true;
+	stubClipboard(() => (refused ? Promise.reject(new Error('denied')) : Promise.resolve()));
 	await signedIn([]);
 	render(Frame, { children });
 	render(Identifier, { value: '009a1f293253e41e', label: 'keyset ID' });
 
 	const status = screen.getByRole('status');
+	const alert = screen.getByRole('alert');
 	const button = screen.getByRole('button', { name: 'Copy keyset ID' });
 
 	await fireEvent.click(button);
-	await waitFor(() => expect(status.textContent).toBe('Copied keyset ID'));
+	await waitFor(() => expect(alert.textContent).toBe('Could not copy keyset ID'));
+	expect(screen.getByRole('button', { name: 'Could not copy keyset ID' })).toBe(button);
+	expect(status.textContent).toBe('');
 
-	await fireEvent.click(button);
-	await waitFor(() => expect(status.textContent).toBe('Copied keyset ID'));
-
-	fail = true;
-	await fireEvent.click(button);
-	await waitFor(() => expect(status.textContent).toBe('Could not copy keyset ID.'));
+	await fireEvent.blur(button);
 	expect(screen.getByRole('button', { name: 'Copy keyset ID' })).toBe(button);
+
+	refused = false;
+	await fireEvent.click(button);
+	await waitFor(() => expect(status.textContent).toBe('Copied keyset ID'));
+	expect(alert.textContent).toBe('');
+	expect(screen.getByRole('button', { name: 'Copied keyset ID' })).toBe(button);
 });
 
 test('multiple Identifiers share one persistent status and alert live region', async () => {
