@@ -1260,6 +1260,12 @@ const fn logged_transactions(handled: u16) -> u16 {
 
 const TRANSACTIONS_MAX: u16 = logged_transactions(TRANSACTIONS_AROUND_HASH);
 
+const fn fixed_budget(transactions: u16) -> database::Budget {
+    assert!(transactions >= TRANSACTIONS_LOGGED, "every admin RPC opens and answers a log");
+    assert!(transactions <= TRANSACTIONS_MAX, "every admin RPC is within the max budget");
+    database::Budget::of(transactions)
+}
+
 const _: () = {
     assert!(
         logged_transactions(TRANSACTIONS_PASSKEY_STEP_UP) <= TRANSACTIONS_MAX,
@@ -1378,107 +1384,14 @@ impl<S: features::cron::Schedule + 'static, H> Logged<S, H> {
         })
         .await
     }
-}
 
-struct Anonymous<const TRANSACTIONS: u16>;
-
-impl<const TRANSACTIONS: u16, Q> SessionMode<Q> for Anonymous<TRANSACTIONS>
-where
-    Q: kept::Kept + FixedBudget + crate::grpc::whole::Whole + 'static,
-{
-    type Session = ();
-
-    type Answer<R: Send + 'static> = Result<R, tonic::Status>;
-
-    fn call<S, H, R, Handler, Handled>(
-        logged: &Logged<S, H>,
+    async fn run_audited<Q, R, Handler, Handled>(
+        &self,
         request: tonic::Request<Q>,
         handler: Handler,
-    ) -> impl Future<Output = Result<R, tonic::Status>> + Send
+    ) -> Result<R, tonic::Status>
     where
-        S: features::cron::Schedule + 'static,
-        R: Send + 'static,
-        Handler: FnOnce(std::sync::Arc<Admin<S>>, (), tonic::Request<Q::Whole>) -> Handled
-            + Send
-            + 'static,
-        Handled: Future<Output = Result<R, tonic::Status>> + Send,
-    {
-        const {
-            assert!(
-                matches!(Q::RPC.session(), features::admin_permissions::Session::None),
-                "an anonymous RPC requires no session"
-            );
-            assert!(
-                matches!(Q::RPC.access(), features::admin_permissions::Access::SelfService),
-                "an RPC called without a session is one every admin may call"
-            );
-            assert!(TRANSACTIONS >= TRANSACTIONS_LOGGED, "every admin RPC opens and answers a log");
-            assert!(TRANSACTIONS <= TRANSACTIONS_MAX, "every admin RPC is within the max budget");
-        };
-        logged.without_session(database::Budget::of(TRANSACTIONS), request, handler)
-    }
-}
-
-struct SignedIn<const TRANSACTIONS: u16>;
-
-impl<const TRANSACTIONS: u16, Q> SessionMode<Q> for SignedIn<TRANSACTIONS>
-where
-    Q: kept::Kept + FixedBudget + crate::grpc::whole::Whole + 'static,
-{
-    type Session = features::admin_sessions::Token;
-
-    type Answer<R: Send + 'static> = Result<R, tonic::Status>;
-
-    fn call<S, H, R, Handler, Handled>(
-        logged: &Logged<S, H>,
-        request: tonic::Request<Q>,
-        handler: Handler,
-    ) -> impl Future<Output = Result<R, tonic::Status>> + Send
-    where
-        S: features::cron::Schedule + 'static,
-        R: Send + 'static,
-        Handler: FnOnce(
-                std::sync::Arc<Admin<S>>,
-                features::admin_sessions::Token,
-                tonic::Request<Q::Whole>,
-            ) -> Handled
-            + Send
-            + 'static,
-        Handled: Future<Output = Result<R, tonic::Status>> + Send,
-    {
-        const {
-            assert!(
-                matches!(Q::RPC.session(), features::admin_permissions::Session::Required),
-                "a signed-in RPC requires a session"
-            );
-            assert!(
-                matches!(Q::RPC.access(), features::admin_permissions::Access::SelfService),
-                "a permissioned RPC of one step runs in the transaction of its log"
-            );
-            assert!(TRANSACTIONS >= TRANSACTIONS_LOGGED, "every admin RPC opens and answers a log");
-            assert!(TRANSACTIONS <= TRANSACTIONS_MAX, "every admin RPC is within the max budget");
-        };
-        logged.run_with_session(database::Budget::of(TRANSACTIONS), request, handler)
-    }
-}
-
-struct Audited;
-
-impl<Q> SessionMode<Q> for Audited
-where
-    Q: kept::Kept + FixedBudget + crate::grpc::whole::Whole + 'static,
-{
-    type Session = crate::grpc::admin::audited::PermittedCall;
-
-    type Answer<R: Send + 'static> = crate::grpc::admin::audited::Recorded<R>;
-
-    fn call<S, H, R, Handler, Handled>(
-        logged: &Logged<S, H>,
-        request: tonic::Request<Q>,
-        handler: Handler,
-    ) -> impl Future<Output = Result<R, tonic::Status>> + Send
-    where
-        S: features::cron::Schedule + 'static,
+        Q: kept::Kept + crate::grpc::whole::Whole + 'static,
         R: Send + 'static,
         Handler: FnOnce(
                 std::sync::Arc<Admin<S>>,
@@ -1487,25 +1400,11 @@ where
             ) -> Handled
             + Send
             + 'static,
-        Handled: Future<Output = Self::Answer<R>> + Send,
+        Handled: Future<Output = crate::grpc::admin::audited::Recorded<R>> + Send,
     {
-        const {
-            assert!(
-                matches!(Q::RPC.session(), features::admin_permissions::Session::Required),
-                "an audited RPC requires a session"
-            );
-            assert!(
-                matches!(Q::RPC.access(), features::admin_permissions::Access::Permissioned),
-                "an audited RPC is one an admin needs a grant to call"
-            );
-            assert!(
-                crate::grpc::admin::audited::TRANSACTIONS == 1,
-                "a permissioned RPC of one step runs in one transaction"
-            );
-        };
-        let admin = std::sync::Arc::clone(&logged.admin);
+        let admin = std::sync::Arc::clone(&self.admin);
         let budget = database::Budget::of(crate::grpc::admin::audited::TRANSACTIONS);
-        logged.run(budget, async move {
+        self.run(budget, async move {
             let call = crate::grpc::admin::audited::PermittedCall::from_request(&admin, &request)?;
             let recorded = match crate::grpc::whole::request(request) {
                 Ok(request) => handler(admin, call, request).await,
@@ -1513,46 +1412,138 @@ where
             };
             recorded.into_result()
         })
+        .await
     }
 }
+
+macro_rules! session_mode {
+    (
+        $mode:ident $(<const $transactions:ident: u16>)?,
+        $message:ident: $bound:path,
+        session = $session:ty,
+        answer<$answered:ident> = $answer:ty,
+        check = { $($check:tt)* },
+        call($logged:ident, $request:ident, $handler:ident) => $body:expr $(,)?
+    ) => {
+        impl<$(const $transactions: u16,)? $message> SessionMode<$message>
+            for $mode $(<$transactions>)?
+        where
+            $message: kept::Kept + $bound + crate::grpc::whole::Whole + 'static,
+        {
+            type Session = $session;
+
+            type Answer<$answered: Send + 'static> = $answer;
+
+            fn call<S, H, R, Handler, Handled>(
+                $logged: &Logged<S, H>,
+                $request: tonic::Request<$message>,
+                $handler: Handler,
+            ) -> impl Future<Output = Result<R, tonic::Status>> + Send
+            where
+                S: features::cron::Schedule + 'static,
+                R: Send + 'static,
+                Handler: FnOnce(
+                        std::sync::Arc<Admin<S>>,
+                        Self::Session,
+                        tonic::Request<<$message as crate::grpc::whole::Whole>::Whole>,
+                    ) -> Handled
+                    + Send
+                    + 'static,
+                Handled: Future<Output = Self::Answer<R>> + Send,
+            {
+                const {
+                    $($check)*
+                };
+                $body
+            }
+        }
+    };
+}
+
+struct Anonymous<const TRANSACTIONS: u16>;
+
+session_mode!(
+    Anonymous<const TRANSACTIONS: u16>,
+    Q: FixedBudget,
+    session = (),
+    answer<R> = Result<R, tonic::Status>,
+    check = {
+        assert!(
+            matches!(Q::RPC.session(), features::admin_permissions::Session::None),
+            "an anonymous RPC requires no session"
+        );
+        assert!(
+            matches!(Q::RPC.access(), features::admin_permissions::Access::SelfService),
+            "an RPC called without a session is one every admin may call"
+        );
+    },
+    call(logged, request, handler) =>
+        logged.without_session(const { fixed_budget(TRANSACTIONS) }, request, handler),
+);
+
+struct SignedIn<const TRANSACTIONS: u16>;
+
+session_mode!(
+    SignedIn<const TRANSACTIONS: u16>,
+    Q: FixedBudget,
+    session = features::admin_sessions::Token,
+    answer<R> = Result<R, tonic::Status>,
+    check = {
+        assert!(
+            matches!(Q::RPC.session(), features::admin_permissions::Session::Required),
+            "a signed-in RPC requires a session"
+        );
+        assert!(
+            matches!(Q::RPC.access(), features::admin_permissions::Access::SelfService),
+            "a permissioned RPC of one step runs in the transaction of its log"
+        );
+    },
+    call(logged, request, handler) =>
+        logged.run_with_session(const { fixed_budget(TRANSACTIONS) }, request, handler),
+);
+
+struct Audited;
+
+session_mode!(
+    Audited,
+    Q: FixedBudget,
+    session = crate::grpc::admin::audited::PermittedCall,
+    answer<R> = crate::grpc::admin::audited::Recorded<R>,
+    check = {
+        assert!(
+            matches!(Q::RPC.session(), features::admin_permissions::Session::Required),
+            "an audited RPC requires a session"
+        );
+        assert!(
+            matches!(Q::RPC.access(), features::admin_permissions::Access::Permissioned),
+            "an audited RPC is one an admin needs a grant to call"
+        );
+        assert!(
+            crate::grpc::admin::audited::TRANSACTIONS == 1,
+            "a permissioned RPC of one step runs in one transaction"
+        );
+    },
+    call(logged, request, handler) => logged.run_audited(request, handler),
+);
 
 struct StepUp;
 
-impl<Q> SessionMode<Q> for StepUp
-where
-    Q: kept::Kept + SteppedUp + crate::grpc::whole::Whole + 'static,
-{
-    type Session = features::admin_sessions::Token;
-
-    type Answer<R: Send + 'static> = Result<R, tonic::Status>;
-
-    fn call<S, H, R, Handler, Handled>(
-        logged: &Logged<S, H>,
-        request: tonic::Request<Q>,
-        handler: Handler,
-    ) -> impl Future<Output = Result<R, tonic::Status>> + Send
-    where
-        S: features::cron::Schedule + 'static,
-        R: Send + 'static,
-        Handler: FnOnce(
-                std::sync::Arc<Admin<S>>,
-                features::admin_sessions::Token,
-                tonic::Request<Q::Whole>,
-            ) -> Handled
-            + Send
-            + 'static,
-        Handled: Future<Output = Result<R, tonic::Status>> + Send,
-    {
-        const {
-            assert!(
-                matches!(Q::RPC.session(), features::admin_permissions::Session::Required),
-                "a step-up RPC requires a session"
-            );
-        };
+session_mode!(
+    StepUp,
+    Q: SteppedUp,
+    session = features::admin_sessions::Token,
+    answer<R> = Result<R, tonic::Status>,
+    check = {
+        assert!(
+            matches!(Q::RPC.session(), features::admin_permissions::Session::Required),
+            "a step-up RPC requires a session"
+        );
+    },
+    call(logged, request, handler) => {
         let budget = step_up_budget(request.get_ref().step_up_proof());
         logged.run_with_session(budget, request, handler)
-    }
-}
+    },
+);
 
 struct Handlers;
 
@@ -3456,5 +3447,27 @@ mod tests {
             let code = crate::grpc::admin::logged_code(tonic::Code::from(number));
             assert_eq!(i32::from(i16::from(code)), number);
         }
+    }
+
+    #[test]
+    fn a_fixed_budget_holds_the_transactions_it_is_made_of_up_to_each_bound() {
+        for transactions in
+            [crate::grpc::admin::TRANSACTIONS_LOGGED, crate::grpc::admin::TRANSACTIONS_MAX]
+        {
+            let budget = crate::grpc::admin::fixed_budget(transactions);
+            assert_eq!(budget.transactions(), transactions);
+        }
+    }
+
+    #[test]
+    #[should_panic = "every admin RPC opens and answers a log"]
+    fn a_fixed_budget_rejects_below_the_logged_minimum() {
+        crate::grpc::admin::fixed_budget(crate::grpc::admin::TRANSACTIONS_LOGGED - 1);
+    }
+
+    #[test]
+    #[should_panic = "every admin RPC is within the max budget"]
+    fn a_fixed_budget_rejects_above_the_max() {
+        crate::grpc::admin::fixed_budget(crate::grpc::admin::TRANSACTIONS_MAX + 1);
     }
 }
