@@ -142,8 +142,8 @@ let
 in
 {
   name = "lint";
-  usage = "[--against <commit>]";
-  help = "the rules clippy can't check; --against is the commit they compare with";
+  usage = "[--against <commit> | --without-base | --compare-only <commit>]";
+  help = "the rules clippy can't check; some compare with a commit, and --compare-only runs those";
   tools = [
     pkgs.actionlint
     pkgs.ast-grep
@@ -165,31 +165,36 @@ in
     pkgs.superhtml
   ];
   text = ''
-    case "$#" in
-      0)
+    case "$#:''${1:-}" in
+      0:)
+        rules=all
         if ! against="$(git merge-base HEAD origin/main)"; then
           echo "dev lint: HEAD has no merge base with origin/main: name one with --against" >&2
           exit 2
         fi
         ;;
-      2)
-        if [ "$1" != --against ]; then
-          echo "usage: dev lint [--against <commit>]" >&2
-          exit 2
-        fi
+      2:--against)
+        rules=all
+        against="$2"
+        ;;
+      1:--without-base) rules=tree ;;
+      2:--compare-only)
+        rules=base
         against="$2"
         ;;
       *)
-        echo "usage: dev lint [--against <commit>]" >&2
+        echo "usage: dev lint [--against <commit> | --without-base | --compare-only <commit>]" >&2
         exit 2
         ;;
     esac
 
-    if ! commit="$(git rev-parse --verify --quiet "$against^{commit}")"; then
-      echo "dev lint: \"$against\" names no commit" >&2
-      exit 2
+    if [ "$rules" != tree ]; then
+      if ! commit="$(git rev-parse --verify --quiet "$against^{commit}")"; then
+        echo "dev lint: \"$against\" names no commit" >&2
+        exit 2
+      fi
+      against="$commit"
     fi
-    against="$commit"
 
     files() {
       local -n into="$1"
@@ -205,21 +210,7 @@ in
       done
     }
 
-    failed=()
-    rule() {
-      local name="$1" status
-      shift
-      set +o errexit
-      (
-        set -o errexit
-        "$@"
-      )
-      status=$?
-      set -o errexit
-      if [ "$status" -ne 0 ]; then
-        failed+=("$name")
-      fi
-    }
+    ${import ../../side-by-side.nix}
 
     nix_files() {
       local nix=()
@@ -234,26 +225,28 @@ in
       buf lint
     }
 
-    breaking() {
-      local tracked image served packages found unexcused status=0
-      local retired=${pkgs.lib.escapeShellArg (builtins.toJSON retired)}
-      image="$(buf build --exclude-source-info --output '-#format=json')"
-      served="$(jq --compact-output --argjson retired "$retired" \
+    retired=${pkgs.lib.escapeShellArg (builtins.toJSON retired)}
+
+    protocol_as_json() {
+      buf build --exclude-source-info --output '-#format=json'
+    }
+
+    retired_protocol() {
+      local served
+      served="$(protocol_as_json | jq --compact-output --argjson retired "$retired" \
         '[.file[] | .package as $package | .service[]? | "\($package).\(.name)" as $service
           | ($service | select(IN($retired.services[]))),
-            (.method[]? | "\($service).\(.name)" | select(IN($retired.rpcs[])))]' \
-        <<< "$image")"
+            (.method[]? | "\($service).\(.name)" | select(IN($retired.rpcs[])))]')"
       if [ "$served" != "[]" ]; then
         echo "$served" >&2
         echo "each above is in .config/protocol-retired.toml and still served: take it off" \
           "the list" >&2
         return 1
       fi
-      tracked="$(git ls-tree --name-only "$against" -- buf.yaml)"
-      if [ -z "$tracked" ]; then
-        echo "dev lint: $against has no buf.yaml, so there is no protocol to break" >&2
-        return 0
-      fi
+    }
+
+    breaking() {
+      local packages found unexcused status=0
       base="$(mktemp --directory)"
       trap 'rm -rf -- "$base"' EXIT
       git archive "$against" buf.yaml proto | tar --extract --directory "$base"
@@ -264,8 +257,8 @@ in
         100) ;;
         *) return "$status" ;;
       esac
-      packages="$(jq --compact-output \
-        '[.file[] | {key: "proto/\(.name)", value: .package}] | from_entries' <<< "$image")"
+      packages="$(protocol_as_json | jq --compact-output \
+        '[.file[] | {key: "proto/\(.name)", value: .package}] | from_entries')"
       unexcused="$(jq --raw-output --argjson retired "$retired" --argjson packages "$packages" '
         def service: [.message
           | capture("service \"(?<service>.+)\" was deleted from package \"(?<package>.+)\"")
@@ -543,7 +536,7 @@ in
         echo "each migration above has no up.sql" >&2
         status=1
       fi
-      LC_ALL=C gawk --assign attested=.config/migrations-last-release.toml \
+      env LC_ALL=C gawk --assign attested=.config/migrations-last-release.toml \
         --file ${../migrations.awk} "''${sql[@]}" || status=1
       return "$status"
     }
@@ -728,31 +721,42 @@ in
       return "$status"
     }
 
-    rule nix nix_files
-    rule proto proto
-    rule breaking breaking
-    rule modules modules
-    rule layers layers
-    rule clippy-configs clippy_configs
-    rule ast-grep ast_grep
-    rule comments comments
-    rule doctests doctests
-    rule migrations migrations
-    rule one-migration one_migration
-    rule workflows workflows
-    rule shell-scripts shell_scripts
-    rule dockerfiles dockerfiles
-    rule site-biome site_biome
-    rule site-html site_html
-    rule site-drift site_drift
-    rule admin-refusal-drift admin_refusal_drift
-    rule quickstart quickstart
-    rule runbooks runbooks
-    rule docs-drift docs_drift
+    start_tree_rules() {
+      start nix nix_files
+      start proto proto
+      start retired-protocol retired_protocol
+      start modules modules
+      start layers layers
+      start clippy-configs clippy_configs
+      start ast-grep ast_grep
+      start comments comments
+      start doctests doctests
+      start migrations migrations
+      start workflows workflows
+      start shell-scripts shell_scripts
+      start dockerfiles dockerfiles
+      start site-biome site_biome
+      start site-html site_html
+      start site-drift site_drift
+      start admin-refusal-drift admin_refusal_drift
+      start quickstart quickstart
+      start runbooks runbooks
+      start docs-drift docs_drift
+    }
 
-    if [ "''${#failed[@]}" -ne 0 ]; then
-      echo "dev lint: these rules failed: ''${failed[*]}" >&2
-      exit 1
-    fi
+    start_base_rules() {
+      start breaking breaking
+      start one-migration one_migration
+    }
+
+    case "$rules" in
+      all)
+        start_tree_rules
+        start_base_rules
+        ;;
+      tree) start_tree_rules ;;
+      base) start_base_rules ;;
+    esac
+    finish
   '';
 }
