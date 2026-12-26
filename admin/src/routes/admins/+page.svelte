@@ -18,8 +18,27 @@
 	import { Paged } from '#lib/state/loaded.svelte.ts';
 	import { session } from '#lib/state/session.svelte.ts';
 
-	let activeOnly = $state(true);
+	function parseActiveOnly(params: Pick<URLSearchParams, 'get'>): boolean {
+		const raw = params.get('activeOnly');
+		return raw !== 'false' && raw !== '0';
+	}
+
+	function adminsHref(
+		adminId: string | null,
+		onlyActive: boolean
+	): '/admins' | `/admins?${string}` {
+		const parts: string[] = [];
+		if (adminId !== null) parts.push(`admin=${encodeURIComponent(adminId)}`);
+		if (!onlyActive) parts.push('activeOnly=false');
+		return parts.length === 0 ? '/admins' : `/admins?${parts.join('&')}`;
+	}
+
+	let activeOnly = $state(parseActiveOnly(page.url.searchParams));
+	let syncedActiveOnly = parseActiveOnly(page.url.searchParams);
 	let picked = $derived(page.url.searchParams.get('admin'));
+	const canPermissions = $derived(session.can('ListPermissions'));
+	const canLogs = $derived(session.can('ListAdminLogs'));
+	const hasActions = $derived(canPermissions || canLogs);
 
 	const admins = new Paged<Admin, bigint>(async (after, signal) => {
 		const answer = await api().listAdmins(
@@ -29,20 +48,34 @@
 		return { rows: answer.admins, next: answer.nextAfter };
 	});
 
+	$effect(() => {
+		const next = parseActiveOnly(page.url.searchParams);
+		if (next === syncedActiveOnly) return;
+		syncedActiveOnly = next;
+		activeOnly = next;
+		if (session.can('ListAdmins')) void admins.refresh();
+	});
+
 	onMount(() => {
 		if (session.can('ListAdmins')) void admins.refresh();
 		return admins.stop;
 	});
 
 	function pick(publicId: string) {
-		void goto(resolve(`/admins?admin=${encodeURIComponent(publicId)}`), { reset: false });
+		void goto(resolve(adminsHref(publicId, activeOnly)), { reset: false });
+	}
+
+	function toggleActiveOnly() {
+		syncedActiveOnly = activeOnly;
+		void goto(resolve(adminsHref(picked, activeOnly)), { reset: false });
+		void admins.refresh();
 	}
 </script>
 
 <PageHead title="Admins" about="Who can operate the mint, and what each of them may do.">
 	{#if session.can('ListAdmins')}
 		<label class="choice">
-			<input type="checkbox" bind:checked={activeOnly} onchange={() => void admins.refresh()} />
+			<input type="checkbox" bind:checked={activeOnly} onchange={toggleActiveOnly} />
 			<span>Only active</span>
 		</label>
 		<RefreshButton
@@ -71,7 +104,7 @@
 								<th scope="col">Email</th>
 								<th scope="col">Status</th>
 								<th scope="col">Created</th>
-								{#if session.can('ListPermissions')}
+								{#if hasActions}
 									<th scope="col" class="end">Actions</th>
 								{/if}
 							</tr>
@@ -93,17 +126,30 @@
 										{/if}
 									</td>
 									<td class="when">{dateTime(admin.createdAt)}</td>
-									{#if session.can('ListPermissions')}
+									{#if hasActions}
 										<td class="end">
-											<button
-												type="button"
-												class="compact"
-												aria-label="Permissions for {short(admin.publicId)}"
-												aria-pressed={picked === admin.publicId}
-												onclick={() => pick(admin.publicId)}
-											>
-												Permissions
-											</button>
+											<div class="row actions-cell">
+												{#if canPermissions}
+													<button
+														type="button"
+														class="compact"
+														aria-label="Permissions for {short(admin.publicId)}"
+														aria-pressed={picked === admin.publicId}
+														onclick={() => pick(admin.publicId)}
+													>
+														Permissions
+													</button>
+												{/if}
+												{#if canLogs}
+													<a
+														class="button compact"
+														href={resolve(`/logs?admin=${encodeURIComponent(admin.publicId)}`)}
+														aria-label="View logs for {short(admin.publicId)}"
+													>
+														View logs
+													</a>
+												{/if}
+											</div>
 										</td>
 									{/if}
 								</tr>
@@ -120,6 +166,17 @@
 	</p>
 </Gate>
 
-{#if picked !== null && session.can('ListPermissions')}
+{#if picked !== null && canPermissions}
 	{#key picked}<PermissionsPanel publicId={picked} />{/key}
 {/if}
+
+<style>
+	.actions-cell {
+		justify-content: flex-end;
+	}
+	.button.compact {
+		min-height: 32px;
+		padding: 0 12px;
+		font-size: 13px;
+	}
+</style>

@@ -8,7 +8,8 @@ import { beforeNavigate } from './navigation.ts';
 
 vi.mock('$app/navigation', async (original) => ({
 	...(await original<object>()),
-	beforeNavigate
+	beforeNavigate,
+	goto: vi.fn(() => Promise.resolve())
 }));
 
 afterEach(() => {

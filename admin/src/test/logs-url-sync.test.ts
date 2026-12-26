@@ -1,0 +1,204 @@
+import { goto } from '$app/navigation';
+import { render, screen, waitFor } from '@testing-library/svelte';
+import { createSubscriber } from 'svelte/reactivity';
+import { beforeEach, expect, test, vi } from 'vitest';
+import { methodPath } from '#lib/api/client.ts';
+import { short } from '#lib/format.ts';
+import Admins from '../routes/admins/+page.svelte';
+import Logs from '../routes/logs/+page.svelte';
+import { ME, OTHER, at, sent, signedIn } from './backend.ts';
+import { choose, press, tick, type } from './page.ts';
+
+const nav = vi.hoisted(() => {
+	let current = new URL('http://localhost/logs');
+	let notify: (() => void) | undefined;
+	return {
+		get current() {
+			return current;
+		},
+		setNotify(fn: (() => void) | undefined) {
+			notify = fn;
+		},
+		set(href: string) {
+			current = new URL(href, 'http://localhost');
+			notify?.();
+		}
+	};
+});
+
+const subscribe = createSubscriber((update) => {
+	nav.setNotify(update);
+	return () => nav.setNotify(undefined);
+});
+
+vi.mock('$app/state', () => ({
+	page: {
+		get url() {
+			subscribe();
+			return nav.current;
+		}
+	}
+}));
+
+beforeEach(() => {
+	nav.set('/logs');
+	vi.mocked(goto).mockClear();
+});
+
+test('logs initialize controls and query from URL search parameters', async () => {
+	nav.set(
+		`/logs?method=GrantPermission&admin=${OTHER}&result=failed` +
+			'&from=2026-12-24T00:00&to=2026-12-24T12:00&changesOnly=false'
+	);
+	const listAdminLogs = vi.fn(() => ({ logs: [] }));
+	await signedIn(['ListAdminLogs'], { listAdminLogs });
+	render(Logs);
+
+	await waitFor(() => expect(listAdminLogs).toHaveBeenCalledTimes(1));
+	expect((screen.getByLabelText('Method') as HTMLSelectElement).value).toBe('GrantPermission');
+	expect((screen.getByLabelText('Admin ID') as HTMLInputElement).value).toBe(OTHER);
+	expect((screen.getByLabelText('Result') as HTMLSelectElement).value).toBe('failed');
+	expect((screen.getByLabelText('From (UTC)') as HTMLInputElement).value).toBe('2026-12-24T00:00');
+	expect((screen.getByLabelText('To (UTC)') as HTMLInputElement).value).toBe('2026-12-24T12:00');
+	expect((screen.getByLabelText('Only changes, not reads') as HTMLInputElement).checked).toBe(
+		false
+	);
+	expect(screen.queryByRole('status')).toBeNull();
+	expect(sent(listAdminLogs, 0)).toMatchObject({
+		methods: [methodPath('GrantPermission')],
+		adminPublicId: OTHER,
+		from: at('2026-12-24T00:00:00Z'),
+		to: at('2026-12-24T12:00:00Z'),
+		mutationsOnly: false
+	});
+});
+
+test('logs sync URL on Search and Clear and react to Back and Forward navigation', async () => {
+	const listAdminLogs = vi.fn(() => ({ logs: [] }));
+	await signedIn(['ListAdminLogs'], { listAdminLogs });
+	render(Logs);
+	await waitFor(() => expect(listAdminLogs).toHaveBeenCalledTimes(1));
+
+	await choose('Method', 'SetControls');
+	await type('Admin ID', OTHER);
+	await choose('Result', 'ok');
+	await press('Search');
+
+	await waitFor(() => expect(listAdminLogs).toHaveBeenCalledTimes(2));
+	expect(goto).toHaveBeenLastCalledWith(`/logs?method=SetControls&admin=${OTHER}&result=ok`, {
+		reset: false
+	});
+
+	await press('Clear');
+	await waitFor(() => expect(listAdminLogs).toHaveBeenCalledTimes(3));
+	expect(goto).toHaveBeenLastCalledWith('/logs', { reset: false });
+	expect((screen.getByLabelText('Method') as HTMLSelectElement).value).toBe('');
+
+	nav.set(`/logs?method=RotateKeyset&admin=${ME}`);
+	await waitFor(() => expect(listAdminLogs).toHaveBeenCalledTimes(4));
+	expect((screen.getByLabelText('Method') as HTMLSelectElement).value).toBe('RotateKeyset');
+	expect((screen.getByLabelText('Admin ID') as HTMLInputElement).value).toBe(ME);
+	expect(sent(listAdminLogs, 3)).toMatchObject({
+		methods: [methodPath('RotateKeyset')],
+		adminPublicId: ME
+	});
+});
+
+test('editing filters shows drift banner, guards Load more, and Discard skips RPC', async () => {
+	const listAdminLogs = vi.fn(() => ({
+		logs: [{ id: 10n, method: methodPath('SetControls'), responseCode: 0 }],
+		nextBefore: 10n
+	}));
+	await signedIn(['ListAdminLogs'], { listAdminLogs });
+	render(Logs);
+	await screen.findByText('OK');
+	expect(screen.queryByRole('status')).toBeNull();
+	expect(screen.getByRole('button', { name: 'Load more' })).toHaveProperty('disabled', false);
+
+	await choose('Result', 'failed');
+	const banner = screen.getByRole('status');
+	expect(banner.textContent).toContain('Filter changes are not applied yet.');
+	expect(screen.getByRole('button', { name: 'Load more' })).toHaveProperty('disabled', true);
+	expect(screen.getByText('Apply or discard filter changes to load more rows.')).toBeTruthy();
+
+	await press('Discard', banner);
+	expect(screen.queryByRole('status')).toBeNull();
+	expect((screen.getByLabelText('Result') as HTMLSelectElement).value).toBe('any');
+	expect(screen.getByRole('button', { name: 'Load more' })).toHaveProperty('disabled', false);
+	expect(listAdminLogs).toHaveBeenCalledTimes(1);
+
+	await choose('Result', 'ok');
+	await press('Apply changes');
+	await waitFor(() => expect(listAdminLogs).toHaveBeenCalledTimes(2));
+	expect(screen.queryByRole('status')).toBeNull();
+	expect(sent(listAdminLogs, 1)).toMatchObject({ responseCodes: [0] });
+});
+
+test('Search shows Searching state while loading and Refresh reloads applied query', async () => {
+	let finish!: () => void;
+	const listAdminLogs = vi.fn(
+		() =>
+			new Promise<{ logs: [] }>((resolve) => {
+				finish = () => resolve({ logs: [] });
+			})
+	);
+	await signedIn(['ListAdminLogs'], { listAdminLogs });
+	render(Logs);
+
+	const searchingButton = screen.getByRole('button', { name: 'Searching…' });
+	expect(searchingButton).toHaveProperty('disabled', true);
+	await waitFor(() => expect(listAdminLogs).toHaveBeenCalledTimes(1));
+	finish();
+	await waitFor(() =>
+		expect(screen.getByRole('button', { name: 'Search' })).toHaveProperty('disabled', false)
+	);
+
+	await choose('Result', 'failed');
+	expect(screen.getByRole('status')).toBeTruthy();
+	await press('Refresh');
+	expect(screen.getByRole('button', { name: 'Searching…' })).toHaveProperty('disabled', true);
+	await waitFor(() => expect(listAdminLogs).toHaveBeenCalledTimes(2));
+	finish();
+	await waitFor(() =>
+		expect(screen.getByRole('button', { name: 'Search' })).toHaveProperty('disabled', false)
+	);
+	expect(sent(listAdminLogs, 1)).toMatchObject({ responseCodes: [] });
+	expect((screen.getByLabelText('Result') as HTMLSelectElement).value).toBe('failed');
+	expect(screen.getByRole('status')).toBeTruthy();
+});
+
+test('admins page links to View logs when permitted and persists activeOnly in URL', async () => {
+	nav.set('/admins?activeOnly=false');
+	const listAdmins = vi.fn(() => ({
+		admins: [{ publicId: OTHER, email: 'b***@example.com' }]
+	}));
+	await signedIn(['ListAdmins', 'ListAdminLogs'], { listAdmins });
+	render(Admins);
+
+	await screen.findByText('b***@example.com');
+	expect(sent(listAdmins, 0)).toMatchObject({ activeOnly: false });
+	const onlyActive = screen.getByLabelText('Only active') as HTMLInputElement;
+	expect(onlyActive.checked).toBe(false);
+
+	const link = screen.getByRole('link', { name: `View logs for ${short(OTHER)}` });
+	expect(link.getAttribute('href')).toBe(`/logs?admin=${encodeURIComponent(OTHER)}`);
+
+	await tick('Only active');
+	await waitFor(() => expect(listAdmins).toHaveBeenCalledTimes(2));
+	expect(sent(listAdmins, 1)).toMatchObject({ activeOnly: true });
+	expect(goto).toHaveBeenLastCalledWith('/admins', { reset: false });
+
+	await tick('Only active');
+	await waitFor(() => expect(listAdmins).toHaveBeenCalledTimes(3));
+	expect(goto).toHaveBeenLastCalledWith('/admins?activeOnly=false', { reset: false });
+});
+
+test('admins page hides View logs link without ListAdminLogs permission', async () => {
+	nav.set('/admins');
+	await signedIn(['ListAdmins'], {
+		listAdmins: () => ({ admins: [{ publicId: OTHER, email: 'b***@example.com' }] })
+	});
+	render(Admins);
+	await screen.findByText('b***@example.com');
+	expect(screen.queryByRole('link', { name: /View logs/ })).toBeNull();
+});
