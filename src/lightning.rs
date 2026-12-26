@@ -273,7 +273,9 @@ impl std::error::Error for LndTlsCertificateError {}
 
 const PAY_PERMISSION: (&str, &str) = ("offchain", "write");
 
-const PAY_MACAROON_PERMISSIONS: [(&str, &str); 2] = [PAY_PERMISSION, ("offchain", "read")];
+const PAY_READ_PERMISSION: (&str, &str) = ("offchain", "read");
+
+const PAY_MACAROON_PERMISSIONS: [(&str, &str); 2] = [PAY_PERMISSION, PAY_READ_PERMISSION];
 
 const UNPAYING_MACAROON_PERMISSIONS: [(&str, &str); 4] =
     [("info", "read"), ("invoices", "read"), ("invoices", "write"), ("offchain", "read")];
@@ -1113,28 +1115,29 @@ impl LndClient {
         if self.check_permissions(client, &bytes, &PAY_MACAROON_PERMISSIONS).await? {
             return Ok(());
         }
-        let mut missing = Vec::new();
-        for &(entity, action) in &PAY_MACAROON_PERMISSIONS {
-            if !self.check_permissions(client, &bytes, &[(entity, action)]).await? {
-                missing.push(format!("{entity}:{action}"));
-            }
-        }
-        if missing.is_empty() {
-            return Err(LightningError::InvalidResponse(
-                "CheckMacaroonPermissions rejected combined scopes for LND_PAY_MACAROON but \
-                 accepted each individually"
-                    .to_owned(),
-            ));
-        }
-        let impact = match missing.as_slice() {
-            [only] if only == "offchain:write" => "melts can't be paid",
-            [only] if only == "offchain:read" => "paying-account balance checks can't run",
-            _ => "melts and paying-account balance checks can't run",
+        let write_ok = self.check_permissions(client, &bytes, &[PAY_PERMISSION]).await?;
+        let read_ok = self.check_permissions(client, &bytes, &[PAY_READ_PERMISSION]).await?;
+        let detail = match (write_ok, read_ok) {
+            (false, true) => {
+                "LND does not accept LND_PAY_MACAROON for offchain:write, so melts can't be paid"
+            },
+            (true, false) => {
+                "LND does not accept LND_PAY_MACAROON for offchain:read, so paying-account \
+                 balance checks can't run"
+            },
+            (false, false) => {
+                "LND does not accept LND_PAY_MACAROON for offchain:write, offchain:read, so melts \
+                 and paying-account balance checks can't run"
+            },
+            (true, true) => {
+                return Err(LightningError::InvalidResponse(
+                    "CheckMacaroonPermissions rejected combined scopes for LND_PAY_MACAROON but \
+                     accepted each individually"
+                        .to_owned(),
+                ));
+            },
         };
-        Err(LightningError::InvalidConfiguration(format!(
-            "LND does not accept LND_PAY_MACAROON for {}, so {impact}",
-            missing.join(", ")
-        )))
+        Err(LightningError::InvalidConfiguration(detail.to_owned()))
     }
 
     pub async fn probe(&self) -> Result<features::melt::LightningNodeInfo, LightningError> {
@@ -5509,6 +5512,7 @@ mx1J1A==
         let text = error.to_string();
         assert!(text.contains("LND_PAY_MACAROON"), "{text}");
         assert!(text.contains("offchain:write"), "{text}");
+        assert!(text.contains("so melts can't be paid"), "{text}");
         assert!(!text.contains("offchain:read"), "{text}");
         assert!(!text.contains(PAY_MACAROON_HEX), "{text}");
         server.abort();
@@ -5527,6 +5531,7 @@ mx1J1A==
         let text = error.to_string();
         assert!(text.contains("LND_PAY_MACAROON"), "{text}");
         assert!(text.contains("offchain:read"), "{text}");
+        assert!(text.contains("so paying-account balance checks can't run"), "{text}");
         assert!(!text.contains("offchain:write"), "{text}");
         assert!(!text.contains(PAY_MACAROON_HEX), "{text}");
         server.abort();
@@ -5543,6 +5548,7 @@ mx1J1A==
         let text = error.to_string();
         assert!(text.contains("offchain:write"), "{text}");
         assert!(text.contains("offchain:read"), "{text}");
+        assert!(text.contains("so melts and paying-account balance checks can't run"), "{text}");
         server.abort();
 
         let mut caveat_rejected = mock();
