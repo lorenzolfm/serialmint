@@ -1245,7 +1245,7 @@ mod tests {
         assert!(loads.wants_claim(false));
 
         assert_eq!(
-            crate::outbox::finish_delivery(&mut loads, Ok((crate::outbox::SlotId(0), Some(soon))),),
+            crate::outbox::finish_delivery(&mut loads, Ok((crate::outbox::SlotId(0), Some(soon)))),
             Some(soon)
         );
         assert_eq!(loads.rooms(), expected(concurrent(1), SERIAL));

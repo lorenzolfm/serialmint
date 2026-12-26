@@ -867,11 +867,7 @@ pub async fn claim(
                     .map_err(map_serial_claim_conflict)?
             },
         };
-        messages.extend(
-            claimed
-                .into_iter()
-                .map(|row| claimed_message(row, token, std::slice::from_ref(&address))),
-        );
+        messages.extend(claimed.into_iter().map(|row| claimed_message(row, token, address)));
     }
 
     let next_due = {
@@ -1052,7 +1048,7 @@ fn claim_update(
     )
 }
 
-fn claimed_message(row: ClaimedRow, token: crate::types::Uuidv7, addresses: &[Address]) -> Claimed {
+fn claimed_message(row: ClaimedRow, token: crate::types::Uuidv7, address: Address) -> Claimed {
     let ClaimedRow {
         id,
         address: text,
@@ -1066,13 +1062,13 @@ fn claimed_message(row: ClaimedRow, token: crate::types::Uuidv7, addresses: &[Ad
         kind,
     } = row;
     let expiry = Expiry::from_columns(id, kind, expires_at);
-    let named = named(id, &text, addresses);
+    assert_eq!(text.0, address.get(), "{id:?}: a claim of one address took another's message");
     let policy = Policy::from_columns(id, tries_max, pause_first_ms, pause_max_ms);
     let Some(tries) = Try::new(*attempts, policy) else {
         unreachable!("{id:?}: try {}", *attempts);
     };
     let revivals = (*revivals).unsigned_abs();
-    Claimed { id, address: named, payload, revivals, hold: Hold { id, token, tries, expiry } }
+    Claimed { id, address, payload, revivals, hold: Hold { id, token, tries, expiry } }
 }
 
 fn map_serial_claim_conflict(error: crate::Error) -> crate::Error {

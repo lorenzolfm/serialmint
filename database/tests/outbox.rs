@@ -900,6 +900,97 @@ async fn a_claim_updates_a_row_s_concurrency_when_an_address_changes_mode() {
 }
 
 #[tokio::test]
+async fn two_workers_claiming_different_rows_of_a_serial_address_retry_and_take_one() {
+    let setup = Setup::new().await.unwrap();
+    setup.at(0);
+    let first = setup.send_kind(ADDRESS, serde_json::json!(1), EXPIRING_IN_A_SECOND).await.unwrap();
+    setup.at(1);
+    let second = setup.send_serial(ADDRESS, serde_json::json!(2)).await.unwrap();
+
+    let b_claimed = std::sync::Arc::new(tokio::sync::Notify::new());
+    let a_blocked = std::sync::Arc::new(tokio::sync::Notify::new());
+    let b_attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let a_attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    let db_b = database_at(&setup.test_database, &setup.microseconds, std::num::NonZeroU16::MIN);
+    let worker_b = tokio::spawn({
+        let b_claimed = std::sync::Arc::clone(&b_claimed);
+        let a_blocked = std::sync::Arc::clone(&a_blocked);
+        let b_attempts = std::sync::Arc::clone(&b_attempts);
+        async move {
+            db_b.write(async move |connection| {
+                let attempt = b_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let serial =
+                    database::queries::outbox::Rooms::new(vec![room(ADDRESS, SERIAL)]).unwrap();
+                let claim = database::queries::outbox::claim(connection, &serial).await?;
+                if attempt == 0 {
+                    b_claimed.notify_one();
+                    a_blocked.notified().await;
+                }
+                Ok(claim)
+            })
+            .await
+        }
+    });
+
+    tokio::time::timeout(WAIT_MAX, b_claimed.notified()).await.unwrap();
+    setup.at(microseconds(SECOND.get()));
+
+    let db_a = database_at(&setup.test_database, &setup.microseconds, std::num::NonZeroU16::MIN);
+    let worker_a = tokio::spawn({
+        let a_attempts = std::sync::Arc::clone(&a_attempts);
+        async move {
+            db_a.write(async move |connection| {
+                a_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let serial =
+                    database::queries::outbox::Rooms::new(vec![room(ADDRESS, SERIAL)]).unwrap();
+                database::queries::outbox::claim(connection, &serial).await
+            })
+            .await
+        }
+    });
+
+    let blocked = tokio::time::timeout(std::time::Duration::from_millis(500), async {
+        loop {
+            let waiting = setup
+                .client
+                .query(
+                    "SELECT 1 FROM pg_stat_activity
+                     WHERE datname = current_database()
+                       AND wait_event_type = 'Lock'
+                       AND wait_event = 'transactionid'",
+                    &[],
+                )
+                .await
+                .unwrap();
+            if !waiting.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    let second_locked = setup
+        .client
+        .query("SELECT 1 FROM outbox WHERE id = $1 FOR UPDATE NOWAIT", &[&*second])
+        .await;
+    a_blocked.notify_one();
+    blocked.unwrap();
+    let lock_error = second_locked.unwrap_err();
+    assert_eq!(lock_error.code(), Some(&tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE));
+
+    let claim_b = tokio::time::timeout(WAIT_MAX, worker_b).await.unwrap().unwrap().unwrap();
+    let claim_a = tokio::time::timeout(WAIT_MAX, worker_a).await.unwrap().unwrap().unwrap();
+    assert_eq!(b_attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(a_attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(ids(&claim_b), [first]);
+    assert_eq!(claim_a.messages, []);
+    assert!(setup.finish(claim_b.messages[0].hold()).await.unwrap());
+    let next = one(setup.claim_of(&[room(ADDRESS, SERIAL)]).await.unwrap()).unwrap();
+    assert_eq!(next.id(), second);
+}
+
+#[tokio::test]
 async fn the_address_indexes_serve_the_serial_and_due_claim_predicates() {
     let setup = Setup::new().await.unwrap();
     let backlog = "INSERT INTO outbox (
