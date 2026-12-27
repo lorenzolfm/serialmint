@@ -123,10 +123,7 @@ async fn serve(
 ) -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     let crate::environment::Settings {
         allow_tracked_dev_keys,
-        grpc_socket,
-        rest_socket,
-        admin_grpc_socket,
-        mcp_socket,
+        listeners,
         admin_hasher_slots,
         commit,
         admin_error_floor,
@@ -468,12 +465,30 @@ async fn serve(
             trusted_proxies,
         };
         let bind_all = async {
-            let grpc = bind("gRPC", "GRPC_SOCKET", grpc_socket).await?;
-            let rest = bind("REST", "REST_SOCKET", rest_socket).await?;
-            let admin_grpc = bind("admin gRPC", "ADMIN_GRPC_SOCKET", admin_grpc_socket).await?;
-            let mcp = match mcp_socket {
+            let grpc = bind(
+                "gRPC",
+                crate::environment::listeners::Listener::Grpc.variable(),
+                listeners.grpc(),
+            )
+            .await?;
+            let rest = bind(
+                "REST",
+                crate::environment::listeners::Listener::Rest.variable(),
+                listeners.rest(),
+            )
+            .await?;
+            let admin_grpc = bind(
+                "admin gRPC",
+                crate::environment::listeners::Listener::AdminGrpc.variable(),
+                listeners.admin_grpc(),
+            )
+            .await?;
+            let mcp = match listeners.mcp() {
                 None => None,
-                Some(socket) => Some(bind("MCP", "MCP_SOCKET", socket).await?),
+                Some(socket) => Some(
+                    bind("MCP", crate::environment::listeners::Listener::Mcp.variable(), socket)
+                        .await?,
+                ),
             };
             Ok::<_, Box<dyn std::error::Error>>((grpc, rest, admin_grpc, mcp))
         };
