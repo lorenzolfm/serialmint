@@ -1292,9 +1292,9 @@ mod tests {
         let (sub_stop, sub_guard) = stop::new();
         let sub_task = tokio::spawn(crate::settlement::run(
             crate::settlement::Subscriber::new()
-                .retry_after(std::time::Duration::from_millis(60))
-                .open_wait_max(std::time::Duration::from_millis(120))
-                .sync_heartbeat(std::time::Duration::from_millis(80)),
+                .with_retry_after(std::time::Duration::from_millis(60))
+                .with_open_wait_max(std::time::Duration::from_millis(120))
+                .with_sync_heartbeat(std::time::Duration::from_millis(80)),
             database.clone(),
             lightning_client,
             sub_stop,
