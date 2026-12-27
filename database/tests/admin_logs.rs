@@ -751,6 +751,118 @@ async fn list_uses_the_filter_indexes_each_time_a_connection_runs_it() {
     }
 }
 
+#[tokio::test]
+async fn list_without_bodies_matches_list_metadata_filters_and_pagination() {
+    let setup = setup().await.unwrap();
+    let session = setup.session().await.unwrap();
+    let admin_public_id = public_id("01a1bb07-9a00-7e5f-8a6b-000000000001").unwrap();
+    let commit = database::queries::admin_logs::Commit::new(COMMIT).unwrap();
+    let trace_id = database::queries::admin_logs::TraceId::new([0xcd; 16]).unwrap();
+
+    let with_body = setup
+        .log(Some(session), "WhoAmI", b"sealed request body", Some(commit), Some(trace_id))
+        .await
+        .unwrap();
+    setup.answer(with_body, database::queries::admin_logs::Code::Ok).await.unwrap();
+
+    let without_body_or_answer = setup.log(None, "SetCronEnabled", b"", None, None).await.unwrap();
+
+    let legacy_body: seal::Ciphertext<seal::AdminLog> =
+        seal::testing::cipher().seal(b"legacy sealed body").unwrap();
+    let client = setup.client().await.unwrap();
+    client
+        .execute(
+            "INSERT INTO admin_logs (admin_session_id, method, body, at) \
+             VALUES ($1, '/cashu_mint.admin.v1.AdminService/SetCronEnabled', $2::bytea, \
+                     TIMESTAMPTZ '2026-11-10 00:00:00+00')",
+            &[&*session, &legacy_body.as_bytes()],
+        )
+        .await
+        .unwrap();
+    let legacy_id: i64 =
+        client.query_one("SELECT max(id) FROM admin_logs", &[]).await.unwrap().get(0);
+    let legacy = database::types::AdminLogId::from_positive(legacy_id).unwrap();
+    setup.answer(legacy, database::queries::admin_logs::Code::PermissionDenied).await.unwrap();
+
+    let project = |row: &database::queries::admin_logs::LoggedRow| {
+        database::queries::admin_logs::LoggedMetadataRow {
+            id: row.id,
+            session: row.session,
+            method: row.method.clone(),
+            commit: row.commit,
+            trace_id: row.trace_id,
+            at: row.at,
+            code: row.code,
+        }
+    };
+
+    let set_cron = database::queries::admin_logs::MethodName::parse("SetCronEnabled")
+        .unwrap()
+        .stored_pair()
+        .to_vec();
+    let legacy_at = time::OffsetDateTime::from_unix_timestamp(1_794_268_800).unwrap();
+    let legacy_window =
+        database::queries::admin_logs::TimeRange::new(Some(legacy_at), Some(legacy_at)).unwrap();
+    let cases = [
+        (
+            database::queries::admin_logs::Order::Desc { before: None },
+            database::queries::admin_logs::PageSize::new(2).unwrap(),
+            None,
+            None,
+            Vec::new(),
+            database::queries::admin_logs::TimeRange::default(),
+        ),
+        (
+            database::queries::admin_logs::Order::Desc { before: Some(without_body_or_answer) },
+            database::queries::admin_logs::PageSize::new(2).unwrap(),
+            None,
+            None,
+            Vec::new(),
+            database::queries::admin_logs::TimeRange::default(),
+        ),
+        (
+            database::queries::admin_logs::Order::Asc { after: Some(with_body) },
+            database::queries::admin_logs::PageSize::DEFAULT,
+            Some(set_cron),
+            None,
+            Vec::new(),
+            database::queries::admin_logs::TimeRange::default(),
+        ),
+        (
+            database::queries::admin_logs::Order::Desc { before: None },
+            database::queries::admin_logs::PageSize::DEFAULT,
+            None,
+            Some(admin_public_id),
+            vec![database::queries::admin_logs::Code::PermissionDenied],
+            legacy_window,
+        ),
+    ];
+
+    for (order, page_size, methods, admin_filter, codes, time_range) in cases {
+        let (full, metadata) = setup
+            .database
+            .read(async move |connection| {
+                let query = database::queries::admin_logs::ListQuery {
+                    order,
+                    page_size,
+                    methods: methods.as_deref(),
+                    admin_public_id: admin_filter,
+                    codes: &codes,
+                    time_range,
+                };
+                let full = database::queries::admin_logs::list(connection, query).await?;
+                let metadata =
+                    database::queries::admin_logs::list_without_bodies(connection, query).await?;
+                Ok((full, metadata))
+            })
+            .await
+            .unwrap();
+        let expected_rows: Vec<_> = full.rows().iter().map(project).collect();
+        assert_eq!(metadata.rows(), expected_rows.as_slice());
+        assert_eq!(metadata.more_after().map(|row| row.id), full.more_after().map(|row| row.id));
+    }
+}
+
 #[test]
 fn a_commit_s_text_is_its_digits() {
     let commit = database::queries::admin_logs::Commit::new(COMMIT).unwrap();

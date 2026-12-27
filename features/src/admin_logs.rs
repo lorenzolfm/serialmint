@@ -246,6 +246,51 @@ fn expand_methods(
     Some(expanded)
 }
 
+struct PreparedListQuery<'a> {
+    request: &'a ListRequest,
+    stored_methods: Option<Vec<database::queries::admin_logs::StoredMethod>>,
+}
+
+impl<'a> PreparedListQuery<'a> {
+    fn new(request: &'a ListRequest) -> Self {
+        let stored_methods = expand_methods(&request.methods, request.mutations_only);
+        assert_eq!(
+            stored_methods.is_some(),
+            !request.methods.is_empty() || request.mutations_only,
+            "method and mutation filters are expanded before querying",
+        );
+        if request.mutations_only {
+            assert!(
+                stored_methods
+                    .as_deref()
+                    .is_some_and(|stored| stored.iter().all(|method| is_mutation(method.name()))),
+                "mutations_only filters only to mutation methods",
+            );
+        }
+        Self { request, stored_methods }
+    }
+
+    fn as_query(&self) -> database::queries::admin_logs::ListQuery<'_> {
+        let ListRequest {
+            order,
+            page_size,
+            methods: _,
+            admin_public_id,
+            codes,
+            time_range,
+            mutations_only: _,
+        } = self.request;
+        database::queries::admin_logs::ListQuery {
+            order: *order,
+            page_size: *page_size,
+            methods: self.stored_methods.as_deref(),
+            admin_public_id: *admin_public_id,
+            codes,
+            time_range: *time_range,
+        }
+    }
+}
+
 pub async fn list(
     connection: &mut database::ReadConnection<'_>,
     permitted: &crate::admin_permissions::Permitted,
@@ -253,16 +298,8 @@ pub async fn list(
     request: &ListRequest,
 ) -> Result<Result<database::Page<DecryptedLog>, seal::OpenError>, database::Error> {
     permitted.assert_to(crate::admin_permissions::Permission::LIST_ADMIN_LOGS);
-    let stored_methods = expand_methods(&request.methods, request.mutations_only);
-    let query = database::queries::admin_logs::ListQuery {
-        order: request.order,
-        page_size: request.page_size,
-        methods: stored_methods.as_deref(),
-        admin_public_id: request.admin_public_id,
-        codes: &request.codes,
-        time_range: request.time_range,
-    };
-    let page = database::queries::admin_logs::list(connection, query).await?;
+    let prepared = PreparedListQuery::new(request);
+    let page = database::queries::admin_logs::list(connection, prepared.as_query()).await?;
     Ok(page.try_map(|row| {
         let body = match row.body {
             Some(sealed) => cipher.open::<seal::AdminLog, Vec<u8>, _>(&sealed)?,
@@ -279,6 +316,16 @@ pub async fn list(
             code: row.code,
         })
     }))
+}
+
+pub async fn list_without_bodies(
+    connection: &mut database::ReadConnection<'_>,
+    permitted: &crate::admin_permissions::Permitted,
+    request: &ListRequest,
+) -> Result<database::Page<database::queries::admin_logs::LoggedMetadataRow>, database::Error> {
+    permitted.assert_to(crate::admin_permissions::Permission::LIST_ADMIN_LOGS);
+    let prepared = PreparedListQuery::new(request);
+    database::queries::admin_logs::list_without_bodies(connection, prepared.as_query()).await
 }
 
 #[cfg(test)]
@@ -918,6 +965,200 @@ mod tests {
         };
         assert_eq!(unknown.rows(), &[]);
         assert!(unknown.more_after().is_none());
+    }
+
+    async fn list_without_bodies(
+        database: &database::Pool,
+        token: &crate::admin_sessions::Token,
+        request: crate::admin_logs::ListRequest,
+    ) -> Result<
+        database::Page<database::queries::admin_logs::LoggedMetadataRow>,
+        crate::admin_permissions::PermissionRefused,
+    > {
+        let permission = crate::admin_permissions::Permission::LIST_ADMIN_LOGS;
+        crate::admin_permissions::tests::run(
+            database,
+            token,
+            permission,
+            async |connection, permitted| {
+                crate::admin_logs::list_without_bodies(connection, permitted, &request).await
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn list_without_bodies_enforces_permission_matches_metadata_and_skips_body_decryption() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let cipher = seal::testing::cipher();
+        let key = |text: &str| text.parse::<seal::Key>().unwrap();
+        let other_cipher = seal::Cipher::new(seal::Keys {
+            sensitive: key("U1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1M="),
+            regular: key("UlJSUlJSUlJSUlJSUlJSUlJSUlJSUlJSUlJSUlJSUlI="),
+            totp: key("VFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFQ="),
+            admin_log: key("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+        })
+        .unwrap();
+        let unauthed = crate::admin_sessions::Token::generate().unwrap();
+        let base_request =
+            |before: Option<database::types::AdminLogId>, page_size: u32, mutations_only: bool| {
+                crate::admin_logs::ListRequest {
+                    order: database::queries::admin_logs::Order::Desc { before },
+                    page_size: database::queries::admin_logs::PageSize::new(page_size).unwrap(),
+                    methods: Vec::new(),
+                    admin_public_id: None,
+                    codes: Vec::new(),
+                    time_range: database::queries::admin_logs::TimeRange::default(),
+                    mutations_only,
+                }
+            };
+
+        let no_session =
+            list_without_bodies(&setup.database, &unauthed, base_request(None, 10, false)).await;
+        assert!(matches!(no_session, Err(crate::admin_permissions::PermissionRefused::NoSession)));
+
+        let token = setup.signed_in(setup.password.expose()).await.token;
+        let must_change =
+            list_without_bodies(&setup.database, &token, base_request(None, 10, false)).await;
+        assert!(matches!(
+            must_change,
+            Err(crate::admin_permissions::PermissionRefused::MustChangePassword)
+        ));
+        *setup.clock.lock().unwrap() += time::Duration::seconds(1);
+        let changed = setup
+            .change_with(
+                &token,
+                setup.password.expose(),
+                crate::admin_totp::Offered::Nothing,
+                "correct horse battery staple",
+            )
+            .await;
+        assert!(matches!(changed, crate::admin_sessions::ChangePasswordOutcome::Changed));
+
+        let forbidden =
+            list_without_bodies(&setup.database, &token, base_request(None, 10, false)).await;
+        assert!(matches!(
+            forbidden,
+            Err(crate::admin_permissions::PermissionRefused::Forbidden(
+                crate::admin_permissions::Permission::LIST_ADMIN_LOGS
+            ))
+        ));
+
+        setup
+            .client
+            .execute(
+                "INSERT INTO admin_user_permissions (admin_user_id, method, granted_at) \
+                 SELECT id, '/serialmint.admin.v1.AdminService/ListAdminLogs', \
+                        '2020-01-01T00:00:00Z'::timestamptz \
+                 FROM admin_users",
+                &[],
+            )
+            .await
+            .unwrap();
+
+        let opened_read = crate::admin_logs::open(
+            &setup.database,
+            &cipher,
+            crate::admin_logs::Call {
+                commit: Some(database::queries::admin_logs::Commit::new(COMMIT).unwrap()),
+                token: Some(&token),
+                method: method("WhoAmI"),
+                body: b"readable",
+                trace_id: database::queries::admin_logs::TraceId::new([9; 16]),
+            },
+        )
+        .await
+        .unwrap();
+        crate::admin_logs::answer(
+            &setup.database,
+            opened_read,
+            database::queries::admin_logs::Code::Ok,
+        )
+        .await
+        .unwrap();
+
+        let opened_empty = crate::admin_logs::open(
+            &setup.database,
+            &cipher,
+            crate::admin_logs::Call {
+                commit: None,
+                token: None,
+                method: method("SetCronEnabled"),
+                body: b"",
+                trace_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        drop(opened_empty);
+
+        let full = list(&setup.database, &cipher, &token, base_request(None, 1, false))
+            .await
+            .unwrap()
+            .unwrap();
+        let meta = list_without_bodies(&setup.database, &token, base_request(None, 1, false))
+            .await
+            .unwrap();
+        assert_eq!(meta.more_after().map(|row| row.id), full.more_after().map(|row| row.id));
+        let expected: Vec<_> = full
+            .into_rows()
+            .into_iter()
+            .map(|row| database::queries::admin_logs::LoggedMetadataRow {
+                id: row.id,
+                session: row.session,
+                method: row.method,
+                commit: row.commit,
+                trace_id: row.trace_id,
+                at: row.at,
+                code: row.code,
+            })
+            .collect();
+        assert_eq!(meta.rows(), expected.as_slice());
+
+        let opened_undecryptable = crate::admin_logs::open(
+            &setup.database,
+            &other_cipher,
+            crate::admin_logs::Call {
+                commit: None,
+                token: Some(&token),
+                method: method("SetCronEnabled"),
+                body: b"sealed with another key",
+                trace_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        crate::admin_logs::answer(
+            &setup.database,
+            opened_undecryptable,
+            database::queries::admin_logs::Code::Ok,
+        )
+        .await
+        .unwrap();
+
+        let failed_full =
+            list(&setup.database, &cipher, &token, base_request(None, 10, false)).await;
+        assert!(failed_full.is_err(), "list should fail on undecryptable body");
+
+        let metadata_all =
+            list_without_bodies(&setup.database, &token, base_request(None, 10, false))
+                .await
+                .unwrap();
+        assert_eq!(metadata_all.rows().len(), 3);
+        assert!(metadata_all.more_after().is_none());
+        assert_eq!(metadata_all.rows()[0].method.name(), "SetCronEnabled");
+        assert_eq!(metadata_all.rows()[1].method.name(), "SetCronEnabled");
+        assert_eq!(metadata_all.rows()[1].code, None);
+        assert_eq!(metadata_all.rows()[1].session, None);
+        assert_eq!(metadata_all.rows()[2].method.name(), "WhoAmI");
+
+        let metadata_mutations =
+            list_without_bodies(&setup.database, &token, base_request(None, 10, true))
+                .await
+                .unwrap();
+        assert_eq!(metadata_mutations.rows().len(), 2);
+        assert!(metadata_mutations.rows().iter().all(|row| row.method.name() == "SetCronEnabled"));
     }
 
     const AUDITED: crate::admin_permissions::Permission =
