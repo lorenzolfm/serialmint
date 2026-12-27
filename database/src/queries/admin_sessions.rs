@@ -5,7 +5,6 @@ use diesel::expression_methods::ExpressionMethods as _;
 use diesel::expression_methods::NullableExpressionMethods as _;
 use diesel::query_dsl::JoinOnDsl as _;
 use diesel::query_dsl::QueryDsl as _;
-use sha2::Digest as _;
 
 macro_rules! appear_together {
     ($($left:ident and $right:ident),+ $(,)?) => {
@@ -38,33 +37,7 @@ const _: () = assert!(LAST_SEEN_STEP.as_micros() * 10 <= IDLE_MAX.as_micros());
 
 pub const LIFE_MAX: std::time::Duration = std::time::Duration::from_hours(8);
 
-pub const TOKEN_BYTES: usize = 32;
-
-pub const DIGEST_BYTES: usize = 32;
-
-const _: () = assert!(size_of::<sha2::digest::Output<sha2::Sha256>>() == DIGEST_BYTES);
-
-#[derive(diesel::expression::AsExpression)]
-#[diesel(sql_type = crate::schema::sql_types::Sha256)]
-pub struct TokenDigest([u8; DIGEST_BYTES]);
-
-impl std::fmt::Debug for TokenDigest {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("TokenDigest(..)")
-    }
-}
-
-impl TokenDigest {
-    #[must_use]
-    pub fn digest(token: &[u8; TOKEN_BYTES]) -> Self {
-        Self(sha2::Sha256::digest(token).into())
-    }
-}
-
-crate::types::sql::delegate_to_sql!(
-    TokenDigest as crate::schema::sql_types::Sha256 => Binary,
-    |value| value.0.as_slice(),
-);
+crate::types::sql::sql_token_digest!();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Timeout {

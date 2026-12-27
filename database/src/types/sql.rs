@@ -243,3 +243,37 @@ macro_rules! sql_digest_32 {
 }
 
 pub(crate) use sql_digest_32;
+
+macro_rules! sql_token_digest {
+    () => {
+        pub const TOKEN_BYTES: usize = 32;
+
+        pub const DIGEST_BYTES: usize = 32;
+
+        const _: () = assert!(size_of::<sha2::digest::Output<sha2::Sha256>>() == DIGEST_BYTES);
+
+        #[derive(diesel::expression::AsExpression)]
+        #[diesel(sql_type = crate::schema::sql_types::Sha256)]
+        pub struct TokenDigest([u8; DIGEST_BYTES]);
+
+        impl std::fmt::Debug for TokenDigest {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("TokenDigest(..)")
+            }
+        }
+
+        impl TokenDigest {
+            #[must_use]
+            pub fn digest(token: &[u8; TOKEN_BYTES]) -> Self {
+                Self(<sha2::Sha256 as sha2::Digest>::digest(token).into())
+            }
+        }
+
+        crate::types::sql::delegate_to_sql!(
+            TokenDigest as crate::schema::sql_types::Sha256 => Binary,
+            |value| value.0.as_slice(),
+        );
+    };
+}
+
+pub(crate) use sql_token_digest;

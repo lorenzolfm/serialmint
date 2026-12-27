@@ -1,74 +1,10 @@
-use base64::Engine as _;
-
 pub const PREFIX: &str = "serialmint_mcp_";
 
-const SECRET_TEXT_BYTES: usize = 43;
-
-const _: () =
-    assert!(SECRET_TEXT_BYTES == (database::queries::mcp_tokens::TOKEN_BYTES * 4).div_ceil(3));
-
-pub const TOKEN_TEXT_BYTES: usize = PREFIX.len() + SECRET_TEXT_BYTES;
-
-type TokenBytes = [u8; database::queries::mcp_tokens::TOKEN_BYTES];
-
-pub struct Token(Box<zeroize::Zeroizing<TokenBytes>>);
-
-impl zeroize::ZeroizeOnDrop for Token {}
-
-const _: fn(&Token) = |token| wipes(&*token.0);
-const _: () = assert!(size_of::<Token>() == size_of::<usize>());
-
-const fn wipes<T: zeroize::ZeroizeOnDrop>(_: &T) {}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct NotAToken;
-
-impl std::fmt::Display for NotAToken {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            formatter,
-            "an MCP token is '{PREFIX}' and {SECRET_TEXT_BYTES} characters of unpadded base64url"
-        )
-    }
-}
-
-impl std::error::Error for NotAToken {}
-
-impl Token {
-    fn generate() -> Result<Self, getrandom::Error> {
-        let mut bytes = Box::new(zeroize::Zeroizing::new([0; _]));
-        getrandom::fill(&mut **bytes)?;
-        Ok(Self(bytes))
-    }
-
-    pub fn from_text(text: &str) -> Result<Self, NotAToken> {
-        let secret = text.strip_prefix(PREFIX).ok_or(NotAToken)?;
-        if secret.len() != SECRET_TEXT_BYTES {
-            return Err(NotAToken);
-        }
-        let mut bytes = Box::new(zeroize::Zeroizing::new([0; _]));
-        let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode_slice(secret, &mut **bytes)
-            .map_err(|_| NotAToken)?;
-        assert_eq!(decoded, database::queries::mcp_tokens::TOKEN_BYTES, "a token's text is whole");
-        Ok(Self(bytes))
-    }
-
-    #[must_use]
-    pub fn to_text(&self) -> zeroize::Zeroizing<String> {
-        let mut text = zeroize::Zeroizing::new(String::with_capacity(TOKEN_TEXT_BYTES));
-        text.push_str(PREFIX);
-        base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode_string(self.0.as_slice(), &mut text);
-        assert_eq!(text.len(), TOKEN_TEXT_BYTES);
-        assert_eq!(text.capacity(), TOKEN_TEXT_BYTES);
-        text
-    }
-
-    pub(crate) fn digest(&self) -> database::queries::mcp_tokens::TokenDigest {
-        database::queries::mcp_tokens::TokenDigest::digest(&self.0)
-    }
-}
+crate::bearer_token::bearer_token!(
+    prefix: PREFIX,
+    label: "an MCP token",
+    digest: database::queries::mcp_tokens::TokenDigest,
+);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Live {
