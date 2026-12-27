@@ -5,13 +5,13 @@
 </script>
 
 {#if of.hasNext}
-	{#if of.moreError !== null}
+	{#if of.more.kind === 'failed'}
 		<div class="banner bad between more-error" role="alert">
-			<p>Could not load more rows. {of.moreError}</p>
+			<p>Could not load more rows. {of.more.message}</p>
 			<button
 				type="button"
 				class="compact"
-				disabled={of.first.loading || of.more}
+				disabled={!of.canLoadMore}
 				onclick={() => void of.next()}
 			>
 				Try again
@@ -19,8 +19,8 @@
 		</div>
 	{:else}
 		<p class="more">
-			<button type="button" disabled={of.first.loading || of.more} onclick={() => void of.next()}>
-				{of.more ? 'Loading more…' : 'Load more'}
+			<button type="button" disabled={!of.canLoadMore} onclick={() => void of.next()}>
+				{of.more.kind === 'loading' ? 'Loading more…' : 'Load more'}
 			</button>
 		</p>
 	{/if}
