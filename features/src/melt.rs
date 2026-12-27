@@ -794,7 +794,7 @@ impl StagedInput {
     }
 }
 
-struct StagedMelt {
+pub struct StagedMelt {
     quote_digest: database::queries::mint_quotes::QuoteDigest,
     quote_id_string: String,
     request_digest: database::queries::RequestDigest,
@@ -803,7 +803,8 @@ struct StagedMelt {
     input_sum: u64,
 }
 
-enum StageOutcome {
+#[must_use]
+pub enum StageOutcome {
     Staged(StagedMelt),
     Refused(MeltOutcome),
 }
@@ -853,30 +854,30 @@ enum CommitOutcome {
     InactiveOutputKeyset(database::queries::keysets::KeysetIdV2),
 }
 
-fn stage_melt(
+pub fn stage_melt(
     quote_id: MeltQuoteId,
     inputs: crate::swap::SwapBatch<crate::swap::ProofInput>,
     outputs: crate::swap::QueryBatch<BlankOutputInput>,
 ) -> Result<StageOutcome, cashu::HashToCurveError> {
-    let mut staged_inputs = Vec::with_capacity(inputs.len());
-    let mut seen_inputs = std::collections::HashSet::with_capacity(inputs.len());
+    let staged_inputs = crate::swap::try_map_batch(inputs.into_vec(), |input| {
+        let secret = database::queries::proofs::HashedProofSecret::new(input.secret)?;
+        Ok(StagedInput {
+            amount: input.amount,
+            keyset_id: input.keyset_id,
+            secret,
+            signature: input.signature,
+            witness: input.witness,
+        })
+    })?;
+    let mut seen_inputs = std::collections::HashSet::with_capacity(staged_inputs.len());
     let mut input_sum: u64 = 0;
-    for input in inputs.into_vec() {
+    for input in &staged_inputs {
         input_sum = input_sum
             .checked_add(input.amount.get())
             .unwrap_or_else(|| unreachable!("ARRAY_LENGTH_MAX * DENOMINATION_MAX fits in u64"));
-        let hashed = database::queries::proofs::HashedProofSecret::new(input.secret)?;
-        let hashed_secret = hashed.hashed_secret();
-        if !seen_inputs.insert(hashed_secret.to_compressed_bytes()) {
+        if !seen_inputs.insert(input.secret.hashed_secret().to_compressed_bytes()) {
             return Ok(StageOutcome::Refused(MeltOutcome::DuplicateInputs));
         }
-        staged_inputs.push(StagedInput {
-            amount: input.amount,
-            keyset_id: input.keyset_id,
-            secret: hashed,
-            signature: input.signature,
-            witness: input.witness,
-        });
     }
 
     let mut seen_outputs = std::collections::HashSet::with_capacity(outputs.len());
@@ -1230,10 +1231,19 @@ pub async fn melt_batched(
         .await
         .map_err(|cancelled| MeltError::CryptoCancelled(cancelled.0))?
         .map_err(MeltError::HashToCurve)?;
-    let staged = match staged {
-        StageOutcome::Staged(staged) => std::sync::Arc::new(staged),
-        StageOutcome::Refused(outcome) => return Ok(outcome),
-    };
+    match staged {
+        StageOutcome::Staged(staged) => melt_staged(database, mint_keys, controls, staged).await,
+        StageOutcome::Refused(outcome) => Ok(outcome),
+    }
+}
+
+pub async fn melt_staged(
+    database: &database::Pool,
+    mint_keys: &std::sync::Arc<crate::keysets::MintKeys>,
+    controls: &crate::operational_controls::ControlsCache,
+    staged: StagedMelt,
+) -> Result<MeltOutcome, MeltError> {
+    let staged = std::sync::Arc::new(staged);
 
     let keys_for_preflight = std::sync::Arc::clone(mint_keys);
     let staged_for_preflight = std::sync::Arc::clone(&staged);
@@ -6836,5 +6846,93 @@ mod tests {
         println!("sign {count} outputs: one thread {sign_before:?}, melt {sign_after:?}");
         assert!(verify_after < verify_before);
         assert!(sign_after < sign_before);
+    }
+
+    #[test]
+    fn stage_melt_hundred_inputs_preserves_order_and_duplicate_precedence() {
+        let count = crate::keysets::ARRAY_LENGTH_MAX_USIZE;
+        let quote_id =
+            "0195a000-0000-7000-8000-000000000001".parse::<crate::melt::MeltQuoteId>().unwrap();
+        let keyset_id = cashu::KeysetId::from_hex(
+            "010101010101010101010101010101010101010101010101010101010101010101",
+        )
+        .unwrap();
+        let denomination = database::queries::Denomination::new(4).unwrap();
+
+        let make_inputs = || -> Vec<crate::swap::ProofInput> {
+            (0..count)
+                .map(|index| crate::swap::ProofInput {
+                    amount: denomination,
+                    keyset_id,
+                    secret: database::queries::proofs::ProofSecret::try_from(format!(
+                        "melt-stage-100-secret-{index:03}"
+                    ))
+                    .unwrap(),
+                    signature: cashu::hash_to_curve(
+                        format!("melt-stage-100-sig-{index}").as_bytes(),
+                    )
+                    .unwrap(),
+                    witness: None,
+                })
+                .collect()
+        };
+        let make_outputs = || -> Vec<crate::melt::BlankOutputInput> {
+            (0..count)
+                .map(|index| crate::melt::BlankOutputInput {
+                    keyset_id,
+                    blinded_message: cashu::hash_to_curve(
+                        format!("melt-stage-100-bm-{index}").as_bytes(),
+                    )
+                    .unwrap(),
+                })
+                .collect()
+        };
+
+        let expected_hashes: Vec<cashu::Point> = (0..count)
+            .map(|index| {
+                cashu::hash_to_curve(format!("melt-stage-100-secret-{index:03}").as_bytes())
+                    .unwrap()
+            })
+            .collect();
+
+        let crate::melt::StageOutcome::Staged(staged) = crate::melt::stage_melt(
+            quote_id,
+            crate::swap::SwapBatch::try_from_vec(make_inputs()).unwrap(),
+            crate::swap::QueryBatch::try_from_vec(make_outputs()).unwrap(),
+        )
+        .unwrap() else {
+            panic!("expected 100-item stage_melt to succeed");
+        };
+        let actual_hashes: Vec<cashu::Point> =
+            staged.inputs.iter().map(|input| input.secret.hashed_secret()).collect();
+        assert_eq!(actual_hashes, expected_hashes);
+        assert_eq!(staged.input_sum, u64::try_from(count).unwrap() * 4);
+        assert_eq!(staged.outputs.len(), count);
+
+        let mut dup_inputs = make_inputs();
+        dup_inputs[77].secret = dup_inputs[11].secret.clone();
+        let mut dup_outputs = make_outputs();
+        dup_outputs[88].blinded_message = dup_outputs[22].blinded_message;
+        let outcome = crate::melt::stage_melt(
+            quote_id,
+            crate::swap::SwapBatch::try_from_vec(dup_inputs).unwrap(),
+            crate::swap::QueryBatch::try_from_vec(dup_outputs.clone()).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            crate::melt::StageOutcome::Refused(crate::melt::MeltOutcome::DuplicateInputs)
+        ));
+
+        let outcome = crate::melt::stage_melt(
+            quote_id,
+            crate::swap::SwapBatch::try_from_vec(make_inputs()).unwrap(),
+            crate::swap::QueryBatch::try_from_vec(dup_outputs).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            crate::melt::StageOutcome::Refused(crate::melt::MeltOutcome::DuplicateOutputs)
+        ));
     }
 }

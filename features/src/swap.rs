@@ -194,33 +194,36 @@ pub fn stage(
     inputs: SwapBatch<ProofInput>,
     outputs: SwapBatch<BlindedMessageInput>,
 ) -> Result<StageOutcome, cashu::HashToCurveError> {
-    let mut staged_inputs = Vec::with_capacity(inputs.len());
-    let mut hashed_secrets = Vec::with_capacity(inputs.len());
-    let mut seen_inputs = std::collections::HashSet::with_capacity(inputs.len());
+    let hashed_inputs = try_map_batch(inputs.into_vec(), |input| {
+        let hashed = database::queries::proofs::HashedProofSecret::new(input.secret)?;
+        Ok((input.amount, input.keyset_id, hashed, input.signature, input.witness))
+    })?;
+    let mut staged_inputs = Vec::with_capacity(hashed_inputs.len());
+    let mut hashed_secrets = Vec::with_capacity(hashed_inputs.len());
+    let mut seen_inputs = std::collections::HashSet::with_capacity(hashed_inputs.len());
     let mut distinct_keyset_ids = Vec::new();
     let mut seen_keyset_ids = std::collections::HashSet::new();
     let mut input_sum: u64 = 0;
     let mut unknown_keyset = false;
-    for input in inputs.into_vec() {
+    for (amount, keyset_id, hashed, signature, witness) in hashed_inputs {
         input_sum = input_sum
-            .checked_add(input.amount.get())
+            .checked_add(amount.get())
             .unwrap_or_else(|| unreachable!("ARRAY_LENGTH_MAX * DENOMINATION_MAX fits in u64"));
-        let hashed = database::queries::proofs::HashedProofSecret::new(input.secret)?;
         let hashed_secret = hashed.hashed_secret();
         if !seen_inputs.insert(hashed_secret.to_compressed_bytes()) {
             return Ok(StageOutcome::Refused(SwapOutcome::DuplicateInputs));
         }
-        if let Ok(keyset_id) = database::queries::keysets::KeysetIdV2::try_from(input.keyset_id) {
+        if let Ok(keyset_id) = database::queries::keysets::KeysetIdV2::try_from(keyset_id) {
             if seen_keyset_ids.insert(keyset_id) {
                 distinct_keyset_ids.push(keyset_id);
             }
             hashed_secrets.push(hashed_secret);
             staged_inputs.push(StagedInput {
-                amount: input.amount,
+                amount,
                 keyset_id,
                 secret: hashed,
-                signature: input.signature,
-                witness: input.witness,
+                signature,
+                witness,
             });
         } else {
             unknown_keyset = true;
@@ -600,6 +603,69 @@ pub(crate) fn run_batch_chunks<C: Send, I: Iterator<Item = C>, R: Send>(
     }));
     assert!(results.len() <= workers.get());
     results
+}
+
+fn try_map_batch_with_workers<T: Send, U: Send, E: Send>(
+    items: Vec<T>,
+    workers: BatchWorkers,
+    map: impl Fn(T) -> Result<U, E> + Sync,
+) -> Result<Vec<U>, E> {
+    assert!(items.len() <= crate::keysets::ARRAY_LENGTH_MAX_USIZE);
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    if workers.get() == 1 {
+        return items.into_iter().map(map).collect();
+    }
+    let item_count = items.len();
+    let map = &map;
+    let chunk_results = run_batch_chunks(
+        item_count,
+        workers,
+        move |chunk_size| {
+            let mut iter = items.into_iter();
+            std::iter::from_fn(move || {
+                let chunk: Vec<T> = iter.by_ref().take(chunk_size).collect();
+                (!chunk.is_empty()).then_some(chunk)
+            })
+        },
+        |chunk| chunk.into_iter().map(map).collect::<Result<Vec<U>, E>>(),
+    );
+    let mut mapped = Vec::with_capacity(item_count);
+    for chunk_result in chunk_results {
+        mapped.extend(chunk_result?);
+    }
+    assert_eq!(mapped.len(), item_count);
+    Ok(mapped)
+}
+
+pub fn try_map_batch<T: Send, U: Send, E: Send>(
+    items: Vec<T>,
+    map: impl Fn(T) -> Result<U, E> + Sync,
+) -> Result<Vec<U>, E> {
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let workers = available_batch_workers(items.len());
+    try_map_batch_with_workers(items, workers, map)
+}
+
+pub fn try_map_swap_batch<T: Send, U: Send, E: Send>(
+    batch: SwapBatch<T>,
+    map: impl Fn(T) -> Result<U, E> + Sync,
+) -> Result<SwapBatch<U>, E> {
+    let mapped = try_map_batch(batch.into_vec(), map)?;
+    Ok(SwapBatch::try_from_vec(mapped)
+        .unwrap_or_else(|_| unreachable!("try_map_batch preserves SwapBatch length")))
+}
+
+pub fn try_map_query_batch<T: Send, U: Send, E: Send>(
+    batch: QueryBatch<T>,
+    map: impl Fn(T) -> Result<U, E> + Sync,
+) -> Result<QueryBatch<U>, E> {
+    let mapped = try_map_batch(batch.into_vec(), map)?;
+    Ok(QueryBatch::try_from_vec(mapped)
+        .unwrap_or_else(|_| unreachable!("try_map_batch preserves QueryBatch length")))
 }
 
 fn run_chunks<A: Sync, B: Sync, R: Send>(
@@ -3231,6 +3297,158 @@ mod tests {
             <[usize]>::len,
         );
         assert_eq!(lengths_after_panic, [16; 4]);
+    }
+
+    #[test]
+    fn try_map_batch_preserves_order_first_error_and_small_batch_inline() {
+        let empty = crate::swap::try_map_batch(Vec::<usize>::new(), Ok::<_, usize>);
+        assert_eq!(empty, Ok(Vec::new()));
+
+        let caller_id = std::thread::current().id();
+        let small_items: Vec<usize> = (0..31).collect();
+        let small_mapped = crate::swap::try_map_batch(small_items.clone(), |item| {
+            Ok::<_, usize>((item * 2, std::thread::current().id()))
+        })
+        .unwrap();
+        assert_eq!(small_mapped.len(), 31);
+        for (index, (value, thread_id)) in small_mapped.into_iter().enumerate() {
+            assert_eq!(value, index * 2);
+            assert_eq!(thread_id, caller_id);
+        }
+
+        let small_err = crate::swap::try_map_batch(small_items, |item| {
+            if item == 7 || item == 20 { Err(item) } else { Ok(item) }
+        });
+        assert_eq!(small_err, Err(7));
+
+        let hundred: Vec<usize> = (0..crate::keysets::ARRAY_LENGTH_MAX_USIZE).collect();
+        let four_workers = crate::swap::batch_worker_count(hundred.len(), 16);
+        assert_eq!(four_workers.get(), crate::swap::PARALLEL_WORKERS_MAX);
+
+        let mapped =
+            crate::swap::try_map_batch_with_workers(hundred.clone(), four_workers, |item| {
+                Ok::<_, usize>(item * 3 + 1)
+            })
+            .unwrap();
+        let expected: Vec<usize> = hundred.iter().map(|item| item * 3 + 1).collect();
+        assert_eq!(mapped, expected);
+
+        let swap_batch = crate::swap::SwapBatch::try_from_vec(hundred.clone()).unwrap();
+        let mapped_swap =
+            crate::swap::try_map_swap_batch(swap_batch, |item| Ok::<_, usize>(item * 3 + 1))
+                .unwrap();
+        assert_eq!(mapped_swap.into_vec(), expected);
+
+        let query_batch = crate::swap::QueryBatch::try_from_vec(hundred.clone()).unwrap();
+        let mapped_query =
+            crate::swap::try_map_query_batch(query_batch, |item| Ok::<_, usize>(item * 3 + 1))
+                .unwrap();
+        assert_eq!(mapped_query.into_vec(), expected);
+
+        for (failing_indices, expected_first) in
+            [(vec![5, 70], 5), (vec![30, 35, 80], 30), (vec![0, 25, 50, 75], 0), (vec![99], 99)]
+        {
+            for _ in 0..20 {
+                let result = crate::swap::try_map_batch_with_workers(
+                    hundred.clone(),
+                    four_workers,
+                    |item| {
+                        if failing_indices.contains(&item) { Err(item) } else { Ok(item) }
+                    },
+                );
+                assert_eq!(result, Err(expected_first));
+            }
+        }
+    }
+
+    #[test]
+    fn stage_hundred_inputs_and_outputs_preserves_order_and_refusal_precedence() {
+        let count = crate::keysets::ARRAY_LENGTH_MAX_USIZE;
+        let valid_v2_keyset = cashu::KeysetId::from_hex(
+            "010101010101010101010101010101010101010101010101010101010101010101",
+        )
+        .unwrap();
+        let v1_unknown_keyset = cashu::KeysetId::from_hex("00456a94ab4e1c46").unwrap();
+        let denomination = database::queries::Denomination::new(2).unwrap();
+
+        let make_inputs = |keyset_id: cashu::KeysetId| -> Vec<crate::swap::ProofInput> {
+            (0..count)
+                .map(|index| crate::swap::ProofInput {
+                    amount: denomination,
+                    keyset_id,
+                    secret: database::queries::proofs::ProofSecret::try_from(format!(
+                        "stage-100-secret-{index:03}"
+                    ))
+                    .unwrap(),
+                    signature: cashu::hash_to_curve(format!("stage-100-sig-{index}").as_bytes())
+                        .unwrap(),
+                    witness: None,
+                })
+                .collect()
+        };
+        let make_outputs = |keyset_id: cashu::KeysetId| -> Vec<crate::swap::BlindedMessageInput> {
+            (0..count)
+                .map(|index| crate::swap::BlindedMessageInput {
+                    amount: denomination,
+                    keyset_id,
+                    blinded_message: cashu::hash_to_curve(
+                        format!("stage-100-bm-{index}").as_bytes(),
+                    )
+                    .unwrap(),
+                })
+                .collect()
+        };
+
+        let expected_hashes: Vec<cashu::Point> = (0..count)
+            .map(|index| {
+                cashu::hash_to_curve(format!("stage-100-secret-{index:03}").as_bytes()).unwrap()
+            })
+            .collect();
+
+        let inputs = crate::swap::SwapBatch::try_from_vec(make_inputs(valid_v2_keyset)).unwrap();
+        let outputs = crate::swap::SwapBatch::try_from_vec(make_outputs(valid_v2_keyset)).unwrap();
+        let crate::swap::StageOutcome::Staged(staged) =
+            crate::swap::stage(inputs, outputs).unwrap()
+        else {
+            panic!("expected 100-item swap stage to succeed");
+        };
+        assert_eq!(staged.hashed_secrets.as_ref(), expected_hashes.as_slice());
+        assert_eq!(staged.input_sum, u64::try_from(count).unwrap() * 2);
+        assert_eq!(staged.output_sum, u64::try_from(count).unwrap() * 2);
+
+        let mut dup_inputs = make_inputs(v1_unknown_keyset);
+        dup_inputs[80].secret = dup_inputs[12].secret.clone();
+        let mut dup_outputs = make_outputs(v1_unknown_keyset);
+        dup_outputs[90].blinded_message = dup_outputs[15].blinded_message;
+        let outcome = crate::swap::stage(
+            crate::swap::SwapBatch::try_from_vec(dup_inputs).unwrap(),
+            crate::swap::SwapBatch::try_from_vec(dup_outputs.clone()).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            crate::swap::StageOutcome::Refused(crate::swap::SwapOutcome::DuplicateInputs)
+        ));
+
+        let outcome = crate::swap::stage(
+            crate::swap::SwapBatch::try_from_vec(make_inputs(v1_unknown_keyset)).unwrap(),
+            crate::swap::SwapBatch::try_from_vec(dup_outputs).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            crate::swap::StageOutcome::Refused(crate::swap::SwapOutcome::DuplicateOutputs)
+        ));
+
+        let outcome = crate::swap::stage(
+            crate::swap::SwapBatch::try_from_vec(make_inputs(v1_unknown_keyset)).unwrap(),
+            crate::swap::SwapBatch::try_from_vec(make_outputs(valid_v2_keyset)).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            crate::swap::StageOutcome::Refused(crate::swap::SwapOutcome::UnknownKeyset)
+        ));
     }
 
     #[tokio::test]

@@ -1385,13 +1385,22 @@ type ParsedFilters<S> = SubscribeFilters<(
     WatchKey,
 )>;
 
-fn parse_and_dedup_filters<S: Subscription>(
-    filters: &SubscribeFilters,
-) -> Option<ParsedFilters<S>> {
-    let mut parsed = Vec::with_capacity(filters.len());
-    let mut seen = std::collections::HashSet::with_capacity(filters.len());
-    for raw in filters.iter() {
-        let filter = S::parse_filter(raw)?;
+fn parse_and_dedup_filters<S: Subscription>(filters: SubscribeFilters) -> Option<ParsedFilters<S>> {
+    let filter_count = filters.len();
+    let parsed_filters = if S::OFFLOAD_FILTER_PARSING {
+        features::swap::try_map_batch(filters.into_vec(), |raw| S::parse_filter(&raw).ok_or(()))
+            .ok()?
+    } else {
+        filters
+            .into_vec()
+            .into_iter()
+            .map(|raw| S::parse_filter(&raw).ok_or(()))
+            .collect::<Result<Vec<_>, ()>>()
+            .ok()?
+    };
+    let mut parsed = Vec::with_capacity(filter_count);
+    let mut seen = std::collections::HashSet::with_capacity(filter_count);
+    for filter in parsed_filters {
         let key = S::watch_key(filter);
         let shared = S::shared_key(&key);
         if seen.insert(shared) {
@@ -1399,7 +1408,7 @@ fn parse_and_dedup_filters<S: Subscription>(
         }
     }
     assert_eq!(parsed.len(), seen.len());
-    assert!(parsed.len() <= filters.len());
+    assert!(parsed.len() <= filter_count);
     Some(ParsedFilters::<S>::try_from_vec(parsed).unwrap_or_else(|_| {
         unreachable!("deduplication preserves a non-empty subset of the input filters")
     }))
@@ -1420,7 +1429,7 @@ async fn subscribe<S: Subscription + 'static>(
 
     let parsed = if S::OFFLOAD_FILTER_PARSING {
         let Ok(parsed) =
-            crate::rest::cashu::off_the_workers(move || parse_and_dedup_filters::<S>(&filters))
+            crate::rest::cashu::off_the_workers(move || parse_and_dedup_filters::<S>(filters))
                 .await
         else {
             return TextMessageOutcome::keep(serialize_error(
@@ -1431,7 +1440,7 @@ async fn subscribe<S: Subscription + 'static>(
         };
         parsed
     } else {
-        parse_and_dedup_filters::<S>(&filters)
+        parse_and_dedup_filters::<S>(filters)
     };
     let Some(parsed) = parsed else {
         return TextMessageOutcome::keep(serialize_error(
@@ -4420,5 +4429,54 @@ mod tests {
         );
         assert!(!subscriptions.entries.contains_key("proof-100-limit"));
         assert_eq!(subscriptions.active_watcher_count(), super::WATCHERS_PER_CONNECTION_MAX - 1);
+    }
+
+    #[test]
+    fn parse_and_dedup_filters_hundred_proof_states_preserves_order_dedup_and_error() {
+        let max_items = features::keysets::ARRAY_LENGTH_MAX_USIZE;
+        let points: Vec<cashu::Point> = (0..max_items)
+            .map(|index| {
+                cashu::hash_to_curve(format!("ws-parallel-filter-{index}").as_bytes()).unwrap()
+            })
+            .collect();
+        let hexes: Vec<String> = points.iter().map(cashu::Point::to_hex).collect();
+
+        let small_batch = super::SubscribeFilters::try_from_vec(hexes[..31].to_vec()).unwrap();
+        let small_parsed =
+            super::parse_and_dedup_filters::<super::ProofStateSubscription>(small_batch).unwrap();
+        let small_points: Vec<cashu::Point> =
+            small_parsed.iter().map(|(filter, _, _)| *filter).collect();
+        assert_eq!(small_points, points[..31]);
+
+        let full_batch = super::SubscribeFilters::try_from_vec(hexes.clone()).unwrap();
+        let full_parsed =
+            super::parse_and_dedup_filters::<super::ProofStateSubscription>(full_batch).unwrap();
+        let full_points: Vec<cashu::Point> =
+            full_parsed.iter().map(|(filter, _, _)| *filter).collect();
+        assert_eq!(full_points, points);
+
+        let mut with_duplicates = hexes.clone();
+        with_duplicates[60] = hexes[5].clone();
+        with_duplicates[95] = hexes[30].clone();
+        let dedup_batch = super::SubscribeFilters::try_from_vec(with_duplicates).unwrap();
+        let dedup_parsed =
+            super::parse_and_dedup_filters::<super::ProofStateSubscription>(dedup_batch).unwrap();
+        let dedup_points: Vec<cashu::Point> =
+            dedup_parsed.iter().map(|(filter, _, _)| *filter).collect();
+        let expected_dedup: Vec<cashu::Point> = points
+            .iter()
+            .enumerate()
+            .filter_map(|(index, point)| (index != 60 && index != 95).then_some(*point))
+            .collect();
+        assert_eq!(dedup_points, expected_dedup);
+
+        let mut with_invalid = hexes;
+        with_invalid[20] = "not-a-valid-point".to_owned();
+        with_invalid[85] = "also-invalid".to_owned();
+        let invalid_batch = super::SubscribeFilters::try_from_vec(with_invalid).unwrap();
+        assert!(
+            super::parse_and_dedup_filters::<super::ProofStateSubscription>(invalid_batch)
+                .is_none()
+        );
     }
 }

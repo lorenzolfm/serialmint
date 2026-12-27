@@ -274,7 +274,9 @@ async fn post_mint(
     )?;
     let outputs_count = outputs.len();
     let outputs = crate::rest::cashu::off_the_workers(move || {
-        outputs.try_map_into(|body| crate::rest::cashu::parse_blinded_message(&body))
+        features::swap::try_map_swap_batch(outputs, |body| {
+            crate::rest::cashu::parse_blinded_message(&body)
+        })
     })
     .await??;
 
