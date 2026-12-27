@@ -267,6 +267,18 @@ test('PasswordForm marks invalid fields, focuses first invalid, and clears on in
 
 	await type('New password', 'a brand new password');
 	expect(nextInput.getAttribute('aria-invalid')).toBeNull();
+	await type('New password again', '');
+	await submit(document.body);
+	expect(againInput.getAttribute('aria-invalid')).toBe('true');
+	expect(document.activeElement).toBe(againInput);
+	const emptyAgainErrorId = againInput.getAttribute('aria-describedby');
+	expect(document.getElementById(emptyAgainErrorId ?? '')?.textContent).toBe(
+		'Enter the new password again.'
+	);
+
+	await type('New password', 'another brand new password');
+	expect(againInput.getAttribute('aria-invalid')).toBe('true');
+
 	await type('New password again', 'different new password');
 	await submit(document.body);
 	expect(againInput.getAttribute('aria-invalid')).toBe('true');
@@ -275,6 +287,10 @@ test('PasswordForm marks invalid fields, focuses first invalid, and clears on in
 	expect(document.getElementById(againErrorId ?? '')?.textContent).toBe(
 		'The two new passwords are different.'
 	);
+
+	await type('New password', 'different new password');
+	expect(againInput.getAttribute('aria-invalid')).toBeNull();
+	expect(againInput.getAttribute('aria-describedby')).toBeNull();
 	expect(changePassword).not.toHaveBeenCalled();
 });
 

@@ -1,5 +1,5 @@
 import { Code, ConnectError } from '@connectrpc/connect';
-import { fireEvent, render, screen, within } from '@testing-library/svelte';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { createRawSnippet, mount, unmount } from 'svelte';
 import { expect, test, vi } from 'vitest';
 import { api } from '#lib/api/client.ts';
@@ -352,41 +352,72 @@ test('SignIn keeps focus on password submit with aria-disabled and ignores repea
 test('SignIn keeps focus on passkey button with aria-disabled and ignores repeats', async () => {
 	passkey();
 	let fail: (error: unknown) => void = () => {};
+	const signIn = vi.fn(() => ({ sessionToken: 'fresh' }));
 	const beginPasskeySignIn = vi.fn(
 		() =>
 			new Promise<never>((_, reject) => {
 				fail = reject;
 			})
 	);
-	await signedOut({ beginPasskeySignIn });
+	await signedOut({ beginPasskeySignIn, signIn });
 
+	const form = document.querySelector('form') as HTMLFormElement;
 	const passkeyButton = screen.getByRole('button', {
 		name: 'Sign in with a passkey'
 	}) as HTMLButtonElement;
+	const submitButton = screen.getByRole('button', {
+		name: 'Sign in with password'
+	}) as HTMLButtonElement;
+	expect(form.noValidate).toBe(false);
+
 	passkeyButton.focus();
 	await fireEvent.click(passkeyButton);
 	expect(passkeyButton.disabled).toBe(false);
 	expect(passkeyButton.getAttribute('aria-disabled')).toBe('true');
+	expect(submitButton.getAttribute('aria-disabled')).toBe('true');
+	expect(form.noValidate).toBe(true);
 	expect(document.activeElement).toBe(passkeyButton);
 
 	await fireEvent.click(passkeyButton);
+	const blockedClick = new MouseEvent('click', { bubbles: true, cancelable: true });
+	submitButton.dispatchEvent(blockedClick);
+	expect(blockedClick.defaultPrevented).toBe(true);
 	expect(beginPasskeySignIn).toHaveBeenCalledOnce();
+	expect(signIn).not.toHaveBeenCalled();
 
 	fail(new ConnectError('unavailable', Code.Unavailable));
 	expect((await insideMain().findByRole('alert')).textContent).toContain('unavailable');
 	expect(passkeyButton.getAttribute('aria-disabled')).toBeNull();
+	expect(submitButton.getAttribute('aria-disabled')).toBeNull();
+	expect(form.noValidate).toBe(false);
 	expect(document.activeElement).toBe(passkeyButton);
 });
 
 test('SignIn disables the passkey button natively when passkeys are unsupported', async () => {
-	Object.defineProperty(window, 'PublicKeyCredential', {
-		value: undefined,
-		configurable: true
-	});
-	await signedOut({});
+	vi.stubGlobal('PublicKeyCredential', undefined);
+	let fail: (error: unknown) => void = () => {};
+	const signIn = vi.fn(
+		() =>
+			new Promise<never>((_, reject) => {
+				fail = reject;
+			})
+	);
+	await signedOut({ signIn });
 	const passkeyButton = screen.getByRole('button', {
 		name: 'Sign in with a passkey'
 	}) as HTMLButtonElement;
+	expect(passkeyButton.disabled).toBe(true);
+	expect(passkeyButton.getAttribute('aria-disabled')).toBeNull();
+
+	await type('Email', 'ada@example.com');
+	await type('Password', 'correct horse battery');
+	await submit(document.body);
+	await waitFor(() => expect(signIn).toHaveBeenCalledOnce());
+	expect(passkeyButton.disabled).toBe(true);
+	expect(passkeyButton.getAttribute('aria-disabled')).toBeNull();
+
+	fail(new ConnectError('unavailable', Code.Unavailable));
+	expect((await insideMain().findByRole('alert')).textContent).toContain('unavailable');
 	expect(passkeyButton.disabled).toBe(true);
 	expect(passkeyButton.getAttribute('aria-disabled')).toBeNull();
 });

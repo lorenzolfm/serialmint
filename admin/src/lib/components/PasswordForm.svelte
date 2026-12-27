@@ -3,20 +3,61 @@
 	import { api } from '#lib/api/client.ts';
 	import { failureOf } from '#lib/api/failure.ts';
 	import { secondFactor } from '#lib/api/second-factor.ts';
+	import type { SecondFactor } from '#lib/api/second-factor.ts';
 	import Field from '#lib/components/Field.svelte';
 	import { session } from '#lib/state/session.svelte.ts';
 
 	const SHORTEST = 15;
+	const PASSWORDS_DIFFERENT = 'The two new passwords are different.';
 
 	type FieldErrors = Record<'current' | 'next' | 'again' | 'code', string | null>;
+	type ValidatedChange =
+		| { ok: true; currentPassword: string; newPassword: string; secondFactor: SecondFactor }
+		| { ok: false; errors: FieldErrors };
 
 	function noErrors(): FieldErrors {
 		return { current: null, next: null, again: null, code: null };
 	}
 
+	function validateChange(
+		currentPassword: string,
+		newPassword: string,
+		confirmPassword: string,
+		codeText: string,
+		requireCode: boolean
+	): ValidatedChange {
+		const factor = secondFactor(requireCode ? codeText : '');
+		const errors: FieldErrors = {
+			current: currentPassword === '' ? 'Enter your current password.' : null,
+			next:
+				[...newPassword].length < SHORTEST
+					? `The new password needs at least ${SHORTEST} characters.`
+					: null,
+			again:
+				confirmPassword === ''
+					? 'Enter the new password again.'
+					: newPassword !== confirmPassword
+						? PASSWORDS_DIFFERENT
+						: null,
+			code:
+				requireCode && factor.case === 'none'
+					? 'Enter a code from your authenticator app or a recovery code.'
+					: null
+		};
+		if (
+			errors.current !== null ||
+			errors.next !== null ||
+			errors.again !== null ||
+			errors.code !== null
+		) {
+			return { ok: false, errors };
+		}
+		return { ok: true, currentPassword, newPassword, secondFactor: factor };
+	}
+
 	let { onchanged }: { onchanged: () => Promise<void> } = $props();
 
-	let form: HTMLFormElement;
+	let form = $state.raw<HTMLFormElement>();
 	let current = $state('');
 	let next = $state('');
 	let again = $state('');
@@ -33,40 +74,29 @@
 		}
 	});
 
+	function clearNextError() {
+		fieldErrors.next = null;
+		if (fieldErrors.again === PASSWORDS_DIFFERENT) fieldErrors.again = null;
+	}
+
 	async function change(event: SubmitEvent) {
 		event.preventDefault();
 		if (busy) return;
 		error = null;
-		const factor = secondFactor(totpOn ? code : '');
-		const nextErrors: FieldErrors = {
-			current: current === '' ? 'Enter your current password.' : null,
-			next:
-				[...next].length < SHORTEST
-					? `The new password needs at least ${SHORTEST} characters.`
-					: null,
-			again:
-				next !== again
-					? 'The two new passwords are different.'
-					: again === ''
-						? 'Enter the new password again.'
-						: null,
-			code:
-				totpOn && factor.case === 'none'
-					? 'Enter a code from your authenticator app or a recovery code.'
-					: null
-		};
-		fieldErrors = nextErrors;
-		if (Object.values(nextErrors).some((message) => message !== null)) {
+		const validated = validateChange(current, next, again, code, totpOn);
+		if (!validated.ok) {
+			fieldErrors = validated.errors;
 			await tick();
-			form.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus();
+			form?.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus();
 			return;
 		}
+		fieldErrors = noErrors();
 		busy = true;
 		try {
 			await api().changePassword({
-				currentPassword: current,
-				newPassword: next,
-				secondFactor: factor
+				currentPassword: validated.currentPassword,
+				newPassword: validated.newPassword,
+				secondFactor: validated.secondFactor
 			});
 			current = '';
 			next = '';
@@ -106,7 +136,7 @@
 				autocomplete="new-password"
 				required
 				bind:value={next}
-				oninput={() => (fieldErrors.next = null)}
+				oninput={clearNextError}
 			/>
 		{/snippet}
 	</Field>

@@ -18,6 +18,7 @@
 
 	async function attempt(way: 'password' | 'passkey') {
 		if (busy !== null) return;
+		if (way === 'passkey' && !passkeys) return;
 		busy = way;
 		error = null;
 		try {
@@ -59,7 +60,7 @@
 			type="button"
 			class="primary"
 			disabled={!passkeys}
-			aria-disabled={busy !== null ? 'true' : undefined}
+			aria-disabled={passkeys && busy !== null ? 'true' : undefined}
 			onclick={() => void attempt('passkey')}
 		>
 			{busy === 'passkey' ? 'Waiting for your passkey…' : 'Sign in with a passkey'}
@@ -68,7 +69,7 @@
 			<p class="small soft">This browser does not support passkeys.</p>
 		{/if}
 		<p class="or soft small"><span>or with your password</span></p>
-		<form class="stack" onsubmit={submit}>
+		<form class="stack" novalidate={busy !== null} onsubmit={submit}>
 			<Field label="Email">
 				{#snippet children(control)}
 					<input {...control} type="email" autocomplete="username" required bind:value={email} />
@@ -93,7 +94,13 @@
 					<input {...control} type="text" autocomplete="one-time-code" bind:value={code} />
 				{/snippet}
 			</Field>
-			<button type="submit" aria-disabled={busy !== null ? 'true' : undefined}>
+			<button
+				type="submit"
+				aria-disabled={busy !== null ? 'true' : undefined}
+				onclick={(event) => {
+					if (busy !== null) event.preventDefault();
+				}}
+			>
 				{busy === 'password' ? 'Signing in…' : 'Sign in with password'}
 			</button>
 		</form>
