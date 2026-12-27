@@ -16,14 +16,17 @@
 		| { kind: 'enrolling'; uri: string; password: string; code: string }
 		| { kind: 'recovery'; codes: readonly [string, ...string[]] };
 
+	type RefreshOutcome = { ok: true } | { ok: false; thrown: unknown };
+
 	let stage = $state<Stage>({ kind: 'idle' });
 	let busy = $state(false);
 	let error = $state<string | null>(null);
 	let removing = $state(false);
-	let setupPrompt = $state<HTMLParagraphElement>();
-	let setupButton = $state<HTMLButtonElement>();
-	let removeButton = $state<HTMLButtonElement>();
-	let recoveryView = $state<RecoveryCodes>();
+	let refreshEpoch = 0;
+	let setupPrompt = $state.raw<HTMLParagraphElement>();
+	let setupButton = $state.raw<HTMLButtonElement>();
+	let removeButton = $state.raw<HTMLButtonElement>();
+	let recoveryView = $state.raw<RecoveryCodes>();
 
 	let uri = $derived(stage.kind === 'enrolling' ? stage.uri : null);
 	let qr = $derived(uri === null ? null : encode(uri, { ecc: 'M', border: 3 }));
@@ -51,16 +54,37 @@
 		}
 	}
 
+	function focusView() {
+		if (stage.kind === 'recovery') recoveryView?.focus();
+		else if (session.who?.totpOn) removeButton?.focus();
+		else if (stage.kind === 'enrolling' && qr !== null) setupPrompt?.focus();
+		else setupButton?.focus();
+	}
+
+	async function focusViewAfterTick() {
+		await tick();
+		focusView();
+	}
+
+	async function reportRefresh(epoch: number, refresh: Promise<RefreshOutcome>) {
+		const refreshed = await refresh;
+		if (!refreshed.ok && epoch === refreshEpoch) {
+			const unsaved =
+				stage.kind === 'recovery' ? 'Save your recovery codes before you reload. ' : '';
+			error = `Your authenticator app is on. ${unsaved}${failureOf(refreshed.thrown).message}`;
+		}
+	}
+
 	function start() {
 		void attempt(async () => {
+			refreshEpoch += 1;
 			stage = {
 				kind: 'enrolling',
 				uri: (await api().enrolTotp({})).otpauthUri,
 				password: '',
 				code: ''
 			};
-			await tick();
-			setupPrompt?.focus();
+			await focusViewAfterTick();
 		});
 	}
 
@@ -82,37 +106,31 @@
 				if (stage.kind === 'enrolling') stage.code = '';
 				throw thrown;
 			}
-			const refresh = session.identify().then(
-				() => null,
-				(thrown: unknown) => thrown
+			const epoch = ++refreshEpoch;
+			const refresh: Promise<RefreshOutcome> = session.identify().then(
+				() => ({ ok: true }),
+				(thrown: unknown) => ({ ok: false, thrown })
 			);
-			await tick();
-			recoveryView?.focus();
-			const refreshError = await refresh;
-			if (refreshError !== null) {
-				const unsaved =
-					stage.kind === 'recovery' ? 'Save your recovery codes before you reload. ' : '';
-				error = `Your authenticator app is on. ${unsaved}${failureOf(refreshError).message}`;
-			}
+			void reportRefresh(epoch, refresh);
+			await focusViewAfterTick();
 		});
 	}
 
-	async function cancel() {
+	function cancel() {
 		if (busy) return;
 		stage = { kind: 'idle' };
 		error = null;
-		await tick();
-		setupButton?.focus();
+		void focusViewAfterTick();
 	}
 
-	async function dismissRecovery() {
+	function dismissRecovery() {
 		stage = { kind: 'idle' };
 		error = null;
-		await tick();
-		removeButton?.focus();
+		void focusViewAfterTick();
 	}
 
 	async function remove(proof: Proof) {
+		refreshEpoch += 1;
 		await api().removeTotp({ proof });
 		session.setTotpOn(false);
 		removing = false;
@@ -132,11 +150,7 @@
 	</div>
 
 	{#if stage.kind === 'recovery'}
-		<RecoveryCodes
-			bind:this={recoveryView}
-			codes={stage.codes}
-			onsaved={() => void dismissRecovery()}
-		/>
+		<RecoveryCodes bind:this={recoveryView} codes={stage.codes} onsaved={dismissRecovery} />
 	{:else if session.who?.totpOn}
 		<p class="soft">Signing in with your password also asks for a code from your app.</p>
 		<div>
@@ -188,7 +202,7 @@
 				<button type="submit" class="primary" disabled={busy}>
 					{busy ? 'Checking…' : 'Turn on'}
 				</button>
-				<button type="button" disabled={busy} onclick={() => void cancel()}>Cancel</button>
+				<button type="button" disabled={busy} onclick={cancel}>Cancel</button>
 			</div>
 		</form>
 	{:else}
