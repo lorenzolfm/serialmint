@@ -419,15 +419,18 @@ impl std::fmt::Display for PanicsInWords {
 
 impl std::error::Error for PanicsInWords {}
 
+static BESIDE_DROPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 struct PanicsAsDropped;
 
 impl Drop for PanicsAsDropped {
     fn drop(&mut self) {
+        BESIDE_DROPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         panic!("a bug in the job's drop");
     }
 }
 
-const BESIDE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(300);
+const BESIDE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 static BESIDE_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static BESIDE: [serialmint::cron::Cron; 1] = [serialmint::cron::Cron::new(
@@ -467,10 +470,11 @@ async fn a_job_that_panics_beside_its_poll_is_a_failure_and_the_scheduler_runs_o
         [
             (Some("failure"), Some("panicked: a bug in the job's call")),
             (Some("failure"), Some("panicked: a bug in the error's words")),
-            (Some("failure"), Some("timed out after 300ms")),
+            (Some("failure"), Some("timed out after 5s")),
             (Some("success"), None),
         ],
     );
+    assert_eq!(BESIDE_DROPPED.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
 static HUNG_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
