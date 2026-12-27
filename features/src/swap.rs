@@ -3325,13 +3325,24 @@ mod tests {
         let four_workers = crate::swap::batch_worker_count(hundred.len(), 16);
         assert_eq!(four_workers.get(), crate::swap::PARALLEL_WORKERS_MAX);
 
+        let chunk_size = hundred.len().div_ceil(four_workers.get());
         let mapped =
             crate::swap::try_map_batch_with_workers(hundred.clone(), four_workers, |item| {
-                Ok::<_, usize>(item * 3 + 1)
+                Ok::<_, usize>((item * 3 + 1, std::thread::current().id()))
             })
             .unwrap();
         let expected: Vec<usize> = hundred.iter().map(|item| item * 3 + 1).collect();
-        assert_eq!(mapped, expected);
+        let mut mapped_values = Vec::with_capacity(hundred.len());
+        let mut helper_threads = std::collections::HashSet::new();
+        for (index, (value, thread_id)) in mapped.into_iter().enumerate() {
+            assert_eq!(thread_id == caller_id, index < chunk_size);
+            if index >= chunk_size {
+                helper_threads.insert(thread_id);
+            }
+            mapped_values.push(value);
+        }
+        assert_eq!(mapped_values, expected);
+        assert!(!helper_threads.is_empty());
 
         let swap_batch = crate::swap::SwapBatch::try_from_vec(hundred.clone()).unwrap();
         let mapped_swap =
