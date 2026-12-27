@@ -145,6 +145,10 @@ const _: () = assert!(MAINTAIN_EVERY.as_nanos() <= POLL_EVERY.as_nanos());
 const _: () = assert!(POLL_EVERY_MIN.as_nanos() <= POLL_EVERY.as_nanos());
 #[cfg(feature = "testing")]
 const _: () = assert!(POLL_EVERY.as_nanos() <= POLL_EVERY_MAX.as_nanos());
+#[cfg(feature = "testing")]
+const _: () = assert!(POLL_EVERY_MIN.as_nanos() <= MAINTAIN_EVERY.as_nanos());
+#[cfg(feature = "testing")]
+const _: () = assert!(MAINTAIN_EVERY.as_nanos() <= POLL_EVERY_MAX.as_nanos());
 
 pub struct Outbox {
     handlers: Vec<&'static Handler>,
@@ -250,6 +254,8 @@ impl Outbox {
     const fn maintain_every(&self) -> std::time::Duration {
         #[cfg(feature = "testing")]
         {
+            assert!(self.maintain_every.as_nanos() >= POLL_EVERY_MIN.as_nanos());
+            assert!(self.maintain_every.as_nanos() <= POLL_EVERY_MAX.as_nanos());
             self.maintain_every
         }
         #[cfg(not(feature = "testing"))]
