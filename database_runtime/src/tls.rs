@@ -355,7 +355,7 @@ pub struct TlsCertificate {
 }
 
 impl TlsCertificate {
-    pub fn from_pem(pem: &str) -> Result<Self, TlsCertificateError> {
+    fn parse_pem(pem: &str) -> Result<Self, TlsCertificateError> {
         if pem.is_empty() {
             return Err(TlsCertificateError::Empty);
         }
@@ -396,13 +396,23 @@ impl TlsCertificate {
         Ok(Self { certificates, validities })
     }
 
-    #[must_use]
-    pub fn certificates(&self) -> &[rustls::pki_types::CertificateDer<'static>] {
-        &self.certificates
+    #[cfg(feature = "testing")]
+    pub fn from_pem(pem: &str) -> Result<Self, TlsCertificateError> {
+        Self::parse_pem(pem)
     }
 
     #[must_use]
+    fn certificates(&self) -> &[rustls::pki_types::CertificateDer<'static>] {
+        assert!(!self.certificates.is_empty(), "a TLS bundle holds at least one certificate");
+        assert_eq!(self.certificates.len(), self.validities.len());
+        &self.certificates
+    }
+
+    #[cfg(feature = "testing")]
+    #[must_use]
     pub fn validities(&self) -> &[CertificateValidity] {
+        assert!(!self.validities.is_empty(), "a TLS bundle holds at least one certificate");
+        assert_eq!(self.certificates.len(), self.validities.len());
         &self.validities
     }
 
@@ -429,7 +439,7 @@ impl std::str::FromStr for TlsCertificate {
             return Err(TlsCertificateError::TooLarge);
         }
         let pem = std::str::from_utf8(&bytes).map_err(|_| TlsCertificateError::NotUtf8)?;
-        Self::from_pem(pem)
+        Self::parse_pem(pem)
     }
 }
 
@@ -467,9 +477,9 @@ fn trusted_roots(
 fn custom_roots(bundle: &TlsCertificate) -> rustls::RootCertStore {
     let mut roots = rustls::RootCertStore::empty();
     for certificate in bundle.certificates() {
-        roots
-            .add(certificate.clone())
-            .unwrap_or_else(|error| unreachable!("validated by TlsCertificate::from_pem: {error}"));
+        roots.add(certificate.clone()).unwrap_or_else(|error| {
+            unreachable!("validated by TlsCertificate::parse_pem: {error}")
+        });
     }
     assert_eq!(roots.len(), bundle.certificates().len());
     roots
