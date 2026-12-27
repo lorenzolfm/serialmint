@@ -103,6 +103,7 @@ function spending() {
 
   const [accepted, refused] = replies.map((reply) => reply.textContent);
   let winner = null;
+  let pay = null;
 
   const settle = () => {
     replies.forEach((reply, side) => {
@@ -114,22 +115,39 @@ function spending() {
     const [first, second] = winner === 0 ? ["A", "B"] : ["B", "A"];
     outcome.textContent = `Wallet ${first} was paid. Wallet ${second} was refused.`;
   };
-  const race = (pay, toss) => {
+  const race = (toss) => {
     winner = Math.random() < 0.5 ? 0 : 1;
     till.classList.add("open");
     pay(winner, { toss, onLand: settle });
   };
 
-  till.addEventListener("arrive", ({ detail: pay }) => {
+  button.addEventListener("click", () => {
+    if (!pay || till.classList.contains("open")) return;
+    race(true);
+  });
+
+  till.addEventListener("ready", ({ detail }) => {
+    if (typeof detail !== "function") return;
+    pay = detail;
+    button.hidden = false;
+  });
+
+  till.addEventListener("unready", () => {
+    pay = null;
+    button.hidden = true;
+    if (till.classList.contains("open")) {
+      if (winner !== null) settle();
+      else till.classList.remove("open");
+    }
+  });
+
+  till.addEventListener("arrive", () => {
+    if (!pay || till.classList.contains("open")) return;
     if (winner !== null) {
       pay(winner);
       return;
     }
-    button.hidden = false;
-    button.addEventListener("click", () => {
-      if (!till.classList.contains("open")) race(pay, true);
-    });
-    race(pay, false);
+    race(false);
   });
 }
 

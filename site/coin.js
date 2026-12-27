@@ -410,6 +410,12 @@ function throwing(paint, canvas) {
     get busy() {
       return flight !== null;
     },
+    stop: () => {
+      if (ticking) cancelAnimationFrame(ticking);
+      ticking = 0;
+      flight = null;
+      landed = null;
+    },
     settle: () => {
       if (!home) return;
       const to = place(home);
@@ -534,42 +540,85 @@ function walking(coin, heading) {
 
 function follow(coin, stops, hero) {
   const walk = walking(coin, stops[0].slots);
-  let stop = null;
-  let queued = false;
+  const tillStop = stops.find((item) => item.till);
+  const events = new AbortController();
+  let current = null;
+  let placed = null;
+  let queued = 0;
+  let active = true;
 
   const wanted = () => {
     if (scrollY + innerHeight >= document.documentElement.scrollHeight - 4) return stops.at(-1);
     const line = innerHeight * 0.64;
-    return stops.findLast(({ slots }) => slots[0].slot.getBoundingClientRect().top < line);
+    return stops.findLast(({ trigger }) => trigger.getBoundingClientRect().top < line);
   };
   const look = () => {
-    queued = false;
+    queued = 0;
+    if (!active) return;
     const next = wanted() ?? stops[0];
-    if (next === stop) return;
-    stop = next;
-    if (stop === stops[0]) {
+    if (next === current) return;
+    current = next;
+    if (current === stops[0]) {
+      placed = current;
       walk.start();
       return;
     }
     walk.leave();
-    if (stop.arrive) stop.arrive();
-    else coin.send(stop.slots[0]);
+    if (current.till) {
+      if (placed === current) return;
+      current.till.dispatchEvent(new CustomEvent("arrive"));
+      return;
+    }
+    placed = current;
+    coin.send(current.slots[0]);
   };
   const soon = () => {
-    if (queued) return;
-    queued = true;
-    requestAnimationFrame(look);
+    if (!active || queued) return;
+    queued = requestAnimationFrame(look);
   };
+  const pay = tillStop
+    ? (side, options) => {
+        if (!active) return;
+        if (side !== 0 && side !== 1) throw new RangeError(`invalid till side: ${side}`);
+        walk.leave();
+        placed = tillStop;
+        coin.send(tillStop.slots[side], options);
+      }
+    : null;
 
-  look();
-  addEventListener("scroll", soon, { passive: true });
-  new ResizeObserver(() => {
+  const resize = new ResizeObserver(() => {
     coin.settle();
     soon();
-  }).observe(document.body);
-  hero.addEventListener("pointerdown", (event) => {
-    if (stop === stops[0] && !event.target.closest("a, button")) walk.hurry();
   });
+  const stop = () => {
+    if (!active) return;
+    active = false;
+    if (queued) cancelAnimationFrame(queued);
+    queued = 0;
+    events.abort();
+    resize.disconnect();
+    walk.leave();
+    coin.stop();
+  };
+
+  try {
+    if (tillStop) tillStop.till.dispatchEvent(new CustomEvent("ready", { detail: pay }));
+    look();
+  } catch (error) {
+    stop();
+    throw error;
+  }
+
+  const { signal } = events;
+  addEventListener("scroll", soon, { passive: true, signal });
+  resize.observe(document.body);
+  hero.addEventListener(
+    "pointerdown",
+    (event) => {
+      if (placed === stops[0] && !event.target.closest("a, button")) walk.hurry();
+    },
+    { signal },
+  );
   addEventListener(
     "pointermove",
     (event) => {
@@ -579,8 +628,9 @@ function follow(coin, stops, hero) {
         (event.clientY / innerHeight - 0.5) * 0.7,
       );
     },
-    { passive: true },
+    { passive: true, signal },
   );
+  return stop;
 }
 
 async function mint() {
@@ -612,27 +662,36 @@ async function mint() {
   const stops = headings.map((heading) => {
     if (heading === till) {
       const slots = [...till.querySelectorAll(".socket")].map((slot) => ({ slot }));
-      const pay = (side, options) => coin.send(slots[side], options);
-      const arrive = () => till.dispatchEvent(new CustomEvent("arrive", { detail: pay }));
-      return { slots, arrive };
+      if (slots.length !== 2) {
+        throw new Error(`expected 2 sockets in #till, got ${slots.length}`);
+      }
+      return { slots, trigger: till, till };
     }
     heading.setAttribute("aria-label", heading.textContent.replace(/\s+/g, " ").trim());
-    return { slots: heading.dataset.coin.split(" ").map((word) => letters(heading, word)) };
+    const slots = heading.dataset.coin.split(" ").map((word) => letters(heading, word));
+    return { slots, trigger: slots[0].slot };
   });
   const stage = document.createElement("div");
   stage.className = "stage";
   stage.append(canvas);
   document.body.append(stage);
   root.classList.add("coined");
-  canvas.addEventListener("webglcontextlost", () => {
-    stage.remove();
-    root.classList.remove("coined");
-  });
-  follow(coin, stops, hero);
+  const stop = follow(coin, stops, hero);
+  canvas.addEventListener(
+    "webglcontextlost",
+    () => {
+      stop();
+      stage.remove();
+      root.classList.remove("coined");
+      till?.dispatchEvent(new CustomEvent("unready"));
+    },
+    { once: true },
+  );
 }
 
 mint().catch((error) => {
   document.documentElement.classList.remove("coined");
   document.querySelector(".stage")?.remove();
+  document.getElementById("till")?.dispatchEvent(new CustomEvent("unready"));
   console.error(error);
 });
