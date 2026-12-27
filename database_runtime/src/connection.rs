@@ -1153,3 +1153,144 @@ where
     S: sealed::Session,
 {
 }
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    struct FlagWaker(std::sync::atomic::AtomicBool);
+
+    impl std::task::Wake for FlagWaker {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn shutdown_guard_drop_sets_shutdown_and_wakes_driver() {
+        let woken = std::sync::Arc::new(FlagWaker(std::sync::atomic::AtomicBool::new(false)));
+        let slot = std::sync::Arc::new(std::sync::Mutex::new(super::TerminationSlot {
+            shutdown: false,
+            shutdown_waker: Some(std::task::Waker::from(std::sync::Arc::clone(&woken))),
+            cause: None,
+            cause_waker: None,
+        }));
+        let guard = super::ShutdownGuard { slot: std::sync::Arc::clone(&slot) };
+
+        drop(guard);
+
+        let state = slot.lock().unwrap();
+        assert!(state.shutdown);
+        assert!(state.shutdown_waker.is_none());
+        assert!(woken.0.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn pooled_connection_reports_broken_when_driver_terminated_while_inner_is_healthy() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (close_tx, mut close_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut len_buf = [0u8; 4];
+            stream.read_exact(&mut len_buf).await.unwrap();
+            let len = usize::try_from(u32::from_be_bytes(len_buf)).unwrap();
+            let mut startup = vec![0u8; len.saturating_sub(4)];
+            stream.read_exact(&mut startup).await.unwrap();
+            let auth_ok: [u8; 9] = [b'R', 0, 0, 0, 8, 0, 0, 0, 0];
+            let ready: [u8; 6] = [b'Z', 0, 0, 0, 5, b'I'];
+            stream.write_all(&auth_ok).await.unwrap();
+            stream.write_all(&ready).await.unwrap();
+            stream.flush().await.unwrap();
+            let mut header = [0u8; 5];
+            loop {
+                tokio::select! {
+                    _ = &mut close_rx => break,
+                    read = stream.read_exact(&mut header) => {
+                        if read.is_err() {
+                            break;
+                        }
+                        let msg_type = header[0];
+                        let msg_len = usize::try_from(u32::from_be_bytes([
+                            header[1], header[2], header[3], header[4],
+                        ]))
+                        .unwrap();
+                        let mut body = vec![0u8; msg_len.saturating_sub(4)];
+                        if stream.read_exact(&mut body).await.is_err() {
+                            break;
+                        }
+                        if msg_type == b'Q' {
+                            let tag = b"SET\0";
+                            let cmd_len = u32::try_from(4 + tag.len()).unwrap().to_be_bytes();
+                            let mut resp = Vec::new();
+                            resp.push(b'C');
+                            resp.extend_from_slice(&cmd_len);
+                            resp.extend_from_slice(tag);
+                            resp.extend_from_slice(&ready);
+                            if stream.write_all(&resp).await.is_err() {
+                                break;
+                            }
+                            let _ = stream.flush().await;
+                        } else if msg_type == b'P' {
+                            if stream.write_all(&[b'1', 0, 0, 0, 4]).await.is_err() {
+                                break;
+                            }
+                        } else if msg_type == b'B' {
+                            if stream.write_all(&[b'2', 0, 0, 0, 4]).await.is_err() {
+                                break;
+                            }
+                        } else if msg_type == b'D' {
+                            if body.first() == Some(&b'S')
+                                && stream.write_all(&[b't', 0, 0, 0, 6, 0, 0]).await.is_err()
+                            {
+                                break;
+                            }
+                            if stream.write_all(&[b'n', 0, 0, 0, 4]).await.is_err() {
+                                break;
+                            }
+                        } else if msg_type == b'E' {
+                            let tag = b"SET\0";
+                            let cmd_len = u32::try_from(4 + tag.len()).unwrap().to_be_bytes();
+                            let mut resp = Vec::new();
+                            resp.push(b'C');
+                            resp.extend_from_slice(&cmd_len);
+                            resp.extend_from_slice(tag);
+                            if stream.write_all(&resp).await.is_err() {
+                                break;
+                            }
+                        } else if msg_type == b'S' {
+                            if stream.write_all(&ready).await.is_err() {
+                                break;
+                            }
+                            let _ = stream.flush().await;
+                        } else if msg_type == b'X' {
+                            break;
+                        }
+                    },
+                }
+            }
+        });
+
+        let mut config = tokio_postgres::Config::new();
+        config
+            .host("127.0.0.1")
+            .port(port)
+            .user("test")
+            .ssl_mode(tokio_postgres::config::SslMode::Disable);
+        let (client, connection) = config.connect(tokio_postgres::NoTls).await.unwrap();
+        let mut pooled =
+            super::PooledConnection::from_client_and_connection(client, connection).await.unwrap();
+
+        assert!(!pooled.is_broken());
+
+        pooled.guard.slot.lock().unwrap().cause = Some(super::Termination::Other);
+        assert!(!diesel_async::pooled_connection::PoolableConnection::is_broken(
+            &mut pooled.connection,
+        ));
+        assert!(pooled.is_broken());
+
+        drop(pooled);
+        let _ = close_tx.send(());
+        server.await.unwrap();
+    }
+}
