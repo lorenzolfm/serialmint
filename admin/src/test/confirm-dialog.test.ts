@@ -5,7 +5,8 @@ import { expect, onTestFinished, test, vi } from 'vitest';
 import { Code } from '@connectrpc/connect';
 import type { Proof } from '#lib/api/webauthn.ts';
 import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
-import { passkey, refusal, signedIn } from './backend.ts';
+import { session } from '#lib/state/session.svelte.ts';
+import { ME, passkey, refusal, signedIn } from './backend.ts';
 import { dialog, press, submit, type } from './page.ts';
 
 const effect = createRawSnippet(() => ({ render: () => '<p>It does this.</p>' }));
@@ -82,6 +83,7 @@ test('an admin with no passkey is told where to add one', async () => {
 });
 
 test('account actions also take the password with a second factor', async () => {
+	await signedIn([], { whoAmI: () => ({ publicId: ME, totpOn: true }) });
 	const { onconfirm } = ask('passkey-or-password');
 	await press('Use your password instead');
 	await type('Current password', 'secret');
@@ -93,6 +95,115 @@ test('account actions also take the password with a second factor', async () => 
 		value: { password: 'secret', secondFactor: { case: 'totpCode', value: '654321' } }
 	});
 	expect((screen.getByLabelText('Current password') as HTMLInputElement).value).toBe('');
+	expect((screen.getByLabelText('Authenticator or recovery code') as HTMLInputElement).value).toBe(
+		''
+	);
+});
+
+test('password step-up hides the second-factor field when TOTP is off', async () => {
+	await signedIn([], { whoAmI: () => ({ publicId: ME, totpOn: false }) });
+	const { onconfirm } = ask('password');
+	expect(screen.queryByLabelText('Authenticator or recovery code')).toBeNull();
+	await type('Current password', 'secret');
+	await submit();
+	await waitFor(() => expect(onconfirm).toHaveBeenCalledOnce());
+	expect(onconfirm.mock.calls[0]?.[0]?.by).toEqual({
+		case: 'password',
+		value: { password: 'secret', secondFactor: { case: 'none', value: {} } }
+	});
+});
+
+test('a failed password step-up keeps the password and clears the code', async () => {
+	await signedIn([], { whoAmI: () => ({ publicId: ME, totpOn: true }) });
+	const { onconfirm } = ask('password');
+	onconfirm.mockRejectedValueOnce(
+		refusal('WRONG_CODE', 'wrong password or code', Code.PermissionDenied)
+	);
+	await type('Current password', 'secret');
+	await type('Authenticator or recovery code', '111111');
+	await submit();
+	expect(await screen.findByRole('alert')).toBeTruthy();
+	expect((screen.getByLabelText('Current password') as HTMLInputElement).value).toBe('secret');
+	expect((screen.getByLabelText('Authenticator or recovery code') as HTMLInputElement).value).toBe(
+		''
+	);
+
+	await type('Authenticator or recovery code', '654321');
+	await submit();
+	await waitFor(() => expect(onconfirm).toHaveBeenCalledTimes(2));
+	expect(onconfirm.mock.calls[1]?.[0]?.by).toEqual({
+		case: 'password',
+		value: { password: 'secret', secondFactor: { case: 'totpCode', value: '654321' } }
+	});
+	expect((screen.getByLabelText('Current password') as HTMLInputElement).value).toBe('');
+	expect((screen.getByLabelText('Authenticator or recovery code') as HTMLInputElement).value).toBe(
+		''
+	);
+});
+
+test('closing or switching step-up mode clears password and code', async () => {
+	await signedIn([], { whoAmI: () => ({ publicId: ME, totpOn: true }) });
+	const { onclose } = ask('passkey-or-password');
+	await press('Use your password instead');
+	await type('Current password', 'secret');
+	await type('Authenticator or recovery code', '123456');
+
+	await press('Use a passkey instead');
+	await press('Use your password instead');
+	expect((screen.getByLabelText('Current password') as HTMLInputElement).value).toBe('');
+	expect((screen.getByLabelText('Authenticator or recovery code') as HTMLInputElement).value).toBe(
+		''
+	);
+
+	await type('Current password', 'secret');
+	await type('Authenticator or recovery code', '123456');
+	await press('Cancel');
+	await waitFor(() => expect(onclose).toHaveBeenCalledOnce());
+	expect((screen.getByLabelText('Current password') as HTMLInputElement).value).toBe('');
+	expect((screen.getByLabelText('Authenticator or recovery code') as HTMLInputElement).value).toBe(
+		''
+	);
+});
+
+test('password step-up validates TOTP inline and focuses it when blank', async () => {
+	await signedIn([], { whoAmI: () => ({ publicId: ME, totpOn: true }) });
+	const { onconfirm } = ask('password');
+	await type('Current password', 'secret');
+	await type('Authenticator or recovery code', '   ');
+	await submit();
+	expect(onconfirm).not.toHaveBeenCalled();
+	const codeInput = screen.getByLabelText('Authenticator or recovery code') as HTMLInputElement;
+	expect(codeInput.required).toBe(true);
+	expect(codeInput.getAttribute('aria-invalid')).toBe('true');
+	expect(document.activeElement).toBe(codeInput);
+	const describedBy = (codeInput.getAttribute('aria-describedby') ?? '').split(' ');
+	expect(describedBy.map((id) => document.getElementById(id)?.textContent)).toContain(
+		'Enter a code from your authenticator app or a recovery code.'
+	);
+	await type('Authenticator or recovery code', '654321');
+	expect(codeInput.getAttribute('aria-invalid')).toBeNull();
+});
+
+test('ConfirmDialog resets TOTP code and error when TOTP turns off', async () => {
+	await signedIn([], { whoAmI: () => ({ publicId: ME, totpOn: true }) });
+	const { onconfirm } = ask('password');
+	await type('Current password', 'secret');
+	await submit();
+	expect(onconfirm).not.toHaveBeenCalled();
+	expect(screen.getByLabelText('Authenticator or recovery code').getAttribute('aria-invalid')).toBe(
+		'true'
+	);
+	await type('Authenticator or recovery code', '123456');
+
+	session.setTotpOn(false);
+	await waitFor(() => expect(screen.queryByLabelText('Authenticator or recovery code')).toBeNull());
+
+	session.setTotpOn(true);
+	const codeInput = (await screen.findByLabelText(
+		'Authenticator or recovery code'
+	)) as HTMLInputElement;
+	expect(codeInput.value).toBe('');
+	expect(codeInput.getAttribute('aria-invalid')).toBeNull();
 });
 
 test('invalid input stops before passkey step-up and focuses the first invalid field', async () => {
@@ -305,13 +416,14 @@ test('focus moved during the refresh after a confirm stays where it is', async (
 	expect(document.activeElement).toBe(elsewhere);
 });
 
-test('password step-up exposes a concise label and aria-describedby hint for the code', () => {
+test('password step-up exposes a concise label and aria-describedby code hint', async () => {
+	await signedIn([], { whoAmI: () => ({ publicId: ME, totpOn: true }) });
 	ask('password');
 	const codeInput = screen.getByLabelText('Authenticator or recovery code');
 	const hintId = codeInput.getAttribute('aria-describedby');
 	expect(hintId).toBeTruthy();
 	expect(document.getElementById(hintId ?? '')?.textContent).toBe(
-		'Leave it empty if you have no authenticator app set up.'
+		'Enter a 6-digit code from your authenticator app or a recovery code.'
 	);
 });
 

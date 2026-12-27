@@ -2,10 +2,11 @@
 	import { onMount, tick } from 'svelte';
 	import type { Snippet } from 'svelte';
 	import { failureOf } from '#lib/api/failure.ts';
-	import { passwordProof } from '#lib/api/second-factor.ts';
+	import { passwordProof, secondFactor } from '#lib/api/second-factor.ts';
 	import { passkeyProof } from '#lib/api/webauthn.ts';
 	import type { Proof } from '#lib/api/webauthn.ts';
 	import Field from '#lib/components/Field.svelte';
+	import { session } from '#lib/state/session.svelte.ts';
 
 	type Approval =
 		| { stepUp?: 'none'; onconfirm: () => Promise<void> }
@@ -29,7 +30,7 @@
 		confirmLabel,
 		danger = false,
 		validate,
-		effect,
+		effect: effectSnippet,
 		children,
 		onclose,
 		...approval
@@ -41,6 +42,7 @@
 	let busy = $state(false);
 	let error = $state<string | null>(null);
 	let passwordError = $state<string | null>(null);
+	let codeError = $state<string | null>(null);
 	let withPassword = $state(false);
 	let password = $state('');
 	let code = $state('');
@@ -50,9 +52,17 @@
 	let needsPassword = $derived(
 		stepUp === 'password' || (stepUp === 'passkey-or-password' && withPassword)
 	);
+	let totpOn = $derived(session.who?.totpOn ?? false);
 	let label = $derived(
 		stepUp === 'none' || needsPassword ? confirmLabel : `${confirmLabel} with passkey`
 	);
+
+	$effect(() => {
+		if (!totpOn) {
+			code = '';
+			codeError = null;
+		}
+	});
 
 	function restoreFocus() {
 		if (opener !== null && opener.isConnected && !opener.matches(':disabled')) opener.focus();
@@ -76,7 +86,11 @@
 		error = null;
 		const fieldsValid = validate?.() ?? true;
 		passwordError = needsPassword && password === '' ? 'Enter your current password.' : null;
-		if (!fieldsValid || passwordError !== null) {
+		codeError =
+			needsPassword && totpOn && secondFactor(code).case === 'none'
+				? 'Enter a code from your authenticator app or a recovery code.'
+				: null;
+		if (!fieldsValid || passwordError !== null || codeError !== null) {
 			await tick();
 			dialog.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus();
 			return;
@@ -87,13 +101,13 @@
 				await approval.onconfirm();
 			} else {
 				await approval.onconfirm(
-					needsPassword ? passwordProof(password, code) : await passkeyProof()
+					needsPassword ? passwordProof(password, totpOn ? code : '') : await passkeyProof()
 				);
 			}
+			password = '';
 		} catch (thrown) {
 			error = failureOf(thrown).message;
 		} finally {
-			password = '';
 			code = '';
 			busy = false;
 		}
@@ -112,7 +126,10 @@
 
 	function togglePassword() {
 		withPassword = !withPassword;
+		password = '';
+		code = '';
 		passwordError = null;
+		codeError = null;
 	}
 
 	function cancel(event: Event) {
@@ -122,15 +139,22 @@
 
 	function closed() {
 		if (unmounted) return;
-		if (busy) dialog.showModal();
-		else onclose();
+		if (busy) {
+			dialog.showModal();
+		} else {
+			password = '';
+			code = '';
+			passwordError = null;
+			codeError = null;
+			onclose();
+		}
 	}
 </script>
 
 <dialog bind:this={dialog} aria-labelledby={heading} oncancel={cancel} onclose={closed}>
 	<form class="stack" novalidate onsubmit={(event) => void confirm(event)}>
 		<h2 id={heading}>{title}</h2>
-		<div class="effect stack">{@render effect()}</div>
+		<div class="effect stack">{@render effectSnippet()}</div>
 		{@render children?.()}
 		{#if needsPassword}
 			<Field label="Current password" error={passwordError}>
@@ -145,14 +169,24 @@
 					/>
 				{/snippet}
 			</Field>
-			<Field
-				label="Authenticator or recovery code"
-				hint="Leave it empty if you have no authenticator app set up."
-			>
-				{#snippet children(control)}
-					<input {...control} type="text" autocomplete="one-time-code" bind:value={code} />
-				{/snippet}
-			</Field>
+			{#if totpOn}
+				<Field
+					label="Authenticator or recovery code"
+					error={codeError}
+					hint="Enter a 6-digit code from your authenticator app or a recovery code."
+				>
+					{#snippet children(control)}
+						<input
+							{...control}
+							type="text"
+							autocomplete="one-time-code"
+							required
+							bind:value={code}
+							oninput={() => (codeError = null)}
+						/>
+					{/snippet}
+				</Field>
+			{/if}
 		{:else if stepUp !== 'none'}
 			<p class="small soft">Your browser will ask for your passkey to approve this.</p>
 		{/if}
