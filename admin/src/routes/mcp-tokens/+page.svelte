@@ -28,7 +28,8 @@
 	const NAME = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$/;
 	const MINUTE_MS = 60_000;
 	const DAY_MS = 24 * 60 * MINUTE_MS;
-	const MAX_LIFE_MS = 720 * 60 * MINUTE_MS;
+	const LIFE_MS_MAX = 720 * 60 * MINUTE_MS;
+	const CLOCK_TICK_MS = 15_000;
 	const PRESETS = [
 		{ label: '1 day', days: 1 },
 		{ label: '7 days', days: 7 },
@@ -53,117 +54,193 @@
 		2
 	);
 
-	function utcLocal(at: number): string {
-		return new Date(at).toISOString().slice(0, 16);
+	type PresetDays = (typeof PRESETS)[number]['days'];
+	type CopyState = 'idle' | 'copied' | 'failed';
+	type ExpiryCheck =
+		| { readonly kind: 'empty' }
+		| { readonly kind: 'invalid'; readonly message: string }
+		| { readonly kind: 'valid'; readonly timestamp: Timestamp };
+
+	interface ValidCreate {
+		readonly name: string;
+		readonly expiresAt: Timestamp;
 	}
 
-	function utcClock(at: number): string {
-		return `${utcLocal(at).replace('T', ' ')} UTC`;
+	type TokenFlow =
+		| { readonly kind: 'idle' }
+		| {
+				readonly kind: 'creating';
+				name: string;
+				until: string;
+				nameError: string | null;
+				untilError: string | null;
+				nowMs: number;
+				submitted: ValidCreate | null;
+		  }
+		| {
+				readonly kind: 'revealed';
+				readonly id: symbol;
+				readonly name: string;
+				readonly token: string;
+				configCopy: CopyState;
+		  };
+
+	function utcLocal(epochMs: number): string {
+		if (!Number.isFinite(epochMs)) throw new RangeError('epochMs must be finite');
+		return new Date(epochMs).toISOString().slice(0, 16);
 	}
 
-	function presetUntil(days: number, at: number): string {
-		return utcLocal(Math.min(at + days * DAY_MS, at + MAX_LIFE_MS - MINUTE_MS));
+	function utcClock(epochMs: number): string {
+		return `${utcLocal(epochMs).replace('T', ' ')} UTC`;
 	}
 
-	function rangeError(raw: string, at: Timestamp | null, current: number): string | null {
-		if (raw === '') return null;
-		if (at === null) return 'Enter a valid UTC date and time.';
-		const ms = timestampDate(at).getTime();
-		if (ms <= current) return 'Pick a UTC time after now.';
-		if (ms > current + MAX_LIFE_MS) {
-			return 'A token can last at most 30 days (720 hours) from now.';
+	function presetUntil(days: PresetDays, nowMs: number): string {
+		const offsetMs = Math.min(days * DAY_MS, LIFE_MS_MAX - MINUTE_MS);
+		return utcLocal(nowMs + offsetMs);
+	}
+
+	function checkExpiry(raw: string, nowMs: number): ExpiryCheck {
+		if (!Number.isFinite(nowMs)) throw new RangeError('nowMs must be finite');
+		if (raw === '') return { kind: 'empty' };
+		const timestamp = utcTimestamp(raw);
+		if (timestamp === null) {
+			return { kind: 'invalid', message: 'Enter a valid UTC date and time.' };
 		}
-		return null;
+		const expiresMs = timestampDate(timestamp).getTime();
+		if (expiresMs <= nowMs) return { kind: 'invalid', message: 'Pick a UTC time after now.' };
+		if (expiresMs > nowMs + LIFE_MS_MAX) {
+			return {
+				kind: 'invalid',
+				message: 'A token can last at most 30 days (720 hours) from now.'
+			};
+		}
+		return { kind: 'valid', timestamp };
 	}
+
+	function describedBy(existing: string | undefined, extra: string | null): string | undefined {
+		const ids = [...(extra === null ? [] : [extra]), ...(existing === undefined ? [] : [existing])];
+		return ids.length === 0 ? undefined : ids.join(' ');
+	}
+
+	const rangeErrorId = $props.id();
 
 	const tokens = new Paged<McpToken, string>(async (after, signal) => {
 		const answer = await api().listMcpTokens({ after }, { signal });
 		return { rows: answer.tokens, next: answer.nextAfter };
 	});
 
-	let creating = $state(false);
 	let revoking = $state.raw<McpToken | null>(null);
-	let made = $state.raw<{ name: string; token: string } | null>(null);
-	let name = $state('');
-	let until = $state('');
-	let nameError = $state<string | null>(null);
-	let untilError = $state<string | null>(null);
-	let now = $state(Date.now());
-	let configCopy = $state<'idle' | 'copied' | 'failed'>('idle');
+	let flow = $state<TokenFlow>({ kind: 'idle' });
 
-	let expiresAt = $derived(utcTimestamp(until));
-	let nowUtc = $derived(utcClock(now));
-	let minUntil = $derived(utcLocal(now + MINUTE_MS));
-	let maxUntil = $derived(utcLocal(now + MAX_LIFE_MS - MINUTE_MS));
-	let untilRangeError = $derived(rangeError(until, expiresAt, now));
+	let expiry = $derived(flow.kind === 'creating' ? checkExpiry(flow.until, flow.nowMs) : null);
+	let untilRangeError = $derived(expiry?.kind === 'invalid' ? expiry.message : null);
 
 	beforeNavigate((navigation) => {
-		if (made === null) return;
+		if (flow.kind !== 'revealed') return;
 		if (navigation.type === 'leave' || !window.confirm(LEAVE_PROMPT)) navigation.cancel();
 	});
 
 	onMount(() => {
 		if (session.can('ListMcpTokens')) void tokens.refresh();
+		return tokens.stop;
+	});
+
+	$effect(() => {
+		if (flow.kind !== 'creating') return;
 		const timer = setInterval(() => {
-			now = Date.now();
-		}, 15_000);
-		return () => {
-			clearInterval(timer);
-			tokens.stop();
-		};
+			if (flow.kind === 'creating') flow.nowMs = Date.now();
+		}, CLOCK_TICK_MS);
+		return () => clearInterval(timer);
 	});
 
 	function askCreate() {
-		now = Date.now();
-		name = '';
-		until = presetUntil(7, now);
-		nameError = null;
-		untilError = null;
-		creating = true;
+		if (flow.kind !== 'idle') return;
+		const nowMs = Date.now();
+		flow = {
+			kind: 'creating',
+			name: '',
+			until: presetUntil(7, nowMs),
+			nameError: null,
+			untilError: null,
+			nowMs,
+			submitted: null
+		};
 	}
 
-	function pickPreset(days: number) {
-		now = Date.now();
-		until = presetUntil(days, now);
-		untilError = null;
+	function closeCreate() {
+		if (flow.kind === 'creating') flow = { kind: 'idle' };
+	}
+
+	function pickPreset(days: PresetDays) {
+		if (flow.kind !== 'creating') return;
+		const nowMs = Date.now();
+		flow.nowMs = nowMs;
+		flow.until = presetUntil(days, nowMs);
+		flow.untilError = null;
+	}
+
+	function clearNameError() {
+		if (flow.kind === 'creating') flow.nameError = null;
+	}
+
+	function clearUntilError() {
+		if (flow.kind === 'creating') flow.untilError = null;
 	}
 
 	function validate(): boolean {
-		now = Date.now();
-		if (name === '') nameError = 'Enter a name for this token.';
-		else if (!NAME.test(name)) nameError = NAME_REFUSED;
-		else nameError = null;
-		const range = rangeError(until, expiresAt, now);
-		if (until === '') untilError = 'Enter when the token ends in UTC.';
-		else untilError = null;
-		return nameError === null && untilError === null && range === null;
+		if (flow.kind !== 'creating') return false;
+		flow.nowMs = Date.now();
+		if (flow.name === '') flow.nameError = 'Enter a name for this token.';
+		else if (!NAME.test(flow.name)) flow.nameError = NAME_REFUSED;
+		else flow.nameError = null;
+		const checked = checkExpiry(flow.until, flow.nowMs);
+		flow.untilError = checked.kind === 'empty' ? 'Enter when the token ends in UTC.' : null;
+		if (flow.nameError === null && checked.kind === 'valid') {
+			flow.submitted = { name: flow.name, expiresAt: checked.timestamp };
+			return true;
+		}
+		flow.submitted = null;
+		return false;
 	}
 
 	async function create(proof: Proof) {
-		if (expiresAt === null) throw new UserError('Pick when the token ends.');
+		if (flow.kind !== 'creating' || flow.submitted === null) {
+			throw new UserError('Pick when the token ends.');
+		}
+		const { name, expiresAt } = flow.submitted;
 		const { token } = await api().createMcpToken({ name, expiresAt, proof });
-		made = { name, token };
-		configCopy = 'idle';
-		creating = false;
+		flow = {
+			kind: 'revealed',
+			id: Symbol('mcp-token'),
+			name,
+			token,
+			configCopy: 'idle'
+		};
 		if (session.can('ListMcpTokens')) await tokens.refresh();
 	}
 
 	async function copyConfig() {
+		if (flow.kind !== 'revealed') return;
+		const revealedId = flow.id;
 		try {
 			await navigator.clipboard.writeText(MCP_CONFIG);
-			configCopy = 'copied';
+			if (flow.kind === 'revealed' && flow.id === revealedId) {
+				flow.configCopy = 'copied';
+				notice.announce({ tone: 'good', text: 'Copied MCP client config' });
+			}
 		} catch {
-			configCopy = 'failed';
+			if (flow.kind === 'revealed' && flow.id === revealedId) {
+				flow.configCopy = 'failed';
+			}
 		}
 	}
 
 	function forgetCopiedConfig() {
-		if (configCopy === 'copied') configCopy = 'idle';
+		if (flow.kind === 'revealed' && flow.configCopy === 'copied') flow.configCopy = 'idle';
 	}
 
 	function markSaved() {
-		made = null;
-		configCopy = 'idle';
+		if (flow.kind === 'revealed') flow = { kind: 'idle' };
 	}
 
 	async function revoke() {
@@ -188,15 +265,15 @@
 		/>
 	{/if}
 	{#if session.can('CreateMcpToken')}
-		<button type="button" class="primary" disabled={made !== null} onclick={askCreate}>
+		<button type="button" class="primary" disabled={flow.kind !== 'idle'} onclick={askCreate}>
 			Create a token
 		</button>
 	{/if}
 </PageHead>
 
-{#if made !== null}
+{#if flow.kind === 'revealed'}
 	<section class="card stack" aria-labelledby="made">
-		<h2 id="made">The token {made.name}</h2>
+		<h2 id="made">The token {flow.name}</h2>
 		<p class="banner warn">
 			<strong>Save this token now.</strong> It is never shown again. Whoever has it can read what you
 			may read.
@@ -204,7 +281,7 @@
 		<div class="token-group">
 			<span class="small soft">One-time token</span>
 			<div class="token-box">
-				<Identifier value={made.token} label="token" whole />
+				<Identifier value={flow.token} label="token" whole />
 			</div>
 		</div>
 		<div class="setup stack">
@@ -216,7 +293,7 @@
 					onclick={() => void copyConfig()}
 					onblur={forgetCopiedConfig}
 				>
-					{configCopy === 'copied' ? 'Copied' : 'Copy config'}
+					{flow.configCopy === 'copied' ? 'Copied' : 'Copy config'}
 				</button>
 			</div>
 			<div class="setup-meta">
@@ -230,7 +307,7 @@
 				</div>
 			</div>
 			<pre class="setup-code">{MCP_CONFIG}</pre>
-			{#if configCopy === 'failed'}
+			{#if flow.configCopy === 'failed'}
 				<p class="banner bad small" role="alert">
 					Could not copy the client config. Select and copy it by hand.
 				</p>
@@ -328,36 +405,37 @@
 	</section>
 </Gate>
 
-{#if creating}
+{#if flow.kind === 'creating'}
+	{const draft = $derived(flow)}
 	<ConfirmDialog
 		title="Create an MCP token?"
 		confirmLabel="Create token"
 		stepUp="passkey"
 		{validate}
 		onconfirm={create}
-		onclose={() => (creating = false)}
+		onclose={closeCreate}
 	>
 		{#snippet effect()}
 			<p>
 				Whoever has it can read what you may read, for as long as you may. It can't change anything.
 			</p>
 		{/snippet}
-		<Field label="Name" error={nameError} hint={NAME_HINT}>
+		<Field label="Name" error={draft.nameError} hint={NAME_HINT}>
 			{#snippet children(control)}
 				<input
 					{...control}
 					type="text"
 					required
 					maxlength="64"
-					bind:value={name}
-					oninput={() => (nameError = null)}
+					bind:value={draft.name}
+					oninput={clearNameError}
 				/>
 			{/snippet}
 		</Field>
 		<Field
 			label="Ends at (UTC)"
-			error={untilRangeError === null ? untilError : null}
-			hint={`Times are in UTC · Now: ${nowUtc} · At most 30 days from now.`}
+			error={untilRangeError === null ? draft.untilError : null}
+			hint={`Times are in UTC · Now: ${utcClock(draft.nowMs)} · At most 30 days from now.`}
 		>
 			{#snippet children(control)}
 				<div class="presets row" role="group" aria-label="Expiry presets">
@@ -365,7 +443,7 @@
 						<button
 							type="button"
 							class="compact preset"
-							aria-pressed={until === presetUntil(preset.days, now)}
+							aria-pressed={draft.until === presetUntil(preset.days, draft.nowMs)}
 							onclick={() => pickPreset(preset.days)}
 						>
 							{preset.label}
@@ -376,16 +454,20 @@
 					{...control}
 					type="datetime-local"
 					required
-					min={minUntil}
-					max={maxUntil}
-					aria-invalid={untilError !== null || untilRangeError !== null ? 'true' : undefined}
-					bind:value={until}
-					oninput={() => (untilError = null)}
+					min={utcLocal(draft.nowMs + MINUTE_MS)}
+					max={utcLocal(draft.nowMs + LIFE_MS_MAX - MINUTE_MS)}
+					aria-invalid={draft.untilError !== null || untilRangeError !== null ? 'true' : undefined}
+					aria-describedby={describedBy(
+						control['aria-describedby'],
+						untilRangeError === null ? null : rangeErrorId
+					)}
+					bind:value={draft.until}
+					oninput={clearUntilError}
 				/>
 			{/snippet}
 		</Field>
 		{#if untilRangeError !== null}
-			<p class="banner bad small" role="alert">{untilRangeError}</p>
+			<p id={rangeErrorId} class="banner bad small" role="alert">{untilRangeError}</p>
 		{/if}
 	</ConfirmDialog>
 {/if}
