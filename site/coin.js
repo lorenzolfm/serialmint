@@ -616,6 +616,11 @@ function follow(coin, stops, hero, toggle, motion) {
     }
   };
 
+  const focused = () => {
+    if (!tillStop || !tillStop.till.contains(document.activeElement)) return false;
+    const box = tillStop.till.getBoundingClientRect();
+    return box.bottom > 0 && box.top < innerHeight;
+  };
   const wanted = () => {
     if (scrollY + innerHeight >= document.documentElement.scrollHeight - 4) return stops.at(-1);
     const line = innerHeight * 0.64;
@@ -641,10 +646,7 @@ function follow(coin, stops, hero, toggle, motion) {
   const look = () => {
     queued = 0;
     if (!active) return;
-    if (tillStop && placed === tillStop && tillStop.till.contains(document.activeElement)) {
-      const box = tillStop.till.getBoundingClientRect();
-      if (box.bottom > 0 && box.top < innerHeight) return;
-    }
+    if (placed === tillStop && focused()) return;
     visit(wanted() ?? stops[0]);
   };
   const soon = () => {
@@ -679,7 +681,8 @@ function follow(coin, stops, hero, toggle, motion) {
 
   try {
     if (tillStop) tillStop.till.dispatchEvent(new CustomEvent("ready", { detail: pay }));
-    look();
+    if (focused()) visit(tillStop);
+    else look();
     syncToggle();
   } catch (error) {
     stop();
