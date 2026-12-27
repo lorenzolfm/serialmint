@@ -14043,4 +14043,79 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         );
         assert!(bad_summary.contains("bytes"), "{bad_summary}");
     }
+
+    #[test]
+    fn proto_paged_list_fields_encodes_mcp_calls_and_admin_logs_cursors() {
+        let mcp_asc = crate::admin_cli::proto_paged_list_fields(
+            database::queries::mcp_calls::Order::Asc {
+                after: Some(database::types::McpCallId::from_positive(42).unwrap()),
+            }
+            .into(),
+            Some(database::queries::admin_logs::PageSize::new(25).unwrap()),
+        );
+        assert!(matches!(
+            mcp_asc.order.direction,
+            Some(crate::proto::admin::admin_log_order::Direction::Asc(())),
+        ));
+        assert_eq!(mcp_asc.after, Some(42));
+        assert_eq!(mcp_asc.before, None);
+        assert_eq!(mcp_asc.page_size, Some(25));
+
+        let mcp_desc = crate::admin_cli::proto_paged_list_fields(
+            database::queries::mcp_calls::Order::Desc {
+                before: Some(database::types::McpCallId::from_positive(17).unwrap()),
+            }
+            .into(),
+            None,
+        );
+        assert!(matches!(
+            mcp_desc.order.direction,
+            Some(crate::proto::admin::admin_log_order::Direction::Desc(())),
+        ));
+        assert_eq!(mcp_desc.after, None);
+        assert_eq!(mcp_desc.before, Some(17));
+        assert_eq!(mcp_desc.page_size, None);
+
+        let mcp_unbounded = crate::admin_cli::proto_paged_list_fields(
+            database::queries::mcp_calls::Order::Desc { before: None }.into(),
+            None,
+        );
+        assert!(matches!(
+            mcp_unbounded.order.direction,
+            Some(crate::proto::admin::admin_log_order::Direction::Desc(())),
+        ));
+        assert_eq!(mcp_unbounded.after, None);
+        assert_eq!(mcp_unbounded.before, None);
+        assert_eq!(mcp_unbounded.page_size, None);
+
+        let logs_asc = crate::admin_cli::proto_paged_list_fields(
+            database::queries::admin_logs::Order::Asc {
+                after: Some(database::types::AdminLogId::from_positive(99).unwrap()),
+            }
+            .into(),
+            Some(database::queries::admin_logs::PageSize::new(100).unwrap()),
+        );
+        assert!(matches!(
+            logs_asc.order.direction,
+            Some(crate::proto::admin::admin_log_order::Direction::Asc(())),
+        ));
+        assert_eq!(logs_asc.after, Some(99));
+        assert_eq!(logs_asc.before, None);
+        assert_eq!(logs_asc.page_size, Some(100));
+
+        let logs_desc = crate::admin_cli::proto_paged_list_fields(
+            database::queries::admin_logs::Order::Desc {
+                before: Some(database::types::AdminLogId::from_positive(13).unwrap()),
+            }
+            .into(),
+            Some(database::queries::admin_logs::PageSize::new(1).unwrap()),
+        );
+        assert!(matches!(
+            logs_desc.order.direction,
+            Some(crate::proto::admin::admin_log_order::Direction::Desc(())),
+        ));
+        assert_eq!(logs_desc.after, None);
+        assert_eq!(logs_desc.before, Some(13));
+        assert_eq!(logs_desc.page_size, Some(1));
+    }
 }
