@@ -61,7 +61,7 @@ h3 {
 }
 h2,
 h3 {
-  font: 400 clamp(2.6rem, 1.4rem + 9.7vw, 5.75rem) / 1 var(--display);
+  font: 400 clamp(2.6rem, 0.5rem + 11.7vw, 5.75rem) / 1 var(--display);
   letter-spacing: -0.01em;
   text-wrap: balance;
 }
@@ -136,6 +136,10 @@ footer {
   left: 0;
   width: 600px;
   height: 600px;
+}
+.word {
+  display: inline-block;
+  max-width: 100%;
 }
 .word > span {
   display: inline-block;
@@ -397,7 +401,7 @@ footer {
 .only strong {
   display: block;
   font-weight: 400;
-  font-size: clamp(2.75rem, 3.6rem + 19.7cqi, 11.2rem);
+  font-size: clamp(2.75rem, 2.4rem + 22cqi, 10.8rem);
   line-height: 1.12;
 }
 .only.armed s::after {
@@ -437,22 +441,22 @@ footer {
   background-clip: text;
   -webkit-background-clip: text;
   color: transparent;
-  font-size: clamp(2.75rem, 3.7rem + 19.8cqi, 11.3rem);
+  font-size: clamp(2.75rem, 2.5rem + 22.5cqi, 11rem);
   line-height: 0.98;
 }
 .poster h3 > span:nth-child(2) {
-  font-size: clamp(2.7rem, 3.6rem + 19.5cqi, 11.1rem);
+  font-size: clamp(2.7rem, 2.4rem + 22cqi, 10.75rem);
   line-height: 1.04;
 }
 .poster h3 > span:nth-child(3) {
   grid-column: 1;
   align-self: end;
-  font-size: clamp(2rem, 2.2rem + 12.2cqi, 6.9rem);
+  font-size: clamp(2rem, 1.75rem + 13.5cqi, 6.75rem);
   line-height: 0.86;
 }
 .poster h3 > span:nth-child(4) {
   grid-column: 2;
-  font-size: clamp(3.5rem, 5rem + 27.3cqi, 15.5rem);
+  font-size: clamp(3.5rem, 3.25rem + 31.5cqi, 15.25rem);
   line-height: 0.96;
 }
 .poster h3.armed > span {
@@ -715,25 +719,25 @@ footer {
   }
   .poster h3 > span {
     display: block;
-    font-size: clamp(2.4rem, 1.1rem + 10.5cqi, 5.5rem);
+    font-size: clamp(2.4rem, 0.15rem + 14.9cqi, 6.2rem);
   }
   .poster h3 > span:nth-child(2) {
-    font-size: clamp(2.3rem, 1.05rem + 10.2cqi, 5.3rem);
+    font-size: clamp(2.3rem, 0.15rem + 14.6cqi, 6rem);
     line-height: 1.1;
   }
   .poster h3 > span:nth-child(3) {
-    font-size: clamp(2.8rem, 1.5rem + 14.2cqi, 7.2rem);
+    font-size: clamp(2.8rem, 0.4rem + 19cqi, 8.5rem);
     line-height: 1.08;
   }
   .poster h3 > span:nth-child(4) {
-    font-size: clamp(4rem, 2.2rem + 23.5cqi, 11.5rem);
+    font-size: clamp(4rem, 0.5rem + 31cqi, 13.5rem);
     line-height: 0.9;
   }
   .only {
-    font-size: clamp(2rem, 1rem + 9cqi, 4rem);
+    font-size: clamp(2rem, 1rem + 9cqi, 4.5rem);
   }
   .only strong {
-    font-size: clamp(2.5rem, 1.2rem + 10cqi, 5.5rem);
+    font-size: clamp(2.5rem, 0.15rem + 14.8cqi, 6.2rem);
   }
   .intro {
     grid-template-columns: minmax(0, 1fr);
