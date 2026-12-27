@@ -1,0 +1,322 @@
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
+import { createRawSnippet } from 'svelte';
+import { afterEach, expect, test, vi } from 'vitest';
+import Frame from '#lib/components/Frame.svelte';
+import type { McpCallOutcome } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
+import McpCalls from '../routes/mcp-calls/+page.svelte';
+import { at, ME, OTHER, sent, signedIn } from './backend.ts';
+import { choose, press, submit, type } from './page.ts';
+
+const NOW = new Date('2026-12-27T02:55:00Z');
+const children = createRawSnippet(() => ({ render: () => '<p>Inside</p>' }));
+const encoder = new TextEncoder();
+
+type OutcomeCase = Exclude<McpCallOutcome['kind']['case'], undefined>;
+
+function jsonBytes(value: unknown): Uint8Array {
+	return encoder.encode(JSON.stringify(value));
+}
+
+function outcome(kind: OutcomeCase): { kind: { case: OutcomeCase; value: Record<string, never> } } {
+	return { kind: { case: kind, value: {} } };
+}
+
+afterEach(() => {
+	vi.useRealTimers();
+});
+
+test('navigation rail shows MCP calls next to MCP tokens only with ListMcpCalls', async () => {
+	await signedIn(['ListMcpTokens', 'ListMcpCalls']);
+	const allowed = render(Frame, { children });
+	const links = screen.getAllByRole('link').map((link) => ({
+		label: link.textContent?.trim(),
+		href: link.getAttribute('href')
+	}));
+	const tokensIndex = links.findIndex((link) => link.label === 'MCP tokens');
+	const callsIndex = links.findIndex((link) => link.label === 'MCP calls');
+	expect(tokensIndex).toBeGreaterThan(-1);
+	expect(callsIndex).toBe(tokensIndex + 1);
+	expect(links[callsIndex]?.href).toBe('/mcp-calls');
+	allowed.unmount();
+
+	await signedIn(['ListMcpTokens']);
+	render(Frame, { children });
+	expect(screen.queryByRole('link', { name: 'MCP calls' })).toBeNull();
+});
+
+test('without ListMcpCalls the page shows the permission gate and does not fetch', async () => {
+	const listMcpCalls = vi.fn(() => ({ calls: [] }));
+	await signedIn([], { listMcpCalls });
+	render(McpCalls);
+	expect(screen.getByText(/You need the/)).toBeTruthy();
+	expect(screen.getByText('ListMcpCalls')).toBeTruthy();
+	expect(listMcpCalls).not.toHaveBeenCalled();
+});
+
+test('renders calls newest first with badges, metadata, and redacted args', async () => {
+	vi.useFakeTimers();
+	vi.setSystemTime(NOW);
+	const listMcpCalls = vi.fn(() => ({
+		calls: [
+			{
+				id: 5n,
+				tokenPublicId: 'tok_9f2a111122224c1e',
+				tokenName: 'ops-readonly',
+				adminPublicId: ME,
+				tool: 'get_solvency',
+				arguments: jsonBytes({
+					token: 'serialmint_mcp_secretvalue123',
+					invoice: 'lnbc100n1p0abcdefghijklmnopqrstuvwxyz',
+					email: 'operator@example.com',
+					proof: 'cashuAsecretproofvalue',
+					limit: 20
+				}),
+				commit: 'abcdef1234567890abcdef1234567890',
+				traceId: new Uint8Array([0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04]),
+				at: at('2026-12-27T02:54:12Z'),
+				outcome: outcome('answered')
+			},
+			{
+				id: 4n,
+				tokenPublicId: 'tok_3d8e111122227a91',
+				tokenName: 'ci-audit',
+				adminPublicId: OTHER,
+				tool: 'list_keysets',
+				arguments: jsonBytes({ activeOnly: 'bad' }),
+				at: at('2026-12-27T02:51:04Z'),
+				outcome: outcome('invalidArguments')
+			},
+			{
+				id: 3n,
+				tokenPublicId: 'tok_3d8e111122227a91',
+				tokenName: 'ci-audit',
+				adminPublicId: OTHER,
+				tool: 'list_pending_melts',
+				arguments: new Uint8Array(),
+				at: at('2026-12-27T02:49:00Z'),
+				outcome: outcome('refused')
+			},
+			{
+				id: 2n,
+				tokenPublicId: 'tok_3d8e111122227a91',
+				tokenName: 'ci-audit',
+				adminPublicId: OTHER,
+				tool: 'get_controls',
+				arguments: jsonBytes({}),
+				at: at('2026-12-27T02:47:39Z'),
+				outcome: outcome('forbidden')
+			},
+			{
+				id: 1n,
+				tokenPublicId: 'tok_3d8e111122227a91',
+				tokenName: 'ci-audit',
+				adminPublicId: OTHER,
+				tool: 'list_crons',
+				arguments: jsonBytes({}),
+				at: at('2026-12-27T02:45:00Z'),
+				outcome: outcome('failed')
+			}
+		]
+	}));
+
+	await signedIn(['ListMcpCalls'], { listMcpCalls });
+	render(McpCalls);
+	await screen.findByText('get_solvency');
+
+	expect(sent(listMcpCalls)).toMatchObject({
+		order: { direction: { case: 'desc', value: {} } },
+		tools: [],
+		outcomes: []
+	});
+
+	expect(document.body.textContent).toContain('Times are in UTC · Now: 2026-12-27 02:55 UTC');
+
+	const region = screen.getByRole('region', { name: 'MCP calls table' });
+	expect(region.classList.contains('scroll')).toBe(true);
+	expect(region.getAttribute('tabindex')).toBe('0');
+
+	const rows = within(region).getAllByRole('row').slice(1);
+	expect(rows).toHaveLength(5);
+
+	const [firstRow, secondRow, thirdRow, fourthRow, fifthRow] = rows;
+	if (!firstRow || !secondRow || !thirdRow || !fourthRow || !fifthRow) {
+		throw new Error('expected five call rows');
+	}
+	expect(firstRow.textContent).toContain('2026-12-27 02:54:12 UTC');
+	expect(firstRow.textContent).toContain('ops-readonly');
+	expect(firstRow.textContent).toContain('commit');
+	expect(firstRow.textContent).toContain('trace');
+	expect(firstRow.textContent).toContain('deadbeef01020304');
+	expect(within(firstRow).getByRole('button', { name: /token ID for ops-readonly/ })).toBeTruthy();
+	expect(within(firstRow).getByRole('button', { name: /admin ID for ops-readonly/ })).toBeTruthy();
+
+	expect(within(firstRow).getByText('Answered').closest('.badge')?.className).toContain('good');
+	expect(within(secondRow).getByText('Invalid arguments').closest('.badge')?.className).toContain(
+		'warn'
+	);
+	expect(within(thirdRow).getByText('Refused').closest('.badge')?.className).toContain('warn');
+	expect(within(fourthRow).getByText('Forbidden').closest('.badge')?.className).toContain('bad');
+	expect(within(fifthRow).getByText('Failed').closest('.badge')?.className).toContain('bad');
+
+	const details = firstRow.querySelector('details');
+	expect(details).not.toBeNull();
+	expect(details?.open).toBe(false);
+	await fireEvent.click(within(firstRow).getByText('Show arguments'));
+	const preText = firstRow.querySelector('pre')?.textContent ?? '';
+	expect(preText).toContain('"token": "[redacted]"');
+	expect(preText).toContain('"invoice": "[redacted]"');
+	expect(preText).toContain('"email": "o***@example.com"');
+	expect(preText).toContain('"proof": "[redacted]"');
+	expect(preText).toContain('"limit": 20');
+	expect(preText).not.toContain('serialmint_mcp_secretvalue123');
+	expect(preText).not.toContain('lnbc100n1');
+	expect(preText).not.toContain('operator@example.com');
+	expect(preText).not.toContain('cashuAsecretproofvalue');
+});
+
+test('filters submit matching ListMcpCallsRequest fields and Clear resets them', async () => {
+	const listMcpCalls = vi.fn(() => ({ calls: [] }));
+	await signedIn(['ListMcpCalls'], { listMcpCalls });
+	render(McpCalls);
+	await waitFor(() => expect(listMcpCalls).toHaveBeenCalledTimes(1));
+
+	const form = screen.getByRole('form', { name: 'Search MCP calls' });
+	await type('Token ID', '  tok_9f2a4c1e  ', form);
+	await type('Tool', '  get_solvency  ', form);
+	await choose('Outcome', 'invalid_arguments', form);
+	await type('From (UTC)', '2026-12-27T01:00', form);
+	await type('To (UTC)', '2026-12-27T02:00', form);
+	await submit(form.parentElement ?? document.body);
+
+	await waitFor(() => expect(listMcpCalls).toHaveBeenCalledTimes(2));
+	expect(sent(listMcpCalls, 1)).toMatchObject({
+		order: { direction: { case: 'desc', value: {} } },
+		tokenPublicId: 'tok_9f2a4c1e',
+		tools: ['get_solvency'],
+		outcomes: [{ kind: { case: 'invalidArguments', value: {} } }],
+		from: at('2026-12-27T01:00:00Z'),
+		to: at('2026-12-27T02:00:00Z')
+	});
+
+	await press('Clear', form);
+	await waitFor(() => expect(listMcpCalls).toHaveBeenCalledTimes(3));
+	const cleared = sent(listMcpCalls, 2) as Record<string, unknown>;
+	expect(cleared).toMatchObject({
+		order: { direction: { case: 'desc', value: {} } },
+		tools: [],
+		outcomes: []
+	});
+	expect(cleared.tokenPublicId).toBeUndefined();
+	expect(cleared.from).toBeUndefined();
+	expect(cleared.to).toBeUndefined();
+	expect(within(form).getByLabelText<HTMLInputElement>('Token ID').value).toBe('');
+	expect(within(form).getByLabelText<HTMLInputElement>('Tool').value).toBe('');
+	expect(within(form).getByLabelText<HTMLSelectElement>('Outcome').value).toBe('');
+	expect(within(form).getByLabelText<HTMLInputElement>('From (UTC)').value).toBe('');
+	expect(within(form).getByLabelText<HTMLInputElement>('To (UTC)').value).toBe('');
+});
+
+test('inverted UTC range shows alert and blocks listMcpCalls submission', async () => {
+	const listMcpCalls = vi.fn(() => ({ calls: [] }));
+	await signedIn(['ListMcpCalls'], { listMcpCalls });
+	render(McpCalls);
+	await waitFor(() => expect(listMcpCalls).toHaveBeenCalledTimes(1));
+
+	const form = screen.getByRole('form', { name: 'Search MCP calls' });
+	await type('From (UTC)', '2026-12-27T03:00', form);
+	await type('To (UTC)', '2026-12-27T02:00', form);
+	await submit(form.parentElement ?? document.body);
+
+	const alert = screen.getByRole('alert');
+	expect(alert.textContent).toContain('From (UTC) must be at or before To (UTC).');
+	expect(listMcpCalls).toHaveBeenCalledTimes(1);
+});
+
+test('Load more appends older pages via before cursor and Refresh keeps filters', async () => {
+	const listMcpCalls = vi
+		.fn()
+		.mockResolvedValueOnce({
+			calls: [
+				{
+					id: 20n,
+					tokenPublicId: 'tok_a',
+					tokenName: 'ops-readonly',
+					adminPublicId: ME,
+					tool: 'get_solvency',
+					arguments: jsonBytes({ page: 1 }),
+					at: at('2026-12-27T02:54:00Z'),
+					outcome: { kind: { case: 'answered', value: {} } }
+				}
+			],
+			nextBefore: 20n
+		})
+		.mockResolvedValueOnce({
+			calls: [
+				{
+					id: 19n,
+					tokenPublicId: 'tok_a',
+					tokenName: 'ops-readonly',
+					adminPublicId: ME,
+					tool: 'list_keysets',
+					arguments: jsonBytes({ page: 2 }),
+					at: at('2026-12-27T02:50:00Z'),
+					outcome: { kind: { case: 'refused', value: {} } }
+				}
+			],
+			nextBefore: undefined
+		})
+		.mockResolvedValueOnce({
+			calls: [
+				{
+					id: 21n,
+					tokenPublicId: 'tok_filtered',
+					tokenName: 'ci-audit',
+					adminPublicId: ME,
+					tool: 'get_controls',
+					arguments: jsonBytes({ filtered: true }),
+					at: at('2026-12-27T02:55:00Z'),
+					outcome: { kind: { case: 'forbidden', value: {} } }
+				}
+			],
+			nextBefore: undefined
+		})
+		.mockResolvedValueOnce({
+			calls: [
+				{
+					id: 22n,
+					tokenPublicId: 'tok_filtered',
+					tokenName: 'ci-audit',
+					adminPublicId: ME,
+					tool: 'get_controls',
+					arguments: jsonBytes({ refreshed: true }),
+					at: at('2026-12-27T02:56:00Z'),
+					outcome: { kind: { case: 'forbidden', value: {} } }
+				}
+			],
+			nextBefore: undefined
+		});
+
+	await signedIn(['ListMcpCalls'], { listMcpCalls });
+	render(McpCalls);
+	await screen.findByText('get_solvency');
+
+	await press('Load more');
+	await screen.findByText('list_keysets');
+	expect(screen.getByText('get_solvency')).toBeTruthy();
+	expect(sent(listMcpCalls, 1)).toMatchObject({ before: 20n });
+
+	const form = screen.getByRole('form', { name: 'Search MCP calls' });
+	await type('Token ID', 'tok_filtered', form);
+	await choose('Outcome', 'forbidden', form);
+	await submit(form.parentElement ?? document.body);
+	await screen.findByText('get_controls');
+
+	await press('Refresh');
+	await waitFor(() => expect(listMcpCalls).toHaveBeenCalledTimes(4));
+	const refreshed = sent(listMcpCalls, 3) as Record<string, unknown>;
+	expect(refreshed).toMatchObject({
+		tokenPublicId: 'tok_filtered',
+		outcomes: [{ kind: { case: 'forbidden', value: {} } }]
+	});
+	expect(refreshed.before).toBeUndefined();
+});
