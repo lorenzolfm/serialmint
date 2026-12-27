@@ -752,29 +752,31 @@ fn dead_message_answer(dead: database::queries::outbox::DeadMetadata) -> Option<
     } = dead;
     let expires_at = match expiry {
         database::queries::outbox::Expiry::Lasting => None,
-        database::queries::outbox::Expiry::Expiring(at) => Some(at),
+        database::queries::outbox::Expiry::Expiring(at) => {
+            Some(crate::mcp::tools::members::Timestamp::of(at)?)
+        },
     };
     Some(DeadMessageAnswer {
         id: crate::mcp::tools::members::RowId::new(id.as_positive_bigint()),
         address: Words::of(&address),
         created_at: crate::mcp::tools::members::Timestamp::of(created_at)?,
         dead_at: crate::mcp::tools::members::Timestamp::of(dead_at)?,
-        attempts: crate::mcp::tools::members::Count(u64::from(attempts)),
+        attempts: crate::mcp::tools::members::Count(u64::from(attempts.get())),
         revivals: crate::mcp::tools::members::Count(u64::from(revivals)),
-        expires_at: match expires_at {
-            None => None,
-            Some(at) => Some(crate::mcp::tools::members::Timestamp::of(at)?),
-        },
+        expires_at,
     })
 }
 
 fn dead_messages_answer(
-    listed: features::admin_outbox::DeadMessagesMetadataPage,
+    listed: database::Page<database::queries::outbox::DeadMetadata>,
 ) -> Option<ListDeadMessagesOutput> {
-    let features::admin_outbox::DeadMessagesMetadataPage { messages, next_after } = listed;
-    let next_after =
-        next_after.map(|id| crate::mcp::tools::members::RowId::new(id.as_positive_bigint()));
-    Some(ListDeadMessagesOutput { messages: page(messages, dead_message_answer)?, next_after })
+    let next_after = listed
+        .more_after()
+        .map(|last| crate::mcp::tools::members::RowId::new(last.id.as_positive_bigint()));
+    Some(ListDeadMessagesOutput {
+        messages: page(listed.into_rows(), dead_message_answer)?,
+        next_after,
+    })
 }
 
 impl crate::mcp::tools::Tool for features::mcp_tools::ListDeadMessages {
@@ -1374,22 +1376,23 @@ mod tests {
             let expires = matches!(expiry, database::queries::outbox::Expiry::Expiring(_));
             let message = database::queries::outbox::DeadMetadata {
                 id: database::queries::outbox::MessageId::new(id().get()),
-                address: "melt.pay".to_owned(),
+                address: "melt-pay".to_owned(),
                 created_at: AT,
                 dead_at: AT,
-                attempts: 9,
+                attempts: std::num::NonZeroU16::new(9).unwrap(),
                 revivals: 2,
                 expiry,
             };
-            let listed = features::admin_outbox::DeadMessagesMetadataPage {
-                messages: vec![message],
-                next_after: None,
-            };
-            let answer = crate::mcp::tools::answers::dead_messages_answer(listed).unwrap();
-            let written = matches::<features::mcp_tools::ListDeadMessages>(answer);
+            let answer = crate::mcp::tools::answers::dead_message_answer(message).unwrap();
+            let messages = mcp::schema::Page::new(vec![answer]).unwrap();
+            let output =
+                crate::mcp::tools::answers::ListDeadMessagesOutput { messages, next_after: None };
+            let written = matches::<features::mcp_tools::ListDeadMessages>(output);
             assert!(written["messages"][0].get("payload").is_none(), "{written}");
             assert!(written["messages"][0].get("last_error").is_none(), "{written}");
-            assert_eq!(written["messages"][0]["address"], "melt.pay");
+            assert_eq!(written["messages"][0]["address"], "melt-pay");
+            assert_eq!(written["messages"][0]["attempts"], 9);
+            assert_eq!(written["messages"][0]["revivals"], 2);
             assert_eq!(written["messages"][0]["expires_at"].is_string(), expires);
         }
     }

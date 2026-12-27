@@ -290,7 +290,7 @@ impl Setup {
         &self,
         address: Option<database::queries::outbox::Address>,
         after: Option<database::queries::outbox::MessageId>,
-    ) -> Result<database::queries::outbox::DeadMetadataPage, database::Error> {
+    ) -> Result<database::Page<database::queries::outbox::DeadMetadata>, database::Error> {
         self.database
             .read(async |connection| {
                 database::queries::outbox::list_dead_metadata(connection, address, after).await
@@ -2137,8 +2137,8 @@ async fn list_dead_metadata_matches_list_dead_across_filters_expiry_and_page_bou
     let setup = Setup::new().await.unwrap();
 
     let empty = setup.dead_metadata(None, None).await.unwrap();
-    assert_eq!(empty.messages, []);
-    assert!(!empty.more);
+    assert_eq!(empty.rows(), []);
+    assert_eq!(empty.more_after(), None);
 
     let first = setup.dead_after_one_try(ADDRESS, "first refused").await.unwrap();
     setup.at(5);
@@ -2167,7 +2167,7 @@ async fn list_dead_metadata_matches_list_dead_across_filters_expiry_and_page_bou
             address: dead.address,
             created_at: dead.created_at,
             dead_at: dead.dead_at,
-            attempts: dead.attempts,
+            attempts: std::num::NonZeroU16::new(dead.attempts).unwrap(),
             revivals: dead.revivals,
             expiry: dead.expiry,
         };
@@ -2182,20 +2182,16 @@ async fn list_dead_metadata_matches_list_dead_across_filters_expiry_and_page_bou
         let full = setup.dead(address, after).await.unwrap();
         let meta = setup.dead_metadata(address, after).await.unwrap();
         let expected: Vec<_> = full.messages.into_iter().map(to_metadata).collect();
-        assert_eq!(meta.now, full.now);
-        assert_eq!(meta.more, full.more);
-        assert_eq!(meta.messages, expected);
+        assert_eq!(meta.more_after().is_some(), full.more);
+        assert_eq!(meta.rows(), expected.as_slice());
     }
 
     let both = setup.dead_metadata(None, None).await.unwrap();
-    assert_eq!(both.messages.len(), 2);
-    assert_eq!(both.messages[0].id, first);
-    assert_eq!(both.messages[0].expiry, database::queries::outbox::Expiry::Lasting);
-    assert_eq!(both.messages[1].id, expiring_id);
-    assert_eq!(
-        both.messages[1].expiry,
-        database::queries::outbox::Expiry::Expiring(at(60_000_005))
-    );
+    assert_eq!(both.rows().len(), 2);
+    assert_eq!(both.rows()[0].id, first);
+    assert_eq!(both.rows()[0].expiry, database::queries::outbox::Expiry::Lasting);
+    assert_eq!(both.rows()[1].id, expiring_id);
+    assert_eq!(both.rows()[1].expiry, database::queries::outbox::Expiry::Expiring(at(60_000_005)));
 
     let ninety_eight = "INSERT INTO outbox (
                   address, payload, created_at, attempts, available_at, last_error, dead_at,
@@ -2206,7 +2202,7 @@ async fn list_dead_metadata_matches_list_dead_across_filters_expiry_and_page_bou
     setup.client.batch_execute(ninety_eight).await.unwrap();
 
     let exact_hundred = setup.dead_metadata(None, None).await.unwrap();
-    assert_eq!((exact_hundred.messages.len(), exact_hundred.more), (100, false));
+    assert_eq!((exact_hundred.rows().len(), exact_hundred.more_after().is_some()), (100, false));
 
     let one_more = "INSERT INTO outbox (
                   address, payload, created_at, attempts, available_at, last_error, dead_at,
@@ -2217,17 +2213,17 @@ async fn list_dead_metadata_matches_list_dead_across_filters_expiry_and_page_bou
 
     let full_page = setup.dead(None, None).await.unwrap();
     let meta_page = setup.dead_metadata(None, None).await.unwrap();
-    assert_eq!((meta_page.messages.len(), meta_page.more), (100, true));
+    assert_eq!((meta_page.rows().len(), meta_page.more_after().is_some()), (100, true));
     let expected_page: Vec<_> = full_page.messages.into_iter().map(to_metadata).collect();
-    assert_eq!(meta_page.messages, expected_page);
+    assert_eq!(meta_page.rows(), expected_page.as_slice());
 
-    let last = meta_page.messages.last().unwrap().id;
+    let last = meta_page.more_after().unwrap().id;
     let rest = setup.dead_metadata(None, Some(last)).await.unwrap();
-    assert_eq!((rest.messages.len(), rest.more), (1, false));
-    assert!(*rest.messages[0].id > *last);
+    assert_eq!((rest.rows().len(), rest.more_after().is_some()), (1, false));
+    assert!(*rest.rows()[0].id > *last);
 
     let of_address = setup.dead_metadata(Some(ADDRESS), None).await.unwrap();
-    assert_eq!((of_address.messages.len(), of_address.more), (100, false));
+    assert_eq!((of_address.rows().len(), of_address.more_after().is_some()), (100, false));
 }
 
 const MESSAGES: usize = 200;

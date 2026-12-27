@@ -1338,16 +1338,9 @@ pub struct DeadMetadata {
     pub address: String,
     pub created_at: time::OffsetDateTime,
     pub dead_at: time::OffsetDateTime,
-    pub attempts: u16,
+    pub attempts: std::num::NonZeroU16,
     pub revivals: u32,
     pub expiry: Expiry,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DeadMetadataPage {
-    pub now: time::OffsetDateTime,
-    pub messages: Vec<DeadMetadata>,
-    pub more: bool,
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
@@ -1394,14 +1387,30 @@ impl DeadMetadataRow {
             expires_at,
             kind,
         } = self;
+        assert!(Address::is_valid(&address.0), "{id:?}: invalid outbox address {:?}", address.0);
         assert_eq!(*attempts, *tries_max, "{id:?}: a dead message short of its last try");
+        let attempts = (*attempts).unsigned_abs();
+        assert!(
+            attempts <= POLICY_TRIES_MAX,
+            "{id:?}: attempts {attempts} past {POLICY_TRIES_MAX}",
+        );
+        assert!(dead_at >= created_at, "{id:?}: dead_at {dead_at} before created_at {created_at}");
         let expiry = Expiry::from_columns(id, kind, expires_at);
+        if let Expiry::Expiring(expires_at) = expiry {
+            assert!(
+                dead_at < expires_at,
+                "{id:?}: dead_at {dead_at} not before expires_at {expires_at}",
+            );
+        }
+        let Some(attempts) = std::num::NonZeroU16::new(attempts) else {
+            unreachable!("{id:?}: positive tries_max gave zero attempts");
+        };
         DeadMetadata {
             id,
             address: address.0,
             created_at,
             dead_at,
-            attempts: (*attempts).unsigned_abs(),
+            attempts,
             revivals: (*revivals).unsigned_abs(),
             expiry,
         }
@@ -1413,7 +1422,17 @@ impl DeadRow {
         let Self { metadata, payload, last_error } = self;
         let DeadMetadata { id, address, created_at, dead_at, attempts, revivals, expiry } =
             metadata.into_dead_metadata();
-        Dead { id, address, payload, created_at, dead_at, attempts, revivals, last_error, expiry }
+        Dead {
+            id,
+            address,
+            payload,
+            created_at,
+            dead_at,
+            attempts: attempts.get(),
+            revivals,
+            last_error,
+            expiry,
+        }
     }
 }
 
@@ -1543,6 +1562,41 @@ fn list_dead_metadata_query(
     )
 }
 
+fn check_dead_page_invariants<Row>(
+    rows: &[Row],
+    has_more: bool,
+    address: Option<Address>,
+    after: Option<MessageId>,
+    fields: impl Fn(&Row) -> (MessageId, &str),
+) {
+    let page_rows_max = usize::from(DEAD_LISTED_MAX.get());
+    assert!(rows.len() <= page_rows_max, "{} dead messages past {page_rows_max}", rows.len());
+    if has_more {
+        assert_eq!(
+            rows.len(),
+            page_rows_max,
+            "has_more set on a short page of {} dead messages",
+            rows.len(),
+        );
+    }
+    let mut previous = after;
+    for row in rows {
+        let (id, row_address) = fields(row);
+        if let Some(previous_id) = previous {
+            assert!(*id > *previous_id, "{id:?} is not after {previous_id:?}");
+        }
+        if let Some(expected_address) = address {
+            assert_eq!(
+                row_address,
+                expected_address.get(),
+                "{id:?}: expected address {}, got {row_address:?}",
+                expected_address.get(),
+            );
+        }
+        previous = Some(id);
+    }
+}
+
 pub async fn list_dead(
     connection: &mut crate::ReadConnection<'_>,
     address: Option<Address>,
@@ -1550,7 +1604,10 @@ pub async fn list_dead(
 ) -> Result<DeadPage, crate::Error> {
     let page = list_dead_query(address, after).load_page(connection, DEAD_LISTED_MAX).await?;
     let more = page.more_after().is_some();
-    let messages = page.into_rows().into_iter().map(DeadRow::into_dead).collect();
+    let messages: Vec<Dead> = page.into_rows().into_iter().map(DeadRow::into_dead).collect();
+    check_dead_page_invariants(&messages, more, address, after, |dead| {
+        (dead.id, dead.address.as_str())
+    });
     Ok(DeadPage { now: connection.now().get(), messages, more })
 }
 
@@ -1558,12 +1615,14 @@ pub async fn list_dead_metadata(
     connection: &mut crate::ReadConnection<'_>,
     address: Option<Address>,
     after: Option<MessageId>,
-) -> Result<DeadMetadataPage, crate::Error> {
+) -> Result<crate::Page<DeadMetadata>, crate::Error> {
     let page =
         list_dead_metadata_query(address, after).load_page(connection, DEAD_LISTED_MAX).await?;
-    let more = page.more_after().is_some();
-    let messages = page.into_rows().into_iter().map(DeadMetadataRow::into_dead_metadata).collect();
-    Ok(DeadMetadataPage { now: connection.now().get(), messages, more })
+    let page = page.map(DeadMetadataRow::into_dead_metadata);
+    check_dead_page_invariants(page.rows(), page.more_after().is_some(), address, after, |dead| {
+        (dead.id, dead.address.as_str())
+    });
+    Ok(page)
 }
 
 pub const COUNTED_ADDRESSES_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(64).unwrap();
@@ -1932,42 +1991,174 @@ mod tests {
 
     #[test]
     fn list_dead_metadata_omits_payload_and_last_error_from_sql_projection() {
+        let cursor = Some(crate::queries::outbox::MessageId::new(
+            crate::types::PositiveBigint::try_from(42).unwrap(),
+        ));
         for address in [None, Some(crate::queries::outbox::Address::new("melt-pay"))] {
-            let metadata_sql = diesel::debug_query::<diesel::pg::Pg, _>(
-                &super::list_dead_metadata_query(address, None),
-            )
-            .to_string();
-            assert!(
-                !metadata_sql.contains("\"payload\""),
-                "unexpected payload column in SQL: {metadata_sql}"
-            );
-            assert!(
-                !metadata_sql.contains("\"last_error\""),
-                "unexpected last_error column in SQL: {metadata_sql}"
-            );
-            for expected in [
-                "\"outbox\".\"id\"",
-                "\"outbox\".\"address\"",
-                "\"outbox\".\"created_at\"",
-                "\"outbox\".\"dead_at\"",
-                "\"outbox\".\"attempts\"",
-                "\"outbox\".\"tries_max\"",
-                "\"outbox\".\"revivals\"",
-                "\"outbox\".\"expires_at\"",
-                "\"outbox\".\"kind\"",
-            ] {
+            for after in [None, cursor] {
+                let metadata_sql = diesel::debug_query::<diesel::pg::Pg, _>(
+                    &super::list_dead_metadata_query(address, after),
+                )
+                .to_string();
                 assert!(
-                    metadata_sql.contains(expected),
-                    "missing {expected} in SQL: {metadata_sql}"
+                    !metadata_sql.contains("\"payload\""),
+                    "unexpected payload column in SQL: {metadata_sql}"
                 );
-            }
+                assert!(
+                    !metadata_sql.contains("\"last_error\""),
+                    "unexpected last_error column in SQL: {metadata_sql}"
+                );
+                for expected in [
+                    "\"outbox\".\"id\"",
+                    "\"outbox\".\"address\"",
+                    "\"outbox\".\"created_at\"",
+                    "\"outbox\".\"dead_at\"",
+                    "\"outbox\".\"attempts\"",
+                    "\"outbox\".\"tries_max\"",
+                    "\"outbox\".\"revivals\"",
+                    "\"outbox\".\"expires_at\"",
+                    "\"outbox\".\"kind\"",
+                ] {
+                    assert!(
+                        metadata_sql.contains(expected),
+                        "missing {expected} in SQL: {metadata_sql}"
+                    );
+                }
 
-            let full_sql =
-                diesel::debug_query::<diesel::pg::Pg, _>(&super::list_dead_query(address, None))
-                    .to_string();
-            assert!(full_sql.contains("\"outbox\".\"payload\""), "{full_sql}");
-            assert!(full_sql.contains("\"outbox\".\"last_error\""), "{full_sql}");
+                let full_sql = diesel::debug_query::<diesel::pg::Pg, _>(&super::list_dead_query(
+                    address, after,
+                ))
+                .to_string();
+                assert!(full_sql.contains("\"outbox\".\"payload\""), "{full_sql}");
+                assert!(full_sql.contains("\"outbox\".\"last_error\""), "{full_sql}");
+            }
         }
+    }
+
+    fn dead_metadata_row(
+        id: i64,
+        address: &str,
+        created_at: time::OffsetDateTime,
+        dead_at: time::OffsetDateTime,
+        attempts: i16,
+        tries_max: i16,
+        expires_at: Option<time::OffsetDateTime>,
+    ) -> super::DeadMetadataRow {
+        let kind = match expires_at {
+            Some(_) => super::StoredKind::Expiring,
+            None => super::StoredKind::Lasting,
+        };
+        super::DeadMetadataRow {
+            id: super::MessageId::new(crate::types::PositiveBigint::try_from(id).unwrap()),
+            address: super::AddressText(address.to_owned()),
+            created_at,
+            dead_at,
+            attempts: crate::types::NonNegativeSmallint::try_from(attempts).unwrap(),
+            tries_max: crate::types::PositiveSmallint::try_from(tries_max).unwrap(),
+            revivals: crate::types::NonNegativeInteger::try_from(0).unwrap(),
+            expires_at,
+            kind,
+        }
+    }
+
+    #[test]
+    fn dead_metadata_row_maps_valid_lasting_and_expiring_rows() {
+        let sent = time::OffsetDateTime::UNIX_EPOCH + time::Duration::hours(1);
+        let dead = sent + time::Duration::seconds(5);
+        let expires = dead + time::Duration::seconds(1);
+
+        let lasting =
+            dead_metadata_row(1, "melt-pay", sent, dead, 12, 12, None).into_dead_metadata();
+        assert_eq!(lasting.attempts.get(), 12);
+        assert_eq!(lasting.expiry, super::Expiry::Lasting);
+
+        let expiring =
+            dead_metadata_row(2, "melt-pay", sent, dead, 3, 3, Some(expires)).into_dead_metadata();
+        assert_eq!(expiring.attempts.get(), 3);
+        assert_eq!(expiring.expiry, super::Expiry::Expiring(expires));
+    }
+
+    #[test]
+    #[should_panic = "a dead message short of its last try"]
+    fn dead_metadata_row_refuses_attempts_short_of_tries_max() {
+        let at = time::OffsetDateTime::UNIX_EPOCH + time::Duration::hours(1);
+        let _ = dead_metadata_row(1, "melt-pay", at, at, 1, 2, None).into_dead_metadata();
+    }
+
+    #[test]
+    #[should_panic = "before created_at"]
+    fn dead_metadata_row_refuses_dead_at_before_created_at() {
+        let sent = time::OffsetDateTime::UNIX_EPOCH + time::Duration::hours(1);
+        let before = sent - time::Duration::seconds(1);
+        let _ = dead_metadata_row(1, "melt-pay", sent, before, 1, 1, None).into_dead_metadata();
+    }
+
+    #[test]
+    #[should_panic = "not before expires_at"]
+    fn dead_metadata_row_refuses_dead_at_at_or_after_expires_at() {
+        let sent = time::OffsetDateTime::UNIX_EPOCH + time::Duration::hours(1);
+        let expires = sent + time::Duration::seconds(10);
+        let _ = dead_metadata_row(1, "melt-pay", sent, expires, 1, 1, Some(expires))
+            .into_dead_metadata();
+    }
+
+    #[test]
+    #[should_panic = "invalid outbox address"]
+    fn dead_metadata_row_refuses_invalid_address() {
+        let at = time::OffsetDateTime::UNIX_EPOCH + time::Duration::hours(1);
+        let _ = dead_metadata_row(1, "BAD_ADDRESS", at, at, 1, 1, None).into_dead_metadata();
+    }
+
+    #[test]
+    fn check_dead_page_invariants_accepts_valid_pages() {
+        let at = time::OffsetDateTime::UNIX_EPOCH + time::Duration::hours(1);
+        let address = super::Address::new("melt-pay");
+        let after = super::MessageId::new(crate::types::PositiveBigint::try_from(10).unwrap());
+        let rows: Vec<_> = (11..=110)
+            .map(|id| dead_metadata_row(id, "melt-pay", at, at, 1, 1, None).into_dead_metadata())
+            .collect();
+        super::check_dead_page_invariants(&rows, true, Some(address), Some(after), |dead| {
+            (dead.id, dead.address.as_str())
+        });
+        super::check_dead_page_invariants(&rows[..2], false, None, None, |dead| {
+            (dead.id, dead.address.as_str())
+        });
+        super::check_dead_page_invariants(&rows[..0], false, Some(address), Some(after), |dead| {
+            (dead.id, dead.address.as_str())
+        });
+    }
+
+    #[test]
+    #[should_panic = "has_more set on a short page"]
+    fn check_dead_page_invariants_refuses_has_more_on_short_page() {
+        let at = time::OffsetDateTime::UNIX_EPOCH + time::Duration::hours(1);
+        let rows = vec![dead_metadata_row(1, "melt-pay", at, at, 1, 1, None).into_dead_metadata()];
+        super::check_dead_page_invariants(&rows, true, None, None, |dead| {
+            (dead.id, dead.address.as_str())
+        });
+    }
+
+    #[test]
+    #[should_panic = "is not after"]
+    fn check_dead_page_invariants_refuses_row_at_or_before_cursor() {
+        let at = time::OffsetDateTime::UNIX_EPOCH + time::Duration::hours(1);
+        let after = super::MessageId::new(crate::types::PositiveBigint::try_from(5).unwrap());
+        let rows = vec![dead_metadata_row(5, "melt-pay", at, at, 1, 1, None).into_dead_metadata()];
+        super::check_dead_page_invariants(&rows, false, None, Some(after), |dead| {
+            (dead.id, dead.address.as_str())
+        });
+    }
+
+    #[test]
+    #[should_panic = "expected address"]
+    fn check_dead_page_invariants_refuses_mismatched_address() {
+        let at = time::OffsetDateTime::UNIX_EPOCH + time::Duration::hours(1);
+        let expected = super::Address::new("melt-pay");
+        let rows =
+            vec![dead_metadata_row(1, "other-handler", at, at, 1, 1, None).into_dead_metadata()];
+        super::check_dead_page_invariants(&rows, false, Some(expected), None, |dead| {
+            (dead.id, dead.address.as_str())
+        });
     }
 
     #[test]

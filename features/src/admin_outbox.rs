@@ -4,12 +4,6 @@ pub struct DeadMessagesPage {
     pub next_after: Option<database::queries::outbox::MessageId>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DeadMessagesMetadataPage {
-    pub messages: Vec<database::queries::outbox::DeadMetadata>,
-    pub next_after: Option<database::queries::outbox::MessageId>,
-}
-
 pub async fn list_dead_messages(
     connection: &mut database::ReadConnection<'_>,
     permitted: &crate::admin_permissions::Permitted,
@@ -27,11 +21,9 @@ pub async fn list_dead_messages_metadata(
     permitted: &crate::admin_permissions::Permitted,
     address: Option<database::queries::outbox::Address>,
     after: Option<database::queries::outbox::MessageId>,
-) -> Result<DeadMessagesMetadataPage, database::Error> {
+) -> Result<database::Page<database::queries::outbox::DeadMetadata>, database::Error> {
     permitted.assert_to(crate::admin_permissions::Permission::LIST_DEAD_MESSAGES);
-    let page = database::queries::outbox::list_dead_metadata(connection, address, after).await?;
-    let next_after = if page.more { page.messages.last().map(|dead| dead.id) } else { None };
-    Ok(DeadMessagesMetadataPage { messages: page.messages, next_after })
+    database::queries::outbox::list_dead_metadata(connection, address, after).await
 }
 
 pub async fn revive_message(
@@ -316,7 +308,7 @@ mod tests {
         after: Option<database::queries::outbox::MessageId>,
     ) -> Result<
         Result<
-            crate::admin_outbox::DeadMessagesMetadataPage,
+            database::Page<database::queries::outbox::DeadMetadata>,
             crate::admin_permissions::PermissionRefused,
         >,
         database::Error,
@@ -398,8 +390,8 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(empty.messages, []);
-        assert_eq!(empty.next_after, None);
+        assert_eq!(empty.rows(), []);
+        assert_eq!(empty.more_after(), None);
 
         let alpha = database::queries::outbox::Address::new("test-alpha");
         let beta = database::queries::outbox::Address::new("test-beta");
@@ -455,7 +447,7 @@ mod tests {
                 address: dead.address,
                 created_at: dead.created_at,
                 dead_at: dead.dead_at,
-                attempts: dead.attempts,
+                attempts: std::num::NonZeroU16::new(dead.attempts).unwrap(),
                 revivals: dead.revivals,
                 expiry: dead.expiry,
             };
@@ -476,20 +468,20 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let expected: Vec<_> = full.messages.into_iter().map(to_metadata).collect();
-            assert_eq!(meta.messages, expected);
-            assert_eq!(meta.next_after, full.next_after);
+            assert_eq!(meta.rows(), expected.as_slice());
+            assert_eq!(meta.more_after().map(|dead| dead.id), full.next_after);
         }
 
         let all = list_dead_messages_metadata(&setup.database, &other.token, None, None)
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(all.messages.len(), 2);
-        assert_eq!(all.messages[0].id, lasting_id);
-        assert_eq!(all.messages[0].expiry, database::queries::outbox::Expiry::Lasting);
-        assert_eq!(all.messages[1].id, expiring_id);
-        assert!(matches!(all.messages[1].expiry, database::queries::outbox::Expiry::Expiring(_)));
-        assert_eq!(all.next_after, None);
+        assert_eq!(all.rows().len(), 2);
+        assert_eq!(all.rows()[0].id, lasting_id);
+        assert_eq!(all.rows()[0].expiry, database::queries::outbox::Expiry::Lasting);
+        assert_eq!(all.rows()[1].id, expiring_id);
+        assert!(matches!(all.rows()[1].expiry, database::queries::outbox::Expiry::Expiring(_)));
+        assert_eq!(all.more_after(), None);
 
         pg.batch_execute(
             "INSERT INTO outbox ( \
@@ -508,19 +500,20 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(meta_first.messages.len(), 100);
-        assert_eq!(meta_first.next_after, full_first.next_after);
-        assert!(meta_first.next_after.is_some());
+        let meta_next_after = meta_first.more_after().map(|dead| dead.id);
+        assert_eq!(meta_first.rows().len(), 100);
+        assert_eq!(meta_next_after, full_first.next_after);
+        assert!(meta_next_after.is_some());
         let expected_first: Vec<_> = full_first.messages.into_iter().map(to_metadata).collect();
-        assert_eq!(meta_first.messages, expected_first);
+        assert_eq!(meta_first.rows(), expected_first.as_slice());
 
         let meta_second =
-            list_dead_messages_metadata(&setup.database, &other.token, None, meta_first.next_after)
+            list_dead_messages_metadata(&setup.database, &other.token, None, meta_next_after)
                 .await
                 .unwrap()
                 .unwrap();
-        assert_eq!(meta_second.messages.len(), 1);
-        assert_eq!(meta_second.next_after, None);
+        assert_eq!(meta_second.rows().len(), 1);
+        assert_eq!(meta_second.more_after(), None);
 
         drop(pg);
         pg_task.await.unwrap().unwrap();
