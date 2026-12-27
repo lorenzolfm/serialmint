@@ -1,7 +1,6 @@
 crate::bearer_token::bearer_token!(
-    prefix: "",
     generate: pub(crate),
-    not_a_token: "a session token is 43 characters of unpadded base64url",
+    label: "a session token",
     digest: database::queries::admin_sessions::TokenDigest,
 );
 

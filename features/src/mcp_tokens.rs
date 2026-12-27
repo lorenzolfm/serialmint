@@ -2,7 +2,7 @@ pub const PREFIX: &str = "serialmint_mcp_";
 
 crate::bearer_token::bearer_token!(
     prefix: PREFIX,
-    not_a_token: "an MCP token is 'serialmint_mcp_' and 43 characters of unpadded base64url",
+    label: "an MCP token",
     digest: database::queries::mcp_tokens::TokenDigest,
 );
 
