@@ -34,13 +34,13 @@ pub(crate) fn connection_opened(posture: crate::tls::TlsPosture, transport: crat
 #[derive(Clone)]
 pub(crate) struct Recorder {
     made: std::sync::Arc<std::sync::OnceLock<Metrics>>,
-    pool: diesel_async::pooled_connection::deadpool::Pool<diesel_async::AsyncPgConnection>,
+    pool: deadpool::managed::Pool<crate::connection::PoolManager>,
     pool_name: opentelemetry::KeyValue,
 }
 
 impl Recorder {
     pub(crate) fn new(
-        pool: diesel_async::pooled_connection::deadpool::Pool<diesel_async::AsyncPgConnection>,
+        pool: deadpool::managed::Pool<crate::connection::PoolManager>,
         pool_name: crate::PoolName,
     ) -> Self {
         let pool_name =

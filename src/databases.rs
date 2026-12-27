@@ -630,15 +630,19 @@ mod tests {
         drop(listener);
     }
 
+    const KEEP_ALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+    const KEEP_ALIVE_TICKS_MAX: usize = 8;
+
     async fn hold_until_released(
         connection: &mut database::ReadConnection<'_>,
         held: &tokio::sync::Barrier,
         gate: &tokio::sync::RwLock<()>,
     ) -> Result<(), database::Error> {
         held.wait().await;
-        let mut keep_alive = tokio::time::interval(std::time::Duration::from_secs(2));
-        keep_alive.tick().await;
-        loop {
+        let start = tokio::time::Instant::now() + KEEP_ALIVE_INTERVAL;
+        let mut keep_alive = tokio::time::interval_at(start, KEEP_ALIVE_INTERVAL);
+        keep_alive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        for _ in 0..KEEP_ALIVE_TICKS_MAX {
             tokio::select! {
                 biased;
                 guard = gate.read() => {
@@ -650,6 +654,7 @@ mod tests {
                 },
             }
         }
+        unreachable!("gate was not released within {KEEP_ALIVE_TICKS_MAX} keep-alive ticks")
     }
 
     #[tokio::test]
