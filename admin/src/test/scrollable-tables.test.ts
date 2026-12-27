@@ -1,5 +1,6 @@
 import { create } from '@bufbuild/protobuf';
 import { createRawSnippet } from 'svelte';
+import type { ComponentProps } from 'svelte';
 import { render, screen, within } from '@testing-library/svelte';
 import { expect, test } from 'vitest';
 import ActivityPanel from '#lib/components/ActivityPanel.svelte';
@@ -56,9 +57,31 @@ test('ScrollRegion supports labelledBy and preformatted blocks', () => {
 		expect(region.textContent).toBe('{"ok":true}');
 		rendered.unmount();
 
+		expect(() => render(ScrollRegion, { labelledBy: '', children: payload })).toThrow(
+			'ScrollRegion requires a non-empty labelledBy.'
+		);
 		expect(() => render(ScrollRegion, { labelledBy: '   ', children: payload })).toThrow(
 			'ScrollRegion requires a non-empty labelledBy.'
 		);
+		expect(() =>
+			render(ScrollRegion, {
+				label: 'Payload',
+				labelledBy: 'payload-heading',
+				children: payload
+			} as unknown as ComponentProps<typeof ScrollRegion>)
+		).toThrow('ScrollRegion accepts either label or labelledBy, not both.');
+		expect(() =>
+			render(ScrollRegion, {
+				children: payload
+			} as unknown as ComponentProps<typeof ScrollRegion>)
+		).toThrow('ScrollRegion requires a non-empty label or labelledBy.');
+		expect(() =>
+			render(ScrollRegion, {
+				as: 'section',
+				label: 'Payload',
+				children: payload
+			} as unknown as ComponentProps<typeof ScrollRegion>)
+		).toThrow('ScrollRegion requires as to be "div" or "pre".');
 	} finally {
 		heading.remove();
 	}

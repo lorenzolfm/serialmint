@@ -8,11 +8,23 @@
 		children: Snippet;
 	};
 
+	type Naming =
+		| { readonly ariaLabel: string; readonly ariaLabelledBy: undefined }
+		| { readonly ariaLabel: undefined; readonly ariaLabelledBy: string };
+
 	let { label, labelledBy, as = 'div', children }: Props = $props();
 
 	const focusable = { tabindex: 0 } as const;
 
-	let naming = $derived.by(() => {
+	let tag = $derived.by((): 'div' | 'pre' => {
+		if (as === 'div' || as === 'pre') return as;
+		throw new Error('ScrollRegion requires as to be "div" or "pre".');
+	});
+
+	let naming = $derived.by((): Naming => {
+		if (label !== undefined && labelledBy !== undefined) {
+			throw new Error('ScrollRegion accepts either label or labelledBy, not both.');
+		}
 		if (label !== undefined) {
 			const trimmed = label.trim();
 			if (trimmed === '') throw new Error('ScrollRegion requires a non-empty label.');
@@ -23,11 +35,11 @@
 			if (trimmed === '') throw new Error('ScrollRegion requires a non-empty labelledBy.');
 			return { ariaLabel: undefined, ariaLabelledBy: trimmed };
 		}
-		throw new Error('ScrollRegion requires a non-empty label.');
+		throw new Error('ScrollRegion requires a non-empty label or labelledBy.');
 	});
 </script>
 
-{#if as === 'pre'}
+{#if tag === 'pre'}
 	<pre
 		class="scroll"
 		role="region"
