@@ -48,20 +48,31 @@ export interface Page<Row, Cursor> {
 	readonly next: Cursor | undefined;
 }
 
+export type MoreState =
+	| { readonly kind: 'idle' }
+	| { readonly kind: 'loading' }
+	| { readonly kind: 'failed'; readonly message: string };
+
+type MoreInternal =
+	| { readonly kind: 'idle' }
+	| { readonly kind: 'loading'; readonly controller: AbortController }
+	| { readonly kind: 'failed'; readonly message: string };
+
+const MORE_IDLE = { kind: 'idle' } as const;
+const MORE_LOADING = { kind: 'loading' } as const;
+
 export class Paged<Row, Cursor> {
 	#fetch: (after: Cursor | undefined, signal: AbortSignal) => Promise<Page<Row, Cursor>>;
-	#after: Cursor | undefined;
+	#more = $state.raw<MoreInternal>(MORE_IDLE);
 	first: Loaded<Page<Row, Cursor>>;
-	more = $state(false);
 
 	constructor(
 		fetch: (after: Cursor | undefined, signal: AbortSignal) => Promise<Page<Row, Cursor>>
 	) {
 		this.#fetch = fetch;
-		this.first = new Loaded(async (signal) => {
-			const page = await this.#fetch(this.#after, signal);
-			const kept = this.#after === undefined ? [] : (this.first.data?.rows ?? []);
-			return { rows: [...kept, ...page.rows], next: page.next };
+		this.first = new Loaded((signal) => {
+			this.#resetMore();
+			return this.#fetch(undefined, signal);
 		});
 	}
 
@@ -73,21 +84,72 @@ export class Paged<Row, Cursor> {
 		return this.first.data?.next !== undefined;
 	}
 
+	get more(): MoreState {
+		return this.#more.kind === 'loading' ? MORE_LOADING : this.#more;
+	}
+
+	get canLoadMore(): boolean {
+		return (
+			!this.first.loading &&
+			this.first.error === null &&
+			this.#more.kind !== 'loading' &&
+			this.first.snapshot !== null &&
+			this.first.snapshot.data.next !== undefined
+		);
+	}
+
 	refresh = async (): Promise<void> => {
-		this.#after = undefined;
-		this.more = false;
 		await this.first.refresh();
 	};
 
 	next = async (): Promise<void> => {
-		this.#after = this.first.data?.next;
-		if (this.#after === undefined) return;
-		this.more = true;
-		await this.first.refresh();
-		this.more = false;
+		if (this.first.loading || this.first.error !== null) return;
+		if (this.#more.kind === 'loading') return;
+		const baseSnapshot = this.first.snapshot;
+		if (baseSnapshot === null) return;
+		const after = baseSnapshot.data.next;
+		if (after === undefined) return;
+
+		const controller = new AbortController();
+		this.#more = { kind: 'loading', controller };
+
+		try {
+			const page = await this.#fetch(after, controller.signal);
+			if (this.#ownsMore(controller) && this.first.snapshot === baseSnapshot) {
+				this.first.snapshot = {
+					data: { rows: [...baseSnapshot.data.rows, ...page.rows], next: page.next },
+					loadedAtMilliseconds: Date.now()
+				};
+				this.#more = MORE_IDLE;
+			}
+		} catch (error) {
+			if (this.#ownsMore(controller) && this.first.snapshot === baseSnapshot) {
+				this.#more = { kind: 'failed', message: failureOf(error).message };
+			}
+		} finally {
+			if (this.#more.kind === 'loading' && this.#more.controller === controller) {
+				this.#more = MORE_IDLE;
+			}
+		}
 	};
 
 	stop = (): void => {
 		this.first.stop();
+		this.#resetMore();
 	};
+
+	#ownsMore(controller: AbortController): boolean {
+		return (
+			!controller.signal.aborted &&
+			this.#more.kind === 'loading' &&
+			this.#more.controller === controller
+		);
+	}
+
+	#resetMore(): void {
+		if (this.#more.kind === 'loading') {
+			this.#more.controller.abort();
+		}
+		this.#more = MORE_IDLE;
+	}
 }
