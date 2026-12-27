@@ -1,3 +1,4 @@
+use ctutils::CtEq as _;
 use sha2::Digest as _;
 
 const HASH_TO_CURVE_DOMAIN: &[u8; 28] = b"Secp256k1_HashToCurve_Cashu_";
@@ -142,8 +143,8 @@ pub fn verify_point(
 ) -> Result<(), InvalidSignature> {
     #[cfg(feature = "testing")]
     crate::testing::VERIFY_POINT_CALLS.update(|calls| calls + 1);
-    let expected = sign(secret_key, statement.hashed_secret);
-    if expected.constant_time_eq(statement.signature) {
+    let expected = statement.hashed_secret.projective() * *secret_key.non_zero_scalar().as_ref();
+    if bool::from(expected.ct_eq(&statement.signature.projective())) {
         return Ok(());
     }
     Err(InvalidSignature)
@@ -157,4 +158,87 @@ pub fn verify(
     let hashed_secret = hash_to_curve(secret).map_err(VerifyError::HashToCurve)?;
     verify_point(secret_key, PointSignature { hashed_secret: &hashed_secret, signature })
         .map_err(|InvalidSignature| VerifyError::InvalidSignature)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn verify_point_matches_reference_sign_and_handles_identity_boundaries() {
+        assert_eq!(crate::Point::from_affine(k256::AffinePoint::IDENTITY), None);
+
+        let scalar_hexes = [
+            "0000000000000000000000000000000000000000000000000000000000000001",
+            "0000000000000000000000000000000000000000000000000000000000000002",
+            "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+            "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364140",
+        ];
+        let negation_scalar = crate::Scalar::from_hex(
+            "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364140",
+        )
+        .unwrap();
+        let negation_key = crate::SecretKey::from_bytes(&negation_scalar.to_bytes()).unwrap();
+        let hashed_secret = super::hash_to_curve(b"projective-verify-point").unwrap();
+        let other_hashed_secret = super::hash_to_curve(b"projective-verify-point-other").unwrap();
+        assert_eq!(crate::Point::from_affine(hashed_secret.affine()), Some(hashed_secret));
+
+        for hex in scalar_hexes {
+            let scalar = crate::Scalar::from_hex(hex).unwrap();
+            let secret_key = crate::SecretKey::from_bytes(&scalar.to_bytes()).unwrap();
+            let valid_signature = super::sign(&secret_key, &hashed_secret);
+            assert_eq!(
+                super::verify_point(
+                    &secret_key,
+                    super::PointSignature {
+                        hashed_secret: &hashed_secret,
+                        signature: &valid_signature,
+                    },
+                ),
+                Ok(()),
+            );
+
+            let negated_signature = super::sign(&negation_key, &valid_signature);
+            assert_eq!(
+                crate::Point::from_projective(
+                    valid_signature.projective() + negated_signature.projective(),
+                ),
+                None,
+            );
+            assert_eq!(
+                super::verify_point(
+                    &secret_key,
+                    super::PointSignature {
+                        hashed_secret: &hashed_secret,
+                        signature: &negated_signature,
+                    },
+                ),
+                Err(super::InvalidSignature),
+            );
+
+            assert_eq!(
+                super::verify_point(
+                    &secret_key,
+                    super::PointSignature {
+                        hashed_secret: &other_hashed_secret,
+                        signature: &valid_signature,
+                    },
+                ),
+                Err(super::InvalidSignature),
+            );
+
+            let shifted_signature = crate::Point::from_projective(
+                valid_signature.projective() + k256::ProjectivePoint::GENERATOR,
+            )
+            .unwrap();
+            assert_eq!(
+                super::verify_point(
+                    &secret_key,
+                    super::PointSignature {
+                        hashed_secret: &hashed_secret,
+                        signature: &shifted_signature,
+                    },
+                ),
+                Err(super::InvalidSignature),
+            );
+        }
+    }
 }

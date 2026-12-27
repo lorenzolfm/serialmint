@@ -2049,14 +2049,15 @@ fn sign_change_chunk(
 ) -> Result<Vec<database::queries::blind_signatures::NewBlindSignature>, cashu::DleqError> {
     assert!(!change_to_sign.is_empty());
     assert!(change_to_sign.len() <= crate::keysets::ARRAY_LENGTH_MAX_USIZE);
-    let mut signatures = Vec::with_capacity(change_to_sign.len());
+    let mut batch_inputs = Vec::with_capacity(change_to_sign.len());
     for item in change_to_sign {
         assert_eq!(item.keyset.id(), item.output.keyset_row_id());
         let derived = &derived_cache[&item.keyset.keyset_id()];
-        let signed = cashu::sign_with_dleq_with_keypair(
-            derived.keypair(item.denomination),
-            &item.output.blinded_message(),
-        )?;
+        batch_inputs.push((derived.keypair(item.denomination), item.output.blinded_message()));
+    }
+    let signed_batch = cashu::sign_with_dleq_batch(&batch_inputs)?;
+    let mut signatures = Vec::with_capacity(change_to_sign.len());
+    for (item, signed) in change_to_sign.iter().zip(signed_batch) {
         signatures.push(database::queries::blind_signatures::NewBlindSignature::for_melt_change(
             &item.output,
             item.denomination,

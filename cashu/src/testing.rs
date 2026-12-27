@@ -54,6 +54,15 @@ mod tests {
         crate::sign_with_dleq(&key, &hashed_secret).unwrap();
         expected.sign_with_dleq += 1;
         assert_eq!(super::point_calls_on_current_thread(), expected);
+        let keypair = crate::Keypair::from_secret_key(key);
+        assert_eq!(crate::sign_with_dleq_batch(&[]).unwrap(), Vec::new());
+        assert_eq!(super::point_calls_on_current_thread(), expected);
+        let batch_signed =
+            crate::sign_with_dleq_batch(&[(&keypair, hashed_secret), (&keypair, signature)])
+                .unwrap();
+        assert_eq!(batch_signed.len(), 2);
+        expected.sign_with_dleq += 2;
+        assert_eq!(super::point_calls_on_current_thread(), expected);
         assert_eq!(crate::Point::from_hex(&hashed_secret.to_hex()).unwrap(), hashed_secret);
         expected.decompress_point += 1;
         assert_eq!(super::point_calls_on_current_thread(), expected);

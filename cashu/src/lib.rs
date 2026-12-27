@@ -47,6 +47,7 @@ pub use self::dleq::SignedBlindedMessage;
 pub use self::dleq::hash_e;
 #[cfg(any(test, feature = "testing"))]
 pub use self::dleq::sign_with_dleq;
+pub use self::dleq::sign_with_dleq_batch;
 pub use self::dleq::sign_with_dleq_with_keypair;
 #[cfg(any(test, feature = "testing"))]
 pub use self::dleq::verify_dleq_blind_signature;

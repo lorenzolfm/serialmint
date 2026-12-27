@@ -455,6 +455,107 @@ mod vectors {
     }
 
     #[test]
+    fn bdhke_verify_point_matches_reference_sign() {
+        let one_key = cashu::SecretKey::from_bytes(&decode_hex(
+            "0000000000000000000000000000000000000000000000000000000000000001",
+        ))
+        .unwrap();
+        let two_key = cashu::SecretKey::from_bytes(&decode_hex(
+            "0000000000000000000000000000000000000000000000000000000000000002",
+        ))
+        .unwrap();
+        let max_key = cashu::SecretKey::from_bytes(&decode_hex(
+            "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364140",
+        ))
+        .unwrap();
+        let hashed_secret = cashu::hash_to_curve(b"verify-point-regression").unwrap();
+        let other_hashed = cashu::hash_to_curve(b"verify-point-other").unwrap();
+
+        for secret_key in [&one_key, &two_key, &max_key] {
+            let signature = cashu::sign(secret_key, &hashed_secret);
+            assert_eq!(
+                cashu::verify_point(
+                    secret_key,
+                    cashu::PointSignature { hashed_secret: &hashed_secret, signature: &signature },
+                ),
+                Ok(()),
+            );
+            let negated = cashu::sign(&max_key, &signature);
+            assert_eq!(
+                cashu::verify_point(
+                    secret_key,
+                    cashu::PointSignature { hashed_secret: &hashed_secret, signature: &negated },
+                ),
+                Err(cashu::InvalidSignature),
+            );
+            assert_eq!(
+                cashu::verify_point(
+                    secret_key,
+                    cashu::PointSignature { hashed_secret: &other_hashed, signature: &signature },
+                ),
+                Err(cashu::InvalidSignature),
+            );
+        }
+        let sig_one = cashu::sign(&one_key, &hashed_secret);
+        assert_eq!(
+            cashu::verify_point(
+                &two_key,
+                cashu::PointSignature { hashed_secret: &hashed_secret, signature: &sig_one },
+            ),
+            Err(cashu::InvalidSignature),
+        );
+    }
+
+    #[test]
+    fn nut12_sign_with_dleq_batch_matches_single_item_vectors() {
+        assert_eq!(cashu::sign_with_dleq_batch(&[]), Ok(Vec::new()));
+
+        let vector_key = cashu::SecretKey::from_bytes(&decode_hex(
+            "0000000000000000000000000000000000000000000000000000000000000002",
+        ))
+        .unwrap();
+        let vector_keypair = cashu::Keypair::from_secret_key(vector_key);
+        let vector_blinded = cashu::Point::from_hex(
+            "02a9acc1e48c25eeeb9289b5031cc57da9fe72f3fe2861d264bdc074209b107ba2",
+        )
+        .unwrap();
+        let single_batch =
+            cashu::sign_with_dleq_batch(&[(&vector_keypair, vector_blinded)]).unwrap();
+        let single_expected =
+            cashu::sign_with_dleq_with_keypair(&vector_keypair, &vector_blinded).unwrap();
+        assert_eq!(single_batch, vec![single_expected]);
+
+        let seed = cashu::testing::seed();
+        let sat = unit("sat");
+        let usd = unit("usd");
+        let keypairs = [
+            vector_keypair,
+            cashu::Keypair::from_secret_key(seed.derive_secret_key(sat, 0, amount(1)).unwrap()),
+            cashu::Keypair::from_secret_key(seed.derive_secret_key(sat, 1, amount(64)).unwrap()),
+            cashu::Keypair::from_secret_key(seed.derive_secret_key(usd, 0, amount(4)).unwrap()),
+        ];
+        let blinded_points: Vec<cashu::Point> = (0_u8..10_u8)
+            .map(|index| {
+                let mut bytes = [0_u8; cashu::SCALAR_BYTES];
+                bytes[cashu::SCALAR_BYTES - 1] = index + 3;
+                let blinding = cashu::Scalar::from_bytes(&bytes).unwrap();
+                cashu::blind(format!("vector-batch-{index}").as_bytes(), &blinding).unwrap()
+            })
+            .collect();
+        let batch_items: Vec<(&cashu::Keypair, cashu::Point)> = blinded_points
+            .iter()
+            .enumerate()
+            .map(|(index, point)| (&keypairs[index % keypairs.len()], *point))
+            .collect();
+        let batch_results = cashu::sign_with_dleq_batch(&batch_items).unwrap();
+        assert_eq!(batch_results.len(), batch_items.len());
+        for ((keypair, point), actual) in batch_items.iter().zip(batch_results) {
+            let expected = cashu::sign_with_dleq_with_keypair(keypair, point).unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
     fn nut12_verify_blind_signature_and_proof_vectors() {
         let mint_public_key = cashu::Point::from_hex(
             "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",

@@ -726,13 +726,20 @@ fn sign_keyset_output_chunk<T>(
 ) -> Result<SignedOutputChunk, cashu::DleqError> {
     assert!(!outputs.is_empty());
     assert!(outputs.len() <= crate::keysets::ARRAY_LENGTH_MAX_USIZE);
+    let mut extracted = Vec::with_capacity(outputs.len());
+    let mut batch_inputs = Vec::with_capacity(outputs.len());
+    for output in outputs {
+        let item = extract(output);
+        assert_eq!(item.keyset_id, output_keyset.keyset_id().get());
+        batch_inputs.push((output_derived.keypair(item.amount), item.blinded_message));
+        extracted.push(item);
+    }
+    let signed_batch = cashu::sign_with_dleq_batch(&batch_inputs)?;
     let mut new_signatures = Vec::with_capacity(outputs.len());
     let mut issued = Vec::with_capacity(outputs.len());
-    for output in outputs {
-        let OutputToSign { amount, keyset_id, blinded_message } = extract(output);
-        assert_eq!(keyset_id, output_keyset.keyset_id().get());
-        let signed =
-            cashu::sign_with_dleq_with_keypair(output_derived.keypair(amount), &blinded_message)?;
+    for (OutputToSign { amount, blinded_message, .. }, signed) in
+        extracted.into_iter().zip(signed_batch)
+    {
         new_signatures.push(database::queries::blind_signatures::NewBlindSignature::new(
             output_keyset,
             blinded_message,
