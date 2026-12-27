@@ -79,6 +79,7 @@ pub mod budgeted {
             body_max: std::num::NonZeroUsize,
             routes: axum::Router<S>,
         ) -> Self {
+            assert!(body_max.get() <= crate::rest::PROOF_BATCH_BODY_MAX.get());
             Self(vec![Group { budget, body_max, routes }])
         }
 
@@ -89,8 +90,9 @@ pub mod budgeted {
 
         pub(super) fn into_router(
             self,
-            mut wrap: impl FnMut(axum::Router<S>) -> axum::Router<S>,
+            wrap: impl Fn(axum::Router<S>) -> axum::Router<S>,
         ) -> axum::Router<S> {
+            assert!(!self.0.is_empty());
             let mut merged = axum::Router::new();
             for group in self.0 {
                 let budgeted = group
@@ -389,6 +391,7 @@ async fn buffer_request(
     )
     .await
     .map_err(|rejection| boundary.bytes_rejection(rejection))?;
+    assert!(whole.len() <= PROOF_BATCH_BODY_MAX.get());
     Ok((axum::extract::Request::from_parts(parts, axum::body::Body::from(whole)), boundary))
 }
 
@@ -436,6 +439,7 @@ async fn in_service<C: InService + Clone>(
         return boundary.internal();
     };
     assert!(request.extensions().get::<UpgradeHold>().is_some());
+    assert!(request.extensions().get::<PeerAddress>().is_some());
     let response = next.run(request).await;
     drop(in_service);
     response
@@ -585,35 +589,9 @@ mod tests {
 
     #[tokio::test]
     async fn readyz_is_200_until_the_signal_and_503_from_then() {
-        let wait = database::WaitTimeout::new(WAIT_MAX).unwrap();
-        let database = database::testing::pool(
-            "postgres://serialmint@127.0.0.1:1/serialmint",
-            std::num::NonZeroU16::MIN,
-            wait,
-        );
         let tasks = stop::Tasks::new();
         let (draining, drain) = stop::Draining::within(&tasks);
-        let mint_keys =
-            std::sync::Arc::new(features::keysets::MintKeys::new(cashu::testing::seed()).unwrap());
-        let mint_quote_watch = features::watch::Hub::stopped();
-        let melt_quote_watch = features::watch::Hub::stopped();
-        let proof_state_watch = features::watch::Hub::stopped();
-        let state = crate::state::AppState {
-            database: database.unwrap(),
-            mint_keys,
-            mint_version: env!("CARGO_PKG_VERSION"),
-            operator_info: std::sync::Arc::default(),
-            operational_controls: features::operational_controls::ControlsCache::default(),
-            mint_limits: features::mint::MintLimits::default(),
-            melt_limits: features::melt::MeltLimits::default(),
-            unix_seconds_now: || 0,
-            mint_quote_watch,
-            melt_quote_watch,
-            proof_state_watch,
-            lightning_node_info: crate::state::test_node_info(),
-            trusted_proxies: std::sync::Arc::new(features::forwarded::TrustedProxies::none()),
-        };
-        let router = crate::rest::router(state, draining);
+        let router = crate::rest::router(test_app_state(), draining);
         let readyz =
             || axum::http::Request::get("/readyz").body(axum::body::Body::empty()).unwrap();
 
@@ -624,9 +602,10 @@ mod tests {
         drop(drain);
         let response = router.oneshot(readyz()).await.unwrap();
         assert_eq!(response.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(body, serde_json::json!({ "message": "the server is stopping" }));
+        assert_eq!(
+            response_json(response).await,
+            serde_json::json!({ "message": "the server is stopping" })
+        );
     }
 
     #[derive(Clone)]
@@ -751,26 +730,34 @@ mod tests {
     async fn router_and_served_match_on_404_405_and_oversized_body_rejections() {
         let tasks = stop::Tasks::new();
         let (draining, _drain) = stop::Draining::within(&tasks);
-        let test_router = crate::rest::router(test_app_state(), draining);
+        let test_router = crate::rest::router(test_app_state(), draining.clone());
+        let peer = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let app_connection = crate::rest::router_with::<Dummy>(
+            test_app_state(),
+            draining,
+            crate::rest::QuoteLimits::DEFAULT,
+        )
+        .for_connection(Dummy, peer);
         let served = crate::rest::served::<(), Dummy>(crate::rest::budgeted::BudgetedRouter::new(
             database::Budget::of(0),
             axum::Router::new()
                 .route("/healthz", axum::routing::get(|| async { axum::http::StatusCode::OK }))
                 .route("/v1/info", axum::routing::get(|| async { axum::http::StatusCode::OK })),
         ));
-        let peer = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
         let connection = served.for_connection(Dummy, peer);
 
         let fallback_cases = [
             (
                 axum::http::Method::GET,
                 "/missing",
+                false,
                 axum::http::StatusCode::NOT_FOUND,
                 serde_json::json!({ "message": crate::rest::NO_ROUTE_MESSAGE }),
             ),
             (
                 axum::http::Method::GET,
                 "/v1/missing",
+                true,
                 axum::http::StatusCode::NOT_FOUND,
                 serde_json::json!({
                     "detail": crate::rest::NO_ROUTE_MESSAGE,
@@ -780,12 +767,14 @@ mod tests {
             (
                 axum::http::Method::POST,
                 "/healthz",
+                false,
                 axum::http::StatusCode::METHOD_NOT_ALLOWED,
                 serde_json::json!({ "message": crate::rest::NO_METHOD_MESSAGE }),
             ),
             (
                 axum::http::Method::POST,
                 "/v1/info",
+                true,
                 axum::http::StatusCode::METHOD_NOT_ALLOWED,
                 serde_json::json!({
                     "detail": crate::rest::NO_METHOD_MESSAGE,
@@ -794,7 +783,7 @@ mod tests {
             ),
         ];
 
-        for (method, path, expected_status, expected_body) in fallback_cases {
+        for (method, path, is_cashu, expected_status, expected_body) in fallback_cases {
             let make_request = || {
                 axum::http::Request::builder()
                     .method(method.clone())
@@ -811,12 +800,40 @@ mod tests {
                 "router {method} {path}"
             );
 
+            let app_response = app_connection.clone().oneshot(make_request()).await.unwrap();
+            assert_eq!(app_response.status(), expected_status, "router_with {method} {path}");
+            assert_eq!(
+                response_json(app_response).await,
+                expected_body,
+                "router_with {method} {path}"
+            );
+
             let served_response = connection.clone().oneshot(make_request()).await.unwrap();
             assert_eq!(served_response.status(), expected_status, "served {method} {path}");
             assert_eq!(
                 response_json(served_response).await,
                 expected_body,
                 "served {method} {path}"
+            );
+
+            let untracked_response = served.router.clone().oneshot(make_request()).await.unwrap();
+            assert_eq!(
+                untracked_response.status(),
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "untracked served {method} {path}"
+            );
+            let expected_internal = if is_cashu {
+                serde_json::json!({
+                    "detail": crate::failure::INTERNAL,
+                    "code": crate::rest::cashu::GENERIC_ERROR_CODE,
+                })
+            } else {
+                serde_json::json!({ "message": crate::failure::INTERNAL })
+            };
+            assert_eq!(
+                response_json(untracked_response).await,
+                expected_internal,
+                "untracked served {method} {path}"
             );
         }
 
@@ -837,6 +854,14 @@ mod tests {
                 "router POST {path}"
             );
             let router_body = response_json(router_response).await;
+
+            let app_response = app_connection.clone().oneshot(make_request()).await.unwrap();
+            assert_eq!(
+                app_response.status(),
+                axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+                "router_with POST {path}"
+            );
+            assert_eq!(response_json(app_response).await, router_body, "router_with POST {path}");
 
             let served_response = connection.clone().oneshot(make_request()).await.unwrap();
             assert_eq!(
