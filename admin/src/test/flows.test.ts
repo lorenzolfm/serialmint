@@ -652,14 +652,16 @@ test('an MCP token is created with a passkey and shown once', async () => {
 	await press('Create a token');
 	const name = within(dialog()).getByLabelText('Name');
 	const until = within(dialog()).getByLabelText('Ends at (UTC)');
+	await type('Ends at (UTC)', '', dialog());
 	await submit();
 	expect(document.activeElement).toBe(name);
 	expect(descriptionOf(name)[0]).toBe('Enter a name for this token.');
-	expect(descriptionOf(until)).toEqual([
-		'Enter when the token ends in UTC.',
-		'At most 30 days from now.'
-	]);
-	await type('Ends at (UTC)', '2030-01-01T00:00', dialog());
+	expect(descriptionOf(until)[0]).toBe('Enter when the token ends in UTC.');
+	expect(descriptionOf(until)[1]).toContain('At most 30 days from now.');
+	const target = new Date(Date.now() + 2 * 24 * 60 * 60_000);
+	target.setUTCSeconds(0, 0);
+	const localTarget = target.toISOString().slice(0, 16);
+	await type('Ends at (UTC)', localTarget, dialog());
 	expect(until.getAttribute('aria-invalid')).toBeNull();
 	for (const bad of [' laptop', '-laptop', 'lap/top', 'läptop', 'a'.repeat(65)]) {
 		await type('Name', bad, dialog());
@@ -673,7 +675,7 @@ test('an MCP token is created with a passkey and shown once', async () => {
 	expect(await screen.findByText(MCP_TOKEN)).toBeTruthy();
 	expect(sent(createMcpToken)).toMatchObject({
 		name: 'laptop',
-		expiresAt: at('2030-01-01T00:00:00Z'),
+		expiresAt: at(target.toISOString()),
 		proof: PASSKEY_PROOF
 	});
 	await waitFor(() => expect(listMcpTokens).toHaveBeenCalledTimes(2));

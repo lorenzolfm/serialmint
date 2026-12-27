@@ -1,0 +1,271 @@
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
+import { afterEach, expect, test, vi } from 'vitest';
+import { notice } from '#lib/state/notice.svelte.ts';
+import McpTokens from '../routes/mcp-tokens/+page.svelte';
+import { at, passkey, sent, signedIn } from './backend.ts';
+import { cancels } from './navigation.ts';
+import { dialog, press, submit, type } from './page.ts';
+
+const NOW = new Date('2026-12-26T08:45:00Z');
+const MCP_TOKEN = `serialmint_mcp_${'9'.repeat(32)}`;
+
+function descriptionOf(control: HTMLElement): string[] {
+	const ids = control.getAttribute('aria-describedby')?.split(' ') ?? [];
+	return ids.map((id) => document.getElementById(id)?.textContent ?? `nothing has the ID ${id}`);
+}
+
+afterEach(() => {
+	vi.useRealTimers();
+});
+
+async function openCreateDialog(
+	createMcpToken = vi.fn(() => ({ publicId: 'id-1', token: MCP_TOKEN }))
+) {
+	const { get } = passkey();
+	const listMcpTokens = vi.fn(() => ({ tokens: [] }));
+	await signedIn(['ListMcpTokens', 'CreateMcpToken'], { listMcpTokens, createMcpToken });
+	render(McpTokens);
+	await screen.findByText('Nobody has made an MCP token yet.');
+	await press('Create a token');
+	return { get, createMcpToken, listMcpTokens };
+}
+
+test('create dialog prefills 7 days, shows live UTC clock, and supports presets', async () => {
+	vi.useFakeTimers();
+	vi.setSystemTime(NOW);
+	await openCreateDialog();
+
+	const modal = dialog();
+	const until = within(modal).getByLabelText<HTMLInputElement>('Ends at (UTC)');
+	expect(until.value).toBe('2027-01-02T08:45');
+	expect(until.min).toBe('2026-12-26T08:46');
+	expect(until.max).toBe('2027-01-25T08:44');
+	expect(modal.textContent).toContain('Times are in UTC · Now: 2026-12-26 08:45 UTC');
+
+	const oneDay = within(modal).getByRole('button', { name: '1 day' });
+	const sevenDays = within(modal).getByRole('button', { name: '7 days' });
+	const thirtyDays = within(modal).getByRole('button', { name: '30 days' });
+	expect(sevenDays.getAttribute('aria-pressed')).toBe('true');
+
+	await fireEvent.click(oneDay);
+	expect(until.value).toBe('2026-12-27T08:45');
+	expect(oneDay.getAttribute('aria-pressed')).toBe('true');
+	expect(sevenDays.getAttribute('aria-pressed')).toBe('false');
+
+	await fireEvent.click(thirtyDays);
+	expect(until.value).toBe('2027-01-25T08:44');
+	expect(until.value <= until.max).toBe(true);
+	expect(thirtyDays.getAttribute('aria-pressed')).toBe('true');
+
+	await vi.advanceTimersByTimeAsync(60_000);
+	expect(modal.textContent).toContain('Times are in UTC · Now: 2026-12-26 08:46 UTC');
+});
+
+test('out-of-range expiry shows alert and blocks passkeyProof before submission', async () => {
+	vi.useFakeTimers();
+	vi.setSystemTime(NOW);
+	const { get, createMcpToken } = await openCreateDialog();
+
+	const modal = dialog();
+	const until = within(modal).getByLabelText<HTMLInputElement>('Ends at (UTC)');
+	await type('Name', 'laptop', modal);
+
+	await type('Ends at (UTC)', '2026-12-26T08:45', modal);
+	const pastAlert = within(modal).getByRole('alert');
+	expect(pastAlert.className).toContain('banner bad small');
+	expect(pastAlert.textContent).toContain('Pick a UTC time after now.');
+	expect(until.getAttribute('aria-invalid')).toBe('true');
+	expect(descriptionOf(until)[0]).toBe('Pick a UTC time after now.');
+	expect(descriptionOf(until)[1]).toContain('Times are in UTC');
+
+	await submit(modal);
+	expect(get).not.toHaveBeenCalled();
+	expect(createMcpToken).not.toHaveBeenCalled();
+	expect(document.activeElement).toBe(until);
+
+	await type('Ends at (UTC)', '2027-01-25T08:46', modal);
+	const maxAlert = within(modal).getByRole('alert');
+	expect(maxAlert.className).toContain('banner bad small');
+	expect(maxAlert.textContent).toContain('at most 30 days (720 hours)');
+
+	await submit(modal);
+	expect(get).not.toHaveBeenCalled();
+	expect(createMcpToken).not.toHaveBeenCalled();
+
+	await type('Ends at (UTC)', '2026-12-26T08:46', modal);
+	expect(within(modal).queryByRole('alert')).toBeNull();
+	await type('Ends at (UTC)', '2027-01-25T08:45', modal);
+	expect(within(modal).queryByRole('alert')).toBeNull();
+
+	await press('7 days', modal);
+	expect(within(modal).queryByRole('alert')).toBeNull();
+	await submit(modal);
+	await waitFor(() => expect(createMcpToken).toHaveBeenCalledOnce());
+	expect(get).toHaveBeenCalledOnce();
+	expect(sent(createMcpToken)).toMatchObject({
+		name: 'laptop',
+		expiresAt: at('2027-01-02T08:45:00Z')
+	});
+});
+
+test('reveal card shows setup config, copies placeholder, and guards navigation', async () => {
+	vi.useFakeTimers();
+	vi.setSystemTime(NOW);
+	const writeText = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue();
+	const confirm = vi.fn(() => false);
+	vi.stubGlobal('confirm', confirm);
+
+	await openCreateDialog();
+	expect(cancels('link')).toBe(false);
+	expect(cancels('leave')).toBe(false);
+
+	await type('Name', 'laptop', dialog());
+	await submit();
+	await screen.findByText(MCP_TOKEN);
+
+	expect(screen.getByText('Connect your MCP client')).toBeTruthy();
+	expect(screen.getByText('POST /mcp')).toBeTruthy();
+	expect(screen.getByText('Authorization: Bearer ${SERIALMINT_MCP_TOKEN}')).toBeTruthy();
+	const pre = document.querySelector('pre.setup-code');
+	expect(pre?.textContent).toContain('"mcpServers"');
+	expect(pre?.textContent).toContain('${SERIALMINT_MCP_TOKEN}');
+	expect(pre?.textContent).not.toContain(MCP_TOKEN);
+
+	await press('Copy config');
+	expect(writeText).toHaveBeenCalledOnce();
+	const copied = writeText.mock.calls[0]?.[0] ?? '';
+	expect(copied).toContain('"mcpServers"');
+	expect(copied).toContain('${SERIALMINT_MCP_TOKEN}');
+	expect(copied).not.toContain(MCP_TOKEN);
+	expect(notice.spoken).toEqual({ tone: 'good', text: 'Copied MCP client config' });
+	await fireEvent.blur(await screen.findByRole('button', { name: 'Copied' }));
+	expect(screen.getByRole('button', { name: 'Copy config' })).toBeTruthy();
+
+	expect(cancels('link')).toBe(true);
+	expect(confirm).toHaveBeenCalledTimes(1);
+	confirm.mockReturnValueOnce(true);
+	expect(cancels('link')).toBe(false);
+	expect(confirm).toHaveBeenCalledTimes(2);
+	expect(cancels('leave')).toBe(true);
+	expect(confirm).toHaveBeenCalledTimes(2);
+
+	await press('I saved it');
+	expect(cancels('link')).toBe(false);
+	expect(cancels('leave')).toBe(false);
+	expect(confirm).toHaveBeenCalledTimes(2);
+});
+
+test('failed config copy stays alerted on blur and clears after a retry succeeds', async () => {
+	vi.useFakeTimers();
+	vi.setSystemTime(NOW);
+	const writeText = vi.spyOn(navigator.clipboard, 'writeText');
+	writeText.mockRejectedValueOnce(new Error('denied')).mockResolvedValueOnce();
+
+	await openCreateDialog();
+	await type('Name', 'laptop', dialog());
+	await submit();
+	await screen.findByText(MCP_TOKEN);
+
+	await press('Copy config');
+	const alert = await screen.findByRole('alert');
+	expect(alert.textContent).toContain('Could not copy the client config.');
+	await fireEvent.blur(screen.getByRole('button', { name: 'Copy config' }));
+	expect(screen.getByRole('alert')).toBeTruthy();
+
+	await press('Copy config');
+	await screen.findByRole('button', { name: 'Copied' });
+	expect(screen.queryByRole('alert')).toBeNull();
+});
+
+test('late clipboard settlement after saving does not leak into a later reveal', async () => {
+	vi.useFakeTimers();
+	vi.setSystemTime(NOW);
+	let settleFirst: (() => void) | undefined;
+	const firstCopy = new Promise<void>((resolve) => {
+		settleFirst = resolve;
+	});
+	vi.spyOn(navigator.clipboard, 'writeText').mockReturnValueOnce(firstCopy);
+
+	const { createMcpToken } = await openCreateDialog();
+	await type('Name', 'first', dialog());
+	await submit();
+	await screen.findByText(MCP_TOKEN);
+
+	await press('Copy config');
+	await press('I saved it');
+
+	await press('Create a token');
+	await type('Name', 'second', dialog());
+	await submit();
+	await waitFor(() => expect(createMcpToken).toHaveBeenCalledTimes(2));
+	await screen.findByText('The token second');
+
+	settleFirst?.();
+	await Promise.resolve();
+	expect(screen.getByRole('button', { name: 'Copy config' })).toBeTruthy();
+	expect(screen.queryByRole('button', { name: 'Copied' })).toBeNull();
+});
+
+test('edits during passkey approval do not alter the validated token request', async () => {
+	vi.useFakeTimers({ toFake: ['Date'] });
+	vi.setSystemTime(NOW);
+	let markStarted: (() => void) | undefined;
+	const started = new Promise<void>((resolve) => {
+		markStarted = resolve;
+	});
+	let finishPasskey: (() => void) | undefined;
+	const { get } = passkey();
+	const original = get.getMockImplementation();
+	if (original === undefined) throw new Error('missing passkey mock');
+	get.mockImplementation((...args) => {
+		markStarted?.();
+		return new Promise((resolve, reject) => {
+			finishPasskey = () => {
+				Promise.resolve(original(...args)).then(resolve, reject);
+			};
+		});
+	});
+	const createMcpToken = vi.fn(() => ({ publicId: 'id-1', token: MCP_TOKEN }));
+	await signedIn(['ListMcpTokens', 'CreateMcpToken'], {
+		listMcpTokens: () => ({ tokens: [] }),
+		createMcpToken
+	});
+	render(McpTokens);
+	await screen.findByText('Nobody has made an MCP token yet.');
+	await press('Create a token');
+
+	const modal = dialog();
+	await type('Name', 'laptop', modal);
+	await submit(modal);
+	await started;
+	expect(get).toHaveBeenCalledOnce();
+
+	await type('Name', 'changed-mid-ceremony', modal);
+	await type('Ends at (UTC)', '2026-12-26T08:45', modal);
+	finishPasskey?.();
+
+	await waitFor(() => expect(createMcpToken).toHaveBeenCalledOnce());
+	expect(sent(createMcpToken)).toMatchObject({
+		name: 'laptop',
+		expiresAt: at('2027-01-02T08:45:00Z')
+	});
+	expect(await screen.findByText('The token laptop')).toBeTruthy();
+});
+
+test('UTC clock interval runs only while the create dialog is open', async () => {
+	vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+	vi.setSystemTime(NOW);
+
+	await signedIn(['ListMcpTokens', 'CreateMcpToken'], {
+		listMcpTokens: () => ({ tokens: [] })
+	});
+	render(McpTokens);
+	await screen.findByText('Nobody has made an MCP token yet.');
+	expect(vi.getTimerCount()).toBe(0);
+
+	await press('Create a token');
+	expect(vi.getTimerCount()).toBe(1);
+
+	await press('Cancel', dialog());
+	expect(vi.getTimerCount()).toBe(0);
+});
