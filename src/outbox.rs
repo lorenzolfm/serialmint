@@ -240,15 +240,22 @@ impl Outbox {
         Self { maintain_every: every, ..self }
     }
 
-    #[cfg(feature = "testing")]
+    #[cfg_attr(
+        not(feature = "testing"),
+        expect(
+            clippy::unused_self,
+            reason = "reads self.maintain_every under the testing feature"
+        )
+    )]
     const fn maintain_every(&self) -> std::time::Duration {
-        self.maintain_every
-    }
-
-    #[cfg(not(feature = "testing"))]
-    #[expect(clippy::unused_self, reason = "reads self.maintain_every under the testing feature")]
-    const fn maintain_every(&self) -> std::time::Duration {
-        MAINTAIN_EVERY
+        #[cfg(feature = "testing")]
+        {
+            self.maintain_every
+        }
+        #[cfg(not(feature = "testing"))]
+        {
+            MAINTAIN_EVERY
+        }
     }
 
     #[must_use]
