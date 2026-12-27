@@ -5,6 +5,8 @@ pub const PAGE_ROWS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(100).u
 
 pub const PAGE_ROWS_DEFAULT: std::num::NonZeroU16 = std::num::NonZeroU16::new(50).unwrap();
 
+const NANOSECONDS_PER_MICROSECOND: u32 = 1_000;
+
 const _: () = assert!(PAGE_ROWS_DEFAULT.get() <= PAGE_ROWS_MAX.get());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +43,7 @@ impl PageSize {
 
     #[must_use]
     pub const fn get(self) -> std::num::NonZeroU16 {
+        assert!(self.0.get() <= PAGE_ROWS_MAX.get());
         self.0
     }
 }
@@ -83,8 +86,12 @@ impl TimeRange {
 }
 
 fn microsecond_floor(at: time::OffsetDateTime) -> time::OffsetDateTime {
-    let remainder = at.nanosecond() % 1_000;
-    at - time::Duration::nanoseconds(i64::from(remainder))
+    let remainder = at.nanosecond() % NANOSECONDS_PER_MICROSECOND;
+    let floored = at - time::Duration::nanoseconds(i64::from(remainder));
+    assert_eq!(floored.nanosecond() % NANOSECONDS_PER_MICROSECOND, 0);
+    assert!(floored <= at);
+    assert!(at - floored < time::Duration::MICROSECOND);
+    floored
 }
 
 #[derive(Debug, Clone, Copy, diesel::expression::ValidGrouping)]
@@ -117,7 +124,30 @@ impl diesel::query_builder::QueryFragment<diesel::pg::Pg> for PlannedForItsValue
 
 type NeverAggregate = diesel::expression::is_aggregate::Never;
 
-pub(crate) fn apply_order<'a, SqlType, From, IdColumn, Id>(
+pub(crate) trait PaginationKey:
+    diesel::expression::Expression<SqlType = diesel::sql_types::BigInt> + Copy + Send
+{
+    type Id: diesel::expression::AsExpression<diesel::sql_types::BigInt> + Copy + Ord;
+}
+
+impl PaginationKey for crate::schema::admin_logs::id {
+    type Id = crate::types::AdminLogId;
+}
+
+impl PaginationKey for crate::schema::mcp_calls::id {
+    type Id = crate::types::McpCallId;
+}
+
+pub(crate) trait PaginationTimestamp:
+    diesel::expression::Expression<SqlType = diesel::sql_types::Timestamptz> + Copy + Send
+{
+}
+
+impl PaginationTimestamp for crate::schema::admin_logs::at {}
+
+impl PaginationTimestamp for crate::schema::mcp_calls::at {}
+
+pub(crate) fn apply_order<'a, SqlType, From, IdColumn>(
     query: diesel::query_builder::BoxedSelectStatement<
         'a,
         SqlType,
@@ -125,7 +155,7 @@ pub(crate) fn apply_order<'a, SqlType, From, IdColumn, Id>(
         diesel::pg::Pg,
     >,
     id_column: IdColumn,
-    order: Order<Id>,
+    order: Order<IdColumn::Id>,
 ) -> diesel::query_builder::BoxedSelectStatement<
     'a,
     SqlType,
@@ -134,21 +164,20 @@ pub(crate) fn apply_order<'a, SqlType, From, IdColumn, Id>(
 >
 where
     From: diesel::query_source::QuerySource,
-    IdColumn: diesel::expression::Expression<SqlType = diesel::sql_types::BigInt>
+    IdColumn: PaginationKey
         + diesel::expression::AppearsOnTable<From>
         + diesel::expression::ValidGrouping<(), IsAggregate = diesel::expression::is_aggregate::No>
         + diesel::query_builder::QueryFragment<diesel::pg::Pg>
         + diesel::query_builder::QueryId
-        + Copy
-        + Send
         + 'a,
-    Id: diesel::expression::AsExpression<diesel::sql_types::BigInt> + 'a,
-    Id::Expression: diesel::expression::AppearsOnTable<From>
-        + diesel::expression::ValidGrouping<(), IsAggregate = NeverAggregate>
-        + diesel::query_builder::QueryFragment<diesel::pg::Pg>
-        + diesel::query_builder::QueryId
-        + Send
-        + 'a,
+    IdColumn::Id: 'a,
+    <IdColumn::Id as diesel::expression::AsExpression<diesel::sql_types::BigInt>>::Expression:
+        diesel::expression::AppearsOnTable<From>
+            + diesel::expression::ValidGrouping<(), IsAggregate = NeverAggregate>
+            + diesel::query_builder::QueryFragment<diesel::pg::Pg>
+            + diesel::query_builder::QueryId
+            + Send
+            + 'a,
 {
     let mut query = query.filter(PlannedForItsValues);
     match order {
@@ -185,13 +214,11 @@ pub(crate) fn apply_time_range<'a, SqlType, From, AtColumn>(
 >
 where
     From: diesel::query_source::QuerySource,
-    AtColumn: diesel::expression::Expression<SqlType = diesel::sql_types::Timestamptz>
+    AtColumn: PaginationTimestamp
         + diesel::expression::AppearsOnTable<From>
         + diesel::expression::ValidGrouping<(), IsAggregate = diesel::expression::is_aggregate::No>
         + diesel::query_builder::QueryFragment<diesel::pg::Pg>
         + diesel::query_builder::QueryId
-        + Copy
-        + Send
         + 'a,
 {
     assert!(time_range.from.zip(time_range.to).is_none_or(|(from, to)| from <= to));
@@ -221,6 +248,7 @@ pub(crate) fn check_page_invariants<Row, Id, F>(
     F: Fn(&Row) -> (Id, time::OffsetDateTime),
 {
     let page_rows_max = usize::from(page_size.get().get());
+    assert!(page_rows_max <= usize::from(PAGE_ROWS_MAX.get()));
     assert!(rows.len() <= page_rows_max);
     if has_more {
         assert_eq!(rows.len(), page_rows_max);
@@ -281,6 +309,8 @@ mod tests {
         let sub_us = t1 + time::Duration::nanoseconds(1_456);
         assert_eq!(super::microsecond_floor(sub_us), t1 + time::Duration::microseconds(1));
         assert_eq!(super::microsecond_floor(t1), t1);
+        let pre_epoch = timestamp(-1) + time::Duration::nanoseconds(456);
+        assert_eq!(super::microsecond_floor(pre_epoch), timestamp(-1));
     }
 
     #[test]
@@ -293,18 +323,33 @@ mod tests {
             super::Order::Asc { after: Some(crate::types::AdminLogId::from_positive(7).unwrap()) },
         );
         let from = timestamp(1_700_000_010) + time::Duration::nanoseconds(500);
-        let to = timestamp(1_700_000_020);
+        let to = timestamp(1_700_000_020) + time::Duration::nanoseconds(750);
         let filtered = super::apply_time_range(
             ordered,
             crate::schema::admin_logs::at,
             super::TimeRange::new(Some(from), Some(to)).unwrap(),
         );
+        assert_eq!(
+            diesel::query_builder::QueryFragment::<diesel::pg::Pg>::is_safe_to_cache_prepared(
+                &filtered,
+                &diesel::pg::Pg,
+            ),
+            Ok(false),
+        );
         let sql = diesel::debug_query::<diesel::pg::Pg, _>(&filtered).to_string();
         assert!(sql.contains("TRUE"), "{sql}");
         assert!(sql.contains("ORDER BY \"admin_logs\".\"id\" ASC"), "{sql}");
-        assert!(sql.contains("\"admin_logs\".\"id\" >"), "{sql}");
-        assert!(sql.contains("\"admin_logs\".\"at\" >"), "{sql}");
-        assert!(sql.contains("\"admin_logs\".\"at\" <="), "{sql}");
+        assert!(sql.contains("\"admin_logs\".\"id\" > $"), "{sql}");
+        assert!(sql.contains("\"admin_logs\".\"at\" > $"), "{sql}");
+        assert!(sql.contains("\"admin_logs\".\"at\" <= $"), "{sql}");
+        assert!(
+            sql.contains(&format!("{:?}", timestamp(1_700_000_010))),
+            "expected floored from bind in SQL: {sql}",
+        );
+        assert!(
+            sql.contains(&format!("{:?}", timestamp(1_700_000_020))),
+            "expected floored to bind in SQL: {sql}",
+        );
 
         let exact_base =
             crate::schema::admin_logs::table.select(crate::schema::admin_logs::id).into_boxed();
@@ -322,8 +367,34 @@ mod tests {
         );
         let exact_sql = diesel::debug_query::<diesel::pg::Pg, _>(&exact).to_string();
         assert!(exact_sql.contains("ORDER BY \"admin_logs\".\"id\" DESC"), "{exact_sql}");
-        assert!(exact_sql.contains("\"admin_logs\".\"id\" <"), "{exact_sql}");
-        assert!(exact_sql.contains("\"admin_logs\".\"at\" >="), "{exact_sql}");
+        assert!(exact_sql.contains("\"admin_logs\".\"id\" < $"), "{exact_sql}");
+        assert!(exact_sql.contains("\"admin_logs\".\"at\" >= $"), "{exact_sql}");
+
+        let unbounded_asc = super::apply_order(
+            crate::schema::admin_logs::table.select(crate::schema::admin_logs::id).into_boxed(),
+            crate::schema::admin_logs::id,
+            super::Order::Asc { after: None },
+        );
+        let unbounded_asc_sql =
+            diesel::debug_query::<diesel::pg::Pg, _>(&unbounded_asc).to_string();
+        assert!(
+            unbounded_asc_sql.contains("ORDER BY \"admin_logs\".\"id\" ASC"),
+            "{unbounded_asc_sql}",
+        );
+        assert!(!unbounded_asc_sql.contains("\"admin_logs\".\"id\" >"), "{unbounded_asc_sql}");
+
+        let unbounded_desc = super::apply_order(
+            crate::schema::admin_logs::table.select(crate::schema::admin_logs::id).into_boxed(),
+            crate::schema::admin_logs::id,
+            super::Order::Desc { before: None },
+        );
+        let unbounded_desc_sql =
+            diesel::debug_query::<diesel::pg::Pg, _>(&unbounded_desc).to_string();
+        assert!(
+            unbounded_desc_sql.contains("ORDER BY \"admin_logs\".\"id\" DESC"),
+            "{unbounded_desc_sql}",
+        );
+        assert!(!unbounded_desc_sql.contains("\"admin_logs\".\"id\" <"), "{unbounded_desc_sql}");
     }
 
     #[test]
@@ -433,6 +504,34 @@ mod tests {
             false,
             super::Order::Desc { before: None },
             super::PageSize::new(2).unwrap(),
+            super::TimeRange::default(),
+            |row| *row,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "row_id > id")]
+    fn check_page_invariants_rejects_row_not_after_asc_cursor() {
+        let rows = [page_row(5, 1_700_000_010)];
+        super::check_page_invariants(
+            &rows,
+            false,
+            super::Order::Asc { after: Some(5) },
+            super::PageSize::new(1).unwrap(),
+            super::TimeRange::default(),
+            |row| *row,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "row_id < id")]
+    fn check_page_invariants_rejects_row_not_before_desc_cursor() {
+        let rows = [page_row(5, 1_700_000_010)];
+        super::check_page_invariants(
+            &rows,
+            false,
+            super::Order::Desc { before: Some(5) },
+            super::PageSize::new(1).unwrap(),
             super::TimeRange::default(),
             |row| *row,
         );
