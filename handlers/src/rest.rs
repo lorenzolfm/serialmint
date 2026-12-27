@@ -89,7 +89,7 @@ pub mod budgeted {
 
         pub(super) fn into_router(
             self,
-            wrap: fn(axum::Router<S>) -> axum::Router<S>,
+            mut wrap: impl FnMut(axum::Router<S>) -> axum::Router<S>,
         ) -> axum::Router<S> {
             let mut merged = axum::Router::new();
             for group in self.0 {
@@ -269,31 +269,15 @@ async fn fallback_no_method(uri: axum::http::Uri) -> axum::response::Response {
         .await
 }
 
-#[cfg(feature = "testing")]
-fn with_read_body<S: Clone + Send + Sync + 'static>(
-    routes: budgeted::BudgetedRouter<S>,
-) -> axum::Router<S> {
-    let body = axum::middleware::from_fn(read_body);
+fn with_body_layer<S, F, Fut>(routes: budgeted::BudgetedRouter<S>, middleware: F) -> axum::Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+    F: Fn(axum::extract::Request, axum::middleware::Next) -> Fut + Clone + Send + Sync + 'static,
+    Fut: std::future::Future<Output = axum::response::Response> + Send + 'static,
+{
+    let body = axum::middleware::from_fn(middleware);
     routes
-        .into_router(|group| group.layer(axum::middleware::from_fn(read_body)))
-        .fallback(
-            fallback_no_route
-                .layer(body.clone())
-                .layer(axum::extract::DefaultBodyLimit::max(BODY_MAX.get())),
-        )
-        .method_not_allowed_fallback(
-            fallback_no_method
-                .layer(body)
-                .layer(axum::extract::DefaultBodyLimit::max(BODY_MAX.get())),
-        )
-}
-
-fn with_in_service<S: Clone + Send + Sync + 'static, C: InService + Clone>(
-    routes: budgeted::BudgetedRouter<S>,
-) -> axum::Router<S> {
-    let body = axum::middleware::from_fn(in_service::<C>);
-    routes
-        .into_router(|group| group.layer(axum::middleware::from_fn(in_service::<C>)))
+        .into_router(|group| group.layer(body.clone()))
         .fallback(
             fallback_no_route
                 .layer(body.clone())
@@ -326,8 +310,10 @@ fn outer_layers<S: Clone + Send + Sync + 'static>(routes: axum::Router<S>) -> ax
 #[cfg(feature = "testing")]
 pub fn router(state: crate::state::AppState, draining: stop::Draining) -> axum::Router {
     let limits = quote_limit::QuoteLimits::DEFAULT;
-    let routes =
-        with_read_body(app_routes(draining, ws::WsLimits::DEFAULT, limits, &state.trusted_proxies));
+    let routes = with_body_layer(
+        app_routes(draining, ws::WsLimits::DEFAULT, limits, &state.trusted_proxies),
+        read_body,
+    );
     outer_layers(
         limited(routes, limits.requests, &state.trusted_proxies)
             .layer(axum::middleware::from_fn(from_loopback)),
@@ -358,8 +344,10 @@ fn served_within<C: InService + Clone>(
     ws_limits: ws::WsLimits,
     limits: quote_limit::QuoteLimits,
 ) -> Served<C> {
-    let in_service =
-        with_in_service::<_, C>(app_routes(draining, ws_limits, limits, &state.trusted_proxies));
+    let in_service = with_body_layer(
+        app_routes(draining, ws_limits, limits, &state.trusted_proxies),
+        in_service::<C>,
+    );
     let router = outer_layers(limited(in_service, limits.requests, &state.trusted_proxies));
     Served { router: router.with_state(state), _connection: std::marker::PhantomData }
 }
@@ -369,7 +357,7 @@ pub fn served<S: Clone + Send + Sync + 'static, C: InService + Clone>(
     routes: budgeted::BudgetedRouter<S>,
 ) -> Served<C, S> {
     Served {
-        router: outer_layers(with_in_service::<S, C>(routes)),
+        router: outer_layers(with_body_layer(routes, in_service::<C>)),
         _connection: std::marker::PhantomData,
     }
 }
@@ -390,14 +378,18 @@ fn matched_route(extensions: &axum::http::Extensions) -> Option<&str> {
     extensions.get::<axum::extract::MatchedPath>().map(axum::extract::MatchedPath::as_str)
 }
 
-async fn buffer_body(
-    parts: &axum::http::request::Parts,
-    body: axum::body::Body,
-    boundary: ErrorBoundary,
-) -> Result<axum::body::Bytes, axum::response::Response> {
-    axum::body::Bytes::from_request(axum::extract::Request::from_parts(parts.clone(), body), &())
-        .await
-        .map_err(|rejection| boundary.bytes_rejection(rejection))
+async fn buffer_request(
+    request: axum::extract::Request,
+) -> Result<(axum::extract::Request, ErrorBoundary), axum::response::Response> {
+    let (parts, body) = request.into_parts();
+    let boundary = ErrorBoundary::for_path(parts.uri.path());
+    let whole = axum::body::Bytes::from_request(
+        axum::extract::Request::from_parts(parts.clone(), body),
+        &(),
+    )
+    .await
+    .map_err(|rejection| boundary.bytes_rejection(rejection))?;
+    Ok((axum::extract::Request::from_parts(parts, axum::body::Body::from(whole)), boundary))
 }
 
 #[cfg(feature = "testing")]
@@ -417,13 +409,11 @@ async fn read_body(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    let (parts, body) = request.into_parts();
-    let boundary = ErrorBoundary::for_path(parts.uri.path());
-    let whole = match buffer_body(&parts, body, boundary).await {
-        Ok(whole) => whole,
+    let (request, _) = match buffer_request(request).await {
+        Ok(buffered) => buffered,
         Err(response) => return response,
     };
-    next.run(axum::extract::Request::from_parts(parts, axum::body::Body::from(whole))).await
+    next.run(request).await
 }
 
 pub(crate) fn enter<C: InService + Clone>(extensions: &axum::http::Extensions) -> Option<C::Guard> {
@@ -438,18 +428,15 @@ async fn in_service<C: InService + Clone>(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    let (parts, body) = request.into_parts();
-    let boundary = ErrorBoundary::for_path(parts.uri.path());
-    let whole = match buffer_body(&parts, body, boundary).await {
-        Ok(whole) => whole,
+    let (request, boundary) = match buffer_request(request).await {
+        Ok(buffered) => buffered,
         Err(response) => return response,
     };
-    let Some(in_service) = enter::<C>(&parts.extensions) else {
+    let Some(in_service) = enter::<C>(request.extensions()) else {
         return boundary.internal();
     };
-    assert!(parts.extensions.get::<UpgradeHold>().is_some());
-    let response =
-        next.run(axum::extract::Request::from_parts(parts, axum::body::Body::from(whole))).await;
+    assert!(request.extensions().get::<UpgradeHold>().is_some());
+    let response = next.run(request).await;
     drop(in_service);
     response
 }
@@ -725,6 +712,165 @@ mod tests {
                 super::ErrorBoundary::for_path(plain_path),
                 super::ErrorBoundary::Plain,
                 "{plain_path}"
+            );
+        }
+    }
+
+    fn test_app_state() -> crate::state::AppState {
+        let wait = database::WaitTimeout::new(WAIT_MAX).unwrap();
+        let database = database::testing::pool(
+            "postgres://serialmint@127.0.0.1:1/serialmint",
+            std::num::NonZeroU16::MIN,
+            wait,
+        );
+        let mint_keys =
+            std::sync::Arc::new(features::keysets::MintKeys::new(cashu::testing::seed()).unwrap());
+        crate::state::AppState {
+            database: database.unwrap(),
+            mint_keys,
+            mint_version: env!("CARGO_PKG_VERSION"),
+            operator_info: std::sync::Arc::default(),
+            operational_controls: features::operational_controls::ControlsCache::default(),
+            mint_limits: features::mint::MintLimits::default(),
+            melt_limits: features::melt::MeltLimits::default(),
+            unix_seconds_now: || 0,
+            mint_quote_watch: features::watch::Hub::stopped(),
+            melt_quote_watch: features::watch::Hub::stopped(),
+            proof_state_watch: features::watch::Hub::stopped(),
+            lightning_node_info: crate::state::test_node_info(),
+            trusted_proxies: std::sync::Arc::new(features::forwarded::TrustedProxies::none()),
+        }
+    }
+
+    async fn response_json(response: axum::response::Response) -> serde_json::Value {
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn router_and_served_match_on_404_405_and_oversized_body_rejections() {
+        let tasks = stop::Tasks::new();
+        let (draining, _drain) = stop::Draining::within(&tasks);
+        let test_router = crate::rest::router(test_app_state(), draining);
+        let served = crate::rest::served::<(), Dummy>(crate::rest::budgeted::BudgetedRouter::new(
+            database::Budget::of(0),
+            axum::Router::new()
+                .route("/healthz", axum::routing::get(|| async { axum::http::StatusCode::OK }))
+                .route("/v1/info", axum::routing::get(|| async { axum::http::StatusCode::OK })),
+        ));
+        let peer = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let connection = served.for_connection(Dummy, peer);
+
+        let fallback_cases = [
+            (
+                axum::http::Method::GET,
+                "/missing",
+                axum::http::StatusCode::NOT_FOUND,
+                serde_json::json!({ "message": crate::rest::NO_ROUTE_MESSAGE }),
+            ),
+            (
+                axum::http::Method::GET,
+                "/v1/missing",
+                axum::http::StatusCode::NOT_FOUND,
+                serde_json::json!({
+                    "detail": crate::rest::NO_ROUTE_MESSAGE,
+                    "code": crate::rest::cashu::GENERIC_ERROR_CODE,
+                }),
+            ),
+            (
+                axum::http::Method::POST,
+                "/healthz",
+                axum::http::StatusCode::METHOD_NOT_ALLOWED,
+                serde_json::json!({ "message": crate::rest::NO_METHOD_MESSAGE }),
+            ),
+            (
+                axum::http::Method::POST,
+                "/v1/info",
+                axum::http::StatusCode::METHOD_NOT_ALLOWED,
+                serde_json::json!({
+                    "detail": crate::rest::NO_METHOD_MESSAGE,
+                    "code": crate::rest::cashu::GENERIC_ERROR_CODE,
+                }),
+            ),
+        ];
+
+        for (method, path, expected_status, expected_body) in fallback_cases {
+            let make_request = || {
+                axum::http::Request::builder()
+                    .method(method.clone())
+                    .uri(path)
+                    .body(axum::body::Body::empty())
+                    .unwrap()
+            };
+
+            let router_response = test_router.clone().oneshot(make_request()).await.unwrap();
+            assert_eq!(router_response.status(), expected_status, "router {method} {path}");
+            assert_eq!(
+                response_json(router_response).await,
+                expected_body,
+                "router {method} {path}"
+            );
+
+            let served_response = connection.clone().oneshot(make_request()).await.unwrap();
+            assert_eq!(served_response.status(), expected_status, "served {method} {path}");
+            assert_eq!(
+                response_json(served_response).await,
+                expected_body,
+                "served {method} {path}"
+            );
+        }
+
+        let oversized = vec![b'a'; crate::rest::BODY_MAX.get() + 1];
+        for (path, is_cashu) in
+            [("/missing", false), ("/v1/missing", true), ("/healthz", false), ("/v1/info", true)]
+        {
+            let make_request = || {
+                axum::http::Request::post(path)
+                    .body(axum::body::Body::from(oversized.clone()))
+                    .unwrap()
+            };
+
+            let router_response = test_router.clone().oneshot(make_request()).await.unwrap();
+            assert_eq!(
+                router_response.status(),
+                axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+                "router POST {path}"
+            );
+            let router_body = response_json(router_response).await;
+
+            let served_response = connection.clone().oneshot(make_request()).await.unwrap();
+            assert_eq!(
+                served_response.status(),
+                axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+                "served POST {path}"
+            );
+            let served_body = response_json(served_response).await;
+
+            assert_eq!(router_body, served_body, "POST {path}");
+            if is_cashu {
+                assert_eq!(
+                    router_body,
+                    serde_json::json!({
+                        "detail": "request body is too large",
+                        "code": crate::rest::cashu::GENERIC_ERROR_CODE,
+                    }),
+                    "POST {path}"
+                );
+            } else {
+                assert!(router_body.get("message").is_some(), "POST {path}: {router_body}");
+                assert!(router_body.get("detail").is_none(), "POST {path}: {router_body}");
+            }
+
+            let untracked_response = served.router.clone().oneshot(make_request()).await.unwrap();
+            assert_eq!(
+                untracked_response.status(),
+                axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+                "untracked served POST {path}"
+            );
+            assert_eq!(
+                response_json(untracked_response).await,
+                served_body,
+                "untracked served POST {path}"
             );
         }
     }
