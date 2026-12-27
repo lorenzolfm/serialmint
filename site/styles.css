@@ -777,7 +777,28 @@ footer {
   }
 }
 @media (forced-colors: active) {
-  .poster h3 > span {
+  .poster h3 > span:nth-child(n) {
+    padding-bottom: 0;
+    margin-bottom: 0;
+    background: none;
+    background-clip: border-box;
+    -webkit-background-clip: border-box;
     color: CanvasText;
+    line-height: normal;
+  }
+  .asks summary::after {
+    content: "+";
+    content: "+" / "";
+    display: grid;
+    place-items: center;
+    background: none;
+    color: currentcolor;
+    line-height: 1;
+  }
+  .only s {
+    text-decoration: line-through;
+  }
+  .only s::after {
+    display: none;
   }
 }
