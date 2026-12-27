@@ -25,16 +25,24 @@ function copying() {
   for (const button of document.querySelectorAll("[data-copy]")) {
     const source = document.getElementById(button.dataset.copy);
     if (!source) continue;
+    const status = button.parentElement?.querySelector('[role="status"]');
+    let resetTimer;
     button.hidden = false;
     button.addEventListener("click", async () => {
+      clearTimeout(resetTimer);
+      if (status) status.textContent = "";
       try {
         await navigator.clipboard.writeText(source.textContent.trim());
         button.textContent = "Copied";
+        if (status) status.textContent = "Copied install commands.";
       } catch {
         button.textContent = "Select it by hand";
+        if (status) status.textContent = "Could not copy. Select the commands by hand.";
       }
-      setTimeout(() => {
+      clearTimeout(resetTimer);
+      resetTimer = setTimeout(() => {
         button.textContent = "Copy";
+        if (status) status.textContent = "";
       }, 2000);
     });
   }
