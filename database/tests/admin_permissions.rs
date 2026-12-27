@@ -862,31 +862,59 @@ async fn live_and_past_filters_partition_grants_and_live_fits_in_one_page() {
     assert_eq!(all_ids, combined);
 }
 
+const SEED_INDEX_PERMISSIONS: &str = "
+    INSERT INTO admin_users (
+      public_id, created_at, email, email_blind_index, created_on_host
+    )
+    SELECT
+      ('01a1bb07-9a00-7e5f-8a6b-' || lpad(to_hex(n), 12, '0'))::uuid,
+      TIMESTAMPTZ '2026-11-08 12:00:00+00',
+      decode(rpad('0001', 62, '0'), 'hex'),
+      decode(lpad(to_hex(n), 64, '0'), 'hex'),
+      'serialmint-7d9f8b6c4-x2k8q'
+    FROM generate_series(1, 101) AS n;
+    INSERT INTO admin_user_permissions (
+      admin_user_id, method, granted_at, granted_by_admin_user_id,
+      revoked_at, revoked_by_admin_user_id
+    )
+    SELECT
+      2 + (n % 100),
+      '/serialmint.admin.v1.AdminService/ListPermissions',
+      TIMESTAMPTZ '2026-11-08 12:00:00+00',
+      1,
+      TIMESTAMPTZ '2026-11-08 12:00:00+00',
+      1
+    FROM generate_series(0, 27999) AS n;
+    INSERT INTO admin_user_permissions (
+      admin_user_id, method, granted_at, granted_by_admin_user_id
+    )
+    VALUES (
+      2,
+      '/serialmint.admin.v1.AdminService/GrantPermission',
+      TIMESTAMPTZ '2026-11-08 12:00:00+00',
+      1
+    );
+    ANALYZE admin_users;
+    ANALYZE admin_user_permissions";
+
 #[tokio::test]
 async fn list_granted_to_uses_indexes_without_sorting_for_live_and_past_queries() {
     let setup = setup().await.unwrap();
-    let (first, _) = granting(&setup).await.unwrap();
-    let target = admin(&setup, "target@example.com").await.unwrap();
-    let noise = admin(&setup, "noise@example.com").await.unwrap();
-    for _ in 0..120 {
-        let id = grant(&setup, target.id, LIST, first.id, None).await.unwrap();
-        revoke(&setup, id, first.id).await.unwrap();
-        let other_id = grant(&setup, noise.id, LIST, first.id, None).await.unwrap();
-        revoke(&setup, other_id, first.id).await.unwrap();
-    }
-    grant(&setup, target.id, GRANT, first.id, None).await.unwrap();
-
     let (client, connection) =
         tokio_postgres::connect(setup.test_database.url(), tokio_postgres::NoTls).await.unwrap();
     let connection = tokio::spawn(connection);
-    client
-        .batch_execute(
-            "ANALYZE admin_users; ANALYZE admin_user_permissions; \
-             SET enable_seqscan = off; SET enable_bitmapscan = off",
+    client.batch_execute(SEED_INDEX_PERMISSIONS).await.unwrap();
+    let target_id: i32 = client
+        .query_one(
+            "SELECT id FROM admin_users WHERE public_id = '01a1bb07-9a00-7e5f-8a6b-000000000002'",
+            &[],
         )
         .await
-        .unwrap();
-    let now = std::time::SystemTime::from(setup.now());
+        .unwrap()
+        .get(0);
+    let now = std::time::SystemTime::from(
+        time::OffsetDateTime::from_unix_timestamp(1_794_139_200).unwrap(),
+    );
     let retired = format!("/{}/ResolvePendingMelt", database::queries::admin_logs::SERVICE);
     let legacy_retired =
         format!("/{}/ResolvePendingMelt", database::queries::admin_logs::LEGACY_SERVICE);
@@ -905,7 +933,7 @@ async fn list_granted_to_uses_indexes_without_sorting_for_live_and_past_queries(
                AND p.method <> $4::text
              ORDER BY p.id
              LIMIT 101",
-            &[&*target.id, &now, &retired, &legacy_retired],
+            &[&target_id, &now, &retired, &legacy_retired],
         )
         .await
         .unwrap()
@@ -918,6 +946,39 @@ async fn list_granted_to_uses_indexes_without_sorting_for_live_and_past_queries(
         "expected partial index scan for live query, got:\n{live_plan}"
     );
     assert!(!live_plan.contains("Sort"), "expected no sort node for live query, got:\n{live_plan}");
+
+    let past_first_page_plan: String = client
+        .query(
+            "EXPLAIN SELECT p.id, p.method, p.granted_at, u.created_at,
+                    p.granted_by_admin_user_id, p.expires_at,
+                    p.revoked_at, p.revoked_by_admin_user_id
+             FROM admin_user_permissions p
+             INNER JOIN admin_users u ON u.id = p.admin_user_id
+             WHERE p.admin_user_id = $1
+               AND (
+                 p.revoked_at IS NOT NULL
+                 OR (p.expires_at IS NOT NULL AND p.expires_at <= $2)
+                 OR p.method = $3::text
+                 OR p.method = $4::text
+               )
+             ORDER BY p.id
+             LIMIT 101",
+            &[&target_id, &now, &retired, &legacy_retired],
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.get::<_, String>(0))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        past_first_page_plan.contains("admin_user_permissions_by_admin_user"),
+        "expected ordered index scan for first past page, got:\n{past_first_page_plan}"
+    );
+    assert!(
+        !past_first_page_plan.contains("Sort"),
+        "expected no sort node for first past page, got:\n{past_first_page_plan}"
+    );
 
     let past_plan: String = client
         .query(
@@ -936,7 +997,7 @@ async fn list_granted_to_uses_indexes_without_sorting_for_live_and_past_queries(
                )
              ORDER BY p.id
              LIMIT 101",
-            &[&*target.id, &10_i64, &now, &retired, &legacy_retired],
+            &[&target_id, &10_i64, &now, &retired, &legacy_retired],
         )
         .await
         .unwrap()
