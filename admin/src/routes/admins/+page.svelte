@@ -80,7 +80,7 @@
 							{#each all.rows as admin (admin.publicId)}
 								<tr>
 									<td>
-										<Identifier value={admin.publicId} label="admin ID" />
+										<Identifier value={admin.publicId} label="admin ID {short(admin.publicId)}" />
 										{#if admin.publicId === session.who?.publicId}<Badge>You</Badge>{/if}
 									</td>
 									<td>{redactText(admin.email)}</td>
