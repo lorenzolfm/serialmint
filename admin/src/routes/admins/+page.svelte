@@ -10,6 +10,7 @@
 	import MoreRows from '#lib/components/MoreRows.svelte';
 	import PageHead from '#lib/components/PageHead.svelte';
 	import PermissionsPanel from '#lib/components/PermissionsPanel.svelte';
+	import RefreshButton from '#lib/components/RefreshButton.svelte';
 	import { api } from '#lib/api/client.ts';
 	import { dateTime, short } from '#lib/format.ts';
 	import type { Admin } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
@@ -39,10 +40,17 @@
 </script>
 
 <PageHead title="Admins" about="Who can operate the mint, and what each of them may do.">
-	<label class="choice">
-		<input type="checkbox" bind:checked={activeOnly} onchange={() => void admins.refresh()} />
-		<span>Only active</span>
-	</label>
+	{#if session.can('ListAdmins')}
+		<label class="choice">
+			<input type="checkbox" bind:checked={activeOnly} onchange={() => void admins.refresh()} />
+			<span>Only active</span>
+		</label>
+		<RefreshButton
+			loading={admins.first.loading}
+			loadedAtMilliseconds={admins.first.snapshot?.loadedAtMilliseconds ?? null}
+			onrefresh={admins.refresh}
+		/>
+	{/if}
 </PageHead>
 
 <Gate needs="ListAdmins">

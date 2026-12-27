@@ -1,12 +1,11 @@
 <script lang="ts">
-	import { timestampFromMs } from '@bufbuild/protobuf/wkt';
 	import { onMount } from 'svelte';
 	import ActivityPanel from '#lib/components/ActivityPanel.svelte';
 	import Loadable from '#lib/components/Loadable.svelte';
 	import PageHead from '#lib/components/PageHead.svelte';
+	import RefreshButton from '#lib/components/RefreshButton.svelte';
 	import SolvencyPanel from '#lib/components/SolvencyPanel.svelte';
 	import { api } from '#lib/api/client.ts';
-	import { dateTime } from '#lib/format.ts';
 	import { Loaded } from '#lib/state/loaded.svelte.ts';
 	import { session } from '#lib/state/session.svelte.ts';
 
@@ -24,7 +23,7 @@
 			seesActivity ? activity.snapshot : null
 		].filter((one) => one !== null);
 		if (shown.length === 0) return null;
-		return timestampFromMs(Math.min(...shown.map((one) => one.loadedAtMilliseconds)));
+		return Math.min(...shown.map((one) => one.loadedAtMilliseconds));
 	});
 
 	function refresh() {
@@ -43,12 +42,7 @@
 
 <PageHead title="Dashboard" about="What the mint owes, what it holds, and how it is being used.">
 	{#if seesSolvency || seesActivity}
-		{#if oldest !== null}
-			<span class="soft small when">Updated {dateTime(oldest)}</span>
-		{/if}
-		<button type="button" disabled={refreshing} onclick={refresh}>
-			{refreshing ? 'Refreshing…' : 'Refresh'}
-		</button>
+		<RefreshButton loading={refreshing} loadedAtMilliseconds={oldest} onrefresh={refresh} />
 	{/if}
 </PageHead>
 
