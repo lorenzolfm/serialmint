@@ -1,3 +1,9 @@
+DROP INDEX mcp_call_answers_by_outcome;
+
+DROP INDEX mcp_calls_by_at;
+
+DROP INDEX mcp_calls_by_tool;
+
 ALTER DOMAIN admin_permission_method
   DROP CONSTRAINT admin_permission_method_of_a_permissioned_rpc;
 

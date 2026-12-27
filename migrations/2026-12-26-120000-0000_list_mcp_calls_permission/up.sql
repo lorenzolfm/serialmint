@@ -50,3 +50,9 @@ ALTER DOMAIN admin_permission_method
     '/serialmint.admin.v1.AdminService/RevokeMcpToken',
     '/serialmint.admin.v1.AdminService/ListMcpCalls'
   ));
+
+CREATE INDEX mcp_calls_by_tool ON mcp_calls (tool, id);
+
+CREATE INDEX mcp_calls_by_at ON mcp_calls (at, id);
+
+CREATE INDEX mcp_call_answers_by_outcome ON mcp_call_answers (outcome, mcp_call_id);

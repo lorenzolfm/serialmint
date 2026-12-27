@@ -652,8 +652,8 @@ pub enum Order {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TimeRange {
-    pub(crate) from: Option<time::OffsetDateTime>,
-    pub(crate) to: Option<time::OffsetDateTime>,
+    from: Option<time::OffsetDateTime>,
+    to: Option<time::OffsetDateTime>,
 }
 
 impl TimeRange {
@@ -668,6 +668,16 @@ impl TimeRange {
             return None;
         }
         Some(Self { from, to })
+    }
+
+    #[must_use]
+    pub const fn from(self) -> Option<time::OffsetDateTime> {
+        self.from
+    }
+
+    #[must_use]
+    pub const fn to(self) -> Option<time::OffsetDateTime> {
+        self.to
     }
 }
 

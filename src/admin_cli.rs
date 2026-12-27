@@ -3228,14 +3228,12 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
                 parts.push(format!("token_id={}", log_value(&token_public_id)));
             }
             if !req.tools.is_empty() {
-                parts.push(format!("tools={}", log_value(&req.tools.join(","))));
+                let tools: Vec<_> = req.tools.iter().map(|name| log_value(name)).collect();
+                parts.push(format!("tools={}", tools.join(",")));
             }
             if !req.outcomes.is_empty() {
-                let outcomes: Vec<&str> = req
-                    .outcomes
-                    .iter()
-                    .map(|outcome| mcp_call_outcome_label(Some(outcome)))
-                    .collect();
+                let outcomes: Vec<&str> =
+                    req.outcomes.iter().copied().map(mcp_call_outcome_kind_label).collect();
                 parts.push(format!("outcomes={}", outcomes.join(",")));
             }
             if let Some(from) = req.from {
@@ -4476,9 +4474,9 @@ fn proto_mcp_call_outcome(
     crate::proto::admin::McpCallOutcome { kind: Some(kind) }
 }
 
-fn mcp_call_outcome_label(value: Option<&crate::proto::admin::McpCallOutcome>) -> &'static str {
-    match value.and_then(|outcome| outcome.kind.as_ref()) {
-        None => "unanswered",
+const fn mcp_call_outcome_kind_label(outcome: crate::proto::admin::McpCallOutcome) -> &'static str {
+    match outcome.kind {
+        None => "unknown",
         Some(crate::proto::admin::mcp_call_outcome::Kind::Answered(())) => "answered",
         Some(crate::proto::admin::mcp_call_outcome::Kind::InvalidArguments(())) => {
             "invalid_arguments"
@@ -4491,7 +4489,22 @@ fn mcp_call_outcome_label(value: Option<&crate::proto::admin::McpCallOutcome>) -
 
 fn format_mcp_call_arguments(bytes: &[u8]) -> String {
     match std::str::from_utf8(bytes) {
-        Ok(text) => text.to_owned(),
+        Ok(text) => {
+            let mut escaped = String::with_capacity(text.len());
+            for character in text.chars() {
+                if character.is_control()
+                    || matches!(
+                        character,
+                        '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+                    )
+                {
+                    escaped.extend(character.escape_unicode());
+                } else {
+                    escaped.push(character);
+                }
+            }
+            escaped
+        },
         Err(_) => format!("0x{}", cashu::hex::encode_lowercase_slice(bytes)),
     }
 }
@@ -4536,7 +4549,7 @@ fn write_mcp_calls_list(
                 token_name: &call.token_name,
                 admin_public_id: &call.admin_public_id,
                 tool: &call.tool,
-                outcome: call.outcome.as_ref().map(|outcome| mcp_call_outcome_label(Some(outcome))),
+                outcome: call.outcome.map(mcp_call_outcome_kind_label),
                 commit: call.commit.as_deref(),
                 trace_id: call.trace_id.as_deref().map(cashu::hex::encode_lowercase_slice),
                 arguments: json_mcp_call_arguments(&call.arguments),
@@ -4556,7 +4569,7 @@ fn write_mcp_calls_list(
     } else {
         for call in &response.calls {
             let at = format_timestamp(call.at.as_ref());
-            let outcome = mcp_call_outcome_label(call.outcome.as_ref());
+            let outcome = call.outcome.map_or("unanswered", mcp_call_outcome_kind_label);
             let commit = call.commit.as_deref().unwrap_or("-");
             let trace = call
                 .trace_id
@@ -13851,7 +13864,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         let asc_text = String::from_utf8(asc_text).unwrap();
         assert!(asc_text.contains("outcome=failed"), "{asc_text}");
         assert!(asc_text.contains("arguments=0xff00"), "{asc_text}");
-        assert!(asc_text.contains("outcome=unanswered"), "{asc_text}");
+        assert!(asc_text.contains("outcome=unknown"), "{asc_text}");
         assert!(asc_text.contains("next_after: 12\n"), "{asc_text}");
 
         let mut asc_json = Vec::new();
@@ -13859,19 +13872,24 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         let asc_value: serde_json::Value = serde_json::from_slice(&asc_json).unwrap();
         assert_eq!(asc_value["next_after"], 12);
         assert_eq!(asc_value["calls"][0]["arguments"], "0xff00");
+        assert_eq!(asc_value["calls"][1]["outcome"], "unknown");
         assert_eq!(asc_value["calls"][1]["arguments"], "plain text");
 
         for outcome in database::queries::mcp_calls::Outcome::ALL {
             let wire = crate::admin_cli::proto_mcp_call_outcome(outcome);
-            assert_eq!(crate::admin_cli::mcp_call_outcome_label(Some(&wire)), outcome.label());
+            assert_eq!(crate::admin_cli::mcp_call_outcome_kind_label(wire), outcome.label());
         }
-        assert_eq!(crate::admin_cli::mcp_call_outcome_label(None), "unanswered");
         assert_eq!(
-            crate::admin_cli::mcp_call_outcome_label(Some(&crate::proto::admin::McpCallOutcome {
+            crate::admin_cli::mcp_call_outcome_kind_label(crate::proto::admin::McpCallOutcome {
                 kind: None,
-            })),
-            "unanswered",
+            }),
+            "unknown",
         );
+
+        let escaped = crate::admin_cli::format_mcp_call_arguments(
+            "{\"x\":\"\x1b[31m\n\r\u{009b}31m\u{202e}\"}".as_bytes(),
+        );
+        assert_eq!(escaped, "{\"x\":\"\\u{1b}[31m\\u{a}\\u{d}\\u{9b}31m\\u{202e}\"}");
 
         let req = crate::proto::admin::ListMcpCallsRequest {
             after: None,
@@ -13881,10 +13899,11 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                 direction: Some(crate::proto::admin::admin_log_order::Direction::Desc(())),
             }),
             token_public_id: Some("01955555-5555-7555-8555-555555555555".to_owned()),
-            tools: vec!["get_solvency".to_owned()],
+            tools: vec!["get_solvency".to_owned(), "get_controls".to_owned()],
             outcomes: database::queries::mcp_calls::Outcome::ALL
                 .into_iter()
                 .map(crate::admin_cli::proto_mcp_call_outcome)
+                .chain(std::iter::once(crate::proto::admin::McpCallOutcome { kind: None }))
                 .collect(),
             from: Some(prost_types::Timestamp { seconds: 1_767_225_600, nanos: 0 }),
             to: Some(prost_types::Timestamp { seconds: 1_767_312_000, nanos: 0 }),
@@ -13897,9 +13916,10 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         assert!(summary.contains("before=9"), "{summary}");
         assert!(summary.contains("page_size=20"), "{summary}");
         assert!(summary.contains("token_id=01955555-5555-7555-8555-555555555555"), "{summary}");
-        assert!(summary.contains("tools=get_solvency"), "{summary}");
+        assert!(summary.contains("tools=get_solvency,get_controls"), "{summary}");
         assert!(
-            summary.contains("outcomes=answered,invalid_arguments,refused,forbidden,failed"),
+            summary
+                .contains("outcomes=answered,invalid_arguments,refused,forbidden,failed,unknown"),
             "{summary}",
         );
         assert!(summary.contains("from=2026-01-01T00:00:00Z"), "{summary}");

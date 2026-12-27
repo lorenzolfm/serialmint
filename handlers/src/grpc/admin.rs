@@ -631,6 +631,9 @@ fn mcp_calls_response(
     };
     let response = crate::proto::admin::ListMcpCallsResponse { calls, next_after, next_before };
     assert!(prost::Message::encoded_len(&response) <= PAGE_RESPONSE_BYTES_MAX);
+    assert!(!(response.next_after.is_some() && response.next_before.is_some()));
+    assert!(!response.calls.is_empty() || response.next_after.is_none());
+    assert!(!response.calls.is_empty() || response.next_before.is_none());
     Ok(response)
 }
 
@@ -1068,13 +1071,15 @@ fn parse_mcp_call_page(
     }
     parsed_tools.sort();
     parsed_tools.dedup();
-    let mut parsed_outcomes = Vec::with_capacity(outcomes.len());
+    let mut parsed_outcomes =
+        Vec::with_capacity(outcomes.len().min(database::queries::mcp_calls::Outcome::ALL.len()));
     for raw in &outcomes {
         let outcome = parse_mcp_call_outcome(raw);
         if !parsed_outcomes.contains(&outcome) {
             parsed_outcomes.push(outcome);
         }
     }
+    assert!(parsed_outcomes.len() <= database::queries::mcp_calls::Outcome::ALL.len());
     let parse_bound = |field: &str, ts| {
         let at = parse_exact_timestamp(field, ts)?;
         if at.year() < 1 {

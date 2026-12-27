@@ -68,6 +68,8 @@ pub type ArgumentsClass = crate::queries::admin_logs::BodyClass;
 
 pub const TOOL_BYTES_MAX: usize = 64;
 
+const _: () = assert!(TOOL_BYTES_MAX >= 1);
+
 const fn is_valid_tool(name: &str) -> bool {
     let [first, rest @ ..] = name.as_bytes() else {
         return false;
@@ -369,7 +371,8 @@ pub async fn list(
     if !outcomes.is_empty() {
         query = query.filter(crate::schema::mcp_call_answers::outcome.eq_any(outcomes));
     }
-    if let Some(from) = time_range.from {
+    assert!(time_range.from().zip(time_range.to()).is_none_or(|(from, to)| from <= to));
+    if let Some(from) = time_range.from() {
         let floor = crate::queries::admin_logs::microsecond_floor(from);
         query = if from == floor {
             query.filter(crate::schema::mcp_calls::at.ge(from))
@@ -377,12 +380,11 @@ pub async fn list(
             query.filter(crate::schema::mcp_calls::at.gt(floor))
         };
     }
-    if let Some(to) = time_range.to {
+    if let Some(to) = time_range.to() {
         let floor = crate::queries::admin_logs::microsecond_floor(to);
         query = query.filter(crate::schema::mcp_calls::at.le(floor));
     }
     let page: crate::Page<CallRow> = query.load_page(connection, page_size.get()).await?;
-    assert!(page.rows().len() <= usize::from(page_size.get().get()));
     let page = page.map(|call| LoggedCall {
         id: call.id,
         token_public_id: call.token.public_id,
@@ -395,11 +397,23 @@ pub async fn list(
         at: call.at,
         outcome: call.answer.map(|answer| answer.outcome),
     });
+    check_list_invariants(page.rows(), page.more_after().is_some(), list_query);
+    Ok(page)
+}
+
+fn check_list_invariants(rows: &[LoggedCall], more: bool, list_query: ListQuery<'_>) {
+    let ListQuery { order, page_size, token_public_id, tools, outcomes, time_range } = list_query;
+    let page_rows_max = usize::from(page_size.get().get());
+    assert!(rows.len() <= page_rows_max);
+    if more {
+        assert_eq!(rows.len(), page_rows_max);
+    }
+    assert!(time_range.from().zip(time_range.to()).is_none_or(|(from, to)| from <= to));
     let mut previous = match order {
         Order::Asc { after } => after,
         Order::Desc { before } => before,
     };
-    for row in page.rows() {
+    for row in rows {
         if let Some(id) = previous {
             match order {
                 Order::Asc { .. } => assert!(*row.id > *id),
@@ -409,11 +423,10 @@ pub async fn list(
         assert!(token_public_id.is_none_or(|public_id| row.token_public_id == public_id));
         assert!(tools.is_empty() || tools.contains(&row.tool));
         assert!(outcomes.is_empty() || row.outcome.is_some_and(|out| outcomes.contains(&out)));
-        assert!(time_range.from.is_none_or(|from| row.at >= from));
-        assert!(time_range.to.is_none_or(|to| row.at <= to));
+        assert!(time_range.from().is_none_or(|from| row.at >= from));
+        assert!(time_range.to().is_none_or(|to| row.at <= to));
         previous = Some(row.id);
     }
-    Ok(page)
 }
 
 #[cfg(test)]
@@ -460,5 +473,207 @@ mod tests {
             assert_eq!(crate::queries::mcp_calls::Outcome::parse(outcome.label()), Some(outcome));
         }
         assert_eq!(crate::queries::mcp_calls::Outcome::parse("unknown"), None);
+    }
+
+    fn invariant_row(
+        id: i64,
+        token_public_id: crate::types::Uuidv7,
+        tool: &str,
+        unix_seconds: i64,
+        outcome: Option<crate::queries::mcp_calls::Outcome>,
+    ) -> crate::queries::mcp_calls::LoggedCall {
+        use seal::Seal as _;
+        let sealed: seal::Ciphertext<crate::queries::mcp_calls::ArgumentsClass> =
+            seal::testing::cipher().seal(b"{}").unwrap();
+        let admin_public_id = crate::types::Uuidv7::try_from(
+            uuid::Uuid::try_parse("01966666-6666-7666-8666-666666666666").unwrap(),
+        )
+        .unwrap();
+        crate::queries::mcp_calls::LoggedCall {
+            id: crate::types::McpCallId::from_positive(id).unwrap(),
+            token_public_id,
+            token_name: crate::queries::mcp_tokens::Name::try_from("ops".to_owned()).unwrap(),
+            admin_public_id,
+            tool: crate::queries::mcp_calls::ToolName::parse(tool).unwrap(),
+            arguments: crate::types::SealedBytea::from(&sealed),
+            commit: None,
+            trace_id: None,
+            at: time::OffsetDateTime::from_unix_timestamp(unix_seconds).unwrap(),
+            outcome,
+        }
+    }
+
+    fn base_list_query(
+        order: crate::queries::mcp_calls::Order,
+        page_size: u32,
+    ) -> crate::queries::mcp_calls::ListQuery<'static> {
+        crate::queries::mcp_calls::ListQuery {
+            order,
+            page_size: crate::queries::admin_logs::PageSize::new(page_size).unwrap(),
+            token_public_id: None,
+            tools: &[],
+            outcomes: &[],
+            time_range: crate::queries::admin_logs::TimeRange::default(),
+        }
+    }
+
+    fn token_uuid(text: &str) -> crate::types::Uuidv7 {
+        crate::types::Uuidv7::try_from(uuid::Uuid::try_parse(text).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn check_list_invariants_accepts_valid_asc_and_desc_pages() {
+        let token = token_uuid("01955555-5555-7555-8555-555555555555");
+        let tools = [crate::queries::mcp_calls::ToolName::parse("get_solvency").unwrap()];
+        let outcomes = [crate::queries::mcp_calls::Outcome::Answered];
+        let asc_rows = [
+            invariant_row(
+                2,
+                token,
+                "get_solvency",
+                1_700_000_010,
+                Some(crate::queries::mcp_calls::Outcome::Answered),
+            ),
+            invariant_row(
+                3,
+                token,
+                "get_solvency",
+                1_700_000_020,
+                Some(crate::queries::mcp_calls::Outcome::Answered),
+            ),
+        ];
+        let mut asc_query = base_list_query(
+            crate::queries::mcp_calls::Order::Asc {
+                after: Some(crate::types::McpCallId::from_positive(1).unwrap()),
+            },
+            2,
+        );
+        asc_query.token_public_id = Some(token);
+        asc_query.tools = &tools;
+        asc_query.outcomes = &outcomes;
+        asc_query.time_range = crate::queries::admin_logs::TimeRange::new(
+            Some(time::OffsetDateTime::from_unix_timestamp(1_700_000_010).unwrap()),
+            Some(time::OffsetDateTime::from_unix_timestamp(1_700_000_020).unwrap()),
+        )
+        .unwrap();
+        crate::queries::mcp_calls::check_list_invariants(&asc_rows, true, asc_query);
+
+        let desc_rows = [
+            invariant_row(3, token, "get_controls", 1_700_000_020, None),
+            invariant_row(2, token, "get_controls", 1_700_000_010, None),
+        ];
+        let desc_query = base_list_query(
+            crate::queries::mcp_calls::Order::Desc {
+                before: Some(crate::types::McpCallId::from_positive(4).unwrap()),
+            },
+            2,
+        );
+        crate::queries::mcp_calls::check_list_invariants(&desc_rows, false, desc_query);
+    }
+
+    #[test]
+    #[should_panic(expected = "rows.len() <= page_rows_max")]
+    fn check_list_invariants_rejects_rows_exceeding_page_size() {
+        let token = token_uuid("01955555-5555-7555-8555-555555555555");
+        let rows = [
+            invariant_row(1, token, "get_solvency", 1_700_000_010, None),
+            invariant_row(2, token, "get_solvency", 1_700_000_020, None),
+        ];
+        let query = base_list_query(crate::queries::mcp_calls::Order::Asc { after: None }, 1);
+        crate::queries::mcp_calls::check_list_invariants(&rows, false, query);
+    }
+
+    #[test]
+    #[should_panic(expected = "assertion `left == right` failed")]
+    fn check_list_invariants_rejects_more_after_on_short_page() {
+        let token = token_uuid("01955555-5555-7555-8555-555555555555");
+        let rows = [invariant_row(1, token, "get_solvency", 1_700_000_010, None)];
+        let query = base_list_query(crate::queries::mcp_calls::Order::Asc { after: None }, 2);
+        crate::queries::mcp_calls::check_list_invariants(&rows, true, query);
+    }
+
+    #[test]
+    #[should_panic(expected = "*row.id > *id")]
+    fn check_list_invariants_rejects_non_ascending_ids() {
+        let token = token_uuid("01955555-5555-7555-8555-555555555555");
+        let rows = [
+            invariant_row(2, token, "get_solvency", 1_700_000_010, None),
+            invariant_row(2, token, "get_solvency", 1_700_000_020, None),
+        ];
+        let query = base_list_query(crate::queries::mcp_calls::Order::Asc { after: None }, 2);
+        crate::queries::mcp_calls::check_list_invariants(&rows, false, query);
+    }
+
+    #[test]
+    #[should_panic(expected = "*row.id < *id")]
+    fn check_list_invariants_rejects_non_descending_ids() {
+        let token = token_uuid("01955555-5555-7555-8555-555555555555");
+        let rows = [
+            invariant_row(2, token, "get_solvency", 1_700_000_010, None),
+            invariant_row(3, token, "get_solvency", 1_700_000_020, None),
+        ];
+        let query = base_list_query(crate::queries::mcp_calls::Order::Desc { before: None }, 2);
+        crate::queries::mcp_calls::check_list_invariants(&rows, false, query);
+    }
+
+    #[test]
+    #[should_panic(expected = "row.token_public_id == public_id")]
+    fn check_list_invariants_rejects_unmatched_token() {
+        let token = token_uuid("01955555-5555-7555-8555-555555555555");
+        let other = token_uuid("01955555-5555-7555-8555-555555555556");
+        let rows = [invariant_row(1, token, "get_solvency", 1_700_000_010, None)];
+        let mut query = base_list_query(crate::queries::mcp_calls::Order::Asc { after: None }, 1);
+        query.token_public_id = Some(other);
+        crate::queries::mcp_calls::check_list_invariants(&rows, false, query);
+    }
+
+    #[test]
+    #[should_panic(expected = "tools.contains(&row.tool)")]
+    fn check_list_invariants_rejects_unmatched_tool() {
+        let token = token_uuid("01955555-5555-7555-8555-555555555555");
+        let allowed = [crate::queries::mcp_calls::ToolName::parse("get_controls").unwrap()];
+        let rows = [invariant_row(1, token, "get_solvency", 1_700_000_010, None)];
+        let mut query = base_list_query(crate::queries::mcp_calls::Order::Asc { after: None }, 1);
+        query.tools = &allowed;
+        crate::queries::mcp_calls::check_list_invariants(&rows, false, query);
+    }
+
+    #[test]
+    #[should_panic(expected = "outcomes.contains(&out)")]
+    fn check_list_invariants_rejects_unmatched_or_missing_outcome() {
+        let token = token_uuid("01955555-5555-7555-8555-555555555555");
+        let allowed = [crate::queries::mcp_calls::Outcome::Forbidden];
+        let rows = [invariant_row(1, token, "get_solvency", 1_700_000_010, None)];
+        let mut query = base_list_query(crate::queries::mcp_calls::Order::Asc { after: None }, 1);
+        query.outcomes = &allowed;
+        crate::queries::mcp_calls::check_list_invariants(&rows, false, query);
+    }
+
+    #[test]
+    #[should_panic(expected = "row.at >= from")]
+    fn check_list_invariants_rejects_timestamp_before_from() {
+        let token = token_uuid("01955555-5555-7555-8555-555555555555");
+        let rows = [invariant_row(1, token, "get_solvency", 1_700_000_009, None)];
+        let mut query = base_list_query(crate::queries::mcp_calls::Order::Asc { after: None }, 1);
+        query.time_range = crate::queries::admin_logs::TimeRange::new(
+            Some(time::OffsetDateTime::from_unix_timestamp(1_700_000_010).unwrap()),
+            None,
+        )
+        .unwrap();
+        crate::queries::mcp_calls::check_list_invariants(&rows, false, query);
+    }
+
+    #[test]
+    #[should_panic(expected = "row.at <= to")]
+    fn check_list_invariants_rejects_timestamp_after_to() {
+        let token = token_uuid("01955555-5555-7555-8555-555555555555");
+        let rows = [invariant_row(1, token, "get_solvency", 1_700_000_021, None)];
+        let mut query = base_list_query(crate::queries::mcp_calls::Order::Asc { after: None }, 1);
+        query.time_range = crate::queries::admin_logs::TimeRange::new(
+            None,
+            Some(time::OffsetDateTime::from_unix_timestamp(1_700_000_020).unwrap()),
+        )
+        .unwrap();
+        crate::queries::mcp_calls::check_list_invariants(&rows, false, query);
     }
 }
