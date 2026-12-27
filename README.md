@@ -272,11 +272,12 @@ without writing the cursor, and fails when the discovery fails, because startup 
 too.
 
 A failed check returns exit code 1. Pending migrations fail the `migrations` check even on a new
-database. While they are pending, `encryption_keys` warns that stored key checks wait for
-migrations, and `operational_controls` and `lnd_probe` warn that the circuit breaker checks and
-node identity binding wait for them. If mint tables are also missing, `postgres_capacity` warns
-that their write-privilege checks are skipped, or fails when the role lacks the schema `CREATE`
-privilege needed to create them.
+database. While they are pending, `cron_and_outbox` warns that cron switch checks wait for
+migrations, `encryption_keys` warns that stored key checks wait for migrations, and
+`operational_controls` and `lnd_probe` warn that the circuit breaker checks and node identity
+binding wait for them. If mint tables are also missing, `postgres_capacity` warns that their
+write-privilege checks are skipped, or fails when the role lacks the schema `CREATE` privilege
+needed to create them.
 
 A check that can't run reports `skip`, and its detail says what blocked it: an invalid setting,
 which fails `environment`, or an unreachable database, which fails `migrations`. A skip says

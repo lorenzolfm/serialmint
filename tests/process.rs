@@ -1188,8 +1188,7 @@ async fn doctor_redacts_invalid_credentials_and_reports_all_skipped_checks() {
     for (name, _) in environment {
         assert!(checks[0]["detail"].as_str().unwrap().contains(name), "{text}");
     }
-    assert_eq!(checks[1]["status"], "pass");
-    for check in &checks[2..] {
+    for check in &checks[1..] {
         assert_eq!(check["status"], "skip");
         assert!(check["detail"].as_str().unwrap().contains("missing or invalid"), "{text}");
     }
@@ -1973,6 +1972,10 @@ async fn doctor_unmigrated_database_reports_preflight_diagnostics_and_schema_cre
             .contains("start serialmint to apply them automatically"),
         "{migrations}"
     );
+
+    let crons = find("cron_and_outbox");
+    assert_eq!(crons["status"], "warn", "{crons}");
+    assert!(crons["detail"].as_str().unwrap().contains("wait for migrations"), "{crons}");
 
     let keys = find("encryption_keys");
     assert_eq!(keys["status"], "warn", "{keys}");
