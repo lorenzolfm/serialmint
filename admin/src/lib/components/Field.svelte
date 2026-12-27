@@ -9,12 +9,12 @@
 
 	interface Props {
 		label: string;
-		error: string | null;
+		error?: string | null;
 		hint?: string | undefined;
 		children: Snippet<[Control]>;
 	}
 
-	let { label, error, hint, children }: Props = $props();
+	let { label, error = null, hint, children }: Props = $props();
 
 	const id = $props.id();
 	const errorId = `${id}-error`;

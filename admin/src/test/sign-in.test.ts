@@ -1,5 +1,5 @@
 import { Code, ConnectError } from '@connectrpc/connect';
-import { render, screen, within } from '@testing-library/svelte';
+import { fireEvent, render, screen, within } from '@testing-library/svelte';
 import { createRawSnippet, mount, unmount } from 'svelte';
 import { expect, test, vi } from 'vitest';
 import { api } from '#lib/api/client.ts';
@@ -129,14 +129,25 @@ test('a password someone else set must be changed before anything else', async (
 	open();
 	expect(screen.queryByText('Inside')).toBeNull();
 	await type('Current password', 'given');
-	await type(/^New password At least/, 'short');
+	await type('New password', 'short');
 	await type('New password again', 'short');
 	await submit(document.body);
-	expect(insideMain().getByRole('alert').textContent).toContain('at least 15 characters');
-	await type(/^New password At least/, 'a long new password');
+	const nextInput = screen.getByLabelText('New password');
+	expect(nextInput.getAttribute('aria-invalid')).toBe('true');
+	expect(document.activeElement).toBe(nextInput);
+	const nextDescribed = (nextInput.getAttribute('aria-describedby') ?? '')
+		.split(' ')
+		.map((id) => document.getElementById(id)?.textContent ?? '')
+		.join(' ');
+	expect(nextDescribed).toContain('at least 15 characters');
+	await type('New password', 'a long new password');
 	await type('New password again', 'another new password');
 	await submit(document.body);
-	expect(insideMain().getByRole('alert').textContent).toContain('different');
+	const againInput = screen.getByLabelText('New password again');
+	expect(againInput.getAttribute('aria-invalid')).toBe('true');
+	expect(document.activeElement).toBe(againInput);
+	const againErrorId = againInput.getAttribute('aria-describedby');
+	expect(document.getElementById(againErrorId ?? '')?.textContent).toContain('different');
 	expect(changePassword).not.toHaveBeenCalled();
 	await type('New password again', 'a long new password');
 	await submit(document.body);
@@ -232,7 +243,7 @@ test('a changed password is never reported as unchanged', async () => {
 	});
 	open();
 	await type('Current password', 'given');
-	await type(/^New password At least/, 'a long new password');
+	await type('New password', 'a long new password');
 	await type('New password again', 'a long new password');
 	await submit(document.body);
 	expect((await insideMain().findByRole('alert')).textContent).toContain(
@@ -286,4 +297,96 @@ test('the unreachable view shows a main heading and page title', async () => {
 	expect(screen.getByRole('heading', { level: 1, name: 'Admin unavailable' })).toBeTruthy();
 	expect(insideMain().getByRole('alert').textContent).toContain('unavailable');
 	expect(document.title).toBe('Admin unavailable · serialmint admin');
+});
+
+test('SignIn exposes a concise label and aria-describedby hint for the code input', async () => {
+	await signedOut({});
+	const codeInput = screen.getByLabelText('Authenticator or recovery code');
+	const hintId = codeInput.getAttribute('aria-describedby');
+	expect(hintId).toBeTruthy();
+	expect(document.getElementById(hintId ?? '')?.textContent).toBe(
+		'Leave it empty if you have no authenticator app set up.'
+	);
+});
+
+test('SignIn keeps focus on password submit with aria-disabled and ignores repeats', async () => {
+	passkey();
+	let fail: (error: unknown) => void = () => {};
+	const signIn = vi.fn(
+		() =>
+			new Promise<never>((_, reject) => {
+				fail = reject;
+			})
+	);
+	await signedOut({ signIn });
+	await type('Email', 'ada@example.com');
+	await type('Password', 'correct horse battery');
+
+	const submitButton = screen.getByRole('button', {
+		name: 'Sign in with password'
+	}) as HTMLButtonElement;
+	const passkeyButton = screen.getByRole('button', {
+		name: 'Sign in with a passkey'
+	}) as HTMLButtonElement;
+	submitButton.focus();
+	await submit(document.body);
+	expect(submitButton.disabled).toBe(false);
+	expect(submitButton.getAttribute('aria-disabled')).toBe('true');
+	expect(passkeyButton.disabled).toBe(false);
+	expect(passkeyButton.getAttribute('aria-disabled')).toBe('true');
+	expect(document.activeElement).toBe(submitButton);
+
+	await fireEvent.click(submitButton);
+	await submit(document.body);
+	expect(signIn).toHaveBeenCalledOnce();
+
+	fail(new ConnectError('wrong email, password or code', Code.Unauthenticated));
+	expect((await insideMain().findByRole('alert')).textContent).toBe(
+		'Wrong email, password or code.'
+	);
+	expect(submitButton.getAttribute('aria-disabled')).toBeNull();
+	expect(passkeyButton.getAttribute('aria-disabled')).toBeNull();
+	expect(document.activeElement).toBe(submitButton);
+});
+
+test('SignIn keeps focus on passkey button with aria-disabled and ignores repeats', async () => {
+	passkey();
+	let fail: (error: unknown) => void = () => {};
+	const beginPasskeySignIn = vi.fn(
+		() =>
+			new Promise<never>((_, reject) => {
+				fail = reject;
+			})
+	);
+	await signedOut({ beginPasskeySignIn });
+
+	const passkeyButton = screen.getByRole('button', {
+		name: 'Sign in with a passkey'
+	}) as HTMLButtonElement;
+	passkeyButton.focus();
+	await fireEvent.click(passkeyButton);
+	expect(passkeyButton.disabled).toBe(false);
+	expect(passkeyButton.getAttribute('aria-disabled')).toBe('true');
+	expect(document.activeElement).toBe(passkeyButton);
+
+	await fireEvent.click(passkeyButton);
+	expect(beginPasskeySignIn).toHaveBeenCalledOnce();
+
+	fail(new ConnectError('unavailable', Code.Unavailable));
+	expect((await insideMain().findByRole('alert')).textContent).toContain('unavailable');
+	expect(passkeyButton.getAttribute('aria-disabled')).toBeNull();
+	expect(document.activeElement).toBe(passkeyButton);
+});
+
+test('SignIn disables the passkey button natively when passkeys are unsupported', async () => {
+	Object.defineProperty(window, 'PublicKeyCredential', {
+		value: undefined,
+		configurable: true
+	});
+	await signedOut({});
+	const passkeyButton = screen.getByRole('button', {
+		name: 'Sign in with a passkey'
+	}) as HTMLButtonElement;
+	expect(passkeyButton.disabled).toBe(true);
+	expect(passkeyButton.getAttribute('aria-disabled')).toBeNull();
 });
