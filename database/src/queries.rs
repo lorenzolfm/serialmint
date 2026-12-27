@@ -24,6 +24,7 @@ pub mod crons;
 pub mod key_checks;
 pub mod keysets;
 pub mod lightning_cursor;
+mod log_pagination;
 pub mod mcp_calls;
 pub mod mcp_tokens;
 pub mod melt_quotes;

@@ -4,6 +4,12 @@ use diesel::expression_methods::ExpressionMethods as _;
 use diesel::query_dsl::JoinOnDsl as _;
 use diesel::query_dsl::QueryDsl as _;
 
+pub use crate::queries::log_pagination::PAGE_ROWS_DEFAULT;
+pub use crate::queries::log_pagination::PAGE_ROWS_MAX;
+pub use crate::queries::log_pagination::PageSize;
+pub use crate::queries::log_pagination::PageSizeOutOfRange;
+pub use crate::queries::log_pagination::TimeRange;
+
 impl diesel::query_source::TableNotEqual<crate::schema::admin_log_answers::table>
     for crate::schema::admin_logs::table
 {
@@ -65,50 +71,6 @@ impl diesel::query_source::TableNotEqual<crate::schema::admin_users::table>
 }
 
 pub type BodyClass = seal::AdminLog;
-
-pub const PAGE_ROWS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(100).unwrap();
-
-pub const PAGE_ROWS_DEFAULT: std::num::NonZeroU16 = std::num::NonZeroU16::new(50).unwrap();
-
-const _: () = assert!(PAGE_ROWS_DEFAULT.get() <= PAGE_ROWS_MAX.get());
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PageSizeOutOfRange;
-
-impl std::fmt::Display for PageSizeOutOfRange {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "must be between 1 and {PAGE_ROWS_MAX}")
-    }
-}
-
-impl std::error::Error for PageSizeOutOfRange {}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct PageSize(std::num::NonZeroU16);
-
-impl PageSize {
-    pub const DEFAULT: Self = Self(PAGE_ROWS_DEFAULT);
-
-    pub const MAX: Self = Self(PAGE_ROWS_MAX);
-
-    pub fn new(value: u32) -> Result<Self, PageSizeOutOfRange> {
-        let Ok(narrow) = u16::try_from(value) else {
-            return Err(PageSizeOutOfRange);
-        };
-        let Some(non_zero) = std::num::NonZeroU16::new(narrow) else {
-            return Err(PageSizeOutOfRange);
-        };
-        if non_zero > PAGE_ROWS_MAX {
-            return Err(PageSizeOutOfRange);
-        }
-        Ok(Self(non_zero))
-    }
-
-    #[must_use]
-    pub const fn get(self) -> std::num::NonZeroU16 {
-        self.0
-    }
-}
 
 pub const SERVICE: &str = "serialmint.admin.v1.AdminService";
 
@@ -644,84 +606,16 @@ struct SessionRow {
     admin_public_id: crate::types::Uuidv7,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Order {
-    Asc { after: Option<crate::types::AdminLogId> },
-    Desc { before: Option<crate::types::AdminLogId> },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct TimeRange {
-    from: Option<time::OffsetDateTime>,
-    to: Option<time::OffsetDateTime>,
-}
-
-impl TimeRange {
-    #[must_use]
-    pub fn new(
-        from: Option<time::OffsetDateTime>,
-        to: Option<time::OffsetDateTime>,
-    ) -> Option<Self> {
-        if let (Some(start), Some(end)) = (from, to)
-            && start > end
-        {
-            return None;
-        }
-        Some(Self { from, to })
-    }
-
-    #[must_use]
-    pub const fn from(self) -> Option<time::OffsetDateTime> {
-        self.from
-    }
-
-    #[must_use]
-    pub const fn to(self) -> Option<time::OffsetDateTime> {
-        self.to
-    }
-}
-
-pub(crate) fn microsecond_floor(at: time::OffsetDateTime) -> time::OffsetDateTime {
-    let remainder = at.nanosecond() % 1_000;
-    at - time::Duration::nanoseconds(i64::from(remainder))
-}
-
-#[derive(Debug, Clone, Copy, diesel::expression::ValidGrouping)]
-pub(crate) struct PlannedForItsValues;
-
-impl diesel::expression::Expression for PlannedForItsValues {
-    type SqlType = diesel::sql_types::Bool;
-}
-
-impl<Source> diesel::expression::AppearsOnTable<Source> for PlannedForItsValues {}
-
-impl<Source> diesel::expression::SelectableExpression<Source> for PlannedForItsValues {}
-
-impl diesel::query_builder::QueryId for PlannedForItsValues {
-    type QueryId = ();
-
-    const HAS_STATIC_QUERY_ID: bool = false;
-}
-
-impl diesel::query_builder::QueryFragment<diesel::pg::Pg> for PlannedForItsValues {
-    fn walk_ast<'query>(
-        &'query self,
-        mut out: diesel::query_builder::AstPass<'_, 'query, diesel::pg::Pg>,
-    ) -> diesel::result::QueryResult<()> {
-        out.unsafe_to_cache_prepared();
-        out.push_sql("TRUE");
-        Ok(())
-    }
-}
+pub type Order = crate::queries::log_pagination::Order<crate::types::AdminLogId>;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ListQuery<'a> {
     pub order: Order,
-    pub page_size: PageSize,
+    pub page_size: crate::queries::log_pagination::PageSize,
     pub methods: Option<&'a [StoredMethod]>,
     pub admin_public_id: Option<crate::types::Uuidv7>,
     pub codes: &'a [Code],
-    pub time_range: TimeRange,
+    pub time_range: crate::queries::log_pagination::TimeRange,
 }
 
 type SessionsWithUsers = diesel::dsl::InnerJoinOn<
@@ -771,21 +665,8 @@ where
     crate::schema::admin_log_answers::code: diesel::expression::AppearsOnTable<From>,
 {
     let ListQuery { order, page_size: _, methods, admin_public_id, codes, time_range } = list_query;
-    let mut query = query.filter(PlannedForItsValues);
-    match order {
-        Order::Asc { after } => {
-            query = query.order(crate::schema::admin_logs::id.asc());
-            if let Some(id) = after {
-                query = query.filter(crate::schema::admin_logs::id.gt(id));
-            }
-        },
-        Order::Desc { before } => {
-            query = query.order(crate::schema::admin_logs::id.desc());
-            if let Some(id) = before {
-                query = query.filter(crate::schema::admin_logs::id.lt(id));
-            }
-        },
-    }
+    let mut query =
+        crate::queries::log_pagination::apply_order(query, crate::schema::admin_logs::id, order);
     if let Some(methods) = methods {
         query = query.filter(crate::schema::admin_logs::method.eq_any(methods));
     }
@@ -795,18 +676,11 @@ where
     if !codes.is_empty() {
         query = query.filter(crate::schema::admin_log_answers::code.eq_any(codes));
     }
-    if let Some(from) = time_range.from {
-        let floor = microsecond_floor(from);
-        query = if from == floor {
-            query.filter(crate::schema::admin_logs::at.ge(from))
-        } else {
-            query.filter(crate::schema::admin_logs::at.gt(floor))
-        };
-    }
-    if let Some(to) = time_range.to {
-        query = query.filter(crate::schema::admin_logs::at.le(microsecond_floor(to)));
-    }
-    query
+    crate::queries::log_pagination::apply_time_range(
+        query,
+        crate::schema::admin_logs::at,
+        time_range,
+    )
 }
 
 struct RowInvariants<'a> {
@@ -822,23 +696,19 @@ where
     F: Fn(&Row) -> RowInvariants<'_>,
 {
     let ListQuery { order, page_size, methods, admin_public_id, codes, time_range } = list_query;
-    let page_rows_max = usize::from(page_size.get().get());
-    assert!(rows.len() <= page_rows_max);
-    if has_more {
-        assert_eq!(rows.len(), page_rows_max);
-    }
-    let mut previous = match order {
-        Order::Asc { after } => after,
-        Order::Desc { before } => before,
-    };
+    crate::queries::log_pagination::check_page_invariants(
+        rows,
+        has_more,
+        order,
+        page_size,
+        time_range,
+        |row| {
+            let RowInvariants { id, at, .. } = fields(row);
+            (id, at)
+        },
+    );
     for row in rows {
-        let RowInvariants { id: row_id, session, method, at, code } = fields(row);
-        if let Some(id) = previous {
-            match order {
-                Order::Asc { .. } => assert!(*row_id > *id),
-                Order::Desc { .. } => assert!(*row_id < *id),
-            }
-        }
+        let RowInvariants { session, method, code, .. } = fields(row);
         if let Some(methods) = methods {
             assert!(methods.contains(method));
         }
@@ -848,13 +718,6 @@ where
         if !codes.is_empty() {
             assert!(code.is_some_and(|code| codes.contains(&code)));
         }
-        if let Some(from) = time_range.from {
-            assert!(at >= from);
-        }
-        if let Some(to) = time_range.to {
-            assert!(at <= to);
-        }
-        previous = Some(row_id);
     }
 }
 
@@ -929,31 +792,6 @@ mod tests {
                 "/serialmint.admin.v1.AdminService/lowercase"
             ),
             Err(crate::queries::admin_logs::NotAMethod::Name),
-        );
-    }
-
-    #[test]
-    fn page_size_accepts_only_values_within_bounds() {
-        assert_eq!(
-            crate::queries::admin_logs::PageSize::new(0),
-            Err(crate::queries::admin_logs::PageSizeOutOfRange),
-        );
-        assert_eq!(crate::queries::admin_logs::PageSize::new(1).unwrap().get().get(), 1,);
-        assert_eq!(
-            crate::queries::admin_logs::PageSize::new(100).unwrap(),
-            crate::queries::admin_logs::PageSize::MAX,
-        );
-        assert_eq!(
-            crate::queries::admin_logs::PageSize::new(101),
-            Err(crate::queries::admin_logs::PageSizeOutOfRange),
-        );
-        assert_eq!(
-            crate::queries::admin_logs::PageSize::new(u32::from(u16::MAX) + 1),
-            Err(crate::queries::admin_logs::PageSizeOutOfRange),
-        );
-        assert_eq!(
-            crate::queries::admin_logs::PageSizeOutOfRange.to_string(),
-            "must be between 1 and 100",
         );
     }
 
@@ -1066,10 +904,11 @@ mod tests {
         );
         asc_query.methods = Some(&methods);
         asc_query.codes = &codes;
-        asc_query.time_range = super::TimeRange {
-            from: Some(time::OffsetDateTime::from_unix_timestamp(1_700_000_010).unwrap()),
-            to: Some(time::OffsetDateTime::from_unix_timestamp(1_700_000_020).unwrap()),
-        };
+        asc_query.time_range = super::TimeRange::new(
+            Some(time::OffsetDateTime::from_unix_timestamp(1_700_000_010).unwrap()),
+            Some(time::OffsetDateTime::from_unix_timestamp(1_700_000_020).unwrap()),
+        )
+        .unwrap();
         super::check_list_invariants(&asc_rows, true, asc_query, row_invariants);
 
         let desc_rows = [invariant_row(3, 1_700_000_020), invariant_row(2, 1_700_000_010)];
@@ -1080,38 +919,6 @@ mod tests {
             2,
         );
         super::check_list_invariants(&desc_rows, false, desc_query, row_invariants);
-    }
-
-    #[test]
-    #[should_panic(expected = "rows.len() <= page_rows_max")]
-    fn check_list_invariants_rejects_rows_exceeding_page_size() {
-        let rows = [invariant_row(1, 1_700_000_010), invariant_row(2, 1_700_000_020)];
-        let query = base_list_query(super::Order::Asc { after: None }, 1);
-        super::check_list_invariants(&rows, false, query, row_invariants);
-    }
-
-    #[test]
-    #[should_panic(expected = "assertion `left == right` failed")]
-    fn check_list_invariants_rejects_more_after_on_short_page() {
-        let rows = [invariant_row(1, 1_700_000_010)];
-        let query = base_list_query(super::Order::Asc { after: None }, 2);
-        super::check_list_invariants(&rows, true, query, row_invariants);
-    }
-
-    #[test]
-    #[should_panic(expected = "*row_id > *id")]
-    fn check_list_invariants_rejects_non_ascending_ids() {
-        let rows = [invariant_row(2, 1_700_000_010), invariant_row(2, 1_700_000_020)];
-        let query = base_list_query(super::Order::Asc { after: None }, 2);
-        super::check_list_invariants(&rows, false, query, row_invariants);
-    }
-
-    #[test]
-    #[should_panic(expected = "*row_id < *id")]
-    fn check_list_invariants_rejects_non_descending_ids() {
-        let rows = [invariant_row(2, 1_700_000_010), invariant_row(3, 1_700_000_020)];
-        let query = base_list_query(super::Order::Desc { before: None }, 2);
-        super::check_list_invariants(&rows, false, query, row_invariants);
     }
 
     #[test]
@@ -1146,26 +953,6 @@ mod tests {
         let rows = [invariant_row(1, 1_700_000_010)];
         let mut query = base_list_query(super::Order::Asc { after: None }, 1);
         query.codes = &allowed;
-        super::check_list_invariants(&rows, false, query, row_invariants);
-    }
-
-    #[test]
-    #[should_panic(expected = "at >= from")]
-    fn check_list_invariants_rejects_timestamp_before_from() {
-        let rows = [invariant_row(1, 1_700_000_009)];
-        let mut query = base_list_query(super::Order::Asc { after: None }, 1);
-        query.time_range.from =
-            Some(time::OffsetDateTime::from_unix_timestamp(1_700_000_010).unwrap());
-        super::check_list_invariants(&rows, false, query, row_invariants);
-    }
-
-    #[test]
-    #[should_panic(expected = "at <= to")]
-    fn check_list_invariants_rejects_timestamp_after_to() {
-        let rows = [invariant_row(1, 1_700_000_021)];
-        let mut query = base_list_query(super::Order::Asc { after: None }, 1);
-        query.time_range.to =
-            Some(time::OffsetDateTime::from_unix_timestamp(1_700_000_020).unwrap());
         super::check_list_invariants(&rows, false, query, row_invariants);
     }
 }
