@@ -126,6 +126,10 @@ const PERCH = {
 };
 
 const calm = matchMedia("(prefers-reduced-motion: reduce)");
+const TOGGLE_LABEL = Object.freeze({
+  paused: "Play animation",
+  playing: "Pause animation",
+});
 const clamp = (value, low, high) => Math.min(high, Math.max(low, value));
 const mix = (from, to, part) => from + (to - from) * part;
 
@@ -331,7 +335,7 @@ function knock({ slot, parts, light }, force) {
   });
 }
 
-function throwing(paint, canvas) {
+function throwing(paint, canvas, motion) {
   const pose = { x: 0, y: 0, r: 20, lift: 0, ...REST, roll: 0 };
   const aim = { yaw: 0, pitch: 0 };
   const lean = { yaw: 0, pitch: 0 };
@@ -405,6 +409,21 @@ function throwing(paint, canvas) {
   const wake = () => {
     if (!ticking) ticking = requestAnimationFrame(tick);
   };
+  const halt = (slot = null) => {
+    if (ticking) cancelAnimationFrame(ticking);
+    ticking = 0;
+    flight = null;
+    aim.yaw = 0;
+    aim.pitch = 0;
+    lean.yaw = 0;
+    lean.pitch = 0;
+    if (slot) home = slot;
+    if (home) {
+      Object.assign(pose, place(home), REST, { lift: 0, roll: 0 });
+      show();
+    }
+    land();
+  };
 
   return {
     get busy() {
@@ -427,22 +446,22 @@ function throwing(paint, canvas) {
       show();
     },
     tilt: (yaw, pitch) => {
+      if (motion.quiet) return;
       aim.yaw = yaw;
       aim.pitch = pitch;
       wake();
     },
+    halt,
     send: (slot, { toss = false, onLand = null, quick = false } = {}) => {
       land();
       landed = onLand;
       const fresh = home === null;
       home = slot;
-      const to = place(slot);
-      if (calm.matches) {
-        Object.assign(pose, to, REST, { lift: 0, roll: 0 });
-        show();
-        land();
+      if (motion.quiet) {
+        halt();
         return;
       }
+      const to = place(slot);
       const from = { x: pose.x, y: pose.y, r: flight ? to.r : pose.r };
       const above = scrollY - 120;
       const below = scrollY + innerHeight + 120;
@@ -478,16 +497,21 @@ function throwing(paint, canvas) {
   };
 }
 
-function walking(coin, heading) {
+function walking(coin, heading, motion) {
   const steps = heading.flatMap(({ slot, parts }) =>
     parts.map((part) => ({ slot: part, parts, rest: part === slot })),
   );
   const homeAt = steps.findIndex(({ rest }) => rest);
+  if (homeAt < 0) throw new Error("hero walk has no rest slot");
   let at = -1;
   let trip = 0;
   let timer = 0;
   let first = true;
 
+  const stopTimer = () => {
+    if (timer) clearTimeout(timer);
+    timer = 0;
+  };
   const strike = () => {
     for (const { slot } of steps) slot.classList.remove("blank");
     first = false;
@@ -508,44 +532,89 @@ function walking(coin, heading) {
     coin.send({ slot, parts, light: first || !rest }, { quick: !around, onLand });
   };
   const wait = (mine) => {
-    timer = setTimeout(() => (document.hidden ? wait(mine) : go(mine)), REST_FOR);
+    stopTimer();
+    timer = setTimeout(() => {
+      timer = 0;
+      if (mine !== trip) return;
+      if (document.hidden) wait(mine);
+      else go(mine);
+    }, REST_FOR);
   };
 
-  if (!calm.matches) for (const { slot } of steps) slot.classList.add("blank");
+  if (!motion.quiet) for (const { slot } of steps) slot.classList.add("blank");
   return {
     start: () => {
       trip += 1;
-      clearTimeout(timer);
-      if (calm.matches) {
+      stopTimer();
+      if (motion.quiet) {
         strike();
-        coin.send(steps[homeAt]);
+        at = homeAt;
+        coin.halt(steps[homeAt]);
         return;
       }
       if (!first) at = homeAt - 1;
       go(trip);
     },
+    pause: () => {
+      trip += 1;
+      stopTimer();
+      strike();
+      at = homeAt;
+      coin.halt(steps[homeAt]);
+    },
+    resume: () => {
+      if (motion.quiet) return;
+      trip += 1;
+      stopTimer();
+      strike();
+      if (at < 0) at = homeAt;
+      go(trip);
+    },
     leave: () => {
       trip += 1;
-      clearTimeout(timer);
+      stopTimer();
       strike();
     },
     hurry: () => {
-      if (first || coin.busy || calm.matches) return;
+      if (first || coin.busy || motion.quiet) return;
       trip += 1;
-      clearTimeout(timer);
+      stopTimer();
       go(trip);
     },
   };
 }
 
-function follow(coin, stops, hero) {
-  const walk = walking(coin, stops[0].slots);
+function follow(coin, stops, hero, toggle, motion) {
+  const walk = walking(coin, stops[0].slots, motion);
   const tillStop = stops.find((item) => item.till);
   const events = new AbortController();
   let current = null;
   let placed = null;
   let queued = 0;
   let active = true;
+  let wasQuiet = motion.quiet;
+
+  const syncToggle = () => {
+    if (!toggle) return;
+    toggle.hidden = !active || calm.matches;
+    toggle.textContent = motion.paused ? TOGGLE_LABEL.paused : TOGGLE_LABEL.playing;
+  };
+  const syncMotion = () => {
+    syncToggle();
+    const nowQuiet = motion.quiet;
+    if (nowQuiet === wasQuiet) return;
+    wasQuiet = nowQuiet;
+    if (nowQuiet) {
+      if (placed === stops[0]) {
+        walk.pause();
+      } else {
+        walk.leave();
+        coin.halt();
+      }
+    } else if (placed === stops[0]) {
+      walk.resume();
+    }
+  };
 
   const wanted = () => {
     if (scrollY + innerHeight >= document.documentElement.scrollHeight - 4) return stops.at(-1);
@@ -597,6 +666,7 @@ function follow(coin, stops, hero) {
     queued = 0;
     events.abort();
     resize.disconnect();
+    syncToggle();
     walk.leave();
     coin.stop();
   };
@@ -604,6 +674,7 @@ function follow(coin, stops, hero) {
   try {
     if (tillStop) tillStop.till.dispatchEvent(new CustomEvent("ready", { detail: pay }));
     look();
+    syncToggle();
   } catch (error) {
     stop();
     throw error;
@@ -622,7 +693,7 @@ function follow(coin, stops, hero) {
   addEventListener(
     "pointermove",
     (event) => {
-      if (event.pointerType !== "mouse" || calm.matches) return;
+      if (event.pointerType !== "mouse" || motion.quiet) return;
       coin.tilt(
         (event.clientX / innerWidth - 0.5) * 0.9,
         (event.clientY / innerHeight - 0.5) * 0.7,
@@ -630,6 +701,18 @@ function follow(coin, stops, hero) {
     },
     { passive: true, signal },
   );
+  if (toggle) {
+    toggle.addEventListener(
+      "click",
+      () => {
+        if (calm.matches) return;
+        motion.toggle();
+        syncMotion();
+      },
+      { signal },
+    );
+  }
+  calm.addEventListener("change", syncMotion, { signal });
   return stop;
 }
 
@@ -637,6 +720,7 @@ async function mint() {
   const root = document.documentElement;
   const hero = document.querySelector(".hero");
   const till = document.getElementById("till");
+  const toggle = document.getElementById("coin-toggle");
   const headings = [...document.querySelectorAll("[data-coin]")];
   if (!hero || headings.length === 0) return;
   await document.fonts.load('100px "Abril Fatface"', "1sat");
@@ -658,7 +742,19 @@ async function mint() {
   }
   if (!paint) return;
 
-  const coin = throwing(paint, canvas);
+  let paused = false;
+  const motion = {
+    get paused() {
+      return paused;
+    },
+    get quiet() {
+      return calm.matches || paused;
+    },
+    toggle() {
+      paused = !paused;
+    },
+  };
+  const coin = throwing(paint, canvas, motion);
   const stops = headings.map((heading) => {
     if (heading === till) {
       const slots = [...till.querySelectorAll(".socket")].map((slot) => ({ slot }));
@@ -676,7 +772,7 @@ async function mint() {
   stage.append(canvas);
   document.body.append(stage);
   root.classList.add("coined");
-  const stop = follow(coin, stops, hero);
+  const stop = follow(coin, stops, hero, toggle, motion);
   canvas.addEventListener(
     "webglcontextlost",
     () => {
@@ -692,6 +788,8 @@ async function mint() {
 mint().catch((error) => {
   document.documentElement.classList.remove("coined");
   document.querySelector(".stage")?.remove();
+  const toggle = document.getElementById("coin-toggle");
+  if (toggle) toggle.hidden = true;
   document.getElementById("till")?.dispatchEvent(new CustomEvent("unready"));
   console.error(error);
 });
