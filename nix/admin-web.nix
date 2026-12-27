@@ -18,7 +18,7 @@ pkgs.buildNpmPackage {
   preBuild = ''
     npm run check
     npm run lint
-    npm run test
+    npm run test -- --maxWorkers "$NIX_BUILD_CORES"
   '';
   installPhase = ''
     runHook preInstall
