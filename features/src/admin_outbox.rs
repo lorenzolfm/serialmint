@@ -16,6 +16,16 @@ pub async fn list_dead_messages(
     Ok(DeadMessagesPage { messages: page.messages, next_after })
 }
 
+pub async fn list_dead_messages_metadata(
+    connection: &mut database::ReadConnection<'_>,
+    permitted: &crate::admin_permissions::Permitted,
+    address: Option<database::queries::outbox::Address>,
+    after: Option<database::queries::outbox::MessageId>,
+) -> Result<database::Page<database::queries::outbox::DeadMetadata>, database::Error> {
+    permitted.assert_to(crate::admin_permissions::Permission::LIST_DEAD_MESSAGES);
+    database::queries::outbox::list_dead_metadata(connection, address, after).await
+}
+
 pub async fn revive_message(
     connection: &mut database::WriteConnection<'_>,
     permitted: &crate::admin_permissions::Permitted,
@@ -265,6 +275,245 @@ mod tests {
             states.get(&dead_free_id),
             Some(&database::queries::outbox::MessageState::Finished)
         );
+
+        drop(pg);
+        pg_task.await.unwrap().unwrap();
+    }
+
+    async fn list_dead_messages(
+        database: &database::Pool,
+        token: &crate::admin_sessions::Token,
+        address: Option<database::queries::outbox::Address>,
+        after: Option<database::queries::outbox::MessageId>,
+    ) -> Result<
+        Result<crate::admin_outbox::DeadMessagesPage, crate::admin_permissions::PermissionRefused>,
+        database::Error,
+    > {
+        let permission = crate::admin_permissions::Permission::LIST_DEAD_MESSAGES;
+        crate::admin_permissions::tests::run(
+            database,
+            token,
+            permission,
+            async |connection, permitted| {
+                crate::admin_outbox::list_dead_messages(connection, permitted, address, after).await
+            },
+        )
+        .await
+    }
+
+    async fn list_dead_messages_metadata(
+        database: &database::Pool,
+        token: &crate::admin_sessions::Token,
+        address: Option<database::queries::outbox::Address>,
+        after: Option<database::queries::outbox::MessageId>,
+    ) -> Result<
+        Result<
+            database::Page<database::queries::outbox::DeadMetadata>,
+            crate::admin_permissions::PermissionRefused,
+        >,
+        database::Error,
+    > {
+        let permission = crate::admin_permissions::Permission::LIST_DEAD_MESSAGES;
+        crate::admin_permissions::tests::run(
+            database,
+            token,
+            permission,
+            async |connection, permitted| {
+                crate::admin_outbox::list_dead_messages_metadata(
+                    connection, permitted, address, after,
+                )
+                .await
+            },
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn list_dead_messages_metadata_checks_permissions_and_matches_list_dead_messages() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let first = crate::admin_permissions::tests::first(&setup).await;
+        let other = crate::admin_permissions::tests::other(&setup, "list-dead@example.com").await;
+        let fresh_issued =
+            crate::admin_permissions::tests::issued(&setup, "must-change-dead@example.com").await;
+
+        let unknown = crate::admin_sessions::Token::generate().unwrap();
+        assert_eq!(
+            list_dead_messages_metadata(&setup.database, &unknown, None, None).await.unwrap(),
+            Err(crate::admin_permissions::PermissionRefused::NoSession)
+        );
+        assert_eq!(
+            list_dead_messages_metadata(
+                &setup.database,
+                &fresh_issued.signed_in.token,
+                None,
+                None,
+            )
+            .await
+            .unwrap(),
+            Err(crate::admin_permissions::PermissionRefused::MustChangePassword)
+        );
+        assert_eq!(
+            list_dead_messages_metadata(&setup.database, &other.token, None, None).await.unwrap(),
+            Err(crate::admin_permissions::PermissionRefused::Forbidden(
+                crate::admin_permissions::Permission::LIST_DEAD_MESSAGES
+            ))
+        );
+
+        let cipher = seal::testing::cipher();
+        let indexes = blind_index::testing::indexes();
+        let relying_party = crate::admin_passkeys::tests::relying_party();
+        let keys = crate::admin_step_up::Keys {
+            hasher: &setup.hasher,
+            cipher: &cipher,
+            indexes: &indexes,
+            relying_party: &relying_party,
+        };
+        let grant = crate::admin_permissions::Grant {
+            admin: other.public_id,
+            permission: crate::admin_permissions::Permission::LIST_DEAD_MESSAGES,
+            expiry: database::queries::admin_user_permissions::Expiry::Never,
+        };
+        let proof = crate::admin_step_up::Proof::Password(crate::admin_step_up::Credentials {
+            password: password::Password::try_from(crate::admin_sessions::tests::NEW.to_owned())
+                .unwrap(),
+            offered: crate::admin_totp::Offered::Nothing,
+            client_address: crate::admin_sessions::tests::client_address(),
+        });
+        assert_eq!(
+            crate::admin_permissions::grant(&setup.database, &keys, &first.token, proof, grant)
+                .await
+                .unwrap(),
+            crate::admin_permissions::GrantOutcome::Granted
+        );
+
+        let empty = list_dead_messages_metadata(&setup.database, &other.token, None, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(empty.rows(), []);
+        assert_eq!(empty.more_after(), None);
+
+        let alpha = database::queries::outbox::Address::new("test-alpha");
+        let beta = database::queries::outbox::Address::new("test-beta");
+        let payload =
+            database::queries::outbox::Payload::new(serde_json::json!({"secret": "value"}))
+                .unwrap();
+        let (lasting_id, expiring_id) = setup
+            .database
+            .write(async move |connection| {
+                let lasting_id = database::queries::outbox::send(
+                    connection,
+                    alpha,
+                    &payload,
+                    database::queries::outbox::Kind::Lasting,
+                    database::queries::outbox::Policy::DEFAULT,
+                    database::queries::outbox::Concurrency::Concurrent,
+                )
+                .await?;
+                let expiring_id = database::queries::outbox::send(
+                    connection,
+                    beta,
+                    &payload,
+                    database::queries::outbox::Kind::Expiring(
+                        database::queries::outbox::TimeToLive::new(std::time::Duration::from_secs(
+                            3600,
+                        )),
+                    ),
+                    database::queries::outbox::Policy::DEFAULT,
+                    database::queries::outbox::Concurrency::Concurrent,
+                )
+                .await?;
+                Ok((lasting_id, expiring_id))
+            })
+            .await
+            .unwrap();
+
+        let (pg, connection) =
+            tokio_postgres::connect(setup.test_database.url(), tokio_postgres::NoTls)
+                .await
+                .unwrap();
+        let pg_task = tokio::spawn(connection);
+        pg.execute(
+            "UPDATE outbox SET dead_at = created_at, attempts = tries_max, last_error = 'boom' \
+             WHERE id = ANY($1)",
+            &[&vec![*lasting_id, *expiring_id]],
+        )
+        .await
+        .unwrap();
+
+        let to_metadata =
+            |dead: database::queries::outbox::Dead| database::queries::outbox::DeadMetadata {
+                id: dead.id,
+                address: dead.address,
+                created_at: dead.created_at,
+                dead_at: dead.dead_at,
+                attempts: std::num::NonZeroU16::new(dead.attempts).unwrap(),
+                revivals: dead.revivals,
+                expiry: dead.expiry,
+            };
+
+        for (address, after) in [
+            (None, None),
+            (Some(alpha), None),
+            (Some(beta), None),
+            (None, Some(lasting_id)),
+            (Some(alpha), Some(lasting_id)),
+        ] {
+            let full = list_dead_messages(&setup.database, &other.token, address, after)
+                .await
+                .unwrap()
+                .unwrap();
+            let meta = list_dead_messages_metadata(&setup.database, &other.token, address, after)
+                .await
+                .unwrap()
+                .unwrap();
+            let expected: Vec<_> = full.messages.into_iter().map(to_metadata).collect();
+            assert_eq!(meta.rows(), expected.as_slice());
+            assert_eq!(meta.more_after().map(|dead| dead.id), full.next_after);
+        }
+
+        let all = list_dead_messages_metadata(&setup.database, &other.token, None, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(all.rows().len(), 2);
+        assert_eq!(all.rows()[0].id, lasting_id);
+        assert_eq!(all.rows()[0].expiry, database::queries::outbox::Expiry::Lasting);
+        assert_eq!(all.rows()[1].id, expiring_id);
+        assert!(matches!(all.rows()[1].expiry, database::queries::outbox::Expiry::Expiring(_)));
+        assert_eq!(all.more_after(), None);
+
+        pg.batch_execute(
+            "INSERT INTO outbox ( \
+               address, payload, created_at, attempts, available_at, last_error, dead_at, \
+               tries_max, pause_first_ms, pause_max_ms, revivals, kind, concurrency \
+             ) SELECT 'test-alpha', '{}', now(), 12, now(), 'refused', now(), 12, 1000, 600000, \
+                 0, 'lasting', 'concurrent' \
+             FROM generate_series(1, 99)",
+        )
+        .await
+        .unwrap();
+
+        let full_first =
+            list_dead_messages(&setup.database, &other.token, None, None).await.unwrap().unwrap();
+        let meta_first = list_dead_messages_metadata(&setup.database, &other.token, None, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let meta_next_after = meta_first.more_after().map(|dead| dead.id);
+        assert_eq!(meta_first.rows().len(), 100);
+        assert_eq!(meta_next_after, full_first.next_after);
+        assert!(meta_next_after.is_some());
+        let expected_first: Vec<_> = full_first.messages.into_iter().map(to_metadata).collect();
+        assert_eq!(meta_first.rows(), expected_first.as_slice());
+
+        let meta_second =
+            list_dead_messages_metadata(&setup.database, &other.token, None, meta_next_after)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(meta_second.rows().len(), 1);
+        assert_eq!(meta_second.more_after(), None);
 
         drop(pg);
         pg_task.await.unwrap().unwrap();
