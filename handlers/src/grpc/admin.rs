@@ -592,25 +592,98 @@ fn pack_page<T: prost::Message>(
     Ok((packed, truncated))
 }
 
+const BIDIRECTIONAL_CURSOR_TAG_MAX: u32 = 3;
+
+const _: () = assert!(BIDIRECTIONAL_CURSOR_TAG_MAX <= 15);
+
+#[derive(Clone, Copy)]
+enum PageDirection {
+    Asc,
+    Desc,
+}
+
+#[derive(Clone, Copy)]
+enum NextCursor {
+    None,
+    After(database::types::PositiveBigint),
+    Before(database::types::PositiveBigint),
+}
+
+impl NextCursor {
+    fn next_after(self) -> Option<i64> {
+        match self {
+            Self::After(id) => Some(*id),
+            Self::None | Self::Before(_) => None,
+        }
+    }
+
+    fn next_before(self) -> Option<i64> {
+        match self {
+            Self::Before(id) => Some(*id),
+            Self::None | Self::After(_) => None,
+        }
+    }
+}
+
+fn pack_bidirectional_page<T: prost::Message, R: prost::Message>(
+    rows: impl ExactSizeIterator<Item = T>,
+    direction: PageDirection,
+    more: bool,
+    oversized: &'static str,
+    id: impl FnOnce(&T) -> i64,
+    build: impl FnOnce(Vec<T>, NextCursor) -> R,
+) -> Result<R, tonic::Status> {
+    let page_rows_max = usize::from(database::queries::admin_logs::PAGE_ROWS_MAX.get());
+    let (packed, truncated) =
+        pack_page(rows, page_rows_max, BIDIRECTIONAL_CURSOR_TAG_MAX, oversized)?;
+    assert!(packed.len() <= page_rows_max);
+    let next = match packed.last().filter(|_| more || truncated) {
+        None => NextCursor::None,
+        Some(last) => {
+            let cursor = database::types::PositiveBigint::try_from(id(last));
+            assert!(cursor.is_ok(), "continuation cursor id must be positive");
+            let Ok(cursor) = cursor else {
+                unreachable!("continuation cursor id was asserted positive");
+            };
+            match direction {
+                PageDirection::Asc => NextCursor::After(cursor),
+                PageDirection::Desc => NextCursor::Before(cursor),
+            }
+        },
+    };
+    if truncated {
+        assert!(!packed.is_empty());
+        assert!(!matches!(next, NextCursor::None));
+    }
+    if packed.is_empty() {
+        assert!(matches!(next, NextCursor::None));
+    }
+    let response = build(packed, next);
+    assert!(prost::Message::encoded_len(&response) <= PAGE_RESPONSE_BYTES_MAX);
+    Ok(response)
+}
+
 fn admin_logs_response(
     rows: impl ExactSizeIterator<Item = crate::proto::admin::AdminLog>,
     order: database::queries::admin_logs::Order,
     more: bool,
 ) -> Result<crate::proto::admin::ListAdminLogsResponse, tonic::Status> {
-    let (logs, truncated) = pack_page(
-        rows,
-        usize::from(database::queries::admin_logs::PAGE_ROWS_MAX.get()),
-        3,
-        "admin log exceeds the response size limit",
-    )?;
-    let next = logs.last().filter(|_| more || truncated).map(|log| log.id);
-    let (next_after, next_before) = match order {
-        database::queries::admin_logs::Order::Asc { .. } => (next, None),
-        database::queries::admin_logs::Order::Desc { .. } => (None, next),
+    let direction = match order {
+        database::queries::admin_logs::Order::Asc { .. } => PageDirection::Asc,
+        database::queries::admin_logs::Order::Desc { .. } => PageDirection::Desc,
     };
-    let response = crate::proto::admin::ListAdminLogsResponse { logs, next_after, next_before };
-    assert!(prost::Message::encoded_len(&response) <= PAGE_RESPONSE_BYTES_MAX);
-    Ok(response)
+    pack_bidirectional_page(
+        rows,
+        direction,
+        more,
+        "admin log exceeds the response size limit",
+        |log| log.id,
+        |logs, next| crate::proto::admin::ListAdminLogsResponse {
+            logs,
+            next_after: next.next_after(),
+            next_before: next.next_before(),
+        },
+    )
 }
 
 fn mcp_calls_response(
@@ -618,23 +691,22 @@ fn mcp_calls_response(
     order: database::queries::mcp_calls::Order,
     more: bool,
 ) -> Result<crate::proto::admin::ListMcpCallsResponse, tonic::Status> {
-    let (calls, truncated) = pack_page(
-        rows,
-        usize::from(database::queries::admin_logs::PAGE_ROWS_MAX.get()),
-        3,
-        "MCP call exceeds the response size limit",
-    )?;
-    let next = calls.last().filter(|_| more || truncated).map(|call| call.id);
-    let (next_after, next_before) = match order {
-        database::queries::mcp_calls::Order::Asc { .. } => (next, None),
-        database::queries::mcp_calls::Order::Desc { .. } => (None, next),
+    let direction = match order {
+        database::queries::mcp_calls::Order::Asc { .. } => PageDirection::Asc,
+        database::queries::mcp_calls::Order::Desc { .. } => PageDirection::Desc,
     };
-    let response = crate::proto::admin::ListMcpCallsResponse { calls, next_after, next_before };
-    assert!(prost::Message::encoded_len(&response) <= PAGE_RESPONSE_BYTES_MAX);
-    assert!(!(response.next_after.is_some() && response.next_before.is_some()));
-    assert!(!response.calls.is_empty() || response.next_after.is_none());
-    assert!(!response.calls.is_empty() || response.next_before.is_none());
-    Ok(response)
+    pack_bidirectional_page(
+        rows,
+        direction,
+        more,
+        "MCP call exceeds the response size limit",
+        |call| call.id,
+        |calls, next| crate::proto::admin::ListMcpCallsResponse {
+            calls,
+            next_after: next.next_after(),
+            next_before: next.next_before(),
+        },
+    )
 }
 
 fn dead_messages_response(
@@ -846,6 +918,97 @@ fn parse_dismissal(
     Ok(id)
 }
 
+enum PageOrder<Id> {
+    Asc { after: Option<Id> },
+    Desc { before: Option<Id> },
+}
+
+struct PageWindowInput {
+    after: Option<i64>,
+    before: Option<i64>,
+    order: Option<crate::grpc::whole::admin::AdminLogOrder>,
+    page_size: Option<u32>,
+}
+
+fn parse_page_window<Id>(
+    input: PageWindowInput,
+    parse_id: impl FnOnce(i64) -> Option<Id>,
+) -> Result<(PageOrder<Id>, database::queries::admin_logs::PageSize), tonic::Status> {
+    let PageWindowInput { after, before, order, page_size } = input;
+    if after.is_some() && before.is_some() {
+        return Err(invalid("before", &"cannot be set together with after"));
+    }
+    let order = match order.map(|order| order.direction) {
+        None | Some(crate::grpc::whole::admin::admin_log_order::Direction::Asc(())) => {
+            if before.is_some() {
+                return Err(invalid("before", &"requires DESC order"));
+            }
+            let after = after
+                .map(|id| parse_id(id).ok_or_else(|| invalid("after", &"must be positive")))
+                .transpose()?;
+            PageOrder::Asc { after }
+        },
+        Some(crate::grpc::whole::admin::admin_log_order::Direction::Desc(())) => {
+            if after.is_some() {
+                return Err(invalid("after", &"cannot be used with DESC order"));
+            }
+            let before = before
+                .map(|id| parse_id(id).ok_or_else(|| invalid("before", &"must be positive")))
+                .transpose()?;
+            PageOrder::Desc { before }
+        },
+    };
+    let page_size = match page_size {
+        None => database::queries::admin_logs::PageSize::DEFAULT,
+        Some(value) => database::queries::admin_logs::PageSize::new(value)
+            .map_err(|error| invalid("page_size", &error))?,
+    };
+    match &order {
+        PageOrder::Asc { after: parsed } => {
+            assert!(before.is_none());
+            assert_eq!(parsed.is_some(), after.is_some());
+        },
+        PageOrder::Desc { before: parsed } => {
+            assert!(after.is_none());
+            assert_eq!(parsed.is_some(), before.is_some());
+        },
+    }
+    assert!(page_size.get() <= database::queries::admin_logs::PAGE_ROWS_MAX);
+    Ok((order, page_size))
+}
+
+struct TimeRangeInput {
+    from: Option<prost_types::Timestamp>,
+    to: Option<prost_types::Timestamp>,
+}
+
+fn parse_time_range(
+    input: &TimeRangeInput,
+) -> Result<database::queries::admin_logs::TimeRange, tonic::Status> {
+    let TimeRangeInput { from, to } = *input;
+    let parse_bound = |field: &str, timestamp| {
+        let at = parse_exact_timestamp(field, timestamp)?;
+        if at.year() < 1 {
+            return Err(invalid(field, &"must be in year 1 or later"));
+        }
+        Ok(at)
+    };
+    let from = from.map(|timestamp| parse_bound("from", timestamp)).transpose()?;
+    let to = to.map(|timestamp| parse_bound("to", timestamp)).transpose()?;
+    let time_range = database::queries::admin_logs::TimeRange::new(from, to)
+        .ok_or_else(|| invalid("from", &"must not be after to"))?;
+    if let Some(start) = time_range.from() {
+        assert!(start.year() >= 1);
+    }
+    if let Some(end) = time_range.to() {
+        assert!(end.year() >= 1);
+    }
+    if let (Some(start), Some(end)) = (time_range.from(), time_range.to()) {
+        assert!(start <= end);
+    }
+    Ok(time_range)
+}
+
 fn parse_admin_log_page(
     request: crate::grpc::whole::admin::ListAdminLogsRequest,
 ) -> Result<(features::admin_logs::ListRequest, kept::PersonalData), tonic::Status> {
@@ -862,39 +1025,13 @@ fn parse_admin_log_page(
         mutations_only,
         redact_personal_data,
     } = request;
-    if after.is_some() && before.is_some() {
-        return Err(invalid("before", &"cannot be set together with after"));
-    }
-    let order = match order.map(|order| order.direction) {
-        None | Some(crate::grpc::whole::admin::admin_log_order::Direction::Asc(())) => {
-            if before.is_some() {
-                return Err(invalid("before", &"requires DESC order"));
-            }
-            let after = after
-                .map(|id| {
-                    database::types::AdminLogId::from_positive(id)
-                        .ok_or_else(|| invalid("after", &"must be positive"))
-                })
-                .transpose()?;
-            database::queries::admin_logs::Order::Asc { after }
-        },
-        Some(crate::grpc::whole::admin::admin_log_order::Direction::Desc(())) => {
-            if after.is_some() {
-                return Err(invalid("after", &"cannot be used with DESC order"));
-            }
-            let before = before
-                .map(|id| {
-                    database::types::AdminLogId::from_positive(id)
-                        .ok_or_else(|| invalid("before", &"must be positive"))
-                })
-                .transpose()?;
-            database::queries::admin_logs::Order::Desc { before }
-        },
-    };
-    let page_size = match page_size {
-        None => database::queries::admin_logs::PageSize::DEFAULT,
-        Some(value) => database::queries::admin_logs::PageSize::new(value)
-            .map_err(|error| invalid("page_size", &error))?,
+    let (order, page_size) = parse_page_window(
+        PageWindowInput { after, before, order, page_size },
+        database::types::AdminLogId::from_positive,
+    )?;
+    let order = match order {
+        PageOrder::Asc { after } => database::queries::admin_logs::Order::Asc { after },
+        PageOrder::Desc { before } => database::queries::admin_logs::Order::Desc { before },
     };
     let mut parsed_methods = Vec::with_capacity(methods.len());
     for raw in methods {
@@ -917,17 +1054,7 @@ fn parse_admin_log_page(
             codes.push(code);
         }
     }
-    let parse_bound = |field: &str, ts| {
-        let at = parse_exact_timestamp(field, ts)?;
-        if at.year() < 1 {
-            return Err(invalid(field, &"must be in year 1 or later"));
-        }
-        Ok(at)
-    };
-    let from = from.map(|ts| parse_bound("from", ts)).transpose()?;
-    let to = to.map(|ts| parse_bound("to", ts)).transpose()?;
-    let time_range = database::queries::admin_logs::TimeRange::new(from, to)
-        .ok_or_else(|| invalid("from", &"must not be after to"))?;
+    let time_range = parse_time_range(&TimeRangeInput { from, to })?;
     let personal = kept::PersonalData::from_redact(redact_personal_data);
     let listed = features::admin_logs::ListRequest {
         order,
@@ -1026,39 +1153,13 @@ fn parse_mcp_call_page(
         from,
         to,
     } = request;
-    if after.is_some() && before.is_some() {
-        return Err(invalid("before", &"cannot be set together with after"));
-    }
-    let order = match order.map(|order| order.direction) {
-        None | Some(crate::grpc::whole::admin::admin_log_order::Direction::Asc(())) => {
-            if before.is_some() {
-                return Err(invalid("before", &"requires DESC order"));
-            }
-            let after = after
-                .map(|id| {
-                    database::types::McpCallId::from_positive(id)
-                        .ok_or_else(|| invalid("after", &"must be positive"))
-                })
-                .transpose()?;
-            database::queries::mcp_calls::Order::Asc { after }
-        },
-        Some(crate::grpc::whole::admin::admin_log_order::Direction::Desc(())) => {
-            if after.is_some() {
-                return Err(invalid("after", &"cannot be used with DESC order"));
-            }
-            let before = before
-                .map(|id| {
-                    database::types::McpCallId::from_positive(id)
-                        .ok_or_else(|| invalid("before", &"must be positive"))
-                })
-                .transpose()?;
-            database::queries::mcp_calls::Order::Desc { before }
-        },
-    };
-    let page_size = match page_size {
-        None => database::queries::admin_logs::PageSize::DEFAULT,
-        Some(value) => database::queries::admin_logs::PageSize::new(value)
-            .map_err(|error| invalid("page_size", &error))?,
+    let (order, page_size) = parse_page_window(
+        PageWindowInput { after, before, order, page_size },
+        database::types::McpCallId::from_positive,
+    )?;
+    let order = match order {
+        PageOrder::Asc { after } => database::queries::mcp_calls::Order::Asc { after },
+        PageOrder::Desc { before } => database::queries::mcp_calls::Order::Desc { before },
     };
     let token_public_id = token_public_id
         .map(|value| crate::parse::parse_field("token_public_id", value))
@@ -1080,17 +1181,7 @@ fn parse_mcp_call_page(
         }
     }
     assert!(parsed_outcomes.len() <= database::queries::mcp_calls::Outcome::ALL.len());
-    let parse_bound = |field: &str, ts| {
-        let at = parse_exact_timestamp(field, ts)?;
-        if at.year() < 1 {
-            return Err(invalid(field, &"must be in year 1 or later"));
-        }
-        Ok(at)
-    };
-    let from = from.map(|ts| parse_bound("from", ts)).transpose()?;
-    let to = to.map(|ts| parse_bound("to", ts)).transpose()?;
-    let time_range = database::queries::admin_logs::TimeRange::new(from, to)
-        .ok_or_else(|| invalid("from", &"must not be after to"))?;
+    let time_range = parse_time_range(&TimeRangeInput { from, to })?;
     Ok(features::mcp_calls::ListRequest {
         order,
         page_size,
@@ -3511,6 +3602,31 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(error.code(), tonic::Code::ResourceExhausted);
+    }
+
+    #[test]
+    fn empty_admin_logs_page_emits_no_continuation_cursors() {
+        for order in [
+            database::queries::admin_logs::Order::Asc { after: None },
+            database::queries::admin_logs::Order::Desc { before: None },
+        ] {
+            for more in [false, true] {
+                let response =
+                    crate::grpc::admin::admin_logs_response(std::iter::empty(), order, more)
+                        .unwrap();
+                assert!(response.logs.is_empty());
+                assert_eq!(response.next_after, None);
+                assert_eq!(response.next_before, None);
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "continuation cursor id must be positive")]
+    fn bidirectional_page_rejects_non_positive_continuation_cursor() {
+        let log = crate::proto::admin::AdminLog { id: 0, ..Default::default() };
+        let order = database::queries::admin_logs::Order::Asc { after: None };
+        let _ = crate::grpc::admin::admin_logs_response([log].into_iter(), order, true);
     }
 
     #[test]
