@@ -268,28 +268,37 @@ pub(crate) fn disabled_cron_keys(
         .collect()
 }
 
-pub(crate) fn format_cron_and_outbox_registrations(
-    crons_count: usize,
-    handlers_count: usize,
-) -> String {
-    let crons = if crons_count == 1 { "cron" } else { "crons" };
-    let handlers = if handlers_count == 1 { "outbox handler" } else { "outbox handlers" };
-    format!("{crons_count} {crons} and {handlers_count} {handlers} registered")
+#[derive(Clone, Copy)]
+struct RegistrationCounts {
+    crons: usize,
+    outbox_handlers: usize,
+}
+
+fn format_registrations(counts: RegistrationCounts) -> String {
+    let RegistrationCounts { crons, outbox_handlers } = counts;
+    let cron_noun = if crons == 1 { "cron" } else { "crons" };
+    let handler_noun = if outbox_handlers == 1 { "outbox handler" } else { "outbox handlers" };
+    format!("{crons} {cron_noun} and {outbox_handlers} {handler_noun} registered")
+}
+
+pub(crate) fn format_cron_and_outbox_registrations() -> String {
+    format_registrations(RegistrationCounts {
+        crons: serialmint::crons::CRONS.len(),
+        outbox_handlers: serialmint::messages::HANDLERS.len(),
+    })
 }
 
 pub(crate) fn evaluate_cron_and_outbox(disabled_crons: &[&'static str]) -> CheckResult {
-    let registered = format_cron_and_outbox_registrations(
-        serialmint::crons::CRONS.len(),
-        serialmint::messages::HANDLERS.len(),
-    );
-    if !disabled_crons.is_empty() {
-        return CheckResult {
+    let registered = format_cron_and_outbox_registrations();
+    if disabled_crons.is_empty() {
+        CheckResult { name: "cron_and_outbox", status: CheckStatus::Pass, detail: registered }
+    } else {
+        CheckResult {
             name: "cron_and_outbox",
             status: CheckStatus::Warn,
             detail: format!("{registered} (disabled crons: {})", disabled_crons.join(", ")),
-        };
+        }
     }
-    CheckResult { name: "cron_and_outbox", status: CheckStatus::Pass, detail: registered }
 }
 
 pub(crate) fn evaluate_operational_controls(
@@ -601,17 +610,31 @@ mod tests {
         assert_eq!(pass.status, crate::readiness::CheckStatus::Pass);
         assert_eq!(
             pass.detail,
-            crate::readiness::format_cron_and_outbox_registrations(
+            format!(
+                "{} crons and {} outbox handlers registered",
                 serialmint::crons::CRONS.len(),
                 serialmint::messages::HANDLERS.len(),
             ),
         );
         assert_eq!(
-            crate::readiness::format_cron_and_outbox_registrations(1, 2),
+            crate::readiness::format_registrations(crate::readiness::RegistrationCounts {
+                crons: 0,
+                outbox_handlers: 0,
+            }),
+            "0 crons and 0 outbox handlers registered",
+        );
+        assert_eq!(
+            crate::readiness::format_registrations(crate::readiness::RegistrationCounts {
+                crons: 1,
+                outbox_handlers: 2,
+            }),
             "1 cron and 2 outbox handlers registered",
         );
         assert_eq!(
-            crate::readiness::format_cron_and_outbox_registrations(2, 1),
+            crate::readiness::format_registrations(crate::readiness::RegistrationCounts {
+                crons: 2,
+                outbox_handlers: 1,
+            }),
             "2 crons and 1 outbox handler registered",
         );
 

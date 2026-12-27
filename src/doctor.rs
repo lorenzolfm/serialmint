@@ -3,6 +3,7 @@ enum DatabaseState<'a> {
     Migrated(&'a database_runtime::Database),
     PendingMigrations,
     Unavailable,
+    Unconfigured,
 }
 
 struct DoctorReport {
@@ -121,7 +122,7 @@ async fn evaluate(settings: crate::environment::DoctorSettings) -> DoctorReport 
             crate::readiness::MigrationState::Unavailable(_) => DatabaseState::Unavailable,
         };
         let migrations = migration_state.into_check();
-        let registrations = check_cron_and_outbox(Some(database_state)).await;
+        let registrations = check_cron_and_outbox(database_state).await;
         let keys = check_encryption_keys(
             database_state,
             cipher.as_ref(),
@@ -135,17 +136,23 @@ async fn evaluate(settings: crate::environment::DoctorSettings) -> DoctorReport 
         close_sessions.close();
         [registrations, postgres_tls, capacity, migrations, keys, controls, lnd]
     } else {
-        let registrations = check_cron_and_outbox(None).await;
+        let registrations = check_cron_and_outbox(DatabaseState::Unconfigured).await;
         let postgres_tls = check_postgres_tls(None, &database_tls_certificate, now);
-        let [capacity, migrations, keys, controls] =
-            ["postgres_capacity", "migrations", "encryption_keys", "operational_controls"].map(
-                |name| crate::readiness::CheckResult {
-                    name,
-                    status: crate::readiness::CheckStatus::Skip,
-                    detail: "DATABASE_URL is missing or invalid".to_owned(),
-                },
-            );
-        let lnd = probe(DatabaseState::Unavailable).await;
+        let [capacity, migrations] =
+            ["postgres_capacity", "migrations"].map(|name| crate::readiness::CheckResult {
+                name,
+                status: crate::readiness::CheckStatus::Skip,
+                detail: "DATABASE_URL is missing or invalid".to_owned(),
+            });
+        let keys = check_encryption_keys(
+            DatabaseState::Unconfigured,
+            cipher.as_ref(),
+            indexes.as_ref(),
+            mint_keys.as_ref(),
+        )
+        .await;
+        let controls = check_operational_controls(DatabaseState::Unconfigured).await;
+        let lnd = probe(DatabaseState::Unconfigured).await;
         [registrations, postgres_tls, capacity, migrations, keys, controls, lnd]
     };
     let [registrations, postgres_tls, capacity, migrations, keys, controls, lnd] = database_checks;
@@ -163,9 +170,7 @@ async fn evaluate(settings: crate::environment::DoctorSettings) -> DoctorReport 
     ])
 }
 
-async fn check_cron_and_outbox(
-    database: Option<DatabaseState<'_>>,
-) -> crate::readiness::CheckResult {
+async fn check_cron_and_outbox(database: DatabaseState<'_>) -> crate::readiness::CheckResult {
     let result =
         |status, detail| crate::readiness::CheckResult { name: "cron_and_outbox", status, detail };
     let failed = |detail| result(crate::readiness::CheckStatus::Fail, detail);
@@ -178,32 +183,32 @@ async fn check_cron_and_outbox(
         (Err(crons), Err(outbox)) => return failed(format!("{crons}; {outbox}")),
         (Err(error), Ok(_)) | (Ok(_), Err(error)) => return failed(error),
     };
-    let registered = || {
-        crate::readiness::format_cron_and_outbox_registrations(
-            serialmint::crons::CRONS.len(),
-            serialmint::messages::HANDLERS.len(),
-        )
-    };
     let database = match database {
-        Some(DatabaseState::Migrated(database)) => database,
-        Some(DatabaseState::PendingMigrations) => {
+        DatabaseState::Migrated(database) => database,
+        DatabaseState::PendingMigrations => {
             return result(
                 crate::readiness::CheckStatus::Warn,
-                format!("{}; cron switch checks wait for migrations", registered()),
+                format!(
+                    "{}; cron switch checks wait for migrations",
+                    crate::readiness::format_cron_and_outbox_registrations(),
+                ),
             );
         },
-        Some(DatabaseState::Unavailable) => {
+        DatabaseState::Unavailable => {
             return result(
                 crate::readiness::CheckStatus::Skip,
-                format!("{}; database is unavailable to read cron switches", registered()),
+                format!(
+                    "{}; database is unavailable to read cron switches",
+                    crate::readiness::format_cron_and_outbox_registrations(),
+                ),
             );
         },
-        None => {
+        DatabaseState::Unconfigured => {
             return result(
                 crate::readiness::CheckStatus::Skip,
                 format!(
                     "{}; DATABASE_URL is missing or invalid so cron switches were not read",
-                    registered(),
+                    crate::readiness::format_cron_and_outbox_registrations(),
                 ),
             );
         },
@@ -527,6 +532,13 @@ async fn check_encryption_keys(
                 detail: "database is unavailable to inspect stored keys".to_owned(),
             };
         },
+        DatabaseState::Unconfigured => {
+            return crate::readiness::CheckResult {
+                name: "encryption_keys",
+                status: crate::readiness::CheckStatus::Skip,
+                detail: "DATABASE_URL is missing or invalid".to_owned(),
+            };
+        },
     };
     let inspection = crate::keys::inspect(database, cipher, indexes, mint_keys);
     let Ok(result) = tokio::time::timeout(database_runtime::TRANSACTION_TIMEOUT, inspection).await
@@ -577,6 +589,13 @@ async fn check_operational_controls(database: DatabaseState<'_>) -> crate::readi
                 name: "operational_controls",
                 status: crate::readiness::CheckStatus::Skip,
                 detail: "database is unavailable to read the circuit breakers".to_owned(),
+            };
+        },
+        DatabaseState::Unconfigured => {
+            return crate::readiness::CheckResult {
+                name: "operational_controls",
+                status: crate::readiness::CheckStatus::Skip,
+                detail: "DATABASE_URL is missing or invalid".to_owned(),
             };
         },
     };
@@ -675,7 +694,7 @@ async fn check_lnd_probe(
                 node.identity_pubkey.to_hex(),
             ),
         },
-        DatabaseState::Unavailable => crate::readiness::CheckResult {
+        DatabaseState::Unavailable | DatabaseState::Unconfigured => crate::readiness::CheckResult {
             name: "lnd_probe",
             status: crate::readiness::CheckStatus::Warn,
             detail: "LND reachable but no database to check the node identity".to_owned(),
@@ -1420,44 +1439,58 @@ mx1J1A==
         .await;
         assert_eq!(unavailable.status, crate::readiness::CheckStatus::Skip, "{unavailable:?}");
         assert!(unavailable.detail.contains("unavailable"), "{unavailable:?}");
+
+        let unconfigured = crate::doctor::check_encryption_keys(
+            crate::doctor::DatabaseState::Unconfigured,
+            Some(&cipher),
+            Some(&indexes),
+            Some(&mint_keys),
+        )
+        .await;
+        assert_eq!(unconfigured.status, crate::readiness::CheckStatus::Skip, "{unconfigured:?}");
+        assert_eq!(unconfigured.detail, "DATABASE_URL is missing or invalid");
     }
 
     #[tokio::test]
     async fn cron_and_outbox_check_gates_on_database_state() {
-        let registered = crate::readiness::format_cron_and_outbox_registrations(
+        let registered = format!(
+            "{} crons and {} outbox handlers registered",
             serialmint::crons::CRONS.len(),
             serialmint::messages::HANDLERS.len(),
         );
-        let pending = crate::doctor::check_cron_and_outbox(Some(
-            crate::doctor::DatabaseState::PendingMigrations,
-        ))
-        .await;
+        let pending =
+            crate::doctor::check_cron_and_outbox(crate::doctor::DatabaseState::PendingMigrations)
+                .await;
         assert_eq!(pending.name, "cron_and_outbox");
         assert_eq!(pending.status, crate::readiness::CheckStatus::Warn, "{pending:?}");
-        assert!(pending.detail.contains(&registered), "{pending:?}");
-        assert!(pending.detail.contains("wait for migrations"), "{pending:?}");
+        assert_eq!(pending.detail, format!("{registered}; cron switch checks wait for migrations"));
 
         let unavailable =
-            crate::doctor::check_cron_and_outbox(Some(crate::doctor::DatabaseState::Unavailable))
-                .await;
+            crate::doctor::check_cron_and_outbox(crate::doctor::DatabaseState::Unavailable).await;
         assert_eq!(unavailable.name, "cron_and_outbox");
         assert_eq!(unavailable.status, crate::readiness::CheckStatus::Skip, "{unavailable:?}");
-        assert!(unavailable.detail.contains(&registered), "{unavailable:?}");
-        assert!(unavailable.detail.contains("unavailable"), "{unavailable:?}");
+        assert_eq!(
+            unavailable.detail,
+            format!("{registered}; database is unavailable to read cron switches"),
+        );
 
-        let missing = crate::doctor::check_cron_and_outbox(None).await;
-        assert_eq!(missing.name, "cron_and_outbox");
-        assert_eq!(missing.status, crate::readiness::CheckStatus::Skip, "{missing:?}");
-        assert!(missing.detail.contains(&registered), "{missing:?}");
-        assert!(missing.detail.contains("DATABASE_URL"), "{missing:?}");
-        assert!(missing.detail.contains("missing or invalid"), "{missing:?}");
+        let unconfigured =
+            crate::doctor::check_cron_and_outbox(crate::doctor::DatabaseState::Unconfigured).await;
+        assert_eq!(unconfigured.name, "cron_and_outbox");
+        assert_eq!(unconfigured.status, crate::readiness::CheckStatus::Skip, "{unconfigured:?}");
+        assert_eq!(
+            unconfigured.detail,
+            format!(
+                "{registered}; DATABASE_URL is missing or invalid so cron switches were not read",
+            ),
+        );
 
         let (unreachable, _close_pool) = database_runtime::Database::build(
             &database_runtime::Url::parse("postgres://serialmint@127.0.0.1:1/serialmint").unwrap(),
             crate::databases::COMMAND,
         );
-        let failed = crate::doctor::check_cron_and_outbox(Some(
-            crate::doctor::DatabaseState::Migrated(&unreachable),
+        let failed = crate::doctor::check_cron_and_outbox(crate::doctor::DatabaseState::Migrated(
+            &unreachable,
         ))
         .await;
         assert_eq!(failed.name, "cron_and_outbox");
@@ -1480,6 +1513,13 @@ mx1J1A==
         assert_eq!(unavailable.name, "operational_controls");
         assert_eq!(unavailable.status, crate::readiness::CheckStatus::Skip, "{unavailable:?}");
         assert!(unavailable.detail.contains("unavailable"), "{unavailable:?}");
+
+        let unconfigured =
+            crate::doctor::check_operational_controls(crate::doctor::DatabaseState::Unconfigured)
+                .await;
+        assert_eq!(unconfigured.name, "operational_controls");
+        assert_eq!(unconfigured.status, crate::readiness::CheckStatus::Skip, "{unconfigured:?}");
+        assert_eq!(unconfigured.detail, "DATABASE_URL is missing or invalid");
 
         let (unreachable, _close_pool) = database_runtime::Database::build(
             &database_runtime::Url::parse("postgres://serialmint@127.0.0.1:1/serialmint").unwrap(),
