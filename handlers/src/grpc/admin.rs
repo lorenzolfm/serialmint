@@ -592,10 +592,37 @@ fn pack_page<T: prost::Message>(
     Ok((packed, truncated))
 }
 
+const BIDIRECTIONAL_CURSOR_TAG_MAX: u32 = 3;
+
+const _: () = assert!(BIDIRECTIONAL_CURSOR_TAG_MAX <= 15);
+
 #[derive(Clone, Copy)]
 enum PageDirection {
     Asc,
     Desc,
+}
+
+#[derive(Clone, Copy)]
+enum NextCursor {
+    None,
+    After(database::types::PositiveBigint),
+    Before(database::types::PositiveBigint),
+}
+
+impl NextCursor {
+    fn next_after(self) -> Option<i64> {
+        match self {
+            Self::After(id) => Some(*id),
+            Self::None | Self::Before(_) => None,
+        }
+    }
+
+    fn next_before(self) -> Option<i64> {
+        match self {
+            Self::Before(id) => Some(*id),
+            Self::None | Self::After(_) => None,
+        }
+    }
 }
 
 fn pack_bidirectional_page<T: prost::Message, R: prost::Message>(
@@ -604,23 +631,34 @@ fn pack_bidirectional_page<T: prost::Message, R: prost::Message>(
     more: bool,
     oversized: &'static str,
     id: impl FnOnce(&T) -> i64,
-    build: impl FnOnce(Vec<T>, Option<i64>, Option<i64>) -> R,
+    build: impl FnOnce(Vec<T>, NextCursor) -> R,
 ) -> Result<R, tonic::Status> {
-    let (packed, truncated) = pack_page(
-        rows,
-        usize::from(database::queries::admin_logs::PAGE_ROWS_MAX.get()),
-        3,
-        oversized,
-    )?;
-    let next = packed.last().filter(|_| more || truncated).map(id);
-    let (next_after, next_before) = match direction {
-        PageDirection::Asc => (next, None),
-        PageDirection::Desc => (None, next),
+    let page_rows_max = usize::from(database::queries::admin_logs::PAGE_ROWS_MAX.get());
+    let (packed, truncated) =
+        pack_page(rows, page_rows_max, BIDIRECTIONAL_CURSOR_TAG_MAX, oversized)?;
+    assert!(packed.len() <= page_rows_max);
+    let next = match packed.last().filter(|_| more || truncated) {
+        None => NextCursor::None,
+        Some(last) => {
+            let cursor = database::types::PositiveBigint::try_from(id(last));
+            assert!(cursor.is_ok(), "continuation cursor id must be positive");
+            let Ok(cursor) = cursor else {
+                unreachable!("continuation cursor id was asserted positive");
+            };
+            match direction {
+                PageDirection::Asc => NextCursor::After(cursor),
+                PageDirection::Desc => NextCursor::Before(cursor),
+            }
+        },
     };
-    assert!(!(next_after.is_some() && next_before.is_some()));
-    assert!(!packed.is_empty() || next_after.is_none());
-    assert!(!packed.is_empty() || next_before.is_none());
-    let response = build(packed, next_after, next_before);
+    if truncated {
+        assert!(!packed.is_empty());
+        assert!(!matches!(next, NextCursor::None));
+    }
+    if packed.is_empty() {
+        assert!(matches!(next, NextCursor::None));
+    }
+    let response = build(packed, next);
     assert!(prost::Message::encoded_len(&response) <= PAGE_RESPONSE_BYTES_MAX);
     Ok(response)
 }
@@ -640,10 +678,10 @@ fn admin_logs_response(
         more,
         "admin log exceeds the response size limit",
         |log| log.id,
-        |logs, next_after, next_before| crate::proto::admin::ListAdminLogsResponse {
+        |logs, next| crate::proto::admin::ListAdminLogsResponse {
             logs,
-            next_after,
-            next_before,
+            next_after: next.next_after(),
+            next_before: next.next_before(),
         },
     )
 }
@@ -663,10 +701,10 @@ fn mcp_calls_response(
         more,
         "MCP call exceeds the response size limit",
         |call| call.id,
-        |calls, next_after, next_before| crate::proto::admin::ListMcpCallsResponse {
+        |calls, next| crate::proto::admin::ListMcpCallsResponse {
             calls,
-            next_after,
-            next_before,
+            next_after: next.next_after(),
+            next_before: next.next_before(),
         },
     )
 }
@@ -885,13 +923,18 @@ enum PageOrder<Id> {
     Desc { before: Option<Id> },
 }
 
-fn parse_page_window<Id>(
+struct PageWindowInput {
     after: Option<i64>,
     before: Option<i64>,
     order: Option<crate::grpc::whole::admin::AdminLogOrder>,
     page_size: Option<u32>,
+}
+
+fn parse_page_window<Id>(
+    input: PageWindowInput,
     parse_id: impl FnOnce(i64) -> Option<Id>,
 ) -> Result<(PageOrder<Id>, database::queries::admin_logs::PageSize), tonic::Status> {
+    let PageWindowInput { after, before, order, page_size } = input;
     if after.is_some() && before.is_some() {
         return Err(invalid("before", &"cannot be set together with after"));
     }
@@ -920,24 +963,50 @@ fn parse_page_window<Id>(
         Some(value) => database::queries::admin_logs::PageSize::new(value)
             .map_err(|error| invalid("page_size", &error))?,
     };
+    match &order {
+        PageOrder::Asc { after: parsed } => {
+            assert!(before.is_none());
+            assert_eq!(parsed.is_some(), after.is_some());
+        },
+        PageOrder::Desc { before: parsed } => {
+            assert!(after.is_none());
+            assert_eq!(parsed.is_some(), before.is_some());
+        },
+    }
+    assert!(page_size.get() <= database::queries::admin_logs::PAGE_ROWS_MAX);
     Ok((order, page_size))
 }
 
-fn parse_time_range(
+struct TimeRangeInput {
     from: Option<prost_types::Timestamp>,
     to: Option<prost_types::Timestamp>,
+}
+
+fn parse_time_range(
+    input: &TimeRangeInput,
 ) -> Result<database::queries::admin_logs::TimeRange, tonic::Status> {
-    let parse_bound = |field: &str, ts| {
-        let at = parse_exact_timestamp(field, ts)?;
+    let TimeRangeInput { from, to } = *input;
+    let parse_bound = |field: &str, timestamp| {
+        let at = parse_exact_timestamp(field, timestamp)?;
         if at.year() < 1 {
             return Err(invalid(field, &"must be in year 1 or later"));
         }
         Ok(at)
     };
-    let from = from.map(|ts| parse_bound("from", ts)).transpose()?;
-    let to = to.map(|ts| parse_bound("to", ts)).transpose()?;
-    database::queries::admin_logs::TimeRange::new(from, to)
-        .ok_or_else(|| invalid("from", &"must not be after to"))
+    let from = from.map(|timestamp| parse_bound("from", timestamp)).transpose()?;
+    let to = to.map(|timestamp| parse_bound("to", timestamp)).transpose()?;
+    let time_range = database::queries::admin_logs::TimeRange::new(from, to)
+        .ok_or_else(|| invalid("from", &"must not be after to"))?;
+    if let Some(start) = time_range.from() {
+        assert!(start.year() >= 1);
+    }
+    if let Some(end) = time_range.to() {
+        assert!(end.year() >= 1);
+    }
+    if let (Some(start), Some(end)) = (time_range.from(), time_range.to()) {
+        assert!(start <= end);
+    }
+    Ok(time_range)
 }
 
 fn parse_admin_log_page(
@@ -957,10 +1026,7 @@ fn parse_admin_log_page(
         redact_personal_data,
     } = request;
     let (order, page_size) = parse_page_window(
-        after,
-        before,
-        order,
-        page_size,
+        PageWindowInput { after, before, order, page_size },
         database::types::AdminLogId::from_positive,
     )?;
     let order = match order {
@@ -988,7 +1054,7 @@ fn parse_admin_log_page(
             codes.push(code);
         }
     }
-    let time_range = parse_time_range(from, to)?;
+    let time_range = parse_time_range(&TimeRangeInput { from, to })?;
     let personal = kept::PersonalData::from_redact(redact_personal_data);
     let listed = features::admin_logs::ListRequest {
         order,
@@ -1088,10 +1154,7 @@ fn parse_mcp_call_page(
         to,
     } = request;
     let (order, page_size) = parse_page_window(
-        after,
-        before,
-        order,
-        page_size,
+        PageWindowInput { after, before, order, page_size },
         database::types::McpCallId::from_positive,
     )?;
     let order = match order {
@@ -1118,7 +1181,7 @@ fn parse_mcp_call_page(
         }
     }
     assert!(parsed_outcomes.len() <= database::queries::mcp_calls::Outcome::ALL.len());
-    let time_range = parse_time_range(from, to)?;
+    let time_range = parse_time_range(&TimeRangeInput { from, to })?;
     Ok(features::mcp_calls::ListRequest {
         order,
         page_size,
@@ -3556,6 +3619,14 @@ mod tests {
                 assert_eq!(response.next_before, None);
             }
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "continuation cursor id must be positive")]
+    fn bidirectional_page_rejects_non_positive_continuation_cursor() {
+        let log = crate::proto::admin::AdminLog { id: 0, ..Default::default() };
+        let order = database::queries::admin_logs::Order::Asc { after: None };
+        let _ = crate::grpc::admin::admin_logs_response([log].into_iter(), order, true);
     }
 
     #[test]
