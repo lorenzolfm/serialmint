@@ -2,6 +2,7 @@
 	import { onMount } from 'svelte';
 	import { failureOf } from '#lib/api/failure.ts';
 	import { passkeysSupported } from '#lib/api/webauthn.ts';
+	import Field from '#lib/components/Field.svelte';
 	import { session } from '#lib/state/session.svelte.ts';
 
 	let email = $state('');
@@ -17,6 +18,7 @@
 
 	async function attempt(way: 'password' | 'passkey') {
 		if (busy !== null) return;
+		if (way === 'passkey' && !passkeys) return;
 		busy = way;
 		error = null;
 		try {
@@ -57,7 +59,8 @@
 		<button
 			type="button"
 			class="primary"
-			disabled={busy !== null || !passkeys}
+			disabled={!passkeys}
+			aria-disabled={passkeys && busy !== null ? 'true' : undefined}
 			onclick={() => void attempt('passkey')}
 		>
 			{busy === 'passkey' ? 'Waiting for your passkey…' : 'Sign in with a passkey'}
@@ -66,21 +69,38 @@
 			<p class="small soft">This browser does not support passkeys.</p>
 		{/if}
 		<p class="or soft small"><span>or with your password</span></p>
-		<form class="stack" onsubmit={submit}>
-			<label class="field">
-				<span>Email</span>
-				<input type="email" autocomplete="username" required bind:value={email} />
-			</label>
-			<label class="field">
-				<span>Password</span>
-				<input type="password" autocomplete="current-password" required bind:value={password} />
-			</label>
-			<label class="field">
-				<span>Authenticator or recovery code</span>
-				<input type="text" autocomplete="one-time-code" bind:value={code} />
-				<small>Leave it empty if you have no authenticator app set up.</small>
-			</label>
-			<button type="submit" disabled={busy !== null}>
+		<form class="stack" novalidate={busy !== null} onsubmit={submit}>
+			<Field label="Email">
+				{#snippet children(control)}
+					<input {...control} type="email" autocomplete="username" required bind:value={email} />
+				{/snippet}
+			</Field>
+			<Field label="Password">
+				{#snippet children(control)}
+					<input
+						{...control}
+						type="password"
+						autocomplete="current-password"
+						required
+						bind:value={password}
+					/>
+				{/snippet}
+			</Field>
+			<Field
+				label="Authenticator or recovery code"
+				hint="Leave it empty if you have no authenticator app set up."
+			>
+				{#snippet children(control)}
+					<input {...control} type="text" autocomplete="one-time-code" bind:value={code} />
+				{/snippet}
+			</Field>
+			<button
+				type="submit"
+				aria-disabled={busy !== null ? 'true' : undefined}
+				onclick={(event) => {
+					if (busy !== null) event.preventDefault();
+				}}
+			>
 				{busy === 'password' ? 'Signing in…' : 'Sign in with password'}
 			</button>
 		</form>

@@ -140,11 +140,12 @@ button,
 	white-space: nowrap;
 	cursor: pointer;
 }
-button:hover:not(:disabled),
+button:hover:not(:disabled):not([aria-disabled='true']),
 .button:hover {
 	background: var(--raised);
 }
-button:disabled {
+button:disabled,
+button[aria-disabled='true'] {
 	opacity: 0.55;
 	cursor: not-allowed;
 }
@@ -153,7 +154,7 @@ button.primary {
 	background: var(--accent);
 	color: var(--on-accent);
 }
-button.primary:hover:not(:disabled) {
+button.primary:hover:not(:disabled):not([aria-disabled='true']) {
 	background: color-mix(in oklab, var(--accent) 88%, var(--ink));
 }
 button.danger {
@@ -161,7 +162,7 @@ button.danger {
 	background: var(--bad-fill);
 	color: #ffffff;
 }
-button.danger:hover:not(:disabled) {
+button.danger:hover:not(:disabled):not([aria-disabled='true']) {
 	background: color-mix(in oklab, var(--bad-fill) 88%, #000000);
 }
 button.quiet {

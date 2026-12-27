@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/svelte';
+import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { createRawSnippet } from 'svelte';
 import type { Snippet } from 'svelte';
 import { expect, onTestFinished, test, vi } from 'vitest';
@@ -85,7 +85,7 @@ test('account actions also take the password with a second factor', async () => 
 	const { onconfirm } = ask('passkey-or-password');
 	await press('Use your password instead');
 	await type('Current password', 'secret');
-	await type(/^Authenticator or recovery code/, '654321');
+	await type('Authenticator or recovery code', '654321');
 	await submit();
 	await waitFor(() => expect(onconfirm).toHaveBeenCalledOnce());
 	expect(onconfirm.mock.calls[0]?.[0]?.by).toEqual({
@@ -303,4 +303,39 @@ test('focus moved during the refresh after a confirm stays where it is', async (
 	refreshed();
 	await new Promise((resolve) => setTimeout(resolve));
 	expect(document.activeElement).toBe(elsewhere);
+});
+
+test('password step-up exposes a concise label and aria-describedby hint for the code', () => {
+	ask('password');
+	const codeInput = screen.getByLabelText('Authenticator or recovery code');
+	const hintId = codeInput.getAttribute('aria-describedby');
+	expect(hintId).toBeTruthy();
+	expect(document.getElementById(hintId ?? '')?.textContent).toBe(
+		'Leave it empty if you have no authenticator app set up.'
+	);
+});
+
+test('confirm button uses aria-disabled while busy and retains focus on error', async () => {
+	const { onconfirm } = ask('none');
+	let fail: (error: unknown) => void = () => {};
+	onconfirm.mockReturnValueOnce(
+		new Promise((_, reject) => {
+			fail = reject;
+		})
+	);
+	const button = screen.getByRole('button', { name: 'Do it' }) as HTMLButtonElement;
+	button.focus();
+	await submit();
+	expect(button.disabled).toBe(false);
+	expect(button.getAttribute('aria-disabled')).toBe('true');
+	expect(document.activeElement).toBe(button);
+
+	await fireEvent.click(button);
+	await submit();
+	expect(onconfirm).toHaveBeenCalledOnce();
+
+	fail(refusal('NO_CRON', 'key: the scheduler runs no cron of that key', Code.NotFound));
+	expect(await screen.findByRole('alert')).toBeTruthy();
+	expect(button.getAttribute('aria-disabled')).toBeNull();
+	expect(document.activeElement).toBe(button);
 });

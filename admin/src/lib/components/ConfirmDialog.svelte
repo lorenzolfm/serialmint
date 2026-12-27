@@ -145,11 +145,14 @@
 					/>
 				{/snippet}
 			</Field>
-			<label class="field">
-				<span>Authenticator or recovery code</span>
-				<input type="text" autocomplete="one-time-code" bind:value={code} />
-				<small>Leave it empty if you have no authenticator app set up.</small>
-			</label>
+			<Field
+				label="Authenticator or recovery code"
+				hint="Leave it empty if you have no authenticator app set up."
+			>
+				{#snippet children(control)}
+					<input {...control} type="text" autocomplete="one-time-code" bind:value={code} />
+				{/snippet}
+			</Field>
 		{:else if stepUp !== 'none'}
 			<p class="small soft">Your browser will ask for your passkey to approve this.</p>
 		{/if}
@@ -163,7 +166,11 @@
 		{/if}
 		<div class="row actions">
 			<button type="button" disabled={busy} onclick={dismiss}>Cancel</button>
-			<button type="submit" class={danger ? 'danger' : 'primary'} disabled={busy}>
+			<button
+				type="submit"
+				class={danger ? 'danger' : 'primary'}
+				aria-disabled={busy ? 'true' : undefined}
+			>
 				{busy ? 'Working…' : label}
 			</button>
 		</div>
