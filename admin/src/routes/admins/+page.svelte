@@ -14,12 +14,33 @@
 	import { api } from '#lib/api/client.ts';
 	import { dateTime, short } from '#lib/format.ts';
 	import type { Admin } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
+	import { DEFAULT_LOG_FILTERS, logFiltersHref } from '#lib/log-filters.ts';
 	import { redactText } from '#lib/redact.ts';
 	import { Paged } from '#lib/state/loaded.svelte.ts';
 	import { session } from '#lib/state/session.svelte.ts';
 
-	let activeOnly = $state(true);
+	function parseActiveOnly(params: Pick<URLSearchParams, 'get'>): boolean {
+		const raw = params.get('activeOnly');
+		return raw !== 'false' && raw !== '0';
+	}
+
+	function adminsHref(
+		adminId: string | null,
+		onlyActive: boolean
+	): '/admins' | `/admins?${string}` {
+		const parts: string[] = [];
+		const trimmed = adminId?.trim() ?? '';
+		if (trimmed !== '') parts.push(`admin=${encodeURIComponent(trimmed)}`);
+		if (!onlyActive) parts.push('activeOnly=false');
+		return parts.length === 0 ? '/admins' : `/admins?${parts.join('&')}`;
+	}
+
+	let activeOnly = $state(parseActiveOnly(page.url.searchParams));
+	let syncedActiveOnly = parseActiveOnly(page.url.searchParams);
 	let picked = $derived(page.url.searchParams.get('admin'));
+	const canPermissions = $derived(session.can('ListPermissions'));
+	const canLogs = $derived(session.can('ListAdminLogs'));
+	const hasActions = $derived(canPermissions || canLogs);
 
 	const admins = new Paged<Admin, bigint>(async (after, signal) => {
 		const answer = await api().listAdmins(
@@ -29,20 +50,47 @@
 		return { rows: answer.admins, next: answer.nextAfter };
 	});
 
+	$effect(() => {
+		const next = parseActiveOnly(page.url.searchParams);
+		if (next === syncedActiveOnly) return;
+		syncedActiveOnly = next;
+		activeOnly = next;
+		if (session.can('ListAdmins')) void admins.refresh();
+	});
+
 	onMount(() => {
 		if (session.can('ListAdmins')) void admins.refresh();
 		return admins.stop;
 	});
 
+	function syncUrl(href: '/admins' | `/admins?${string}`) {
+		void goto(resolve(href), { reset: false }).catch(() => {
+			syncedActiveOnly = parseActiveOnly(page.url.searchParams);
+		});
+	}
+
 	function pick(publicId: string) {
-		void goto(resolve(`/admins?admin=${encodeURIComponent(publicId)}`), { reset: false });
+		const href = adminsHref(publicId, activeOnly);
+		if (picked === publicId && `${page.url.pathname}${page.url.search}` === href) return;
+		syncUrl(href);
+	}
+
+	function toggleActiveOnly() {
+		const previousActiveOnly = syncedActiveOnly;
+		syncedActiveOnly = activeOnly;
+		const href = adminsHref(picked, activeOnly);
+		const expectedSearch = href.includes('?') ? href.slice(href.indexOf('?')) : '';
+		if (activeOnly !== previousActiveOnly || page.url.search !== expectedSearch) {
+			syncUrl(href);
+		}
+		void admins.refresh();
 	}
 </script>
 
 <PageHead title="Admins" about="Who can operate the mint, and what each of them may do.">
 	{#if session.can('ListAdmins')}
 		<label class="choice">
-			<input type="checkbox" bind:checked={activeOnly} onchange={() => void admins.refresh()} />
+			<input type="checkbox" bind:checked={activeOnly} onchange={toggleActiveOnly} />
 			<span>Only active</span>
 		</label>
 		<RefreshButton
@@ -71,7 +119,7 @@
 								<th scope="col">Email</th>
 								<th scope="col">Status</th>
 								<th scope="col">Created</th>
-								{#if session.can('ListPermissions')}
+								{#if hasActions}
 									<th scope="col" class="end">Actions</th>
 								{/if}
 							</tr>
@@ -93,17 +141,32 @@
 										{/if}
 									</td>
 									<td class="when">{dateTime(admin.createdAt)}</td>
-									{#if session.can('ListPermissions')}
+									{#if hasActions}
 										<td class="end">
-											<button
-												type="button"
-												class="compact"
-												aria-label="Permissions for {short(admin.publicId)}"
-												aria-pressed={picked === admin.publicId}
-												onclick={() => pick(admin.publicId)}
-											>
-												Permissions
-											</button>
+											<div class="row actions-cell">
+												{#if canPermissions}
+													<button
+														type="button"
+														class="compact"
+														aria-label="Permissions for {short(admin.publicId)}"
+														aria-pressed={picked === admin.publicId}
+														onclick={() => pick(admin.publicId)}
+													>
+														Permissions
+													</button>
+												{/if}
+												{#if canLogs}
+													<a
+														class="button compact"
+														href={resolve(
+															logFiltersHref({ ...DEFAULT_LOG_FILTERS, admin: admin.publicId })
+														)}
+														aria-label="View logs for {short(admin.publicId)}"
+													>
+														View logs
+													</a>
+												{/if}
+											</div>
 										</td>
 									{/if}
 								</tr>
@@ -120,6 +183,17 @@
 	</p>
 </Gate>
 
-{#if picked !== null && session.can('ListPermissions')}
+{#if picked !== null && canPermissions}
 	{#key picked}<PermissionsPanel publicId={picked} />{/key}
 {/if}
+
+<style>
+	.actions-cell {
+		justify-content: flex-end;
+	}
+	.button.compact {
+		min-height: 32px;
+		padding: 0 12px;
+		font-size: 13px;
+	}
+</style>

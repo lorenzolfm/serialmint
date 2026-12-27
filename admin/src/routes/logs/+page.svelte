@@ -1,5 +1,8 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { goto } from '$app/navigation';
+	import { resolve } from '$app/paths';
+	import { page } from '$app/state';
 	import { Code } from '@connectrpc/connect';
 	import Badge from '#lib/components/Badge.svelte';
 	import Gate from '#lib/components/Gate.svelte';
@@ -7,11 +10,20 @@
 	import Loadable from '#lib/components/Loadable.svelte';
 	import MoreRows from '#lib/components/MoreRows.svelte';
 	import PageHead from '#lib/components/PageHead.svelte';
+	import RefreshButton from '#lib/components/RefreshButton.svelte';
 	import { api, methodName, methodPath } from '#lib/api/client.ts';
-	import type { Method } from '#lib/api/client.ts';
 	import { loggedRequest } from '#lib/api/logged-request.ts';
 	import { dateTime, utcTimestamp } from '#lib/format.ts';
 	import type { AdminLog } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
+	import {
+		DEFAULT_LOG_FILTERS,
+		isInvertedRange,
+		logFiltersDirty,
+		logFiltersHref,
+		normalizeLogFilters,
+		parseLogFilters,
+		serializeLogFilters
+	} from '#lib/log-filters.ts';
 	import { MUTATION_METHODS, READ_METHODS, isReadOnly } from '#lib/permissions.ts';
 	import { Paged } from '#lib/state/loaded.svelte.ts';
 	import { session } from '#lib/state/session.svelte.ts';
@@ -22,49 +34,49 @@
 		return `${at.toISOString().slice(0, 16).replace('T', ' ')} UTC`;
 	}
 
-	function isInverted(from: string, to: string): boolean {
-		const start = utcTimestamp(from);
-		const end = utcTimestamp(to);
-		if (start === null || end === null) return false;
-		return (
-			start.seconds > end.seconds || (start.seconds === end.seconds && start.nanos > end.nanos)
-		);
-	}
-
-	const blank = {
-		method: '' as Method | '',
-		admin: '',
-		result: 'any' as 'any' | 'ok' | 'failed',
-		from: '',
-		to: '',
-		changesOnly: true
-	};
-
-	let form = $state({ ...blank });
-	let used = { ...blank };
+	const initial = parseLogFilters(page.url.searchParams);
+	let form = $state({ ...initial });
+	let applied = $state(normalizeLogFilters(initial));
+	let appliedChangesOnly = initial.changesOnly;
+	let syncedQuery = serializeLogFilters(initial).toString();
 	let now = $state(utcNow());
 	let rangeAlert = $state(false);
 
 	const readOnly = $derived(form.method !== '' && isReadOnly(form.method));
 	const changesOnly = $derived(!readOnly && form.changesOnly);
-	const inverted = $derived(isInverted(form.from, form.to));
+	const inverted = $derived(isInvertedRange(form.from, form.to));
+	const dirty = $derived(logFiltersDirty(form, applied));
 
 	const logs = new Paged<AdminLog, bigint>(async (before, signal) => {
 		const answer = await api().listAdminLogs(
 			{
 				before,
 				order: { direction: { case: 'desc', value: {} } },
-				methods: used.method === '' ? [] : [methodPath(used.method)],
-				adminPublicId: used.admin.trim() === '' ? undefined : used.admin.trim(),
-				responseCodes: used.result === 'any' ? [] : used.result === 'ok' ? [0] : ERROR_CODES,
-				from: utcTimestamp(used.from) ?? undefined,
-				to: utcTimestamp(used.to) ?? undefined,
-				mutationsOnly: used.changesOnly,
+				methods: applied.method === '' ? [] : [methodPath(applied.method)],
+				adminPublicId: applied.admin === '' ? undefined : applied.admin,
+				responseCodes: applied.result === 'any' ? [] : applied.result === 'ok' ? [0] : ERROR_CODES,
+				from: utcTimestamp(applied.from) ?? undefined,
+				to: utcTimestamp(applied.to) ?? undefined,
+				mutationsOnly: applied.changesOnly,
 				redactPersonalData: true
 			},
 			{ signal }
 		);
 		return { rows: answer.logs, next: answer.nextBefore };
+	});
+
+	const searching = $derived(logs.first.loading);
+
+	$effect(() => {
+		const parsed = parseLogFilters(page.url.searchParams);
+		const query = serializeLogFilters(parsed).toString();
+		if (query === syncedQuery) return;
+		syncedQuery = query;
+		form = { ...parsed };
+		applied = normalizeLogFilters(parsed);
+		appliedChangesOnly = parsed.changesOnly;
+		rangeAlert = false;
+		if (session.can('ListAdminLogs')) void logs.refresh();
 	});
 
 	onMount(() => {
@@ -84,6 +96,16 @@
 		rangeAlert = true;
 	}
 
+	function syncUrl(href: '/logs' | `/logs?${string}`, nextQuery: string) {
+		const previousQuery = syncedQuery;
+		syncedQuery = nextQuery;
+		const expectedSearch = nextQuery === '' ? '' : `?${nextQuery}`;
+		if (nextQuery === previousQuery && page.url.search === expectedSearch) return;
+		void goto(resolve(href), { reset: false }).catch(() => {
+			syncedQuery = serializeLogFilters(parseLogFilters(page.url.searchParams)).toString();
+		});
+	}
+
 	function search(event: SubmitEvent) {
 		event.preventDefault();
 		if (inverted) {
@@ -91,14 +113,24 @@
 			return;
 		}
 		rangeAlert = false;
-		used = { ...form, changesOnly };
+		const next = normalizeLogFilters({ ...form, changesOnly });
+		applied = next;
+		appliedChangesOnly = form.changesOnly;
+		syncUrl(logFiltersHref(next), serializeLogFilters(next).toString());
 		void logs.refresh();
 	}
 
-	function clear() {
-		form = { ...blank };
-		used = { ...blank };
+	function discard() {
+		form = { ...applied, changesOnly: appliedChangesOnly };
 		rangeAlert = false;
+	}
+
+	function clear() {
+		form = { ...DEFAULT_LOG_FILTERS };
+		applied = { ...DEFAULT_LOG_FILTERS };
+		appliedChangesOnly = DEFAULT_LOG_FILTERS.changesOnly;
+		rangeAlert = false;
+		syncUrl('/logs', '');
 		void logs.refresh();
 	}
 
@@ -110,7 +142,15 @@
 <PageHead
 	title="Admin logs"
 	about="Every call an admin made, newest first. Secrets are never kept."
-/>
+>
+	{#if session.can('ListAdminLogs')}
+		<RefreshButton
+			loading={logs.first.loading}
+			loadedAtMilliseconds={logs.first.snapshot?.loadedAtMilliseconds ?? null}
+			onrefresh={logs.refresh}
+		/>
+	{/if}
+</PageHead>
 
 <Gate needs="ListAdminLogs">
 	<form
@@ -161,6 +201,17 @@
 		{#if rangeAlert && inverted}
 			<p class="full banner bad small" role="alert">From (UTC) must be at or before To (UTC).</p>
 		{/if}
+		{#if dirty}
+			<div class="full banner warn between small" role="status">
+				<p>Filter changes are not applied yet. Results below still match your previous search.</p>
+				<div class="row">
+					<button type="submit" class="primary compact" disabled={searching}>
+						Apply changes
+					</button>
+					<button type="button" class="compact" onclick={discard}>Discard</button>
+				</div>
+			</div>
+		{/if}
 		<div class="full between actions">
 			<div class="scope">
 				<label class={readOnly ? 'choice disabled' : 'choice'}>
@@ -177,8 +228,10 @@
 				{/if}
 			</div>
 			<div class="row">
-				<button type="submit" class="primary">Search</button>
 				<button type="button" class="quiet" onclick={clear}>Clear</button>
+				<button type="submit" class="primary" disabled={searching}>
+					{searching ? 'Searching…' : 'Search'}
+				</button>
 			</div>
 		</div>
 	</form>
@@ -243,7 +296,14 @@
 				</div>
 			{/snippet}
 		</Loadable>
-		<MoreRows of={logs} />
+		{#if dirty && logs.hasNext && logs.first.error === null}
+			<div class="more-guard">
+				<button type="button" disabled>Load more</button>
+				<p class="small soft">Apply or discard filter changes to load more rows.</p>
+			</div>
+		{:else}
+			<MoreRows of={logs} />
+		{/if}
 	</section>
 </Gate>
 
@@ -274,5 +334,12 @@
 	.sent {
 		min-width: 220px;
 		overflow-wrap: anywhere;
+	}
+	.more-guard {
+		display: grid;
+		justify-items: center;
+		gap: 6px;
+		margin-top: 16px;
+		text-align: center;
 	}
 </style>

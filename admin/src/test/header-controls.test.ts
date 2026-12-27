@@ -7,6 +7,7 @@ import { dateTime } from '#lib/format.ts';
 import Dashboard from '../routes/+page.svelte';
 import Admins from '../routes/admins/+page.svelte';
 import Crons from '../routes/crons/+page.svelte';
+import Logs from '../routes/logs/+page.svelte';
 import McpTokens from '../routes/mcp-tokens/+page.svelte';
 import Melts from '../routes/melts/+page.svelte';
 import Messages from '../routes/messages/+page.svelte';
@@ -29,6 +30,7 @@ const ROUTES: readonly RouteCase[] = [
 	{ name: 'crons', screen: Crons, needs: 'ListCrons', call: 'listCrons' },
 	{ name: 'dead messages', screen: Messages, needs: 'ListDeadMessages', call: 'listDeadMessages' },
 	{ name: 'admins', screen: Admins, needs: 'ListAdmins', call: 'listAdmins' },
+	{ name: 'admin logs', screen: Logs, needs: 'ListAdminLogs', call: 'listAdminLogs' },
 	{ name: 'MCP tokens', screen: McpTokens, needs: 'ListMcpTokens', call: 'listMcpTokens' }
 ];
 
