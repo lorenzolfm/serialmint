@@ -122,9 +122,9 @@ fn deliver_outside<M: Outside>(
 
 pub const CLAIMS_APART_MIN: std::time::Duration = std::time::Duration::from_millis(20);
 
-pub const POLL_EVERY: std::time::Duration = std::time::Duration::from_mins(1);
+const POLL_EVERY: std::time::Duration = std::time::Duration::from_mins(1);
 
-pub const MAINTAIN_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+const MAINTAIN_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[cfg(feature = "testing")]
 pub const POLL_EVERY_MIN: std::time::Duration = std::time::Duration::from_millis(1);
@@ -145,11 +145,16 @@ const _: () = assert!(MAINTAIN_EVERY.as_nanos() <= POLL_EVERY.as_nanos());
 const _: () = assert!(POLL_EVERY_MIN.as_nanos() <= POLL_EVERY.as_nanos());
 #[cfg(feature = "testing")]
 const _: () = assert!(POLL_EVERY.as_nanos() <= POLL_EVERY_MAX.as_nanos());
+#[cfg(feature = "testing")]
+const _: () = assert!(POLL_EVERY_MIN.as_nanos() <= MAINTAIN_EVERY.as_nanos());
+#[cfg(feature = "testing")]
+const _: () = assert!(MAINTAIN_EVERY.as_nanos() <= POLL_EVERY_MAX.as_nanos());
 
 pub struct Outbox {
     handlers: Vec<&'static Handler>,
     #[cfg(feature = "testing")]
     poll_every: std::time::Duration,
+    #[cfg(feature = "testing")]
     maintain_every: std::time::Duration,
 }
 
@@ -207,6 +212,7 @@ impl Outbox {
             handlers: handlers.iter().collect(),
             #[cfg(feature = "testing")]
             poll_every: POLL_EVERY,
+            #[cfg(feature = "testing")]
             maintain_every: MAINTAIN_EVERY,
         })
     }
@@ -236,6 +242,26 @@ impl Outbox {
         assert!(every >= POLL_EVERY_MIN, "maintenance of 1ms apart at least: {every:?}");
         assert!(every <= POLL_EVERY_MAX, "maintenance of a day apart at most: {every:?}");
         Self { maintain_every: every, ..self }
+    }
+
+    #[cfg_attr(
+        not(feature = "testing"),
+        expect(
+            clippy::unused_self,
+            reason = "reads self.maintain_every under the testing feature"
+        )
+    )]
+    const fn maintain_every(&self) -> std::time::Duration {
+        #[cfg(feature = "testing")]
+        {
+            assert!(self.maintain_every.as_nanos() >= POLL_EVERY_MIN.as_nanos());
+            assert!(self.maintain_every.as_nanos() <= POLL_EVERY_MAX.as_nanos());
+            self.maintain_every
+        }
+        #[cfg(not(feature = "testing"))]
+        {
+            MAINTAIN_EVERY
+        }
     }
 
     #[must_use]
@@ -702,7 +728,7 @@ pub async fn run(
                 Ok(maintenance) => {
                     report_maintenance(&maintenance);
                     wanted |= maintenance.swept_any();
-                    next_maintain_at(answered, &maintenance, outbox.maintain_every)
+                    next_maintain_at(answered, &maintenance, outbox.maintain_every())
                 },
                 Err(error) => {
                     tracing::warn!(%error, "the outbox's maintenance failed");
@@ -1435,9 +1461,9 @@ mod tests {
     #[test]
     fn maintenance_is_of_a_millisecond_to_a_day_and_ten_seconds_apart_unless_said() {
         let outbox = || crate::outbox::Outbox::new(&UNIQUE).unwrap();
-        assert_eq!(outbox().maintain_every, std::time::Duration::from_secs(10));
+        assert_eq!(outbox().maintain_every(), std::time::Duration::from_secs(10));
         for every in [std::time::Duration::from_millis(1), std::time::Duration::from_hours(24)] {
-            assert_eq!(outbox().maintaining_every(every).maintain_every, every);
+            assert_eq!(outbox().maintaining_every(every).maintain_every(), every);
         }
     }
 
