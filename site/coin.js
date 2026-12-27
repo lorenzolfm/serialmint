@@ -621,11 +621,8 @@ function follow(coin, stops, hero, toggle, motion) {
     const line = innerHeight * 0.64;
     return stops.findLast(({ trigger }) => trigger.getBoundingClientRect().top < line);
   };
-  const look = () => {
-    queued = 0;
-    if (!active) return;
-    const next = wanted() ?? stops[0];
-    if (next === current) return;
+  const visit = (next) => {
+    if (!active || next === current) return;
     current = next;
     if (current === stops[0]) {
       placed = current;
@@ -640,6 +637,15 @@ function follow(coin, stops, hero, toggle, motion) {
     }
     placed = current;
     coin.send(current.slots[0]);
+  };
+  const look = () => {
+    queued = 0;
+    if (!active) return;
+    if (tillStop && placed === tillStop && tillStop.till.contains(document.activeElement)) {
+      const box = tillStop.till.getBoundingClientRect();
+      if (box.bottom > 0 && box.top < innerHeight) return;
+    }
+    visit(wanted() ?? stops[0]);
   };
   const soon = () => {
     if (!active || queued) return;
@@ -681,6 +687,7 @@ function follow(coin, stops, hero, toggle, motion) {
   }
 
   const { signal } = events;
+  tillStop?.till.addEventListener("focusin", () => visit(tillStop), { signal });
   addEventListener("scroll", soon, { passive: true, signal });
   resize.observe(document.body);
   hero.addEventListener(

@@ -117,24 +117,27 @@ function spending() {
   };
   const race = (toss) => {
     winner = Math.random() < 0.5 ? 0 : 1;
+    if (!pay) {
+      settle();
+      return;
+    }
     till.classList.add("open");
     pay(winner, { toss, onLand: settle });
   };
 
+  button.hidden = false;
   button.addEventListener("click", () => {
-    if (!pay || till.classList.contains("open")) return;
+    if (till.classList.contains("open")) return;
     race(true);
   });
 
   till.addEventListener("ready", ({ detail }) => {
     if (typeof detail !== "function") return;
     pay = detail;
-    button.hidden = false;
   });
 
   till.addEventListener("unready", () => {
     pay = null;
-    button.hidden = true;
     if (till.classList.contains("open")) {
       if (winner !== null) settle();
       else till.classList.remove("open");
