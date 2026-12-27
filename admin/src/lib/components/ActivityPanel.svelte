@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
 	import BarChart from '#lib/components/BarChart.svelte';
+	import ScrollRegion from '#lib/components/ScrollRegion.svelte';
 	import Stat from '#lib/components/Stat.svelte';
 	import { day, number, plural, roundUp, sats } from '#lib/format.ts';
 	import type { GetActivityResponse } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
@@ -80,7 +81,7 @@
 			</div>
 			<details>
 				<summary>Show as a table</summary>
-				<div class="scroll">
+				<ScrollRegion label="Daily volume table">
 					<table>
 						<thead>
 							<tr>
@@ -105,7 +106,7 @@
 							{/each}
 						</tbody>
 					</table>
-				</div>
+				</ScrollRegion>
 			</details>
 		{/if}
 	</section>

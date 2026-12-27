@@ -6,6 +6,7 @@
 	import Loadable from '#lib/components/Loadable.svelte';
 	import PageHead from '#lib/components/PageHead.svelte';
 	import RefreshButton from '#lib/components/RefreshButton.svelte';
+	import ScrollRegion from '#lib/components/ScrollRegion.svelte';
 	import { api } from '#lib/api/client.ts';
 	import { ago, dateTime, duration, short } from '#lib/format.ts';
 	import { CronRunOutcome } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
@@ -97,7 +98,7 @@
 			nothing="The mint has no crons to run."
 		>
 			{#snippet children(all)}
-				<div class="scroll">
+				<ScrollRegion label="Crons table">
 					<table>
 						<thead>
 							<tr>
@@ -151,7 +152,7 @@
 							{/each}
 						</tbody>
 					</table>
-				</div>
+				</ScrollRegion>
 			{/snippet}
 		</Loadable>
 	</section>
