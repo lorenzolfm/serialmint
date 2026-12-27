@@ -1,13 +1,35 @@
 import { create } from '@bufbuild/protobuf';
+import { createRawSnippet } from 'svelte';
 import { render, screen, within } from '@testing-library/svelte';
 import { expect, test } from 'vitest';
 import ActivityPanel from '#lib/components/ActivityPanel.svelte';
+import ScrollRegion from '#lib/components/ScrollRegion.svelte';
 import {
 	CronRunOutcome,
 	GetActivityResponseSchema
 } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
 import Crons from '../routes/crons/+page.svelte';
 import { at, signedIn } from './backend.ts';
+
+test('ScrollRegion trims its accessible name and rejects blank labels', () => {
+	const table = createRawSnippet(() => ({
+		render: () => '<table><tbody><tr><td>Row</td></tr></tbody></table>'
+	}));
+
+	const rendered = render(ScrollRegion, { label: '  Audit table  ', children: table });
+	const region = screen.getByRole('region', { name: 'Audit table' });
+	expect(region.classList.contains('scroll')).toBe(true);
+	expect(region.getAttribute('tabindex')).toBe('0');
+	expect(within(region).getByRole('table')).toBeTruthy();
+	rendered.unmount();
+
+	expect(() => render(ScrollRegion, { label: '', children: table })).toThrow(
+		'ScrollRegion requires a non-empty label.'
+	);
+	expect(() => render(ScrollRegion, { label: '   ', children: table })).toThrow(
+		'ScrollRegion requires a non-empty label.'
+	);
+});
 
 test('ActivityPanel daily volume table scroll wrapper is a focusable named region', async () => {
 	await signedIn(['GetActivity']);
