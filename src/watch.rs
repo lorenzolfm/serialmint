@@ -1,8 +1,9 @@
 pub use features::watch::{
-    Builder, End, EndWithoutIdle, Hub, IDLE_MAX, Opened, Permit, READ_KEYS_MAX, ReadOutcome,
-    Refused, STREAMS_PER_HUB_MAX, SUBSCRIBER_STREAMS_PER_HUB_MAX, TOPIC_SIZE_MAX, Topic, Values,
-    Version, Versioned, Watch, Watcher, Watches, changed,
+    Builder, EndWithoutIdle, Hub, IDLE_MAX, Opened, Permit, READ_KEYS_MAX, ReadOutcome, Refused,
+    Topic, Values, Version, Versioned, Watch, Watcher, Watches, changed,
 };
+#[cfg(any(test, feature = "testing"))]
+pub use features::watch::{End, STREAMS_PER_HUB_MAX, SUBSCRIBER_STREAMS_PER_HUB_MAX};
 
 const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
 
