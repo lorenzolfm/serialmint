@@ -250,7 +250,7 @@ fn check_postgres_tls(
         crate::environment::OptionalTlsCertificate::Valid(bundle) => {
             let assessment = bundle.assess_validity(now);
             let status = tls_bundle_status(assessment);
-            let detail = describe_postgres_ca_bundle(assessment);
+            let detail = describe_tls_bundle(assessment, TlsBundleKind::PostgresCa);
             if status == crate::readiness::CheckStatus::Fail {
                 return fail(detail);
             }
@@ -338,6 +338,12 @@ const fn tls_bundle_status(
     }
 }
 
+#[derive(Clone, Copy)]
+enum TlsBundleKind {
+    PostgresCa,
+    PinnedLnd,
+}
+
 struct TlsBundleWording {
     single_active_prefix: &'static str,
     single_unusable_prefix: &'static str,
@@ -345,44 +351,76 @@ struct TlsBundleWording {
     count_unit: &'static str,
 }
 
+impl TlsBundleKind {
+    const fn wording(self) -> TlsBundleWording {
+        match self {
+            Self::PostgresCa => TlsBundleWording {
+                single_active_prefix: "custom CA",
+                single_unusable_prefix: "DATABASE_TLS_CERT",
+                unusable_prefix: "DATABASE_TLS_CERT has no currently valid certificate",
+                count_unit: "in bundle",
+            },
+            Self::PinnedLnd => TlsBundleWording {
+                single_active_prefix: "certificate",
+                single_unusable_prefix: "certificate",
+                unusable_prefix: "no pinned certificate is currently valid",
+                count_unit: "pinned",
+            },
+        }
+    }
+}
+
 fn describe_tls_bundle(
     assessment: database_runtime::TlsBundleValidity,
-    wording: &TlsBundleWording,
-    describe_multi_active: impl FnOnce(
-        usize,
-        database_runtime::ActiveCertificates,
-        Option<database_runtime::ExpiredCertificates>,
-        Option<database_runtime::NotYetValidCertificates>,
-    ) -> String,
+    kind: TlsBundleKind,
 ) -> String {
     let total = assessment.total();
+    assert!(total >= 1);
+    let wording = kind.wording();
     let unusable = |detail: &str| {
+        assert!(total >= 2);
+        assert_ne!(detail, "");
         format!("{} ({total} {}: {detail})", wording.unusable_prefix, wording.count_unit)
     };
-    match assessment {
-        database_runtime::TlsBundleValidity::Active { active, .. } if total == 1 => {
+    let description = match assessment {
+        database_runtime::TlsBundleValidity::Active {
+            active,
+            expired: None,
+            not_yet_valid: None,
+        } if active.count.get() == 1 => {
+            assert_eq!(total, 1);
+            assert_eq!(active.soonest.not_after, active.latest_not_after);
             format!(
                 "{} {}",
                 wording.single_active_prefix,
-                format_active_certificate(active.soonest)
+                format_active_certificate(active.soonest),
             )
         },
         database_runtime::TlsBundleValidity::Active { active, expired, not_yet_valid } => {
-            describe_multi_active(total, active, expired, not_yet_valid)
+            assert!(total >= 2);
+            describe_tls_bundle_multi_active(kind, active, expired, not_yet_valid)
         },
-        database_runtime::TlsBundleValidity::Expired(expired) if total == 1 => format!(
-            "{} expired at {}",
-            wording.single_unusable_prefix,
-            format_utc(expired.latest_not_after),
-        ),
+        database_runtime::TlsBundleValidity::Expired(expired) if expired.count.get() == 1 => {
+            assert_eq!(total, 1);
+            format!(
+                "{} expired at {}",
+                wording.single_unusable_prefix,
+                format_utc(expired.latest_not_after),
+            )
+        },
         database_runtime::TlsBundleValidity::Expired(expired) => {
             unusable(&format_expired_certificates(expired))
         },
-        database_runtime::TlsBundleValidity::NotYetValid(not_yet_valid) if total == 1 => format!(
-            "{} is not valid until {}",
-            wording.single_unusable_prefix,
-            format_utc(not_yet_valid.earliest_not_before),
-        ),
+        database_runtime::TlsBundleValidity::NotYetValid(not_yet_valid)
+            if not_yet_valid.count.get() == 1 =>
+        {
+            assert_eq!(total, 1);
+            format!(
+                "{} is not valid until {}",
+                wording.single_unusable_prefix,
+                format_utc(not_yet_valid.earliest_not_before),
+            )
+        },
         database_runtime::TlsBundleValidity::NotYetValid(not_yet_valid) => {
             unusable(&format_not_yet_valid_certificates(not_yet_valid))
         },
@@ -393,19 +431,23 @@ fn describe_tls_bundle(
                 format_not_yet_valid_certificates(not_yet_valid),
             ))
         },
-    }
+    };
+    assert_ne!(description, "");
+    description
 }
 
-fn describe_postgres_ca_bundle(assessment: database_runtime::TlsBundleValidity) -> String {
-    describe_tls_bundle(
-        assessment,
-        &TlsBundleWording {
-            single_active_prefix: "custom CA",
-            single_unusable_prefix: "DATABASE_TLS_CERT",
-            unusable_prefix: "DATABASE_TLS_CERT has no currently valid certificate",
-            count_unit: "in bundle",
-        },
-        |total, active, expired, not_yet_valid| {
+fn describe_tls_bundle_multi_active(
+    kind: TlsBundleKind,
+    active: database_runtime::ActiveCertificates,
+    expired: Option<database_runtime::ExpiredCertificates>,
+    not_yet_valid: Option<database_runtime::NotYetValidCertificates>,
+) -> String {
+    let total =
+        database_runtime::TlsBundleValidity::Active { active, expired, not_yet_valid }.total();
+    assert!(total >= 2);
+    assert!(active.soonest.not_after <= active.latest_not_after);
+    let description = match kind {
+        TlsBundleKind::PostgresCa => {
             let parts: Vec<String> = expired
                 .map(format_expired_certificates)
                 .into_iter()
@@ -414,33 +456,22 @@ fn describe_postgres_ca_bundle(assessment: database_runtime::TlsBundleValidity) 
                 .collect();
             format!("custom CA bundle ({total} certificates): {}", parts.join("; "))
         },
-    )
-}
-
-fn describe_pinned_lnd_certificates(assessment: database_runtime::TlsBundleValidity) -> String {
-    describe_tls_bundle(
-        assessment,
-        &TlsBundleWording {
-            single_active_prefix: "certificate",
-            single_unusable_prefix: "certificate",
-            unusable_prefix: "no pinned certificate is currently valid",
-            count_unit: "pinned",
-        },
-        |total, active, expired, not_yet_valid| {
-            if active.count.get() == total && !active.soonest.expires_soon() {
-                return format!(
+        TlsBundleKind::PinnedLnd => match (active.soonest.expires_soon(), expired, not_yet_valid) {
+            (false, None, None) => {
+                assert_eq!(active.count.get(), total);
+                format!(
                     "{total} pinned certificates valid (soonest expires at {}, latest at {})",
                     format_utc(active.soonest.not_after),
                     format_utc(active.latest_not_after),
-                );
-            }
-            let label = if active.soonest.expires_soon() {
-                "valid certificate".to_owned()
-            } else {
-                active.count.to_string()
-            };
-            let parts: Vec<String> =
-                expired
+                )
+            },
+            (expires_soon, expired, not_yet_valid) => {
+                let active_detail = if expires_soon {
+                    format!("valid certificate {}", format_active_certificate(active.soonest))
+                } else {
+                    format!("{} {}", active.count, format_active_certificate(active.soonest))
+                };
+                let parts: Vec<String> = expired
                     .map(|expired| {
                         format!(
                             "{} expired certificate still pinned (expired at {})",
@@ -449,15 +480,18 @@ fn describe_pinned_lnd_certificates(assessment: database_runtime::TlsBundleValid
                         )
                     })
                     .into_iter()
-                    .chain([format!("{label} {}", format_active_certificate(active.soonest))])
+                    .chain([active_detail])
                     .chain(not_yet_valid.map(format_not_yet_valid_certificates))
                     .chain((active.count.get() > 1).then(|| {
                         format!("latest valid until {}", format_utc(active.latest_not_after))
                     }))
                     .collect();
-            format!("{total} pinned certificates: {}", parts.join("; "))
+                format!("{total} pinned certificates: {}", parts.join("; "))
+            },
         },
-    )
+    };
+    assert_ne!(description, "");
+    description
 }
 
 fn format_active_certificate(certificate: database_runtime::ActiveCertificate) -> String {
@@ -642,7 +676,7 @@ fn check_lnd_tls_certificate(
         Ok(assessment) => assessment,
         Err(error) => return result(crate::readiness::CheckStatus::Fail, error.to_string()),
     };
-    result(tls_bundle_status(assessment), describe_pinned_lnd_certificates(assessment))
+    result(tls_bundle_status(assessment), describe_tls_bundle(assessment, TlsBundleKind::PinnedLnd))
 }
 
 async fn check_lnd_probe(
