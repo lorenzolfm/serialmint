@@ -303,13 +303,122 @@ test('creating an MCP token announces status safely and moves focus to #made', a
 	expect(status?.textContent).toContain('laptop');
 	expect(status?.textContent).toContain('Save it now');
 	expect(status?.textContent).not.toContain(MCP_TOKEN);
-	expect(notice.text ?? '').not.toContain(MCP_TOKEN);
+	expect(notice.text).toContain('laptop');
+	expect(notice.text).toContain('Save it now');
+	expect(notice.text).not.toContain(MCP_TOKEN);
 	expect(JSON.stringify({ ...sessionStorage, ...localStorage })).not.toContain(MCP_TOKEN);
 	expect(opener.disabled).toBe(true);
 
 	await press('I saved it');
 	await waitFor(() => expect(document.activeElement).toBe(opener));
 	expect(opener.disabled).toBe(false);
+	expect(notice.told).toBeNull();
+	expect(screen.queryByRole('heading', { name: 'The token laptop' })).toBeNull();
+});
+
+test('slow list refresh after token creation does not steal focus to #main', async () => {
+	passkey();
+	let finishRefresh: ((answer: { tokens: [] }) => void) | undefined;
+	const listMcpTokens = vi
+		.fn()
+		.mockImplementationOnce(() => ({ tokens: [] }))
+		.mockImplementationOnce(
+			() =>
+				new Promise<{ tokens: [] }>((resolve) => {
+					finishRefresh = resolve;
+				})
+		);
+	const createMcpToken = vi.fn(() => ({ publicId: 'id-of-laptop', token: MCP_TOKEN }));
+	await signedIn(['ListMcpTokens', 'CreateMcpToken'], { listMcpTokens, createMcpToken });
+	render(Frame, { children });
+	render(McpTokens);
+	await screen.findByText('Nobody has made an MCP token yet.');
+
+	const opener = screen.getByRole<HTMLButtonElement>('button', { name: 'Create a token' });
+	opener.focus();
+	await press('Create a token');
+	await type('Name', 'laptop', dialog());
+	await submit();
+
+	const heading = await screen.findByRole('heading', { name: 'The token laptop' });
+	await waitFor(() => expect(document.activeElement).toBe(heading));
+	await waitFor(() => expect(listMcpTokens).toHaveBeenCalledTimes(2));
+
+	heading.blur();
+	document.body.focus();
+	expect(document.activeElement).toBe(document.body);
+
+	finishRefresh?.({ tokens: [] });
+	await new Promise((resolve) => setTimeout(resolve));
+	expect(document.activeElement).toBe(document.body);
+});
+
+test('unmounting while creating an MCP token skips stale reveal notice and refresh', async () => {
+	passkey();
+	let resolveCreate: ((answer: { publicId: string; token: string }) => void) | undefined;
+	const createMcpToken = vi.fn(
+		() =>
+			new Promise<{ publicId: string; token: string }>((resolve) => {
+				resolveCreate = resolve;
+			})
+	);
+	const listMcpTokens = vi.fn(() => ({ tokens: [] }));
+	await signedIn(['ListMcpTokens', 'CreateMcpToken'], { listMcpTokens, createMcpToken });
+	render(Frame, { children });
+	const { unmount } = render(McpTokens);
+	await screen.findByText('Nobody has made an MCP token yet.');
+
+	await press('Create a token');
+	await type('Name', 'laptop', dialog());
+	await submit();
+	await waitFor(() => expect(createMcpToken).toHaveBeenCalledOnce());
+
+	unmount();
+	resolveCreate?.({ publicId: 'id-of-laptop', token: MCP_TOKEN });
+	await new Promise((resolve) => setTimeout(resolve));
+
+	expect(notice.told).toBeNull();
+	expect(notice.spoken).toBeNull();
+	expect(listMcpTokens).toHaveBeenCalledTimes(1);
+});
+
+test('dismissing a revealed token preserves an unrelated notice', async () => {
+	passkey();
+	const createMcpToken = vi.fn(() => ({ publicId: 'id-of-laptop', token: MCP_TOKEN }));
+	const revokeMcpToken = vi.fn(() => ({}));
+	const listMcpTokens = vi.fn(() => ({
+		tokens: [
+			{
+				publicId: 'id-of-older',
+				name: 'older',
+				createdAt: at('2026-12-01T00:00:00Z'),
+				createdBy: ME,
+				expiresAt: at('2026-12-30T00:00:00Z'),
+				state: { case: 'active', value: {} } as const
+			}
+		]
+	}));
+	await signedIn(['ListMcpTokens', 'CreateMcpToken', 'RevokeMcpToken'], {
+		listMcpTokens,
+		createMcpToken,
+		revokeMcpToken
+	});
+	render(Frame, { children });
+	render(McpTokens);
+	await screen.findByText('older');
+
+	await press('Create a token');
+	await type('Name', 'laptop', dialog());
+	await submit();
+	await screen.findByRole('heading', { name: 'The token laptop' });
+	expect(notice.text).toContain('Token laptop is created.');
+
+	await press('Revoke older');
+	await submit();
+	await waitFor(() => expect(notice.text).toBe('older is revoked.'));
+
+	await press('I saved it');
+	expect(notice.text).toBe('older is revoked.');
 	expect(screen.queryByRole('heading', { name: 'The token laptop' })).toBeNull();
 });
 

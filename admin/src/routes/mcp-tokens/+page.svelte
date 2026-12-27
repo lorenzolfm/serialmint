@@ -122,6 +122,14 @@
 		return ids.length === 0 ? undefined : ids.join(' ');
 	}
 
+	function createdNotice(name: string): string {
+		return `Token ${name} is created. Save it now. It is never shown again.`;
+	}
+
+	function canFocus(button: HTMLButtonElement | null): button is HTMLButtonElement {
+		return button !== null && button.isConnected && !button.disabled;
+	}
+
 	const rangeErrorId = $props.id();
 
 	const tokens = new Paged<McpToken, string>(async (after, signal) => {
@@ -133,6 +141,7 @@
 	let flow = $state<TokenFlow>({ kind: 'idle' });
 	let createButton = $state.raw<HTMLButtonElement | null>(null);
 	let madeHeading = $state.raw<HTMLHeadingElement | null>(null);
+	let mounted = true;
 
 	let expiry = $derived(flow.kind === 'creating' ? checkExpiry(flow.until, flow.nowMs) : null);
 	let untilRangeError = $derived(expiry?.kind === 'invalid' ? expiry.message : null);
@@ -144,7 +153,10 @@
 
 	onMount(() => {
 		if (session.can('ListMcpTokens')) void tokens.refresh();
-		return tokens.stop;
+		return () => {
+			mounted = false;
+			tokens.stop();
+		};
 	});
 
 	$effect(() => {
@@ -211,17 +223,20 @@
 		}
 		const { name, expiresAt } = flow.submitted;
 		const { token } = await api().createMcpToken({ name, expiresAt, proof });
+		if (!mounted) return;
+		const revealedId = Symbol('mcp-token');
 		flow = {
 			kind: 'revealed',
-			id: Symbol('mcp-token'),
+			id: revealedId,
 			name,
 			token,
 			configCopy: 'idle'
 		};
-		notice.show(`Token ${name} is created. Save it now. It is never shown again.`);
+		notice.show(createdNotice(name));
 		await tick();
-		madeHeading?.focus();
-		if (session.can('ListMcpTokens')) await tokens.refresh();
+		if (!mounted || flow.kind !== 'revealed' || flow.id !== revealedId) return;
+		if (madeHeading !== null && madeHeading.isConnected) madeHeading.focus();
+		if (session.can('ListMcpTokens')) void tokens.refresh();
 	}
 
 	async function copyConfig() {
@@ -244,15 +259,19 @@
 		if (flow.kind === 'revealed' && flow.configCopy === 'copied') flow.configCopy = 'idle';
 	}
 
+	function focusDismissTarget() {
+		if (canFocus(createButton)) createButton.focus();
+		else document.getElementById('main')?.focus();
+	}
+
 	async function markSaved() {
 		if (flow.kind !== 'revealed') return;
+		const savedNotice = createdNotice(flow.name);
 		flow = { kind: 'idle' };
+		if (notice.told?.tone === 'good' && notice.told.text === savedNotice) notice.clear();
 		await tick();
-		if (createButton !== null && createButton.isConnected && !createButton.disabled) {
-			createButton.focus();
-		} else {
-			document.getElementById('main')?.focus();
-		}
+		if (!mounted || flow.kind !== 'idle' || revoking !== null) return;
+		focusDismissTarget();
 	}
 
 	async function revoke() {
