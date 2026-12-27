@@ -1191,6 +1191,33 @@ fn parse_mcp_call_outcome_arg(
     })
 }
 
+trait PagedListCursor: Copy {
+    fn from_positive(raw: i64) -> Option<Self>;
+
+    fn as_i64(self) -> i64;
+}
+
+impl PagedListCursor for database::types::McpCallId {
+    fn from_positive(raw: i64) -> Option<Self> {
+        Self::from_positive(raw)
+    }
+
+    fn as_i64(self) -> i64 {
+        *self
+    }
+}
+
+impl PagedListCursor for database::types::AdminLogId {
+    fn from_positive(raw: i64) -> Option<Self> {
+        Self::from_positive(raw)
+    }
+
+    fn as_i64(self) -> i64 {
+        *self
+    }
+}
+
+#[derive(Clone, Copy)]
 enum PagedListOrder<Id> {
     Asc { after: Option<Id> },
     Desc { before: Option<Id> },
@@ -1214,7 +1241,7 @@ impl From<database::queries::admin_logs::Order> for PagedListOrder<database::typ
     }
 }
 
-struct PagedListArgs<Id> {
+struct PagedListQuery<Id> {
     order: PagedListOrder<Id>,
     page_size: Option<database::queries::admin_logs::PageSize>,
     since: Option<prost_types::Timestamp>,
@@ -1224,33 +1251,37 @@ struct PagedListArgs<Id> {
 
 enum PagedListParse<Id> {
     Help(crate::commands::HelpTopic),
-    List(PagedListArgs<Id>),
+    List(PagedListQuery<Id>),
 }
 
-struct PagedListSpec<Id> {
+#[derive(Clone, Copy)]
+struct PagedListCommand {
     parent_help: crate::commands::HelpTopic,
     list_help: crate::commands::HelpTopic,
     cursor_expected: &'static str,
-    parse_cursor: fn(i64) -> Option<Id>,
 }
+
+const _: () = assert!(database::queries::admin_logs::PAGE_ROWS_MAX.get() == 100);
 
 fn parse_paged_list<Id, F>(
     tail: &[String],
-    spec: &PagedListSpec<Id>,
+    command: PagedListCommand,
     mut parse_extra: F,
 ) -> Result<PagedListParse<Id>, AdminParseError>
 where
+    Id: PagedListCursor,
     F: FnMut(&str, &mut std::slice::Iter<'_, String>) -> Result<(), AdminParseError>,
 {
+    assert_ne!(command.cursor_expected, "");
     let (sub, args) = tail.split_first().ok_or(AdminParseError::MissingSubcommand)?;
     if crate::commands::is_help(sub) {
-        return Ok(PagedListParse::Help(spec.parent_help));
+        return Ok(PagedListParse::Help(command.parent_help));
     }
     if sub != "list" {
         return Err(AdminParseError::unknown_subcommand(sub));
     }
     if contains_help(args) {
-        return Ok(PagedListParse::Help(spec.list_help));
+        return Ok(PagedListParse::Help(command.list_help));
     }
     let mut iter = args.iter();
     let mut after = None;
@@ -1262,18 +1293,11 @@ where
     let mut json = false;
     while let Some(flag) = iter.next() {
         match flag.as_str() {
-            "--after" => {
-                take_flag_value(&mut iter, flag, &mut after, spec.cursor_expected, |value| {
+            "--after" | "--before" => {
+                let slot = if flag == "--after" { &mut after } else { &mut before };
+                take_flag_value(&mut iter, flag, slot, command.cursor_expected, |value| {
                     let raw = parse_i64(flag, value)?;
-                    (spec.parse_cursor)(raw)
-                        .ok_or_else(|| format!("{flag} {raw}: must be positive"))
-                })?;
-            },
-            "--before" => {
-                take_flag_value(&mut iter, flag, &mut before, spec.cursor_expected, |value| {
-                    let raw = parse_i64(flag, value)?;
-                    (spec.parse_cursor)(raw)
-                        .ok_or_else(|| format!("{flag} {raw}: must be positive"))
+                    Id::from_positive(raw).ok_or_else(|| format!("{flag} {raw}: must be positive"))
                 })?;
             },
             "--order" => {
@@ -1294,20 +1318,12 @@ where
                     },
                 )?;
             },
-            "--since" => {
+            "--since" | "--until" => {
+                let slot = if flag == "--since" { &mut since } else { &mut until };
                 take_flag_value(
                     &mut iter,
                     flag,
-                    &mut since,
-                    "a UTC timestamp or unix seconds",
-                    |value| parse_log_timestamp(flag, value),
-                )?;
-            },
-            "--until" => {
-                take_flag_value(
-                    &mut iter,
-                    flag,
-                    &mut until,
+                    slot,
                     "a UTC timestamp or unix seconds",
                     |value| parse_log_timestamp(flag, value),
                 )?;
@@ -1318,77 +1334,82 @@ where
             other => parse_extra(other, &mut iter)?,
         }
     }
-    if after.is_some() && before.is_some() {
-        return Err(AdminParseError::Invalid(
-            "--after and --before cannot be used together".to_owned(),
-        ));
-    }
-    let order = match order {
-        Some(crate::proto::admin::admin_log_order::Direction::Asc(())) => {
-            if before.is_some() {
-                return Err(AdminParseError::Invalid("--before requires --order desc".to_owned()));
-            }
+    let order = match (order, after, before) {
+        (_, Some(_), Some(_)) => {
+            return Err(AdminParseError::Invalid(
+                "--after and --before cannot be used together".to_owned(),
+            ));
+        },
+        (Some(crate::proto::admin::admin_log_order::Direction::Asc(())), _, Some(_)) => {
+            return Err(AdminParseError::Invalid("--before requires --order desc".to_owned()));
+        },
+        (Some(crate::proto::admin::admin_log_order::Direction::Desc(())), Some(_), _) => {
+            return Err(AdminParseError::Invalid(
+                "--after cannot be used with --order desc".to_owned(),
+            ));
+        },
+        (Some(crate::proto::admin::admin_log_order::Direction::Asc(())), after, None) => {
             PagedListOrder::Asc { after }
         },
-        Some(crate::proto::admin::admin_log_order::Direction::Desc(())) => {
-            if after.is_some() {
-                return Err(AdminParseError::Invalid(
-                    "--after cannot be used with --order desc".to_owned(),
-                ));
-            }
+        (Some(crate::proto::admin::admin_log_order::Direction::Desc(())), None, before) => {
             PagedListOrder::Desc { before }
         },
-        None if after.is_some() => PagedListOrder::Asc { after },
-        None => PagedListOrder::Desc { before },
+        (None, Some(after), None) => PagedListOrder::Asc { after: Some(after) },
+        (None, None, before) => PagedListOrder::Desc { before },
     };
-    if let (Some(since_ts), Some(until_ts)) = (since, until)
-        && (since_ts.seconds, since_ts.nanos) > (until_ts.seconds, until_ts.nanos)
+    if let (Some(since_timestamp), Some(until_timestamp)) = (since, until)
+        && (since_timestamp.seconds, since_timestamp.nanos)
+            > (until_timestamp.seconds, until_timestamp.nanos)
     {
         return Err(AdminParseError::Invalid("--since must not be after --until".to_owned()));
     }
-    Ok(PagedListParse::List(PagedListArgs { order, page_size, since, until, json }))
+    Ok(PagedListParse::List(PagedListQuery { order, page_size, since, until, json }))
 }
 
 fn parse_mcp_calls(tail: &[String]) -> Result<ParsedAction, AdminParseError> {
     let mut token_id = None;
     let mut tools = Vec::new();
     let mut outcomes = Vec::new();
-    let spec = PagedListSpec {
+    let command = PagedListCommand {
         parent_help: crate::commands::HelpTopic::AdminMcpCalls,
         list_help: crate::commands::HelpTopic::AdminMcpCallsList,
         cursor_expected: "a positive call id",
-        parse_cursor: database::types::McpCallId::from_positive,
     };
-    let paged = match parse_paged_list(tail, &spec, |flag, iter| match flag {
-        "--token-id" => take_flag_value(iter, flag, &mut token_id, "an MCP token public id", |v| {
-            parse_admin_public_id(flag, v)
-        }),
-        "--tool" => {
-            let mut tool = None;
-            take_flag_value(iter, flag, &mut tool, "an MCP tool name", |value| {
-                database::queries::mcp_calls::ToolName::parse(value)
-                    .map_err(|error| format!("{flag} {value}: {error}"))
-            })?;
-            tools.extend(tool);
-            Ok(())
-        },
-        "--outcome" => {
-            let mut outcome = None;
-            take_flag_value(
-                iter,
-                flag,
-                &mut outcome,
-                "answered, invalid_arguments, refused, forbidden, or failed",
-                parse_mcp_call_outcome_arg,
-            )?;
-            outcomes.extend(outcome);
-            Ok(())
-        },
-        other => Err(AdminParseError::unexpected(other)),
-    })? {
-        PagedListParse::Help(topic) => return Ok(ParsedAction::Help(topic)),
-        PagedListParse::List(paged) => paged,
-    };
+    let paged =
+        match parse_paged_list::<database::types::McpCallId, _>(tail, command, |flag, iter| {
+            match flag {
+                "--token-id" => {
+                    take_flag_value(iter, flag, &mut token_id, "an MCP token public id", |v| {
+                        parse_admin_public_id(flag, v)
+                    })
+                },
+                "--tool" => {
+                    let mut tool = None;
+                    take_flag_value(iter, flag, &mut tool, "an MCP tool name", |value| {
+                        database::queries::mcp_calls::ToolName::parse(value)
+                            .map_err(|error| format!("{flag} {value}: {error}"))
+                    })?;
+                    tools.extend(tool);
+                    Ok(())
+                },
+                "--outcome" => {
+                    let mut outcome = None;
+                    take_flag_value(
+                        iter,
+                        flag,
+                        &mut outcome,
+                        "answered, invalid_arguments, refused, forbidden, or failed",
+                        parse_mcp_call_outcome_arg,
+                    )?;
+                    outcomes.extend(outcome);
+                    Ok(())
+                },
+                other => Err(AdminParseError::unexpected(other)),
+            }
+        })? {
+            PagedListParse::Help(topic) => return Ok(ParsedAction::Help(topic)),
+            PagedListParse::List(paged) => paged,
+        };
     let order = match paged.order {
         PagedListOrder::Asc { after } => database::queries::mcp_calls::Order::Asc { after },
         PagedListOrder::Desc { before } => database::queries::mcp_calls::Order::Desc { before },
@@ -1410,43 +1431,47 @@ fn parse_logs(tail: &[String]) -> Result<ParsedAction, AdminParseError> {
     let mut admin = None;
     let mut codes = Vec::new();
     let mut mutations_only = false;
-    let spec = PagedListSpec {
+    let command = PagedListCommand {
         parent_help: crate::commands::HelpTopic::AdminLogs,
         list_help: crate::commands::HelpTopic::AdminLogsList,
         cursor_expected: "a positive log id",
-        parse_cursor: database::types::AdminLogId::from_positive,
     };
-    let paged = match parse_paged_list(tail, &spec, |flag, iter| match flag {
-        "--method" => {
-            let mut method = None;
-            take_flag_value(iter, flag, &mut method, "an RPC name or path", |value| {
-                database::queries::admin_logs::MethodName::parse(value)
-                    .map_err(|error| format!("{flag} {value}: {error}"))
-            })?;
-            methods.extend(method);
-            Ok(())
-        },
-        "--admin" => take_flag_value(iter, flag, &mut admin, "an admin public id", |value| {
-            parse_admin_public_id(flag, value)
-        }),
-        "--code" => {
-            let mut code = None;
-            take_flag_value(
-                iter,
-                flag,
-                &mut code,
-                "a gRPC status name or number",
-                parse_grpc_code,
-            )?;
-            codes.extend(code);
-            Ok(())
-        },
-        "--mutations-only" => set_switch("--mutations-only", &mut mutations_only),
-        other => Err(AdminParseError::unexpected(other)),
-    })? {
-        PagedListParse::Help(topic) => return Ok(ParsedAction::Help(topic)),
-        PagedListParse::List(paged) => paged,
-    };
+    let paged =
+        match parse_paged_list::<database::types::AdminLogId, _>(tail, command, |flag, iter| {
+            match flag {
+                "--method" => {
+                    let mut method = None;
+                    take_flag_value(iter, flag, &mut method, "an RPC name or path", |value| {
+                        database::queries::admin_logs::MethodName::parse(value)
+                            .map_err(|error| format!("{flag} {value}: {error}"))
+                    })?;
+                    methods.extend(method);
+                    Ok(())
+                },
+                "--admin" => {
+                    take_flag_value(iter, flag, &mut admin, "an admin public id", |value| {
+                        parse_admin_public_id(flag, value)
+                    })
+                },
+                "--code" => {
+                    let mut code = None;
+                    take_flag_value(
+                        iter,
+                        flag,
+                        &mut code,
+                        "a gRPC status name or number",
+                        parse_grpc_code,
+                    )?;
+                    codes.extend(code);
+                    Ok(())
+                },
+                "--mutations-only" => set_switch("--mutations-only", &mut mutations_only),
+                other => Err(AdminParseError::unexpected(other)),
+            }
+        })? {
+            PagedListParse::Help(topic) => return Ok(ParsedAction::Help(topic)),
+            PagedListParse::List(paged) => paged,
+        };
     let order = match paged.order {
         PagedListOrder::Asc { after } => database::queries::admin_logs::Order::Asc { after },
         PagedListOrder::Desc { before } => database::queries::admin_logs::Order::Desc { before },
@@ -3198,10 +3223,12 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
             };
             push_paged_list_query_parts(
                 &mut parts,
-                req.order,
-                req.after,
-                req.before,
-                req.page_size,
+                &DecodedPagedListQuery {
+                    order: req.order,
+                    after: req.after,
+                    before: req.before,
+                    page_size: req.page_size,
+                },
             );
             if let Some(token_public_id) = req.token_public_id {
                 parts.push(format!("token_id={}", log_value(&token_public_id)));
@@ -3215,7 +3242,10 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
                     req.outcomes.iter().copied().map(mcp_call_outcome_kind_label).collect();
                 parts.push(format!("outcomes={}", outcomes.join(",")));
             }
-            push_time_range_query_parts(&mut parts, req.from, req.to);
+            push_time_range_query_parts(
+                &mut parts,
+                &DecodedTimeRange { from: req.from, to: req.to },
+            );
         },
         features::admin_permissions::Rpc::SetCronEnabled => {
             let Ok(req) = crate::proto::admin::SetCronEnabledRequest::decode(body) else {
@@ -3300,10 +3330,12 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
             };
             push_paged_list_query_parts(
                 &mut parts,
-                req.order,
-                req.after,
-                req.before,
-                req.page_size,
+                &DecodedPagedListQuery {
+                    order: req.order,
+                    after: req.after,
+                    before: req.before,
+                    page_size: req.page_size,
+                },
             );
             if !req.methods.is_empty() {
                 let methods: Vec<_> = req.methods.iter().map(|name| log_value(name)).collect();
@@ -3320,7 +3352,10 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
                     .collect();
                 parts.push(format!("codes={}", names.join(",")));
             }
-            push_time_range_query_parts(&mut parts, req.from, req.to);
+            push_time_range_query_parts(
+                &mut parts,
+                &DecodedTimeRange { from: req.from, to: req.to },
+            );
             if req.mutations_only == Some(true) {
                 parts.push("mutations_only=true".to_owned());
             }
@@ -3672,12 +3707,12 @@ async fn run_authenticated(
         Action::McpCallsList(mcp_calls_list) => {
             let McpCallsList { order, page_size, token_id, tools, outcomes, since, until, json } =
                 *mcp_calls_list;
-            let paging = proto_paged_list_params(order.into(), page_size);
+            let paging = proto_paged_list_fields(order.into(), page_size);
             let request = crate::proto::admin::ListMcpCallsRequest {
                 after: paging.after,
                 page_size: paging.page_size,
                 before: paging.before,
-                order: paging.order,
+                order: Some(paging.order),
                 token_public_id: token_id.map(|id| id.to_string()),
                 tools: tools.into_iter().map(|tool| tool.as_str().to_owned()).collect(),
                 outcomes: outcomes.into_iter().map(proto_mcp_call_outcome).collect(),
@@ -3790,12 +3825,12 @@ async fn run_authenticated(
                 mutations_only,
                 json,
             } = *logs_list;
-            let paging = proto_paged_list_params(order.into(), page_size);
+            let paging = proto_paged_list_fields(order.into(), page_size);
             let request = crate::proto::admin::ListAdminLogsRequest {
                 after: paging.after,
                 page_size: paging.page_size,
                 before: paging.before,
-                order: paging.order,
+                order: Some(paging.order),
                 methods: methods.into_iter().map(|name| name.as_str().to_owned()).collect(),
                 admin_public_id: admin.map(|id| id.to_string()),
                 response_codes: codes.into_iter().map(|code| i32::from(i16::from(code))).collect(),
@@ -4534,72 +4569,81 @@ fn write_mcp_calls_list(
             .map_err(|error| format!("stdout: {error}"))?;
         }
     }
-    write_paged_list_cursors(out, response.next_after, response.next_before)
+    write_paged_list_cursors(
+        out,
+        &PagedListCursors { next_after: response.next_after, next_before: response.next_before },
+    )
+}
+
+struct PagedListCursors {
+    next_after: Option<i64>,
+    next_before: Option<i64>,
 }
 
 fn write_paged_list_cursors(
     out: &mut dyn std::io::Write,
-    next_after: Option<i64>,
-    next_before: Option<i64>,
+    cursors: &PagedListCursors,
 ) -> Result<(), String> {
-    if let Some(next_after) = next_after {
+    if let Some(next_after) = cursors.next_after {
         writeln!(out, "next_after: {next_after}").map_err(|error| format!("stdout: {error}"))?;
     }
-    if let Some(next_before) = next_before {
+    if let Some(next_before) = cursors.next_before {
         writeln!(out, "next_before: {next_before}").map_err(|error| format!("stdout: {error}"))?;
     }
     out.flush().map_err(|error| format!("stdout: {error}"))
 }
 
-fn push_paged_list_query_parts(
-    parts: &mut Vec<String>,
+struct DecodedPagedListQuery {
     order: Option<crate::proto::admin::AdminLogOrder>,
     after: Option<i64>,
     before: Option<i64>,
     page_size: Option<u32>,
-) {
-    if let Some(direction) = order.and_then(|order| order.direction) {
+}
+
+fn push_paged_list_query_parts(parts: &mut Vec<String>, query: &DecodedPagedListQuery) {
+    if let Some(direction) = query.order.and_then(|order| order.direction) {
         let label = match direction {
             crate::proto::admin::admin_log_order::Direction::Asc(()) => "asc",
             crate::proto::admin::admin_log_order::Direction::Desc(()) => "desc",
         };
         parts.push(format!("order={label}"));
     }
-    if let Some(after) = after {
+    if let Some(after) = query.after {
         parts.push(format!("after={after}"));
     }
-    if let Some(before) = before {
+    if let Some(before) = query.before {
         parts.push(format!("before={before}"));
     }
-    if let Some(page_size) = page_size {
+    if let Some(page_size) = query.page_size {
         parts.push(format!("page_size={page_size}"));
     }
 }
 
-fn push_time_range_query_parts(
-    parts: &mut Vec<String>,
+struct DecodedTimeRange {
     from: Option<prost_types::Timestamp>,
     to: Option<prost_types::Timestamp>,
-) {
-    if let Some(from) = from {
+}
+
+fn push_time_range_query_parts(parts: &mut Vec<String>, range: &DecodedTimeRange) {
+    if let Some(from) = range.from {
         parts.push(format!("from={}", format_timestamp(Some(&from))));
     }
-    if let Some(to) = to {
+    if let Some(to) = range.to {
         parts.push(format!("to={}", format_timestamp(Some(&to))));
     }
 }
 
-struct ProtoPagedListParams {
-    order: Option<crate::proto::admin::AdminLogOrder>,
+struct ProtoPagedListFields {
+    order: crate::proto::admin::AdminLogOrder,
     after: Option<i64>,
     before: Option<i64>,
     page_size: Option<u32>,
 }
 
-fn proto_paged_list_params<Id: std::ops::Deref<Target = i64>>(
+fn proto_paged_list_fields<Id: PagedListCursor>(
     order: PagedListOrder<Id>,
     page_size: Option<database::queries::admin_logs::PageSize>,
-) -> ProtoPagedListParams {
+) -> ProtoPagedListFields {
     let (direction, after, before) = match order {
         PagedListOrder::Asc { after } => {
             (crate::proto::admin::admin_log_order::Direction::Asc(()), after, None)
@@ -4608,11 +4652,25 @@ fn proto_paged_list_params<Id: std::ops::Deref<Target = i64>>(
             (crate::proto::admin::admin_log_order::Direction::Desc(()), None, before)
         },
     };
-    ProtoPagedListParams {
-        order: Some(crate::proto::admin::AdminLogOrder { direction: Some(direction) }),
-        after: after.map(|id| *id),
-        before: before.map(|id| *id),
-        page_size: page_size.map(|size| u32::from(size.get().get())),
+    let after = after.map(Id::as_i64);
+    let before = before.map(Id::as_i64);
+    let page_size = page_size.map(|size| u32::from(size.get().get()));
+    assert!(after.is_none() || before.is_none());
+    if let Some(after) = after {
+        assert!(after > 0);
+    }
+    if let Some(before) = before {
+        assert!(before > 0);
+    }
+    if let Some(page_size) = page_size {
+        assert!(page_size >= 1);
+        assert!(page_size <= u32::from(database::queries::admin_logs::PAGE_ROWS_MAX.get()));
+    }
+    ProtoPagedListFields {
+        order: crate::proto::admin::AdminLogOrder { direction: Some(direction) },
+        after,
+        before,
+        page_size,
     }
 }
 
@@ -5395,7 +5453,10 @@ fn write_logs_list(
             .map_err(|error| format!("stdout: {error}"))?;
         }
     }
-    write_paged_list_cursors(out, response.next_after, response.next_before)
+    write_paged_list_cursors(
+        out,
+        &PagedListCursors { next_after: response.next_after, next_before: response.next_before },
+    )
 }
 
 fn outbox_state_label(value: i32) -> &'static str {
