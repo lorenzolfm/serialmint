@@ -6,7 +6,7 @@ pub const POINT_UNCOMPRESSED_BYTES: usize = 65;
 
 pub(crate) const COMPRESSED_EVEN: u8 = 0x02;
 const COMPRESSED_ODD: u8 = 0x03;
-const UNCOMPRESSED_PREFIX: u8 = 0x04;
+pub(crate) const UNCOMPRESSED_PREFIX: u8 = 0x04;
 const POINT_COMPRESSED_HEX_BYTES: usize = POINT_COMPRESSED_BYTES * 2;
 
 const _: () = assert!(POINT_COMPRESSED_BYTES == 1 + 32);
@@ -103,6 +103,7 @@ impl Point {
             assert!(bool::from(point.is_identity()));
             return None;
         };
+        assert!(!bool::from(point.is_identity()));
         Some(Self(public_key))
     }
 

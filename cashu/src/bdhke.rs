@@ -1,4 +1,5 @@
 use ctutils::CtEq as _;
+use k256::elliptic_curve::Group as _;
 use sha2::Digest as _;
 
 const HASH_TO_CURVE_DOMAIN: &[u8; 28] = b"Secp256k1_HashToCurve_Cashu_";
@@ -144,6 +145,7 @@ pub fn verify_point(
     #[cfg(feature = "testing")]
     crate::testing::VERIFY_POINT_CALLS.update(|calls| calls + 1);
     let expected = statement.hashed_secret.projective() * *secret_key.non_zero_scalar().as_ref();
+    assert!(!bool::from(expected.is_identity()));
     if bool::from(expected.ct_eq(&statement.signature.projective())) {
         return Ok(());
     }

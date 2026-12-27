@@ -2,7 +2,7 @@
 use ctutils::CtEq as _;
 use hmac::KeyInit as _;
 use hmac::Mac as _;
-use k256::elliptic_curve::CurveGroup as _;
+use k256::elliptic_curve::point::BatchNormalize as _;
 use sha2::Digest as _;
 
 const NONCE_DOMAIN: &[u8; 15] = b"Cashu_DLEQ_R_v1";
@@ -12,11 +12,14 @@ const HASH_E_HEX_BYTES: usize = HASH_E_POINTS * crate::POINT_UNCOMPRESSED_BYTES 
 const NONCE_MESSAGE_BYTES: usize = NONCE_DOMAIN.len() + 3 * crate::POINT_UNCOMPRESSED_BYTES + 1;
 
 pub const NONCE_ATTEMPTS_MAX: u16 = 256;
+pub const DLEQ_BATCH_MAX: usize = 4096;
 
 const _: () = assert!(SHA256_BYTES == crate::SCALAR_BYTES);
 const _: () = assert!(HASH_E_HEX_BYTES == 520);
 const _: () = assert!(NONCE_MESSAGE_BYTES == 211);
 const _: () = assert!(NONCE_ATTEMPTS_MAX == 1 << u8::BITS);
+const _: () = assert!(DLEQ_BATCH_MAX > 0);
+const _: () = assert!(DLEQ_BATCH_MAX.checked_mul(2).is_some());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DleqProof {
@@ -30,6 +33,7 @@ pub struct SignedBlindedMessage {
     pub dleq: DleqProof,
 }
 
+#[cfg(any(test, feature = "testing", debug_assertions))]
 #[derive(Debug, Clone, Copy)]
 pub struct HashEPoints<'a> {
     pub r1: &'a crate::Point,
@@ -118,25 +122,76 @@ impl std::fmt::Display for InvalidDleq {
 #[cfg(any(test, feature = "testing"))]
 impl std::error::Error for InvalidDleq {}
 
-#[must_use]
-pub fn hash_e(input: HashEPoints<'_>) -> [u8; SHA256_BYTES] {
-    let r1 = input.r1.to_uncompressed_bytes();
-    let r2 = input.r2.to_uncompressed_bytes();
-    let mint_public_key = input.mint_public_key.to_uncompressed_bytes();
-    let blinded_signature = input.blinded_signature.to_uncompressed_bytes();
-    hash_e_uncompressed([&r1, &r2, &mint_public_key, &blinded_signature])
+struct UncompressedPoint([u8; crate::POINT_UNCOMPRESSED_BYTES]);
+
+impl UncompressedPoint {
+    fn from_point(point: &crate::Point) -> Self {
+        let bytes = point.to_uncompressed_bytes();
+        assert_eq!(bytes[0], crate::point::UNCOMPRESSED_PREFIX);
+        Self(bytes)
+    }
+
+    fn as_bytes(&self) -> &[u8; crate::POINT_UNCOMPRESSED_BYTES] {
+        assert_eq!(self.0[0], crate::point::UNCOMPRESSED_PREFIX);
+        &self.0
+    }
 }
 
-fn hash_e_uncompressed(
-    points: [&[u8; crate::POINT_UNCOMPRESSED_BYTES]; HASH_E_POINTS],
-) -> [u8; SHA256_BYTES] {
-    assert_eq!(points.len(), HASH_E_POINTS);
+#[derive(Clone, Copy)]
+struct UncompressedHashEPoints<'a> {
+    r1: &'a UncompressedPoint,
+    r2: &'a UncompressedPoint,
+    mint_public_key: &'a UncompressedPoint,
+    blinded_signature: &'a UncompressedPoint,
+}
+
+#[derive(Clone, Copy)]
+struct NonceStatement<'a> {
+    mint_public_key: &'a UncompressedPoint,
+    blinded_message: &'a crate::Point,
+    blinded_signature: &'a UncompressedPoint,
+}
+
+#[derive(Clone, Copy)]
+struct ProofInputs<'a> {
+    secret_key: &'a crate::SecretKey,
+    nonce: &'a crate::SecretKey,
+    mint_public_key: &'a UncompressedPoint,
+    blinded_signature: &'a UncompressedPoint,
+    r1: &'a crate::Point,
+    r2: &'a crate::Point,
+}
+
+struct PreparedBatchItem {
+    blinded_signature: crate::Point,
+    mint_public_key: UncompressedPoint,
+    blinded_signature_bytes: UncompressedPoint,
+    nonce: crate::SecretKey,
+}
+
+#[cfg(any(test, feature = "testing", debug_assertions))]
+#[must_use]
+pub fn hash_e(input: HashEPoints<'_>) -> [u8; SHA256_BYTES] {
+    let r1 = UncompressedPoint::from_point(input.r1);
+    let r2 = UncompressedPoint::from_point(input.r2);
+    let mint_public_key = UncompressedPoint::from_point(input.mint_public_key);
+    let blinded_signature = UncompressedPoint::from_point(input.blinded_signature);
+    hash_e_uncompressed(UncompressedHashEPoints {
+        r1: &r1,
+        r2: &r2,
+        mint_public_key: &mint_public_key,
+        blinded_signature: &blinded_signature,
+    })
+}
+
+fn hash_e_uncompressed(input: UncompressedHashEPoints<'_>) -> [u8; SHA256_BYTES] {
+    let points = [input.r1, input.r2, input.mint_public_key, input.blinded_signature];
     let mut encoded = [0_u8; HASH_E_HEX_BYTES];
     let chunk_bytes = crate::POINT_UNCOMPRESSED_BYTES * 2;
-    for (index, uncompressed) in points.iter().enumerate() {
+    for (index, point) in points.iter().enumerate() {
         let start = index * chunk_bytes;
         crate::hex::encode_lowercase_into(
-            uncompressed.as_slice(),
+            point.as_bytes().as_slice(),
             &mut encoded[start..start + chunk_bytes],
         );
     }
@@ -152,6 +207,7 @@ pub fn sign_with_dleq(
     sign_with_dleq_parts(secret_key, &mint_public_key, blinded_message)
 }
 
+#[cfg(any(test, feature = "testing"))]
 pub fn sign_with_dleq_with_keypair(
     keypair: &crate::Keypair,
     blinded_message: &crate::Point,
@@ -163,66 +219,80 @@ pub fn sign_with_dleq_with_keypair(
 pub fn sign_with_dleq_batch(
     items: &[(&crate::Keypair, crate::Point)],
 ) -> Result<Vec<SignedBlindedMessage>, DleqError> {
-    if items.is_empty() {
-        return Ok(Vec::new());
+    assert!(items.len() <= DLEQ_BATCH_MAX);
+    match items {
+        [] => return Ok(Vec::new()),
+        [(keypair, blinded_message)] => {
+            let mint_public_key = keypair.public_key();
+            let signed =
+                sign_with_dleq_parts(keypair.secret_key(), &mint_public_key, blinded_message)?;
+            return Ok(vec![signed]);
+        },
+        _ => {},
     }
     #[cfg(feature = "testing")]
     crate::testing::SIGN_WITH_DLEQ_CALLS.update(|calls| calls + items.len());
 
     let count = items.len();
-    let mut blinded_sig_projective = Vec::with_capacity(count);
+    let mut blinded_signatures_projective = Vec::with_capacity(count);
     for (keypair, blinded_message) in items {
         debug_assert_eq!(keypair.public_key(), keypair.secret_key().public_key());
-        blinded_sig_projective
+        blinded_signatures_projective
             .push(blinded_message.projective() * *keypair.secret_key().non_zero_scalar().as_ref());
     }
-    let mut blinded_sig_affine = vec![k256::AffinePoint::IDENTITY; count];
-    k256::ProjectivePoint::batch_normalize(&blinded_sig_projective, &mut blinded_sig_affine);
+    let blinded_signatures_affine =
+        k256::ProjectivePoint::batch_normalize(blinded_signatures_projective.as_slice());
+    assert_eq!(blinded_signatures_affine.len(), count);
 
-    let mut blinded_signatures = Vec::with_capacity(count);
-    let mut mint_public_key_bytes = Vec::with_capacity(count);
-    let mut blinded_signature_bytes = Vec::with_capacity(count);
-    let mut nonces = Vec::with_capacity(count);
+    let mut prepared = Vec::with_capacity(count);
     let mut r_projective = Vec::with_capacity(count * 2);
-
-    for ((keypair, blinded_message), affine) in items.iter().zip(blinded_sig_affine) {
+    for ((keypair, blinded_message), affine) in items.iter().zip(blinded_signatures_affine) {
         let blinded_signature = crate::Point::from_affine(affine)
             .unwrap_or_else(|| unreachable!("a non-zero scalar times B' is never identity"));
-        let mint_pub_bytes = keypair.public_key().to_uncompressed_bytes();
-        let blinded_sig_bytes = blinded_signature.to_uncompressed_bytes();
+        let mint_public_key = UncompressedPoint::from_point(&keypair.public_key());
+        let blinded_signature_bytes = UncompressedPoint::from_point(&blinded_signature);
         let nonce = sign_with_dleq_derive_nonce(
             keypair.secret_key(),
-            &mint_pub_bytes,
-            blinded_message,
-            &blinded_sig_bytes,
+            NonceStatement {
+                mint_public_key: &mint_public_key,
+                blinded_message,
+                blinded_signature: &blinded_signature_bytes,
+            },
         )?;
         let nonce_scalar = nonce.non_zero_scalar();
         r_projective.push(k256::ProjectivePoint::mul_by_generator(nonce_scalar.as_ref()));
         r_projective.push(blinded_message.projective() * *nonce_scalar.as_ref());
-        blinded_signatures.push(blinded_signature);
-        mint_public_key_bytes.push(mint_pub_bytes);
-        blinded_signature_bytes.push(blinded_sig_bytes);
-        nonces.push(nonce);
+        prepared.push(PreparedBatchItem {
+            blinded_signature,
+            mint_public_key,
+            blinded_signature_bytes,
+            nonce,
+        });
     }
+    assert_eq!(prepared.len(), count);
+    assert_eq!(r_projective.len(), count * 2);
 
-    let mut r_affine = vec![k256::AffinePoint::IDENTITY; r_projective.len()];
-    k256::ProjectivePoint::batch_normalize(&r_projective, &mut r_affine);
+    let r_affine = k256::ProjectivePoint::batch_normalize(r_projective.as_slice());
+    assert_eq!(r_affine.len(), count * 2);
+    let (r_pairs, r_remainder) = r_affine.as_chunks::<2>();
+    assert_eq!(r_remainder.len(), 0);
+    assert_eq!(r_pairs.len(), count);
 
     let mut output = Vec::with_capacity(count);
-    for (index, ((keypair, _), nonce)) in items.iter().zip(nonces).enumerate() {
-        let r1 = crate::Point::from_affine(r_affine[index * 2])
+    for ((batch_item, item), &[r1_affine, r2_affine]) in items.iter().zip(prepared).zip(r_pairs) {
+        let keypair = batch_item.0;
+        let r1 = crate::Point::from_affine(r1_affine)
             .unwrap_or_else(|| unreachable!("a non-zero nonce times G is never identity"));
-        let r2 = crate::Point::from_affine(r_affine[index * 2 + 1])
+        let r2 = crate::Point::from_affine(r2_affine)
             .unwrap_or_else(|| unreachable!("a non-zero nonce times B' is never identity"));
-        let blinded_signature = blinded_signatures[index];
-        let dleq = finish_dleq_proof(
-            keypair.secret_key(),
-            &mint_public_key_bytes[index],
-            &blinded_signature_bytes[index],
-            &nonce,
-            &r1,
-            &r2,
-        )?;
+        let dleq = sign_with_dleq_finish_proof(ProofInputs {
+            secret_key: keypair.secret_key(),
+            nonce: &item.nonce,
+            mint_public_key: &item.mint_public_key,
+            blinded_signature: &item.blinded_signature_bytes,
+            r1: &r1,
+            r2: &r2,
+        })?;
         #[cfg(debug_assertions)]
         {
             let mint_public_key = keypair.public_key();
@@ -230,15 +300,15 @@ pub fn sign_with_dleq_batch(
                 verify_dleq_blind_signature(
                     BlindSignature {
                         mint_public_key: &mint_public_key,
-                        blinded_message: &items[index].1,
-                        blinded_signature: &blinded_signature,
+                        blinded_message: &batch_item.1,
+                        blinded_signature: &item.blinded_signature,
                     },
                     &dleq,
                 ),
                 Ok(()),
             );
         }
-        output.push(SignedBlindedMessage { blinded_signature, dleq });
+        output.push(SignedBlindedMessage { blinded_signature: item.blinded_signature, dleq });
     }
     assert_eq!(output.len(), count);
     Ok(output)
@@ -253,33 +323,34 @@ fn sign_with_dleq_parts(
     crate::testing::SIGN_WITH_DLEQ_CALLS.update(|calls| calls + 1);
     debug_assert_eq!(*mint_public_key, secret_key.public_key());
     let blinded_signature = crate::sign(secret_key, blinded_message);
-    let mint_public_key_bytes = mint_public_key.to_uncompressed_bytes();
-    let blinded_signature_bytes = blinded_signature.to_uncompressed_bytes();
+    let mint_public_key_bytes = UncompressedPoint::from_point(mint_public_key);
+    let blinded_signature_bytes = UncompressedPoint::from_point(&blinded_signature);
     let nonce = sign_with_dleq_derive_nonce(
         secret_key,
-        &mint_public_key_bytes,
-        blinded_message,
-        &blinded_signature_bytes,
+        NonceStatement {
+            mint_public_key: &mint_public_key_bytes,
+            blinded_message,
+            blinded_signature: &blinded_signature_bytes,
+        },
     )?;
     let nonce_scalar = nonce.non_zero_scalar();
     let r_projective = [
         k256::ProjectivePoint::mul_by_generator(nonce_scalar.as_ref()),
         blinded_message.projective() * *nonce_scalar.as_ref(),
     ];
-    let mut r_affine = [k256::AffinePoint::IDENTITY; 2];
-    k256::ProjectivePoint::batch_normalize(&r_projective, &mut r_affine);
-    let r1 = crate::Point::from_affine(r_affine[0])
+    let [r1_affine, r2_affine] = k256::ProjectivePoint::batch_normalize(&r_projective);
+    let r1 = crate::Point::from_affine(r1_affine)
         .unwrap_or_else(|| unreachable!("a non-zero nonce times G is never identity"));
-    let r2 = crate::Point::from_affine(r_affine[1])
+    let r2 = crate::Point::from_affine(r2_affine)
         .unwrap_or_else(|| unreachable!("a non-zero nonce times B' is never identity"));
-    let dleq = finish_dleq_proof(
+    let dleq = sign_with_dleq_finish_proof(ProofInputs {
         secret_key,
-        &mint_public_key_bytes,
-        &blinded_signature_bytes,
-        &nonce,
-        &r1,
-        &r2,
-    )?;
+        nonce: &nonce,
+        mint_public_key: &mint_public_key_bytes,
+        blinded_signature: &blinded_signature_bytes,
+        r1: &r1,
+        r2: &r2,
+    })?;
     #[cfg(debug_assertions)]
     debug_assert_eq!(
         verify_dleq_blind_signature(
@@ -295,21 +366,18 @@ fn sign_with_dleq_parts(
     Ok(SignedBlindedMessage { blinded_signature, dleq })
 }
 
-fn finish_dleq_proof(
-    secret_key: &crate::SecretKey,
-    mint_public_key_bytes: &[u8; crate::POINT_UNCOMPRESSED_BYTES],
-    blinded_signature_bytes: &[u8; crate::POINT_UNCOMPRESSED_BYTES],
-    nonce: &crate::SecretKey,
-    r1: &crate::Point,
-    r2: &crate::Point,
-) -> Result<DleqProof, DleqError> {
-    let r1_bytes = r1.to_uncompressed_bytes();
-    let r2_bytes = r2.to_uncompressed_bytes();
-    let e_bytes =
-        hash_e_uncompressed([&r1_bytes, &r2_bytes, mint_public_key_bytes, blinded_signature_bytes]);
+fn sign_with_dleq_finish_proof(inputs: ProofInputs<'_>) -> Result<DleqProof, DleqError> {
+    let r1 = UncompressedPoint::from_point(inputs.r1);
+    let r2 = UncompressedPoint::from_point(inputs.r2);
+    let e_bytes = hash_e_uncompressed(UncompressedHashEPoints {
+        r1: &r1,
+        r2: &r2,
+        mint_public_key: inputs.mint_public_key,
+        blinded_signature: inputs.blinded_signature,
+    });
     let e = crate::Scalar::from_array(e_bytes).ok_or(DleqError::DegenerateChallenge)?;
-    let secret_scalar = secret_key.non_zero_scalar();
-    let nonce_scalar = nonce.non_zero_scalar();
+    let secret_scalar = inputs.secret_key.non_zero_scalar();
+    let nonce_scalar = inputs.nonce.non_zero_scalar();
     let product = zeroize::Zeroizing::new(*e.as_k256() * *secret_scalar.as_ref());
     let sum = zeroize::Zeroizing::new(*nonce_scalar.as_ref() + *product);
     let response: Option<k256::NonZeroScalar> = k256::NonZeroScalar::new(*sum).into();
@@ -369,9 +437,7 @@ pub fn verify_dleq_proof(
 
 fn sign_with_dleq_derive_nonce(
     secret_key: &crate::SecretKey,
-    mint_public_key: &[u8; crate::POINT_UNCOMPRESSED_BYTES],
-    blinded_message: &crate::Point,
-    blinded_signature: &[u8; crate::POINT_UNCOMPRESSED_BYTES],
+    statement: NonceStatement<'_>,
 ) -> Result<crate::SecretKey, DleqError> {
     let mut message = [0_u8; NONCE_MESSAGE_BYTES];
     let domain_end = NONCE_DOMAIN.len();
@@ -381,10 +447,11 @@ fn sign_with_dleq_derive_nonce(
     assert_eq!(blinded_signature_end + 1, NONCE_MESSAGE_BYTES);
 
     message[..domain_end].copy_from_slice(NONCE_DOMAIN);
-    message[domain_end..public_key_end].copy_from_slice(mint_public_key);
+    message[domain_end..public_key_end].copy_from_slice(statement.mint_public_key.as_bytes());
     message[public_key_end..blinded_message_end]
-        .copy_from_slice(&blinded_message.to_uncompressed_bytes());
-    message[blinded_message_end..blinded_signature_end].copy_from_slice(blinded_signature);
+        .copy_from_slice(&statement.blinded_message.to_uncompressed_bytes());
+    message[blinded_message_end..blinded_signature_end]
+        .copy_from_slice(statement.blinded_signature.as_bytes());
 
     let key_bytes = secret_key.to_bytes();
     for counter in u8::MIN..=u8::MAX {
@@ -481,6 +548,16 @@ mod tests {
             super::sign_with_dleq_with_keypair(&keypairs[0], &blinded_messages[0]).unwrap();
         assert_eq!(single_batch, vec![single_expected]);
 
+        let pair_items = [(&keypairs[0], blinded_messages[0]), (&keypairs[1], blinded_messages[1])];
+        let pair_batch = super::sign_with_dleq_batch(&pair_items).unwrap();
+        assert_eq!(
+            pair_batch,
+            vec![
+                super::sign_with_dleq_with_keypair(&keypairs[0], &blinded_messages[0]).unwrap(),
+                super::sign_with_dleq_with_keypair(&keypairs[1], &blinded_messages[1]).unwrap(),
+            ],
+        );
+
         let multi_items: Vec<(&crate::Keypair, crate::Point)> = blinded_messages
             .iter()
             .enumerate()
@@ -510,5 +587,15 @@ mod tests {
                 Ok(()),
             );
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "items.len() <= DLEQ_BATCH_MAX")]
+    fn sign_with_dleq_batch_panics_past_maximum() {
+        let secret_key = crate::SecretKey::from_bytes(&[1; crate::SCALAR_BYTES]).unwrap();
+        let keypair = crate::Keypair::from_secret_key(secret_key);
+        let blinded_message = crate::hash_to_curve(b"batch-limit").unwrap();
+        let items = vec![(&keypair, blinded_message); super::DLEQ_BATCH_MAX + 1];
+        let _ = super::sign_with_dleq_batch(&items);
     }
 }

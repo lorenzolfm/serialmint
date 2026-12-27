@@ -35,8 +35,10 @@ pub use self::bdhke::verify;
 pub use self::bdhke::verify_point;
 #[cfg(any(test, feature = "testing"))]
 pub use self::dleq::BlindSignature;
+pub use self::dleq::DLEQ_BATCH_MAX;
 pub use self::dleq::DleqError;
 pub use self::dleq::DleqProof;
+#[cfg(any(test, feature = "testing"))]
 pub use self::dleq::HashEPoints;
 #[cfg(any(test, feature = "testing"))]
 pub use self::dleq::InvalidBlindSignatureDleq;
@@ -44,10 +46,12 @@ pub use self::dleq::InvalidBlindSignatureDleq;
 pub use self::dleq::InvalidDleq;
 pub use self::dleq::NONCE_ATTEMPTS_MAX;
 pub use self::dleq::SignedBlindedMessage;
+#[cfg(any(test, feature = "testing"))]
 pub use self::dleq::hash_e;
 #[cfg(any(test, feature = "testing"))]
 pub use self::dleq::sign_with_dleq;
 pub use self::dleq::sign_with_dleq_batch;
+#[cfg(any(test, feature = "testing"))]
 pub use self::dleq::sign_with_dleq_with_keypair;
 #[cfg(any(test, feature = "testing"))]
 pub use self::dleq::verify_dleq_blind_signature;

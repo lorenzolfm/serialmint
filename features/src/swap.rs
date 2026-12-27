@@ -15,6 +15,7 @@ const _: () = assert!(database::queries::proofs::BATCH_MAX_USIZE == 100);
 const _: () = assert!(database::queries::blind_signatures::BATCH_MAX.get() == 100);
 const _: () = assert!(database::queries::blind_signatures::BATCH_MAX_USIZE == 100);
 const _: () = assert!(crate::keysets::ARRAY_LENGTH_MAX_USIZE <= cashu::INPUT_FEES_MAX);
+const _: () = assert!(crate::keysets::ARRAY_LENGTH_MAX_USIZE <= cashu::DLEQ_BATCH_MAX);
 const _: () = assert!(
     (1_u64 << (crate::keysets::DENOMINATION_COUNT - 1)) == database::queries::DENOMINATION_MAX
 );
@@ -734,7 +735,10 @@ fn sign_keyset_output_chunk<T>(
         batch_inputs.push((output_derived.keypair(item.amount), item.blinded_message));
         extracted.push(item);
     }
+    assert_eq!(extracted.len(), outputs.len());
+    assert_eq!(batch_inputs.len(), outputs.len());
     let signed_batch = cashu::sign_with_dleq_batch(&batch_inputs)?;
+    assert_eq!(signed_batch.len(), outputs.len());
     let mut new_signatures = Vec::with_capacity(outputs.len());
     let mut issued = Vec::with_capacity(outputs.len());
     for (OutputToSign { amount, blinded_message, .. }, signed) in

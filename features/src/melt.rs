@@ -173,6 +173,7 @@ const _: () = assert!(
         && database::queries::melt_quotes::CHANGE_OUTPUTS_MAX == 100
 );
 const _: () = assert!(crate::keysets::ARRAY_LENGTH_MAX_USIZE <= cashu::INPUT_FEES_MAX);
+const _: () = assert!(crate::keysets::ARRAY_LENGTH_MAX_USIZE <= cashu::DLEQ_BATCH_MAX);
 const _: () = assert!(
     (1_u64 << (crate::keysets::DENOMINATION_COUNT - 1)) == database::queries::DENOMINATION_MAX
 );
@@ -2055,7 +2056,9 @@ fn sign_change_chunk(
         let derived = &derived_cache[&item.keyset.keyset_id()];
         batch_inputs.push((derived.keypair(item.denomination), item.output.blinded_message()));
     }
+    assert_eq!(batch_inputs.len(), change_to_sign.len());
     let signed_batch = cashu::sign_with_dleq_batch(&batch_inputs)?;
+    assert_eq!(signed_batch.len(), change_to_sign.len());
     let mut signatures = Vec::with_capacity(change_to_sign.len());
     for (item, signed) in change_to_sign.iter().zip(signed_batch) {
         signatures.push(database::queries::blind_signatures::NewBlindSignature::for_melt_change(
