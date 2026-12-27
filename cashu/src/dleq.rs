@@ -38,6 +38,7 @@ pub struct HashEPoints<'a> {
     pub blinded_signature: &'a crate::Point,
 }
 
+#[cfg(any(test, feature = "testing", debug_assertions))]
 #[derive(Debug, Clone, Copy)]
 pub struct BlindSignature<'a> {
     pub mint_public_key: &'a crate::Point,
@@ -185,9 +186,8 @@ pub fn sign_with_dleq_batch(
     let mut r_projective = Vec::with_capacity(count * 2);
 
     for ((keypair, blinded_message), affine) in items.iter().zip(blinded_sig_affine) {
-        let blinded_signature = crate::Point::from_affine(affine).unwrap_or_else(|| {
-            unreachable!("a non-zero scalar times a curve point is never identity")
-        });
+        let blinded_signature = crate::Point::from_affine(affine)
+            .unwrap_or_else(|| unreachable!("a non-zero scalar times B' is never identity"));
         let mint_pub_bytes = keypair.public_key().to_uncompressed_bytes();
         let blinded_sig_bytes = blinded_signature.to_uncompressed_bytes();
         let nonce = sign_with_dleq_derive_nonce(
