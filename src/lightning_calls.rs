@@ -274,9 +274,9 @@ mod tests {
     #[tokio::test]
     async fn unsynced_node_liveness_is_not_recorded_as_an_rpc_error() {
         let (lightning, recorded) = measured();
-        lightning.inner.set_synced_to_chain(false);
+        lightning.inner.set_chain_sync(crate::lightning::ChainSync::Lagging);
         let liveness = lightning.node_liveness().await.unwrap();
-        assert!(!liveness.synced_to_chain);
+        assert_eq!(liveness.chain_sync, crate::lightning::ChainSync::Lagging);
         assert!(lightning.node_info().await.is_err());
         assert_eq!(
             recorded.calls(),

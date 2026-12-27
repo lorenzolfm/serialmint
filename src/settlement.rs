@@ -36,6 +36,7 @@ const _: () = assert!(!OPEN_WAIT_MIN.is_zero());
 const _: () = assert!(OPEN_WAIT_MIN.as_nanos() <= OPEN_WAIT_MAX.as_nanos());
 const _: () =
     assert!(crate::lightning::SUBSCRIBE_OPEN_TIMEOUT_MAX.as_nanos() < OPEN_WAIT_MAX.as_nanos());
+const _: () = assert!(crate::lightning::PROBE_TIMEOUT.as_nanos() < OPEN_WAIT_MAX.as_nanos());
 #[cfg(test)]
 const _: () = assert!(!SYNC_HEARTBEAT_MIN.is_zero());
 const _: () = assert!(!SYNC_HEARTBEAT.is_zero());
@@ -459,7 +460,10 @@ impl Subscribing {
     }
 
     async fn heartbeat(&mut self, stop: &stop::Stop) -> SyncRefresh {
-        assert!(matches!(self.session, Session::Listening { .. }));
+        assert!(matches!(
+            self.session,
+            Session::Listening { sync: ListeningSync::Idle { .. }, .. }
+        ));
         let span = tracing::info_span!("mint settlement");
         async {
             let liveness = tokio::select! {
@@ -471,19 +475,15 @@ impl Subscribing {
                 ) => info,
             };
             let liveness = match liveness {
-                Ok(Ok(liveness)) => liveness,
-                Ok(Err(error)) => {
-                    tracing::warn!(
-                        error = %error,
-                        "the settlement subscriber couldn't confirm LND is alive, and tries again"
-                    );
-                    return SyncRefresh::Failed;
-                },
-                Err(_elapsed) => {
-                    let error = format!(
-                        "GetInfo did not respond within {:?}",
-                        self.subscriber.open_wait_max()
-                    );
+                Ok(result) => result.map_err(|error| error.to_string()),
+                Err(_elapsed) => Err(format!(
+                    "GetInfo did not respond within {:?}",
+                    self.subscriber.open_wait_max()
+                )),
+            };
+            let liveness = match liveness {
+                Ok(liveness) => liveness,
+                Err(error) => {
                     tracing::warn!(
                         error,
                         "the settlement subscriber couldn't confirm LND is alive, and tries again"
@@ -491,11 +491,14 @@ impl Subscribing {
                     return SyncRefresh::Failed;
                 },
             };
-            if !liveness.synced_to_chain {
-                tracing::warn!(
-                    synced_to_chain = liveness.synced_to_chain,
-                    "LND is lagging the chain tip; keeping settlement subscription active"
-                );
+            match liveness.chain_sync {
+                crate::lightning::ChainSync::Synced => {},
+                crate::lightning::ChainSync::Lagging => {
+                    tracing::warn!(
+                        synced_to_chain = false,
+                        "LND is lagging the chain tip; keeping settlement subscription active"
+                    );
+                },
             }
             let Session::Listening { stream, .. } = &mut self.session else {
                 unreachable!("heartbeat runs only while listening");

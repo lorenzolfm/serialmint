@@ -23,7 +23,7 @@ const LND_CLIENT_PING_MIN_WAIT: std::time::Duration = std::time::Duration::from_
 
 pub const UNARY_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
-const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
+pub const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
 
 const STREAM_OPEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -814,10 +814,26 @@ fn accept_monotonic(
     Ok(invoice)
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ChainSync {
+    #[default]
+    Synced,
+    Lagging,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NodeLiveness {
     pub info: features::melt::LightningNodeInfo,
-    pub synced_to_chain: bool,
+    pub chain_sync: ChainSync,
+}
+
+impl NodeLiveness {
+    fn into_synced_info(self) -> Result<features::melt::LightningNodeInfo, LightningError> {
+        match self.chain_sync {
+            ChainSync::Synced => Ok(self.info),
+            ChainSync::Lagging => Err(LightningError::Rpc("LND is not synced to chain".to_owned())),
+        }
+    }
 }
 
 pub trait Lightning: features::solvency::ReserveBalance {
@@ -2233,6 +2249,7 @@ fn parse_node_liveness(info: &lnrpc::GetInfoResponse) -> Result<NodeLiveness, Li
             info.chains.len()
         )));
     }
+    assert!(info.chains.len() <= NODE_CHAINS_MAX);
     let identity_pubkey =
         features::melt::NodePubkey::from_hex(&info.identity_pubkey).map_err(|_| {
             LightningError::InvalidResponse("GetInfo invalid identity_pubkey".to_owned())
@@ -2255,20 +2272,17 @@ fn parse_node_liveness(info: &lnrpc::GetInfoResponse) -> Result<NodeLiveness, Li
     let network = network.ok_or_else(|| {
         LightningError::InvalidResponse("GetInfo missing supported bitcoin chain".to_owned())
     })?;
+    let chain_sync = if info.synced_to_chain { ChainSync::Synced } else { ChainSync::Lagging };
     Ok(NodeLiveness {
         info: features::melt::LightningNodeInfo { network, identity_pubkey },
-        synced_to_chain: info.synced_to_chain,
+        chain_sync,
     })
 }
 
 fn parse_node_info(
     info: &lnrpc::GetInfoResponse,
 ) -> Result<features::melt::LightningNodeInfo, LightningError> {
-    let liveness = parse_node_liveness(info)?;
-    if !liveness.synced_to_chain {
-        return Err(LightningError::Rpc("LND is not synced to chain".to_owned()));
-    }
-    Ok(liveness.info)
+    parse_node_liveness(info)?.into_synced_info()
 }
 
 fn payment_stream_incomplete(
@@ -2355,6 +2369,21 @@ enum SubscribePlan {
 }
 
 #[cfg(feature = "testing")]
+#[derive(Default)]
+enum FakeGetInfoBehavior {
+    #[default]
+    Normal,
+    Error(LightningError),
+    Stall,
+}
+
+#[cfg(feature = "testing")]
+enum GetInfoPlan {
+    Stall,
+    Ready(Result<NodeLiveness, LightningError>),
+}
+
+#[cfg(feature = "testing")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FakePaymentAttempt {
     pub request: database::queries::melt_quotes::MeltRequest,
@@ -2386,9 +2415,8 @@ struct FakeState {
     paying_account_satoshis: Option<u64>,
     now_override: Option<time::OffsetDateTime>,
     node_info: Option<features::melt::LightningNodeInfo>,
-    synced_to_chain: Option<bool>,
-    node_info_error: Option<LightningError>,
-    stall_node_liveness: bool,
+    chain_sync: ChainSync,
+    get_info_behavior: FakeGetInfoBehavior,
     settled_poll_calls: usize,
     node_liveness_calls: usize,
     reserve_balance_calls: usize,
@@ -2404,15 +2432,18 @@ impl FakeState {
         Ok(())
     }
 
-    fn node_liveness_result(&self) -> Result<NodeLiveness, LightningError> {
-        self.check_failure()?;
-        if let Some(error) = &self.node_info_error {
-            return Err(error.clone());
+    fn get_info_plan(&self) -> GetInfoPlan {
+        if let Err(error) = self.check_failure() {
+            return GetInfoPlan::Ready(Err(error));
         }
-        Ok(NodeLiveness {
-            info: self.node_info.unwrap_or_else(default_fake_node_info),
-            synced_to_chain: self.synced_to_chain.unwrap_or(true),
-        })
+        match &self.get_info_behavior {
+            FakeGetInfoBehavior::Normal => GetInfoPlan::Ready(Ok(NodeLiveness {
+                info: self.node_info.unwrap_or_else(default_fake_node_info),
+                chain_sync: self.chain_sync,
+            })),
+            FakeGetInfoBehavior::Error(error) => GetInfoPlan::Ready(Err(error.clone())),
+            FakeGetInfoBehavior::Stall => GetInfoPlan::Stall,
+        }
     }
 
     fn settled_after(&self, settle_index: u64) -> Vec<features::mint::SettledInvoice> {
@@ -2601,24 +2632,26 @@ impl FakeLightning {
         state.node_info = Some(info);
     }
 
-    pub fn set_synced_to_chain(&self, synced_to_chain: bool) {
+    pub fn set_chain_sync(&self, chain_sync: ChainSync) {
         let mut state = self.lock_state();
-        state.synced_to_chain = Some(synced_to_chain);
+        state.chain_sync = chain_sync;
     }
 
-    pub fn set_node_info_error(&self, error: Option<String>) {
+    pub fn set_node_liveness_error(&self, error: LightningError) {
         let mut state = self.lock_state();
-        state.node_info_error = error.map(LightningError::Rpc);
+        state.get_info_behavior = FakeGetInfoBehavior::Error(error);
     }
 
-    pub fn set_node_liveness_error(&self, error: Option<LightningError>) {
+    pub fn stall_node_liveness(&self) {
         let mut state = self.lock_state();
-        state.node_info_error = error;
+        state.get_info_behavior = FakeGetInfoBehavior::Stall;
     }
 
-    pub fn set_stall_node_liveness(&self, stall: bool) {
-        let mut state = self.lock_state();
-        state.stall_node_liveness = stall;
+    async fn resolve_get_info(plan: GetInfoPlan) -> Result<NodeLiveness, LightningError> {
+        match plan {
+            GetInfoPlan::Ready(result) => result,
+            GetInfoPlan::Stall => std::future::pending().await,
+        }
     }
 
     #[must_use]
@@ -2900,12 +2933,8 @@ impl Lightning for FakeLightning {
         >,
     > {
         Box::pin(async move {
-            let state = self.lock_state();
-            let liveness = state.node_liveness_result()?;
-            if !liveness.synced_to_chain {
-                return Err(LightningError::Rpc("LND is not synced to chain".to_owned()));
-            }
-            Ok(liveness.info)
+            let plan = self.lock_state().get_info_plan();
+            Self::resolve_get_info(plan).await?.into_synced_info()
         })
     }
 
@@ -2918,12 +2947,9 @@ impl Lightning for FakeLightning {
             let plan = {
                 let mut state = self.lock_state();
                 state.node_liveness_calls += 1;
-                if state.stall_node_liveness { None } else { Some(state.node_liveness_result()) }
+                state.get_info_plan()
             };
-            match plan {
-                Some(result) => result,
-                None => std::future::pending().await,
-            }
+            Self::resolve_get_info(plan).await
         })
     }
 }
@@ -5209,7 +5235,13 @@ mx1J1A==
             features::melt::NodePubkey::from_hex(VALID_PUBKEY_EVEN).unwrap()
         );
         let liveness = lnd_client.node_liveness().await.unwrap();
-        assert_eq!(liveness, crate::lightning::NodeLiveness { info, synced_to_chain: true });
+        assert_eq!(
+            liveness,
+            crate::lightning::NodeLiveness {
+                info,
+                chain_sync: crate::lightning::ChainSync::Synced
+            }
+        );
         lnd_server.abort();
 
         let mut unsynced_mock =
@@ -5229,7 +5261,10 @@ mx1J1A==
         let unsynced_liveness = unsynced_client.node_liveness().await.unwrap();
         assert_eq!(
             unsynced_liveness,
-            crate::lightning::NodeLiveness { info, synced_to_chain: false }
+            crate::lightning::NodeLiveness {
+                info,
+                chain_sync: crate::lightning::ChainSync::Lagging,
+            }
         );
         unsynced_server.abort();
 
@@ -5295,7 +5330,7 @@ mx1J1A==
         ));
         let parsed_unsynced = crate::lightning::parse_node_liveness(&unsynced).unwrap();
         assert_eq!(parsed_unsynced.info, info);
-        assert!(!parsed_unsynced.synced_to_chain);
+        assert_eq!(parsed_unsynced.chain_sync, crate::lightning::ChainSync::Lagging);
 
         let mut at_max_chains = vec![
             crate::lightning::lnrpc::Chain {

@@ -877,7 +877,9 @@ async fn failed_liveness_probe_does_not_advance_synced_at_and_pauses_subscriber(
     .await
     .unwrap();
 
-    lightning.set_node_info_error(Some("transport dead".to_owned()));
+    lightning.set_node_liveness_error(crate::lightning::LightningError::Rpc(
+        "transport dead".to_owned(),
+    ));
     current.fetch_add(120, std::sync::atomic::Ordering::SeqCst);
 
     let paused = tokio::time::timeout(WAIT_MAX, async {
@@ -974,14 +976,29 @@ async fn unsynced_heartbeat_keeps_subscriber_listening_and_advances_synced_at() 
     wait_for_subscribers(&lightning, 1).await;
     metrics.wait_for(1).await;
 
-    let first_sync = tokio::time::timeout(WAIT_MAX, async {
+    let initial_sync = tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let snapshot =
+                database::within(database::Budget::of(1), features::mint::read_cursor(&pool))
+                    .await
+                    .unwrap();
+            if let Some(synced_at) = snapshot.synced_at {
+                return synced_at;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let first_heartbeat_sync = tokio::time::timeout(WAIT_MAX, async {
         loop {
             let snapshot =
                 database::within(database::Budget::of(1), features::mint::read_cursor(&pool))
                     .await
                     .unwrap();
             if let Some(synced_at) = snapshot.synced_at
-                && lightning.node_liveness_calls() >= 1
+                && synced_at > initial_sync
             {
                 return synced_at;
             }
@@ -990,20 +1007,36 @@ async fn unsynced_heartbeat_keeps_subscriber_listening_and_advances_synced_at() 
     })
     .await
     .unwrap();
+    assert!(lightning.node_liveness_calls() >= 1);
     assert_eq!(warnings.messages(), Vec::<String>::new());
 
+    let lag_warning = "LND is lagging the chain tip; keeping settlement subscription active";
     let calls_before_lag = lightning.node_liveness_calls();
-    lightning.set_synced_to_chain(false);
+    lightning.set_chain_sync(crate::lightning::ChainSync::Lagging);
 
-    let second_sync = tokio::time::timeout(WAIT_MAX, async {
+    let warned = tokio::time::timeout(WAIT_MAX, async {
+        while !warnings.messages().iter().any(|message| message.contains(lag_warning)) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(warned.is_ok(), "subscriber did not warn while LND lagged chain tip");
+
+    let sync_while_lagging =
+        database::within(database::Budget::of(1), features::mint::read_cursor(&pool))
+            .await
+            .unwrap()
+            .synced_at
+            .unwrap();
+
+    let lagging_sync = tokio::time::timeout(WAIT_MAX, async {
         loop {
             let snapshot =
                 database::within(database::Budget::of(1), features::mint::read_cursor(&pool))
                     .await
                     .unwrap();
             if let Some(synced_at) = snapshot.synced_at
-                && synced_at > first_sync
-                && lightning.node_liveness_calls() > calls_before_lag
+                && synced_at > sync_while_lagging
             {
                 return synced_at;
             }
@@ -1013,14 +1046,12 @@ async fn unsynced_heartbeat_keeps_subscriber_listening_and_advances_synced_at() 
     .await
     .unwrap();
 
-    assert!(second_sync > first_sync);
+    assert!(sync_while_lagging >= first_heartbeat_sync);
+    assert!(lagging_sync > sync_while_lagging);
     assert!(lightning.node_liveness_calls() > calls_before_lag);
     assert_eq!(lightning.subscriber_count(), 1);
     assert_eq!(lightning.subscribe_cursors(), vec![0]);
     assert_eq!(metrics.values(), [1]);
-    assert!(warnings.messages().iter().any(|message| {
-        message.contains("LND is lagging the chain tip; keeping settlement subscription active")
-    }));
 
     drop(guard);
     tokio::time::timeout(WAIT_MAX, task).await.unwrap().unwrap().unwrap();
@@ -1055,19 +1086,19 @@ async fn heartbeat_transport_timeout_and_invalid_response_pause_and_drop_listeni
 
         match mode {
             FailureMode::Transport => {
-                lightning.set_node_liveness_error(Some(crate::lightning::LightningError::Rpc(
+                lightning.set_node_liveness_error(crate::lightning::LightningError::Rpc(
                     "GetInfo failed (Unavailable: transport dead)".to_owned(),
-                )));
+                ));
             },
             FailureMode::Timeout => {
-                lightning.set_stall_node_liveness(true);
+                lightning.stall_node_liveness();
             },
             FailureMode::InvalidResponse => {
-                lightning.set_node_liveness_error(Some(
+                lightning.set_node_liveness_error(
                     crate::lightning::LightningError::InvalidResponse(
                         "GetInfo invalid identity_pubkey".to_owned(),
                     ),
-                ));
+                );
             },
         }
 
