@@ -3,6 +3,7 @@
 	import { untrack } from 'svelte';
 	import Badge from '#lib/components/Badge.svelte';
 	import Identifier from '#lib/components/Identifier.svelte';
+	import ScrollRegion from '#lib/components/ScrollRegion.svelte';
 	import Stat from '#lib/components/Stat.svelte';
 	import { percent, sats, short } from '#lib/format.ts';
 	import type { GetSolvencyResponse } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
@@ -151,7 +152,7 @@
 			<div class="groups">
 				<section class="group">
 					<h3>Reserves</h3>
-					<div class="scroll">
+					<ScrollRegion label="Reserves">
 						<table>
 							<caption class="hush">Reserves</caption>
 							<tbody>
@@ -171,12 +172,12 @@
 								{/if}
 							</tbody>
 						</table>
-					</div>
+					</ScrollRegion>
 				</section>
 				{#if held}
 					<section class="group">
 						<h3>Excluded from reserves</h3>
-						<div class="scroll">
+						<ScrollRegion label="Excluded from reserves">
 							<table>
 								<caption class="hush">Excluded from reserves</caption>
 								<tbody>
@@ -208,12 +209,12 @@
 									</tr>
 								</tbody>
 							</table>
-						</div>
+						</ScrollRegion>
 					</section>
 				{/if}
 				<section class="group">
 					<h3>Liabilities</h3>
-					<div class="scroll">
+					<ScrollRegion label="Liabilities">
 						<table>
 							<caption class="hush">Liabilities</caption>
 							<tbody>
@@ -227,7 +228,7 @@
 								</tr>
 							</tbody>
 						</table>
-					</div>
+					</ScrollRegion>
 				</section>
 			</div>
 			<section class="group">
@@ -235,7 +236,7 @@
 				{#if balanced.length === 0 && report.ledgerAnomalies.length === 0}
 					<p class="soft small empty">No keysets have issued ecash yet.</p>
 				{:else}
-					<div class="scroll">
+					<ScrollRegion label="Ecash by keyset">
 						<table>
 							<caption class="hush">Ecash by keyset</caption>
 							<thead>
@@ -276,7 +277,7 @@
 								{/each}
 							</tbody>
 						</table>
-					</div>
+					</ScrollRegion>
 				{/if}
 			</section>
 		</div>

@@ -1,5 +1,6 @@
 import { render, screen, within } from '@testing-library/svelte';
 import { expect, test, vi } from 'vitest';
+import PermissionsPanel from '#lib/components/PermissionsPanel.svelte';
 import { methodPath } from '#lib/api/client.ts';
 import { short } from '#lib/format.ts';
 import { CronRunOutcome, OutboxState } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
@@ -13,6 +14,7 @@ import Logs from '../routes/logs/+page.svelte';
 import McpCalls from '../routes/mcp-calls/+page.svelte';
 import McpTokens from '../routes/mcp-tokens/+page.svelte';
 import Melts from '../routes/melts/+page.svelte';
+import Messages from '../routes/messages/+page.svelte';
 import { ME, OTHER, at, signedIn } from './backend.ts';
 
 const place = vi.hoisted(() => ({ url: new URL('http://localhost/admins') }));
@@ -33,6 +35,14 @@ function expectRowHeaders(table: HTMLElement, names: readonly string[]) {
 		expect(header.getAttribute('scope')).toBe('row');
 	}
 	expect(within(table).queryAllByRole('columnheader')).toHaveLength(0);
+}
+
+function expectScrollRegion(name: string, tag: 'DIV' | 'PRE' = 'DIV'): HTMLElement {
+	const region = screen.getByRole('region', { name });
+	expect(region.tagName).toBe(tag);
+	expect(region.classList.contains('scroll')).toBe(true);
+	expect(region.getAttribute('tabindex')).toBe('0');
+	return region;
 }
 
 test('solvency and activity tables expose row and column header scopes', async () => {
@@ -69,22 +79,26 @@ test('solvency and activity tables expose row and column header scopes', async (
 	await screen.findByText('Solvent');
 	await screen.findByText(/800 sat minted and/);
 
-	expectRowHeaders(screen.getByRole('table', { name: 'Reserves' }), [
+	const reservesRegion = expectScrollRegion('Reserves');
+	expectRowHeaders(within(reservesRegion).getByRole('table', { name: 'Reserves' }), [
 		'In channels',
 		'On-chain, confirmed'
 	]);
-	expectRowHeaders(screen.getByRole('table', { name: 'Excluded from reserves' }), [
+	const excludedRegion = expectScrollRegion('Excluded from reserves');
+	expectRowHeaders(within(excludedRegion).getByRole('table', { name: 'Excluded from reserves' }), [
 		'On-chain, unconfirmed',
 		'Channels closing',
 		'Channels opening',
 		'Payments in flight'
 	]);
-	expectRowHeaders(screen.getByRole('table', { name: 'Liabilities' }), [
+	const liabilitiesRegion = expectScrollRegion('Liabilities');
+	expectRowHeaders(within(liabilitiesRegion).getByRole('table', { name: 'Liabilities' }), [
 		'Ecash out',
 		'Paid, not claimed yet'
 	]);
 
-	const keysetsTable = screen.getByRole('table', { name: 'Ecash by keyset' });
+	const keysetsRegion = expectScrollRegion('Ecash by keyset');
+	const keysetsTable = within(keysetsRegion).getByRole('table', { name: 'Ecash by keyset' });
 	expectColumnHeaders(keysetsTable, ['Keyset', 'Issued', 'Spent', 'Out']);
 
 	const tables = screen.getAllByRole('table');
@@ -166,6 +180,10 @@ test('admins and permissions tables set column scopes and label Permissions butt
 	if (adminsTable === undefined || permissionsTable === undefined) {
 		throw new Error('missing admins or permissions table');
 	}
+	const sectionRegion = screen.getByRole('region', { name: `Permissions of ${short(OTHER)}` });
+	const permissionsRegion = expectScrollRegion('Live permissions');
+	expect(sectionRegion.contains(permissionsRegion)).toBe(true);
+	expect(permissionsRegion.contains(permissionsTable)).toBe(true);
 	expectColumnHeaders(adminsTable, ['Admin', 'Email', 'Status', 'Created', 'Actions']);
 	expectColumnHeaders(permissionsTable, ['Permission', 'Granted', 'Ends', 'Actions']);
 
@@ -173,6 +191,23 @@ test('admins and permissions tables set column scopes and label Permissions butt
 		const button = screen.getByRole('button', { name: `Permissions for ${short(id)}` });
 		expect(button.textContent?.trim()).toBe('Permissions');
 	}
+});
+
+test('read-only permissions table stays keyboard-focusable without Actions buttons', async () => {
+	await signedIn(['ListPermissions', 'RevokePermission'], {
+		listPermissions: () => ({
+			permissions: [{ method: methodPath('GetControls') }]
+		})
+	});
+
+	render(PermissionsPanel, { publicId: ME });
+	await screen.findByText('GetControls');
+
+	const sectionRegion = screen.getByRole('region', { name: `Permissions of ${short(ME)}` });
+	const region = expectScrollRegion('Live permissions');
+	expect(sectionRegion.contains(region)).toBe(true);
+	expectColumnHeaders(within(region).getByRole('table'), ['Permission', 'Granted', 'Ends']);
+	expect(within(region).queryAllByRole('button')).toHaveLength(0);
 });
 
 test('controls page labels minting and melting buttons and sets limits table scopes', async () => {
@@ -193,7 +228,9 @@ test('controls page labels minting and melting buttons and sets limits table sco
 	render(Controls);
 	await screen.findByText('500,000 sat');
 
-	expectColumnHeaders(screen.getByRole('table'), ['Limit', 'Value', 'Variable']);
+	const limitsRegion = expectScrollRegion('Limits');
+	expect(limitsRegion.getAttribute('aria-labelledby')).toBe('limits');
+	expectColumnHeaders(within(limitsRegion).getByRole('table'), ['Limit', 'Value', 'Variable']);
 
 	const mintButton = screen.getByRole('button', { name: 'Turn off minting' });
 	const meltButton = screen.getByRole('button', { name: 'Turn on melting' });
@@ -334,4 +371,33 @@ test('account page distinguishes authenticator and passkey remove buttons', asyn
 	const totpRemove = screen.getByRole('button', { name: 'Remove authenticator app' });
 	expect(passkeyRemove.textContent?.trim()).toBe('Remove');
 	expect(totpRemove.textContent?.trim()).toBe('Remove');
+});
+
+test('dead message payloads render as focusable preformatted scroll regions', async () => {
+	await signedIn(['ListDeadMessages'], {
+		listDeadMessages: () => ({
+			messages: [
+				{
+					id: 7n,
+					address: 'melt.pay',
+					lastError: 'timeout',
+					payload: '{"quote_id":"q-7","token":"secret"}'
+				},
+				{
+					id: 8n,
+					address: 'melt.check',
+					lastError: 'unavailable',
+					payload: '{"quote_id":"q-8"}'
+				}
+			]
+		})
+	});
+
+	render(Messages);
+	await screen.findByText('melt.pay');
+
+	const first = expectScrollRegion('Message 7 contents', 'PRE');
+	expect(first.textContent).toBe('{\n  "quote_id": "q-7",\n  "token": "[redacted]"\n}');
+	const second = expectScrollRegion('Message 8 contents', 'PRE');
+	expect(second.textContent).toBe('{\n  "quote_id": "q-8"\n}');
 });

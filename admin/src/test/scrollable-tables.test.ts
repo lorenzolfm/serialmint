@@ -1,5 +1,6 @@
 import { create } from '@bufbuild/protobuf';
 import { createRawSnippet } from 'svelte';
+import type { ComponentProps } from 'svelte';
 import { render, screen, within } from '@testing-library/svelte';
 import { expect, test } from 'vitest';
 import ActivityPanel from '#lib/components/ActivityPanel.svelte';
@@ -29,6 +30,61 @@ test('ScrollRegion trims its accessible name and rejects blank labels', () => {
 	expect(() => render(ScrollRegion, { label: '   ', children: table })).toThrow(
 		'ScrollRegion requires a non-empty label.'
 	);
+});
+
+test('ScrollRegion supports labelledBy and preformatted blocks', () => {
+	const heading = document.createElement('h2');
+	heading.id = 'payload-heading';
+	heading.textContent = 'Payload details';
+	document.body.append(heading);
+
+	const payload = createRawSnippet(() => ({
+		render: () => '<span>{"ok":true}</span>'
+	}));
+
+	try {
+		const rendered = render(ScrollRegion, {
+			as: 'pre',
+			labelledBy: '  payload-heading  ',
+			children: payload
+		});
+		const region = screen.getByRole('region', { name: 'Payload details' });
+		expect(region.tagName).toBe('PRE');
+		expect(region.classList.contains('scroll')).toBe(true);
+		expect(region.getAttribute('tabindex')).toBe('0');
+		expect(region.getAttribute('aria-labelledby')).toBe('payload-heading');
+		expect(region.hasAttribute('aria-label')).toBe(false);
+		expect(region.textContent).toBe('{"ok":true}');
+		rendered.unmount();
+
+		expect(() => render(ScrollRegion, { labelledBy: '', children: payload })).toThrow(
+			'ScrollRegion requires a non-empty labelledBy.'
+		);
+		expect(() => render(ScrollRegion, { labelledBy: '   ', children: payload })).toThrow(
+			'ScrollRegion requires a non-empty labelledBy.'
+		);
+		expect(() =>
+			render(ScrollRegion, {
+				label: 'Payload',
+				labelledBy: 'payload-heading',
+				children: payload
+			} as unknown as ComponentProps<typeof ScrollRegion>)
+		).toThrow('ScrollRegion accepts either label or labelledBy, not both.');
+		expect(() =>
+			render(ScrollRegion, {
+				children: payload
+			} as unknown as ComponentProps<typeof ScrollRegion>)
+		).toThrow('ScrollRegion requires a non-empty label or labelledBy.');
+		expect(() =>
+			render(ScrollRegion, {
+				as: 'section',
+				label: 'Payload',
+				children: payload
+			} as unknown as ComponentProps<typeof ScrollRegion>)
+		).toThrow('ScrollRegion requires as to be "div" or "pre".');
+	} finally {
+		heading.remove();
+	}
 });
 
 test('ActivityPanel daily volume table scroll wrapper is a focusable named region', async () => {
