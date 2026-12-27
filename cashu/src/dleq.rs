@@ -220,16 +220,6 @@ pub fn sign_with_dleq_batch(
     items: &[(&crate::Keypair, crate::Point)],
 ) -> Result<Vec<SignedBlindedMessage>, DleqError> {
     assert!(items.len() <= DLEQ_BATCH_MAX);
-    match items {
-        [] => return Ok(Vec::new()),
-        [(keypair, blinded_message)] => {
-            let mint_public_key = keypair.public_key();
-            let signed =
-                sign_with_dleq_parts(keypair.secret_key(), &mint_public_key, blinded_message)?;
-            return Ok(vec![signed]);
-        },
-        _ => {},
-    }
     #[cfg(feature = "testing")]
     crate::testing::SIGN_WITH_DLEQ_CALLS.update(|calls| calls + items.len());
 
@@ -314,6 +304,7 @@ pub fn sign_with_dleq_batch(
     Ok(output)
 }
 
+#[cfg(any(test, feature = "testing"))]
 fn sign_with_dleq_parts(
     secret_key: &crate::SecretKey,
     mint_public_key: &crate::Point,
