@@ -193,7 +193,9 @@ test('dashboard header shows UTC snapshot timestamp and Refreshing state', async
 		render(Dashboard);
 
 		const loadingButton = screen.getByRole('button', { name: 'Refreshing…' }) as HTMLButtonElement;
-		expect(loadingButton.disabled).toBe(true);
+		expect(loadingButton.disabled).toBe(false);
+		expect(loadingButton.getAttribute('aria-disabled')).toBe('true');
+		expect(loadingButton.getAttribute('aria-busy')).toBe('true');
 		expect(screen.queryByText(/Updated /)).toBeNull();
 
 		await waitFor(() => expect(resolvers).toHaveLength(1));
@@ -201,14 +203,17 @@ test('dashboard header shows UTC snapshot timestamp and Refreshing state', async
 		await waitFor(() => {
 			const readyButton = screen.getByRole('button', { name: 'Refresh' }) as HTMLButtonElement;
 			expect(readyButton.disabled).toBe(false);
+			expect(readyButton.getAttribute('aria-disabled')).toBeNull();
 		});
 		expect(screen.getByText('Updated 2026-12-25 09:45:12 UTC')).toBeTruthy();
 
 		vi.setSystemTime(new Date('2026-12-25T09:50:00Z'));
 		await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
-		expect(
-			(screen.getByRole('button', { name: 'Refreshing…' }) as HTMLButtonElement).disabled
-		).toBe(true);
+		const refreshingButton = screen.getByRole('button', {
+			name: 'Refreshing…'
+		}) as HTMLButtonElement;
+		expect(refreshingButton.disabled).toBe(false);
+		expect(refreshingButton.getAttribute('aria-disabled')).toBe('true');
 
 		await waitFor(() => expect(resolvers).toHaveLength(2));
 		resolvers[1]?.(report());

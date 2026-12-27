@@ -264,7 +264,9 @@ test('logs do not claim Discard enables Load more after a failed refresh', async
 	await screen.findByRole('alert');
 
 	await choose('Result', 'failed');
-	expect(screen.getByRole('button', { name: 'Load more' })).toHaveProperty('disabled', true);
+	const loadMore = screen.getByRole<HTMLButtonElement>('button', { name: 'Load more' });
+	expect(loadMore.disabled).toBe(false);
+	expect(loadMore.getAttribute('aria-disabled')).toBe('true');
 	expect(screen.queryByText('Apply or discard filter changes to load more rows.')).toBeNull();
 });
 

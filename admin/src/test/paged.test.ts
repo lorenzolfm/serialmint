@@ -1,10 +1,13 @@
 import { Code, ConnectError } from '@connectrpc/connect';
-import { render, screen, waitFor } from '@testing-library/svelte';
+import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
+import { createRawSnippet } from 'svelte';
 import type { Component } from 'svelte';
 import { describe, expect, test, vi } from 'vitest';
+import Frame from '#lib/components/Frame.svelte';
 import MoreRows from '#lib/components/MoreRows.svelte';
 import { Paged } from '#lib/state/loaded.svelte.ts';
 import type { Page } from '#lib/state/loaded.svelte.ts';
+import { notice } from '#lib/state/notice.svelte.ts';
 import Admins from '../routes/admins/+page.svelte';
 import { at, signedIn, unavailable } from './backend.ts';
 import { press, tick } from './page.ts';
@@ -284,42 +287,111 @@ describe('Paged', () => {
 });
 
 describe('MoreRows and Loadable integration', () => {
-	test('MoreRows renders inline error alert and disables button during loading', async () => {
+	test('MoreRows keeps one focused button with aria-disabled and announcements', async () => {
 		const page2 = deferred<Page<string, string>>();
+		const page3 = deferred<Page<string, string>>();
 		const fetch = vi
 			.fn<(after: string | undefined, signal: AbortSignal) => Promise<Page<string, string>>>()
 			.mockResolvedValueOnce({ rows: ['a'], next: 'c2' })
 			.mockRejectedValueOnce(new ConnectError('network glitch', Code.Unavailable))
-			.mockReturnValueOnce(page2.promise);
+			.mockReturnValueOnce(page2.promise)
+			.mockReturnValueOnce(page3.promise);
 
 		const paged = new Paged(fetch);
 		await paged.refresh();
+		const fallback = document.createElement('div');
+		fallback.tabIndex = -1;
+		document.body.append(fallback);
+		try {
+			render(
+				MoreRows as Component<{
+					of: Paged<string, string>;
+					focusTarget?: HTMLElement | (() => HTMLElement | null);
+				}>,
+				{ of: paged, focusTarget: fallback }
+			);
+
+			const button = screen.getByRole<HTMLButtonElement>('button', { name: 'Load more' });
+			expect(button.disabled).toBe(false);
+			expect(button.getAttribute('aria-disabled')).toBeNull();
+			expect(button.getAttribute('aria-busy')).toBe('false');
+
+			button.focus();
+			expect(document.activeElement).toBe(button);
+
+			await fireEvent.click(button);
+			const alert = await screen.findByRole('alert');
+			expect(alert.className).toContain('banner');
+			expect(alert.className).toContain('bad');
+			expect(alert.className).toContain('more-error');
+			expect(alert.textContent).toContain(
+				'Could not load more rows. The admin API is unavailable: network glitch.'
+			);
+
+			const retryButton = screen.getByRole<HTMLButtonElement>('button', { name: 'Try again' });
+			expect(retryButton).toBe(button);
+			expect(retryButton.disabled).toBe(false);
+			expect(retryButton.getAttribute('aria-disabled')).toBeNull();
+			expect(document.activeElement).toBe(button);
+			expect(notice.spoken).toBeNull();
+
+			await fireEvent.click(retryButton);
+			expect(screen.queryByRole('alert')).toBeNull();
+			const loadingButton = screen.getByRole<HTMLButtonElement>('button', {
+				name: 'Loading more…'
+			});
+			expect(loadingButton).toBe(button);
+			expect(loadingButton.disabled).toBe(false);
+			expect(loadingButton.getAttribute('aria-disabled')).toBe('true');
+			expect(loadingButton.getAttribute('aria-busy')).toBe('true');
+			expect(document.activeElement).toBe(button);
+
+			await fireEvent.click(loadingButton);
+			expect(fetch).toHaveBeenCalledTimes(3);
+
+			page2.resolve({ rows: ['b', 'c'], next: 'c3' });
+			await waitFor(() => expect(screen.getByRole('button', { name: 'Load more' })).toBe(button));
+			expect(button.getAttribute('aria-disabled')).toBeNull();
+			expect(button.getAttribute('aria-busy')).toBe('false');
+			expect(document.activeElement).toBe(button);
+			expect(notice.spoken).toEqual({ tone: 'good', text: 'Loaded 2 more rows.' });
+
+			await fireEvent.click(button);
+			expect(fetch).toHaveBeenCalledTimes(4);
+			page3.resolve({ rows: ['d'], next: undefined });
+			await waitFor(() => expect(screen.queryByRole('button')).toBeNull());
+			expect(document.activeElement).toBe(fallback);
+			expect(notice.spoken).toEqual({
+				tone: 'good',
+				text: 'Loaded 1 more row. End of list.'
+			});
+		} finally {
+			fallback.remove();
+		}
+	});
+
+	test('MoreRows moves focus to #main and announces via Frame on final page', async () => {
+		const fetch = vi
+			.fn<(after: string | undefined, signal: AbortSignal) => Promise<Page<string, string>>>()
+			.mockResolvedValueOnce({ rows: ['a'], next: 'c2' })
+			.mockResolvedValueOnce({ rows: ['b'], next: undefined });
+
+		const paged = new Paged(fetch);
+		await paged.refresh();
+		const children = createRawSnippet(() => ({ render: () => '<p>Inside</p>' }));
+		await signedIn([]);
+		render(Frame, { children });
 		render(MoreRows as Component<{ of: Paged<string, string> }>, { of: paged });
 
-		const loadMore = screen.getByRole('button', { name: 'Load more' });
-		expect(loadMore).toHaveProperty('disabled', false);
+		const status = screen.getByRole('status');
+		const main = screen.getByRole('main');
+		const button = screen.getByRole<HTMLButtonElement>('button', { name: 'Load more' });
+		button.focus();
 
-		await press('Load more');
-		const alert = await screen.findByRole('alert');
-		expect(alert.className).toContain('banner');
-		expect(alert.className).toContain('bad');
-		expect(alert.className).toContain('between');
-		expect(alert.className).toContain('more-error');
-		expect(alert.textContent).toContain(
-			'Could not load more rows. The admin API is unavailable: network glitch.'
-		);
-
-		const retryButton = screen.getByRole('button', { name: 'Try again' });
-		expect(retryButton.className).toContain('compact');
-		expect(retryButton).toHaveProperty('disabled', false);
-
-		await press('Try again');
-		expect(screen.queryByRole('alert')).toBeNull();
-		const loadingButton = screen.getByRole('button', { name: 'Loading more…' });
-		expect(loadingButton).toHaveProperty('disabled', true);
-
-		page2.resolve({ rows: ['b'], next: undefined });
-		await waitFor(() => expect(screen.queryByRole('button')).toBeNull());
+		await fireEvent.click(button);
+		await waitFor(() => expect(screen.queryByRole('button', { name: /Load/ })).toBeNull());
+		expect(document.activeElement).toBe(main);
+		expect(status.textContent).toBe('Loaded 1 more row. End of list.');
 	});
 
 	test('Admins route keeps rows crisp during Load more and retries inline on failure', async () => {
@@ -353,8 +425,10 @@ describe('MoreRows and Loadable integration', () => {
 		expect(held?.getAttribute('aria-busy')).toBe('false');
 
 		await press('Load more');
-		const loadingButton = screen.getByRole('button', { name: 'Loading more…' });
-		expect(loadingButton).toHaveProperty('disabled', true);
+		const loadingButton = screen.getByRole<HTMLButtonElement>('button', { name: 'Loading more…' });
+		expect(loadingButton.disabled).toBe(false);
+		expect(loadingButton.getAttribute('aria-disabled')).toBe('true');
+		expect(loadingButton.getAttribute('aria-busy')).toBe('true');
 		expect(held?.classList.contains('stale')).toBe(false);
 		expect(held?.getAttribute('aria-busy')).toBe('false');
 
@@ -431,11 +505,16 @@ describe('MoreRows and Loadable integration', () => {
 		render(Admins);
 
 		expect(await screen.findByText('f***@example.com')).toBeTruthy();
-		expect(screen.getByRole('button', { name: 'Load more' })).toHaveProperty('disabled', false);
+		const initialLoadMore = screen.getByRole<HTMLButtonElement>('button', { name: 'Load more' });
+		expect(initialLoadMore.disabled).toBe(false);
+		expect(initialLoadMore.getAttribute('aria-disabled')).toBeNull();
 
 		await tick('Only active');
 		expect((await screen.findByRole('alert')).textContent).toContain('Could not load admins.');
-		expect(screen.getByRole('button', { name: 'Load more' })).toHaveProperty('disabled', true);
+		const guardedLoadMore = screen.getByRole<HTMLButtonElement>('button', { name: 'Load more' });
+		expect(guardedLoadMore.disabled).toBe(false);
+		expect(guardedLoadMore.getAttribute('aria-disabled')).toBe('true');
+		await fireEvent.click(guardedLoadMore);
 		expect(listAdmins).toHaveBeenCalledTimes(2);
 	});
 });

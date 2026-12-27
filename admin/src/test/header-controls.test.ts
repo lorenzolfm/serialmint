@@ -58,12 +58,16 @@ describe.each(ROUTES)('$name header controls', ({ screen: Screen, needs, call })
 		render(Screen);
 
 		const initial = screen.getByRole<HTMLButtonElement>('button', { name: 'Refreshing…' });
-		expect(initial.disabled).toBe(true);
+		expect(initial.disabled).toBe(false);
+		expect(initial.getAttribute('aria-disabled')).toBe('true');
+		expect(initial.getAttribute('aria-busy')).toBe('true');
 		expect(screen.queryByText(/^Updated /)).toBeNull();
 
 		first.resolve({});
 		const ready = await screen.findByRole<HTMLButtonElement>('button', { name: 'Refresh' });
 		expect(ready.disabled).toBe(false);
+		expect(ready.getAttribute('aria-disabled')).toBeNull();
+		expect(ready.getAttribute('aria-busy')).toBe('false');
 		const updated = screen.getByText(`Updated ${dateTime(timestampFromMs(FIRST_MILLISECONDS))}`);
 		expect(updated.classList.contains('soft')).toBe(true);
 		expect(updated.classList.contains('small')).toBe(true);
@@ -73,12 +77,15 @@ describe.each(ROUTES)('$name header controls', ({ screen: Screen, needs, call })
 		await press('Refresh');
 		await waitFor(() => expect(rpc).toHaveBeenCalledTimes(2));
 		const reloading = screen.getByRole<HTMLButtonElement>('button', { name: 'Refreshing…' });
-		expect(reloading.disabled).toBe(true);
+		expect(reloading.disabled).toBe(false);
+		expect(reloading.getAttribute('aria-disabled')).toBe('true');
+		expect(reloading.getAttribute('aria-busy')).toBe('true');
 
 		second.resolve({});
 		await waitFor(() => {
 			const done = screen.getByRole<HTMLButtonElement>('button', { name: 'Refresh' });
 			expect(done.disabled).toBe(false);
+			expect(done.getAttribute('aria-disabled')).toBeNull();
 		});
 		expect(
 			screen.getByText(`Updated ${dateTime(timestampFromMs(SECOND_MILLISECONDS))}`)
@@ -129,12 +136,14 @@ test('admins Only active toggle refreshes and updates loading state and timestam
 	expect(sent(listAdmins, 1)).toMatchObject({ activeOnly: false });
 
 	const reloading = screen.getByRole<HTMLButtonElement>('button', { name: 'Refreshing…' });
-	expect(reloading.disabled).toBe(true);
+	expect(reloading.disabled).toBe(false);
+	expect(reloading.getAttribute('aria-disabled')).toBe('true');
 
 	second.resolve({});
 	await waitFor(() => {
 		const done = screen.getByRole<HTMLButtonElement>('button', { name: 'Refresh' });
 		expect(done.disabled).toBe(false);
+		expect(done.getAttribute('aria-disabled')).toBeNull();
 	});
 	expect(
 		screen.getByText(`Updated ${dateTime(timestampFromMs(SECOND_MILLISECONDS))}`)
