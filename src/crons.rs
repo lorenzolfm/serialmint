@@ -1680,6 +1680,24 @@ mod tests {
                 Err(crate::lightning::LightningError::Rpc("unused in melt test".to_owned()))
             })
         }
+
+        fn node_liveness<'client>(
+            &'client self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn Future<
+                        Output = Result<
+                            crate::lightning::NodeLiveness,
+                            crate::lightning::LightningError,
+                        >,
+                    > + Send
+                    + 'client,
+            >,
+        > {
+            Box::pin(async {
+                Err(crate::lightning::LightningError::Rpc("unused in melt test".to_owned()))
+            })
+        }
     }
 
     fn test_melt_invoice(

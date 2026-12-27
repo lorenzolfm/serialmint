@@ -663,22 +663,30 @@ async fn subscriber_records_sync_watermark_when_idle_allowing_purge_past_grace()
     tokio::time::timeout(WAIT_MAX, task).await.unwrap().unwrap().unwrap();
 }
 
-#[tokio::test]
-async fn the_listening_gauge_is_one_on_a_stream_and_zero_paused_or_stopped() {
-    let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
-    let reader = opentelemetry_sdk::metrics::PeriodicReader::builder(exporter.clone()).build();
-    let meters =
-        opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader).build();
-    opentelemetry::global::set_meter_provider(meters.clone());
-    let listening = || {
-        meters.force_flush().unwrap();
-        let finished = exporter.get_finished_metrics().unwrap();
+struct ListeningMetrics {
+    exporter: opentelemetry_sdk::metrics::InMemoryMetricExporter,
+    meters: opentelemetry_sdk::metrics::SdkMeterProvider,
+}
+
+impl ListeningMetrics {
+    fn install() -> Self {
+        let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+        let reader = opentelemetry_sdk::metrics::PeriodicReader::builder(exporter.clone()).build();
+        let meters =
+            opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader).build();
+        opentelemetry::global::set_meter_provider(meters.clone());
+        Self { exporter, meters }
+    }
+
+    fn values(&self) -> Vec<u64> {
+        self.meters.force_flush().unwrap();
+        let finished = self.exporter.get_finished_metrics().unwrap();
         let metrics = finished
             .last()
             .into_iter()
             .flat_map(opentelemetry_sdk::metrics::data::ResourceMetrics::scope_metrics)
             .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics);
-        let values: Vec<u64> = metrics
+        metrics
             .filter(|metric| metric.name() == "serialmint.settlement.listening")
             .flat_map(|metric| {
                 let opentelemetry_sdk::metrics::data::AggregatedMetrics::U64(
@@ -689,18 +697,23 @@ async fn the_listening_gauge_is_one_on_a_stream_and_zero_paused_or_stopped() {
                 };
                 gauge.data_points().map(opentelemetry_sdk::metrics::data::GaugeDataPoint::value)
             })
-            .collect();
-        values
-    };
-    let until = async |expected: u64| {
+            .collect()
+    }
+
+    async fn wait_for(&self, expected: u64) {
         let waited = tokio::time::timeout(WAIT_MAX, async {
-            while listening() != [expected] {
+            while self.values() != [expected] {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         })
         .await;
-        assert!(waited.is_ok(), "listening stayed at {:?}, expected {expected}", listening());
-    };
+        assert!(waited.is_ok(), "listening stayed at {:?}, expected {expected}", self.values());
+    }
+}
+
+#[tokio::test]
+async fn the_listening_gauge_is_one_on_a_stream_and_zero_paused_or_stopped() {
+    let metrics = ListeningMetrics::install();
 
     let (_test_database, database, _sessions) = setup().await;
     let lightning = std::sync::Arc::new(crate::lightning::FakeLightning::new());
@@ -714,18 +727,18 @@ async fn the_listening_gauge_is_one_on_a_stream_and_zero_paused_or_stopped() {
         as_lightning(&lightning),
         stop,
     ));
-    until(0).await;
+    metrics.wait_for(0).await;
     assert_eq!(lightning.subscriber_count(), 0);
-    until(1).await;
+    metrics.wait_for(1).await;
     assert_eq!(lightning.subscriber_count(), 1);
 
     lightning.fail_streams("stream reset");
-    until(0).await;
-    until(1).await;
+    metrics.wait_for(0).await;
+    metrics.wait_for(1).await;
 
     drop(guard);
     tokio::time::timeout(WAIT_MAX, task).await.unwrap().unwrap().unwrap();
-    assert_eq!(listening(), [0]);
+    assert_eq!(metrics.values(), [0]);
 }
 
 #[tokio::test]
@@ -764,7 +777,7 @@ async fn idle_listening_subscriber_periodically_advances_synced_at_via_liveness_
     .unwrap();
 
     tokio::time::sleep(quiet_window).await;
-    assert_eq!(lightning.node_info_calls(), 0);
+    assert_eq!(lightning.node_liveness_calls(), 0);
 
     let second_sync = tokio::time::timeout(WAIT_MAX, async {
         loop {
@@ -784,7 +797,7 @@ async fn idle_listening_subscriber_periodically_advances_synced_at_via_liveness_
     .unwrap();
 
     tokio::time::sleep(quiet_window).await;
-    assert_eq!(lightning.node_info_calls(), 1);
+    assert_eq!(lightning.node_liveness_calls(), 1);
 
     let third_sync = tokio::time::timeout(WAIT_MAX, async {
         loop {
@@ -805,7 +818,7 @@ async fn idle_listening_subscriber_periodically_advances_synced_at_via_liveness_
 
     assert!(second_sync > first_sync);
     assert!(third_sync > second_sync);
-    assert!(lightning.node_info_calls() >= 2);
+    assert!(lightning.node_liveness_calls() >= 2);
     assert_eq!(read_cursor(&database).await, 0);
     assert_eq!(lightning.subscribe_cursors(), vec![0]);
 
@@ -864,7 +877,9 @@ async fn failed_liveness_probe_does_not_advance_synced_at_and_pauses_subscriber(
     .await
     .unwrap();
 
-    lightning.set_node_info_error(Some("transport dead".to_owned()));
+    lightning.set_node_liveness_error(crate::lightning::LightningError::Rpc(
+        "transport dead".to_owned(),
+    ));
     current.fetch_add(120, std::sync::atomic::Ordering::SeqCst);
 
     let paused = tokio::time::timeout(WAIT_MAX, async {
@@ -874,7 +889,7 @@ async fn failed_liveness_probe_does_not_advance_synced_at_and_pauses_subscriber(
     })
     .await;
     assert!(paused.is_ok(), "subscriber did not pause after failed GetInfo liveness check");
-    assert!(lightning.node_info_calls() >= 1);
+    assert!(lightning.node_liveness_calls() >= 1);
 
     let after = database::within(database::Budget::of(1), features::mint::read_cursor(&pool))
         .await
@@ -883,4 +898,221 @@ async fn failed_liveness_probe_does_not_advance_synced_at_and_pauses_subscriber(
 
     drop(guard);
     tokio::time::timeout(WAIT_MAX, task).await.unwrap().unwrap().unwrap();
+}
+
+#[derive(Clone, Default)]
+struct WarningCapture(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+impl WarningCapture {
+    fn subscriber(&self) -> impl tracing::Subscriber + Send + Sync {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        tracing_subscriber::registry().with(self.clone())
+    }
+
+    fn messages(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+struct MessageVisitor(Option<String>);
+
+impl tracing::field::Visit for MessageVisitor {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == "message" {
+            self.0 = Some(value.to_owned());
+        }
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.0 = Some(format!("{value:?}"));
+        }
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WarningCapture {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        if *event.metadata().level() != tracing::Level::WARN
+            || event.metadata().target() != "serialmint::settlement"
+        {
+            return;
+        }
+        let mut visitor = MessageVisitor(None);
+        event.record(&mut visitor);
+        if let Some(message) = visitor.0 {
+            self.0.lock().unwrap().push(message);
+        }
+    }
+}
+
+#[tokio::test]
+async fn unsynced_heartbeat_keeps_subscriber_listening_and_advances_synced_at() {
+    use tracing::instrument::WithSubscriber as _;
+
+    let metrics = ListeningMetrics::install();
+    let warnings = WarningCapture::default();
+    let (_test_database, database, _sessions) = setup().await;
+    let lightning = std::sync::Arc::new(crate::lightning::FakeLightning::new());
+    let pool = database.pool();
+
+    let (stop, guard) = stop::new();
+    let task = tokio::spawn(
+        crate::settlement::run(
+            crate::settlement::Subscriber::new()
+                .with_retry_after(FAST_RETRY)
+                .with_open_wait_max(FAST_OPEN_WAIT)
+                .with_sync_heartbeat(FAST_HEARTBEAT),
+            database.clone(),
+            as_lightning(&lightning),
+            stop,
+        )
+        .with_subscriber(warnings.subscriber()),
+    );
+    wait_for_subscribers(&lightning, 1).await;
+    metrics.wait_for(1).await;
+
+    let initial_sync = tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let snapshot =
+                database::within(database::Budget::of(1), features::mint::read_cursor(&pool))
+                    .await
+                    .unwrap();
+            if let Some(synced_at) = snapshot.synced_at {
+                return synced_at;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let first_heartbeat_sync = tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let snapshot =
+                database::within(database::Budget::of(1), features::mint::read_cursor(&pool))
+                    .await
+                    .unwrap();
+            if let Some(synced_at) = snapshot.synced_at
+                && synced_at > initial_sync
+            {
+                return synced_at;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(lightning.node_liveness_calls() >= 1);
+    assert_eq!(warnings.messages(), Vec::<String>::new());
+
+    let lag_warning = "LND is lagging the chain tip; keeping settlement subscription active";
+    let calls_before_lag = lightning.node_liveness_calls();
+    lightning.set_chain_sync(crate::lightning::ChainSync::Lagging);
+
+    let warned = tokio::time::timeout(WAIT_MAX, async {
+        while !warnings.messages().iter().any(|message| message.contains(lag_warning)) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(warned.is_ok(), "subscriber did not warn while LND lagged chain tip");
+
+    let sync_while_lagging =
+        database::within(database::Budget::of(1), features::mint::read_cursor(&pool))
+            .await
+            .unwrap()
+            .synced_at
+            .unwrap();
+
+    let lagging_sync = tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let snapshot =
+                database::within(database::Budget::of(1), features::mint::read_cursor(&pool))
+                    .await
+                    .unwrap();
+            if let Some(synced_at) = snapshot.synced_at
+                && synced_at > sync_while_lagging
+            {
+                return synced_at;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    assert!(sync_while_lagging >= first_heartbeat_sync);
+    assert!(lagging_sync > sync_while_lagging);
+    assert!(lightning.node_liveness_calls() > calls_before_lag);
+    assert_eq!(lightning.subscriber_count(), 1);
+    assert_eq!(lightning.subscribe_cursors(), vec![0]);
+    assert_eq!(metrics.values(), [1]);
+
+    drop(guard);
+    tokio::time::timeout(WAIT_MAX, task).await.unwrap().unwrap().unwrap();
+    assert_eq!(metrics.values(), [0]);
+}
+
+#[tokio::test]
+async fn heartbeat_transport_timeout_and_invalid_response_pause_and_drop_listening_gauge() {
+    enum FailureMode {
+        Transport,
+        Timeout,
+        InvalidResponse,
+    }
+
+    let metrics = ListeningMetrics::install();
+    let (_test_database, database, _sessions) = setup().await;
+
+    for mode in [FailureMode::Transport, FailureMode::Timeout, FailureMode::InvalidResponse] {
+        let lightning = std::sync::Arc::new(crate::lightning::FakeLightning::new());
+        let (stop, guard) = stop::new();
+        let task = tokio::spawn(crate::settlement::run(
+            crate::settlement::Subscriber::new()
+                .with_retry_after(std::time::Duration::from_secs(10))
+                .with_open_wait_max(FAST_OPEN_WAIT)
+                .with_sync_heartbeat(FAST_HEARTBEAT),
+            database.clone(),
+            as_lightning(&lightning),
+            stop,
+        ));
+        wait_for_subscribers(&lightning, 1).await;
+        metrics.wait_for(1).await;
+
+        match mode {
+            FailureMode::Transport => {
+                lightning.set_node_liveness_error(crate::lightning::LightningError::Rpc(
+                    "GetInfo failed (Unavailable: transport dead)".to_owned(),
+                ));
+            },
+            FailureMode::Timeout => {
+                lightning.stall_node_liveness();
+            },
+            FailureMode::InvalidResponse => {
+                lightning.set_node_liveness_error(
+                    crate::lightning::LightningError::InvalidResponse(
+                        "GetInfo invalid identity_pubkey".to_owned(),
+                    ),
+                );
+            },
+        }
+
+        let paused = tokio::time::timeout(WAIT_MAX, async {
+            while lightning.subscriber_count() != 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(paused.is_ok(), "subscriber did not pause after heartbeat failure");
+        assert!(lightning.node_liveness_calls() >= 1);
+        metrics.wait_for(0).await;
+
+        drop(guard);
+        tokio::time::timeout(WAIT_MAX, task).await.unwrap().unwrap().unwrap();
+    }
 }

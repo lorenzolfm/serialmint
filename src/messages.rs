@@ -1022,6 +1022,22 @@ mod tests {
         > {
             self.inner.node_info()
         }
+
+        fn node_liveness<'client>(
+            &'client self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn Future<
+                        Output = Result<
+                            crate::lightning::NodeLiveness,
+                            crate::lightning::LightningError,
+                        >,
+                    > + Send
+                    + 'client,
+            >,
+        > {
+            self.inner.node_liveness()
+        }
     }
 
     async fn wait_until<T>(label: &str, mut ready: impl AsyncFnMut() -> Option<T>) -> T {

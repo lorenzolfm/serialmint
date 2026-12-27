@@ -23,7 +23,7 @@ const LND_CLIENT_PING_MIN_WAIT: std::time::Duration = std::time::Duration::from_
 
 pub const UNARY_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
-const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
+pub const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
 
 const STREAM_OPEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -814,6 +814,28 @@ fn accept_monotonic(
     Ok(invoice)
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ChainSync {
+    #[default]
+    Synced,
+    Lagging,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NodeLiveness {
+    pub info: features::melt::LightningNodeInfo,
+    pub chain_sync: ChainSync,
+}
+
+impl NodeLiveness {
+    fn into_synced_info(self) -> Result<features::melt::LightningNodeInfo, LightningError> {
+        match self.chain_sync {
+            ChainSync::Synced => Ok(self.info),
+            ChainSync::Lagging => Err(LightningError::Rpc("LND is not synced to chain".to_owned())),
+        }
+    }
+}
+
 pub trait Lightning: features::solvency::ReserveBalance {
     fn add_invoice<'client>(
         &'client self,
@@ -858,6 +880,12 @@ pub trait Lightning: features::solvency::ReserveBalance {
                 + Send
                 + 'client,
         >,
+    >;
+
+    fn node_liveness<'client>(
+        &'client self,
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = Result<NodeLiveness, LightningError>> + Send + 'client>,
     >;
 }
 
@@ -1196,6 +1224,17 @@ impl LndClient {
             LightningError::Rpc("CheckMacaroonPermissions probe timed out".to_owned())
         })??;
         Ok(node_info)
+    }
+
+    async fn get_info(&self) -> Result<lnrpc::GetInfoResponse, LightningError> {
+        let mut client = lnrpc::lightning_client::LightningClient::new(self.channel.clone());
+        let request = self.unary_request(lnrpc::GetInfoRequest {}, UNARY_RPC_TIMEOUT);
+        let response = tokio::time::timeout(PROBE_TIMEOUT, client.get_info(request))
+            .await
+            .map_err(|_| LightningError::Rpc("GetInfo timed out".to_owned()))?
+            .map_err(|status| lnd_rpc_error("GetInfo", "info:read", &status, ErrorDetail::Include))?
+            .into_inner();
+        Ok(response)
     }
 
     async fn channel_balances(&self) -> Result<ChannelBalances, LightningError> {
@@ -2068,16 +2107,19 @@ impl Lightning for LndClient {
         >,
     > {
         Box::pin(async move {
-            let mut client = lnrpc::lightning_client::LightningClient::new(self.channel.clone());
-            let request = self.unary_request(lnrpc::GetInfoRequest {}, UNARY_RPC_TIMEOUT);
-            let response = tokio::time::timeout(PROBE_TIMEOUT, client.get_info(request))
-                .await
-                .map_err(|_| LightningError::Rpc("GetInfo timed out".to_owned()))?
-                .map_err(|status| {
-                    lnd_rpc_error("GetInfo", "info:read", &status, ErrorDetail::Include)
-                })?
-                .into_inner();
+            let response = self.get_info().await?;
             parse_node_info(&response)
+        })
+    }
+
+    fn node_liveness<'client>(
+        &'client self,
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = Result<NodeLiveness, LightningError>> + Send + 'client>,
+    > {
+        Box::pin(async move {
+            let response = self.get_info().await?;
+            parse_node_liveness(&response)
         })
     }
 }
@@ -2200,15 +2242,14 @@ fn lnd_rpc_error(
     LightningError::Rpc(message)
 }
 
-fn parse_node_info(
-    info: &lnrpc::GetInfoResponse,
-) -> Result<features::melt::LightningNodeInfo, LightningError> {
+fn parse_node_liveness(info: &lnrpc::GetInfoResponse) -> Result<NodeLiveness, LightningError> {
     if info.chains.len() > NODE_CHAINS_MAX {
         return Err(LightningError::InvalidResponse(format!(
             "GetInfo returned {} chains, exceeding limit {NODE_CHAINS_MAX}",
             info.chains.len()
         )));
     }
+    assert!(info.chains.len() <= NODE_CHAINS_MAX);
     let identity_pubkey =
         features::melt::NodePubkey::from_hex(&info.identity_pubkey).map_err(|_| {
             LightningError::InvalidResponse("GetInfo invalid identity_pubkey".to_owned())
@@ -2231,10 +2272,17 @@ fn parse_node_info(
     let network = network.ok_or_else(|| {
         LightningError::InvalidResponse("GetInfo missing supported bitcoin chain".to_owned())
     })?;
-    if !info.synced_to_chain {
-        return Err(LightningError::Rpc("LND is not synced to chain".to_owned()));
-    }
-    Ok(features::melt::LightningNodeInfo { network, identity_pubkey })
+    let chain_sync = if info.synced_to_chain { ChainSync::Synced } else { ChainSync::Lagging };
+    Ok(NodeLiveness {
+        info: features::melt::LightningNodeInfo { network, identity_pubkey },
+        chain_sync,
+    })
+}
+
+fn parse_node_info(
+    info: &lnrpc::GetInfoResponse,
+) -> Result<features::melt::LightningNodeInfo, LightningError> {
+    parse_node_liveness(info)?.into_synced_info()
 }
 
 fn payment_stream_incomplete(
@@ -2321,6 +2369,21 @@ enum SubscribePlan {
 }
 
 #[cfg(feature = "testing")]
+#[derive(Default)]
+enum FakeGetInfoBehavior {
+    #[default]
+    Normal,
+    Error(LightningError),
+    Stall,
+}
+
+#[cfg(feature = "testing")]
+enum GetInfoPlan {
+    Stall,
+    Ready(Result<NodeLiveness, LightningError>),
+}
+
+#[cfg(feature = "testing")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FakePaymentAttempt {
     pub request: database::queries::melt_quotes::MeltRequest,
@@ -2352,9 +2415,10 @@ struct FakeState {
     paying_account_satoshis: Option<u64>,
     now_override: Option<time::OffsetDateTime>,
     node_info: Option<features::melt::LightningNodeInfo>,
-    node_info_error: Option<String>,
+    chain_sync: ChainSync,
+    get_info_behavior: FakeGetInfoBehavior,
     settled_poll_calls: usize,
-    node_info_calls: usize,
+    node_liveness_calls: usize,
     reserve_balance_calls: usize,
     paying_account_calls: usize,
 }
@@ -2366,6 +2430,20 @@ impl FakeState {
             return Err(LightningError::Rpc(message.clone()));
         }
         Ok(())
+    }
+
+    fn get_info_plan(&self) -> GetInfoPlan {
+        if let Err(error) = self.check_failure() {
+            return GetInfoPlan::Ready(Err(error));
+        }
+        match &self.get_info_behavior {
+            FakeGetInfoBehavior::Normal => GetInfoPlan::Ready(Ok(NodeLiveness {
+                info: self.node_info.unwrap_or_else(default_fake_node_info),
+                chain_sync: self.chain_sync,
+            })),
+            FakeGetInfoBehavior::Error(error) => GetInfoPlan::Ready(Err(error.clone())),
+            FakeGetInfoBehavior::Stall => GetInfoPlan::Stall,
+        }
     }
 
     fn settled_after(&self, settle_index: u64) -> Vec<features::mint::SettledInvoice> {
@@ -2554,9 +2632,26 @@ impl FakeLightning {
         state.node_info = Some(info);
     }
 
-    pub fn set_node_info_error(&self, error: Option<String>) {
+    pub fn set_chain_sync(&self, chain_sync: ChainSync) {
         let mut state = self.lock_state();
-        state.node_info_error = error;
+        state.chain_sync = chain_sync;
+    }
+
+    pub fn set_node_liveness_error(&self, error: LightningError) {
+        let mut state = self.lock_state();
+        state.get_info_behavior = FakeGetInfoBehavior::Error(error);
+    }
+
+    pub fn stall_node_liveness(&self) {
+        let mut state = self.lock_state();
+        state.get_info_behavior = FakeGetInfoBehavior::Stall;
+    }
+
+    async fn resolve_get_info(plan: GetInfoPlan) -> Result<NodeLiveness, LightningError> {
+        match plan {
+            GetInfoPlan::Ready(result) => result,
+            GetInfoPlan::Stall => std::future::pending().await,
+        }
     }
 
     #[must_use]
@@ -2565,8 +2660,8 @@ impl FakeLightning {
     }
 
     #[must_use]
-    pub fn node_info_calls(&self) -> usize {
-        self.lock_state().node_info_calls
+    pub fn node_liveness_calls(&self) -> usize {
+        self.lock_state().node_liveness_calls
     }
 
     #[must_use]
@@ -2838,13 +2933,23 @@ impl Lightning for FakeLightning {
         >,
     > {
         Box::pin(async move {
-            let mut state = self.lock_state();
-            state.node_info_calls += 1;
-            state.check_failure()?;
-            if let Some(message) = &state.node_info_error {
-                return Err(LightningError::Rpc(message.clone()));
-            }
-            Ok(state.node_info.unwrap_or_else(default_fake_node_info))
+            let plan = self.lock_state().get_info_plan();
+            Self::resolve_get_info(plan).await?.into_synced_info()
+        })
+    }
+
+    fn node_liveness<'client>(
+        &'client self,
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = Result<NodeLiveness, LightningError>> + Send + 'client>,
+    > {
+        Box::pin(async move {
+            let plan = {
+                let mut state = self.lock_state();
+                state.node_liveness_calls += 1;
+                state.get_info_plan()
+            };
+            Self::resolve_get_info(plan).await
         })
     }
 }
@@ -2985,6 +3090,7 @@ mx1J1A==
         wallet_confirmed_balance: std::sync::Arc<std::sync::Mutex<i64>>,
         wallet_unconfirmed_balance: std::sync::Arc<std::sync::Mutex<i64>>,
         granted_permissions: Vec<(String, String)>,
+        synced_to_chain: bool,
     }
 
     impl MockLnd {
@@ -3016,6 +3122,7 @@ mx1J1A==
                 wallet_confirmed_balance: std::sync::Arc::new(std::sync::Mutex::new(0)),
                 wallet_unconfirmed_balance: std::sync::Arc::new(std::sync::Mutex::new(0)),
                 granted_permissions,
+                synced_to_chain: true,
             }
         }
 
@@ -3046,7 +3153,7 @@ mx1J1A==
             Ok(tonic::Response::new(crate::lightning::lnrpc::GetInfoResponse {
                 identity_pubkey:
                     "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798".to_owned(),
-                synced_to_chain: true,
+                synced_to_chain: self.synced_to_chain,
                 chains: vec![crate::lightning::lnrpc::Chain {
                     chain: "bitcoin".to_owned(),
                     network: "regtest".to_owned(),
@@ -5127,7 +5234,39 @@ mx1J1A==
             info.identity_pubkey,
             features::melt::NodePubkey::from_hex(VALID_PUBKEY_EVEN).unwrap()
         );
+        let liveness = lnd_client.node_liveness().await.unwrap();
+        assert_eq!(
+            liveness,
+            crate::lightning::NodeLiveness {
+                info,
+                chain_sync: crate::lightning::ChainSync::Synced
+            }
+        );
         lnd_server.abort();
+
+        let mut unsynced_mock =
+            MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+        unsynced_mock.synced_to_chain = false;
+        let (unsynced_client, unsynced_server) = start_mock_lnd(unsynced_mock).await;
+        assert!(matches!(
+            unsynced_client.probe().await,
+            Err(crate::lightning::LightningError::Rpc(message))
+                if message.contains("not synced to chain")
+        ));
+        assert!(matches!(
+            unsynced_client.node_info().await,
+            Err(crate::lightning::LightningError::Rpc(message))
+                if message.contains("not synced to chain")
+        ));
+        let unsynced_liveness = unsynced_client.node_liveness().await.unwrap();
+        assert_eq!(
+            unsynced_liveness,
+            crate::lightning::NodeLiveness {
+                info,
+                chain_sync: crate::lightning::ChainSync::Lagging,
+            }
+        );
+        unsynced_server.abort();
 
         let bad_pubkey = crate::lightning::lnrpc::GetInfoResponse {
             identity_pubkey: "not-a-pubkey".to_owned(),
@@ -5138,6 +5277,7 @@ mx1J1A==
             }],
         };
         assert!(crate::lightning::parse_node_info(&bad_pubkey).is_err());
+        assert!(crate::lightning::parse_node_liveness(&bad_pubkey).is_err());
 
         let missing_chain = crate::lightning::lnrpc::GetInfoResponse {
             identity_pubkey: VALID_PUBKEY_EVEN.to_owned(),
@@ -5145,6 +5285,7 @@ mx1J1A==
             chains: Vec::new(),
         };
         assert!(crate::lightning::parse_node_info(&missing_chain).is_err());
+        assert!(crate::lightning::parse_node_liveness(&missing_chain).is_err());
 
         let unknown_network = crate::lightning::lnrpc::GetInfoResponse {
             identity_pubkey: VALID_PUBKEY_EVEN.to_owned(),
@@ -5155,6 +5296,7 @@ mx1J1A==
             }],
         };
         assert!(crate::lightning::parse_node_info(&unknown_network).is_err());
+        assert!(crate::lightning::parse_node_liveness(&unknown_network).is_err());
 
         let multiple_bitcoin_chains = crate::lightning::lnrpc::GetInfoResponse {
             identity_pubkey: VALID_PUBKEY_EVEN.to_owned(),
@@ -5171,6 +5313,7 @@ mx1J1A==
             ],
         };
         assert!(crate::lightning::parse_node_info(&multiple_bitcoin_chains).is_err());
+        assert!(crate::lightning::parse_node_liveness(&multiple_bitcoin_chains).is_err());
 
         let unsynced = crate::lightning::lnrpc::GetInfoResponse {
             identity_pubkey: VALID_PUBKEY_EVEN.to_owned(),
@@ -5185,6 +5328,9 @@ mx1J1A==
             Err(crate::lightning::LightningError::Rpc(message))
                 if message.contains("not synced to chain")
         ));
+        let parsed_unsynced = crate::lightning::parse_node_liveness(&unsynced).unwrap();
+        assert_eq!(parsed_unsynced.info, info);
+        assert_eq!(parsed_unsynced.chain_sync, crate::lightning::ChainSync::Lagging);
 
         let mut at_max_chains = vec![
             crate::lightning::lnrpc::Chain {
@@ -5225,6 +5371,11 @@ mx1J1A==
         };
         assert!(matches!(
             crate::lightning::parse_node_info(&too_many_chains),
+            Err(crate::lightning::LightningError::InvalidResponse(message))
+                if message.contains("exceeding limit")
+        ));
+        assert!(matches!(
+            crate::lightning::parse_node_liveness(&too_many_chains),
             Err(crate::lightning::LightningError::InvalidResponse(message))
                 if message.contains("exceeding limit")
         ));
