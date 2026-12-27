@@ -289,6 +289,26 @@ fn unpaid_refusal(
     )
 }
 
+fn melt_error_refusal(error: &features::melt::MeltError) -> crate::rest::cashu::CashuRefusal {
+    match error {
+        features::melt::MeltError::Database(database_error) => {
+            crate::rest::cashu::CashuRefusal::database(database_error)
+        },
+        features::melt::MeltError::Derivation(derivation_error) => {
+            tracing::error!(error = %derivation_error, "melt keyset derivation failed");
+            crate::rest::cashu::CashuRefusal::internal()
+        },
+        features::melt::MeltError::HashToCurve(hash_error) => {
+            tracing::error!(error = %hash_error, "melt hash_to_curve failed");
+            crate::rest::cashu::CashuRefusal::internal()
+        },
+        features::melt::MeltError::CryptoCancelled(cancel_error) => {
+            tracing::error!(error = %cancel_error, "melt cryptography task was cancelled");
+            crate::rest::cashu::CashuRefusal::internal()
+        },
+    }
+}
+
 async fn post_melt(
     axum::extract::State(state): axum::extract::State<crate::state::AppState>,
     headers: axum::http::HeaderMap,
@@ -311,39 +331,27 @@ async fn post_melt(
         outputs,
         crate::rest::cashu::CashuProtocolError::MaxOutputsExceeded,
     )?;
-    let (inputs, outputs) = crate::rest::cashu::off_the_workers(move || {
-        let inputs = inputs.try_map_into(crate::rest::cashu::parse_proof)?;
-        let outputs = outputs.try_map_into(parse_blank_output)?;
-        Ok::<_, crate::rest::cashu::CashuRefusal>((inputs, outputs))
+    let staged = crate::rest::cashu::off_the_workers(move || {
+        let inputs = features::swap::try_map_swap_batch(inputs, crate::rest::cashu::parse_proof)?;
+        let outputs = features::swap::try_map_query_batch(outputs, parse_blank_output)?;
+        Ok::<_, crate::rest::cashu::CashuRefusal>(features::melt::stage_melt(
+            quote_id, inputs, outputs,
+        ))
     })
-    .await??;
+    .await??
+    .map_err(|error| melt_error_refusal(&features::melt::MeltError::HashToCurve(error)))?;
 
-    let outcome = features::melt::melt_batched(
-        &state.database,
-        &state.mint_keys,
-        &state.operational_controls,
-        quote_id,
-        inputs,
-        outputs,
-    )
-    .await
-    .map_err(|error| match error {
-        features::melt::MeltError::Database(database_error) => {
-            crate::rest::cashu::CashuRefusal::database(&database_error)
-        },
-        features::melt::MeltError::Derivation(derivation_error) => {
-            tracing::error!(error = %derivation_error, "melt keyset derivation failed");
-            crate::rest::cashu::CashuRefusal::internal()
-        },
-        features::melt::MeltError::HashToCurve(hash_error) => {
-            tracing::error!(error = %hash_error, "melt hash_to_curve failed");
-            crate::rest::cashu::CashuRefusal::internal()
-        },
-        features::melt::MeltError::CryptoCancelled(cancel_error) => {
-            tracing::error!(error = %cancel_error, "melt cryptography task was cancelled");
-            crate::rest::cashu::CashuRefusal::internal()
-        },
-    })?;
+    let outcome = match staged {
+        features::melt::StageOutcome::Staged(staged) => features::melt::melt_staged(
+            &state.database,
+            &state.mint_keys,
+            &state.operational_controls,
+            staged,
+        )
+        .await
+        .map_err(|error| melt_error_refusal(&error))?,
+        features::melt::StageOutcome::Refused(outcome) => outcome,
+    };
 
     let pending_quote = match outcome {
         features::melt::MeltOutcome::Sent { quote } => quote,

@@ -447,20 +447,23 @@ pub(crate) fn query_batch<T>(
 pub(crate) async fn parse_point_query_batch<T: Send + 'static>(
     items: Vec<T>,
     too_large: CashuProtocolError,
-    hex: impl Fn(&T) -> &str + Send + 'static,
+    hex: impl Fn(&T) -> &str + Send + Sync + 'static,
 ) -> Result<features::swap::QueryBatch<cashu::Point>, CashuRefusal> {
     let batch = query_batch(items, too_large)?;
-    if batch.is_empty() {
+    let batch_len = batch.len();
+    if batch_len == 0 {
         return Ok(features::swap::QueryBatch::try_from_vec(Vec::new())
             .unwrap_or_else(|_| unreachable!("empty batch stays within ARRAY_LENGTH_MAX")));
     }
-    off_the_workers(move || {
-        batch.try_map_into(|item| {
+    let parsed = off_the_workers(move || {
+        features::swap::try_map_query_batch(batch, |item| {
             cashu::Point::from_hex(hex(&item))
                 .map_err(|_| CashuRefusal::protocol(CashuProtocolError::InvalidPoint))
         })
     })
-    .await?
+    .await??;
+    assert_eq!(parsed.len(), batch_len);
+    Ok(parsed)
 }
 
 pub(crate) fn parse_blinded_message(
@@ -1016,6 +1019,53 @@ mod tests {
         .await
         else {
             panic!("expected invalid point hex to fail");
+        };
+        assert_eq!(error, super::CashuProtocolError::InvalidPoint);
+    }
+
+    #[tokio::test]
+    async fn parse_point_query_batch_hundred_items_preserves_order_and_rejects_invalid() {
+        let max_items = features::keysets::ARRAY_LENGTH_MAX_USIZE;
+        let expected_points: Vec<cashu::Point> = (0..max_items)
+            .map(|index| {
+                cashu::hash_to_curve(format!("cashu-point-batch-{index}").as_bytes()).unwrap()
+            })
+            .collect();
+        let hexes: Vec<String> = expected_points.iter().map(cashu::Point::to_hex).collect();
+
+        let Ok(small_decoded) = super::parse_point_query_batch(
+            hexes[..31].to_vec(),
+            super::CashuProtocolError::MaxInputsExceeded,
+            String::as_str,
+        )
+        .await
+        else {
+            panic!("expected 31-item point batch to succeed");
+        };
+        assert_eq!(small_decoded.as_ref(), &expected_points[..31]);
+
+        let Ok(decoded) = super::parse_point_query_batch(
+            hexes.clone(),
+            super::CashuProtocolError::MaxInputsExceeded,
+            String::as_str,
+        )
+        .await
+        else {
+            panic!("expected 100-item point batch to succeed");
+        };
+        assert_eq!(decoded.as_ref(), expected_points.as_slice());
+
+        let mut with_invalid = hexes;
+        with_invalid[17] = "not-a-point".to_owned();
+        with_invalid[83] = "also-not-a-point".to_owned();
+        let Err(super::CashuRefusal::Protocol(error)) = super::parse_point_query_batch(
+            with_invalid,
+            super::CashuProtocolError::MaxOutputsExceeded,
+            String::as_str,
+        )
+        .await
+        else {
+            panic!("expected 100-item batch with invalid points to fail");
         };
         assert_eq!(error, super::CashuProtocolError::InvalidPoint);
     }

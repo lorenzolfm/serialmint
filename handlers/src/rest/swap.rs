@@ -113,9 +113,10 @@ async fn post_swap(
     )?;
     let outputs_count = outputs.len();
     let staged = crate::rest::cashu::off_the_workers(move || {
-        let inputs = inputs.try_map_into(crate::rest::cashu::parse_proof)?;
-        let outputs =
-            outputs.try_map_into(|body| crate::rest::cashu::parse_blinded_message(&body))?;
+        let inputs = features::swap::try_map_swap_batch(inputs, crate::rest::cashu::parse_proof)?;
+        let outputs = features::swap::try_map_swap_batch(outputs, |body| {
+            crate::rest::cashu::parse_blinded_message(&body)
+        })?;
         Ok::<_, crate::rest::cashu::CashuRefusal>(features::swap::stage(inputs, outputs))
     })
     .await??
