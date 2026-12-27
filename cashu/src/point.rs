@@ -73,7 +73,7 @@ impl Point {
         crate::testing::DECOMPRESS_POINT_CALLS.update(|calls| calls + 1);
         let public_key =
             k256::PublicKey::from_sec1_bytes(bytes).map_err(|_| PointBytesError::NotOnCurve)?;
-        debug_assert_eq!(public_key.to_sec1_point(true).as_bytes(), bytes);
+        assert_eq!(public_key.to_sec1_point(true).as_bytes(), bytes);
         Ok(Self(public_key))
     }
 
@@ -92,7 +92,7 @@ impl Point {
         candidate[1..].copy_from_slice(x_coordinate);
         match k256::PublicKey::from_sec1_bytes(&candidate) {
             Ok(public_key) => {
-                debug_assert_eq!(public_key.to_sec1_point(true).as_bytes(), &candidate);
+                assert_eq!(public_key.to_sec1_point(true).as_bytes(), &candidate);
                 Some(Self(public_key))
             },
             Err(_) => None,

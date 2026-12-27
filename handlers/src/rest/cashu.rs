@@ -450,17 +450,20 @@ pub(crate) async fn parse_point_query_batch<T: Send + 'static>(
     hex: impl Fn(&T) -> &str + Send + Sync + 'static,
 ) -> Result<features::swap::QueryBatch<cashu::Point>, CashuRefusal> {
     let batch = query_batch(items, too_large)?;
-    if batch.is_empty() {
+    let batch_len = batch.len();
+    if batch_len == 0 {
         return Ok(features::swap::QueryBatch::try_from_vec(Vec::new())
             .unwrap_or_else(|_| unreachable!("empty batch stays within ARRAY_LENGTH_MAX")));
     }
-    off_the_workers(move || {
+    let parsed = off_the_workers(move || {
         features::swap::try_map_query_batch(batch, |item| {
             cashu::Point::from_hex(hex(&item))
                 .map_err(|_| CashuRefusal::protocol(CashuProtocolError::InvalidPoint))
         })
     })
-    .await?
+    .await??;
+    assert_eq!(parsed.len(), batch_len);
+    Ok(parsed)
 }
 
 pub(crate) fn parse_blinded_message(

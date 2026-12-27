@@ -112,6 +112,14 @@ impl std::fmt::Display for SwapError {
 
 impl std::error::Error for SwapError {}
 
+struct HashedInput {
+    amount: database::queries::Denomination,
+    keyset_id: cashu::KeysetId,
+    secret: database::queries::proofs::HashedProofSecret,
+    signature: cashu::Point,
+    witness: Option<database::queries::proofs::ProofWitness>,
+}
+
 struct StagedInput {
     amount: database::queries::Denomination,
     keyset_id: database::queries::keysets::KeysetIdV2,
@@ -194,9 +202,15 @@ pub fn stage(
     inputs: SwapBatch<ProofInput>,
     outputs: SwapBatch<BlindedMessageInput>,
 ) -> Result<StageOutcome, cashu::HashToCurveError> {
-    let hashed_inputs = try_map_batch(inputs.into_vec(), |input| {
-        let hashed = database::queries::proofs::HashedProofSecret::new(input.secret)?;
-        Ok((input.amount, input.keyset_id, hashed, input.signature, input.witness))
+    let hashed_inputs = try_map_swap_batch(inputs, |input| {
+        let secret = database::queries::proofs::HashedProofSecret::new(input.secret)?;
+        Ok(HashedInput {
+            amount: input.amount,
+            keyset_id: input.keyset_id,
+            secret,
+            signature: input.signature,
+            witness: input.witness,
+        })
     })?;
     let mut staged_inputs = Vec::with_capacity(hashed_inputs.len());
     let mut hashed_secrets = Vec::with_capacity(hashed_inputs.len());
@@ -205,25 +219,25 @@ pub fn stage(
     let mut seen_keyset_ids = std::collections::HashSet::new();
     let mut input_sum: u64 = 0;
     let mut unknown_keyset = false;
-    for (amount, keyset_id, hashed, signature, witness) in hashed_inputs {
+    for input in hashed_inputs.into_vec() {
         input_sum = input_sum
-            .checked_add(amount.get())
+            .checked_add(input.amount.get())
             .unwrap_or_else(|| unreachable!("ARRAY_LENGTH_MAX * DENOMINATION_MAX fits in u64"));
-        let hashed_secret = hashed.hashed_secret();
+        let hashed_secret = input.secret.hashed_secret();
         if !seen_inputs.insert(hashed_secret.to_compressed_bytes()) {
             return Ok(StageOutcome::Refused(SwapOutcome::DuplicateInputs));
         }
-        if let Ok(keyset_id) = database::queries::keysets::KeysetIdV2::try_from(keyset_id) {
+        if let Ok(keyset_id) = database::queries::keysets::KeysetIdV2::try_from(input.keyset_id) {
             if seen_keyset_ids.insert(keyset_id) {
                 distinct_keyset_ids.push(keyset_id);
             }
             hashed_secrets.push(hashed_secret);
             staged_inputs.push(StagedInput {
-                amount,
+                amount: input.amount,
                 keyset_id,
-                secret: hashed,
-                signature,
-                witness,
+                secret: input.secret,
+                signature: input.signature,
+                witness: input.witness,
             });
         } else {
             unknown_keyset = true;
@@ -605,67 +619,68 @@ pub(crate) fn run_batch_chunks<C: Send, I: Iterator<Item = C>, R: Send>(
     results
 }
 
-fn try_map_batch_with_workers<T: Send, U: Send, E: Send>(
-    items: Vec<T>,
+fn try_map_query_batch_with_workers<T: Send, U: Send, E: Send>(
+    batch: QueryBatch<T>,
     workers: BatchWorkers,
     map: impl Fn(T) -> Result<U, E> + Sync,
-) -> Result<Vec<U>, E> {
-    assert!(items.len() <= crate::keysets::ARRAY_LENGTH_MAX_USIZE);
-    if items.is_empty() {
-        return Ok(Vec::new());
+) -> Result<QueryBatch<U>, E> {
+    let item_count = batch.len();
+    assert!(item_count <= crate::keysets::ARRAY_LENGTH_MAX_USIZE);
+    if item_count == 0 || workers.get() == 1 {
+        let mapped = batch.try_map_into(map)?;
+        assert_eq!(mapped.len(), item_count);
+        return Ok(mapped);
     }
-    if workers.get() == 1 {
-        return items.into_iter().map(map).collect();
-    }
-    let item_count = items.len();
     let map = &map;
     let chunk_results = run_batch_chunks(
         item_count,
         workers,
         move |chunk_size| {
-            let mut iter = items.into_iter();
+            let mut iter = batch.into_vec().into_iter();
             std::iter::from_fn(move || {
                 let chunk: Vec<T> = iter.by_ref().take(chunk_size).collect();
                 (!chunk.is_empty()).then_some(chunk)
             })
         },
-        |chunk| chunk.into_iter().map(map).collect::<Result<Vec<U>, E>>(),
+        |chunk| {
+            let mut mapped_chunk = Vec::with_capacity(chunk.len());
+            for item in chunk {
+                mapped_chunk.push(map(item)?);
+            }
+            Ok(mapped_chunk)
+        },
     );
     let mut mapped = Vec::with_capacity(item_count);
     for chunk_result in chunk_results {
         mapped.extend(chunk_result?);
     }
     assert_eq!(mapped.len(), item_count);
-    Ok(mapped)
-}
-
-pub fn try_map_batch<T: Send, U: Send, E: Send>(
-    items: Vec<T>,
-    map: impl Fn(T) -> Result<U, E> + Sync,
-) -> Result<Vec<U>, E> {
-    if items.is_empty() {
-        return Ok(Vec::new());
-    }
-    let workers = available_batch_workers(items.len());
-    try_map_batch_with_workers(items, workers, map)
-}
-
-pub fn try_map_swap_batch<T: Send, U: Send, E: Send>(
-    batch: SwapBatch<T>,
-    map: impl Fn(T) -> Result<U, E> + Sync,
-) -> Result<SwapBatch<U>, E> {
-    let mapped = try_map_batch(batch.into_vec(), map)?;
-    Ok(SwapBatch::try_from_vec(mapped)
-        .unwrap_or_else(|_| unreachable!("try_map_batch preserves SwapBatch length")))
+    Ok(QueryBatch::try_from_vec(mapped)
+        .unwrap_or_else(|_| unreachable!("try_map_query_batch preserves QueryBatch length")))
 }
 
 pub fn try_map_query_batch<T: Send, U: Send, E: Send>(
     batch: QueryBatch<T>,
     map: impl Fn(T) -> Result<U, E> + Sync,
 ) -> Result<QueryBatch<U>, E> {
-    let mapped = try_map_batch(batch.into_vec(), map)?;
-    Ok(QueryBatch::try_from_vec(mapped)
-        .unwrap_or_else(|_| unreachable!("try_map_batch preserves QueryBatch length")))
+    let item_count = batch.len();
+    let workers = available_batch_workers(item_count);
+    let mapped = try_map_query_batch_with_workers(batch, workers, map)?;
+    assert_eq!(mapped.len(), item_count);
+    Ok(mapped)
+}
+
+pub fn try_map_swap_batch<T: Send, U: Send, E: Send>(
+    batch: SwapBatch<T>,
+    map: impl Fn(T) -> Result<U, E> + Sync,
+) -> Result<SwapBatch<U>, E> {
+    let item_count = batch.len();
+    let query_batch = QueryBatch::try_from_vec(batch.into_vec())
+        .unwrap_or_else(|_| unreachable!("SwapBatch length fits in QueryBatch"));
+    let mapped = try_map_query_batch(query_batch, map)?;
+    assert_eq!(mapped.len(), item_count);
+    Ok(SwapBatch::try_from_vec(mapped.into_vec())
+        .unwrap_or_else(|_| unreachable!("try_map_query_batch preserves SwapBatch length")))
 }
 
 fn run_chunks<A: Sync, B: Sync, R: Send>(
@@ -3301,40 +3316,51 @@ mod tests {
 
     #[test]
     fn try_map_batch_preserves_order_first_error_and_small_batch_inline() {
-        let empty = crate::swap::try_map_batch(Vec::<usize>::new(), Ok::<_, usize>);
-        assert_eq!(empty, Ok(Vec::new()));
+        let empty_batch = crate::swap::QueryBatch::try_from_vec(Vec::<usize>::new()).unwrap();
+        let empty = crate::swap::try_map_query_batch(empty_batch.clone(), Ok::<_, usize>);
+        assert_eq!(empty.map(crate::swap::QueryBatch::into_vec), Ok(Vec::new()));
 
         let caller_id = std::thread::current().id();
         let small_items: Vec<usize> = (0..31).collect();
-        let small_mapped = crate::swap::try_map_batch(small_items.clone(), |item| {
+        let small_batch = crate::swap::QueryBatch::try_from_vec(small_items.clone()).unwrap();
+        let small_mapped = crate::swap::try_map_query_batch(small_batch, |item| {
             Ok::<_, usize>((item * 2, std::thread::current().id()))
         })
         .unwrap();
         assert_eq!(small_mapped.len(), 31);
-        for (index, (value, thread_id)) in small_mapped.into_iter().enumerate() {
+        for (index, (value, thread_id)) in small_mapped.into_vec().into_iter().enumerate() {
             assert_eq!(value, index * 2);
             assert_eq!(thread_id, caller_id);
         }
 
-        let small_err = crate::swap::try_map_batch(small_items, |item| {
-            if item == 7 || item == 20 { Err(item) } else { Ok(item) }
-        });
+        let small_err = crate::swap::try_map_query_batch(
+            crate::swap::QueryBatch::try_from_vec(small_items).unwrap(),
+            |item| if item == 7 || item == 20 { Err(item) } else { Ok(item) },
+        );
         assert_eq!(small_err, Err(7));
 
         let hundred: Vec<usize> = (0..crate::keysets::ARRAY_LENGTH_MAX_USIZE).collect();
         let four_workers = crate::swap::batch_worker_count(hundred.len(), 16);
         assert_eq!(four_workers.get(), crate::swap::PARALLEL_WORKERS_MAX);
 
+        let empty_with_workers = crate::swap::try_map_query_batch_with_workers(
+            empty_batch,
+            four_workers,
+            Ok::<_, usize>,
+        );
+        assert_eq!(empty_with_workers.map(crate::swap::QueryBatch::into_vec), Ok(Vec::new()));
+
         let chunk_size = hundred.len().div_ceil(four_workers.get());
-        let mapped =
-            crate::swap::try_map_batch_with_workers(hundred.clone(), four_workers, |item| {
-                Ok::<_, usize>((item * 3 + 1, std::thread::current().id()))
-            })
-            .unwrap();
+        let mapped = crate::swap::try_map_query_batch_with_workers(
+            crate::swap::QueryBatch::try_from_vec(hundred.clone()).unwrap(),
+            four_workers,
+            |item| Ok::<_, usize>((item * 3 + 1, std::thread::current().id())),
+        )
+        .unwrap();
         let expected: Vec<usize> = hundred.iter().map(|item| item * 3 + 1).collect();
         let mut mapped_values = Vec::with_capacity(hundred.len());
         let mut helper_threads = std::collections::HashSet::new();
-        for (index, (value, thread_id)) in mapped.into_iter().enumerate() {
+        for (index, (value, thread_id)) in mapped.into_vec().into_iter().enumerate() {
             assert_eq!(thread_id == caller_id, index < chunk_size);
             if index >= chunk_size {
                 helper_threads.insert(thread_id);
@@ -3360,8 +3386,8 @@ mod tests {
             [(vec![5, 70], 5), (vec![30, 35, 80], 30), (vec![0, 25, 50, 75], 0), (vec![99], 99)]
         {
             for _ in 0..20 {
-                let result = crate::swap::try_map_batch_with_workers(
-                    hundred.clone(),
+                let result = crate::swap::try_map_query_batch_with_workers(
+                    crate::swap::QueryBatch::try_from_vec(hundred.clone()).unwrap(),
                     four_workers,
                     |item| {
                         if failing_indices.contains(&item) { Err(item) } else { Ok(item) }

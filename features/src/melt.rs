@@ -859,7 +859,7 @@ pub fn stage_melt(
     inputs: crate::swap::SwapBatch<crate::swap::ProofInput>,
     outputs: crate::swap::QueryBatch<BlankOutputInput>,
 ) -> Result<StageOutcome, cashu::HashToCurveError> {
-    let staged_inputs = crate::swap::try_map_batch(inputs.into_vec(), |input| {
+    let staged_inputs = crate::swap::try_map_swap_batch(inputs, |input| {
         let secret = database::queries::proofs::HashedProofSecret::new(input.secret)?;
         Ok(StagedInput {
             amount: input.amount,
@@ -871,7 +871,7 @@ pub fn stage_melt(
     })?;
     let mut seen_inputs = std::collections::HashSet::with_capacity(staged_inputs.len());
     let mut input_sum: u64 = 0;
-    for input in &staged_inputs {
+    for input in staged_inputs.iter() {
         input_sum = input_sum
             .checked_add(input.amount.get())
             .unwrap_or_else(|| unreachable!("ARRAY_LENGTH_MAX * DENOMINATION_MAX fits in u64"));
@@ -894,14 +894,12 @@ pub fn stage_melt(
     let quote_digest = quote_id.digest();
     let quote_id_string = quote_id.to_string();
     let request_digest = melt_request_digest(quote_digest, &staged_inputs, &outputs);
-    let inputs = crate::swap::SwapBatch::try_from_vec(staged_inputs)
-        .unwrap_or_else(|_| unreachable!("staged_inputs came from SwapBatch"));
 
     Ok(StageOutcome::Staged(StagedMelt {
         quote_digest,
         quote_id_string,
         request_digest,
-        inputs,
+        inputs: staged_inputs,
         outputs,
         input_sum,
     }))
@@ -1243,6 +1241,7 @@ pub async fn melt_staged(
     controls: &crate::operational_controls::ControlsCache,
     staged: StagedMelt,
 ) -> Result<MeltOutcome, MeltError> {
+    assert!(staged.input_sum > 0);
     let staged = std::sync::Arc::new(staged);
 
     let keys_for_preflight = std::sync::Arc::clone(mint_keys);

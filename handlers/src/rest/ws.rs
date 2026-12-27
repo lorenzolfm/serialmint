@@ -1388,25 +1388,21 @@ type ParsedFilters<S> = SubscribeFilters<(
 fn parse_and_dedup_filters<S: Subscription>(filters: SubscribeFilters) -> Option<ParsedFilters<S>> {
     let filter_count = filters.len();
     let parsed_filters = if S::OFFLOAD_FILTER_PARSING {
-        features::swap::try_map_batch(filters.into_vec(), |raw| S::parse_filter(&raw).ok_or(()))
-            .ok()?
+        features::swap::try_map_swap_batch(filters, |raw| S::parse_filter(&raw).ok_or(())).ok()?
     } else {
-        filters
-            .into_vec()
-            .into_iter()
-            .map(|raw| S::parse_filter(&raw).ok_or(()))
-            .collect::<Result<Vec<_>, ()>>()
-            .ok()?
+        filters.try_map_into(|raw| S::parse_filter(&raw).ok_or(())).ok()?
     };
+    assert_eq!(parsed_filters.len(), filter_count);
     let mut parsed = Vec::with_capacity(filter_count);
     let mut seen = std::collections::HashSet::with_capacity(filter_count);
-    for filter in parsed_filters {
+    for &filter in parsed_filters.iter() {
         let key = S::watch_key(filter);
         let shared = S::shared_key(&key);
         if seen.insert(shared) {
             parsed.push((filter, key, shared));
         }
     }
+    assert!(!parsed.is_empty());
     assert_eq!(parsed.len(), seen.len());
     assert!(parsed.len() <= filter_count);
     Some(ParsedFilters::<S>::try_from_vec(parsed).unwrap_or_else(|_| {
