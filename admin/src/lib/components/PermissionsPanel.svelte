@@ -6,18 +6,18 @@
 	import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
 	import Field from '#lib/components/Field.svelte';
 	import Loadable from '#lib/components/Loadable.svelte';
+	import MoreRows from '#lib/components/MoreRows.svelte';
 	import { api, methodName, methodPath } from '#lib/api/client.ts';
 	import type { Method } from '#lib/api/client.ts';
 	import { UserError } from '#lib/api/failure.ts';
 	import type { Proof } from '#lib/api/webauthn.ts';
 	import { dateTime, short, utcTimestamp } from '#lib/format.ts';
 	import type { Permission } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
-	import { expiryOf, isLive, meaningOf, missing } from '#lib/permissions.ts';
-	import { Loaded } from '#lib/state/loaded.svelte.ts';
+	import { expiryOf, meaningOf, missing } from '#lib/permissions.ts';
+	import { Loaded, Paged } from '#lib/state/loaded.svelte.ts';
 	import { notice } from '#lib/state/notice.svelte.ts';
 	import { session } from '#lib/state/session.svelte.ts';
 
-	const PAGES_MAX = 100;
 	const MINUTE_MS = 60_000;
 	const HOUR_MS = 60 * MINUTE_MS;
 	const EXPIRY_HOURS_MAX = 8760;
@@ -127,31 +127,48 @@
 		return { kind: 'valid', timestamp };
 	}
 
+
 	let { publicId }: { publicId: string } = $props();
 
 	const permissions = new Loaded(async (signal) => {
-		const all: Permission[] = [];
-		let after: bigint | undefined;
-		for (let page = 0; page < PAGES_MAX; page += 1) {
-			const answer = await api().listPermissions({ publicId, after }, { signal });
-			all.push(...answer.permissions);
-			after = answer.nextAfter;
-			if (after === undefined) return all;
-		}
-		throw new UserError('This admin has too many past permissions to list. Use the CLI instead.');
+		const answer = await api().listPermissions(
+			{ publicId, status: { kind: { case: 'live', value: {} } } },
+			{ signal }
+		);
+		return answer.permissions;
 	});
 
+	const past = new Paged<Permission, bigint>(async (after, signal) => {
+		const answer = await api().listPermissions(
+			{ publicId, after, status: { kind: { case: 'past', value: {} } } },
+			{ signal }
+		);
+		return { rows: answer.permissions, next: answer.nextAfter };
+	});
+
+	let pastOpen = $state(false);
+	let pastStale = true;
 	let dialog = $state<DialogState>({ kind: 'idle' });
 
-	let live = $derived(permissions.data?.filter((one) => isLive(one)) ?? []);
-	let past = $derived(permissions.data?.filter((one) => !isLive(one)) ?? []);
-	let grantable = $derived(missing(permissions.data ?? []));
+	let live = $derived(permissions.data ?? []);
+	let grantable = $derived(missing(live));
 	let own = $derived(publicId === session.who?.publicId);
 
 	onMount(() => {
 		void permissions.refresh();
-		return permissions.stop;
+		return () => {
+			permissions.stop();
+			past.stop();
+		};
 	});
+
+	function onPastToggle(event: Event) {
+		pastOpen = (event.currentTarget as HTMLDetailsElement).open;
+		if (pastOpen && (pastStale || past.first.snapshot === null)) {
+			pastStale = false;
+			void past.refresh();
+		}
+	}
 
 	function askGrant() {
 		const nowMs = Date.now();
@@ -241,6 +258,12 @@
 		}
 		dialog = { kind: 'idle' };
 		await permissions.refresh();
+		if (pastOpen) {
+			pastStale = false;
+			await past.refresh();
+		} else {
+			pastStale = true;
+		}
 	}
 
 	function granter(held: Permission): string {
@@ -259,12 +282,7 @@
 	{#if own}
 		<p class="banner">These are yours. Only another admin can change them.</p>
 	{/if}
-	<Loadable
-		of={permissions}
-		what="permissions"
-		empty={(all) => all.length === 0}
-		nothing="This admin has no permissions yet."
-	>
+	<Loadable of={permissions} what="permissions">
 		{#if live.length === 0}
 			<p class="soft">This admin has no permissions now.</p>
 		{:else}
@@ -311,33 +329,41 @@
 				</table>
 			</div>
 		{/if}
-		{#if past.length > 0}
-			<details>
-				<summary>Past permissions ({past.length})</summary>
-				<ul>
-					{#each past as held, index (index)}
-						<li class="row">
-							<code>{methodName(held.method)}</code>
-							{#if held.revocation}
-								<Badge>Revoked</Badge>
-								<span class="small soft">
-									{dateTime(held.revocation.at)} by {short(held.revocation.by)}
-								</span>
-							{:else if held.retired}
-								<Badge>Retired</Badge>
-								<span class="small soft">
-									It allows nothing now. Granted {dateTime(held.grantedAt)}
-									{granter(held)}
-								</span>
-							{:else}
-								<Badge>Expired</Badge>
-								<span class="small soft">{dateTime(expiryOf(held))}</span>
-							{/if}
-						</li>
-					{/each}
-				</ul>
-			</details>
-		{/if}
+		<details open={pastOpen} ontoggle={onPastToggle}>
+			<summary>Past permissions</summary>
+			{#if pastOpen}
+				<Loadable
+					of={past.first}
+					what="past permissions"
+					empty={(page) => page.rows.length === 0}
+					nothing="This admin has no past permissions."
+				>
+					<ul>
+						{#each past.rows ?? [] as held, index (index)}
+							<li class="row">
+								<code>{methodName(held.method)}</code>
+								{#if held.revocation}
+									<Badge>Revoked</Badge>
+									<span class="small soft">
+										{dateTime(held.revocation.at)} by {short(held.revocation.by)}
+									</span>
+								{:else if held.retired}
+									<Badge>Retired</Badge>
+									<span class="small soft">
+										It allows nothing now. Granted {dateTime(held.grantedAt)}
+										{granter(held)}
+									</span>
+								{:else}
+									<Badge>Expired</Badge>
+									<span class="small soft">{dateTime(expiryOf(held))}</span>
+								{/if}
+							</li>
+						{/each}
+					</ul>
+				</Loadable>
+				<MoreRows of={past} />
+			{/if}
+		</details>
 	</Loadable>
 </section>
 

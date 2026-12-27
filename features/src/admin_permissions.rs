@@ -679,14 +679,16 @@ pub async fn list(
     permitted: &Permitted,
     admin: database::types::Uuidv7,
     after: Option<i64>,
+    status: database::queries::admin_user_permissions::ListStatus,
 ) -> Result<ListOutcome, database::Error> {
     permitted.assert_to(Permission::LIST);
     let found = database::queries::admin_users::find_by_public_id(connection, admin).await?;
     let Some(holder) = found else {
         return Ok(ListOutcome::NoAdmin);
     };
-    let page =
-        database::queries::admin_user_permissions::list_granted_to(connection, holder.id, after);
+    let page = database::queries::admin_user_permissions::list_granted_to(
+        connection, holder.id, after, status,
+    );
     let page = page.await?;
     let next_after = page.more_after().map(|grant| *grant.id);
     let mut admin_user_ids: Vec<database::types::AdminUserId> = page
@@ -987,7 +989,14 @@ pub(crate) mod tests {
     > {
         let permission = crate::admin_permissions::Permission::LIST;
         run(database, token, permission, async |connection, permitted| {
-            crate::admin_permissions::list(connection, permitted, admin, after).await
+            crate::admin_permissions::list(
+                connection,
+                permitted,
+                admin,
+                after,
+                database::queries::admin_user_permissions::ListStatus::All,
+            )
+            .await
         })
         .await
     }
@@ -2402,7 +2411,14 @@ pub(crate) mod tests {
 
         let listed =
             run(&setup.database, &first.token, permission, async |connection, permitted| {
-                crate::admin_permissions::list(connection, permitted, first.public_id, None).await
+                crate::admin_permissions::list(
+                    connection,
+                    permitted,
+                    first.public_id,
+                    None,
+                    database::queries::admin_user_permissions::ListStatus::All,
+                )
+                .await
             });
 
         drop(listed.await);

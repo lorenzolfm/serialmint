@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from '@testing-library/svelte';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { expect, test, vi } from 'vitest';
 import { methodPath } from '#lib/api/client.ts';
 import type { Method } from '#lib/api/client.ts';
@@ -572,21 +572,33 @@ test('a permission is granted with a passkey and an end', async () => {
 test('a permission is revoked with a passkey', async () => {
 	passkey();
 	place.url = new URL(`http://localhost/admins?admin=${OTHER}`);
+	const listPermissions = vi.fn(({ status }) =>
+		status?.kind.case === 'live'
+			? { permissions: [{ method: methodPath('SetControls') }] }
+			: { permissions: [] }
+	);
 	const revokePermission = vi.fn(() => ({}));
 	await signedIn(ADMINS, {
 		listAdmins: () => ({}),
-		listPermissions: ({ after }) =>
-			after === undefined
-				? { permissions: [], nextAfter: 1n }
-				: { permissions: [{ method: methodPath('SetControls') }] },
+		listPermissions,
 		revokePermission
 	});
 	render(Admins);
 	await screen.findByText('SetControls');
+	expect(listPermissions).toHaveBeenCalledTimes(1);
+	expect(sent(listPermissions, 0)).toMatchObject({
+		publicId: OTHER,
+		status: { kind: { case: 'live' } }
+	});
 	await press('Revoke SetControls');
 	expect(dialog().textContent).toContain('loses this at once');
 	await submit();
 	await waitFor(() => expect(revokePermission).toHaveBeenCalledOnce());
+	await waitFor(() => expect(listPermissions).toHaveBeenCalledTimes(2));
+	expect(sent(listPermissions, 1)).toMatchObject({
+		publicId: OTHER,
+		status: { kind: { case: 'live' } }
+	});
 	expect(sent(revokePermission)).toMatchObject({
 		publicId: OTHER,
 		method: methodPath('SetControls'),
@@ -596,19 +608,125 @@ test('a permission is revoked with a passkey', async () => {
 
 test('a retired permission is a past one that nobody can revoke', async () => {
 	place.url = new URL(`http://localhost/admins?admin=${OTHER}`);
+	const listPermissions = vi.fn(({ status }) =>
+		status?.kind.case === 'past'
+			? {
+					permissions: [
+						{ method: '/serialmint.admin.v1.AdminService/ResolvePendingMelt', retired: true }
+					]
+				}
+			: { permissions: [] }
+	);
 	await signedIn(ADMINS, {
 		listAdmins: () => ({ admins: [{ publicId: OTHER }] }),
-		listPermissions: () => ({
-			permissions: [
-				{ method: '/serialmint.admin.v1.AdminService/ResolvePendingMelt', retired: true }
-			]
-		})
+		listPermissions
 	});
 	render(Admins);
-	expect(await screen.findByText('Past permissions (1)')).toBeTruthy();
-	expect(screen.getByText('ResolvePendingMelt')).toBeTruthy();
+	const summary = await screen.findByText('Past permissions');
+	expect(listPermissions).toHaveBeenCalledTimes(1);
+	expect(sent(listPermissions, 0)).toMatchObject({
+		publicId: OTHER,
+		status: { kind: { case: 'live' } }
+	});
+	await fireEvent.click(summary);
+	expect(await screen.findByText('ResolvePendingMelt')).toBeTruthy();
 	expect(screen.getByText('Retired')).toBeTruthy();
 	expect(screen.queryByRole('button', { name: /^Revoke/ })).toBeNull();
+	expect(listPermissions).toHaveBeenCalledTimes(2);
+	expect(sent(listPermissions, 1)).toMatchObject({
+		publicId: OTHER,
+		status: { kind: { case: 'past' } }
+	});
+});
+
+test('past permissions lazy-load, page with Load more, and refresh when open', async () => {
+	passkey();
+	place.url = new URL(`http://localhost/admins?admin=${OTHER}`);
+	let revoked = false;
+	const listPermissions = vi.fn(({ after, status }) => {
+		if (status?.kind.case === 'live') {
+			return {
+				permissions: revoked ? [] : [{ method: methodPath('SetControls') }]
+			};
+		}
+		if (after === undefined) {
+			return {
+				permissions: [
+					{
+						method: methodPath('ListKeysets'),
+						revocation: { at: at('2026-12-01T00:00:00Z'), by: ME }
+					},
+					...(revoked
+						? [
+								{
+									method: methodPath('SetControls'),
+									revocation: { at: at('2026-12-02T00:00:00Z'), by: ME }
+								}
+							]
+						: [])
+				],
+				nextAfter: 10n
+			};
+		}
+		return {
+			permissions: [
+				{
+					method: methodPath('ListCrons'),
+					granter: {
+						case: 'grantedBy' as const,
+						value: {
+							by: ME,
+							expiry: { case: 'expiresAt' as const, value: at('2026-11-01T00:00:00Z') }
+						}
+					}
+				}
+			]
+		};
+	});
+	const revokePermission = vi.fn(() => {
+		revoked = true;
+		return {};
+	});
+	await signedIn(ADMINS, {
+		listAdmins: () => ({ admins: [{ publicId: OTHER }] }),
+		listPermissions,
+		revokePermission
+	});
+	render(Admins);
+	await screen.findByText('SetControls');
+	expect(listPermissions).toHaveBeenCalledTimes(1);
+
+	await fireEvent.click(screen.getByText('Past permissions'));
+	expect(await screen.findByText('ListKeysets')).toBeTruthy();
+	expect(listPermissions).toHaveBeenCalledTimes(2);
+	expect(sent(listPermissions, 1)).toMatchObject({
+		publicId: OTHER,
+		status: { kind: { case: 'past' } }
+	});
+	expect((sent(listPermissions, 1) as { after?: bigint }).after).toBeUndefined();
+
+	await press('Load more');
+	expect(await screen.findByText('ListCrons')).toBeTruthy();
+	expect(screen.getByText('Expired')).toBeTruthy();
+	expect(listPermissions).toHaveBeenCalledTimes(3);
+	expect(sent(listPermissions, 2)).toMatchObject({
+		publicId: OTHER,
+		after: 10n,
+		status: { kind: { case: 'past' } }
+	});
+
+	await press('Revoke SetControls');
+	await submit();
+	await waitFor(() => expect(listPermissions).toHaveBeenCalledTimes(5));
+	expect(sent(listPermissions, 3)).toMatchObject({
+		publicId: OTHER,
+		status: { kind: { case: 'live' } }
+	});
+	expect(sent(listPermissions, 4)).toMatchObject({
+		publicId: OTHER,
+		status: { kind: { case: 'past' } }
+	});
+	expect((sent(listPermissions, 4) as { after?: bigint }).after).toBeUndefined();
 });
 
 test('admins cannot change their own permissions', async () => {

@@ -119,7 +119,8 @@ crate::types::sql::format_to_sql!(
     PermissionMethod as crate::schema::sql_types::AdminPermissionMethod
 );
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, diesel::expression::AsExpression)]
+#[diesel(sql_type = crate::schema::sql_types::AdminPermissionMethod)]
 pub enum RetiredMethod {
     ResolvePendingMelt,
 }
@@ -139,6 +140,25 @@ impl RetiredMethod {
         Self::ALL.into_iter().find(|method| method.name() == name)
     }
 }
+
+impl std::fmt::Display for RetiredMethod {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "/{}/{}", crate::queries::admin_logs::SERVICE, self.name())
+    }
+}
+
+crate::types::sql::format_to_sql!(RetiredMethod as crate::schema::sql_types::AdminPermissionMethod);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, diesel::expression::AsExpression)]
+#[diesel(sql_type = crate::schema::sql_types::AdminPermissionMethod)]
+struct LegacyRetiredMethod(RetiredMethod);
+
+crate::types::sql::format_to_sql!(
+    LegacyRetiredMethod as crate::schema::sql_types::AdminPermissionMethod,
+    |value| "/{}/{}",
+    crate::queries::admin_logs::LEGACY_SERVICE,
+    value.0.name(),
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, diesel::deserialize::FromSqlRow)]
 pub enum StoredMethod {
@@ -529,10 +549,52 @@ struct Row {
     revoked_by_admin_user_id: Option<crate::types::AdminUserId>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListStatus {
+    All,
+    Live,
+    Past,
+}
+
+fn is_past<QS>(
+    now: crate::TransactionAt,
+) -> Box<
+    dyn diesel::BoxableExpression<
+            QS,
+            diesel::pg::Pg,
+            SqlType = diesel::sql_types::Nullable<diesel::sql_types::Bool>,
+        >,
+>
+where
+    crate::schema::admin_user_permissions::revoked_at: diesel::expression::SelectableExpression<QS>,
+    crate::schema::admin_user_permissions::expires_at: diesel::expression::SelectableExpression<QS>,
+    crate::schema::admin_user_permissions::method: diesel::expression::SelectableExpression<QS>,
+    QS: 'static,
+{
+    let expired = crate::schema::admin_user_permissions::expires_at
+        .is_not_null()
+        .and(crate::schema::admin_user_permissions::expires_at.le(now));
+    let mut past: Box<
+        dyn diesel::BoxableExpression<
+                QS,
+                diesel::pg::Pg,
+                SqlType = diesel::sql_types::Nullable<diesel::sql_types::Bool>,
+            >,
+    > = Box::new(crate::schema::admin_user_permissions::revoked_at.is_not_null().or(expired));
+    for retired in RetiredMethod::ALL {
+        past = Box::new(
+            past.or(crate::schema::admin_user_permissions::method.eq(retired))
+                .or(crate::schema::admin_user_permissions::method.eq(LegacyRetiredMethod(retired))),
+        );
+    }
+    past
+}
+
 pub async fn list_granted_to(
     connection: &mut crate::ReadConnection<'_>,
     admin_user_id: crate::types::AdminUserId,
     after: Option<i64>,
+    status: ListStatus,
 ) -> Result<crate::Page<Grant>, crate::Error> {
     let mut list = crate::schema::admin_user_permissions::table
         .inner_join(crate::schema::admin_users::table)
@@ -542,6 +604,24 @@ pub async fn list_granted_to(
         .into_boxed();
     if let Some(after) = after {
         list = list.filter(crate::schema::admin_user_permissions::id.gt(after));
+    }
+    match status {
+        ListStatus::All => {},
+        ListStatus::Live => {
+            let now = connection.now();
+            list = list.filter(held(now));
+            for retired in RetiredMethod::ALL {
+                list =
+                    list.filter(crate::schema::admin_user_permissions::method.ne(retired)).filter(
+                        crate::schema::admin_user_permissions::method
+                            .ne(LegacyRetiredMethod(retired)),
+                    );
+            }
+        },
+        ListStatus::Past => {
+            let now = connection.now();
+            list = list.filter(is_past(now));
+        },
     }
     let page: crate::Page<Row> = list.load_page(connection, PAGE_ROWS).await?;
     let page = page.map(|row| {

@@ -804,9 +804,23 @@ fn parse_settlement(
 
 fn parse_listed_permissions(
     request: crate::grpc::whole::admin::ListPermissionsRequest,
-) -> Result<(database::types::Uuidv7, Option<i64>), tonic::Status> {
-    let crate::grpc::whole::admin::ListPermissionsRequest { public_id, after } = request;
-    Ok((crate::parse::parse!(public_id)?, after))
+) -> Result<
+    (database::types::Uuidv7, Option<i64>, database::queries::admin_user_permissions::ListStatus),
+    tonic::Status,
+> {
+    let crate::grpc::whole::admin::ListPermissionsRequest { public_id, after, status } = request;
+    let status = match status.map(|status| status.kind) {
+        None | Some(crate::grpc::whole::admin::permission_status::Kind::All(())) => {
+            database::queries::admin_user_permissions::ListStatus::All
+        },
+        Some(crate::grpc::whole::admin::permission_status::Kind::Live(())) => {
+            database::queries::admin_user_permissions::ListStatus::Live
+        },
+        Some(crate::grpc::whole::admin::permission_status::Kind::Past(())) => {
+            database::queries::admin_user_permissions::ListStatus::Past
+        },
+    };
+    Ok((crate::parse::parse!(public_id)?, after, status))
 }
 
 fn parse_listed_mcp_tokens(
@@ -2173,9 +2187,9 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
     ) -> Recorded<crate::proto::admin::ListPermissionsResponse> {
         let recorded = call.run(
             parse_listed_permissions(request.into_inner()),
-            async |connection, permitted, &(holder, after)| {
+            async |connection, permitted, &(holder, after, status)| {
                 let listed =
-                    features::admin_permissions::list(connection, permitted, holder, after);
+                    features::admin_permissions::list(connection, permitted, holder, after, status);
                 Ok(match listed.await? {
                     features::admin_permissions::ListOutcome::Listed(page) => Ok(page),
                     features::admin_permissions::ListOutcome::NoAdmin => {

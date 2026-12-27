@@ -161,8 +161,8 @@ impl Kept for crate::proto::admin::RevokePermissionRequest {
 
 impl Kept for crate::proto::admin::ListPermissionsRequest {
     fn kept_with(&self, _: PersonalData) -> Self {
-        let Self { public_id, after } = self;
-        Self { public_id: public_id.clone(), after: *after }
+        let Self { public_id, after, status } = self;
+        Self { public_id: public_id.clone(), after: *after, status: *status }
     }
 }
 
@@ -922,11 +922,25 @@ mod tests {
             assert!(kept == expected, "the kept request is the one expected");
             holds_no_secret("RevokePermission", &kept.encode_to_vec());
         }
-        let list = crate::proto::admin::ListPermissionsRequest {
-            public_id: public_id.to_owned(),
-            after: Some(7),
-        };
-        assert!(list.kept() == list, "a list asks nothing secret");
+        for status in [
+            None,
+            Some(crate::proto::admin::PermissionStatus {
+                kind: Some(crate::proto::admin::permission_status::Kind::All(())),
+            }),
+            Some(crate::proto::admin::PermissionStatus {
+                kind: Some(crate::proto::admin::permission_status::Kind::Live(())),
+            }),
+            Some(crate::proto::admin::PermissionStatus {
+                kind: Some(crate::proto::admin::permission_status::Kind::Past(())),
+            }),
+        ] {
+            let list = crate::proto::admin::ListPermissionsRequest {
+                public_id: public_id.to_owned(),
+                after: Some(7),
+                status,
+            };
+            assert!(list.kept() == list, "a list asks nothing secret");
+        }
     }
 
     #[test]
@@ -1486,6 +1500,9 @@ mod tests {
             &crate::proto::admin::ListPermissionsRequest {
                 public_id: "01900000-0000-7000-8000-000000000000".to_owned(),
                 after: Some(3),
+                status: Some(crate::proto::admin::PermissionStatus {
+                    kind: Some(crate::proto::admin::permission_status::Kind::Live(())),
+                }),
             },
         );
         check(

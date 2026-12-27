@@ -124,6 +124,7 @@ async fn a_new_admin_changes_its_password_before_anything_else_then_signs_out() 
             crate::proto::admin::ListPermissionsRequest {
                 public_id: early.public_id.clone(),
                 after: None,
+                status: None,
             },
             &token,
         ))
@@ -1177,6 +1178,7 @@ async fn list(
     let request = crate::proto::admin::ListPermissionsRequest {
         public_id: public_id.to_owned(),
         after: None,
+        status: None,
     };
     let listed = client.list_permissions(with_token(request, token)).await?.into_inner();
     assert_eq!(listed.next_after, None);
@@ -2725,7 +2727,7 @@ async fn count_each_of_one_step(
     let public_id = public_id.to_owned();
     count!(
         list_permissions,
-        crate::proto::admin::ListPermissionsRequest { public_id, after: None }
+        crate::proto::admin::ListPermissionsRequest { public_id, after: None, status: None }
     );
     count!(
         set_cron_enabled,
@@ -2961,4 +2963,125 @@ async fn personal_data_is_redacted_from_admins_and_logs_only_when_asked() {
             assert_eq!(body.unwrap().email, shown, "{redact:?}");
         }
     }
+}
+
+#[tokio::test]
+async fn list_permissions_filters_live_and_past_grants_and_logs_the_status() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let mut client = client(&served.admin_url).await;
+    let first = changed_as(&served, &mut client, EMAIL).await;
+    let other = changed_as(&served, &mut client, OTHER).await;
+    let other_id = who_am_i(&mut client, &other).await.unwrap();
+    grant_all(&served, EMAIL).await;
+
+    grant(&mut client, &first, &other_id, "ListKeysets").await.unwrap();
+    grant(&mut client, &first, &other_id, "SetControls").await.unwrap();
+    let revoke = crate::proto::admin::RevokePermissionRequest {
+        public_id: other_id.clone(),
+        method: path("ListKeysets"),
+        proof: Some(crate::proto::admin::StepUpProof {
+            by: Some(crate::proto::admin::step_up_proof::By::Password(by_password(
+                NO_FACTOR_TO_STEP_UP,
+            ))),
+        }),
+    };
+    client.revoke_permission(with_token(revoke, &first)).await.unwrap();
+
+    let status_of = |kind| Some(crate::proto::admin::PermissionStatus { kind: Some(kind) });
+    let all_default = client
+        .list_permissions(with_token(
+            crate::proto::admin::ListPermissionsRequest {
+                public_id: other_id.clone(),
+                after: None,
+                status: None,
+            },
+            &first,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let all_explicit = client
+        .list_permissions(with_token(
+            crate::proto::admin::ListPermissionsRequest {
+                public_id: other_id.clone(),
+                after: None,
+                status: status_of(crate::proto::admin::permission_status::Kind::All(())),
+            },
+            &first,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(all_default.permissions.len(), 2);
+    assert_eq!(all_explicit.permissions.len(), 2);
+
+    let live = client
+        .list_permissions(with_token(
+            crate::proto::admin::ListPermissionsRequest {
+                public_id: other_id.clone(),
+                after: None,
+                status: status_of(crate::proto::admin::permission_status::Kind::Live(())),
+            },
+            &first,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let live_methods: Vec<_> = live.permissions.iter().map(|perm| perm.method.as_str()).collect();
+    assert_eq!(live_methods, [path("SetControls")]);
+    assert_eq!(live.next_after, None);
+
+    let past = client
+        .list_permissions(with_token(
+            crate::proto::admin::ListPermissionsRequest {
+                public_id: other_id.clone(),
+                after: None,
+                status: status_of(crate::proto::admin::permission_status::Kind::Past(())),
+            },
+            &first,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let past_methods: Vec<_> = past.permissions.iter().map(|perm| perm.method.as_str()).collect();
+    assert_eq!(past_methods, [path("ListKeysets")]);
+    assert_eq!(past.next_after, None);
+
+    let invalid = client
+        .list_permissions(with_token(
+            crate::proto::admin::ListPermissionsRequest {
+                public_id: other_id,
+                after: None,
+                status: Some(crate::proto::admin::PermissionStatus { kind: None }),
+            },
+            &first,
+        ))
+        .await;
+    let Err(status) = invalid else {
+        panic!("expected InvalidArgument for empty PermissionStatus");
+    };
+    assert_eq!(status.code(), tonic::Code::InvalidArgument);
+
+    let log_request = crate::proto::admin::ListAdminLogsRequest {
+        methods: vec!["ListPermissions".to_owned()],
+        ..crate::proto::admin::ListAdminLogsRequest::default()
+    };
+    let logged =
+        client.list_admin_logs(with_token(log_request, &first)).await.unwrap().into_inner();
+    let statuses: Vec<_> = logged
+        .logs
+        .iter()
+        .map(|entry| {
+            crate::proto::admin::ListPermissionsRequest::decode(entry.request_body.as_slice())
+                .unwrap()
+                .status
+                .and_then(|status| status.kind)
+                .map(|kind| match kind {
+                    crate::proto::admin::permission_status::Kind::All(()) => "all",
+                    crate::proto::admin::permission_status::Kind::Live(()) => "live",
+                    crate::proto::admin::permission_status::Kind::Past(()) => "past",
+                })
+        })
+        .collect();
+    assert_eq!(statuses, [None, Some("all"), Some("live"), Some("past"), None]);
 }
