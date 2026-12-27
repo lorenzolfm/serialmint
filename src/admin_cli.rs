@@ -7772,6 +7772,21 @@ mod tests {
                 "",
             ),
             (&["mcp-tokens", "revoke", uid], "yes\n", &[("public_id", "<public_id>")], ""),
+            (
+                &["mcp-calls", "list"],
+                "",
+                &[
+                    ("after", "--after"),
+                    ("before", "--before"),
+                    ("page_size", "--page-size"),
+                    ("token_public_id", "--token-id"),
+                    ("tools", "--tool"),
+                    ("outcomes", "--outcome"),
+                    ("from", "--since"),
+                    ("to", "--until"),
+                ],
+                "",
+            ),
             (&["crons", "enable", "a-cron"], "", &[("key", "<key>")], crons),
             (
                 &rotate,
@@ -13653,7 +13668,63 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             })),
         );
 
+        let default_desc = parse_authenticated(&["mcp-calls", "list"]);
+        assert_eq!(
+            default_desc,
+            crate::admin_cli::Action::McpCallsList(Box::new(crate::admin_cli::McpCallsList {
+                order: database::queries::mcp_calls::Order::Desc { before: None },
+                page_size: None,
+                token_id: None,
+                tools: Vec::new(),
+                outcomes: Vec::new(),
+                since: None,
+                until: None,
+                json: false,
+            })),
+        );
+
+        let asc_explicit = parse_authenticated(&[
+            "mcp-calls",
+            "list",
+            "--order",
+            "asc",
+            "--after",
+            "3",
+            "--outcome",
+            "answered",
+            "--outcome",
+            " invalid-arguments ",
+            "--outcome",
+            "Refused",
+            "--since",
+            "2026-01-01T00:00:00Z",
+            "--until",
+            "2026-01-01T00:00:00Z",
+        ]);
+        assert_eq!(
+            asc_explicit,
+            crate::admin_cli::Action::McpCallsList(Box::new(crate::admin_cli::McpCallsList {
+                order: database::queries::mcp_calls::Order::Asc {
+                    after: Some(database::types::McpCallId::from_positive(3).unwrap()),
+                },
+                page_size: None,
+                token_id: None,
+                tools: Vec::new(),
+                outcomes: vec![
+                    database::queries::mcp_calls::Outcome::Answered,
+                    database::queries::mcp_calls::Outcome::InvalidArguments,
+                    database::queries::mcp_calls::Outcome::Refused,
+                ],
+                since: Some(prost_types::Timestamp { seconds: 1_767_225_600, nanos: 0 }),
+                until: Some(prost_types::Timestamp { seconds: 1_767_225_600, nanos: 0 }),
+                json: false,
+            })),
+        );
+
         for bad in [
+            &["mcp-calls"][..],
+            &["mcp-calls", "list", "--after", "0"][..],
+            &["mcp-calls", "list", "--before", "0"][..],
             &["mcp-calls", "list", "--after", "1", "--before", "2"][..],
             &["mcp-calls", "list", "--before", "2", "--order", "asc"][..],
             &["mcp-calls", "list", "--after", "2", "--order", "desc"][..],
@@ -13670,6 +13741,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             &["mcp-calls", "list", "--outcome", "unknown"][..],
             &["mcp-calls", "list", "--page-size", "0"][..],
             &["mcp-calls", "list", "--page-size", "101"][..],
+            &["mcp-calls", "list", "--bogus"][..],
             &["mcp-calls", "unknown"][..],
         ] {
             assert!(crate::admin_cli::parse(&words(bad)).is_err(), "{bad:?}");
@@ -13725,6 +13797,8 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         let text = String::from_utf8(text).unwrap();
         assert!(text.contains("id=10 at=2026-01-01T00:00:00Z"), "{text}");
         assert!(text.contains("tool=get_solvency outcome=answered"), "{text}");
+        assert!(text.contains("commit=deadbeef"), "{text}");
+        assert!(text.contains(&format!("trace={}", "ab".repeat(16))), "{text}");
         assert!(text.contains("arguments={\"unit\":\"sat\"}"), "{text}");
         assert!(text.contains("id=9 "), "{text}");
         assert!(text.contains("outcome=unanswered commit=- trace=- arguments={}"), "{text}");
@@ -13740,6 +13814,65 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         assert!(value["calls"][1]["outcome"].is_null());
         assert_eq!(value["calls"][1]["arguments"], serde_json::json!({}));
 
+        let binary_and_asc = crate::proto::admin::ListMcpCallsResponse {
+            calls: vec![
+                crate::proto::admin::McpCall {
+                    id: 11,
+                    token_public_id: "01955555-5555-7555-8555-555555555555".to_owned(),
+                    token_name: "ops".to_owned(),
+                    admin_public_id: "01966666-6666-7666-8666-666666666666".to_owned(),
+                    tool: "get_solvency".to_owned(),
+                    arguments: vec![0xff, 0x00],
+                    commit: None,
+                    trace_id: None,
+                    at: Some(prost_types::Timestamp { seconds: 1_767_225_600, nanos: 0 }),
+                    outcome: Some(crate::admin_cli::proto_mcp_call_outcome(
+                        database::queries::mcp_calls::Outcome::Failed,
+                    )),
+                },
+                crate::proto::admin::McpCall {
+                    id: 12,
+                    token_public_id: "01955555-5555-7555-8555-555555555555".to_owned(),
+                    token_name: "ops".to_owned(),
+                    admin_public_id: "01966666-6666-7666-8666-666666666666".to_owned(),
+                    tool: "get_controls".to_owned(),
+                    arguments: b"plain text".to_vec(),
+                    commit: None,
+                    trace_id: None,
+                    at: Some(prost_types::Timestamp { seconds: 1_767_225_610, nanos: 0 }),
+                    outcome: Some(crate::proto::admin::McpCallOutcome { kind: None }),
+                },
+            ],
+            next_after: Some(12),
+            next_before: None,
+        };
+        let mut asc_text = Vec::new();
+        crate::admin_cli::write_mcp_calls_list(&mut asc_text, &binary_and_asc, false).unwrap();
+        let asc_text = String::from_utf8(asc_text).unwrap();
+        assert!(asc_text.contains("outcome=failed"), "{asc_text}");
+        assert!(asc_text.contains("arguments=0xff00"), "{asc_text}");
+        assert!(asc_text.contains("outcome=unanswered"), "{asc_text}");
+        assert!(asc_text.contains("next_after: 12\n"), "{asc_text}");
+
+        let mut asc_json = Vec::new();
+        crate::admin_cli::write_mcp_calls_list(&mut asc_json, &binary_and_asc, true).unwrap();
+        let asc_value: serde_json::Value = serde_json::from_slice(&asc_json).unwrap();
+        assert_eq!(asc_value["next_after"], 12);
+        assert_eq!(asc_value["calls"][0]["arguments"], "0xff00");
+        assert_eq!(asc_value["calls"][1]["arguments"], "plain text");
+
+        for outcome in database::queries::mcp_calls::Outcome::ALL {
+            let wire = crate::admin_cli::proto_mcp_call_outcome(outcome);
+            assert_eq!(crate::admin_cli::mcp_call_outcome_label(Some(&wire)), outcome.label());
+        }
+        assert_eq!(crate::admin_cli::mcp_call_outcome_label(None), "unanswered");
+        assert_eq!(
+            crate::admin_cli::mcp_call_outcome_label(Some(&crate::proto::admin::McpCallOutcome {
+                kind: None,
+            })),
+            "unanswered",
+        );
+
         let req = crate::proto::admin::ListMcpCallsRequest {
             after: None,
             page_size: Some(20),
@@ -13749,11 +13882,12 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             }),
             token_public_id: Some("01955555-5555-7555-8555-555555555555".to_owned()),
             tools: vec!["get_solvency".to_owned()],
-            outcomes: vec![crate::proto::admin::McpCallOutcome {
-                kind: Some(crate::proto::admin::mcp_call_outcome::Kind::Forbidden(())),
-            }],
-            from: None,
-            to: None,
+            outcomes: database::queries::mcp_calls::Outcome::ALL
+                .into_iter()
+                .map(crate::admin_cli::proto_mcp_call_outcome)
+                .collect(),
+            from: Some(prost_types::Timestamp { seconds: 1_767_225_600, nanos: 0 }),
+            to: Some(prost_types::Timestamp { seconds: 1_767_312_000, nanos: 0 }),
         };
         let summary = crate::admin_cli::decode_request_body(
             "/serialmint.admin.v1.AdminService/ListMcpCalls",
@@ -13761,7 +13895,42 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         );
         assert!(summary.contains("order=desc"), "{summary}");
         assert!(summary.contains("before=9"), "{summary}");
+        assert!(summary.contains("page_size=20"), "{summary}");
+        assert!(summary.contains("token_id=01955555-5555-7555-8555-555555555555"), "{summary}");
         assert!(summary.contains("tools=get_solvency"), "{summary}");
-        assert!(summary.contains("outcomes=forbidden"), "{summary}");
+        assert!(
+            summary.contains("outcomes=answered,invalid_arguments,refused,forbidden,failed"),
+            "{summary}",
+        );
+        assert!(summary.contains("from=2026-01-01T00:00:00Z"), "{summary}");
+        assert!(summary.contains("to=2026-01-02T00:00:00Z"), "{summary}");
+
+        let asc_req = crate::proto::admin::ListMcpCallsRequest {
+            after: Some(5),
+            page_size: None,
+            before: None,
+            order: Some(crate::proto::admin::AdminLogOrder {
+                direction: Some(crate::proto::admin::admin_log_order::Direction::Asc(())),
+            }),
+            token_public_id: None,
+            tools: Vec::new(),
+            outcomes: Vec::new(),
+            from: None,
+            to: None,
+        };
+        let asc_summary = crate::admin_cli::decode_request_body(
+            "/serialmint.admin.v1.AdminService/ListMcpCalls",
+            &prost::Message::encode_to_vec(&asc_req),
+        );
+        assert!(asc_summary.contains("order=asc"), "{asc_summary}");
+        assert!(asc_summary.contains("after=5"), "{asc_summary}");
+        assert!(!asc_summary.contains("tools="), "{asc_summary}");
+        assert!(!asc_summary.contains("outcomes="), "{asc_summary}");
+
+        let bad_summary = crate::admin_cli::decode_request_body(
+            "/serialmint.admin.v1.AdminService/ListMcpCalls",
+            &[0xff, 0xff],
+        );
+        assert!(bad_summary.contains("bytes"), "{bad_summary}");
     }
 }

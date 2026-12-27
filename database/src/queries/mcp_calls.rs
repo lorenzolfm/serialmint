@@ -420,9 +420,25 @@ pub async fn list(
 mod tests {
     #[test]
     fn tool_name_and_outcome_parse_valid_values_and_reject_others() {
+        let parsed = crate::queries::mcp_calls::ToolName::parse("get_solvency").unwrap();
+        assert_eq!(parsed.as_str(), "get_solvency");
+        assert_eq!(parsed.to_string(), "get_solvency");
+        let max_len = "a".repeat(crate::queries::mcp_calls::TOOL_BYTES_MAX);
+        assert_eq!(crate::queries::mcp_calls::ToolName::parse(&max_len).unwrap().as_str(), max_len);
+        assert_eq!(crate::queries::mcp_calls::ToolName::parse("a0_z").unwrap().as_str(), "a0_z");
         assert_eq!(
-            crate::queries::mcp_calls::ToolName::parse("get_solvency").unwrap().as_str(),
-            "get_solvency",
+            crate::queries::mcp_calls::ToolName::from(
+                crate::queries::mcp_calls::Tool::new("get_solvency").unwrap()
+            ),
+            parsed,
+        );
+        assert_eq!(
+            crate::queries::mcp_calls::ToolName::try_from("get_solvency".to_owned()),
+            Ok(parsed),
+        );
+        assert_eq!(
+            crate::queries::mcp_calls::ToolName::try_from("BAD".to_owned()),
+            Err(crate::queries::mcp_calls::NotATool),
         );
         assert_eq!(
             crate::queries::mcp_calls::ToolName::parse(""),
@@ -430,6 +446,10 @@ mod tests {
         );
         assert_eq!(
             crate::queries::mcp_calls::ToolName::parse("GetSolvency"),
+            Err(crate::queries::mcp_calls::NotATool),
+        );
+        assert_eq!(
+            crate::queries::mcp_calls::ToolName::parse("a-b"),
             Err(crate::queries::mcp_calls::NotATool),
         );
         assert_eq!(

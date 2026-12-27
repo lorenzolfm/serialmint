@@ -3677,10 +3677,28 @@ mod tests {
                     direction: crate::grpc::whole::admin::admin_log_order::Direction::Desc(()),
                 }),
                 token_public_id: Some("01955555-5555-7555-8555-555555555555".to_owned()),
-                tools: vec!["get_solvency".to_owned(), "get_solvency".to_owned()],
+                tools: vec![
+                    "get_solvency".to_owned(),
+                    "get_controls".to_owned(),
+                    "get_solvency".to_owned(),
+                ],
                 outcomes: vec![
                     crate::grpc::whole::admin::McpCallOutcome {
+                        kind: crate::grpc::whole::admin::mcp_call_outcome::Kind::Answered(()),
+                    },
+                    crate::grpc::whole::admin::McpCallOutcome {
+                        kind: crate::grpc::whole::admin::mcp_call_outcome::Kind::InvalidArguments(
+                            (),
+                        ),
+                    },
+                    crate::grpc::whole::admin::McpCallOutcome {
+                        kind: crate::grpc::whole::admin::mcp_call_outcome::Kind::Refused(()),
+                    },
+                    crate::grpc::whole::admin::McpCallOutcome {
                         kind: crate::grpc::whole::admin::mcp_call_outcome::Kind::Forbidden(()),
+                    },
+                    crate::grpc::whole::admin::McpCallOutcome {
+                        kind: crate::grpc::whole::admin::mcp_call_outcome::Kind::Failed(()),
                     },
                     crate::grpc::whole::admin::McpCallOutcome {
                         kind: crate::grpc::whole::admin::mcp_call_outcome::Kind::Forbidden(()),
@@ -3691,59 +3709,185 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(valid.tools.len(), 1);
-        assert_eq!(valid.outcomes, vec![database::queries::mcp_calls::Outcome::Forbidden]);
+        assert_eq!(
+            valid.tools,
+            vec![
+                database::queries::mcp_calls::ToolName::parse("get_controls").unwrap(),
+                database::queries::mcp_calls::ToolName::parse("get_solvency").unwrap(),
+            ],
+        );
+        assert_eq!(valid.outcomes, database::queries::mcp_calls::Outcome::ALL.to_vec());
         assert!(matches!(
             valid.order,
             database::queries::mcp_calls::Order::Desc { before: Some(id) } if *id == 42
         ));
 
-        let both = crate::grpc::admin::parse_mcp_call_page(
+        let year_1 = time::macros::datetime!(0001-01-01 00:00 UTC).unix_timestamp();
+        let asc_and_year_1 = crate::grpc::admin::parse_mcp_call_page(
             crate::grpc::whole::admin::ListMcpCallsRequest {
-                after: Some(1),
-                page_size: None,
-                before: Some(2),
-                order: None,
-                token_public_id: None,
-                tools: Vec::new(),
-                outcomes: Vec::new(),
-                from: None,
-                to: None,
-            },
-        )
-        .unwrap_err();
-        assert_eq!(both.code(), tonic::Code::InvalidArgument);
-
-        let before_asc = crate::grpc::admin::parse_mcp_call_page(
-            crate::grpc::whole::admin::ListMcpCallsRequest {
-                after: None,
-                page_size: None,
-                before: Some(2),
-                order: None,
-                token_public_id: None,
-                tools: Vec::new(),
-                outcomes: Vec::new(),
-                from: None,
-                to: None,
-            },
-        )
-        .unwrap_err();
-        assert_eq!(before_asc.code(), tonic::Code::InvalidArgument);
-
-        let bad_tool = crate::grpc::admin::parse_mcp_call_page(
-            crate::grpc::whole::admin::ListMcpCallsRequest {
-                after: None,
+                after: Some(5),
                 page_size: None,
                 before: None,
-                order: None,
+                order: Some(crate::grpc::whole::admin::AdminLogOrder {
+                    direction: crate::grpc::whole::admin::admin_log_order::Direction::Asc(()),
+                }),
                 token_public_id: None,
-                tools: vec!["not a tool".to_owned()],
+                tools: Vec::new(),
                 outcomes: Vec::new(),
-                from: None,
-                to: None,
+                from: Some(prost_types::Timestamp { seconds: year_1, nanos: 0 }),
+                to: Some(prost_types::Timestamp { seconds: year_1, nanos: 0 }),
             },
         )
-        .unwrap_err();
-        assert_eq!(bad_tool.code(), tonic::Code::InvalidArgument);
+        .unwrap();
+        assert!(matches!(
+            asc_and_year_1.order,
+            database::queries::mcp_calls::Order::Asc { after: Some(id) } if *id == 5
+        ));
+        assert_eq!(asc_and_year_1.page_size, database::queries::admin_logs::PageSize::DEFAULT);
+
+        let empty = || crate::grpc::whole::admin::ListMcpCallsRequest {
+            after: None,
+            page_size: None,
+            before: None,
+            order: None,
+            token_public_id: None,
+            tools: Vec::new(),
+            outcomes: Vec::new(),
+            from: None,
+            to: None,
+        };
+        let bad_requests = [
+            crate::grpc::whole::admin::ListMcpCallsRequest {
+                after: Some(1),
+                before: Some(2),
+                ..empty()
+            },
+            crate::grpc::whole::admin::ListMcpCallsRequest { before: Some(2), ..empty() },
+            crate::grpc::whole::admin::ListMcpCallsRequest { after: Some(0), ..empty() },
+            crate::grpc::whole::admin::ListMcpCallsRequest {
+                after: Some(1),
+                order: Some(crate::grpc::whole::admin::AdminLogOrder {
+                    direction: crate::grpc::whole::admin::admin_log_order::Direction::Desc(()),
+                }),
+                ..empty()
+            },
+            crate::grpc::whole::admin::ListMcpCallsRequest {
+                before: Some(0),
+                order: Some(crate::grpc::whole::admin::AdminLogOrder {
+                    direction: crate::grpc::whole::admin::admin_log_order::Direction::Desc(()),
+                }),
+                ..empty()
+            },
+            crate::grpc::whole::admin::ListMcpCallsRequest { page_size: Some(0), ..empty() },
+            crate::grpc::whole::admin::ListMcpCallsRequest { page_size: Some(101), ..empty() },
+            crate::grpc::whole::admin::ListMcpCallsRequest {
+                token_public_id: Some("bad".to_owned()),
+                ..empty()
+            },
+            crate::grpc::whole::admin::ListMcpCallsRequest {
+                tools: vec!["not a tool".to_owned()],
+                ..empty()
+            },
+            crate::grpc::whole::admin::ListMcpCallsRequest {
+                from: Some(prost_types::Timestamp { seconds: year_1 - 1, nanos: 0 }),
+                ..empty()
+            },
+            crate::grpc::whole::admin::ListMcpCallsRequest {
+                to: Some(prost_types::Timestamp { seconds: year_1 - 1, nanos: 0 }),
+                ..empty()
+            },
+            crate::grpc::whole::admin::ListMcpCallsRequest {
+                from: Some(prost_types::Timestamp { seconds: 1_700_000_100, nanos: 0 }),
+                to: Some(prost_types::Timestamp { seconds: 1_700_000_000, nanos: 0 }),
+                ..empty()
+            },
+        ];
+        for request in bad_requests {
+            let err = crate::grpc::admin::parse_mcp_call_page(request).unwrap_err();
+            assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        }
+    }
+
+    #[test]
+    fn mcp_calls_resume_at_the_last_row_that_fits_in_either_direction() {
+        for (outcome, expected_kind) in [
+            (
+                database::queries::mcp_calls::Outcome::Answered,
+                crate::proto::admin::mcp_call_outcome::Kind::Answered(()),
+            ),
+            (
+                database::queries::mcp_calls::Outcome::InvalidArguments,
+                crate::proto::admin::mcp_call_outcome::Kind::InvalidArguments(()),
+            ),
+            (
+                database::queries::mcp_calls::Outcome::Refused,
+                crate::proto::admin::mcp_call_outcome::Kind::Refused(()),
+            ),
+            (
+                database::queries::mcp_calls::Outcome::Forbidden,
+                crate::proto::admin::mcp_call_outcome::Kind::Forbidden(()),
+            ),
+            (
+                database::queries::mcp_calls::Outcome::Failed,
+                crate::proto::admin::mcp_call_outcome::Kind::Failed(()),
+            ),
+        ] {
+            assert!(
+                crate::grpc::admin::proto_mcp_call_outcome(outcome).kind == Some(expected_kind)
+            );
+        }
+
+        let mut call = crate::proto::admin::McpCall {
+            id: 1,
+            arguments: vec![1; features::admin_logs::BODY_BYTES_MAX],
+            ..Default::default()
+        };
+        let row_bytes = crate::grpc::admin::PAGE_RESPONSE_BYTES_MAX / 64;
+        let excess = prost::encoding::message::encoded_len(1, &call) - row_bytes;
+        call.arguments.truncate(call.arguments.len() - excess);
+        assert_eq!(prost::encoding::message::encoded_len(1, &call), row_bytes);
+        let row = |id| crate::proto::admin::McpCall { id, ..call.clone() };
+        let asc = database::queries::mcp_calls::Order::Asc { after: None };
+        let desc = database::queries::mcp_calls::Order::Desc { before: None };
+
+        let forward = crate::grpc::admin::mcp_calls_response(
+            (1..=100_u16).map(i64::from).map(row),
+            asc,
+            false,
+        )
+        .unwrap();
+        assert_eq!(forward.calls.len(), 63);
+        assert_eq!(forward.next_after, Some(63));
+        assert_eq!(forward.next_before, None);
+
+        let reverse = crate::grpc::admin::mcp_calls_response(
+            (1..=100_u16).rev().map(i64::from).map(row),
+            desc,
+            false,
+        )
+        .unwrap();
+        assert_eq!(reverse.calls.len(), 63);
+        assert_eq!(reverse.next_after, None);
+        assert_eq!(reverse.next_before, Some(38));
+
+        let last =
+            crate::grpc::admin::mcp_calls_response([row(37)].into_iter(), desc, false).unwrap();
+        assert_eq!(last.next_before, None);
+        assert_eq!(last.next_after, None);
+
+        let more =
+            crate::grpc::admin::mcp_calls_response([row(64)].into_iter(), asc, true).unwrap();
+        assert_eq!(more.next_after, Some(64));
+        assert_eq!(more.next_before, None);
+
+        let oversized = crate::proto::admin::McpCall {
+            id: 1,
+            arguments: vec![0; crate::grpc::admin::PAGE_RESPONSE_BYTES_MAX],
+            ..Default::default()
+        };
+        let error = crate::grpc::admin::mcp_calls_response([oversized].into_iter(), asc, false)
+            .err()
+            .unwrap();
+        assert_eq!(error.code(), tonic::Code::ResourceExhausted);
     }
 }
