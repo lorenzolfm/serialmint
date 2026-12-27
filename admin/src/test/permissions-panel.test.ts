@@ -115,7 +115,7 @@ test('past and over-limit expiries block passkey step-up with inline errors', as
 	});
 });
 
-test('validate re-evaluates Date.now() when the dialog stays open across a minute', async () => {
+test('validate re-evaluates Date.now() and refreshes bounds across a minute', async () => {
 	vi.useFakeTimers();
 	vi.setSystemTime(new Date('2026-12-27T14:25:30Z'));
 	const { get, grantPermission } = await openGrantDialog();
@@ -130,9 +130,85 @@ test('validate re-evaluates Date.now() when the dialog stays open across a minut
 	await submit(modal);
 	expect(get).not.toHaveBeenCalled();
 	expect(grantPermission).not.toHaveBeenCalled();
+	expect(until.min).toBe('2026-12-27T14:27');
+	expect(until.max).toBe('2027-12-27T14:26');
 	expect(until.getAttribute('aria-invalid')).toBe('true');
 	expect(document.activeElement).toBe(until);
 	expect(within(modal).getByText('Choose a UTC time in the future.')).toBeTruthy();
+});
+
+test('edits during passkey approval do not alter the validated grant request', async () => {
+	vi.useFakeTimers({ toFake: ['Date'] });
+	vi.setSystemTime(new Date('2026-12-27T14:25:30Z'));
+	let markStarted: (() => void) | undefined;
+	const started = new Promise<void>((resolve) => {
+		markStarted = resolve;
+	});
+	let finishPasskey: (() => void) | undefined;
+	const { get } = passkey();
+	const original = get.getMockImplementation();
+	if (original === undefined) throw new Error('missing passkey mock');
+	get.mockImplementation((...args) => {
+		markStarted?.();
+		return new Promise((resolve, reject) => {
+			finishPasskey = () => {
+				Promise.resolve(original(...args)).then(resolve, reject);
+			};
+		});
+	});
+	const grantPermission = vi.fn(() => ({}));
+	await signedIn(ADMINS, {
+		listPermissions: () => ({ permissions: [] }),
+		grantPermission
+	});
+	render(PermissionsPanel, { publicId: OTHER });
+	await screen.findByText('This admin has no permissions yet.');
+	await press('Grant a permission');
+
+	const modal = dialog();
+	await choose('Permission', 'GetSolvency', modal);
+	await tick('End it at a set time', modal);
+	await press('+24h', modal);
+	await submit(modal);
+	await started;
+	expect(get).toHaveBeenCalledOnce();
+
+	await choose('Permission', 'GrantPermission', modal);
+	await press('+30d', modal);
+	await tick('End it at a set time', modal);
+	finishPasskey?.();
+
+	await waitFor(() => expect(notice.text).toBe('GetSolvency is granted.'));
+	expect(sent(grantPermission)).toMatchObject({
+		publicId: OTHER,
+		method: methodPath('GetSolvency'),
+		expiry: { case: 'expiresAt', value: at('2026-12-28T14:25:00Z') },
+		proof: PASSKEY_PROOF
+	});
+});
+
+test('toggling timed expiry off and back on resets the expiry input and error', async () => {
+	vi.useFakeTimers();
+	vi.setSystemTime(new Date('2026-12-27T14:25:30Z'));
+	await openGrantDialog();
+
+	const modal = dialog();
+	await tick('End it at a set time', modal);
+	await submit(modal);
+	expect(within(modal).getByText('Enter when the permission ends in UTC.')).toBeTruthy();
+
+	await press('+1h', modal);
+	expect(within(modal).getByLabelText<HTMLInputElement>('Ends at (UTC)').value).toBe(
+		'2026-12-27T15:25'
+	);
+
+	await tick('End it at a set time', modal);
+	expect(within(modal).queryByLabelText('Ends at (UTC)')).toBeNull();
+
+	await tick('End it at a set time', modal);
+	const until = within(modal).getByLabelText<HTMLInputElement>('Ends at (UTC)');
+	expect(until.value).toBe('');
+	expect(until.getAttribute('aria-invalid')).toBeNull();
 });
 
 test('selecting the exact max bound submits the expected expiresAt timestamp', async () => {

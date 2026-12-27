@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { timestampDate } from '@bufbuild/protobuf/wkt';
+	import type { Timestamp } from '@bufbuild/protobuf/wkt';
 	import { onMount } from 'svelte';
 	import Badge from '#lib/components/Badge.svelte';
 	import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
@@ -19,9 +20,10 @@
 	const PAGES_MAX = 100;
 	const MINUTE_MS = 60_000;
 	const HOUR_MS = 60 * MINUTE_MS;
-	const EXPIRY_MAX_HOURS = 8760;
-	const EXPIRY_MAX_MS = EXPIRY_MAX_HOURS * HOUR_MS;
+	const EXPIRY_HOURS_MAX = 8760;
+	const EXPIRY_MS_MAX = EXPIRY_HOURS_MAX * HOUR_MS;
 	const EXPIRY_HINT = 'Must be in the future and at most 365 days (8,760 hours) from now, in UTC.';
+	const UTC_LOCAL_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/;
 	const PRESETS = [
 		{ label: '+1h', offsetMs: HOUR_MS },
 		{ label: '+24h', offsetMs: 24 * HOUR_MS },
@@ -29,8 +31,100 @@
 		{ label: '+30d', offsetMs: 30 * 24 * HOUR_MS }
 	] as const;
 
+	type PresetOffsetMs = (typeof PRESETS)[number]['offsetMs'];
+
+	type ExpiryCheck =
+		| { readonly kind: 'empty'; readonly message: string }
+		| { readonly kind: 'invalid'; readonly message: string }
+		| { readonly kind: 'valid'; readonly timestamp: Timestamp };
+
+	type GrantExpiry =
+		| { readonly case: 'never'; readonly value: Record<string, never> }
+		| { readonly case: 'expiresAt'; readonly value: Timestamp };
+
+	interface ValidGrant {
+		readonly method: Method;
+		readonly expiry: GrantExpiry;
+	}
+
+	type ExpiryDraft =
+		{ readonly kind: 'never' } | { readonly kind: 'until'; raw: string; error: string | null };
+
+	type DialogState =
+		| { readonly kind: 'idle' }
+		| {
+				readonly kind: 'granting';
+				method: Method | '';
+				methodError: string | null;
+				expiry: ExpiryDraft;
+				nowMs: number;
+				submitted: ValidGrant | null;
+		  }
+		| {
+				readonly kind: 'revoking';
+				readonly method: Method;
+		  };
+
+	function assert(condition: boolean, message: string): asserts condition {
+		if (!condition) throw new RangeError(message);
+	}
+
+	assert(EXPIRY_MS_MAX > MINUTE_MS, 'EXPIRY_MS_MAX must exceed one minute');
+	for (const preset of PRESETS) {
+		assert(preset.offsetMs >= MINUTE_MS, 'preset offset must be at least one minute');
+		assert(preset.offsetMs <= EXPIRY_MS_MAX, 'preset offset must not exceed EXPIRY_MS_MAX');
+	}
+
+	function wholeMinuteFloorMs(epochMs: number): number {
+		assert(Number.isFinite(epochMs), 'epochMs must be finite');
+		const flooredMs = Math.floor(epochMs / MINUTE_MS) * MINUTE_MS;
+		assert(flooredMs <= epochMs, 'floored minute must not exceed epochMs');
+		assert(epochMs - flooredMs < MINUTE_MS, 'floored minute must be within one minute of epochMs');
+		return flooredMs;
+	}
+
+	function nextWholeMinuteMs(nowMs: number): number {
+		assert(Number.isFinite(nowMs), 'nowMs must be finite');
+		const nextMs = wholeMinuteFloorMs(nowMs) + MINUTE_MS;
+		assert(nextMs > nowMs, 'next whole minute must be strictly after nowMs');
+		assert(nextMs - nowMs <= MINUTE_MS, 'next whole minute must be within one minute of nowMs');
+		return nextMs;
+	}
+
+	function maxExpiryMinuteMs(nowMs: number): number {
+		assert(Number.isFinite(nowMs), 'nowMs must be finite');
+		const maxMs = wholeMinuteFloorMs(nowMs + EXPIRY_MS_MAX);
+		assert(maxMs <= nowMs + EXPIRY_MS_MAX, 'max expiry minute must not exceed EXPIRY_MS_MAX');
+		assert(maxMs >= nextWholeMinuteMs(nowMs), 'max expiry minute must not precede min expiry');
+		return maxMs;
+	}
+
 	function utcLocal(epochMs: number): string {
-		return new Date(epochMs).toISOString().slice(0, 16);
+		assert(Number.isFinite(epochMs), 'epochMs must be finite');
+		const formatted = new Date(epochMs).toISOString().slice(0, 16);
+		assert(UTC_LOCAL_PATTERN.test(formatted), 'UTC local timestamp must match YYYY-MM-DDTHH:mm');
+		return formatted;
+	}
+
+	function checkExpiry(raw: string, nowMs: number): ExpiryCheck {
+		assert(Number.isFinite(nowMs), 'nowMs must be finite');
+		if (raw === '') return { kind: 'empty', message: 'Enter when the permission ends in UTC.' };
+		const timestamp = utcTimestamp(raw);
+		if (timestamp === null) {
+			return { kind: 'invalid', message: 'Enter a valid UTC date and time.' };
+		}
+		const targetMs = timestampDate(timestamp).getTime();
+		assert(Number.isFinite(targetMs), 'targetMs must be finite');
+		if (targetMs <= nowMs) return { kind: 'invalid', message: 'Choose a UTC time in the future.' };
+		if (targetMs > nowMs + EXPIRY_MS_MAX) {
+			return {
+				kind: 'invalid',
+				message: 'Choose a UTC time within 365 days (8,760 hours) from now.'
+			};
+		}
+		assert(targetMs > nowMs, 'valid expiry must be after nowMs');
+		assert(targetMs <= nowMs + EXPIRY_MS_MAX, 'valid expiry must not exceed EXPIRY_MS_MAX');
+		return { kind: 'valid', timestamp };
 	}
 
 	let { publicId }: { publicId: string } = $props();
@@ -47,21 +141,12 @@
 		throw new UserError('This admin has too many past permissions to list. Use the CLI instead.');
 	});
 
-	let asking = $state<'grant' | 'revoke' | null>(null);
-	let method = $state<Method | ''>('');
-	let ends = $state(false);
-	let until = $state('');
-	let windowAt = $state(Date.now());
-	let methodError = $state<string | null>(null);
-	let untilError = $state<string | null>(null);
+	let dialog = $state<DialogState>({ kind: 'idle' });
 
 	let live = $derived(permissions.data?.filter((one) => isLive(one)) ?? []);
 	let past = $derived(permissions.data?.filter((one) => !isLive(one)) ?? []);
 	let grantable = $derived(missing(permissions.data ?? []));
 	let own = $derived(publicId === session.who?.publicId);
-	let expiry = $derived(ends ? utcTimestamp(until) : null);
-	let minUntil = $derived(utcLocal((Math.floor(windowAt / MINUTE_MS) + 1) * MINUTE_MS));
-	let maxUntil = $derived(utcLocal(windowAt + EXPIRY_MAX_MS));
 
 	onMount(() => {
 		void permissions.refresh();
@@ -69,69 +154,92 @@
 	});
 
 	function askGrant() {
-		method = '';
-		ends = false;
-		until = '';
-		windowAt = Date.now();
-		methodError = null;
-		untilError = null;
-		asking = 'grant';
+		const nowMs = Date.now();
+		assert(Number.isFinite(nowMs), 'nowMs must be finite');
+		dialog = {
+			kind: 'granting',
+			method: '',
+			methodError: null,
+			expiry: { kind: 'never' },
+			nowMs,
+			submitted: null
+		};
 	}
 
-	function toggleEnds() {
-		windowAt = Date.now();
-		untilError = null;
+	function setEnds(checked: boolean) {
+		if (dialog.kind !== 'granting') return;
+		const nowMs = Date.now();
+		assert(Number.isFinite(nowMs), 'nowMs must be finite');
+		dialog.nowMs = nowMs;
+		dialog.expiry = checked ? { kind: 'until', raw: '', error: null } : { kind: 'never' };
 	}
 
-	function applyPreset(offsetMs: number) {
-		const now = Date.now();
-		windowAt = now;
-		until = utcLocal(now + offsetMs);
-		untilError = null;
+	function applyPreset(offsetMs: PresetOffsetMs) {
+		assert(offsetMs >= MINUTE_MS, 'preset offset must be at least one minute');
+		assert(offsetMs <= EXPIRY_MS_MAX, 'preset offset must not exceed EXPIRY_MS_MAX');
+		if (dialog.kind !== 'granting' || dialog.expiry.kind !== 'until') return;
+		const nowMs = Date.now();
+		const presetMs = wholeMinuteFloorMs(nowMs + offsetMs);
+		assert(presetMs >= nextWholeMinuteMs(nowMs), 'preset must not precede min expiry minute');
+		assert(presetMs <= maxExpiryMinuteMs(nowMs), 'preset must not exceed max expiry minute');
+		dialog.nowMs = nowMs;
+		dialog.expiry.raw = utcLocal(presetMs);
+		dialog.expiry.error = null;
 	}
 
 	function askRevoke(held: Permission) {
-		method = methodName(held.method) as Method;
-		asking = 'revoke';
-	}
-
-	function expiryProblem(): string | null {
-		if (!ends) return null;
-		if (expiry === null) return 'Enter when the permission ends in UTC.';
-		const now = Date.now();
-		const target = timestampDate(expiry).getTime();
-		if (target <= now) return 'Choose a UTC time in the future.';
-		if (target > now + EXPIRY_MAX_MS) {
-			return 'Choose a UTC time within 365 days (8,760 hours) from now.';
-		}
-		return null;
+		dialog = {
+			kind: 'revoking',
+			method: methodName(held.method) as Method
+		};
 	}
 
 	function validate(): boolean {
-		if (asking !== 'grant') return true;
-		methodError = method === '' ? 'Pick a permission to grant.' : null;
-		untilError = expiryProblem();
-		return methodError === null && untilError === null;
+		if (dialog.kind === 'revoking') return true;
+		if (dialog.kind !== 'granting') return false;
+		const nowMs = Date.now();
+		dialog.nowMs = nowMs;
+		dialog.methodError = dialog.method === '' ? 'Pick a permission to grant.' : null;
+		let grantExpiry: GrantExpiry | null;
+		if (dialog.expiry.kind === 'never') {
+			grantExpiry = { case: 'never', value: {} };
+		} else {
+			const checked = checkExpiry(dialog.expiry.raw, nowMs);
+			if (checked.kind === 'valid') {
+				dialog.expiry.error = null;
+				grantExpiry = { case: 'expiresAt', value: checked.timestamp };
+			} else {
+				dialog.expiry.error = checked.message;
+				grantExpiry = null;
+			}
+		}
+		if (dialog.method !== '' && grantExpiry !== null) {
+			dialog.submitted = { method: dialog.method, expiry: grantExpiry };
+			return true;
+		}
+		dialog.submitted = null;
+		return false;
 	}
 
 	async function confirm(proof: Proof) {
-		if (method === '') throw new UserError('Pick a permission.');
-		const path = methodPath(method);
-		if (asking === 'revoke') {
-			await api().revokePermission({ publicId, method: path, proof });
-			notice.show(`${method} is revoked.`);
-		} else {
-			if (ends && expiry === null) throw new UserError('Pick when the permission ends.');
+		if (dialog.kind === 'revoking') {
+			const revoked = dialog.method;
+			await api().revokePermission({ publicId, method: methodPath(revoked), proof });
+			notice.show(`${revoked} is revoked.`);
+		} else if (dialog.kind === 'granting') {
+			if (dialog.submitted === null) throw new UserError('Pick a permission.');
+			const { method, expiry } = dialog.submitted;
 			await api().grantPermission({
 				publicId,
-				method: path,
-				expiry:
-					expiry === null ? { case: 'never', value: {} } : { case: 'expiresAt', value: expiry },
+				method: methodPath(method),
+				expiry,
 				proof
 			});
 			notice.show(`${method} is granted.`);
+		} else {
+			return;
 		}
-		asking = null;
+		dialog = { kind: 'idle' };
 		await permissions.refresh();
 	}
 
@@ -233,62 +341,73 @@
 	</Loadable>
 </section>
 
-{#if asking !== null}
+{#if dialog.kind !== 'idle'}
 	<ConfirmDialog
-		title={asking === 'grant' ? 'Grant a permission?' : `Revoke ${method}?`}
-		confirmLabel={asking === 'grant' ? 'Grant permission' : 'Revoke permission'}
-		danger={asking === 'revoke'}
+		title={dialog.kind === 'granting' ? 'Grant a permission?' : `Revoke ${dialog.method}?`}
+		confirmLabel={dialog.kind === 'granting' ? 'Grant permission' : 'Revoke permission'}
+		danger={dialog.kind === 'revoking'}
 		stepUp="passkey"
 		{validate}
 		onconfirm={confirm}
-		onclose={() => (asking = null)}
+		onclose={() => (dialog = { kind: 'idle' })}
 	>
 		{#snippet effect()}
-			{#if asking === 'grant'}
+			{#if dialog.kind === 'granting'}
 				<p>
 					Admin <span class="serial">{short(publicId)}</span> can use this as soon as you confirm.
 				</p>
-			{:else if method !== ''}
+				{#if dialog.method === 'GrantPermission'}
+					<p class="banner warn">
+						With this one, they can give any permission to any other admin. Be sure you trust them.
+					</p>
+				{/if}
+			{:else if dialog.kind === 'revoking'}
 				<p>
 					Admin <span class="serial">{short(publicId)}</span> loses this at once: {meaningOf(
-						method
+						dialog.method
 					)}
 				</p>
 			{/if}
-			{#if asking === 'grant' && method === 'GrantPermission'}
-				<p class="banner warn">
-					With this one, they can give any permission to any other admin. Be sure you trust them.
-				</p>
-			{/if}
 		{/snippet}
-		{#if asking === 'grant'}
+		{#if dialog.kind === 'granting'}
+			{const grant = $derived(dialog)}
 			<Field
 				label="Permission"
-				error={methodError}
-				hint={method === '' ? undefined : meaningOf(method)}
+				error={grant.methodError}
+				hint={grant.method === '' ? undefined : meaningOf(grant.method)}
 			>
 				{#snippet children(control)}
-					<select {...control} required bind:value={method} onchange={() => (methodError = null)}>
+					<select
+						{...control}
+						required
+						bind:value={grant.method}
+						onchange={() => (grant.methodError = null)}
+					>
 						<option value="" disabled>Pick one</option>
 						{#each grantable as one (one)}<option value={one}>{one}</option>{/each}
 					</select>
 				{/snippet}
 			</Field>
 			<label class="choice">
-				<input type="checkbox" bind:checked={ends} onchange={toggleEnds} />
+				<input
+					type="checkbox"
+					checked={grant.expiry.kind === 'until'}
+					onchange={(event) => setEnds(event.currentTarget.checked)}
+				/>
 				<span>End it at a set time</span>
 			</label>
-			{#if ends}
-				<Field label="Ends at (UTC)" error={untilError} hint={EXPIRY_HINT}>
+			{#if grant.expiry.kind === 'until'}
+				{const until = $derived(grant.expiry)}
+				<Field label="Ends at (UTC)" error={until.error} hint={EXPIRY_HINT}>
 					{#snippet children(control)}
 						<input
 							{...control}
 							type="datetime-local"
 							required
-							min={minUntil}
-							max={maxUntil}
-							bind:value={until}
-							oninput={() => (untilError = null)}
+							min={utcLocal(nextWholeMinuteMs(grant.nowMs))}
+							max={utcLocal(maxExpiryMinuteMs(grant.nowMs))}
+							bind:value={until.raw}
+							oninput={() => (until.error = null)}
 						/>
 					{/snippet}
 				</Field>
