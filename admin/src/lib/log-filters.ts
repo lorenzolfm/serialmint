@@ -47,7 +47,7 @@ function parseResult(raw: string | null): LogResult {
 	return raw === 'ok' || raw === 'failed' || raw === 'any' ? raw : 'any';
 }
 
-function parseTime(raw: string | null): UtcMinute | '' {
+export function parseUtcMinute(raw: string | null): UtcMinute | '' {
 	if (raw === null) return '';
 	const trimmed = raw.trim();
 	const parts = UTC_MINUTE_PATTERN.exec(trimmed);
@@ -77,8 +77,8 @@ function parseChangesOnly(raw: string | null): boolean {
 }
 
 export function isInvertedRange(from: string, to: string): boolean {
-	const start = parseTime(from);
-	const end = parseTime(to);
+	const start = parseUtcMinute(from);
+	const end = parseUtcMinute(to);
 	return start !== '' && end !== '' && start > end;
 }
 
@@ -89,8 +89,8 @@ export function normalizeLogFilters(filters: LogFilters): NormalizedLogFilters {
 		method,
 		admin: filters.admin.trim(),
 		result: parseResult(filters.result),
-		from: parseTime(filters.from),
-		to: parseTime(filters.to),
+		from: parseUtcMinute(filters.from),
+		to: parseUtcMinute(filters.to),
 		changesOnly: readOnly ? false : filters.changesOnly
 	};
 	if (normalized.method !== '' && isReadOnly(normalized.method)) {
@@ -100,8 +100,8 @@ export function normalizeLogFilters(filters: LogFilters): NormalizedLogFilters {
 }
 
 export function parseLogFilters(params: Pick<URLSearchParams, 'get'>): LogFilters {
-	const parsedFrom = parseTime(params.get('from'));
-	const parsedTo = parseTime(params.get('to'));
+	const parsedFrom = parseUtcMinute(params.get('from'));
+	const parsedTo = parseUtcMinute(params.get('to'));
 	const inverted = parsedFrom !== '' && parsedTo !== '' && parsedFrom > parsedTo;
 	const from = inverted ? '' : parsedFrom;
 	const to = inverted ? '' : parsedTo;

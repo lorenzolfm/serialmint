@@ -8,6 +8,8 @@ import { at, ME, OTHER, sent, signedIn } from './backend.ts';
 import { choose, press, submit, type } from './page.ts';
 
 const NOW = new Date('2026-12-27T02:55:00Z');
+const TOKEN_A = '01955555-5555-7555-8555-555555555555';
+const TOKEN_B = '01955555-5555-7555-8555-555555555556';
 const children = createRawSnippet(() => ({ render: () => '<p>Inside</p>' }));
 const encoder = new TextEncoder();
 
@@ -59,8 +61,8 @@ test('renders calls newest first with badges, metadata, and redacted args', asyn
 	const listMcpCalls = vi.fn(() => ({
 		calls: [
 			{
-				id: 5n,
-				tokenPublicId: 'tok_9f2a111122224c1e',
+				id: 7n,
+				tokenPublicId: TOKEN_A,
 				tokenName: 'ops-readonly',
 				adminPublicId: ME,
 				tool: 'get_solvency',
@@ -77,8 +79,8 @@ test('renders calls newest first with badges, metadata, and redacted args', asyn
 				outcome: outcome('answered')
 			},
 			{
-				id: 4n,
-				tokenPublicId: 'tok_3d8e111122227a91',
+				id: 6n,
+				tokenPublicId: TOKEN_B,
 				tokenName: 'ci-audit',
 				adminPublicId: OTHER,
 				tool: 'list_keysets',
@@ -87,8 +89,8 @@ test('renders calls newest first with badges, metadata, and redacted args', asyn
 				outcome: outcome('invalidArguments')
 			},
 			{
-				id: 3n,
-				tokenPublicId: 'tok_3d8e111122227a91',
+				id: 5n,
+				tokenPublicId: TOKEN_B,
 				tokenName: 'ci-audit',
 				adminPublicId: OTHER,
 				tool: 'list_pending_melts',
@@ -97,8 +99,8 @@ test('renders calls newest first with badges, metadata, and redacted args', asyn
 				outcome: outcome('refused')
 			},
 			{
-				id: 2n,
-				tokenPublicId: 'tok_3d8e111122227a91',
+				id: 4n,
+				tokenPublicId: TOKEN_B,
 				tokenName: 'ci-audit',
 				adminPublicId: OTHER,
 				tool: 'get_controls',
@@ -107,14 +109,34 @@ test('renders calls newest first with badges, metadata, and redacted args', asyn
 				outcome: outcome('forbidden')
 			},
 			{
-				id: 1n,
-				tokenPublicId: 'tok_3d8e111122227a91',
+				id: 3n,
+				tokenPublicId: TOKEN_B,
 				tokenName: 'ci-audit',
 				adminPublicId: OTHER,
 				tool: 'list_crons',
-				arguments: jsonBytes({}),
+				arguments: new Uint8Array([0xff, 0xfe, 0x00, 0xab]),
 				at: at('2026-12-27T02:45:00Z'),
 				outcome: outcome('failed')
+			},
+			{
+				id: 2n,
+				tokenPublicId: TOKEN_B,
+				tokenName: 'ci-audit',
+				adminPublicId: OTHER,
+				tool: 'get_activity',
+				arguments: new Uint8Array(),
+				at: at('2026-12-27T02:44:00Z'),
+				outcome: undefined
+			},
+			{
+				id: 1n,
+				tokenPublicId: TOKEN_B,
+				tokenName: 'ci-audit',
+				adminPublicId: OTHER,
+				tool: 'list_dead_messages',
+				arguments: new Uint8Array(),
+				at: at('2026-12-27T02:43:00Z'),
+				outcome: { kind: { case: undefined } }
 			}
 		]
 	}));
@@ -136,19 +158,29 @@ test('renders calls newest first with badges, metadata, and redacted args', asyn
 	expect(region.getAttribute('tabindex')).toBe('0');
 
 	const rows = within(region).getAllByRole('row').slice(1);
-	expect(rows).toHaveLength(5);
+	expect(rows).toHaveLength(7);
 
-	const [firstRow, secondRow, thirdRow, fourthRow, fifthRow] = rows;
-	if (!firstRow || !secondRow || !thirdRow || !fourthRow || !fifthRow) {
-		throw new Error('expected five call rows');
+	const [firstRow, secondRow, thirdRow, fourthRow, fifthRow, sixthRow, seventhRow] = rows;
+	if (!firstRow || !secondRow || !thirdRow || !fourthRow || !fifthRow || !sixthRow || !seventhRow) {
+		throw new Error('expected seven call rows');
 	}
 	expect(firstRow.textContent).toContain('2026-12-27 02:54:12 UTC');
 	expect(firstRow.textContent).toContain('ops-readonly');
 	expect(firstRow.textContent).toContain('commit');
 	expect(firstRow.textContent).toContain('trace');
 	expect(firstRow.textContent).toContain('deadbeef01020304');
-	expect(within(firstRow).getByRole('button', { name: /token ID for ops-readonly/ })).toBeTruthy();
-	expect(within(firstRow).getByRole('button', { name: /admin ID for ops-readonly/ })).toBeTruthy();
+	expect(
+		within(firstRow).getByRole('button', { name: 'Copy token ID for ops-readonly call 7' })
+	).toBeTruthy();
+	expect(
+		within(firstRow).getByRole('button', { name: 'Copy admin ID for ops-readonly call 7' })
+	).toBeTruthy();
+	expect(
+		within(secondRow).getByRole('button', { name: 'Copy token ID for ci-audit call 6' })
+	).toBeTruthy();
+	expect(
+		within(thirdRow).getByRole('button', { name: 'Copy token ID for ci-audit call 5' })
+	).toBeTruthy();
 
 	expect(within(firstRow).getByText('Answered').closest('.badge')?.className).toContain('good');
 	expect(within(secondRow).getByText('Invalid arguments').closest('.badge')?.className).toContain(
@@ -157,6 +189,8 @@ test('renders calls newest first with badges, metadata, and redacted args', asyn
 	expect(within(thirdRow).getByText('Refused').closest('.badge')?.className).toContain('warn');
 	expect(within(fourthRow).getByText('Forbidden').closest('.badge')?.className).toContain('bad');
 	expect(within(fifthRow).getByText('Failed').closest('.badge')?.className).toContain('bad');
+	expect(within(sixthRow).getByText('Unanswered').closest('.badge')?.className).toContain('warn');
+	expect(within(seventhRow).getByText('Unknown').closest('.badge')?.className).toContain('plain');
 
 	const details = firstRow.querySelector('details');
 	expect(details).not.toBeNull();
@@ -172,6 +206,9 @@ test('renders calls newest first with badges, metadata, and redacted args', asyn
 	expect(preText).not.toContain('lnbc100n1');
 	expect(preText).not.toContain('operator@example.com');
 	expect(preText).not.toContain('cashuAsecretproofvalue');
+
+	await fireEvent.click(within(fifthRow).getByText('Show arguments'));
+	expect(fifthRow.querySelector('pre')?.textContent).toBe('0xfffe00ab');
 });
 
 test('filters submit matching ListMcpCallsRequest fields and Clear resets them', async () => {
@@ -181,9 +218,10 @@ test('filters submit matching ListMcpCallsRequest fields and Clear resets them',
 	await waitFor(() => expect(listMcpCalls).toHaveBeenCalledTimes(1));
 
 	const form = screen.getByRole('form', { name: 'Search MCP calls' });
-	await type('Token ID', '  tok_9f2a4c1e  ', form);
+	expect(within(form).getByLabelText<HTMLInputElement>('Token ID').placeholder).toBe('');
+	await type('Token ID', `  ${TOKEN_A}  `, form);
 	await type('Tool', '  get_solvency  ', form);
-	await choose('Outcome', 'invalid_arguments', form);
+	await choose('Outcome', 'invalidArguments', form);
 	await type('From (UTC)', '2026-12-27T01:00', form);
 	await type('To (UTC)', '2026-12-27T02:00', form);
 	await submit(form.parentElement ?? document.body);
@@ -191,7 +229,7 @@ test('filters submit matching ListMcpCallsRequest fields and Clear resets them',
 	await waitFor(() => expect(listMcpCalls).toHaveBeenCalledTimes(2));
 	expect(sent(listMcpCalls, 1)).toMatchObject({
 		order: { direction: { case: 'desc', value: {} } },
-		tokenPublicId: 'tok_9f2a4c1e',
+		tokenPublicId: TOKEN_A,
 		tools: ['get_solvency'],
 		outcomes: [{ kind: { case: 'invalidArguments', value: {} } }],
 		from: at('2026-12-27T01:00:00Z'),
@@ -229,6 +267,17 @@ test('inverted UTC range shows alert and blocks listMcpCalls submission', async 
 
 	const alert = screen.getByRole('alert');
 	expect(alert.textContent).toContain('From (UTC) must be at or before To (UTC).');
+	expect(listMcpCalls).toHaveBeenCalledTimes(1);
+
+	await type('To (UTC)', '2026-12-27T04:00', form);
+	expect(screen.queryByRole('alert')).toBeNull();
+	await type('To (UTC)', '2026-12-27T02:00', form);
+	expect(screen.queryByRole('alert')).toBeNull();
+
+	const invalid = new Event('invalid', { cancelable: true });
+	await fireEvent(within(form).getByLabelText('From (UTC)'), invalid);
+	expect(invalid.defaultPrevented).toBe(true);
+	expect(screen.getByRole('alert').textContent).toContain('From (UTC) must be at or before');
 	expect(listMcpCalls).toHaveBeenCalledTimes(1);
 });
 
@@ -306,7 +355,7 @@ test('Load more appends older pages via before cursor and Refresh keeps filters'
 	expect(sent(listMcpCalls, 1)).toMatchObject({ before: 20n });
 
 	const form = screen.getByRole('form', { name: 'Search MCP calls' });
-	await type('Token ID', 'tok_filtered', form);
+	await type('Token ID', TOKEN_B, form);
 	await choose('Outcome', 'forbidden', form);
 	await submit(form.parentElement ?? document.body);
 	await screen.findByText('get_controls');
@@ -315,7 +364,7 @@ test('Load more appends older pages via before cursor and Refresh keeps filters'
 	await waitFor(() => expect(listMcpCalls).toHaveBeenCalledTimes(4));
 	const refreshed = sent(listMcpCalls, 3) as Record<string, unknown>;
 	expect(refreshed).toMatchObject({
-		tokenPublicId: 'tok_filtered',
+		tokenPublicId: TOKEN_B,
 		outcomes: [{ kind: { case: 'forbidden', value: {} } }]
 	});
 	expect(refreshed.before).toBeUndefined();

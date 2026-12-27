@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { timestampDate } from '@bufbuild/protobuf/wkt';
+	import type { Timestamp } from '@bufbuild/protobuf/wkt';
 	import { onMount } from 'svelte';
 	import Badge from '#lib/components/Badge.svelte';
 	import Gate from '#lib/components/Gate.svelte';
@@ -12,15 +12,17 @@
 	import { api } from '#lib/api/client.ts';
 	import { dateTime, short, utcTimestamp } from '#lib/format.ts';
 	import type { McpCall, McpCallOutcome } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
+	import { isInvertedRange, parseUtcMinute } from '#lib/log-filters.ts';
+	import type { UtcMinute } from '#lib/log-filters.ts';
 	import { redactJson } from '#lib/redact.ts';
 	import { Paged } from '#lib/state/loaded.svelte.ts';
 	import { session } from '#lib/state/session.svelte.ts';
 
-	type OutcomeFilter = '' | 'answered' | 'invalid_arguments' | 'refused' | 'forbidden' | 'failed';
 	type OutcomeCase = Exclude<McpCallOutcome['kind']['case'], undefined>;
+	type OutcomeFilter = '' | OutcomeCase;
 	type BadgeTone = 'good' | 'warn' | 'bad' | 'plain';
 
-	interface Filters {
+	interface DraftFilters {
 		tokenPublicId: string;
 		tool: string;
 		outcome: OutcomeFilter;
@@ -28,7 +30,17 @@
 		to: string;
 	}
 
-	const DEFAULT_FILTERS: Readonly<Filters> = {
+	interface AppliedFilters {
+		readonly tokenPublicId: string;
+		readonly tool: string;
+		readonly outcome: OutcomeFilter;
+		readonly from: UtcMinute | '';
+		readonly to: UtcMinute | '';
+	}
+
+	const CLOCK_TICK_MS = 15_000;
+
+	const DEFAULT_FILTERS: AppliedFilters = {
 		tokenPublicId: '',
 		tool: '',
 		outcome: '',
@@ -36,22 +48,13 @@
 		to: ''
 	};
 
-	const OUTCOME_OPTIONS: readonly { readonly value: OutcomeFilter; readonly label: string }[] = [
-		{ value: '', label: 'Any' },
-		{ value: 'answered', label: 'Answered' },
-		{ value: 'invalid_arguments', label: 'Invalid arguments' },
-		{ value: 'refused', label: 'Refused' },
-		{ value: 'forbidden', label: 'Forbidden' },
-		{ value: 'failed', label: 'Failed' }
+	const OUTCOME_CASES: readonly OutcomeCase[] = [
+		'answered',
+		'invalidArguments',
+		'refused',
+		'forbidden',
+		'failed'
 	];
-
-	const OUTCOME_CASES: Readonly<Record<Exclude<OutcomeFilter, ''>, OutcomeCase>> = {
-		answered: 'answered',
-		invalid_arguments: 'invalidArguments',
-		refused: 'refused',
-		forbidden: 'forbidden',
-		failed: 'failed'
-	};
 
 	const OUTCOME_BADGES: Readonly<
 		Record<OutcomeCase, { readonly tone: BadgeTone; readonly label: string }>
@@ -63,58 +66,95 @@
 		failed: { tone: 'bad', label: 'Failed' }
 	};
 
-	const decoder = new TextDecoder();
+	const OUTCOME_OPTIONS: readonly { readonly value: OutcomeFilter; readonly label: string }[] = [
+		{ value: '', label: 'Any' },
+		...OUTCOME_CASES.map((value) => ({ value, label: OUTCOME_BADGES[value].label }))
+	];
+
+	const decoder = new TextDecoder('utf-8', { fatal: true });
+
+	function assert(condition: boolean, message: string): asserts condition {
+		if (!condition) throw new Error(message);
+	}
+
+	assert(
+		OUTCOME_CASES.length === Object.keys(OUTCOME_BADGES).length,
+		'OUTCOME_CASES must list every McpCallOutcome variant'
+	);
+	assert(
+		new Set(OUTCOME_CASES).size === OUTCOME_CASES.length,
+		'OUTCOME_CASES must not repeat variants'
+	);
 
 	function utcNow(at: Date = new Date()): string {
+		assert(Number.isFinite(at.getTime()), 'utcNow requires a finite Date');
 		return `${at.toISOString().slice(0, 16).replace('T', ' ')} UTC`;
 	}
 
-	function isInverted(from: string, to: string): boolean {
-		const start = utcTimestamp(from);
-		const end = utcTimestamp(to);
-		return (
-			start !== null &&
-			end !== null &&
-			timestampDate(start).getTime() > timestampDate(end).getTime()
-		);
+	function requireUtcTimestamp(minute: UtcMinute | ''): Timestamp | undefined {
+		if (minute === '') return undefined;
+		const parsed = utcTimestamp(minute);
+		assert(parsed !== null, 'validated UTC minute must convert to a Timestamp');
+		return parsed;
+	}
+
+	function normalizeFilters(draft: DraftFilters): AppliedFilters {
+		const from = parseUtcMinute(draft.from);
+		const to = parseUtcMinute(draft.to);
+		assert(!isInvertedRange(from, to), 'applied filters cannot have an inverted UTC range');
+		return {
+			tokenPublicId: draft.tokenPublicId.trim(),
+			tool: draft.tool.trim(),
+			outcome: draft.outcome,
+			from,
+			to
+		};
 	}
 
 	function outcomeDisplay(outcome: McpCallOutcome | undefined): {
 		readonly tone: BadgeTone;
 		readonly label: string;
 	} {
-		const kind = outcome?.kind.case;
+		if (outcome === undefined) return { tone: 'warn', label: 'Unanswered' };
+		const kind = outcome.kind.case;
 		return kind === undefined ? { tone: 'plain', label: 'Unknown' } : OUTCOME_BADGES[kind];
 	}
 
-	function formatArguments(bytes: Uint8Array): string {
-		return redactJson(decoder.decode(bytes));
-	}
-
 	function formatHex(bytes: Uint8Array): string {
-		return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+		const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+		assert(hex.length === bytes.length * 2, 'hex output must hold two characters per byte');
+		return hex;
 	}
 
-	let form = $state<Filters>({ ...DEFAULT_FILTERS });
-	let applied = $state<Filters>({ ...DEFAULT_FILTERS });
+	function formatArguments(bytes: Uint8Array): string {
+		try {
+			return redactJson(decoder.decode(bytes));
+		} catch {
+			return `0x${formatHex(bytes)}`;
+		}
+	}
+
+	let form = $state<DraftFilters>({ ...DEFAULT_FILTERS });
+	let applied = $state<AppliedFilters>(DEFAULT_FILTERS);
 	let now = $state(utcNow());
 	let rangeAlert = $state(false);
 
-	const inverted = $derived(isInverted(form.from, form.to));
+	const inverted = $derived(isInvertedRange(form.from, form.to));
 
 	const calls = new Paged<McpCall, bigint>(async (before, signal) => {
+		assert(
+			!isInvertedRange(applied.from, applied.to),
+			'listMcpCalls cannot send an inverted UTC range'
+		);
 		const answer = await api().listMcpCalls(
 			{
 				before,
 				order: { direction: { case: 'desc', value: {} } },
 				tokenPublicId: applied.tokenPublicId === '' ? undefined : applied.tokenPublicId,
 				tools: applied.tool === '' ? [] : [applied.tool],
-				outcomes:
-					applied.outcome === ''
-						? []
-						: [{ kind: { case: OUTCOME_CASES[applied.outcome], value: {} } }],
-				from: utcTimestamp(applied.from) ?? undefined,
-				to: utcTimestamp(applied.to) ?? undefined
+				outcomes: applied.outcome === '' ? [] : [{ kind: { case: applied.outcome, value: {} } }],
+				from: requireUtcTimestamp(applied.from),
+				to: requireUtcTimestamp(applied.to)
 			},
 			{ signal }
 		);
@@ -127,12 +167,16 @@
 		if (session.can('ListMcpCalls')) void calls.refresh();
 		const timer = setInterval(() => {
 			now = utcNow();
-		}, 15_000);
+		}, CLOCK_TICK_MS);
 		return () => {
 			clearInterval(timer);
 			calls.stop();
 		};
 	});
+
+	function clearRangeAlert() {
+		rangeAlert = false;
+	}
 
 	function refuseInverted(event: Event) {
 		if (!inverted) return;
@@ -147,19 +191,13 @@
 			return;
 		}
 		rangeAlert = false;
-		applied = {
-			tokenPublicId: form.tokenPublicId.trim(),
-			tool: form.tool.trim(),
-			outcome: form.outcome,
-			from: form.from,
-			to: form.to
-		};
+		applied = normalizeFilters(form);
 		void calls.refresh();
 	}
 
 	function clear() {
 		form = { ...DEFAULT_FILTERS };
-		applied = { ...DEFAULT_FILTERS };
+		applied = DEFAULT_FILTERS;
 		rangeAlert = false;
 		void calls.refresh();
 	}
@@ -187,13 +225,7 @@
 	>
 		<label class="field">
 			<span>Token ID</span>
-			<input
-				type="text"
-				autocomplete="off"
-				spellcheck="false"
-				placeholder="tok_…"
-				bind:value={form.tokenPublicId}
-			/>
+			<input type="text" autocomplete="off" spellcheck="false" bind:value={form.tokenPublicId} />
 		</label>
 		<label class="field">
 			<span>Tool</span>
@@ -215,11 +247,21 @@
 		</label>
 		<label class="field">
 			<span>From (UTC)</span>
-			<input type="datetime-local" max={form.to || undefined} bind:value={form.from} />
+			<input
+				type="datetime-local"
+				max={form.to || undefined}
+				bind:value={form.from}
+				oninput={clearRangeAlert}
+			/>
 		</label>
 		<label class="field">
 			<span>To (UTC)</span>
-			<input type="datetime-local" min={form.from || undefined} bind:value={form.to} />
+			<input
+				type="datetime-local"
+				min={form.from || undefined}
+				bind:value={form.to}
+				oninput={clearRangeAlert}
+			/>
 		</label>
 		{#if rangeAlert && inverted}
 			<p class="full banner bad small" role="alert">From (UTC) must be at or before To (UTC).</p>
@@ -261,7 +303,9 @@
 							{#each page.rows as call (call.id)}
 								{const badge = $derived(outcomeDisplay(call.outcome))}
 								{const trace = $derived(
-									call.traceId && call.traceId.length > 0 ? formatHex(call.traceId) : null
+									call.traceId !== undefined && call.traceId.length > 0
+										? formatHex(call.traceId)
+										: null
 								)}
 								<tr>
 									<td class="when">{dateTime(call.at)}</td>
@@ -270,14 +314,14 @@
 										<p class="small">
 											<Identifier
 												value={call.tokenPublicId}
-												label="token ID for {call.tokenName}"
+												label="token ID for {call.tokenName} call {call.id}"
 											/>
 										</p>
 										<p class="small soft">
 											by
 											<Identifier
 												value={call.adminPublicId}
-												label="admin ID for {call.tokenName}"
+												label="admin ID for {call.tokenName} call {call.id}"
 											/>
 										</p>
 									</td>

@@ -55,3 +55,20 @@ test('ListMcpCallsRequest with only unset outcomes omits the Outcomes entry', ()
 
 	expect(loggedRequest(methodPath('ListMcpCalls'), body)).toEqual([]);
 });
+
+test('ListMcpCallsRequest formats cursor, page size, and ascending order cleanly', () => {
+	const body = toBinary(
+		ListMcpCallsRequestSchema,
+		create(ListMcpCallsRequestSchema, {
+			after: 12n,
+			pageSize: 25,
+			order: { direction: { case: 'asc', value: {} } }
+		})
+	);
+
+	expect(loggedRequest(methodPath('ListMcpCalls'), body)).toEqual([
+		['After', '12'],
+		['Page size', '25'],
+		['Order · Direction', 'Asc']
+	]);
+});

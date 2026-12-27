@@ -33,12 +33,16 @@ function joinLabel(prefix: readonly string[], part: string): string {
 	return [...prefix, part].join(' · ');
 }
 
+function assert(condition: boolean, message: string): asserts condition {
+	if (!condition) throw new Error(message);
+}
+
 function emptyOneofVariant(value: unknown, schema: DescMessage | undefined): string | null {
 	if (!isRecord(value) || schema === undefined) return null;
 	const entries = Object.entries(value);
 	if (entries.length !== 1) return null;
 	const [first] = entries;
-	if (first === undefined) return null;
+	assert(first !== undefined, 'single-entry record must contain its first entry');
 	const [key, inner] = first;
 	if (!isRecord(inner) || Object.keys(inner).length > 0) return null;
 	const field = schema.fields.find((candidate) => candidate.jsonName === key);
