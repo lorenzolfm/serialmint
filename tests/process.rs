@@ -1427,7 +1427,7 @@ async fn doctor_and_serve_reject_readonly_and_invoice_macaroons() {
 }
 
 #[tokio::test]
-async fn a_paying_macaroon_that_lnd_refuses_is_a_warning_and_the_mint_still_serves() {
+async fn a_paying_macaroon_that_lnd_refuses_fails_doctor_and_the_mint_still_serves() {
     const REFUSED: &str = "0f0e0d0c0b0a0908";
     let test_database = database::testing::test_database().await;
     let unpaying = [
@@ -1460,10 +1460,10 @@ async fn a_paying_macaroon_that_lnd_refuses_is_a_warning_and_the_mint_still_serv
         .unwrap()
         .unwrap();
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert!(output.status.success(), "{report}");
+    assert_eq!(output.status.code(), Some(1), "{report}");
     let mut checks = report["checks"].as_array().unwrap().iter();
     let probe = checks.find(|item| item["name"] == "lnd_probe").unwrap();
-    assert_eq!(probe["status"], "warn", "{probe}");
+    assert_eq!(probe["status"], "fail", "{probe}");
     assert!(probe["detail"].as_str().unwrap().contains("LND_PAY_MACAROON"), "{probe}");
 }
 
@@ -2078,7 +2078,7 @@ async fn doctor_probes_paying_macaroon_when_database_is_unmigrated_or_unavailabl
         .iter()
         .find(|item| item["name"] == "lnd_probe")
         .unwrap();
-    assert_eq!(unmigrated_probe["status"], "warn", "{unmigrated_probe}");
+    assert_eq!(unmigrated_probe["status"], "fail", "{unmigrated_probe}");
     let unmigrated_detail = unmigrated_probe["detail"].as_str().unwrap();
     assert!(unmigrated_detail.contains("waits for migrations"), "{unmigrated_probe}");
     assert!(unmigrated_detail.contains("LND_PAY_MACAROON"), "{unmigrated_probe}");
@@ -2103,7 +2103,7 @@ async fn doctor_probes_paying_macaroon_when_database_is_unmigrated_or_unavailabl
         .iter()
         .find(|item| item["name"] == "lnd_probe")
         .unwrap();
-    assert_eq!(unavailable_probe["status"], "warn", "{unavailable_probe}");
+    assert_eq!(unavailable_probe["status"], "fail", "{unavailable_probe}");
     let unavailable_detail = unavailable_probe["detail"].as_str().unwrap();
     assert!(unavailable_detail.contains("no database"), "{unavailable_probe}");
     assert!(unavailable_detail.contains("LND_PAY_MACAROON"), "{unavailable_probe}");

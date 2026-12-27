@@ -667,12 +667,15 @@ fn with_pay_macaroon_probe(
     checked: crate::readiness::CheckResult,
     probed: Result<(), serialmint::lightning::LightningError>,
 ) -> crate::readiness::CheckResult {
+    assert_eq!(checked.name, "lnd_probe");
+    assert_ne!(checked.status, crate::readiness::CheckStatus::Skip);
+    assert_ne!(checked.detail, "");
     let Err(error) = probed else {
         return checked;
     };
     crate::readiness::CheckResult {
         name: checked.name,
-        status: checked.status.max(crate::readiness::CheckStatus::Warn),
+        status: crate::readiness::CheckStatus::Fail,
         detail: format!("{}; {error}", checked.detail),
     }
 }
@@ -1534,5 +1537,92 @@ mx1J1A==
         );
         assert_eq!(invalid_pools.status, crate::readiness::CheckStatus::Skip);
         assert!(invalid_pools.detail.contains("database pool settings"), "{invalid_pools:?}");
+    }
+
+    #[test]
+    fn pay_macaroon_probe_failure_fails_lnd_probe_and_success_preserves_status() {
+        let base = |status, detail: &str| crate::readiness::CheckResult {
+            name: "lnd_probe",
+            status,
+            detail: detail.to_owned(),
+        };
+        let failure = || {
+            serialmint::lightning::LightningError::InvalidConfiguration(
+                "LND_PAY_MACAROON failed live ChannelBalance".to_owned(),
+            )
+        };
+
+        let passed = crate::doctor::with_pay_macaroon_probe(
+            base(
+                crate::readiness::CheckStatus::Pass,
+                "LND identity matches and macaroon has all required permissions",
+            ),
+            Ok(()),
+        );
+        assert_eq!(passed.name, "lnd_probe");
+        assert_eq!(passed.status, crate::readiness::CheckStatus::Pass, "{passed:?}");
+        assert_eq!(passed.detail, "LND identity matches and macaroon has all required permissions");
+
+        let failed_from_pass = crate::doctor::with_pay_macaroon_probe(
+            base(
+                crate::readiness::CheckStatus::Pass,
+                "LND identity matches and macaroon has all required permissions",
+            ),
+            Err(failure()),
+        );
+        assert_eq!(failed_from_pass.name, "lnd_probe");
+        assert_eq!(
+            failed_from_pass.status,
+            crate::readiness::CheckStatus::Fail,
+            "{failed_from_pass:?}"
+        );
+        assert!(failed_from_pass.detail.contains("LND identity matches"), "{failed_from_pass:?}");
+        assert!(
+            failed_from_pass.detail.contains("LND_PAY_MACAROON failed live ChannelBalance"),
+            "{failed_from_pass:?}"
+        );
+
+        let warned = crate::doctor::with_pay_macaroon_probe(
+            base(
+                crate::readiness::CheckStatus::Warn,
+                "LND reachable but no database to check the node identity",
+            ),
+            Ok(()),
+        );
+        assert_eq!(warned.status, crate::readiness::CheckStatus::Warn, "{warned:?}");
+        assert_eq!(warned.detail, "LND reachable but no database to check the node identity");
+
+        let failed_from_warn = crate::doctor::with_pay_macaroon_probe(
+            base(
+                crate::readiness::CheckStatus::Warn,
+                "LND reachable but no database to check the node identity",
+            ),
+            Err(failure()),
+        );
+        assert_eq!(
+            failed_from_warn.status,
+            crate::readiness::CheckStatus::Fail,
+            "{failed_from_warn:?}"
+        );
+        assert!(failed_from_warn.detail.contains("no database"), "{failed_from_warn:?}");
+        assert!(
+            failed_from_warn.detail.contains("LND_PAY_MACAROON failed live ChannelBalance"),
+            "{failed_from_warn:?}"
+        );
+
+        let failed_from_fail = crate::doctor::with_pay_macaroon_probe(
+            base(crate::readiness::CheckStatus::Fail, "LND identity mismatch"),
+            Err(failure()),
+        );
+        assert_eq!(
+            failed_from_fail.status,
+            crate::readiness::CheckStatus::Fail,
+            "{failed_from_fail:?}"
+        );
+        assert!(failed_from_fail.detail.contains("LND identity mismatch"), "{failed_from_fail:?}");
+        assert!(
+            failed_from_fail.detail.contains("LND_PAY_MACAROON failed live ChannelBalance"),
+            "{failed_from_fail:?}"
+        );
     }
 }
