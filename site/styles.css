@@ -790,7 +790,7 @@ footer {
     content: "+";
     content: "+" / "";
     display: grid;
-    place-items: center;
+    place-content: center;
     background: none;
     color: currentcolor;
     line-height: 1;
