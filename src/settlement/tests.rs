@@ -160,16 +160,30 @@ fn as_lightning(
 fn subscriber_defaults_and_bounds_match_contract() {
     let default = crate::settlement::Subscriber::default();
     assert_eq!(default, crate::settlement::Subscriber::new());
-    assert_eq!(default.retry_after, crate::settlement::RETRY_AFTER);
-    assert_eq!(default.open_wait_max, crate::settlement::OPEN_WAIT_MAX);
-    assert_eq!(default.sync_heartbeat, crate::settlement::SYNC_HEARTBEAT);
+    assert_eq!(default.retry_after(), crate::settlement::RETRY_AFTER);
+    assert_eq!(default.open_wait_max(), crate::settlement::OPEN_WAIT_MAX);
+    assert_eq!(default.sync_heartbeat(), crate::settlement::SYNC_HEARTBEAT);
     let custom = default
-        .retry_after(FAST_RETRY)
-        .open_wait_max(FAST_OPEN_WAIT)
-        .sync_heartbeat(FAST_HEARTBEAT);
-    assert_eq!(custom.retry_after, FAST_RETRY);
-    assert_eq!(custom.open_wait_max, FAST_OPEN_WAIT);
-    assert_eq!(custom.sync_heartbeat, FAST_HEARTBEAT);
+        .with_retry_after(FAST_RETRY)
+        .with_open_wait_max(FAST_OPEN_WAIT)
+        .with_sync_heartbeat(FAST_HEARTBEAT);
+    assert_eq!(custom.retry_after(), FAST_RETRY);
+    assert_eq!(custom.open_wait_max(), FAST_OPEN_WAIT);
+    assert_eq!(custom.sync_heartbeat(), FAST_HEARTBEAT);
+    let least = default
+        .with_retry_after(crate::settlement::RETRY_AFTER_MIN)
+        .with_open_wait_max(crate::settlement::OPEN_WAIT_MIN)
+        .with_sync_heartbeat(crate::settlement::SYNC_HEARTBEAT_MIN);
+    assert_eq!(least.retry_after(), crate::settlement::RETRY_AFTER_MIN);
+    assert_eq!(least.open_wait_max(), crate::settlement::OPEN_WAIT_MIN);
+    assert_eq!(least.sync_heartbeat(), crate::settlement::SYNC_HEARTBEAT_MIN);
+    let most = default
+        .with_retry_after(crate::settlement::RETRY_AFTER_MAX)
+        .with_open_wait_max(crate::settlement::OPEN_WAIT_MAX)
+        .with_sync_heartbeat(crate::settlement::SYNC_HEARTBEAT_MAX);
+    assert_eq!(most.retry_after(), crate::settlement::RETRY_AFTER_MAX);
+    assert_eq!(most.open_wait_max(), crate::settlement::OPEN_WAIT_MAX);
+    assert_eq!(most.sync_heartbeat(), crate::settlement::SYNC_HEARTBEAT_MAX);
 
     let now = tokio::time::Instant::now();
     assert!(crate::settlement::pause_ended(now, now));
@@ -276,7 +290,9 @@ async fn burst_beyond_settled_batch_max_credits_all_in_bounded_batches() {
 
     let (stop, guard) = stop::new();
     let task = tokio::spawn(crate::settlement::run(
-        crate::settlement::Subscriber::new().retry_after(FAST_RETRY).open_wait_max(FAST_OPEN_WAIT),
+        crate::settlement::Subscriber::new()
+            .with_retry_after(FAST_RETRY)
+            .with_open_wait_max(FAST_OPEN_WAIT),
         database.clone(),
         as_lightning(&lightning),
         stop,
@@ -308,7 +324,9 @@ async fn stream_drop_and_rpc_failure_pause_resubscribe_from_db_cursor_without_lo
 
     let (stop, guard) = stop::new();
     let task = tokio::spawn(crate::settlement::run(
-        crate::settlement::Subscriber::new().retry_after(FAST_RETRY).open_wait_max(FAST_OPEN_WAIT),
+        crate::settlement::Subscriber::new()
+            .with_retry_after(FAST_RETRY)
+            .with_open_wait_max(FAST_OPEN_WAIT),
         database.clone(),
         as_lightning(&lightning),
         stop,
@@ -366,7 +384,9 @@ async fn stalled_open_and_out_of_order_streams_pause_resubscribe_and_preserve_al
     lightning.stall_next_subscribe();
     let (stop, guard) = stop::new();
     let task = tokio::spawn(crate::settlement::run(
-        crate::settlement::Subscriber::new().retry_after(FAST_RETRY).open_wait_max(FAST_OPEN_WAIT),
+        crate::settlement::Subscriber::new()
+            .with_retry_after(FAST_RETRY)
+            .with_open_wait_max(FAST_OPEN_WAIT),
         database.clone(),
         as_lightning(&lightning),
         stop,
@@ -387,7 +407,9 @@ async fn stalled_open_and_out_of_order_streams_pause_resubscribe_and_preserve_al
 
     let (stop, guard) = stop::new();
     let task = tokio::spawn(crate::settlement::run(
-        crate::settlement::Subscriber::new().retry_after(FAST_RETRY).open_wait_max(FAST_OPEN_WAIT),
+        crate::settlement::Subscriber::new()
+            .with_retry_after(FAST_RETRY)
+            .with_open_wait_max(FAST_OPEN_WAIT),
         database.clone(),
         as_lightning(&lightning),
         stop,
@@ -453,7 +475,7 @@ async fn stop_ends_subscriber_promptly_while_listening_paused_or_stalled() {
     lightning.fail_next_subscribe("temporarily unavailable");
     let (stop, guard) = stop::new();
     let task = tokio::spawn(crate::settlement::run(
-        crate::settlement::Subscriber::new().retry_after(std::time::Duration::from_mins(1)),
+        crate::settlement::Subscriber::new().with_retry_after(std::time::Duration::from_mins(1)),
         database.clone(),
         as_lightning(&lightning),
         stop,
@@ -534,7 +556,9 @@ async fn backstop_cron_credits_settlements_while_subscriber_is_down_and_reconnec
 
     let (stop, guard) = stop::new();
     let task = tokio::spawn(crate::settlement::run(
-        crate::settlement::Subscriber::new().retry_after(FAST_RETRY).open_wait_max(FAST_OPEN_WAIT),
+        crate::settlement::Subscriber::new()
+            .with_retry_after(FAST_RETRY)
+            .with_open_wait_max(FAST_OPEN_WAIT),
         database.clone(),
         as_lightning(&lightning),
         stop,
@@ -595,7 +619,9 @@ async fn subscriber_records_sync_watermark_when_idle_allowing_purge_past_grace()
 
     let (stop, guard) = stop::new();
     let task = tokio::spawn(crate::settlement::run(
-        crate::settlement::Subscriber::new().retry_after(FAST_RETRY).open_wait_max(FAST_OPEN_WAIT),
+        crate::settlement::Subscriber::new()
+            .with_retry_after(FAST_RETRY)
+            .with_open_wait_max(FAST_OPEN_WAIT),
         database.clone(),
         as_lightning(&lightning),
         stop,
@@ -682,8 +708,8 @@ async fn the_listening_gauge_is_one_on_a_stream_and_zero_paused_or_stopped() {
     let (stop, guard) = stop::new();
     let task = tokio::spawn(crate::settlement::run(
         crate::settlement::Subscriber::new()
-            .retry_after(std::time::Duration::from_secs(1))
-            .open_wait_max(FAST_OPEN_WAIT),
+            .with_retry_after(std::time::Duration::from_secs(1))
+            .with_open_wait_max(FAST_OPEN_WAIT),
         database,
         as_lightning(&lightning),
         stop,
@@ -713,9 +739,9 @@ async fn idle_listening_subscriber_periodically_advances_synced_at_via_liveness_
     let (stop, guard) = stop::new();
     let task = tokio::spawn(crate::settlement::run(
         crate::settlement::Subscriber::new()
-            .retry_after(FAST_RETRY)
-            .open_wait_max(FAST_OPEN_WAIT)
-            .sync_heartbeat(heartbeat),
+            .with_retry_after(FAST_RETRY)
+            .with_open_wait_max(FAST_OPEN_WAIT)
+            .with_sync_heartbeat(heartbeat),
         database.clone(),
         as_lightning(&lightning),
         stop,
@@ -814,9 +840,9 @@ async fn failed_liveness_probe_does_not_advance_synced_at_and_pauses_subscriber(
     let (stop, guard) = stop::new();
     let task = tokio::spawn(crate::settlement::run(
         crate::settlement::Subscriber::new()
-            .retry_after(std::time::Duration::from_secs(10))
-            .open_wait_max(FAST_OPEN_WAIT)
-            .sync_heartbeat(FAST_HEARTBEAT),
+            .with_retry_after(std::time::Duration::from_secs(10))
+            .with_open_wait_max(FAST_OPEN_WAIT)
+            .with_sync_heartbeat(FAST_HEARTBEAT),
         database.clone(),
         as_lightning(&lightning),
         stop,

@@ -3,23 +3,23 @@ use tracing::Instrument as _;
 pub const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[cfg(test)]
-pub(crate) const RETRY_AFTER_MIN: std::time::Duration = std::time::Duration::from_millis(1);
+const RETRY_AFTER_MIN: std::time::Duration = std::time::Duration::from_millis(1);
 
 #[cfg(test)]
-pub(crate) const RETRY_AFTER_MAX: std::time::Duration = std::time::Duration::from_mins(5);
+const RETRY_AFTER_MAX: std::time::Duration = std::time::Duration::from_mins(5);
 
 pub const OPEN_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[cfg(test)]
-pub(crate) const OPEN_WAIT_MIN: std::time::Duration = std::time::Duration::from_millis(1);
+const OPEN_WAIT_MIN: std::time::Duration = std::time::Duration::from_millis(1);
 
 pub const SYNC_HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(45);
 
 #[cfg(test)]
-pub(crate) const SYNC_HEARTBEAT_MIN: std::time::Duration = std::time::Duration::from_millis(1);
+const SYNC_HEARTBEAT_MIN: std::time::Duration = std::time::Duration::from_millis(1);
 
 #[cfg(test)]
-pub(crate) const SYNC_HEARTBEAT_MAX: std::time::Duration = std::time::Duration::from_mins(5);
+const SYNC_HEARTBEAT_MAX: std::time::Duration = std::time::Duration::from_mins(5);
 
 const IDLE_SYNC_DELAY: std::time::Duration = crate::lightning::STREAM_IDLE_TIMEOUT;
 
@@ -43,12 +43,19 @@ const _: () = assert!(!SYNC_HEARTBEAT.is_zero());
 const _: () = assert!(SYNC_HEARTBEAT_MIN.as_nanos() <= SYNC_HEARTBEAT.as_nanos());
 #[cfg(test)]
 const _: () = assert!(SYNC_HEARTBEAT.as_nanos() <= SYNC_HEARTBEAT_MAX.as_nanos());
+#[cfg(not(test))]
+const _: () = assert!(std::mem::size_of::<Subscriber>() == 0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Subscriber {
+    #[cfg(test)]
     retry_after: std::time::Duration,
+    #[cfg(test)]
     open_wait_max: std::time::Duration,
+    #[cfg(test)]
     sync_heartbeat: std::time::Duration,
+    #[cfg(not(test))]
+    _private: (),
 }
 
 impl Default for Subscriber {
@@ -61,17 +68,55 @@ impl Subscriber {
     #[must_use]
     pub const fn new() -> Self {
         Self {
+            #[cfg(test)]
             retry_after: RETRY_AFTER,
+            #[cfg(test)]
             open_wait_max: OPEN_WAIT_MAX,
+            #[cfg(test)]
             sync_heartbeat: SYNC_HEARTBEAT,
+            #[cfg(not(test))]
+            _private: (),
         }
+    }
+
+    #[cfg(test)]
+    const fn retry_after(self) -> std::time::Duration {
+        self.retry_after
+    }
+
+    #[cfg(not(test))]
+    #[expect(clippy::unused_self, reason = "reads self.retry_after under cfg(test)")]
+    const fn retry_after(self) -> std::time::Duration {
+        RETRY_AFTER
+    }
+
+    #[cfg(test)]
+    const fn open_wait_max(self) -> std::time::Duration {
+        self.open_wait_max
+    }
+
+    #[cfg(not(test))]
+    #[expect(clippy::unused_self, reason = "reads self.open_wait_max under cfg(test)")]
+    const fn open_wait_max(self) -> std::time::Duration {
+        OPEN_WAIT_MAX
+    }
+
+    #[cfg(test)]
+    const fn sync_heartbeat(self) -> std::time::Duration {
+        self.sync_heartbeat
+    }
+
+    #[cfg(not(test))]
+    #[expect(clippy::unused_self, reason = "reads self.sync_heartbeat under cfg(test)")]
+    const fn sync_heartbeat(self) -> std::time::Duration {
+        SYNC_HEARTBEAT
     }
 }
 
 #[cfg(test)]
 impl Subscriber {
     #[must_use]
-    pub(crate) const fn retry_after(self, after: std::time::Duration) -> Self {
+    pub(crate) const fn with_retry_after(self, after: std::time::Duration) -> Self {
         assert!(after.as_nanos() >= RETRY_AFTER_MIN.as_nanos(), "a retry pause of 1ms at least");
         assert!(
             after.as_nanos() <= RETRY_AFTER_MAX.as_nanos(),
@@ -81,7 +126,7 @@ impl Subscriber {
     }
 
     #[must_use]
-    pub(crate) const fn open_wait_max(self, wait: std::time::Duration) -> Self {
+    pub(crate) const fn with_open_wait_max(self, wait: std::time::Duration) -> Self {
         assert!(
             wait.as_nanos() >= OPEN_WAIT_MIN.as_nanos(),
             "a stream-open timeout of 1ms at least"
@@ -94,7 +139,7 @@ impl Subscriber {
     }
 
     #[must_use]
-    pub(crate) const fn sync_heartbeat(self, interval: std::time::Duration) -> Self {
+    pub(crate) const fn with_sync_heartbeat(self, interval: std::time::Duration) -> Self {
         assert!(
             interval.as_nanos() >= SYNC_HEARTBEAT_MIN.as_nanos(),
             "a sync heartbeat of 1ms at least"
@@ -349,7 +394,7 @@ impl Subscribing {
                 biased;
                 () = stop.closed() => return,
                 opened = tokio::time::timeout(
-                    self.subscriber.open_wait_max,
+                    self.subscriber.open_wait_max(),
                     self.lightning.subscribe_settled(cursor),
                 ) => opened,
             };
@@ -364,7 +409,7 @@ impl Subscribing {
                     return;
                 },
                 Ok(Err(error)) => error.to_string(),
-                Err(_elapsed) => format!("no stream within {:?}", self.subscriber.open_wait_max),
+                Err(_elapsed) => format!("no stream within {:?}", self.subscriber.open_wait_max()),
             };
             tracing::warn!(
                 cursor,
@@ -421,7 +466,7 @@ impl Subscribing {
                 biased;
                 () = stop.closed() => return SyncRefresh::Stopped,
                 info = tokio::time::timeout(
-                    self.subscriber.open_wait_max,
+                    self.subscriber.open_wait_max(),
                     self.lightning.node_info(),
                 ) => info,
             };
@@ -430,7 +475,7 @@ impl Subscribing {
                 Ok(Err(error)) => Some(error.to_string()),
                 Err(_elapsed) => Some(format!(
                     "GetInfo did not respond within {:?}",
-                    self.subscriber.open_wait_max
+                    self.subscriber.open_wait_max()
                 )),
             };
             if let Some(error) = error {
@@ -528,13 +573,13 @@ impl Subscribing {
             unreachable!("a refreshed sync leaves the listening session active");
         };
         *sync = ListeningSync::Idle {
-            next_heartbeat: tokio::time::Instant::now() + self.subscriber.sync_heartbeat,
+            next_heartbeat: tokio::time::Instant::now() + self.subscriber.sync_heartbeat(),
         };
     }
 
     fn pause(&mut self) {
         self.session =
-            Session::Paused { until: tokio::time::Instant::now() + self.subscriber.retry_after };
+            Session::Paused { until: tokio::time::Instant::now() + self.subscriber.retry_after() };
     }
 
     fn listen_again(&mut self, ended: &crate::lightning::StreamEnded) {
