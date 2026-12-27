@@ -19,8 +19,14 @@ Preserve all six secrets from the original deployment. New values cannot recover
 | `CIPHER_KEY_ADMIN_LOG` | 32 bytes (base64) | AES-256-GCM key for admin audit logs. |
 | `BLIND_INDEX_KEY` | 64 bytes (base64) | HMAC key for blind indexes (e.g., admin emails). |
 
-All four `CIPHER_KEY_*` values must be distinct. You can re-export `LND_TLS_CERT` and
-`LND_MACAROON` from LND if lost.
+All four `CIPHER_KEY_*` values must be distinct. You can re-export `LND_TLS_CERT`, `LND_MACAROON`
+and, when configured as a plain macaroon, `LND_PAY_MACAROON` from LND if lost. When
+`LND_PAY_MACAROON` is set, it must differ from `LND_MACAROON` (startup fails if they match);
+deployments without `LND_PAY_MACAROON` send melts with `LND_MACAROON`. If `LND_PAY_MACAROON`
+belongs to a `litd` paying account, a replacement node requires creating a new account with an
+initial balance (and exporting its macaroon): incoming mint invoices do not refill the account,
+and melts fail with HTTP 503 whenever its balance cannot cover the melt and its fee reserve (see
+[Stuck Melts](stuck-melts.md#the-paying-account-is-empty)).
 
 ### Permanent `key_checks` Pinning (`key_checks_fixed`)
 
@@ -135,8 +141,15 @@ Three PostgreSQL tables track the incoming settlement stream. Each holds at most
 2. Restore PostgreSQL from the latest suitable base backup and replay all available WAL. Verify
    you reached the last committed state. **Keep the mint offline if any acknowledged transactions
    may be missing.** Settlement replay cannot rebuild spent proofs or issued signatures.
-3. Restore the six original secrets. Verify the pinned TLS certificate and macaroon for the
-   intended endpoint. Run `serialmint doctor` and require a pass for `encryption_keys`.
+3. Restore the six original secrets. Verify the pinned TLS certificate, `LND_MACAROON` and, when
+   configured, `LND_PAY_MACAROON` for the intended endpoint before starting the mint. When
+   `LND_PAY_MACAROON` belongs to a `litd` paying account on an intact node, verify its balance
+   with `litcli accounts list` and credit it with
+   `litcli accounts update credit <account_id> <satoshis>` as needed, with no more than the mint
+   may lose (incoming mint invoices do not refill the account, and melts fail with HTTP 503
+   whenever its balance cannot cover a melt and its fee reserve; see
+   [Stuck Melts](stuck-melts.md#the-paying-account-is-empty)). Run `serialmint doctor`, require a
+   pass for `encryption_keys`, and inspect `lnd_probe` for any paying-macaroon warnings.
 4. Compare the network, key and invoice history with the pre-outage records. Keep both settlement
    tables if the original node and history are intact. A fresh invoice database can restart
    numbering even with the same public key. For changed or lost history, follow Section 3 before
@@ -194,10 +207,14 @@ step 4 with every mint pod stopped.
 
 Keep every pod stopped, including automatic replacements. Save the database recovery point and
 the current binding, cursor and sync watermark. Confirm the replacement uses the same network.
-Verify its identity independently and configure `LND_ENDPOINT`, `LND_TLS_CERT` and `LND_MACAROON`
-on every pod. For a rebuilt node with the same key and fresh invoice history, use the same key
-at both prompts. Do not reset for a certificate or macaroon rotation alone; for LND TLS rotation,
-follow the [zero-downtime LND TLS rotation steps][lnd-tls-rotation].
+Verify its identity independently. If `LND_PAY_MACAROON` uses a `litd` paying account, create the
+replacement account on the new node with `litcli accounts create <satoshis> --save_to <path>`
+(with an initial balance of no more than the mint may lose; top it up later with
+`litcli accounts update credit <account_id> <satoshis>`) to obtain its macaroon. Then configure
+`LND_ENDPOINT`, `LND_TLS_CERT`, `LND_MACAROON` and, when configured, `LND_PAY_MACAROON` on every
+pod before starting them. For a rebuilt node with the same key and fresh invoice history, use the
+same key at both prompts. Do not reset for a certificate or macaroon rotation alone; for LND TLS
+rotation, follow the [zero-downtime LND TLS rotation steps][lnd-tls-rotation].
 
 [lnd-tls-rotation]:
   liability-reconciliation.md#proactive-lnd-tls-certificate-monitoring-and-zero-downtime-rotation
@@ -242,15 +259,19 @@ COMMIT;
 ### Restart Checks
 
 1. Run `serialmint doctor` (or `serialmint doctor --json` in automation) on each pod. Require a
-   matching `lnd_probe`. Check any warnings. If minting or melting is still stopped,
-   `operational_controls` warns until you re-enable it in step 3. If unpaid `mint_quotes` remain
-   while `lightning_cursor` is empty and `settle_index` 1 is unreachable, `lnd_probe` fails because
-   unpaid quotes block automatic tip seeding.
+   matching `lnd_probe` with zero paying-macaroon warnings when `LND_PAY_MACAROON` is configured:
+   a rejected paying macaroon only produces a warning under `lnd_probe` (still exiting `0` with
+   `ok: true`), yet breaks every outbound melt. Check any other warnings. If minting or melting is
+   still stopped, `operational_controls` warns until you re-enable it in step 3. If unpaid
+   `mint_quotes` remain while `lightning_cursor` is empty and `settle_index` 1 is unreachable,
+   `lnd_probe` fails because unpaid quotes block automatic tip seeding.
    If `lightning_cursor` is empty and no unpaid `mint_quotes` remain, `lnd_probe` runs startup's
    settled tip discovery without seeding anything. When it fails with `LND tip discovery failed`,
    startup would stop at the same point. Fix the LND error in the message and rerun
    `serialmint doctor` before starting a pod.
-2. Start one pod with external traffic blocked. Expect `binding=Matched` and `LND is reachable`.
+2. Start one pod with external traffic blocked. Expect `binding=Matched` and `LND is reachable`,
+   and check startup logs for `LND paying macaroon probe failed` before reopening traffic (startup
+   only warns and keeps running if LND rejects `LND_PAY_MACAROON`).
    When `mint_quotes` has zero unpaid rows (such as a drained planned move or fresh deployment),
    startup automatically discovers LND's current settled tip and seeds `lightning_cursor` and
    `lightning_settlement_sync` atomically, or records `lightning_settlement_sync` and streams
@@ -262,8 +283,11 @@ COMMIT;
    and compare `serialmint admin solvency` (or `serialmint admin solvency --json`) with the
    pre-outage records and available funds. `serialmint admin solvency` exits `0` only when the
    mint is solvent with zero ledger anomalies and exits `1` when insolvent, unknown (reserves
-   unavailable or legacy server) or anomalous. `/healthz` alone only confirms HTTP liveness.
-   Start the remaining pods, re-enable minting and melting with
+   unavailable or legacy server) or anomalous. When `LND_PAY_MACAROON` is configured, also
+   confirm `paying_account` reports the expected balance rather than `unavailable` or `0 sat`:
+   `serialmint doctor` probes only `offchain:write`, and `serialmint admin solvency` still exits
+   `0` when the paying-account lookup fails or the account is empty. `/healthz` alone only
+   confirms HTTP liveness. Start the remaining pods, re-enable minting and melting with
    `serialmint admin controls set --mint-disabled false --melt-disabled false --clear-motd`,
    verify `serialmint admin controls get`, and check that `GET /v1/info` on each pod no longer
    reports minting or melting as disabled and that `serialmint_operational_controls_disabled` is
