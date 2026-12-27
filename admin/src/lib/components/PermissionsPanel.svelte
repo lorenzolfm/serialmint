@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { timestampDate } from '@bufbuild/protobuf/wkt';
 	import { onMount } from 'svelte';
 	import Badge from '#lib/components/Badge.svelte';
 	import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
@@ -16,6 +17,21 @@
 	import { session } from '#lib/state/session.svelte.ts';
 
 	const PAGES_MAX = 100;
+	const MINUTE_MS = 60_000;
+	const HOUR_MS = 60 * MINUTE_MS;
+	const EXPIRY_MAX_HOURS = 8760;
+	const EXPIRY_MAX_MS = EXPIRY_MAX_HOURS * HOUR_MS;
+	const EXPIRY_HINT = 'Must be in the future and at most 365 days (8,760 hours) from now, in UTC.';
+	const PRESETS = [
+		{ label: '+1h', offsetMs: HOUR_MS },
+		{ label: '+24h', offsetMs: 24 * HOUR_MS },
+		{ label: '+7d', offsetMs: 7 * 24 * HOUR_MS },
+		{ label: '+30d', offsetMs: 30 * 24 * HOUR_MS }
+	] as const;
+
+	function utcLocal(epochMs: number): string {
+		return new Date(epochMs).toISOString().slice(0, 16);
+	}
 
 	let { publicId }: { publicId: string } = $props();
 
@@ -35,6 +51,7 @@
 	let method = $state<Method | ''>('');
 	let ends = $state(false);
 	let until = $state('');
+	let windowAt = $state(Date.now());
 	let methodError = $state<string | null>(null);
 	let untilError = $state<string | null>(null);
 
@@ -43,6 +60,8 @@
 	let grantable = $derived(missing(permissions.data ?? []));
 	let own = $derived(publicId === session.who?.publicId);
 	let expiry = $derived(ends ? utcTimestamp(until) : null);
+	let minUntil = $derived(utcLocal((Math.floor(windowAt / MINUTE_MS) + 1) * MINUTE_MS));
+	let maxUntil = $derived(utcLocal(windowAt + EXPIRY_MAX_MS));
 
 	onMount(() => {
 		void permissions.refresh();
@@ -53,9 +72,22 @@
 		method = '';
 		ends = false;
 		until = '';
+		windowAt = Date.now();
 		methodError = null;
 		untilError = null;
 		asking = 'grant';
+	}
+
+	function toggleEnds() {
+		windowAt = Date.now();
+		untilError = null;
+	}
+
+	function applyPreset(offsetMs: number) {
+		const now = Date.now();
+		windowAt = now;
+		until = utcLocal(now + offsetMs);
+		untilError = null;
 	}
 
 	function askRevoke(held: Permission) {
@@ -63,10 +95,22 @@
 		asking = 'revoke';
 	}
 
+	function expiryProblem(): string | null {
+		if (!ends) return null;
+		if (expiry === null) return 'Enter when the permission ends in UTC.';
+		const now = Date.now();
+		const target = timestampDate(expiry).getTime();
+		if (target <= now) return 'Choose a UTC time in the future.';
+		if (target > now + EXPIRY_MAX_MS) {
+			return 'Choose a UTC time within 365 days (8,760 hours) from now.';
+		}
+		return null;
+	}
+
 	function validate(): boolean {
 		if (asking !== 'grant') return true;
 		methodError = method === '' ? 'Pick a permission to grant.' : null;
-		untilError = ends && expiry === null ? 'Enter when the permission ends in UTC.' : null;
+		untilError = expiryProblem();
 		return methodError === null && untilError === null;
 	}
 
@@ -231,21 +275,30 @@
 				{/snippet}
 			</Field>
 			<label class="choice">
-				<input type="checkbox" bind:checked={ends} onchange={() => (untilError = null)} />
+				<input type="checkbox" bind:checked={ends} onchange={toggleEnds} />
 				<span>End it at a set time</span>
 			</label>
 			{#if ends}
-				<Field label="Ends at (UTC)" error={untilError}>
+				<Field label="Ends at (UTC)" error={untilError} hint={EXPIRY_HINT}>
 					{#snippet children(control)}
 						<input
 							{...control}
 							type="datetime-local"
 							required
+							min={minUntil}
+							max={maxUntil}
 							bind:value={until}
 							oninput={() => (untilError = null)}
 						/>
 					{/snippet}
 				</Field>
+				<div class="row" role="group" aria-label="Quick expiry presets">
+					{#each PRESETS as preset (preset.label)}
+						<button type="button" class="compact" onclick={() => applyPreset(preset.offsetMs)}>
+							{preset.label}
+						</button>
+					{/each}
+				</div>
 			{/if}
 		{/if}
 	</ConfirmDialog>

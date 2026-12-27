@@ -557,13 +557,14 @@ test('a permission is granted with a passkey and an end', async () => {
 	expect(until.getAttribute('aria-invalid')).toBe('true');
 	expect(within(dialog()).getByText('Enter when the permission ends in UTC.')).toBeTruthy();
 	await choose('Permission', 'GetSolvency', dialog());
-	await type('Ends at (UTC)', '2030-01-01T00:00', dialog());
+	const tomorrow = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString().slice(0, 16);
+	await type('Ends at (UTC)', tomorrow, dialog());
 	await submit();
 	await waitFor(() => expect(notice.text).toBe('GetSolvency is granted.'));
 	expect(sent(grantPermission)).toMatchObject({
 		publicId: OTHER,
 		method: methodPath('GetSolvency'),
-		expiry: { case: 'expiresAt', value: at('2030-01-01T00:00:00Z') },
+		expiry: { case: 'expiresAt', value: at(`${tomorrow}:00Z`) },
 		proof: PASSKEY_PROOF
 	});
 });
