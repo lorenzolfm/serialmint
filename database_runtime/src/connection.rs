@@ -1,3 +1,198 @@
+const ASYNC_MESSAGES_PER_POLL_MAX: usize = 64;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Termination {
+    IdleInTransactionTimeout { message: String },
+    Other,
+}
+
+struct TerminationSlot {
+    shutdown: bool,
+    shutdown_waker: Option<std::task::Waker>,
+    cause: Option<Termination>,
+    cause_waker: Option<std::task::Waker>,
+}
+
+struct ShutdownGuard {
+    slot: std::sync::Arc<std::sync::Mutex<TerminationSlot>>,
+}
+
+impl Drop for ShutdownGuard {
+    fn drop(&mut self) {
+        let waker = {
+            let mut state = self.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.shutdown = true;
+            state.shutdown_waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+fn classify_termination(error: &tokio_postgres::Error) -> Termination {
+    if error.code() == Some(&tokio_postgres::error::SqlState::IDLE_IN_TRANSACTION_SESSION_TIMEOUT) {
+        let message =
+            error.as_db_error().map_or_else(|| error.to_string(), |db| db.message().to_owned());
+        return Termination::IdleInTransactionTimeout { message };
+    }
+    Termination::Other
+}
+
+fn drive_pooled_connection<S>(
+    mut connection: tokio_postgres::Connection<tokio_postgres::Socket, S>,
+) -> ShutdownGuard
+where
+    S: tokio_postgres::tls::TlsStream + Unpin + Send + 'static,
+{
+    let slot = std::sync::Arc::new(std::sync::Mutex::new(TerminationSlot {
+        shutdown: false,
+        shutdown_waker: None,
+        cause: None,
+        cause_waker: None,
+    }));
+    let driver_slot = std::sync::Arc::clone(&slot);
+    drop(tokio::spawn(async move {
+        let cause = std::future::poll_fn(|context| {
+            {
+                let mut state =
+                    driver_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if state.shutdown {
+                    return std::task::Poll::Ready(Termination::Other);
+                }
+                state.shutdown_waker = Some(context.waker().clone());
+            }
+            for _ in 0..ASYNC_MESSAGES_PER_POLL_MAX {
+                match connection.poll_message(context) {
+                    std::task::Poll::Pending => return std::task::Poll::Pending,
+                    std::task::Poll::Ready(Some(Ok(_))) => {},
+                    std::task::Poll::Ready(None) => {
+                        return std::task::Poll::Ready(Termination::Other);
+                    },
+                    std::task::Poll::Ready(Some(Err(error))) => {
+                        return std::task::Poll::Ready(classify_termination(&error));
+                    },
+                }
+            }
+            context.waker().wake_by_ref();
+            std::task::Poll::Pending
+        })
+        .await;
+        let waker = {
+            let mut state = driver_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.cause = Some(cause);
+            state.shutdown_waker = None;
+            state.cause_waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }));
+    ShutdownGuard { slot }
+}
+
+pub struct PooledConnection {
+    connection: crate::Connection,
+    guard: ShutdownGuard,
+}
+
+impl PooledConnection {
+    pub(crate) async fn from_client_and_connection<S>(
+        client: tokio_postgres::Client,
+        connection: tokio_postgres::Connection<tokio_postgres::Socket, S>,
+    ) -> Result<Self, diesel::ConnectionError>
+    where
+        S: tokio_postgres::tls::TlsStream + Unpin + Send + 'static,
+    {
+        let guard = drive_pooled_connection(connection);
+        let connection = crate::Connection::try_from(client).await?;
+        Ok(Self { connection, guard })
+    }
+
+    pub(crate) fn raw(&mut self) -> &mut crate::Connection {
+        &mut self.connection
+    }
+
+    pub(crate) fn is_broken(&mut self) -> bool {
+        diesel_async::pooled_connection::PoolableConnection::is_broken(&mut self.connection)
+    }
+
+    async fn termination(&self) -> Termination {
+        std::future::poll_fn(|context| {
+            let mut state =
+                self.guard.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(cause) = &state.cause {
+                return std::task::Poll::Ready(cause.clone());
+            }
+            state.cause_waker = Some(context.waker().clone());
+            std::task::Poll::Pending
+        })
+        .await
+    }
+
+    pub(crate) async fn resolve_error(
+        &self,
+        error: diesel::result::Error,
+    ) -> crate::error::Failure {
+        if crate::error::is_idle_in_transaction_timeout(&error) {
+            return crate::error::Failure::IdleInTransactionTimeout(error);
+        }
+        if crate::error::is_connection_closed(&error)
+            && let Termination::IdleInTransactionTimeout { message } = self.termination().await
+        {
+            return crate::error::Failure::IdleInTransactionTimeout(
+                diesel::result::Error::DatabaseError(
+                    diesel::result::DatabaseErrorKind::Unknown,
+                    Box::new(message),
+                ),
+            );
+        }
+        crate::error::Failure::Other(error)
+    }
+}
+
+pub(crate) struct PoolManager {
+    config: std::sync::Arc<tokio_postgres::Config>,
+    tls: crate::tls::TlsConfig,
+}
+
+impl PoolManager {
+    pub(crate) const fn new(
+        config: std::sync::Arc<tokio_postgres::Config>,
+        tls: crate::tls::TlsConfig,
+    ) -> Self {
+        Self { config, tls }
+    }
+}
+
+impl deadpool::managed::Manager for PoolManager {
+    type Type = PooledConnection;
+    type Error = diesel_async::pooled_connection::PoolError;
+
+    fn create(&self) -> impl std::future::Future<Output = Result<Self::Type, Self::Error>> + Send {
+        let config = std::sync::Arc::clone(&self.config);
+        let tls = self.tls.clone();
+        Box::pin(async move {
+            crate::connect(config, tls)
+                .await
+                .map_err(diesel_async::pooled_connection::PoolError::ConnectionError)
+        })
+    }
+
+    fn recycle(
+        &self,
+        connection: &mut Self::Type,
+        _: &deadpool::managed::Metrics,
+    ) -> impl std::future::Future<Output = deadpool::managed::RecycleResult<Self::Error>> {
+        if std::thread::panicking() || connection.is_broken() {
+            return std::future::ready(Err(deadpool::managed::RecycleError::Message(
+                "Broken connection".into(),
+            )));
+        }
+        std::future::ready(Ok(()))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, diesel::expression::AsExpression)]
 #[diesel(sql_type = diesel::sql_types::Timestamptz)]
 pub struct TransactionAt(time::OffsetDateTime);
@@ -52,11 +247,13 @@ pub(crate) mod sealed {
 
         fn raw(&mut self) -> &mut crate::Connection;
 
+        fn pooled(&self) -> &super::PooledConnection;
+
         fn sent(&mut self);
 
         fn answered(&mut self);
 
-        fn record_failure(&mut self, error: diesel::result::Error) -> crate::error::Refusal;
+        fn record_failure(&mut self, failure: crate::error::Failure) -> crate::error::Refusal;
 
         fn standing(&self) -> Standing;
 
@@ -199,7 +396,7 @@ impl<Table: diesel::query_source::QuerySource, Where, Expression> sealed::Return
 }
 
 pub struct ReadConnection<'connection> {
-    connection: &'connection mut crate::Connection,
+    connection: &'connection mut PooledConnection,
     now: TransactionAt,
     standing: sealed::Standing,
     metrics: &'connection crate::metrics::Metrics,
@@ -207,7 +404,7 @@ pub struct ReadConnection<'connection> {
 
 impl<'connection> ReadConnection<'connection> {
     pub(crate) const fn new(
-        connection: &'connection mut crate::Connection,
+        connection: &'connection mut PooledConnection,
         now: TransactionAt,
         metrics: &'connection crate::metrics::Metrics,
     ) -> Self {
@@ -227,7 +424,7 @@ pub struct WriteConnection<'connection> {
 
 impl<'connection> WriteConnection<'connection> {
     pub(crate) const fn new(
-        connection: &'connection mut crate::Connection,
+        connection: &'connection mut PooledConnection,
         now: TransactionAt,
         metrics: &'connection crate::metrics::Metrics,
     ) -> Self {
@@ -259,6 +456,10 @@ impl sealed::Session for ReadConnection<'_> {
     }
 
     fn raw(&mut self) -> &mut crate::Connection {
+        self.connection.raw()
+    }
+
+    fn pooled(&self) -> &PooledConnection {
         self.connection
     }
 
@@ -274,15 +475,33 @@ impl sealed::Session for ReadConnection<'_> {
         }
     }
 
-    fn record_failure(&mut self, error: diesel::result::Error) -> crate::error::Refusal {
-        let diesel::result::Error::DatabaseError(kind, _) = &error else {
-            return crate::error::Refusal::Query(error);
-        };
-        if let sealed::Standing::Aborted(first) = self.standing {
-            return crate::error::Refusal::Aborted { first, own: *kind };
+    fn record_failure(&mut self, failure: crate::error::Failure) -> crate::error::Refusal {
+        match failure {
+            crate::error::Failure::IdleInTransactionTimeout(error) => {
+                if let sealed::Standing::Aborted(first) = self.standing {
+                    return crate::error::Refusal::Aborted {
+                        first,
+                        own: crate::error::AbortedCause::IdleInTransactionTimeout,
+                    };
+                }
+                self.standing =
+                    sealed::Standing::Aborted(diesel::result::DatabaseErrorKind::Unknown);
+                crate::error::Refusal::IdleInTransactionTimeout(error)
+            },
+            crate::error::Failure::Other(error) => {
+                let diesel::result::Error::DatabaseError(kind, _) = &error else {
+                    return crate::error::Refusal::Query(error);
+                };
+                if let sealed::Standing::Aborted(first) = self.standing {
+                    return crate::error::Refusal::Aborted {
+                        first,
+                        own: crate::error::AbortedCause::Kind(*kind),
+                    };
+                }
+                self.standing = sealed::Standing::Aborted(*kind);
+                crate::error::Refusal::Query(error)
+            },
         }
-        self.standing = sealed::Standing::Aborted(*kind);
-        crate::error::Refusal::Query(error)
     }
 
     fn standing(&self) -> sealed::Standing {
@@ -303,6 +522,10 @@ impl sealed::Session for WriteConnection<'_> {
         self.read.raw()
     }
 
+    fn pooled(&self) -> &PooledConnection {
+        self.read.pooled()
+    }
+
     fn sent(&mut self) {
         self.read.sent();
     }
@@ -311,8 +534,8 @@ impl sealed::Session for WriteConnection<'_> {
         self.read.answered();
     }
 
-    fn record_failure(&mut self, error: diesel::result::Error) -> crate::error::Refusal {
-        self.read.record_failure(error)
+    fn record_failure(&mut self, failure: crate::error::Failure) -> crate::error::Refusal {
+        self.read.record_failure(failure)
     }
 
     fn standing(&self) -> sealed::Standing {
@@ -587,7 +810,7 @@ where
             )]
             let executed = diesel_async::RunQueryDsl::execute(self, connection.raw()).await;
             let answered = call.answered(sent);
-            let outcome = settled(connection, executed).and_then(|affected| {
+            let outcome = settled(connection, executed).await.and_then(|affected| {
                 write_counted(connection, expected, crate::Found::Exactly(affected))
                     .map(|()| affected)
             });
@@ -774,7 +997,7 @@ where
     #[expect(clippy::disallowed_methods, reason = "`Run` is built on it, and counts its rows")]
     let loaded = diesel_async::RunQueryDsl::load(statement, connection.raw()).await;
     let answered = call.answered(sent);
-    (answered, settled(connection, loaded))
+    (answered, settled(connection, loaded).await)
 }
 
 fn get_counted<'session, 'query, S, Statement, Row>(
@@ -834,7 +1057,8 @@ where
         let Returned { rows, found, undecoded } = match returned {
             Ok(returned) => returned,
             Err(error) => {
-                let refusal = connection.record_failure(error);
+                let failure = connection.pooled().resolve_error(error).await;
+                let refusal = connection.record_failure(failure);
                 answered.record(connection.metrics(), Some(&refusal));
                 return Err(refusal.into());
             },
@@ -899,7 +1123,7 @@ struct Returned<Row> {
     undecoded: Option<diesel::result::Error>,
 }
 
-pub(crate) fn settled<S: sealed::Session, T>(
+pub(crate) async fn settled<S: sealed::Session, T>(
     session: &mut S,
     result: Result<T, diesel::result::Error>,
 ) -> Result<T, crate::error::Refusal> {
@@ -908,7 +1132,10 @@ pub(crate) fn settled<S: sealed::Session, T>(
             session.answered();
             Ok(value)
         },
-        Err(error) => Err(session.record_failure(error)),
+        Err(error) => {
+            let failure = session.pooled().resolve_error(error).await;
+            Err(session.record_failure(failure))
+        },
     }
 }
 
@@ -917,4 +1144,78 @@ where
     Statement: sealed::Runnable<S>,
     S: sealed::Session,
 {
+}
+
+#[cfg(test)]
+mod tests {
+    use diesel_async::SimpleAsyncConnection as _;
+    use diesel_async::TransactionManager as _;
+
+    #[tokio::test]
+    async fn dropping_pooled_connection_stops_driver_during_in_flight_query() {
+        let test_database = crate::testing::test_database().await;
+        let (control, control_connection) =
+            tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+        drop(tokio::spawn(control_connection));
+
+        let (client, connection) =
+            tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+        let mut pooled =
+            super::PooledConnection::from_client_and_connection(client, connection).await.unwrap();
+        assert!(!pooled.is_broken());
+        diesel_async::AnsiTransactionManager::begin_transaction_sql(
+            pooled.raw(),
+            crate::transaction::READ,
+        )
+        .await
+        .unwrap();
+        assert!(pooled.is_broken());
+        diesel_async::AnsiTransactionManager::rollback_transaction(pooled.raw()).await.unwrap();
+        assert!(!pooled.is_broken());
+
+        let slot = std::sync::Arc::clone(&pooled.guard.slot);
+
+        let wait_for_sleep = async {
+            for _ in 0..200 {
+                let row = control
+                    .query_opt(
+                        "SELECT pid FROM pg_stat_activity \
+                         WHERE datname = current_database() \
+                           AND wait_event = 'PgSleep'",
+                        &[],
+                    )
+                    .await
+                    .unwrap();
+                if let Some(row) = row {
+                    return row.get::<_, i32>(0);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            panic!("backend did not enter PgSleep within 2s");
+        };
+
+        let sleeping_pid = tokio::select! {
+            result = pooled.raw().batch_execute("SELECT pg_sleep(3)") => {
+                panic!("pg_sleep(3) finished unexpectedly: {result:?}");
+            },
+            pid = wait_for_sleep => pid,
+        };
+
+        drop(pooled);
+
+        let wait_terminated = std::future::poll_fn(|context| {
+            let mut state = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(cause) = &state.cause {
+                return std::task::Poll::Ready(cause.clone());
+            }
+            state.cause_waker = Some(context.waker().clone());
+            std::task::Poll::Pending
+        });
+        let outcome =
+            tokio::time::timeout(std::time::Duration::from_millis(500), wait_terminated).await;
+        let _ =
+            control.query_one("SELECT pg_terminate_backend($1)", &[&sleeping_pid]).await.unwrap();
+        let cause = outcome.expect("driver did not stop after dropping PooledConnection");
+        assert_eq!(cause, super::Termination::Other);
+    }
 }

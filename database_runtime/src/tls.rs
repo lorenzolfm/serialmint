@@ -615,10 +615,17 @@ where
     }
 }
 
-pub(crate) async fn connect_postgres(
+async fn connect_raw(
     config: &tokio_postgres::Config,
     tls: &TlsConfig,
-) -> Result<(crate::Connection, Transport), diesel::ConnectionError> {
+) -> Result<
+    (
+        tokio_postgres::Client,
+        tokio_postgres::Connection<tokio_postgres::Socket, RustlsStream<tokio_postgres::Socket>>,
+        Transport,
+    ),
+    diesel::ConnectionError,
+> {
     let last_attempt = LastAttempt::default();
     let connector = MakeRustlsConnect {
         config: std::sync::Arc::clone(&tls.0),
@@ -650,7 +657,25 @@ pub(crate) async fn connect_postgres(
     }
     crate::metrics::connection_opened(TlsPosture::from_config(config), transport);
 
+    Ok((client, connection, transport))
+}
+
+pub(crate) async fn connect_postgres(
+    config: &tokio_postgres::Config,
+    tls: &TlsConfig,
+) -> Result<(crate::Connection, Transport), diesel::ConnectionError> {
+    let (client, connection, transport) = connect_raw(config, tls).await?;
     let connection = crate::Connection::try_from_client_and_connection(client, connection).await?;
+    Ok((connection, transport))
+}
+
+pub(crate) async fn connect_pooled(
+    config: &tokio_postgres::Config,
+    tls: &TlsConfig,
+) -> Result<(crate::connection::PooledConnection, Transport), diesel::ConnectionError> {
+    let (client, connection, transport) = connect_raw(config, tls).await?;
+    let connection =
+        crate::connection::PooledConnection::from_client_and_connection(client, connection).await?;
     Ok((connection, transport))
 }
 

@@ -1,5 +1,8 @@
 use crate::connection::sealed::Session as _;
 use diesel_async::RunQueryDsl as _;
+use diesel_async::SimpleAsyncConnection as _;
+use opentelemetry::trace::TracerProvider as _;
+use tracing_subscriber::layer::SubscriberExt as _;
 
 use crate::Run as _;
 use diesel::expression_methods::ExpressionMethods as _;
@@ -21,10 +24,13 @@ async fn show(
         clippy::disallowed_methods,
         reason = "`SHOW ALL` is no statement `Run` takes, and its every row is wanted"
     )]
-    let shown: Vec<Shown> = diesel::sql_query("SHOW ALL")
-        .load(session.raw())
-        .await
-        .map_err(|error| session.record_failure(error))?;
+    let shown: Vec<Shown> = match diesel::sql_query("SHOW ALL").load(session.raw()).await {
+        Ok(rows) => rows,
+        Err(error) => {
+            let failure = session.pooled().resolve_error(error).await;
+            return Err(session.record_failure(failure).into());
+        },
+    };
 
     let settings = names.iter().map(|name| {
         let row = shown.iter().find(|row| row.name == *name);
@@ -110,8 +116,8 @@ async fn every_connection_limits_its_statements_lock_waits_idling_and_transactio
         .write(async |connection: &mut crate::WriteConnection<'_>| show(connection, &names).await)
         .await;
 
-    assert_eq!(read.unwrap(), ["5s", "2s", "1s", "10s"]);
-    assert_eq!(write.unwrap(), ["5s", "2s", "1s", "10s"]);
+    assert_eq!(read.unwrap(), ["5s", "2s", "5s", "10s"]);
+    assert_eq!(write.unwrap(), ["5s", "2s", "5s", "10s"]);
     assert_eq!(format!("{}s", crate::TRANSACTION_TIMEOUT.as_secs()), "10s");
 }
 
@@ -281,4 +287,193 @@ async fn postgres_probe_reports_missing_tables_and_schema_create_on_unmigrated_d
         ))
         .await
         .unwrap();
+}
+
+#[diesel::expression::functions::declare_sql_function]
+extern "SQL" {
+    fn pg_backend_pid() -> diesel::sql_types::Integer;
+
+    fn parse_int(value: diesel::sql_types::Text) -> diesel::sql_types::Integer;
+}
+
+#[tokio::test]
+async fn idle_in_transaction_timeout_at_commit_is_query_not_commit_unknown() {
+    let (test_database, database) = read_committed_database().await;
+    let (client, connection) =
+        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    client.batch_execute("CREATE TABLE marks (id INT PRIMARY KEY)").await.unwrap();
+
+    let attempts = std::sync::atomic::AtomicU8::new(0);
+    let killed_pid = std::sync::atomic::AtomicI32::new(0);
+    let written = database
+        .write(async |connection: &mut crate::WriteConnection<'_>| {
+            attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let pid: i32 = diesel::select(pg_backend_pid()).load_one(connection).await?;
+            killed_pid.store(pid, std::sync::atomic::Ordering::SeqCst);
+            diesel::insert_into(marks::table)
+                .values(marks::id.eq(1))
+                .execute_one(connection)
+                .await?;
+            connection
+                .raw()
+                .batch_execute("SET LOCAL idle_in_transaction_session_timeout = '50ms'")
+                .await
+                .map_err(crate::Error::Query)?;
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            Ok(())
+        })
+        .await;
+
+    let Err(crate::Error::Query(diesel::result::Error::DatabaseError(
+        diesel::result::DatabaseErrorKind::Unknown,
+        info,
+    ))) = written
+    else {
+        panic!("expected Error::Query(DatabaseError(Unknown, ..)), got {written:?}");
+    };
+    assert_eq!(info.message(), crate::error::IDLE_IN_TRANSACTION_TIMEOUT_MESSAGE);
+    assert_eq!(attempts.into_inner(), 1);
+
+    let count: i64 = client.query_one("SELECT COUNT(*) FROM marks", &[]).await.unwrap().get(0);
+    assert_eq!(count, 0);
+
+    let next_pid: i32 = database
+        .read(async |connection: &mut crate::ReadConnection<'_>| {
+            diesel::select(pg_backend_pid()).load_one(connection).await
+        })
+        .await
+        .unwrap();
+    assert_ne!(next_pid, killed_pid.into_inner());
+}
+
+#[tokio::test]
+async fn idle_in_transaction_timeout_before_statement_is_classified_and_spoofing_stays_unknown() {
+    let metrics = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+    let meters = opentelemetry_sdk::metrics::SdkMeterProvider::builder()
+        .with_reader(opentelemetry_sdk::metrics::PeriodicReader::builder(metrics.clone()).build())
+        .build();
+    opentelemetry::global::set_meter_provider(meters.clone());
+    let spans = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+    let traces = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+        .with_simple_exporter(spans.clone())
+        .build();
+    let layer = tracing_opentelemetry::layer().with_tracer(traces.tracer("test"));
+    let subscriber = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
+
+    let (test_database, database) = read_committed_database().await;
+    let (client, connection) =
+        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    client
+        .batch_execute(
+            "CREATE TABLE marks (id INT PRIMARY KEY); \
+             CREATE FUNCTION parse_int(value TEXT) RETURNS INT LANGUAGE sql \
+               AS 'SELECT value::int';",
+        )
+        .await
+        .unwrap();
+
+    let timed_out = database
+        .read(async |connection: &mut crate::ReadConnection<'_>| {
+            connection
+                .raw()
+                .batch_execute("SET LOCAL idle_in_transaction_session_timeout = '50ms'")
+                .await
+                .map_err(crate::Error::Query)?;
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            marks::table.select(marks::id).load_at_most_one::<i32>(connection).await
+        })
+        .await;
+    let Err(crate::Error::Query(diesel::result::Error::DatabaseError(
+        diesel::result::DatabaseErrorKind::Unknown,
+        info,
+    ))) = timed_out
+    else {
+        panic!("expected idle-in-transaction Query error, got {timed_out:?}");
+    };
+    assert_eq!(info.message(), crate::error::IDLE_IN_TRANSACTION_TIMEOUT_MESSAGE);
+
+    let spoofed = database
+        .read(async |connection: &mut crate::ReadConnection<'_>| {
+            diesel::select(parse_int("idle-in-transaction timeout"))
+                .load_one::<i32>(connection)
+                .await
+        })
+        .await;
+    let Err(crate::Error::Query(diesel::result::Error::DatabaseError(
+        diesel::result::DatabaseErrorKind::Unknown,
+        info,
+    ))) = spoofed
+    else {
+        panic!("expected 22P02 Query error, got {spoofed:?}");
+    };
+    assert!(info.message().contains("idle-in-transaction timeout"), "{}", info.message());
+
+    let event_errors: Vec<Option<String>> = spans
+        .get_finished_spans()
+        .unwrap()
+        .iter()
+        .flat_map(|span| span.events.iter())
+        .map(|event| {
+            event
+                .attributes
+                .iter()
+                .find(|attribute| attribute.key.as_str() == "error.type")
+                .map(|attribute| attribute.value.to_string())
+        })
+        .collect();
+    assert_eq!(
+        event_errors,
+        vec![Some("idle_in_transaction_timeout".to_owned()), Some("unknown".to_owned())]
+    );
+
+    meters.force_flush().unwrap();
+    let exported = metrics.get_finished_metrics().unwrap();
+    let last = exported.last().unwrap();
+    let mut point_errors: Vec<Option<String>> = last
+        .scope_metrics()
+        .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
+        .filter(|metric| metric.name() == "db.client.operation.duration")
+        .flat_map(|metric| match metric.data() {
+            opentelemetry_sdk::metrics::data::AggregatedMetrics::F64(
+                opentelemetry_sdk::metrics::data::MetricData::Histogram(histogram),
+            ) => histogram
+                .data_points()
+                .map(|point| {
+                    point
+                        .attributes()
+                        .find(|attribute| attribute.key.as_str() == "error.type")
+                        .map(|attribute| attribute.value.to_string())
+                })
+                .collect::<Vec<_>>(),
+            other => panic!("unexpected metric data: {other:?}"),
+        })
+        .collect();
+    point_errors.sort();
+    assert_eq!(
+        point_errors,
+        vec![Some("idle_in_transaction_timeout".to_owned()), Some("unknown".to_owned())]
+    );
+    drop(subscriber);
+}
+
+#[tokio::test]
+async fn admin_termination_while_idle_still_returns_commit_unknown() {
+    let (test_database, database) = read_committed_database().await;
+    let (client, connection) =
+        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+
+    let written = database
+        .write(async |connection: &mut crate::WriteConnection<'_>| {
+            let pid: i32 = diesel::select(pg_backend_pid()).load_one(connection).await?;
+            let ended =
+                client.query_one("SELECT pg_terminate_backend($1, 10000)", &[&pid]).await.unwrap();
+            assert!(ended.get::<_, bool>(0), "{pid} didn't end");
+            Ok(())
+        })
+        .await;
+
+    assert!(matches!(written, Err(crate::Error::CommitUnknown(_))), "{written:?}");
 }

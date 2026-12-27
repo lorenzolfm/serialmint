@@ -32,6 +32,7 @@ pub(crate) enum ErrorType {
     ExclusionViolation,
     ClosedConnection,
     InFailedSqlTransaction,
+    IdleInTransactionTimeout,
     Unknown,
     QueryBuilder,
     Serialization,
@@ -43,6 +44,11 @@ pub(crate) enum ErrorType {
 impl ErrorType {
     pub(crate) fn classify(refusal: &crate::error::Refusal) -> Self {
         match refusal {
+            crate::error::Refusal::IdleInTransactionTimeout(_)
+            | crate::error::Refusal::Aborted {
+                first: _,
+                own: crate::error::AbortedCause::IdleInTransactionTimeout,
+            } => Self::IdleInTransactionTimeout,
             crate::error::Refusal::Query(diesel::result::Error::DatabaseError(kind, _)) => {
                 Self::refused(*kind)
             },
@@ -58,9 +64,12 @@ impl ErrorType {
             crate::error::Refusal::Query(_) => Self::Other,
             crate::error::Refusal::Aborted {
                 first: _,
-                own: diesel::result::DatabaseErrorKind::Unknown,
+                own: crate::error::AbortedCause::Kind(diesel::result::DatabaseErrorKind::Unknown),
             } => Self::InFailedSqlTransaction,
-            crate::error::Refusal::Aborted { first: _, own } => Self::refused(*own),
+            crate::error::Refusal::Aborted {
+                first: _,
+                own: crate::error::AbortedCause::Kind(own),
+            } => Self::refused(*own),
             crate::error::Refusal::RowCount { .. } => Self::RowCount,
         }
     }
@@ -94,6 +103,7 @@ impl ErrorType {
             Self::ExclusionViolation => "exclusion_violation",
             Self::ClosedConnection => "closed_connection",
             Self::InFailedSqlTransaction => "in_failed_sql_transaction",
+            Self::IdleInTransactionTimeout => "idle_in_transaction_timeout",
             Self::Unknown => "unknown",
             Self::QueryBuilder => "query_builder",
             Self::Serialization => "serialization",
@@ -171,7 +181,7 @@ mod tests {
         let own = || Box::<dyn std::error::Error + Send + Sync>::from("diesel's own");
         let aborted = |own| crate::error::Refusal::Aborted {
             first: diesel::result::DatabaseErrorKind::UniqueViolation,
-            own,
+            own: crate::error::AbortedCause::Kind(own),
         };
         for (refusal, kind) in [
             (refused(diesel::result::DatabaseErrorKind::UniqueViolation), "unique_violation"),
@@ -225,5 +235,87 @@ mod tests {
         ] {
             assert_eq!(crate::call::ErrorType::classify(&refusal).name(), kind, "{refusal:?}");
         }
+    }
+
+    struct DetailedTimeout;
+
+    impl diesel::result::DatabaseErrorInformation for DetailedTimeout {
+        fn message(&self) -> &str {
+            crate::error::IDLE_IN_TRANSACTION_TIMEOUT_MESSAGE
+        }
+        fn details(&self) -> Option<&str> {
+            Some("from a trigger")
+        }
+        fn hint(&self) -> Option<&str> {
+            None
+        }
+        fn table_name(&self) -> Option<&str> {
+            None
+        }
+        fn column_name(&self) -> Option<&str> {
+            None
+        }
+        fn constraint_name(&self) -> Option<&str> {
+            None
+        }
+        fn statement_position(&self) -> Option<i32> {
+            None
+        }
+    }
+
+    #[test]
+    fn idle_in_transaction_timeout_is_classified_distinctly_from_unknown() {
+        let timeout =
+            crate::error::Refusal::IdleInTransactionTimeout(diesel::result::Error::DatabaseError(
+                diesel::result::DatabaseErrorKind::Unknown,
+                Box::new(crate::error::IDLE_IN_TRANSACTION_TIMEOUT_MESSAGE.to_owned()),
+            ));
+        assert_eq!(
+            crate::call::ErrorType::classify(&timeout).name(),
+            "idle_in_transaction_timeout"
+        );
+
+        let aborted_timeout = crate::error::Refusal::Aborted {
+            first: diesel::result::DatabaseErrorKind::UniqueViolation,
+            own: crate::error::AbortedCause::IdleInTransactionTimeout,
+        };
+        assert_eq!(
+            crate::call::ErrorType::classify(&aborted_timeout).name(),
+            "idle_in_transaction_timeout"
+        );
+
+        let spoofed = diesel::result::Error::DatabaseError(
+            diesel::result::DatabaseErrorKind::Unknown,
+            Box::new(
+                "invalid input syntax for type uuid: \"idle-in-transaction timeout\"".to_owned(),
+            ),
+        );
+        assert!(!crate::error::is_idle_in_transaction_timeout(&spoofed));
+        assert_eq!(
+            crate::call::ErrorType::classify(&crate::error::Refusal::Query(spoofed)).name(),
+            "unknown"
+        );
+
+        let closed = diesel::result::Error::DatabaseError(
+            diesel::result::DatabaseErrorKind::ClosedConnection,
+            Box::new(crate::error::IDLE_IN_TRANSACTION_TIMEOUT_MESSAGE.to_owned()),
+        );
+        assert!(!crate::error::is_idle_in_transaction_timeout(&closed));
+        assert_eq!(
+            crate::call::ErrorType::classify(&crate::error::Refusal::Query(closed)).name(),
+            "closed_connection"
+        );
+
+        let detailed = diesel::result::Error::DatabaseError(
+            diesel::result::DatabaseErrorKind::Unknown,
+            Box::new(DetailedTimeout),
+        );
+        assert!(!crate::error::is_idle_in_transaction_timeout(&detailed));
+
+        let exact = diesel::result::Error::DatabaseError(
+            diesel::result::DatabaseErrorKind::Unknown,
+            Box::new(crate::error::IDLE_IN_TRANSACTION_TIMEOUT_MESSAGE.to_owned()),
+        );
+        assert!(crate::error::is_idle_in_transaction_timeout(&exact));
     }
 }

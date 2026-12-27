@@ -192,11 +192,57 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+pub(crate) const IDLE_IN_TRANSACTION_TIMEOUT_MESSAGE: &str =
+    "terminating connection due to idle-in-transaction timeout";
+
+const CONNECTION_CLOSED_MESSAGE: &str = "connection closed";
+
+pub(crate) fn is_idle_in_transaction_timeout(error: &diesel::result::Error) -> bool {
+    let diesel::result::Error::DatabaseError(diesel::result::DatabaseErrorKind::Unknown, info) =
+        error
+    else {
+        return false;
+    };
+    info.message() == IDLE_IN_TRANSACTION_TIMEOUT_MESSAGE
+        && info.details().is_none()
+        && info.hint().is_none()
+        && info.table_name().is_none()
+        && info.column_name().is_none()
+        && info.constraint_name().is_none()
+        && info.statement_position().is_none()
+}
+
+pub(crate) fn is_connection_closed(error: &diesel::result::Error) -> bool {
+    matches!(
+        error,
+        diesel::result::Error::DatabaseError(
+            diesel::result::DatabaseErrorKind::UnableToSendCommand,
+            info,
+        ) if info.message() == CONNECTION_CLOSED_MESSAGE
+    )
+}
+
+#[derive(Debug)]
+pub enum Failure {
+    IdleInTransactionTimeout(diesel::result::Error),
+
+    Other(diesel::result::Error),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum AbortedCause {
+    Kind(diesel::result::DatabaseErrorKind),
+
+    IdleInTransactionTimeout,
+}
+
 #[derive(Debug)]
 pub enum Refusal {
     Query(diesel::result::Error),
 
-    Aborted { first: diesel::result::DatabaseErrorKind, own: diesel::result::DatabaseErrorKind },
+    IdleInTransactionTimeout(diesel::result::Error),
+
+    Aborted { first: diesel::result::DatabaseErrorKind, own: AbortedCause },
 
     RowCount { expected: std::ops::RangeInclusive<usize>, found: Found },
 }
@@ -204,7 +250,7 @@ pub enum Refusal {
 impl From<Refusal> for Error {
     fn from(refusal: Refusal) -> Self {
         match refusal {
-            Refusal::Query(error) => Self::Query(error),
+            Refusal::Query(error) | Refusal::IdleInTransactionTimeout(error) => Self::Query(error),
             Refusal::Aborted { first, own: _ } => Self::Aborted(first),
             Refusal::RowCount { expected, found } => Self::RowCount { expected, found },
         }

@@ -40,7 +40,7 @@ type Connection = diesel_async::AsyncPgConnection;
 
 const SESSION: &str = "SET SESSION statement_timeout = '5s'; \
                        SET SESSION lock_timeout = '2s'; \
-                       SET SESSION idle_in_transaction_session_timeout = '1s'; \
+                       SET SESSION idle_in_transaction_session_timeout = '5s'; \
                        SET SESSION transaction_timeout = '10s'";
 
 pub const TRANSACTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -335,12 +335,12 @@ impl std::fmt::Debug for Url {
     }
 }
 
-async fn connect(
+pub(crate) async fn connect(
     config: std::sync::Arc<tokio_postgres::Config>,
     tls: crate::tls::TlsConfig,
-) -> Result<Connection, diesel::ConnectionError> {
-    let (mut connection, _) = crate::tls::connect_postgres(&config, &tls).await?;
-    let set = connection.batch_execute(SESSION).await;
+) -> Result<crate::connection::PooledConnection, diesel::ConnectionError> {
+    let (mut connection, _) = crate::tls::connect_pooled(&config, &tls).await?;
+    let set = connection.raw().batch_execute(SESSION).await;
     set.map_err(diesel::ConnectionError::CouldntSetupConfiguration)?;
     Ok(connection)
 }
@@ -348,7 +348,7 @@ async fn connect(
 pub struct Closer(CloseTarget);
 
 enum CloseTarget {
-    Pool(diesel_async::pooled_connection::deadpool::Pool<Connection>),
+    Pool(deadpool::managed::Pool<crate::connection::PoolManager>),
     Sessions(std::sync::Arc<std::sync::atomic::AtomicBool>),
 }
 
@@ -426,7 +426,7 @@ impl Sessions {
 
 #[derive(Clone)]
 pub struct Pool {
-    connections: diesel_async::pooled_connection::deadpool::Pool<Connection>,
+    connections: deadpool::managed::Pool<crate::connection::PoolManager>,
     clock: std::sync::Arc<crate::transaction::Clock>,
     metrics: metrics::Recorder,
     #[cfg(feature = "testing")]
@@ -436,7 +436,7 @@ pub struct Pool {
 impl Pool {
     async fn connection(
         &self,
-    ) -> Result<diesel_async::pooled_connection::deadpool::Object<Connection>, crate::error::Error>
+    ) -> Result<deadpool::managed::Object<crate::connection::PoolManager>, crate::error::Error>
     {
         let waited = std::time::Instant::now();
         let connection = self.connections.get().await;
@@ -462,12 +462,12 @@ impl Pool {
             match self.reconnect().await {
                 Ok(reconnected) => *connection = reconnected,
                 Err(error) => {
-                    drop(diesel_async::pooled_connection::deadpool::Object::take(connection));
+                    drop(deadpool::managed::Object::take(connection));
                     return Err(error);
                 },
             }
             if let Err(error) = transaction::begin::<M>(&mut connection).await {
-                drop(diesel_async::pooled_connection::deadpool::Object::take(connection));
+                drop(deadpool::managed::Object::take(connection));
                 return Err(error);
             }
         }
@@ -475,7 +475,7 @@ impl Pool {
             .await
     }
 
-    async fn reconnect(&self) -> Result<Connection, crate::error::Error> {
+    async fn reconnect(&self) -> Result<crate::connection::PooledConnection, crate::error::Error> {
         if self.connections.is_closed() {
             return Err(crate::error::Error::Pool(deadpool::managed::PoolError::Closed));
         }
@@ -570,23 +570,12 @@ impl Database {
         let pool_config = std::sync::Arc::new(pool_config);
         let pool_tls = url.tls_config();
 
-        let mut manager_config = diesel_async::pooled_connection::ManagerConfig::default();
-        manager_config.recycling_method = diesel_async::pooled_connection::RecyclingMethod::Fast;
-        manager_config.custom_setup = Box::new(move |_| {
-            let config = std::sync::Arc::clone(&pool_config);
-            let tls = pool_tls.clone();
-            Box::pin(connect(config, tls))
-        });
-        let manager =
-            diesel_async::pooled_connection::AsyncDieselConnectionManager::new_with_config(
-                "",
-                manager_config,
-            );
+        let manager = crate::connection::PoolManager::new(pool_config, pool_tls);
         let connections_max = usize::from(options.connections_max.get());
         assert!(connections_max <= usize::from(CONNECTIONS_MAX));
         let wait_timeout = options.wait_max.get();
         assert!(!wait_timeout.is_zero());
-        let built = diesel_async::pooled_connection::deadpool::Pool::builder(manager)
+        let built = deadpool::managed::Pool::builder(manager)
             .runtime(deadpool::Runtime::Tokio1)
             .max_size(connections_max)
             .wait_timeout(Some(wait_timeout))
