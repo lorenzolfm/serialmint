@@ -39,7 +39,6 @@ html {
 body {
   position: relative;
   margin: 0;
-  overflow-x: clip;
   font: 400 1.125rem / 1.55 var(--text);
   color: var(--ink);
 }
@@ -55,14 +54,19 @@ figure {
   margin: 0;
   padding: 0;
 }
+h1,
 h2,
 h3 {
-  font: 400 clamp(2.6rem, 2rem + 4.1vw, 5.75rem) / 1 var(--display);
+  overflow-wrap: break-word;
+}
+h2,
+h3 {
+  font: 400 clamp(2.6rem, 1.4rem + 9.7vw, 5.75rem) / 1 var(--display);
   letter-spacing: -0.01em;
   text-wrap: balance;
 }
 h3 {
-  font-size: clamp(2.2rem, 1.6rem + 3vw, 4.25rem);
+  font-size: clamp(2.2rem, 1.45rem + 6.25vw, 4.25rem);
 }
 p {
   max-width: 38em;
@@ -93,7 +97,7 @@ footer {
 }
 .say {
   margin-top: 1.1em;
-  font-size: clamp(1.2rem, 0.95rem + 0.72vw, 1.6rem);
+  font-size: clamp(1.2rem, 0.9rem + 1.6vw, 1.6rem);
   line-height: 1.42;
   max-width: 30em;
   text-wrap: balance;
@@ -133,9 +137,6 @@ footer {
   width: 600px;
   height: 600px;
 }
-.word {
-  white-space: nowrap;
-}
 .word > span {
   display: inline-block;
   line-height: 1;
@@ -153,6 +154,7 @@ footer {
 .hero {
   --gutter: max(3.3vw, 20px);
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto 1fr auto;
   min-height: max(100svh, 22vw + 340px);
   background: var(--green);
@@ -172,7 +174,7 @@ footer {
   font-weight: 600;
 }
 .motto {
-  font: 400 clamp(1.5rem, 1.25rem + 1.55vw, 3.6rem) / 1.05 var(--display);
+  font: 400 clamp(1.5rem, 1.15rem + 3.4vw, 2.65rem) / 1.05 var(--display);
 }
 .top a {
   display: inline-flex;
@@ -185,11 +187,10 @@ footer {
 }
 .hero h1 {
   align-self: end;
-  font: 400 19.9vw / 1 var(--display);
+  font: 400 clamp(5rem, 4.5rem + 25.5vw, 15.9rem) / 1 var(--display);
   font-kerning: none;
   letter-spacing: -0.008em;
   text-align: center;
-  white-space: nowrap;
 }
 .intro {
   display: grid;
@@ -200,7 +201,7 @@ footer {
 }
 .lead {
   max-width: 17em;
-  font-size: clamp(1.6rem, 1.25rem + 1.55vw, 3.8rem);
+  font-size: clamp(1.6rem, 1.2rem + 3.25vw, 2.65rem);
   font-weight: 600;
   line-height: 1.14;
   letter-spacing: -0.018em;
@@ -248,7 +249,7 @@ footer {
   color: var(--paper);
 }
 .mcp h2 {
-  font-size: clamp(4rem, 3.25rem + 7.4vw, 10rem);
+  font-size: clamp(4rem, 2.2rem + 17.4vw, 10rem);
   line-height: 0.95;
   color: var(--green);
 }
@@ -279,7 +280,7 @@ footer {
   justify-content: space-between;
   gap: 24px;
   padding: 0.42em 0;
-  font: 400 clamp(1.6rem, 1.3rem + 2vw, 3rem) / 1.15 var(--display);
+  font: 400 clamp(1.6rem, 1.1rem + 4.25vw, 3rem) / 1.15 var(--display);
   color: #8fb0a5;
   cursor: pointer;
   list-style: none;
@@ -314,7 +315,7 @@ footer {
 }
 .told {
   max-width: 26em;
-  font-size: clamp(1.35rem, 1.05rem + 1.4vw, 2.4rem);
+  font-size: clamp(1.35rem, 0.95rem + 3.25vw, 2.4rem);
   font-weight: 600;
   line-height: 1.2;
   text-wrap: balance;
@@ -371,7 +372,7 @@ footer {
 }
 .only {
   margin: clamp(56px, 8vw, 120px) 0 0.45em;
-  font-size: 7.72cqi;
+  font-size: clamp(2.25rem, 1.85rem + 9.5cqi, 5.5rem);
   line-height: 1.08;
   text-wrap: wrap;
 }
@@ -395,9 +396,8 @@ footer {
 }
 .only strong {
   display: block;
-  white-space: nowrap;
   font-weight: 400;
-  font-size: 15.7cqi;
+  font-size: clamp(2.75rem, 3.6rem + 19.7cqi, 11.2rem);
   line-height: 1.12;
 }
 .only.armed s::after {
@@ -423,14 +423,13 @@ footer {
 }
 .poster h3 {
   display: grid;
-  grid-template-columns: max-content max-content;
+  grid-template-columns: minmax(0, auto) minmax(0, auto);
   justify-content: space-between;
   container-type: inline-size;
   letter-spacing: 0;
 }
 .poster h3 > span {
   grid-column: 1 / -1;
-  width: max-content;
   padding-bottom: 0.3em;
   margin-bottom: -0.3em;
   background: linear-gradient(var(--green), var(--green)) 0 0 / 100% 100% no-repeat
@@ -438,22 +437,22 @@ footer {
   background-clip: text;
   -webkit-background-clip: text;
   color: transparent;
-  font-size: 15.8cqi;
+  font-size: clamp(2.75rem, 3.7rem + 19.8cqi, 11.3rem);
   line-height: 0.98;
 }
 .poster h3 > span:nth-child(2) {
-  font-size: 15.45cqi;
+  font-size: clamp(2.7rem, 3.6rem + 19.5cqi, 11.1rem);
   line-height: 1.04;
 }
 .poster h3 > span:nth-child(3) {
   grid-column: 1;
   align-self: end;
-  font-size: 9.6cqi;
+  font-size: clamp(2rem, 2.2rem + 12.2cqi, 6.9rem);
   line-height: 0.86;
 }
 .poster h3 > span:nth-child(4) {
   grid-column: 2;
-  font-size: 21.6cqi;
+  font-size: clamp(3.5rem, 5rem + 27.3cqi, 15.5rem);
   line-height: 0.96;
 }
 .poster h3.armed > span {
@@ -475,7 +474,7 @@ footer {
 }
 .level {
   margin-top: 2.4em;
-  font-size: clamp(1.2rem, 0.95rem + 0.7vw, 1.5rem);
+  font-size: clamp(1.2rem, 0.95rem + 1.25vw, 1.5rem);
   line-height: 1.45;
 }
 .poster .fine {
@@ -570,11 +569,11 @@ footer {
   border-top: 2px solid var(--ink);
 }
 .house dt {
-  font: 400 clamp(1.8rem, 1.4rem + 1.85vw, 3rem) / 1.05 var(--display);
+  font: 400 clamp(1.8rem, 1.35rem + 3.7vw, 3rem) / 1.05 var(--display);
 }
 .house dd {
   max-width: 34em;
-  font-size: clamp(1.0625rem, 0.85rem + 0.45vw, 1.25rem);
+  font-size: clamp(1.0625rem, 0.9rem + 0.8vw, 1.25rem);
 }
 
 .nuts {
@@ -594,7 +593,7 @@ footer {
 }
 .support caption {
   padding-bottom: 0.45em;
-  font: 400 clamp(1.6rem, 1.15rem + 1.25vw, 2.4rem) / 1.1 var(--display);
+  font: 400 clamp(1.6rem, 1.15rem + 2.8vw, 2.4rem) / 1.1 var(--display);
   text-align: left;
 }
 .support tr {
@@ -656,7 +655,7 @@ footer {
   flex: 1;
   min-width: 0;
   overflow-x: auto;
-  font-size: clamp(1rem, 0.85rem + 1.05vw, 1.75rem);
+  font-size: clamp(1rem, 0.7rem + 2.35vw, 1.75rem);
   line-height: 1.6;
 }
 .copy button {
@@ -696,7 +695,7 @@ footer {
 
 @media (max-width: 700px), (max-aspect-ratio: 1) {
   .hero h1 {
-    font-size: 37vw;
+    font-size: clamp(3.5rem, 1.5rem + 28vw, 15.5rem);
     line-height: 0.8;
   }
   .hero h1 > span {
@@ -716,20 +715,25 @@ footer {
   }
   .poster h3 > span {
     display: block;
+    font-size: clamp(2.4rem, 1.1rem + 10.5cqi, 5.5rem);
   }
   .poster h3 > span:nth-child(2) {
+    font-size: clamp(2.3rem, 1.05rem + 10.2cqi, 5.3rem);
     line-height: 1.1;
   }
   .poster h3 > span:nth-child(3) {
-    font-size: 21.4cqi;
+    font-size: clamp(2.8rem, 1.5rem + 14.2cqi, 7.2rem);
     line-height: 1.08;
   }
   .poster h3 > span:nth-child(4) {
-    font-size: 34.1cqi;
+    font-size: clamp(4rem, 2.2rem + 23.5cqi, 11.5rem);
     line-height: 0.9;
   }
   .only {
-    font-size: 13cqi;
+    font-size: clamp(2rem, 1rem + 9cqi, 4rem);
+  }
+  .only strong {
+    font-size: clamp(2.5rem, 1.2rem + 10cqi, 5.5rem);
   }
   .intro {
     grid-template-columns: minmax(0, 1fr);
