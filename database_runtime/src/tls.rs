@@ -355,7 +355,7 @@ pub struct TlsCertificate {
 }
 
 impl TlsCertificate {
-    pub fn from_pem(pem: &str) -> Result<Self, TlsCertificateError> {
+    fn parse_pem(pem: &str) -> Result<Self, TlsCertificateError> {
         if pem.is_empty() {
             return Err(TlsCertificateError::Empty);
         }
@@ -396,11 +396,17 @@ impl TlsCertificate {
         Ok(Self { certificates, validities })
     }
 
+    #[cfg(any(test, feature = "testing"))]
+    pub fn from_pem(pem: &str) -> Result<Self, TlsCertificateError> {
+        Self::parse_pem(pem)
+    }
+
     #[must_use]
-    pub fn certificates(&self) -> &[rustls::pki_types::CertificateDer<'static>] {
+    fn certificates(&self) -> &[rustls::pki_types::CertificateDer<'static>] {
         &self.certificates
     }
 
+    #[cfg(any(test, feature = "testing"))]
     #[must_use]
     pub fn validities(&self) -> &[CertificateValidity] {
         &self.validities
@@ -429,7 +435,7 @@ impl std::str::FromStr for TlsCertificate {
             return Err(TlsCertificateError::TooLarge);
         }
         let pem = std::str::from_utf8(&bytes).map_err(|_| TlsCertificateError::NotUtf8)?;
-        Self::from_pem(pem)
+        Self::parse_pem(pem)
     }
 }
 
