@@ -3173,6 +3173,14 @@ fn decode_request_body(method: &str, body: &[u8]) -> String {
             if let Some(after) = req.after {
                 parts.push(format!("after={after}"));
             }
+            if let Some(status) = req.status.and_then(|status| status.kind) {
+                let name = match status {
+                    crate::proto::admin::permission_status::Kind::All(()) => "all",
+                    crate::proto::admin::permission_status::Kind::Live(()) => "live",
+                    crate::proto::admin::permission_status::Kind::Past(()) => "past",
+                };
+                parts.push(format!("status={name}"));
+            }
         },
         features::admin_permissions::Rpc::CreateMcpToken => {
             let Ok(req) = crate::proto::admin::CreateMcpTokenRequest::decode(body) else {
@@ -3648,6 +3656,7 @@ async fn run_authenticated(
             let request = crate::proto::admin::ListPermissionsRequest {
                 public_id: public_id.to_string(),
                 after,
+                status: None,
             };
             let response = session.call(request, AdminClient::list_permissions).await?;
             write_permissions_list(io.out, &response, json)?;
@@ -10732,6 +10741,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         let list_perms_bytes = crate::proto::admin::ListPermissionsRequest {
             public_id: "01900000-0000-7000-8000-000000000001".to_owned(),
             after: Some(5),
+            status: None,
         }
         .encode_to_vec();
         assert_eq!(
@@ -10740,6 +10750,22 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                 &list_perms_bytes,
             ),
             "public_id=01900000-0000-7000-8000-000000000001 after=5",
+        );
+
+        let list_live_perms_bytes = crate::proto::admin::ListPermissionsRequest {
+            public_id: "01900000-0000-7000-8000-000000000001".to_owned(),
+            after: None,
+            status: Some(crate::proto::admin::PermissionStatus {
+                kind: Some(crate::proto::admin::permission_status::Kind::Live(())),
+            }),
+        }
+        .encode_to_vec();
+        assert_eq!(
+            crate::admin_cli::decode_request_body(
+                "/serialmint.admin.v1.AdminService/ListPermissions",
+                &list_live_perms_bytes,
+            ),
+            "public_id=01900000-0000-7000-8000-000000000001 status=live",
         );
 
         let create_token_bytes = crate::proto::admin::CreateMcpTokenRequest {

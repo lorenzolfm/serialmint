@@ -128,9 +128,18 @@ message RevokePermissionRequest {
 
 message RevokePermissionResponse {}
 
+message PermissionStatus {
+  oneof kind {
+    google.protobuf.Empty all = 1;
+    google.protobuf.Empty live = 2;
+    google.protobuf.Empty past = 3;
+  }
+}
+
 message ListPermissionsRequest {
   string public_id = 1;
   optional int64 after = 2;
+  optional PermissionStatus status = 3;
 }
 
 message ListPermissionsResponse {

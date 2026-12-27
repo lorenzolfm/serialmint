@@ -20,7 +20,13 @@ impl diesel::query_source::TableNotEqual<crate::schema::admin_user_permissions::
 
 pub const EXPIRY_MAX: time::Duration = time::Duration::hours(8760);
 
+const PAGE_ROWS_USIZE: usize = 100;
+
 pub const PAGE_ROWS: std::num::NonZeroU16 = std::num::NonZeroU16::new(100).unwrap();
+
+const _: () = assert!(PAGE_ROWS_USIZE == 100);
+const _: () = assert!(PAGE_ROWS.get() == 100);
+const _: () = assert!(PermissionMethod::ALL.len() <= PAGE_ROWS_USIZE);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, diesel::expression::AsExpression)]
 #[diesel(sql_type = crate::schema::sql_types::AdminPermissionMethod)]
@@ -119,7 +125,8 @@ crate::types::sql::format_to_sql!(
     PermissionMethod as crate::schema::sql_types::AdminPermissionMethod
 );
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, diesel::expression::AsExpression)]
+#[diesel(sql_type = crate::schema::sql_types::AdminPermissionMethod)]
 pub enum RetiredMethod {
     ResolvePendingMelt,
 }
@@ -139,6 +146,25 @@ impl RetiredMethod {
         Self::ALL.into_iter().find(|method| method.name() == name)
     }
 }
+
+impl std::fmt::Display for RetiredMethod {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "/{}/{}", crate::queries::admin_logs::SERVICE, self.name())
+    }
+}
+
+crate::types::sql::format_to_sql!(RetiredMethod as crate::schema::sql_types::AdminPermissionMethod);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, diesel::expression::AsExpression)]
+#[diesel(sql_type = crate::schema::sql_types::AdminPermissionMethod)]
+struct LegacyRetiredMethod(RetiredMethod);
+
+crate::types::sql::format_to_sql!(
+    LegacyRetiredMethod as crate::schema::sql_types::AdminPermissionMethod,
+    |value| "/{}/{}",
+    crate::queries::admin_logs::LEGACY_SERVICE,
+    value.0.name(),
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, diesel::deserialize::FromSqlRow)]
 pub enum StoredMethod {
@@ -529,11 +555,66 @@ struct Row {
     revoked_by_admin_user_id: Option<crate::types::AdminUserId>,
 }
 
+impl Grant {
+    fn is_live_at(&self, now: crate::TransactionAt) -> bool {
+        if self.revocation.is_some() || self.method.current().is_none() {
+            return false;
+        }
+        !matches!(
+            self.granter,
+            Granter::Admin { expiry: Expiry::At(at), .. } if at <= now.get()
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListStatus {
+    All,
+    Live,
+    Past,
+}
+
+fn past<QS>(
+    now: crate::TransactionAt,
+) -> Box<
+    dyn diesel::BoxableExpression<
+            QS,
+            diesel::pg::Pg,
+            SqlType = diesel::sql_types::Nullable<diesel::sql_types::Bool>,
+        >,
+>
+where
+    crate::schema::admin_user_permissions::revoked_at: diesel::expression::SelectableExpression<QS>,
+    crate::schema::admin_user_permissions::expires_at: diesel::expression::SelectableExpression<QS>,
+    crate::schema::admin_user_permissions::method: diesel::expression::SelectableExpression<QS>,
+    QS: 'static,
+{
+    let expired = crate::schema::admin_user_permissions::expires_at
+        .is_not_null()
+        .and(crate::schema::admin_user_permissions::expires_at.le(now));
+    let mut is_past: Box<
+        dyn diesel::BoxableExpression<
+                QS,
+                diesel::pg::Pg,
+                SqlType = diesel::sql_types::Nullable<diesel::sql_types::Bool>,
+            >,
+    > = Box::new(crate::schema::admin_user_permissions::revoked_at.is_not_null().or(expired));
+    for retired in RetiredMethod::ALL {
+        is_past =
+            Box::new(is_past.or(crate::schema::admin_user_permissions::method.eq(retired)).or(
+                crate::schema::admin_user_permissions::method.eq(LegacyRetiredMethod(retired)),
+            ));
+    }
+    is_past
+}
+
 pub async fn list_granted_to(
     connection: &mut crate::ReadConnection<'_>,
     admin_user_id: crate::types::AdminUserId,
     after: Option<i64>,
+    status: ListStatus,
 ) -> Result<crate::Page<Grant>, crate::Error> {
+    let now = connection.now();
     let mut list = crate::schema::admin_user_permissions::table
         .inner_join(crate::schema::admin_users::table)
         .filter(crate::schema::admin_user_permissions::admin_user_id.eq(admin_user_id))
@@ -542,6 +623,22 @@ pub async fn list_granted_to(
         .into_boxed();
     if let Some(after) = after {
         list = list.filter(crate::schema::admin_user_permissions::id.gt(after));
+    }
+    match status {
+        ListStatus::All => {},
+        ListStatus::Live => {
+            list = list.filter(held(now));
+            for retired in RetiredMethod::ALL {
+                list =
+                    list.filter(crate::schema::admin_user_permissions::method.ne(retired)).filter(
+                        crate::schema::admin_user_permissions::method
+                            .ne(LegacyRetiredMethod(retired)),
+                    );
+            }
+        },
+        ListStatus::Past => {
+            list = list.filter(past(now));
+        },
     }
     let page: crate::Page<Row> = list.load_page(connection, PAGE_ROWS).await?;
     let page = page.map(|row| {
@@ -580,6 +677,19 @@ pub async fn list_granted_to(
         for grant in page.rows() {
             assert!(*grant.id > after, "{} after {after}", *grant.id);
         }
+    }
+    match status {
+        ListStatus::All => {},
+        ListStatus::Live => {
+            for grant in page.rows() {
+                assert!(grant.is_live_at(now), "{}: live filter returned past grant", *grant.id);
+            }
+        },
+        ListStatus::Past => {
+            for grant in page.rows() {
+                assert!(!grant.is_live_at(now), "{}: past filter returned live grant", *grant.id);
+            }
+        },
     }
     Ok(page)
 }

@@ -398,12 +398,20 @@ async fn an_admin_s_grants_are_paged_by_id_with_their_method() {
     grant(&setup, other.id, GRANT, first.id, None).await.unwrap();
 
     let paged = setup.database.read(async move |connection| {
-        let page =
-            database::queries::admin_user_permissions::list_granted_to(connection, other.id, None)
-                .await?;
+        let page = database::queries::admin_user_permissions::list_granted_to(
+            connection,
+            other.id,
+            None,
+            database::queries::admin_user_permissions::ListStatus::All,
+        )
+        .await?;
         let last = page.more_after().map(|grant| *grant.id);
-        let rest =
-            database::queries::admin_user_permissions::list_granted_to(connection, other.id, last);
+        let rest = database::queries::admin_user_permissions::list_granted_to(
+            connection,
+            other.id,
+            last,
+            database::queries::admin_user_permissions::ListStatus::All,
+        );
         Ok((page, last, rest.await?))
     });
     let (page, last, rest) = paged.await.unwrap();
@@ -517,11 +525,17 @@ async fn a_legacy_cashu_mint_grant_is_live_held_listed_and_revocable() {
         .database
         .read(async move |connection| {
             let first_page = database::queries::admin_user_permissions::list_granted_to(
-                connection, first.id, None,
+                connection,
+                first.id,
+                None,
+                database::queries::admin_user_permissions::ListStatus::All,
             )
             .await?;
             let other_page = database::queries::admin_user_permissions::list_granted_to(
-                connection, other.id, None,
+                connection,
+                other.id,
+                None,
+                database::queries::admin_user_permissions::ListStatus::All,
             )
             .await?;
             Ok((first_page, other_page))
@@ -553,8 +567,13 @@ async fn a_legacy_cashu_mint_grant_is_live_held_listed_and_revocable() {
     let after_revoke = setup
         .database
         .read(async move |connection| {
-            database::queries::admin_user_permissions::list_granted_to(connection, other.id, None)
-                .await
+            database::queries::admin_user_permissions::list_granted_to(
+                connection,
+                other.id,
+                None,
+                database::queries::admin_user_permissions::ListStatus::All,
+            )
+            .await
         })
         .await
         .unwrap();
@@ -586,8 +605,13 @@ async fn grant_missing_inserts_only_unheld_methods_idempotently() {
     let page = setup
         .database
         .read(async move |connection| {
-            database::queries::admin_user_permissions::list_granted_to(connection, first.id, None)
-                .await
+            database::queries::admin_user_permissions::list_granted_to(
+                connection,
+                first.id,
+                None,
+                database::queries::admin_user_permissions::ListStatus::All,
+            )
+            .await
         })
         .await
         .unwrap();
@@ -651,8 +675,13 @@ async fn a_retired_grant_stays_listed_but_is_not_live_and_never_granted_again() 
     let page = setup
         .database
         .read(async move |connection| {
-            database::queries::admin_user_permissions::list_granted_to(connection, first.id, None)
-                .await
+            database::queries::admin_user_permissions::list_granted_to(
+                connection,
+                first.id,
+                None,
+                database::queries::admin_user_permissions::ListStatus::All,
+            )
+            .await
         })
         .await
         .unwrap();
@@ -713,4 +742,275 @@ async fn recovery_keeps_held_grants_and_replaces_revoked_and_expired_grants() {
     let replacement = live(&setup, other.id, LIST).await.unwrap().unwrap();
     assert_ne!(replacement, expiring);
     assert_eq!(recover().await, Vec::new());
+}
+
+#[tokio::test]
+async fn live_and_past_filters_partition_grants_and_live_fits_in_one_page() {
+    const PAGES_MAX: usize = 16;
+
+    let setup = setup().await.unwrap();
+    let (first, _) = granting(&setup).await.unwrap();
+    let other = admin(&setup, "history@example.com").await.unwrap();
+    let rows = usize::from(database::queries::admin_user_permissions::PAGE_ROWS.get()) + 5;
+    let mut expected_past = Vec::new();
+    for _ in 0..rows {
+        let id = grant(&setup, other.id, LIST, first.id, None).await.unwrap();
+        revoke(&setup, id, first.id).await.unwrap();
+        expected_past.push(*id);
+    }
+
+    let expiring = setup.now() + time::Duration::seconds(1);
+    let expired_id = grant(&setup, other.id, REVOKE, first.id, Some(expiring)).await.unwrap();
+    expected_past.push(*expired_id);
+
+    let (client, connection) =
+        tokio_postgres::connect(setup.test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    let connection = tokio::spawn(connection);
+    let current_retired = format!("/{}/ResolvePendingMelt", database::queries::admin_logs::SERVICE);
+    let legacy_retired =
+        format!("/{}/ResolvePendingMelt", database::queries::admin_logs::LEGACY_SERVICE);
+    let granted_at = std::time::SystemTime::from(setup.now());
+    for path in [&current_retired, &legacy_retired] {
+        let id: i64 = client
+            .query_one(
+                "INSERT INTO admin_user_permissions
+                   (admin_user_id, method, granted_at, granted_by_admin_user_id)
+                 VALUES ($1, $2::text, $3, $4)
+                 RETURNING id",
+                &[&*other.id, path, &granted_at, &*first.id],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        expected_past.push(id);
+    }
+    drop(client);
+    connection.await.unwrap().unwrap();
+
+    setup.pass(time::Duration::seconds(2));
+    let live_never = grant(&setup, other.id, GRANT, first.id, None).await.unwrap();
+    let future = setup.now() + time::Duration::hours(1);
+    let live_future = grant(&setup, other.id, LIST, first.id, Some(future)).await.unwrap();
+
+    let live_page = setup
+        .database
+        .read(async move |connection| {
+            database::queries::admin_user_permissions::list_granted_to(
+                connection,
+                other.id,
+                None,
+                database::queries::admin_user_permissions::ListStatus::Live,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    let live_ids: Vec<_> = live_page.rows().iter().map(|grant| *grant.id).collect();
+    assert_eq!(live_ids, [*live_never, *live_future]);
+    assert_eq!(live_page.more_after(), None);
+
+    let past_ids = setup
+        .database
+        .read(async move |connection| {
+            let mut ids = Vec::new();
+            let mut after = None;
+            for _ in 0..PAGES_MAX {
+                let page = database::queries::admin_user_permissions::list_granted_to(
+                    connection,
+                    other.id,
+                    after,
+                    database::queries::admin_user_permissions::ListStatus::Past,
+                )
+                .await?;
+                ids.extend(page.rows().iter().map(|grant| *grant.id));
+                match page.more_after() {
+                    Some(last) => after = Some(*last.id),
+                    None => return Ok(ids),
+                }
+            }
+            panic!("past pagination exceeded {PAGES_MAX} pages");
+        })
+        .await
+        .unwrap();
+    assert_eq!(past_ids, expected_past);
+
+    let all_ids = setup
+        .database
+        .read(async move |connection| {
+            let mut ids = Vec::new();
+            let mut after = None;
+            for _ in 0..PAGES_MAX {
+                let page = database::queries::admin_user_permissions::list_granted_to(
+                    connection,
+                    other.id,
+                    after,
+                    database::queries::admin_user_permissions::ListStatus::All,
+                )
+                .await?;
+                ids.extend(page.rows().iter().map(|grant| *grant.id));
+                match page.more_after() {
+                    Some(last) => after = Some(*last.id),
+                    None => return Ok(ids),
+                }
+            }
+            panic!("all pagination exceeded {PAGES_MAX} pages");
+        })
+        .await
+        .unwrap();
+    let mut combined = expected_past;
+    combined.extend([*live_never, *live_future]);
+    assert_eq!(all_ids, combined);
+}
+
+const SEED_INDEX_PERMISSIONS: &str = "
+    INSERT INTO admin_users (
+      public_id, created_at, email, email_blind_index, created_on_host
+    )
+    SELECT
+      ('01a1bb07-9a00-7e5f-8a6b-' || lpad(to_hex(n), 12, '0'))::uuid,
+      TIMESTAMPTZ '2026-11-08 12:00:00+00',
+      decode(rpad('0001', 62, '0'), 'hex'),
+      decode(lpad(to_hex(n), 64, '0'), 'hex'),
+      'serialmint-7d9f8b6c4-x2k8q'
+    FROM generate_series(1, 101) AS n;
+    INSERT INTO admin_user_permissions (
+      admin_user_id, method, granted_at, granted_by_admin_user_id,
+      revoked_at, revoked_by_admin_user_id
+    )
+    SELECT
+      2 + (n % 100),
+      '/serialmint.admin.v1.AdminService/ListPermissions',
+      TIMESTAMPTZ '2026-11-08 12:00:00+00',
+      1,
+      TIMESTAMPTZ '2026-11-08 12:00:00+00',
+      1
+    FROM generate_series(0, 27999) AS n;
+    INSERT INTO admin_user_permissions (
+      admin_user_id, method, granted_at, granted_by_admin_user_id
+    )
+    VALUES (
+      2,
+      '/serialmint.admin.v1.AdminService/GrantPermission',
+      TIMESTAMPTZ '2026-11-08 12:00:00+00',
+      1
+    );
+    ANALYZE admin_users;
+    ANALYZE admin_user_permissions";
+
+#[tokio::test]
+async fn list_granted_to_uses_indexes_without_sorting_for_live_and_past_queries() {
+    let setup = setup().await.unwrap();
+    let (client, connection) =
+        tokio_postgres::connect(setup.test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    let connection = tokio::spawn(connection);
+    client.batch_execute(SEED_INDEX_PERMISSIONS).await.unwrap();
+    let target_id: i32 = client
+        .query_one(
+            "SELECT id FROM admin_users WHERE public_id = '01a1bb07-9a00-7e5f-8a6b-000000000002'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let now = std::time::SystemTime::from(
+        time::OffsetDateTime::from_unix_timestamp(1_794_139_200).unwrap(),
+    );
+    let retired = format!("/{}/ResolvePendingMelt", database::queries::admin_logs::SERVICE);
+    let legacy_retired =
+        format!("/{}/ResolvePendingMelt", database::queries::admin_logs::LEGACY_SERVICE);
+
+    let live_plan: String = client
+        .query(
+            "EXPLAIN SELECT p.id, p.method, p.granted_at, u.created_at,
+                    p.granted_by_admin_user_id, p.expires_at,
+                    p.revoked_at, p.revoked_by_admin_user_id
+             FROM admin_user_permissions p
+             INNER JOIN admin_users u ON u.id = p.admin_user_id
+             WHERE p.admin_user_id = $1
+               AND p.revoked_at IS NULL
+               AND (p.expires_at IS NULL OR p.expires_at > $2)
+               AND p.method <> $3::text
+               AND p.method <> $4::text
+             ORDER BY p.id
+             LIMIT 101",
+            &[&target_id, &now, &retired, &legacy_retired],
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.get::<_, String>(0))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        live_plan.contains("admin_user_permissions_unrevoked_by_admin_user"),
+        "expected partial index scan for live query, got:\n{live_plan}"
+    );
+    assert!(!live_plan.contains("Sort"), "expected no sort node for live query, got:\n{live_plan}");
+
+    let past_first_page_plan: String = client
+        .query(
+            "EXPLAIN SELECT p.id, p.method, p.granted_at, u.created_at,
+                    p.granted_by_admin_user_id, p.expires_at,
+                    p.revoked_at, p.revoked_by_admin_user_id
+             FROM admin_user_permissions p
+             INNER JOIN admin_users u ON u.id = p.admin_user_id
+             WHERE p.admin_user_id = $1
+               AND (
+                 p.revoked_at IS NOT NULL
+                 OR (p.expires_at IS NOT NULL AND p.expires_at <= $2)
+                 OR p.method = $3::text
+                 OR p.method = $4::text
+               )
+             ORDER BY p.id
+             LIMIT 101",
+            &[&target_id, &now, &retired, &legacy_retired],
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.get::<_, String>(0))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        past_first_page_plan.contains("admin_user_permissions_by_admin_user"),
+        "expected ordered index scan for first past page, got:\n{past_first_page_plan}"
+    );
+    assert!(
+        !past_first_page_plan.contains("Sort"),
+        "expected no sort node for first past page, got:\n{past_first_page_plan}"
+    );
+
+    let past_plan: String = client
+        .query(
+            "EXPLAIN SELECT p.id, p.method, p.granted_at, u.created_at,
+                    p.granted_by_admin_user_id, p.expires_at,
+                    p.revoked_at, p.revoked_by_admin_user_id
+             FROM admin_user_permissions p
+             INNER JOIN admin_users u ON u.id = p.admin_user_id
+             WHERE p.admin_user_id = $1
+               AND p.id > $2
+               AND (
+                 p.revoked_at IS NOT NULL
+                 OR (p.expires_at IS NOT NULL AND p.expires_at <= $3)
+                 OR p.method = $4::text
+                 OR p.method = $5::text
+               )
+             ORDER BY p.id
+             LIMIT 101",
+            &[&target_id, &10_i64, &now, &retired, &legacy_retired],
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.get::<_, String>(0))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        past_plan.contains("admin_user_permissions_by_admin_user"),
+        "expected ordered index scan for past query, got:\n{past_plan}"
+    );
+    assert!(!past_plan.contains("Sort"), "expected no sort node for past query, got:\n{past_plan}");
+
+    drop(client);
+    connection.await.unwrap().unwrap();
 }

@@ -1,0 +1,3 @@
+DROP INDEX admin_user_permissions_unrevoked_by_admin_user;
+
+DROP INDEX admin_user_permissions_by_admin_user;

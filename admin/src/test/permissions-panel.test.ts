@@ -21,7 +21,7 @@ async function openGrantDialog(grantPermission = vi.fn(() => ({}))) {
 		grantPermission
 	});
 	render(PermissionsPanel, { publicId: OTHER });
-	await screen.findByText('This admin has no permissions yet.');
+	await screen.findByText('This admin has no permissions now.');
 	await press('Grant a permission');
 	return { get, grantPermission };
 }
@@ -162,7 +162,7 @@ test('edits during passkey approval do not alter the validated grant request', a
 		grantPermission
 	});
 	render(PermissionsPanel, { publicId: OTHER });
-	await screen.findByText('This admin has no permissions yet.');
+	await screen.findByText('This admin has no permissions now.');
 	await press('Grant a permission');
 
 	const modal = dialog();
