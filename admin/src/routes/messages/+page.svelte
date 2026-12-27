@@ -7,6 +7,7 @@
 	import MoreRows from '#lib/components/MoreRows.svelte';
 	import PageHead from '#lib/components/PageHead.svelte';
 	import RefreshButton from '#lib/components/RefreshButton.svelte';
+	import ScrollRegion from '#lib/components/ScrollRegion.svelte';
 	import { api } from '#lib/api/client.ts';
 	import { ago, dateTime, plural } from '#lib/format.ts';
 	import type { DeadMessage } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
@@ -132,7 +133,9 @@
 						</dl>
 						<details>
 							<summary>Contents</summary>
-							<pre class="scroll">{redactJson(message.payload)}</pre>
+							<ScrollRegion as="pre" label="Message {message.id} contents">
+								{redactJson(message.payload)}
+							</ScrollRegion>
 						</details>
 					</li>
 				{/each}
@@ -184,12 +187,15 @@
 	.error {
 		overflow-wrap: anywhere;
 	}
+	details {
+		min-width: 0;
+	}
 	summary {
 		font-weight: 600;
 		font-size: 14px;
 		cursor: pointer;
 	}
-	pre {
+	details :global(pre) {
 		margin-top: 8px;
 		padding: 12px;
 		border-radius: 8px;

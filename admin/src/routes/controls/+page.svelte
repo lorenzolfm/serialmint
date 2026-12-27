@@ -6,6 +6,7 @@
 	import Gate from '#lib/components/Gate.svelte';
 	import Loadable from '#lib/components/Loadable.svelte';
 	import PageHead from '#lib/components/PageHead.svelte';
+	import ScrollRegion from '#lib/components/ScrollRegion.svelte';
 	import { api } from '#lib/api/client.ts';
 	import type { Proof } from '#lib/api/webauthn.ts';
 	import { dateTime, duration, number, sats, short } from '#lib/format.ts';
@@ -191,12 +192,12 @@
 				{#if now.limits}
 					<section class="card stack">
 						<div>
-							<h2>Limits</h2>
+							<h2 id="limits">Limits</h2>
 							<p class="soft small">
 								These come from the mint's configuration. Change the variable and deploy again.
 							</p>
 						</div>
-						<div class="scroll">
+						<ScrollRegion labelledBy="limits">
 							<table>
 								<thead>
 									<tr>
@@ -247,7 +248,7 @@
 									</tr>
 								</tbody>
 							</table>
-						</div>
+						</ScrollRegion>
 					</section>
 				{/if}
 

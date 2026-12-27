@@ -7,6 +7,7 @@
 	import Field from '#lib/components/Field.svelte';
 	import Loadable from '#lib/components/Loadable.svelte';
 	import MoreRows from '#lib/components/MoreRows.svelte';
+	import ScrollRegion from '#lib/components/ScrollRegion.svelte';
 	import { api, methodName, methodPath } from '#lib/api/client.ts';
 	import type { Method } from '#lib/api/client.ts';
 	import { UserError } from '#lib/api/failure.ts';
@@ -300,7 +301,7 @@
 		{#if live.length === 0}
 			<p class="soft">This admin has no permissions now.</p>
 		{:else}
-			<div class="scroll">
+			<ScrollRegion label="Live permissions">
 				<table>
 					<thead>
 						<tr>
@@ -341,7 +342,7 @@
 						{/each}
 					</tbody>
 				</table>
-			</div>
+			</ScrollRegion>
 		{/if}
 		<details open={pastOpen} ontoggle={onPastToggle}>
 			<summary>Past permissions</summary>
