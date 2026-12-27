@@ -1,7 +1,7 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Topic(&'static str);
 
-pub const TOPIC_SIZE_MAX: usize = 64;
+const TOPIC_SIZE_MAX: usize = 64;
 
 impl Topic {
     #[must_use]
@@ -138,14 +138,24 @@ fn changed_payload<W: Watch>(key: &W::Key) -> String {
     payload
 }
 
-pub const STREAMS_PER_HUB_MAX: std::num::NonZeroUsize = std::num::NonZeroUsize::new(1024).unwrap();
+const STREAMS_PER_HUB_MAX_DEFAULT: std::num::NonZeroUsize =
+    std::num::NonZeroUsize::new(1024).unwrap();
+#[cfg(any(test, feature = "testing"))]
+pub const STREAMS_PER_HUB_MAX: std::num::NonZeroUsize = STREAMS_PER_HUB_MAX_DEFAULT;
 
-pub const SUBSCRIBER_STREAMS_PER_HUB_MAX: std::num::NonZeroUsize =
+const SUBSCRIBER_STREAMS_PER_HUB_MAX_DEFAULT: std::num::NonZeroUsize =
     std::num::NonZeroUsize::new(512).unwrap();
+#[cfg(any(test, feature = "testing"))]
+pub const SUBSCRIBER_STREAMS_PER_HUB_MAX: std::num::NonZeroUsize =
+    SUBSCRIBER_STREAMS_PER_HUB_MAX_DEFAULT;
 
-const _: () = assert!(SUBSCRIBER_STREAMS_PER_HUB_MAX.get() < STREAMS_PER_HUB_MAX.get());
+const _: () =
+    assert!(SUBSCRIBER_STREAMS_PER_HUB_MAX_DEFAULT.get() < STREAMS_PER_HUB_MAX_DEFAULT.get());
+const _: () = assert!(STREAMS_PER_HUB_MAX_DEFAULT.get() <= tokio::sync::Semaphore::MAX_PERMITS);
 
 pub const IDLE_MAX: std::time::Duration = std::time::Duration::from_mins(10);
+
+const _: () = assert!(!IDLE_MAX.is_zero());
 
 pub const READ_KEYS_MAX: usize = 100;
 
@@ -213,8 +223,26 @@ struct Bounds {
     stop: stop::Stop,
     streams: std::sync::Arc<tokio::sync::Semaphore>,
     subscriber_streams: std::sync::Arc<tokio::sync::Semaphore>,
+    #[cfg(any(test, feature = "testing"))]
     streams_max: std::num::NonZeroUsize,
+    #[cfg(any(test, feature = "testing"))]
     idle_max: std::time::Duration,
+}
+
+impl Bounds {
+    #[cfg(any(test, feature = "testing"))]
+    const fn streams_max(&self) -> std::num::NonZeroUsize {
+        self.streams_max
+    }
+
+    #[cfg(not(any(test, feature = "testing")))]
+    #[expect(
+        clippy::unused_self,
+        reason = "reads self.streams_max under test or the testing feature"
+    )]
+    const fn streams_max(&self) -> std::num::NonZeroUsize {
+        STREAMS_PER_HUB_MAX_DEFAULT
+    }
 }
 
 #[must_use]
@@ -227,8 +255,11 @@ pub enum ReadOutcome {
 pub struct Builder {
     hubs: Vec<std::sync::Arc<dyn Fanout>>,
     stop: stop::Stop,
+    #[cfg(any(test, feature = "testing"))]
     streams_per_hub_max: std::num::NonZeroUsize,
+    #[cfg(any(test, feature = "testing"))]
     subscriber_streams_per_hub_max: std::num::NonZeroUsize,
+    #[cfg(any(test, feature = "testing"))]
     idle_max: std::time::Duration,
     guard: stop::Guard,
 }
@@ -240,9 +271,49 @@ impl Builder {
     )]
     #[must_use]
     pub fn new() -> Self {
-        Self::partitioned(STREAMS_PER_HUB_MAX, SUBSCRIBER_STREAMS_PER_HUB_MAX, IDLE_MAX)
+        let (stop, guard) = stop::new();
+        Self {
+            hubs: Vec::new(),
+            stop,
+            #[cfg(any(test, feature = "testing"))]
+            streams_per_hub_max: STREAMS_PER_HUB_MAX_DEFAULT,
+            #[cfg(any(test, feature = "testing"))]
+            subscriber_streams_per_hub_max: SUBSCRIBER_STREAMS_PER_HUB_MAX_DEFAULT,
+            #[cfg(any(test, feature = "testing"))]
+            idle_max: IDLE_MAX,
+            guard,
+        }
     }
 
+    #[cfg(any(test, feature = "testing"))]
+    const fn streams_per_hub_max(&self) -> std::num::NonZeroUsize {
+        self.streams_per_hub_max
+    }
+
+    #[cfg(not(any(test, feature = "testing")))]
+    #[expect(
+        clippy::unused_self,
+        reason = "reads self.streams_per_hub_max under test or the testing feature"
+    )]
+    const fn streams_per_hub_max(&self) -> std::num::NonZeroUsize {
+        STREAMS_PER_HUB_MAX_DEFAULT
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    const fn subscriber_streams_per_hub_max(&self) -> std::num::NonZeroUsize {
+        self.subscriber_streams_per_hub_max
+    }
+
+    #[cfg(not(any(test, feature = "testing")))]
+    #[expect(
+        clippy::unused_self,
+        reason = "reads self.subscriber_streams_per_hub_max under test or the testing feature"
+    )]
+    const fn subscriber_streams_per_hub_max(&self) -> std::num::NonZeroUsize {
+        SUBSCRIBER_STREAMS_PER_HUB_MAX_DEFAULT
+    }
+
+    #[cfg(any(test, feature = "testing"))]
     #[must_use]
     pub fn bounded(
         streams_per_hub_max: std::num::NonZeroUsize,
@@ -251,6 +322,7 @@ impl Builder {
         Self::partitioned(streams_per_hub_max, streams_per_hub_max, idle_max)
     }
 
+    #[cfg(any(test, feature = "testing"))]
     #[must_use]
     pub fn partitioned(
         streams_per_hub_max: std::num::NonZeroUsize,
@@ -258,6 +330,10 @@ impl Builder {
         idle_max: std::time::Duration,
     ) -> Self {
         assert!(!idle_max.is_zero(), "a watch idle for no time would end at once");
+        assert!(
+            streams_per_hub_max.get() <= tokio::sync::Semaphore::MAX_PERMITS,
+            "hub stream cap exceeds semaphore permit limit"
+        );
         assert!(
             subscriber_streams_per_hub_max.get() <= streams_per_hub_max.get(),
             "subscriber stream cap must not exceed hub stream cap"
@@ -278,17 +354,19 @@ impl Builder {
         assert!(self.hubs.iter().all(|hub| hub.topic() != topic), "{topic:?}: a hub already");
         let held = std::sync::Mutex::new(crate::watch::held::Held::new());
         let streams =
-            std::sync::Arc::new(tokio::sync::Semaphore::new(self.streams_per_hub_max.get()));
+            std::sync::Arc::new(tokio::sync::Semaphore::new(self.streams_per_hub_max().get()));
         let subscriber_streams = std::sync::Arc::new(tokio::sync::Semaphore::new(
-            self.subscriber_streams_per_hub_max.get(),
+            self.subscriber_streams_per_hub_max().get(),
         ));
-        let (stop, idle_max) = (self.stop.clone(), self.idle_max);
+        let stop = self.stop.clone();
         let bounds = Bounds {
             stop,
             streams,
             subscriber_streams,
+            #[cfg(any(test, feature = "testing"))]
             streams_max: self.streams_per_hub_max,
-            idle_max,
+            #[cfg(any(test, feature = "testing"))]
+            idle_max: self.idle_max,
         };
         let hub = std::sync::Arc::new(HubState::<W> { held, bounds });
         let fanout: std::sync::Arc<dyn Fanout> = hub.clone();
@@ -379,10 +457,16 @@ pub struct Permit<W: Watch> {
 }
 
 #[must_use]
-pub struct Permits<W: Watch> {
+struct SubscriberPermits<W: Watch> {
     hub: Hub<W>,
     streams: tokio::sync::OwnedSemaphorePermit,
     subscribers: tokio::sync::OwnedSemaphorePermit,
+}
+
+#[cfg(any(test, feature = "testing"))]
+#[must_use]
+pub struct Permits<W: Watch> {
+    _permits: SubscriberPermits<W>,
 }
 
 impl<W: Watch> Permit<W> {
@@ -417,13 +501,17 @@ impl<W: Watch> Permit<W> {
             Slot::Gone => return Ok(Opened::NotFound),
             Slot::Unread => unreachable!("an offer of a value leaves one held"),
         };
-        let sent = Sent::after_sending::<W>(&first, hub.0.bounds.idle_max);
+        let sent = Sent::after_sending::<W>(
+            &first,
+            #[cfg(any(test, feature = "testing"))]
+            hub.0.bounds.idle_max,
+        );
         Ok(Opened::Watching { first: first.value, watcher: Watcher { subscription, sent } })
     }
 }
 
-impl<W: Watch> Permits<W> {
-    pub async fn open_many(
+impl<W: Watch> SubscriberPermits<W> {
+    async fn open_many(
         self,
         database: &database::Pool,
         keys: KeyBatch<W::Key>,
@@ -457,7 +545,7 @@ impl<W: Watch> Permits<W> {
                 let subscriber_permit = subscriber_permits.split(1).unwrap_or_else(|| {
                     unreachable!("acquired asked subscriber permits from semaphore")
                 });
-                let receiver = held.subscribe(key.clone(), hub.0.bounds.streams_max);
+                let receiver = held.subscribe(key.clone(), hub.0.bounds.streams_max());
                 subscriptions.push(Subscription {
                     hub: std::sync::Arc::clone(&hub.0),
                     key: key.clone(),
@@ -504,7 +592,11 @@ impl<W: Watch> Permits<W> {
                 Slot::Gone => return Ok(OpenedMany::NotFound),
                 Slot::Unread => unreachable!("an offer of a value leaves one held"),
             };
-            let sent = Sent::after_sending::<W>(&first, hub.0.bounds.idle_max);
+            let sent = Sent::after_sending::<W>(
+                &first,
+                #[cfg(any(test, feature = "testing"))]
+                hub.0.bounds.idle_max,
+            );
             opened.push((first.value, Watcher { subscription, sent }));
         }
         assert_eq!(opened.len(), asked);
@@ -531,10 +623,18 @@ impl<W: Watch> Hub<W> {
         Ok(Permit { hub: self.clone(), stream })
     }
 
+    #[cfg(any(test, feature = "testing"))]
     pub fn reserve_many_subscriber(
         &self,
         count: std::num::NonZeroUsize,
     ) -> Result<Permits<W>, Refused> {
+        self.reserve_many_subscriber_inner(count).map(|permits| Permits { _permits: permits })
+    }
+
+    fn reserve_many_subscriber_inner(
+        &self,
+        count: std::num::NonZeroUsize,
+    ) -> Result<SubscriberPermits<W>, Refused> {
         let count_usize = count.get();
         assert!(count_usize <= READ_KEYS_MAX, "{count_usize} keys");
         let bounds = &self.0.bounds;
@@ -555,7 +655,7 @@ impl<W: Watch> Hub<W> {
         };
         assert_eq!(streams.num_permits(), count_usize);
         assert_eq!(subscribers.num_permits(), count_usize);
-        Ok(Permits { hub: self.clone(), streams, subscribers })
+        Ok(SubscriberPermits { hub: self.clone(), streams, subscribers })
     }
 
     pub async fn open(
@@ -574,14 +674,14 @@ impl<W: Watch> Hub<W> {
         database: &database::Pool,
         keys: KeyBatch<W::Key>,
     ) -> Result<OpenedMany<W>, database::Error> {
-        match self.reserve_many_subscriber(keys.len()) {
+        match self.reserve_many_subscriber_inner(keys.len()) {
             Ok(permits) => permits.open_many(database, keys).await,
             Err(refused) => Ok(OpenedMany::Refused(refused)),
         }
     }
 
     fn subscribe(&self, key: W::Key, permit: tokio::sync::OwnedSemaphorePermit) -> Subscription<W> {
-        let receiver = self.0.lock().subscribe(key.clone(), self.0.bounds.streams_max);
+        let receiver = self.0.lock().subscribe(key.clone(), self.0.bounds.streams_max());
         Subscription {
             hub: std::sync::Arc::clone(&self.0),
             key,
@@ -721,30 +821,39 @@ impl<W: Watch> Drop for Subscription<W> {
 
 #[derive(Clone, Copy, Debug)]
 enum Sent {
-    Upto { version: Version, idle_until: tokio::time::Instant },
+    Upto {
+        version: Version,
+        #[cfg(any(test, feature = "testing"))]
+        idle_until: tokio::time::Instant,
+    },
     Last,
 }
 
 impl Sent {
     fn after_sending<W: Watch>(
         versioned: &Versioned<W::Value>,
-        idle_max: std::time::Duration,
+        #[cfg(any(test, feature = "testing"))] idle_max: std::time::Duration,
     ) -> Self {
         if W::is_last(&versioned.value) {
             return Self::Last;
         }
         Self::Upto {
             version: versioned.version,
+            #[cfg(any(test, feature = "testing"))]
             idle_until: tokio::time::Instant::now() + idle_max,
         }
     }
 }
+
+#[cfg(not(any(test, feature = "testing")))]
+const _: () = assert!(std::mem::size_of::<Sent>() == std::mem::size_of::<Option<Version>>());
 
 pub struct Watcher<W: Watch> {
     subscription: Subscription<W>,
     sent: Sent,
 }
 
+#[cfg(any(test, feature = "testing"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum End {
     Last,
@@ -760,26 +869,21 @@ pub enum EndWithoutIdle {
     Gone,
 }
 
+enum PollStep<V> {
+    Newer(Versioned<V>),
+    Waiting,
+    Stopped,
+    Gone,
+}
+
 impl<W: Watch> Watcher<W> {
     #[must_use]
     pub fn is_last(&self) -> bool {
         matches!(self.sent, Sent::Last)
     }
 
+    #[cfg(any(test, feature = "testing"))]
     pub async fn next(&mut self) -> Result<W::Value, End> {
-        self.next_with_idle(true).await
-    }
-
-    pub async fn next_without_idle(&mut self) -> Result<W::Value, EndWithoutIdle> {
-        self.next_with_idle(false).await.map_err(|end| match end {
-            End::Last => EndWithoutIdle::Last,
-            End::Stopped => EndWithoutIdle::Stopped,
-            End::Gone => EndWithoutIdle::Gone,
-            End::Idle => unreachable!("next_without_idle does not enforce an idle deadline"),
-        })
-    }
-
-    async fn next_with_idle(&mut self, enforce_idle: bool) -> Result<W::Value, End> {
         let Sent::Upto { version: sent, idle_until } = self.sent else {
             return Err(End::Last);
         };
@@ -787,41 +891,76 @@ impl<W: Watch> Watcher<W> {
         let (stop, idle_max) = (bounds.stop.clone(), bounds.idle_max);
         let mut woken = false;
         loop {
-            if stop.is_closed() {
-                return Err(End::Stopped);
-            }
-            let receiver = self.subscription.receiver();
-            let newer = match &*receiver.borrow_and_update() {
-                Slot::Present(held) if held.version > sent => Some(held.clone()),
-                Slot::Present(_) => None,
-                Slot::Gone => return Err(End::Gone),
-                Slot::Unread => unreachable!("a watcher is given once its key holds a value"),
-            };
-            if let Some(newer) = newer {
-                self.sent = Sent::after_sending::<W>(&newer, idle_max);
-                return Ok(newer.value);
+            match self.poll_step(sent, &stop) {
+                PollStep::Newer(newer) => {
+                    self.sent = Sent::after_sending::<W>(&newer, idle_max);
+                    return Ok(newer.value);
+                },
+                PollStep::Stopped => return Err(End::Stopped),
+                PollStep::Gone => return Err(End::Gone),
+                PollStep::Waiting => {},
             }
             assert!(!woken, "a watcher woke with no newer value");
-            if enforce_idle {
-                tokio::select! {
-                    biased;
-                    () = stop.closed() => return Err(End::Stopped),
-                    () = tokio::time::sleep_until(idle_until) => return Err(End::Idle),
-                    changed = receiver.changed() => {
-                        changed.unwrap_or_else(|_| unreachable!("a sender outlives its watchers"));
-                        woken = true;
-                    },
-                }
-            } else {
-                tokio::select! {
-                    biased;
-                    () = stop.closed() => return Err(End::Stopped),
-                    changed = receiver.changed() => {
-                        changed.unwrap_or_else(|_| unreachable!("a sender outlives its watchers"));
-                        woken = true;
-                    },
-                }
+            let receiver = self.subscription.receiver();
+            tokio::select! {
+                biased;
+                () = stop.closed() => return Err(End::Stopped),
+                () = tokio::time::sleep_until(idle_until) => return Err(End::Idle),
+                changed = receiver.changed() => {
+                    changed.unwrap_or_else(|_| unreachable!("a sender outlives its watchers"));
+                    woken = true;
+                },
             }
+        }
+    }
+
+    pub async fn next_without_idle(&mut self) -> Result<W::Value, EndWithoutIdle> {
+        let Sent::Upto {
+            version: sent,
+            #[cfg(any(test, feature = "testing"))]
+                idle_until: _,
+        } = self.sent
+        else {
+            return Err(EndWithoutIdle::Last);
+        };
+        let stop = self.subscription.hub.bounds.stop.clone();
+        let mut woken = false;
+        loop {
+            match self.poll_step(sent, &stop) {
+                PollStep::Newer(newer) => {
+                    self.sent = Sent::after_sending::<W>(
+                        &newer,
+                        #[cfg(any(test, feature = "testing"))]
+                        self.subscription.hub.bounds.idle_max,
+                    );
+                    return Ok(newer.value);
+                },
+                PollStep::Stopped => return Err(EndWithoutIdle::Stopped),
+                PollStep::Gone => return Err(EndWithoutIdle::Gone),
+                PollStep::Waiting => {},
+            }
+            assert!(!woken, "a watcher woke with no newer value");
+            let receiver = self.subscription.receiver();
+            tokio::select! {
+                biased;
+                () = stop.closed() => return Err(EndWithoutIdle::Stopped),
+                changed = receiver.changed() => {
+                    changed.unwrap_or_else(|_| unreachable!("a sender outlives its watchers"));
+                    woken = true;
+                },
+            }
+        }
+    }
+
+    fn poll_step(&mut self, sent: Version, stop: &stop::Stop) -> PollStep<W::Value> {
+        if stop.is_closed() {
+            return PollStep::Stopped;
+        }
+        match &*self.subscription.receiver().borrow_and_update() {
+            Slot::Present(held) if held.version > sent => PollStep::Newer(held.clone()),
+            Slot::Present(_) => PollStep::Waiting,
+            Slot::Gone => PollStep::Gone,
+            Slot::Unread => unreachable!("a watcher is given once its key holds a value"),
         }
     }
 }
@@ -1365,7 +1504,7 @@ mod tests {
         assert!(matches!(hub.reserve_many_subscriber(one), Err(crate::watch::Refused::Full)));
         drop(permits);
 
-        let reserved_before_stop = hub.reserve_many_subscriber(one).unwrap();
+        let reserved_before_stop = hub.reserve_many_subscriber_inner(one).unwrap();
         drop(watches);
         let one_key = crate::watch::KeyBatch::try_from_vec(vec![1]).unwrap();
         let stopping_after_reserve =

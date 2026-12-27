@@ -8,7 +8,7 @@ repository = "https://github.com/lorenzolfm/serialmint"
 publish = false
 
 [features]
-testing = []
+testing = ["features/testing"]
 
 [dependencies]
 axum = { workspace = true, features = ["tokio"] }
