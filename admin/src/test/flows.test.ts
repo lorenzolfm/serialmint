@@ -729,6 +729,98 @@ test('past permissions lazy-load, page with Load more, and refresh when open', a
 	expect((sent(listPermissions, 4) as { after?: bigint }).after).toBeUndefined();
 });
 
+test('past permissions retry on reopen after a failed refresh of stale data', async () => {
+	passkey();
+	place.url = new URL(`http://localhost/admins?admin=${OTHER}`);
+	let revoked = false;
+	let failNextPast = false;
+	const listPermissions = vi.fn(({ status }) => {
+		if (status?.kind.case === 'live') {
+			return {
+				permissions: revoked ? [] : [{ method: methodPath('SetControls') }]
+			};
+		}
+		if (failNextPast) {
+			failNextPast = false;
+			throw new Error('temporary failure');
+		}
+		return {
+			permissions: [
+				{
+					method: methodPath('ListKeysets'),
+					revocation: { at: at('2026-12-01T00:00:00Z'), by: ME }
+				},
+				...(revoked
+					? [
+							{
+								method: methodPath('SetControls'),
+								revocation: { at: at('2026-12-02T00:00:00Z'), by: ME }
+							}
+						]
+					: [])
+			]
+		};
+	});
+	const revokePermission = vi.fn(() => {
+		revoked = true;
+		failNextPast = true;
+		return {};
+	});
+	await signedIn(ADMINS, {
+		listAdmins: () => ({ admins: [{ publicId: OTHER }] }),
+		listPermissions,
+		revokePermission
+	});
+	render(Admins);
+	await screen.findByText('SetControls');
+
+	const summary = screen.getByText('Past permissions');
+	await fireEvent.click(summary);
+	expect(await screen.findByText('ListKeysets')).toBeTruthy();
+
+	await fireEvent.click(summary);
+	await press('Revoke SetControls');
+	await submit();
+	await waitFor(() => expect(listPermissions).toHaveBeenCalledTimes(3));
+
+	await fireEvent.click(summary);
+	expect(await screen.findByText(/Could not load past permissions/)).toBeTruthy();
+
+	await fireEvent.click(summary);
+	await fireEvent.click(summary);
+	expect(await screen.findByText('SetControls')).toBeTruthy();
+	expect(listPermissions).toHaveBeenCalledTimes(5);
+});
+
+test('live permissions page through nextAfter instead of silently truncating', async () => {
+	place.url = new URL(`http://localhost/admins?admin=${OTHER}`);
+	const listPermissions = vi.fn(({ after, status }) => {
+		if (status?.kind.case !== 'live') return { permissions: [] };
+		if (after === undefined) {
+			return {
+				permissions: [{ method: methodPath('SetControls') }],
+				nextAfter: 42n
+			};
+		}
+		return {
+			permissions: [{ method: methodPath('ListKeysets') }]
+		};
+	});
+	await signedIn(ADMINS, {
+		listAdmins: () => ({ admins: [{ publicId: OTHER }] }),
+		listPermissions
+	});
+	render(Admins);
+	expect(await screen.findByText('SetControls')).toBeTruthy();
+	expect(await screen.findByText('ListKeysets')).toBeTruthy();
+	expect(listPermissions).toHaveBeenCalledTimes(2);
+	expect(sent(listPermissions, 1)).toMatchObject({
+		publicId: OTHER,
+		after: 42n,
+		status: { kind: { case: 'live' } }
+	});
+});
+
 test('admins cannot change their own permissions', async () => {
 	place.url = new URL(`http://localhost/admins?admin=${ME}`);
 	await signedIn(ADMINS, {

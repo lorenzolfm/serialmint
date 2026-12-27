@@ -746,6 +746,8 @@ async fn recovery_keeps_held_grants_and_replaces_revoked_and_expired_grants() {
 
 #[tokio::test]
 async fn live_and_past_filters_partition_grants_and_live_fits_in_one_page() {
+    const PAGES_MAX: usize = 16;
+
     let setup = setup().await.unwrap();
     let (first, _) = granting(&setup).await.unwrap();
     let other = admin(&setup, "history@example.com").await.unwrap();
@@ -812,7 +814,7 @@ async fn live_and_past_filters_partition_grants_and_live_fits_in_one_page() {
         .read(async move |connection| {
             let mut ids = Vec::new();
             let mut after = None;
-            loop {
+            for _ in 0..PAGES_MAX {
                 let page = database::queries::admin_user_permissions::list_granted_to(
                     connection,
                     other.id,
@@ -823,10 +825,10 @@ async fn live_and_past_filters_partition_grants_and_live_fits_in_one_page() {
                 ids.extend(page.rows().iter().map(|grant| *grant.id));
                 match page.more_after() {
                     Some(last) => after = Some(*last.id),
-                    None => break,
+                    None => return Ok(ids),
                 }
             }
-            Ok(ids)
+            panic!("past pagination exceeded {PAGES_MAX} pages");
         })
         .await
         .unwrap();
@@ -837,7 +839,7 @@ async fn live_and_past_filters_partition_grants_and_live_fits_in_one_page() {
         .read(async move |connection| {
             let mut ids = Vec::new();
             let mut after = None;
-            loop {
+            for _ in 0..PAGES_MAX {
                 let page = database::queries::admin_user_permissions::list_granted_to(
                     connection,
                     other.id,
@@ -848,10 +850,10 @@ async fn live_and_past_filters_partition_grants_and_live_fits_in_one_page() {
                 ids.extend(page.rows().iter().map(|grant| *grant.id));
                 match page.more_after() {
                     Some(last) => after = Some(*last.id),
-                    None => break,
+                    None => return Ok(ids),
                 }
             }
-            Ok(ids)
+            panic!("all pagination exceeded {PAGES_MAX} pages");
         })
         .await
         .unwrap();

@@ -20,7 +20,13 @@ impl diesel::query_source::TableNotEqual<crate::schema::admin_user_permissions::
 
 pub const EXPIRY_MAX: time::Duration = time::Duration::hours(8760);
 
+const PAGE_ROWS_USIZE: usize = 100;
+
 pub const PAGE_ROWS: std::num::NonZeroU16 = std::num::NonZeroU16::new(100).unwrap();
+
+const _: () = assert!(PAGE_ROWS_USIZE == 100);
+const _: () = assert!(PAGE_ROWS.get() == 100);
+const _: () = assert!(PermissionMethod::ALL.len() <= PAGE_ROWS_USIZE);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, diesel::expression::AsExpression)]
 #[diesel(sql_type = crate::schema::sql_types::AdminPermissionMethod)]
@@ -549,6 +555,18 @@ struct Row {
     revoked_by_admin_user_id: Option<crate::types::AdminUserId>,
 }
 
+impl Grant {
+    fn is_live_at(&self, now: crate::TransactionAt) -> bool {
+        if self.revocation.is_some() || self.method.current().is_none() {
+            return false;
+        }
+        !matches!(
+            self.granter,
+            Granter::Admin { expiry: Expiry::At(at), .. } if at <= now.get()
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ListStatus {
     All,
@@ -556,7 +574,7 @@ pub enum ListStatus {
     Past,
 }
 
-fn is_past<QS>(
+fn past<QS>(
     now: crate::TransactionAt,
 ) -> Box<
     dyn diesel::BoxableExpression<
@@ -574,7 +592,7 @@ where
     let expired = crate::schema::admin_user_permissions::expires_at
         .is_not_null()
         .and(crate::schema::admin_user_permissions::expires_at.le(now));
-    let mut past: Box<
+    let mut is_past: Box<
         dyn diesel::BoxableExpression<
                 QS,
                 diesel::pg::Pg,
@@ -582,12 +600,12 @@ where
             >,
     > = Box::new(crate::schema::admin_user_permissions::revoked_at.is_not_null().or(expired));
     for retired in RetiredMethod::ALL {
-        past = Box::new(
-            past.or(crate::schema::admin_user_permissions::method.eq(retired))
-                .or(crate::schema::admin_user_permissions::method.eq(LegacyRetiredMethod(retired))),
-        );
+        is_past =
+            Box::new(is_past.or(crate::schema::admin_user_permissions::method.eq(retired)).or(
+                crate::schema::admin_user_permissions::method.eq(LegacyRetiredMethod(retired)),
+            ));
     }
-    past
+    is_past
 }
 
 pub async fn list_granted_to(
@@ -596,6 +614,7 @@ pub async fn list_granted_to(
     after: Option<i64>,
     status: ListStatus,
 ) -> Result<crate::Page<Grant>, crate::Error> {
+    let now = connection.now();
     let mut list = crate::schema::admin_user_permissions::table
         .inner_join(crate::schema::admin_users::table)
         .filter(crate::schema::admin_user_permissions::admin_user_id.eq(admin_user_id))
@@ -608,7 +627,6 @@ pub async fn list_granted_to(
     match status {
         ListStatus::All => {},
         ListStatus::Live => {
-            let now = connection.now();
             list = list.filter(held(now));
             for retired in RetiredMethod::ALL {
                 list =
@@ -619,8 +637,7 @@ pub async fn list_granted_to(
             }
         },
         ListStatus::Past => {
-            let now = connection.now();
-            list = list.filter(is_past(now));
+            list = list.filter(past(now));
         },
     }
     let page: crate::Page<Row> = list.load_page(connection, PAGE_ROWS).await?;
@@ -660,6 +677,19 @@ pub async fn list_granted_to(
         for grant in page.rows() {
             assert!(*grant.id > after, "{} after {after}", *grant.id);
         }
+    }
+    match status {
+        ListStatus::All => {},
+        ListStatus::Live => {
+            for grant in page.rows() {
+                assert!(grant.is_live_at(now), "{}: live filter returned past grant", *grant.id);
+            }
+        },
+        ListStatus::Past => {
+            for grant in page.rows() {
+                assert!(!grant.is_live_at(now), "{}: past filter returned live grant", *grant.id);
+            }
+        },
     }
     Ok(page)
 }
