@@ -1,5 +1,5 @@
 import { fromBinary, toJson } from '@bufbuild/protobuf';
-import type { DescMessage } from '@bufbuild/protobuf';
+import type { DescField, DescMessage } from '@bufbuild/protobuf';
 import { methodName } from '#lib/api/client.ts';
 import { AdminService } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
 import { redactValue } from '#lib/redact.ts';
@@ -33,6 +33,29 @@ function joinLabel(prefix: readonly string[], part: string): string {
 	return [...prefix, part].join(' · ');
 }
 
+function assert(condition: boolean, message: string): asserts condition {
+	if (!condition) throw new Error(message);
+}
+
+function emptyOneofVariant(value: unknown, schema: DescMessage | undefined): string | null {
+	if (!isRecord(value) || schema === undefined) return null;
+	const entries = Object.entries(value);
+	if (entries.length !== 1) return null;
+	const [first] = entries;
+	assert(first !== undefined, 'single-entry record must contain its first entry');
+	const [key, inner] = first;
+	if (!isRecord(inner) || Object.keys(inner).length > 0) return null;
+	const field = schema.fields.find((candidate) => candidate.jsonName === key);
+	if (
+		field?.oneof === undefined ||
+		field.fieldKind !== 'message' ||
+		field.message.typeName !== 'google.protobuf.Empty'
+	) {
+		return null;
+	}
+	return humanize(key);
+}
+
 function shownScalar(value: unknown): string {
 	if (typeof value === 'string') return value.replace(`/${AdminService.typeName}/`, '');
 	if (typeof value === 'number' || typeof value === 'boolean') return String(value);
@@ -41,10 +64,12 @@ function shownScalar(value: unknown): string {
 	return text === '{}' || text === '[]' ? '' : text;
 }
 
-function shownList(value: unknown): string {
+function shownList(value: unknown, field: DescField | undefined): string {
 	if (!Array.isArray(value)) return shownScalar(value);
+	const itemSchema =
+		field?.fieldKind === 'list' && field.listKind === 'message' ? field.message : undefined;
 	return value
-		.map(shownScalar)
+		.map((item) => emptyOneofVariant(item, itemSchema) ?? shownScalar(item))
 		.filter((part) => part !== '')
 		.join(', ');
 }
@@ -63,7 +88,7 @@ function entriesOf(
 			const entries = entriesOf(value, inner, [...prefix, label]);
 			if (entries.length > 0) return entries;
 		} else {
-			const text = shownList(value);
+			const text = shownList(value, field);
 			if (text !== '') return [[joinLabel(prefix, label), text]];
 		}
 		if (field?.oneof === undefined) return [];

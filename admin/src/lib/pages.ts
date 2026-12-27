@@ -11,6 +11,7 @@ export interface Page {
 		| '/logs'
 		| '/admins'
 		| '/mcp-tokens'
+		| '/mcp-calls'
 		| '/account';
 	readonly label: string;
 	readonly needs: readonly Method[];
@@ -26,5 +27,6 @@ export const PAGES: readonly Page[] = [
 	{ path: '/logs', label: 'Admin logs', needs: ['ListAdminLogs'] },
 	{ path: '/admins', label: 'Admins', needs: ['ListAdmins'] },
 	{ path: '/mcp-tokens', label: 'MCP tokens', needs: ['ListMcpTokens'] },
+	{ path: '/mcp-calls', label: 'MCP calls', needs: ['ListMcpCalls'] },
 	{ path: '/account', label: 'Account', needs: [] }
 ];

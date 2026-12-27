@@ -15,6 +15,7 @@ import Controls from '../routes/controls/+page.svelte';
 import Crons from '../routes/crons/+page.svelte';
 import Keysets from '../routes/keysets/+page.svelte';
 import Logs from '../routes/logs/+page.svelte';
+import McpCalls from '../routes/mcp-calls/+page.svelte';
 import McpTokens from '../routes/mcp-tokens/+page.svelte';
 import Melts from '../routes/melts/+page.svelte';
 import Messages from '../routes/messages/+page.svelte';
@@ -113,6 +114,14 @@ const CASES: readonly Case[] = [
 		call: 'listMcpTokens',
 		what: 'MCP tokens',
 		nothing: 'Nobody has made an MCP token yet.'
+	},
+	{
+		name: 'MCP calls',
+		screen: McpCalls,
+		needs: 'ListMcpCalls',
+		call: 'listMcpCalls',
+		what: 'MCP calls',
+		nothing: /No MCP call matches/
 	},
 	{
 		name: 'account',

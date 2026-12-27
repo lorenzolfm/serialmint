@@ -10,6 +10,7 @@ import Controls from '../routes/controls/+page.svelte';
 import Crons from '../routes/crons/+page.svelte';
 import Keysets from '../routes/keysets/+page.svelte';
 import Logs from '../routes/logs/+page.svelte';
+import McpCalls from '../routes/mcp-calls/+page.svelte';
 import McpTokens from '../routes/mcp-tokens/+page.svelte';
 import Melts from '../routes/melts/+page.svelte';
 import { ME, OTHER, at, signedIn } from './backend.ts';
@@ -296,6 +297,28 @@ test('MCP tokens table sets column scopes and labels each Revoke button', async 
 		const revoke = screen.getByRole('button', { name: `Revoke ${name}` });
 		expect(revoke.textContent?.trim()).toBe('Revoke');
 	}
+});
+
+test('MCP calls table sets column scopes', async () => {
+	await signedIn(['ListMcpCalls'], {
+		listMcpCalls: () => ({
+			calls: [
+				{
+					id: 1n,
+					tokenPublicId: '01955555-5555-7555-8555-555555555555',
+					tokenName: 'ops',
+					adminPublicId: ME,
+					tool: 'get_solvency',
+					arguments: new Uint8Array(),
+					outcome: { kind: { case: 'answered', value: {} } }
+				}
+			]
+		})
+	});
+
+	render(McpCalls);
+	await screen.findByText('get_solvency');
+	expectColumnHeaders(screen.getByRole('table'), ['Time', 'Token', 'Tool', 'Outcome', 'Arguments']);
 });
 
 test('account page distinguishes authenticator and passkey remove buttons', async () => {

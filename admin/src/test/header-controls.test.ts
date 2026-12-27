@@ -8,6 +8,7 @@ import Dashboard from '../routes/+page.svelte';
 import Admins from '../routes/admins/+page.svelte';
 import Crons from '../routes/crons/+page.svelte';
 import Logs from '../routes/logs/+page.svelte';
+import McpCalls from '../routes/mcp-calls/+page.svelte';
 import McpTokens from '../routes/mcp-tokens/+page.svelte';
 import Melts from '../routes/melts/+page.svelte';
 import Messages from '../routes/messages/+page.svelte';
@@ -31,7 +32,8 @@ const ROUTES: readonly RouteCase[] = [
 	{ name: 'dead messages', screen: Messages, needs: 'ListDeadMessages', call: 'listDeadMessages' },
 	{ name: 'admins', screen: Admins, needs: 'ListAdmins', call: 'listAdmins' },
 	{ name: 'admin logs', screen: Logs, needs: 'ListAdminLogs', call: 'listAdminLogs' },
-	{ name: 'MCP tokens', screen: McpTokens, needs: 'ListMcpTokens', call: 'listMcpTokens' }
+	{ name: 'MCP tokens', screen: McpTokens, needs: 'ListMcpTokens', call: 'listMcpTokens' },
+	{ name: 'MCP calls', screen: McpCalls, needs: 'ListMcpCalls', call: 'listMcpCalls' }
 ];
 
 const FIRST_MILLISECONDS = Date.UTC(2026, 11, 26, 10, 0, 0);
