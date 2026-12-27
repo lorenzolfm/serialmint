@@ -1,5 +1,7 @@
 <script lang="ts">
+	import { onMount } from 'svelte';
 	import { beforeNavigate } from '$app/navigation';
+	import { notice } from '#lib/state/notice.svelte.ts';
 
 	const LEAVE_PROMPT = 'Leave without saving your recovery codes? They are never shown again.';
 
@@ -10,16 +12,31 @@
 
 	let { codes, onsaved }: Props = $props();
 	let copy = $state<'idle' | 'copied' | 'failed'>('idle');
+	let copyAttempt = 0;
+	let warning: HTMLDivElement | undefined;
+
+	export function focus() {
+		warning?.focus();
+	}
+
+	onMount(() => () => {
+		copyAttempt += 1;
+	});
 
 	beforeNavigate((navigation) => {
 		if (navigation.type === 'leave' || !window.confirm(LEAVE_PROMPT)) navigation.cancel();
 	});
 
 	async function copyAll() {
+		const attempt = ++copyAttempt;
+		copy = 'idle';
 		try {
 			await navigator.clipboard.writeText(codes.join('\n'));
+			if (attempt !== copyAttempt) return;
 			copy = 'copied';
+			notice.announce({ tone: 'good', text: 'Recovery codes copied.' });
 		} catch {
+			if (attempt !== copyAttempt) return;
 			copy = 'failed';
 		}
 	}
@@ -39,7 +56,7 @@
 	}
 </script>
 
-<div class="banner warn">
+<div class="banner warn" tabindex="-1" bind:this={warning}>
 	<p>
 		<strong>Save these recovery codes now.</strong> They are never shown again. Each one signs you in
 		once if you lose your authenticator app.

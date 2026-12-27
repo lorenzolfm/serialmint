@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { tick } from 'svelte';
 	import { encode } from 'uqr';
 	import Badge from '#lib/components/Badge.svelte';
 	import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
@@ -15,10 +16,17 @@
 		| { kind: 'enrolling'; uri: string; password: string; code: string }
 		| { kind: 'recovery'; codes: readonly [string, ...string[]] };
 
+	type RefreshOutcome = { ok: true } | { ok: false; thrown: unknown };
+
 	let stage = $state<Stage>({ kind: 'idle' });
 	let busy = $state(false);
 	let error = $state<string | null>(null);
 	let removing = $state(false);
+	let refreshEpoch = 0;
+	let setupPrompt = $state.raw<HTMLParagraphElement>();
+	let setupButton = $state.raw<HTMLButtonElement>();
+	let removeButton = $state.raw<HTMLButtonElement>();
+	let recoveryView = $state.raw<RecoveryCodes>();
 
 	let uri = $derived(stage.kind === 'enrolling' ? stage.uri : null);
 	let qr = $derived(uri === null ? null : encode(uri, { ecc: 'M', border: 3 }));
@@ -46,14 +54,37 @@
 		}
 	}
 
+	function focusView() {
+		if (stage.kind === 'recovery') recoveryView?.focus();
+		else if (session.who?.totpOn) removeButton?.focus();
+		else if (stage.kind === 'enrolling' && qr !== null) setupPrompt?.focus();
+		else setupButton?.focus();
+	}
+
+	async function focusViewAfterTick() {
+		await tick();
+		focusView();
+	}
+
+	async function reportRefresh(epoch: number, refresh: Promise<RefreshOutcome>) {
+		const refreshed = await refresh;
+		if (!refreshed.ok && epoch === refreshEpoch) {
+			const unsaved =
+				stage.kind === 'recovery' ? 'Save your recovery codes before you reload. ' : '';
+			error = `Your authenticator app is on. ${unsaved}${failureOf(refreshed.thrown).message}`;
+		}
+	}
+
 	function start() {
 		void attempt(async () => {
+			refreshEpoch += 1;
 			stage = {
 				kind: 'enrolling',
 				uri: (await api().enrolTotp({})).otpauthUri,
 				password: '',
 				code: ''
 			};
+			await focusViewAfterTick();
 		});
 	}
 
@@ -70,17 +101,18 @@
 				stage =
 					first === undefined ? { kind: 'idle' } : { kind: 'recovery', codes: [first, ...rest] };
 				session.setTotpOn(true);
+				notice.show('Your authenticator app is on.');
 			} catch (thrown) {
 				if (stage.kind === 'enrolling') stage.code = '';
 				throw thrown;
 			}
-			try {
-				await session.identify();
-			} catch (thrown) {
-				const unsaved =
-					stage.kind === 'recovery' ? 'Save your recovery codes before you reload. ' : '';
-				error = `Your authenticator app is on. ${unsaved}${failureOf(thrown).message}`;
-			}
+			const epoch = ++refreshEpoch;
+			const refresh: Promise<RefreshOutcome> = session.identify().then(
+				() => ({ ok: true }),
+				(thrown: unknown) => ({ ok: false, thrown })
+			);
+			void reportRefresh(epoch, refresh);
+			await focusViewAfterTick();
 		});
 	}
 
@@ -88,14 +120,17 @@
 		if (busy) return;
 		stage = { kind: 'idle' };
 		error = null;
+		void focusViewAfterTick();
 	}
 
 	function dismissRecovery() {
 		stage = { kind: 'idle' };
 		error = null;
+		void focusViewAfterTick();
 	}
 
 	async function remove(proof: Proof) {
+		refreshEpoch += 1;
 		await api().removeTotp({ proof });
 		session.setTotpOn(false);
 		removing = false;
@@ -115,16 +150,23 @@
 	</div>
 
 	{#if stage.kind === 'recovery'}
-		<RecoveryCodes codes={stage.codes} onsaved={dismissRecovery} />
+		<RecoveryCodes bind:this={recoveryView} codes={stage.codes} onsaved={dismissRecovery} />
 	{:else if session.who?.totpOn}
 		<p class="soft">Signing in with your password also asks for a code from your app.</p>
 		<div>
-			<button type="button" aria-label="Remove authenticator app" onclick={() => (removing = true)}>
+			<button
+				type="button"
+				aria-label="Remove authenticator app"
+				bind:this={removeButton}
+				onclick={() => (removing = true)}
+			>
 				Remove
 			</button>
 		</div>
 	{:else if stage.kind === 'enrolling' && qr !== null}
-		<p>Scan this with your authenticator app, then enter the code it shows.</p>
+		<p tabindex="-1" bind:this={setupPrompt}>
+			Scan this with your authenticator app, then enter the code it shows.
+		</p>
 		<svg
 			viewBox="0 0 {qr.size} {qr.size}"
 			role="img"
@@ -166,7 +208,9 @@
 	{:else}
 		<p class="soft">Add a second step to signing in with your password.</p>
 		<div>
-			<button type="button" disabled={busy} onclick={start}>Set up an authenticator app</button>
+			<button type="button" disabled={busy} bind:this={setupButton} onclick={start}>
+				Set up an authenticator app
+			</button>
 		</div>
 	{/if}
 	{#if error !== null}<p class="banner bad" role="alert">{error}</p>{/if}
