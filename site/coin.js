@@ -540,7 +540,9 @@ function follow(coin, stops, hero) {
   const wanted = () => {
     if (scrollY + innerHeight >= document.documentElement.scrollHeight - 4) return stops.at(-1);
     const line = innerHeight * 0.64;
-    return stops.findLast(({ slots }) => slots[0].slot.getBoundingClientRect().top < line);
+    return stops.findLast(
+      ({ slots, trigger }) => (trigger ?? slots[0].slot).getBoundingClientRect().top < line,
+    );
   };
   const look = () => {
     queued = false;
@@ -609,12 +611,14 @@ async function mint() {
   if (!paint) return;
 
   const coin = throwing(paint, canvas);
+  let ready = null;
   const stops = headings.map((heading) => {
     if (heading === till) {
       const slots = [...till.querySelectorAll(".socket")].map((slot) => ({ slot }));
       const pay = (side, options) => coin.send(slots[side], options);
+      ready = () => till.dispatchEvent(new CustomEvent("ready", { detail: pay }));
       const arrive = () => till.dispatchEvent(new CustomEvent("arrive", { detail: pay }));
-      return { slots, arrive };
+      return { slots, trigger: till, arrive };
     }
     heading.setAttribute("aria-label", heading.textContent.replace(/\s+/g, " ").trim());
     return { slots: heading.dataset.coin.split(" ").map((word) => letters(heading, word)) };
@@ -624,9 +628,11 @@ async function mint() {
   stage.append(canvas);
   document.body.append(stage);
   root.classList.add("coined");
+  ready?.();
   canvas.addEventListener("webglcontextlost", () => {
     stage.remove();
     root.classList.remove("coined");
+    till?.dispatchEvent(new CustomEvent("unready"));
   });
   follow(coin, stops, hero);
 }
@@ -634,5 +640,6 @@ async function mint() {
 mint().catch((error) => {
   document.documentElement.classList.remove("coined");
   document.querySelector(".stage")?.remove();
+  document.getElementById("till")?.dispatchEvent(new CustomEvent("unready"));
   console.error(error);
 });

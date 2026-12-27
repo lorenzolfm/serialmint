@@ -120,16 +120,27 @@ function spending() {
     pay(winner, { toss, onLand: settle });
   };
 
-  till.addEventListener("arrive", ({ detail: pay }) => {
+  let pay = null;
+  button.addEventListener("click", () => {
+    if (pay && !till.classList.contains("open")) race(pay, true);
+  });
+
+  till.addEventListener("ready", ({ detail }) => {
+    pay = detail;
+    button.hidden = false;
+  });
+
+  till.addEventListener("unready", () => {
+    pay = null;
+    button.hidden = true;
+  });
+
+  till.addEventListener("arrive", ({ detail }) => {
     if (winner !== null) {
-      pay(winner);
+      detail(winner);
       return;
     }
-    button.hidden = false;
-    button.addEventListener("click", () => {
-      if (!till.classList.contains("open")) race(pay, true);
-    });
-    race(pay, false);
+    race(detail, false);
   });
 }
 
