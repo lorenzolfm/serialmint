@@ -152,7 +152,6 @@ test('MCP tokens allows creating a token without ListMcpTokens and never calls i
 
 	await press('Create a token');
 	await type('Name', 'agent', dialog());
-	await type('Ends at (UTC)', '2030-01-01T00:00', dialog());
 	await submit();
 	expect(await screen.findByText('serialmint_mcp_only-create')).toBeTruthy();
 	expect(createMcpToken).toHaveBeenCalledOnce();
