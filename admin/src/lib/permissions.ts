@@ -42,7 +42,8 @@ const MEANINGS: Readonly<Record<Grantable, string>> = {
 	GetActivity: 'See volume per day and error counts.',
 	CreateMcpToken: 'Make tokens that let agents read what this admin may read.',
 	ListMcpTokens: 'See the tokens agents read the mint with.',
-	RevokeMcpToken: 'Stop any token agents read the mint with.'
+	RevokeMcpToken: 'Stop any token agents read the mint with.',
+	ListMcpCalls: 'Read what agents looked up over MCP.'
 };
 
 export const METHODS: readonly Method[] = AdminService.methods.map(({ name }) => name as Method);
@@ -82,7 +83,8 @@ const EFFECTS: Readonly<Record<Method, 'read' | 'change'>> = {
 	GetActivity: 'read',
 	CreateMcpToken: 'change',
 	ListMcpTokens: 'read',
-	RevokeMcpToken: 'change'
+	RevokeMcpToken: 'change',
+	ListMcpCalls: 'read'
 };
 
 export function isReadOnly(method: Method): boolean {

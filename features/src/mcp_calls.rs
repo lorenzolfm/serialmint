@@ -144,6 +144,77 @@ pub async fn answer(
     answered
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecryptedCall {
+    pub id: database::types::McpCallId,
+    pub token_public_id: database::types::Uuidv7,
+    pub token_name: database::queries::mcp_tokens::Name,
+    pub admin_public_id: database::types::Uuidv7,
+    pub tool: database::queries::mcp_calls::ToolName,
+    pub arguments: Vec<u8>,
+    pub commit: Option<database::queries::admin_logs::Commit>,
+    pub trace_id: Option<database::queries::admin_logs::TraceId>,
+    pub at: time::OffsetDateTime,
+    pub outcome: Option<database::queries::mcp_calls::Outcome>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListRequest {
+    pub order: database::queries::mcp_calls::Order,
+    pub page_size: database::queries::admin_logs::PageSize,
+    pub token_public_id: Option<database::types::Uuidv7>,
+    pub tools: Vec<database::queries::mcp_calls::ToolName>,
+    pub outcomes: Vec<database::queries::mcp_calls::Outcome>,
+    pub time_range: database::queries::admin_logs::TimeRange,
+}
+
+pub async fn list(
+    connection: &mut database::ReadConnection<'_>,
+    permitted: &crate::admin_permissions::Permitted,
+    cipher: &impl seal::Open,
+    request: &ListRequest,
+) -> Result<Result<database::Page<DecryptedCall>, seal::OpenError>, database::Error> {
+    permitted.assert_to(crate::admin_permissions::Permission::LIST_MCP_CALLS);
+    let ListRequest { order, page_size, token_public_id, tools, outcomes, time_range } = request;
+    let query = database::queries::mcp_calls::ListQuery {
+        order: *order,
+        page_size: *page_size,
+        token_public_id: *token_public_id,
+        tools,
+        outcomes,
+        time_range: *time_range,
+    };
+    let page = database::queries::mcp_calls::list(connection, query).await?;
+    Ok(page.try_map(|row| {
+        let database::queries::mcp_calls::LoggedCall {
+            id,
+            token_public_id,
+            token_name,
+            admin_public_id,
+            tool,
+            arguments,
+            commit,
+            trace_id,
+            at,
+            outcome,
+        } = row;
+        let arguments =
+            cipher.open::<database::queries::mcp_calls::ArgumentsClass, Vec<u8>, _>(&arguments)?;
+        Ok(DecryptedCall {
+            id,
+            token_public_id,
+            token_name,
+            admin_public_id,
+            tool,
+            arguments,
+            commit,
+            trace_id,
+            at,
+            outcome,
+        })
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use seal::Open as _;
@@ -353,5 +424,321 @@ mod tests {
             })
             .collect();
         assert_eq!(unanswered, [2]);
+    }
+
+    async fn list_with_permission(
+        setup: &crate::admin_sessions::tests::Setup,
+        admin: &crate::admin_permissions::tests::Signed,
+        request: &crate::mcp_calls::ListRequest,
+    ) -> database::Page<crate::mcp_calls::DecryptedCall> {
+        let digest = admin.token.digest();
+        let cipher = seal::testing::cipher();
+        let request = request.clone();
+        setup
+            .database
+            .write(async move |connection| {
+                let gated = crate::admin_permissions::gate(
+                    connection,
+                    &digest,
+                    crate::admin_permissions::Permission::LIST_MCP_CALLS,
+                )
+                .await?;
+                let permitted = gated.into_permitted().unwrap();
+                let listed = crate::mcp_calls::list(connection, &permitted, &cipher, &request);
+                Ok(listed.await?.unwrap())
+            })
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn list_decrypts_arguments_includes_unanswered_and_applies_filters_and_cursors() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let first_admin = crate::mcp_tokens::tests::granted(&setup).await;
+        crate::mcp_tokens::tests::grant(&setup, "GetSolvency").await;
+        crate::mcp_tokens::tests::grant(&setup, "ListMcpCalls").await;
+        let created_one = crate::mcp_tokens::tests::made(
+            &setup,
+            &first_admin,
+            "a token",
+            crate::mcp_tokens::tests::DAY,
+        )
+        .await;
+        let created_two = crate::mcp_tokens::tests::made(
+            &setup,
+            &first_admin,
+            "second token",
+            crate::mcp_tokens::tests::DAY,
+        )
+        .await;
+        let token_one = created_one.token;
+        let token_two = created_two.token;
+
+        let t0 = *setup.clock.lock().unwrap();
+        let mut call_one = call(&token_one, Ok(1));
+        call_one.arguments = b"{\"step\":1}";
+        let crate::mcp_calls::OpenOutcome::Opened { opened: opened_one, .. } =
+            open::<crate::mcp_tools::GetSolvency>(&setup.database, call_one).await
+        else {
+            panic!("first call opened");
+        };
+        crate::mcp_calls::answer(
+            &setup.database,
+            opened_one,
+            database::queries::mcp_calls::Outcome::Answered,
+        )
+        .await
+        .unwrap();
+
+        setup.pass(std::time::Duration::from_secs(10));
+        let t1 = *setup.clock.lock().unwrap();
+        let mut call_two = call(&token_one, Ok(2));
+        call_two.arguments = b"{\"step\":2}";
+        let crate::mcp_calls::OpenOutcome::Opened { opened: unanswered, .. } =
+            open::<crate::mcp_tools::GetSolvency>(&setup.database, call_two).await
+        else {
+            panic!("second call opened");
+        };
+
+        setup.pass(std::time::Duration::from_secs(10));
+        let t2 = *setup.clock.lock().unwrap();
+        let mut call_three = call(&token_two, Ok(3));
+        call_three.arguments = b"{\"step\":3}";
+        let forbidden = open::<crate::mcp_tools::GetControls>(&setup.database, call_three).await;
+        assert!(matches!(forbidden, crate::mcp_calls::OpenOutcome::Forbidden));
+
+        let all_asc = list_with_permission(
+            &setup,
+            &first_admin,
+            &crate::mcp_calls::ListRequest {
+                order: database::queries::mcp_calls::Order::Asc { after: None },
+                page_size: database::queries::admin_logs::PageSize::DEFAULT,
+                token_public_id: None,
+                tools: Vec::new(),
+                outcomes: Vec::new(),
+                time_range: database::queries::admin_logs::TimeRange::default(),
+            },
+        )
+        .await;
+        assert_eq!(all_asc.rows().len(), 3);
+        assert!(all_asc.more_after().is_none());
+        assert_eq!(all_asc.rows()[0].arguments, b"{\"step\":1}");
+        assert_eq!(
+            all_asc.rows()[0].outcome,
+            Some(database::queries::mcp_calls::Outcome::Answered)
+        );
+        assert_eq!(&*all_asc.rows()[0].token_name, "a token");
+        assert_eq!(all_asc.rows()[1].arguments, b"{\"step\":2}");
+        assert_eq!(all_asc.rows()[1].outcome, None);
+        assert_eq!(all_asc.rows()[2].arguments, b"{\"step\":3}");
+        assert_eq!(
+            all_asc.rows()[2].outcome,
+            Some(database::queries::mcp_calls::Outcome::Forbidden)
+        );
+        assert_eq!(all_asc.rows()[2].token_public_id, created_two.public_id);
+        assert_eq!(all_asc.rows()[2].admin_public_id, first_admin.public_id);
+
+        let page_size = database::queries::admin_logs::PageSize::new(2).unwrap();
+        let desc_first = list_with_permission(
+            &setup,
+            &first_admin,
+            &crate::mcp_calls::ListRequest {
+                order: database::queries::mcp_calls::Order::Desc { before: None },
+                page_size,
+                token_public_id: None,
+                tools: Vec::new(),
+                outcomes: Vec::new(),
+                time_range: database::queries::admin_logs::TimeRange::default(),
+            },
+        )
+        .await;
+        assert_eq!(desc_first.rows().len(), 2);
+        let cursor = desc_first.more_after().unwrap().id;
+        assert_eq!(desc_first.rows()[0].id, all_asc.rows()[2].id);
+        assert_eq!(desc_first.rows()[1].id, all_asc.rows()[1].id);
+        assert_eq!(cursor, all_asc.rows()[1].id);
+
+        let desc_second = list_with_permission(
+            &setup,
+            &first_admin,
+            &crate::mcp_calls::ListRequest {
+                order: database::queries::mcp_calls::Order::Desc { before: Some(cursor) },
+                page_size,
+                token_public_id: None,
+                tools: Vec::new(),
+                outcomes: Vec::new(),
+                time_range: database::queries::admin_logs::TimeRange::default(),
+            },
+        )
+        .await;
+        assert_eq!(desc_second.rows().len(), 1);
+        assert!(desc_second.more_after().is_none());
+        assert_eq!(desc_second.rows()[0].id, all_asc.rows()[0].id);
+
+        let by_token = list_with_permission(
+            &setup,
+            &first_admin,
+            &crate::mcp_calls::ListRequest {
+                order: database::queries::mcp_calls::Order::Asc { after: None },
+                page_size: database::queries::admin_logs::PageSize::DEFAULT,
+                token_public_id: Some(created_two.public_id),
+                tools: Vec::new(),
+                outcomes: Vec::new(),
+                time_range: database::queries::admin_logs::TimeRange::default(),
+            },
+        )
+        .await;
+        assert_eq!(by_token.rows().len(), 1);
+        assert_eq!(by_token.rows()[0].id, all_asc.rows()[2].id);
+
+        let by_tool = list_with_permission(
+            &setup,
+            &first_admin,
+            &crate::mcp_calls::ListRequest {
+                order: database::queries::mcp_calls::Order::Asc { after: None },
+                page_size: database::queries::admin_logs::PageSize::DEFAULT,
+                token_public_id: None,
+                tools: vec![database::queries::mcp_calls::ToolName::parse("get_controls").unwrap()],
+                outcomes: Vec::new(),
+                time_range: database::queries::admin_logs::TimeRange::default(),
+            },
+        )
+        .await;
+        assert_eq!(by_tool.rows().len(), 1);
+        assert_eq!(by_tool.rows()[0].tool.as_str(), "get_controls");
+
+        let by_outcome = list_with_permission(
+            &setup,
+            &first_admin,
+            &crate::mcp_calls::ListRequest {
+                order: database::queries::mcp_calls::Order::Asc { after: None },
+                page_size: database::queries::admin_logs::PageSize::DEFAULT,
+                token_public_id: None,
+                tools: Vec::new(),
+                outcomes: vec![database::queries::mcp_calls::Outcome::Forbidden],
+                time_range: database::queries::admin_logs::TimeRange::default(),
+            },
+        )
+        .await;
+        assert_eq!(by_outcome.rows().len(), 1);
+        assert_eq!(by_outcome.rows()[0].id, all_asc.rows()[2].id);
+
+        let by_time = list_with_permission(
+            &setup,
+            &first_admin,
+            &crate::mcp_calls::ListRequest {
+                order: database::queries::mcp_calls::Order::Asc { after: None },
+                page_size: database::queries::admin_logs::PageSize::DEFAULT,
+                token_public_id: None,
+                tools: Vec::new(),
+                outcomes: Vec::new(),
+                time_range: database::queries::admin_logs::TimeRange::new(Some(t1), Some(t2))
+                    .unwrap(),
+            },
+        )
+        .await;
+        assert_eq!(by_time.rows().len(), 2);
+        assert_eq!(by_time.rows()[0].id, all_asc.rows()[1].id);
+        assert_eq!(by_time.rows()[1].id, all_asc.rows()[2].id);
+        assert!(t0 < t1);
+        crate::mcp_calls::answer(
+            &setup.database,
+            unanswered,
+            database::queries::mcp_calls::Outcome::Answered,
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn list_returns_open_error_when_arguments_fail_decryption() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let first_admin = crate::mcp_tokens::tests::granted(&setup).await;
+        crate::mcp_tokens::tests::grant(&setup, "GetSolvency").await;
+        crate::mcp_tokens::tests::grant(&setup, "ListMcpCalls").await;
+        let created = crate::mcp_tokens::tests::made(
+            &setup,
+            &first_admin,
+            "a token",
+            crate::mcp_tokens::tests::DAY,
+        )
+        .await;
+        let key = |text: &str| text.parse::<seal::Key>().unwrap();
+        let other_cipher = seal::Cipher::new(seal::Keys {
+            sensitive: key("U1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1M="),
+            regular: key("UlJSUlJSUlJSUlJSUlJSUlJSUlJSUlJSUlJSUlJSUlI="),
+            totp: key("VFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFQ="),
+            admin_log: key("WFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFg="),
+        })
+        .unwrap();
+        let opened = crate::mcp_calls::open::<crate::mcp_tools::GetSolvency, _, _>(
+            &setup.database,
+            &other_cipher,
+            call(&created.token, Ok(1)),
+        )
+        .await
+        .unwrap();
+        let crate::mcp_calls::OpenOutcome::Opened { opened, .. } = opened else {
+            panic!("call opened");
+        };
+        crate::mcp_calls::answer(
+            &setup.database,
+            opened,
+            database::queries::mcp_calls::Outcome::Answered,
+        )
+        .await
+        .unwrap();
+
+        let digest = first_admin.token.digest();
+        let cipher = seal::testing::cipher();
+        let request = crate::mcp_calls::ListRequest {
+            order: database::queries::mcp_calls::Order::Asc { after: None },
+            page_size: database::queries::admin_logs::PageSize::DEFAULT,
+            token_public_id: None,
+            tools: Vec::new(),
+            outcomes: Vec::new(),
+            time_range: database::queries::admin_logs::TimeRange::default(),
+        };
+        let result = setup
+            .database
+            .write(async move |connection| {
+                let gated = crate::admin_permissions::gate(
+                    connection,
+                    &digest,
+                    crate::admin_permissions::Permission::LIST_MCP_CALLS,
+                )
+                .await?;
+                let permitted = gated.into_permitted().unwrap();
+                crate::mcp_calls::list(connection, &permitted, &cipher, &request).await
+            })
+            .await
+            .unwrap();
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn list_requires_list_mcp_calls_permission() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let _first = crate::admin_permissions::tests::first(&setup).await;
+        let other = crate::admin_permissions::tests::other(&setup, "other@example.com").await;
+        let digest = other.token.digest();
+        let gated = setup
+            .database
+            .write(async move |connection| {
+                crate::admin_permissions::gate(
+                    connection,
+                    &digest,
+                    crate::admin_permissions::Permission::LIST_MCP_CALLS,
+                )
+                .await
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            gated.into_permitted().err(),
+            Some(crate::admin_permissions::PermissionRefused::Forbidden(
+                crate::admin_permissions::Permission::LIST_MCP_CALLS
+            )),
+        );
     }
 }

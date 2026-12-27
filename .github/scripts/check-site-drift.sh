@@ -112,6 +112,7 @@ tracked_rpcs=(
   CreateMcpToken
   ListMcpTokens
   RevokeMcpToken
+  ListMcpCalls
 )
 
 untracked_auth_rpcs=(

@@ -865,7 +865,7 @@ async fn each_method_of_the_service_writes_one_log_answered_with_its_code() {
         answered.push((None, format!("/{method}"), Some(code_of(&result))));
     }
 
-    assert_eq!(methods.len(), 35, "{methods:?}");
+    assert_eq!(methods.len(), 36, "{methods:?}");
     assert_eq!(logs(&served).await, answered);
     assert!(answered.iter().any(|(_, _, code)| *code != Some(0)), "{answered:?}");
 }
@@ -901,7 +901,7 @@ async fn each_method_that_takes_a_session_logs_the_session_of_its_token() {
         logged.push((named, path, Some(code_of(&result))));
     }
 
-    assert_eq!(methods.len(), 35, "{methods:?}");
+    assert_eq!(methods.len(), 36, "{methods:?}");
     assert_eq!(logs(&served).await, logged);
 }
 
@@ -1479,6 +1479,7 @@ fn the_oneofs_of_a_response_are_a_permission_s_a_cron_s_and_a_keyset_s_unit() {
             (path("GetSolvency"), "paying_account".to_owned()),
             (path("GetControls"), "configured_motd".to_owned()),
             (path("ListMcpTokens"), "tokens.state".to_owned()),
+            (path("ListMcpCalls"), "calls.outcome.kind".to_owned()),
         ]
     );
     assert_eq!(public, []);

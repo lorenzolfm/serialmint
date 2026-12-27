@@ -62,6 +62,13 @@ impl MeltQuoteId {
     }
 }
 
+impl McpCallId {
+    #[must_use]
+    pub const fn from_positive(id: i64) -> Option<Self> {
+        if id > 0 { Some(Self(id)) } else { None }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -90,5 +97,13 @@ mod tests {
         assert_eq!(crate::types::MeltQuoteId::from_positive(0), None);
         assert_eq!(crate::types::MeltQuoteId::from_positive(1).map(|id| *id), Some(1),);
         assert_eq!(crate::types::MeltQuoteId::from_positive(42).map(|id| *id), Some(42),);
+    }
+
+    #[test]
+    fn mcp_call_id_from_positive_accepts_only_positive_values() {
+        assert_eq!(crate::types::McpCallId::from_positive(-1), None);
+        assert_eq!(crate::types::McpCallId::from_positive(0), None);
+        assert_eq!(crate::types::McpCallId::from_positive(1).map(|id| *id), Some(1),);
+        assert_eq!(crate::types::McpCallId::from_positive(42).map(|id| *id), Some(42),);
     }
 }

@@ -73,7 +73,8 @@ test('read-only methods match the backend read RPCs and partition all methods', 
 		'GetControls',
 		'GetActivity',
 		'ListAdminLogs',
-		'ListMcpTokens'
+		'ListMcpTokens',
+		'ListMcpCalls'
 	] as const;
 	expect(new Set(READ_METHODS)).toEqual(new Set(expectedReads));
 	for (const method of READ_METHODS) expect(isReadOnly(method), method).toBe(true);

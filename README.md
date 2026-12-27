@@ -310,13 +310,13 @@ Add `--active-only` to omit deactivated accounts. Pass the printed `next_after` 
 
 An admin made before a release added a method doesn't hold its permission. Run
 `serialmint admin sync-permissions` for them, or have another admin grant it. So an admin made
-before the [MCP server](#mcp-server) needs that for `CreateMcpToken`, `ListMcpTokens` and
-`RevokeMcpToken`.
+before the [MCP server](#mcp-server) needs that for `CreateMcpToken`, `ListMcpTokens`,
+`RevokeMcpToken` and `ListMcpCalls`.
 
 Upgrade all servers before granting `ListAdmins` or running recovery. Older servers cannot
 decode that permission in grant history. Once the database contains a `ListAdmins` grant,
 even a revoked one, the previous permission constraint cannot be restored without losing
-history. Keep the expanded schema and roll forward. The same holds for the three MCP token
+history. Keep the expanded schema and roll forward. The same holds for the MCP token and call
 permissions.
 
 ### gRPC Operator Subcommands
@@ -335,6 +335,7 @@ Keep the plaintext connection to the mint private.
 | `totp` | `serialmint admin totp <enrol\|confirm\|remove>` |
 | `permissions` | `serialmint admin permissions <list\|grant\|revoke\|methods> ...` |
 | `mcp-tokens` | `serialmint admin mcp-tokens <list\|create <name>\|revoke <public_id>> ...` |
+| `mcp-calls` | `serialmint admin mcp-calls list [--token-id <id>] [--tool <name>] ...` |
 | `crons` | `serialmint admin crons <list\|enable <key>\|disable <key> [--yes]>` |
 | `keysets` | `serialmint admin keysets <list\|rotate --input-fee <ppk> [--unit sat] ...>` |
 | `logs` | `serialmint admin logs list [--before <id>\|--after <id>] [--order <asc\|desc>] ...` |
@@ -350,9 +351,9 @@ full gRPC path (`/serialmint.admin.v1.AdminService/ListKeysets`). Run
 `permissions list` marks a grant `retired` when the mint no longer has its RPC. That grant permits
 nothing, and nobody can revoke it.
 
-Add `--json` to `whoami`, `list`, `permissions list`, `mcp-tokens list`, `crons list`,
-`keysets list`, `logs list`, `melts list-pending`, `messages list-dead`, `solvency`, `activity` or
-`controls get` for structured output. The commands that change something take it too:
+Add `--json` to `whoami`, `list`, `permissions list`, `mcp-tokens list`, `mcp-calls list`,
+`crons list`, `keysets list`, `logs list`, `melts list-pending`, `messages list-dead`, `solvency`,
+`activity` or `controls get` for structured output. The commands that change something take it too:
 `permissions grant` and `revoke`, `mcp-tokens create` and `revoke`, `crons enable` and `disable`,
 `keysets rotate`, `melts reconcile`, `messages revive` and `dismiss`, and `controls set`. Prompts
 and errors still go to stderr as text.
@@ -500,6 +501,7 @@ permission of the same name. These are the methods that operate the mint:
 | `CreateMcpToken` | `mcp-tokens create` | Make a token for an agent, with step-up. |
 | `ListMcpTokens` | `mcp-tokens list` | List the MCP tokens of every admin. |
 | `RevokeMcpToken` | `mcp-tokens revoke` | Revoke an MCP token of any admin. |
+| `ListMcpCalls` | `mcp-calls list` | Read the record of MCP tool calls. |
 
 The other methods cover signing in, passkeys, TOTP, permissions and cron switches. Run
 `serialmint admin permissions methods` for every name that can be granted.
@@ -568,7 +570,8 @@ the admin method it mirrors:
 - Every `tools/call` to a tool there is gets a row in `mcp_calls` before the tool runs, with its
   token, its arguments (encrypted with `CIPHER_KEY_ADMIN_LOG`) and the trace. How it ended goes to
   `mcp_call_answers`. A call without the permission is logged `forbidden`. The database refuses to
-  change or delete either.
+  change or delete either. Read them with `serialmint admin mcp-calls list` (for example,
+  `serialmint admin mcp-calls list --token-id <public_id> --order desc`).
 - A token has 60 requests a minute, and then gets HTTP 429 with `Retry-After`. At most two
   `get_solvency` calls ask LND at once in a pod. A third is told to try again. A request with an
   `Origin` header, which a browser sends, gets HTTP 403.

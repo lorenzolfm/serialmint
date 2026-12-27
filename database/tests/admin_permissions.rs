@@ -93,7 +93,7 @@ async fn root(
     Ok((created, granted))
 }
 
-const METHODS: [database::queries::admin_user_permissions::PermissionMethod; 21] =
+const METHODS: [database::queries::admin_user_permissions::PermissionMethod; 22] =
     database::queries::admin_user_permissions::PermissionMethod::ALL;
 
 const GRANT: database::queries::admin_user_permissions::PermissionMethod =

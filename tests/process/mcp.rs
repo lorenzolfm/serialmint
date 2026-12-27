@@ -428,3 +428,96 @@ async fn without_its_socket_nothing_of_mcp_runs_and_the_mint_serves() {
     ended.well();
     assert!(!ended.stdout.contains("MCP"), "{}", ended.stdout);
 }
+
+#[tokio::test]
+async fn list_mcp_calls_enforces_permission_logs_itself_and_returns_decrypted_calls() {
+    let test_database = database::testing::test_database().await;
+    crate::telemetry::disable_quote_and_solvency_crons(test_database.url()).await;
+    let test = "mcp_list_calls_grpc";
+    let booted =
+        crate::booted::Booted::start(test, test_database.url(), &[crate::MCP_SOCKET]).await;
+    let mcp_address = booted.mcp_address().await;
+    let url = format!("http://{}", booted.admin_address);
+    let mut client = crate::telemetry::AdminClient::connect(url).await.unwrap();
+    let session = admin(test, test_database.url(), &mut client).await;
+    let look = look(test_database.url()).await;
+
+    let made = token(&mut client, &session, "audit-token").await;
+    let params = serde_json::json!({ "name": "get_controls", "arguments": {} });
+    let answer = ask(mcp_address, &made.token, MODERN, "tools/call", params).await.result();
+    assert_eq!(answer["isError"], false, "{answer}");
+
+    let second_email = "second-admin@example.com";
+    let second_stdin = format!("{second_email}\n");
+    let made_second =
+        crate::admin::run(test, test_database.url(), crate::admin::KEYS, &second_stdin).await;
+    assert!(made_second.status.success(), "{made_second:?}");
+    let second_stdout = String::from_utf8(made_second.stdout).unwrap();
+    let second_password =
+        second_stdout.lines().find_map(|line| line.strip_prefix("password: ")).unwrap();
+    let second_signed =
+        crate::telemetry::sign_in(&mut client, second_email, second_password).await.unwrap();
+    let second_session = second_signed.session_token;
+    let change = crate::admin_proto::ChangePasswordRequest {
+        current_password: second_password.to_owned(),
+        new_password: PASSWORD.to_owned(),
+        second_factor: Some(crate::admin_proto::change_password_request::SecondFactor::None(())),
+    };
+    client.change_password(crate::telemetry::with_token(change, &second_session)).await.unwrap();
+
+    let empty_request = || crate::admin_proto::ListMcpCallsRequest {
+        after: None,
+        page_size: None,
+        before: None,
+        order: Some(crate::admin_proto::AdminLogOrder {
+            direction: Some(crate::admin_proto::admin_log_order::Direction::Desc(())),
+        }),
+        token_public_id: Some(made.public_id.clone()),
+        tools: Vec::new(),
+        outcomes: Vec::new(),
+        from: None,
+        to: None,
+    };
+
+    let denied = client
+        .list_mcp_calls(crate::telemetry::with_token(empty_request(), &second_session))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(denied.code(), tonic::Code::PermissionDenied, "{denied:?}");
+
+    let response = client
+        .list_mcp_calls(crate::telemetry::with_token(empty_request(), &session))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(response.calls.len(), 1);
+    let logged = &response.calls[0];
+    assert_eq!(logged.token_public_id, made.public_id);
+    assert_eq!(logged.token_name, "audit-token");
+    assert_eq!(logged.tool, "get_controls");
+    assert_eq!(logged.arguments, b"{}");
+    assert!(matches!(
+        logged.outcome,
+        Some(crate::admin_proto::McpCallOutcome {
+            kind: Some(crate::admin_proto::mcp_call_outcome::Kind::Answered(())),
+        })
+    ));
+    assert!(logged.at.is_some());
+
+    let log_rows = look
+        .query(
+            "SELECT admin_log_answers.code::smallint
+             FROM admin_logs
+             LEFT JOIN admin_log_answers ON admin_log_answers.admin_log_id = admin_logs.id
+             WHERE admin_logs.method = '/serialmint.admin.v1.AdminService/ListMcpCalls'
+             ORDER BY admin_logs.id ASC",
+            &[],
+        )
+        .await
+        .unwrap();
+    let codes: Vec<Option<i16>> = log_rows.iter().map(|row| row.get(0)).collect();
+    assert_eq!(codes, vec![Some(7), Some(0)]);
+
+    booted.terminate().await.well();
+}

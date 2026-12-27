@@ -46,10 +46,11 @@ pub enum PermissionMethod {
     CreateMcpToken,
     ListMcpTokens,
     RevokeMcpToken,
+    ListMcpCalls,
 }
 
 impl PermissionMethod {
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 22] = [
         Self::GrantPermission,
         Self::RevokePermission,
         Self::ListPermissions,
@@ -71,6 +72,7 @@ impl PermissionMethod {
         Self::CreateMcpToken,
         Self::ListMcpTokens,
         Self::RevokeMcpToken,
+        Self::ListMcpCalls,
     ];
 
     #[must_use]
@@ -97,6 +99,7 @@ impl PermissionMethod {
             Self::CreateMcpToken => "CreateMcpToken",
             Self::ListMcpTokens => "ListMcpTokens",
             Self::RevokeMcpToken => "RevokeMcpToken",
+            Self::ListMcpCalls => "ListMcpCalls",
         }
     }
 

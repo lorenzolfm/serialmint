@@ -29,6 +29,7 @@ Remote Admin gRPC Commands:
   admin totp              Manage TOTP second-factor authentication
   admin permissions       List, grant, or revoke admin permissions
   admin mcp-tokens        List, create, or revoke the tokens agents read the mint with over MCP
+  admin mcp-calls         List MCP tool calls and their decrypted arguments
   admin crons             List, enable, or disable scheduled crons
   admin keysets           List or rotate Cashu keysets
   admin logs              List admin audit logs
@@ -84,6 +85,7 @@ Remote gRPC Commands:
   totp              Enrol, confirm, or remove TOTP second-factor authentication
   permissions       List, grant, or revoke admin permissions
   mcp-tokens        List, create, or revoke the tokens agents read the mint with over MCP
+  mcp-calls         List MCP tool calls and their decrypted arguments
   crons             List, enable, or disable scheduled crons
   keysets           List or rotate Cashu keysets
   logs              List admin audit logs
@@ -313,7 +315,7 @@ Grantable methods (run `serialmint admin permissions methods` to list):
   GrantPermission, RevokePermission, ListPermissions, SetCronEnabled, ListCrons,
   RotateKeyset, ListPendingMelts, ReconcileStuckMelt, ListDeadMessages, ReviveMessage,
   DismissMessage, ListKeysets, ListAdminLogs, ListAdmins, GetSolvency, GetControls,
-  SetControls, GetActivity, CreateMcpToken, ListMcpTokens, RevokeMcpToken
+  SetControls, GetActivity, CreateMcpToken, ListMcpTokens, RevokeMcpToken, ListMcpCalls
 
 Options:
   --expires-at <TIMESTAMP>  Expiry as RFC3339 UTC (YYYY-MM-DDTHH:MM:SSZ) or unix seconds
@@ -336,7 +338,7 @@ Grantable methods (run `serialmint admin permissions methods` to list):
   GrantPermission, RevokePermission, ListPermissions, SetCronEnabled, ListCrons,
   RotateKeyset, ListPendingMelts, ReconcileStuckMelt, ListDeadMessages, ReviveMessage,
   DismissMessage, ListKeysets, ListAdminLogs, ListAdmins, GetSolvency, GetControls,
-  SetControls, GetActivity, CreateMcpToken, ListMcpTokens, RevokeMcpToken
+  SetControls, GetActivity, CreateMcpToken, ListMcpTokens, RevokeMcpToken, ListMcpCalls
 
 Options:
   --json                    Emit a structured JSON response
@@ -418,6 +420,46 @@ for yes when stdin and stderr are terminals. Otherwise --yes is required.
 
 Options:
   --yes                     Skip interactive confirmation
+  --json                    Emit a structured JSON response
+  -h, --help                Print help
+"
+);
+
+const ADMIN_MCP_CALLS_HELP: &str = remote_help!(
+    "\
+List MCP tool calls with their decrypted arguments and outcomes
+
+Usage:
+  serialmint admin mcp-calls list [--before <id> | --after <id>] [--order <asc|desc>] \\
+    [--page-size <n>] [--token-id <public_id>] [--tool <name>] [--outcome <outcome>] \\
+    [--since <ts>] [--until <ts>] [--json] [GLOBAL OPTIONS]
+
+Subcommands:
+  list  List MCP tool call audit entries (requires ListMcpCalls)
+
+Options:
+  -h, --help                  Print help
+"
+);
+
+const ADMIN_MCP_CALLS_LIST_HELP: &str = remote_help!(
+    "\
+List MCP tool call audit entries with their decrypted arguments and outcomes
+
+Usage:
+  serialmint admin mcp-calls list [OPTIONS] [GLOBAL OPTIONS]
+
+Options:
+  --before <id>             Positive call ID cursor for descending pages
+  --after <id>              Positive call ID cursor for ascending pages
+  --order <asc|desc>        Sort order (defaults to desc, or asc with --after)
+  --page-size <n>           Number of entries to return (1..=100)
+  --token-id <public_id>    Filter by MCP token UUIDv7
+  --tool <name>             Filter by MCP tool name (repeatable)
+  --outcome <outcome>       Filter by outcome: answered, invalid_arguments, refused,
+                            forbidden, or failed (repeatable)
+  --since <ts>              Lower bound UTC timestamp or Unix seconds
+  --until <ts>              Upper bound UTC timestamp or Unix seconds
   --json                    Emit a structured JSON response
   -h, --help                Print help
 "
@@ -813,6 +855,8 @@ pub(crate) enum HelpTopic {
     AdminMcpTokensList,
     AdminMcpTokensCreate,
     AdminMcpTokensRevoke,
+    AdminMcpCalls,
+    AdminMcpCallsList,
     AdminCrons,
     AdminKeysets,
     AdminKeysetsList,
@@ -834,7 +878,7 @@ pub(crate) enum HelpTopic {
 }
 
 impl HelpTopic {
-    pub(crate) const ALL: [Self; 40] = [
+    pub(crate) const ALL: [Self; 42] = [
         Self::Root,
         Self::Doctor,
         Self::Admin,
@@ -857,6 +901,8 @@ impl HelpTopic {
         Self::AdminMcpTokensList,
         Self::AdminMcpTokensCreate,
         Self::AdminMcpTokensRevoke,
+        Self::AdminMcpCalls,
+        Self::AdminMcpCallsList,
         Self::AdminCrons,
         Self::AdminKeysets,
         Self::AdminKeysetsList,
@@ -906,6 +952,8 @@ impl HelpTopic {
             Self::AdminMcpTokensList => "serialmint admin mcp-tokens list --help",
             Self::AdminMcpTokensCreate => "serialmint admin mcp-tokens create --help",
             Self::AdminMcpTokensRevoke => "serialmint admin mcp-tokens revoke --help",
+            Self::AdminMcpCalls => "serialmint admin mcp-calls --help",
+            Self::AdminMcpCallsList => "serialmint admin mcp-calls list --help",
             Self::AdminCrons => "serialmint admin crons --help",
             Self::AdminKeysets => "serialmint admin keysets --help",
             Self::AdminKeysetsList => "serialmint admin keysets list --help",
@@ -1176,6 +1224,8 @@ pub(crate) fn help_text(topic: HelpTopic) -> &'static str {
         HelpTopic::AdminMcpTokensList => ADMIN_MCP_TOKENS_LIST_HELP,
         HelpTopic::AdminMcpTokensCreate => ADMIN_MCP_TOKENS_CREATE_HELP,
         HelpTopic::AdminMcpTokensRevoke => ADMIN_MCP_TOKENS_REVOKE_HELP,
+        HelpTopic::AdminMcpCalls => ADMIN_MCP_CALLS_HELP,
+        HelpTopic::AdminMcpCallsList => ADMIN_MCP_CALLS_LIST_HELP,
         HelpTopic::AdminCrons => ADMIN_CRONS_HELP,
         HelpTopic::AdminKeysets => ADMIN_KEYSETS_HELP,
         HelpTopic::AdminKeysetsList => ADMIN_KEYSETS_LIST_HELP,
