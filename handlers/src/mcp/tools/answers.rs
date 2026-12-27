@@ -740,16 +740,14 @@ mcp::output! {
     }
 }
 
-fn dead_message_answer(dead: database::queries::outbox::Dead) -> Option<DeadMessageAnswer> {
-    let database::queries::outbox::Dead {
+fn dead_message_answer(dead: database::queries::outbox::DeadMetadata) -> Option<DeadMessageAnswer> {
+    let database::queries::outbox::DeadMetadata {
         id,
         address,
-        payload: _,
         created_at,
         dead_at,
         attempts,
         revivals,
-        last_error: _,
         expiry,
     } = dead;
     let expires_at = match expiry {
@@ -771,9 +769,9 @@ fn dead_message_answer(dead: database::queries::outbox::Dead) -> Option<DeadMess
 }
 
 fn dead_messages_answer(
-    listed: features::admin_outbox::DeadMessagesPage,
+    listed: features::admin_outbox::DeadMessagesMetadataPage,
 ) -> Option<ListDeadMessagesOutput> {
-    let features::admin_outbox::DeadMessagesPage { messages, next_after } = listed;
+    let features::admin_outbox::DeadMessagesMetadataPage { messages, next_after } = listed;
     let next_after =
         next_after.map(|id| crate::mcp::tools::members::RowId::new(id.as_positive_bigint()));
     Some(ListDeadMessagesOutput { messages: page(messages, dead_message_answer)?, next_after })
@@ -799,7 +797,8 @@ impl crate::mcp::tools::Tool for features::mcp_tools::ListDeadMessages {
         let after = after.map(|after| database::queries::outbox::MessageId::new(after.get()));
         let listed = state.database.read(async move |connection| {
             let permitted = caller.permitted();
-            features::admin_outbox::list_dead_messages(connection, permitted, None, after).await
+            features::admin_outbox::list_dead_messages_metadata(connection, permitted, None, after)
+                .await
         });
         match listed.await {
             Ok(listed) => answered(dead_messages_answer(listed)),
@@ -1373,25 +1372,23 @@ mod tests {
             database::queries::outbox::Expiry::Expiring(AT),
         ] {
             let expires = matches!(expiry, database::queries::outbox::Expiry::Expiring(_));
-            let payload = serde_json::json!({ MARK: MARK });
-            let message = database::queries::outbox::Dead {
+            let message = database::queries::outbox::DeadMetadata {
                 id: database::queries::outbox::MessageId::new(id().get()),
                 address: "melt.pay".to_owned(),
-                payload: database::queries::outbox::Payload::new(payload).unwrap(),
                 created_at: AT,
                 dead_at: AT,
                 attempts: 9,
                 revivals: 2,
-                last_error: database::queries::outbox::OutboxError::cut(MARK),
                 expiry,
             };
-            let listed = features::admin_outbox::DeadMessagesPage {
+            let listed = features::admin_outbox::DeadMessagesMetadataPage {
                 messages: vec![message],
                 next_after: None,
             };
             let answer = crate::mcp::tools::answers::dead_messages_answer(listed).unwrap();
             let written = matches::<features::mcp_tools::ListDeadMessages>(answer);
-            assert!(!written.to_string().contains(MARK), "{written}");
+            assert!(written["messages"][0].get("payload").is_none(), "{written}");
+            assert!(written["messages"][0].get("last_error").is_none(), "{written}");
             assert_eq!(written["messages"][0]["address"], "melt.pay");
             assert_eq!(written["messages"][0]["expires_at"].is_string(), expires);
         }

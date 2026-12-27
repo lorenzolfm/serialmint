@@ -1332,12 +1332,29 @@ pub struct DeadPage {
     pub more: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeadMetadata {
+    pub id: MessageId,
+    pub address: String,
+    pub created_at: time::OffsetDateTime,
+    pub dead_at: time::OffsetDateTime,
+    pub attempts: u16,
+    pub revivals: u32,
+    pub expiry: Expiry,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeadMetadataPage {
+    pub now: time::OffsetDateTime,
+    pub messages: Vec<DeadMetadata>,
+    pub more: bool,
+}
+
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::outbox, check_for_backend(diesel::pg::Pg))]
-struct DeadRow {
+struct DeadMetadataRow {
     id: MessageId,
     address: AddressText,
-    payload: Payload,
     created_at: time::OffsetDateTime,
     #[diesel(
         select_expression = crate::schema::outbox::dead_at.assume_not_null(),
@@ -1347,13 +1364,57 @@ struct DeadRow {
     attempts: crate::types::NonNegativeSmallint,
     tries_max: crate::types::PositiveSmallint,
     revivals: crate::types::NonNegativeInteger,
+    expires_at: Option<time::OffsetDateTime>,
+    kind: StoredKind,
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::outbox, check_for_backend(diesel::pg::Pg))]
+struct DeadRow {
+    #[diesel(embed)]
+    metadata: DeadMetadataRow,
+    payload: Payload,
     #[diesel(
         select_expression = crate::schema::outbox::last_error.assume_not_null(),
         select_expression_type = diesel::dsl::AssumeNotNull<crate::schema::outbox::last_error>,
     )]
     last_error: OutboxError,
-    expires_at: Option<time::OffsetDateTime>,
-    kind: StoredKind,
+}
+
+impl DeadMetadataRow {
+    fn into_dead_metadata(self) -> DeadMetadata {
+        let Self {
+            id,
+            address,
+            created_at,
+            dead_at,
+            attempts,
+            tries_max,
+            revivals,
+            expires_at,
+            kind,
+        } = self;
+        assert_eq!(*attempts, *tries_max, "{id:?}: a dead message short of its last try");
+        let expiry = Expiry::from_columns(id, kind, expires_at);
+        DeadMetadata {
+            id,
+            address: address.0,
+            created_at,
+            dead_at,
+            attempts: (*attempts).unsigned_abs(),
+            revivals: (*revivals).unsigned_abs(),
+            expiry,
+        }
+    }
+}
+
+impl DeadRow {
+    fn into_dead(self) -> Dead {
+        let Self { metadata, payload, last_error } = self;
+        let DeadMetadata { id, address, created_at, dead_at, attempts, revivals, expiry } =
+            metadata.into_dead_metadata();
+        Dead { id, address, payload, created_at, dead_at, attempts, revivals, last_error, expiry }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1428,60 +1489,81 @@ pub async fn message_states(
     Ok(states)
 }
 
+type BoxedDeadQuery<'a, Row> = diesel::dsl::IntoBoxed<
+    'a,
+    diesel::dsl::Select<crate::schema::outbox::table, diesel::dsl::AsSelect<Row, diesel::pg::Pg>>,
+    diesel::pg::Pg,
+>;
+
+fn apply_dead_filters<SqlType>(
+    query: diesel::query_builder::BoxedSelectStatement<
+        '_,
+        SqlType,
+        diesel::query_builder::FromClause<crate::schema::outbox::table>,
+        diesel::pg::Pg,
+    >,
+    address: Option<Address>,
+    after: Option<MessageId>,
+) -> diesel::query_builder::BoxedSelectStatement<
+    '_,
+    SqlType,
+    diesel::query_builder::FromClause<crate::schema::outbox::table>,
+    diesel::pg::Pg,
+> {
+    let after = after.map_or(0, |after| *after);
+    let mut query = query
+        .filter(dead())
+        .filter(crate::schema::outbox::id.gt(after))
+        .order(crate::schema::outbox::id);
+    if let Some(address) = address {
+        query = query.filter(crate::schema::outbox::address.eq(address));
+    }
+    query
+}
+
+fn list_dead_query(
+    address: Option<Address>,
+    after: Option<MessageId>,
+) -> BoxedDeadQuery<'static, DeadRow> {
+    apply_dead_filters(
+        crate::schema::outbox::table.select(DeadRow::as_select()).into_boxed(),
+        address,
+        after,
+    )
+}
+
+fn list_dead_metadata_query(
+    address: Option<Address>,
+    after: Option<MessageId>,
+) -> BoxedDeadQuery<'static, DeadMetadataRow> {
+    apply_dead_filters(
+        crate::schema::outbox::table.select(DeadMetadataRow::as_select()).into_boxed(),
+        address,
+        after,
+    )
+}
+
 pub async fn list_dead(
     connection: &mut crate::ReadConnection<'_>,
     address: Option<Address>,
     after: Option<MessageId>,
 ) -> Result<DeadPage, crate::Error> {
-    let after = after.map_or(0, |after| *after);
-    let dead_rows = || {
-        crate::schema::outbox::table
-            .select(DeadRow::as_select())
-            .filter(dead())
-            .filter(crate::schema::outbox::id.gt(after))
-            .order(crate::schema::outbox::id)
-    };
-    let page = match address {
-        Some(address) => {
-            let of_address = dead_rows().filter(crate::schema::outbox::address.eq(address));
-            of_address.load_page(connection, DEAD_LISTED_MAX).await?
-        },
-        None => dead_rows().load_page(connection, DEAD_LISTED_MAX).await?,
-    };
+    let page = list_dead_query(address, after).load_page(connection, DEAD_LISTED_MAX).await?;
     let more = page.more_after().is_some();
-    let messages = page
-        .into_rows()
-        .into_iter()
-        .map(|row| {
-            let DeadRow {
-                id,
-                address,
-                payload,
-                created_at,
-                dead_at,
-                attempts,
-                tries_max,
-                revivals,
-                last_error,
-                expires_at,
-                kind,
-            } = row;
-            assert_eq!(*attempts, *tries_max, "{id:?}: a dead message short of its last try");
-            let expiry = Expiry::from_columns(id, kind, expires_at);
-            Dead {
-                id,
-                address: address.0,
-                payload,
-                created_at,
-                dead_at,
-                attempts: (*attempts).unsigned_abs(),
-                revivals: (*revivals).unsigned_abs(),
-                last_error,
-                expiry,
-            }
-        })
-        .collect();
+    let messages = page.into_rows().into_iter().map(DeadRow::into_dead).collect();
     Ok(DeadPage { now: connection.now().get(), messages, more })
+}
+
+pub async fn list_dead_metadata(
+    connection: &mut crate::ReadConnection<'_>,
+    address: Option<Address>,
+    after: Option<MessageId>,
+) -> Result<DeadMetadataPage, crate::Error> {
+    let page =
+        list_dead_metadata_query(address, after).load_page(connection, DEAD_LISTED_MAX).await?;
+    let more = page.more_after().is_some();
+    let messages = page.into_rows().into_iter().map(DeadMetadataRow::into_dead_metadata).collect();
+    Ok(DeadMetadataPage { now: connection.now().get(), messages, more })
 }
 
 pub const COUNTED_ADDRESSES_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(64).unwrap();
@@ -1846,6 +1928,46 @@ mod tests {
     #[test]
     fn a_list_of_the_dead_takes_a_hundred_at_most() {
         assert_eq!(crate::queries::outbox::DEAD_LISTED_MAX.get(), 100);
+    }
+
+    #[test]
+    fn list_dead_metadata_omits_payload_and_last_error_from_sql_projection() {
+        for address in [None, Some(crate::queries::outbox::Address::new("melt-pay"))] {
+            let metadata_sql = diesel::debug_query::<diesel::pg::Pg, _>(
+                &super::list_dead_metadata_query(address, None),
+            )
+            .to_string();
+            assert!(
+                !metadata_sql.contains("\"payload\""),
+                "unexpected payload column in SQL: {metadata_sql}"
+            );
+            assert!(
+                !metadata_sql.contains("\"last_error\""),
+                "unexpected last_error column in SQL: {metadata_sql}"
+            );
+            for expected in [
+                "\"outbox\".\"id\"",
+                "\"outbox\".\"address\"",
+                "\"outbox\".\"created_at\"",
+                "\"outbox\".\"dead_at\"",
+                "\"outbox\".\"attempts\"",
+                "\"outbox\".\"tries_max\"",
+                "\"outbox\".\"revivals\"",
+                "\"outbox\".\"expires_at\"",
+                "\"outbox\".\"kind\"",
+            ] {
+                assert!(
+                    metadata_sql.contains(expected),
+                    "missing {expected} in SQL: {metadata_sql}"
+                );
+            }
+
+            let full_sql =
+                diesel::debug_query::<diesel::pg::Pg, _>(&super::list_dead_query(address, None))
+                    .to_string();
+            assert!(full_sql.contains("\"outbox\".\"payload\""), "{full_sql}");
+            assert!(full_sql.contains("\"outbox\".\"last_error\""), "{full_sql}");
+        }
     }
 
     #[test]
