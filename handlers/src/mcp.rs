@@ -16,7 +16,7 @@ pub const ORIGIN_REFUSED: &str =
     "requests with an Origin header are rejected; remove the Origin header and retry";
 
 pub const RATE_REFUSED: &str =
-    "MCP rate limit exceeded for this token; wait for the Retry-After header before retrying";
+    "MCP rate limit exceeded; wait the duration in the Retry-After header before retrying";
 
 const TRANSACTIONS_TO_AUTHENTICATE: u16 = 1;
 
