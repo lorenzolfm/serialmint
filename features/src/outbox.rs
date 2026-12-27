@@ -157,8 +157,7 @@ struct Counters {
 }
 
 fn counters() -> &'static Counters {
-    static COUNTERS: std::sync::OnceLock<Counters> = std::sync::OnceLock::new();
-    COUNTERS.get_or_init(|| {
+    static COUNTERS: std::sync::LazyLock<Counters> = std::sync::LazyLock::new(|| {
         let meter = opentelemetry::global::meter("serialmint");
         Counters {
             created: meter
@@ -175,7 +174,8 @@ fn counters() -> &'static Counters {
                 )
                 .build(),
         }
-    })
+    });
+    &COUNTERS
 }
 
 fn address_attribute(address: &'static str) -> opentelemetry::KeyValue {
