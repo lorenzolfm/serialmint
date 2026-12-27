@@ -6,10 +6,12 @@ import { session } from '#lib/state/session.svelte.ts';
 import { silentTransport } from './backend.ts';
 import { beforeNavigate } from './navigation.ts';
 
+const goto = vi.hoisted(() => vi.fn(() => Promise.resolve()));
+
 vi.mock('$app/navigation', async (original) => ({
 	...(await original<object>()),
 	beforeNavigate,
-	goto: vi.fn(() => Promise.resolve())
+	goto
 }));
 
 afterEach(() => {
@@ -19,6 +21,7 @@ afterEach(() => {
 	setToken(null);
 	setTransport(silentTransport());
 	sessionStorage.clear();
+	goto.mockClear();
 	vi.unstubAllGlobals();
 	vi.restoreAllMocks();
 });

@@ -14,6 +14,7 @@
 	import { api } from '#lib/api/client.ts';
 	import { dateTime, short } from '#lib/format.ts';
 	import type { Admin } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
+	import { DEFAULT_LOG_FILTERS, logFiltersHref } from '#lib/log-filters.ts';
 	import { redactText } from '#lib/redact.ts';
 	import { Paged } from '#lib/state/loaded.svelte.ts';
 	import { session } from '#lib/state/session.svelte.ts';
@@ -28,7 +29,8 @@
 		onlyActive: boolean
 	): '/admins' | `/admins?${string}` {
 		const parts: string[] = [];
-		if (adminId !== null) parts.push(`admin=${encodeURIComponent(adminId)}`);
+		const trimmed = adminId?.trim() ?? '';
+		if (trimmed !== '') parts.push(`admin=${encodeURIComponent(trimmed)}`);
 		if (!onlyActive) parts.push('activeOnly=false');
 		return parts.length === 0 ? '/admins' : `/admins?${parts.join('&')}`;
 	}
@@ -61,13 +63,26 @@
 		return admins.stop;
 	});
 
+	function syncUrl(href: '/admins' | `/admins?${string}`) {
+		void goto(resolve(href), { reset: false }).catch(() => {
+			syncedActiveOnly = parseActiveOnly(page.url.searchParams);
+		});
+	}
+
 	function pick(publicId: string) {
-		void goto(resolve(adminsHref(publicId, activeOnly)), { reset: false });
+		const href = adminsHref(publicId, activeOnly);
+		if (picked === publicId && `${page.url.pathname}${page.url.search}` === href) return;
+		syncUrl(href);
 	}
 
 	function toggleActiveOnly() {
+		const previousActiveOnly = syncedActiveOnly;
 		syncedActiveOnly = activeOnly;
-		void goto(resolve(adminsHref(picked, activeOnly)), { reset: false });
+		const href = adminsHref(picked, activeOnly);
+		const expectedSearch = href.includes('?') ? href.slice(href.indexOf('?')) : '';
+		if (activeOnly !== previousActiveOnly || page.url.search !== expectedSearch) {
+			syncUrl(href);
+		}
 		void admins.refresh();
 	}
 </script>
@@ -143,7 +158,9 @@
 												{#if canLogs}
 													<a
 														class="button compact"
-														href={resolve(`/logs?admin=${encodeURIComponent(admin.publicId)}`)}
+														href={resolve(
+															logFiltersHref({ ...DEFAULT_LOG_FILTERS, admin: admin.publicId })
+														)}
 														aria-label="View logs for {short(admin.publicId)}"
 													>
 														View logs

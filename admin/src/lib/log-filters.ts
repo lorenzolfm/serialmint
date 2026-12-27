@@ -1,8 +1,9 @@
 import type { Method } from '#lib/api/client.ts';
-import { utcTimestamp } from '#lib/format.ts';
 import { METHODS, isReadOnly } from '#lib/permissions.ts';
 
 export type LogResult = 'any' | 'ok' | 'failed';
+
+export type UtcMinute = `${number}-${number}-${number}T${number}:${number}`;
 
 export interface LogFilters {
 	readonly method: Method | '';
@@ -13,7 +14,16 @@ export interface LogFilters {
 	readonly changesOnly: boolean;
 }
 
-export const DEFAULT_LOG_FILTERS: LogFilters = {
+export interface NormalizedLogFilters {
+	readonly method: Method | '';
+	readonly admin: string;
+	readonly result: LogResult;
+	readonly from: UtcMinute | '';
+	readonly to: UtcMinute | '';
+	readonly changesOnly: boolean;
+}
+
+export const DEFAULT_LOG_FILTERS: NormalizedLogFilters = {
 	method: '',
 	admin: '',
 	result: 'any',
@@ -22,30 +32,60 @@ export const DEFAULT_LOG_FILTERS: LogFilters = {
 	changesOnly: true
 };
 
-const METHOD_SET = new Set<string>(METHODS);
+const UTC_MINUTE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/;
+
+function assert(condition: boolean, message: string): asserts condition {
+	if (!condition) throw new Error(message);
+}
 
 function parseMethod(raw: string | null): Method | '' {
-	return raw !== null && METHOD_SET.has(raw) ? (raw as Method) : '';
+	if (raw === null) return '';
+	return METHODS.find((method) => method === raw) ?? '';
 }
 
 function parseResult(raw: string | null): LogResult {
 	return raw === 'ok' || raw === 'failed' || raw === 'any' ? raw : 'any';
 }
 
-function parseTime(raw: string | null): string {
+function parseTime(raw: string | null): UtcMinute | '' {
 	if (raw === null) return '';
 	const trimmed = raw.trim();
-	return utcTimestamp(trimmed) === null ? '' : trimmed;
+	const parts = UTC_MINUTE_PATTERN.exec(trimmed);
+	if (parts === null) return '';
+	const year = Number(parts[1]);
+	const month = Number(parts[2]);
+	const day = Number(parts[3]);
+	const hour = Number(parts[4]);
+	const minute = Number(parts[5]);
+	if (year < 1 || month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59) {
+		return '';
+	}
+	const date = new Date(0);
+	date.setUTCFullYear(year, month - 1, day);
+	date.setUTCHours(hour, minute, 0, 0);
+	const exact =
+		date.getUTCFullYear() === year &&
+		date.getUTCMonth() === month - 1 &&
+		date.getUTCDate() === day &&
+		date.getUTCHours() === hour &&
+		date.getUTCMinutes() === minute;
+	return exact ? (trimmed as UtcMinute) : '';
 }
 
 function parseChangesOnly(raw: string | null): boolean {
 	return raw !== 'false' && raw !== '0';
 }
 
-export function normalizeLogFilters(filters: LogFilters): LogFilters {
-	const method = METHOD_SET.has(filters.method) ? filters.method : '';
+export function isInvertedRange(from: string, to: string): boolean {
+	const start = parseTime(from);
+	const end = parseTime(to);
+	return start !== '' && end !== '' && start > end;
+}
+
+export function normalizeLogFilters(filters: LogFilters): NormalizedLogFilters {
+	const method = parseMethod(filters.method);
 	const readOnly = method !== '' && isReadOnly(method);
-	return {
+	const normalized: NormalizedLogFilters = {
 		method,
 		admin: filters.admin.trim(),
 		result: parseResult(filters.result),
@@ -53,15 +93,25 @@ export function normalizeLogFilters(filters: LogFilters): LogFilters {
 		to: parseTime(filters.to),
 		changesOnly: readOnly ? false : filters.changesOnly
 	};
+	if (normalized.method !== '' && isReadOnly(normalized.method)) {
+		assert(!normalized.changesOnly, 'read-only method cannot require changesOnly');
+	}
+	return normalized;
 }
 
 export function parseLogFilters(params: Pick<URLSearchParams, 'get'>): LogFilters {
+	const parsedFrom = parseTime(params.get('from'));
+	const parsedTo = parseTime(params.get('to'));
+	const inverted = parsedFrom !== '' && parsedTo !== '' && parsedFrom > parsedTo;
+	const from = inverted ? '' : parsedFrom;
+	const to = inverted ? '' : parsedTo;
+	assert(!isInvertedRange(from, to), 'parsed log filters cannot have an inverted range');
 	return {
 		method: parseMethod(params.get('method')),
 		admin: (params.get('admin') ?? '').trim(),
 		result: parseResult(params.get('result')),
-		from: parseTime(params.get('from')),
-		to: parseTime(params.get('to')),
+		from,
+		to,
 		changesOnly: parseChangesOnly(params.get('changesOnly'))
 	};
 }
@@ -72,8 +122,10 @@ export function serializeLogFilters(filters: LogFilters): URLSearchParams {
 	if (normalized.method !== '') params.set('method', normalized.method);
 	if (normalized.admin !== '') params.set('admin', normalized.admin);
 	if (normalized.result !== 'any') params.set('result', normalized.result);
-	if (normalized.from !== '') params.set('from', normalized.from);
-	if (normalized.to !== '') params.set('to', normalized.to);
+	if (!isInvertedRange(normalized.from, normalized.to)) {
+		if (normalized.from !== '') params.set('from', normalized.from);
+		if (normalized.to !== '') params.set('to', normalized.to);
+	}
 	const readOnly = normalized.method !== '' && isReadOnly(normalized.method);
 	if (!readOnly && !normalized.changesOnly) params.set('changesOnly', 'false');
 	return params;

@@ -17,6 +17,7 @@
 	import type { AdminLog } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
 	import {
 		DEFAULT_LOG_FILTERS,
+		isInvertedRange,
 		logFiltersDirty,
 		logFiltersHref,
 		normalizeLogFilters,
@@ -33,25 +34,17 @@
 		return `${at.toISOString().slice(0, 16).replace('T', ' ')} UTC`;
 	}
 
-	function isInverted(from: string, to: string): boolean {
-		const start = utcTimestamp(from);
-		const end = utcTimestamp(to);
-		if (start === null || end === null) return false;
-		return (
-			start.seconds > end.seconds || (start.seconds === end.seconds && start.nanos > end.nanos)
-		);
-	}
-
 	const initial = parseLogFilters(page.url.searchParams);
 	let form = $state({ ...initial });
 	let applied = $state(normalizeLogFilters(initial));
+	let appliedChangesOnly = initial.changesOnly;
 	let syncedQuery = serializeLogFilters(initial).toString();
 	let now = $state(utcNow());
 	let rangeAlert = $state(false);
 
 	const readOnly = $derived(form.method !== '' && isReadOnly(form.method));
 	const changesOnly = $derived(!readOnly && form.changesOnly);
-	const inverted = $derived(isInverted(form.from, form.to));
+	const inverted = $derived(isInvertedRange(form.from, form.to));
 	const dirty = $derived(logFiltersDirty(form, applied));
 
 	const logs = new Paged<AdminLog, bigint>(async (before, signal) => {
@@ -81,6 +74,7 @@
 		syncedQuery = query;
 		form = { ...parsed };
 		applied = normalizeLogFilters(parsed);
+		appliedChangesOnly = parsed.changesOnly;
 		rangeAlert = false;
 		if (session.can('ListAdminLogs')) void logs.refresh();
 	});
@@ -102,6 +96,16 @@
 		rangeAlert = true;
 	}
 
+	function syncUrl(href: '/logs' | `/logs?${string}`, nextQuery: string) {
+		const previousQuery = syncedQuery;
+		syncedQuery = nextQuery;
+		const expectedSearch = nextQuery === '' ? '' : `?${nextQuery}`;
+		if (nextQuery === previousQuery && page.url.search === expectedSearch) return;
+		void goto(resolve(href), { reset: false }).catch(() => {
+			syncedQuery = serializeLogFilters(parseLogFilters(page.url.searchParams)).toString();
+		});
+	}
+
 	function search(event: SubmitEvent) {
 		event.preventDefault();
 		if (inverted) {
@@ -111,22 +115,22 @@
 		rangeAlert = false;
 		const next = normalizeLogFilters({ ...form, changesOnly });
 		applied = next;
-		syncedQuery = serializeLogFilters(next).toString();
-		void goto(resolve(logFiltersHref(next)), { reset: false });
+		appliedChangesOnly = form.changesOnly;
+		syncUrl(logFiltersHref(next), serializeLogFilters(next).toString());
 		void logs.refresh();
 	}
 
 	function discard() {
-		form = { ...applied };
+		form = { ...applied, changesOnly: appliedChangesOnly };
 		rangeAlert = false;
 	}
 
 	function clear() {
 		form = { ...DEFAULT_LOG_FILTERS };
 		applied = { ...DEFAULT_LOG_FILTERS };
-		syncedQuery = '';
+		appliedChangesOnly = DEFAULT_LOG_FILTERS.changesOnly;
 		rangeAlert = false;
-		void goto(resolve('/logs'), { reset: false });
+		syncUrl('/logs', '');
 		void logs.refresh();
 	}
 
@@ -292,7 +296,7 @@
 				</div>
 			{/snippet}
 		</Loadable>
-		{#if dirty && logs.hasNext}
+		{#if dirty && logs.hasNext && logs.first.error === null}
 			<div class="more-guard">
 				<button type="button" disabled>Load more</button>
 				<p class="small soft">Apply or discard filter changes to load more rows.</p>

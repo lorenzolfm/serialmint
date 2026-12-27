@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'vitest';
 import {
 	DEFAULT_LOG_FILTERS,
+	isInvertedRange,
 	logFiltersDirty,
 	logFiltersHref,
 	normalizeLogFilters,
@@ -57,6 +58,44 @@ describe('parseLogFilters', () => {
 		expect(parseLogFilters(new URLSearchParams('changesOnly=1')).changesOnly).toBe(true);
 		expect(parseLogFilters(new URLSearchParams('changesOnly=yes')).changesOnly).toBe(true);
 	});
+
+	test('rejects non-datetime-local, calendar-rollover, sub-minute, and year-0 timestamps', () => {
+		const rejected = [
+			'2026-12-24',
+			'2026-02-31T00:00',
+			'2026-02-29T00:00',
+			'2026-04-31T12:00',
+			'0000-01-01T00:00',
+			'2026-12-24T12:00:30',
+			'2026-12-24 12:00',
+			'1',
+			'0'
+		];
+		for (const raw of rejected) {
+			const parsed = parseLogFilters(new URLSearchParams({ from: raw, to: raw }));
+			expect(parsed.from, raw).toBe('');
+			expect(parsed.to, raw).toBe('');
+		}
+		const accepted = parseLogFilters(
+			new URLSearchParams({ from: '0001-01-01T00:00', to: '2024-02-29T23:59' })
+		);
+		expect(accepted.from).toBe('0001-01-01T00:00');
+		expect(accepted.to).toBe('2024-02-29T23:59');
+	});
+
+	test('drops inverted time ranges while keeping equal bounds', () => {
+		const inverted = parseLogFilters(
+			new URLSearchParams({ from: '2026-12-25T12:00', to: '2026-12-24T12:00' })
+		);
+		expect(inverted.from).toBe('');
+		expect(inverted.to).toBe('');
+
+		const equal = parseLogFilters(
+			new URLSearchParams({ from: '2026-12-24T12:00', to: '2026-12-24T12:00' })
+		);
+		expect(equal.from).toBe('2026-12-24T12:00');
+		expect(equal.to).toBe('2026-12-24T12:00');
+	});
 });
 
 describe('serializeLogFilters and logFiltersHref', () => {
@@ -92,6 +131,16 @@ describe('serializeLogFilters and logFiltersHref', () => {
 		};
 		expect(serializeLogFilters(filters).toString()).toBe('method=GetSolvency');
 		expect(logFiltersHref(filters)).toBe('/logs?method=GetSolvency');
+	});
+
+	test('omits inverted time bounds when serializing', () => {
+		const filters: LogFilters = {
+			...DEFAULT_LOG_FILTERS,
+			from: '2026-12-25T12:00',
+			to: '2026-12-24T12:00'
+		};
+		expect(serializeLogFilters(filters).toString()).toBe('');
+		expect(logFiltersHref(filters)).toBe('/logs');
 	});
 });
 
@@ -151,5 +200,18 @@ describe('normalizeLogFilters and logFiltersDirty', () => {
 		expect(
 			logFiltersDirty({ ...DEFAULT_LOG_FILTERS, changesOnly: false }, DEFAULT_LOG_FILTERS)
 		).toBe(true);
+		expect(
+			logFiltersDirty(
+				{ ...DEFAULT_LOG_FILTERS, from: '2026-12-25T12:00', to: '2026-12-24T12:00' },
+				DEFAULT_LOG_FILTERS
+			)
+		).toBe(true);
+	});
+
+	test('detects inverted UTC minute ranges', () => {
+		expect(isInvertedRange('2026-12-25T12:00', '2026-12-24T12:00')).toBe(true);
+		expect(isInvertedRange('2026-12-24T12:00', '2026-12-24T12:00')).toBe(false);
+		expect(isInvertedRange('2026-12-24T12:00', '2026-12-25T12:00')).toBe(false);
+		expect(isInvertedRange('2026-12-25T12:00', '')).toBe(false);
 	});
 });

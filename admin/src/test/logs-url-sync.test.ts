@@ -6,7 +6,7 @@ import { methodPath } from '#lib/api/client.ts';
 import { short } from '#lib/format.ts';
 import Admins from '../routes/admins/+page.svelte';
 import Logs from '../routes/logs/+page.svelte';
-import { ME, OTHER, at, sent, signedIn } from './backend.ts';
+import { ME, OTHER, at, sent, signedIn, unavailable } from './backend.ts';
 import { choose, press, tick, type } from './page.ts';
 
 const nav = vi.hoisted(() => {
@@ -201,4 +201,84 @@ test('admins page hides View logs link without ListAdminLogs permission', async 
 	render(Admins);
 	await screen.findByText('b***@example.com');
 	expect(screen.queryByRole('link', { name: /View logs/ })).toBeNull();
+});
+
+test('logs ignore inverted URL time range instead of sending invalid RPC', async () => {
+	nav.set('/logs?from=2026-12-25T12:00&to=2026-12-24T12:00');
+	const listAdminLogs = vi.fn(() => ({ logs: [] }));
+	await signedIn(['ListAdminLogs'], { listAdminLogs });
+	render(Logs);
+
+	await waitFor(() => expect(listAdminLogs).toHaveBeenCalledTimes(1));
+	expect((screen.getByLabelText('From (UTC)') as HTMLInputElement).value).toBe('');
+	expect((screen.getByLabelText('To (UTC)') as HTMLInputElement).value).toBe('');
+	expect(sent(listAdminLogs, 0)).not.toHaveProperty('from', expect.anything());
+	expect(sent(listAdminLogs, 0)).not.toHaveProperty('to', expect.anything());
+});
+
+test('Discard keeps changesOnly preference after searching a read-only method', async () => {
+	const listAdminLogs = vi.fn(() => ({ logs: [] }));
+	await signedIn(['ListAdminLogs'], { listAdminLogs });
+	render(Logs);
+	await waitFor(() => expect(listAdminLogs).toHaveBeenCalledTimes(1));
+
+	await choose('Method', 'GetSolvency');
+	await press('Search');
+	await waitFor(() => expect(listAdminLogs).toHaveBeenCalledTimes(2));
+
+	await choose('Result', 'failed');
+	await press('Discard', screen.getByRole('status'));
+
+	await choose('Method', 'RotateKeyset');
+	expect((screen.getByLabelText('Only changes, not reads') as HTMLInputElement).checked).toBe(true);
+});
+
+test('repeated Search and Clear with unchanged filters skip duplicate goto calls', async () => {
+	const listAdminLogs = vi.fn(() => ({ logs: [] }));
+	await signedIn(['ListAdminLogs'], { listAdminLogs });
+	render(Logs);
+	await waitFor(() => expect(listAdminLogs).toHaveBeenCalledTimes(1));
+
+	await press('Search');
+	await waitFor(() => expect(listAdminLogs).toHaveBeenCalledTimes(2));
+	expect(goto).not.toHaveBeenCalled();
+
+	await press('Clear');
+	await waitFor(() => expect(listAdminLogs).toHaveBeenCalledTimes(3));
+	expect(goto).not.toHaveBeenCalled();
+});
+
+test('logs do not claim Discard enables Load more after a failed refresh', async () => {
+	let fail = false;
+	const listAdminLogs = vi.fn(() =>
+		fail
+			? unavailable()
+			: { logs: [{ id: 10n, method: methodPath('SetControls'), responseCode: 0 }], nextBefore: 10n }
+	);
+	await signedIn(['ListAdminLogs'], { listAdminLogs });
+	render(Logs);
+	await screen.findByText('OK');
+
+	fail = true;
+	await press('Refresh');
+	await screen.findByRole('alert');
+
+	await choose('Result', 'failed');
+	expect(screen.getByRole('button', { name: 'Load more' })).toHaveProperty('disabled', true);
+	expect(screen.queryByText('Apply or discard filter changes to load more rows.')).toBeNull();
+});
+
+test('logs handle goto rejection and remain syncable on subsequent URL navigation', async () => {
+	vi.mocked(goto).mockRejectedValueOnce(new Error('cancelled'));
+	const listAdminLogs = vi.fn(() => ({ logs: [] }));
+	await signedIn(['ListAdminLogs'], { listAdminLogs });
+	render(Logs);
+	await waitFor(() => expect(listAdminLogs).toHaveBeenCalledTimes(1));
+
+	await choose('Method', 'SetControls');
+	await press('Search');
+	await waitFor(() => expect(listAdminLogs).toHaveBeenCalledTimes(2));
+
+	nav.set('/logs?method=SetControls');
+	await waitFor(() => expect(listAdminLogs).toHaveBeenCalledTimes(3));
 });
