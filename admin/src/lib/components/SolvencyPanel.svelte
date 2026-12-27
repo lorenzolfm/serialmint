@@ -4,7 +4,7 @@
 	import Badge from '#lib/components/Badge.svelte';
 	import Identifier from '#lib/components/Identifier.svelte';
 	import Stat from '#lib/components/Stat.svelte';
-	import { percent, sats } from '#lib/format.ts';
+	import { percent, sats, short } from '#lib/format.ts';
 	import type { GetSolvencyResponse } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
 	import { balancedKeysets, owed, verdictOf } from '#lib/solvency.ts';
 	import type { Verdict } from '#lib/solvency.ts';
@@ -249,7 +249,12 @@
 							<tbody>
 								{#each balanced as keyset (keyset.keysetId)}
 									<tr>
-										<td><Identifier value={keyset.keysetId} label="keyset ID" /></td>
+										<td>
+											<Identifier
+												value={keyset.keysetId}
+												label="keyset ID {short(keyset.keysetId)}"
+											/>
+										</td>
 										<td class="num">{sats(keyset.issuedSatoshis)}</td>
 										<td class="num">{sats(keyset.spentSatoshis)}</td>
 										<td class="num">{sats(keyset.outstandingSatoshis)}</td>
@@ -258,7 +263,10 @@
 								{#each report.ledgerAnomalies as keyset (keyset.keysetId)}
 									<tr>
 										<td>
-											<Identifier value={keyset.keysetId} label="keyset ID" />
+											<Identifier
+												value={keyset.keysetId}
+												label="keyset ID {short(keyset.keysetId)}"
+											/>
 											<Badge tone="bad">Overspent</Badge>
 										</td>
 										<td class="num">{sats(keyset.issuedSatoshis)}</td>

@@ -1,8 +1,11 @@
+import { create } from '@bufbuild/protobuf';
 import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { expect, test, vi } from 'vitest';
+import SolvencyPanel from '#lib/components/SolvencyPanel.svelte';
 import { short } from '#lib/format.ts';
-import { OutboxState } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
+import { GetSolvencyResponseSchema, OutboxState } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
 import Admins from '../routes/admins/+page.svelte';
+import Keysets from '../routes/keysets/+page.svelte';
 import Melts from '../routes/melts/+page.svelte';
 import { ME, OTHER, signedIn } from './backend.ts';
 
@@ -97,4 +100,109 @@ test('melts table exposes unique row-specific copy button names', async () => {
 		expect(writeText).toHaveBeenLastCalledWith(melt.paymentHash);
 	}
 	expect(names.size).toBe(2);
+});
+
+test('keysets table exposes unique row-specific copy button names', async () => {
+	const writeText = stubClipboard();
+	const ids = ['009a1f293253e41e', '00deadbeef1234567890abcdef'] as const;
+	await signedIn(['ListKeysets'], {
+		listKeysets: () => ({
+			keysets: [
+				{
+					keysetId: ids[0],
+					unit: { case: 'sat', value: {} },
+					derivationIndex: 0,
+					inputFeePartsPerThousand: 0,
+					status: { case: 'active', value: {} }
+				},
+				{
+					keysetId: ids[1],
+					unit: { case: 'sat', value: {} },
+					derivationIndex: 1,
+					inputFeePartsPerThousand: 100,
+					status: { case: 'deactivatedAt', value: {} }
+				}
+			]
+		})
+	});
+
+	render(Keysets);
+	await screen.findByText(short(ids[0]));
+
+	const names = new Set<string>();
+	for (const id of ids) {
+		const label = `keyset ID ${short(id)}`;
+		const button = screen.getByRole('button', { name: `Copy ${label}` });
+		expect(visibleButtonText(button)).toBe('Copy');
+		expect(button.textContent?.trim()).toBe(`Copy ${label}`);
+		names.add(button.textContent?.trim() ?? '');
+
+		await fireEvent.click(button);
+		await waitFor(() =>
+			expect(screen.getByRole('button', { name: `Copied ${label}` })).toBe(button)
+		);
+		expect(writeText).toHaveBeenLastCalledWith(id);
+	}
+	expect(names.size).toBe(2);
+});
+
+test('solvency panel exposes unique row-specific copy button names', async () => {
+	const writeText = stubClipboard();
+	const balancedIds = ['009a1f293253e41e', '00bbccdd11223344'] as const;
+	const overspentId = '00deadbeef1234567890abcdef';
+	await signedIn(['GetSolvency']);
+
+	render(SolvencyPanel, {
+		report: create(GetSolvencyResponseSchema, {
+			totalOutstandingSatoshis: 100n,
+			paidUnmintedSatoshis: 0n,
+			totalLiabilitiesSatoshis: 100n,
+			channelBalance: { case: 'satoshis', value: 200n },
+			keysets: [
+				{
+					keysetId: balancedIds[0],
+					issuedSatoshis: 80n,
+					spentSatoshis: 20n,
+					outstandingSatoshis: 60n
+				},
+				{
+					keysetId: balancedIds[1],
+					issuedSatoshis: 50n,
+					spentSatoshis: 10n,
+					outstandingSatoshis: 40n
+				},
+				{
+					keysetId: overspentId,
+					issuedSatoshis: 10n,
+					spentSatoshis: 15n,
+					outstandingSatoshis: 0n
+				}
+			],
+			ledgerAnomalies: [
+				{
+					keysetId: overspentId,
+					issuedSatoshis: 10n,
+					spentSatoshis: 15n,
+					excessSpentSatoshis: 5n
+				}
+			]
+		})
+	});
+
+	const ids = [...balancedIds, overspentId];
+	const names = new Set<string>();
+	for (const id of ids) {
+		const label = `keyset ID ${short(id)}`;
+		const button = screen.getByRole('button', { name: `Copy ${label}` });
+		expect(visibleButtonText(button)).toBe('Copy');
+		expect(button.textContent?.trim()).toBe(`Copy ${label}`);
+		names.add(button.textContent?.trim() ?? '');
+
+		await fireEvent.click(button);
+		await waitFor(() =>
+			expect(screen.getByRole('button', { name: `Copied ${label}` })).toBe(button)
+		);
+		expect(writeText).toHaveBeenLastCalledWith(id);
+	}
+	expect(names.size).toBe(3);
 });
