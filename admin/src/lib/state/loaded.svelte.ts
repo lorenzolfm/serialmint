@@ -53,6 +53,11 @@ export type MoreState =
 	| { readonly kind: 'loading' }
 	| { readonly kind: 'failed'; readonly message: string };
 
+export type NextOutcome =
+	| { readonly kind: 'loaded'; readonly added: number; readonly endOfList: boolean }
+	| { readonly kind: 'failed' }
+	| { readonly kind: 'ignored' };
+
 type MoreInternal =
 	| { readonly kind: 'idle' }
 	| { readonly kind: 'loading'; readonly controller: AbortController }
@@ -60,6 +65,8 @@ type MoreInternal =
 
 const MORE_IDLE = { kind: 'idle' } as const;
 const MORE_LOADING = { kind: 'loading' } as const;
+const NEXT_FAILED = { kind: 'failed' } as const;
+const NEXT_IGNORED = { kind: 'ignored' } as const;
 
 export class Paged<Row, Cursor> {
 	#fetch: (after: Cursor | undefined, signal: AbortSignal) => Promise<Page<Row, Cursor>>;
@@ -102,13 +109,13 @@ export class Paged<Row, Cursor> {
 		await this.first.refresh();
 	};
 
-	next = async (): Promise<void> => {
-		if (this.first.loading || this.first.error !== null) return;
-		if (this.#more.kind === 'loading') return;
+	next = async (): Promise<NextOutcome> => {
+		if (this.first.loading || this.first.error !== null) return NEXT_IGNORED;
+		if (this.#more.kind === 'loading') return NEXT_IGNORED;
 		const baseSnapshot = this.first.snapshot;
-		if (baseSnapshot === null) return;
+		if (baseSnapshot === null) return NEXT_IGNORED;
 		const after = baseSnapshot.data.next;
-		if (after === undefined) return;
+		if (after === undefined) return NEXT_IGNORED;
 
 		const controller = new AbortController();
 		this.#more = { kind: 'loading', controller };
@@ -121,11 +128,15 @@ export class Paged<Row, Cursor> {
 					loadedAtMilliseconds: Date.now()
 				};
 				this.#more = MORE_IDLE;
+				return { kind: 'loaded', added: page.rows.length, endOfList: page.next === undefined };
 			}
+			return NEXT_IGNORED;
 		} catch (error) {
 			if (this.#ownsMore(controller) && this.first.snapshot === baseSnapshot) {
 				this.#more = { kind: 'failed', message: failureOf(error).message };
+				return NEXT_FAILED;
 			}
+			return NEXT_IGNORED;
 		} finally {
 			if (this.#more.kind === 'loading' && this.#more.controller === controller) {
 				this.#more = MORE_IDLE;

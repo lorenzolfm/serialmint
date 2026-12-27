@@ -53,11 +53,11 @@ describe('Paged', () => {
 		expect(fetch).toHaveBeenCalledTimes(2);
 		expect(fetch.mock.calls[1]?.[0]).toBe('c2');
 
-		await paged.next();
+		expect(await paged.next()).toEqual({ kind: 'ignored' });
 		expect(fetch).toHaveBeenCalledTimes(2);
 
 		page2.resolve({ rows: ['c'], next: undefined });
-		await loadingNext;
+		expect(await loadingNext).toEqual({ kind: 'loaded', added: 1, endOfList: true });
 
 		expect(paged.more).toEqual({ kind: 'idle' });
 		expect(paged.first.loading).toBe(false);
@@ -121,7 +121,7 @@ describe('Paged', () => {
 		const paged = new Paged(fetch);
 		await paged.refresh();
 
-		await paged.next();
+		expect(await paged.next()).toEqual({ kind: 'failed' });
 		expect(paged.more).toEqual({
 			kind: 'failed',
 			message: 'The admin API is unavailable: backend unreachable.'
@@ -392,6 +392,61 @@ describe('MoreRows and Loadable integration', () => {
 		await waitFor(() => expect(screen.queryByRole('button', { name: /Load/ })).toBeNull());
 		expect(document.activeElement).toBe(main);
 		expect(status.textContent).toBe('Loaded 1 more row. End of list.');
+	});
+
+	test('MoreRows does not falsely announce when a full refresh completes during next', async () => {
+		const page2 = deferred<Page<string, string>>();
+		const fetch = vi
+			.fn<(after: string | undefined, signal: AbortSignal) => Promise<Page<string, string>>>()
+			.mockResolvedValueOnce({ rows: ['a'], next: 'c2' })
+			.mockReturnValueOnce(page2.promise)
+			.mockResolvedValueOnce({ rows: ['fresh-1', 'fresh-2'], next: 'c9' });
+
+		const paged = new Paged(fetch);
+		await paged.refresh();
+		render(MoreRows as Component<{ of: Paged<string, string> }>, { of: paged });
+
+		const button = screen.getByRole<HTMLButtonElement>('button', { name: 'Load more' });
+		await fireEvent.click(button);
+		expect(paged.more).toEqual({ kind: 'loading' });
+
+		await paged.refresh();
+		expect(paged.rows).toEqual(['fresh-1', 'fresh-2']);
+
+		page2.resolve({ rows: ['stale'], next: undefined });
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(notice.spoken).toBeNull();
+	});
+
+	test('MoreRows falls back to #main when focusTarget callback returns null', async () => {
+		const fetch = vi
+			.fn<(after: string | undefined, signal: AbortSignal) => Promise<Page<string, string>>>()
+			.mockResolvedValueOnce({ rows: ['a'], next: 'c2' })
+			.mockResolvedValueOnce({ rows: [], next: undefined });
+
+		const paged = new Paged(fetch);
+		await paged.refresh();
+		const children = createRawSnippet(() => ({ render: () => '<p>Inside</p>' }));
+		await signedIn([]);
+		render(Frame, { children });
+		render(
+			MoreRows as Component<{
+				of: Paged<string, string>;
+				focusTarget?: HTMLElement | (() => HTMLElement | null);
+			}>,
+			{ of: paged, focusTarget: () => null }
+		);
+
+		const main = screen.getByRole('main');
+		const status = screen.getByRole('status');
+		const button = screen.getByRole<HTMLButtonElement>('button', { name: 'Load more' });
+		button.focus();
+
+		await fireEvent.click(button);
+		await waitFor(() => expect(screen.queryByRole('button', { name: /Load/ })).toBeNull());
+		expect(document.activeElement).toBe(main);
+		expect(status.textContent).toBe('No more rows to load. End of list.');
 	});
 
 	test('Admins route keeps rows crisp during Load more and retries inline on failure', async () => {

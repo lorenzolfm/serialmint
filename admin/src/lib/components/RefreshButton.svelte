@@ -3,6 +3,13 @@
 	import { dateTime } from '#lib/format.ts';
 	import { notice } from '#lib/state/notice.svelte.ts';
 
+	type RefreshFlow =
+		| { readonly kind: 'idle' }
+		| { readonly kind: 'requested'; readonly beforeMs: number | null }
+		| { readonly kind: 'loading'; readonly beforeMs: number | null };
+
+	const IDLE: RefreshFlow = { kind: 'idle' };
+
 	interface Props {
 		loading: boolean;
 		loadedAtMilliseconds: number | null;
@@ -11,37 +18,77 @@
 
 	let { loading, loadedAtMilliseconds, onrefresh }: Props = $props();
 
-	let loadedAtBefore: number | null = null;
-	let pendingFromClick = false;
+	let flow = $state.raw<RefreshFlow>(IDLE);
+
+	function updatedText(epochMs: number): string {
+		if (!Number.isFinite(epochMs)) {
+			throw new RangeError('loadedAtMilliseconds must be finite');
+		}
+		return `Updated ${dateTime(timestampFromMs(epochMs))}`;
+	}
+
+	let label = $derived(loadedAtMilliseconds === null ? null : updatedText(loadedAtMilliseconds));
 
 	$effect(() => {
 		const isLoading = loading;
 		const loadedAt = loadedAtMilliseconds;
+		const current = flow;
 
-		if (!isLoading && pendingFromClick) {
-			if (loadedAtBefore !== null && loadedAt !== null && loadedAt !== loadedAtBefore) {
-				notice.announce({
-					tone: 'good',
-					text: `Updated ${dateTime(timestampFromMs(loadedAt))}.`
-				});
+		if (current.kind === 'idle') return;
+
+		if (current.kind === 'requested') {
+			if (isLoading) {
+				flow = { kind: 'loading', beforeMs: current.beforeMs };
+				return;
 			}
-			pendingFromClick = false;
-			loadedAtBefore = loadedAt;
-		} else if (!isLoading) {
-			loadedAtBefore = loadedAt;
+			if (loadedAt !== current.beforeMs) {
+				if (loadedAt !== null) {
+					notice.announce({ tone: 'good', text: `${updatedText(loadedAt)}.` });
+				}
+				flow = IDLE;
+			}
+			return;
+		}
+
+		if (!isLoading) {
+			if (loadedAt !== null && loadedAt !== current.beforeMs) {
+				notice.announce({ tone: 'good', text: `${updatedText(loadedAt)}.` });
+			}
+			flow = IDLE;
 		}
 	});
 
 	function refresh() {
 		if (loading) return;
-		loadedAtBefore = loadedAtMilliseconds;
-		pendingFromClick = true;
-		void onrefresh();
+		const beforeMs = loadedAtMilliseconds;
+		const run = onrefresh();
+		if (loading) {
+			flow = { kind: 'loading', beforeMs };
+			if (run !== undefined) void Promise.resolve(run).catch(() => undefined);
+			return;
+		}
+		if (loadedAtMilliseconds !== beforeMs) {
+			if (loadedAtMilliseconds !== null) {
+				notice.announce({ tone: 'good', text: `${updatedText(loadedAtMilliseconds)}.` });
+			}
+			flow = IDLE;
+			if (run !== undefined) void Promise.resolve(run).catch(() => undefined);
+			return;
+		}
+		const requested: RefreshFlow = { kind: 'requested', beforeMs };
+		flow = requested;
+		if (run !== undefined) {
+			void Promise.resolve(run)
+				.catch(() => undefined)
+				.finally(() => {
+					if (flow === requested && !loading) flow = IDLE;
+				});
+		}
 	}
 </script>
 
-{#if loadedAtMilliseconds !== null}
-	<span class="soft small when">Updated {dateTime(timestampFromMs(loadedAtMilliseconds))}</span>
+{#if label !== null}
+	<span class="soft small when">{label}</span>
 {/if}
 <button
 	type="button"

@@ -1,8 +1,14 @@
 <script lang="ts" generics="Row, Cursor">
-	import { onDestroy } from 'svelte';
+	import { onDestroy, untrack } from 'svelte';
 	import { plural } from '#lib/format.ts';
-	import type { Paged } from '#lib/state/loaded.svelte.ts';
+	import type { MoreState, Paged } from '#lib/state/loaded.svelte.ts';
 	import { notice } from '#lib/state/notice.svelte.ts';
+
+	const LABELS: Readonly<Record<MoreState['kind'], string>> = {
+		idle: 'Load more',
+		loading: 'Loading more…',
+		failed: 'Try again'
+	};
 
 	interface Props {
 		of: Paged<Row, Cursor>;
@@ -11,69 +17,53 @@
 
 	let { of, focusTarget }: Props = $props();
 
-	let container = $state<HTMLDivElement | null>(null);
+	let container = $state.raw<HTMLDivElement | null>(null);
 	let mounted = true;
-	let previousHasNext = false;
-	let refreshedDuringLoad = false;
 
 	let loading = $derived(of.more.kind === 'loading');
-	let failed = $derived(of.more.kind === 'failed');
 
 	onDestroy(() => {
 		mounted = false;
 	});
 
 	function resolveFocusTarget(): HTMLElement | null {
-		if (typeof focusTarget === 'function') return focusTarget();
-		if (focusTarget !== undefined) return focusTarget;
-		return document.getElementById('main');
+		const preferred = typeof focusTarget === 'function' ? focusTarget() : focusTarget;
+		if (preferred !== undefined && preferred !== null && preferred.isConnected) {
+			return preferred;
+		}
+		const main = document.getElementById('main');
+		return main !== null && main.isConnected ? main : null;
+	}
+
+	function loadedAnnouncement(added: number, endOfList: boolean): string {
+		if (!Number.isSafeInteger(added) || added < 0) {
+			throw new RangeError('added must be a non-negative safe integer');
+		}
+		if (endOfList) {
+			return added > 0
+				? `Loaded ${plural(added, 'more row')}. End of list.`
+				: 'No more rows to load. End of list.';
+		}
+		return added > 0 ? `Loaded ${plural(added, 'more row')}.` : 'No additional rows loaded.';
 	}
 
 	$effect.pre(() => {
-		const hasNext = of.hasNext;
-		if (previousHasNext && !hasNext && container?.contains(document.activeElement)) {
+		if (of.hasNext) return;
+		const region = untrack(() => container);
+		if (region !== null && region.contains(document.activeElement)) {
 			const target = resolveFocusTarget();
-			if (target !== null && target.isConnected) target.focus();
+			if (target !== null) target.focus();
 		}
-		previousHasNext = hasNext;
 	});
-
-	$effect(() => {
-		if (of.first.loading) refreshedDuringLoad = true;
-	});
-
-	function announceLoaded(added: number, endOfList: boolean) {
-		if (endOfList) {
-			const text =
-				added > 0
-					? `Loaded ${plural(added, 'more row')}. End of list.`
-					: 'No more rows to load. End of list.';
-			notice.announce({ tone: 'good', text });
-			return;
-		}
-		const text = added > 0 ? `Loaded ${plural(added, 'more row')}.` : 'No additional rows loaded.';
-		notice.announce({ tone: 'good', text });
-	}
 
 	async function loadMore() {
 		if (!of.canLoadMore) return;
-		const beforeSnapshot = of.first.snapshot;
-		const beforeCount = of.rows?.length ?? 0;
-		refreshedDuringLoad = false;
-		await of.next();
-		if (
-			!mounted ||
-			refreshedDuringLoad ||
-			of.more.kind !== 'idle' ||
-			of.first.loading ||
-			of.first.error !== null ||
-			of.first.snapshot === null ||
-			of.first.snapshot === beforeSnapshot
-		) {
-			return;
-		}
-		const added = Math.max(0, (of.rows?.length ?? 0) - beforeCount);
-		announceLoaded(added, !of.hasNext);
+		const outcome = await of.next();
+		if (!mounted || outcome.kind !== 'loaded') return;
+		notice.announce({
+			tone: 'good',
+			text: loadedAnnouncement(outcome.added, outcome.endOfList)
+		});
 	}
 </script>
 
@@ -91,13 +81,7 @@
 				aria-busy={loading}
 				onclick={() => void loadMore()}
 			>
-				{#if failed}
-					Try again
-				{:else if loading}
-					Loading more…
-				{:else}
-					Load more
-				{/if}
+				{LABELS[of.more.kind]}
 			</button>
 		</p>
 	</div>

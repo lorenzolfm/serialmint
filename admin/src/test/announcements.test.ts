@@ -259,3 +259,77 @@ test('Admins refresh announces updates without duplicating initial or failed loa
 	await screen.findByText(/Could not load admins\./);
 	expect(status.textContent).toBe('');
 });
+
+test('RefreshButton announces recovery after an initial load fails', async () => {
+	const recoveredMs = Date.UTC(2026, 11, 26, 10, 10, 0);
+	const now = vi.spyOn(Date, 'now').mockReturnValue(recoveredMs);
+	const listAdmins = vi
+		.fn()
+		.mockImplementationOnce(() => unavailable())
+		.mockResolvedValueOnce({ admins: [] });
+
+	await signedIn(['ListAdmins'], { listAdmins });
+	render(Frame, { children });
+	const status = screen.getByRole('status');
+	render(Admins);
+
+	await screen.findByText(/Could not load admins\./);
+	expect(status.textContent).toBe('');
+
+	const button = screen.getByRole<HTMLButtonElement>('button', { name: 'Refresh' });
+	now.mockReturnValue(recoveredMs);
+	await fireEvent.click(button);
+	await waitFor(() =>
+		expect(status.textContent).toBe(`Updated ${dateTime(timestampFromMs(recoveredMs))}.`)
+	);
+});
+
+test('RefreshButton clears pending click state after a fast failure', async () => {
+	const firstMs = Date.UTC(2026, 11, 26, 10, 0, 0);
+	const laterMs = Date.UTC(2026, 11, 26, 10, 15, 0);
+	const now = vi.spyOn(Date, 'now').mockReturnValue(firstMs);
+	const listAdmins = vi
+		.fn()
+		.mockResolvedValueOnce({ admins: [] })
+		.mockImplementationOnce(() => unavailable())
+		.mockResolvedValueOnce({ admins: [] });
+
+	await signedIn(['ListAdmins'], { listAdmins });
+	render(Frame, { children });
+	const status = screen.getByRole('status');
+	render(Admins);
+
+	const button = await screen.findByRole<HTMLButtonElement>('button', { name: 'Refresh' });
+	await fireEvent.click(button);
+	await screen.findByText(/Could not load admins\./);
+	expect(status.textContent).toBe('');
+
+	now.mockReturnValue(laterMs);
+	await fireEvent.click(screen.getByLabelText('Only active'));
+	await waitFor(() => expect(listAdmins).toHaveBeenCalledTimes(3));
+	await waitFor(() => expect(button.getAttribute('aria-disabled')).toBeNull());
+	expect(status.textContent).toBe('');
+});
+
+test('RefreshButton clears rejected async onrefresh cleanly', async () => {
+	const firstMs = Date.UTC(2026, 11, 26, 10, 0, 0);
+	const secondMs = Date.UTC(2026, 11, 26, 10, 5, 0);
+	const onrefresh = vi.fn(() => Promise.reject(new Error('network down')));
+
+	await signedIn([]);
+	render(Frame, { children });
+	const status = screen.getByRole('status');
+
+	const view = render(RefreshButton, {
+		loading: false,
+		loadedAtMilliseconds: firstMs,
+		onrefresh
+	});
+
+	await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+	expect(onrefresh).toHaveBeenCalledTimes(1);
+	await Promise.resolve();
+
+	await view.rerender({ loading: false, loadedAtMilliseconds: secondMs, onrefresh });
+	expect(status.textContent).toBe('');
+});
