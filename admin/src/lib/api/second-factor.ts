@@ -12,6 +12,6 @@ export function secondFactor(text: string): SecondFactor {
 	return { case: 'recoveryCode', value: text.trim() };
 }
 
-export function passwordProof(password: string, code: string): Proof {
-	return { by: { case: 'password', value: { password, secondFactor: secondFactor(code) } } };
+export function passwordProof(password: string, factor: SecondFactor): Proof {
+	return { by: { case: 'password', value: { password, secondFactor: factor } } };
 }

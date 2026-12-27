@@ -2,7 +2,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { createRawSnippet } from 'svelte';
 import type { Snippet } from 'svelte';
 import { expect, onTestFinished, test, vi } from 'vitest';
-import { Code } from '@connectrpc/connect';
+import { Code, ConnectError } from '@connectrpc/connect';
 import type { Proof } from '#lib/api/webauthn.ts';
 import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
 import { session } from '#lib/state/session.svelte.ts';
@@ -117,7 +117,7 @@ test('a failed password step-up keeps the password and clears the code', async (
 	await signedIn([], { whoAmI: () => ({ publicId: ME, totpOn: true }) });
 	const { onconfirm } = ask('password');
 	onconfirm.mockRejectedValueOnce(
-		refusal('WRONG_CODE', 'wrong password or code', Code.PermissionDenied)
+		new ConnectError('wrong password or code', Code.PermissionDenied)
 	);
 	await type('Current password', 'secret');
 	await type('Authenticator or recovery code', '111111');
@@ -139,6 +139,48 @@ test('a failed password step-up keeps the password and clears the code', async (
 	expect((screen.getByLabelText('Authenticator or recovery code') as HTMLInputElement).value).toBe(
 		''
 	);
+});
+
+test('switching step-up mode is disabled while busy and clears prior errors', async () => {
+	await signedIn([], { whoAmI: () => ({ publicId: ME, totpOn: true }) });
+	const { onconfirm } = ask('passkey-or-password');
+	let fail: (error: unknown) => void = () => {};
+	onconfirm.mockReturnValueOnce(
+		new Promise((_, reject) => {
+			fail = reject;
+		})
+	);
+	await press('Use your password instead');
+	await type('Current password', 'secret');
+	await type('Authenticator or recovery code', '123456');
+	await submit();
+
+	const toggle = screen.getByRole('button', {
+		name: 'Use a passkey instead'
+	}) as HTMLButtonElement;
+	expect(toggle.disabled).toBe(true);
+	await fireEvent.click(toggle);
+	expect((screen.getByLabelText('Current password') as HTMLInputElement).value).toBe('secret');
+
+	fail(new ConnectError('wrong password or code', Code.PermissionDenied));
+	expect(await screen.findByRole('alert')).toBeTruthy();
+	expect(toggle.disabled).toBe(false);
+	await press('Use a passkey instead');
+	expect(screen.queryByRole('alert')).toBeNull();
+	expect(screen.queryByLabelText('Current password')).toBeNull();
+});
+
+test('password step-up accepts a recovery code when TOTP is on', async () => {
+	await signedIn([], { whoAmI: () => ({ publicId: ME, totpOn: true }) });
+	const { onconfirm } = ask('password');
+	await type('Current password', 'secret');
+	await type('Authenticator or recovery code', ' abcd-efgh ');
+	await submit();
+	await waitFor(() => expect(onconfirm).toHaveBeenCalledOnce());
+	expect(onconfirm.mock.calls[0]?.[0]?.by).toEqual({
+		case: 'password',
+		value: { password: 'secret', secondFactor: { case: 'recoveryCode', value: 'abcd-efgh' } }
+	});
 });
 
 test('closing or switching step-up mode clears password and code', async () => {
@@ -204,6 +246,16 @@ test('ConfirmDialog resets TOTP code and error when TOTP turns off', async () =>
 	)) as HTMLInputElement;
 	expect(codeInput.value).toBe('');
 	expect(codeInput.getAttribute('aria-invalid')).toBeNull();
+
+	await type('Authenticator or recovery code', '123456');
+	session.setTotpOn(false);
+	await waitFor(() => expect(screen.queryByLabelText('Authenticator or recovery code')).toBeNull());
+	await submit();
+	await waitFor(() => expect(onconfirm).toHaveBeenCalledOnce());
+	expect(onconfirm.mock.calls[0]?.[0]?.by).toEqual({
+		case: 'password',
+		value: { password: 'secret', secondFactor: { case: 'none', value: {} } }
+	});
 });
 
 test('invalid input stops before passkey step-up and focuses the first invalid field', async () => {

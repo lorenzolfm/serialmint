@@ -3,6 +3,7 @@
 	import type { Snippet } from 'svelte';
 	import { failureOf } from '#lib/api/failure.ts';
 	import { passwordProof, secondFactor } from '#lib/api/second-factor.ts';
+	import type { SecondFactor } from '#lib/api/second-factor.ts';
 	import { passkeyProof } from '#lib/api/webauthn.ts';
 	import type { Proof } from '#lib/api/webauthn.ts';
 	import Field from '#lib/components/Field.svelte';
@@ -24,6 +25,27 @@
 		children?: Snippet;
 		onclose: () => void;
 	};
+
+	type PasswordStepUp =
+		| { ok: true; proof: Proof }
+		| { ok: false; passwordError: string | null; codeError: string | null };
+
+	function validatePasswordStepUp(
+		passwordText: string,
+		codeText: string,
+		requireCode: boolean
+	): PasswordStepUp {
+		const factor: SecondFactor = requireCode ? secondFactor(codeText) : { case: 'none', value: {} };
+		const nextPasswordError = passwordText === '' ? 'Enter your current password.' : null;
+		const nextCodeError =
+			requireCode && factor.case === 'none'
+				? 'Enter a code from your authenticator app or a recovery code.'
+				: null;
+		if (nextPasswordError !== null || nextCodeError !== null) {
+			return { ok: false, passwordError: nextPasswordError, codeError: nextCodeError };
+		}
+		return { ok: true, proof: passwordProof(passwordText, factor) };
+	}
 
 	let {
 		title,
@@ -57,8 +79,17 @@
 		stepUp === 'none' || needsPassword ? confirmLabel : `${confirmLabel} with passkey`
 	);
 
+	function clearPasswordState() {
+		password = '';
+		code = '';
+		passwordError = null;
+		codeError = null;
+	}
+
 	$effect(() => {
-		if (!totpOn) {
+		if (!needsPassword) {
+			clearPasswordState();
+		} else if (!totpOn) {
 			code = '';
 			codeError = null;
 		}
@@ -75,6 +106,7 @@
 		dialog.showModal();
 		return () => {
 			unmounted = true;
+			clearPasswordState();
 			dialog.close();
 			restoreFocus();
 		};
@@ -85,12 +117,16 @@
 		if (busy) return;
 		error = null;
 		const fieldsValid = validate?.() ?? true;
-		passwordError = needsPassword && password === '' ? 'Enter your current password.' : null;
-		codeError =
-			needsPassword && totpOn && secondFactor(code).case === 'none'
-				? 'Enter a code from your authenticator app or a recovery code.'
-				: null;
-		if (!fieldsValid || passwordError !== null || codeError !== null) {
+		let passwordStepUp: PasswordStepUp | null = null;
+		if (needsPassword) {
+			passwordStepUp = validatePasswordStepUp(password, code, totpOn);
+			passwordError = passwordStepUp.ok ? null : passwordStepUp.passwordError;
+			codeError = passwordStepUp.ok ? null : passwordStepUp.codeError;
+		} else {
+			passwordError = null;
+			codeError = null;
+		}
+		if (!fieldsValid || (passwordStepUp !== null && !passwordStepUp.ok)) {
 			await tick();
 			dialog.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus();
 			return;
@@ -99,10 +135,10 @@
 		try {
 			if (approval.stepUp === undefined || approval.stepUp === 'none') {
 				await approval.onconfirm();
+			} else if (passwordStepUp !== null) {
+				await approval.onconfirm(passwordStepUp.proof);
 			} else {
-				await approval.onconfirm(
-					needsPassword ? passwordProof(password, totpOn ? code : '') : await passkeyProof()
-				);
+				await approval.onconfirm(await passkeyProof());
 			}
 			password = '';
 		} catch (thrown) {
@@ -125,11 +161,10 @@
 	}
 
 	function togglePassword() {
+		if (busy) return;
 		withPassword = !withPassword;
-		password = '';
-		code = '';
-		passwordError = null;
-		codeError = null;
+		clearPasswordState();
+		error = null;
 	}
 
 	function cancel(event: Event) {
@@ -142,10 +177,8 @@
 		if (busy) {
 			dialog.showModal();
 		} else {
-			password = '';
-			code = '';
-			passwordError = null;
-			codeError = null;
+			clearPasswordState();
+			error = null;
 			onclose();
 		}
 	}
@@ -191,7 +224,7 @@
 			<p class="small soft">Your browser will ask for your passkey to approve this.</p>
 		{/if}
 		{#if stepUp === 'passkey-or-password'}
-			<button type="button" class="quiet compact" onclick={togglePassword}>
+			<button type="button" class="quiet compact" disabled={busy} onclick={togglePassword}>
 				{withPassword ? 'Use a passkey instead' : 'Use your password instead'}
 			</button>
 		{/if}
