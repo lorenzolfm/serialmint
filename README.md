@@ -1016,7 +1016,7 @@ series `job="serialmint/serialmint"`. Network policies must let the pod reach th
 
 #### Metrics
 
-Each pod pushes its metrics every 10 seconds. The names below are the Prometheus ones. A
+Each pod pushes its metrics every 60 seconds. The names below are the Prometheus ones. A
 histogram also has `_bucket`, `_sum` and `_count` series.
 
 | Metric | Labels | Meaning |
@@ -1161,7 +1161,7 @@ histogram also has `_bucket`, `_sum` and `_count` series.
   ) > 0
   ```
 
-  `increase()` misses the connections that a pod closes before its first export, about 10 seconds
+  `increase()` misses the connections that a pod closes before its first export, about 60 seconds
   after it starts, so after a deploy look for the `WARN` too.
 
   Then find the peer. Each listener logs a `WARN` for each `reason` at most once a minute, with
