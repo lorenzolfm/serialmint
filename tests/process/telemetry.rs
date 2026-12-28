@@ -1776,19 +1776,17 @@ async fn active_circuit_breakers_are_said_at_boot_and_exported_until_cleared() {
                          SELECT TRUE, TRUE, FALSE, 1, now(), id FROM admin_users";
     assert_eq!(client.execute(pause_minting, &[]).await.unwrap(), 1);
 
-    let booted = crate::booted::Booted::start(name, test_database.url(), &environment).await;
     let states = |mint, melt| {
         std::collections::BTreeMap::from([("mint".to_owned(), mint), ("melt".to_owned(), melt)])
     };
-    let exported = tokio::time::timeout(crate::WAIT_MAX, async {
-        loop {
-            if let Some(exported) = disabled_controls(&collector.metrics()) {
-                return exported;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    });
-    assert_eq!(exported.await.unwrap(), states(1, 0));
+    let booted = crate::booted::Booted::start(name, test_database.url(), &environment).await;
+    booted.terminate().await.well();
+    assert_eq!(disabled_controls(&collector.metrics()), Some(states(1, 0)));
+
+    let collector = crate::collector::Collector::start().await;
+    let endpoint = collector.endpoint();
+    let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str())];
+    let booted = crate::booted::Booted::start(name, test_database.url(), &environment).await;
 
     let pause_melting_instead = "UPDATE operational_controls
                                  SET mint_disabled = FALSE, melt_disabled = TRUE,

@@ -24,6 +24,9 @@ const LOG_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
 
 pub const METRICS_INTERVAL: std::time::Duration = std::time::Duration::from_mins(1);
 
+const _: () = assert!(!EXPORT_TIMEOUT.is_zero());
+const _: () = assert!(EXPORT_TIMEOUT.as_nanos() < METRICS_INTERVAL.as_nanos());
+
 const QUEUE_MAX: usize = 2048;
 const BATCH_MAX: usize = 512;
 
