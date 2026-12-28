@@ -22,7 +22,7 @@ pub const EXPORT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4
 const SPAN_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
 const LOG_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
 
-pub const METRICS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+pub const METRICS_INTERVAL: std::time::Duration = std::time::Duration::from_mins(1);
 
 const QUEUE_MAX: usize = 2048;
 const BATCH_MAX: usize = 512;
