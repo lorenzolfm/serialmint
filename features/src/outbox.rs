@@ -26,8 +26,6 @@ impl std::fmt::Display for SlotsError {
 impl std::error::Error for SlotsError {}
 
 impl Slots {
-    pub const ONE: Self = Self::new_or_panic(1);
-
     #[must_use]
     pub const fn new_or_panic(slots: u16) -> Self {
         let made = Self::new(slots);
