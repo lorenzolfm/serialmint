@@ -29,7 +29,12 @@ const _: () = {
     assert!(PAGE_ITEMS_MAX == database::queries::admin_logs::PAGE_ROWS_MAX.get() as usize);
     assert!(PAGE_ITEMS_MAX == LOGS_ASKED_MAX as usize);
     assert!(LOGS_DEFAULT <= LOGS_ASKED_MAX);
-    assert!(LOG_METHODS_ASKED_MAX >= features::admin_permissions::Rpc::ALL.len());
+    assert!(
+        LOG_METHODS_ASKED_MAX
+            >= features::admin_permissions::Rpc::ALL.len()
+                + database::queries::admin_user_permissions::RetiredMethod::ALL.len()
+    );
+    assert!(RESPONSE_CODES_ASKED_MAX == crate::mcp::tools::members::ResponseCode::ALL.len());
     assert!(CRONS_MAX == database::queries::crons::SWITCHES_MAX);
     assert!(WORDS_CHARACTERS_MAX >= database::queries::outbox::ADDRESS_SIZE_MAX);
     assert!(WORDS_CHARACTERS_MAX >= database::queries::cron_runs::KEY_SIZE_MAX);
@@ -815,7 +820,7 @@ impl crate::mcp::tools::Tool for features::mcp_tools::ListDeadMessages {
 }
 
 mcp::input! {
-    pub struct ListAdminLogsInput {
+    struct ListAdminLogsArguments {
         page_size: Option<mcp::schema::Whole<1, LOGS_ASKED_MAX>> =
             "How many requests to answer at most; 25 if left out",
         before: Option<crate::mcp::tools::members::RowId> =
@@ -834,6 +839,20 @@ mcp::input! {
             "Only requests at or after this UTC RFC 3339 time; no lower bound if left out",
         to: Option<crate::mcp::tools::members::Timestamp> =
             "Only requests at or before this UTC RFC 3339 time; no upper bound if left out",
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListAdminLogsInput(features::admin_logs::ListRequest);
+
+impl mcp::schema::Input for ListAdminLogsInput {
+    fn schema() -> serde_json::Value {
+        ListAdminLogsArguments::schema()
+    }
+
+    fn read(arguments: mcp::Arguments) -> Result<Self, mcp::schema::Invalid> {
+        let raw = ListAdminLogsArguments::read(arguments)?;
+        admin_logs_list_request(raw).map(Self)
     }
 }
 
@@ -904,9 +923,9 @@ fn admin_logs_answer(
 }
 
 fn admin_logs_list_request(
-    input: ListAdminLogsInput,
-) -> Result<features::admin_logs::ListRequest, &'static str> {
-    let ListAdminLogsInput {
+    input: ListAdminLogsArguments,
+) -> Result<features::admin_logs::ListRequest, mcp::schema::Invalid> {
+    let ListAdminLogsArguments {
         page_size,
         before,
         mutations_only,
@@ -917,16 +936,20 @@ fn admin_logs_list_request(
         to,
     } = input;
     let Some(time_range) = database::queries::admin_logs::TimeRange::new(
-        from.as_ref().map(crate::mcp::tools::members::Timestamp::at),
-        to.as_ref().map(crate::mcp::tools::members::Timestamp::at),
+        from.map(crate::mcp::tools::members::Timestamp::at),
+        to.map(crate::mcp::tools::members::Timestamp::at),
     ) else {
-        return Err("from must not be after to");
+        return Err(mcp::schema::Invalid::new("from must not be after to"));
     };
     let page_size = page_size.map_or(LOGS_DEFAULT, mcp::schema::Whole::get);
     let page_size = database::queries::admin_logs::PageSize::new(page_size)
         .unwrap_or_else(|error| unreachable!("{page_size} {error}: the tool takes no more"));
-    let before =
-        before.and_then(|before| database::types::AdminLogId::from_positive(*before.get()));
+    let had_before = before.is_some();
+    let before = before.map(|before| {
+        database::types::AdminLogId::from_positive(*before.get())
+            .unwrap_or_else(|| unreachable!("a RowId is positive"))
+    });
+    assert_eq!(before.is_some(), had_before);
     let mut methods: Vec<database::queries::admin_logs::MethodName> = methods
         .map_or_default(mcp::schema::Page::into_vec)
         .into_iter()
@@ -934,12 +957,17 @@ fn admin_logs_list_request(
         .collect();
     methods.sort();
     methods.dedup();
+    assert!(methods.len() <= LOG_METHODS_ASKED_MAX);
     let mut codes = Vec::new();
     for code in response_codes.map_or_default(mcp::schema::Page::into_vec) {
         let code = database::queries::admin_logs::Code::from(code);
         if !codes.contains(&code) {
             codes.push(code);
         }
+    }
+    assert!(codes.len() <= RESPONSE_CODES_ASKED_MAX);
+    if let (Some(start), Some(end)) = (time_range.from(), time_range.to()) {
+        assert!(start <= end);
     }
     Ok(features::admin_logs::ListRequest {
         order: database::queries::admin_logs::Order::Desc { before },
@@ -967,12 +995,8 @@ impl crate::mcp::tools::Tool for features::mcp_tools::ListAdminLogs {
     async fn call(
         state: &crate::mcp::McpState,
         caller: features::mcp_calls::Caller<Self>,
-        input: Self::Input,
+        ListAdminLogsInput(request): Self::Input,
     ) -> crate::mcp::tools::Called<Self::Output> {
-        let request = match admin_logs_list_request(input) {
-            Ok(request) => request,
-            Err(message) => return crate::mcp::tools::Called::Refused(message),
-        };
         let listed = state.database.read(async move |connection| {
             features::admin_logs::list_without_bodies(connection, caller.permitted(), &request)
                 .await
@@ -1523,38 +1547,36 @@ mod tests {
     }
 
     #[test]
-    fn list_admin_logs_request_deduplicates_filters_and_refuses_inverted_time_range() {
+    fn list_admin_logs_input_deduplicates_filters_and_refuses_inverted_time_range() {
         use mcp::schema::Input as _;
 
         let read = |value: serde_json::Value| {
             let arguments = mcp::testing::arguments(value).unwrap();
-            crate::mcp::tools::answers::ListAdminLogsInput::read(arguments).unwrap()
+            crate::mcp::tools::answers::ListAdminLogsInput::read(arguments)
         };
 
-        let empty =
-            crate::mcp::tools::answers::admin_logs_list_request(read(serde_json::json!({})))
-                .unwrap();
+        let crate::mcp::tools::answers::ListAdminLogsInput(empty) =
+            read(serde_json::json!({})).unwrap();
         assert_eq!(empty.methods, Vec::new());
         assert_eq!(empty.admin_public_id, None);
         assert_eq!(empty.codes, Vec::new());
         assert_eq!(empty.time_range, database::queries::admin_logs::TimeRange::default());
         assert!(!empty.mutations_only);
 
-        let filtered =
-            crate::mcp::tools::answers::admin_logs_list_request(read(serde_json::json!({
-                "methods": [
-                    "ListAdminLogs",
-                    "/serialmint.admin.v1.AdminService/DismissMessage",
-                    "/cashu_mint.admin.v1.AdminService/DismissMessage",
-                    "ListAdminLogs",
-                ],
-                "admin_public_id": "0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b",
-                "response_codes": ["FAILED_PRECONDITION", "OK", "FAILED_PRECONDITION"],
-                "from": "2026-01-01T00:00:00Z",
-                "to": "2026-01-02T00:00:00.5Z",
-                "mutations_only": true,
-            })))
-            .unwrap();
+        let crate::mcp::tools::answers::ListAdminLogsInput(filtered) = read(serde_json::json!({
+            "methods": [
+                "ListAdminLogs",
+                "/serialmint.admin.v1.AdminService/DismissMessage",
+                "/cashu_mint.admin.v1.AdminService/DismissMessage",
+                "ListAdminLogs",
+            ],
+            "admin_public_id": "0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b",
+            "response_codes": ["FAILED_PRECONDITION", "OK", "FAILED_PRECONDITION"],
+            "from": "2026-01-01T00:00:00Z",
+            "to": "2026-01-02T00:00:00.5Z",
+            "mutations_only": true,
+        }))
+        .unwrap();
         let method_names: Vec<_> = filtered
             .methods
             .iter()
@@ -1576,11 +1598,40 @@ mod tests {
         );
         assert!(filtered.mutations_only);
 
-        let inverted =
-            crate::mcp::tools::answers::admin_logs_list_request(read(serde_json::json!({
-                "from": "2026-01-02T00:00:00Z",
-                "to": "2026-01-01T00:00:00Z",
-            })));
-        assert_eq!(inverted, Err("from must not be after to"));
+        let inverted = read(serde_json::json!({
+            "from": "2026-01-02T00:00:00Z",
+            "to": "2026-01-01T00:00:00Z",
+        }));
+        assert_eq!(inverted, Err(mcp::schema::Invalid::new("from must not be after to")));
+    }
+
+    #[test]
+    fn timestamp_rejects_year_zero_and_compares_by_instant() {
+        use mcp::schema::Argument as _;
+
+        let year_zero = time::Date::from_calendar_date(0, time::Month::January, 1)
+            .unwrap()
+            .midnight()
+            .assume_utc();
+        assert_eq!(crate::mcp::tools::members::Timestamp::of(year_zero), None);
+        let year_one = time::Date::from_calendar_date(1, time::Month::January, 1)
+            .unwrap()
+            .midnight()
+            .assume_utc();
+        assert_eq!(
+            crate::mcp::tools::members::Timestamp::of(year_one).unwrap().write(),
+            serde_json::json!("0001-01-01T00:00:00Z")
+        );
+
+        let whole =
+            crate::mcp::tools::members::Timestamp::read(&serde_json::json!("2026-01-01T00:00:00Z"))
+                .unwrap();
+        let fractional = crate::mcp::tools::members::Timestamp::read(&serde_json::json!(
+            "2026-01-01T00:00:00.000Z"
+        ))
+        .unwrap();
+        assert_eq!(whole, fractional);
+        assert_eq!(whole.write(), serde_json::json!("2026-01-01T00:00:00Z"));
+        assert_eq!(fractional.write(), serde_json::json!("2026-01-01T00:00:00Z"));
     }
 }

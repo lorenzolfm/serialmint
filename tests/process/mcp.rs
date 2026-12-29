@@ -640,6 +640,28 @@ async fn list_admin_logs_filters_end_to_end_without_leaking_secrets() {
     assert_eq!(time_logs.len(), 1, "{by_time}");
     assert_eq!(time_logs[0]["id"], dismissed["id"]);
 
+    let before_all = call_with(
+        mcp_address,
+        &made.token,
+        MODERN,
+        "list_admin_logs",
+        serde_json::json!({ "to": "2020-01-01T00:00:00Z" }),
+    )
+    .await;
+    assert_eq!(before_all["isError"], false, "{before_all}");
+    assert_eq!(before_all["structuredContent"]["logs"].as_array().unwrap().len(), 0);
+
+    let after_all = call_with(
+        mcp_address,
+        &made.token,
+        MODERN,
+        "list_admin_logs",
+        serde_json::json!({ "from": "2099-01-01T00:00:00Z" }),
+    )
+    .await;
+    assert_eq!(after_all["isError"], false, "{after_all}");
+    assert_eq!(after_all["structuredContent"]["logs"].as_array().unwrap().len(), 0);
+
     let inverted = call_with(
         mcp_address,
         &made.token,
@@ -652,14 +674,50 @@ async fn list_admin_logs_filters_end_to_end_without_leaking_secrets() {
     )
     .await;
     assert_eq!(inverted["isError"], true, "{inverted}");
-    assert_eq!(inverted["content"][0]["text"], "from must not be after to");
+    assert_eq!(inverted["content"][0]["text"], "invalid arguments: from must not be after to");
+
+    let logged_calls = client
+        .list_mcp_calls(crate::telemetry::with_token(
+            crate::admin_proto::ListMcpCallsRequest {
+                after: None,
+                page_size: Some(20),
+                before: None,
+                order: None,
+                token_public_id: Some(made.public_id),
+                tools: Vec::new(),
+                outcomes: Vec::new(),
+                from: None,
+                to: None,
+            },
+            &session,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let last_call = logged_calls.calls.last().unwrap();
+    assert!(matches!(
+        last_call.outcome,
+        Some(crate::admin_proto::McpCallOutcome {
+            kind: Some(crate::admin_proto::mcp_call_outcome::Kind::InvalidArguments(())),
+        })
+    ));
 
     let ended = booted.terminate().await;
     ended.well();
 
     let token_secret = made.token.strip_prefix("serialmint_mcp_").unwrap();
     for secret in [EMAIL, PASSWORD, REASON, session.as_str(), token_secret] {
-        for answer in [&all, &by_method, &by_code, &by_admin, &other_admin, &by_time, &inverted] {
+        for answer in [
+            &all,
+            &by_method,
+            &by_code,
+            &by_admin,
+            &other_admin,
+            &by_time,
+            &before_all,
+            &after_all,
+            &inverted,
+        ] {
             assert!(!answer.to_string().contains(secret), "{secret}: {answer}");
         }
     }

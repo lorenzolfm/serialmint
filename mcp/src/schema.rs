@@ -264,13 +264,17 @@ impl<T, const ITEMS_MAX: usize> Page<T, ITEMS_MAX> {
     }
 }
 
+fn page_schema<const ITEMS_MAX: usize>(items: serde_json::Value) -> serde_json::Value {
+    crate::json::object([
+        ("type", serde_json::Value::from("array")),
+        ("items", items),
+        ("maxItems", serde_json::Value::from(ITEMS_MAX)),
+    ])
+}
+
 impl<T: Argument, const ITEMS_MAX: usize> Argument for Page<T, ITEMS_MAX> {
     fn schema() -> serde_json::Value {
-        crate::json::object([
-            ("type", serde_json::Value::from("array")),
-            ("items", T::schema()),
-            ("maxItems", serde_json::Value::from(ITEMS_MAX)),
-        ])
+        page_schema::<ITEMS_MAX>(T::schema())
     }
 
     fn read(value: &serde_json::Value) -> Result<Self, Invalid> {
@@ -284,17 +288,15 @@ impl<T: Argument, const ITEMS_MAX: usize> Argument for Page<T, ITEMS_MAX> {
                 T::read(item).map_err(|error| Invalid::new(format!("item {index} {error}")))?;
             parsed.push(item);
         }
+        assert_eq!(parsed.len(), items.len());
+        assert!(parsed.len() <= ITEMS_MAX);
         Ok(Self(parsed))
     }
 }
 
 impl<T: Member, const ITEMS_MAX: usize> Member for Page<T, ITEMS_MAX> {
     fn schema() -> serde_json::Value {
-        crate::json::object([
-            ("type", serde_json::Value::from("array")),
-            ("items", T::schema()),
-            ("maxItems", serde_json::Value::from(ITEMS_MAX)),
-        ])
+        page_schema::<ITEMS_MAX>(T::schema())
     }
 
     fn write(self) -> serde_json::Value {

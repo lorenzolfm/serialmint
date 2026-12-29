@@ -210,6 +210,9 @@ fn class_of(class: &str) -> Vec<char> {
 }
 
 fn days_in_month(year: u16, month: u8) -> Option<u8> {
+    if year == 0 {
+        return None;
+    }
     let leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
     match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
@@ -259,25 +262,34 @@ fn is_date_time(text: &str) -> bool {
     let Some(max_day) = days_in_month(year, month) else {
         return false;
     };
-    year >= 1 && (1..=max_day).contains(&day) && hour <= 23 && minute <= 59 && second <= 59
+    (1..=max_day).contains(&day) && hour <= 23 && minute <= 59 && second <= 59
 }
 
 fn generate_date_time(pick: &mut dyn FnMut(usize) -> usize) -> String {
-    let year = 1 + pick(9999);
-    let month = 1 + pick(12);
-    let day = 1 + pick(28);
+    let year = u16::try_from(1 + pick(9999))
+        .unwrap_or_else(|_| unreachable!("1 + pick(9999) fits in u16"));
+    let month =
+        u8::try_from(1 + pick(12)).unwrap_or_else(|_| unreachable!("1 + pick(12) fits in u8"));
+    let max_day = days_in_month(year, month)
+        .unwrap_or_else(|| unreachable!("{year}-{month}: a valid year and month"));
+    let day = 1 + pick(usize::from(max_day));
     let hour = pick(24);
     let minute = pick(60);
     let second = pick(60);
     let mut text = format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}");
     if pick(2) == 1 {
         text.push('.');
-        for _ in 0..=pick(9) {
-            let digit = b'0' + u8::try_from(pick(10)).unwrap_or(0);
+        let digits = 1 + pick(9);
+        for _ in 0..digits {
+            let picked = pick(10);
+            assert!(picked < 10);
+            let digit =
+                b'0' + u8::try_from(picked).unwrap_or_else(|_| unreachable!("pick(10) < 10"));
             text.push(char::from(digit));
         }
     }
     text.push('Z');
+    assert!(is_date_time(&text), "{text}");
     text
 }
 

@@ -374,15 +374,27 @@ mod tests {
             "",
             "getControls",
             "Get_Controls",
-            "/other.service/GetControls",
             "/serialmint.admin.v1.AdminService/",
             &format!("A{}", "a".repeat(64)),
         ] {
-            assert!(
-                read_by(logs, &serde_json::json!({ "methods": [bad_method] })).is_err(),
+            assert_eq!(
+                read_by(logs, &serde_json::json!({ "methods": [bad_method] })),
+                Err("methods item 0 is not a method name: an ASCII capital and up to 63 more \
+                     ASCII letters and digits"
+                    .to_owned()),
                 "{bad_method}"
             );
         }
+        assert_eq!(
+            read_by(logs, &serde_json::json!({ "methods": ["/other.service/GetControls"] })),
+            Err("methods item 0 is not a method of serialmint.admin.v1.AdminService or \
+                 cashu_mint.admin.v1.AdminService"
+                .to_owned())
+        );
+        assert_eq!(
+            read_by(logs, &serde_json::json!({ "methods": [123] })),
+            Err("methods item 0 is not an admin RPC method name or full service path".to_owned())
+        );
         for bad_id in [
             "0190A1B2-C3D4-7E5F-8A6B-7C8D9E0F1A2B",
             "0190a1b2-c3d4-4e5f-8a6b-7c8d9e0f1a2b",
@@ -428,6 +440,16 @@ mod tests {
                 );
             }
         }
+        assert_eq!(
+            read_by(
+                logs,
+                &serde_json::json!({
+                    "from": "2026-01-02T00:00:00Z",
+                    "to": "2026-01-01T00:00:00Z",
+                })
+            ),
+            Err("from must not be after to".to_owned())
+        );
         let dead = crate::mcp::tools::Named::ListDeadMessages;
         let longest = "9".repeat(18);
         assert_eq!(read_by(dead, &serde_json::json!({ "after": longest })), Ok(()));
@@ -466,6 +488,27 @@ mod tests {
         assert_eq!(parsed.at().nanosecond(), 123_456_789);
     }
 
+    fn inverted_time_range(tool: crate::mcp::tools::Named, arguments: &serde_json::Value) -> bool {
+        use mcp::schema::Argument as _;
+
+        if tool != crate::mcp::tools::Named::ListAdminLogs {
+            return false;
+        }
+        let Some(from) = arguments
+            .get("from")
+            .and_then(|value| crate::mcp::tools::members::Timestamp::read(value).ok())
+        else {
+            return false;
+        };
+        let Some(to) = arguments
+            .get("to")
+            .and_then(|value| crate::mcp::tools::members::Timestamp::read(value).ok())
+        else {
+            return false;
+        };
+        from > to
+    }
+
     proptest::proptest! {
         #[test]
         fn arguments_that_the_input_schema_allows_are_read(
@@ -477,7 +520,12 @@ mod tests {
             let arguments =
                 mcp::testing::generate(&schema, &mut |below| entropy.next().unwrap() % below);
             proptest::prop_assert_eq!(mcp::testing::conforms(&schema, &arguments), Ok(()));
-            proptest::prop_assert_eq!(read_by(tool, &arguments), Ok(()), "{}", arguments);
+            let expected = if inverted_time_range(tool, &arguments) {
+                Err("from must not be after to".to_owned())
+            } else {
+                Ok(())
+            };
+            proptest::prop_assert_eq!(read_by(tool, &arguments), expected, "{}", arguments);
         }
 
         #[test]
@@ -536,9 +584,17 @@ mod tests {
             let members = members.into_iter().map(|(name, value)| (name.to_owned(), value));
             let arguments = serde_json::Value::Object(members.collect());
             let conforms = mcp::testing::conforms(&tool.listed().input, &arguments);
-            proptest::prop_assert_eq!(
-                read_by(tool, &arguments).is_ok(), conforms.is_ok(), "{}", arguments
-            );
+            let read = read_by(tool, &arguments);
+            if conforms.is_ok() && inverted_time_range(tool, &arguments) {
+                proptest::prop_assert_eq!(
+                    read,
+                    Err("from must not be after to".to_owned()),
+                    "{}",
+                    arguments
+                );
+            } else {
+                proptest::prop_assert_eq!(read.is_ok(), conforms.is_ok(), "{}", arguments);
+            }
         }
     }
 }

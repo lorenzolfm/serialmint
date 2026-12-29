@@ -12,6 +12,7 @@ impl PublicId {
     fn parse(text: &str) -> Option<Self> {
         let uuid = uuid::Uuid::try_parse(text).ok()?;
         let uuidv7 = database::types::Uuidv7::try_from(uuid).ok()?;
+        assert_eq!(uuidv7.get_version_num(), 7);
         (uuidv7.to_string() == text).then_some(Self(uuidv7))
     }
 }
@@ -166,16 +167,20 @@ impl Milliseconds {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Timestamp {
-    text: String,
-    at: time::OffsetDateTime,
-}
+const TIMESTAMP_SECONDS_BYTES: usize = 19;
+
+const FRACTION_DIGITS_MAX: usize = 9;
+
+const NANOSECONDS_PER_SECOND: u32 = 1_000_000_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Timestamp(time::OffsetDateTime);
 
 fn parse_utc_rfc3339(text: &str) -> Option<time::OffsetDateTime> {
     let body = text.strip_suffix('Z')?;
-    let (seconds, fraction) = body.split_at_checked(19)?;
+    let (seconds, fraction) = body.split_at_checked(TIMESTAMP_SECONDS_BYTES)?;
     let bytes = seconds.as_bytes();
+    assert_eq!(bytes.len(), TIMESTAMP_SECONDS_BYTES);
     if bytes[4] != b'-'
         || bytes[7] != b'-'
         || bytes[10] != b'T'
@@ -192,6 +197,7 @@ fn parse_utc_rfc3339(text: &str) -> Option<time::OffsetDateTime> {
     if year < 1 {
         return None;
     }
+    assert!(year <= 9999);
     let month: u8 = digits(5..7)?.parse().ok()?;
     let month = time::Month::try_from(month).ok()?;
     let day: u8 = digits(8..10)?.parse().ok()?;
@@ -202,7 +208,7 @@ fn parse_utc_rfc3339(text: &str) -> Option<time::OffsetDateTime> {
         0_u32
     } else {
         let fractional = fraction.strip_prefix('.')?;
-        if !(1..=9).contains(&fractional.len())
+        if !(1..=FRACTION_DIGITS_MAX).contains(&fractional.len())
             || !fractional.bytes().all(|byte| byte.is_ascii_digit())
         {
             return None;
@@ -213,22 +219,34 @@ fn parse_utc_rfc3339(text: &str) -> Option<time::OffsetDateTime> {
             nanos += u32::from(byte - b'0') * scale;
             scale /= 10;
         }
+        assert!(nanos < NANOSECONDS_PER_SECOND);
         nanos
     };
     let date = time::Date::from_calendar_date(year, month, day).ok()?;
     let clock = time::Time::from_hms_nano(hour, minute, second, nanosecond).ok()?;
-    Some(date.with_time(clock).assume_utc())
+    let at = date.with_time(clock).assume_utc();
+    assert_eq!(at.offset(), time::UtcOffset::UTC);
+    assert!((1..=9999).contains(&at.year()));
+    Some(at)
 }
 
 impl Timestamp {
     pub(crate) fn of(at: time::OffsetDateTime) -> Option<Self> {
-        let text = crate::timestamp::rfc3339(at)?;
-        let utc = at.checked_to_offset(time::UtcOffset::UTC)?;
-        Some(Self { text, at: utc })
+        let Some(utc) = at.checked_to_offset(time::UtcOffset::UTC) else {
+            tracing::error!(%at, "a time that UTC can't hold");
+            return None;
+        };
+        if utc.year() < 1 {
+            tracing::error!(%at, "a time before year 1");
+            return None;
+        }
+        assert!(utc.year() <= 9999);
+        assert_eq!(utc.offset(), time::UtcOffset::UTC);
+        Some(Self(utc))
     }
 
-    pub(crate) const fn at(&self) -> time::OffsetDateTime {
-        self.at
+    pub(crate) const fn at(self) -> time::OffsetDateTime {
+        self.0
     }
 
     fn schema() -> serde_json::Value {
@@ -236,8 +254,7 @@ impl Timestamp {
     }
 
     fn parse(text: &str) -> Option<Self> {
-        let at = parse_utc_rfc3339(text)?;
-        Some(Self { text: text.to_owned(), at })
+        parse_utc_rfc3339(text).map(Self)
     }
 }
 
@@ -259,7 +276,11 @@ impl mcp::schema::Member for Timestamp {
     }
 
     fn write(self) -> serde_json::Value {
-        serde_json::Value::from(self.text)
+        assert_eq!(self.0.offset(), time::UtcOffset::UTC);
+        assert!((1..=9999).contains(&self.0.year()));
+        let text = crate::timestamp::rfc3339(self.0)
+            .unwrap_or_else(|| unreachable!("{}: a UTC time in years 1 to 9999 formats", self.0));
+        serde_json::Value::from(text)
     }
 }
 
@@ -272,22 +293,23 @@ impl AdminMethod {
     }
 }
 
+fn service_pattern(service: &str) -> String {
+    assert_ne!(service, "");
+    assert!(
+        service.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_')),
+        "{service}: service name uses only ASCII letters, digits, '.' and '_'"
+    );
+    service.replace('.', "\\.")
+}
+
 impl mcp::schema::Argument for AdminMethod {
     fn schema() -> serde_json::Value {
-        let bare = format!(
-            "^[A-Z][A-Za-z0-9]{{0,{}}}$",
-            database::queries::admin_logs::METHOD_NAME_BYTES_MAX - 1
-        );
-        let service = database::queries::admin_logs::SERVICE.replace('.', "\\.");
-        let legacy = database::queries::admin_logs::LEGACY_SERVICE.replace('.', "\\.");
-        let current = format!(
-            "^/{service}/[A-Z][A-Za-z0-9]{{0,{}}}$",
-            database::queries::admin_logs::METHOD_NAME_BYTES_MAX - 1
-        );
-        let legacy = format!(
-            "^/{legacy}/[A-Z][A-Za-z0-9]{{0,{}}}$",
-            database::queries::admin_logs::METHOD_NAME_BYTES_MAX - 1
-        );
+        let suffix_max = database::queries::admin_logs::METHOD_NAME_BYTES_MAX - 1;
+        let bare = format!("^[A-Z][A-Za-z0-9]{{0,{suffix_max}}}$");
+        let service = service_pattern(database::queries::admin_logs::SERVICE);
+        let legacy = service_pattern(database::queries::admin_logs::LEGACY_SERVICE);
+        let current = format!("^/{service}/[A-Z][A-Za-z0-9]{{0,{suffix_max}}}$");
+        let legacy = format!("^/{legacy}/[A-Z][A-Za-z0-9]{{0,{suffix_max}}}$");
         serde_json::json!({
             "anyOf": [
                 { "type": "string", "pattern": bare },
@@ -301,9 +323,21 @@ impl mcp::schema::Argument for AdminMethod {
         let text = value.as_str().ok_or_else(|| {
             mcp::schema::Invalid::new("is not an admin RPC method name or full service path")
         })?;
-        database::queries::admin_logs::MethodName::parse(text)
-            .map(Self)
-            .map_err(|error| mcp::schema::Invalid::new(format!("is not {error}")))
+        database::queries::admin_logs::MethodName::parse(text).map(Self).map_err(|error| {
+            let message = match error {
+                database::queries::admin_logs::NotAMethod::OtherService => format!(
+                    "is not a method of {} or {}",
+                    database::queries::admin_logs::SERVICE,
+                    database::queries::admin_logs::LEGACY_SERVICE,
+                ),
+                database::queries::admin_logs::NotAMethod::Name => format!(
+                    "is not a method name: an ASCII capital and up to {} more ASCII letters and \
+                     digits",
+                    database::queries::admin_logs::METHOD_NAME_BYTES_MAX - 1,
+                ),
+            };
+            mcp::schema::Invalid::new(message)
+        })
     }
 }
 
@@ -336,15 +370,23 @@ macro_rules! choices {
                 $($choice,)+
             }
 
+            impl $name {
+                pub(crate) const ALL: [Self; [$($label),+].len()] = [$(Self::$choice),+];
+
+                const fn label(self) -> &'static str {
+                    match self {
+                        $(Self::$choice => $label,)+
+                    }
+                }
+            }
+
             impl mcp::schema::Member for $name {
                 fn schema() -> serde_json::Value {
-                    serde_json::json!({ "type": "string", "enum": [$($label),+] })
+                    serde_json::json!({ "type": "string", "enum": Self::ALL.map(Self::label) })
                 }
 
                 fn write(self) -> serde_json::Value {
-                    serde_json::Value::from(match self {
-                        $(Self::$choice => $label,)+
-                    })
+                    serde_json::Value::from(self.label())
                 }
             }
         )+
@@ -470,26 +512,9 @@ impl mcp::schema::Argument for ResponseCode {
     }
 
     fn read(value: &serde_json::Value) -> Result<Self, mcp::schema::Invalid> {
-        let code = match value.as_str() {
-            Some("OK") => Self::Ok,
-            Some("CANCELLED") => Self::Cancelled,
-            Some("UNKNOWN") => Self::Unknown,
-            Some("INVALID_ARGUMENT") => Self::InvalidArgument,
-            Some("DEADLINE_EXCEEDED") => Self::DeadlineExceeded,
-            Some("NOT_FOUND") => Self::NotFound,
-            Some("ALREADY_EXISTS") => Self::AlreadyExists,
-            Some("PERMISSION_DENIED") => Self::PermissionDenied,
-            Some("RESOURCE_EXHAUSTED") => Self::ResourceExhausted,
-            Some("FAILED_PRECONDITION") => Self::FailedPrecondition,
-            Some("ABORTED") => Self::Aborted,
-            Some("OUT_OF_RANGE") => Self::OutOfRange,
-            Some("UNIMPLEMENTED") => Self::Unimplemented,
-            Some("INTERNAL") => Self::Internal,
-            Some("UNAVAILABLE") => Self::Unavailable,
-            Some("DATA_LOSS") => Self::DataLoss,
-            Some("UNAUTHENTICATED") => Self::Unauthenticated,
-            _ => return Err(mcp::schema::Invalid::new("is not a gRPC status code")),
-        };
-        Ok(code)
+        value
+            .as_str()
+            .and_then(|text| Self::ALL.into_iter().find(|choice| choice.label() == text))
+            .ok_or_else(|| mcp::schema::Invalid::new("is not a gRPC status code"))
     }
 }
