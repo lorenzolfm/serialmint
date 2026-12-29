@@ -5,7 +5,7 @@ import Frame from '#lib/components/Frame.svelte';
 import type { McpCallOutcome } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
 import McpCalls from '../routes/mcp-calls/+page.svelte';
 import { at, ME, OTHER, sent, signedIn } from './backend.ts';
-import { choose, press, submit, type } from './page.ts';
+import { choose, press, submit, type, visibleText } from './page.ts';
 
 const NOW = new Date('2026-12-27T02:55:00Z');
 const TOKEN_A = '01955555-5555-7555-8555-555555555555';
@@ -21,14 +21,6 @@ function jsonBytes(value: unknown): Uint8Array {
 
 function outcome(kind: OutcomeCase): { kind: { case: OutcomeCase; value: Record<string, never> } } {
 	return { kind: { case: kind, value: {} } };
-}
-
-function visibleText(element: HTMLElement): string {
-	return [...element.childNodes]
-		.filter((node) => !(node instanceof HTMLElement && node.classList.contains('hush')))
-		.map((node) => node.textContent ?? '')
-		.join('')
-		.trim();
 }
 
 afterEach(() => {
@@ -397,4 +389,32 @@ test('Load more appends older pages via before cursor and Refresh keeps filters'
 		outcomes: [{ kind: { case: 'forbidden', value: {} } }]
 	});
 	expect(refreshed.before).toBeUndefined();
+});
+
+test('arguments summary omits blank tool names without doubling spaces', async () => {
+	await signedIn(['ListMcpCalls'], {
+		listMcpCalls: () => ({
+			calls: [
+				{
+					id: 99n,
+					tokenPublicId: TOKEN_A,
+					tokenName: 'ops-readonly',
+					adminPublicId: ME,
+					tool: '   ',
+					arguments: jsonBytes({ limit: 5 }),
+					at: at('2026-12-27T02:54:12Z'),
+					outcome: outcome('answered')
+				}
+			]
+		})
+	});
+
+	const { container } = render(McpCalls);
+	await screen.findByText('ops-readonly');
+
+	const summary = container.querySelector('summary');
+	expect(summary).not.toBeNull();
+	if (summary === null) throw new Error('expected arguments summary');
+	expect(visibleText(summary)).toBe('Show arguments');
+	expect(summary.textContent?.trim()).toBe('Show arguments for call 99');
 });

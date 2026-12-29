@@ -10,6 +10,7 @@ import Keysets from '../routes/keysets/+page.svelte';
 import Logs from '../routes/logs/+page.svelte';
 import Melts from '../routes/melts/+page.svelte';
 import { at, ME, OTHER, signedIn } from './backend.ts';
+import { visibleText } from './page.ts';
 
 const place = vi.hoisted(() => ({ url: new URL('http://localhost/admins') }));
 vi.mock('$app/state', () => ({ page: place }));
@@ -18,14 +19,6 @@ function stubClipboard() {
 	const writeText = vi.fn(() => Promise.resolve());
 	vi.stubGlobal('navigator', { clipboard: { writeText } });
 	return writeText;
-}
-
-function visibleButtonText(button: HTMLElement): string {
-	return [...button.childNodes]
-		.filter((node) => !(node instanceof HTMLElement && node.classList.contains('hush')))
-		.map((node) => node.textContent ?? '')
-		.join('')
-		.trim();
 }
 
 test('admins table exposes unique row-specific copy button names', async () => {
@@ -46,7 +39,7 @@ test('admins table exposes unique row-specific copy button names', async () => {
 	for (const id of [ME, OTHER]) {
 		const label = `admin ID ${short(id)}`;
 		const button = screen.getByRole('button', { name: `Copy ${label}` });
-		expect(visibleButtonText(button)).toBe('Copy');
+		expect(visibleText(button)).toBe('Copy');
 		expect(button.textContent?.trim()).toBe(`Copy ${label}`);
 		names.add(button.textContent?.trim() ?? '');
 
@@ -91,7 +84,7 @@ test('melts table exposes unique row-specific copy button names', async () => {
 	for (const melt of rows) {
 		const label = `payment hash for melt ${melt.id}`;
 		const button = screen.getByRole('button', { name: `Copy ${label}` });
-		expect(visibleButtonText(button)).toBe('Copy');
+		expect(visibleText(button)).toBe('Copy');
 		expect(button.textContent?.trim()).toBe(`Copy ${label}`);
 		names.add(button.textContent?.trim() ?? '');
 
@@ -135,7 +128,7 @@ test('keysets table exposes unique row-specific copy button names', async () => 
 	for (const id of ids) {
 		const label = `keyset ID ${short(id)}`;
 		const button = screen.getByRole('button', { name: `Copy ${label}` });
-		expect(visibleButtonText(button)).toBe('Copy');
+		expect(visibleText(button)).toBe('Copy');
 		expect(button.textContent?.trim()).toBe(`Copy ${label}`);
 		names.add(button.textContent?.trim() ?? '');
 
@@ -196,7 +189,7 @@ test('solvency panel exposes unique row-specific copy button names', async () =>
 	for (const id of ids) {
 		const label = `keyset ID ${short(id)}`;
 		const button = screen.getByRole('button', { name: `Copy ${label}` });
-		expect(visibleButtonText(button)).toBe('Copy');
+		expect(visibleText(button)).toBe('Copy');
 		expect(button.textContent?.trim()).toBe(`Copy ${label}`);
 		names.add(button.textContent?.trim() ?? '');
 
@@ -245,7 +238,7 @@ test('logs table exposes unique row-specific copy button names', async () => {
 	for (const row of rows) {
 		const label = `admin ID for log ${row.id}`;
 		const button = screen.getByRole('button', { name: `Copy ${label}` });
-		expect(visibleButtonText(button)).toBe('Copy');
+		expect(visibleText(button)).toBe('Copy');
 		expect(button.textContent?.trim()).toBe(`Copy ${label}`);
 		names.add(button.textContent?.trim() ?? '');
 
