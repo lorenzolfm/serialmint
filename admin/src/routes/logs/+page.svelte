@@ -5,6 +5,7 @@
 	import { page } from '$app/state';
 	import { Code } from '@connectrpc/connect';
 	import Badge from '#lib/components/Badge.svelte';
+	import DateRangeFilter from '#lib/components/DateRangeFilter.svelte';
 	import Gate from '#lib/components/Gate.svelte';
 	import Identifier from '#lib/components/Identifier.svelte';
 	import Loadable from '#lib/components/Loadable.svelte';
@@ -29,6 +30,10 @@
 	import { session } from '#lib/state/session.svelte.ts';
 
 	const ERROR_CODES = Object.values(Code).filter((code): code is Code => typeof code === 'number');
+
+	const uid = $props.id();
+	const readOnlyNoteId = `${uid}-read-only-note`;
+	const loadMoreNoteId = `${uid}-load-more-note`;
 
 	const initial = parseLogFilters(page.url.searchParams);
 	let form = $state({ ...initial });
@@ -183,20 +188,10 @@
 				<option value="failed">Failed</option>
 			</select>
 		</label>
-		<label class="field">
-			<span>From (UTC)</span>
-			<input type="datetime-local" max={form.to || undefined} bind:value={form.from} />
-		</label>
-		<label class="field">
-			<span>To (UTC)</span>
-			<input type="datetime-local" min={form.from || undefined} bind:value={form.to} />
-		</label>
+		<DateRangeFilter bind:from={form.from} bind:to={form.to} bind:rangeAlert />
 		<p class="full small soft">
 			Times are in UTC · Now: <span class="serial">{now}</span>
 		</p>
-		{#if rangeAlert && inverted}
-			<p class="full banner bad small" role="alert">From (UTC) must be at or before To (UTC).</p>
-		{/if}
 		{#if dirty}
 			<div class="full banner warn between small" role="status">
 				<p>Filter changes are not applied yet. Results below still match your previous search.</p>
@@ -215,12 +210,15 @@
 						type="checkbox"
 						checked={changesOnly}
 						disabled={readOnly}
+						aria-describedby={readOnly ? readOnlyNoteId : undefined}
 						onchange={(event) => (form.changesOnly = event.currentTarget.checked)}
 					/>
 					<span>Only changes, not reads</span>
 				</label>
 				{#if readOnly}
-					<p class="small soft note">Includes reads because this method is read-only.</p>
+					<p id={readOnlyNoteId} class="small soft note">
+						Includes reads because this method is read-only.
+					</p>
 				{/if}
 			</div>
 			<div class="row">
@@ -297,8 +295,10 @@
 		</Loadable>
 		{#if dirty && logs.hasNext && logs.first.error === null}
 			<div class="more-guard">
-				<button type="button" disabled>Load more</button>
-				<p class="small soft">Apply or discard filter changes to load more rows.</p>
+				<button type="button" disabled aria-describedby={loadMoreNoteId}>Load more</button>
+				<p id={loadMoreNoteId} class="small soft">
+					Apply or discard filter changes to load more rows.
+				</p>
 			</div>
 		{:else}
 			<MoreRows of={logs} />
