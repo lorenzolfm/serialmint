@@ -24,7 +24,7 @@ const _: () = {
 #[must_use]
 pub enum Called<A> {
     Answered(A),
-    Refused(&'static str),
+    Refused(std::borrow::Cow<'static, str>),
     Failed(&'static str),
 }
 
@@ -246,9 +246,10 @@ async fn run<T: Tool>(
             mcp::ToolAnswer::Answered(mcp::schema::Member::write(output)),
             database::queries::mcp_calls::Outcome::Answered,
         ),
-        Called::Refused(message) => {
-            (erred(message), database::queries::mcp_calls::Outcome::Refused)
-        },
+        Called::Refused(message) => (
+            mcp::ToolAnswer::Erred(message.into_owned()),
+            database::queries::mcp_calls::Outcome::Refused,
+        ),
         Called::Failed(message) => (erred(message), database::queries::mcp_calls::Outcome::Failed),
     };
     if let Err(error) = features::mcp_calls::answer(&state.database, opened, outcome).await {
@@ -453,6 +454,22 @@ mod tests {
         let dead = crate::mcp::tools::Named::ListDeadMessages;
         let longest = "9".repeat(18);
         assert_eq!(read_by(dead, &serde_json::json!({ "after": longest })), Ok(()));
+        for address in ["a", "melt-pay-requested", &"a".repeat(64)] {
+            assert_eq!(read_by(dead, &serde_json::json!({ "address": address })), Ok(()));
+        }
+        for address in [
+            serde_json::json!(""),
+            serde_json::json!("Melt"),
+            serde_json::json!("a_b"),
+            serde_json::json!("a b"),
+            serde_json::json!("a".repeat(65)),
+            serde_json::json!(1),
+        ] {
+            let refused = read_by(dead, &serde_json::json!({ "address": address }));
+            let expected =
+                "address is not an outbox address, in 1 to 64 lowercase letters, digits or '-'";
+            assert_eq!(refused, Err(expected.to_owned()), "{address}");
+        }
         let melts = crate::mcp::tools::Named::ListPendingMelts;
         let cursor = format!("{}:{longest}", "9".repeat(16));
         assert_eq!(read_by(melts, &serde_json::json!({ "after": cursor })), Ok(()));
@@ -542,6 +559,7 @@ mod tests {
                     "response_codes",
                     "from",
                     "to",
+                    "address",
                     "other",
                 ]),
                 proptest::prop_oneof![
@@ -575,6 +593,7 @@ mod tests {
                         0..4,
                     )
                     .prop_map(serde_json::Value::Array),
+                    "[a-zA-Z0-9_-]{0,70}".prop_map(serde_json::Value::from),
                     proptest::arbitrary::any::<bool>().prop_map(serde_json::Value::from),
                     proptest::strategy::Just(serde_json::Value::Null),
                 ],

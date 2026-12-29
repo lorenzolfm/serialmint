@@ -42,6 +42,7 @@ pub struct McpState {
     pub cipher: std::sync::Arc<seal::Cipher>,
     pub commit: Option<database::queries::admin_logs::Commit>,
     pub crons: Crons,
+    pub outbox_addresses: &'static [features::outbox::Address],
     pub reserves: std::sync::Arc<dyn features::solvency::ReserveBalance>,
     pub paying_account: Option<std::sync::Arc<dyn features::solvency::PayingAccount>>,
     pub operator_info: std::sync::Arc<features::info::OperatorInfo>,

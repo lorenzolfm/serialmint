@@ -306,7 +306,7 @@ impl crate::mcp::tools::Tool for features::mcp_tools::GetSolvency {
         GetSolvencyInput {}: Self::Input,
     ) -> crate::mcp::tools::Called<Self::Output> {
         let Some(running) = state.solvency_runs.begin() else {
-            return crate::mcp::tools::Called::Refused(SOLVENCY_BUSY);
+            return crate::mcp::tools::Called::Refused(std::borrow::Cow::Borrowed(SOLVENCY_BUSY));
         };
         let (report, balances, paying_account) = tokio::join!(
             state.database.read(async move |connection| {
@@ -722,6 +722,8 @@ impl crate::mcp::tools::Tool for features::mcp_tools::ListCrons {
 
 mcp::input! {
     pub struct ListDeadMessagesInput {
+        address: Option<crate::mcp::tools::members::OutboxAddress> =
+            "Only list dead messages for this outbox address; every address if left out",
         after: Option<crate::mcp::tools::members::RowId> =
             "The next_after of the page before; the first page if left out",
     }
@@ -789,15 +791,25 @@ fn dead_messages_answer(
     })
 }
 
+fn unknown_outbox_address(handled: &[features::outbox::Address]) -> String {
+    if handled.is_empty() {
+        return "address is not a handled outbox address; this server handles no outbox addresses"
+            .to_owned();
+    }
+    let handled: Vec<_> = handled.iter().map(|address| address.get()).collect();
+    format!("address is not a handled outbox address; this server handles: {}", handled.join(", "))
+}
+
 impl crate::mcp::tools::Tool for features::mcp_tools::ListDeadMessages {
     type Input = ListDeadMessagesInput;
     type Output = ListDeadMessagesOutput;
 
     const TITLE: &'static str = "List dead messages";
     const DESCRIPTION: &'static str = "Lists the outbox messages that failed their last try and \
-        wait for an admin, at most 100 at a time. What a message holds and why it failed are left \
-        out, as each can hold a secret: an admin reads them with serialmint admin messages \
-        list-dead. For the next page, call it again with after set to the answer's next_after.";
+        wait for an admin, at most 100 at a time, optionally filtered to one outbox address. What \
+        a message holds and why it failed are left out, as each can hold a secret: an admin reads \
+        them with serialmint admin messages list-dead. For the next page, call it again with \
+        after set to the answer's next_after.";
     const TRANSACTIONS: u16 = 1;
 
     async fn call(
@@ -805,12 +817,30 @@ impl crate::mcp::tools::Tool for features::mcp_tools::ListDeadMessages {
         caller: features::mcp_calls::Caller<Self>,
         input: Self::Input,
     ) -> crate::mcp::tools::Called<Self::Output> {
-        let ListDeadMessagesInput { after } = input;
+        let ListDeadMessagesInput { address, after } = input;
+        let address = match address {
+            Some(raw) => {
+                let matched = state
+                    .outbox_addresses
+                    .iter()
+                    .copied()
+                    .find(|known| known.get() == raw.as_str());
+                let Some(matched) = matched else {
+                    return crate::mcp::tools::Called::Refused(std::borrow::Cow::Owned(
+                        unknown_outbox_address(state.outbox_addresses),
+                    ));
+                };
+                Some(matched)
+            },
+            None => None,
+        };
         let after = after.map(|after| database::queries::outbox::MessageId::new(after.get()));
         let listed = state.database.read(async move |connection| {
             let permitted = caller.permitted();
-            features::admin_outbox::list_dead_messages_metadata(connection, permitted, None, after)
-                .await
+            features::admin_outbox::list_dead_messages_metadata(
+                connection, permitted, address, after,
+            )
+            .await
         });
         match listed.await {
             Ok(listed) => answered(dead_messages_answer(listed)),
@@ -1633,5 +1663,22 @@ mod tests {
         assert_eq!(whole, fractional);
         assert_eq!(whole.write(), serde_json::json!("2026-01-01T00:00:00Z"));
         assert_eq!(fractional.write(), serde_json::json!("2026-01-01T00:00:00Z"));
+    }
+
+    #[test]
+    fn unknown_outbox_address_lists_handled_addresses_or_says_none() {
+        assert_eq!(
+            crate::mcp::tools::answers::unknown_outbox_address(&[]),
+            "address is not a handled outbox address; this server handles no outbox addresses"
+        );
+        let handled = [
+            features::outbox::Address::new("mint-invoice-requested"),
+            features::outbox::Address::new("melt-pay-requested"),
+        ];
+        assert_eq!(
+            crate::mcp::tools::answers::unknown_outbox_address(&handled),
+            "address is not a handled outbox address; this server handles: \
+             mint-invoice-requested, melt-pay-requested"
+        );
     }
 }

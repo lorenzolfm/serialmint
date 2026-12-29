@@ -173,11 +173,15 @@ impl Setup {
     }
 
     async fn dead_messages(&self, count: u16) {
+        self.dead_messages_for("a-handler", count).await;
+    }
+
+    async fn dead_messages_for(&self, address: &str, count: u16) {
         self.run(&format!(
             "INSERT INTO outbox (
                address, payload, created_at, available_at, kind, concurrency, tries_max,
                pause_first_ms, pause_max_ms, attempts, revivals, dead_at, last_error
-             ) SELECT 'a-handler', '{{}}'::jsonb, now(), now(), 'lasting', 'concurrent', 3,
+             ) SELECT '{address}', '{{}}'::jsonb, now(), now(), 'lasting', 'concurrent', 3,
                  1000, 1000, 3, 2, now(), 'boom'
                FROM generate_series(1, {count})"
         ))
@@ -513,13 +517,14 @@ async fn an_argument_a_tool_does_not_take_is_named_and_logged() {
         ("list_admin_logs", serde_json::json!({ "page_size": 101 }), "page_size is not"),
         ("list_admin_logs", serde_json::json!({ "mutations_only": 1 }), "mutations_only is not"),
         ("list_dead_messages", serde_json::json!({ "after": 0 }), "after is not"),
+        ("list_dead_messages", serde_json::json!({ "address": "Not_Valid" }), "address is not"),
         ("list_pending_melts", serde_json::json!({ "after": "x" }), "after is not"),
     ] {
         let refused = setup.call(&token, tool, arguments).await.unwrap_err();
         assert!(refused.starts_with(&format!("invalid arguments: {expected}")), "{refused}");
     }
     let calls = setup.calls().await;
-    assert_eq!(calls.len(), 4);
+    assert_eq!(calls.len(), 5);
     assert!(calls.iter().all(|(_, outcome)| outcome.as_deref() == Some("invalid_arguments")));
 }
 
@@ -576,6 +581,65 @@ async fn a_page_leads_to_the_next_until_the_last() {
     let logs = pages(&setup, &token, "list_admin_logs", ["logs", "next_before", "before"]).await;
     assert!(logs.len() > 4, "{logs:?}");
     assert_eq!(logs, of("SELECT id FROM admin_logs ORDER BY id DESC").await);
+}
+
+#[tokio::test]
+async fn dead_messages_can_be_filtered_by_address_and_unknown_addresses_are_refused() {
+    let mut setup = setup().await;
+    let token = setup.token("a token").await;
+    setup.dead_messages_for("melt-pay-requested", 105).await;
+    setup.dead_messages_for("mint-invoice-requested", 5).await;
+    let look = setup.served.look().await.unwrap();
+    let of = async |select: &str| -> Vec<i64> {
+        look.query(select, &[]).await.unwrap().iter().map(|row| row.get(0)).collect()
+    };
+
+    let mut filtered_ids = Vec::new();
+    let mut arguments = serde_json::json!({ "address": "melt-pay-requested" });
+    loop {
+        let page = setup.call(&token, "list_dead_messages", arguments.clone()).await.unwrap();
+        let messages = page["messages"].as_array().unwrap();
+        for message in messages {
+            assert_eq!(message["address"], "melt-pay-requested");
+            filtered_ids.push(message["id"].as_str().unwrap().parse::<i64>().unwrap());
+        }
+        if page["next_after"].is_null() {
+            break;
+        }
+        arguments["after"] = page["next_after"].clone();
+    }
+    assert_eq!(filtered_ids.len(), 105);
+    assert_eq!(
+        filtered_ids,
+        of("SELECT id FROM outbox WHERE address = 'melt-pay-requested' ORDER BY id").await
+    );
+
+    let mint_page = setup
+        .call(
+            &token,
+            "list_dead_messages",
+            serde_json::json!({ "address": "mint-invoice-requested" }),
+        )
+        .await
+        .unwrap();
+    let mint_messages = mint_page["messages"].as_array().unwrap();
+    assert_eq!(mint_messages.len(), 5);
+    assert!(mint_page["next_after"].is_null());
+    assert!(mint_messages.iter().all(|message| message["address"] == "mint-invoice-requested"));
+
+    let unfiltered =
+        pages(&setup, &token, "list_dead_messages", ["messages", "next_after", "after"]).await;
+    assert_eq!(unfiltered.len(), 110);
+    assert_eq!(unfiltered, of("SELECT id FROM outbox ORDER BY id").await);
+
+    let refused = setup
+        .call(&token, "list_dead_messages", serde_json::json!({ "address": "unknown-handler" }))
+        .await
+        .unwrap_err();
+    assert!(refused.contains("address is not a handled outbox address"), "{refused}");
+    assert!(refused.contains("mint-invoice-requested"), "{refused}");
+    assert!(refused.contains("melt-pay-requested"), "{refused}");
+    assert_eq!(setup.calls().await.last(), Some(&logged("list_dead_messages", "refused")));
 }
 
 #[tokio::test]
