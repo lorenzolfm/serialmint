@@ -75,8 +75,9 @@ function color(name: string, scheme: Scheme): string {
 	return value!;
 }
 
+const schemes: readonly Scheme[] = ['light', 'dark'];
+
 describe('WCAG 2.2 SC 1.4.11 non-text contrast', () => {
-	const schemes: readonly Scheme[] = ['light', 'dark'];
 	const surfaces = [
 		'--surface',
 		'--raised',
@@ -187,11 +188,31 @@ describe('WCAG 2.2 SC 1.4.1 toggle button pressed styles', () => {
 
 	test('app.css preserves pressed button visibility in forced-colors mode', () => {
 		const forcedColors = appCss.split('\n@media (forced-colors: active) {')[1]?.split('\n}')[0];
-		expect(forcedColors).toContain("button[aria-pressed='true']");
-		expect(forcedColors).toContain('border: 2px solid SelectedItem;');
+		const enabled = forcedColors?.split("\n\tbutton[aria-pressed='true'] {")[1]?.split('}')[0];
+		expect(enabled).toContain('border: 2px solid SelectedItem;');
+
+		const disabledSelector =
+			"\n\tbutton[aria-pressed='true']:disabled,\n\t" +
+			"button[aria-pressed='true'][aria-disabled='true'] {";
+		const disabled = forcedColors?.split(disabledSelector)[1]?.split('}')[0];
+		expect(disabled).toContain('border-color: GrayText;');
+	});
+
+	test.each(schemes)('pressed button text and border meet WCAG contrast in %s mode', (scheme) => {
+		const accent = color('--accent', scheme);
+		expect(
+			contrast(accent, color('--good-wash', scheme)),
+			`--accent vs --good-wash (${scheme})`
+		).toBeGreaterThanOrEqual(4.5);
+		for (const surface of ['--surface', '--raised', '--page'] as const) {
+			expect(
+				contrast(accent, color(surface, scheme)),
+				`--accent vs ${surface} (${scheme})`
+			).toBeGreaterThanOrEqual(3);
+		}
 	});
 
 	test('mcp-tokens page inherits shared pressed styles without a duplicate override', () => {
-		expect(mcpTokensPage).not.toMatch(/\.preset\[aria-pressed='true'\]/);
+		expect(mcpTokensPage).not.toMatch(/\[aria-pressed=['"]true['"]\]/);
 	});
 });

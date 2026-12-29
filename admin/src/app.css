@@ -199,9 +199,12 @@ button[aria-pressed='true']::before {
 	transform: rotate(45deg);
 }
 @media (forced-colors: active) {
-	button[aria-pressed='true'],
-	button[aria-pressed='true']:hover:not(:disabled):not([aria-disabled='true']) {
+	button[aria-pressed='true'] {
 		border: 2px solid SelectedItem;
+	}
+	button[aria-pressed='true']:disabled,
+	button[aria-pressed='true'][aria-disabled='true'] {
+		border-color: GrayText;
 	}
 }
 
