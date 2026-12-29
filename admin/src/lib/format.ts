@@ -4,6 +4,9 @@ import type { Duration, Timestamp } from '@bufbuild/protobuf/wkt';
 const MINUTE = 60;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
+const UTC_LOCAL_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/;
+
+export const CLOCK_TICK_MS = 15_000;
 
 const grouped = new Intl.NumberFormat('en-US');
 const compacted = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 });
@@ -70,6 +73,20 @@ export function plural(count: bigint | number, one: string, many = `${one}s`): s
 export function utcTimestamp(local: string): Timestamp | null {
 	const at = new Date(`${local}Z`);
 	return local === '' || Number.isNaN(at.getTime()) ? null : timestampFromDate(at);
+}
+
+export function utcLocal(epochMs: number): string {
+	if (!Number.isFinite(epochMs)) throw new RangeError('epochMs must be finite');
+	const formatted = new Date(epochMs).toISOString().slice(0, 16);
+	if (!UTC_LOCAL_PATTERN.test(formatted)) {
+		throw new RangeError('UTC local timestamp must match YYYY-MM-DDTHH:mm');
+	}
+	return formatted;
+}
+
+export function utcClock(at: Date | number = Date.now()): string {
+	const epochMs = at instanceof Date ? at.getTime() : at;
+	return `${utcLocal(epochMs).replace('T', ' ')} UTC`;
 }
 
 export function roundUp(values: readonly bigint[]): bigint {

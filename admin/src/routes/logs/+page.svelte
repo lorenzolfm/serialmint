@@ -13,7 +13,7 @@
 	import RefreshButton from '#lib/components/RefreshButton.svelte';
 	import { api, methodName, methodPath } from '#lib/api/client.ts';
 	import { loggedRequest } from '#lib/api/logged-request.ts';
-	import { dateTime, utcTimestamp } from '#lib/format.ts';
+	import { CLOCK_TICK_MS, dateTime, utcClock, utcTimestamp } from '#lib/format.ts';
 	import type { AdminLog } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
 	import {
 		DEFAULT_LOG_FILTERS,
@@ -30,16 +30,12 @@
 
 	const ERROR_CODES = Object.values(Code).filter((code): code is Code => typeof code === 'number');
 
-	function utcNow(at: Date = new Date()): string {
-		return `${at.toISOString().slice(0, 16).replace('T', ' ')} UTC`;
-	}
-
 	const initial = parseLogFilters(page.url.searchParams);
 	let form = $state({ ...initial });
 	let applied = $state(normalizeLogFilters(initial));
 	let appliedChangesOnly = initial.changesOnly;
 	let syncedQuery = serializeLogFilters(initial).toString();
-	let now = $state(utcNow());
+	let now = $state(utcClock());
 	let rangeAlert = $state(false);
 
 	const readOnly = $derived(form.method !== '' && isReadOnly(form.method));
@@ -82,8 +78,8 @@
 	onMount(() => {
 		if (session.can('ListAdminLogs')) void logs.refresh();
 		const timer = setInterval(() => {
-			now = utcNow();
-		}, 15_000);
+			now = utcClock();
+		}, CLOCK_TICK_MS);
 		return () => {
 			clearInterval(timer);
 			logs.stop();

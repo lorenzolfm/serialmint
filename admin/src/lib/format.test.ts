@@ -1,6 +1,7 @@
 import { durationFromMs } from '@bufbuild/protobuf/wkt';
 import { expect, test } from 'vitest';
 import {
+	CLOCK_TICK_MS,
 	ago,
 	dateTime,
 	duration,
@@ -9,6 +10,8 @@ import {
 	roundUp,
 	sats,
 	short,
+	utcClock,
+	utcLocal,
 	utcTimestamp
 } from '#lib/format.ts';
 import { hex32, reasonProblem, wholeNumber } from '#lib/parse.ts';
@@ -82,4 +85,30 @@ test('a chart scale ends on a round number at or above the largest value', () =>
 	expect(roundUp([250_001n])).toBe(500_000n);
 	expect(roundUp([200_000n])).toBe(200_000n);
 	expect(roundUp([600n])).toBe(1000n);
+});
+
+test('utcLocal formats finite epoch ms and rejects non-finite or out-of-range values', () => {
+	expect(utcLocal(Date.UTC(2026, 11, 27, 14, 25, 30, 999))).toBe('2026-12-27T14:25');
+	expect(utcLocal(Date.UTC(2026, 0, 1, 0, 0, 0))).toBe('2026-01-01T00:00');
+	for (const bad of [
+		Number.NaN,
+		Number.POSITIVE_INFINITY,
+		Number.NEGATIVE_INFINITY,
+		8.64e15 + 1,
+		Date.UTC(10_000, 0, 1),
+		Date.UTC(-1, 0, 1)
+	]) {
+		expect(() => utcLocal(bad)).toThrow(RangeError);
+	}
+});
+
+test('utcClock formats epoch milliseconds or Dates in UTC and exports the 15-second tick', () => {
+	expect(CLOCK_TICK_MS).toBe(15_000);
+	const instant = Date.UTC(2026, 11, 26, 8, 45, 59);
+	expect(utcClock(instant)).toBe('2026-12-26 08:45 UTC');
+	expect(utcClock(new Date(instant))).toBe('2026-12-26 08:45 UTC');
+	expect(utcClock()).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC$/);
+	expect(() => utcClock(Number.NaN)).toThrow(RangeError);
+	expect(() => utcClock(Number.POSITIVE_INFINITY)).toThrow(RangeError);
+	expect(() => utcClock(new Date('not-a-date'))).toThrow(RangeError);
 });

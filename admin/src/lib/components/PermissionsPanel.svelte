@@ -1,5 +1,4 @@
 <script lang="ts">
-	import { timestampDate } from '@bufbuild/protobuf/wkt';
 	import type { Timestamp } from '@bufbuild/protobuf/wkt';
 	import { onMount } from 'svelte';
 	import Badge from '#lib/components/Badge.svelte';
@@ -12,7 +11,15 @@
 	import type { Method } from '#lib/api/client.ts';
 	import { UserError } from '#lib/api/failure.ts';
 	import type { Proof } from '#lib/api/webauthn.ts';
-	import { dateTime, short, utcTimestamp } from '#lib/format.ts';
+	import {
+		MINUTE_MS,
+		checkExpiry,
+		maxExpiryMinuteMs,
+		nextWholeMinuteMs,
+		wholeMinuteFloorMs
+	} from '#lib/expiry.ts';
+	import type { ExpiryOptions } from '#lib/expiry.ts';
+	import { dateTime, short, utcLocal } from '#lib/format.ts';
 	import type { Permission } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
 	import { expiryOf, meaningOf, missing } from '#lib/permissions.ts';
 	import { Loaded, Paged } from '#lib/state/loaded.svelte.ts';
@@ -20,12 +27,19 @@
 	import { session } from '#lib/state/session.svelte.ts';
 
 	const LIVE_PAGES_MAX = 10;
-	const MINUTE_MS = 60_000;
 	const HOUR_MS = 60 * MINUTE_MS;
 	const EXPIRY_HOURS_MAX = 8760;
 	const EXPIRY_MS_MAX = EXPIRY_HOURS_MAX * HOUR_MS;
 	const EXPIRY_HINT = 'Must be in the future and at most 365 days (8,760 hours) from now, in UTC.';
-	const UTC_LOCAL_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/;
+	const EXPIRY_OPTIONS: ExpiryOptions = {
+		maxLifetimeMs: EXPIRY_MS_MAX,
+		messages: {
+			empty: 'Enter when the permission ends in UTC.',
+			invalid: 'Enter a valid UTC date and time.',
+			past: 'Choose a UTC time in the future.',
+			tooLate: 'Choose a UTC time within 365 days (8,760 hours) from now.'
+		}
+	};
 	const PRESETS = [
 		{ label: '+1h', offsetMs: HOUR_MS },
 		{ label: '+24h', offsetMs: 24 * HOUR_MS },
@@ -34,11 +48,6 @@
 	] as const;
 
 	type PresetOffsetMs = (typeof PRESETS)[number]['offsetMs'];
-
-	type ExpiryCheck =
-		| { readonly kind: 'empty'; readonly message: string }
-		| { readonly kind: 'invalid'; readonly message: string }
-		| { readonly kind: 'valid'; readonly timestamp: Timestamp };
 
 	type GrantExpiry =
 		| { readonly case: 'never'; readonly value: Record<string, never> }
@@ -75,58 +84,6 @@
 	for (const preset of PRESETS) {
 		assert(preset.offsetMs >= MINUTE_MS, 'preset offset must be at least one minute');
 		assert(preset.offsetMs <= EXPIRY_MS_MAX, 'preset offset must not exceed EXPIRY_MS_MAX');
-	}
-
-	function wholeMinuteFloorMs(epochMs: number): number {
-		assert(Number.isFinite(epochMs), 'epochMs must be finite');
-		const flooredMs = Math.floor(epochMs / MINUTE_MS) * MINUTE_MS;
-		assert(flooredMs <= epochMs, 'floored minute must not exceed epochMs');
-		assert(epochMs - flooredMs < MINUTE_MS, 'floored minute must be within one minute of epochMs');
-		return flooredMs;
-	}
-
-	function nextWholeMinuteMs(nowMs: number): number {
-		assert(Number.isFinite(nowMs), 'nowMs must be finite');
-		const nextMs = wholeMinuteFloorMs(nowMs) + MINUTE_MS;
-		assert(nextMs > nowMs, 'next whole minute must be strictly after nowMs');
-		assert(nextMs - nowMs <= MINUTE_MS, 'next whole minute must be within one minute of nowMs');
-		return nextMs;
-	}
-
-	function maxExpiryMinuteMs(nowMs: number): number {
-		assert(Number.isFinite(nowMs), 'nowMs must be finite');
-		const maxMs = wholeMinuteFloorMs(nowMs + EXPIRY_MS_MAX);
-		assert(maxMs <= nowMs + EXPIRY_MS_MAX, 'max expiry minute must not exceed EXPIRY_MS_MAX');
-		assert(maxMs >= nextWholeMinuteMs(nowMs), 'max expiry minute must not precede min expiry');
-		return maxMs;
-	}
-
-	function utcLocal(epochMs: number): string {
-		assert(Number.isFinite(epochMs), 'epochMs must be finite');
-		const formatted = new Date(epochMs).toISOString().slice(0, 16);
-		assert(UTC_LOCAL_PATTERN.test(formatted), 'UTC local timestamp must match YYYY-MM-DDTHH:mm');
-		return formatted;
-	}
-
-	function checkExpiry(raw: string, nowMs: number): ExpiryCheck {
-		assert(Number.isFinite(nowMs), 'nowMs must be finite');
-		if (raw === '') return { kind: 'empty', message: 'Enter when the permission ends in UTC.' };
-		const timestamp = utcTimestamp(raw);
-		if (timestamp === null) {
-			return { kind: 'invalid', message: 'Enter a valid UTC date and time.' };
-		}
-		const targetMs = timestampDate(timestamp).getTime();
-		assert(Number.isFinite(targetMs), 'targetMs must be finite');
-		if (targetMs <= nowMs) return { kind: 'invalid', message: 'Choose a UTC time in the future.' };
-		if (targetMs > nowMs + EXPIRY_MS_MAX) {
-			return {
-				kind: 'invalid',
-				message: 'Choose a UTC time within 365 days (8,760 hours) from now.'
-			};
-		}
-		assert(targetMs > nowMs, 'valid expiry must be after nowMs');
-		assert(targetMs <= nowMs + EXPIRY_MS_MAX, 'valid expiry must not exceed EXPIRY_MS_MAX');
-		return { kind: 'valid', timestamp };
 	}
 
 	let { publicId }: { publicId: string } = $props();
@@ -215,7 +172,10 @@
 		const nowMs = Date.now();
 		const presetMs = wholeMinuteFloorMs(nowMs + offsetMs);
 		assert(presetMs >= nextWholeMinuteMs(nowMs), 'preset must not precede min expiry minute');
-		assert(presetMs <= maxExpiryMinuteMs(nowMs), 'preset must not exceed max expiry minute');
+		assert(
+			presetMs <= maxExpiryMinuteMs(nowMs, EXPIRY_MS_MAX),
+			'preset must not exceed max expiry minute'
+		);
 		dialog.nowMs = nowMs;
 		dialog.expiry.raw = utcLocal(presetMs);
 		dialog.expiry.error = null;
@@ -238,7 +198,7 @@
 		if (dialog.expiry.kind === 'never') {
 			grantExpiry = { case: 'never', value: {} };
 		} else {
-			const checked = checkExpiry(dialog.expiry.raw, nowMs);
+			const checked = checkExpiry(dialog.expiry.raw, nowMs, EXPIRY_OPTIONS);
 			if (checked.kind === 'valid') {
 				dialog.expiry.error = null;
 				grantExpiry = { case: 'expiresAt', value: checked.timestamp };
@@ -449,7 +409,7 @@
 							type="datetime-local"
 							required
 							min={utcLocal(nextWholeMinuteMs(grant.nowMs))}
-							max={utcLocal(maxExpiryMinuteMs(grant.nowMs))}
+							max={utcLocal(maxExpiryMinuteMs(grant.nowMs, EXPIRY_MS_MAX))}
 							bind:value={until.raw}
 							oninput={() => (until.error = null)}
 						/>
