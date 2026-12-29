@@ -268,7 +268,9 @@ test('an admin who cannot change controls sees no switches', async () => {
 	render(Controls);
 	expect(await screen.findByText('Hello')).toBeTruthy();
 	expect(screen.getByText('Override')).toBeTruthy();
-	expect(screen.queryAllByRole('button')).toHaveLength(0);
+	expect(screen.getAllByRole('button').map((button) => button.textContent?.trim())).toEqual([
+		'Refresh'
+	]);
 });
 
 test('setting a message counts UTF-8 bytes and reports invalid input inline', async () => {

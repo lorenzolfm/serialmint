@@ -6,6 +6,7 @@
 	import Gate from '#lib/components/Gate.svelte';
 	import Loadable from '#lib/components/Loadable.svelte';
 	import PageHead from '#lib/components/PageHead.svelte';
+	import RefreshButton from '#lib/components/RefreshButton.svelte';
 	import ScrollRegion from '#lib/components/ScrollRegion.svelte';
 	import { api } from '#lib/api/client.ts';
 	import type { Proof } from '#lib/api/webauthn.ts';
@@ -96,7 +97,15 @@
 	}
 </script>
 
-<PageHead title="Controls" about="What the mint accepts right now, and what it tells wallets." />
+<PageHead title="Controls" about="What the mint accepts right now, and what it tells wallets.">
+	{#if session.can('GetControls')}
+		<RefreshButton
+			loading={controls.loading}
+			loadedAtMilliseconds={controls.snapshot?.loadedAtMilliseconds ?? null}
+			onrefresh={controls.refresh}
+		/>
+	{/if}
+</PageHead>
 
 <Gate needs="GetControls">
 	<Loadable of={controls} what="the controls">

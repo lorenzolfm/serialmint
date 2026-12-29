@@ -6,7 +6,9 @@ import type { Method } from '#lib/api/client.ts';
 import { dateTime } from '#lib/format.ts';
 import Dashboard from '../routes/+page.svelte';
 import Admins from '../routes/admins/+page.svelte';
+import Controls from '../routes/controls/+page.svelte';
 import Crons from '../routes/crons/+page.svelte';
+import Keysets from '../routes/keysets/+page.svelte';
 import Logs from '../routes/logs/+page.svelte';
 import McpCalls from '../routes/mcp-calls/+page.svelte';
 import McpTokens from '../routes/mcp-tokens/+page.svelte';
@@ -27,6 +29,8 @@ interface RouteCase {
 
 const ROUTES: readonly RouteCase[] = [
 	{ name: 'dashboard', screen: Dashboard, needs: 'GetSolvency', call: 'getSolvency' },
+	{ name: 'controls', screen: Controls, needs: 'GetControls', call: 'getControls' },
+	{ name: 'keysets', screen: Keysets, needs: 'ListKeysets', call: 'listKeysets' },
 	{ name: 'melts', screen: Melts, needs: 'ListPendingMelts', call: 'listPendingMelts' },
 	{ name: 'crons', screen: Crons, needs: 'ListCrons', call: 'listCrons' },
 	{ name: 'dead messages', screen: Messages, needs: 'ListDeadMessages', call: 'listDeadMessages' },
