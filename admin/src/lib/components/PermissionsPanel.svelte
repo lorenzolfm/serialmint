@@ -9,7 +9,7 @@
 	import ScrollRegion from '#lib/components/ScrollRegion.svelte';
 	import { api, methodName, methodPath } from '#lib/api/client.ts';
 	import type { Method } from '#lib/api/client.ts';
-	import { UserError } from '#lib/api/failure.ts';
+	import { failureOf, UserError } from '#lib/api/failure.ts';
 	import type { Proof } from '#lib/api/webauthn.ts';
 	import {
 		MINUTE_MS,
@@ -86,8 +86,19 @@
 		assert(preset.offsetMs <= EXPIRY_MS_MAX, 'preset offset must not exceed EXPIRY_MS_MAX');
 	}
 
-	let { publicId }: { publicId: string } = $props();
+	let {
+		publicId,
+		deactivated = false,
+		onclose,
+		ondeactivated
+	}: {
+		publicId: string;
+		deactivated?: boolean;
+		onclose?: () => void;
+		ondeactivated?: () => void;
+	} = $props();
 
+	let deactivatedFallback = $state(false);
 	let pastOpen = $state(false);
 	let pastVersion = 1;
 	let pastLoadedVersion = 0;
@@ -124,6 +135,21 @@
 	let live = $derived(permissions.data ?? []);
 	let grantable = $derived(missing(live));
 	let own = $derived(publicId === session.who?.publicId);
+	let isDeactivated = $derived(deactivated || deactivatedFallback);
+	let canGrant = $derived(
+		!own &&
+			!isDeactivated &&
+			session.can('GrantPermission') &&
+			grantable.length > 0 &&
+			permissions.data !== null
+	);
+	let canRevoke = $derived(!own && !isDeactivated && session.can('RevokePermission'));
+
+	$effect(() => {
+		if (isDeactivated && dialog.kind !== 'idle') {
+			dialog = { kind: 'idle' };
+		}
+	});
 
 	onMount(() => {
 		void permissions.refresh();
@@ -145,6 +171,7 @@
 	}
 
 	function askGrant() {
+		if (own || isDeactivated) return;
 		const nowMs = Date.now();
 		assert(Number.isFinite(nowMs), 'nowMs must be finite');
 		dialog = {
@@ -182,6 +209,7 @@
 	}
 
 	function askRevoke(held: Permission) {
+		if (own || isDeactivated) return;
 		dialog = {
 			kind: 'revoking',
 			method: methodName(held.method) as Method
@@ -216,22 +244,34 @@
 	}
 
 	async function confirm(proof: Proof) {
-		if (dialog.kind === 'revoking') {
-			const revoked = dialog.method;
-			await api().revokePermission({ publicId, method: methodPath(revoked), proof });
-			notice.show(`${revoked} is revoked.`);
-		} else if (dialog.kind === 'granting') {
-			if (dialog.submitted === null) throw new UserError('Pick a permission.');
-			const { method, expiry } = dialog.submitted;
-			await api().grantPermission({
-				publicId,
-				method: methodPath(method),
-				expiry,
-				proof
-			});
-			notice.show(`${method} is granted.`);
-		} else {
-			return;
+		try {
+			if (dialog.kind === 'revoking') {
+				const revoked = dialog.method;
+				await api().revokePermission({ publicId, method: methodPath(revoked), proof });
+				notice.show(`${revoked} is revoked.`);
+			} else if (dialog.kind === 'granting') {
+				if (dialog.submitted === null) throw new UserError('Pick a permission.');
+				const { method, expiry } = dialog.submitted;
+				await api().grantPermission({
+					publicId,
+					method: methodPath(method),
+					expiry,
+					proof
+				});
+				notice.show(`${method} is granted.`);
+			} else {
+				return;
+			}
+		} catch (thrown) {
+			const failure = failureOf(thrown);
+			if (failure.reason === 'NO_ACTIVE_ADMIN') {
+				deactivatedFallback = true;
+				dialog = { kind: 'idle' };
+				notice.fail(failure.message);
+				ondeactivated?.();
+				return;
+			}
+			throw thrown;
 		}
 		dialog = { kind: 'idle' };
 		pastVersion += 1;
@@ -250,11 +290,20 @@
 <section class="card stack" aria-labelledby="permissions">
 	<div class="between">
 		<h2 id="permissions">Permissions of <span class="serial">{short(publicId)}</span></h2>
-		{#if !own && session.can('GrantPermission') && grantable.length > 0 && permissions.data !== null}
-			<button type="button" class="primary" onclick={askGrant}>Grant a permission</button>
+		{#if canGrant || onclose !== undefined}
+			<div class="row">
+				{#if canGrant}
+					<button type="button" class="primary" onclick={askGrant}>Grant a permission</button>
+				{/if}
+				{#if onclose !== undefined}
+					<button type="button" class="compact" onclick={onclose}>Close</button>
+				{/if}
+			</div>
 		{/if}
 	</div>
-	{#if own}
+	{#if isDeactivated}
+		<p class="banner">This admin is deactivated. Permissions cannot be granted or revoked.</p>
+	{:else if own}
 		<p class="banner">These are yours. Only another admin can change them.</p>
 	{/if}
 	<Loadable of={permissions} what="permissions">
@@ -268,7 +317,7 @@
 							<th scope="col">Permission</th>
 							<th scope="col">Granted</th>
 							<th scope="col">Ends</th>
-							{#if !own && session.can('RevokePermission')}
+							{#if canRevoke}
 								<th scope="col" class="end">Actions</th>
 							{/if}
 						</tr>
@@ -286,7 +335,7 @@
 									<p class="small soft">{granter(held)}</p>
 								</td>
 								<td>{dateTime(expiryOf(held))}</td>
-								{#if !own && session.can('RevokePermission')}
+								{#if canRevoke}
 									<td class="end">
 										<button
 											type="button"
