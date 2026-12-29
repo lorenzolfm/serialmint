@@ -58,9 +58,15 @@ function arm(selector, { rootMargin = REVEAL_MARGIN, onToggle = false } = {}) {
 }
 
 const COPY_RESET_MS = 2000;
-const COPY_ANNOUNCE_MS = 50;
-const COPY_STATE = Object.freeze({
-  idle: Object.freeze({ label: "Copy", status: "" }),
+const STATUS_ANNOUNCE_MS = 50;
+if (!Number.isFinite(STATUS_ANNOUNCE_MS) || STATUS_ANNOUNCE_MS <= 0) {
+  throw new RangeError("STATUS_ANNOUNCE_MS must be a positive finite number");
+}
+if (!Number.isFinite(COPY_RESET_MS) || COPY_RESET_MS <= STATUS_ANNOUNCE_MS) {
+  throw new RangeError("COPY_RESET_MS must exceed STATUS_ANNOUNCE_MS");
+}
+const COPY_IDLE_LABEL = "Copy";
+const COPY_OUTCOME = Object.freeze({
   copied: Object.freeze({ label: "Copied", status: "Copied install commands." }),
   failed: Object.freeze({
     label: "Select it by hand",
@@ -68,64 +74,111 @@ const COPY_STATE = Object.freeze({
   }),
 });
 
+function isStatusRegion(element) {
+  return (
+    element instanceof Element &&
+    element.getAttribute("role") === "status" &&
+    element.getAttribute("aria-atomic") === "true"
+  );
+}
+
+function createStatusAnnouncer(element) {
+  if (!isStatusRegion(element)) {
+    throw new TypeError("status announcer requires an atomic status element");
+  }
+  const initial = element.textContent;
+  let state =
+    initial.trim().length > 0 ? { kind: "announced", message: initial } : { kind: "idle" };
+  let sequence = 0;
+
+  const cancelPending = () => {
+    sequence += 1;
+    if (state.kind === "pending") {
+      clearTimeout(state.timer);
+    }
+  };
+
+  const clear = () => {
+    cancelPending();
+    element.textContent = "";
+    if (state.kind !== "idle") {
+      state = { kind: "cleared", message: state.message };
+    }
+  };
+
+  const reset = () => {
+    cancelPending();
+    element.textContent = "";
+    state = { kind: "idle" };
+  };
+
+  const announce = (message) => {
+    if (typeof message !== "string" || message.trim().length === 0) {
+      throw new TypeError("status message must be a non-empty string");
+    }
+    if (state.kind !== "idle" && state.message === message) {
+      clear();
+      const current = sequence;
+      const timer = setTimeout(() => {
+        if (current !== sequence) return;
+        if (state.kind !== "pending" || state.timer !== timer) {
+          throw new Error("status announcer timer fired outside pending state");
+        }
+        element.textContent = message;
+        state = { kind: "announced", message };
+      }, STATUS_ANNOUNCE_MS);
+      state = { kind: "pending", message, timer };
+      return;
+    }
+    cancelPending();
+    element.textContent = message;
+    state = { kind: "announced", message };
+  };
+
+  return Object.freeze({ clear, announce, reset });
+}
+
 function copying() {
   if (typeof navigator.clipboard?.writeText !== "function") return;
   for (const button of document.querySelectorAll("[data-copy]")) {
     const source = document.getElementById(button.dataset.copy ?? "");
     const status = document.getElementById(button.dataset.status ?? "");
-    if (!source || !status || status.getAttribute("role") !== "status") continue;
+    if (!source || !isStatusRegion(status)) continue;
     const text = source.textContent.trim();
     if (!text) continue;
 
+    const announcer = createStatusAnnouncer(status);
     let attempt = 0;
-    let announcedStatus = "";
-    let announceTimer;
     let resetTimer;
 
-    const clearTimers = () => {
-      clearTimeout(announceTimer);
+    const clearReset = () => {
       clearTimeout(resetTimer);
-      announceTimer = undefined;
       resetTimer = undefined;
-    };
-
-    const setControl = (state) => {
-      button.textContent = state.label;
-      status.textContent = state.status;
     };
 
     button.hidden = false;
     button.addEventListener("click", async () => {
       const current = ++attempt;
-      clearTimers();
-      setControl(COPY_STATE.idle);
+      clearReset();
+      button.textContent = COPY_IDLE_LABEL;
+      announcer.clear();
 
-      let next = COPY_STATE.copied;
+      let next = COPY_OUTCOME.copied;
       try {
         await navigator.clipboard.writeText(text);
       } catch {
-        next = COPY_STATE.failed;
+        next = COPY_OUTCOME.failed;
       }
       if (current !== attempt) return;
 
-      if (announcedStatus === next.status) {
-        button.textContent = next.label;
-        announceTimer = setTimeout(() => {
-          announceTimer = undefined;
-          if (current !== attempt) return;
-          status.textContent = next.status;
-          announcedStatus = next.status;
-        }, COPY_ANNOUNCE_MS);
-      } else {
-        setControl(next);
-        announcedStatus = next.status;
-      }
+      button.textContent = next.label;
+      announcer.announce(next.status);
 
       resetTimer = setTimeout(() => {
-        resetTimer = undefined;
         if (current !== attempt) return;
-        setControl(COPY_STATE.idle);
-        announcedStatus = "";
+        resetTimer = undefined;
+        button.textContent = COPY_IDLE_LABEL;
+        announcer.reset();
       }, COPY_RESET_MS);
     });
   }
@@ -136,13 +189,17 @@ function spending() {
   const button = document.getElementById("spend");
   const outcome = document.getElementById("outcome");
   const replies = [...(till?.querySelectorAll(".reply") ?? [])];
-  if (!till || !button || !outcome || replies.length !== 2) return;
+  if (!till || !button || !isStatusRegion(outcome) || replies.length !== 2) return;
 
+  const announcer = createStatusAnnouncer(outcome);
   const [accepted, refused] = replies.map((reply) => reply.textContent);
   let winner = null;
   let pay = null;
 
   const settle = () => {
+    if (winner !== 0 && winner !== 1) {
+      throw new RangeError(`invalid till winner: ${winner}`);
+    }
     replies.forEach((reply, side) => {
       const won = side === winner;
       reply.textContent = won ? accepted : refused;
@@ -150,9 +207,10 @@ function spending() {
     });
     till.classList.remove("open");
     const [first, second] = winner === 0 ? ["A", "B"] : ["B", "A"];
-    outcome.textContent = `Wallet ${first} was paid. Wallet ${second} was refused.`;
+    announcer.announce(`Wallet ${first} was paid. Wallet ${second} was refused.`);
   };
   const race = (toss) => {
+    announcer.clear();
     winner = Math.random() < 0.5 ? 0 : 1;
     if (!pay) {
       settle();
