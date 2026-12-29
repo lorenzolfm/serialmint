@@ -58,7 +58,7 @@ function arm(selector, { rootMargin = REVEAL_MARGIN, onToggle = false } = {}) {
 }
 
 const COPY_RESET_MS = 2000;
-const COPY_ANNOUNCE_MS = 50;
+const STATUS_ANNOUNCE_MS = 50;
 const COPY_STATE = Object.freeze({
   idle: Object.freeze({ label: "Copy", status: "" }),
   copied: Object.freeze({ label: "Copied", status: "Copied install commands." }),
@@ -67,6 +67,51 @@ const COPY_STATE = Object.freeze({
     status: "Could not copy. Select the commands by hand.",
   }),
 });
+
+function createStatusAnnouncer(element) {
+  let lastAnnounced = "";
+  let timer;
+  let sequence = 0;
+
+  const cancel = () => {
+    sequence += 1;
+    clearTimeout(timer);
+    timer = undefined;
+  };
+
+  const clear = () => {
+    cancel();
+    element.textContent = "";
+  };
+
+  const reset = () => {
+    clear();
+    lastAnnounced = "";
+  };
+
+  const announce = (message) => {
+    if (!message) {
+      reset();
+      return;
+    }
+    if (lastAnnounced === message) {
+      clear();
+      const current = sequence;
+      timer = setTimeout(() => {
+        timer = undefined;
+        if (current !== sequence) return;
+        element.textContent = message;
+        lastAnnounced = message;
+      }, STATUS_ANNOUNCE_MS);
+      return;
+    }
+    cancel();
+    element.textContent = message;
+    lastAnnounced = message;
+  };
+
+  return { clear, announce, reset };
+}
 
 function copying() {
   if (typeof navigator.clipboard?.writeText !== "function") return;
@@ -77,28 +122,21 @@ function copying() {
     const text = source.textContent.trim();
     if (!text) continue;
 
+    const announcer = createStatusAnnouncer(status);
     let attempt = 0;
-    let announcedStatus = "";
-    let announceTimer;
     let resetTimer;
 
-    const clearTimers = () => {
-      clearTimeout(announceTimer);
+    const clearReset = () => {
       clearTimeout(resetTimer);
-      announceTimer = undefined;
       resetTimer = undefined;
-    };
-
-    const setControl = (state) => {
-      button.textContent = state.label;
-      status.textContent = state.status;
     };
 
     button.hidden = false;
     button.addEventListener("click", async () => {
       const current = ++attempt;
-      clearTimers();
-      setControl(COPY_STATE.idle);
+      clearReset();
+      button.textContent = COPY_STATE.idle.label;
+      announcer.clear();
 
       let next = COPY_STATE.copied;
       try {
@@ -108,24 +146,14 @@ function copying() {
       }
       if (current !== attempt) return;
 
-      if (announcedStatus === next.status) {
-        button.textContent = next.label;
-        announceTimer = setTimeout(() => {
-          announceTimer = undefined;
-          if (current !== attempt) return;
-          status.textContent = next.status;
-          announcedStatus = next.status;
-        }, COPY_ANNOUNCE_MS);
-      } else {
-        setControl(next);
-        announcedStatus = next.status;
-      }
+      button.textContent = next.label;
+      announcer.announce(next.status);
 
       resetTimer = setTimeout(() => {
         resetTimer = undefined;
         if (current !== attempt) return;
-        setControl(COPY_STATE.idle);
-        announcedStatus = "";
+        button.textContent = COPY_STATE.idle.label;
+        announcer.reset();
       }, COPY_RESET_MS);
     });
   }
@@ -138,6 +166,7 @@ function spending() {
   const replies = [...(till?.querySelectorAll(".reply") ?? [])];
   if (!till || !button || !outcome || replies.length !== 2) return;
 
+  const announcer = createStatusAnnouncer(outcome);
   const [accepted, refused] = replies.map((reply) => reply.textContent);
   let winner = null;
   let pay = null;
@@ -150,9 +179,10 @@ function spending() {
     });
     till.classList.remove("open");
     const [first, second] = winner === 0 ? ["A", "B"] : ["B", "A"];
-    outcome.textContent = `Wallet ${first} was paid. Wallet ${second} was refused.`;
+    announcer.announce(`Wallet ${first} was paid. Wallet ${second} was refused.`);
   };
   const race = (toss) => {
+    announcer.clear();
     winner = Math.random() < 0.5 ? 0 : 1;
     if (!pay) {
       settle();
