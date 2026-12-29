@@ -1,6 +1,5 @@
 <script lang="ts">
 	import { beforeNavigate } from '$app/navigation';
-	import { timestampDate } from '@bufbuild/protobuf/wkt';
 	import type { Timestamp } from '@bufbuild/protobuf/wkt';
 	import { onMount, tick } from 'svelte';
 	import Badge from '#lib/components/Badge.svelte';
@@ -15,7 +14,9 @@
 	import { api } from '#lib/api/client.ts';
 	import { UserError } from '#lib/api/failure.ts';
 	import type { Proof } from '#lib/api/webauthn.ts';
-	import { ago, dateTime, short, utcTimestamp } from '#lib/format.ts';
+	import { MINUTE_MS, checkExpiry } from '#lib/expiry.ts';
+	import type { ExpiryOptions } from '#lib/expiry.ts';
+	import { CLOCK_TICK_MS, ago, dateTime, short, utcClock, utcLocal } from '#lib/format.ts';
 	import type { McpToken } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
 	import { Paged } from '#lib/state/loaded.svelte.ts';
 	import { notice } from '#lib/state/notice.svelte.ts';
@@ -26,10 +27,17 @@
 		"No other token that isn't revoked can have it.";
 	const NAME_REFUSED = 'Start with a letter or digit, and use only the characters listed below.';
 	const NAME = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$/;
-	const MINUTE_MS = 60_000;
 	const DAY_MS = 24 * 60 * MINUTE_MS;
 	const LIFE_MS_MAX = 720 * 60 * MINUTE_MS;
-	const CLOCK_TICK_MS = 15_000;
+	const EXPIRY_OPTIONS: ExpiryOptions = {
+		lifetimeMsMax: LIFE_MS_MAX,
+		messages: {
+			empty: 'Enter when the token ends in UTC.',
+			invalid: 'Enter a valid UTC date and time.',
+			past: 'Pick a UTC time after now.',
+			tooLate: 'A token can last at most 30 days (720 hours) from now.'
+		}
+	};
 	const PRESETS = [
 		{ label: '1 day', days: 1 },
 		{ label: '7 days', days: 7 },
@@ -56,10 +64,6 @@
 
 	type PresetDays = (typeof PRESETS)[number]['days'];
 	type CopyState = 'idle' | 'copied' | 'failed';
-	type ExpiryCheck =
-		| { readonly kind: 'empty' }
-		| { readonly kind: 'invalid'; readonly message: string }
-		| { readonly kind: 'valid'; readonly timestamp: Timestamp };
 
 	interface ValidCreate {
 		readonly name: string;
@@ -85,36 +89,9 @@
 				configCopy: CopyState;
 		  };
 
-	function utcLocal(epochMs: number): string {
-		if (!Number.isFinite(epochMs)) throw new RangeError('epochMs must be finite');
-		return new Date(epochMs).toISOString().slice(0, 16);
-	}
-
-	function utcClock(epochMs: number): string {
-		return `${utcLocal(epochMs).replace('T', ' ')} UTC`;
-	}
-
 	function presetUntil(days: PresetDays, nowMs: number): string {
 		const offsetMs = Math.min(days * DAY_MS, LIFE_MS_MAX - MINUTE_MS);
 		return utcLocal(nowMs + offsetMs);
-	}
-
-	function checkExpiry(raw: string, nowMs: number): ExpiryCheck {
-		if (!Number.isFinite(nowMs)) throw new RangeError('nowMs must be finite');
-		if (raw === '') return { kind: 'empty' };
-		const timestamp = utcTimestamp(raw);
-		if (timestamp === null) {
-			return { kind: 'invalid', message: 'Enter a valid UTC date and time.' };
-		}
-		const expiresMs = timestampDate(timestamp).getTime();
-		if (expiresMs <= nowMs) return { kind: 'invalid', message: 'Pick a UTC time after now.' };
-		if (expiresMs > nowMs + LIFE_MS_MAX) {
-			return {
-				kind: 'invalid',
-				message: 'A token can last at most 30 days (720 hours) from now.'
-			};
-		}
-		return { kind: 'valid', timestamp };
 	}
 
 	function describedBy(existing: string | undefined, extra: string | null): string | undefined {
@@ -143,7 +120,9 @@
 	let madeHeading = $state.raw<HTMLHeadingElement | null>(null);
 	let mounted = true;
 
-	let expiry = $derived(flow.kind === 'creating' ? checkExpiry(flow.until, flow.nowMs) : null);
+	let expiry = $derived(
+		flow.kind === 'creating' ? checkExpiry(flow.until, flow.nowMs, EXPIRY_OPTIONS) : null
+	);
 	let untilRangeError = $derived(expiry?.kind === 'invalid' ? expiry.message : null);
 
 	beforeNavigate((navigation) => {
@@ -207,8 +186,8 @@
 		if (flow.name === '') flow.nameError = 'Enter a name for this token.';
 		else if (!NAME.test(flow.name)) flow.nameError = NAME_REFUSED;
 		else flow.nameError = null;
-		const checked = checkExpiry(flow.until, flow.nowMs);
-		flow.untilError = checked.kind === 'empty' ? 'Enter when the token ends in UTC.' : null;
+		const checked = checkExpiry(flow.until, flow.nowMs, EXPIRY_OPTIONS);
+		flow.untilError = checked.kind === 'empty' ? checked.message : null;
 		if (flow.nameError === null && checked.kind === 'valid') {
 			flow.submitted = { name: flow.name, expiresAt: checked.timestamp };
 			return true;
