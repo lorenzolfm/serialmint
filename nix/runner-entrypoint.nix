@@ -1203,4 +1203,4 @@ pkgs.writeShellApplication {
     mainProgram = "garimpo-job-run";
     platforms = systems;
   };
-};
+}
