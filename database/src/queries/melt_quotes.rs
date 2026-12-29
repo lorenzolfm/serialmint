@@ -94,20 +94,25 @@ impl MeltRequest {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct MeltQuote {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MeltQuoteCore {
     id: crate::types::MeltQuoteId,
     quote_digest: crate::queries::mint_quotes::QuoteDigest,
     unit: crate::queries::keysets::MintUnit,
     amount: u64,
     fee_reserve: u64,
-    request: MeltRequest,
     payment_hash: crate::queries::mint_quotes::PaymentHash,
     created_at: time::OffsetDateTime,
     expires_at: time::OffsetDateTime,
+    state_version: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MeltQuote {
+    core: MeltQuoteCore,
+    request: MeltRequest,
     invoice_expires_at: Option<time::OffsetDateTime>,
     state: MeltQuoteState,
-    state_version: u32,
     payment_unavailable: bool,
     request_digest: Option<crate::queries::RequestDigest>,
 }
@@ -121,27 +126,27 @@ pub enum UnpaidCause {
 impl MeltQuote {
     #[must_use]
     pub const fn id(&self) -> crate::types::MeltQuoteId {
-        self.id
+        self.core.id
     }
 
     #[must_use]
     pub const fn quote_digest(&self) -> crate::queries::mint_quotes::QuoteDigest {
-        self.quote_digest
+        self.core.quote_digest
     }
 
     #[must_use]
     pub const fn unit(&self) -> crate::queries::keysets::MintUnit {
-        self.unit
+        self.core.unit
     }
 
     #[must_use]
     pub const fn amount(&self) -> u64 {
-        self.amount
+        self.core.amount
     }
 
     #[must_use]
     pub const fn fee_reserve(&self) -> u64 {
-        self.fee_reserve
+        self.core.fee_reserve
     }
 
     #[must_use]
@@ -151,17 +156,17 @@ impl MeltQuote {
 
     #[must_use]
     pub const fn payment_hash(&self) -> crate::queries::mint_quotes::PaymentHash {
-        self.payment_hash
+        self.core.payment_hash
     }
 
     #[must_use]
     pub const fn created_at(&self) -> time::OffsetDateTime {
-        self.created_at
+        self.core.created_at
     }
 
     #[must_use]
     pub const fn expires_at(&self) -> time::OffsetDateTime {
-        self.expires_at
+        self.core.expires_at
     }
 
     #[must_use]
@@ -212,7 +217,7 @@ impl MeltQuote {
 
     #[must_use]
     pub const fn state_version(&self) -> u32 {
-        self.state_version
+        self.core.state_version
     }
 
     #[must_use]
@@ -243,22 +248,72 @@ impl MeltQuote {
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::melt_quotes, check_for_backend(diesel::pg::Pg))]
-struct Row {
+struct CoreRow {
     id: crate::types::MeltQuoteId,
     quote_sha256: crate::queries::mint_quotes::QuoteDigest,
     unit: crate::queries::keysets::MintUnit,
     amount: crate::types::PositiveBigint,
     fee_reserve: crate::types::NonNegativeBigint,
-    request: crate::queries::mint_quotes::Bolt11Invoice,
     payment_hash: crate::queries::mint_quotes::PaymentHash,
     created_at: time::OffsetDateTime,
     expires_at: time::OffsetDateTime,
+    state_version: crate::types::NonNegativeInteger,
+}
+
+impl CoreRow {
+    fn into_core(self) -> MeltQuoteCore {
+        let Self {
+            id,
+            quote_sha256,
+            unit,
+            amount,
+            fee_reserve,
+            payment_hash,
+            created_at,
+            expires_at,
+            state_version,
+        } = self;
+        let amount =
+            u64::try_from(*amount).unwrap_or_else(|_| unreachable!("positive_bigint fits in u64"));
+        let fee_reserve = u64::try_from(*fee_reserve)
+            .unwrap_or_else(|_| unreachable!("non_negative_bigint fits in u64"));
+        let state_version = u32::try_from(*state_version)
+            .unwrap_or_else(|_| unreachable!("non_negative_integer fits in u32"));
+        assert!(expires_at > created_at, "SQL enforces expires_at > created_at");
+        MeltQuoteCore {
+            id,
+            quote_digest: quote_sha256,
+            unit,
+            amount,
+            fee_reserve,
+            payment_hash,
+            created_at,
+            expires_at,
+            state_version,
+        }
+    }
+}
+
+fn pending_pay_message_id(
+    created_at: time::OffsetDateTime,
+    pending_at: time::OffsetDateTime,
+    pay_message_id: crate::types::PositiveBigint,
+) -> crate::queries::outbox::MessageId {
+    assert!(pending_at >= created_at, "SQL enforces pending_at >= created_at");
+    crate::queries::outbox::MessageId::new(pay_message_id)
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::melt_quotes, check_for_backend(diesel::pg::Pg))]
+struct Row {
+    #[diesel(embed)]
+    core: CoreRow,
+    request: crate::queries::mint_quotes::Bolt11Invoice,
     pending_at: Option<time::OffsetDateTime>,
     pay_message_id: Option<crate::types::PositiveBigint>,
     paid_at: Option<time::OffsetDateTime>,
     fee_paid: Option<crate::types::NonNegativeBigint>,
     preimage: Option<PaymentPreimage>,
-    state_version: crate::types::NonNegativeInteger,
     request_digest: Option<crate::queries::RequestDigest>,
     amountless_amount_msat: Option<crate::types::PositiveBigint>,
     invoice_expires_at: Option<time::OffsetDateTime>,
@@ -268,34 +323,21 @@ struct Row {
 impl Row {
     fn into_melt_quote(self) -> MeltQuote {
         let Self {
-            id,
-            quote_sha256,
-            unit,
-            amount,
-            fee_reserve,
+            core,
             request,
-            payment_hash,
-            created_at,
-            expires_at,
             pending_at,
             pay_message_id,
             paid_at,
             fee_paid,
             preimage,
-            state_version,
             request_digest,
             amountless_amount_msat,
             invoice_expires_at,
             payment_unavailable_version,
         } = self;
-        let payment_unavailable = payment_unavailable_version == Some(state_version);
-        let amount_raw = *amount;
-        let amount = u64::try_from(amount_raw)
-            .unwrap_or_else(|_| unreachable!("positive_bigint fits in u64"));
-        let fee_reserve = u64::try_from(*fee_reserve)
-            .unwrap_or_else(|_| unreachable!("non_negative_bigint fits in u64"));
-        let state_version = u32::try_from(*state_version)
-            .unwrap_or_else(|_| unreachable!("non_negative_integer fits in u32"));
+        let payment_unavailable = payment_unavailable_version == Some(core.state_version);
+        let amount_raw = *core.amount;
+        let core = core.into_core();
         let request = match (request.into_kind(), amountless_amount_msat) {
             (crate::queries::mint_quotes::Bolt11InvoiceKind::Fixed(invoice), None) => {
                 MeltRequest::Fixed(invoice)
@@ -304,7 +346,7 @@ impl Row {
                 crate::queries::mint_quotes::Bolt11InvoiceKind::Amountless(invoice),
                 Some(amount_milli_satoshis),
             ) => {
-                match unit {
+                match core.unit {
                     crate::queries::keysets::MintUnit::Sat => {
                         assert_eq!(
                             *amount_milli_satoshis % MILLISATOSHIS_PER_SATOSHI,
@@ -322,24 +364,20 @@ impl Row {
             },
             _ => unreachable!("SQL enforces melt_quotes_amountless_invoice"),
         };
-        assert!(expires_at > created_at, "SQL enforces expires_at > created_at");
         if let Some(invoice_expires_at) = invoice_expires_at {
             assert!(
-                invoice_expires_at >= expires_at,
+                invoice_expires_at >= core.expires_at,
                 "SQL enforces invoice_expires_at >= expires_at"
             );
         }
         let state = match (pending_at, pay_message_id, paid_at, fee_paid, preimage) {
             (None, None, None, None, None) => MeltQuoteState::Unpaid,
-            (Some(pending_at), Some(pay_message_id), None, None, None) => {
-                assert!(pending_at >= created_at, "SQL enforces pending_at >= created_at");
-                MeltQuoteState::Pending {
-                    pending_at,
-                    pay_message_id: crate::queries::outbox::MessageId::new(pay_message_id),
-                }
+            (Some(pending_at), Some(pay_message_id), None, None, None) => MeltQuoteState::Pending {
+                pending_at,
+                pay_message_id: pending_pay_message_id(core.created_at, pending_at, pay_message_id),
             },
             (Some(pending_at), None, Some(paid_at), Some(fee_paid), Some(preimage)) => {
-                assert!(pending_at >= created_at, "SQL enforces pending_at >= created_at");
+                assert!(pending_at >= core.created_at, "SQL enforces pending_at >= created_at");
                 assert!(paid_at >= pending_at, "SQL enforces paid_at >= pending_at");
                 let fee_paid = u64::try_from(*fee_paid)
                     .unwrap_or_else(|_| unreachable!("non_negative_bigint fits in u64"));
@@ -347,79 +385,56 @@ impl Row {
             },
             _ => unreachable!("SQL enforces melt_quotes state constraints"),
         };
-        MeltQuote {
-            id,
-            quote_digest: quote_sha256,
-            unit,
-            amount,
-            fee_reserve,
-            request,
-            payment_hash,
-            created_at,
-            expires_at,
-            invoice_expires_at,
-            state,
-            state_version,
-            payment_unavailable,
-            request_digest,
-        }
+        MeltQuote { core, request, invoice_expires_at, state, payment_unavailable, request_digest }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PendingMeltQuote {
-    id: crate::types::MeltQuoteId,
-    quote_digest: crate::queries::mint_quotes::QuoteDigest,
-    unit: crate::queries::keysets::MintUnit,
-    amount: u64,
-    fee_reserve: u64,
-    payment_hash: crate::queries::mint_quotes::PaymentHash,
-    created_at: time::OffsetDateTime,
-    expires_at: time::OffsetDateTime,
+    core: MeltQuoteCore,
     pending_at: time::OffsetDateTime,
     pay_message_id: crate::queries::outbox::MessageId,
-    state_version: u32,
 }
 
 impl PendingMeltQuote {
     #[must_use]
     pub const fn id(&self) -> crate::types::MeltQuoteId {
-        self.id
+        self.core.id
     }
 
     #[must_use]
     pub const fn quote_digest(&self) -> crate::queries::mint_quotes::QuoteDigest {
-        self.quote_digest
+        self.core.quote_digest
     }
 
     #[must_use]
     pub const fn unit(&self) -> crate::queries::keysets::MintUnit {
-        self.unit
+        self.core.unit
     }
 
     #[must_use]
     pub const fn amount(&self) -> u64 {
-        self.amount
+        self.core.amount
     }
 
     #[must_use]
     pub const fn fee_reserve(&self) -> u64 {
-        self.fee_reserve
+        self.core.fee_reserve
     }
 
     #[must_use]
     pub const fn payment_hash(&self) -> crate::queries::mint_quotes::PaymentHash {
-        self.payment_hash
+        self.core.payment_hash
     }
 
     #[must_use]
     pub const fn created_at(&self) -> time::OffsetDateTime {
-        self.created_at
+        self.core.created_at
     }
 
     #[must_use]
     pub const fn expires_at(&self) -> time::OffsetDateTime {
-        self.expires_at
+        self.core.expires_at
     }
 
     #[must_use]
@@ -434,65 +449,28 @@ impl PendingMeltQuote {
 
     #[must_use]
     pub const fn state_version(&self) -> u32 {
-        self.state_version
+        self.core.state_version
     }
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::melt_quotes, check_for_backend(diesel::pg::Pg))]
 struct PendingRow {
-    id: crate::types::MeltQuoteId,
-    quote_sha256: crate::queries::mint_quotes::QuoteDigest,
-    unit: crate::queries::keysets::MintUnit,
-    amount: crate::types::PositiveBigint,
-    fee_reserve: crate::types::NonNegativeBigint,
-    payment_hash: crate::queries::mint_quotes::PaymentHash,
-    created_at: time::OffsetDateTime,
-    expires_at: time::OffsetDateTime,
+    #[diesel(embed)]
+    core: CoreRow,
     pending_at: Option<time::OffsetDateTime>,
     pay_message_id: Option<crate::types::PositiveBigint>,
-    state_version: crate::types::NonNegativeInteger,
 }
 
 impl PendingRow {
     fn into_pending_melt_quote(self) -> PendingMeltQuote {
-        let Self {
-            id,
-            quote_sha256,
-            unit,
-            amount,
-            fee_reserve,
-            payment_hash,
-            created_at,
-            expires_at,
-            pending_at,
-            pay_message_id,
-            state_version,
-        } = self;
-        let amount =
-            u64::try_from(*amount).unwrap_or_else(|_| unreachable!("positive_bigint fits in u64"));
-        let fee_reserve = u64::try_from(*fee_reserve)
-            .unwrap_or_else(|_| unreachable!("non_negative_bigint fits in u64"));
-        let state_version = u32::try_from(*state_version)
-            .unwrap_or_else(|_| unreachable!("non_negative_integer fits in u32"));
+        let Self { core, pending_at, pay_message_id } = self;
+        let core = core.into_core();
         let (Some(pending_at), Some(pay_message_id)) = (pending_at, pay_message_id) else {
             unreachable!("SQL enforces melt_quotes state constraints");
         };
-        assert!(expires_at > created_at, "SQL enforces expires_at > created_at");
-        assert!(pending_at >= created_at, "SQL enforces pending_at >= created_at");
-        PendingMeltQuote {
-            id,
-            quote_digest: quote_sha256,
-            unit,
-            amount,
-            fee_reserve,
-            payment_hash,
-            created_at,
-            expires_at,
-            pending_at,
-            pay_message_id: crate::queries::outbox::MessageId::new(pay_message_id),
-            state_version,
-        }
+        let pay_message_id = pending_pay_message_id(core.created_at, pending_at, pay_message_id);
+        PendingMeltQuote { core, pending_at, pay_message_id }
     }
 }
 
@@ -1033,9 +1011,9 @@ mod tests {
             "payment_hash",
             "created_at",
             "expires_at",
+            "state_version",
             "pending_at",
             "pay_message_id",
-            "state_version",
         ]
         .map(|column| format!("\"melt_quotes\".\"{column}\""))
         .join(", ");
