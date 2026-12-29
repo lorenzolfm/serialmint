@@ -149,10 +149,15 @@ if (!Number.isFinite(COPY_RESET_MS) || COPY_RESET_MS <= STATUS_ANNOUNCE_MS) {
 }
 const COPY_IDLE_LABEL = "Copy";
 const COPY_OUTCOME = Object.freeze({
-  copied: Object.freeze({ label: "Copied", status: "Copied install commands." }),
+  copied: Object.freeze({
+    label: "Copied",
+    status: "Copied install commands.",
+    visible: false,
+  }),
   failed: Object.freeze({
-    label: "Select it by hand",
+    label: "Copy failed",
     status: "Could not copy. Select the commands by hand.",
+    visible: true,
   }),
 });
 
@@ -243,6 +248,7 @@ function copying() {
       const current = ++attempt;
       clearReset();
       button.textContent = COPY_IDLE_LABEL;
+      status.classList.add("hush");
       announcer.clear();
 
       let next = COPY_OUTCOME.copied;
@@ -254,12 +260,14 @@ function copying() {
       if (current !== attempt) return;
 
       button.textContent = next.label;
+      status.classList.toggle("hush", !next.visible);
       announcer.announce(next.status);
 
       resetTimer = setTimeout(() => {
         if (current !== attempt) return;
         resetTimer = undefined;
         button.textContent = COPY_IDLE_LABEL;
+        status.classList.add("hush");
         announcer.reset();
       }, COPY_RESET_MS);
     });
@@ -331,11 +339,33 @@ function spending() {
   });
 }
 
+function overflowing() {
+  const commands = document.getElementById("commands");
+  if (!commands) return;
+
+  const update = () => {
+    const maxScroll = commands.scrollWidth - commands.clientWidth;
+    const left = commands.scrollLeft > 1;
+    const right = maxScroll > 1 && commands.scrollLeft < maxScroll - 1;
+    commands.toggleAttribute("data-overflow-left", left);
+    commands.toggleAttribute("data-overflow-right", right);
+  };
+
+  commands.addEventListener("scroll", update, { passive: true });
+  if (typeof ResizeObserver === "function") {
+    new ResizeObserver(update).observe(commands);
+  }
+  window.addEventListener("resize", update, { passive: true });
+  document.fonts?.ready.then(update);
+  update();
+}
+
 for (const start of [
   motionControl,
   () => arm(".only, .poster h3", { rootMargin: REVEAL_MARGIN, onToggle: false }),
   () => arm(".asks", { rootMargin: "0px", onToggle: true }),
   copying,
+  overflowing,
   spending,
 ]) {
   try {
