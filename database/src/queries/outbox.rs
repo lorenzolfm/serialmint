@@ -235,11 +235,13 @@ impl Policy {
         self.tries_max.unsigned_abs()
     }
 
+    #[cfg(any(test, feature = "testing"))]
     #[must_use]
     pub const fn pause_first(self) -> std::time::Duration {
         self.pause_first
     }
 
+    #[cfg(any(test, feature = "testing"))]
     #[must_use]
     pub const fn pause_max(self) -> std::time::Duration {
         self.pause_max
@@ -300,6 +302,7 @@ impl Try {
         self.tries
     }
 
+    #[cfg(any(test, feature = "testing"))]
     #[must_use]
     pub const fn policy(self) -> Policy {
         self.policy

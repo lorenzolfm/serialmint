@@ -1799,7 +1799,8 @@ async fn active_circuit_breakers_are_said_at_boot_and_exported_until_cleared() {
     booted.terminate().await.well();
     assert_eq!(disabled_controls(&collector.metrics()), Some(states(0, 1)));
 
-    let logs = collector.logs();
+    let mut logs = collector.logs();
+    logs.sort_by_key(|(_, record)| (record.time_unix_nano, record.observed_time_unix_nano));
     let said: Vec<_> = logs
         .iter()
         .map(|(_, record)| {

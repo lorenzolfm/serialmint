@@ -141,9 +141,14 @@ footer {
   display: inline-block;
   max-width: 100%;
 }
-.word > span {
+.word > span:not(.hush) {
   display: inline-block;
   line-height: 1;
+}
+.word > .hush {
+  -webkit-user-select: none;
+  user-select: none;
+  pointer-events: none;
 }
 .coined .dotless {
   clip-path: inset(0.372em -1em -1em);
@@ -180,14 +185,55 @@ footer {
 .motto {
   font: 400 clamp(1.5rem, 1.15rem + 3.4vw, 2.65rem) / 1.05 var(--display);
 }
-.top a {
+.top a,
+.top button {
   display: inline-flex;
   align-items: center;
   min-height: 44px;
   text-decoration: none;
 }
-.top a:hover {
+.top button {
+  gap: 0.45em;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.top button[hidden] {
+  display: none;
+}
+.top a:hover,
+.top button:hover .motion-label {
   text-decoration: underline;
+  text-decoration-thickness: 2px;
+  text-underline-offset: 0.22em;
+}
+.motion-icon {
+  flex: none;
+  fill: currentcolor;
+}
+:root:not([data-motion="paused"]) #coin-toggle .icon-play,
+:root[data-motion="paused"] #coin-toggle .icon-pause {
+  display: none;
+}
+@media (min-width: 960px) {
+  .top nav > button:not([hidden]) {
+    position: relative;
+    margin-left: clamp(18px, 3vw, 36px);
+  }
+  .top nav > button:not([hidden])::before {
+    content: "";
+    position: absolute;
+    left: calc(-1 * clamp(18px, 3vw, 36px));
+    top: 50%;
+    width: 1px;
+    height: 0.9em;
+    transform: translateY(-50%);
+    background: rgb(10 43 39 / 0.25);
+    pointer-events: none;
+  }
 }
 .hero h1 {
   align-self: end;
@@ -233,6 +279,9 @@ footer {
 .button:hover {
   background: #14463f;
   border-color: #14463f;
+}
+.button:focus-visible {
+  outline-color: var(--ink);
 }
 .button.quiet {
   background: none;
@@ -380,6 +429,9 @@ footer {
   line-height: 1.08;
   text-wrap: wrap;
 }
+.only > .hush {
+  white-space: pre;
+}
 .only s {
   position: relative;
   display: inline-block;
@@ -401,7 +453,7 @@ footer {
 .only strong {
   display: block;
   font-weight: 400;
-  font-size: clamp(2.75rem, 2.4rem + 22cqi, 10.8rem);
+  font-size: clamp(2.75rem, 0.5rem + 14cqi, 10.8rem);
   line-height: 1.12;
 }
 .only.armed s::after {
@@ -422,14 +474,14 @@ footer {
 }
 
 .poster {
+  container-type: inline-size;
   background: var(--ink);
   color: var(--green);
 }
 .poster h3 {
   display: grid;
-  grid-template-columns: minmax(0, auto) minmax(0, auto);
-  justify-content: space-between;
-  container-type: inline-size;
+  grid-template-columns: minmax(30%, 1fr) minmax(0, max-content);
+  column-gap: clamp(1rem, 2.5cqi, 2.5rem);
   letter-spacing: 0;
 }
 .poster h3 > span {
@@ -441,22 +493,23 @@ footer {
   background-clip: text;
   -webkit-background-clip: text;
   color: transparent;
-  font-size: clamp(2.75rem, 2.5rem + 22.5cqi, 11rem);
+  font-size: clamp(2.75rem, 0.5rem + 14.2cqi, 11rem);
   line-height: 0.98;
 }
 .poster h3 > span:nth-child(2) {
-  font-size: clamp(2.7rem, 2.4rem + 22cqi, 10.75rem);
+  font-size: clamp(2.7rem, 0.5rem + 13.8cqi, 10.75rem);
   line-height: 1.04;
 }
 .poster h3 > span:nth-child(3) {
   grid-column: 1;
   align-self: end;
-  font-size: clamp(2rem, 1.75rem + 13.5cqi, 6.75rem);
+  justify-self: start;
+  font-size: clamp(2rem, 0.35rem + 8.3cqi, 6.75rem);
   line-height: 0.86;
 }
 .poster h3 > span:nth-child(4) {
   grid-column: 2;
-  font-size: clamp(3.5rem, 3.25rem + 31.5cqi, 15.25rem);
+  font-size: clamp(3.5rem, 0.6rem + 19cqi, 15.25rem);
   line-height: 0.96;
 }
 .poster h3.armed > span {
@@ -655,15 +708,61 @@ footer {
   gap: 20px;
   margin: 1.8em 0 1.6em;
 }
-.commands {
+.commands-frame {
   flex: 1;
   min-width: 0;
+  border: 1px solid #2c4b45;
+  border-radius: 10px;
+  background: #071f1c;
+}
+.commands {
+  --fade: none;
   overflow-x: auto;
+  padding: clamp(14px, 2vw, 22px) clamp(16px, 2.4vw, 28px);
   font-size: clamp(1rem, 0.7rem + 2.35vw, 1.75rem);
   line-height: 1.6;
+  scrollbar-width: thin;
+  scrollbar-color: #688b83 transparent;
+  -webkit-mask-image: var(--fade);
+  mask-image: var(--fade);
+}
+@supports selector(:has(*)) {
+  .commands-frame:has(.commands:focus-visible) {
+    outline: 3px solid currentcolor;
+    outline-offset: 4px;
+  }
+  .commands:focus-visible {
+    outline: none;
+  }
+}
+.commands::-webkit-scrollbar {
+  height: 6px;
+}
+.commands::-webkit-scrollbar-track {
+  background: transparent;
+}
+.commands::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: #688b83;
+}
+.commands[data-overflow="right"] {
+  --fade: linear-gradient(to right, #000 calc(100% - 3rem), transparent);
+}
+.commands[data-overflow="left"] {
+  --fade: linear-gradient(to right, transparent, #000 3rem);
+}
+.commands[data-overflow="both"] {
+  --fade: linear-gradient(
+    to right,
+    transparent,
+    #000 3rem,
+    #000 calc(100% - 3rem),
+    transparent
+  );
 }
 .copy button {
   flex: none;
+  min-width: 9rem;
   min-height: 44px;
   padding: 0 18px;
   border: 2px solid #688b83;
@@ -671,10 +770,17 @@ footer {
   background: none;
   color: var(--paper);
   font: 600 1rem / 1 var(--text);
+  text-align: center;
+  white-space: nowrap;
   cursor: pointer;
 }
 .copy button:hover {
   border-color: var(--paper);
+}
+.copy-status {
+  margin: -0.9em 0 1.4em;
+  color: #b9cfc6;
+  font-size: 1rem;
 }
 
 footer {
@@ -761,6 +867,11 @@ footer {
   }
   .top {
     flex-direction: column-reverse;
+    gap: 12px;
+  }
+  .top nav {
+    gap: 0 14px;
+    font-size: 0.875rem;
   }
   .reply {
     min-height: 4.8em;
@@ -772,7 +883,7 @@ footer {
   .copy {
     flex-direction: column;
   }
-  .commands {
+  .commands-frame {
     width: 100%;
   }
 }
@@ -780,9 +891,23 @@ footer {
   .asks details[open] .answer > * {
     animation: none;
   }
-  .asks details::details-content {
+  .asks details::details-content,
+  .asks summary,
+  .asks summary::after,
+  .only.seen s:nth-of-type(n)::after,
+  .poster h3.seen > span:nth-child(n) {
     transition: none;
   }
+}
+:root[data-motion="paused"] .asks details[open] .answer > * {
+  animation: none;
+}
+:root[data-motion="paused"] .asks details::details-content,
+:root[data-motion="paused"] .asks summary,
+:root[data-motion="paused"] .asks summary::after,
+:root[data-motion="paused"] .only.seen s::after,
+:root[data-motion="paused"] .poster h3.seen > span {
+  transition: none;
 }
 @media (forced-colors: active) {
   .poster h3 > span:nth-child(n) {
@@ -808,5 +933,9 @@ footer {
   }
   .only s::after {
     display: none;
+  }
+  .commands {
+    -webkit-mask-image: none;
+    mask-image: none;
   }
 }

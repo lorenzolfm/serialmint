@@ -118,6 +118,25 @@ impl Property {
     }
 
     #[must_use]
+    pub fn optional_choice(
+        name: &'static str,
+        description: &'static str,
+        choices: &[&str],
+    ) -> Self {
+        assert!(!choices.is_empty(), "{name}: an enum schema has at least one choice");
+        for (index, choice) in choices.iter().enumerate() {
+            assert!(!choices[..index].contains(choice), "{name}: duplicate choice {choice:?}");
+        }
+        let choices: Vec<serde_json::Value> =
+            choices.iter().map(|choice| serde_json::Value::from(*choice)).collect();
+        let schema = crate::json::object([
+            ("type", serde_json::Value::from("string")),
+            ("enum", serde_json::Value::Array(choices)),
+        ]);
+        Self { name, description, required: false, schema }
+    }
+
+    #[must_use]
     pub fn member<T: Member>(name: &'static str, description: &'static str) -> Self {
         Self { name, description, required: true, schema: T::schema() }
     }
@@ -153,6 +172,14 @@ impl Given {
     pub fn take<T: Argument>(&mut self, name: &'static str) -> Result<T, Invalid> {
         let read = self.0.remove(name).map_or_else(T::absent, |value| T::read(&value));
         read.map_err(|error| error.of(name))
+    }
+
+    pub fn take_optional<T>(
+        &mut self,
+        name: &'static str,
+        read: impl FnOnce(&serde_json::Value) -> Result<T, Invalid>,
+    ) -> Result<Option<T>, Invalid> {
+        self.0.remove(name).map(|value| read(&value).map_err(|error| error.of(name))).transpose()
     }
 
     pub fn finish(self) -> Result<(), Invalid> {
@@ -257,15 +284,46 @@ impl<T, const ITEMS_MAX: usize> Page<T, ITEMS_MAX> {
     pub fn new(items: Vec<T>) -> Option<Self> {
         (items.len() <= ITEMS_MAX).then_some(Self(items))
     }
+
+    #[must_use]
+    pub fn into_vec(self) -> Vec<T> {
+        self.0
+    }
+}
+
+fn page_schema<const ITEMS_MAX: usize>(items: serde_json::Value) -> serde_json::Value {
+    crate::json::object([
+        ("type", serde_json::Value::from("array")),
+        ("items", items),
+        ("maxItems", serde_json::Value::from(ITEMS_MAX)),
+    ])
+}
+
+impl<T: Argument, const ITEMS_MAX: usize> Argument for Page<T, ITEMS_MAX> {
+    fn schema() -> serde_json::Value {
+        page_schema::<ITEMS_MAX>(T::schema())
+    }
+
+    fn read(value: &serde_json::Value) -> Result<Self, Invalid> {
+        let items = value.as_array().ok_or_else(|| Invalid::new("is not an array"))?;
+        if items.len() > ITEMS_MAX {
+            return Err(Invalid::new(format!("has more than {ITEMS_MAX} items")));
+        }
+        let mut parsed = Vec::with_capacity(items.len());
+        for (index, item) in items.iter().enumerate() {
+            let item =
+                T::read(item).map_err(|error| Invalid::new(format!("item {index} {error}")))?;
+            parsed.push(item);
+        }
+        assert_eq!(parsed.len(), items.len());
+        assert!(parsed.len() <= ITEMS_MAX);
+        Ok(Self(parsed))
+    }
 }
 
 impl<T: Member, const ITEMS_MAX: usize> Member for Page<T, ITEMS_MAX> {
     fn schema() -> serde_json::Value {
-        crate::json::object([
-            ("type", serde_json::Value::from("array")),
-            ("items", T::schema()),
-            ("maxItems", serde_json::Value::from(ITEMS_MAX)),
-        ])
+        page_schema::<ITEMS_MAX>(T::schema())
     }
 
     fn write(self) -> serde_json::Value {

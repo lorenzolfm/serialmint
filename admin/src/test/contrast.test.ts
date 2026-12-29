@@ -45,6 +45,27 @@ function contrast(first: string, second: string): number {
 	return (lighter + 0.05) / (darker + 0.05);
 }
 
+const HEX_COLOR = /^#[0-9a-f]{6}$/i;
+
+function composite(foreground: string, background: string, opacity: number): string {
+	expect(foreground).toMatch(HEX_COLOR);
+	expect(background).toMatch(HEX_COLOR);
+	expect(Number.isFinite(opacity)).toBe(true);
+	expect(opacity).toBeGreaterThanOrEqual(0);
+	expect(opacity).toBeLessThanOrEqual(1);
+	const channels = [0, 2, 4].map((offset) => {
+		const foregroundChannel = Number.parseInt(foreground.slice(1 + offset, 3 + offset), 16);
+		const backgroundChannel = Number.parseInt(background.slice(1 + offset, 3 + offset), 16);
+		const blended = Math.round(foregroundChannel * opacity + backgroundChannel * (1 - opacity));
+		expect(blended).toBeGreaterThanOrEqual(0);
+		expect(blended).toBeLessThanOrEqual(255);
+		return blended.toString(16).padStart(2, '0');
+	});
+	const result = `#${channels.join('')}`;
+	expect(result).toMatch(HEX_COLOR);
+	return result;
+}
+
 const tokens = parseTokens(appCss);
 
 function color(name: string, scheme: Scheme): string {
@@ -109,6 +130,22 @@ describe('WCAG 2.2 SC 1.4.11 non-text contrast', () => {
 			contrast(color('--control-line', scheme), color('--surface', scheme))
 		).toBeGreaterThanOrEqual(3);
 		expect(contrast(color('--mark', scheme), color('--track', scheme))).toBeGreaterThanOrEqual(3);
+	});
+
+	test.each(schemes)('bar chart dimmed and active bars meet 3:1 in %s mode', (scheme) => {
+		expect(barChart).toMatch(/\tpath\s*\{\s*fill:\s*var\(--mark\);\s*\}/);
+		expect(barChart).toMatch(/\tpath\[data-state='active'\]\s*\{\s*fill:\s*var\(--accent\);\s*\}/);
+		const dimOpacity = barChart.match(
+			/\tpath\[data-state='dim'\]\s*\{\s*opacity:\s*([0-9]+(?:\.[0-9]+)?|\.[0-9]+);\s*\}/
+		)?.[1];
+		expect(dimOpacity).toBeDefined();
+		const opacity = Number(dimOpacity);
+		expect(opacity).toBeGreaterThan(0);
+		expect(opacity).toBeLessThanOrEqual(1);
+		const surface = color('--surface', scheme);
+		const dimmed = composite(color('--mark', scheme), surface, opacity);
+		expect(contrast(dimmed, surface)).toBeGreaterThanOrEqual(3);
+		expect(contrast(color('--accent', scheme), surface)).toBeGreaterThanOrEqual(3);
 	});
 
 	test('an invalid checkbox or radio still shows the focus ring', () => {

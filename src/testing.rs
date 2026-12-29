@@ -252,6 +252,7 @@ impl Served {
             database: pool.clone(),
             cipher: std::sync::Arc::clone(&cipher),
             crons: handlers::mcp::Crons(shared_schedule),
+            outbox_addresses: serialmint::messages::ADDRESSES,
             reserves: std::sync::Arc::clone(&reserves),
             paying_account: Some(std::sync::Arc::clone(&paying_account)),
             operator_info: std::sync::Arc::clone(&operator_info),

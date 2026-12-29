@@ -1,9 +1,10 @@
-import { render, screen, waitFor, within } from '@testing-library/svelte';
+import { Code } from '@connectrpc/connect';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { afterEach, expect, test, vi } from 'vitest';
 import { methodPath } from '#lib/api/client.ts';
 import PermissionsPanel from '#lib/components/PermissionsPanel.svelte';
 import { notice } from '#lib/state/notice.svelte.ts';
-import { OTHER, at, passkey, sent, signedIn } from './backend.ts';
+import { ME, OTHER, at, passkey, refusal, sent, signedIn } from './backend.ts';
 import { choose, dialog, press, submit, tick, type } from './page.ts';
 
 const ADMINS = ['ListPermissions', 'GrantPermission', 'RevokePermission'] as const;
@@ -270,4 +271,136 @@ test('permanent grants still submit never without requiring an expiry', async ()
 		expiry: { case: 'never', value: {} },
 		proof: PASSKEY_PROOF
 	});
+});
+
+test('deactivated admin renders read-only banner and hides grant and revoke controls', async () => {
+	const onclose = vi.fn();
+	await signedIn(ADMINS, {
+		listPermissions: ({ status }) =>
+			status?.kind.case === 'past'
+				? {
+						permissions: [
+							{
+								method: methodPath('SetControls'),
+								revocation: { at: at('2026-12-01T00:00:00Z'), by: ME }
+							}
+						]
+					}
+				: {
+						permissions: [
+							{ method: methodPath('ListKeysets'), granter: { case: 'atCreation', value: {} } }
+						]
+					}
+	});
+	render(PermissionsPanel, { publicId: OTHER, deactivated: true, onclose });
+
+	await screen.findByText('ListKeysets');
+	expect(
+		screen.getByText('This admin is deactivated. Permissions cannot be granted or revoked.')
+	).toBeTruthy();
+	expect(screen.queryByRole('button', { name: 'Grant a permission' })).toBeNull();
+	expect(screen.queryByRole('button', { name: /^Revoke/ })).toBeNull();
+	const headers = within(screen.getByRole('table'))
+		.getAllByRole('columnheader')
+		.map((header) => header.textContent?.trim());
+	expect(headers).toEqual(['Permission', 'Granted', 'Ends']);
+
+	await fireEvent.click(screen.getByText('Past permissions'));
+	expect(await screen.findByText('SetControls')).toBeTruthy();
+
+	await press('Close');
+	expect(onclose).toHaveBeenCalledOnce();
+});
+
+test('active non-self admin keeps grant and revoke controls alongside Close', async () => {
+	const onclose = vi.fn();
+	await signedIn(ADMINS, {
+		listPermissions: () => ({
+			permissions: [{ method: methodPath('ListKeysets'), granter: { case: 'host', value: {} } }]
+		})
+	});
+	render(PermissionsPanel, { publicId: OTHER, deactivated: false, onclose });
+
+	await screen.findByText('ListKeysets');
+	expect(screen.queryByText(/This admin is deactivated/)).toBeNull();
+	expect(screen.getByRole('button', { name: 'Grant a permission' })).toBeTruthy();
+	expect(screen.getByRole('button', { name: 'Revoke ListKeysets' })).toBeTruthy();
+	expect(screen.getByRole('button', { name: 'Close' })).toBeTruthy();
+});
+
+test('NO_ACTIVE_ADMIN on grant switches panel to read-only and notifies parent', async () => {
+	passkey();
+	const ondeactivated = vi.fn();
+	await signedIn(ADMINS, {
+		listPermissions: () => ({
+			permissions: [{ method: methodPath('ListKeysets'), granter: { case: 'host', value: {} } }]
+		}),
+		grantPermission: () => {
+			throw refusal('NO_ACTIVE_ADMIN', 'not active', Code.NotFound);
+		}
+	});
+	render(PermissionsPanel, { publicId: OTHER, ondeactivated });
+
+	await screen.findByText('ListKeysets');
+	await press('Grant a permission');
+	const modal = dialog();
+	await choose('Permission', 'GetSolvency', modal);
+	await submit(modal);
+
+	await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+	expect(ondeactivated).toHaveBeenCalledExactlyOnceWith(OTHER);
+	expect(
+		screen.getByText('This admin is deactivated. Permissions cannot be granted or revoked.')
+	).toBeTruthy();
+	expect(screen.queryByRole('button', { name: 'Grant a permission' })).toBeNull();
+	expect(screen.queryByRole('button', { name: /^Revoke/ })).toBeNull();
+	expect(notice.text).toBe('That admin account is not active. Reload Admins to check its status.');
+});
+
+test('NO_ACTIVE_ADMIN on revoke switches panel to read-only and notifies parent', async () => {
+	passkey();
+	const ondeactivated = vi.fn();
+	await signedIn(ADMINS, {
+		listPermissions: () => ({
+			permissions: [{ method: methodPath('SetControls'), granter: { case: 'host', value: {} } }]
+		}),
+		revokePermission: () => {
+			throw refusal('NO_ACTIVE_ADMIN', 'not active', Code.NotFound);
+		}
+	});
+	render(PermissionsPanel, { publicId: OTHER, ondeactivated });
+
+	await screen.findByText('SetControls');
+	await press('Revoke SetControls');
+	await submit(dialog());
+
+	await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+	expect(ondeactivated).toHaveBeenCalledExactlyOnceWith(OTHER);
+	expect(
+		screen.getByText('This admin is deactivated. Permissions cannot be granted or revoked.')
+	).toBeTruthy();
+	expect(screen.queryByRole('button', { name: 'Grant a permission' })).toBeNull();
+	expect(screen.queryByRole('button', { name: /^Revoke/ })).toBeNull();
+});
+
+test('turning deactivated true closes an open dialog and switches to read-only', async () => {
+	await signedIn(ADMINS, {
+		listPermissions: () => ({
+			permissions: [{ method: methodPath('SetControls'), granter: { case: 'host', value: {} } }]
+		})
+	});
+	const view = render(PermissionsPanel, { publicId: OTHER, deactivated: false });
+
+	await screen.findByText('SetControls');
+	await press('Revoke SetControls');
+	expect(dialog()).toBeTruthy();
+
+	await view.rerender({ publicId: OTHER, deactivated: true });
+
+	await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+	expect(
+		screen.getByText('This admin is deactivated. Permissions cannot be granted or revoked.')
+	).toBeTruthy();
+	expect(screen.queryByRole('button', { name: 'Grant a permission' })).toBeNull();
+	expect(screen.queryByRole('button', { name: /^Revoke/ })).toBeNull();
 });
