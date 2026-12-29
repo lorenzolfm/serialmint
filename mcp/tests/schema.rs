@@ -19,6 +19,12 @@ mcp::input! {
     }
 }
 
+mcp::input! {
+    struct Listed {
+        flags: mcp::schema::Page<bool, 2> = "The flags",
+    }
+}
+
 mcp::output! {
     struct Answered {
         texts: mcp::schema::Page<mcp::schema::Excerpt<3>, 2> = "The texts",
@@ -114,6 +120,39 @@ fn a_switch_is_true_or_false_and_nothing_else() {
 }
 
 #[test]
+fn a_page_argument_is_bounded_and_returns_its_items() {
+    let expected = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "flags": {
+                "type": "array",
+                "items": { "type": "boolean" },
+                "maxItems": 2,
+                "description": "The flags",
+            },
+        },
+        "required": ["flags"],
+        "additionalProperties": false,
+    });
+    assert_eq!(Listed::schema(), expected);
+    let read = |arguments: serde_json::Value| {
+        let arguments = mcp::testing::arguments(arguments).unwrap();
+        Listed::read(arguments).map(|listed| listed.flags.into_vec()).map_err(|e| e.to_string())
+    };
+    assert_eq!(read(serde_json::json!({ "flags": [] })), Ok(vec![]));
+    assert_eq!(read(serde_json::json!({ "flags": [true, false] })), Ok(vec![true, false]));
+    assert_eq!(
+        read(serde_json::json!({ "flags": [true, false, true] })),
+        Err("flags has more than 2 items".to_owned())
+    );
+    assert_eq!(read(serde_json::json!({ "flags": true })), Err("flags is not an array".to_owned()));
+    assert_eq!(
+        read(serde_json::json!({ "flags": [1] })),
+        Err("flags item 0 is not a boolean".to_owned())
+    );
+}
+
+#[test]
 fn an_answer_is_written_as_its_schema_says() {
     let excerpt = mcp::schema::Excerpt::of;
     let texts = mcp::schema::Page::new(vec![excerpt("abcd"), excerpt("é")]).unwrap();
@@ -160,6 +199,23 @@ fn the_checker_refuses_what_a_schema_does() {
         (serde_json::json!({ "other": 1 }), false),
         (serde_json::json!({ "at": "2026-12-22T01:02:03Z" }), true),
         (serde_json::json!({ "at": "2026-12-22T01:02:03.45Z" }), true),
+        (serde_json::json!({ "at": "0001-01-01T00:00:00Z" }), true),
+        (serde_json::json!({ "at": "0000-01-01T00:00:00Z" }), false),
+        (serde_json::json!({ "at": "2000-02-29T00:00:00Z" }), true),
+        (serde_json::json!({ "at": "2024-02-29T00:00:00Z" }), true),
+        (serde_json::json!({ "at": "2100-02-29T00:00:00Z" }), false),
+        (serde_json::json!({ "at": "2026-02-28T00:00:00Z" }), true),
+        (serde_json::json!({ "at": "2026-02-29T00:00:00Z" }), false),
+        (serde_json::json!({ "at": "2026-04-30T00:00:00Z" }), true),
+        (serde_json::json!({ "at": "2026-04-31T00:00:00Z" }), false),
+        (serde_json::json!({ "at": "2026-01-00T00:00:00Z" }), false),
+        (serde_json::json!({ "at": "2026-00-01T00:00:00Z" }), false),
+        (serde_json::json!({ "at": "2026-13-01T00:00:00Z" }), false),
+        (serde_json::json!({ "at": "2026-01-01T23:59:59.123456789Z" }), true),
+        (serde_json::json!({ "at": "2026-01-01T24:00:00Z" }), false),
+        (serde_json::json!({ "at": "2026-01-01T00:60:00Z" }), false),
+        (serde_json::json!({ "at": "2026-01-01T00:00:60Z" }), false),
+        (serde_json::json!({ "at": "2026-01-01T00:00:00.1234567890Z" }), false),
         (serde_json::json!({ "at": "2026-12-22T01:02:03.Z" }), false),
         (serde_json::json!({ "at": "2026-12-22T01:02:03" }), false),
         (serde_json::json!({ "at": "2026-12-22 01:02:03Z" }), false),
@@ -206,4 +262,25 @@ fn the_generator_reaches_each_end_of_what_a_schema_allows() {
     assert_eq!(most, serde_json::json!(false));
     let most = mcp::testing::generate(&schema, &mut |below| below - 1);
     assert_eq!(most, serde_json::json!({ "text": "xxxxy" }));
+    let at = serde_json::json!({ "type": "string", "format": "date-time" });
+    assert_eq!(mcp::testing::generate(&at, &mut |_| 0), serde_json::json!("0001-01-01T00:00:00Z"));
+    assert_eq!(
+        mcp::testing::generate(&at, &mut |below| below - 1),
+        serde_json::json!("9999-12-28T23:59:59.999999999Z")
+    );
+    let list =
+        serde_json::json!({ "type": "array", "items": { "type": "boolean" }, "maxItems": 2 });
+    assert_eq!(mcp::testing::generate(&list, &mut |_| 0), serde_json::json!([]));
+    assert_eq!(
+        mcp::testing::generate(&list, &mut |below| below - 1),
+        serde_json::json!([false, false])
+    );
+    let choice = serde_json::json!({ "type": "string", "enum": ["one", "two"] });
+    assert_eq!(mcp::testing::generate(&choice, &mut |_| 0), serde_json::json!("one"));
+    assert_eq!(mcp::testing::generate(&choice, &mut |below| below - 1), serde_json::json!("two"));
+    let either = serde_json::json!({
+        "anyOf": [{ "type": "string", "enum": ["a"] }, { "type": "string", "enum": ["b"] }],
+    });
+    assert_eq!(mcp::testing::generate(&either, &mut |_| 0), serde_json::json!("a"));
+    assert_eq!(mcp::testing::generate(&either, &mut |below| below - 1), serde_json::json!("b"));
 }

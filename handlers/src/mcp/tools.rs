@@ -402,8 +402,14 @@ mod tests {
                 "{bad_code}"
             );
         }
+        assert_eq!(read_by(logs, &serde_json::json!({ "from": "0001-01-01T00:00:00Z" })), Ok(()));
         for bad_time in [
             "0000-01-01T00:00:00Z",
+            "2026/01-01T00:00:00Z",
+            "2026-01/01T00:00:00Z",
+            "2026-01-01 00:00:00Z",
+            "2026-01-01T00-00:00Z",
+            "2026-01-01T00:00-00Z",
             "2026-02-29T00:00:00Z",
             "2026-13-01T00:00:00Z",
             "2026-01-01T24:00:00Z",
@@ -450,6 +456,14 @@ mod tests {
         for text in ["-1:1", "+1:1", " 1:1", ":1", &format!("{}:1", "1".repeat(17))] {
             assert_eq!(parse(text), None, "{text}");
         }
+    }
+
+    #[test]
+    fn a_timestamp_argument_preserves_fractional_nanoseconds() {
+        let value = serde_json::json!("2026-12-29T12:34:56.123456789Z");
+        let parsed =
+            <crate::mcp::tools::members::Timestamp as mcp::schema::Argument>::read(&value).unwrap();
+        assert_eq!(parsed.at().nanosecond(), 123_456_789);
     }
 
     proptest::proptest! {
