@@ -258,6 +258,7 @@ function letters(heading, word) {
   const walk = document.createTreeWalker(heading, NodeFilter.SHOW_TEXT);
   while (walk.nextNode()) {
     const text = walk.currentNode;
+    if (text.parentElement?.closest(".word, .hush")) continue;
     const start = text.data.indexOf(word);
     if (start < 0) continue;
     const dot = word.endsWith(".") ? word.length - 1 : word.indexOf("i");
@@ -266,8 +267,13 @@ function letters(heading, word) {
     middle.splitText(word.length);
     const whole = document.createElement("span");
     whole.className = "word";
+    const label = document.createElement("span");
+    label.className = "hush";
+    label.textContent = word;
+    whole.append(label);
     const parts = [...word].map((letter) => {
       const part = document.createElement("span");
+      part.setAttribute("aria-hidden", "true");
       part.textContent = letter;
       whole.append(part);
       return part;
@@ -745,7 +751,6 @@ async function mint() {
       }
       return { slots, trigger: till, till };
     }
-    heading.setAttribute("aria-label", heading.textContent.replace(/\s+/g, " ").trim());
     const slots = heading.dataset.coin.split(" ").map((word) => letters(heading, word));
     return { slots, trigger: slots[0].slot };
   });
