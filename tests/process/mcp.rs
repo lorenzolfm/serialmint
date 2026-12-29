@@ -87,7 +87,17 @@ async fn call(
     revision: &str,
     tool: &str,
 ) -> serde_json::Value {
-    let params = serde_json::json!({ "name": tool, "arguments": {} });
+    call_with(address, token, revision, tool, serde_json::json!({})).await
+}
+
+async fn call_with(
+    address: std::net::SocketAddr,
+    token: &str,
+    revision: &str,
+    tool: &str,
+    arguments: serde_json::Value,
+) -> serde_json::Value {
+    let params = serde_json::json!({ "name": tool, "arguments": arguments });
     ask(address, token, revision, "tools/call", params).await.result()
 }
 
@@ -520,4 +530,137 @@ async fn list_mcp_calls_enforces_permission_logs_itself_and_returns_decrypted_ca
     assert_eq!(codes, vec![Some(7), Some(0)]);
 
     booted.terminate().await.well();
+}
+
+#[tokio::test]
+async fn list_admin_logs_filters_end_to_end_without_leaking_secrets() {
+    let test_database = database::testing::test_database().await;
+    crate::telemetry::disable_quote_and_solvency_crons(test_database.url()).await;
+    let test = "mcp_list_admin_logs_filters";
+    let booted =
+        crate::booted::Booted::start(test, test_database.url(), &[crate::MCP_SOCKET]).await;
+    let mcp_address = booted.mcp_address().await;
+    let url = format!("http://{}", booted.admin_address);
+    let mut client = crate::telemetry::AdminClient::connect(url).await.unwrap();
+    let session = admin(test, test_database.url(), &mut client).await;
+    let dismiss =
+        crate::admin_proto::DismissMessageRequest { id: i64::MAX, reason: REASON.to_owned() };
+    let refused =
+        client.dismiss_message(crate::telemetry::with_token(dismiss, &session)).await.err();
+    assert_eq!(refused.unwrap().code(), tonic::Code::FailedPrecondition);
+    let made = token(&mut client, &session, "filter-token").await;
+
+    let all = call_with(
+        mcp_address,
+        &made.token,
+        MODERN,
+        "list_admin_logs",
+        serde_json::json!({ "page_size": 100 }),
+    )
+    .await;
+    assert_eq!(all["isError"], false, "{all}");
+    let all_logs = all["structuredContent"]["logs"].as_array().unwrap();
+    let dismissed = all_logs
+        .iter()
+        .find(|log| log["method"] == "/serialmint.admin.v1.AdminService/DismissMessage")
+        .unwrap();
+    let admin_public_id = dismissed["admin_public_id"].as_str().unwrap();
+    let dismissed_at = dismissed["at"].as_str().unwrap();
+
+    let by_method = call_with(
+        mcp_address,
+        &made.token,
+        MODERN,
+        "list_admin_logs",
+        serde_json::json!({
+            "methods": ["DismissMessage", "/serialmint.admin.v1.AdminService/DismissMessage"],
+        }),
+    )
+    .await;
+    assert_eq!(by_method["isError"], false, "{by_method}");
+    let method_logs = by_method["structuredContent"]["logs"].as_array().unwrap();
+    assert_eq!(method_logs.len(), 1, "{by_method}");
+    assert_eq!(method_logs[0]["id"], dismissed["id"]);
+
+    let by_code = call_with(
+        mcp_address,
+        &made.token,
+        MODERN,
+        "list_admin_logs",
+        serde_json::json!({
+            "response_codes": ["FAILED_PRECONDITION", "FAILED_PRECONDITION"],
+        }),
+    )
+    .await;
+    assert_eq!(by_code["isError"], false, "{by_code}");
+    let code_logs = by_code["structuredContent"]["logs"].as_array().unwrap();
+    assert_eq!(code_logs.len(), 1, "{by_code}");
+    assert_eq!(code_logs[0]["response_code"], "FAILED_PRECONDITION");
+
+    let by_admin = call_with(
+        mcp_address,
+        &made.token,
+        MODERN,
+        "list_admin_logs",
+        serde_json::json!({ "admin_public_id": admin_public_id }),
+    )
+    .await;
+    assert_eq!(by_admin["isError"], false, "{by_admin}");
+    let admin_logs = by_admin["structuredContent"]["logs"].as_array().unwrap();
+    assert!(!admin_logs.is_empty(), "{by_admin}");
+    assert!(admin_logs.iter().all(|log| log["admin_public_id"] == admin_public_id));
+
+    let other_admin = call_with(
+        mcp_address,
+        &made.token,
+        MODERN,
+        "list_admin_logs",
+        serde_json::json!({ "admin_public_id": "0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b" }),
+    )
+    .await;
+    assert_eq!(other_admin["isError"], false, "{other_admin}");
+    assert_eq!(other_admin["structuredContent"]["logs"].as_array().unwrap().len(), 0);
+
+    let by_time = call_with(
+        mcp_address,
+        &made.token,
+        MODERN,
+        "list_admin_logs",
+        serde_json::json!({
+            "methods": ["DismissMessage"],
+            "admin_public_id": admin_public_id,
+            "response_codes": ["FAILED_PRECONDITION"],
+            "from": dismissed_at,
+            "to": dismissed_at,
+        }),
+    )
+    .await;
+    assert_eq!(by_time["isError"], false, "{by_time}");
+    let time_logs = by_time["structuredContent"]["logs"].as_array().unwrap();
+    assert_eq!(time_logs.len(), 1, "{by_time}");
+    assert_eq!(time_logs[0]["id"], dismissed["id"]);
+
+    let inverted = call_with(
+        mcp_address,
+        &made.token,
+        MODERN,
+        "list_admin_logs",
+        serde_json::json!({
+            "from": "2026-01-02T00:00:00Z",
+            "to": "2026-01-01T00:00:00Z",
+        }),
+    )
+    .await;
+    assert_eq!(inverted["isError"], true, "{inverted}");
+    assert_eq!(inverted["content"][0]["text"], "from must not be after to");
+
+    let ended = booted.terminate().await;
+    ended.well();
+
+    let token_secret = made.token.strip_prefix("serialmint_mcp_").unwrap();
+    for secret in [EMAIL, PASSWORD, REASON, session.as_str(), token_secret] {
+        for answer in [&all, &by_method, &by_code, &by_admin, &other_admin, &by_time, &inverted] {
+            assert!(!answer.to_string().contains(secret), "{secret}: {answer}");
+        }
+    }
 }

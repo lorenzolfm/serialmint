@@ -257,6 +257,35 @@ impl<T, const ITEMS_MAX: usize> Page<T, ITEMS_MAX> {
     pub fn new(items: Vec<T>) -> Option<Self> {
         (items.len() <= ITEMS_MAX).then_some(Self(items))
     }
+
+    #[must_use]
+    pub fn into_vec(self) -> Vec<T> {
+        self.0
+    }
+}
+
+impl<T: Argument, const ITEMS_MAX: usize> Argument for Page<T, ITEMS_MAX> {
+    fn schema() -> serde_json::Value {
+        crate::json::object([
+            ("type", serde_json::Value::from("array")),
+            ("items", T::schema()),
+            ("maxItems", serde_json::Value::from(ITEMS_MAX)),
+        ])
+    }
+
+    fn read(value: &serde_json::Value) -> Result<Self, Invalid> {
+        let items = value.as_array().ok_or_else(|| Invalid::new("is not an array"))?;
+        if items.len() > ITEMS_MAX {
+            return Err(Invalid::new(format!("has more than {ITEMS_MAX} items")));
+        }
+        let mut parsed = Vec::with_capacity(items.len());
+        for (index, item) in items.iter().enumerate() {
+            let item =
+                T::read(item).map_err(|error| Invalid::new(format!("item {index} {error}")))?;
+            parsed.push(item);
+        }
+        Ok(Self(parsed))
+    }
 }
 
 impl<T: Member, const ITEMS_MAX: usize> Member for Page<T, ITEMS_MAX> {
