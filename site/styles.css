@@ -425,15 +425,14 @@ footer {
 }
 
 .poster {
+  container-type: inline-size;
   background: var(--ink);
   color: var(--green);
 }
 .poster h3 {
   display: grid;
-  grid-template-columns: minmax(0, auto) minmax(0, max-content);
+  grid-template-columns: minmax(30%, 1fr) minmax(0, max-content);
   column-gap: clamp(1rem, 2.5cqi, 2.5rem);
-  justify-content: space-between;
-  container-type: inline-size;
   letter-spacing: 0;
 }
 .poster h3 > span {
@@ -455,6 +454,7 @@ footer {
 .poster h3 > span:nth-child(3) {
   grid-column: 1;
   align-self: end;
+  justify-self: start;
   font-size: clamp(2rem, 0.35rem + 8.3cqi, 6.75rem);
   line-height: 0.86;
 }
