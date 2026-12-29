@@ -284,3 +284,55 @@ fn the_generator_reaches_each_end_of_what_a_schema_allows() {
     assert_eq!(mcp::testing::generate(&either, &mut |_| 0), serde_json::json!("a"));
     assert_eq!(mcp::testing::generate(&either, &mut |below| below - 1), serde_json::json!("b"));
 }
+
+#[test]
+fn optional_choice_builds_an_optional_enum_schema_and_take_optional_reads_it() {
+    let schema = mcp::schema::object(vec![mcp::schema::Property::optional_choice(
+        "address",
+        "Which handler",
+        &["alpha", "beta"],
+    )]);
+    assert_eq!(
+        schema,
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "address": {
+                    "type": "string",
+                    "enum": ["alpha", "beta"],
+                    "description": "Which handler",
+                },
+            },
+            "required": [],
+            "additionalProperties": false,
+        })
+    );
+    let read = |value: serde_json::Value| {
+        let mut given = mcp::testing::arguments(value).unwrap().given();
+        let taken = given.take_optional("address", |raw| match raw.as_str() {
+            Some("alpha") => Ok(1_u8),
+            Some("beta") => Ok(2_u8),
+            _ => Err(mcp::schema::Invalid::new("is unknown")),
+        })?;
+        given.finish()?;
+        Ok::<_, mcp::schema::Invalid>(taken)
+    };
+    assert_eq!(read(serde_json::json!({})), Ok(None));
+    assert_eq!(read(serde_json::json!({ "address": "beta" })), Ok(Some(2)));
+    assert_eq!(
+        read(serde_json::json!({ "address": "gamma" })).unwrap_err().to_string(),
+        "address is unknown"
+    );
+}
+
+#[test]
+#[should_panic(expected = "an enum schema has at least one choice")]
+fn optional_choice_rejects_empty_choices() {
+    drop(mcp::schema::Property::optional_choice("address", "Which handler", &[]));
+}
+
+#[test]
+#[should_panic(expected = "duplicate choice")]
+fn optional_choice_rejects_duplicate_choices() {
+    drop(mcp::schema::Property::optional_choice("address", "Which handler", &["alpha", "alpha"]));
+}

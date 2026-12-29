@@ -37,6 +37,11 @@ const _: () = {
     assert!(RESPONSE_CODES_ASKED_MAX == crate::mcp::tools::members::ResponseCode::ALL.len());
     assert!(CRONS_MAX == database::queries::crons::SWITCHES_MAX);
     assert!(WORDS_CHARACTERS_MAX >= database::queries::outbox::ADDRESS_SIZE_MAX);
+    assert!(
+        database::queries::outbox::ADDRESSES_MAX
+            * (database::queries::outbox::ADDRESS_SIZE_MAX + 2)
+            < crate::mcp::tools::ANSWER_BYTES_MAX
+    );
     assert!(WORDS_CHARACTERS_MAX >= database::queries::cron_runs::KEY_SIZE_MAX);
     assert!(MOTD_CHARACTERS_MAX <= features::info::MOTD_BYTES_MAX);
 };
@@ -720,10 +725,52 @@ impl crate::mcp::tools::Tool for features::mcp_tools::ListCrons {
     }
 }
 
-mcp::input! {
-    pub struct ListDeadMessagesInput {
-        after: Option<crate::mcp::tools::members::RowId> =
-            "The next_after of the page before; the first page if left out",
+const DEAD_MESSAGE_ADDRESS_DESCRIPTION: &str =
+    "Only list dead messages for this outbox address; every address if left out";
+
+const DEAD_MESSAGE_AFTER_DESCRIPTION: &str =
+    "The next_after of the page before; the first page if left out";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListDeadMessagesInput {
+    pub address: Option<features::outbox::Address>,
+    pub after: Option<database::queries::outbox::MessageId>,
+}
+
+impl crate::mcp::tools::ToolInput for ListDeadMessagesInput {
+    fn schema(outbox_addresses: &[features::outbox::Address]) -> serde_json::Value {
+        crate::mcp::tools::check_outbox_addresses(outbox_addresses);
+        let mut properties = Vec::with_capacity(2);
+        if !outbox_addresses.is_empty() {
+            let choices: Vec<&str> = outbox_addresses.iter().map(|address| address.get()).collect();
+            properties.push(mcp::schema::Property::optional_choice(
+                "address",
+                DEAD_MESSAGE_ADDRESS_DESCRIPTION,
+                &choices,
+            ));
+        }
+        properties.push(
+            mcp::schema::Property::argument::<Option<crate::mcp::tools::members::RowId>>(
+                "after",
+                DEAD_MESSAGE_AFTER_DESCRIPTION,
+            ),
+        );
+        mcp::schema::object(properties)
+    }
+
+    fn read(
+        outbox_addresses: &[features::outbox::Address],
+        arguments: mcp::Arguments,
+    ) -> Result<Self, mcp::schema::Invalid> {
+        crate::mcp::tools::check_outbox_addresses(outbox_addresses);
+        let mut given = arguments.given();
+        let address = given.take_optional("address", |value| {
+            parse_handled_outbox_address(outbox_addresses, value)
+        })?;
+        let after: Option<crate::mcp::tools::members::RowId> = given.take("after")?;
+        given.finish()?;
+        let after = after.map(|after| database::queries::outbox::MessageId::new(after.get()));
+        Ok(Self { address, after })
     }
 }
 
@@ -789,15 +836,36 @@ fn dead_messages_answer(
     })
 }
 
+fn parse_handled_outbox_address(
+    handled: &[features::outbox::Address],
+    value: &serde_json::Value,
+) -> Result<features::outbox::Address, mcp::schema::Invalid> {
+    crate::mcp::tools::check_outbox_addresses(handled);
+    let matched =
+        value.as_str().and_then(|raw| handled.iter().copied().find(|known| known.get() == raw));
+    matched.ok_or_else(|| mcp::schema::Invalid::new(unknown_outbox_address(handled)))
+}
+
+fn unknown_outbox_address(handled: &[features::outbox::Address]) -> String {
+    crate::mcp::tools::check_outbox_addresses(handled);
+    if handled.is_empty() {
+        return "is not a handled outbox address; this server handles no outbox addresses"
+            .to_owned();
+    }
+    let handled: Vec<_> = handled.iter().map(|address| address.get()).collect();
+    format!("is not a handled outbox address; this server handles: {}", handled.join(", "))
+}
+
 impl crate::mcp::tools::Tool for features::mcp_tools::ListDeadMessages {
     type Input = ListDeadMessagesInput;
     type Output = ListDeadMessagesOutput;
 
     const TITLE: &'static str = "List dead messages";
     const DESCRIPTION: &'static str = "Lists the outbox messages that failed their last try and \
-        wait for an admin, at most 100 at a time. What a message holds and why it failed are left \
-        out, as each can hold a secret: an admin reads them with serialmint admin messages \
-        list-dead. For the next page, call it again with after set to the answer's next_after.";
+        wait for an admin, at most 100 at a time, optionally filtered to one outbox address. What \
+        a message holds and why it failed are left out, as each can hold a secret: an admin reads \
+        them with serialmint admin messages list-dead. For the next page, call it again with \
+        after set to the answer's next_after.";
     const TRANSACTIONS: u16 = 1;
 
     async fn call(
@@ -805,12 +873,18 @@ impl crate::mcp::tools::Tool for features::mcp_tools::ListDeadMessages {
         caller: features::mcp_calls::Caller<Self>,
         input: Self::Input,
     ) -> crate::mcp::tools::Called<Self::Output> {
-        let ListDeadMessagesInput { after } = input;
-        let after = after.map(|after| database::queries::outbox::MessageId::new(after.get()));
+        crate::mcp::tools::check_outbox_addresses(state.outbox_addresses);
+        let ListDeadMessagesInput { address, after } = input;
+        assert!(
+            address.is_none_or(|address| state.outbox_addresses.contains(&address)),
+            "{address:?}: address is handled by this server"
+        );
         let listed = state.database.read(async move |connection| {
             let permitted = caller.permitted();
-            features::admin_outbox::list_dead_messages_metadata(connection, permitted, None, after)
-                .await
+            features::admin_outbox::list_dead_messages_metadata(
+                connection, permitted, address, after,
+            )
+            .await
         });
         match listed.await {
             Ok(listed) => answered(dead_messages_answer(listed)),
@@ -1544,6 +1618,39 @@ mod tests {
                 (&true.into(), &().into())
             );
         }
+    }
+
+    #[test]
+    fn unknown_outbox_address_lists_handled_addresses_or_says_none() {
+        use crate::mcp::tools::ToolInput as _;
+
+        assert_eq!(
+            crate::mcp::tools::answers::unknown_outbox_address(&[]),
+            "is not a handled outbox address; this server handles no outbox addresses"
+        );
+        let handled = [
+            features::outbox::Address::new("mint-invoice-requested"),
+            features::outbox::Address::new("melt-pay-requested"),
+        ];
+        assert_eq!(
+            crate::mcp::tools::answers::unknown_outbox_address(&handled),
+            "is not a handled outbox address; this server handles: \
+             mint-invoice-requested, melt-pay-requested"
+        );
+        let args = mcp::testing::arguments(serde_json::json!({
+            "address": "melt-pay-requested",
+            "after": "42",
+        }))
+        .unwrap();
+        let parsed =
+            crate::mcp::tools::answers::ListDeadMessagesInput::read(&handled, args).unwrap();
+        assert_eq!(parsed.address, Some(features::outbox::Address::new("melt-pay-requested")));
+        assert_eq!(
+            parsed.after,
+            Some(database::queries::outbox::MessageId::new(
+                database::types::PositiveBigint::try_from(42).unwrap()
+            ))
+        );
     }
 
     #[test]

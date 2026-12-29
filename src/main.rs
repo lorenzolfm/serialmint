@@ -421,6 +421,7 @@ async fn serve(
                 database: database.pool(),
                 cipher: std::sync::Arc::clone(&cipher),
                 crons: handlers::mcp::Crons(schedule),
+                outbox_addresses: serialmint::messages::ADDRESSES,
                 reserves: std::sync::Arc::clone(&reserves),
                 paying_account: paying_account.clone(),
                 operator_info: std::sync::Arc::clone(&operator_info),
