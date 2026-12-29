@@ -145,6 +145,15 @@ impl<L: features::solvency::ReserveBalance> features::solvency::ReserveBalance f
     }
 }
 
+impl Measured<crate::lightning::LndClient> {
+    #[must_use]
+    pub fn paying_account(&self) -> Option<Measured<crate::lightning::PayingAccountClient>> {
+        self.inner
+            .paying_account()
+            .map(|account| Measured { inner: account, duration: self.duration.clone() })
+    }
+}
+
 impl<L: features::solvency::PayingAccount> features::solvency::PayingAccount for Measured<L> {
     fn balance_satoshis(&self) -> features::solvency::PayingAccountFuture<'_> {
         Box::pin(self.measure("paying_account_balance", never, self.inner.balance_satoshis()))
@@ -363,6 +372,41 @@ mod tests {
         assert!(waited.is_err());
         let cancelled = ("paying_account_balance".to_owned(), Some("cancelled".to_owned()));
         assert_eq!(recorded.calls(), std::collections::BTreeMap::from([(cancelled, 1)]));
+    }
+
+    #[tokio::test]
+    async fn paying_account_derived_from_measured_lnd_client_shares_its_histogram() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let endpoint: crate::lightning::LndEndpoint = format!("https://{address}").parse().unwrap();
+        let certificate: crate::lightning::LndTlsCertificate =
+            "LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tClptRnJaUT09Ci0tLS0tRU5EIENFUlRJRklDQVRFLS0tLS0K"
+                .parse()
+                .unwrap();
+        let macaroon: crate::lightning::LndMacaroon = "deadbeef".parse().unwrap();
+        let client =
+            crate::lightning::LndClient::connect_lazy(&endpoint, &certificate, macaroon).unwrap();
+        let (unconfigured, _recorded) = measured_with(client);
+        assert!(unconfigured.paying_account().is_none());
+
+        let macaroon: crate::lightning::LndMacaroon = "deadbeef".parse().unwrap();
+        let pay_macaroon: crate::lightning::LndMacaroon = "0f0e0d0c".parse().unwrap();
+        let client = crate::lightning::LndClient::connect_lazy(&endpoint, &certificate, macaroon)
+            .unwrap()
+            .with_pay_macaroon(Some(pay_macaroon));
+        let (lnd, recorded) = measured_with(client);
+        let account = lnd.paying_account().expect("paying account configured");
+
+        assert!(account.balance_satoshis().await.is_err());
+        assert!(lnd.node_liveness().await.is_err());
+        assert_eq!(
+            recorded.calls(),
+            std::collections::BTreeMap::from([
+                (("node_liveness".to_owned(), Some("rpc".to_owned())), 1),
+                (("paying_account_balance".to_owned(), Some("unavailable".to_owned())), 1),
+            ]),
+        );
     }
 
     #[test]
