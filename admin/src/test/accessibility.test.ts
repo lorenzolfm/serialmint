@@ -20,7 +20,10 @@ import { ME, OTHER, at, signedIn } from './backend.ts';
 const place = vi.hoisted(() => ({ url: new URL('http://localhost/admins') }));
 vi.mock('$app/state', () => ({ page: place }));
 
-function expectColumnHeaders(table: HTMLElement, names: readonly string[]) {
+type NonEmpty<T> = readonly [T, ...T[]];
+type RowHeaderName = string | RegExp;
+
+function expectColumnHeaders(table: HTMLElement, names: NonEmpty<string>) {
 	const headers = within(table).getAllByRole('columnheader');
 	expect(headers.map((header) => header.textContent?.trim())).toEqual(names);
 	for (const header of headers) {
@@ -28,15 +31,18 @@ function expectColumnHeaders(table: HTMLElement, names: readonly string[]) {
 	}
 }
 
-function expectRowHeaders(
-	table: HTMLElement,
-	names: readonly (string | RegExp)[],
-	options: { columnHeaders?: boolean } = {}
-) {
+function assertRowHeaders(table: HTMLElement, names: NonEmpty<RowHeaderName>) {
+	const rows = Array.from(table.querySelectorAll('tbody > tr'));
 	const headers = within(table).getAllByRole('rowheader');
+	expect(rows).toHaveLength(names.length);
 	expect(headers).toHaveLength(names.length);
-	for (const [index, header] of headers.entries()) {
-		const expected = names[index];
+	for (const [index, expected] of names.entries()) {
+		const header = headers[index];
+		const row = rows[index];
+		if (header === undefined || row === undefined) {
+			throw new Error(`missing row header at index ${index}`);
+		}
+		expect(row.firstElementChild).toBe(header);
 		const text = header.textContent?.trim() ?? '';
 		if (expected instanceof RegExp) {
 			expect(text).toMatch(expected);
@@ -45,9 +51,20 @@ function expectRowHeaders(
 		}
 		expect(header.getAttribute('scope')).toBe('row');
 	}
-	if (!options.columnHeaders) {
-		expect(within(table).queryAllByRole('columnheader')).toHaveLength(0);
-	}
+}
+
+function expectRowHeaders(table: HTMLElement, names: NonEmpty<RowHeaderName>) {
+	assertRowHeaders(table, names);
+	expect(within(table).queryAllByRole('columnheader')).toHaveLength(0);
+}
+
+function expectTableHeaders(
+	table: HTMLElement,
+	columns: NonEmpty<string>,
+	rows: NonEmpty<RowHeaderName>
+) {
+	expectColumnHeaders(table, columns);
+	assertRowHeaders(table, rows);
 }
 
 function expectScrollRegion(name: string, tag: 'DIV' | 'PRE' = 'DIV'): HTMLElement {
@@ -127,7 +144,7 @@ test('solvency and activity tables expose row and column header scopes', async (
 	]);
 });
 
-test('melts table sets column scopes and labels each row action with its melt ID', async () => {
+test('melts table sets header scopes and labels each row action with its melt ID', async () => {
 	await signedIn(['ListPendingMelts', 'ReconcileStuckMelt'], {
 		listPendingMelts: () => ({
 			melts: [
@@ -155,21 +172,13 @@ test('melts table sets column scopes and labels each row action with its melt ID
 	await screen.findByText(/^Melt 42,/);
 
 	const meltsTable = screen.getByRole('table');
-	expectColumnHeaders(meltsTable, [
-		'Payment hash',
-		'Amount',
-		'Fee reserve',
-		'Pending since',
-		'State',
-		'Actions'
-	]);
-	expectRowHeaders(
+	expectTableHeaders(
 		meltsTable,
+		['Payment hash', 'Amount', 'Fee reserve', 'Pending since', 'State', 'Actions'],
 		[
 			new RegExp(`^${short('a'.repeat(64))}[\\s\\S]*Melt 42, message 101$`),
 			new RegExp(`^${short('b'.repeat(64))}[\\s\\S]*Melt 43, message 102$`)
-		],
-		{ columnHeaders: true }
+		]
 	);
 
 	for (const id of [42, 43]) {
@@ -253,9 +262,9 @@ test('controls page labels minting and melting buttons and sets limits table sco
 	const limitsRegion = expectScrollRegion('Limits');
 	expect(limitsRegion.getAttribute('aria-labelledby')).toBe('limits');
 	const limitsTable = within(limitsRegion).getByRole('table');
-	expectColumnHeaders(limitsTable, ['Limit', 'Value', 'Variable']);
-	expectRowHeaders(
+	expectTableHeaders(
 		limitsTable,
+		['Limit', 'Value', 'Variable'],
 		[
 			'Most ecash the mint may owe',
 			'Smallest mint',
@@ -264,8 +273,7 @@ test('controls page labels minting and melting buttons and sets limits table sco
 			'Largest melt',
 			'Life of a mint quote',
 			'Life of a melt quote'
-		],
-		{ columnHeaders: true }
+		]
 	);
 
 	const mintButton = screen.getByRole('button', { name: 'Turn off minting' });
@@ -286,7 +294,7 @@ test('controls page swaps minting and melting accessible names when states rever
 	expect(meltButton.textContent?.trim()).toBe('Turn off');
 });
 
-test('keysets, crons, and logs tables set column header scopes', async () => {
+test('keysets, crons, and logs tables set header scopes', async () => {
 	await signedIn(['ListKeysets', 'ListCrons', 'SetCronEnabled', 'ListAdminLogs'], {
 		listKeysets: () => ({
 			keysets: [
@@ -316,24 +324,20 @@ test('keysets, crons, and logs tables set column header scopes', async () => {
 
 	const keysets = render(Keysets);
 	await screen.findByText('00active');
-	const keysetsTable = within(keysets.container).getByRole('table');
-	expectColumnHeaders(keysetsTable, [
-		'Keyset',
-		'Status',
-		'Unit',
-		'Index',
-		'Input fee',
-		'Created',
-		'Deactivated'
-	]);
-	expectRowHeaders(keysetsTable, [/^00active\b/], { columnHeaders: true });
+	expectTableHeaders(
+		within(keysets.container).getByRole('table'),
+		['Keyset', 'Status', 'Unit', 'Index', 'Input fee', 'Created', 'Deactivated'],
+		[/^00active\b/]
+	);
 	keysets.unmount();
 
 	const crons = render(Crons);
 	await screen.findByText('check-solvency');
-	const cronsTable = within(crons.container).getByRole('table');
-	expectColumnHeaders(cronsTable, ['Cron', 'Every', 'Last run', 'Switch', 'Actions']);
-	expectRowHeaders(cronsTable, [/^check-solvency\b/], { columnHeaders: true });
+	expectTableHeaders(
+		within(crons.container).getByRole('table'),
+		['Cron', 'Every', 'Last run', 'Switch', 'Actions'],
+		[/^check-solvency\b/]
+	);
 	crons.unmount();
 
 	const logs = render(Logs);
