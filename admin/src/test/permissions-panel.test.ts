@@ -30,7 +30,7 @@ afterEach(() => {
 	vi.useRealTimers();
 });
 
-test('expiry field renders next-minute min, 8,760h max, hint, and quick UTC presets', async () => {
+test('expiry field prefills 24 hours, shows live UTC clock, and keeps active preset', async () => {
 	vi.useFakeTimers();
 	vi.setSystemTime(new Date('2026-12-27T14:25:30Z'));
 	await openGrantDialog();
@@ -39,23 +39,41 @@ test('expiry field renders next-minute min, 8,760h max, hint, and quick UTC pres
 	await tick('End it at a set time', modal);
 
 	const until = within(modal).getByLabelText<HTMLInputElement>('Ends at (UTC)');
+	expect(until.value).toBe('2026-12-28T14:25');
 	expect(until.min).toBe('2026-12-27T14:26');
 	expect(until.max).toBe('2027-12-27T14:25');
 	expect(descriptionOf(until)).toEqual([
-		'Must be in the future and at most 365 days (8,760 hours) from now, in UTC.'
+		'Times are in UTC · Now: 2026-12-27 14:25 UTC · At most 365 days from now.'
 	]);
 
-	await press('+1h', modal);
-	expect(until.value).toBe('2026-12-27T15:25');
+	const oneHour = within(modal).getByRole('button', { name: '1 hour' });
+	const twentyFourHours = within(modal).getByRole('button', { name: '24 hours' });
+	const sevenDays = within(modal).getByRole('button', { name: '7 days' });
+	const thirtyDays = within(modal).getByRole('button', { name: '30 days' });
+	expect(twentyFourHours.getAttribute('aria-pressed')).toBe('true');
 
-	await press('+24h', modal);
-	expect(until.value).toBe('2026-12-28T14:25');
+	await vi.advanceTimersByTimeAsync(60_000);
+	expect(modal.textContent).toContain('Times are in UTC · Now: 2026-12-27 14:26 UTC');
+	expect(twentyFourHours.getAttribute('aria-pressed')).toBe('true');
 
-	await press('+7d', modal);
-	expect(until.value).toBe('2027-01-03T14:25');
+	await press('1 hour', modal);
+	expect(until.value).toBe('2026-12-27T15:26');
+	expect(oneHour.getAttribute('aria-pressed')).toBe('true');
+	expect(twentyFourHours.getAttribute('aria-pressed')).toBe('false');
 
-	await press('+30d', modal);
-	expect(until.value).toBe('2027-01-26T14:25');
+	await press('7 days', modal);
+	expect(until.value).toBe('2027-01-03T14:26');
+	expect(sevenDays.getAttribute('aria-pressed')).toBe('true');
+
+	await press('30 days', modal);
+	expect(until.value).toBe('2027-01-26T14:26');
+	expect(thirtyDays.getAttribute('aria-pressed')).toBe('true');
+
+	await type('Ends at (UTC)', '2027-01-10T10:00', modal);
+	expect(oneHour.getAttribute('aria-pressed')).toBe('false');
+	expect(twentyFourHours.getAttribute('aria-pressed')).toBe('false');
+	expect(sevenDays.getAttribute('aria-pressed')).toBe('false');
+	expect(thirtyDays.getAttribute('aria-pressed')).toBe('false');
 });
 
 test('min rounds up to the next whole minute even on an exact minute boundary', async () => {
@@ -82,25 +100,25 @@ test('past and over-limit expiries block passkey step-up with inline errors', as
 	const until = within(modal).getByLabelText<HTMLInputElement>('Ends at (UTC)');
 
 	await type('Ends at (UTC)', '2026-12-27T14:25', modal);
+	const pastAlert = within(modal).getByRole('alert');
+	expect(pastAlert.textContent).toBe('Choose a UTC time in the future.');
+	expect(until.getAttribute('aria-invalid')).toBe('true');
 	await submit(modal);
 	expect(get).not.toHaveBeenCalled();
 	expect(grantPermission).not.toHaveBeenCalled();
-	expect(until.getAttribute('aria-invalid')).toBe('true');
 	expect(document.activeElement).toBe(until);
-	expect(within(modal).getByText('Choose a UTC time in the future.')).toBeTruthy();
 
 	await type('Ends at (UTC)', '2027-12-27T14:26', modal);
-	expect(until.getAttribute('aria-invalid')).toBeNull();
+	const maxAlert = within(modal).getByRole('alert');
+	expect(maxAlert.textContent).toBe('Choose a UTC time within 365 days (8,760 hours) from now.');
+	expect(until.getAttribute('aria-invalid')).toBe('true');
 	await submit(modal);
 	expect(get).not.toHaveBeenCalled();
 	expect(grantPermission).not.toHaveBeenCalled();
-	expect(until.getAttribute('aria-invalid')).toBe('true');
 	expect(document.activeElement).toBe(until);
-	expect(
-		within(modal).getByText('Choose a UTC time within 365 days (8,760 hours) from now.')
-	).toBeTruthy();
 
-	await press('+24h', modal);
+	await press('24 hours', modal);
+	expect(within(modal).queryByRole('alert')).toBeNull();
 	expect(until.getAttribute('aria-invalid')).toBeNull();
 	expect(until.value).toBe('2026-12-28T14:25');
 
@@ -168,13 +186,13 @@ test('edits during passkey approval do not alter the validated grant request', a
 	const modal = dialog();
 	await choose('Permission', 'GetSolvency', modal);
 	await tick('End it at a set time', modal);
-	await press('+24h', modal);
+	await press('24 hours', modal);
 	await submit(modal);
 	await started;
 	expect(get).toHaveBeenCalledOnce();
 
 	await choose('Permission', 'GrantPermission', modal);
-	await press('+30d', modal);
+	await press('30 days', modal);
 	await tick('End it at a set time', modal);
 	finishPasskey?.();
 
@@ -194,10 +212,11 @@ test('toggling timed expiry off and back on resets the expiry input and error', 
 
 	const modal = dialog();
 	await tick('End it at a set time', modal);
+	await type('Ends at (UTC)', '', modal);
 	await submit(modal);
 	expect(within(modal).getByText('Enter when the permission ends in UTC.')).toBeTruthy();
 
-	await press('+1h', modal);
+	await press('1 hour', modal);
 	expect(within(modal).getByLabelText<HTMLInputElement>('Ends at (UTC)').value).toBe(
 		'2026-12-27T15:25'
 	);
@@ -207,8 +226,11 @@ test('toggling timed expiry off and back on resets the expiry input and error', 
 
 	await tick('End it at a set time', modal);
 	const until = within(modal).getByLabelText<HTMLInputElement>('Ends at (UTC)');
-	expect(until.value).toBe('');
+	expect(until.value).toBe('2026-12-28T14:25');
 	expect(until.getAttribute('aria-invalid')).toBeNull();
+	expect(within(modal).getByRole('button', { name: '24 hours' }).getAttribute('aria-pressed')).toBe(
+		'true'
+	);
 });
 
 test('selecting the exact max bound submits the expected expiresAt timestamp', async () => {

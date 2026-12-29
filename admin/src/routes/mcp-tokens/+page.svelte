@@ -1,6 +1,5 @@
 <script lang="ts">
 	import { beforeNavigate } from '$app/navigation';
-	import { timestampDate } from '@bufbuild/protobuf/wkt';
 	import type { Timestamp } from '@bufbuild/protobuf/wkt';
 	import { onMount, tick } from 'svelte';
 	import Badge from '#lib/components/Badge.svelte';
@@ -12,29 +11,36 @@
 	import MoreRows from '#lib/components/MoreRows.svelte';
 	import PageHead from '#lib/components/PageHead.svelte';
 	import RefreshButton from '#lib/components/RefreshButton.svelte';
+	import UtcExpiryPicker from '#lib/components/UtcExpiryPicker.svelte';
 	import { api } from '#lib/api/client.ts';
 	import { UserError } from '#lib/api/failure.ts';
 	import type { Proof } from '#lib/api/webauthn.ts';
-	import { ago, dateTime, short, utcTimestamp } from '#lib/format.ts';
+	import { ago, dateTime, short } from '#lib/format.ts';
 	import type { McpToken } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
 	import { Paged } from '#lib/state/loaded.svelte.ts';
 	import { notice } from '#lib/state/notice.svelte.ts';
 	import { session } from '#lib/state/session.svelte.ts';
+	import { DAY_MS, checkUtcExpiry, presetExpiryLocal } from '#lib/utc-expiry.ts';
+	import type { ExpiryMessages, ExpiryPreset } from '#lib/utc-expiry.ts';
 
 	const NAME_HINT =
 		'Letters, digits, spaces, dots, underscores and hyphens. ' +
 		"No other token that isn't revoked can have it.";
 	const NAME_REFUSED = 'Start with a letter or digit, and use only the characters listed below.';
 	const NAME = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$/;
-	const MINUTE_MS = 60_000;
-	const DAY_MS = 24 * 60 * MINUTE_MS;
-	const LIFE_MS_MAX = 720 * 60 * MINUTE_MS;
-	const CLOCK_TICK_MS = 15_000;
-	const PRESETS = [
-		{ label: '1 day', days: 1 },
-		{ label: '7 days', days: 7 },
-		{ label: '30 days', days: 30 }
-	] as const;
+	const LIFE_MS_MAX = 30 * DAY_MS;
+	const EXPIRY_MAX_HINT = 'At most 30 days from now.';
+	const EXPIRY_MESSAGES: ExpiryMessages = {
+		empty: 'Enter when the token ends in UTC.',
+		past: 'Pick a UTC time after now.',
+		overMax: 'A token can last at most 30 days (720 hours) from now.'
+	};
+	const DEFAULT_PRESET: ExpiryPreset = { label: '7 days', offsetMs: 7 * DAY_MS };
+	const PRESETS: readonly ExpiryPreset[] = [
+		{ label: '1 day', offsetMs: DAY_MS },
+		DEFAULT_PRESET,
+		{ label: '30 days', offsetMs: 30 * DAY_MS }
+	];
 	const LEAVE_PROMPT = 'Leave without saving this MCP token? It is never shown again.';
 	const MCP_ENDPOINT = 'POST /mcp';
 	const MCP_HEADER = 'Authorization: Bearer ${SERIALMINT_MCP_TOKEN}';
@@ -54,12 +60,7 @@
 		2
 	);
 
-	type PresetDays = (typeof PRESETS)[number]['days'];
 	type CopyState = 'idle' | 'copied' | 'failed';
-	type ExpiryCheck =
-		| { readonly kind: 'empty' }
-		| { readonly kind: 'invalid'; readonly message: string }
-		| { readonly kind: 'valid'; readonly timestamp: Timestamp };
 
 	interface ValidCreate {
 		readonly name: string;
@@ -72,6 +73,7 @@
 				readonly kind: 'creating';
 				name: string;
 				until: string;
+				activePreset: string | null;
 				nameError: string | null;
 				untilError: string | null;
 				nowMs: number;
@@ -85,43 +87,6 @@
 				configCopy: CopyState;
 		  };
 
-	function utcLocal(epochMs: number): string {
-		if (!Number.isFinite(epochMs)) throw new RangeError('epochMs must be finite');
-		return new Date(epochMs).toISOString().slice(0, 16);
-	}
-
-	function utcClock(epochMs: number): string {
-		return `${utcLocal(epochMs).replace('T', ' ')} UTC`;
-	}
-
-	function presetUntil(days: PresetDays, nowMs: number): string {
-		const offsetMs = Math.min(days * DAY_MS, LIFE_MS_MAX - MINUTE_MS);
-		return utcLocal(nowMs + offsetMs);
-	}
-
-	function checkExpiry(raw: string, nowMs: number): ExpiryCheck {
-		if (!Number.isFinite(nowMs)) throw new RangeError('nowMs must be finite');
-		if (raw === '') return { kind: 'empty' };
-		const timestamp = utcTimestamp(raw);
-		if (timestamp === null) {
-			return { kind: 'invalid', message: 'Enter a valid UTC date and time.' };
-		}
-		const expiresMs = timestampDate(timestamp).getTime();
-		if (expiresMs <= nowMs) return { kind: 'invalid', message: 'Pick a UTC time after now.' };
-		if (expiresMs > nowMs + LIFE_MS_MAX) {
-			return {
-				kind: 'invalid',
-				message: 'A token can last at most 30 days (720 hours) from now.'
-			};
-		}
-		return { kind: 'valid', timestamp };
-	}
-
-	function describedBy(existing: string | undefined, extra: string | null): string | undefined {
-		const ids = [...(extra === null ? [] : [extra]), ...(existing === undefined ? [] : [existing])];
-		return ids.length === 0 ? undefined : ids.join(' ');
-	}
-
 	function createdNotice(name: string): string {
 		return `Token ${name} is created. Save it now. It is never shown again.`;
 	}
@@ -129,8 +94,6 @@
 	function canFocus(button: HTMLButtonElement | null): button is HTMLButtonElement {
 		return button !== null && button.isConnected && !button.disabled;
 	}
-
-	const rangeErrorId = $props.id();
 
 	const tokens = new Paged<McpToken, string>(async (after, signal) => {
 		const answer = await api().listMcpTokens({ after }, { signal });
@@ -142,9 +105,6 @@
 	let createButton = $state.raw<HTMLButtonElement | null>(null);
 	let madeHeading = $state.raw<HTMLHeadingElement | null>(null);
 	let mounted = true;
-
-	let expiry = $derived(flow.kind === 'creating' ? checkExpiry(flow.until, flow.nowMs) : null);
-	let untilRangeError = $derived(expiry?.kind === 'invalid' ? expiry.message : null);
 
 	beforeNavigate((navigation) => {
 		if (flow.kind !== 'revealed') return;
@@ -159,21 +119,14 @@
 		};
 	});
 
-	$effect(() => {
-		if (flow.kind !== 'creating') return;
-		const timer = setInterval(() => {
-			if (flow.kind === 'creating') flow.nowMs = Date.now();
-		}, CLOCK_TICK_MS);
-		return () => clearInterval(timer);
-	});
-
 	function askCreate() {
 		if (flow.kind !== 'idle') return;
 		const nowMs = Date.now();
 		flow = {
 			kind: 'creating',
 			name: '',
-			until: presetUntil(7, nowMs),
+			until: presetExpiryLocal(DEFAULT_PRESET.offsetMs, nowMs, LIFE_MS_MAX),
+			activePreset: DEFAULT_PRESET.label,
 			nameError: null,
 			untilError: null,
 			nowMs,
@@ -183,14 +136,6 @@
 
 	function closeCreate() {
 		if (flow.kind === 'creating') flow = { kind: 'idle' };
-	}
-
-	function pickPreset(days: PresetDays) {
-		if (flow.kind !== 'creating') return;
-		const nowMs = Date.now();
-		flow.nowMs = nowMs;
-		flow.until = presetUntil(days, nowMs);
-		flow.untilError = null;
 	}
 
 	function clearNameError() {
@@ -207,8 +152,8 @@
 		if (flow.name === '') flow.nameError = 'Enter a name for this token.';
 		else if (!NAME.test(flow.name)) flow.nameError = NAME_REFUSED;
 		else flow.nameError = null;
-		const checked = checkExpiry(flow.until, flow.nowMs);
-		flow.untilError = checked.kind === 'empty' ? 'Enter when the token ends in UTC.' : null;
+		const checked = checkUtcExpiry(flow.until, flow.nowMs, LIFE_MS_MAX, EXPIRY_MESSAGES);
+		flow.untilError = checked.kind === 'empty' ? checked.message : null;
 		if (flow.nameError === null && checked.kind === 'valid') {
 			flow.submitted = { name: flow.name, expiresAt: checked.timestamp };
 			return true;
@@ -469,43 +414,17 @@
 				/>
 			{/snippet}
 		</Field>
-		<Field
-			label="Ends at (UTC)"
-			error={untilRangeError === null ? draft.untilError : null}
-			hint={`Times are in UTC · Now: ${utcClock(draft.nowMs)} · At most 30 days from now.`}
-		>
-			{#snippet children(control)}
-				<div class="presets row" role="group" aria-label="Expiry presets">
-					{#each PRESETS as preset (preset.days)}
-						<button
-							type="button"
-							class="compact preset"
-							aria-pressed={draft.until === presetUntil(preset.days, draft.nowMs)}
-							onclick={() => pickPreset(preset.days)}
-						>
-							{preset.label}
-						</button>
-					{/each}
-				</div>
-				<input
-					{...control}
-					type="datetime-local"
-					required
-					min={utcLocal(draft.nowMs + MINUTE_MS)}
-					max={utcLocal(draft.nowMs + LIFE_MS_MAX - MINUTE_MS)}
-					aria-invalid={draft.untilError !== null || untilRangeError !== null ? 'true' : undefined}
-					aria-describedby={describedBy(
-						control['aria-describedby'],
-						untilRangeError === null ? null : rangeErrorId
-					)}
-					bind:value={draft.until}
-					oninput={clearUntilError}
-				/>
-			{/snippet}
-		</Field>
-		{#if untilRangeError !== null}
-			<p id={rangeErrorId} class="banner bad small" role="alert">{untilRangeError}</p>
-		{/if}
+		<UtcExpiryPicker
+			bind:value={draft.until}
+			bind:activePreset={draft.activePreset}
+			bind:nowMs={draft.nowMs}
+			presets={PRESETS}
+			maxMs={LIFE_MS_MAX}
+			maxHint={EXPIRY_MAX_HINT}
+			messages={EXPIRY_MESSAGES}
+			error={draft.untilError}
+			oninput={clearUntilError}
+		/>
 	</ConfirmDialog>
 {/if}
 
@@ -524,14 +443,6 @@
 {/if}
 
 <style>
-	.presets {
-		gap: 8px;
-	}
-	.preset[aria-pressed='true'] {
-		border-color: var(--accent);
-		background: var(--good-wash);
-		color: var(--accent);
-	}
 	.token-group {
 		display: grid;
 		gap: 6px;
