@@ -234,6 +234,9 @@ footer {
   background: #14463f;
   border-color: #14463f;
 }
+.button:focus-visible {
+  outline-color: var(--ink);
+}
 .button.quiet {
   background: none;
   color: var(--ink);
