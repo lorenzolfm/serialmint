@@ -124,6 +124,7 @@ impl<C: crate::rest::InService + Clone> McpRoutes<C> {
 }
 
 pub fn routes<C: crate::rest::InService + Clone>(state: McpState) -> McpRoutes<C> {
+    crate::mcp::tools::check_outbox_addresses(state.outbox_addresses);
     let calls = tokio_util::task::TaskTracker::new();
     let mcp = Mcp {
         state,
@@ -427,7 +428,7 @@ impl Mcp {
                 let listed = crate::mcp::tools::Named::ALL
                     .into_iter()
                     .filter(|tool| tool.may_be_called(live))
-                    .map(crate::mcp::tools::Named::listed)
+                    .map(|tool| tool.listed(self.state.outbox_addresses))
                     .collect();
                 Some((Outcome::Answered, asking.listed(&SERVER, listed)))
             },

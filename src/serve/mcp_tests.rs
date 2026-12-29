@@ -173,10 +173,11 @@ impl Setup {
     }
 
     async fn dead_messages(&self, count: u16) {
-        self.dead_messages_for("a-handler", count).await;
+        self.dead_messages_for(features::outbox::Address::new("a-handler"), count).await;
     }
 
-    async fn dead_messages_for(&self, address: &str, count: u16) {
+    async fn dead_messages_for(&self, address: features::outbox::Address, count: u16) {
+        let address = address.get();
         self.run(&format!(
             "INSERT INTO outbox (
                address, payload, created_at, available_at, kind, concurrency, tries_max,
@@ -584,11 +585,27 @@ async fn a_page_leads_to_the_next_until_the_last() {
 }
 
 #[tokio::test]
-async fn dead_messages_can_be_filtered_by_address_and_unknown_addresses_are_refused() {
+async fn dead_messages_can_be_filtered_by_address_and_unknown_addresses_are_invalid() {
+    const PAGES_MAX: usize = 10;
+
     let mut setup = setup().await;
     let token = setup.token("a token").await;
-    setup.dead_messages_for("melt-pay-requested", 105).await;
-    setup.dead_messages_for("mint-invoice-requested", 5).await;
+    let listed = setup.ask(&token, "tools/list", serde_json::json!({})).await;
+    assert_eq!(listed.status, 200, "{listed:?}");
+    let listed_tools = listed.json()["result"]["tools"].take();
+    let dead_tool = listed_tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "list_dead_messages")
+        .unwrap();
+    assert_eq!(
+        dead_tool["inputSchema"]["properties"]["address"]["enum"],
+        serde_json::json!(["mint-invoice-requested", "melt-pay-requested"])
+    );
+
+    setup.dead_messages_for(features::outbox::Address::new("melt-pay-requested"), 105).await;
+    setup.dead_messages_for(features::outbox::Address::new("mint-invoice-requested"), 5).await;
     let look = setup.served.look().await.unwrap();
     let of = async |select: &str| -> Vec<i64> {
         look.query(select, &[]).await.unwrap().iter().map(|row| row.get(0)).collect()
@@ -596,7 +613,9 @@ async fn dead_messages_can_be_filtered_by_address_and_unknown_addresses_are_refu
 
     let mut filtered_ids = Vec::new();
     let mut arguments = serde_json::json!({ "address": "melt-pay-requested" });
-    loop {
+    let mut page_count = 0;
+    for _ in 0..PAGES_MAX {
+        page_count += 1;
         let page = setup.call(&token, "list_dead_messages", arguments.clone()).await.unwrap();
         let messages = page["messages"].as_array().unwrap();
         for message in messages {
@@ -608,6 +627,7 @@ async fn dead_messages_can_be_filtered_by_address_and_unknown_addresses_are_refu
         }
         arguments["after"] = page["next_after"].clone();
     }
+    assert_eq!(page_count, 2);
     assert_eq!(filtered_ids.len(), 105);
     assert_eq!(
         filtered_ids,
@@ -632,14 +652,32 @@ async fn dead_messages_can_be_filtered_by_address_and_unknown_addresses_are_refu
     assert_eq!(unfiltered.len(), 110);
     assert_eq!(unfiltered, of("SELECT id FROM outbox ORDER BY id").await);
 
-    let refused = setup
+    for bad in ["unknown-handler", "-", "melt--pay"] {
+        let refused = setup
+            .call(&token, "list_dead_messages", serde_json::json!({ "address": bad }))
+            .await
+            .unwrap_err();
+        assert!(
+            refused.starts_with("invalid arguments: address is not a handled outbox address"),
+            "{bad}: {refused}"
+        );
+        assert!(refused.contains("mint-invoice-requested"), "{bad}: {refused}");
+        assert!(refused.contains("melt-pay-requested"), "{bad}: {refused}");
+        assert_eq!(
+            setup.calls().await.last(),
+            Some(&logged("list_dead_messages", "invalid_arguments")),
+            "{bad}"
+        );
+    }
+
+    setup.take_away("ListDeadMessages").await;
+    let denied = setup
         .call(&token, "list_dead_messages", serde_json::json!({ "address": "unknown-handler" }))
         .await
         .unwrap_err();
-    assert!(refused.contains("address is not a handled outbox address"), "{refused}");
-    assert!(refused.contains("mint-invoice-requested"), "{refused}");
-    assert!(refused.contains("melt-pay-requested"), "{refused}");
-    assert_eq!(setup.calls().await.last(), Some(&logged("list_dead_messages", "refused")));
+    assert_eq!(denied, forbidden("ListDeadMessages"));
+    assert!(!denied.contains("mint-invoice-requested"), "{denied}");
+    assert_eq!(setup.calls().await.last(), Some(&logged("list_dead_messages", "forbidden")));
 }
 
 #[tokio::test]

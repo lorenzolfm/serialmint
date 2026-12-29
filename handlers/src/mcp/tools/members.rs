@@ -136,40 +136,6 @@ impl mcp::schema::Member for MeltCursor {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OutboxAddress(String);
-
-impl OutboxAddress {
-    pub(crate) fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    fn schema() -> serde_json::Value {
-        let max = database::queries::outbox::ADDRESS_SIZE_MAX;
-        serde_json::json!({ "type": "string", "pattern": format!("^[a-z0-9-]{{1,{max}}}$") })
-    }
-
-    fn parse(text: &str) -> Option<Self> {
-        let valid = (1..=database::queries::outbox::ADDRESS_SIZE_MAX).contains(&text.len())
-            && text.bytes().all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-'));
-        valid.then(|| Self(text.to_owned()))
-    }
-}
-
-impl mcp::schema::Argument for OutboxAddress {
-    fn schema() -> serde_json::Value {
-        Self::schema()
-    }
-
-    fn read(value: &serde_json::Value) -> Result<Self, mcp::schema::Invalid> {
-        value.as_str().and_then(Self::parse).ok_or_else(|| {
-            mcp::schema::Invalid::new(
-                "is not an outbox address, in 1 to 64 lowercase letters, digits or '-'",
-            )
-        })
-    }
-}
-
 macro_rules! wholes {
     ($($name:ident,)+) => {
         $(

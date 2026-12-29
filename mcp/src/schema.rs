@@ -118,6 +118,25 @@ impl Property {
     }
 
     #[must_use]
+    pub fn optional_choice(
+        name: &'static str,
+        description: &'static str,
+        choices: &[&str],
+    ) -> Self {
+        assert!(!choices.is_empty(), "{name}: an enum schema has at least one choice");
+        for (index, choice) in choices.iter().enumerate() {
+            assert!(!choices[..index].contains(choice), "{name}: duplicate choice {choice:?}");
+        }
+        let choices: Vec<serde_json::Value> =
+            choices.iter().map(|choice| serde_json::Value::from(*choice)).collect();
+        let schema = crate::json::object([
+            ("type", serde_json::Value::from("string")),
+            ("enum", serde_json::Value::Array(choices)),
+        ]);
+        Self { name, description, required: false, schema }
+    }
+
+    #[must_use]
     pub fn member<T: Member>(name: &'static str, description: &'static str) -> Self {
         Self { name, description, required: true, schema: T::schema() }
     }
@@ -153,6 +172,14 @@ impl Given {
     pub fn take<T: Argument>(&mut self, name: &'static str) -> Result<T, Invalid> {
         let read = self.0.remove(name).map_or_else(T::absent, |value| T::read(&value));
         read.map_err(|error| error.of(name))
+    }
+
+    pub fn take_optional<T>(
+        &mut self,
+        name: &'static str,
+        read: impl FnOnce(&serde_json::Value) -> Result<T, Invalid>,
+    ) -> Result<Option<T>, Invalid> {
+        self.0.remove(name).map(|value| read(&value).map_err(|error| error.of(name))).transpose()
     }
 
     pub fn finish(self) -> Result<(), Invalid> {
