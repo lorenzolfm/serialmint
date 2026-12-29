@@ -503,3 +503,47 @@ test('confirm button uses aria-disabled while busy and retains focus on error', 
 	expect(button.getAttribute('aria-disabled')).toBeNull();
 	expect(document.activeElement).toBe(button);
 });
+
+test('ConfirmDialog mounts a persistent polite status live region inside dialog', async () => {
+	const onconfirm = vi.fn(() => Promise.resolve());
+	const onclose = vi.fn();
+	const view = render(ConfirmDialog, {
+		title: 'Sure?',
+		confirmLabel: 'Do it',
+		stepUp: 'none',
+		status: null,
+		effect,
+		onconfirm,
+		onclose
+	});
+
+	const modal = dialog();
+	const status = modal.querySelector('[role="status"][aria-atomic="true"]');
+	expect(status).not.toBeNull();
+	expect(status?.classList.contains('hush')).toBe(true);
+	expect(status?.textContent?.trim()).toBe('');
+
+	await view.rerender({
+		title: 'Sure?',
+		confirmLabel: 'Do it',
+		stepUp: 'none',
+		status: 'Expiry set to 2026-12-27 15:25 UTC.',
+		effect,
+		onconfirm,
+		onclose
+	});
+	expect(modal.querySelector('[role="status"][aria-atomic="true"]')).toBe(status);
+	expect(status?.textContent?.trim()).toBe('Expiry set to 2026-12-27 15:25 UTC.');
+
+	await view.rerender({
+		title: 'Sure?',
+		confirmLabel: 'Do it',
+		stepUp: 'none',
+		status: null,
+		effect,
+		onconfirm,
+		onclose
+	});
+	expect(modal.querySelector('[role="status"][aria-atomic="true"]')).toBe(status);
+	expect(status?.textContent?.trim()).toBe('');
+});

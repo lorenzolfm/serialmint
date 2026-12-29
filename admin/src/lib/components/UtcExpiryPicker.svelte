@@ -21,6 +21,7 @@
 		maxHint?: string;
 		error?: string | null;
 		oninput?: () => void;
+		onpreset?: (value: string) => void;
 	}
 
 	type PresetSelection =
@@ -41,7 +42,8 @@
 		options,
 		maxHint,
 		error = null,
-		oninput
+		oninput,
+		onpreset
 	}: Props = $props();
 
 	const rangeErrorId = $props.id();
@@ -88,6 +90,7 @@
 		value = nextValue;
 		selection = { kind: 'picked', label: preset.label, value: nextValue };
 		oninput?.();
+		onpreset?.(nextValue);
 	}
 
 	function handleInput() {

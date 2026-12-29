@@ -14,7 +14,7 @@
 	import RefreshButton from '#lib/components/RefreshButton.svelte';
 	import ScrollRegion from '#lib/components/ScrollRegion.svelte';
 	import { api } from '#lib/api/client.ts';
-	import { dateTime, short } from '#lib/format.ts';
+	import { dateTime, plural, short } from '#lib/format.ts';
 	import type { Admin } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
 	import { DEFAULT_LOG_FILTERS, logFiltersHref } from '#lib/log-filters.ts';
 	import { redactText } from '#lib/redact.ts';
@@ -136,6 +136,7 @@
 			what="admins"
 			empty={(all) => all.rows.length === 0}
 			nothing="No admin matches."
+			status={(all) => `Showing ${plural(all.rows.length, 'admin')}.`}
 			retry={admins.refresh}
 		>
 			{#snippet children(all)}

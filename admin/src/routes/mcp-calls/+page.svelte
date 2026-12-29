@@ -14,7 +14,7 @@
 	import RefreshButton from '#lib/components/RefreshButton.svelte';
 	import ScrollRegion from '#lib/components/ScrollRegion.svelte';
 	import { api } from '#lib/api/client.ts';
-	import { CLOCK_TICK_MS, dateTime, short, utcClock, utcTimestamp } from '#lib/format.ts';
+	import { CLOCK_TICK_MS, dateTime, plural, short, utcClock, utcTimestamp } from '#lib/format.ts';
 	import type { McpCall, McpCallOutcome } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
 	import { isInvertedRange } from '#lib/log-filters.ts';
 	import type { UtcMinute } from '#lib/log-filters.ts';
@@ -331,6 +331,7 @@
 			what="MCP calls"
 			empty={(page) => page.rows.length === 0}
 			nothing="No MCP call matches. Try a wider search."
+			status={(page) => `Showing ${plural(page.rows.length, 'MCP call')}.`}
 			retry={calls.refresh}
 		>
 			{#snippet children(page)}

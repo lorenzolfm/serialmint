@@ -15,7 +15,7 @@
 	import ScrollRegion from '#lib/components/ScrollRegion.svelte';
 	import { api, methodName, methodPath } from '#lib/api/client.ts';
 	import { loggedRequest } from '#lib/api/logged-request.ts';
-	import { CLOCK_TICK_MS, dateTime, utcClock, utcTimestamp } from '#lib/format.ts';
+	import { CLOCK_TICK_MS, dateTime, plural, utcClock, utcTimestamp } from '#lib/format.ts';
 	import type { AdminLog } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
 	import {
 		DEFAULT_LOG_FILTERS,
@@ -237,6 +237,7 @@
 			what="the admin logs"
 			empty={(page) => page.rows.length === 0}
 			nothing="No call matches. Try a wider search."
+			status={(page) => `Showing ${plural(page.rows.length, 'log entry', 'log entries')}.`}
 			retry={logs.refresh}
 		>
 			{#snippet children(page)}

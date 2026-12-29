@@ -20,6 +20,7 @@
 		title: string;
 		confirmLabel: string;
 		danger?: boolean;
+		status?: string | null;
 		validate?: () => boolean;
 		effect: Snippet;
 		children?: Snippet;
@@ -51,6 +52,7 @@
 		title,
 		confirmLabel,
 		danger = false,
+		status = null,
 		validate,
 		effect: effectSnippet,
 		children,
@@ -185,6 +187,11 @@
 </script>
 
 <dialog bind:this={dialog} aria-labelledby={heading} oncancel={cancel} onclose={closed}>
+	<div class="hush" role="status" aria-atomic="true">
+		{#key status}
+			{#if status !== null && status !== ''}<p>{status}</p>{/if}
+		{/key}
+	</div>
 	<form class="stack" novalidate onsubmit={(event) => void confirm(event)}>
 		<h2 id={heading}>{title}</h2>
 		<div class="effect stack">{@render effectSnippet()}</div>

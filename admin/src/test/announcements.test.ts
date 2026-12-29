@@ -1,15 +1,25 @@
 import { timestampFromMs } from '@bufbuild/protobuf/wkt';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { createRawSnippet, flushSync } from 'svelte';
+import type { Component, Snippet } from 'svelte';
 import { expect, test, vi } from 'vitest';
+import { methodPath } from '#lib/api/client.ts';
 import Frame from '#lib/components/Frame.svelte';
 import Identifier from '#lib/components/Identifier.svelte';
+import Loadable from '#lib/components/Loadable.svelte';
+import MoreRows from '#lib/components/MoreRows.svelte';
 import RefreshButton from '#lib/components/RefreshButton.svelte';
 import { dateTime } from '#lib/format.ts';
+import { OutboxState } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
+import { Loaded, Paged } from '#lib/state/loaded.svelte.ts';
+import type { Page } from '#lib/state/loaded.svelte.ts';
 import { notice } from '#lib/state/notice.svelte.ts';
 import Admins from '../routes/admins/+page.svelte';
-import { signedIn, unavailable } from './backend.ts';
-import { press } from './page.ts';
+import Logs from '../routes/logs/+page.svelte';
+import McpCalls from '../routes/mcp-calls/+page.svelte';
+import Melts from '../routes/melts/+page.svelte';
+import { ME, OTHER, at, signedIn, unavailable } from './backend.ts';
+import { choose, press, submit, type } from './page.ts';
 
 const children = createRawSnippet(() => ({ render: () => '<p>Inside</p>' }));
 
@@ -252,7 +262,7 @@ test('Admins refresh announces updates without duplicating initial or failed loa
 	second.resolve({ admins: [] });
 	await waitFor(() => expect(button.getAttribute('aria-disabled')).toBeNull());
 	expect(document.activeElement).toBe(button);
-	expect(status.textContent).toBe(`Updated ${dateTime(timestampFromMs(secondMs))}.`);
+	expect(status.textContent).toBe('No admin matches.');
 
 	flushSync(() => notice.hush());
 	await fireEvent.click(button);
@@ -279,9 +289,7 @@ test('RefreshButton announces recovery after an initial load fails', async () =>
 	const button = screen.getByRole<HTMLButtonElement>('button', { name: 'Refresh' });
 	now.mockReturnValue(recoveredMs);
 	await fireEvent.click(button);
-	await waitFor(() =>
-		expect(status.textContent).toBe(`Updated ${dateTime(timestampFromMs(recoveredMs))}.`)
-	);
+	await waitFor(() => expect(status.textContent).toBe('No admin matches.'));
 });
 
 test('RefreshButton clears pending click state after a fast failure', async () => {
@@ -308,7 +316,8 @@ test('RefreshButton clears pending click state after a fast failure', async () =
 	await fireEvent.click(screen.getByLabelText('Only active'));
 	await waitFor(() => expect(listAdmins).toHaveBeenCalledTimes(3));
 	await waitFor(() => expect(button.getAttribute('aria-disabled')).toBeNull());
-	expect(status.textContent).toBe('');
+	expect(status.textContent).toBe('No admin matches.');
+	expect(status.textContent).not.toContain('Updated');
 });
 
 test('RefreshButton clears rejected async onrefresh cleanly', async () => {
@@ -332,4 +341,330 @@ test('RefreshButton clears rejected async onrefresh cleanly', async () => {
 
 	await view.rerender({ loading: false, loadedAtMilliseconds: secondMs, onrefresh });
 	expect(status.textContent).toBe('');
+});
+
+test('Loadable skips initial mount and announces refreshes and empty states', async () => {
+	const rowsSnippet = createRawSnippet<[readonly string[]]>((getRows) => ({
+		render: () => `<p>${getRows().join(', ')}</p>`
+	}));
+	const load = vi
+		.fn<(signal: AbortSignal) => Promise<readonly string[]>>()
+		.mockResolvedValueOnce(['alpha'])
+		.mockResolvedValueOnce(['alpha', 'beta'])
+		.mockResolvedValueOnce([])
+		.mockRejectedValueOnce(new Error('network down'));
+	const of = new Loaded(load);
+
+	await signedIn([]);
+	render(Frame, { children });
+	const status = screen.getByRole('status');
+	render(
+		Loadable as Component<{
+			of: Loaded<readonly string[]>;
+			what: string;
+			empty?: (data: readonly string[]) => boolean;
+			nothing?: string;
+			status?: (data: readonly string[]) => string | null;
+			children: Snippet<[readonly string[]]>;
+		}>,
+		{
+			of,
+			what: 'items',
+			empty: (rows) => rows.length === 0,
+			nothing: 'No items match.',
+			status: (rows) => `Showing ${rows.length} items.`,
+			children: rowsSnippet
+		}
+	);
+
+	await of.refresh();
+	await screen.findByText('alpha');
+	expect(status.textContent).toBe('');
+
+	await of.refresh();
+	await waitFor(() => expect(status.textContent).toBe('Showing 2 items.'));
+
+	await of.refresh();
+	await waitFor(() => expect(status.textContent).toBe('No items match.'));
+
+	flushSync(() => notice.hush());
+	await of.refresh();
+	await screen.findByText(/Could not load items\./);
+	expect(status.textContent).toBe('');
+});
+
+test('Loadable announces initial load when announceInitial is true', async () => {
+	const rowsSnippet = createRawSnippet<[readonly string[]]>((getRows) => ({
+		render: () => `<p>${getRows().join(', ')}</p>`
+	}));
+	const of = new Loaded(async () => ['alpha', 'beta']);
+
+	await signedIn([]);
+	render(Frame, { children });
+	const status = screen.getByRole('status');
+	render(
+		Loadable as Component<{
+			of: Loaded<readonly string[]>;
+			what: string;
+			status?: (data: readonly string[]) => string | null;
+			announceInitial?: boolean;
+			children: Snippet<[readonly string[]]>;
+		}>,
+		{
+			of,
+			what: 'items',
+			status: (rows) => `Showing ${rows.length} items.`,
+			announceInitial: true,
+			children: rowsSnippet
+		}
+	);
+
+	await of.refresh();
+	await waitFor(() => expect(status.textContent).toBe('Showing 2 items.'));
+});
+
+test('Loadable does not duplicate MoreRows announcements during pagination', async () => {
+	const pageSnippet = createRawSnippet<[Page<string, string>]>((getPage) => ({
+		render: () => `<p>${getPage().rows.join(', ')}</p>`
+	}));
+	const fetch = vi
+		.fn<(after: string | undefined, signal: AbortSignal) => Promise<Page<string, string>>>()
+		.mockResolvedValueOnce({ rows: ['a'], next: 'c2' })
+		.mockResolvedValueOnce({ rows: ['b'], next: undefined });
+	const paged = new Paged(fetch);
+	const announce = vi.spyOn(notice, 'announce');
+
+	await signedIn([]);
+	render(Frame, { children });
+	const status = screen.getByRole('status');
+	render(
+		Loadable as Component<{
+			of: Loaded<Page<string, string>>;
+			what: string;
+			status?: (page: Page<string, string>) => string | null;
+			children: Snippet<[Page<string, string>]>;
+		}>,
+		{
+			of: paged.first,
+			what: 'rows',
+			status: (page) => `Showing ${page.rows.length} rows.`,
+			children: pageSnippet
+		}
+	);
+	render(MoreRows as Component<{ of: Paged<string, string> }>, { of: paged });
+
+	await paged.refresh();
+	await screen.findByText('a');
+	expect(announce).not.toHaveBeenCalled();
+
+	await press('Load more');
+	await waitFor(() => expect(status.textContent).toBe('Loaded 1 more row. End of list.'));
+	expect(announce).toHaveBeenCalledTimes(1);
+	expect(announce).toHaveBeenCalledWith({
+		tone: 'good',
+		text: 'Loaded 1 more row. End of list.'
+	});
+});
+
+test('Admins Only active toggle announces counts and empty state', async () => {
+	const listAdmins = vi
+		.fn()
+		.mockResolvedValueOnce({
+			admins: [{ publicId: ME, email: 'a***@example.com', createdAt: at('2026-01-01T00:00:00Z') }],
+			nextAfter: 1n
+		})
+		.mockResolvedValueOnce({
+			admins: [
+				{ publicId: OTHER, email: 'b***@example.com', createdAt: at('2026-01-02T00:00:00Z') }
+			],
+			nextAfter: undefined
+		})
+		.mockResolvedValueOnce({
+			admins: [
+				{ publicId: ME, email: 'a***@example.com', createdAt: at('2026-01-01T00:00:00Z') },
+				{ publicId: OTHER, email: 'b***@example.com', createdAt: at('2026-01-02T00:00:00Z') }
+			],
+			nextAfter: undefined
+		})
+		.mockResolvedValueOnce({ admins: [], nextAfter: undefined });
+
+	const announce = vi.spyOn(notice, 'announce');
+	await signedIn(['ListAdmins'], { listAdmins });
+	render(Frame, { children });
+	const status = screen.getByRole('status');
+	render(Admins);
+
+	await screen.findByText('a***@example.com');
+	expect(status.textContent).toBe('');
+
+	await press('Load more');
+	await screen.findByText('b***@example.com');
+	await waitFor(() => expect(status.textContent).toBe('Loaded 1 more row. End of list.'));
+	expect(announce).toHaveBeenCalledTimes(1);
+
+	const checkbox = screen.getByLabelText<HTMLInputElement>('Only active');
+	checkbox.focus();
+	await fireEvent.click(checkbox);
+	await waitFor(() => expect(status.textContent).toBe('Showing 2 admins.'));
+	expect(document.activeElement).toBe(checkbox);
+
+	await fireEvent.click(checkbox);
+	await waitFor(() => expect(status.textContent).toBe('No admin matches.'));
+	expect(document.activeElement).toBe(checkbox);
+});
+
+test('Melts persistent status region announces stuck melts on load and refresh', async () => {
+	const firstLoad = Promise.withResolvers<{ melts: unknown[] }>();
+	const listPendingMelts = vi
+		.fn()
+		.mockReturnValueOnce(firstLoad.promise)
+		.mockResolvedValueOnce({
+			melts: [
+				{
+					id: 42n,
+					amount: 5000n,
+					feeReserve: 50n,
+					paymentHash: 'a'.repeat(64),
+					payMessageId: 101n,
+					outboxState: OutboxState.DEAD
+				},
+				{
+					id: 43n,
+					amount: 6000n,
+					feeReserve: 60n,
+					paymentHash: 'b'.repeat(64),
+					payMessageId: 102n,
+					outboxState: OutboxState.EXPIRED
+				}
+			]
+		});
+
+	await signedIn(['ListPendingMelts'], { listPendingMelts });
+	const view = render(Melts);
+	const statusRegion = view.container.querySelector('[role="status"][aria-atomic="true"]');
+	expect(statusRegion).not.toBeNull();
+	expect(statusRegion?.textContent?.trim()).toBe('');
+
+	firstLoad.resolve({
+		melts: [
+			{
+				id: 42n,
+				amount: 5000n,
+				feeReserve: 50n,
+				paymentHash: 'a'.repeat(64),
+				payMessageId: 101n,
+				outboxState: OutboxState.DEAD
+			}
+		]
+	});
+	await waitFor(() =>
+		expect(statusRegion?.textContent?.trim()).toBe(
+			'1 melt may need you. Look up the payment in LND first.'
+		)
+	);
+	expect(view.container.querySelector('[role="status"][aria-atomic="true"]')).toBe(statusRegion);
+
+	await press('Refresh');
+	await waitFor(() =>
+		expect(statusRegion?.textContent?.trim()).toBe(
+			'2 melts may need you. Look up the payment in LND first.'
+		)
+	);
+	expect(view.container.querySelector('[role="status"][aria-atomic="true"]')).toBe(statusRegion);
+});
+
+test('Logs search, clear, and Load more announce counts without duplicate speech', async () => {
+	const listAdminLogs = vi
+		.fn()
+		.mockResolvedValueOnce({
+			logs: [{ id: 10n, method: methodPath('SignOut'), responseCode: 0 }],
+			nextBefore: 10n
+		})
+		.mockResolvedValueOnce({
+			logs: [{ id: 9n, method: methodPath('SignIn'), responseCode: 0 }],
+			nextBefore: undefined
+		})
+		.mockResolvedValueOnce({
+			logs: [
+				{ id: 11n, method: methodPath('SignOut'), responseCode: 0 },
+				{ id: 12n, method: methodPath('SignOut'), responseCode: 0 }
+			],
+			nextBefore: undefined
+		})
+		.mockResolvedValueOnce({ logs: [], nextBefore: undefined });
+
+	const announce = vi.spyOn(notice, 'announce');
+	await signedIn(['ListAdminLogs'], { listAdminLogs });
+	render(Frame, { children });
+	const status = screen.getByRole('status');
+	render(Logs);
+
+	await screen.findByRole('button', { name: 'Load more' });
+	expect(status.textContent).toBe('');
+
+	await press('Load more');
+	await waitFor(() => expect(status.textContent).toBe('Loaded 1 more row. End of list.'));
+	expect(announce).toHaveBeenCalledTimes(1);
+
+	const form = screen.getByRole('form', { name: 'Search the logs' });
+	const adminInput = within(form).getByLabelText('Admin ID');
+	await type('Admin ID', ME, form);
+	adminInput.focus();
+	await submit(form.parentElement ?? document.body);
+	await waitFor(() => expect(status.textContent).toBe('Showing 2 log entries.'));
+	expect(document.activeElement).toBe(adminInput);
+
+	const clearButton = within(form).getByRole('button', { name: 'Clear' });
+	clearButton.focus();
+	await fireEvent.click(clearButton);
+	await waitFor(() => expect(status.textContent).toBe('No call matches. Try a wider search.'));
+	expect(document.activeElement).toBe(clearButton);
+});
+
+test('MCP calls search, clear, and Load more announce without duplicate speech', async () => {
+	const call = (id: bigint, tool: string) => ({
+		id,
+		tokenPublicId: '01955555-5555-7555-8555-555555555555',
+		tokenName: 'ops',
+		adminPublicId: ME,
+		tool,
+		arguments: new Uint8Array(),
+		at: at('2026-12-27T02:54:00Z'),
+		outcome: { kind: { case: 'answered' as const, value: {} } }
+	});
+	const listMcpCalls = vi
+		.fn()
+		.mockResolvedValueOnce({ calls: [call(10n, 'get_solvency')], nextBefore: 10n })
+		.mockResolvedValueOnce({ calls: [call(9n, 'list_keysets')], nextBefore: undefined })
+		.mockResolvedValueOnce({ calls: [call(11n, 'get_controls')], nextBefore: undefined })
+		.mockResolvedValueOnce({ calls: [], nextBefore: undefined });
+
+	const announce = vi.spyOn(notice, 'announce');
+	await signedIn(['ListMcpCalls'], { listMcpCalls });
+	render(Frame, { children });
+	const status = screen.getByRole('status');
+	render(McpCalls);
+
+	const table = await screen.findByRole('table');
+	expect(within(table).getByText('get_solvency')).toBeTruthy();
+	expect(status.textContent).toBe('');
+
+	await press('Load more');
+	await within(table).findByText('list_keysets');
+	await waitFor(() => expect(status.textContent).toBe('Loaded 1 more row. End of list.'));
+	expect(announce).toHaveBeenCalledTimes(1);
+
+	const form = screen.getByRole('form', { name: 'Search MCP calls' });
+	const toolSelect = within(form).getByLabelText('Tool');
+	await choose('Tool', 'get_controls', form);
+	toolSelect.focus();
+	await submit(form.parentElement ?? document.body);
+	await waitFor(() => expect(status.textContent).toBe('Showing 1 MCP call.'));
+	expect(document.activeElement).toBe(toolSelect);
+
+	const clearButton = within(form).getByRole('button', { name: 'Clear' });
+	clearButton.focus();
+	await fireEvent.click(clearButton);
+	await waitFor(() => expect(status.textContent).toBe('No MCP call matches. Try a wider search.'));
+	expect(document.activeElement).toBe(clearButton);
 });

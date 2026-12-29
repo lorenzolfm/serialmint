@@ -69,6 +69,7 @@
 				method: Method | '';
 				methodError: string | null;
 				expiry: ExpiryDraft;
+				expiryStatus: string | null;
 				nowMs: number;
 				submitted: ValidGrant | null;
 		  }
@@ -174,6 +175,7 @@
 			method: '',
 			methodError: null,
 			expiry: { kind: 'never' },
+			expiryStatus: null,
 			nowMs,
 			submitted: null
 		};
@@ -191,6 +193,7 @@
 					error: null
 				}
 			: { kind: 'never' };
+		dialog.expiryStatus = null;
 	}
 
 	function askRevoke(held: Permission) {
@@ -391,6 +394,7 @@
 		title={dialog.kind === 'granting' ? 'Grant a permission?' : `Revoke ${dialog.method}?`}
 		confirmLabel={dialog.kind === 'granting' ? 'Grant permission' : 'Revoke permission'}
 		danger={dialog.kind === 'revoking'}
+		status={dialog.kind === 'granting' ? dialog.expiryStatus : null}
 		stepUp="passkey"
 		{validate}
 		onconfirm={confirm}
@@ -401,11 +405,14 @@
 				<p>
 					Admin <span class="serial">{short(publicId)}</span> can use this as soon as you confirm.
 				</p>
-				{#if dialog.method === 'GrantPermission'}
-					<p class="banner warn">
-						With this one, they can give any permission to any other admin. Be sure you trust them.
-					</p>
-				{/if}
+				<div class="live-slot" role="alert" aria-atomic="true">
+					{#if dialog.method === 'GrantPermission'}
+						<p class="banner warn">
+							With this one, they can give any permission to any other admin. Be sure you trust
+							them.
+						</p>
+					{/if}
+				</div>
 			{:else if dialog.kind === 'revoking'}
 				<p>
 					Admin <span class="serial">{short(publicId)}</span> loses this at once: {meaningOf(
@@ -452,7 +459,13 @@
 						options={EXPIRY_OPTIONS}
 						maxHint={EXPIRY_MAX_HINT}
 						error={until.error}
-						oninput={() => (until.error = null)}
+						oninput={() => {
+							until.error = null;
+							grant.expiryStatus = null;
+						}}
+						onpreset={(raw) => {
+							grant.expiryStatus = `Expiry set to ${raw.replace('T', ' ')} UTC.`;
+						}}
 					/>
 				</div>
 			{/if}
@@ -468,6 +481,14 @@
 	}
 	li {
 		padding: 8px 0;
+	}
+	.live-slot:empty {
+		position: absolute;
+		width: 1px;
+		height: 1px;
+		overflow: hidden;
+		clip-path: inset(50%);
+		white-space: nowrap;
 	}
 	.expiry-panel {
 		padding: 14px;

@@ -1,17 +1,29 @@
 <script lang="ts" generics="T">
 	import type { Snippet } from 'svelte';
 	import type { Loaded } from '#lib/state/loaded.svelte.ts';
+	import { notice } from '#lib/state/notice.svelte.ts';
 
 	interface Props {
 		of: Loaded<T>;
 		what: string;
 		empty?: (data: T) => boolean;
 		nothing?: string;
+		status?: (data: T) => string | null;
+		announceInitial?: boolean;
 		retry?: () => Promise<void>;
 		children: Snippet<[T]>;
 	}
 
-	let { of, what, empty, nothing, retry, children }: Props = $props();
+	let {
+		of,
+		what,
+		empty,
+		nothing,
+		status,
+		announceInitial = false,
+		retry,
+		children
+	}: Props = $props();
 
 	let subject = $derived.by(() => {
 		const trimmed = what.trim();
@@ -21,6 +33,53 @@
 
 	$effect.pre(() => {
 		void subject;
+	});
+
+	let currentOf: Loaded<T> | null = null;
+	let wasLoading = false;
+	let lastSnapshot: typeof of.snapshot = null;
+	let settledInitial = false;
+
+	$effect(() => {
+		const target = of;
+		const loading = target.loading;
+		const snapshot = target.snapshot;
+		const error = target.error;
+
+		if (target !== currentOf) {
+			currentOf = target;
+			wasLoading = loading;
+			lastSnapshot = loading ? null : snapshot;
+			settledInitial = !loading;
+			return;
+		}
+
+		if (loading) {
+			wasLoading = true;
+			return;
+		}
+
+		if (!wasLoading) {
+			lastSnapshot = snapshot;
+			return;
+		}
+
+		wasLoading = false;
+		const initial = !settledInitial;
+		settledInitial = true;
+
+		if (error !== null || snapshot === null || snapshot === lastSnapshot) return;
+		lastSnapshot = snapshot;
+
+		if (status === undefined || (initial && !announceInitial)) return;
+
+		const message =
+			empty?.(snapshot.data) && nothing !== undefined && nothing !== ''
+				? nothing
+				: status(snapshot.data);
+		if (message !== null && message !== '') {
+			notice.announce({ tone: 'good', text: message });
+		}
 	});
 </script>
 
