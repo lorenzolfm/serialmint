@@ -18,14 +18,13 @@ concurrency:
 
 jobs:
   changes:
-    if: ${{ !github.event.pull_request.draft }}
+    if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       run_ci: ${{ steps.filter.outputs.run_ci }}
     steps:
-      - if: ${{ github.event_name == 'pull_request' }}
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
           fetch-depth: 2
@@ -35,9 +34,10 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
         run: |
+          set -o nounset
           if [ "$EVENT_NAME" != "pull_request" ]; then
-            echo "run_ci=true" >> "$GITHUB_OUTPUT"
-            exit 0
+            echo "unexpected event_name: '$EVENT_NAME'" >&2
+            exit 1
           fi
           changed="$(git diff --no-renames --name-only HEAD^1 HEAD -- . \
             ':(exclude)site/**' ':(exclude).github/workflows/site.yml')"
@@ -162,7 +162,8 @@ jobs:
         uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569
         with:
           primary-key: *checks-key
-          restore-prefixes-first-match: nix-checks-${{ runner.os }}-${{ runner.arch }}-
+          restore-prefixes-first-match: &checks-prefix >-
+            nix-checks-${{ runner.os }}-${{ runner.arch }}-
           save: true
           gc-max-store-size: 2G
 
@@ -288,10 +289,8 @@ jobs:
 
       - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569
         with:
-          primary-key: >-
-            nix-checks-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix',
-            'flake.lock', 'nix/**', 'rust-toolchain.toml') }}
-          restore-prefixes-first-match: nix-checks-${{ runner.os }}-${{ runner.arch }}-
+          primary-key: *checks-key
+          restore-prefixes-first-match: *checks-prefix
           save: false
           gc-max-store-size: 0
 
@@ -354,10 +353,8 @@ jobs:
 
       - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569
         with:
-          primary-key: >-
-            nix-checks-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix',
-            'flake.lock', 'nix/**', 'rust-toolchain.toml') }}
-          restore-prefixes-first-match: nix-checks-${{ runner.os }}-${{ runner.arch }}-
+          primary-key: *checks-key
+          restore-prefixes-first-match: *checks-prefix
           save: false
           gc-max-store-size: 0
 
@@ -415,6 +412,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+          fetch-depth: 2
 
       - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
 
@@ -426,3 +424,11 @@ jobs:
 
       - name: Flake check
         run: nix flake check -L --no-update-lock-file
+
+      - name: Deny
+        if: ${{ !cancelled() }}
+        run: nix run --no-update-lock-file .#dev -- deny
+
+      - name: Lint against the base
+        if: ${{ !cancelled() }}
+        run: nix develop --no-update-lock-file . --command bash nix/against-base.sh

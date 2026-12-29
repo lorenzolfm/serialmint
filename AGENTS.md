@@ -182,10 +182,10 @@ alongside `garimpo / all`.
 
 ### `changes` job
 
-Skips draft pull requests. On pull requests, diffs `HEAD^1 HEAD` excluding `site/**` and
+Runs only on non-draft pull requests. Diffs `HEAD^1 HEAD` excluding `site/**` and
 `.github/workflows/site.yml` to set `run_ci` (`true` when any other file changed, `false` for
-site-only pull requests; always `true` on pushes to `main`). Downstream `mutants` and `fork-check`
-jobs only run on pull requests when `run_ci == 'true'`.
+site-only pull requests). Downstream `mutants` and `fork-check` jobs only run on pull requests
+when `run_ci == 'true'`.
 
 ### `image-smoke` job
 
@@ -269,8 +269,9 @@ this job needs `actions: write`.
 
 Runs only on non-draft cross-repository fork pull requests
 (`github.event.pull_request.head.repo.full_name != github.repository`) when `run_ci == 'true'`,
-because garimpo refuses fork pull requests by design. Restores `nix-deps-*` in read-only mode
-(`save: false`) and runs `nix flake check -L --no-update-lock-file`.
+because garimpo refuses fork pull requests by design. Checks out with `fetch-depth: 2`, restores
+`nix-deps-*` in read-only mode (`save: false`), runs `nix flake check -L --no-update-lock-file`,
+and runs `ci.toml`'s non-flake checks (`dev deny` and `bash nix/against-base.sh`).
 
 ## Flake Checks (`nix flake check`)
 
@@ -316,8 +317,8 @@ See [What each check reads](#what-each-check-reads).
 
 These stay on GitHub only: `dev mutants --in-diff` (`mutants`), the `main`-only Docker
 `--read-only` non-root image startup check (`image-smoke`), the `main`-only cache warmers
-(`dev-cache`, `deps-cache`, `mutants-cache`, `prune-nix-caches`), the fork-PR `nix flake check`
-fallback (`fork-check`), the site's container build and deploy (`site.yml`), and the scheduled
+(`dev-cache`, `deps-cache`, `mutants-cache`, `prune-nix-caches`), the fork-PR fallback
+(`fork-check`), the site's container build and deploy (`site.yml`), and the scheduled
 `security.yml` and `filters.yml` workflows.
 
 ### The `lint` check
