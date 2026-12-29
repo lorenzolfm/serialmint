@@ -398,7 +398,7 @@ test('deep-linked NO_ACTIVE_ADMIN refreshes admins list and switches to read-onl
 			permissions: [{ method: methodPath('SetControls'), granter: { case: 'host', value: {} } }]
 		}),
 		revokePermission: () => {
-			throw refusal('NO_ACTIVE_ADMIN', 'not active', Code.FailedPrecondition);
+			throw refusal('NO_ACTIVE_ADMIN', 'not active', Code.NotFound);
 		}
 	});
 	render(Admins);
@@ -415,4 +415,107 @@ test('deep-linked NO_ACTIVE_ADMIN refreshes admins list and switches to read-onl
 	).toBeTruthy();
 	expect(screen.queryByRole('button', { name: 'Grant a permission' })).toBeNull();
 	expect(screen.queryByRole('button', { name: /^Revoke/ })).toBeNull();
+});
+
+test('known deactivation survives stale admins rows when refresh fails', async () => {
+	passkey();
+	followGoto();
+	nav.set('/admins?activeOnly=false');
+	let failRefresh = false;
+	const listAdmins = vi.fn(() => {
+		if (failRefresh) unavailable();
+		return {
+			admins: [{ publicId: OTHER, email: 'b***@example.com' }]
+		};
+	});
+	await signedIn(['ListAdmins', 'ListPermissions', 'GrantPermission', 'RevokePermission'], {
+		listAdmins,
+		listPermissions: () => ({
+			permissions: [{ method: methodPath('SetControls'), granter: { case: 'host', value: {} } }]
+		}),
+		revokePermission: () => {
+			throw refusal('NO_ACTIVE_ADMIN', 'not active', Code.NotFound);
+		}
+	});
+	render(Admins);
+	await screen.findByText('b***@example.com');
+
+	await press(`Permissions for ${short(OTHER)}`);
+	await screen.findByText('SetControls');
+
+	failRefresh = true;
+	await press('Revoke SetControls');
+	await submit(dialog());
+
+	await waitFor(() => expect(listAdmins).toHaveBeenCalledTimes(2));
+	expect(
+		screen.getByText('This admin is deactivated. Permissions cannot be granted or revoked.')
+	).toBeTruthy();
+
+	await press('Close');
+	await waitFor(() => expect(screen.queryByText('SetControls')).toBeNull());
+
+	await press(`Permissions for ${short(OTHER)}`);
+	await screen.findByText('SetControls');
+	expect(
+		screen.getByText('This admin is deactivated. Permissions cannot be granted or revoked.')
+	).toBeTruthy();
+	expect(screen.queryByRole('button', { name: 'Grant a permission' })).toBeNull();
+	expect(screen.queryByRole('button', { name: /^Revoke/ })).toBeNull();
+
+	await tick('Only active');
+	await waitFor(() => expect(screen.queryByText('SetControls')).toBeNull());
+	expect(nav.current.search).toBe('');
+});
+
+test('in-flight NO_ACTIVE_ADMIN after switching admins does not lock the new admin', async () => {
+	passkey();
+	followGoto();
+	nav.set(`/admins?admin=${DEACTIVATED}&activeOnly=false`);
+	let markStarted!: () => void;
+	const revokeStarted = new Promise<void>((resolve) => {
+		markStarted = resolve;
+	});
+	let rejectRevoke!: (error: unknown) => void;
+	const listAdmins = vi.fn(() => ({
+		admins: [
+			{ publicId: OTHER, email: 'b***@example.com' },
+			{ publicId: DEACTIVATED, email: 'c***@example.com' }
+		]
+	}));
+	await signedIn(['ListAdmins', 'ListPermissions', 'GrantPermission', 'RevokePermission'], {
+		listAdmins,
+		listPermissions: () => ({
+			permissions: [{ method: methodPath('SetControls'), granter: { case: 'host', value: {} } }]
+		}),
+		revokePermission: () => {
+			markStarted();
+			return new Promise((_res, reject) => {
+				rejectRevoke = reject;
+			});
+		}
+	});
+	render(Admins);
+	await screen.findByText('SetControls');
+
+	await press('Revoke SetControls');
+	await submit(dialog());
+	await revokeStarted;
+
+	nav.set(`/admins?admin=${OTHER}&activeOnly=false`);
+	await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+	await screen.findByText('SetControls');
+	expect(listAdmins).toHaveBeenCalledTimes(1);
+
+	rejectRevoke(refusal('NO_ACTIVE_ADMIN', 'not active', Code.NotFound));
+	await waitFor(() => expect(listAdmins).toHaveBeenCalledTimes(2));
+	expect(screen.queryByText(/This admin is deactivated/)).toBeNull();
+	expect(screen.getByRole('button', { name: 'Grant a permission' })).toBeTruthy();
+	expect(screen.getByRole('button', { name: 'Revoke SetControls' })).toBeTruthy();
+
+	nav.set(`/admins?admin=${DEACTIVATED}&activeOnly=false`);
+	expect(
+		await screen.findByText('This admin is deactivated. Permissions cannot be granted or revoked.')
+	).toBeTruthy();
+	expect(screen.queryByRole('button', { name: 'Grant a permission' })).toBeNull();
 });

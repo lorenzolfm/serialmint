@@ -314,7 +314,7 @@ test('NO_ACTIVE_ADMIN on grant switches panel to read-only and notifies parent',
 			permissions: [{ method: methodPath('ListKeysets'), granter: { case: 'host', value: {} } }]
 		}),
 		grantPermission: () => {
-			throw refusal('NO_ACTIVE_ADMIN', 'not active', Code.FailedPrecondition);
+			throw refusal('NO_ACTIVE_ADMIN', 'not active', Code.NotFound);
 		}
 	});
 	render(PermissionsPanel, { publicId: OTHER, ondeactivated });
@@ -326,7 +326,7 @@ test('NO_ACTIVE_ADMIN on grant switches panel to read-only and notifies parent',
 	await submit(modal);
 
 	await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
-	expect(ondeactivated).toHaveBeenCalledOnce();
+	expect(ondeactivated).toHaveBeenCalledExactlyOnceWith(OTHER);
 	expect(
 		screen.getByText('This admin is deactivated. Permissions cannot be granted or revoked.')
 	).toBeTruthy();
@@ -343,7 +343,7 @@ test('NO_ACTIVE_ADMIN on revoke switches panel to read-only and notifies parent'
 			permissions: [{ method: methodPath('SetControls'), granter: { case: 'host', value: {} } }]
 		}),
 		revokePermission: () => {
-			throw refusal('NO_ACTIVE_ADMIN', 'not active', Code.FailedPrecondition);
+			throw refusal('NO_ACTIVE_ADMIN', 'not active', Code.NotFound);
 		}
 	});
 	render(PermissionsPanel, { publicId: OTHER, ondeactivated });
@@ -353,7 +353,29 @@ test('NO_ACTIVE_ADMIN on revoke switches panel to read-only and notifies parent'
 	await submit(dialog());
 
 	await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
-	expect(ondeactivated).toHaveBeenCalledOnce();
+	expect(ondeactivated).toHaveBeenCalledExactlyOnceWith(OTHER);
+	expect(
+		screen.getByText('This admin is deactivated. Permissions cannot be granted or revoked.')
+	).toBeTruthy();
+	expect(screen.queryByRole('button', { name: 'Grant a permission' })).toBeNull();
+	expect(screen.queryByRole('button', { name: /^Revoke/ })).toBeNull();
+});
+
+test('turning deactivated true closes an open dialog and switches to read-only', async () => {
+	await signedIn(ADMINS, {
+		listPermissions: () => ({
+			permissions: [{ method: methodPath('SetControls'), granter: { case: 'host', value: {} } }]
+		})
+	});
+	const view = render(PermissionsPanel, { publicId: OTHER, deactivated: false });
+
+	await screen.findByText('SetControls');
+	await press('Revoke SetControls');
+	expect(dialog()).toBeTruthy();
+
+	await view.rerender({ publicId: OTHER, deactivated: true });
+
+	await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
 	expect(
 		screen.getByText('This admin is deactivated. Permissions cannot be granted or revoked.')
 	).toBeTruthy();
