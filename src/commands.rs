@@ -2592,6 +2592,12 @@ mod tests {
             permissions_help.contains("methods"),
             "missing methods subcommand in:\n{permissions_help}"
         );
+        let permissions_list_help =
+            crate::commands::help_text(crate::commands::HelpTopic::AdminPermissionsList);
+        assert!(
+            permissions_list_help.contains("--status <all|live|past>"),
+            "missing --status option in:\n{permissions_list_help}"
+        );
         for topic in [
             crate::commands::HelpTopic::AdminPermissionsGrant,
             crate::commands::HelpTopic::AdminPermissionsRevoke,

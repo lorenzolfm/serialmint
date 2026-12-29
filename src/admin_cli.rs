@@ -1551,7 +1551,7 @@ fn parse_permission_status(
     }
 }
 
-fn permission_status_proto(
+const fn proto_permission_status(
     status: database::queries::admin_user_permissions::ListStatus,
 ) -> crate::proto::admin::PermissionStatus {
     let kind = match status {
@@ -2637,7 +2637,9 @@ fn argument_of(rpc: features::admin_permissions::Rpc, field: &str) -> Option<&'s
         | (features::admin_permissions::Rpc::ListPendingMelts, "after.id" | "after.pending_at") => {
             Some("--after")
         },
-        (features::admin_permissions::Rpc::ListPermissions, "status") => Some("--status"),
+        (features::admin_permissions::Rpc::ListPermissions, "status" | "status.kind") => {
+            Some("--status")
+        },
         (features::admin_permissions::Rpc::SetCronEnabled, "key") => Some("<key>"),
         (features::admin_permissions::Rpc::RotateKeyset, "unit") => Some("--unit"),
         (features::admin_permissions::Rpc::RotateKeyset, "input_fee.parts_per_thousand") => {
@@ -3689,7 +3691,7 @@ async fn run_authenticated(
             let request = crate::proto::admin::ListPermissionsRequest {
                 public_id: public_id.to_string(),
                 after,
-                status: status.map(permission_status_proto),
+                status: status.map(proto_permission_status),
             };
             let response = session.call(request, AdminClient::list_permissions).await?;
             write_permissions_list(io.out, &response, json)?;
@@ -7887,7 +7889,12 @@ mod tests {
             (
                 &["permissions", "list", uid],
                 "",
-                &[("public_id", "<public_id>"), ("after", "--after"), ("status", "--status")],
+                &[
+                    ("public_id", "<public_id>"),
+                    ("after", "--after"),
+                    ("status", "--status"),
+                    ("status.kind", "--status"),
+                ],
                 "",
             ),
             (
@@ -14225,6 +14232,10 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                 .unwrap_err();
         assert!(invalid.contains("--status retired: expected all, live, or past"), "{invalid}");
 
+        let empty = crate::admin_cli::parse(&words(&["permissions", "list", uid, "--status", ""]))
+            .unwrap_err();
+        assert!(empty.contains("--status : expected all, live, or past"), "{empty}");
+
         let repeated = crate::admin_cli::parse(&words(&[
             "permissions",
             "list",
@@ -14238,13 +14249,16 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         assert!(repeated.contains("--status"), "{repeated}");
         assert!(repeated.contains("once"), "{repeated}");
 
-        assert_eq!(
-            crate::admin_cli::argument_of(
-                features::admin_permissions::Rpc::ListPermissions,
-                "status",
-            ),
-            Some("--status"),
-        );
+        for field in ["status", "status.kind"] {
+            assert_eq!(
+                crate::admin_cli::argument_of(
+                    features::admin_permissions::Rpc::ListPermissions,
+                    field,
+                ),
+                Some("--status"),
+                "{field}",
+            );
+        }
     }
 
     #[tokio::test]
@@ -14284,7 +14298,17 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
                         axum::body::to_bytes(axum::body::Body::new(req.into_body()), 64 * 1024)
                             .await
                             .unwrap();
-                    let payload = if body_bytes.len() >= 5 { &body_bytes[5..] } else { &[] };
+                    assert!(body_bytes.len() >= 5, "short gRPC frame: {}", body_bytes.len());
+                    assert_eq!(body_bytes[0], 0, "unexpected compressed gRPC frame");
+                    let frame_len = usize::try_from(u32::from_be_bytes([
+                        body_bytes[1],
+                        body_bytes[2],
+                        body_bytes[3],
+                        body_bytes[4],
+                    ]))
+                    .unwrap();
+                    assert_eq!(body_bytes.len(), 5 + frame_len);
+                    let payload = &body_bytes[5..];
                     let reply_bytes = match path.as_str() {
                         "/serialmint.admin.v1.AdminService/ListPermissions" => {
                             let decoded: crate::proto::admin::ListPermissionsRequest =
@@ -14339,29 +14363,43 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             &["permissions", "list", uid, "--status", "all"][..],
             &["permissions", "list", uid, "--status", "live"][..],
             &["permissions", "list", uid, "--status", "past"][..],
+            &["permissions", "list", uid, "--after", "12", "--status", "live"][..],
         ] {
             let (_, _, exit) =
                 run_cli_with_exit_code(&endpoint, &token_path, args, "").await.unwrap();
             assert_eq!(exit, std::process::ExitCode::SUCCESS);
         }
 
-        let _ = shutdown.send(());
+        shutdown.send(()).unwrap();
         server.await.unwrap().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
 
         let requests = captured.lock().unwrap();
-        assert_eq!(requests.len(), 4);
+        assert_eq!(requests.len(), 5);
+        for request in requests.iter() {
+            assert_eq!(request.public_id, uid);
+        }
+        assert_eq!(requests[0].after, None);
         assert!(requests[0].status.is_none());
+        assert_eq!(requests[1].after, None);
         assert!(matches!(
             requests[1].status.as_ref().and_then(|status| status.kind.as_ref()),
             Some(crate::proto::admin::permission_status::Kind::All(())),
         ));
+        assert_eq!(requests[2].after, None);
         assert!(matches!(
             requests[2].status.as_ref().and_then(|status| status.kind.as_ref()),
             Some(crate::proto::admin::permission_status::Kind::Live(())),
         ));
+        assert_eq!(requests[3].after, None);
         assert!(matches!(
             requests[3].status.as_ref().and_then(|status| status.kind.as_ref()),
             Some(crate::proto::admin::permission_status::Kind::Past(())),
+        ));
+        assert_eq!(requests[4].after, Some(12));
+        assert!(matches!(
+            requests[4].status.as_ref().and_then(|status| status.kind.as_ref()),
+            Some(crate::proto::admin::permission_status::Kind::Live(())),
         ));
     }
 }
