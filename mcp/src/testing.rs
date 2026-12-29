@@ -127,9 +127,17 @@ impl Pattern {
                     .unwrap_or_else(|| unreachable!("{pattern}: a class that isn't closed"));
                 characters = class_of(class);
                 rest = after;
+            } else if let Some(escaped) = rest.strip_prefix('\\') {
+                let literal = escaped
+                    .chars()
+                    .next()
+                    .unwrap_or_else(|| unreachable!("{pattern}: a trailing escape"));
+                assert_eq!(literal, '.', "{pattern}: '\\{literal}' isn't read here");
+                characters = vec![literal];
+                rest = &escaped[1..];
             } else {
                 assert!(
-                    first.is_ascii_alphanumeric() || matches!(first, '-' | '_' | ':'),
+                    first.is_ascii_alphanumeric() || matches!(first, '-' | '_' | ':' | '/'),
                     "{pattern}: '{first}' isn't read here"
                 );
                 characters = vec![first];
@@ -201,6 +209,19 @@ fn class_of(class: &str) -> Vec<char> {
     characters
 }
 
+fn days_in_month(year: u16, month: u8) -> Option<u8> {
+    if year == 0 {
+        return None;
+    }
+    let leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
+        4 | 6 | 9 | 11 => Some(30),
+        2 => Some(if leap { 29 } else { 28 }),
+        _ => None,
+    }
+}
+
 fn is_date_time(text: &str) -> bool {
     let Some((seconds, fraction)) = text.split_at_checked(19) else {
         return false;
@@ -209,12 +230,67 @@ fn is_date_time(text: &str) -> bool {
     let shaped = shape.into_iter().all(|(given, expected)| {
         if expected == '0' { given.is_ascii_digit() } else { given == expected }
     });
+    if !shaped {
+        return false;
+    }
     let fraction_is_digits = |fraction: &str| {
         fraction.strip_prefix('.').map_or(fraction.is_empty(), |digits| {
-            !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+            (1..=9).contains(&digits.len()) && digits.bytes().all(|byte| byte.is_ascii_digit())
         })
     };
-    shaped && fraction.strip_suffix('Z').is_some_and(fraction_is_digits)
+    if !fraction.strip_suffix('Z').is_some_and(fraction_is_digits) {
+        return false;
+    }
+    let Ok(year) = seconds[0..4].parse::<u16>() else {
+        return false;
+    };
+    let Ok(month) = seconds[5..7].parse::<u8>() else {
+        return false;
+    };
+    let Ok(day) = seconds[8..10].parse::<u8>() else {
+        return false;
+    };
+    let Ok(hour) = seconds[11..13].parse::<u8>() else {
+        return false;
+    };
+    let Ok(minute) = seconds[14..16].parse::<u8>() else {
+        return false;
+    };
+    let Ok(second) = seconds[17..19].parse::<u8>() else {
+        return false;
+    };
+    let Some(max_day) = days_in_month(year, month) else {
+        return false;
+    };
+    (1..=max_day).contains(&day) && hour <= 23 && minute <= 59 && second <= 59
+}
+
+fn generate_date_time(pick: &mut dyn FnMut(usize) -> usize) -> String {
+    let year = u16::try_from(1 + pick(9999))
+        .unwrap_or_else(|_| unreachable!("1 + pick(9999) fits in u16"));
+    let month =
+        u8::try_from(1 + pick(12)).unwrap_or_else(|_| unreachable!("1 + pick(12) fits in u8"));
+    let max_day = days_in_month(year, month)
+        .unwrap_or_else(|| unreachable!("{year}-{month}: a valid year and month"));
+    let day = 1 + pick(usize::from(max_day));
+    let hour = pick(24);
+    let minute = pick(60);
+    let second = pick(60);
+    let mut text = format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}");
+    if pick(2) == 1 {
+        text.push('.');
+        let digits = 1 + pick(9);
+        for _ in 0..digits {
+            let picked = pick(10);
+            assert!(picked < 10);
+            let digit =
+                b'0' + u8::try_from(picked).unwrap_or_else(|_| unreachable!("pick(10) < 10"));
+            text.push(char::from(digit));
+        }
+    }
+    text.push('Z');
+    assert!(is_date_time(&text), "{text}");
+    text
 }
 
 fn members(schema: &serde_json::Value) -> &serde_json::Map<String, serde_json::Value> {
@@ -320,6 +396,14 @@ pub fn generate(
     pick: &mut dyn FnMut(usize) -> usize,
 ) -> serde_json::Value {
     let schema_members = members(schema);
+    if let Some(any) = schema_members.get("anyOf") {
+        let schemas = any.as_array().unwrap_or_else(|| unreachable!("{any}: schemas"));
+        return generate(&schemas[pick(schemas.len())], pick);
+    }
+    if let Some(labels) = schema_members.get("enum") {
+        let labels = labels.as_array().unwrap_or_else(|| unreachable!("{labels}: labels"));
+        return labels[pick(labels.len())].clone();
+    }
     let rule = |keyword: &str| {
         schema_members.get(keyword).unwrap_or_else(|| unreachable!("{schema}: {keyword} is given"))
     };
@@ -335,7 +419,20 @@ pub fn generate(
             }
         },
         "boolean" => serde_json::Value::Bool(pick(2) == 0),
-        "string" => serde_json::Value::from(Pattern::read(text_of(rule("pattern"))).generate(pick)),
+        "string" => {
+            if let Some(format) = schema_members.get("format") {
+                assert_eq!(format, "date-time", "the one format this generator knows");
+                serde_json::Value::from(generate_date_time(pick))
+            } else {
+                serde_json::Value::from(Pattern::read(text_of(rule("pattern"))).generate(pick))
+            }
+        },
+        "array" => {
+            let most = count(rule("maxItems"));
+            let item_schema = rule("items");
+            let length = pick(most + 1);
+            serde_json::Value::Array((0..length).map(|_| generate(item_schema, pick)).collect())
+        },
         "object" => {
             let required = rule("required").as_array().unwrap_or_else(|| unreachable!("names"));
             let mut generated = serde_json::Map::new();

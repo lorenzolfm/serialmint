@@ -4,9 +4,35 @@ pub(crate) const PUBLIC_ID_PATTERN: &str =
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PublicId(pub(crate) database::types::Uuidv7);
 
-impl mcp::schema::Member for PublicId {
+impl PublicId {
     fn schema() -> serde_json::Value {
         serde_json::json!({ "type": "string", "pattern": PUBLIC_ID_PATTERN })
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        let uuid = uuid::Uuid::try_parse(text).ok()?;
+        let uuidv7 = database::types::Uuidv7::try_from(uuid).ok()?;
+        assert_eq!(uuidv7.get_version_num(), 7);
+        (uuidv7.to_string() == text).then_some(Self(uuidv7))
+    }
+}
+
+impl mcp::schema::Argument for PublicId {
+    fn schema() -> serde_json::Value {
+        Self::schema()
+    }
+
+    fn read(value: &serde_json::Value) -> Result<Self, mcp::schema::Invalid> {
+        value
+            .as_str()
+            .and_then(Self::parse)
+            .ok_or_else(|| mcp::schema::Invalid::new("is not a lowercase version 7 uuid"))
+    }
+}
+
+impl mcp::schema::Member for PublicId {
+    fn schema() -> serde_json::Value {
+        Self::schema()
     }
 
     fn write(self) -> serde_json::Value {
@@ -141,22 +167,177 @@ impl Milliseconds {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Timestamp(String);
+const TIMESTAMP_SECONDS_BYTES: usize = 19;
+
+const FRACTION_DIGITS_MAX: usize = 9;
+
+const NANOSECONDS_PER_SECOND: u32 = 1_000_000_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Timestamp(time::OffsetDateTime);
+
+fn parse_utc_rfc3339(text: &str) -> Option<time::OffsetDateTime> {
+    let body = text.strip_suffix('Z')?;
+    let (seconds, fraction) = body.split_at_checked(TIMESTAMP_SECONDS_BYTES)?;
+    let bytes = seconds.as_bytes();
+    assert_eq!(bytes.len(), TIMESTAMP_SECONDS_BYTES);
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let digits = |range: std::ops::Range<usize>| {
+        let part = &seconds[range];
+        part.bytes().all(|byte| byte.is_ascii_digit()).then_some(part)
+    };
+    let year: i32 = digits(0..4)?.parse().ok()?;
+    if year < 1 {
+        return None;
+    }
+    assert!(year <= 9999);
+    let month: u8 = digits(5..7)?.parse().ok()?;
+    let month = time::Month::try_from(month).ok()?;
+    let day: u8 = digits(8..10)?.parse().ok()?;
+    let hour: u8 = digits(11..13)?.parse().ok()?;
+    let minute: u8 = digits(14..16)?.parse().ok()?;
+    let second: u8 = digits(17..19)?.parse().ok()?;
+    let nanosecond = if fraction.is_empty() {
+        0_u32
+    } else {
+        let fractional = fraction.strip_prefix('.')?;
+        if !(1..=FRACTION_DIGITS_MAX).contains(&fractional.len())
+            || !fractional.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return None;
+        }
+        let mut nanos = 0_u32;
+        let mut scale = 100_000_000_u32;
+        for byte in fractional.bytes() {
+            nanos += u32::from(byte - b'0') * scale;
+            scale /= 10;
+        }
+        assert!(nanos < NANOSECONDS_PER_SECOND);
+        nanos
+    };
+    let date = time::Date::from_calendar_date(year, month, day).ok()?;
+    let clock = time::Time::from_hms_nano(hour, minute, second, nanosecond).ok()?;
+    let at = date.with_time(clock).assume_utc();
+    assert_eq!(at.offset(), time::UtcOffset::UTC);
+    assert!((1..=9999).contains(&at.year()));
+    Some(at)
+}
 
 impl Timestamp {
     pub(crate) fn of(at: time::OffsetDateTime) -> Option<Self> {
-        crate::timestamp::rfc3339(at).map(Self)
+        let Some(utc) = at.checked_to_offset(time::UtcOffset::UTC) else {
+            tracing::error!(%at, "a time that UTC can't hold");
+            return None;
+        };
+        if utc.year() < 1 {
+            tracing::error!(%at, "a time before year 1");
+            return None;
+        }
+        assert!(utc.year() <= 9999);
+        assert_eq!(utc.offset(), time::UtcOffset::UTC);
+        Some(Self(utc))
+    }
+
+    pub(crate) const fn at(self) -> time::OffsetDateTime {
+        self.0
+    }
+
+    fn schema() -> serde_json::Value {
+        serde_json::json!({ "type": "string", "format": "date-time" })
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        parse_utc_rfc3339(text).map(Self)
+    }
+}
+
+impl mcp::schema::Argument for Timestamp {
+    fn schema() -> serde_json::Value {
+        Self::schema()
+    }
+
+    fn read(value: &serde_json::Value) -> Result<Self, mcp::schema::Invalid> {
+        value.as_str().and_then(Self::parse).ok_or_else(|| {
+            mcp::schema::Invalid::new("is not a UTC RFC 3339 timestamp in year 1 or later")
+        })
     }
 }
 
 impl mcp::schema::Member for Timestamp {
     fn schema() -> serde_json::Value {
-        serde_json::json!({ "type": "string", "format": "date-time" })
+        Self::schema()
     }
 
     fn write(self) -> serde_json::Value {
-        serde_json::Value::from(self.0)
+        assert_eq!(self.0.offset(), time::UtcOffset::UTC);
+        assert!((1..=9999).contains(&self.0.year()));
+        let text = crate::timestamp::rfc3339(self.0)
+            .unwrap_or_else(|| unreachable!("{}: a UTC time in years 1 to 9999 formats", self.0));
+        serde_json::Value::from(text)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminMethod(database::queries::admin_logs::MethodName);
+
+impl AdminMethod {
+    pub(crate) fn into_inner(self) -> database::queries::admin_logs::MethodName {
+        self.0
+    }
+}
+
+fn service_pattern(service: &str) -> String {
+    assert_ne!(service, "");
+    assert!(
+        service.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_')),
+        "{service}: service name uses only ASCII letters, digits, '.' and '_'"
+    );
+    service.replace('.', "\\.")
+}
+
+impl mcp::schema::Argument for AdminMethod {
+    fn schema() -> serde_json::Value {
+        let suffix_max = database::queries::admin_logs::METHOD_NAME_BYTES_MAX - 1;
+        let bare = format!("^[A-Z][A-Za-z0-9]{{0,{suffix_max}}}$");
+        let service = service_pattern(database::queries::admin_logs::SERVICE);
+        let legacy = service_pattern(database::queries::admin_logs::LEGACY_SERVICE);
+        let current = format!("^/{service}/[A-Z][A-Za-z0-9]{{0,{suffix_max}}}$");
+        let legacy = format!("^/{legacy}/[A-Z][A-Za-z0-9]{{0,{suffix_max}}}$");
+        serde_json::json!({
+            "anyOf": [
+                { "type": "string", "pattern": bare },
+                { "type": "string", "pattern": current },
+                { "type": "string", "pattern": legacy },
+            ]
+        })
+    }
+
+    fn read(value: &serde_json::Value) -> Result<Self, mcp::schema::Invalid> {
+        let text = value.as_str().ok_or_else(|| {
+            mcp::schema::Invalid::new("is not an admin RPC method name or full service path")
+        })?;
+        database::queries::admin_logs::MethodName::parse(text).map(Self).map_err(|error| {
+            let message = match error {
+                database::queries::admin_logs::NotAMethod::OtherService => format!(
+                    "is not a method of {} or {}",
+                    database::queries::admin_logs::SERVICE,
+                    database::queries::admin_logs::LEGACY_SERVICE,
+                ),
+                database::queries::admin_logs::NotAMethod::Name => format!(
+                    "is not a method name: an ASCII capital and up to {} more ASCII letters and \
+                     digits",
+                    database::queries::admin_logs::METHOD_NAME_BYTES_MAX - 1,
+                ),
+            };
+            mcp::schema::Invalid::new(message)
+        })
     }
 }
 
@@ -189,15 +370,23 @@ macro_rules! choices {
                 $($choice,)+
             }
 
+            impl $name {
+                pub(crate) const ALL: [Self; [$($label),+].len()] = [$(Self::$choice),+];
+
+                const fn label(self) -> &'static str {
+                    match self {
+                        $(Self::$choice => $label,)+
+                    }
+                }
+            }
+
             impl mcp::schema::Member for $name {
                 fn schema() -> serde_json::Value {
-                    serde_json::json!({ "type": "string", "enum": [$($label),+] })
+                    serde_json::json!({ "type": "string", "enum": Self::ALL.map(Self::label) })
                 }
 
                 fn write(self) -> serde_json::Value {
-                    serde_json::Value::from(match self {
-                        $(Self::$choice => $label,)+
-                    })
+                    serde_json::Value::from(self.label())
                 }
             }
         )+
@@ -290,5 +479,42 @@ impl From<database::queries::admin_logs::Code> for ResponseCode {
             database::queries::admin_logs::Code::DataLoss => Self::DataLoss,
             database::queries::admin_logs::Code::Unauthenticated => Self::Unauthenticated,
         }
+    }
+}
+
+impl From<ResponseCode> for database::queries::admin_logs::Code {
+    fn from(code: ResponseCode) -> Self {
+        match code {
+            ResponseCode::Ok => Self::Ok,
+            ResponseCode::Cancelled => Self::Cancelled,
+            ResponseCode::Unknown => Self::Unknown,
+            ResponseCode::InvalidArgument => Self::InvalidArgument,
+            ResponseCode::DeadlineExceeded => Self::DeadlineExceeded,
+            ResponseCode::NotFound => Self::NotFound,
+            ResponseCode::AlreadyExists => Self::AlreadyExists,
+            ResponseCode::PermissionDenied => Self::PermissionDenied,
+            ResponseCode::ResourceExhausted => Self::ResourceExhausted,
+            ResponseCode::FailedPrecondition => Self::FailedPrecondition,
+            ResponseCode::Aborted => Self::Aborted,
+            ResponseCode::OutOfRange => Self::OutOfRange,
+            ResponseCode::Unimplemented => Self::Unimplemented,
+            ResponseCode::Internal => Self::Internal,
+            ResponseCode::Unavailable => Self::Unavailable,
+            ResponseCode::DataLoss => Self::DataLoss,
+            ResponseCode::Unauthenticated => Self::Unauthenticated,
+        }
+    }
+}
+
+impl mcp::schema::Argument for ResponseCode {
+    fn schema() -> serde_json::Value {
+        <Self as mcp::schema::Member>::schema()
+    }
+
+    fn read(value: &serde_json::Value) -> Result<Self, mcp::schema::Invalid> {
+        value
+            .as_str()
+            .and_then(|text| Self::ALL.into_iter().find(|choice| choice.label() == text))
+            .ok_or_else(|| mcp::schema::Invalid::new("is not a gRPC status code"))
     }
 }

@@ -343,6 +343,113 @@ mod tests {
             assert_eq!(refused, Err("page_size is not an integer from 1 to 100".to_owned()));
         }
         assert_eq!(read_by(logs, &serde_json::json!({ "page_size": 100 })), Ok(()));
+        assert_eq!(
+            read_by(
+                logs,
+                &serde_json::json!({
+                    "methods": [
+                        "DismissMessage",
+                        "/serialmint.admin.v1.AdminService/ListAdminLogs",
+                        "/cashu_mint.admin.v1.AdminService/GetControls",
+                    ],
+                    "admin_public_id": "0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b",
+                    "response_codes": ["OK", "FAILED_PRECONDITION"],
+                    "from": "2024-02-29T00:00:00Z",
+                    "to": "2026-12-29T12:34:56.123456789Z",
+                })
+            ),
+            Ok(())
+        );
+        let too_many_methods: Vec<_> = (0..65).map(|_| "GetControls").collect();
+        assert_eq!(
+            read_by(logs, &serde_json::json!({ "methods": too_many_methods })),
+            Err("methods has more than 64 items".to_owned())
+        );
+        let too_many_codes: Vec<_> = (0..18).map(|_| "OK").collect();
+        assert_eq!(
+            read_by(logs, &serde_json::json!({ "response_codes": too_many_codes })),
+            Err("response_codes has more than 17 items".to_owned())
+        );
+        for bad_method in [
+            "",
+            "getControls",
+            "Get_Controls",
+            "/serialmint.admin.v1.AdminService/",
+            &format!("A{}", "a".repeat(64)),
+        ] {
+            assert_eq!(
+                read_by(logs, &serde_json::json!({ "methods": [bad_method] })),
+                Err("methods item 0 is not a method name: an ASCII capital and up to 63 more \
+                     ASCII letters and digits"
+                    .to_owned()),
+                "{bad_method}"
+            );
+        }
+        assert_eq!(
+            read_by(logs, &serde_json::json!({ "methods": ["/other.service/GetControls"] })),
+            Err("methods item 0 is not a method of serialmint.admin.v1.AdminService or \
+                 cashu_mint.admin.v1.AdminService"
+                .to_owned())
+        );
+        assert_eq!(
+            read_by(logs, &serde_json::json!({ "methods": [123] })),
+            Err("methods item 0 is not an admin RPC method name or full service path".to_owned())
+        );
+        for bad_id in [
+            "0190A1B2-C3D4-7E5F-8A6B-7C8D9E0F1A2B",
+            "0190a1b2-c3d4-4e5f-8a6b-7c8d9e0f1a2b",
+            "0190a1b2c3d47e5f8a6b7c8d9e0f1a2b",
+            "not-a-uuid",
+        ] {
+            assert_eq!(
+                read_by(logs, &serde_json::json!({ "admin_public_id": bad_id })),
+                Err("admin_public_id is not a lowercase version 7 uuid".to_owned()),
+                "{bad_id}"
+            );
+        }
+        for bad_code in ["ok", "UNKNOWN_CODE", "0", ""] {
+            assert_eq!(
+                read_by(logs, &serde_json::json!({ "response_codes": [bad_code] })),
+                Err("response_codes item 0 is not a gRPC status code".to_owned()),
+                "{bad_code}"
+            );
+        }
+        assert_eq!(read_by(logs, &serde_json::json!({ "from": "0001-01-01T00:00:00Z" })), Ok(()));
+        for bad_time in [
+            "0000-01-01T00:00:00Z",
+            "2026/01-01T00:00:00Z",
+            "2026-01/01T00:00:00Z",
+            "2026-01-01 00:00:00Z",
+            "2026-01-01T00-00:00Z",
+            "2026-01-01T00:00-00Z",
+            "2026-02-29T00:00:00Z",
+            "2026-13-01T00:00:00Z",
+            "2026-01-01T24:00:00Z",
+            "2026-01-01T00:00:00+00:00",
+            "2026-01-01t00:00:00z",
+            "2026-01-01T00:00:00.Z",
+            "2026-01-01T00:00:00.1234567890Z",
+        ] {
+            for field in ["from", "to"] {
+                let expected =
+                    format!("{field} is not a UTC RFC 3339 timestamp in year 1 or later");
+                assert_eq!(
+                    read_by(logs, &serde_json::json!({ field: bad_time })),
+                    Err(expected),
+                    "{field}={bad_time}"
+                );
+            }
+        }
+        assert_eq!(
+            read_by(
+                logs,
+                &serde_json::json!({
+                    "from": "2026-01-02T00:00:00Z",
+                    "to": "2026-01-01T00:00:00Z",
+                })
+            ),
+            Err("from must not be after to".to_owned())
+        );
         let dead = crate::mcp::tools::Named::ListDeadMessages;
         let longest = "9".repeat(18);
         assert_eq!(read_by(dead, &serde_json::json!({ "after": longest })), Ok(()));
@@ -373,6 +480,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_timestamp_argument_preserves_fractional_nanoseconds() {
+        let value = serde_json::json!("2026-12-29T12:34:56.123456789Z");
+        let parsed =
+            <crate::mcp::tools::members::Timestamp as mcp::schema::Argument>::read(&value).unwrap();
+        assert_eq!(parsed.at().nanosecond(), 123_456_789);
+    }
+
+    fn inverted_time_range(tool: crate::mcp::tools::Named, arguments: &serde_json::Value) -> bool {
+        use mcp::schema::Argument as _;
+
+        if tool != crate::mcp::tools::Named::ListAdminLogs {
+            return false;
+        }
+        let Some(from) = arguments
+            .get("from")
+            .and_then(|value| crate::mcp::tools::members::Timestamp::read(value).ok())
+        else {
+            return false;
+        };
+        let Some(to) = arguments
+            .get("to")
+            .and_then(|value| crate::mcp::tools::members::Timestamp::read(value).ok())
+        else {
+            return false;
+        };
+        from > to
+    }
+
     proptest::proptest! {
         #[test]
         fn arguments_that_the_input_schema_allows_are_read(
@@ -384,21 +520,61 @@ mod tests {
             let arguments =
                 mcp::testing::generate(&schema, &mut |below| entropy.next().unwrap() % below);
             proptest::prop_assert_eq!(mcp::testing::conforms(&schema, &arguments), Ok(()));
-            proptest::prop_assert_eq!(read_by(tool, &arguments), Ok(()), "{}", arguments);
+            let expected = if inverted_time_range(tool, &arguments) {
+                Err("from must not be after to".to_owned())
+            } else {
+                Ok(())
+            };
+            proptest::prop_assert_eq!(read_by(tool, &arguments), expected, "{}", arguments);
         }
 
         #[test]
         fn arguments_are_read_exactly_where_the_input_schema_allows_them(
             tool in tool(),
             members in proptest::collection::btree_map(
-                proptest::sample::select(
-                    vec!["page_size", "after", "before", "mutations_only", "other"],
-                ),
+                proptest::sample::select(vec![
+                    "page_size",
+                    "after",
+                    "before",
+                    "mutations_only",
+                    "methods",
+                    "admin_public_id",
+                    "response_codes",
+                    "from",
+                    "to",
+                    "other",
+                ]),
                 proptest::prop_oneof![
                     (-3_i64..110).prop_map(serde_json::Value::from),
                     (-3.0_f64..110.0).prop_map(serde_json::Value::from),
                     "[0-9]{0,20}".prop_map(serde_json::Value::from),
                     "[0-9]{0,18}:[0-9]{0,20}".prop_map(serde_json::Value::from),
+                    proptest::sample::select(vec![
+                        "0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b",
+                        "0190A1B2-C3D4-7E5F-8A6B-7C8D9E0F1A2B",
+                        "0190a1b2-c3d4-4e5f-8a6b-7c8d9e0f1a2b",
+                        "2026-01-02T03:04:05Z",
+                        "2024-02-29T23:59:59.123456Z",
+                        "2026-02-29T00:00:00Z",
+                        "0000-01-01T00:00:00Z",
+                        "2026-01-02T03:04:05+00:00",
+                    ])
+                    .prop_map(serde_json::Value::from),
+                    proptest::collection::vec(
+                        proptest::sample::select(vec![
+                            "GetControls",
+                            "/serialmint.admin.v1.AdminService/DismissMessage",
+                            "/cashu_mint.admin.v1.AdminService/ListAdminLogs",
+                            "/other.service/GetControls",
+                            "bad_method",
+                            "OK",
+                            "FAILED_PRECONDITION",
+                            "UNKNOWN_CODE",
+                        ])
+                        .prop_map(serde_json::Value::from),
+                        0..4,
+                    )
+                    .prop_map(serde_json::Value::Array),
                     proptest::arbitrary::any::<bool>().prop_map(serde_json::Value::from),
                     proptest::strategy::Just(serde_json::Value::Null),
                 ],
@@ -408,9 +584,17 @@ mod tests {
             let members = members.into_iter().map(|(name, value)| (name.to_owned(), value));
             let arguments = serde_json::Value::Object(members.collect());
             let conforms = mcp::testing::conforms(&tool.listed().input, &arguments);
-            proptest::prop_assert_eq!(
-                read_by(tool, &arguments).is_ok(), conforms.is_ok(), "{}", arguments
-            );
+            let read = read_by(tool, &arguments);
+            if conforms.is_ok() && inverted_time_range(tool, &arguments) {
+                proptest::prop_assert_eq!(
+                    read,
+                    Err("from must not be after to".to_owned()),
+                    "{}",
+                    arguments
+                );
+            } else {
+                proptest::prop_assert_eq!(read.is_ok(), conforms.is_ok(), "{}", arguments);
+            }
         }
     }
 }
