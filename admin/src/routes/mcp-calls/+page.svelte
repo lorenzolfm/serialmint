@@ -394,7 +394,9 @@
 												<summary>
 													Show arguments<span class="hush">{argumentsContext(call)}</span>
 												</summary>
-												<pre class="scroll">{args}</pre>
+												<ScrollRegion as="pre" label="Arguments for call {call.id}">
+													{args}
+												</ScrollRegion>
 											</details>
 										{:else}
 											<span class="soft">None</span>
@@ -450,7 +452,7 @@
 		cursor: pointer;
 		white-space: nowrap;
 	}
-	pre {
+	details :global(pre) {
 		margin-top: 8px;
 		padding: 10px 12px;
 		border: 1px solid var(--line);

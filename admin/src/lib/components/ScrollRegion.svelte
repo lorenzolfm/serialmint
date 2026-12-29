@@ -3,8 +3,11 @@
 
 	type NameProps = { label: string; labelledBy?: never } | { label?: never; labelledBy: string };
 
+	type Tag = 'div' | 'pre' | 'code';
+
 	type Props = NameProps & {
-		as?: 'div' | 'pre';
+		as?: Tag;
+		class?: string;
 		children: Snippet;
 	};
 
@@ -12,13 +15,18 @@
 		| { readonly ariaLabel: string; readonly ariaLabelledBy: undefined }
 		| { readonly ariaLabel: undefined; readonly ariaLabelledBy: string };
 
-	let { label, labelledBy, as = 'div', children }: Props = $props();
+	let { label, labelledBy, as = 'div', class: className, children }: Props = $props();
 
 	const focusable = { tabindex: 0 } as const;
 
-	let tag = $derived.by((): 'div' | 'pre' => {
-		if (as === 'div' || as === 'pre') return as;
-		throw new Error('ScrollRegion requires as to be "div" or "pre".');
+	let tag = $derived.by((): Tag => {
+		if (as === 'div' || as === 'pre' || as === 'code') return as;
+		throw new Error('ScrollRegion requires as to be "div", "pre", or "code".');
+	});
+
+	let classes = $derived.by(() => {
+		const extra = className?.trim() ?? '';
+		return extra === '' ? 'scroll' : `scroll ${extra}`;
 	});
 
 	let naming = $derived.by((): Naming => {
@@ -41,14 +49,24 @@
 
 {#if tag === 'pre'}
 	<pre
-		class="scroll"
+		class={classes}
 		role="region"
 		aria-label={naming.ariaLabel}
 		aria-labelledby={naming.ariaLabelledBy}
 		{...focusable}>{@render children()}</pre>
+{:else if tag === 'code'}
+	<code
+		class={classes}
+		role="region"
+		aria-label={naming.ariaLabel}
+		aria-labelledby={naming.ariaLabelledBy}
+		{...focusable}
+	>
+		{@render children()}
+	</code>
 {:else}
 	<div
-		class="scroll"
+		class={classes}
 		role="region"
 		aria-label={naming.ariaLabel}
 		aria-labelledby={naming.ariaLabelledBy}

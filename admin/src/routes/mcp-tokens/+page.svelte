@@ -12,6 +12,7 @@
 	import MoreRows from '#lib/components/MoreRows.svelte';
 	import PageHead from '#lib/components/PageHead.svelte';
 	import RefreshButton from '#lib/components/RefreshButton.svelte';
+	import ScrollRegion from '#lib/components/ScrollRegion.svelte';
 	import UtcExpiryPicker from '#lib/components/UtcExpiryPicker.svelte';
 	import { api } from '#lib/api/client.ts';
 	import { UserError } from '#lib/api/failure.ts';
@@ -289,14 +290,20 @@
 			<div class="setup-meta">
 				<div class="meta-item">
 					<span class="small soft">Endpoint</span>
-					<code class="meta-value">{MCP_ENDPOINT}</code>
+					<ScrollRegion as="code" class="meta-value" label="MCP endpoint">
+						{MCP_ENDPOINT}
+					</ScrollRegion>
 				</div>
 				<div class="meta-item">
 					<span class="small soft">Header</span>
-					<code class="meta-value">{MCP_HEADER}</code>
+					<ScrollRegion as="code" class="meta-value" label="MCP authorization header">
+						{MCP_HEADER}
+					</ScrollRegion>
 				</div>
 			</div>
-			<pre class="setup-code">{MCP_CONFIG}</pre>
+			<ScrollRegion as="pre" class="setup-code" label="MCP client config">
+				{MCP_CONFIG}
+			</ScrollRegion>
 			{#if flow.configCopy === 'failed'}
 				<p class="banner bad small" role="alert">
 					Could not copy the client config. Select and copy it by hand.
@@ -322,7 +329,7 @@
 			retry={tokens.refresh}
 		>
 			{#snippet children(all)}
-				<div class="scroll">
+				<ScrollRegion label="MCP tokens table">
 					<table>
 						<thead>
 							<tr>
@@ -404,7 +411,7 @@
 							{/each}
 						</tbody>
 					</table>
-				</div>
+				</ScrollRegion>
 			{/snippet}
 		</Loadable>
 		<MoreRows of={tokens} />
@@ -499,20 +506,18 @@
 		gap: 4px;
 		min-width: 0;
 	}
-	.meta-value {
+	.meta-item :global(.meta-value) {
 		padding: 8px 10px;
 		border: 1px solid var(--line);
 		border-radius: 8px;
 		background: var(--surface);
-		overflow-x: auto;
 		white-space: nowrap;
 	}
-	.setup-code {
+	.setup :global(.setup-code) {
 		padding: 12px 14px;
 		border: 1px solid var(--line);
 		border-radius: 8px;
 		background: var(--surface);
-		overflow-x: auto;
 		line-height: 1.5;
 	}
 	.actions-cell {
