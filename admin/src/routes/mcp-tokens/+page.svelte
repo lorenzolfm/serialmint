@@ -30,7 +30,7 @@
 	const DAY_MS = 24 * 60 * MINUTE_MS;
 	const LIFE_MS_MAX = 720 * 60 * MINUTE_MS;
 	const EXPIRY_OPTIONS: ExpiryOptions = {
-		maxLifetimeMs: LIFE_MS_MAX,
+		lifetimeMsMax: LIFE_MS_MAX,
 		messages: {
 			empty: 'Enter when the token ends in UTC.',
 			invalid: 'Enter a valid UTC date and time.',

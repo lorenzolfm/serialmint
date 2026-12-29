@@ -32,7 +32,7 @@
 	const EXPIRY_MS_MAX = EXPIRY_HOURS_MAX * HOUR_MS;
 	const EXPIRY_HINT = 'Must be in the future and at most 365 days (8,760 hours) from now, in UTC.';
 	const EXPIRY_OPTIONS: ExpiryOptions = {
-		maxLifetimeMs: EXPIRY_MS_MAX,
+		lifetimeMsMax: EXPIRY_MS_MAX,
 		messages: {
 			empty: 'Enter when the permission ends in UTC.',
 			invalid: 'Enter a valid UTC date and time.',

@@ -12,7 +12,7 @@ export interface ExpiryMessages {
 }
 
 export interface ExpiryOptions {
-	readonly maxLifetimeMs: number;
+	readonly lifetimeMsMax: number;
 	readonly messages: ExpiryMessages;
 }
 
@@ -41,24 +41,24 @@ export function nextWholeMinuteMs(nowMs: number): number {
 	return nextMs;
 }
 
-export function maxExpiryMinuteMs(nowMs: number, maxLifetimeMs: number): number {
+export function maxExpiryMinuteMs(nowMs: number, lifetimeMsMax: number): number {
 	assert(Number.isFinite(nowMs), 'nowMs must be finite');
-	assert(
-		Number.isFinite(maxLifetimeMs) && maxLifetimeMs > MINUTE_MS,
-		'maxLifetimeMs must be finite and exceed one minute'
-	);
-	const maxMs = wholeMinuteFloorMs(nowMs + maxLifetimeMs);
-	assert(maxMs <= nowMs + maxLifetimeMs, 'max expiry minute must not exceed maxLifetimeMs');
+	assert(Number.isFinite(lifetimeMsMax), 'lifetimeMsMax must be finite');
+	assert(lifetimeMsMax > MINUTE_MS, 'lifetimeMsMax must exceed one minute');
+	const limitMs = nowMs + lifetimeMsMax;
+	assert(Number.isFinite(limitMs), 'nowMs + lifetimeMsMax must be finite');
+	const maxMs = wholeMinuteFloorMs(limitMs);
+	assert(maxMs <= limitMs, 'max expiry minute must not exceed limitMs');
 	assert(maxMs >= nextWholeMinuteMs(nowMs), 'max expiry minute must not precede min expiry');
 	return maxMs;
 }
 
 export function checkExpiry(raw: string, nowMs: number, options: ExpiryOptions): ExpiryCheck {
 	assert(Number.isFinite(nowMs), 'nowMs must be finite');
-	assert(
-		Number.isFinite(options.maxLifetimeMs) && options.maxLifetimeMs > 0,
-		'maxLifetimeMs must be finite and positive'
-	);
+	assert(Number.isFinite(options.lifetimeMsMax), 'lifetimeMsMax must be finite');
+	assert(options.lifetimeMsMax > 0, 'lifetimeMsMax must be positive');
+	const limitMs = nowMs + options.lifetimeMsMax;
+	assert(Number.isFinite(limitMs), 'nowMs + lifetimeMsMax must be finite');
 	if (raw === '') return { kind: 'empty', message: options.messages.empty };
 	const timestamp = utcTimestamp(raw);
 	if (timestamp === null) {
@@ -67,10 +67,10 @@ export function checkExpiry(raw: string, nowMs: number, options: ExpiryOptions):
 	const targetMs = timestampDate(timestamp).getTime();
 	assert(Number.isFinite(targetMs), 'targetMs must be finite');
 	if (targetMs <= nowMs) return { kind: 'invalid', message: options.messages.past };
-	if (targetMs > nowMs + options.maxLifetimeMs) {
+	if (targetMs > limitMs) {
 		return { kind: 'invalid', message: options.messages.tooLate };
 	}
 	assert(targetMs > nowMs, 'valid expiry must be after nowMs');
-	assert(targetMs <= nowMs + options.maxLifetimeMs, 'valid expiry must not exceed maxLifetimeMs');
+	assert(targetMs <= limitMs, 'valid expiry must not exceed limitMs');
 	return { kind: 'valid', timestamp };
 }

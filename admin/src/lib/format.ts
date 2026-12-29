@@ -5,6 +5,8 @@ const MINUTE = 60;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
 const UTC_LOCAL_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/;
+const UTC_LOCAL_MS_MIN = Date.parse('0001-01-01T00:00:00.000Z');
+const UTC_LOCAL_MS_MAX = Date.parse('9999-12-31T23:59:59.999Z');
 
 export const CLOCK_TICK_MS = 15_000;
 
@@ -77,6 +79,8 @@ export function utcTimestamp(local: string): Timestamp | null {
 
 export function utcLocal(epochMs: number): string {
 	if (!Number.isFinite(epochMs)) throw new RangeError('epochMs must be finite');
+	if (epochMs < UTC_LOCAL_MS_MIN) throw new RangeError('epochMs must not precede year 0001 UTC');
+	if (epochMs > UTC_LOCAL_MS_MAX) throw new RangeError('epochMs must not exceed year 9999 UTC');
 	const formatted = new Date(epochMs).toISOString().slice(0, 16);
 	if (!UTC_LOCAL_PATTERN.test(formatted)) {
 		throw new RangeError('UTC local timestamp must match YYYY-MM-DDTHH:mm');
@@ -84,8 +88,7 @@ export function utcLocal(epochMs: number): string {
 	return formatted;
 }
 
-export function utcClock(at: Date | number = Date.now()): string {
-	const epochMs = at instanceof Date ? at.getTime() : at;
+export function utcClock(epochMs: number = Date.now()): string {
 	return `${utcLocal(epochMs).replace('T', ' ')} UTC`;
 }
 
