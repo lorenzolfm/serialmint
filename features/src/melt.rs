@@ -1197,6 +1197,7 @@ fn verify_melt(
     })))
 }
 
+#[cfg(any(test, feature = "testing"))]
 pub async fn melt(
     database: &database::Pool,
     mint_keys: &std::sync::Arc<crate::keysets::MintKeys>,
@@ -1218,6 +1219,7 @@ pub async fn melt(
     melt_batched(database, mint_keys, &controls, quote_id, inputs, outputs).await
 }
 
+#[cfg(any(test, feature = "testing"))]
 pub async fn melt_batched(
     database: &database::Pool,
     mint_keys: &std::sync::Arc<crate::keysets::MintKeys>,

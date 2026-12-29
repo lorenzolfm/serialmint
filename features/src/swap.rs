@@ -950,6 +950,7 @@ async fn swap_commit(
     Ok(CommitOutcome::Committed)
 }
 
+#[cfg(any(test, feature = "testing"))]
 pub async fn swap(
     database: &database::Pool,
     mint_keys: &std::sync::Arc<crate::keysets::MintKeys>,
