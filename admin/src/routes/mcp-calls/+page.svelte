@@ -22,14 +22,18 @@
 		DEFAULT_MCP_CALL_FILTERS,
 		MCP_CALL_OUTCOMES,
 		MCP_TOOLS,
+		applyMcpCallFilters,
 		mcpCallFiltersDirty,
-		mcpCallFiltersHref,
-		normalizeMcpCallFilters,
 		parseMcpCallFilters,
 		serializeMcpCallFilters
 	} from '#lib/mcp-call-filters.ts';
-	import type { McpCallOutcomeCase, McpCallOutcomeFilter } from '#lib/mcp-call-filters.ts';
-	import { redactJson } from '#lib/redact.ts';
+	import type {
+		AppliedMcpCallFilters,
+		McpCallOutcomeCase,
+		McpCallOutcomeFilter,
+		McpToolName
+	} from '#lib/mcp-call-filters.ts';
+	import { redactText, redactValue } from '#lib/redact.ts';
 	import { Paged } from '#lib/state/loaded.svelte.ts';
 	import { session } from '#lib/state/session.svelte.ts';
 
@@ -90,6 +94,24 @@
 		return hex;
 	}
 
+	interface DraftFilters {
+		token: string;
+		tool: McpToolName | '';
+		outcome: McpCallOutcomeFilter;
+		from: string;
+		to: string;
+	}
+
+	function toDraft(filters: AppliedMcpCallFilters): DraftFilters {
+		return {
+			token: filters.token,
+			tool: filters.tool,
+			outcome: filters.outcome,
+			from: filters.from,
+			to: filters.to
+		};
+	}
+
 	function argumentsContext(call: McpCall): string {
 		const tool = call.tool.trim();
 		const context = tool === '' ? ` for call ${call.id}` : ` for ${tool} call ${call.id}`;
@@ -98,27 +120,34 @@
 		return context;
 	}
 
-	function isEmptyJsonObject(text: string): boolean {
-		try {
-			const parsed: unknown = JSON.parse(text);
-			return (
-				parsed !== null &&
-				typeof parsed === 'object' &&
-				!Array.isArray(parsed) &&
-				Object.keys(parsed).length === 0
-			);
-		} catch {
-			return false;
-		}
+	function isEmptyJsonObject(value: unknown): boolean {
+		return (
+			value !== null &&
+			typeof value === 'object' &&
+			!Array.isArray(value) &&
+			Object.keys(value).length === 0
+		);
 	}
 
 	function formatArguments(bytes: Uint8Array): string | null {
 		if (bytes.length === 0) return null;
+		let text: string;
 		try {
-			const text = decoder.decode(bytes);
-			return isEmptyJsonObject(text) ? null : redactJson(text);
+			text = decoder.decode(bytes);
 		} catch {
 			return `0x${formatHex(bytes)}`;
+		}
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(text);
+		} catch {
+			return redactText(text);
+		}
+		if (isEmptyJsonObject(parsed)) return null;
+		try {
+			return JSON.stringify(redactValue(parsed), null, 2);
+		} catch {
+			return redactText(text);
 		}
 	}
 
@@ -126,9 +155,10 @@
 	const loadMoreNoteId = `${uid}-load-more-note`;
 
 	const initial = parseMcpCallFilters(page.url.searchParams);
-	let form = $state({ ...initial });
-	let applied = $state(normalizeMcpCallFilters(initial));
+	let form = $state<DraftFilters>(toDraft(initial));
+	let applied = $state<AppliedMcpCallFilters>(initial);
 	let syncedQuery = serializeMcpCallFilters(initial).toString();
+	let syncGeneration = 0;
 	let now = $state(utcClock());
 	let rangeAlert = $state(false);
 
@@ -161,9 +191,10 @@
 		const parsed = parseMcpCallFilters(page.url.searchParams);
 		const query = serializeMcpCallFilters(parsed).toString();
 		if (query === syncedQuery) return;
+		syncGeneration += 1;
 		syncedQuery = query;
-		form = { ...parsed };
-		applied = normalizeMcpCallFilters(parsed);
+		form = toDraft(parsed);
+		applied = parsed;
 		rangeAlert = false;
 		if (session.can('ListMcpCalls')) void calls.refresh();
 	});
@@ -185,39 +216,45 @@
 		rangeAlert = true;
 	}
 
-	function syncUrl(href: '/mcp-calls' | `/mcp-calls?${string}`, nextQuery: string) {
+	function syncUrl(filters: AppliedMcpCallFilters) {
+		const nextQuery = serializeMcpCallFilters(filters).toString();
+		assert(!nextQuery.startsWith('?'), 'serialized query must omit leading question mark');
 		const previousQuery = syncedQuery;
 		syncedQuery = nextQuery;
 		const expectedSearch = nextQuery === '' ? '' : `?${nextQuery}`;
 		if (nextQuery === previousQuery && page.url.search === expectedSearch) return;
+		const href: '/mcp-calls' | `/mcp-calls?${string}` =
+			nextQuery === '' ? '/mcp-calls' : `/mcp-calls?${nextQuery}`;
+		const generation = ++syncGeneration;
 		void goto(resolve(href), { reset: false }).catch(() => {
+			if (generation !== syncGeneration) return;
 			syncedQuery = serializeMcpCallFilters(parseMcpCallFilters(page.url.searchParams)).toString();
 		});
 	}
 
 	function search(event: SubmitEvent) {
 		event.preventDefault();
-		if (inverted) {
+		const next = applyMcpCallFilters(form);
+		if (next === null) {
 			rangeAlert = true;
 			return;
 		}
 		rangeAlert = false;
-		const next = normalizeMcpCallFilters(form);
 		applied = next;
-		syncUrl(mcpCallFiltersHref(next), serializeMcpCallFilters(next).toString());
+		syncUrl(next);
 		void calls.refresh();
 	}
 
 	function discard() {
-		form = { ...applied };
+		form = toDraft(applied);
 		rangeAlert = false;
 	}
 
 	function clear() {
-		form = { ...DEFAULT_MCP_CALL_FILTERS };
-		applied = { ...DEFAULT_MCP_CALL_FILTERS };
+		form = toDraft(DEFAULT_MCP_CALL_FILTERS);
+		applied = DEFAULT_MCP_CALL_FILTERS;
 		rangeAlert = false;
-		syncUrl('/mcp-calls', '');
+		syncUrl(DEFAULT_MCP_CALL_FILTERS);
 		void calls.refresh();
 	}
 </script>

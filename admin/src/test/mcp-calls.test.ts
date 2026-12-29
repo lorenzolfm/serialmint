@@ -650,3 +650,65 @@ test('arguments summary omits blank tool names without doubling spaces', async (
 	expect(visibleText(summary)).toBe('Show arguments');
 	expect(summary.textContent?.trim()).toBe('Show arguments for call 99');
 });
+
+test('stale goto rejection from an earlier search does not clobber a newer sync', async () => {
+	const firstGoto = Promise.withResolvers<void>();
+	const secondGoto = Promise.withResolvers<void>();
+	vi.mocked(goto).mockReturnValueOnce(firstGoto.promise).mockReturnValueOnce(secondGoto.promise);
+	const listMcpCalls = vi.fn(() => ({ calls: [] }));
+	await signedIn(['ListMcpCalls'], { listMcpCalls });
+	render(McpCalls);
+	await screen.findByRole('button', { name: 'Search' });
+
+	await choose('Tool', 'get_solvency');
+	await press('Search');
+	await waitFor(() => expect(listMcpCalls).toHaveBeenCalledTimes(2));
+
+	await choose('Tool', 'get_controls');
+	await press('Search');
+	await waitFor(() => expect(listMcpCalls).toHaveBeenCalledTimes(3));
+
+	firstGoto.reject(new Error('superseded'));
+	await Promise.resolve();
+	await Promise.resolve();
+
+	await choose('Outcome', 'failed');
+	secondGoto.resolve();
+	nav.set('/mcp-calls?tool=get_controls');
+	await Promise.resolve();
+
+	expect(listMcpCalls).toHaveBeenCalledTimes(3);
+	expect((screen.getByLabelText('Outcome') as HTMLSelectElement).value).toBe('failed');
+	expect(screen.getByRole('status')).toBeTruthy();
+});
+
+test('redacts invalid JSON UTF-8 arguments as text instead of leaking raw hex', async () => {
+	const rawSecret = 'token=serialmint_mcp_secretvalue123 operator@example.com';
+	const listMcpCalls = vi.fn(() => ({
+		calls: [
+			{
+				id: 9n,
+				tokenPublicId: TOKEN_A,
+				tokenName: 'ops-readonly',
+				adminPublicId: ME,
+				tool: 'get_solvency',
+				arguments: encoder.encode(rawSecret),
+				at: at('2026-12-27T02:54:00Z'),
+				outcome: outcome('invalidArguments')
+			}
+		]
+	}));
+	await signedIn(['ListMcpCalls'], { listMcpCalls });
+	const { container } = render(McpCalls);
+	await screen.findByText('ops-readonly');
+
+	const summary = container.querySelector('summary');
+	expect(summary).not.toBeNull();
+	if (summary === null) throw new Error('expected arguments summary');
+	await fireEvent.click(summary);
+	const preText = container.querySelector('pre')?.textContent ?? '';
+	expect(preText).toContain('token=[redacted]');
+	expect(preText).toContain('o***@example.com');
+	expect(preText).not.toContain('serialmint_mcp_secretvalue123');
+	expect(preText).not.toMatch(/^0x[0-9a-f]+$/);
+});

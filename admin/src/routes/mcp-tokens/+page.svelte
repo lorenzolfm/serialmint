@@ -404,7 +404,7 @@
 									{#if hasActions}
 										<td class="end">
 											<div class="row actions-cell">
-												{#if canCalls}
+												{#if canCalls && token.publicId.trim() !== ''}
 													<a
 														class="button compact"
 														href={resolve(
@@ -578,10 +578,5 @@
 	}
 	.actions-cell {
 		justify-content: flex-end;
-	}
-	.button.compact {
-		min-height: 32px;
-		padding: 0 12px;
-		font-size: 13px;
 	}
 </style>

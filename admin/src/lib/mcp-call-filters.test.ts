@@ -3,6 +3,7 @@ import {
 	DEFAULT_MCP_CALL_FILTERS,
 	MCP_CALL_OUTCOMES,
 	MCP_TOOLS,
+	applyMcpCallFilters,
 	mcpCallFiltersDirty,
 	mcpCallFiltersHref,
 	normalizeMcpCallFilters,
@@ -183,5 +184,33 @@ describe('normalizeMcpCallFilters and mcpCallFiltersDirty', () => {
 				DEFAULT_MCP_CALL_FILTERS
 			)
 		).toBe(true);
+	});
+});
+
+describe('applyMcpCallFilters', () => {
+	test('returns normalized filters for ordered or equal ranges and null when inverted', () => {
+		expect(
+			applyMcpCallFilters({
+				token: '  tok_1  ',
+				tool: 'get_solvency',
+				outcome: 'answered',
+				from: '2026-12-24T12:00',
+				to: '2026-12-24T12:00'
+			})
+		).toEqual({
+			token: 'tok_1',
+			tool: 'get_solvency',
+			outcome: 'answered',
+			from: '2026-12-24T12:00',
+			to: '2026-12-24T12:00'
+		});
+
+		expect(
+			applyMcpCallFilters({
+				...DEFAULT_MCP_CALL_FILTERS,
+				from: '2026-12-25T12:00',
+				to: '2026-12-24T12:00'
+			})
+		).toBeNull();
 	});
 });

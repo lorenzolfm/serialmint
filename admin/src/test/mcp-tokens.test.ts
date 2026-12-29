@@ -578,3 +578,23 @@ test('Actions column shows with ListMcpCalls only and hides without actions', as
 	expect(screen.queryByRole('link', { name: /View calls/ })).toBeNull();
 	expect(screen.queryByRole('button', { name: /Revoke/ })).toBeNull();
 });
+
+test('omits View calls link when a token has a blank public ID', async () => {
+	await signedIn(['ListMcpTokens', 'ListMcpCalls'], {
+		listMcpTokens: () => ({
+			tokens: [
+				{
+					publicId: '   ',
+					name: 'blank-id-token',
+					createdAt: at('2026-12-01T00:00:00Z'),
+					createdBy: ME,
+					expiresAt: at('2026-12-30T00:00:00Z'),
+					state: { case: 'active' as const, value: {} }
+				}
+			]
+		})
+	});
+	render(McpTokens);
+	await screen.findByText('blank-id-token');
+	expect(screen.queryByRole('link', { name: /View calls/ })).toBeNull();
+});
