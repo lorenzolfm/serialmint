@@ -1,22 +1,59 @@
+const REVEAL_MARGIN = "0px 0px -22% 0px";
 const still = matchMedia("(prefers-reduced-motion: reduce)");
 
-function whenSeen(element, then) {
-  const watch = new IntersectionObserver(
-    (entries) => {
-      if (!entries.some((entry) => entry.isIntersecting)) return;
-      watch.disconnect();
-      then();
-    },
-    { rootMargin: "0px 0px -22% 0px" },
-  );
-  watch.observe(element);
-}
-
-function arm(selector) {
+function arm(selector, { rootMargin = REVEAL_MARGIN, onToggle = false } = {}) {
+  if (typeof selector !== "string" || selector.length === 0) {
+    throw new TypeError("arm selector must be a non-empty string");
+  }
+  if (typeof rootMargin !== "string" || rootMargin.length === 0) {
+    throw new TypeError("arm rootMargin must be a non-empty string");
+  }
+  if (typeof onToggle !== "boolean") {
+    throw new TypeError("arm onToggle must be a boolean");
+  }
+  if (still.matches || typeof IntersectionObserver !== "function") return;
   for (const element of document.querySelectorAll(selector)) {
-    if (still.matches) continue;
+    if (element.classList.contains("armed") || element.classList.contains("seen")) continue;
+
+    let revealed = false;
+    const onStillChange = () => {
+      if (still.matches) reveal();
+    };
+    const watch = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) reveal();
+      },
+      { root: null, rootMargin, threshold: 0 },
+    );
+    const cleanup = () => {
+      watch.disconnect();
+      if (onToggle) {
+        element.removeEventListener("toggle", reveal, true);
+      }
+      if (typeof still.removeEventListener === "function") {
+        still.removeEventListener("change", onStillChange);
+      }
+    };
+    const reveal = () => {
+      if (revealed) return;
+      revealed = true;
+      cleanup();
+      element.classList.add("seen");
+    };
+
+    try {
+      watch.observe(element);
+      if (onToggle) {
+        element.addEventListener("toggle", reveal, { capture: true, once: true });
+      }
+      if (typeof still.addEventListener === "function") {
+        still.addEventListener("change", onStillChange);
+      }
+    } catch (error) {
+      cleanup();
+      throw error;
+    }
     element.classList.add("armed");
-    whenSeen(element, () => element.classList.add("seen"));
   }
 }
 
@@ -154,7 +191,12 @@ function spending() {
   });
 }
 
-for (const start of [() => arm(".only, .poster h3, .asks"), copying, spending]) {
+for (const start of [
+  () => arm(".only, .poster h3", { rootMargin: REVEAL_MARGIN, onToggle: false }),
+  () => arm(".asks", { rootMargin: "0px", onToggle: true }),
+  copying,
+  spending,
+]) {
   try {
     start();
   } catch (error) {
