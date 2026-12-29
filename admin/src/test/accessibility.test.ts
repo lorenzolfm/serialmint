@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { render, screen, within } from '@testing-library/svelte';
+import { render, screen, waitFor, within } from '@testing-library/svelte';
 import { expect, test, vi } from 'vitest';
 import PermissionsPanel from '#lib/components/PermissionsPanel.svelte';
 import { methodPath } from '#lib/api/client.ts';
@@ -17,6 +17,7 @@ import McpTokens from '../routes/mcp-tokens/+page.svelte';
 import Melts from '../routes/melts/+page.svelte';
 import Messages from '../routes/messages/+page.svelte';
 import { ME, OTHER, at, signedIn } from './backend.ts';
+import { choose, press, submit, type } from './page.ts';
 
 const place = vi.hoisted(() => ({ url: new URL('http://localhost/admins') }));
 vi.mock('$app/state', () => ({ page: place }));
@@ -526,4 +527,140 @@ test('global button styles allow label wrapping with bounded width and vertical 
 	expect(quietRule).not.toBe('');
 	expect(quietRule).toMatch(/text-align:\s*left;/);
 	expect(quietRule).not.toMatch(/padding(?:-(?:top|bottom|block(?:-start|-end)?))?\s*:/);
+});
+
+test('MCP calls links inverted UTC range inputs to alert and clears when valid', async () => {
+	const listMcpCalls = vi.fn(() => ({ calls: [] }));
+	await signedIn(['ListMcpCalls'], { listMcpCalls });
+	render(McpCalls);
+	await waitFor(() => expect(listMcpCalls).toHaveBeenCalledTimes(1));
+
+	const form = screen.getByRole('form', { name: 'Search MCP calls' });
+	const fromInput = within(form).getByLabelText('From (UTC)');
+	const toInput = within(form).getByLabelText('To (UTC)');
+	expect(fromInput.getAttribute('aria-invalid')).toBeNull();
+	expect(fromInput.getAttribute('aria-describedby')).toBeNull();
+	expect(toInput.getAttribute('aria-invalid')).toBeNull();
+	expect(toInput.getAttribute('aria-describedby')).toBeNull();
+
+	await type('From (UTC)', '2026-12-27T03:00', form);
+	await type('To (UTC)', '2026-12-27T02:00', form);
+	await submit(form.parentElement ?? document.body);
+
+	const alert = screen.getByRole('alert');
+	expect(alert.textContent?.trim()).toBe('From (UTC) must be at or before To (UTC).');
+	expect(alert.id).toBeTruthy();
+	expect(fromInput.getAttribute('aria-invalid')).toBe('true');
+	expect(fromInput.getAttribute('aria-describedby')).toBe(alert.id);
+	expect(toInput.getAttribute('aria-invalid')).toBe('true');
+	expect(toInput.getAttribute('aria-describedby')).toBe(alert.id);
+
+	await type('To (UTC)', '2026-12-27T04:00', form);
+	expect(screen.queryByRole('alert')).toBeNull();
+	expect(fromInput.getAttribute('aria-invalid')).toBeNull();
+	expect(fromInput.getAttribute('aria-describedby')).toBeNull();
+	expect(toInput.getAttribute('aria-invalid')).toBeNull();
+	expect(toInput.getAttribute('aria-describedby')).toBeNull();
+
+	await type('To (UTC)', '2026-12-27T02:00', form);
+	await submit(form.parentElement ?? document.body);
+	expect(fromInput.getAttribute('aria-invalid')).toBe('true');
+	await press('Clear', form);
+	expect(screen.queryByRole('alert')).toBeNull();
+	expect(fromInput.getAttribute('aria-invalid')).toBeNull();
+	expect(fromInput.getAttribute('aria-describedby')).toBeNull();
+	expect(toInput.getAttribute('aria-invalid')).toBeNull();
+	expect(toInput.getAttribute('aria-describedby')).toBeNull();
+});
+
+test('Admin logs links inverted UTC range inputs to alert and clears when valid', async () => {
+	place.url = new URL('http://localhost/logs');
+	const listAdminLogs = vi.fn(() => ({ logs: [] }));
+	await signedIn(['ListAdminLogs'], { listAdminLogs });
+	render(Logs);
+	await waitFor(() => expect(listAdminLogs).toHaveBeenCalledTimes(1));
+
+	const form = screen.getByRole('form', { name: 'Search the logs' });
+	const fromInput = within(form).getByLabelText('From (UTC)');
+	const toInput = within(form).getByLabelText('To (UTC)');
+	expect(fromInput.getAttribute('aria-invalid')).toBeNull();
+	expect(fromInput.getAttribute('aria-describedby')).toBeNull();
+	expect(toInput.getAttribute('aria-invalid')).toBeNull();
+	expect(toInput.getAttribute('aria-describedby')).toBeNull();
+
+	await type('From (UTC)', '2026-12-24T12:00', form);
+	await type('To (UTC)', '2026-12-24T10:00', form);
+	await submit(form.parentElement ?? document.body);
+
+	const alert = screen.getByRole('alert');
+	expect(alert.textContent?.trim()).toBe('From (UTC) must be at or before To (UTC).');
+	expect(alert.id).toBeTruthy();
+	expect(fromInput.getAttribute('aria-invalid')).toBe('true');
+	expect(fromInput.getAttribute('aria-describedby')).toBe(alert.id);
+	expect(toInput.getAttribute('aria-invalid')).toBe('true');
+	expect(toInput.getAttribute('aria-describedby')).toBe(alert.id);
+
+	await type('To (UTC)', '2026-12-24T13:00', form);
+	expect(screen.queryByRole('alert')).toBeNull();
+	expect(fromInput.getAttribute('aria-invalid')).toBeNull();
+	expect(fromInput.getAttribute('aria-describedby')).toBeNull();
+	expect(toInput.getAttribute('aria-invalid')).toBeNull();
+	expect(toInput.getAttribute('aria-describedby')).toBeNull();
+
+	await type('To (UTC)', '2026-12-24T10:00', form);
+	await submit(form.parentElement ?? document.body);
+	expect(fromInput.getAttribute('aria-invalid')).toBe('true');
+	await press('Clear', form);
+	expect(screen.queryByRole('alert')).toBeNull();
+	expect(fromInput.getAttribute('aria-invalid')).toBeNull();
+	expect(fromInput.getAttribute('aria-describedby')).toBeNull();
+	expect(toInput.getAttribute('aria-invalid')).toBeNull();
+	expect(toInput.getAttribute('aria-describedby')).toBeNull();
+});
+
+test('Admin logs links disabled checkbox and Load more button to conditional notes', async () => {
+	place.url = new URL('http://localhost/logs');
+	const listAdminLogs = vi.fn(() => ({
+		logs: [{ id: 10n, method: methodPath('SetControls'), responseCode: 0 }],
+		nextBefore: 10n
+	}));
+	await signedIn(['ListAdminLogs'], { listAdminLogs });
+	render(Logs);
+	await screen.findByText('OK');
+
+	const checkbox = screen.getByLabelText<HTMLInputElement>('Only changes, not reads');
+	expect(checkbox.disabled).toBe(false);
+	expect(checkbox.getAttribute('aria-describedby')).toBeNull();
+
+	const loadMoreBefore = screen.getByRole<HTMLButtonElement>('button', { name: 'Load more' });
+	expect(loadMoreBefore.disabled).toBe(false);
+	expect(loadMoreBefore.getAttribute('aria-describedby')).toBeNull();
+
+	await choose('Method', 'GetSolvency');
+
+	expect(checkbox.disabled).toBe(true);
+	const readOnlyNoteId = checkbox.getAttribute('aria-describedby');
+	expect(readOnlyNoteId).toBeTruthy();
+	const readOnlyNote = readOnlyNoteId === null ? null : document.getElementById(readOnlyNoteId);
+	expect(readOnlyNote?.textContent?.trim()).toBe(
+		'Includes reads because this method is read-only.'
+	);
+
+	const loadMoreDisabled = screen.getByRole<HTMLButtonElement>('button', { name: 'Load more' });
+	expect(loadMoreDisabled.disabled).toBe(true);
+	const loadMoreNoteId = loadMoreDisabled.getAttribute('aria-describedby');
+	expect(loadMoreNoteId).toBeTruthy();
+	const loadMoreNote = loadMoreNoteId === null ? null : document.getElementById(loadMoreNoteId);
+	expect(loadMoreNote?.textContent?.trim()).toBe(
+		'Apply or discard filter changes to load more rows.'
+	);
+
+	await choose('Method', 'SetControls');
+	expect(checkbox.disabled).toBe(false);
+	expect(checkbox.getAttribute('aria-describedby')).toBeNull();
+
+	await press('Discard', screen.getByRole('status'));
+	const loadMoreAfter = screen.getByRole<HTMLButtonElement>('button', { name: 'Load more' });
+	expect(loadMoreAfter.disabled).toBe(false);
+	expect(loadMoreAfter.getAttribute('aria-describedby')).toBeNull();
 });

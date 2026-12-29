@@ -2,6 +2,7 @@
 	import type { Timestamp } from '@bufbuild/protobuf/wkt';
 	import { onMount } from 'svelte';
 	import Badge from '#lib/components/Badge.svelte';
+	import DateRangeFilter from '#lib/components/DateRangeFilter.svelte';
 	import Gate from '#lib/components/Gate.svelte';
 	import Identifier from '#lib/components/Identifier.svelte';
 	import Loadable from '#lib/components/Loadable.svelte';
@@ -246,27 +247,13 @@
 				{/each}
 			</select>
 		</label>
-		<label class="field">
-			<span>From (UTC)</span>
-			<input
-				type="datetime-local"
-				max={form.to || undefined}
-				bind:value={form.from}
-				oninput={clearRangeAlert}
-			/>
-		</label>
-		<label class="field">
-			<span>To (UTC)</span>
-			<input
-				type="datetime-local"
-				min={form.from || undefined}
-				bind:value={form.to}
-				oninput={clearRangeAlert}
-			/>
-		</label>
-		{#if rangeAlert && inverted}
-			<p class="full banner bad small" role="alert">From (UTC) must be at or before To (UTC).</p>
-		{/if}
+		<DateRangeFilter
+			bind:from={form.from}
+			bind:to={form.to}
+			{inverted}
+			{rangeAlert}
+			oninput={clearRangeAlert}
+		/>
 		<div class="full between actions">
 			<p class="small soft">
 				Times are in UTC · Now: <span class="serial">{now}</span>
