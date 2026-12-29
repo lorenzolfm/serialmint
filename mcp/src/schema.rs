@@ -166,30 +166,53 @@ pub fn object(properties: Vec<Property>) -> serde_json::Value {
     ])
 }
 
-const UNKNOWN_KEYS_MAX: usize = 5;
+const UNKNOWN_ARGUMENTS_MAX: usize = 5;
 
-const UNKNOWN_KEY_CHARS_MAX: usize = 64;
+const UNKNOWN_ARGUMENT_CHARACTERS_MAX: usize = 64;
 
-fn format_unknown_key(key: &str) -> String {
-    match key.char_indices().nth(UNKNOWN_KEY_CHARS_MAX) {
-        Some((end, _)) => format!("{:?}...", &key[..end]),
-        None => format!("{key:?}"),
-    }
+const UNKNOWN_ARGUMENT_ESCAPED_BYTES_PER_CHARACTER_MAX: usize = 10;
+
+const UNKNOWN_ARGUMENT_FORMATTED_BYTES_MAX: usize =
+    UNKNOWN_ARGUMENT_CHARACTERS_MAX * UNKNOWN_ARGUMENT_ESCAPED_BYTES_PER_CHARACTER_MAX + 5;
+
+const _: () = {
+    assert!(UNKNOWN_ARGUMENTS_MAX > 0);
+    assert!(UNKNOWN_ARGUMENT_CHARACTERS_MAX > 0);
+};
+
+fn format_unknown_argument(name: &str) -> String {
+    let formatted = match name.char_indices().nth(UNKNOWN_ARGUMENT_CHARACTERS_MAX) {
+        Some((end, _)) => {
+            assert!(end >= UNKNOWN_ARGUMENT_CHARACTERS_MAX);
+            assert!(end < name.len());
+            format!("{:?}...", &name[..end])
+        },
+        None => format!("{name:?}"),
+    };
+    assert!(formatted.len() <= UNKNOWN_ARGUMENT_FORMATTED_BYTES_MAX);
+    formatted
 }
 
-fn unknown_arguments(mut keys: Vec<String>) -> Invalid {
-    keys.sort_unstable();
-    let total = keys.len();
+fn unknown_arguments(first: String, mut rest: Vec<String>) -> Invalid {
+    if rest.is_empty() {
+        let listed = format_unknown_argument(&first);
+        return Invalid::new(format!("unknown argument {listed}"));
+    }
+    rest.push(first);
+    rest.sort_unstable();
+    let count = rest.len();
+    assert!(count >= 2);
     let shown: Vec<_> =
-        keys.iter().take(UNKNOWN_KEYS_MAX).map(|key| format_unknown_key(key)).collect();
+        rest.iter().take(UNKNOWN_ARGUMENTS_MAX).map(|name| format_unknown_argument(name)).collect();
+    assert_eq!(shown.len(), count.min(UNKNOWN_ARGUMENTS_MAX));
+    assert!(shown.len() <= UNKNOWN_ARGUMENTS_MAX);
     let listed = shown.join(", ");
-    let message = if total > UNKNOWN_KEYS_MAX {
-        let omitted = total - UNKNOWN_KEYS_MAX;
-        format!("unknown arguments {listed} and {omitted} more")
-    } else if total == 1 {
-        format!("unknown argument {listed}")
-    } else {
+    let message = if count <= UNKNOWN_ARGUMENTS_MAX {
         format!("unknown arguments {listed}")
+    } else {
+        let omitted = count - shown.len();
+        assert!(omitted > 0);
+        format!("unknown arguments {listed} and {omitted} more")
     };
     Invalid::new(message)
 }
@@ -211,11 +234,11 @@ impl Given {
     }
 
     pub fn finish(self) -> Result<(), Invalid> {
-        if self.0.is_empty() {
-            Ok(())
-        } else {
-            Err(unknown_arguments(self.0.into_iter().map(|(key, _)| key).collect()))
-        }
+        let mut remaining = self.0.into_iter().map(|(name, _)| name);
+        let Some(first) = remaining.next() else {
+            return Ok(());
+        };
+        Err(unknown_arguments(first, remaining.collect()))
     }
 }
 
@@ -432,11 +455,21 @@ macro_rules! output {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn unknown_arguments_sorts_unsorted_keys() {
-        let keys = vec!["zeta".to_owned(), "alpha".to_owned(), "middle".to_owned()];
+    fn unknown_arguments_sorts_unsorted_names() {
+        let first = "middle".to_owned();
+        let rest = vec!["zeta".to_owned(), "alpha".to_owned()];
         assert_eq!(
-            crate::schema::unknown_arguments(keys).to_string(),
+            crate::schema::unknown_arguments(first, rest).to_string(),
             r#"unknown arguments "alpha", "middle", "zeta""#
+        );
+    }
+
+    #[test]
+    fn formatted_unknown_argument_bound_is_exact() {
+        let worst = "\u{10ffff}".repeat(crate::schema::UNKNOWN_ARGUMENT_CHARACTERS_MAX + 1);
+        assert_eq!(
+            crate::schema::format_unknown_argument(&worst).len(),
+            crate::schema::UNKNOWN_ARGUMENT_FORMATTED_BYTES_MAX
         );
     }
 }

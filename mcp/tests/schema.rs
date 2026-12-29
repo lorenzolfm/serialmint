@@ -119,9 +119,17 @@ fn unknown_arguments_are_sorted_quoted_and_bounded() {
     assert_eq!(read(truncated_ascii), Err(format!("unknown argument \"{exact_len}\"...")));
 
     let exact_utf8 = "é".repeat(64);
+    let exact_utf8_given = serde_json::json!({ "size": 2, exact_utf8.clone(): 1 });
+    assert_eq!(read(exact_utf8_given), Err(format!("unknown argument \"{exact_utf8}\"")));
+
     let long_utf8 = "é".repeat(65);
     let truncated_utf8 = serde_json::json!({ "size": 2, long_utf8: 1 });
     assert_eq!(read(truncated_utf8), Err(format!("unknown argument \"{exact_utf8}\"...")));
+
+    let max_escaped_prefix = "\u{10ffff}".repeat(64);
+    let max_escaped_long = "\u{10ffff}".repeat(65);
+    let truncated_escaped = serde_json::json!({ "size": 2, max_escaped_long: 1 });
+    assert_eq!(read(truncated_escaped), Err(format!("unknown argument {max_escaped_prefix:?}...")));
 
     let at_cap = serde_json::json!({
         "size": 2,
