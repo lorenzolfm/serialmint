@@ -126,10 +126,6 @@ const PERCH = {
 };
 
 const calm = matchMedia("(prefers-reduced-motion: reduce)");
-const TOGGLE_LABEL = Object.freeze({
-  paused: "Play motion",
-  playing: "Pause motion",
-});
 const clamp = (value, low, high) => Math.min(high, Math.max(low, value));
 const mix = (from, to, part) => from + (to - from) * part;
 
@@ -584,7 +580,7 @@ function walking(coin, heading, motion) {
   };
 }
 
-function follow(coin, stops, hero, toggle, motion) {
+function follow(coin, stops, hero, motion) {
   const walk = walking(coin, stops[0].slots, motion);
   const tillStop = stops.find((item) => item.till);
   const events = new AbortController();
@@ -594,29 +590,10 @@ function follow(coin, stops, hero, toggle, motion) {
   let active = true;
   let wasQuiet = motion.quiet;
 
-  const syncRoot = () => {
-    if (motion.quiet) document.documentElement.dataset.motion = "paused";
-    else delete document.documentElement.dataset.motion;
-  };
-  const syncToggle = () => {
-    if (!toggle) return;
-    toggle.hidden = !active || calm.matches;
-    toggle.setAttribute("aria-pressed", String(motion.paused));
-    const label = toggle.querySelector(".motion-label") ?? toggle;
-    label.textContent = motion.paused ? TOGGLE_LABEL.paused : TOGGLE_LABEL.playing;
-  };
   const syncMotion = () => {
-    syncToggle();
-    syncRoot();
     const nowQuiet = motion.quiet;
     if (nowQuiet === wasQuiet) return;
     wasQuiet = nowQuiet;
-    document.documentElement.dispatchEvent(
-      new CustomEvent("motionchange", {
-        bubbles: true,
-        detail: { paused: nowQuiet },
-      }),
-    );
     if (nowQuiet) {
       if (placed === stops[0]) {
         walk.pause();
@@ -687,7 +664,6 @@ function follow(coin, stops, hero, toggle, motion) {
     queued = 0;
     events.abort();
     resize.disconnect();
-    syncToggle();
     walk.leave();
     coin.stop();
   };
@@ -696,8 +672,6 @@ function follow(coin, stops, hero, toggle, motion) {
     if (tillStop) tillStop.till.dispatchEvent(new CustomEvent("ready", { detail: pay }));
     if (focused()) visit(tillStop);
     else look();
-    syncRoot();
-    syncToggle();
   } catch (error) {
     stop();
     throw error;
@@ -725,18 +699,10 @@ function follow(coin, stops, hero, toggle, motion) {
     },
     { passive: true, signal },
   );
-  if (toggle) {
-    toggle.addEventListener(
-      "click",
-      () => {
-        if (calm.matches) return;
-        motion.toggle();
-        syncMotion();
-      },
-      { signal },
-    );
+  document.documentElement.addEventListener("motionchange", syncMotion, { signal });
+  if (typeof calm.addEventListener === "function") {
+    calm.addEventListener("change", syncMotion, { signal });
   }
-  calm.addEventListener("change", syncMotion, { signal });
   return stop;
 }
 
@@ -744,7 +710,6 @@ async function mint() {
   const root = document.documentElement;
   const hero = document.querySelector(".hero");
   const till = document.getElementById("till");
-  const toggle = document.getElementById("coin-toggle");
   const headings = [...document.querySelectorAll("[data-coin]")];
   if (!hero || headings.length === 0) return;
   await document.fonts.load('100px "Abril Fatface"', "1sat");
@@ -766,18 +731,11 @@ async function mint() {
   }
   if (!paint) return;
 
-  let paused = false;
-  const motion = {
-    get paused() {
-      return paused;
-    },
+  const motion = Object.freeze({
     get quiet() {
-      return calm.matches || paused;
+      return calm.matches || root.dataset.motion === "paused";
     },
-    toggle() {
-      paused = !paused;
-    },
-  };
+  });
   const coin = throwing(paint, canvas, motion);
   const stops = headings.map((heading) => {
     if (heading === till) {
@@ -796,7 +754,7 @@ async function mint() {
   stage.append(canvas);
   document.body.append(stage);
   root.classList.add("coined");
-  const stop = follow(coin, stops, hero, toggle, motion);
+  const stop = follow(coin, stops, hero, motion);
   canvas.addEventListener(
     "webglcontextlost",
     () => {
@@ -812,8 +770,6 @@ async function mint() {
 mint().catch((error) => {
   document.documentElement.classList.remove("coined");
   document.querySelector(".stage")?.remove();
-  const toggle = document.getElementById("coin-toggle");
-  if (toggle) toggle.hidden = true;
   document.getElementById("till")?.dispatchEvent(new CustomEvent("unready"));
   console.error(error);
 });

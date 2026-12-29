@@ -200,31 +200,34 @@ footer {
   display: none;
 }
 .top a:hover,
-.top button:hover {
+.top button:hover .motion-label {
   text-decoration: underline;
+  text-decoration-thickness: 2px;
+  text-underline-offset: 0.22em;
 }
 .motion-icon {
   flex: none;
   fill: currentcolor;
 }
-#coin-toggle[aria-pressed="false"] .icon-play,
-#coin-toggle[aria-pressed="true"] .icon-pause {
+:root:not([data-motion="paused"]) #coin-toggle .icon-play,
+:root[data-motion="paused"] #coin-toggle .icon-pause {
   display: none;
 }
 @media (min-width: 960px) {
   .top nav > button:not([hidden]) {
     position: relative;
-    padding-left: clamp(18px, 3vw, 36px);
+    margin-left: clamp(18px, 3vw, 36px);
   }
   .top nav > button:not([hidden])::before {
     content: "";
     position: absolute;
-    left: 0;
+    left: calc(-1 * clamp(18px, 3vw, 36px));
     top: 50%;
     width: 1px;
     height: 0.9em;
     transform: translateY(-50%);
     background: rgb(10 43 39 / 0.25);
+    pointer-events: none;
   }
 }
 .hero h1 {
