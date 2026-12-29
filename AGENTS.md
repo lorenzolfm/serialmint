@@ -42,16 +42,12 @@ pass `--no-verify` to bypass it). It compares against `git merge-base HEAD origi
   deletions, or renames of any existing file under `migrations/` and checks that each newly
   added migration directory sorts lexicographically after the newest one on the base commit.
 
-## CI Checks (`.github/workflows/ci.yml`)
+## Local Checks and Builds
 
-### `changes` job
+garimpo (`garimpo / all`, the sole required status check on `main`) enforces the flake checks and
+`ci.toml` steps below on every push and same-repo pull request.
 
-Skips draft pull requests. On pull requests, diffs `HEAD^1 HEAD` excluding `site/**` and
-`.github/workflows/site.yml` to set `run_ci` (`true` when any other file changed, `false` for
-site-only pull requests; always `true` on pushes to `main`). Downstream `clippy`, `checks`,
-`test`, `package`, and `mutants` jobs only run when `run_ci == 'true'`.
-
-### `clippy` job
+### Clippy and test-only queries
 
 - **Clippy** (workspace + isolated crates, release profile, warnings denied):
   ```sh
@@ -62,7 +58,7 @@ site-only pull requests; always `true` on pushes to `main`). Downstream `clippy`
   nix build --no-update-lock-file .#checks.<system>.testOnlyQueries
   ```
 
-### `checks` job
+### Lint, formatting, deny, and migrations
 
 - **Every check that only reads the source**, as [one check](#the-lint-check):
   ```sh
@@ -96,8 +92,8 @@ site-only pull requests; always `true` on pushes to `main`). Downstream `clippy`
   Without `--against`, `dev lint` compares with the merge base of `HEAD` and `origin/main`,
   which is what CI compares with. Two rules need that commit, `breaking` (`buf breaking`) and
   `one-migration`. `dev lint --compare-only <commit>` runs only those, and
-  `dev lint --without-base` runs only the others, as the `lint` check does. CI runs
-  `dev lint --compare-only HEAD^1` because it checks out the pull request's merge commit, whose
+  `dev lint --without-base` runs only the others, as the `lint` check does. `site.yml` runs
+  `dev lint --against HEAD^1` because it checks out the pull request's merge commit, whose
   first parent is `main`. On a local branch `HEAD^1` is only the previous commit, so the two
   rules would miss earlier commits.
   When there is no merge base with `origin/main`, name the base commit:
@@ -140,16 +136,13 @@ The test Postgres server stays warm for 15 minutes after the last run of `dev te
 seconds. Set it to `0` to disable idle cleanup. Starting tests also sweeps unused servers whose
 checkout is gone, even with idle cleanup disabled. Use `dev test-stop` for immediate removal.
 
-### `test` job
+### Workspace tests and packages
 
 - **Run workspace nextest and doctests** (`dev` profile with `CARGO_PROFILE_DEV_DEBUG=0` and
   `mold` on Linux):
   ```sh
   nix build --no-update-lock-file .#checks.<system>.tests
   ```
-
-### `package` job
-
 - **Build default package** (release profile, without running tests):
   ```sh
   nix build --no-update-lock-file .#default
@@ -158,7 +151,6 @@ checkout is gone, even with idle cleanup disabled. Use `dev test-stop` for immed
   ```sh
   nix build --no-update-lock-file .#image
   ```
-
 - **Build and serve the admin page's image** (Linux; builds `adminWeb` first):
   ```sh
   nix build --no-update-lock-file .#checks.<system>.adminImage
@@ -182,12 +174,41 @@ checkout is gone, even with idle cleanup disabled. Use `dev test-stop` for immed
   `nix build --no-update-lock-file .#adminWeb` prints.
 - Prettier leaves some long lines in `.svelte` files. Shorten those by hand for `lineWidth`.
 
-### `deps-cache` and `test-deps-cache` jobs
+## CI Checks (`.github/workflows/ci.yml`)
 
-Run only on pushes to `main`. The shared `nix-deps` and `nix-test-deps` keys cover `flake.nix`,
-`flake.lock`, `nix/**`, `rust-toolchain.toml`, `Cargo.lock`, and `**/Cargo.toml`. An exact hit
-skips Nix setup and the cache download. On a miss each job restores a previous cache if available,
-builds its Cargo dependencies, and saves the Nix store with a garbage collection target of 3 GiB.
+`.github/workflows/ci.yml` runs only GitHub-only guardrails, shared Nix cache warmers on `main`,
+and a fork pull request fallback. Same-repo pull requests run only `changes` and `mutants`
+alongside `garimpo / all`.
+
+### `changes` job
+
+Skips draft pull requests. On pull requests, diffs `HEAD^1 HEAD` excluding `site/**` and
+`.github/workflows/site.yml` to set `run_ci` (`true` when any other file changed, `false` for
+site-only pull requests; always `true` on pushes to `main`). Downstream `mutants` and `fork-check`
+jobs only run on pull requests when `run_ci == 'true'`.
+
+### `image-smoke` job
+
+Runs only on pushes to `main`. Restores `nix-deps-*` in read-only mode (`save: false`), builds
+`.#image`, verifies its `org.opencontainers.image.revision` label matches `$GITHUB_SHA`, and runs
+the container under Docker with `--read-only` as its non-root user against a local Postgres with
+no LND, asserting that migrations log and the server exits with status 1 without listening.
+
+### `dev-cache` job
+
+Runs only on pushes to `main`. Checks for `nix-checks-<os>-<arch>-<hash>` (covering `flake.nix`,
+`flake.lock`, `nix/**`, and `rust-toolchain.toml`) with `lookup-only: true` first. An exact hit
+skips Nix setup and the cache download. On a miss it installs Nix, restores a previous
+`nix-checks-*` cache if available, builds `.#dev` and `.#checks.x86_64-linux.lint.lineWidth`, and
+saves the Nix store with a garbage collection target of 2 GiB. `.github/workflows/site.yml`,
+`mutants-cache`, and `mutants` restore `nix-checks-*` in read-only mode (`save: false`).
+
+### `deps-cache` job
+
+Runs only on pushes to `main`. The shared `nix-deps` key covers `flake.nix`, `flake.lock`,
+`nix/**`, `rust-toolchain.toml`, `Cargo.lock`, and `**/Cargo.toml`. An exact hit skips Nix setup
+and the cache download. On a miss it restores a previous cache if available, builds `.#deps` and
+`.#depsCheck`, and saves the Nix store with a garbage collection target of 3 GiB.
 
 ```sh
 nix build --no-update-lock-file .#deps .#depsCheck
@@ -200,7 +221,7 @@ nix build --no-update-lock-file .#depsTest
   makes those checks compile its dependencies again on every run. `clippyRuns` and
   `testOnlyQueriesRun` in `flake.nix` set the selections for the checks and for `depsCheck`.
   All three take their flags from `common`: with different flags, cargo would compile the
-  dependencies again. They rely on rustc's default of 1 front end thread, and so do `package` and
+  dependencies again. They rely on rustc's default of 1 front end thread, and so do `image` and
   `tests`. From `nightly-2026-11-14` the default is 2, so with a newer `rust-toolchain.toml` all of
   these builds need `-Zunstable-options --jobs-frontend=1` to stay as they are. If you set that as
   `RUSTFLAGS` in `common`, add `-C link-arg=-fuse-ld=mold` to it in `testCommon` on Linux: cargo
@@ -210,18 +231,17 @@ nix build --no-update-lock-file .#depsTest
 `clippy`, `testOnlyQueries`, `tests` and the server's build fail, and name the package, when they
 compile a third-party package that their dependency build leaves out (`onDeps` in `flake.nix`).
 
-`clippy`, `package`, and `.github/workflows/security.yml` (`scan`) restore `nix-deps` in read-only
-mode (`save: false`). `test` restores `nix-test-deps` in read-only mode (`save: false`). `checks`
-maintains its own `nix-checks` cache on `main` with a garbage collection target of 2 GiB.
+`image-smoke`, `fork-check`, `.github/workflows/security.yml` (`scan`), and
+`.github/workflows/filters.yml` (`filters`) restore `nix-deps-*` in read-only mode (`save: false`).
 
 ### `prune-nix-caches` job
 
-After `checks`, `deps-cache`, `test-deps-cache`, and `mutants-cache` finish on `main` (unless
-cancelled), this job lists up to 100 caches per key prefix (`nix-checks-*`, `nix-deps-*`,
-`nix-test-deps-*`, `cargo-registry-*`, and `mutants-sccache-*`) for each producer job that
-succeeded. Only after listing does it check that the commit is still the tip of `main`, so it never
-deletes a cache that a newer commit saved. For each prefix it deletes superseded entries by ID only
-if the list includes the current key. Only this job needs `actions: write`.
+After `dev-cache`, `deps-cache`, and `mutants-cache` finish on `main` (unless cancelled), this job
+lists up to 100 caches per key prefix (`nix-checks-*`, `nix-deps-*`, `cargo-registry-*`, and
+`mutants-sccache-*`) for each producer job that succeeded. Only after listing does it check that
+the commit is still the tip of `main`, so it never deletes a cache that a newer commit saved. For
+each prefix it deletes superseded entries by ID only if the list includes the current key. Only
+this job needs `actions: write`.
 
 ### `mutants-cache` and `mutants` jobs
 
@@ -245,19 +265,20 @@ if the list includes the current key. Only this job needs `actions: write`.
   `SCCACHE_DIR=$RUNNER_TEMP/sccache`, `SCCACHE_CACHE_SIZE=4G`, and `CARGO_INCREMENTAL=0`, and
   `mutants` restores the Cargo registry and `sccache` caches before running.
 
-### `ci-gate` job
+### `fork-check` job
 
-Aggregator job that runs (`always()`, except on draft pull requests) after `changes`,
-`clippy`, `checks`, `test`, `package`, and `mutants`. Verifies `changes` succeeded, `clippy`,
-`checks`, `test`, and `package` matched `run_ci` (`success` when `true`, `skipped` when `false`),
-and `mutants` matched on pull requests (`skipped` on pushes to `main`).
+Runs only on non-draft cross-repository fork pull requests
+(`github.event.pull_request.head.repo.full_name != github.repository`) when `run_ci == 'true'`,
+because garimpo refuses fork pull requests by design. Restores `nix-deps-*` in read-only mode
+(`save: false`) and runs `nix flake check -L --no-update-lock-file`.
 
 ## Flake Checks (`nix flake check`)
 
-garimpo, the homelab CI, runs `nix flake check` on every push and pull request alongside
-GitHub Actions. It builds every check in `checks.<system>`, each as a job of its own that can run on
-another worker: the `clippy`, `checks`, and `test` jobs' builds above, plus these, which stand in
-for the other gates of a pull request:
+garimpo, the homelab CI, runs `nix flake check` and `ci.toml` on every push and same-repo pull
+request (`garimpo / all` is the sole required status check on `main`). It builds every check in
+`checks.<system>`, each as a job of its own that can run on another worker: `clippy`,
+`testOnlyQueries`, `lint`, `migrations`, and `testPostgres` above, plus these, which stand in for
+the other gates of a pull request:
 
 - `tests`: workspace nextest on a sandbox Postgres (with SSI check) and doctests, built under the
   `dev` profile with `CARGO_PROFILE_DEV_DEBUG=0` and `mold` on Linux. nextest gets
@@ -293,8 +314,11 @@ the same two builds every night on `main` (`.github/workflows/filters.yml`), bec
 schedule only from a `garimpo.toml` with a fuzz or mutation target, and this repository has none.
 See [What each check reads](#what-each-check-reads).
 
-These stay on GitHub only: `dev mutants --in-diff`, the image's start under Docker with a read-only
-root as a non-root user, the site's container build, and the scheduled `security` workflow.
+These stay on GitHub only: `dev mutants --in-diff` (`mutants`), the `main`-only Docker
+`--read-only` non-root image startup check (`image-smoke`), the `main`-only cache warmers
+(`dev-cache`, `deps-cache`, `mutants-cache`, `prune-nix-caches`), the fork-PR `nix flake check`
+fallback (`fork-check`), the site's container build and deploy (`site.yml`), and the scheduled
+`security.yml` and `filters.yml` workflows.
 
 ### The `lint` check
 
@@ -429,10 +453,10 @@ To restore app deployment from GitHub Actions, revert the change that removed th
 ## Site Checks (`.github/workflows/site.yml`)
 
 Pull requests run a `changes` job that inspects `site/` and `.github/workflows/site.yml` to
-decide whether to run `check`. The `site-gate` job is the required status check on every
-non-draft pull request: it requires `check` to succeed when any of those files changed and to
-be skipped otherwise. Pushes to `main` run the workflow, and deploy the site, only when `site/`
-or `.github/workflows/site.yml` changed.
+decide whether to run `check`. The `site-gate` job verifies on every non-draft pull request that
+`check` succeeded when any of those files changed and was skipped otherwise (`garimpo / all` is
+the sole required status check on `main`). Pushes to `main` run the workflow, and deploy the site,
+only when `site/` or `.github/workflows/site.yml` changed.
 
 ### `check` job
 
