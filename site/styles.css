@@ -707,10 +707,6 @@ footer {
   border-radius: 10px;
   background: #071f1c;
 }
-.commands-frame:has(.commands:focus-visible) {
-  outline: 3px solid currentcolor;
-  outline-offset: 4px;
-}
 .commands {
   --fade: none;
   overflow-x: auto;
@@ -718,12 +714,18 @@ footer {
   font-size: clamp(1rem, 0.7rem + 2.35vw, 1.75rem);
   line-height: 1.6;
   scrollbar-width: thin;
-  scrollbar-color: #3a635b transparent;
+  scrollbar-color: #688b83 transparent;
   -webkit-mask-image: var(--fade);
   mask-image: var(--fade);
 }
-.commands:focus-visible {
-  outline: none;
+@supports selector(:has(*)) {
+  .commands-frame:has(.commands:focus-visible) {
+    outline: 3px solid currentcolor;
+    outline-offset: 4px;
+  }
+  .commands:focus-visible {
+    outline: none;
+  }
 }
 .commands::-webkit-scrollbar {
   height: 6px;
@@ -733,15 +735,15 @@ footer {
 }
 .commands::-webkit-scrollbar-thumb {
   border-radius: 999px;
-  background: #3a635b;
+  background: #688b83;
 }
-.commands[data-overflow-right] {
+.commands[data-overflow="right"] {
   --fade: linear-gradient(to right, #000 calc(100% - 3rem), transparent);
 }
-.commands[data-overflow-left] {
+.commands[data-overflow="left"] {
   --fade: linear-gradient(to right, transparent, #000 3rem);
 }
-.commands[data-overflow-left][data-overflow-right] {
+.commands[data-overflow="both"] {
   --fade: linear-gradient(
     to right,
     transparent,
@@ -752,7 +754,7 @@ footer {
 }
 .copy button {
   flex: none;
-  min-width: 8.5rem;
+  min-width: 9rem;
   min-height: 44px;
   padding: 0 18px;
   border: 2px solid #688b83;
