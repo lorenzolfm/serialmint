@@ -2,15 +2,13 @@
 	import { onMount } from 'svelte';
 	import Field from '#lib/components/Field.svelte';
 	import {
-		CLOCK_TICK_MS,
-		checkUtcExpiry,
+		checkExpiry,
 		maxExpiryMinuteMs,
 		nextWholeMinuteMs,
-		presetExpiryLocal,
-		utcClock,
-		utcLocal
-	} from '#lib/utc-expiry.ts';
-	import type { ExpiryMessages, ExpiryPreset } from '#lib/utc-expiry.ts';
+		presetExpiryLocal
+	} from '#lib/expiry.ts';
+	import type { ExpiryOptions, ExpiryPreset } from '#lib/expiry.ts';
+	import { CLOCK_TICK_MS, utcClock, utcLocal } from '#lib/format.ts';
 
 	interface Props {
 		label?: string;
@@ -18,9 +16,8 @@
 		activePreset?: string | null;
 		nowMs?: number;
 		presets: readonly ExpiryPreset[];
-		maxMs: number;
+		options: ExpiryOptions;
 		maxHint?: string;
-		messages: ExpiryMessages;
 		error?: string | null;
 		oninput?: () => void;
 	}
@@ -36,16 +33,15 @@
 		activePreset = $bindable<string | null>(null),
 		nowMs = $bindable(Date.now()),
 		presets,
-		maxMs,
+		options,
 		maxHint,
-		messages,
 		error = null,
 		oninput
 	}: Props = $props();
 
 	const rangeErrorId = $props.id();
 
-	let check = $derived(checkUtcExpiry(value, nowMs, maxMs, messages));
+	let check = $derived(checkExpiry(value, nowMs, options));
 	let rangeError = $derived(check.kind === 'invalid' ? check.message : null);
 	let clockHint = $derived(
 		maxHint === undefined
@@ -63,7 +59,7 @@
 	function pickPreset(preset: ExpiryPreset) {
 		const now = Date.now();
 		nowMs = now;
-		value = presetExpiryLocal(preset.offsetMs, now, maxMs);
+		value = presetExpiryLocal(preset.offsetMs, now, options.lifetimeMsMax);
 		activePreset = preset.label;
 		oninput?.();
 	}
@@ -93,7 +89,7 @@
 			type="datetime-local"
 			required
 			min={utcLocal(nextWholeMinuteMs(nowMs))}
-			max={utcLocal(maxExpiryMinuteMs(nowMs, maxMs))}
+			max={utcLocal(maxExpiryMinuteMs(nowMs, options.lifetimeMsMax))}
 			aria-invalid={error !== null || rangeError !== null ? 'true' : undefined}
 			aria-describedby={describedBy(
 				control['aria-describedby'],

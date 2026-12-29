@@ -15,13 +15,13 @@
 	import { api } from '#lib/api/client.ts';
 	import { UserError } from '#lib/api/failure.ts';
 	import type { Proof } from '#lib/api/webauthn.ts';
+	import { DAY_MS, checkExpiry, presetExpiryLocal } from '#lib/expiry.ts';
+	import type { ExpiryOptions, ExpiryPreset } from '#lib/expiry.ts';
 	import { ago, dateTime, short } from '#lib/format.ts';
 	import type { McpToken } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
 	import { Paged } from '#lib/state/loaded.svelte.ts';
 	import { notice } from '#lib/state/notice.svelte.ts';
 	import { session } from '#lib/state/session.svelte.ts';
-	import { DAY_MS, checkUtcExpiry, presetExpiryLocal } from '#lib/utc-expiry.ts';
-	import type { ExpiryMessages, ExpiryPreset } from '#lib/utc-expiry.ts';
 
 	const NAME_HINT =
 		'Letters, digits, spaces, dots, underscores and hyphens. ' +
@@ -30,10 +30,14 @@
 	const NAME = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$/;
 	const LIFE_MS_MAX = 30 * DAY_MS;
 	const EXPIRY_MAX_HINT = 'At most 30 days from now.';
-	const EXPIRY_MESSAGES: ExpiryMessages = {
-		empty: 'Enter when the token ends in UTC.',
-		past: 'Pick a UTC time after now.',
-		overMax: 'A token can last at most 30 days (720 hours) from now.'
+	const EXPIRY_OPTIONS: ExpiryOptions = {
+		lifetimeMsMax: LIFE_MS_MAX,
+		messages: {
+			empty: 'Enter when the token ends in UTC.',
+			invalid: 'Enter a valid UTC date and time.',
+			past: 'Pick a UTC time after now.',
+			tooLate: 'A token can last at most 30 days (720 hours) from now.'
+		}
 	};
 	const DEFAULT_PRESET: ExpiryPreset = { label: '7 days', offsetMs: 7 * DAY_MS };
 	const PRESETS: readonly ExpiryPreset[] = [
@@ -152,7 +156,7 @@
 		if (flow.name === '') flow.nameError = 'Enter a name for this token.';
 		else if (!NAME.test(flow.name)) flow.nameError = NAME_REFUSED;
 		else flow.nameError = null;
-		const checked = checkUtcExpiry(flow.until, flow.nowMs, LIFE_MS_MAX, EXPIRY_MESSAGES);
+		const checked = checkExpiry(flow.until, flow.nowMs, EXPIRY_OPTIONS);
 		flow.untilError = checked.kind === 'empty' ? checked.message : null;
 		if (flow.nameError === null && checked.kind === 'valid') {
 			flow.submitted = { name: flow.name, expiresAt: checked.timestamp };
@@ -419,9 +423,8 @@
 			bind:activePreset={draft.activePreset}
 			bind:nowMs={draft.nowMs}
 			presets={PRESETS}
-			maxMs={LIFE_MS_MAX}
+			options={EXPIRY_OPTIONS}
 			maxHint={EXPIRY_MAX_HINT}
-			messages={EXPIRY_MESSAGES}
 			error={draft.untilError}
 			oninput={clearUntilError}
 		/>

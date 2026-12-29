@@ -96,6 +96,7 @@ impl Collector {
                 records.extend(these.map(|record| (resource.clone(), record)));
             }
         }
+        records.sort_by_key(|(_, record)| record.observed_time_unix_nano);
         records
     }
 

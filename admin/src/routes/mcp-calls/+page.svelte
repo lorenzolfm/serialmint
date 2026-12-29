@@ -10,7 +10,7 @@
 	import RefreshButton from '#lib/components/RefreshButton.svelte';
 	import ScrollRegion from '#lib/components/ScrollRegion.svelte';
 	import { api } from '#lib/api/client.ts';
-	import { dateTime, short, utcTimestamp } from '#lib/format.ts';
+	import { CLOCK_TICK_MS, dateTime, short, utcClock, utcTimestamp } from '#lib/format.ts';
 	import type { McpCall, McpCallOutcome } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
 	import { isInvertedRange, parseUtcMinute } from '#lib/log-filters.ts';
 	import type { UtcMinute } from '#lib/log-filters.ts';
@@ -37,8 +37,6 @@
 		readonly from: UtcMinute | '';
 		readonly to: UtcMinute | '';
 	}
-
-	const CLOCK_TICK_MS = 15_000;
 
 	const DEFAULT_FILTERS: AppliedFilters = {
 		tokenPublicId: '',
@@ -86,11 +84,6 @@
 		'OUTCOME_CASES must not repeat variants'
 	);
 
-	function utcNow(at: Date = new Date()): string {
-		assert(Number.isFinite(at.getTime()), 'utcNow requires a finite Date');
-		return `${at.toISOString().slice(0, 16).replace('T', ' ')} UTC`;
-	}
-
 	function requireUtcTimestamp(minute: UtcMinute | ''): Timestamp | undefined {
 		if (minute === '') return undefined;
 		const parsed = utcTimestamp(minute);
@@ -136,7 +129,7 @@
 
 	let form = $state<DraftFilters>({ ...DEFAULT_FILTERS });
 	let applied = $state<AppliedFilters>(DEFAULT_FILTERS);
-	let now = $state(utcNow());
+	let now = $state(utcClock());
 	let rangeAlert = $state(false);
 
 	const inverted = $derived(isInvertedRange(form.from, form.to));
@@ -166,7 +159,7 @@
 	onMount(() => {
 		if (session.can('ListMcpCalls')) void calls.refresh();
 		const timer = setInterval(() => {
-			now = utcNow();
+			now = utcClock();
 		}, CLOCK_TICK_MS);
 		return () => {
 			clearInterval(timer);

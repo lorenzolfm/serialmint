@@ -12,23 +12,27 @@
 	import type { Method } from '#lib/api/client.ts';
 	import { UserError } from '#lib/api/failure.ts';
 	import type { Proof } from '#lib/api/webauthn.ts';
+	import { DAY_MS, HOUR_MS, checkExpiry, presetExpiryLocal } from '#lib/expiry.ts';
+	import type { ExpiryOptions, ExpiryPreset } from '#lib/expiry.ts';
 	import { dateTime, short } from '#lib/format.ts';
 	import type { Permission } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
 	import { expiryOf, meaningOf, missing } from '#lib/permissions.ts';
 	import { Loaded, Paged } from '#lib/state/loaded.svelte.ts';
 	import { notice } from '#lib/state/notice.svelte.ts';
 	import { session } from '#lib/state/session.svelte.ts';
-	import { DAY_MS, HOUR_MS, checkUtcExpiry, presetExpiryLocal } from '#lib/utc-expiry.ts';
-	import type { ExpiryMessages, ExpiryPreset } from '#lib/utc-expiry.ts';
 
 	const LIVE_PAGES_MAX = 10;
 	const EXPIRY_HOURS_MAX = 8760;
 	const EXPIRY_MS_MAX = EXPIRY_HOURS_MAX * HOUR_MS;
 	const EXPIRY_MAX_HINT = 'At most 365 days from now.';
-	const EXPIRY_MESSAGES: ExpiryMessages = {
-		empty: 'Enter when the permission ends in UTC.',
-		past: 'Choose a UTC time in the future.',
-		overMax: 'Choose a UTC time within 365 days (8,760 hours) from now.'
+	const EXPIRY_OPTIONS: ExpiryOptions = {
+		lifetimeMsMax: EXPIRY_MS_MAX,
+		messages: {
+			empty: 'Enter when the permission ends in UTC.',
+			invalid: 'Enter a valid UTC date and time.',
+			past: 'Choose a UTC time in the future.',
+			tooLate: 'Choose a UTC time within 365 days (8,760 hours) from now.'
+		}
 	};
 	const DEFAULT_PRESET: ExpiryPreset = { label: '24 hours', offsetMs: 24 * HOUR_MS };
 	const PRESETS: readonly ExpiryPreset[] = [
@@ -171,7 +175,7 @@
 		if (dialog.expiry.kind === 'never') {
 			grantExpiry = { case: 'never', value: {} };
 		} else {
-			const checked = checkUtcExpiry(dialog.expiry.raw, nowMs, EXPIRY_MS_MAX, EXPIRY_MESSAGES);
+			const checked = checkExpiry(dialog.expiry.raw, nowMs, EXPIRY_OPTIONS);
 			dialog.expiry.error = checked.kind === 'empty' ? checked.message : null;
 			grantExpiry =
 				checked.kind === 'valid' ? { case: 'expiresAt', value: checked.timestamp } : null;
@@ -377,9 +381,8 @@
 						bind:activePreset={until.activePreset}
 						bind:nowMs={grant.nowMs}
 						presets={PRESETS}
-						maxMs={EXPIRY_MS_MAX}
+						options={EXPIRY_OPTIONS}
 						maxHint={EXPIRY_MAX_HINT}
-						messages={EXPIRY_MESSAGES}
 						error={until.error}
 						oninput={() => (until.error = null)}
 					/>
