@@ -1,22 +1,33 @@
 const still = matchMedia("(prefers-reduced-motion: reduce)");
 
-function whenSeen(element, then) {
+function whenSeen(element, then, rootMargin = "0px 0px -22% 0px") {
   const watch = new IntersectionObserver(
     (entries) => {
       if (!entries.some((entry) => entry.isIntersecting)) return;
       watch.disconnect();
       then();
     },
-    { rootMargin: "0px 0px -22% 0px" },
+    { rootMargin },
   );
   watch.observe(element);
 }
 
-function arm(selector) {
+function arm(selector, rootMargin = "0px 0px -22% 0px") {
+  if (still.matches || typeof IntersectionObserver !== "function") return;
   for (const element of document.querySelectorAll(selector)) {
-    if (still.matches) continue;
     element.classList.add("armed");
-    whenSeen(element, () => element.classList.add("seen"));
+    whenSeen(element, () => element.classList.add("seen"), rootMargin);
+  }
+}
+
+function asking() {
+  arm(".asks", "0px");
+  for (const element of document.querySelectorAll(".asks")) {
+    if (!element.classList.contains("armed")) continue;
+    element.addEventListener("toggle", () => element.classList.add("seen"), {
+      capture: true,
+      once: true,
+    });
   }
 }
 
@@ -154,7 +165,7 @@ function spending() {
   });
 }
 
-for (const start of [() => arm(".only, .poster h3, .asks"), copying, spending]) {
+for (const start of [() => arm(".only, .poster h3"), asking, copying, spending]) {
   try {
     start();
   } catch (error) {
