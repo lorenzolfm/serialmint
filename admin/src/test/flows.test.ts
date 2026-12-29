@@ -263,12 +263,53 @@ test('turning minting off changes only minting, after a passkey', async () => {
 	expect(sent(setControls)).not.toHaveProperty('meltDisabled', expect.anything());
 });
 
+test('an in-flight controls refresh does not invert a pending toggle confirmation', async () => {
+	passkey();
+	const refreshed = Promise.withResolvers<{ mintDisabled: boolean; meltDisabled: boolean }>();
+	const getControls = vi
+		.fn()
+		.mockResolvedValueOnce({ mintDisabled: false, meltDisabled: false })
+		.mockReturnValueOnce(refreshed.promise)
+		.mockResolvedValueOnce({ mintDisabled: true, meltDisabled: false });
+	const setControls = vi.fn(() => ({}));
+	await signedIn(['GetControls', 'SetControls'], { getControls, setControls });
+
+	render(Controls);
+	await screen.findByRole('button', { name: 'Turn off minting' });
+
+	await press('Refresh');
+	await waitFor(() => expect(getControls).toHaveBeenCalledTimes(2));
+
+	await press('Turn off minting');
+	await screen.findByRole('dialog');
+	expect(within(dialog()).getByRole('heading', { name: 'Turn minting off?' })).toBeTruthy();
+
+	refreshed.resolve({ mintDisabled: true, meltDisabled: false });
+	await screen.findByText('Off');
+
+	expect(within(dialog()).getByRole('heading', { name: 'Turn minting off?' })).toBeTruthy();
+	expect(
+		within(dialog()).getByRole('button', { name: 'Turn minting off with passkey' })
+	).toBeTruthy();
+
+	await submit();
+	await waitFor(() => expect(notice.text).toBe('Minting is off.'));
+	expect(sent(setControls)).toMatchObject({
+		mintDisabled: true,
+		motdUpdate: { case: 'keep' },
+		proof: PASSKEY_PROOF
+	});
+	expect(sent(setControls)).not.toHaveProperty('meltDisabled', expect.anything());
+});
+
 test('an admin who cannot change controls sees no switches', async () => {
 	await signedIn(['GetControls'], { getControls: () => ({ motd: 'Hello' }) });
 	render(Controls);
 	expect(await screen.findByText('Hello')).toBeTruthy();
 	expect(screen.getByText('Override')).toBeTruthy();
-	expect(screen.queryAllByRole('button')).toHaveLength(0);
+	expect(screen.getAllByRole('button').map((button) => button.textContent?.trim())).toEqual([
+		'Refresh'
+	]);
 });
 
 test('setting a message counts UTF-8 bytes and reports invalid input inline', async () => {

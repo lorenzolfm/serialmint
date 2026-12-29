@@ -7,6 +7,7 @@
 	import Identifier from '#lib/components/Identifier.svelte';
 	import Loadable from '#lib/components/Loadable.svelte';
 	import PageHead from '#lib/components/PageHead.svelte';
+	import RefreshButton from '#lib/components/RefreshButton.svelte';
 	import { api } from '#lib/api/client.ts';
 	import { UserError } from '#lib/api/failure.ts';
 	import type { Proof } from '#lib/api/webauthn.ts';
@@ -74,6 +75,13 @@
 	title="Keysets"
 	about="The keys the mint signs ecash with. One is active; ecash from the others stays spendable."
 >
+	{#if session.can('ListKeysets')}
+		<RefreshButton
+			loading={keysets.loading}
+			loadedAtMilliseconds={keysets.snapshot?.loadedAtMilliseconds ?? null}
+			onrefresh={keysets.refresh}
+		/>
+	{/if}
 	{#if active && session.can('RotateKeyset')}
 		<button
 			type="button"
