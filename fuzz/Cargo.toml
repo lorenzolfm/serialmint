@@ -1,0 +1,36 @@
+[package]
+name = "serialmint-fuzz"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+cashu = { path = "../cashu" }
+libfuzzer-sys = "0.4.13"
+lightning-invoice = { version = "0.34.2", features = ["std"], default-features = false }
+
+[[bin]]
+name = "bolt11_invoice"
+path = "fuzz_targets/bolt11_invoice.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cashu_primitives"
+path = "fuzz_targets/cashu_primitives.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "spending_conditions"
+path = "fuzz_targets/spending_conditions.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
