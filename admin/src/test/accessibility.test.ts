@@ -1,6 +1,8 @@
 import { readFileSync } from 'node:fs';
+import { createRawSnippet } from 'svelte';
 import { render, screen, waitFor, within } from '@testing-library/svelte';
 import { expect, test, vi } from 'vitest';
+import Field from '#lib/components/Field.svelte';
 import PermissionsPanel from '#lib/components/PermissionsPanel.svelte';
 import { methodPath } from '#lib/api/client.ts';
 import { short } from '#lib/format.ts';
@@ -563,6 +565,9 @@ test('MCP calls links inverted UTC range inputs to alert and clears when valid',
 	expect(toInput.getAttribute('aria-describedby')).toBeNull();
 
 	await type('To (UTC)', '2026-12-27T02:00', form);
+	expect(screen.queryByRole('alert')).toBeNull();
+	expect(fromInput.getAttribute('aria-invalid')).toBeNull();
+	expect(toInput.getAttribute('aria-invalid')).toBeNull();
 	await submit(form.parentElement ?? document.body);
 	expect(fromInput.getAttribute('aria-invalid')).toBe('true');
 	await press('Clear', form);
@@ -608,6 +613,9 @@ test('Admin logs links inverted UTC range inputs to alert and clears when valid'
 	expect(toInput.getAttribute('aria-describedby')).toBeNull();
 
 	await type('To (UTC)', '2026-12-24T10:00', form);
+	expect(screen.queryByRole('alert')).toBeNull();
+	expect(fromInput.getAttribute('aria-invalid')).toBeNull();
+	expect(toInput.getAttribute('aria-invalid')).toBeNull();
 	await submit(form.parentElement ?? document.body);
 	expect(fromInput.getAttribute('aria-invalid')).toBe('true');
 	await press('Clear', form);
@@ -616,6 +624,40 @@ test('Admin logs links inverted UTC range inputs to alert and clears when valid'
 	expect(fromInput.getAttribute('aria-describedby')).toBeNull();
 	expect(toInput.getAttribute('aria-invalid')).toBeNull();
 	expect(toInput.getAttribute('aria-describedby')).toBeNull();
+});
+
+test('Field merges deduplicated errorDescribedBy with error and hint and rejects blank ids', () => {
+	const inputSnippet = createRawSnippet<
+		[{ id: string; 'aria-invalid': 'true' | undefined; 'aria-describedby': string | undefined }]
+	>((control) => ({
+		render: () => {
+			const c = control();
+			const invalid = c['aria-invalid'] === undefined ? '' : ` aria-invalid="${c['aria-invalid']}"`;
+			const described =
+				c['aria-describedby'] === undefined ? '' : ` aria-describedby="${c['aria-describedby']}"`;
+			return `<input id="${c.id}"${invalid}${described} />`;
+		}
+	}));
+
+	render(Field, {
+		label: 'Range bound',
+		error: 'Local error',
+		hint: 'Helpful hint',
+		errorDescribedBy: 'range-alert range-alert',
+		children: inputSnippet
+	});
+	const input = screen.getByLabelText('Range bound');
+	expect(input.getAttribute('aria-invalid')).toBe('true');
+	const ids = (input.getAttribute('aria-describedby') ?? '').split(' ');
+	expect(ids).toEqual([`${input.id}-error`, 'range-alert', `${input.id}-hint`]);
+
+	expect(() =>
+		render(Field, {
+			label: 'Broken field',
+			errorDescribedBy: '   ',
+			children: inputSnippet
+		})
+	).toThrow(/errorDescribedBy/);
 });
 
 test('Admin logs links disabled checkbox and Load more button to conditional notes', async () => {

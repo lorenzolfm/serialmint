@@ -176,10 +176,6 @@
 		};
 	});
 
-	function clearRangeAlert() {
-		rangeAlert = false;
-	}
-
 	function refuseInverted(event: Event) {
 		if (!inverted) return;
 		event.preventDefault();
@@ -247,13 +243,7 @@
 				{/each}
 			</select>
 		</label>
-		<DateRangeFilter
-			bind:from={form.from}
-			bind:to={form.to}
-			{inverted}
-			{rangeAlert}
-			oninput={clearRangeAlert}
-		/>
+		<DateRangeFilter bind:from={form.from} bind:to={form.to} bind:rangeAlert />
 		<div class="full between actions">
 			<p class="small soft">
 				Times are in UTC · Now: <span class="serial">{now}</span>
