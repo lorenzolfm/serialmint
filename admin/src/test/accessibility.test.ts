@@ -28,13 +28,26 @@ function expectColumnHeaders(table: HTMLElement, names: readonly string[]) {
 	}
 }
 
-function expectRowHeaders(table: HTMLElement, names: readonly string[]) {
+function expectRowHeaders(
+	table: HTMLElement,
+	names: readonly (string | RegExp)[],
+	options: { columnHeaders?: boolean } = {}
+) {
 	const headers = within(table).getAllByRole('rowheader');
-	expect(headers.map((header) => header.textContent?.trim())).toEqual(names);
-	for (const header of headers) {
+	expect(headers).toHaveLength(names.length);
+	for (const [index, header] of headers.entries()) {
+		const expected = names[index];
+		const text = header.textContent?.trim() ?? '';
+		if (expected instanceof RegExp) {
+			expect(text).toMatch(expected);
+		} else {
+			expect(text).toBe(expected);
+		}
 		expect(header.getAttribute('scope')).toBe('row');
 	}
-	expect(within(table).queryAllByRole('columnheader')).toHaveLength(0);
+	if (!options.columnHeaders) {
+		expect(within(table).queryAllByRole('columnheader')).toHaveLength(0);
+	}
 }
 
 function expectScrollRegion(name: string, tag: 'DIV' | 'PRE' = 'DIV'): HTMLElement {
@@ -141,7 +154,8 @@ test('melts table sets column scopes and labels each row action with its melt ID
 	render(Melts);
 	await screen.findByText(/^Melt 42,/);
 
-	expectColumnHeaders(screen.getByRole('table'), [
+	const meltsTable = screen.getByRole('table');
+	expectColumnHeaders(meltsTable, [
 		'Payment hash',
 		'Amount',
 		'Fee reserve',
@@ -149,6 +163,14 @@ test('melts table sets column scopes and labels each row action with its melt ID
 		'State',
 		'Actions'
 	]);
+	expectRowHeaders(
+		meltsTable,
+		[
+			new RegExp(`^${short('a'.repeat(64))}[\\s\\S]*Melt 42, message 101$`),
+			new RegExp(`^${short('b'.repeat(64))}[\\s\\S]*Melt 43, message 102$`)
+		],
+		{ columnHeaders: true }
+	);
 
 	for (const id of [42, 43]) {
 		const settle = screen.getByRole('button', { name: `Settle melt ${id}` });
@@ -230,7 +252,21 @@ test('controls page labels minting and melting buttons and sets limits table sco
 
 	const limitsRegion = expectScrollRegion('Limits');
 	expect(limitsRegion.getAttribute('aria-labelledby')).toBe('limits');
-	expectColumnHeaders(within(limitsRegion).getByRole('table'), ['Limit', 'Value', 'Variable']);
+	const limitsTable = within(limitsRegion).getByRole('table');
+	expectColumnHeaders(limitsTable, ['Limit', 'Value', 'Variable']);
+	expectRowHeaders(
+		limitsTable,
+		[
+			'Most ecash the mint may owe',
+			'Smallest mint',
+			'Largest mint',
+			'Smallest melt',
+			'Largest melt',
+			'Life of a mint quote',
+			'Life of a melt quote'
+		],
+		{ columnHeaders: true }
+	);
 
 	const mintButton = screen.getByRole('button', { name: 'Turn off minting' });
 	const meltButton = screen.getByRole('button', { name: 'Turn on melting' });
@@ -280,7 +316,8 @@ test('keysets, crons, and logs tables set column header scopes', async () => {
 
 	const keysets = render(Keysets);
 	await screen.findByText('00active');
-	expectColumnHeaders(within(keysets.container).getByRole('table'), [
+	const keysetsTable = within(keysets.container).getByRole('table');
+	expectColumnHeaders(keysetsTable, [
 		'Keyset',
 		'Status',
 		'Unit',
@@ -289,17 +326,14 @@ test('keysets, crons, and logs tables set column header scopes', async () => {
 		'Created',
 		'Deactivated'
 	]);
+	expectRowHeaders(keysetsTable, [/^00active\b/], { columnHeaders: true });
 	keysets.unmount();
 
 	const crons = render(Crons);
 	await screen.findByText('check-solvency');
-	expectColumnHeaders(within(crons.container).getByRole('table'), [
-		'Cron',
-		'Every',
-		'Last run',
-		'Switch',
-		'Actions'
-	]);
+	const cronsTable = within(crons.container).getByRole('table');
+	expectColumnHeaders(cronsTable, ['Cron', 'Every', 'Last run', 'Switch', 'Actions']);
+	expectRowHeaders(cronsTable, [/^check-solvency\b/], { columnHeaders: true });
 	crons.unmount();
 
 	const logs = render(Logs);
