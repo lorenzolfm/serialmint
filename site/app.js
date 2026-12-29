@@ -149,10 +149,15 @@ if (!Number.isFinite(COPY_RESET_MS) || COPY_RESET_MS <= STATUS_ANNOUNCE_MS) {
 }
 const COPY_IDLE_LABEL = "Copy";
 const COPY_OUTCOME = Object.freeze({
-  copied: Object.freeze({ label: "Copied", status: "Copied install commands." }),
+  copied: Object.freeze({
+    label: "Copied",
+    status: "Copied install commands.",
+    visible: false,
+  }),
   failed: Object.freeze({
-    label: "Select it by hand",
+    label: "Copy failed",
     status: "Could not copy. Select the commands by hand.",
+    visible: true,
   }),
 });
 
@@ -180,9 +185,20 @@ function createStatusAnnouncer(element) {
     }
   };
 
+  const hideElement = () => {
+    element.textContent = "";
+    element.classList.add("hush");
+  };
+
+  const commit = (message, visible) => {
+    element.textContent = message;
+    element.classList.toggle("hush", !visible);
+    state = { kind: "announced", message };
+  };
+
   const clear = () => {
     cancelPending();
-    element.textContent = "";
+    hideElement();
     if (state.kind !== "idle") {
       state = { kind: "cleared", message: state.message };
     }
@@ -190,13 +206,16 @@ function createStatusAnnouncer(element) {
 
   const reset = () => {
     cancelPending();
-    element.textContent = "";
+    hideElement();
     state = { kind: "idle" };
   };
 
-  const announce = (message) => {
+  const announce = (message, { visible = false } = {}) => {
     if (typeof message !== "string" || message.trim().length === 0) {
       throw new TypeError("status message must be a non-empty string");
+    }
+    if (typeof visible !== "boolean") {
+      throw new TypeError("status visibility must be a boolean");
     }
     if (state.kind !== "idle" && state.message === message) {
       clear();
@@ -206,15 +225,13 @@ function createStatusAnnouncer(element) {
         if (state.kind !== "pending" || state.timer !== timer) {
           throw new Error("status announcer timer fired outside pending state");
         }
-        element.textContent = message;
-        state = { kind: "announced", message };
+        commit(message, visible);
       }, STATUS_ANNOUNCE_MS);
       state = { kind: "pending", message, timer };
       return;
     }
     cancelPending();
-    element.textContent = message;
-    state = { kind: "announced", message };
+    commit(message, visible);
   };
 
   return Object.freeze({ clear, announce, reset });
@@ -254,7 +271,7 @@ function copying() {
       if (current !== attempt) return;
 
       button.textContent = next.label;
-      announcer.announce(next.status);
+      announcer.announce(next.status, { visible: next.visible });
 
       resetTimer = setTimeout(() => {
         if (current !== attempt) return;
@@ -289,7 +306,9 @@ function spending() {
     });
     till.classList.remove("open");
     const [first, second] = winner === 0 ? ["A", "B"] : ["B", "A"];
-    announcer.announce(`Wallet ${first} was paid. Wallet ${second} was refused.`);
+    announcer.announce(`Wallet ${first} was paid. Wallet ${second} was refused.`, {
+      visible: false,
+    });
   };
   const race = (toss) => {
     announcer.clear();
@@ -331,11 +350,104 @@ function spending() {
   });
 }
 
+const OVERFLOW_THRESHOLD_PX = 1;
+if (!Number.isFinite(OVERFLOW_THRESHOLD_PX) || OVERFLOW_THRESHOLD_PX < 0) {
+  throw new RangeError("OVERFLOW_THRESHOLD_PX must be a non-negative finite number");
+}
+const OVERFLOW_STATE = Object.freeze({
+  none: "none",
+  left: "left",
+  right: "right",
+  both: "both",
+});
+
+function overflowState(scrollLeft, scrollWidth, clientWidth) {
+  if (!Number.isFinite(scrollLeft)) {
+    throw new TypeError("overflow scrollLeft must be a finite number");
+  }
+  if (!Number.isFinite(scrollWidth) || scrollWidth < 0) {
+    throw new RangeError("overflow scrollWidth must be a non-negative finite number");
+  }
+  if (!Number.isFinite(clientWidth) || clientWidth < 0) {
+    throw new RangeError("overflow clientWidth must be a non-negative finite number");
+  }
+  const maxScroll = scrollWidth - clientWidth;
+  if (maxScroll <= OVERFLOW_THRESHOLD_PX) return OVERFLOW_STATE.none;
+  const position = Math.min(Math.max(scrollLeft, 0), maxScroll);
+  const left = position > OVERFLOW_THRESHOLD_PX;
+  const right = position < maxScroll - OVERFLOW_THRESHOLD_PX;
+  if (left && right) return OVERFLOW_STATE.both;
+  if (left) return OVERFLOW_STATE.left;
+  if (right) return OVERFLOW_STATE.right;
+  return OVERFLOW_STATE.none;
+}
+
+function overflowing() {
+  const commands = document.getElementById("commands");
+  if (!(commands instanceof HTMLElement)) return;
+
+  let active = true;
+  let current = null;
+  let frame = null;
+  let observer = null;
+
+  const update = () => {
+    frame = null;
+    if (!active) return;
+    const next = overflowState(commands.scrollLeft, commands.scrollWidth, commands.clientWidth);
+    if (next === current) return;
+    current = next;
+    if (next === OVERFLOW_STATE.none) {
+      commands.removeAttribute("data-overflow");
+    } else {
+      commands.setAttribute("data-overflow", next);
+    }
+  };
+
+  const schedule = () => {
+    if (!active) return;
+    if (typeof requestAnimationFrame !== "function") {
+      update();
+      return;
+    }
+    if (frame !== null) return;
+    frame = requestAnimationFrame(update);
+  };
+
+  const cleanup = () => {
+    active = false;
+    if (frame !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(frame);
+      frame = null;
+    }
+    commands.removeEventListener("scroll", schedule);
+    window.removeEventListener("resize", schedule);
+    observer?.disconnect();
+  };
+
+  try {
+    commands.addEventListener("scroll", schedule, { passive: true });
+    window.addEventListener("resize", schedule, { passive: true });
+    if (typeof ResizeObserver === "function") {
+      observer = new ResizeObserver(schedule);
+      observer.observe(commands, { box: "content-box" });
+    }
+    update();
+    if (typeof document.fonts?.ready?.then === "function") {
+      document.fonts.ready.then(schedule).catch((error) => console.error(error));
+    }
+  } catch (error) {
+    cleanup();
+    throw error;
+  }
+}
+
 for (const start of [
   motionControl,
   () => arm(".only, .poster h3", { rootMargin: REVEAL_MARGIN, onToggle: false }),
   () => arm(".asks", { rootMargin: "0px", onToggle: true }),
   copying,
+  overflowing,
   spending,
 ]) {
   try {
