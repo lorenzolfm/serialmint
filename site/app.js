@@ -1,5 +1,85 @@
 const REVEAL_MARGIN = "0px 0px -22% 0px";
+const MOTION_PAUSED = "paused";
+const MOTION_LABEL = Object.freeze({
+  paused: "Play motion",
+  playing: "Pause motion",
+});
 const still = matchMedia("(prefers-reduced-motion: reduce)");
+
+function isPaused() {
+  return still.matches || document.documentElement.dataset.motion === MOTION_PAUSED;
+}
+
+function motionControl() {
+  const root = document.documentElement;
+  const toggle = document.getElementById("coin-toggle");
+  let label = null;
+  if (toggle !== null) {
+    if (!(toggle instanceof HTMLButtonElement)) {
+      throw new TypeError("coin-toggle must be a button element");
+    }
+    label = toggle.querySelector(".motion-label");
+    if (!(label instanceof Element)) {
+      throw new TypeError("coin-toggle must contain a .motion-label element");
+    }
+  }
+
+  let userPaused = false;
+  const isQuiet = () => still.matches || userPaused;
+  let wasQuiet = isQuiet();
+
+  const syncRoot = (quiet) => {
+    if (typeof quiet !== "boolean") {
+      throw new TypeError("motion quiet state must be a boolean");
+    }
+    if (quiet) root.dataset.motion = MOTION_PAUSED;
+    else delete root.dataset.motion;
+    if ((root.dataset.motion === MOTION_PAUSED) !== quiet) {
+      throw new Error("root motion attribute out of sync");
+    }
+  };
+
+  const syncToggle = () => {
+    if (toggle === null) return;
+    const expectedLabel = userPaused ? MOTION_LABEL.paused : MOTION_LABEL.playing;
+    toggle.hidden = still.matches;
+    label.textContent = expectedLabel;
+    if (toggle.hidden !== still.matches) {
+      throw new Error("motion toggle visibility out of sync");
+    }
+    if (label.textContent !== expectedLabel) {
+      throw new Error("motion toggle label out of sync");
+    }
+  };
+
+  const syncMotion = () => {
+    const nowQuiet = isQuiet();
+    syncRoot(nowQuiet);
+    syncToggle();
+    if (nowQuiet === wasQuiet) return;
+    wasQuiet = nowQuiet;
+    root.dispatchEvent(
+      new CustomEvent("motionchange", {
+        bubbles: true,
+        detail: { paused: nowQuiet },
+      }),
+    );
+  };
+
+  syncRoot(wasQuiet);
+  syncToggle();
+
+  if (toggle !== null) {
+    toggle.addEventListener("click", () => {
+      if (still.matches) return;
+      userPaused = !userPaused;
+      syncMotion();
+    });
+  }
+  if (typeof still.addEventListener === "function") {
+    still.addEventListener("change", syncMotion);
+  }
+}
 
 function arm(selector, { rootMargin = REVEAL_MARGIN, onToggle = false } = {}) {
   if (typeof selector !== "string" || selector.length === 0) {
@@ -11,13 +91,13 @@ function arm(selector, { rootMargin = REVEAL_MARGIN, onToggle = false } = {}) {
   if (typeof onToggle !== "boolean") {
     throw new TypeError("arm onToggle must be a boolean");
   }
-  if (still.matches || typeof IntersectionObserver !== "function") return;
+  if (isPaused() || typeof IntersectionObserver !== "function") return;
   for (const element of document.querySelectorAll(selector)) {
     if (element.classList.contains("armed") || element.classList.contains("seen")) continue;
 
     let revealed = false;
-    const onStillChange = () => {
-      if (still.matches) reveal();
+    const onMotionChange = () => {
+      if (isPaused()) reveal();
     };
     const watch = new IntersectionObserver(
       (entries) => {
@@ -30,8 +110,9 @@ function arm(selector, { rootMargin = REVEAL_MARGIN, onToggle = false } = {}) {
       if (onToggle) {
         element.removeEventListener("toggle", reveal, true);
       }
+      document.documentElement.removeEventListener("motionchange", onMotionChange);
       if (typeof still.removeEventListener === "function") {
-        still.removeEventListener("change", onStillChange);
+        still.removeEventListener("change", onMotionChange);
       }
     };
     const reveal = () => {
@@ -46,8 +127,9 @@ function arm(selector, { rootMargin = REVEAL_MARGIN, onToggle = false } = {}) {
       if (onToggle) {
         element.addEventListener("toggle", reveal, { capture: true, once: true });
       }
+      document.documentElement.addEventListener("motionchange", onMotionChange);
       if (typeof still.addEventListener === "function") {
-        still.addEventListener("change", onStillChange);
+        still.addEventListener("change", onMotionChange);
       }
     } catch (error) {
       cleanup();
@@ -250,6 +332,7 @@ function spending() {
 }
 
 for (const start of [
+  motionControl,
   () => arm(".only, .poster h3", { rootMargin: REVEAL_MARGIN, onToggle: false }),
   () => arm(".asks", { rootMargin: "0px", onToggle: true }),
   copying,
