@@ -2,40 +2,11 @@
 set -o errexit -o nounset -o pipefail
 export LC_ALL=C
 
-failures=0
-
-fail() {
-  echo "docs drift: $1" >&2
-  failures=$((failures + 1))
-}
-
-parsed() {
-  if [ -z "$2" ]; then
-    echo "docs drift: found no $1: update check-docs-drift.sh if they moved" >&2
-    exit 1
-  fi
-}
+source "$(dirname -- "${BASH_SOURCE[0]}")/drift-lib.sh"
+init_drift_check "docs drift" "update check-docs-drift.sh if they moved"
 
 lines() {
   printf '%s\n' "$@"
-}
-
-only_first() {
-  comm -23 <(sort --unique <<< "$1") <(sort --unique <<< "$2")
-}
-
-each_missing() {
-  local item missing
-  missing="$(only_first "$1" "$2")"
-  while IFS= read -r item; do
-    if [ -n "$item" ]; then
-      fail "${item} $3"
-    fi
-  done <<< "$missing"
-}
-
-code_above_tests() {
-  awk '/^#\[cfg\(test\)\]/ { exit } { print }' "$1"
 }
 
 readme_rows() {
@@ -312,6 +283,4 @@ while read -r group action; do
   fi
 done <<< "$actions"
 
-if [ "$failures" -ne 0 ]; then
-  exit 1
-fi
+finish_drift_check
