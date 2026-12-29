@@ -141,7 +141,7 @@ footer {
   display: inline-block;
   max-width: 100%;
 }
-.word > span {
+.word > span:not(.hush) {
   display: inline-block;
   line-height: 1;
 }
