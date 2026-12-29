@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { render, screen, within } from '@testing-library/svelte';
 import { expect, test, vi } from 'vitest';
 import PermissionsPanel from '#lib/components/PermissionsPanel.svelte';
@@ -438,4 +439,29 @@ test('dead message payloads render as focusable preformatted scroll regions', as
 	expect(first.textContent).toBe('{\n  "quote_id": "q-7",\n  "token": "[redacted]"\n}');
 	const second = expectScrollRegion('Message 8 contents', 'PRE');
 	expect(second.textContent).toBe('{\n  "quote_id": "q-8"\n}');
+});
+
+test('global button styles allow label wrapping with bounded width and vertical padding', () => {
+	const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
+	const appCss = read('../app.css');
+	const confirmDialog = read('../lib/components/ConfirmDialog.svelte');
+
+	const buttonRule = appCss.match(/button,\s*\.button\s*\{([^}]*)\}/)?.[1] ?? '';
+	expect(buttonRule).not.toBe('');
+	expect(buttonRule).not.toMatch(/white-space:\s*nowrap/);
+	expect(buttonRule).toMatch(/white-space:\s*normal;/);
+	expect(buttonRule).toMatch(/max-width:\s*100%;/);
+	expect(buttonRule).toMatch(/text-align:\s*center;/);
+	expect(buttonRule).toMatch(/overflow-wrap:\s*break-word;/);
+
+	const buttonVerticalPadding = buttonRule.match(/padding:\s*([1-9]\d*)(?:px|rem|em)\s+/)?.[1];
+	expect(Number(buttonVerticalPadding)).toBeGreaterThan(0);
+
+	const compactRule = appCss.match(/button\.compact\s*\{([^}]*)\}/)?.[1] ?? '';
+	expect(compactRule).not.toBe('');
+	const compactVerticalPadding = compactRule.match(/padding:\s*([1-9]\d*)(?:px|rem|em)\s+/)?.[1];
+	expect(Number(compactVerticalPadding)).toBeGreaterThan(0);
+
+	const quietRule = confirmDialog.match(/\.quiet\s*\{([^}]*)\}/)?.[1] ?? '';
+	expect(quietRule).toMatch(/text-align:\s*left;/);
 });
