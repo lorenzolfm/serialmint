@@ -582,7 +582,7 @@ in
       if [ "''${#found[@]}" -eq 0 ]; then
         return 0
       fi
-      shellcheck -- "''${found[@]}"
+      shellcheck --external-sources -- "''${found[@]}"
     }
 
     dockerfiles() {

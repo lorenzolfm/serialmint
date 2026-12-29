@@ -24,12 +24,8 @@ for file in "$readme" "$site_css" "$transaction_rs"; do
   fi
 done
 
-failures=0
-
-fail() {
-  echo "site drift: $1" >&2
-  failures=$((failures + 1))
-}
+source .github/scripts/drift-lib.sh
+init_drift_check "site drift"
 
 in_list() {
   local needle="$1"
@@ -189,10 +185,6 @@ for rpc in "${proto_rpcs[@]}"; do
   fi
 done
 
-code_above_tests() {
-  awk '/^#\[cfg\(test\)\]/ { exit } { print }' "$1"
-}
-
 page_text="$(tr '\n' ' ' < "$site_html" | sed -E 's/<[^>]*>//g; s/&nbsp;/ /g; s/[[:space:]]+/ /g')"
 
 page_says() {
@@ -331,6 +323,4 @@ if [ "${#routes[@]}" -eq 0 ] || [ "${routes[*]}" != "${documented_routes[*]}" ];
   diff <(printf '%s\n' "${routes[@]}") <(printf '%s\n' "${documented_routes[@]}") >&2 || true
 fi
 
-if [ "$failures" -ne 0 ]; then
-  exit 1
-fi
+finish_drift_check
