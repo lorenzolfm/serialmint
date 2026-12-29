@@ -2,6 +2,7 @@
 	import type { Timestamp } from '@bufbuild/protobuf/wkt';
 	import { onMount } from 'svelte';
 	import Badge from '#lib/components/Badge.svelte';
+	import DateRangeFilter from '#lib/components/DateRangeFilter.svelte';
 	import Gate from '#lib/components/Gate.svelte';
 	import Identifier from '#lib/components/Identifier.svelte';
 	import Loadable from '#lib/components/Loadable.svelte';
@@ -119,6 +120,14 @@
 		return hex;
 	}
 
+	function argumentsContext(call: McpCall): string {
+		const tool = call.tool.trim();
+		const context = tool === '' ? ` for call ${call.id}` : ` for ${tool} call ${call.id}`;
+		assert(context.startsWith(' for '), 'argumentsContext must start with a leading space');
+		assert(!context.includes('  '), 'argumentsContext must not contain repeated spaces');
+		return context;
+	}
+
 	function formatArguments(bytes: Uint8Array): string {
 		try {
 			return redactJson(decoder.decode(bytes));
@@ -166,10 +175,6 @@
 			calls.stop();
 		};
 	});
-
-	function clearRangeAlert() {
-		rangeAlert = false;
-	}
 
 	function refuseInverted(event: Event) {
 		if (!inverted) return;
@@ -238,27 +243,7 @@
 				{/each}
 			</select>
 		</label>
-		<label class="field">
-			<span>From (UTC)</span>
-			<input
-				type="datetime-local"
-				max={form.to || undefined}
-				bind:value={form.from}
-				oninput={clearRangeAlert}
-			/>
-		</label>
-		<label class="field">
-			<span>To (UTC)</span>
-			<input
-				type="datetime-local"
-				min={form.from || undefined}
-				bind:value={form.to}
-				oninput={clearRangeAlert}
-			/>
-		</label>
-		{#if rangeAlert && inverted}
-			<p class="full banner bad small" role="alert">From (UTC) must be at or before To (UTC).</p>
-		{/if}
+		<DateRangeFilter bind:from={form.from} bind:to={form.to} bind:rangeAlert />
 		<div class="full between actions">
 			<p class="small soft">
 				Times are in UTC · Now: <span class="serial">{now}</span>
@@ -337,7 +322,9 @@
 									<td class="args">
 										{#if call.arguments.length > 0}
 											<details>
-												<summary>Show arguments</summary>
+												<summary>
+													Show arguments<span class="hush">{argumentsContext(call)}</span>
+												</summary>
 												<pre class="scroll">{formatArguments(call.arguments)}</pre>
 											</details>
 										{:else}
@@ -378,6 +365,7 @@
 		min-width: 200px;
 	}
 	summary {
+		position: relative;
 		color: var(--accent);
 		font-weight: 600;
 		font-size: 13px;

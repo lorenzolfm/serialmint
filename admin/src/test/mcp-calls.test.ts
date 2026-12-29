@@ -5,7 +5,7 @@ import Frame from '#lib/components/Frame.svelte';
 import type { McpCallOutcome } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
 import McpCalls from '../routes/mcp-calls/+page.svelte';
 import { at, ME, OTHER, sent, signedIn } from './backend.ts';
-import { choose, press, submit, type } from './page.ts';
+import { choose, press, submit, type, visibleText } from './page.ts';
 
 const NOW = new Date('2026-12-27T02:55:00Z');
 const TOKEN_A = '01955555-5555-7555-8555-555555555555';
@@ -192,10 +192,31 @@ test('renders calls newest first with badges, metadata, and redacted args', asyn
 	expect(within(sixthRow).getByText('Unanswered').closest('.badge')?.className).toContain('warn');
 	expect(within(seventhRow).getByText('Unknown').closest('.badge')?.className).toContain('plain');
 
+	const summaries = [...region.querySelectorAll('summary')];
+	const summaryNames = summaries.map((summary) => summary.textContent?.trim() ?? '');
+	for (const summary of summaries) {
+		expect(visibleText(summary)).toBe('Show arguments');
+	}
+	expect(summaryNames).toEqual([
+		'Show arguments for get_solvency call 7',
+		'Show arguments for list_keysets call 6',
+		'Show arguments for get_controls call 4',
+		'Show arguments for list_crons call 3'
+	]);
+	expect(new Set(summaryNames).size).toBe(4);
+
+	const firstSummary = firstRow.querySelector('summary');
+	const fifthSummary = fifthRow.querySelector('summary');
+	expect(firstSummary?.textContent?.trim()).toBe('Show arguments for get_solvency call 7');
+	expect(fifthSummary?.textContent?.trim()).toBe('Show arguments for list_crons call 3');
+
 	const details = firstRow.querySelector('details');
 	expect(details).not.toBeNull();
 	expect(details?.open).toBe(false);
-	await fireEvent.click(within(firstRow).getByText('Show arguments'));
+	if (!firstSummary || !fifthSummary) {
+		throw new Error('expected summary elements for rows with arguments');
+	}
+	await fireEvent.click(firstSummary);
 	const preText = firstRow.querySelector('pre')?.textContent ?? '';
 	expect(preText).toContain('"token": "[redacted]"');
 	expect(preText).toContain('"invoice": "[redacted]"');
@@ -207,7 +228,7 @@ test('renders calls newest first with badges, metadata, and redacted args', asyn
 	expect(preText).not.toContain('operator@example.com');
 	expect(preText).not.toContain('cashuAsecretproofvalue');
 
-	await fireEvent.click(within(fifthRow).getByText('Show arguments'));
+	await fireEvent.click(fifthSummary);
 	expect(fifthRow.querySelector('pre')?.textContent).toBe('0xfffe00ab');
 });
 
@@ -368,4 +389,32 @@ test('Load more appends older pages via before cursor and Refresh keeps filters'
 		outcomes: [{ kind: { case: 'forbidden', value: {} } }]
 	});
 	expect(refreshed.before).toBeUndefined();
+});
+
+test('arguments summary omits blank tool names without doubling spaces', async () => {
+	await signedIn(['ListMcpCalls'], {
+		listMcpCalls: () => ({
+			calls: [
+				{
+					id: 99n,
+					tokenPublicId: TOKEN_A,
+					tokenName: 'ops-readonly',
+					adminPublicId: ME,
+					tool: '   ',
+					arguments: jsonBytes({ limit: 5 }),
+					at: at('2026-12-27T02:54:12Z'),
+					outcome: outcome('answered')
+				}
+			]
+		})
+	});
+
+	const { container } = render(McpCalls);
+	await screen.findByText('ops-readonly');
+
+	const summary = container.querySelector('summary');
+	expect(summary).not.toBeNull();
+	if (summary === null) throw new Error('expected arguments summary');
+	expect(visibleText(summary)).toBe('Show arguments');
+	expect(summary.textContent?.trim()).toBe('Show arguments for call 99');
 });

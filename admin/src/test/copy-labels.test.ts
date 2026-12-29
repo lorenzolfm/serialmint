@@ -1,13 +1,16 @@
 import { create } from '@bufbuild/protobuf';
 import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { expect, test, vi } from 'vitest';
+import { methodPath } from '#lib/api/client.ts';
 import SolvencyPanel from '#lib/components/SolvencyPanel.svelte';
 import { short } from '#lib/format.ts';
 import { GetSolvencyResponseSchema, OutboxState } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
 import Admins from '../routes/admins/+page.svelte';
 import Keysets from '../routes/keysets/+page.svelte';
+import Logs from '../routes/logs/+page.svelte';
 import Melts from '../routes/melts/+page.svelte';
-import { ME, OTHER, signedIn } from './backend.ts';
+import { at, ME, OTHER, signedIn } from './backend.ts';
+import { visibleText } from './page.ts';
 
 const place = vi.hoisted(() => ({ url: new URL('http://localhost/admins') }));
 vi.mock('$app/state', () => ({ page: place }));
@@ -16,14 +19,6 @@ function stubClipboard() {
 	const writeText = vi.fn(() => Promise.resolve());
 	vi.stubGlobal('navigator', { clipboard: { writeText } });
 	return writeText;
-}
-
-function visibleButtonText(button: HTMLElement): string {
-	return [...button.childNodes]
-		.filter((node) => !(node instanceof HTMLElement && node.classList.contains('hush')))
-		.map((node) => node.textContent ?? '')
-		.join('')
-		.trim();
 }
 
 test('admins table exposes unique row-specific copy button names', async () => {
@@ -44,7 +39,7 @@ test('admins table exposes unique row-specific copy button names', async () => {
 	for (const id of [ME, OTHER]) {
 		const label = `admin ID ${short(id)}`;
 		const button = screen.getByRole('button', { name: `Copy ${label}` });
-		expect(visibleButtonText(button)).toBe('Copy');
+		expect(visibleText(button)).toBe('Copy');
 		expect(button.textContent?.trim()).toBe(`Copy ${label}`);
 		names.add(button.textContent?.trim() ?? '');
 
@@ -89,7 +84,7 @@ test('melts table exposes unique row-specific copy button names', async () => {
 	for (const melt of rows) {
 		const label = `payment hash for melt ${melt.id}`;
 		const button = screen.getByRole('button', { name: `Copy ${label}` });
-		expect(visibleButtonText(button)).toBe('Copy');
+		expect(visibleText(button)).toBe('Copy');
 		expect(button.textContent?.trim()).toBe(`Copy ${label}`);
 		names.add(button.textContent?.trim() ?? '');
 
@@ -133,7 +128,7 @@ test('keysets table exposes unique row-specific copy button names', async () => 
 	for (const id of ids) {
 		const label = `keyset ID ${short(id)}`;
 		const button = screen.getByRole('button', { name: `Copy ${label}` });
-		expect(visibleButtonText(button)).toBe('Copy');
+		expect(visibleText(button)).toBe('Copy');
 		expect(button.textContent?.trim()).toBe(`Copy ${label}`);
 		names.add(button.textContent?.trim() ?? '');
 
@@ -194,7 +189,7 @@ test('solvency panel exposes unique row-specific copy button names', async () =>
 	for (const id of ids) {
 		const label = `keyset ID ${short(id)}`;
 		const button = screen.getByRole('button', { name: `Copy ${label}` });
-		expect(visibleButtonText(button)).toBe('Copy');
+		expect(visibleText(button)).toBe('Copy');
 		expect(button.textContent?.trim()).toBe(`Copy ${label}`);
 		names.add(button.textContent?.trim() ?? '');
 
@@ -203,6 +198,55 @@ test('solvency panel exposes unique row-specific copy button names', async () =>
 			expect(screen.getByRole('button', { name: `Copied ${label}` })).toBe(button)
 		);
 		expect(writeText).toHaveBeenLastCalledWith(id);
+	}
+	expect(names.size).toBe(3);
+});
+
+test('logs table exposes unique row-specific copy button names', async () => {
+	const writeText = stubClipboard();
+	const rows = [
+		{
+			id: 17n,
+			at: at('2026-12-24T03:42:18Z'),
+			session: { adminPublicId: ME },
+			method: methodPath('GrantPermission'),
+			responseCode: 0
+		},
+		{
+			id: 18n,
+			at: at('2026-12-24T03:45:00Z'),
+			session: { adminPublicId: ME },
+			method: methodPath('RotateKeyset'),
+			responseCode: 0
+		},
+		{
+			id: 19n,
+			at: at('2026-12-24T03:48:00Z'),
+			session: { adminPublicId: OTHER },
+			method: methodPath('SetControls'),
+			responseCode: 0
+		}
+	];
+	await signedIn(['ListAdminLogs'], {
+		listAdminLogs: () => ({ logs: rows })
+	});
+
+	render(Logs);
+	await screen.findByRole('button', { name: 'Copy admin ID for log 17' });
+
+	const names = new Set<string>();
+	for (const row of rows) {
+		const label = `admin ID for log ${row.id}`;
+		const button = screen.getByRole('button', { name: `Copy ${label}` });
+		expect(visibleText(button)).toBe('Copy');
+		expect(button.textContent?.trim()).toBe(`Copy ${label}`);
+		names.add(button.textContent?.trim() ?? '');
+
+		await fireEvent.click(button);
+		await waitFor(() =>
+			expect(screen.getByRole('button', { name: `Copied ${label}` })).toBe(button)
+		);
+		expect(writeText).toHaveBeenLastCalledWith(row.session.adminPublicId);
 	}
 	expect(names.size).toBe(3);
 });

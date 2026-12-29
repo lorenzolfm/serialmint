@@ -12,13 +12,23 @@
 	}
 
 	let { of, what, empty, nothing, retry, children }: Props = $props();
+
+	let subject = $derived.by(() => {
+		const trimmed = what.trim();
+		if (trimmed === '') throw new Error('Loadable requires a non-empty what.');
+		return trimmed;
+	});
+
+	$effect.pre(() => {
+		void subject;
+	});
 </script>
 
 {#if of.error !== null}
 	<div class="banner bad between" role="alert">
-		<p>Could not load {what}. {of.error}</p>
+		<p>Could not load {subject}. {of.error}</p>
 		<button type="button" class="compact" onclick={() => void (retry ?? of.refresh)()}>
-			Try again
+			Try again<span class="hush">{` to load ${subject}`}</span>
 		</button>
 	</div>
 {/if}
@@ -33,7 +43,7 @@
 	</div>
 {:else if of.loading}
 	<div class="waiting" role="status">
-		<span class="hush">Loading {what}…</span>
+		<span class="hush">Loading {subject}…</span>
 		<span class="bar"></span>
 		<span class="bar"></span>
 		<span class="bar"></span>
@@ -41,6 +51,9 @@
 {/if}
 
 <style>
+	button {
+		position: relative;
+	}
 	.held {
 		min-width: 0;
 	}

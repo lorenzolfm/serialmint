@@ -76,7 +76,7 @@
 			{#each presets as preset (preset.label)}
 				<button
 					type="button"
-					class="compact preset"
+					class="compact"
 					aria-pressed={activePreset === preset.label}
 					onclick={() => pickPreset(preset)}
 				>
@@ -107,10 +107,5 @@
 <style>
 	.presets {
 		gap: 8px;
-	}
-	.preset[aria-pressed='true'] {
-		border-color: var(--accent);
-		background: var(--good-wash);
-		color: var(--accent);
 	}
 </style>
