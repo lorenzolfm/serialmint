@@ -259,7 +259,10 @@
 									<td class="when">{dateTime(log.at)}</td>
 									<td>
 										{#if log.session}
-											<Identifier value={log.session.adminPublicId} label="admin ID" />
+											<Identifier
+												value={log.session.adminPublicId}
+												label="admin ID for log {log.id}"
+											/>
 										{:else}
 											<span class="soft">Not signed in</span>
 										{/if}

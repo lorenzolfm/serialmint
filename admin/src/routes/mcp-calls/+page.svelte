@@ -337,7 +337,11 @@
 									<td class="args">
 										{#if call.arguments.length > 0}
 											<details>
-												<summary>Show arguments</summary>
+												<summary>
+													Show arguments<span class="hush">
+														{` for ${call.tool} call ${call.id}`}
+													</span>
+												</summary>
 												<pre class="scroll">{formatArguments(call.arguments)}</pre>
 											</details>
 										{:else}

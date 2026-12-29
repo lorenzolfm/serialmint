@@ -18,7 +18,7 @@
 	<div class="banner bad between" role="alert">
 		<p>Could not load {what}. {of.error}</p>
 		<button type="button" class="compact" onclick={() => void (retry ?? of.refresh)()}>
-			Try again
+			Try again<span class="hush">{` to load ${what}`}</span>
 		</button>
 	</div>
 {/if}
