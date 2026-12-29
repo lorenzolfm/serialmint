@@ -733,9 +733,6 @@ pub enum MeltOutcome {
     QuotePending,
     AlreadyPaid,
     Expired,
-    EmptyInputs,
-    MaxInputsExceeded,
-    MaxOutputsExceeded,
     DuplicateInputs,
     DuplicateOutputs,
     UnknownKeyset,
@@ -1197,28 +1194,20 @@ fn verify_melt(
     })))
 }
 
+#[cfg(any(test, feature = "testing"))]
 pub async fn melt(
     database: &database::Pool,
     mint_keys: &std::sync::Arc<crate::keysets::MintKeys>,
     quote_id: MeltQuoteId,
-    inputs: Vec<crate::swap::ProofInput>,
-    outputs: Vec<BlankOutputInput>,
+    inputs: crate::swap::SwapBatch<crate::swap::ProofInput>,
+    outputs: crate::swap::QueryBatch<BlankOutputInput>,
 ) -> Result<MeltOutcome, MeltError> {
-    if inputs.is_empty() {
-        return Ok(MeltOutcome::EmptyInputs);
-    }
-    let Ok(inputs) = crate::swap::SwapBatch::try_from_vec(inputs) else {
-        return Ok(MeltOutcome::MaxInputsExceeded);
-    };
-    let Ok(outputs) = crate::swap::QueryBatch::try_from_vec(outputs) else {
-        return Ok(MeltOutcome::MaxOutputsExceeded);
-    };
-
     let controls = crate::operational_controls::ControlsCache::default();
     melt_batched(database, mint_keys, &controls, quote_id, inputs, outputs).await
 }
 
-pub async fn melt_batched(
+#[cfg(any(test, feature = "testing"))]
+async fn melt_batched(
     database: &database::Pool,
     mint_keys: &std::sync::Arc<crate::keysets::MintKeys>,
     controls: &crate::operational_controls::ControlsCache,
@@ -2663,6 +2652,18 @@ mod tests {
 
     const WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(10);
 
+    async fn test_melt(
+        database: &database::Pool,
+        mint_keys: &std::sync::Arc<crate::keysets::MintKeys>,
+        quote_id: crate::melt::MeltQuoteId,
+        inputs: Vec<crate::swap::ProofInput>,
+        outputs: Vec<crate::melt::BlankOutputInput>,
+    ) -> Result<crate::melt::MeltOutcome, crate::melt::MeltError> {
+        let inputs = crate::swap::SwapBatch::try_from_vec(inputs).unwrap();
+        let outputs = crate::swap::QueryBatch::try_from_vec(outputs).unwrap();
+        crate::melt::melt(database, mint_keys, quote_id, inputs, outputs).await
+    }
+
     async fn setup(
         pool_size: u16,
     ) -> (
@@ -2942,7 +2943,7 @@ mod tests {
 
         let sent = database::within(
             database::Budget::of(2),
-            crate::melt::melt(
+            test_melt(
                 &pool,
                 &mint_keys,
                 quote_id,
@@ -3037,13 +3038,7 @@ mod tests {
 
         let sent_again = database::within(
             database::Budget::of(2),
-            crate::melt::melt(
-                &pool,
-                &mint_keys,
-                quote_id,
-                vec![proof_16],
-                vec![blank_a, blank_b, blank_c],
-            ),
+            test_melt(&pool, &mint_keys, quote_id, vec![proof_16], vec![blank_a, blank_b, blank_c]),
         )
         .await
         .unwrap();
@@ -3190,7 +3185,7 @@ mod tests {
                 barrier.wait().await;
                 database::within(
                     database::Budget::of(3),
-                    crate::melt::melt(&pool, &mint_keys, quote_id, vec![proof], Vec::new()),
+                    test_melt(&pool, &mint_keys, quote_id, vec![proof], Vec::new()),
                 )
                 .await
                 .unwrap()
@@ -3276,40 +3271,25 @@ mod tests {
         let proof_4 = make_proof(&mint_keys, &keyset, 4, "bounds-4");
         let (blank, _, _) = make_blank_output(keyset.keyset_id().get(), "bounds-blank");
 
+        assert!(matches!(
+            crate::swap::SwapBatch::try_from_vec(Vec::<crate::swap::ProofInput>::new()),
+            Err(database::queries::NonEmptyBatchError::Empty)
+        ));
+        assert!(matches!(
+            crate::swap::SwapBatch::try_from_vec(vec![proof_8.clone(); 102]),
+            Err(database::queries::NonEmptyBatchError::TooLarge { .. })
+        ));
         assert_eq!(
-            crate::melt::melt(&pool, &mint_keys, quote_id, vec![proof_8.clone(); 102], Vec::new())
-                .await
-                .unwrap(),
-            crate::melt::MeltOutcome::MaxInputsExceeded
-        );
-        assert_eq!(
-            crate::melt::melt(&pool, &mint_keys, quote_id, vec![proof_8.clone(); 100], Vec::new())
+            test_melt(&pool, &mint_keys, quote_id, vec![proof_8.clone(); 100], Vec::new())
                 .await
                 .unwrap(),
             crate::melt::MeltOutcome::DuplicateInputs
         );
+        assert!(crate::swap::QueryBatch::try_from_vec(vec![blank; 102]).is_err());
         assert_eq!(
-            crate::melt::melt(
-                &pool,
-                &mint_keys,
-                quote_id,
-                vec![proof_8.clone()],
-                vec![blank; 102],
-            )
-            .await
-            .unwrap(),
-            crate::melt::MeltOutcome::MaxOutputsExceeded
-        );
-        assert_eq!(
-            crate::melt::melt(
-                &pool,
-                &mint_keys,
-                quote_id,
-                vec![proof_8.clone()],
-                vec![blank; 100],
-            )
-            .await
-            .unwrap(),
+            test_melt(&pool, &mint_keys, quote_id, vec![proof_8.clone()], vec![blank; 100])
+                .await
+                .unwrap(),
             crate::melt::MeltOutcome::DuplicateOutputs
         );
 
@@ -3318,21 +3298,20 @@ mod tests {
         let mut forged = proof_8.clone();
         forged.signature = cashu::hash_to_curve(b"forged-cold-signature").unwrap();
         assert_eq!(
-            crate::melt::melt(&pool, &cold_keys, quote_id, vec![forged], Vec::new()).await.unwrap(),
+            test_melt(&pool, &cold_keys, quote_id, vec![forged], Vec::new()).await.unwrap(),
             crate::melt::MeltOutcome::ProofVerificationFailed
         );
 
         assert_eq!(
-            crate::melt::melt(&pool, &mint_keys, quote_id, vec![proof_8.clone()], Vec::new())
+            test_melt(&pool, &mint_keys, quote_id, vec![proof_8.clone()], Vec::new())
                 .await
                 .unwrap(),
             crate::melt::MeltOutcome::Unbalanced
         );
 
-        let sent =
-            crate::melt::melt(&pool, &mint_keys, quote_id, vec![proof_8, proof_4], vec![blank])
-                .await
-                .unwrap();
+        let sent = test_melt(&pool, &mint_keys, quote_id, vec![proof_8, proof_4], vec![blank])
+            .await
+            .unwrap();
         assert!(matches!(sent, crate::melt::MeltOutcome::Sent { .. }));
 
         let limit = std::num::NonZeroU16::new(10).unwrap();
@@ -3516,9 +3495,7 @@ mod tests {
             let task = tokio::spawn({
                 let pool = pool.clone();
                 let mint_keys = std::sync::Arc::clone(&mint_keys);
-                async move {
-                    crate::melt::melt(&pool, &mint_keys, quote_id, vec![proof], Vec::new()).await
-                }
+                async move { test_melt(&pool, &mint_keys, quote_id, vec![proof], Vec::new()).await }
             });
             wait_for_peer_lock(&client).await;
             client.batch_execute("COMMIT").await.unwrap();
@@ -3590,7 +3567,8 @@ mod tests {
                 let pool = pool.clone();
                 let mint_keys = std::sync::Arc::clone(&mint_keys);
                 async move {
-                    crate::melt::melt(&pool, &mint_keys, second_id, vec![proof], Vec::new()).await
+                    let inputs = vec![proof];
+                    test_melt(&pool, &mint_keys, second_id, inputs, Vec::new()).await
                 }
             });
             wait_for_peer_lock(&client).await;
@@ -3631,7 +3609,8 @@ mod tests {
                 let pool = pool.clone();
                 let mint_keys = std::sync::Arc::clone(&mint_keys);
                 async move {
-                    crate::melt::melt(&pool, &mint_keys, quote_id, vec![proof], vec![blank]).await
+                    let inputs = vec![proof];
+                    test_melt(&pool, &mint_keys, quote_id, inputs, vec![blank]).await
                 }
             });
             wait_for_peer_lock(&client).await;
@@ -3733,13 +3712,7 @@ mod tests {
                 barrier.wait().await;
                 database::within(
                     database::Budget::of(3),
-                    crate::melt::melt(
-                        &pool,
-                        &mint_keys,
-                        quote_id,
-                        vec![melt_proof],
-                        vec![shared_blank],
-                    ),
+                    test_melt(&pool, &mint_keys, quote_id, vec![melt_proof], vec![shared_blank]),
                 )
                 .await
                 .unwrap()
@@ -3818,7 +3791,7 @@ mod tests {
                 barrier.wait().await;
                 database::within(
                     database::Budget::of(3),
-                    crate::melt::melt(&pool, &mint_keys, quote_id, vec![proof], Vec::new()),
+                    test_melt(&pool, &mint_keys, quote_id, vec![proof], Vec::new()),
                 )
                 .await
                 .unwrap()
@@ -3897,13 +3870,7 @@ mod tests {
 
         let sent = database::within(
             database::Budget::of(2),
-            crate::melt::melt(
-                &pool,
-                &mint_keys,
-                quote_id,
-                vec![proof_a.clone()],
-                vec![change_output],
-            ),
+            test_melt(&pool, &mint_keys, quote_id, vec![proof_a.clone()], vec![change_output]),
         )
         .await
         .unwrap();
@@ -3928,13 +3895,7 @@ mod tests {
 
         let replayed_pending = database::within(
             database::Budget::of(2),
-            crate::melt::melt(
-                &pool,
-                &mint_keys,
-                quote_id,
-                vec![proof_a.clone()],
-                vec![change_output],
-            ),
+            test_melt(&pool, &mint_keys, quote_id, vec![proof_a.clone()], vec![change_output]),
         )
         .await
         .unwrap();
@@ -3966,7 +3927,7 @@ mod tests {
 
         let replayed_paid = database::within(
             database::Budget::of(2),
-            crate::melt::melt(&pool, &mint_keys, quote_id, vec![proof_a], vec![change_output]),
+            test_melt(&pool, &mint_keys, quote_id, vec![proof_a], vec![change_output]),
         )
         .await
         .unwrap();
@@ -3977,7 +3938,7 @@ mod tests {
 
         let mismatched_paid = database::within(
             database::Budget::of(2),
-            crate::melt::melt(&pool, &mint_keys, quote_id, vec![proof_b], vec![change_output]),
+            test_melt(&pool, &mint_keys, quote_id, vec![proof_b], vec![change_output]),
         )
         .await
         .unwrap();
@@ -4133,7 +4094,7 @@ mod tests {
         let proof_256 = make_proof(&mint_keys, &keyset, 256, "amountless-256");
         let sent = database::within(
             database::Budget::of(2),
-            crate::melt::melt(&pool, &mint_keys, quote_id, vec![proof_256], Vec::new()),
+            test_melt(&pool, &mint_keys, quote_id, vec![proof_256], Vec::new()),
         )
         .await
         .unwrap();
@@ -4378,7 +4339,7 @@ mod tests {
         assert_eq!(
             database::within(
                 database::Budget::of(1),
-                crate::melt::melt(
+                test_melt(
                     &pool,
                     &mint_keys,
                     unknown_quote_id,
@@ -4397,7 +4358,7 @@ mod tests {
         assert_eq!(
             database::within(
                 database::Budget::of(1),
-                crate::melt::melt(
+                test_melt(
                     &pool,
                     &mint_keys,
                     unknown_quote_id,
@@ -4449,7 +4410,7 @@ mod tests {
         assert_eq!(
             database::within(
                 database::Budget::of(1),
-                crate::melt::melt(&pool, &mint_keys, quote_id, vec![unknown_v2_input], Vec::new(),),
+                test_melt(&pool, &mint_keys, quote_id, vec![unknown_v2_input], Vec::new(),),
             )
             .await
             .unwrap(),
@@ -4460,7 +4421,7 @@ mod tests {
         assert_eq!(
             database::within(
                 database::Budget::of(1),
-                crate::melt::melt(&pool, &mint_keys, quote_id, vec![unknown_v1_input], Vec::new(),),
+                test_melt(&pool, &mint_keys, quote_id, vec![unknown_v1_input], Vec::new(),),
             )
             .await
             .unwrap(),
@@ -4473,7 +4434,7 @@ mod tests {
         assert_eq!(
             database::within(
                 database::Budget::of(1),
-                crate::melt::melt(
+                test_melt(
                     &pool,
                     &mint_keys,
                     quote_id,
@@ -4491,7 +4452,7 @@ mod tests {
         assert_eq!(
             database::within(
                 database::Budget::of(1),
-                crate::melt::melt(
+                test_melt(
                     &pool,
                     &mint_keys,
                     quote_id,
@@ -4509,7 +4470,7 @@ mod tests {
         assert_eq!(
             database::within(
                 database::Budget::of(1),
-                crate::melt::melt(
+                test_melt(
                     &pool,
                     &mint_keys,
                     quote_id,
@@ -4528,13 +4489,7 @@ mod tests {
         assert_eq!(
             database::within(
                 database::Budget::of(1),
-                crate::melt::melt(
-                    &pool,
-                    &mint_keys,
-                    quote_id,
-                    vec![bad_c_input.clone()],
-                    Vec::new(),
-                ),
+                test_melt(&pool, &mint_keys, quote_id, vec![bad_c_input.clone()], Vec::new(),),
             )
             .await
             .unwrap(),
@@ -4548,7 +4503,7 @@ mod tests {
         assert_eq!(
             database::within(
                 database::Budget::of(1),
-                crate::melt::melt(&pool, &cold_keys, quote_id, vec![bad_c_input], Vec::new()),
+                test_melt(&pool, &cold_keys, quote_id, vec![bad_c_input], Vec::new()),
             )
             .await
             .unwrap(),
@@ -4564,7 +4519,7 @@ mod tests {
         assert_eq!(
             database::within(
                 database::Budget::of(1),
-                crate::melt::melt(
+                test_melt(
                     &pool,
                     &cold_keys_multi,
                     quote_id,
@@ -4581,7 +4536,7 @@ mod tests {
         assert_eq!(
             database::within(
                 database::Budget::of(1),
-                crate::melt::melt(&pool, &mint_keys, quote_id, vec![valid_heavy_8], Vec::new(),),
+                test_melt(&pool, &mint_keys, quote_id, vec![valid_heavy_8], Vec::new(),),
             )
             .await
             .unwrap(),
@@ -4594,7 +4549,7 @@ mod tests {
         assert_eq!(
             database::within(
                 database::Budget::of(1),
-                crate::melt::melt(&pool, &mint_keys, quote_id, vec![over_cap_input], Vec::new()),
+                test_melt(&pool, &mint_keys, quote_id, vec![over_cap_input], Vec::new()),
             )
             .await
             .unwrap(),
@@ -4631,7 +4586,7 @@ mod tests {
         assert_eq!(
             database::within(
                 database::Budget::of(1),
-                crate::melt::melt(&pool, &mint_keys, quote_id, vec![one_sig_input], Vec::new()),
+                test_melt(&pool, &mint_keys, quote_id, vec![one_sig_input], Vec::new()),
             )
             .await
             .unwrap(),
@@ -4644,13 +4599,7 @@ mod tests {
         assert_eq!(
             database::within(
                 database::Budget::of(1),
-                crate::melt::melt(
-                    &pool,
-                    &mint_keys,
-                    quote_id,
-                    vec![valid_heavy_16.clone()],
-                    Vec::new(),
-                ),
+                test_melt(&pool, &mint_keys, quote_id, vec![valid_heavy_16.clone()], Vec::new(),),
             )
             .await
             .unwrap(),
@@ -4684,7 +4633,7 @@ mod tests {
         assert_eq!(
             database::within(
                 database::Budget::of(1),
-                crate::melt::melt(
+                test_melt(
                     &pool,
                     &mint_keys,
                     expired_quote_id,
@@ -4724,7 +4673,7 @@ mod tests {
         assert!(matches!(
             database::within(
                 database::Budget::of(2),
-                crate::melt::melt(
+                test_melt(
                     &pool,
                     &mint_keys,
                     quote_id,
@@ -4741,13 +4690,7 @@ mod tests {
         assert_eq!(
             database::within(
                 database::Budget::of(1),
-                crate::melt::melt(
-                    &pool,
-                    &mint_keys,
-                    quote_id,
-                    vec![valid_heavy_16.clone()],
-                    Vec::new(),
-                ),
+                test_melt(&pool, &mint_keys, quote_id, vec![valid_heavy_16.clone()], Vec::new(),),
             )
             .await
             .unwrap(),
@@ -4758,7 +4701,7 @@ mod tests {
         assert_eq!(
             database::within(
                 database::Budget::of(1),
-                crate::melt::melt(
+                test_melt(
                     &pool,
                     &mint_keys,
                     duplicate_hash_quote_id,
@@ -4775,7 +4718,7 @@ mod tests {
         assert!(matches!(
             database::within(
                 database::Budget::of(1),
-                crate::melt::melt(
+                test_melt(
                     &pool,
                     &mint_keys,
                     quote_id,
@@ -4802,13 +4745,7 @@ mod tests {
         assert_eq!(
             database::within(
                 database::Budget::of(1),
-                crate::melt::melt(
-                    &pool,
-                    &mint_keys,
-                    quote_id,
-                    vec![valid_heavy_16.clone()],
-                    Vec::new(),
-                ),
+                test_melt(&pool, &mint_keys, quote_id, vec![valid_heavy_16.clone()], Vec::new(),),
             )
             .await
             .unwrap(),
@@ -4819,7 +4756,7 @@ mod tests {
         assert_eq!(
             database::within(
                 database::Budget::of(1),
-                crate::melt::melt(
+                test_melt(
                     &pool,
                     &mint_keys,
                     duplicate_hash_quote_id,
@@ -4836,7 +4773,7 @@ mod tests {
         assert!(matches!(
             database::within(
                 database::Budget::of(1),
-                crate::melt::melt(&pool, &mint_keys, quote_id, vec![p2pk_proof], vec![valid_blank]),
+                test_melt(&pool, &mint_keys, quote_id, vec![p2pk_proof], vec![valid_blank]),
             )
             .await
             .unwrap(),
@@ -4883,7 +4820,7 @@ mod tests {
         assert!(matches!(
             database::within(
                 database::Budget::of(2),
-                crate::melt::melt(
+                test_melt(
                     &setup.database,
                     &follower_keys,
                     warm_quote,
@@ -4973,7 +4910,7 @@ mod tests {
         assert_eq!(
             database::within(
                 database::Budget::of(2),
-                crate::melt::melt(
+                test_melt(
                     &setup.database,
                     &follower_keys,
                     after_quote,
@@ -5006,7 +4943,7 @@ mod tests {
         assert_eq!(
             database::within(
                 database::Budget::of(1),
-                crate::melt::melt(
+                test_melt(
                     &setup.database,
                     &follower_keys,
                     after_quote,
@@ -5025,7 +4962,7 @@ mod tests {
         assert!(matches!(
             database::within(
                 database::Budget::of(2),
-                crate::melt::melt(
+                test_melt(
                     &setup.database,
                     &follower_keys,
                     after_quote,
@@ -5068,7 +5005,7 @@ mod tests {
             make_blank_output(keyset.keyset_id().get(), "conc-settle-change-b");
         let sent = database::within(
             database::Budget::of(2),
-            crate::melt::melt(&pool, &mint_keys, quote_id, vec![proof], vec![blank_a, blank_b]),
+            test_melt(&pool, &mint_keys, quote_id, vec![proof], vec![blank_a, blank_b]),
         )
         .await
         .unwrap();
@@ -5167,7 +5104,7 @@ mod tests {
         let (blank_b, _, _) = make_blank_output(keyset.keyset_id().get(), "unpaid-race-b");
         let sent = database::within(
             database::Budget::of(2),
-            crate::melt::melt(&pool, &mint_keys, quote_id, vec![proof], vec![blank_a, blank_b]),
+            test_melt(&pool, &mint_keys, quote_id, vec![proof], vec![blank_a, blank_b]),
         )
         .await
         .unwrap();
@@ -5271,13 +5208,7 @@ mod tests {
         let (blank_v1_b, _, _) = make_blank_output(keyset.keyset_id().get(), "remelt-race-v1-b");
         let sent = database::within(
             database::Budget::of(2),
-            crate::melt::melt(
-                &pool,
-                &mint_keys,
-                quote_id,
-                vec![proof_v1],
-                vec![blank_v1_a, blank_v1_b],
-            ),
+            test_melt(&pool, &mint_keys, quote_id, vec![proof_v1], vec![blank_v1_a, blank_v1_b]),
         )
         .await
         .unwrap();
@@ -5404,7 +5335,7 @@ mod tests {
         let input = make_proof(&mint_keys, &keyset, 16, "reconcile-failed-guard");
         let crate::melt::MeltOutcome::Sent { quote } = database::within(
             database::Budget::of(2),
-            crate::melt::melt(&pool, &mint_keys, quote_id, vec![input], Vec::new()),
+            test_melt(&pool, &mint_keys, quote_id, vec![input], Vec::new()),
         )
         .await
         .unwrap() else {
@@ -5472,9 +5403,7 @@ mod tests {
                 };
                 let input = make_proof(&mint_keys, &keyset, 16, &secret_label);
                 let crate::melt::MeltOutcome::Sent { quote } =
-                    crate::melt::melt(&pool, &mint_keys, quote_id, vec![input], Vec::new())
-                        .await
-                        .unwrap()
+                    test_melt(&pool, &mint_keys, quote_id, vec![input], Vec::new()).await.unwrap()
                 else {
                     panic!("expected Sent");
                 };
@@ -5674,7 +5603,7 @@ mod tests {
             let before = cashu::testing::point_calls_on_current_thread();
             let result = database::within(
                 database::Budget::of(2),
-                crate::melt::melt(&pool, keys, quote_id, inputs, vec![blank]),
+                test_melt(&pool, keys, quote_id, inputs, vec![blank]),
             )
             .await
             .unwrap();
@@ -5773,7 +5702,7 @@ mod tests {
                 async move {
                     database::within(
                         database::Budget::of(2),
-                        crate::melt::melt(
+                        test_melt(
                             &measure_pool,
                             &keys,
                             quote_with_change,
@@ -5838,7 +5767,7 @@ mod tests {
                 async move {
                     database::within(
                         database::Budget::of(2),
-                        crate::melt::melt(
+                        test_melt(
                             &measure_pool,
                             &keys,
                             quote_no_change,
@@ -5878,7 +5807,7 @@ mod tests {
                 async move {
                     database::within(
                         database::Budget::of(2),
-                        crate::melt::melt(
+                        test_melt(
                             &measure_pool,
                             &keys,
                             quote_cold,
@@ -5971,7 +5900,7 @@ mod tests {
         let (blank_paid, _, _) =
             make_blank_output(initial.keyset_id().get(), "rotate-replay-blank");
 
-        let sent = crate::melt::melt(
+        let sent = test_melt(
             &admin_setup.database,
             &mint_keys,
             quote_id,
@@ -6040,7 +5969,7 @@ mod tests {
             panic!("expected Rotated");
         };
 
-        let replayed_warm = crate::melt::melt(
+        let replayed_warm = test_melt(
             &admin_setup.database,
             &mint_keys,
             quote_id,
@@ -6056,7 +5985,7 @@ mod tests {
 
         let cold_keys =
             std::sync::Arc::new(crate::keysets::MintKeys::new(cashu::testing::seed()).unwrap());
-        let replayed_cold = crate::melt::melt(
+        let replayed_cold = test_melt(
             &admin_setup.database,
             &cold_keys,
             quote_id,
@@ -6086,7 +6015,7 @@ mod tests {
         let (active_blank, _, _) =
             make_blank_output(second.keyset_id().get(), "rotate-active-blank");
 
-        let refused_warm = crate::melt::melt(
+        let refused_warm = test_melt(
             &admin_setup.database,
             &mint_keys,
             fresh_quote,
@@ -6097,7 +6026,7 @@ mod tests {
         .unwrap();
         assert_eq!(refused_warm, crate::melt::MeltOutcome::InactiveKeyset);
 
-        let refused_stale = crate::melt::melt(
+        let refused_stale = test_melt(
             &admin_setup.database,
             &stale_keys,
             fresh_quote,
@@ -6113,7 +6042,7 @@ mod tests {
             Some(crate::keysets::CachedKeyset::Inactive(_))
         ));
 
-        let sent_rotated = crate::melt::melt(
+        let sent_rotated = test_melt(
             &admin_setup.database,
             &mint_keys,
             fresh_quote,
@@ -6159,13 +6088,11 @@ mod tests {
         let proof_a = make_proof(&mint_keys, &keyset, 16, "conflict-hash-a");
         let proof_b = make_proof(&mint_keys, &keyset, 16, "conflict-hash-b");
         assert!(matches!(
-            crate::melt::melt(&pool, &mint_keys, quote_a, vec![proof_a], Vec::new()).await.unwrap(),
+            test_melt(&pool, &mint_keys, quote_a, vec![proof_a], Vec::new()).await.unwrap(),
             crate::melt::MeltOutcome::Sent { .. }
         ));
         assert_eq!(
-            crate::melt::melt(&pool, &mint_keys, quote_b, vec![proof_b.clone()], Vec::new())
-                .await
-                .unwrap(),
+            test_melt(&pool, &mint_keys, quote_b, vec![proof_b.clone()], Vec::new()).await.unwrap(),
             crate::melt::MeltOutcome::QuotePending
         );
         assert!(matches!(
@@ -6175,7 +6102,7 @@ mod tests {
             crate::melt::SettleOutcome::Settled { .. }
         ));
         assert_eq!(
-            crate::melt::melt(&pool, &mint_keys, quote_b, vec![proof_b], Vec::new()).await.unwrap(),
+            test_melt(&pool, &mint_keys, quote_b, vec![proof_b], Vec::new()).await.unwrap(),
             crate::melt::MeltOutcome::AlreadyPaid
         );
 
@@ -6205,13 +6132,13 @@ mod tests {
         };
         let shared_proof = make_proof(&mint_keys, &keyset, 16, "conflict-proof-shared");
         assert!(matches!(
-            crate::melt::melt(&pool, &mint_keys, quote_c, vec![shared_proof.clone()], Vec::new())
+            test_melt(&pool, &mint_keys, quote_c, vec![shared_proof.clone()], Vec::new())
                 .await
                 .unwrap(),
             crate::melt::MeltOutcome::Sent { .. }
         ));
         assert_eq!(
-            crate::melt::melt(&pool, &mint_keys, quote_d, vec![shared_proof.clone()], Vec::new())
+            test_melt(&pool, &mint_keys, quote_d, vec![shared_proof.clone()], Vec::new())
                 .await
                 .unwrap(),
             crate::melt::MeltOutcome::ProofsPending
@@ -6223,9 +6150,7 @@ mod tests {
             crate::melt::SettleOutcome::Settled { .. }
         ));
         assert_eq!(
-            crate::melt::melt(&pool, &mint_keys, quote_d, vec![shared_proof], Vec::new())
-                .await
-                .unwrap(),
+            test_melt(&pool, &mint_keys, quote_d, vec![shared_proof], Vec::new()).await.unwrap(),
             crate::melt::MeltOutcome::AlreadySpent
         );
 
@@ -6258,21 +6183,13 @@ mod tests {
         let (shared_blank, _, _) =
             make_blank_output(keyset.keyset_id().get(), "conflict-out-shared");
         assert!(matches!(
-            crate::melt::melt(&pool, &mint_keys, quote_e, vec![proof_e], vec![shared_blank])
-                .await
-                .unwrap(),
+            test_melt(&pool, &mint_keys, quote_e, vec![proof_e], vec![shared_blank]).await.unwrap(),
             crate::melt::MeltOutcome::Sent { .. }
         ));
         assert_eq!(
-            crate::melt::melt(
-                &pool,
-                &mint_keys,
-                quote_f,
-                vec![proof_f.clone()],
-                vec![shared_blank],
-            )
-            .await
-            .unwrap(),
+            test_melt(&pool, &mint_keys, quote_f, vec![proof_f.clone()], vec![shared_blank],)
+                .await
+                .unwrap(),
             crate::melt::MeltOutcome::OutputsPending
         );
         assert!(matches!(
@@ -6282,15 +6199,9 @@ mod tests {
             crate::melt::SettleOutcome::Settled { change_count: 1, .. }
         ));
         assert_eq!(
-            crate::melt::melt(
-                &pool,
-                &mint_keys,
-                quote_f,
-                vec![proof_f.clone()],
-                vec![shared_blank]
-            )
-            .await
-            .unwrap(),
+            test_melt(&pool, &mint_keys, quote_f, vec![proof_f.clone()], vec![shared_blank])
+                .await
+                .unwrap(),
             crate::melt::MeltOutcome::OutputsAlreadySigned
         );
         for quote_id in [quote_b, quote_d, quote_f] {
@@ -6494,7 +6405,7 @@ mod tests {
         let proof_16 = make_proof(&mint_keys, &keyset, 16, "stored-expiry-16");
         let crate::melt::MeltOutcome::Sent { quote: pending_quote } = database::within(
             database::Budget::of(2),
-            crate::melt::melt(&pool, &mint_keys, quote_id, vec![proof_16], Vec::new()),
+            test_melt(&pool, &mint_keys, quote_id, vec![proof_16], Vec::new()),
         )
         .await
         .unwrap() else {
@@ -6674,7 +6585,7 @@ mod tests {
         let proof = make_proof(mint_keys, keyset, 16, "reserved-change");
         let sent = database::within(
             database::Budget::of(2),
-            crate::melt::melt(pool, mint_keys, quote_id, vec![proof], blanks),
+            test_melt(pool, mint_keys, quote_id, vec![proof], blanks),
         )
         .await
         .unwrap();

@@ -383,19 +383,9 @@ async fn post_melt(
                 crate::rest::cashu::CashuProtocolError::QuoteExpired,
             ));
         },
-        features::melt::MeltOutcome::EmptyInputs | features::melt::MeltOutcome::Unbalanced => {
+        features::melt::MeltOutcome::Unbalanced => {
             return Err(crate::rest::cashu::CashuRefusal::protocol(
                 crate::rest::cashu::CashuProtocolError::TransactionUnbalanced,
-            ));
-        },
-        features::melt::MeltOutcome::MaxInputsExceeded => {
-            return Err(crate::rest::cashu::CashuRefusal::protocol(
-                crate::rest::cashu::CashuProtocolError::MaxInputsExceeded,
-            ));
-        },
-        features::melt::MeltOutcome::MaxOutputsExceeded => {
-            return Err(crate::rest::cashu::CashuRefusal::protocol(
-                crate::rest::cashu::CashuProtocolError::MaxOutputsExceeded,
             ));
         },
         features::melt::MeltOutcome::DuplicateInputs => {
