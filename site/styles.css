@@ -145,6 +145,11 @@ footer {
   display: inline-block;
   line-height: 1;
 }
+.word > .hush {
+  -webkit-user-select: none;
+  user-select: none;
+  pointer-events: none;
+}
 .coined .dotless {
   clip-path: inset(0.372em -1em -1em);
 }
@@ -423,6 +428,9 @@ footer {
   font-size: clamp(2.25rem, 1.85rem + 9.5cqi, 5.5rem);
   line-height: 1.08;
   text-wrap: wrap;
+}
+.only > .hush {
+  white-space: pre;
 }
 .only s {
   position: relative;
