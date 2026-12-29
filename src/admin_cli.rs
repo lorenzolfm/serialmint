@@ -249,6 +249,7 @@ pub(crate) enum Action {
     PermissionsList {
         public_id: database::types::Uuidv7,
         after: Option<i64>,
+        status: Option<database::queries::admin_user_permissions::ListStatus>,
         json: bool,
     },
     PermissionsGrant {
@@ -752,6 +753,7 @@ fn parse_permissions(tail: &[String]) -> Result<ParsedAction, AdminParseError> {
             let public_id = parse_admin_public_id("public_id", public_id)?;
             let mut iter = rest.iter();
             let mut after = None;
+            let mut status = None;
             let mut json = false;
             while let Some(flag) = iter.next() {
                 match flag.as_str() {
@@ -760,13 +762,27 @@ fn parse_permissions(tail: &[String]) -> Result<ParsedAction, AdminParseError> {
                             parse_i64(flag, value)
                         })?;
                     },
+                    "--status" => {
+                        take_flag_value(
+                            &mut iter,
+                            flag,
+                            &mut status,
+                            "all, live, or past",
+                            parse_permission_status,
+                        )?;
+                    },
                     "--json" => {
                         set_switch("--json", &mut json)?;
                     },
                     other => return Err(AdminParseError::unexpected(other)),
                 }
             }
-            Ok(ParsedAction::authenticated(Action::PermissionsList { public_id, after, json }))
+            Ok(ParsedAction::authenticated(Action::PermissionsList {
+                public_id,
+                after,
+                status,
+                json,
+            }))
         },
         "grant" => {
             if contains_help(args) {
@@ -1519,6 +1535,37 @@ fn parse_order(value: &str) -> Result<crate::proto::admin::admin_log_order::Dire
     } else {
         Err(format!("--order {value}: expected asc or desc"))
     }
+}
+
+fn parse_permission_status(
+    value: &str,
+) -> Result<database::queries::admin_user_permissions::ListStatus, String> {
+    if value.eq_ignore_ascii_case("all") {
+        Ok(database::queries::admin_user_permissions::ListStatus::All)
+    } else if value.eq_ignore_ascii_case("live") {
+        Ok(database::queries::admin_user_permissions::ListStatus::Live)
+    } else if value.eq_ignore_ascii_case("past") {
+        Ok(database::queries::admin_user_permissions::ListStatus::Past)
+    } else {
+        Err(format!("--status {value}: expected all, live, or past"))
+    }
+}
+
+fn permission_status_proto(
+    status: database::queries::admin_user_permissions::ListStatus,
+) -> crate::proto::admin::PermissionStatus {
+    let kind = match status {
+        database::queries::admin_user_permissions::ListStatus::All => {
+            crate::proto::admin::permission_status::Kind::All(())
+        },
+        database::queries::admin_user_permissions::ListStatus::Live => {
+            crate::proto::admin::permission_status::Kind::Live(())
+        },
+        database::queries::admin_user_permissions::ListStatus::Past => {
+            crate::proto::admin::permission_status::Kind::Past(())
+        },
+    };
+    crate::proto::admin::PermissionStatus { kind: Some(kind) }
 }
 
 const GRPC_CODE_NAMES: [&str; 17] = [
@@ -2590,6 +2637,7 @@ fn argument_of(rpc: features::admin_permissions::Rpc, field: &str) -> Option<&'s
         | (features::admin_permissions::Rpc::ListPendingMelts, "after.id" | "after.pending_at") => {
             Some("--after")
         },
+        (features::admin_permissions::Rpc::ListPermissions, "status") => Some("--status"),
         (features::admin_permissions::Rpc::SetCronEnabled, "key") => Some("<key>"),
         (features::admin_permissions::Rpc::RotateKeyset, "unit") => Some("--unit"),
         (features::admin_permissions::Rpc::RotateKeyset, "input_fee.parts_per_thousand") => {
@@ -3637,11 +3685,11 @@ async fn run_authenticated(
             session.call(request, AdminClient::remove_totp).await?;
             io.write_line("totp removed")?;
         },
-        Action::PermissionsList { public_id, after, json } => {
+        Action::PermissionsList { public_id, after, status, json } => {
             let request = crate::proto::admin::ListPermissionsRequest {
                 public_id: public_id.to_string(),
                 after,
-                status: None,
+                status: status.map(permission_status_proto),
             };
             let response = session.call(request, AdminClient::list_permissions).await?;
             write_permissions_list(io.out, &response, json)?;
@@ -6328,6 +6376,7 @@ mod tests {
             crate::admin_cli::Action::PermissionsList {
                 public_id: uid_v7,
                 after: None,
+                status: None,
                 json: false,
             }
         );
@@ -6336,6 +6385,7 @@ mod tests {
             crate::admin_cli::Action::PermissionsList {
                 public_id: uid_v7,
                 after: Some(9),
+                status: None,
                 json: false,
             }
         );
@@ -7101,6 +7151,7 @@ mod tests {
             (&["whoami", "--endpoint"], true),
             (&["list", "--after"], true),
             (&["permissions", "list", uid, "--after"], true),
+            (&["permissions", "list", uid, "--status"], true),
             (&["controls", "set", "--mint-disabled"], true),
             (&["controls", "set", "--motd"], false),
             (&["keysets", "rotate", "--unit"], true),
@@ -7836,7 +7887,7 @@ mod tests {
             (
                 &["permissions", "list", uid],
                 "",
-                &[("public_id", "<public_id>"), ("after", "--after")],
+                &[("public_id", "<public_id>"), ("after", "--after"), ("status", "--status")],
                 "",
             ),
             (
@@ -10977,6 +11028,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             crate::admin_cli::Action::PermissionsList {
                 public_id: uid_v7,
                 after: Some(9),
+                status: None,
                 json: true,
             }
         );
@@ -14117,5 +14169,199 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         assert_eq!(logs_desc.after, None);
         assert_eq!(logs_desc.before, Some(13));
         assert_eq!(logs_desc.page_size, Some(1));
+    }
+
+    #[test]
+    fn parses_permissions_list_status_flag_and_rejects_invalid_or_duplicate_values() {
+        let uid = "01955555-5555-7555-8555-555555555555";
+        let uid_v7 =
+            database::types::Uuidv7::try_from(uuid::Uuid::try_parse(uid).unwrap()).unwrap();
+
+        for (raw, expected) in [
+            ("all", database::queries::admin_user_permissions::ListStatus::All),
+            ("ALL", database::queries::admin_user_permissions::ListStatus::All),
+            ("live", database::queries::admin_user_permissions::ListStatus::Live),
+            ("Live", database::queries::admin_user_permissions::ListStatus::Live),
+            ("past", database::queries::admin_user_permissions::ListStatus::Past),
+            ("PAST", database::queries::admin_user_permissions::ListStatus::Past),
+        ] {
+            assert_eq!(
+                parse_authenticated(&["permissions", "list", uid, "--status", raw]),
+                crate::admin_cli::Action::PermissionsList {
+                    public_id: uid_v7,
+                    after: None,
+                    status: Some(expected),
+                    json: false,
+                }
+            );
+        }
+
+        assert_eq!(
+            parse_authenticated(&[
+                "permissions",
+                "list",
+                uid,
+                "--after",
+                "12",
+                "--status",
+                "live",
+                "--json",
+            ]),
+            crate::admin_cli::Action::PermissionsList {
+                public_id: uid_v7,
+                after: Some(12),
+                status: Some(database::queries::admin_user_permissions::ListStatus::Live),
+                json: true,
+            }
+        );
+
+        let missing =
+            crate::admin_cli::parse(&words(&["permissions", "list", uid, "--status"])).unwrap_err();
+        assert!(missing.contains("--status"), "{missing}");
+        assert!(missing.contains("all, live, or past"), "{missing}");
+
+        let invalid =
+            crate::admin_cli::parse(&words(&["permissions", "list", uid, "--status", "retired"]))
+                .unwrap_err();
+        assert!(invalid.contains("--status retired: expected all, live, or past"), "{invalid}");
+
+        let repeated = crate::admin_cli::parse(&words(&[
+            "permissions",
+            "list",
+            uid,
+            "--status",
+            "live",
+            "--status",
+            "past",
+        ]))
+        .unwrap_err();
+        assert!(repeated.contains("--status"), "{repeated}");
+        assert!(repeated.contains("once"), "{repeated}");
+
+        assert_eq!(
+            crate::admin_cli::argument_of(
+                features::admin_permissions::Rpc::ListPermissions,
+                "status",
+            ),
+            Some("--status"),
+        );
+    }
+
+    #[tokio::test]
+    async fn mock_grpc_forwards_permissions_list_status_filter() {
+        #[derive(Clone)]
+        struct PermissionsMock {
+            captured:
+                std::sync::Arc<std::sync::Mutex<Vec<crate::proto::admin::ListPermissionsRequest>>>,
+        }
+
+        impl tonic::server::NamedService for PermissionsMock {
+            const NAME: &'static str = "serialmint.admin.v1.AdminService";
+        }
+
+        impl tower::Service<tonic::codegen::http::Request<tonic::body::Body>> for PermissionsMock {
+            type Response = tonic::codegen::http::Response<tonic::body::Body>;
+            type Error = std::convert::Infallible;
+            type Future = std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>,
+            >;
+
+            fn poll_ready(
+                &mut self,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Result<(), Self::Error>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+
+            fn call(
+                &mut self,
+                req: tonic::codegen::http::Request<tonic::body::Body>,
+            ) -> Self::Future {
+                let captured = std::sync::Arc::clone(&self.captured);
+                Box::pin(async move {
+                    let path = req.uri().path().to_owned();
+                    let body_bytes =
+                        axum::body::to_bytes(axum::body::Body::new(req.into_body()), 64 * 1024)
+                            .await
+                            .unwrap();
+                    let payload = if body_bytes.len() >= 5 { &body_bytes[5..] } else { &[] };
+                    let reply_bytes = match path.as_str() {
+                        "/serialmint.admin.v1.AdminService/ListPermissions" => {
+                            let decoded: crate::proto::admin::ListPermissionsRequest =
+                                prost::Message::decode(payload).unwrap();
+                            captured.lock().unwrap().push(decoded);
+                            let msg = crate::proto::admin::ListPermissionsResponse::default();
+                            prost::Message::encode_to_vec(&msg)
+                        },
+                        other => {
+                            return Ok(tonic::Status::unimplemented(other).into_http());
+                        },
+                    };
+                    let mut framed = Vec::with_capacity(5 + reply_bytes.len());
+                    framed.push(0);
+                    framed.extend_from_slice(
+                        &u32::try_from(reply_bytes.len()).unwrap().to_be_bytes(),
+                    );
+                    framed.extend_from_slice(&reply_bytes);
+                    let response = tonic::codegen::http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/grpc")
+                        .header("grpc-status", "0")
+                        .body(tonic::body::Body::new(axum::body::Body::from(framed)))
+                        .unwrap();
+                    Ok(response)
+                })
+            }
+        }
+
+        let dir = test_directory("permissions-status-mock");
+        let token_path = dir.join("session.token");
+        crate::admin_cli::write_session_token(&token_path, "test-token").unwrap();
+
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mock = PermissionsMock { captured: std::sync::Arc::clone(&captured) };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        let (shutdown, stopped) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(mock)
+                .serve_with_incoming_shutdown(incoming, async { stopped.await.unwrap() })
+                .await
+        });
+
+        let endpoint: crate::admin_cli::AdminEndpoint = addr.to_string().parse().unwrap();
+        let uid = "01955555-5555-7555-8555-555555555555";
+
+        for args in [
+            &["permissions", "list", uid][..],
+            &["permissions", "list", uid, "--status", "all"][..],
+            &["permissions", "list", uid, "--status", "live"][..],
+            &["permissions", "list", uid, "--status", "past"][..],
+        ] {
+            let (_, _, exit) =
+                run_cli_with_exit_code(&endpoint, &token_path, args, "").await.unwrap();
+            assert_eq!(exit, std::process::ExitCode::SUCCESS);
+        }
+
+        let _ = shutdown.send(());
+        server.await.unwrap().unwrap();
+
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        assert!(requests[0].status.is_none());
+        assert!(matches!(
+            requests[1].status.as_ref().and_then(|status| status.kind.as_ref()),
+            Some(crate::proto::admin::permission_status::Kind::All(())),
+        ));
+        assert!(matches!(
+            requests[2].status.as_ref().and_then(|status| status.kind.as_ref()),
+            Some(crate::proto::admin::permission_status::Kind::Live(())),
+        ));
+        assert!(matches!(
+            requests[3].status.as_ref().and_then(|status| status.kind.as_ref()),
+            Some(crate::proto::admin::permission_status::Kind::Past(())),
+        ));
     }
 }

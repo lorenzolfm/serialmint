@@ -292,10 +292,12 @@ const ADMIN_PERMISSIONS_LIST_HELP: &str = remote_help!(
 List permissions for an admin user
 
 Usage:
-  serialmint admin permissions list <public_id> [--after <id>] [--json] [GLOBAL OPTIONS]
+  serialmint admin permissions list <public_id> [--after <id>] \\
+    [--status <all|live|past>] [--json] [GLOBAL OPTIONS]
 
 Options:
   --after <id>              Pagination cursor from a previous response
+  --status <all|live|past>  Filter grants by status (defaults to all)
   --json                    Emit a structured JSON response
   -h, --help                Print help
 "
