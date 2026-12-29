@@ -166,6 +166,34 @@ pub fn object(properties: Vec<Property>) -> serde_json::Value {
     ])
 }
 
+const UNKNOWN_KEYS_MAX: usize = 5;
+
+const UNKNOWN_KEY_CHARS_MAX: usize = 64;
+
+fn format_unknown_key(key: &str) -> String {
+    match key.char_indices().nth(UNKNOWN_KEY_CHARS_MAX) {
+        Some((end, _)) => format!("{:?}...", &key[..end]),
+        None => format!("{key:?}"),
+    }
+}
+
+fn unknown_arguments(mut keys: Vec<String>) -> Invalid {
+    keys.sort_unstable();
+    let total = keys.len();
+    let shown: Vec<_> =
+        keys.iter().take(UNKNOWN_KEYS_MAX).map(|key| format_unknown_key(key)).collect();
+    let listed = shown.join(", ");
+    let message = if total > UNKNOWN_KEYS_MAX {
+        let omitted = total - UNKNOWN_KEYS_MAX;
+        format!("unknown arguments {listed} and {omitted} more")
+    } else if total == 1 {
+        format!("unknown argument {listed}")
+    } else {
+        format!("unknown arguments {listed}")
+    };
+    Invalid::new(message)
+}
+
 pub struct Given(serde_json::Map<String, serde_json::Value>);
 
 impl Given {
@@ -186,7 +214,7 @@ impl Given {
         if self.0.is_empty() {
             Ok(())
         } else {
-            Err(Invalid::new("an argument the tool's input schema doesn't name was given"))
+            Err(unknown_arguments(self.0.into_iter().map(|(key, _)| key).collect()))
         }
     }
 }
@@ -399,4 +427,16 @@ macro_rules! output {
 
         impl $crate::schema::Output for $name {}
     };
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn unknown_arguments_sorts_unsorted_keys() {
+        let keys = vec!["zeta".to_owned(), "alpha".to_owned(), "middle".to_owned()];
+        assert_eq!(
+            crate::schema::unknown_arguments(keys).to_string(),
+            r#"unknown arguments "alpha", "middle", "zeta""#
+        );
+    }
 }

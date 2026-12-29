@@ -96,9 +96,70 @@ fn arguments_are_read_as_their_schema_says() {
         "an argument left out isn't null"
     );
     let unknown = serde_json::json!({ "size": 2, "siize": 3 });
+    assert_eq!(read(unknown), Err(r#"unknown argument "siize""#.to_owned()));
+}
+
+#[test]
+fn unknown_arguments_are_sorted_quoted_and_bounded() {
+    let multiple = serde_json::json!({ "size": 2, "zeta": 1, "alpha": 2, "beta": 3 });
+    assert_eq!(read(multiple), Err(r#"unknown arguments "alpha", "beta", "zeta""#.to_owned()));
+
+    let empty = serde_json::json!({ "size": 2, "": 1 });
+    assert_eq!(read(empty), Err(r#"unknown argument """#.to_owned()));
+
+    let special = serde_json::json!({ "size": 2, " ": 1, "a\nb": 2, "c\"d": 3, "\t": 4 });
+    assert_eq!(read(special), Err(r#"unknown arguments "\t", " ", "a\nb", "c\"d""#.to_owned()));
+
+    let exact_len = "a".repeat(64);
+    let exact = serde_json::json!({ "size": 2, exact_len.clone(): 1 });
+    assert_eq!(read(exact), Err(format!("unknown argument \"{exact_len}\"")));
+
+    let long_ascii = "a".repeat(65);
+    let truncated_ascii = serde_json::json!({ "size": 2, long_ascii: 1 });
+    assert_eq!(read(truncated_ascii), Err(format!("unknown argument \"{exact_len}\"...")));
+
+    let exact_utf8 = "é".repeat(64);
+    let long_utf8 = "é".repeat(65);
+    let truncated_utf8 = serde_json::json!({ "size": 2, long_utf8: 1 });
+    assert_eq!(read(truncated_utf8), Err(format!("unknown argument \"{exact_utf8}\"...")));
+
+    let at_cap = serde_json::json!({
+        "size": 2,
+        "e": 5,
+        "b": 2,
+        "d": 4,
+        "a": 1,
+        "c": 3,
+    });
+    assert_eq!(read(at_cap), Err(r#"unknown arguments "a", "b", "c", "d", "e""#.to_owned()));
+
+    let one_over_cap = serde_json::json!({
+        "size": 2,
+        "f": 6,
+        "e": 5,
+        "b": 2,
+        "d": 4,
+        "a": 1,
+        "c": 3,
+    });
     assert_eq!(
-        read(unknown),
-        Err("an argument the tool's input schema doesn't name was given".to_owned())
+        read(one_over_cap),
+        Err(r#"unknown arguments "a", "b", "c", "d", "e" and 1 more"#.to_owned())
+    );
+
+    let two_over_cap = serde_json::json!({
+        "size": 2,
+        "g": 7,
+        "f": 6,
+        "e": 5,
+        "b": 2,
+        "d": 4,
+        "a": 1,
+        "c": 3,
+    });
+    assert_eq!(
+        read(two_over_cap),
+        Err(r#"unknown arguments "a", "b", "c", "d", "e" and 2 more"#.to_owned())
     );
 }
 
