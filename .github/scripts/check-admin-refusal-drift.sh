@@ -12,7 +12,7 @@ for file in "$refusal_rs" "$failure_ts"; do
   fi
 done
 
-source .github/scripts/drift-lib.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/drift-lib.sh"
 init_drift_check "admin refusal drift" "update check-admin-refusal-drift.sh"
 
 backend_reasons="$(

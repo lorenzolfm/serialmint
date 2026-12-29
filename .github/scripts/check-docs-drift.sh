@@ -2,7 +2,7 @@
 set -o errexit -o nounset -o pipefail
 export LC_ALL=C
 
-source .github/scripts/drift-lib.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/drift-lib.sh"
 init_drift_check "docs drift" "update check-docs-drift.sh if they moved"
 
 lines() {

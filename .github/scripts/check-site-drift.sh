@@ -24,7 +24,7 @@ for file in "$readme" "$site_css" "$transaction_rs"; do
   fi
 done
 
-source .github/scripts/drift-lib.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/drift-lib.sh"
 init_drift_check "site drift"
 
 in_list() {
