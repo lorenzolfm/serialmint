@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
@@ -19,6 +20,10 @@
 	import { Paged } from '#lib/state/loaded.svelte.ts';
 	import { session } from '#lib/state/session.svelte.ts';
 
+	function assert(condition: boolean, message: string): asserts condition {
+		if (!condition) throw new RangeError(message);
+	}
+
 	function parseActiveOnly(params: Pick<URLSearchParams, 'get'>): boolean {
 		const raw = params.get('activeOnly');
 		return raw !== 'false' && raw !== '0';
@@ -37,6 +42,7 @@
 
 	let activeOnly = $state(parseActiveOnly(page.url.searchParams));
 	let syncedActiveOnly = parseActiveOnly(page.url.searchParams);
+	const knownDeactivatedIds = new SvelteSet<string>();
 	let picked = $derived(page.url.searchParams.get('admin'));
 	const canPermissions = $derived(session.can('ListPermissions'));
 	const canLogs = $derived(session.can('ListAdminLogs'));
@@ -49,6 +55,13 @@
 		);
 		return { rows: answer.admins, next: answer.nextAfter };
 	});
+
+	const pickedAdmin = $derived(
+		picked === null ? null : (admins.rows?.find((admin) => admin.publicId === picked) ?? null)
+	);
+	const pickedDeactivated = $derived(
+		picked !== null && (pickedAdmin?.deactivatedAt !== undefined || knownDeactivatedIds.has(picked))
+	);
 
 	$effect(() => {
 		const next = parseActiveOnly(page.url.searchParams);
@@ -69,16 +82,30 @@
 		});
 	}
 
+	function closePermissions() {
+		if (picked === null) return;
+		syncUrl(adminsHref(null, activeOnly));
+	}
+
+	function handleDeactivated(publicId: string) {
+		assert(publicId.trim() !== '', 'deactivated admin publicId must not be empty');
+		knownDeactivatedIds.add(publicId);
+		if (session.can('ListAdmins')) void admins.refresh();
+	}
+
 	function pick(publicId: string) {
-		const href = adminsHref(publicId, activeOnly);
-		if (picked === publicId && `${page.url.pathname}${page.url.search}` === href) return;
+		assert(publicId.trim() !== '', 'picked admin publicId must not be empty');
+		const next = picked === publicId ? null : publicId;
+		const href = adminsHref(next, activeOnly);
+		if (`${page.url.pathname}${page.url.search}` === href) return;
 		syncUrl(href);
 	}
 
 	function toggleActiveOnly() {
 		const previousActiveOnly = syncedActiveOnly;
 		syncedActiveOnly = activeOnly;
-		const href = adminsHref(picked, activeOnly);
+		const nextPicked = activeOnly && pickedDeactivated ? null : picked;
+		const href = adminsHref(nextPicked, activeOnly);
 		const expectedSearch = href.includes('?') ? href.slice(href.indexOf('?')) : '';
 		if (activeOnly !== previousActiveOnly || page.url.search !== expectedSearch) {
 			syncUrl(href);
@@ -184,11 +211,22 @@
 </Gate>
 
 {#if picked !== null && canPermissions}
-	{#key picked}<PermissionsPanel publicId={picked} />{/key}
+	{#key picked}
+		<PermissionsPanel
+			publicId={picked}
+			deactivated={pickedDeactivated}
+			onclose={closePermissions}
+			ondeactivated={handleDeactivated}
+		/>
+	{/key}
 {/if}
 
 <style>
 	.actions-cell {
 		justify-content: flex-end;
+	}
+	button[aria-pressed='true'] {
+		background: var(--track);
+		border-color: var(--ink);
 	}
 </style>
