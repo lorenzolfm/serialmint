@@ -30,3 +30,11 @@ export async function submit(inside: HTMLElement = dialog()) {
 	if (form === null) throw new Error('no form to submit');
 	await fireEvent.submit(form);
 }
+
+export function visibleText(element: HTMLElement): string {
+	const clone = element.cloneNode(true) as HTMLElement;
+	for (const hidden of clone.querySelectorAll('.hush')) {
+		hidden.remove();
+	}
+	return (clone.textContent ?? '').trim();
+}

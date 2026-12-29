@@ -119,6 +119,14 @@
 		return hex;
 	}
 
+	function argumentsContext(call: McpCall): string {
+		const tool = call.tool.trim();
+		const context = tool === '' ? ` for call ${call.id}` : ` for ${tool} call ${call.id}`;
+		assert(context.startsWith(' for '), 'argumentsContext must start with a leading space');
+		assert(!context.includes('  '), 'argumentsContext must not contain repeated spaces');
+		return context;
+	}
+
 	function formatArguments(bytes: Uint8Array): string {
 		try {
 			return redactJson(decoder.decode(bytes));
@@ -337,7 +345,9 @@
 									<td class="args">
 										{#if call.arguments.length > 0}
 											<details>
-												<summary>Show arguments</summary>
+												<summary>
+													Show arguments<span class="hush">{argumentsContext(call)}</span>
+												</summary>
 												<pre class="scroll">{formatArguments(call.arguments)}</pre>
 											</details>
 										{:else}
@@ -378,6 +388,7 @@
 		min-width: 200px;
 	}
 	summary {
+		position: relative;
 		color: var(--accent);
 		font-weight: 600;
 		font-size: 13px;
