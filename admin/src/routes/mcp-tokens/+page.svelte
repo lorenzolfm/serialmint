@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { beforeNavigate } from '$app/navigation';
+	import { resolve } from '$app/paths';
 	import type { Timestamp } from '@bufbuild/protobuf/wkt';
 	import { onMount, tick } from 'svelte';
 	import Badge from '#lib/components/Badge.svelte';
@@ -18,6 +19,7 @@
 	import type { ExpiryOptions } from '#lib/expiry.ts';
 	import { CLOCK_TICK_MS, ago, dateTime, short, utcClock, utcLocal } from '#lib/format.ts';
 	import type { McpToken } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
+	import { DEFAULT_MCP_CALL_FILTERS, mcpCallFiltersHref } from '#lib/mcp-call-filters.ts';
 	import { Paged } from '#lib/state/loaded.svelte.ts';
 	import { notice } from '#lib/state/notice.svelte.ts';
 	import { session } from '#lib/state/session.svelte.ts';
@@ -124,6 +126,9 @@
 		flow.kind === 'creating' ? checkExpiry(flow.until, flow.nowMs, EXPIRY_OPTIONS) : null
 	);
 	let untilRangeError = $derived(expiry?.kind === 'invalid' ? expiry.message : null);
+	const canCalls = $derived(session.can('ListMcpCalls'));
+	const canRevoke = $derived(session.can('RevokeMcpToken'));
+	const hasActions = $derived(canCalls || canRevoke);
 
 	beforeNavigate((navigation) => {
 		if (flow.kind !== 'revealed') return;
@@ -356,7 +361,7 @@
 								<th scope="col">Made</th>
 								<th scope="col">Ends</th>
 								<th scope="col">Status</th>
-								{#if session.can('RevokeMcpToken')}
+								{#if hasActions}
 									<th scope="col" class="end">Actions</th>
 								{/if}
 							</tr>
@@ -396,18 +401,34 @@
 											<Badge tone="warn">Unknown</Badge>
 										{/if}
 									</td>
-									{#if session.can('RevokeMcpToken')}
+									{#if hasActions}
 										<td class="end">
-											{#if token.state.case !== 'revoked'}
-												<button
-													type="button"
-													class="compact"
-													aria-label="Revoke {token.name}"
-													onclick={() => (revoking = token)}
-												>
-													Revoke
-												</button>
-											{/if}
+											<div class="row actions-cell">
+												{#if canCalls}
+													<a
+														class="button compact"
+														href={resolve(
+															mcpCallFiltersHref({
+																...DEFAULT_MCP_CALL_FILTERS,
+																token: token.publicId
+															})
+														)}
+														aria-label="View calls for {token.name}"
+													>
+														View calls
+													</a>
+												{/if}
+												{#if canRevoke && token.state.case !== 'revoked'}
+													<button
+														type="button"
+														class="compact"
+														aria-label="Revoke {token.name}"
+														onclick={() => (revoking = token)}
+													>
+														Revoke
+													</button>
+												{/if}
+											</div>
 										</td>
 									{/if}
 								</tr>
@@ -554,5 +575,13 @@
 		background: var(--surface);
 		overflow-x: auto;
 		line-height: 1.5;
+	}
+	.actions-cell {
+		justify-content: flex-end;
+	}
+	.button.compact {
+		min-height: 32px;
+		padding: 0 12px;
+		font-size: 13px;
 	}
 </style>

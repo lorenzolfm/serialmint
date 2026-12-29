@@ -1,6 +1,9 @@
 <script lang="ts">
 	import type { Timestamp } from '@bufbuild/protobuf/wkt';
 	import { onMount } from 'svelte';
+	import { goto } from '$app/navigation';
+	import { resolve } from '$app/paths';
+	import { page } from '$app/state';
 	import Badge from '#lib/components/Badge.svelte';
 	import DateRangeFilter from '#lib/components/DateRangeFilter.svelte';
 	import Gate from '#lib/components/Gate.svelte';
@@ -13,50 +16,27 @@
 	import { api } from '#lib/api/client.ts';
 	import { CLOCK_TICK_MS, dateTime, short, utcClock, utcTimestamp } from '#lib/format.ts';
 	import type { McpCall, McpCallOutcome } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
-	import { isInvertedRange, parseUtcMinute } from '#lib/log-filters.ts';
+	import { isInvertedRange } from '#lib/log-filters.ts';
 	import type { UtcMinute } from '#lib/log-filters.ts';
+	import {
+		DEFAULT_MCP_CALL_FILTERS,
+		MCP_CALL_OUTCOMES,
+		MCP_TOOLS,
+		mcpCallFiltersDirty,
+		mcpCallFiltersHref,
+		normalizeMcpCallFilters,
+		parseMcpCallFilters,
+		serializeMcpCallFilters
+	} from '#lib/mcp-call-filters.ts';
+	import type { McpCallOutcomeCase, McpCallOutcomeFilter } from '#lib/mcp-call-filters.ts';
 	import { redactJson } from '#lib/redact.ts';
 	import { Paged } from '#lib/state/loaded.svelte.ts';
 	import { session } from '#lib/state/session.svelte.ts';
 
-	type OutcomeCase = Exclude<McpCallOutcome['kind']['case'], undefined>;
-	type OutcomeFilter = '' | OutcomeCase;
 	type BadgeTone = 'good' | 'warn' | 'bad' | 'plain';
 
-	interface DraftFilters {
-		tokenPublicId: string;
-		tool: string;
-		outcome: OutcomeFilter;
-		from: string;
-		to: string;
-	}
-
-	interface AppliedFilters {
-		readonly tokenPublicId: string;
-		readonly tool: string;
-		readonly outcome: OutcomeFilter;
-		readonly from: UtcMinute | '';
-		readonly to: UtcMinute | '';
-	}
-
-	const DEFAULT_FILTERS: AppliedFilters = {
-		tokenPublicId: '',
-		tool: '',
-		outcome: '',
-		from: '',
-		to: ''
-	};
-
-	const OUTCOME_CASES: readonly OutcomeCase[] = [
-		'answered',
-		'invalidArguments',
-		'refused',
-		'forbidden',
-		'failed'
-	];
-
 	const OUTCOME_BADGES: Readonly<
-		Record<OutcomeCase, { readonly tone: BadgeTone; readonly label: string }>
+		Record<McpCallOutcomeCase, { readonly tone: BadgeTone; readonly label: string }>
 	> = {
 		answered: { tone: 'good', label: 'Answered' },
 		invalidArguments: { tone: 'warn', label: 'Invalid arguments' },
@@ -65,9 +45,12 @@
 		failed: { tone: 'bad', label: 'Failed' }
 	};
 
-	const OUTCOME_OPTIONS: readonly { readonly value: OutcomeFilter; readonly label: string }[] = [
+	const OUTCOME_OPTIONS: readonly {
+		readonly value: McpCallOutcomeFilter;
+		readonly label: string;
+	}[] = [
 		{ value: '', label: 'Any' },
-		...OUTCOME_CASES.map((value) => ({ value, label: OUTCOME_BADGES[value].label }))
+		...MCP_CALL_OUTCOMES.map((value) => ({ value, label: OUTCOME_BADGES[value].label }))
 	];
 
 	const decoder = new TextDecoder('utf-8', { fatal: true });
@@ -77,12 +60,12 @@
 	}
 
 	assert(
-		OUTCOME_CASES.length === Object.keys(OUTCOME_BADGES).length,
-		'OUTCOME_CASES must list every McpCallOutcome variant'
+		MCP_CALL_OUTCOMES.length === Object.keys(OUTCOME_BADGES).length,
+		'MCP_CALL_OUTCOMES must list every McpCallOutcome variant'
 	);
 	assert(
-		new Set(OUTCOME_CASES).size === OUTCOME_CASES.length,
-		'OUTCOME_CASES must not repeat variants'
+		new Set(MCP_CALL_OUTCOMES).size === MCP_CALL_OUTCOMES.length,
+		'MCP_CALL_OUTCOMES must not repeat variants'
 	);
 
 	function requireUtcTimestamp(minute: UtcMinute | ''): Timestamp | undefined {
@@ -90,19 +73,6 @@
 		const parsed = utcTimestamp(minute);
 		assert(parsed !== null, 'validated UTC minute must convert to a Timestamp');
 		return parsed;
-	}
-
-	function normalizeFilters(draft: DraftFilters): AppliedFilters {
-		const from = parseUtcMinute(draft.from);
-		const to = parseUtcMinute(draft.to);
-		assert(!isInvertedRange(from, to), 'applied filters cannot have an inverted UTC range');
-		return {
-			tokenPublicId: draft.tokenPublicId.trim(),
-			tool: draft.tool.trim(),
-			outcome: draft.outcome,
-			from,
-			to
-		};
 	}
 
 	function outcomeDisplay(outcome: McpCallOutcome | undefined): {
@@ -128,20 +98,42 @@
 		return context;
 	}
 
-	function formatArguments(bytes: Uint8Array): string {
+	function isEmptyJsonObject(text: string): boolean {
 		try {
-			return redactJson(decoder.decode(bytes));
+			const parsed: unknown = JSON.parse(text);
+			return (
+				parsed !== null &&
+				typeof parsed === 'object' &&
+				!Array.isArray(parsed) &&
+				Object.keys(parsed).length === 0
+			);
+		} catch {
+			return false;
+		}
+	}
+
+	function formatArguments(bytes: Uint8Array): string | null {
+		if (bytes.length === 0) return null;
+		try {
+			const text = decoder.decode(bytes);
+			return isEmptyJsonObject(text) ? null : redactJson(text);
 		} catch {
 			return `0x${formatHex(bytes)}`;
 		}
 	}
 
-	let form = $state<DraftFilters>({ ...DEFAULT_FILTERS });
-	let applied = $state<AppliedFilters>(DEFAULT_FILTERS);
+	const uid = $props.id();
+	const loadMoreNoteId = `${uid}-load-more-note`;
+
+	const initial = parseMcpCallFilters(page.url.searchParams);
+	let form = $state({ ...initial });
+	let applied = $state(normalizeMcpCallFilters(initial));
+	let syncedQuery = serializeMcpCallFilters(initial).toString();
 	let now = $state(utcClock());
 	let rangeAlert = $state(false);
 
 	const inverted = $derived(isInvertedRange(form.from, form.to));
+	const dirty = $derived(mcpCallFiltersDirty(form, applied));
 
 	const calls = new Paged<McpCall, bigint>(async (before, signal) => {
 		assert(
@@ -152,7 +144,7 @@
 			{
 				before,
 				order: { direction: { case: 'desc', value: {} } },
-				tokenPublicId: applied.tokenPublicId === '' ? undefined : applied.tokenPublicId,
+				tokenPublicId: applied.token === '' ? undefined : applied.token,
 				tools: applied.tool === '' ? [] : [applied.tool],
 				outcomes: applied.outcome === '' ? [] : [{ kind: { case: applied.outcome, value: {} } }],
 				from: requireUtcTimestamp(applied.from),
@@ -164,6 +156,17 @@
 	});
 
 	const searching = $derived(calls.first.loading);
+
+	$effect(() => {
+		const parsed = parseMcpCallFilters(page.url.searchParams);
+		const query = serializeMcpCallFilters(parsed).toString();
+		if (query === syncedQuery) return;
+		syncedQuery = query;
+		form = { ...parsed };
+		applied = normalizeMcpCallFilters(parsed);
+		rangeAlert = false;
+		if (session.can('ListMcpCalls')) void calls.refresh();
+	});
 
 	onMount(() => {
 		if (session.can('ListMcpCalls')) void calls.refresh();
@@ -182,6 +185,16 @@
 		rangeAlert = true;
 	}
 
+	function syncUrl(href: '/mcp-calls' | `/mcp-calls?${string}`, nextQuery: string) {
+		const previousQuery = syncedQuery;
+		syncedQuery = nextQuery;
+		const expectedSearch = nextQuery === '' ? '' : `?${nextQuery}`;
+		if (nextQuery === previousQuery && page.url.search === expectedSearch) return;
+		void goto(resolve(href), { reset: false }).catch(() => {
+			syncedQuery = serializeMcpCallFilters(parseMcpCallFilters(page.url.searchParams)).toString();
+		});
+	}
+
 	function search(event: SubmitEvent) {
 		event.preventDefault();
 		if (inverted) {
@@ -189,14 +202,22 @@
 			return;
 		}
 		rangeAlert = false;
-		applied = normalizeFilters(form);
+		const next = normalizeMcpCallFilters(form);
+		applied = next;
+		syncUrl(mcpCallFiltersHref(next), serializeMcpCallFilters(next).toString());
 		void calls.refresh();
 	}
 
-	function clear() {
-		form = { ...DEFAULT_FILTERS };
-		applied = DEFAULT_FILTERS;
+	function discard() {
+		form = { ...applied };
 		rangeAlert = false;
+	}
+
+	function clear() {
+		form = { ...DEFAULT_MCP_CALL_FILTERS };
+		applied = { ...DEFAULT_MCP_CALL_FILTERS };
+		rangeAlert = false;
+		syncUrl('/mcp-calls', '');
 		void calls.refresh();
 	}
 </script>
@@ -223,17 +244,16 @@
 	>
 		<label class="field">
 			<span>Token ID</span>
-			<input type="text" autocomplete="off" spellcheck="false" bind:value={form.tokenPublicId} />
+			<input type="text" autocomplete="off" spellcheck="false" bind:value={form.token} />
 		</label>
 		<label class="field">
 			<span>Tool</span>
-			<input
-				type="text"
-				autocomplete="off"
-				spellcheck="false"
-				placeholder="get_solvency"
-				bind:value={form.tool}
-			/>
+			<select bind:value={form.tool}>
+				<option value="">Any</option>
+				{#each MCP_TOOLS as tool (tool)}
+					<option value={tool}>{tool}</option>
+				{/each}
+			</select>
 		</label>
 		<label class="field">
 			<span>Outcome</span>
@@ -244,15 +264,26 @@
 			</select>
 		</label>
 		<DateRangeFilter bind:from={form.from} bind:to={form.to} bind:rangeAlert />
+		{#if dirty}
+			<div class="full banner warn between small" role="status">
+				<p>Filter changes are not applied yet. Results below still match your previous search.</p>
+				<div class="row">
+					<button type="submit" class="primary compact" disabled={searching}>
+						Apply changes
+					</button>
+					<button type="button" class="compact" onclick={discard}>Discard</button>
+				</div>
+			</div>
+		{/if}
 		<div class="full between actions">
 			<p class="small soft">
 				Times are in UTC · Now: <span class="serial">{now}</span>
 			</p>
 			<div class="row">
+				<button type="button" class="quiet" onclick={clear}>Clear</button>
 				<button type="submit" class="primary" disabled={searching}>
 					{searching ? 'Searching…' : 'Search'}
 				</button>
-				<button type="button" class="quiet" onclick={clear}>Clear</button>
 			</div>
 		</div>
 	</form>
@@ -285,6 +316,7 @@
 										? formatHex(call.traceId)
 										: null
 								)}
+								{const args = $derived(formatArguments(call.arguments))}
 								<tr>
 									<td class="when">{dateTime(call.at)}</td>
 									<td>
@@ -320,12 +352,12 @@
 										<Badge tone={badge.tone}>{badge.label}</Badge>
 									</td>
 									<td class="args">
-										{#if call.arguments.length > 0}
+										{#if args !== null}
 											<details>
 												<summary>
 													Show arguments<span class="hush">{argumentsContext(call)}</span>
 												</summary>
-												<pre class="scroll">{formatArguments(call.arguments)}</pre>
+												<pre class="scroll">{args}</pre>
 											</details>
 										{:else}
 											<span class="soft">None</span>
@@ -338,7 +370,16 @@
 				</ScrollRegion>
 			{/snippet}
 		</Loadable>
-		<MoreRows of={calls} />
+		{#if dirty && calls.hasNext && calls.first.error === null}
+			<div class="more-guard">
+				<button type="button" disabled aria-describedby={loadMoreNoteId}>Load more</button>
+				<p id={loadMoreNoteId} class="small soft">
+					Apply or discard filter changes to load more rows.
+				</p>
+			</div>
+		{:else}
+			<MoreRows of={calls} />
+		{/if}
 	</section>
 </Gate>
 
@@ -380,5 +421,12 @@
 		background: var(--raised);
 		font-size: 13px;
 		max-width: 420px;
+	}
+	.more-guard {
+		display: grid;
+		justify-items: center;
+		gap: 6px;
+		margin-top: 16px;
+		text-align: center;
 	}
 </style>
