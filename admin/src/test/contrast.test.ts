@@ -5,6 +5,7 @@ const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf
 const appCss = read('../app.css');
 const barChart = read('../lib/components/BarChart.svelte');
 const frame = read('../lib/components/Frame.svelte');
+const mcpTokensPage = read('../routes/mcp-tokens/+page.svelte');
 const solvencyPanel = read('../lib/components/SolvencyPanel.svelte');
 
 type Scheme = 'light' | 'dark';
@@ -74,8 +75,9 @@ function color(name: string, scheme: Scheme): string {
 	return value!;
 }
 
+const schemes: readonly Scheme[] = ['light', 'dark'];
+
 describe('WCAG 2.2 SC 1.4.11 non-text contrast', () => {
-	const schemes: readonly Scheme[] = ['light', 'dark'];
 	const surfaces = [
 		'--surface',
 		'--raised',
@@ -159,5 +161,58 @@ describe('WCAG 2.2 SC 1.4.11 non-text contrast', () => {
 		const ring = 'outline:\\s*3px solid var\\(--copper\\);\\s*outline-offset:\\s*2px;';
 		expect(appCss).toMatch(new RegExp(`:focus-visible\\s*\\{\\s*${ring}\\s*\\}`));
 		expect(barChart).toMatch(new RegExp(`input:focus-visible \\+ svg\\s*\\{\\s*${ring}\\s*\\}`));
+	});
+});
+
+describe('WCAG 2.2 SC 1.4.1 toggle button pressed styles', () => {
+	test('app.css defines shared pressed styles with inset border and hover state', () => {
+		const pressed = appCss.split("\nbutton[aria-pressed='true'] {")[1]?.split('}')[0];
+		expect(pressed).toContain('border-color: var(--accent);');
+		expect(pressed).toContain('background: var(--good-wash);');
+		expect(pressed).toContain('color: var(--accent);');
+		expect(pressed).toContain('box-shadow: inset 0 0 0 1px var(--accent);');
+
+		const hover = appCss
+			.split("\nbutton[aria-pressed='true']:hover:not(:disabled):not([aria-disabled='true']) {")[1]
+			?.split('}')[0];
+		expect(hover).toContain('background: var(--good-wash);');
+	});
+
+	test('app.css draws a geometric checkmark via ::before without spoken text', () => {
+		const indicator = appCss.split("\nbutton[aria-pressed='true']::before {")[1]?.split('}')[0];
+		expect(indicator).toContain("content: '';");
+		expect(indicator).toContain('border-right: 2px solid currentColor;');
+		expect(indicator).toContain('border-bottom: 2px solid currentColor;');
+		expect(indicator).toContain('transform: rotate(45deg);');
+	});
+
+	test('app.css preserves pressed button visibility in forced-colors mode', () => {
+		const forcedColors = appCss.split('\n@media (forced-colors: active) {')[1]?.split('\n}')[0];
+		const enabled = forcedColors?.split("\n\tbutton[aria-pressed='true'] {")[1]?.split('}')[0];
+		expect(enabled).toContain('border: 2px solid SelectedItem;');
+
+		const disabledSelector =
+			"\n\tbutton[aria-pressed='true']:disabled,\n\t" +
+			"button[aria-pressed='true'][aria-disabled='true'] {";
+		const disabled = forcedColors?.split(disabledSelector)[1]?.split('}')[0];
+		expect(disabled).toContain('border-color: GrayText;');
+	});
+
+	test.each(schemes)('pressed button text and border meet WCAG contrast in %s mode', (scheme) => {
+		const accent = color('--accent', scheme);
+		expect(
+			contrast(accent, color('--good-wash', scheme)),
+			`--accent vs --good-wash (${scheme})`
+		).toBeGreaterThanOrEqual(4.5);
+		for (const surface of ['--surface', '--raised', '--page'] as const) {
+			expect(
+				contrast(accent, color(surface, scheme)),
+				`--accent vs ${surface} (${scheme})`
+			).toBeGreaterThanOrEqual(3);
+		}
+	});
+
+	test('mcp-tokens page inherits shared pressed styles without a duplicate override', () => {
+		expect(mcpTokensPage).not.toMatch(/\[aria-pressed=['"]true['"]\]/);
 	});
 });
