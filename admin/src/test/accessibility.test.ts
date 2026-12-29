@@ -397,7 +397,7 @@ test('MCP calls table sets column scopes', async () => {
 	});
 
 	render(McpCalls);
-	await screen.findByText('get_solvency');
+	await screen.findByRole('table');
 	expectColumnHeaders(screen.getByRole('table'), ['Time', 'Token', 'Tool', 'Outcome', 'Arguments']);
 });
 

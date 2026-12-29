@@ -1,11 +1,45 @@
+import { goto } from '$app/navigation';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { createRawSnippet } from 'svelte';
-import { afterEach, expect, test, vi } from 'vitest';
+import { createSubscriber } from 'svelte/reactivity';
+import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import Frame from '#lib/components/Frame.svelte';
 import type { McpCallOutcome } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
+import { MCP_TOOLS } from '#lib/mcp-call-filters.ts';
 import McpCalls from '../routes/mcp-calls/+page.svelte';
-import { at, ME, OTHER, sent, signedIn } from './backend.ts';
+import { at, ME, OTHER, sent, signedIn, unavailable } from './backend.ts';
 import { choose, press, submit, type, visibleText } from './page.ts';
+
+const nav = vi.hoisted(() => {
+	let current = new URL('http://localhost/mcp-calls');
+	let notify: (() => void) | undefined;
+	return {
+		get current() {
+			return current;
+		},
+		setNotify(fn: (() => void) | undefined) {
+			notify = fn;
+		},
+		set(href: string) {
+			current = new URL(href, 'http://localhost');
+			notify?.();
+		}
+	};
+});
+
+const subscribe = createSubscriber((update) => {
+	nav.setNotify(update);
+	return () => nav.setNotify(undefined);
+});
+
+vi.mock('$app/state', () => ({
+	page: {
+		get url() {
+			subscribe();
+			return nav.current;
+		}
+	}
+}));
 
 const NOW = new Date('2026-12-27T02:55:00Z');
 const TOKEN_A = '01955555-5555-7555-8555-555555555555';
@@ -22,6 +56,11 @@ function jsonBytes(value: unknown): Uint8Array {
 function outcome(kind: OutcomeCase): { kind: { case: OutcomeCase; value: Record<string, never> } } {
 	return { kind: { case: kind, value: {} } };
 }
+
+beforeEach(() => {
+	nav.set('/mcp-calls');
+	vi.mocked(goto).mockClear();
+});
 
 afterEach(() => {
 	vi.useRealTimers();
@@ -143,7 +182,7 @@ test('renders calls newest first with badges, metadata, and redacted args', asyn
 
 	await signedIn(['ListMcpCalls'], { listMcpCalls });
 	render(McpCalls);
-	await screen.findByText('get_solvency');
+	await screen.findByText('ops-readonly');
 
 	expect(sent(listMcpCalls)).toMatchObject({
 		order: { direction: { case: 'desc', value: {} } },
@@ -200,10 +239,9 @@ test('renders calls newest first with badges, metadata, and redacted args', asyn
 	expect(summaryNames).toEqual([
 		'Show arguments for get_solvency call 7',
 		'Show arguments for list_keysets call 6',
-		'Show arguments for get_controls call 4',
 		'Show arguments for list_crons call 3'
 	]);
-	expect(new Set(summaryNames).size).toBe(4);
+	expect(new Set(summaryNames).size).toBe(3);
 
 	const firstSummary = firstRow.querySelector('summary');
 	const fifthSummary = fifthRow.querySelector('summary');
@@ -228,6 +266,12 @@ test('renders calls newest first with badges, metadata, and redacted args', asyn
 	expect(preText).not.toContain('operator@example.com');
 	expect(preText).not.toContain('cashuAsecretproofvalue');
 
+	expect(thirdRow.querySelector('details')).toBeNull();
+	expect(within(thirdRow).getByText('None')).toBeTruthy();
+
+	expect(fourthRow.querySelector('details')).toBeNull();
+	expect(within(fourthRow).getByText('None')).toBeTruthy();
+
 	await fireEvent.click(fifthSummary);
 	expect(fifthRow.querySelector('pre')?.textContent).toBe('0xfffe00ab');
 });
@@ -236,12 +280,21 @@ test('filters submit matching ListMcpCallsRequest fields and Clear resets them',
 	const listMcpCalls = vi.fn(() => ({ calls: [] }));
 	await signedIn(['ListMcpCalls'], { listMcpCalls });
 	render(McpCalls);
-	await waitFor(() => expect(listMcpCalls).toHaveBeenCalledTimes(1));
+	await screen.findByRole('button', { name: 'Search' });
 
 	const form = screen.getByRole('form', { name: 'Search MCP calls' });
+	const toolSelect = within(form).getByLabelText<HTMLSelectElement>('Tool');
+	expect([...toolSelect.options].map((option) => option.value)).toEqual(['', ...MCP_TOOLS]);
+	expect(toolSelect.options[0]?.textContent?.trim()).toBe('Any');
+
+	const actionButtons = within(form)
+		.getAllByRole('button')
+		.map((button) => button.textContent?.trim());
+	expect(actionButtons).toEqual(['Clear', 'Search']);
+
 	expect(within(form).getByLabelText<HTMLInputElement>('Token ID').placeholder).toBe('');
 	await type('Token ID', `  ${TOKEN_A}  `, form);
-	await type('Tool', '  get_solvency  ', form);
+	await choose('Tool', 'get_solvency', form);
 	await choose('Outcome', 'invalidArguments', form);
 	await type('From (UTC)', '2026-12-27T01:00', form);
 	await type('To (UTC)', '2026-12-27T02:00', form);
@@ -256,9 +309,15 @@ test('filters submit matching ListMcpCallsRequest fields and Clear resets them',
 		from: at('2026-12-27T01:00:00Z'),
 		to: at('2026-12-27T02:00:00Z')
 	});
+	expect(goto).toHaveBeenLastCalledWith(
+		`/mcp-calls?token=${TOKEN_A}&tool=get_solvency&outcome=invalidArguments` +
+			'&from=2026-12-27T01%3A00&to=2026-12-27T02%3A00',
+		{ reset: false }
+	);
 
 	await press('Clear', form);
 	await waitFor(() => expect(listMcpCalls).toHaveBeenCalledTimes(3));
+	expect(goto).toHaveBeenLastCalledWith('/mcp-calls', { reset: false });
 	const cleared = sent(listMcpCalls, 2) as Record<string, unknown>;
 	expect(cleared).toMatchObject({
 		order: { direction: { case: 'desc', value: {} } },
@@ -269,7 +328,7 @@ test('filters submit matching ListMcpCallsRequest fields and Clear resets them',
 	expect(cleared.from).toBeUndefined();
 	expect(cleared.to).toBeUndefined();
 	expect(within(form).getByLabelText<HTMLInputElement>('Token ID').value).toBe('');
-	expect(within(form).getByLabelText<HTMLInputElement>('Tool').value).toBe('');
+	expect(within(form).getByLabelText<HTMLSelectElement>('Tool').value).toBe('');
 	expect(within(form).getByLabelText<HTMLSelectElement>('Outcome').value).toBe('');
 	expect(within(form).getByLabelText<HTMLInputElement>('From (UTC)').value).toBe('');
 	expect(within(form).getByLabelText<HTMLInputElement>('To (UTC)').value).toBe('');
@@ -368,18 +427,19 @@ test('Load more appends older pages via before cursor and Refresh keeps filters'
 
 	await signedIn(['ListMcpCalls'], { listMcpCalls });
 	render(McpCalls);
-	await screen.findByText('get_solvency');
+	const region = await screen.findByRole('region', { name: 'MCP calls table' });
+	expect(within(region).getByText('get_solvency')).toBeTruthy();
 
 	await press('Load more');
-	await screen.findByText('list_keysets');
-	expect(screen.getByText('get_solvency')).toBeTruthy();
+	await within(region).findByText('list_keysets');
+	expect(within(region).getByText('get_solvency')).toBeTruthy();
 	expect(sent(listMcpCalls, 1)).toMatchObject({ before: 20n });
 
 	const form = screen.getByRole('form', { name: 'Search MCP calls' });
 	await type('Token ID', TOKEN_B, form);
 	await choose('Outcome', 'forbidden', form);
 	await submit(form.parentElement ?? document.body);
-	await screen.findByText('get_controls');
+	await screen.findByText('ci-audit');
 
 	await press('Refresh');
 	await waitFor(() => expect(listMcpCalls).toHaveBeenCalledTimes(4));
@@ -389,6 +449,178 @@ test('Load more appends older pages via before cursor and Refresh keeps filters'
 		outcomes: [{ kind: { case: 'forbidden', value: {} } }]
 	});
 	expect(refreshed.before).toBeUndefined();
+});
+
+test('initializes controls and query from URL search parameters', async () => {
+	nav.set(
+		`/mcp-calls?token=${TOKEN_A}&tool=get_solvency&outcome=failed` +
+			'&from=2026-12-24T00:00&to=2026-12-24T12:00'
+	);
+	const listMcpCalls = vi.fn(() => ({ calls: [] }));
+	await signedIn(['ListMcpCalls'], { listMcpCalls });
+	render(McpCalls);
+
+	await screen.findByRole('button', { name: 'Search' });
+	expect(listMcpCalls).toHaveBeenCalledTimes(1);
+	expect((screen.getByLabelText('Token ID') as HTMLInputElement).value).toBe(TOKEN_A);
+	expect((screen.getByLabelText('Tool') as HTMLSelectElement).value).toBe('get_solvency');
+	expect((screen.getByLabelText('Outcome') as HTMLSelectElement).value).toBe('failed');
+	expect((screen.getByLabelText('From (UTC)') as HTMLInputElement).value).toBe('2026-12-24T00:00');
+	expect((screen.getByLabelText('To (UTC)') as HTMLInputElement).value).toBe('2026-12-24T12:00');
+	expect(screen.queryByRole('status')).toBeNull();
+	expect(sent(listMcpCalls, 0)).toMatchObject({
+		tokenPublicId: TOKEN_A,
+		tools: ['get_solvency'],
+		outcomes: [{ kind: { case: 'failed', value: {} } }],
+		from: at('2026-12-24T00:00:00Z'),
+		to: at('2026-12-24T12:00:00Z')
+	});
+});
+
+test('reacts to Back and Forward URL navigation', async () => {
+	const listMcpCalls = vi.fn(() => ({ calls: [] }));
+	await signedIn(['ListMcpCalls'], { listMcpCalls });
+	render(McpCalls);
+	await waitFor(() => expect(listMcpCalls).toHaveBeenCalledTimes(1));
+
+	nav.set(`/mcp-calls?token=${TOKEN_B}&tool=list_keysets&outcome=refused`);
+	await waitFor(() => expect(listMcpCalls).toHaveBeenCalledTimes(2));
+	expect((screen.getByLabelText('Token ID') as HTMLInputElement).value).toBe(TOKEN_B);
+	expect((screen.getByLabelText('Tool') as HTMLSelectElement).value).toBe('list_keysets');
+	expect((screen.getByLabelText('Outcome') as HTMLSelectElement).value).toBe('refused');
+	expect(sent(listMcpCalls, 1)).toMatchObject({
+		tokenPublicId: TOKEN_B,
+		tools: ['list_keysets'],
+		outcomes: [{ kind: { case: 'refused', value: {} } }]
+	});
+});
+
+test('editing filters shows drift banner, guards Load more, and Discard skips RPC', async () => {
+	const listMcpCalls = vi.fn(() => ({
+		calls: [
+			{
+				id: 10n,
+				tokenPublicId: TOKEN_A,
+				tokenName: 'ops-readonly',
+				adminPublicId: ME,
+				tool: 'get_solvency',
+				arguments: jsonBytes({}),
+				at: at('2026-12-27T02:54:00Z'),
+				outcome: outcome('answered')
+			}
+		],
+		nextBefore: 10n
+	}));
+	await signedIn(['ListMcpCalls'], { listMcpCalls });
+	render(McpCalls);
+	await screen.findByText('ops-readonly');
+	expect(screen.queryByRole('status')).toBeNull();
+	expect(screen.getByRole('button', { name: 'Load more' })).toHaveProperty('disabled', false);
+
+	await choose('Outcome', 'failed');
+	const banner = screen.getByRole('status');
+	expect(banner.textContent).toContain('Filter changes are not applied yet.');
+	const loadMoreDisabled = screen.getByRole<HTMLButtonElement>('button', { name: 'Load more' });
+	expect(loadMoreDisabled.disabled).toBe(true);
+	const noteId = loadMoreDisabled.getAttribute('aria-describedby');
+	expect(noteId).toBeTruthy();
+	const note = noteId === null ? null : document.getElementById(noteId);
+	expect(note?.textContent?.trim()).toBe('Apply or discard filter changes to load more rows.');
+
+	await press('Discard', banner);
+	expect(screen.queryByRole('status')).toBeNull();
+	expect((screen.getByLabelText('Outcome') as HTMLSelectElement).value).toBe('');
+	const loadMoreAfter = screen.getByRole<HTMLButtonElement>('button', { name: 'Load more' });
+	expect(loadMoreAfter.disabled).toBe(false);
+	expect(loadMoreAfter.getAttribute('aria-describedby')).toBeNull();
+	expect(listMcpCalls).toHaveBeenCalledTimes(1);
+
+	await choose('Tool', 'get_controls');
+	await press('Apply changes');
+	await waitFor(() => expect(listMcpCalls).toHaveBeenCalledTimes(2));
+	expect(screen.queryByRole('status')).toBeNull();
+	expect(sent(listMcpCalls, 1)).toMatchObject({ tools: ['get_controls'] });
+});
+
+test('ignores unknown tool and inverted URL range instead of sending invalid RPC', async () => {
+	nav.set('/mcp-calls?tool=unknown_tool&from=2026-12-25T12:00&to=2026-12-24T12:00');
+	const listMcpCalls = vi.fn(() => ({ calls: [] }));
+	await signedIn(['ListMcpCalls'], { listMcpCalls });
+	render(McpCalls);
+
+	await waitFor(() => expect(listMcpCalls).toHaveBeenCalledTimes(1));
+	expect((screen.getByLabelText('Tool') as HTMLSelectElement).value).toBe('');
+	expect((screen.getByLabelText('From (UTC)') as HTMLInputElement).value).toBe('');
+	expect((screen.getByLabelText('To (UTC)') as HTMLInputElement).value).toBe('');
+	expect(sent(listMcpCalls, 0)).toMatchObject({ tools: [] });
+	expect(sent(listMcpCalls, 0)).not.toHaveProperty('from', expect.anything());
+	expect(sent(listMcpCalls, 0)).not.toHaveProperty('to', expect.anything());
+});
+
+test('repeated Search and Clear with unchanged filters skip duplicate goto calls', async () => {
+	const listMcpCalls = vi.fn(() => ({ calls: [] }));
+	await signedIn(['ListMcpCalls'], { listMcpCalls });
+	render(McpCalls);
+	await screen.findByRole('button', { name: 'Search' });
+
+	await press('Search');
+	await waitFor(() => expect(listMcpCalls).toHaveBeenCalledTimes(2));
+	expect(goto).not.toHaveBeenCalled();
+
+	await press('Clear');
+	await waitFor(() => expect(listMcpCalls).toHaveBeenCalledTimes(3));
+	expect(goto).not.toHaveBeenCalled();
+});
+
+test('does not claim Discard enables Load more after a failed refresh', async () => {
+	let fail = false;
+	const listMcpCalls = vi.fn(() =>
+		fail
+			? unavailable()
+			: {
+					calls: [
+						{
+							id: 10n,
+							tokenPublicId: TOKEN_A,
+							tokenName: 'ops-readonly',
+							adminPublicId: ME,
+							tool: 'get_solvency',
+							arguments: jsonBytes({}),
+							at: at('2026-12-27T02:54:00Z'),
+							outcome: outcome('answered')
+						}
+					],
+					nextBefore: 10n
+				}
+	);
+	await signedIn(['ListMcpCalls'], { listMcpCalls });
+	render(McpCalls);
+	await screen.findByText('ops-readonly');
+
+	fail = true;
+	await press('Refresh');
+	await screen.findByRole('alert');
+
+	await choose('Outcome', 'failed');
+	const loadMore = screen.getByRole<HTMLButtonElement>('button', { name: 'Load more' });
+	expect(loadMore.disabled).toBe(false);
+	expect(loadMore.getAttribute('aria-disabled')).toBe('true');
+	expect(screen.queryByText('Apply or discard filter changes to load more rows.')).toBeNull();
+});
+
+test('handles goto rejection and remains syncable on subsequent URL navigation', async () => {
+	vi.mocked(goto).mockRejectedValueOnce(new Error('cancelled'));
+	const listMcpCalls = vi.fn(() => ({ calls: [] }));
+	await signedIn(['ListMcpCalls'], { listMcpCalls });
+	render(McpCalls);
+	await screen.findByRole('button', { name: 'Search' });
+
+	await choose('Tool', 'get_solvency');
+	await press('Search');
+	await waitFor(() => expect(listMcpCalls).toHaveBeenCalledTimes(2));
+
+	nav.set('/mcp-calls?tool=get_solvency');
+	await waitFor(() => expect(listMcpCalls).toHaveBeenCalledTimes(3));
 });
 
 test('arguments summary omits blank tool names without doubling spaces', async () => {
@@ -417,4 +649,66 @@ test('arguments summary omits blank tool names without doubling spaces', async (
 	if (summary === null) throw new Error('expected arguments summary');
 	expect(visibleText(summary)).toBe('Show arguments');
 	expect(summary.textContent?.trim()).toBe('Show arguments for call 99');
+});
+
+test('stale goto rejection from an earlier search does not clobber a newer sync', async () => {
+	const firstGoto = Promise.withResolvers<void>();
+	const secondGoto = Promise.withResolvers<void>();
+	vi.mocked(goto).mockReturnValueOnce(firstGoto.promise).mockReturnValueOnce(secondGoto.promise);
+	const listMcpCalls = vi.fn(() => ({ calls: [] }));
+	await signedIn(['ListMcpCalls'], { listMcpCalls });
+	render(McpCalls);
+	await screen.findByRole('button', { name: 'Search' });
+
+	await choose('Tool', 'get_solvency');
+	await press('Search');
+	await waitFor(() => expect(listMcpCalls).toHaveBeenCalledTimes(2));
+
+	await choose('Tool', 'get_controls');
+	await press('Search');
+	await waitFor(() => expect(listMcpCalls).toHaveBeenCalledTimes(3));
+
+	firstGoto.reject(new Error('superseded'));
+	await Promise.resolve();
+	await Promise.resolve();
+
+	await choose('Outcome', 'failed');
+	secondGoto.resolve();
+	nav.set('/mcp-calls?tool=get_controls');
+	await Promise.resolve();
+
+	expect(listMcpCalls).toHaveBeenCalledTimes(3);
+	expect((screen.getByLabelText('Outcome') as HTMLSelectElement).value).toBe('failed');
+	expect(screen.getByRole('status')).toBeTruthy();
+});
+
+test('redacts invalid JSON UTF-8 arguments as text instead of leaking raw hex', async () => {
+	const rawSecret = 'token=serialmint_mcp_secretvalue123 operator@example.com';
+	const listMcpCalls = vi.fn(() => ({
+		calls: [
+			{
+				id: 9n,
+				tokenPublicId: TOKEN_A,
+				tokenName: 'ops-readonly',
+				adminPublicId: ME,
+				tool: 'get_solvency',
+				arguments: encoder.encode(rawSecret),
+				at: at('2026-12-27T02:54:00Z'),
+				outcome: outcome('invalidArguments')
+			}
+		]
+	}));
+	await signedIn(['ListMcpCalls'], { listMcpCalls });
+	const { container } = render(McpCalls);
+	await screen.findByText('ops-readonly');
+
+	const summary = container.querySelector('summary');
+	expect(summary).not.toBeNull();
+	if (summary === null) throw new Error('expected arguments summary');
+	await fireEvent.click(summary);
+	const preText = container.querySelector('pre')?.textContent ?? '';
+	expect(preText).toContain('token=[redacted]');
+	expect(preText).toContain('o***@example.com');
+	expect(preText).not.toContain('serialmint_mcp_secretvalue123');
+	expect(preText).not.toMatch(/^0x[0-9a-f]+$/);
 });
