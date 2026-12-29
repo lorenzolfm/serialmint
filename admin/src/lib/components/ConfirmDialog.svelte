@@ -270,5 +270,6 @@
 	.quiet {
 		justify-self: start;
 		padding-left: 0;
+		text-align: left;
 	}
 </style>

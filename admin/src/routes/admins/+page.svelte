@@ -191,9 +191,4 @@
 	.actions-cell {
 		justify-content: flex-end;
 	}
-	.button.compact {
-		min-height: 32px;
-		padding: 0 12px;
-		font-size: 13px;
-	}
 </style>
