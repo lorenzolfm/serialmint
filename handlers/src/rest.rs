@@ -14,14 +14,12 @@ mod ws;
 pub const WS_CONNECTIONS_MAX: std::num::NonZeroUsize = ws::CONNECTIONS_MAX;
 
 pub use crate::rest::quote_limit::BucketConfig;
-pub use crate::rest::quote_limit::BucketConfigError;
 pub use crate::rest::quote_limit::EndpointQuoteLimits;
 pub use crate::rest::quote_limit::EndpointQuoteLimitsError;
 pub use crate::rest::quote_limit::PER_IP_ENTRIES_LIMIT_MAX;
 pub use crate::rest::quote_limit::PerIpEntriesError;
 pub use crate::rest::quote_limit::PerIpEntriesMax;
 pub use crate::rest::quote_limit::QuoteLimits;
-pub use crate::rest::quote_limit::RATE_LIMITED_METRIC;
 pub use crate::rest::ws::WsLimits;
 
 pub(crate) const BODY_MAX: std::num::NonZeroUsize = std::num::NonZeroUsize::new(64 * 1024).unwrap();
