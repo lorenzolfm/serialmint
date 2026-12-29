@@ -208,7 +208,7 @@
 								</thead>
 								<tbody>
 									<tr>
-										<td>Most ecash the mint may owe</td>
+										<th scope="row">Most ecash the mint may owe</th>
 										<td class="num">
 											{now.limits.liabilitiesMaxSatoshis === undefined
 												? 'No cap'
@@ -217,32 +217,32 @@
 										<td><code>MINT_LIABILITIES_MAX</code></td>
 									</tr>
 									<tr>
-										<td>Smallest mint</td>
+										<th scope="row">Smallest mint</th>
 										<td class="num">{sats(now.limits.mintMinSatoshis)}</td>
 										<td><code>MINT_MIN_AMOUNT</code></td>
 									</tr>
 									<tr>
-										<td>Largest mint</td>
+										<th scope="row">Largest mint</th>
 										<td class="num">{sats(now.limits.mintMaxSatoshis)}</td>
 										<td><code>MINT_MAX_AMOUNT</code></td>
 									</tr>
 									<tr>
-										<td>Smallest melt</td>
+										<th scope="row">Smallest melt</th>
 										<td class="num">{sats(now.limits.meltMinSatoshis)}</td>
 										<td><code>MELT_MIN_AMOUNT</code></td>
 									</tr>
 									<tr>
-										<td>Largest melt</td>
+										<th scope="row">Largest melt</th>
 										<td class="num">{sats(now.limits.meltMaxSatoshis)}</td>
 										<td><code>MELT_MAX_AMOUNT</code></td>
 									</tr>
 									<tr>
-										<td>Life of a mint quote</td>
+										<th scope="row">Life of a mint quote</th>
 										<td class="num">{duration(now.limits.mintQuoteLife)}</td>
 										<td><code>MINT_QUOTE_LIFE_SECONDS</code></td>
 									</tr>
 									<tr>
-										<td>Life of a melt quote</td>
+										<th scope="row">Life of a melt quote</th>
 										<td class="num">{duration(now.limits.meltQuoteLife)}</td>
 										<td><code>MELT_QUOTE_LIFE_SECONDS</code></td>
 									</tr>

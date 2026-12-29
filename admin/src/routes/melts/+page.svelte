@@ -105,10 +105,10 @@
 						<tbody>
 							{#each page.rows as melt (melt.id)}
 								<tr>
-									<td>
+									<th scope="row">
 										<Identifier value={melt.paymentHash} label="payment hash for melt {melt.id}" />
 										<p class="small soft">Melt {melt.id}, message {melt.payMessageId}</p>
-									</td>
+									</th>
 									<td class="num">{sats(melt.amount)}</td>
 									<td class="num">{sats(melt.feeReserve)}</td>
 									<td>

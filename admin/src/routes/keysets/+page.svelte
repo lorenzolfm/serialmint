@@ -111,12 +111,12 @@
 						<tbody>
 							{#each all as keyset (keyset.keysetId)}
 								<tr>
-									<td>
+									<th scope="row">
 										<Identifier
 											value={keyset.keysetId}
 											label="keyset ID {short(keyset.keysetId)}"
 										/>
-									</td>
+									</th>
 									<td>
 										{#if keyset.status.case === 'active'}
 											<Badge tone="good">Active</Badge>
