@@ -950,21 +950,26 @@ async fn swap_commit(
     Ok(CommitOutcome::Committed)
 }
 
-#[cfg(any(test, feature = "testing"))]
-pub async fn swap(
+#[cfg(test)]
+pub(crate) async fn swap(
     database: &database::Pool,
     mint_keys: &std::sync::Arc<crate::keysets::MintKeys>,
     inputs: SwapBatch<ProofInput>,
     outputs: SwapBatch<BlindedMessageInput>,
 ) -> Result<SwapOutcome, SwapError> {
+    let outputs_count = outputs.len();
     let staged = crate::admins::off_the_workers(move || stage(inputs, outputs))
         .await
         .map_err(|cancelled| SwapError::CryptoCancelled(cancelled.0))?
         .map_err(SwapError::HashToCurve)?;
-    match staged {
-        StageOutcome::Staged(staged) => swap_staged(database, mint_keys, staged).await,
-        StageOutcome::Refused(outcome) => Ok(outcome),
+    let outcome = match staged {
+        StageOutcome::Staged(staged) => swap_staged(database, mint_keys, staged).await?,
+        StageOutcome::Refused(outcome) => outcome,
+    };
+    if let SwapOutcome::Swapped(ref signatures) = outcome {
+        assert_eq!(signatures.len(), outputs_count);
     }
+    Ok(outcome)
 }
 
 pub async fn swap_staged(

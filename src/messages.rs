@@ -603,7 +603,13 @@ mod tests {
             let hashed_secret = cashu::hash_to_curve(proof.secret.as_str().as_bytes()).unwrap();
             let features::melt::MeltOutcome::Sent { quote: pending } = database::within(
                 database::Budget::of(2),
-                features::melt::melt(&pool, &mint_keys, quote_id, vec![proof], Vec::new()),
+                features::melt::melt(
+                    &pool,
+                    &mint_keys,
+                    quote_id,
+                    features::swap::SwapBatch::try_from_vec(vec![proof]).unwrap(),
+                    features::swap::QueryBatch::try_from_vec(Vec::new()).unwrap(),
+                ),
             )
             .await
             .unwrap() else {
@@ -778,7 +784,13 @@ mod tests {
             let proof = make_melt_proof(&mint_keys, &keyset, 16, &format!("redelivery-{index}"));
             let features::melt::MeltOutcome::Sent { quote: pending } = database::within(
                 database::Budget::of(2),
-                features::melt::melt(&pool, &mint_keys, quote_id, vec![proof], Vec::new()),
+                features::melt::melt(
+                    &pool,
+                    &mint_keys,
+                    quote_id,
+                    features::swap::SwapBatch::try_from_vec(vec![proof]).unwrap(),
+                    features::swap::QueryBatch::try_from_vec(Vec::new()).unwrap(),
+                ),
             )
             .await
             .unwrap() else {
@@ -1200,7 +1212,13 @@ mod tests {
                 let hashed_secret = cashu::hash_to_curve(proof.secret.as_str().as_bytes()).unwrap();
                 let features::melt::MeltOutcome::Sent { quote } = database::within(
                     database::Budget::of(2),
-                    features::melt::melt(&pool, &mint_keys, quote_id, vec![proof], Vec::new()),
+                    features::melt::melt(
+                        &pool,
+                        &mint_keys,
+                        quote_id,
+                        features::swap::SwapBatch::try_from_vec(vec![proof]).unwrap(),
+                        features::swap::QueryBatch::try_from_vec(Vec::new()).unwrap(),
+                    ),
                 )
                 .await
                 .unwrap() else {
