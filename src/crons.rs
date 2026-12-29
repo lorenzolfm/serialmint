@@ -806,56 +806,45 @@ async fn check_solvency_once_with_metrics(
     metrics.solvent.record(u64::from(solvent), &[]);
 
     macro_rules! log_solvency {
-        (
-            $level:ident,
-            $report:expr,
-            $reserves:expr,
-            $total_reserves_satoshis:expr,
-            $($rest:tt)+
-        ) => {
-            tracing::$level!(
-                total_outstanding_satoshis = $report.total_outstanding_satoshis,
-                paid_unminted_satoshis = $report.paid_unminted_satoshis,
-                pending_melt_amount_satoshis = $report.pending_melt_amount_satoshis,
-                pending_melt_fee_reserve_satoshis = $report.pending_melt_fee_reserve_satoshis,
-                total_liabilities_satoshis = $report.total_liabilities_satoshis,
-                total_reserves_satoshis = $total_reserves_satoshis,
-                channel_limbo_satoshis = $reserves.channel_limbo_satoshis,
+        ($level:ident, $report:expr, $evaluation:expr, $($rest:tt)+) => {{
+            let report: &features::solvency::SolvencyReport = &$report;
+            let evaluation: &features::solvency::SolvencyEvaluation = &$evaluation;
+            tracing::event!(
+                tracing::Level::$level,
+                total_outstanding_satoshis = report.total_outstanding_satoshis,
+                paid_unminted_satoshis = report.paid_unminted_satoshis,
+                pending_melt_amount_satoshis = report.pending_melt_amount_satoshis,
+                pending_melt_fee_reserve_satoshis = report.pending_melt_fee_reserve_satoshis,
+                total_liabilities_satoshis = report.total_liabilities_satoshis,
+                total_reserves_satoshis = evaluation.total_reserves_satoshis(),
+                channel_limbo_satoshis = evaluation.reserves().channel_limbo_satoshis,
                 $($rest)+
-            )
-        };
+            );
+        }};
     }
 
     match evaluation.status() {
         features::solvency::SolvencyStatus::LimboCovered { deficit_satoshis } => {
             log_solvency!(
-                warn,
+                WARN,
                 report,
-                reserves,
-                total_reserves_satoshis,
+                evaluation,
                 deficit_satoshis = deficit_satoshis.get(),
                 uncovered_deficit_satoshis = 0_u64,
                 "mint liquid reserves below liabilities, covered by channel limbo balance"
             );
         },
         features::solvency::SolvencyStatus::Solvent => {
-            log_solvency!(
-                debug,
-                report,
-                reserves,
-                total_reserves_satoshis,
-                "mint solvency check passed"
-            );
+            log_solvency!(DEBUG, report, evaluation, "mint solvency check passed");
         },
         features::solvency::SolvencyStatus::Insolvent {
             deficit_satoshis,
             uncovered_deficit_satoshis,
         } => {
             log_solvency!(
-                error,
+                ERROR,
                 report,
-                reserves,
-                total_reserves_satoshis,
+                evaluation,
                 deficit_satoshis,
                 uncovered_deficit_satoshis,
                 ledger_anomalies,
@@ -3105,14 +3094,29 @@ mod tests {
     }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
+    enum CapturedValue {
+        U64(u64),
+        Str(String),
+        Debug(String),
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
     struct CapturedEvent {
         level: tracing::Level,
         message: String,
-        fields: std::collections::BTreeMap<String, String>,
+        fields: std::collections::BTreeMap<String, CapturedValue>,
     }
 
-    fn event_fields(entries: &[(&str, &str)]) -> std::collections::BTreeMap<String, String> {
-        entries.iter().map(|(key, value)| ((*key).to_owned(), (*value).to_owned())).collect()
+    fn event_fields(
+        entries: &[(&str, CapturedValue)],
+    ) -> std::collections::BTreeMap<String, CapturedValue> {
+        let mut fields = std::collections::BTreeMap::new();
+        for (key, value) in entries {
+            let previous = fields.insert((*key).to_owned(), value.clone());
+            assert!(previous.is_none(), "duplicate expected tracing field `{key}`");
+        }
+        assert_eq!(fields.len(), entries.len());
+        fields
     }
 
     #[derive(Clone)]
@@ -3139,28 +3143,41 @@ mod tests {
     #[derive(Default)]
     struct EventRecorder {
         message: Option<String>,
-        fields: std::collections::BTreeMap<String, String>,
+        fields: std::collections::BTreeMap<String, CapturedValue>,
+    }
+
+    impl EventRecorder {
+        fn record_field(&mut self, field: &tracing::field::Field, value: CapturedValue) {
+            assert_ne!(field.name(), "message");
+            let previous = self.fields.insert(field.name().to_owned(), value);
+            assert!(previous.is_none(), "duplicate tracing field `{}`", field.name());
+        }
+
+        fn record_message(&mut self, message: String) {
+            let previous = self.message.replace(message);
+            assert!(previous.is_none(), "duplicate tracing event message");
+        }
     }
 
     impl tracing::field::Visit for EventRecorder {
         fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
-            self.fields.insert(field.name().to_owned(), value.to_string());
+            self.record_field(field, CapturedValue::U64(value));
         }
 
         fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
             if field.name() == "message" {
-                self.message = Some(value.to_owned());
+                self.record_message(value.to_owned());
             } else {
-                self.fields.insert(field.name().to_owned(), value.to_owned());
+                self.record_field(field, CapturedValue::Str(value.to_owned()));
             }
         }
 
         fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
             let formatted = format!("{value:?}");
             if field.name() == "message" {
-                self.message = Some(formatted);
+                self.record_message(formatted);
             } else {
-                self.fields.insert(field.name().to_owned(), formatted);
+                self.record_field(field, CapturedValue::Debug(formatted));
             }
         }
     }
@@ -3176,9 +3193,10 @@ mod tests {
             }
             let mut recorder = EventRecorder::default();
             event.record(&mut recorder);
+            let message = recorder.message.expect("captured tracing event must record a message");
             self.events.lock().unwrap().push(CapturedEvent {
                 level: *event.metadata().level(),
-                message: recorder.message.unwrap_or_default(),
+                message,
                 fields: recorder.fields,
             });
         }
@@ -3219,13 +3237,13 @@ mod tests {
                 level: tracing::Level::DEBUG,
                 message: "mint solvency check passed".to_owned(),
                 fields: event_fields(&[
-                    ("total_outstanding_satoshis", "16"),
-                    ("paid_unminted_satoshis", "0"),
-                    ("pending_melt_amount_satoshis", "0"),
-                    ("pending_melt_fee_reserve_satoshis", "0"),
-                    ("total_liabilities_satoshis", "16"),
-                    ("total_reserves_satoshis", "20"),
-                    ("channel_limbo_satoshis", "0"),
+                    ("total_outstanding_satoshis", CapturedValue::U64(16)),
+                    ("paid_unminted_satoshis", CapturedValue::U64(0)),
+                    ("pending_melt_amount_satoshis", CapturedValue::U64(0)),
+                    ("pending_melt_fee_reserve_satoshis", CapturedValue::U64(0)),
+                    ("total_liabilities_satoshis", CapturedValue::U64(16)),
+                    ("total_reserves_satoshis", CapturedValue::U64(20)),
+                    ("channel_limbo_satoshis", CapturedValue::U64(0)),
                 ]),
             }]
         );
@@ -3286,15 +3304,15 @@ mod tests {
                 message: "mint liquid reserves below liabilities, covered by channel limbo balance"
                     .to_owned(),
                 fields: event_fields(&[
-                    ("total_outstanding_satoshis", "16"),
-                    ("paid_unminted_satoshis", "0"),
-                    ("pending_melt_amount_satoshis", "0"),
-                    ("pending_melt_fee_reserve_satoshis", "0"),
-                    ("total_liabilities_satoshis", "16"),
-                    ("total_reserves_satoshis", "10"),
-                    ("channel_limbo_satoshis", "6"),
-                    ("deficit_satoshis", "6"),
-                    ("uncovered_deficit_satoshis", "0"),
+                    ("total_outstanding_satoshis", CapturedValue::U64(16)),
+                    ("paid_unminted_satoshis", CapturedValue::U64(0)),
+                    ("pending_melt_amount_satoshis", CapturedValue::U64(0)),
+                    ("pending_melt_fee_reserve_satoshis", CapturedValue::U64(0)),
+                    ("total_liabilities_satoshis", CapturedValue::U64(16)),
+                    ("total_reserves_satoshis", CapturedValue::U64(10)),
+                    ("channel_limbo_satoshis", CapturedValue::U64(6)),
+                    ("deficit_satoshis", CapturedValue::U64(6)),
+                    ("uncovered_deficit_satoshis", CapturedValue::U64(0)),
                 ]),
             }]
         );
@@ -3337,16 +3355,16 @@ mod tests {
                 level: tracing::Level::ERROR,
                 message: "mint solvency check failed".to_owned(),
                 fields: event_fields(&[
-                    ("total_outstanding_satoshis", "16"),
-                    ("paid_unminted_satoshis", "0"),
-                    ("pending_melt_amount_satoshis", "0"),
-                    ("pending_melt_fee_reserve_satoshis", "0"),
-                    ("total_liabilities_satoshis", "16"),
-                    ("total_reserves_satoshis", "10"),
-                    ("channel_limbo_satoshis", "2"),
-                    ("deficit_satoshis", "6"),
-                    ("uncovered_deficit_satoshis", "4"),
-                    ("ledger_anomalies", "0"),
+                    ("total_outstanding_satoshis", CapturedValue::U64(16)),
+                    ("paid_unminted_satoshis", CapturedValue::U64(0)),
+                    ("pending_melt_amount_satoshis", CapturedValue::U64(0)),
+                    ("pending_melt_fee_reserve_satoshis", CapturedValue::U64(0)),
+                    ("total_liabilities_satoshis", CapturedValue::U64(16)),
+                    ("total_reserves_satoshis", CapturedValue::U64(10)),
+                    ("channel_limbo_satoshis", CapturedValue::U64(2)),
+                    ("deficit_satoshis", CapturedValue::U64(6)),
+                    ("uncovered_deficit_satoshis", CapturedValue::U64(4)),
+                    ("ledger_anomalies", CapturedValue::U64(0)),
                 ]),
             }]
         );
@@ -3447,6 +3465,20 @@ mod tests {
         )
         .await
         .unwrap();
+        pg.execute(
+            "INSERT INTO melt_quotes (
+                quote_sha256, unit, amount, fee_reserve, request, payment_hash,
+                created_at, expires_at, pending_at, pay_message_id, paid_at, fee_paid,
+                preimage, state_version
+            ) VALUES (
+                decode(repeat('ef', 32), 'hex'), 'sat', 11, 3, 'lnbcrt11n1p000000q',
+                decode(repeat('fe', 32), 'hex'), now(), now() + interval '1 hour',
+                now(), 1, NULL, NULL, NULL, 1
+            )",
+            &[],
+        )
+        .await
+        .unwrap();
         drop(pg);
         pg_task.await.unwrap().unwrap();
 
@@ -3481,27 +3513,27 @@ mod tests {
                     message: "mint ledger anomaly detected: spent proofs exceed issued signatures"
                         .to_owned(),
                     fields: event_fields(&[
-                        ("keyset_id", keyset_hex.as_str()),
-                        ("unit", "sat"),
-                        ("issued_satoshis", "16"),
-                        ("spent_satoshis", "64"),
-                        ("excess_spent_satoshis", "48"),
+                        ("keyset_id", CapturedValue::Debug(keyset_hex)),
+                        ("unit", CapturedValue::Str("sat".to_owned())),
+                        ("issued_satoshis", CapturedValue::U64(16)),
+                        ("spent_satoshis", CapturedValue::U64(64)),
+                        ("excess_spent_satoshis", CapturedValue::U64(48)),
                     ]),
                 },
                 CapturedEvent {
                     level: tracing::Level::ERROR,
                     message: "mint solvency check failed".to_owned(),
                     fields: event_fields(&[
-                        ("total_outstanding_satoshis", "0"),
-                        ("paid_unminted_satoshis", "20"),
-                        ("pending_melt_amount_satoshis", "0"),
-                        ("pending_melt_fee_reserve_satoshis", "0"),
-                        ("total_liabilities_satoshis", "20"),
-                        ("total_reserves_satoshis", "0"),
-                        ("channel_limbo_satoshis", "20"),
-                        ("deficit_satoshis", "20"),
-                        ("uncovered_deficit_satoshis", "0"),
-                        ("ledger_anomalies", "1"),
+                        ("total_outstanding_satoshis", CapturedValue::U64(0)),
+                        ("paid_unminted_satoshis", CapturedValue::U64(20)),
+                        ("pending_melt_amount_satoshis", CapturedValue::U64(11)),
+                        ("pending_melt_fee_reserve_satoshis", CapturedValue::U64(3)),
+                        ("total_liabilities_satoshis", CapturedValue::U64(20)),
+                        ("total_reserves_satoshis", CapturedValue::U64(0)),
+                        ("channel_limbo_satoshis", CapturedValue::U64(20)),
+                        ("deficit_satoshis", CapturedValue::U64(20)),
+                        ("uncovered_deficit_satoshis", CapturedValue::U64(0)),
+                        ("ledger_anomalies", CapturedValue::U64(1)),
                     ]),
                 },
             ]
