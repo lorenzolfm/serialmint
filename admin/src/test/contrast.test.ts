@@ -45,6 +45,17 @@ function contrast(first: string, second: string): number {
 	return (lighter + 0.05) / (darker + 0.05);
 }
 
+function composite(foreground: string, background: string, opacity: number): string {
+	const channels = [0, 2, 4].map((offset) => {
+		const fg = Number.parseInt(foreground.slice(1 + offset, 3 + offset), 16);
+		const bg = Number.parseInt(background.slice(1 + offset, 3 + offset), 16);
+		return Math.round(fg * opacity + bg * (1 - opacity))
+			.toString(16)
+			.padStart(2, '0');
+	});
+	return `#${channels.join('')}`;
+}
+
 const tokens = parseTokens(appCss);
 
 function color(name: string, scheme: Scheme): string {
@@ -109,6 +120,18 @@ describe('WCAG 2.2 SC 1.4.11 non-text contrast', () => {
 			contrast(color('--control-line', scheme), color('--surface', scheme))
 		).toBeGreaterThanOrEqual(3);
 		expect(contrast(color('--mark', scheme), color('--track', scheme))).toBeGreaterThanOrEqual(3);
+	});
+
+	test.each(schemes)('bar chart dimmed and active bars meet 3:1 in %s mode', (scheme) => {
+		expect(barChart).toMatch(/path\s*\{[^}]*fill:\s*var\(--mark\);/);
+		expect(barChart).toMatch(/\.active\s*\{[^}]*fill:\s*var\(--accent\);/);
+		const opacity = Number(barChart.match(/\.dim\s*\{[^}]*opacity:\s*([0-9.]+);/)?.[1]);
+		expect(opacity).toBeGreaterThan(0);
+		expect(opacity).toBeLessThanOrEqual(1);
+		const surface = color('--surface', scheme);
+		const dimmed = composite(color('--mark', scheme), surface, opacity);
+		expect(contrast(dimmed, surface)).toBeGreaterThanOrEqual(3);
+		expect(contrast(color('--accent', scheme), surface)).toBeGreaterThanOrEqual(3);
 	});
 
 	test('an invalid checkbox or radio still shows the focus ring', () => {

@@ -96,7 +96,10 @@
 		<line class="axis" x1={LEFT} x2={width} y1={BASE} y2={BASE} />
 		<text x={LEFT - 8} y={BASE + 4} text-anchor="end">0</text>
 		{#each bars as bar, index (bar.label)}
-			<path class={{ dim: active !== null && active !== index }} d={column(bar.value, index)} />
+			<path
+				class={{ active: active === index, dim: active !== null && active !== index }}
+				d={column(bar.value, index)}
+			/>
 		{/each}
 		<text x={LEFT} y={HEIGHT - 6}>{bars[0]?.label}</text>
 		<text x={width} y={HEIGHT - 6} text-anchor="end">{bars.at(-1)?.label}</text>
@@ -121,8 +124,11 @@
 	path {
 		fill: var(--mark);
 	}
+	.active {
+		fill: var(--accent);
+	}
 	.dim {
-		opacity: 0.45;
+		opacity: 0.82;
 	}
 	.grid {
 		stroke: var(--line);
