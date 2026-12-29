@@ -24,13 +24,16 @@ pub use self::bdhke::InvalidSignature;
 pub use self::bdhke::PointSignature;
 #[cfg(any(test, feature = "testing"))]
 pub use self::bdhke::UnblindError;
+#[cfg(any(test, feature = "testing"))]
 pub use self::bdhke::VerifyError;
 #[cfg(any(test, feature = "testing"))]
 pub use self::bdhke::blind;
 pub use self::bdhke::hash_to_curve;
+#[cfg(any(test, feature = "testing"))]
 pub use self::bdhke::sign;
 #[cfg(any(test, feature = "testing"))]
 pub use self::bdhke::unblind;
+#[cfg(any(test, feature = "testing"))]
 pub use self::bdhke::verify;
 pub use self::bdhke::verify_point;
 #[cfg(any(test, feature = "testing"))]
