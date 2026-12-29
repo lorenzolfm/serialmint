@@ -343,6 +343,7 @@ async fn serve(
             Err(error) => break 'ran failed(&error),
         };
         let paying_account = lnd.paying_account().map(|account| {
+            let account = serialmint::lightning_calls::Measured::new(account, &meter);
             let account: std::sync::Arc<dyn features::solvency::PayingAccount> =
                 std::sync::Arc::new(account);
             account

@@ -145,9 +145,16 @@ impl<L: features::solvency::ReserveBalance> features::solvency::ReserveBalance f
     }
 }
 
+impl<L: features::solvency::PayingAccount> features::solvency::PayingAccount for Measured<L> {
+    fn balance_satoshis(&self) -> features::solvency::PayingAccountFuture<'_> {
+        Box::pin(self.measure("paying_account_balance", never, self.inner.balance_satoshis()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::lightning::Lightning as _;
+    use features::solvency::PayingAccount as _;
     use features::solvency::ReserveBalance as _;
     use opentelemetry::metrics::MeterProvider as _;
 
@@ -189,16 +196,17 @@ mod tests {
         }
     }
 
-    fn measured() -> (crate::lightning_calls::Measured<crate::lightning::FakeLightning>, Recorded) {
+    fn measured_with<L>(inner: L) -> (crate::lightning_calls::Measured<L>, Recorded) {
         let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
         let reader = opentelemetry_sdk::metrics::PeriodicReader::builder(exporter.clone()).build();
         let meters =
             opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader).build();
-        let measured = crate::lightning_calls::Measured::new(
-            crate::lightning::FakeLightning::new(),
-            &meters.meter("test"),
-        );
+        let measured = crate::lightning_calls::Measured::new(inner, &meters.meter("test"));
         (measured, Recorded { exporter, meters })
+    }
+
+    fn measured() -> (crate::lightning_calls::Measured<crate::lightning::FakeLightning>, Recorded) {
+        measured_with(crate::lightning::FakeLightning::new())
     }
 
     fn invoice_request() -> crate::lightning::InvoiceRequest {
@@ -321,6 +329,39 @@ mod tests {
         .await;
         assert!(waited.is_err());
         let cancelled = ("subscribe_settled".to_owned(), Some("cancelled".to_owned()));
+        assert_eq!(recorded.calls(), std::collections::BTreeMap::from([(cancelled, 1)]));
+    }
+
+    #[tokio::test]
+    async fn paying_account_balance_is_recorded_on_success_and_failure() {
+        let (lightning, recorded) = measured();
+        lightning.inner.set_paying_account_satoshis(Some(42_000));
+        assert_eq!(lightning.balance_satoshis().await.unwrap(), 42_000);
+        let ok = ("paying_account_balance".to_owned(), None);
+        assert_eq!(recorded.calls(), std::collections::BTreeMap::from([(ok.clone(), 1)]));
+
+        lightning.inner.set_paying_account_satoshis(None);
+        assert!(lightning.balance_satoshis().await.is_err());
+        let unavailable = ("paying_account_balance".to_owned(), Some("unavailable".to_owned()));
+        assert_eq!(recorded.calls(), std::collections::BTreeMap::from([(ok, 1), (unavailable, 1)]));
+    }
+
+    #[tokio::test]
+    async fn a_paying_account_balance_call_that_its_caller_gave_up_on_is_cancelled() {
+        struct PendingPayingAccount;
+
+        impl features::solvency::PayingAccount for PendingPayingAccount {
+            fn balance_satoshis(&self) -> features::solvency::PayingAccountFuture<'_> {
+                Box::pin(std::future::pending())
+            }
+        }
+
+        let (account, recorded) = measured_with(PendingPayingAccount);
+        let waited =
+            tokio::time::timeout(std::time::Duration::from_millis(20), account.balance_satoshis())
+                .await;
+        assert!(waited.is_err());
+        let cancelled = ("paying_account_balance".to_owned(), Some("cancelled".to_owned()));
         assert_eq!(recorded.calls(), std::collections::BTreeMap::from([(cancelled, 1)]));
     }
 
