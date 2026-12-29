@@ -18,14 +18,13 @@ concurrency:
 
 jobs:
   changes:
-    if: ${{ !github.event.pull_request.draft }}
+    if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       run_ci: ${{ steps.filter.outputs.run_ci }}
     steps:
-      - if: ${{ github.event_name == 'pull_request' }}
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
           fetch-depth: 2
@@ -35,9 +34,10 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
         run: |
+          set -o nounset
           if [ "$EVENT_NAME" != "pull_request" ]; then
-            echo "run_ci=true" >> "$GITHUB_OUTPUT"
-            exit 0
+            echo "unexpected event_name: '$EVENT_NAME'" >&2
+            exit 1
           fi
           changed="$(git diff --no-renames --name-only HEAD^1 HEAD -- . \
             ':(exclude)site/**' ':(exclude).github/workflows/site.yml')"
@@ -47,11 +47,10 @@ jobs:
             echo "run_ci=false" >> "$GITHUB_OUTPUT"
           fi
 
-  clippy:
-    needs: changes
-    if: ${{ !github.event.pull_request.draft && needs.changes.outputs.run_ci == 'true' }}
+  image-smoke:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -67,140 +66,8 @@ jobs:
           restore-prefixes-first-match: &deps-prefix nix-deps-${{ runner.os }}-${{ runner.arch }}-
           save: false
 
-      - name: Clippy
-        run: >-
-          nix build -L --no-update-lock-file --out-link result-clippy
-          .#checks.x86_64-linux.clippy
-
-      - name: Test-only queries
-        if: ${{ !cancelled() }}
-        run: >-
-          nix build -L --no-update-lock-file --out-link result-test-only-queries
-          .#checks.x86_64-linux.testOnlyQueries
-
-  checks:
-    needs: changes
-    if: ${{ !github.event.pull_request.draft && needs.changes.outputs.run_ci == 'true' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    outputs:
-      cache-key: ${{ steps.nix-cache.outputs.primary-key }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-          fetch-depth: 2
-
-      - if: ${{ !cancelled() }}
-        uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
-
-      - id: nix-cache
-        if: ${{ !cancelled() }}
-        uses: nix-community/cache-nix-action/restore@7df957e333c1e5da7721f60227dbba6d06080569
-        with:
-          primary-key: >-
-            nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix',
-            'flake.lock', 'nix/**', 'rust-toolchain.toml') }}
-          restore-prefixes-first-match: nix-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-
-
-      - name: Lint
-        if: ${{ !cancelled() }}
-        run: >-
-          nix build -L --no-update-lock-file --out-link result-lint
-          .#checks.x86_64-linux.lint
-
-      - name: Build the dev CLI and the formatter
-        id: dev
-        if: ${{ !cancelled() }}
-        run: nix build -L --no-update-lock-file --out-link result-dev .#dev .#formatter.x86_64-linux
-
-      - name: Deny
-        if: ${{ !cancelled() && steps.dev.outcome == 'success' }}
-        run: nix run --no-update-lock-file .#dev -- deny
-
-      - name: Lint against the base
-        if: ${{ !cancelled() && steps.dev.outcome == 'success' }}
-        run: nix run --no-update-lock-file .#dev -- lint --compare-only HEAD^1
-
-      - name: Migrations only grow
-        if: ${{ !cancelled() && steps.dev.outcome == 'success' }}
-        run: nix run --no-update-lock-file .#dev -- migrations-grow --against HEAD^1
-
-      - name: Migrations
-        if: ${{ !cancelled() }}
-        run: >-
-          nix build -L --no-update-lock-file --out-link result-migrations-check
-          .#checks.x86_64-linux.migrations
-
-      - name: The tests' Postgres
-        if: ${{ !cancelled() }}
-        run: >-
-          nix build -L --no-update-lock-file --out-link result-test-postgres-check
-          .#checks.x86_64-linux.testPostgres
-
-      - if: >-
-          github.ref == 'refs/heads/main' &&
-          steps.nix-cache.outputs.primary-key != '' &&
-          steps.nix-cache.outputs.hit-primary-key != 'true'
-        uses: nix-community/cache-nix-action/save@7df957e333c1e5da7721f60227dbba6d06080569
-        with:
-          primary-key: ${{ steps.nix-cache.outputs.primary-key }}
-          gc-max-store-size: 2G
-
-  test:
-    needs: changes
-    if: ${{ !github.event.pull_request.draft && needs.changes.outputs.run_ci == 'true' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-
-      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
-
-      - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569
-        with:
-          primary-key: &test-deps-key >-
-            nix-test-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix',
-            'flake.lock', 'nix/**', 'rust-toolchain.toml', 'Cargo.lock', '**/Cargo.toml') }}
-          restore-prefixes-first-match: &test-deps-prefix >-
-            nix-test-deps-${{ runner.os }}-${{ runner.arch }}-
-          save: false
-
-      - name: Test
-        run: >-
-          nix build -L --no-update-lock-file --out-link result-tests
-          .#checks.x86_64-linux.tests
-
-  package:
-    needs: changes
-    if: ${{ !github.event.pull_request.draft && needs.changes.outputs.run_ci == 'true' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-
-      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
-
-      - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569
-        with:
-          primary-key: *deps-key
-          restore-prefixes-first-match: *deps-prefix
-          save: false
-
-      - name: Build
-        run: nix build -L --no-update-lock-file .#default
-
       - name: Build the image
         run: nix build -L --no-update-lock-file --out-link result-image .#image
-
-      - name: Build and serve the admin page's image
-        run: >-
-          nix build -L --no-update-lock-file --out-link result-admin-image
-          .#checks.x86_64-linux.adminImage
 
       - name: Check and start the image
         run: |
@@ -269,6 +136,43 @@ jobs:
             exit 1
           fi
 
+  dev-cache:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      cache-key: ${{ steps.nix-cache.outputs.primary-key }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - id: nix-cache
+        uses: nix-community/cache-nix-action/restore@7df957e333c1e5da7721f60227dbba6d06080569
+        with:
+          primary-key: &checks-key >-
+            nix-checks-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix',
+            'flake.lock', 'nix/**', 'rust-toolchain.toml') }}
+          lookup-only: true
+
+      - if: &dev-missing steps.nix-cache.outputs.hit-primary-key != 'true'
+        uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+
+      - if: *dev-missing
+        uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569
+        with:
+          primary-key: *checks-key
+          restore-prefixes-first-match: &checks-prefix >-
+            nix-checks-${{ runner.os }}-${{ runner.arch }}-
+          save: true
+          gc-max-store-size: 2G
+
+      - name: Build dev CLI and line-width check
+        if: *dev-missing
+        run: >-
+          nix build -L --no-update-lock-file --out-link result-dev
+          .#dev .#checks.x86_64-linux.lint.lineWidth
+
   deps-cache:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
@@ -301,41 +205,9 @@ jobs:
         if: *deps-missing
         run: nix build -L --no-update-lock-file --out-link result-deps .#deps .#depsCheck
 
-  test-deps-cache:
-    if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    outputs:
-      cache-key: ${{ steps.nix-cache.outputs.primary-key }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-
-      - id: nix-cache
-        uses: nix-community/cache-nix-action/restore@7df957e333c1e5da7721f60227dbba6d06080569
-        with:
-          primary-key: *test-deps-key
-          lookup-only: true
-
-      - if: &test-deps-missing steps.nix-cache.outputs.hit-primary-key != 'true'
-        uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
-
-      - if: *test-deps-missing
-        uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569
-        with:
-          primary-key: *test-deps-key
-          restore-prefixes-first-match: *test-deps-prefix
-          save: true
-          gc-max-store-size: 3G
-
-      - name: Build test dependencies
-        if: *test-deps-missing
-        run: nix build -L --no-update-lock-file --out-link result-deps-test .#depsTest
-
   prune-nix-caches:
     if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
-    needs: [checks, deps-cache, test-deps-cache, mutants-cache]
+    needs: [dev-cache, deps-cache, mutants-cache]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -345,15 +217,12 @@ jobs:
       - name: Delete superseded caches
         env:
           GH_TOKEN: ${{ github.token }}
-          CHECKS_KEY: >-
-            ${{ needs.checks.result == 'success' &&
-            needs.checks.outputs.cache-key || '' }}
+          DEV_KEY: >-
+            ${{ needs.dev-cache.result == 'success' &&
+            needs.dev-cache.outputs.cache-key || '' }}
           DEPS_KEY: >-
             ${{ needs.deps-cache.result == 'success' &&
             needs.deps-cache.outputs.cache-key || '' }}
-          TEST_DEPS_KEY: >-
-            ${{ needs.test-deps-cache.result == 'success' &&
-            needs.test-deps-cache.outputs.cache-key || '' }}
           CARGO_KEY: >-
             ${{ needs.mutants-cache.result == 'success' &&
             needs.mutants-cache.outputs.cargo-cache-key || '' }}
@@ -361,10 +230,10 @@ jobs:
             ${{ needs.mutants-cache.result == 'success' &&
             needs.mutants-cache.outputs.sccache-cache-key || '' }}
         run: |
-          pattern="^(nix-(checks|deps|test-deps)|cargo-registry|mutants-sccache)"
+          pattern="^(nix-(checks|deps)|cargo-registry|mutants-sccache)"
           pattern+="-${RUNNER_OS}-${RUNNER_ARCH}-[0-9a-f]{64}$"
           superseded_ids=""
-          for key in "$CHECKS_KEY" "$DEPS_KEY" "$TEST_DEPS_KEY" "$CARGO_KEY" "$SCCACHE_KEY"; do
+          for key in "$DEV_KEY" "$DEPS_KEY" "$CARGO_KEY" "$SCCACHE_KEY"; do
             if [[ ! "$key" =~ $pattern ]]; then
               echo "Skipping cleanup for missing or invalid cache key" >&2
               continue
@@ -420,10 +289,8 @@ jobs:
 
       - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569
         with:
-          primary-key: >-
-            nix-checks-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix',
-            'flake.lock', 'nix/**', 'rust-toolchain.toml') }}
-          restore-prefixes-first-match: nix-checks-${{ runner.os }}-${{ runner.arch }}-
+          primary-key: *checks-key
+          restore-prefixes-first-match: *checks-prefix
           save: false
           gc-max-store-size: 0
 
@@ -486,10 +353,8 @@ jobs:
 
       - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569
         with:
-          primary-key: >-
-            nix-checks-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix',
-            'flake.lock', 'nix/**', 'rust-toolchain.toml') }}
-          restore-prefixes-first-match: nix-checks-${{ runner.os }}-${{ runner.arch }}-
+          primary-key: *checks-key
+          restore-prefixes-first-match: *checks-prefix
           save: false
           gc-max-store-size: 0
 
@@ -534,51 +399,36 @@ jobs:
           nix run --no-update-lock-file --inputs-from . nixpkgs#sccache -- --show-stats || true
           exit "$status"
 
-  ci-gate:
-    if: ${{ always() && !github.event.pull_request.draft }}
-    needs: [changes, clippy, checks, test, package, mutants]
+  fork-check:
+    needs: changes
+    if: >-
+      github.event_name == 'pull_request' &&
+      !github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name != github.repository &&
+      needs.changes.outputs.run_ci == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 60
     steps:
-      - name: Verify required jobs
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          CHANGES_RESULT: ${{ needs.changes.result }}
-          RUN_CI: ${{ needs.changes.outputs.run_ci }}
-          CLIPPY_RESULT: ${{ needs.clippy.result }}
-          CHECKS_RESULT: ${{ needs.checks.result }}
-          TEST_RESULT: ${{ needs.test.result }}
-          PACKAGE_RESULT: ${{ needs.package.result }}
-          MUTANTS_RESULT: ${{ needs.mutants.result }}
-        run: |
-          if [ "$CHANGES_RESULT" != "success" ]; then
-            echo "changes job did not succeed: $CHANGES_RESULT" >&2
-            exit 1
-          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
 
-          case "$RUN_CI" in
-            true) expected=success ;;
-            false) expected=skipped ;;
-            *)
-              echo "changes job set run_ci to '$RUN_CI', not 'true' or 'false'" >&2
-              exit 1
-              ;;
-          esac
-          if [ "$EVENT_NAME" = "pull_request" ]; then
-            mutants_expected="$expected"
-          else
-            mutants_expected=skipped
-          fi
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
 
-          for job in \
-            "clippy:$expected:$CLIPPY_RESULT" \
-            "checks:$expected:$CHECKS_RESULT" \
-            "test:$expected:$TEST_RESULT" \
-            "package:$expected:$PACKAGE_RESULT" \
-            "mutants:$mutants_expected:$MUTANTS_RESULT"; do
-            IFS=: read -r name want result <<< "$job"
-            if [ "$result" != "$want" ]; then
-              echo "$name job is $result, expected $want (run_ci=$RUN_CI)" >&2
-              exit 1
-            fi
-          done
+      - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569
+        with:
+          primary-key: *deps-key
+          restore-prefixes-first-match: *deps-prefix
+          save: false
+
+      - name: Flake check
+        run: nix flake check -L --no-update-lock-file
+
+      - name: Deny
+        if: ${{ !cancelled() }}
+        run: nix run --no-update-lock-file .#dev -- deny
+
+      - name: Lint against the base
+        if: ${{ !cancelled() }}
+        run: nix develop --no-update-lock-file . --command bash nix/against-base.sh
