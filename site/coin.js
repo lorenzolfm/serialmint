@@ -127,8 +127,8 @@ const PERCH = {
 
 const calm = matchMedia("(prefers-reduced-motion: reduce)");
 const TOGGLE_LABEL = Object.freeze({
-  paused: "Play animation",
-  playing: "Pause animation",
+  paused: "Play motion",
+  playing: "Pause motion",
 });
 const clamp = (value, low, high) => Math.min(high, Math.max(low, value));
 const mix = (from, to, part) => from + (to - from) * part;
@@ -594,16 +594,29 @@ function follow(coin, stops, hero, toggle, motion) {
   let active = true;
   let wasQuiet = motion.quiet;
 
+  const syncRoot = () => {
+    if (motion.quiet) document.documentElement.dataset.motion = "paused";
+    else delete document.documentElement.dataset.motion;
+  };
   const syncToggle = () => {
     if (!toggle) return;
     toggle.hidden = !active || calm.matches;
-    toggle.textContent = motion.paused ? TOGGLE_LABEL.paused : TOGGLE_LABEL.playing;
+    toggle.setAttribute("aria-pressed", String(motion.paused));
+    const label = toggle.querySelector(".motion-label") ?? toggle;
+    label.textContent = motion.paused ? TOGGLE_LABEL.paused : TOGGLE_LABEL.playing;
   };
   const syncMotion = () => {
     syncToggle();
+    syncRoot();
     const nowQuiet = motion.quiet;
     if (nowQuiet === wasQuiet) return;
     wasQuiet = nowQuiet;
+    document.documentElement.dispatchEvent(
+      new CustomEvent("motionchange", {
+        bubbles: true,
+        detail: { paused: nowQuiet },
+      }),
+    );
     if (nowQuiet) {
       if (placed === stops[0]) {
         walk.pause();
@@ -683,6 +696,7 @@ function follow(coin, stops, hero, toggle, motion) {
     if (tillStop) tillStop.till.dispatchEvent(new CustomEvent("ready", { detail: pay }));
     if (focused()) visit(tillStop);
     else look();
+    syncRoot();
     syncToggle();
   } catch (error) {
     stop();

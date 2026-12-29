@@ -180,14 +180,52 @@ footer {
 .motto {
   font: 400 clamp(1.5rem, 1.15rem + 3.4vw, 2.65rem) / 1.05 var(--display);
 }
-.top a {
+.top a,
+.top button {
   display: inline-flex;
   align-items: center;
   min-height: 44px;
   text-decoration: none;
 }
-.top a:hover {
+.top button {
+  gap: 0.45em;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.top button[hidden] {
+  display: none;
+}
+.top a:hover,
+.top button:hover {
   text-decoration: underline;
+}
+.motion-icon {
+  flex: none;
+  fill: currentcolor;
+}
+#coin-toggle[aria-pressed="false"] .icon-play,
+#coin-toggle[aria-pressed="true"] .icon-pause {
+  display: none;
+}
+@media (min-width: 960px) {
+  .top nav > button:not([hidden]) {
+    position: relative;
+    padding-left: clamp(18px, 3vw, 36px);
+  }
+  .top nav > button:not([hidden])::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 50%;
+    width: 1px;
+    height: 0.9em;
+    transform: translateY(-50%);
+    background: rgb(10 43 39 / 0.25);
+  }
 }
 .hero h1 {
   align-self: end;
@@ -765,6 +803,11 @@ footer {
   }
   .top {
     flex-direction: column-reverse;
+    gap: 12px;
+  }
+  .top nav {
+    gap: 0 14px;
+    font-size: 0.875rem;
   }
   .reply {
     min-height: 4.8em;
@@ -784,9 +827,23 @@ footer {
   .asks details[open] .answer > * {
     animation: none;
   }
-  .asks details::details-content {
+  .asks details::details-content,
+  .asks summary,
+  .asks summary::after,
+  .only.seen s:nth-of-type(n)::after,
+  .poster h3.seen > span:nth-child(n) {
     transition: none;
   }
+}
+:root[data-motion="paused"] .asks details[open] .answer > * {
+  animation: none;
+}
+:root[data-motion="paused"] .asks details::details-content,
+:root[data-motion="paused"] .asks summary,
+:root[data-motion="paused"] .asks summary::after,
+:root[data-motion="paused"] .only.seen s::after,
+:root[data-motion="paused"] .poster h3.seen > span {
+  transition: none;
 }
 @media (forced-colors: active) {
   .poster h3 > span:nth-child(n) {

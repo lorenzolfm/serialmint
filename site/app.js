@@ -1,6 +1,10 @@
 const REVEAL_MARGIN = "0px 0px -22% 0px";
 const still = matchMedia("(prefers-reduced-motion: reduce)");
 
+function isPaused() {
+  return still.matches || document.documentElement.dataset.motion === "paused";
+}
+
 function arm(selector, { rootMargin = REVEAL_MARGIN, onToggle = false } = {}) {
   if (typeof selector !== "string" || selector.length === 0) {
     throw new TypeError("arm selector must be a non-empty string");
@@ -11,13 +15,19 @@ function arm(selector, { rootMargin = REVEAL_MARGIN, onToggle = false } = {}) {
   if (typeof onToggle !== "boolean") {
     throw new TypeError("arm onToggle must be a boolean");
   }
-  if (still.matches || typeof IntersectionObserver !== "function") return;
+  if (still.matches) {
+    document.documentElement.dataset.motion = "paused";
+  }
+  if (isPaused() || typeof IntersectionObserver !== "function") return;
   for (const element of document.querySelectorAll(selector)) {
     if (element.classList.contains("armed") || element.classList.contains("seen")) continue;
 
     let revealed = false;
-    const onStillChange = () => {
-      if (still.matches) reveal();
+    const onMotionChange = () => {
+      if (still.matches) {
+        document.documentElement.dataset.motion = "paused";
+      }
+      if (isPaused()) reveal();
     };
     const watch = new IntersectionObserver(
       (entries) => {
@@ -30,8 +40,9 @@ function arm(selector, { rootMargin = REVEAL_MARGIN, onToggle = false } = {}) {
       if (onToggle) {
         element.removeEventListener("toggle", reveal, true);
       }
+      document.removeEventListener("motionchange", onMotionChange);
       if (typeof still.removeEventListener === "function") {
-        still.removeEventListener("change", onStillChange);
+        still.removeEventListener("change", onMotionChange);
       }
     };
     const reveal = () => {
@@ -46,8 +57,9 @@ function arm(selector, { rootMargin = REVEAL_MARGIN, onToggle = false } = {}) {
       if (onToggle) {
         element.addEventListener("toggle", reveal, { capture: true, once: true });
       }
+      document.addEventListener("motionchange", onMotionChange);
       if (typeof still.addEventListener === "function") {
-        still.addEventListener("change", onStillChange);
+        still.addEventListener("change", onMotionChange);
       }
     } catch (error) {
       cleanup();
