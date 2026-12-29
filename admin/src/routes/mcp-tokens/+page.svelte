@@ -458,7 +458,7 @@
 					{#each PRESETS as preset (preset.days)}
 						<button
 							type="button"
-							class="compact preset"
+							class="compact"
 							aria-pressed={draft.until === presetUntil(preset.days, draft.nowMs)}
 							onclick={() => pickPreset(preset.days)}
 						>
@@ -505,11 +505,6 @@
 <style>
 	.presets {
 		gap: 8px;
-	}
-	.preset[aria-pressed='true'] {
-		border-color: var(--accent);
-		background: var(--good-wash);
-		color: var(--accent);
 	}
 	.token-group {
 		display: grid;

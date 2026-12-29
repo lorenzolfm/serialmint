@@ -225,6 +225,7 @@ test('admins and permissions tables set column scopes and label Permissions butt
 	for (const id of [ME, OTHER]) {
 		const button = screen.getByRole('button', { name: `Permissions for ${short(id)}` });
 		expect(button.textContent?.trim()).toBe('Permissions');
+		expect(button.getAttribute('aria-pressed')).toBe(id === OTHER ? 'true' : 'false');
 	}
 });
 
