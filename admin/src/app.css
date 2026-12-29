@@ -173,7 +173,8 @@ button.quiet {
 	background: transparent;
 	color: var(--accent);
 }
-button.compact {
+button.compact,
+.button.compact {
 	min-height: 32px;
 	padding: 6px 12px;
 	font-size: 13px;

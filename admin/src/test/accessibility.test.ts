@@ -441,10 +441,68 @@ test('dead message payloads render as focusable preformatted scroll regions', as
 	expect(second.textContent).toBe('{\n  "quote_id": "q-8"\n}');
 });
 
+function styleBlock(svelteSource: string, label: string): string {
+	const style = svelteSource.match(/<style[^>]*>([\s\S]*?)<\/style>/)?.[1];
+	expect(style, `${label} <style> block`).toBeDefined();
+	return style ?? '';
+}
+
+function cssLength(token: string): number {
+	if (token === '0') return 0;
+	const match = token.match(/^(\d+(?:\.\d+)?|\.\d+)(?:px|rem|em)$/);
+	expect(match, `expected CSS length token, got "${token}"`).not.toBeNull();
+	return Number(match?.[1]);
+}
+
+function expectPositiveVerticalPadding(ruleBody: string, label: string) {
+	let top: number | null = null;
+	let bottom: number | null = null;
+	for (const declaration of ruleBody.split(';')) {
+		const colon = declaration.indexOf(':');
+		if (colon === -1) continue;
+		const property = declaration.slice(0, colon).trim();
+		const value = declaration.slice(colon + 1).trim();
+		if (property === 'padding') {
+			const parts = value.split(/\s+/).filter(Boolean);
+			expect(parts.length, `${label} padding parts`).toBeGreaterThanOrEqual(1);
+			expect(parts.length, `${label} padding parts`).toBeLessThanOrEqual(4);
+			const first = parts[0];
+			if (first === undefined) continue;
+			top = cssLength(first);
+			bottom = parts.length >= 3 && parts[2] !== undefined ? cssLength(parts[2]) : top;
+		} else if (property === 'padding-top') {
+			top = cssLength(value);
+		} else if (property === 'padding-bottom') {
+			bottom = cssLength(value);
+		} else if (property === 'padding-block') {
+			const parts = value.split(/\s+/).filter(Boolean);
+			expect(parts.length, `${label} padding-block parts`).toBeGreaterThanOrEqual(1);
+			expect(parts.length, `${label} padding-block parts`).toBeLessThanOrEqual(2);
+			const first = parts[0];
+			if (first === undefined) continue;
+			top = cssLength(first);
+			bottom = parts[1] !== undefined ? cssLength(parts[1]) : top;
+		} else if (property === 'padding-block-start') {
+			top = cssLength(value);
+		} else if (property === 'padding-block-end') {
+			bottom = cssLength(value);
+		}
+	}
+	expect(top, `${label} top padding`).not.toBeNull();
+	expect(bottom, `${label} bottom padding`).not.toBeNull();
+	expect(top, `${label} top padding`).toBeGreaterThan(0);
+	expect(bottom, `${label} bottom padding`).toBeGreaterThan(0);
+}
+
 test('global button styles allow label wrapping with bounded width and vertical padding', () => {
 	const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
 	const appCss = read('../app.css');
-	const confirmDialog = read('../lib/components/ConfirmDialog.svelte');
+	const confirmDialogStyle = styleBlock(
+		read('../lib/components/ConfirmDialog.svelte'),
+		'ConfirmDialog'
+	);
+	const identifierStyle = styleBlock(read('../lib/components/Identifier.svelte'), 'Identifier');
+	const adminsStyle = styleBlock(read('../routes/admins/+page.svelte'), 'Admins');
 
 	const buttonRule = appCss.match(/button,\s*\.button\s*\{([^}]*)\}/)?.[1] ?? '';
 	expect(buttonRule).not.toBe('');
@@ -453,15 +511,19 @@ test('global button styles allow label wrapping with bounded width and vertical 
 	expect(buttonRule).toMatch(/max-width:\s*100%;/);
 	expect(buttonRule).toMatch(/text-align:\s*center;/);
 	expect(buttonRule).toMatch(/overflow-wrap:\s*break-word;/);
+	expectPositiveVerticalPadding(buttonRule, 'button, .button');
 
-	const buttonVerticalPadding = buttonRule.match(/padding:\s*([1-9]\d*)(?:px|rem|em)\s+/)?.[1];
-	expect(Number(buttonVerticalPadding)).toBeGreaterThan(0);
-
-	const compactRule = appCss.match(/button\.compact\s*\{([^}]*)\}/)?.[1] ?? '';
+	const compactRule = appCss.match(/button\.compact,\s*\.button\.compact\s*\{([^}]*)\}/)?.[1] ?? '';
 	expect(compactRule).not.toBe('');
-	const compactVerticalPadding = compactRule.match(/padding:\s*([1-9]\d*)(?:px|rem|em)\s+/)?.[1];
-	expect(Number(compactVerticalPadding)).toBeGreaterThan(0);
+	expectPositiveVerticalPadding(compactRule, 'button.compact, .button.compact');
+	expect(adminsStyle).not.toMatch(/\.button\.compact\s*\{/);
 
-	const quietRule = confirmDialog.match(/\.quiet\s*\{([^}]*)\}/)?.[1] ?? '';
+	const identifierButtonRule = identifierStyle.match(/(?:^|\n)\s*button\s*\{([^}]*)\}/)?.[1] ?? '';
+	expect(identifierButtonRule).not.toBe('');
+	expectPositiveVerticalPadding(identifierButtonRule, 'Identifier button');
+
+	const quietRule = confirmDialogStyle.match(/\.quiet\s*\{([^}]*)\}/)?.[1] ?? '';
+	expect(quietRule).not.toBe('');
 	expect(quietRule).toMatch(/text-align:\s*left;/);
+	expect(quietRule).not.toMatch(/padding(?:-(?:top|bottom|block(?:-start|-end)?))?\s*:/);
 });
