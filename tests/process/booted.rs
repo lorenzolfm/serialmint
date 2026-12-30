@@ -147,8 +147,10 @@ impl Booted {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
         });
-        let lines = self.lines().join("\n");
-        waited.await.unwrap_or_else(|_| panic!("no line with {text:?} in:\n{lines}"))
+        waited.await.unwrap_or_else(|_| {
+            let lines = self.lines().join("\n");
+            panic!("no line with {text:?} in:\n{lines}")
+        })
     }
 
     pub async fn mcp_address(&self) -> std::net::SocketAddr {
