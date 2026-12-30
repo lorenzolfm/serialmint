@@ -168,16 +168,12 @@ async fn serve(
 
     let telemetry = telemetry::init(telemetry)?;
     let meter = opentelemetry::global::meter(env!("CARGO_PKG_NAME"));
-    let lnd_tls_expiry_gauge = build_lnd_tls_expiry_gauge(&meter);
-    observe_lnd_tls_certificate(
-        &lnd_tls_expiry_gauge,
-        &lnd_tls_certificate,
-        serialmint::clock::now_utc(),
-    );
+    let lnd_tls_observer = LndTlsExpiryObserver::new(&meter);
+    lnd_tls_observer.observe(&lnd_tls_certificate, serialmint::clock::now_utc());
     let database_tls_watcher = database_tls_certificate.map(|certificate| {
-        let gauge = build_database_tls_expiry_gauge(&meter);
-        observe_database_tls_certificate(&gauge, &certificate, serialmint::clock::now_utc());
-        (certificate, gauge)
+        let observer = DatabaseTlsExpiryObserver::new(&meter);
+        observer.observe(&certificate, serialmint::clock::now_utc());
+        (certificate, observer)
     });
     for warning in
         crate::readiness::environment_warnings(allow_tracked_dev_keys, &relying_party, &mint_limits)
@@ -573,19 +569,15 @@ async fn serve(
         });
         tasks.spawn("LND TLS expiry", |stop| async move {
             watch_tls_expiry(TLS_EXPIRY_CHECK_INTERVAL, stop, |now| {
-                observe_lnd_tls_certificate(&lnd_tls_expiry_gauge, &lnd_tls_certificate, now);
+                lnd_tls_observer.observe(&lnd_tls_certificate, now);
             })
             .await;
             Ok(())
         });
-        if let Some((database_tls_certificate, database_tls_expiry_gauge)) = database_tls_watcher {
+        if let Some((database_tls_certificate, database_tls_observer)) = database_tls_watcher {
             tasks.spawn("database TLS expiry", |stop| async move {
                 watch_tls_expiry(TLS_EXPIRY_CHECK_INTERVAL, stop, |now| {
-                    observe_database_tls_certificate(
-                        &database_tls_expiry_gauge,
-                        &database_tls_certificate,
-                        now,
-                    );
+                    database_tls_observer.observe(&database_tls_certificate, now);
                 })
                 .await;
                 Ok(())
@@ -783,162 +775,279 @@ fn stopped(error: &dyn std::fmt::Display) {
     tracing::error!(%error, "stopped");
 }
 
-fn build_lnd_tls_expiry_gauge(
-    meter: &opentelemetry::metrics::Meter,
-) -> opentelemetry::metrics::Gauge<u64> {
-    meter
-        .u64_gauge(LND_TLS_EXPIRY_METRIC)
-        .with_unit("s")
-        .with_description(
-            "Remaining validity in seconds until not_after for the soonest-expiring valid pinned \
-             LND TLS certificate, or 0 when no pinned certificate is currently valid",
-        )
-        .build()
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ObservedTlsBundle {
+    Lnd,
+    PostgresCa,
 }
 
-fn observe_lnd_tls_certificate(
-    gauge: &opentelemetry::metrics::Gauge<u64>,
-    certificate: &serialmint::lightning::LndTlsCertificate,
-    now: time::OffsetDateTime,
-) {
-    let assessment = match certificate.assess_validity(now) {
-        Ok(assessment) => assessment,
-        Err(error) => {
-            gauge.record(0, &[]);
-            tracing::error!(%error, "LND TLS certificate validity could not be parsed");
-            return;
-        },
-    };
-    gauge.record(assessment.remaining_seconds(), &[]);
-    let pinned_certificates = assessment.total();
-    match assessment {
-        database_runtime::TlsBundleValidity::Active { active, expired, .. } => {
-            let soonest = active.soonest;
-            if soonest.expires_soon() {
-                tracing::warn!(
-                    remaining_seconds = soonest.remaining_seconds,
-                    remaining_days = soonest.remaining_days(),
-                    not_after = %soonest.not_after,
-                    pinned_certificates,
-                    "LND TLS certificate expires soon"
-                );
-            }
-            if let Some(expired) = expired {
-                tracing::warn!(
-                    expired_count = expired.count,
-                    expired_at = %expired.latest_not_after,
-                    remaining_seconds = soonest.remaining_seconds,
-                    not_after = %soonest.not_after,
-                    "expired LND TLS certificate remains pinned alongside a valid certificate"
-                );
-            }
-        },
-        database_runtime::TlsBundleValidity::Expired(expired) => {
-            tracing::error!(
-                remaining_seconds = 0_u64,
-                expired_at = %expired.latest_not_after,
-                pinned_certificates,
-                "LND TLS certificate has expired"
-            );
-        },
-        database_runtime::TlsBundleValidity::NotYetValid(not_yet_valid) => {
-            tracing::error!(
-                remaining_seconds = 0_u64,
-                not_before = %not_yet_valid.earliest_not_before,
-                pinned_certificates,
-                "LND TLS certificate is not yet valid"
-            );
-        },
-        database_runtime::TlsBundleValidity::ExpiredAndNotYetValid { expired, not_yet_valid } => {
-            tracing::error!(
-                remaining_seconds = 0_u64,
-                expired_at = %expired.latest_not_after,
-                not_before = %not_yet_valid.earliest_not_before,
-                pinned_certificates,
-                "LND TLS certificate has expired and remaining pinned certificate is not yet valid"
-            );
-        },
+struct ObservedTlsGaugeSpec {
+    metric_name: &'static str,
+    description: &'static str,
+}
+
+struct ObservedTlsMessages {
+    expires_soon: &'static str,
+    expired_alongside_active: &'static str,
+    expired: &'static str,
+    not_yet_valid: &'static str,
+    expired_and_not_yet_valid: &'static str,
+}
+
+impl ObservedTlsBundle {
+    const ALL: [Self; 2] = [Self::Lnd, Self::PostgresCa];
+
+    const fn gauge_spec(self) -> ObservedTlsGaugeSpec {
+        match self {
+            Self::Lnd => ObservedTlsGaugeSpec {
+                metric_name: LND_TLS_EXPIRY_METRIC,
+                description: "Remaining validity in seconds until not_after for the \
+                              soonest-expiring valid pinned LND TLS certificate, or 0 when no \
+                              pinned certificate is currently valid",
+            },
+            Self::PostgresCa => ObservedTlsGaugeSpec {
+                metric_name: DATABASE_TLS_EXPIRY_METRIC,
+                description: "Remaining validity in seconds until not_after for the \
+                              soonest-expiring valid configured PostgreSQL TLS CA certificate, or \
+                              0 when no configured certificate is currently valid",
+            },
+        }
+    }
+
+    const fn messages(self) -> ObservedTlsMessages {
+        match self {
+            Self::Lnd => ObservedTlsMessages {
+                expires_soon: "LND TLS certificate expires soon",
+                expired_alongside_active: "expired LND TLS certificate remains pinned alongside a \
+                                           valid certificate",
+                expired: "LND TLS certificate has expired",
+                not_yet_valid: "LND TLS certificate is not yet valid",
+                expired_and_not_yet_valid: "LND TLS certificate has expired and remaining pinned \
+                                            certificate is not yet valid",
+            },
+            Self::PostgresCa => ObservedTlsMessages {
+                expires_soon: "PostgreSQL TLS CA certificate expires soon",
+                expired_alongside_active: "expired PostgreSQL TLS CA certificate remains \
+                                           configured alongside active certificates",
+                expired: "PostgreSQL TLS CA certificate has expired",
+                not_yet_valid: "PostgreSQL TLS CA certificate is not yet valid",
+                expired_and_not_yet_valid: "PostgreSQL TLS CA bundle has no valid certificate: \
+                                            configured certificates are expired or not yet valid",
+            },
+        }
     }
 }
 
-fn build_database_tls_expiry_gauge(
-    meter: &opentelemetry::metrics::Meter,
-) -> opentelemetry::metrics::Gauge<u64> {
-    meter
-        .u64_gauge(DATABASE_TLS_EXPIRY_METRIC)
-        .with_unit("s")
-        .with_description(
-            "Remaining validity in seconds until not_after for the soonest-expiring valid \
-             configured PostgreSQL TLS CA certificate, or 0 when no configured certificate is \
-             currently valid",
-        )
-        .build()
+const _: () = {
+    let [first, second] = ObservedTlsBundle::ALL;
+    let first_spec = first.gauge_spec();
+    assert!(!first_spec.metric_name.is_empty(), "TLS metric name must not be empty");
+    assert!(!first_spec.description.is_empty(), "TLS metric description must not be empty");
+    let first_messages = first.messages();
+    assert!(!first_messages.expires_soon.is_empty(), "TLS expires_soon message must not be empty");
+    assert!(
+        !first_messages.expired_alongside_active.is_empty(),
+        "TLS expired_alongside_active message must not be empty",
+    );
+    assert!(!first_messages.expired.is_empty(), "TLS expired message must not be empty");
+    assert!(
+        !first_messages.not_yet_valid.is_empty(),
+        "TLS not_yet_valid message must not be empty",
+    );
+    assert!(
+        !first_messages.expired_and_not_yet_valid.is_empty(),
+        "TLS expired_and_not_yet_valid message must not be empty",
+    );
+    let second_spec = second.gauge_spec();
+    assert!(!second_spec.metric_name.is_empty(), "TLS metric name must not be empty");
+    assert!(!second_spec.description.is_empty(), "TLS metric description must not be empty");
+    let second_messages = second.messages();
+    assert!(!second_messages.expires_soon.is_empty(), "TLS expires_soon message must not be empty");
+    assert!(
+        !second_messages.expired_alongside_active.is_empty(),
+        "TLS expired_alongside_active message must not be empty",
+    );
+    assert!(!second_messages.expired.is_empty(), "TLS expired message must not be empty");
+    assert!(
+        !second_messages.not_yet_valid.is_empty(),
+        "TLS not_yet_valid message must not be empty",
+    );
+    assert!(
+        !second_messages.expired_and_not_yet_valid.is_empty(),
+        "TLS expired_and_not_yet_valid message must not be empty",
+    );
+    assert!(
+        {
+            let lnd_name = first_spec.metric_name.as_bytes();
+            let database_name = second_spec.metric_name.as_bytes();
+            let mut names_differ = lnd_name.len() != database_name.len();
+            let mut byte_index = 0;
+            while !names_differ && byte_index < lnd_name.len() {
+                if lnd_name[byte_index] != database_name[byte_index] {
+                    names_differ = true;
+                }
+                byte_index += 1;
+            }
+            names_differ
+        },
+        "TLS metric names must be distinct",
+    );
+};
+
+struct TlsExpiryGauge {
+    bundle: ObservedTlsBundle,
+    gauge: opentelemetry::metrics::Gauge<u64>,
 }
 
-fn observe_database_tls_certificate(
-    gauge: &opentelemetry::metrics::Gauge<u64>,
-    certificate: &database_runtime::TlsCertificate,
-    now: time::OffsetDateTime,
-) {
-    let assessment = certificate.assess_validity(now);
-    gauge.record(assessment.remaining_seconds(), &[]);
-    let total_certificates = assessment.total();
-    match assessment {
-        database_runtime::TlsBundleValidity::Active { active, expired, .. } => {
-            let soonest = active.soonest;
-            if soonest.expires_soon() {
-                tracing::warn!(
-                    remaining_seconds = soonest.remaining_seconds,
-                    remaining_days = soonest.remaining_days(),
-                    not_after = %soonest.not_after,
-                    active_certificates = active.count,
+impl TlsExpiryGauge {
+    fn new(meter: &opentelemetry::metrics::Meter, bundle: ObservedTlsBundle) -> Self {
+        let spec = bundle.gauge_spec();
+        assert_ne!(spec.metric_name, "");
+        assert_ne!(spec.description, "");
+        let gauge = meter
+            .u64_gauge(spec.metric_name)
+            .with_unit("s")
+            .with_description(spec.description)
+            .build();
+        Self { bundle, gauge }
+    }
+
+    fn observe(&self, assessment: database_runtime::TlsBundleValidity) {
+        let remaining_seconds = assessment.remaining_seconds();
+        let total_certificates = assessment.total();
+        assert!(total_certificates >= 1);
+        self.gauge.record(remaining_seconds, &[]);
+        let messages = self.bundle.messages();
+        match assessment {
+            database_runtime::TlsBundleValidity::Active { active, expired, not_yet_valid } => {
+                let expired_count = expired.map_or(0, |group| group.count.get());
+                let not_yet_valid_count = not_yet_valid.map_or(0, |group| group.count.get());
+                assert_eq!(
+                    active.count.get() + expired_count + not_yet_valid_count,
                     total_certificates,
-                    "PostgreSQL TLS CA certificate expires soon"
                 );
-            }
-            if let Some(expired) = expired {
-                tracing::warn!(
+                let soonest = active.soonest;
+                assert_eq!(remaining_seconds, soonest.remaining_seconds);
+                assert!(soonest.not_after <= active.latest_not_after);
+                if soonest.expires_soon() {
+                    assert!(
+                        remaining_seconds
+                            <= database_runtime::TLS_CERTIFICATE_EXPIRY_WARNING_SECONDS,
+                    );
+                    tracing::warn!(
+                        remaining_seconds,
+                        remaining_days = soonest.remaining_days(),
+                        not_after = %soonest.not_after,
+                        active_certificates = active.count,
+                        total_certificates,
+                        "{}",
+                        messages.expires_soon,
+                    );
+                }
+                if let Some(expired) = expired {
+                    assert!(expired.latest_not_after < soonest.not_after);
+                    tracing::warn!(
+                        expired_count = expired.count,
+                        expired_at = %expired.latest_not_after,
+                        remaining_seconds,
+                        not_after = %soonest.not_after,
+                        active_certificates = active.count,
+                        total_certificates,
+                        "{}",
+                        messages.expired_alongside_active,
+                    );
+                }
+            },
+            database_runtime::TlsBundleValidity::ExpiredAndNotYetValid {
+                expired,
+                not_yet_valid,
+            } => {
+                assert_eq!(remaining_seconds, 0);
+                assert_eq!(expired.count.get() + not_yet_valid.count.get(), total_certificates);
+                assert!(expired.latest_not_after < not_yet_valid.earliest_not_before);
+                tracing::error!(
+                    remaining_seconds,
                     expired_count = expired.count,
                     expired_at = %expired.latest_not_after,
-                    remaining_seconds = soonest.remaining_seconds,
-                    not_after = %soonest.not_after,
-                    active_certificates = active.count,
+                    not_yet_valid_count = not_yet_valid.count,
+                    not_before = %not_yet_valid.earliest_not_before,
                     total_certificates,
-                    "expired PostgreSQL TLS CA certificate remains configured alongside active \
-                     certificates"
+                    "{}",
+                    messages.expired_and_not_yet_valid,
                 );
-            }
-        },
-        database_runtime::TlsBundleValidity::ExpiredAndNotYetValid { expired, not_yet_valid } => {
-            tracing::error!(
-                remaining_seconds = 0_u64,
-                expired_count = expired.count,
-                expired_at = %expired.latest_not_after,
-                not_yet_valid_count = not_yet_valid.count,
-                not_before = %not_yet_valid.earliest_not_before,
-                total_certificates,
-                "PostgreSQL TLS CA bundle has no valid certificate: configured certificates are \
-                 expired or not yet valid"
-            );
-        },
-        database_runtime::TlsBundleValidity::Expired(expired) => {
-            tracing::error!(
-                remaining_seconds = 0_u64,
-                expired_count = expired.count,
-                expired_at = %expired.latest_not_after,
-                total_certificates,
-                "PostgreSQL TLS CA certificate has expired"
-            );
-        },
-        database_runtime::TlsBundleValidity::NotYetValid(not_yet_valid) => {
-            tracing::error!(
-                remaining_seconds = 0_u64,
-                not_yet_valid_count = not_yet_valid.count,
-                not_before = %not_yet_valid.earliest_not_before,
-                total_certificates,
-                "PostgreSQL TLS CA certificate is not yet valid"
-            );
-        },
+            },
+            database_runtime::TlsBundleValidity::Expired(expired) => {
+                assert_eq!(remaining_seconds, 0);
+                assert_eq!(expired.count.get(), total_certificates);
+                tracing::error!(
+                    remaining_seconds,
+                    expired_count = expired.count,
+                    expired_at = %expired.latest_not_after,
+                    total_certificates,
+                    "{}",
+                    messages.expired,
+                );
+            },
+            database_runtime::TlsBundleValidity::NotYetValid(not_yet_valid) => {
+                assert_eq!(remaining_seconds, 0);
+                assert_eq!(not_yet_valid.count.get(), total_certificates);
+                tracing::error!(
+                    remaining_seconds,
+                    not_yet_valid_count = not_yet_valid.count,
+                    not_before = %not_yet_valid.earliest_not_before,
+                    total_certificates,
+                    "{}",
+                    messages.not_yet_valid,
+                );
+            },
+        }
+    }
+}
+
+struct LndTlsExpiryObserver(TlsExpiryGauge);
+
+impl LndTlsExpiryObserver {
+    fn new(meter: &opentelemetry::metrics::Meter) -> Self {
+        let gauge = TlsExpiryGauge::new(meter, ObservedTlsBundle::Lnd);
+        assert_eq!(gauge.bundle, ObservedTlsBundle::Lnd);
+        Self(gauge)
+    }
+
+    fn observe(
+        &self,
+        certificate: &serialmint::lightning::LndTlsCertificate,
+        now: time::OffsetDateTime,
+    ) {
+        assert_eq!(self.0.bundle, ObservedTlsBundle::Lnd);
+        let pinned_count = certificate.certificates().len();
+        assert!(pinned_count >= 1);
+        let assessment = match certificate.assess_validity(now) {
+            Ok(assessment) => assessment,
+            Err(error) => {
+                self.0.gauge.record(0, &[]);
+                tracing::error!(%error, "LND TLS certificate validity could not be parsed");
+                return;
+            },
+        };
+        assert_eq!(assessment.total(), pinned_count);
+        self.0.observe(assessment);
+    }
+}
+
+struct DatabaseTlsExpiryObserver(TlsExpiryGauge);
+
+impl DatabaseTlsExpiryObserver {
+    fn new(meter: &opentelemetry::metrics::Meter) -> Self {
+        let gauge = TlsExpiryGauge::new(meter, ObservedTlsBundle::PostgresCa);
+        assert_eq!(gauge.bundle, ObservedTlsBundle::PostgresCa);
+        Self(gauge)
+    }
+
+    fn observe(&self, certificate: &database_runtime::TlsCertificate, now: time::OffsetDateTime) {
+        assert_eq!(self.0.bundle, ObservedTlsBundle::PostgresCa);
+        let assessment = certificate.assess_validity(now);
+        assert!(assessment.total() >= 1);
+        self.0.observe(assessment);
     }
 }
 
@@ -1084,7 +1193,7 @@ u7DF
             .with_periodic_exporter(exporter.clone())
             .build();
         let meter = provider.meter("test");
-        let gauge = crate::build_lnd_tls_expiry_gauge(&meter);
+        let observer = crate::LndTlsExpiryObserver::new(&meter);
 
         let dual: serialmint::lightning::LndTlsCertificate =
             base64::engine::general_purpose::STANDARD
@@ -1116,52 +1225,49 @@ u7DF
             let healthy_now = earlier.not_after
                 - serialmint::lightning::TLS_CERTIFICATE_EXPIRY_WARNING_WINDOW
                 - time::Duration::seconds(10);
-            crate::observe_lnd_tls_certificate(&gauge, &dual, healthy_now);
+            observer.observe(&dual, healthy_now);
             let expected_healthy =
                 u64::try_from(earlier.not_after.unix_timestamp() - healthy_now.unix_timestamp())
                     .unwrap();
             assert_eq!(last_lnd_tls_gauge_value(&exporter, &provider), expected_healthy);
             assert_eq!(buffer.0.lock().unwrap().as_slice(), b"");
 
-            crate::observe_lnd_tls_certificate(&gauge, &dual_reversed, healthy_now);
+            observer.observe(&dual_reversed, healthy_now);
             assert_eq!(last_lnd_tls_gauge_value(&exporter, &provider), expected_healthy);
             assert_eq!(buffer.0.lock().unwrap().as_slice(), b"");
 
-            crate::observe_lnd_tls_certificate(&gauge, &dual, later.not_before);
+            observer.observe(&dual, later.not_before);
             let expected_at_start =
                 u64::try_from(later.not_after.unix_timestamp() - later.not_before.unix_timestamp())
                     .unwrap();
             assert_eq!(last_lnd_tls_gauge_value(&exporter, &provider), expected_at_start);
             assert_eq!(buffer.0.lock().unwrap().as_slice(), b"");
 
-            crate::observe_lnd_tls_certificate(
-                &gauge,
-                &dual,
-                later.not_before - time::Duration::seconds(1),
-            );
+            observer.observe(&dual, later.not_before - time::Duration::seconds(1));
             assert_eq!(last_lnd_tls_gauge_value(&exporter, &provider), 0);
             let not_yet_logged = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
             assert_eq!(
                 not_yet_logged,
                 "ERROR serialmint: LND TLS certificate is not yet valid remaining_seconds=0 \
-                 not_before=2020-01-01 0:00:00.0 +00:00:00 pinned_certificates=2\n"
+                 not_yet_valid_count=2 not_before=2020-01-01 0:00:00.0 +00:00:00 \
+                 total_certificates=2\n"
             );
 
             buffer.0.lock().unwrap().clear();
             let warning_now = earlier.not_after - time::Duration::days(10);
-            crate::observe_lnd_tls_certificate(&gauge, &dual, warning_now);
+            observer.observe(&dual, warning_now);
             assert_eq!(last_lnd_tls_gauge_value(&exporter, &provider), 10 * 86_400);
             let logged = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
             assert_eq!(
                 logged,
                 " WARN serialmint: LND TLS certificate expires soon remaining_seconds=864000 \
                  remaining_days=10 not_after=2040-08-27 23:43:41.0 +00:00:00 \
-                 pinned_certificates=2\n"
+                 active_certificates=2 total_certificates=2\n"
             );
 
             buffer.0.lock().unwrap().clear();
             let stale_now = earlier.not_after + time::Duration::seconds(5);
-            crate::observe_lnd_tls_certificate(&gauge, &dual, stale_now);
+            observer.observe(&dual, stale_now);
             let expected_later =
                 u64::try_from(later.not_after.unix_timestamp() - stale_now.unix_timestamp())
                     .unwrap();
@@ -1172,34 +1278,36 @@ u7DF
                 format!(
                     " WARN serialmint: expired LND TLS certificate remains pinned alongside a \
                      valid certificate expired_count=1 expired_at=2040-08-27 23:43:41.0 +00:00:00 \
-                     remaining_seconds={expected_later} not_after=2049-12-31 23:59:59.0 \
-                     +00:00:00\n"
+                     remaining_seconds={expected_later} not_after=2049-12-31 23:59:59.0 +00:00:00 \
+                     active_certificates=1 total_certificates=2\n"
                 )
             );
 
             buffer.0.lock().unwrap().clear();
-            crate::observe_lnd_tls_certificate(&gauge, &dual, later.not_after);
+            observer.observe(&dual, later.not_after);
             assert_eq!(last_lnd_tls_gauge_value(&exporter, &provider), 0);
             let boundary_logged = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
             assert_eq!(
                 boundary_logged,
                 " WARN serialmint: LND TLS certificate expires soon remaining_seconds=0 \
-                 remaining_days=0 not_after=2049-12-31 23:59:59.0 +00:00:00 \
-                 pinned_certificates=2\n \
+                 remaining_days=0 not_after=2049-12-31 23:59:59.0 +00:00:00 active_certificates=1 \
+                 total_certificates=2\n \
                  WARN serialmint: expired LND TLS certificate remains pinned alongside a valid \
                  certificate expired_count=1 expired_at=2040-08-27 23:43:41.0 +00:00:00 \
-                 remaining_seconds=0 not_after=2049-12-31 23:59:59.0 +00:00:00\n"
+                 remaining_seconds=0 not_after=2049-12-31 23:59:59.0 +00:00:00 \
+                 active_certificates=1 total_certificates=2\n"
             );
 
             buffer.0.lock().unwrap().clear();
             let expired_now = later.not_after + time::Duration::seconds(1);
-            crate::observe_lnd_tls_certificate(&gauge, &dual, expired_now);
+            observer.observe(&dual, expired_now);
             assert_eq!(last_lnd_tls_gauge_value(&exporter, &provider), 0);
             let expired_logged = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
             assert_eq!(
                 expired_logged,
                 "ERROR serialmint: LND TLS certificate has expired remaining_seconds=0 \
-                 expired_at=2049-12-31 23:59:59.0 +00:00:00 pinned_certificates=2\n"
+                 expired_count=2 expired_at=2049-12-31 23:59:59.0 +00:00:00 \
+                 total_certificates=2\n"
             );
 
             buffer.0.lock().unwrap().clear();
@@ -1208,42 +1316,36 @@ u7DF
             let subsecond_warn_now = earlier.not_after
                 - serialmint::lightning::TLS_CERTIFICATE_EXPIRY_WARNING_WINDOW
                 + time::Duration::milliseconds(500);
-            crate::observe_lnd_tls_certificate(&gauge, &single, subsecond_warn_now);
+            observer.observe(&single, subsecond_warn_now);
             assert_eq!(last_lnd_tls_gauge_value(&exporter, &provider), 30 * 86_400);
             let single_warn = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
             assert_eq!(
                 single_warn,
                 " WARN serialmint: LND TLS certificate expires soon remaining_seconds=2592000 \
                  remaining_days=30 not_after=2040-08-27 23:43:41.0 +00:00:00 \
-                 pinned_certificates=1\n"
+                 active_certificates=1 total_certificates=1\n"
             );
 
             buffer.0.lock().unwrap().clear();
-            crate::observe_lnd_tls_certificate(
-                &gauge,
-                &single,
-                earlier.not_before - time::Duration::seconds(1),
-            );
+            observer.observe(&single, earlier.not_before - time::Duration::seconds(1));
             assert_eq!(last_lnd_tls_gauge_value(&exporter, &provider), 0);
             let single_not_yet = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
             assert_eq!(
                 single_not_yet,
                 "ERROR serialmint: LND TLS certificate is not yet valid remaining_seconds=0 \
-                 not_before=2026-12-19 23:43:41.0 +00:00:00 pinned_certificates=1\n"
+                 not_yet_valid_count=1 not_before=2026-12-19 23:43:41.0 +00:00:00 \
+                 total_certificates=1\n"
             );
 
             buffer.0.lock().unwrap().clear();
-            crate::observe_lnd_tls_certificate(
-                &gauge,
-                &single,
-                earlier.not_after + time::Duration::seconds(1),
-            );
+            observer.observe(&single, earlier.not_after + time::Duration::seconds(1));
             assert_eq!(last_lnd_tls_gauge_value(&exporter, &provider), 0);
             let single_expired = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
             assert_eq!(
                 single_expired,
                 "ERROR serialmint: LND TLS certificate has expired remaining_seconds=0 \
-                 expired_at=2040-08-27 23:43:41.0 +00:00:00 pinned_certificates=1\n"
+                 expired_count=1 expired_at=2040-08-27 23:43:41.0 +00:00:00 \
+                 total_certificates=1\n"
             );
 
             let expired_2021_pem = "\
@@ -1268,34 +1370,26 @@ mx1J1A==
             let old_validity = gapped.validities().unwrap()[0];
 
             buffer.0.lock().unwrap().clear();
-            crate::observe_lnd_tls_certificate(
-                &gauge,
-                &gapped,
-                old_validity.not_after - time::Duration::days(5),
-            );
+            observer.observe(&gapped, old_validity.not_after - time::Duration::days(5));
             assert_eq!(last_lnd_tls_gauge_value(&exporter, &provider), 5 * 86_400);
             let future_expiring = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
             assert_eq!(
                 future_expiring,
                 " WARN serialmint: LND TLS certificate expires soon remaining_seconds=432000 \
-                 remaining_days=5 not_after=2021-01-01 0:00:00.0 +00:00:00 \
-                 pinned_certificates=2\n"
+                 remaining_days=5 not_after=2021-01-01 0:00:00.0 +00:00:00 active_certificates=1 \
+                 total_certificates=2\n"
             );
 
             buffer.0.lock().unwrap().clear();
-            crate::observe_lnd_tls_certificate(
-                &gauge,
-                &gapped,
-                old_validity.not_after + time::Duration::days(1),
-            );
+            observer.observe(&gapped, old_validity.not_after + time::Duration::days(1));
             assert_eq!(last_lnd_tls_gauge_value(&exporter, &provider), 0);
             let gapped_logged = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
             assert_eq!(
                 gapped_logged,
                 "ERROR serialmint: LND TLS certificate has expired and remaining pinned \
-                 certificate is not yet valid remaining_seconds=0 expired_at=2021-01-01 \
-                 0:00:00.0 +00:00:00 not_before=2026-12-19 23:43:41.0 +00:00:00 \
-                 pinned_certificates=2\n"
+                 certificate is not yet valid remaining_seconds=0 expired_count=1 \
+                 expired_at=2021-01-01 0:00:00.0 +00:00:00 not_yet_valid_count=1 \
+                 not_before=2026-12-19 23:43:41.0 +00:00:00 total_certificates=2\n"
             );
 
             buffer.0.lock().unwrap().clear();
@@ -1304,7 +1398,7 @@ mx1J1A==
                     .encode("-----BEGIN CERTIFICATE-----\nZmFrZQ==\n-----END CERTIFICATE-----\n")
                     .parse()
                     .unwrap();
-            crate::observe_lnd_tls_certificate(&gauge, &invalid_der, healthy_now);
+            observer.observe(&invalid_der, healthy_now);
             assert_eq!(last_lnd_tls_gauge_value(&exporter, &provider), 0);
             let invalid_logged = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
             assert!(
@@ -1324,7 +1418,7 @@ mx1J1A==
             .with_periodic_exporter(exporter.clone())
             .build();
         let meter = provider.meter("test");
-        let gauge = crate::build_lnd_tls_expiry_gauge(&meter);
+        let observer = crate::LndTlsExpiryObserver::new(&meter);
 
         let cert: serialmint::lightning::LndTlsCertificate =
             base64::engine::general_purpose::STANDARD.encode(LATER_CERT_PEM).parse().unwrap();
@@ -1332,7 +1426,7 @@ mx1J1A==
         let handle = tokio::spawn(crate::watch_tls_expiry(
             std::time::Duration::from_mins(1),
             stop,
-            move |now| crate::observe_lnd_tls_certificate(&gauge, &cert, now),
+            move |now| observer.observe(&cert, now),
         ));
         tokio::task::yield_now().await;
         tokio::time::advance(std::time::Duration::from_secs(61)).await;
@@ -1394,7 +1488,7 @@ mx1J1A==
             .with_periodic_exporter(exporter.clone())
             .build();
         let meter = provider.meter("test");
-        let gauge = crate::build_database_tls_expiry_gauge(&meter);
+        let observer = crate::DatabaseTlsExpiryObserver::new(&meter);
 
         let single = database_runtime::TlsCertificate::from_pem(EARLIER_CERT_PEM).unwrap();
         let bundle = database_runtime::TlsCertificate::from_pem(&format!(
@@ -1420,6 +1514,7 @@ mx1J1A==
         };
         let subscriber = tracing_subscriber::fmt()
             .with_ansi(false)
+            .without_time()
             .with_max_level(tracing::Level::WARN)
             .with_writer(make_writer)
             .finish();
@@ -1431,7 +1526,7 @@ mx1J1A==
                         .unwrap(),
                 )
                 - time::Duration::seconds(10);
-            crate::observe_database_tls_certificate(&gauge, &single, healthy_now);
+            observer.observe(&single, healthy_now);
             let expected_single =
                 u64::try_from(earlier.not_after.unix_timestamp() - healthy_now.unix_timestamp())
                     .unwrap();
@@ -1442,7 +1537,7 @@ mx1J1A==
             assert_eq!(buffer.0.lock().unwrap().as_slice(), b"");
 
             let active_plus_future_now = old.not_before + time::Duration::days(10);
-            crate::observe_database_tls_certificate(&gauge, &gapped, active_plus_future_now);
+            observer.observe(&gapped, active_plus_future_now);
             let expected_old = u64::try_from(
                 old.not_after.unix_timestamp() - active_plus_future_now.unix_timestamp(),
             )
@@ -1453,93 +1548,89 @@ mx1J1A==
             );
             assert_eq!(buffer.0.lock().unwrap().as_slice(), b"");
 
-            crate::observe_database_tls_certificate(&gauge, &bundle, healthy_now);
+            observer.observe(&bundle, healthy_now);
             assert_eq!(
                 last_gauge_value(&exporter, &provider, crate::DATABASE_TLS_EXPIRY_METRIC),
                 expected_single,
             );
             let stale_logged = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
-            assert!(stale_logged.contains("WARN"), "{stale_logged}");
-            assert!(
-                stale_logged.contains("expired PostgreSQL TLS CA certificate remains configured"),
-                "{stale_logged}",
+            let expected_stale_logged = format!(
+                " WARN serialmint: expired PostgreSQL TLS CA certificate remains configured \
+                 alongside active certificates expired_count=1 expired_at=2021-01-01 0:00:00.0 \
+                 +00:00:00 remaining_seconds={expected_single} not_after=2040-08-27 23:43:41.0 \
+                 +00:00:00 active_certificates=2 total_certificates=3\n"
             );
-            assert!(!stale_logged.contains("expires soon"), "{stale_logged}");
+            assert_eq!(stale_logged, expected_stale_logged);
 
             buffer.0.lock().unwrap().clear();
-            crate::observe_database_tls_certificate(&gauge, &bundle_reversed, healthy_now);
+            observer.observe(&bundle_reversed, healthy_now);
             assert_eq!(
                 last_gauge_value(&exporter, &provider, crate::DATABASE_TLS_EXPIRY_METRIC),
                 expected_single,
             );
+            let reversed_logged = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+            assert_eq!(reversed_logged, expected_stale_logged);
 
             buffer.0.lock().unwrap().clear();
             let warning_now = earlier.not_after - time::Duration::days(10);
-            crate::observe_database_tls_certificate(&gauge, &bundle, warning_now);
+            observer.observe(&bundle, warning_now);
             assert_eq!(
                 last_gauge_value(&exporter, &provider, crate::DATABASE_TLS_EXPIRY_METRIC),
                 10 * 86_400,
             );
             let warn_logged = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
-            assert!(warn_logged.contains("WARN"), "{warn_logged}");
-            assert!(
-                warn_logged.contains("PostgreSQL TLS CA certificate expires soon"),
-                "{warn_logged}",
-            );
-            assert!(
-                warn_logged.contains("expired PostgreSQL TLS CA certificate remains configured"),
-                "{warn_logged}",
+            assert_eq!(
+                warn_logged,
+                " WARN serialmint: PostgreSQL TLS CA certificate expires soon \
+                 remaining_seconds=864000 remaining_days=10 not_after=2040-08-27 23:43:41.0 \
+                 +00:00:00 active_certificates=2 total_certificates=3\n \
+                 WARN serialmint: expired PostgreSQL TLS CA certificate remains configured \
+                 alongside active certificates expired_count=1 expired_at=2021-01-01 0:00:00.0 \
+                 +00:00:00 remaining_seconds=864000 not_after=2040-08-27 23:43:41.0 +00:00:00 \
+                 active_certificates=2 total_certificates=3\n"
             );
 
             buffer.0.lock().unwrap().clear();
-            crate::observe_database_tls_certificate(
-                &gauge,
-                &gapped,
-                old.not_after + time::Duration::days(1),
-            );
+            observer.observe(&gapped, old.not_after + time::Duration::days(1));
             assert_eq!(
                 last_gauge_value(&exporter, &provider, crate::DATABASE_TLS_EXPIRY_METRIC),
                 0,
             );
             let gapped_logged = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
-            assert!(gapped_logged.contains("ERROR"), "{gapped_logged}");
-            assert!(
-                gapped_logged.contains("PostgreSQL TLS CA bundle has no valid certificate"),
-                "{gapped_logged}",
+            assert_eq!(
+                gapped_logged,
+                "ERROR serialmint: PostgreSQL TLS CA bundle has no valid certificate: configured \
+                 certificates are expired or not yet valid remaining_seconds=0 expired_count=1 \
+                 expired_at=2021-01-01 0:00:00.0 +00:00:00 not_yet_valid_count=1 \
+                 not_before=2026-12-19 23:43:41.0 +00:00:00 total_certificates=2\n"
             );
 
             buffer.0.lock().unwrap().clear();
-            crate::observe_database_tls_certificate(
-                &gauge,
-                &bundle,
-                later.not_after + time::Duration::seconds(1),
-            );
+            observer.observe(&bundle, later.not_after + time::Duration::seconds(1));
             assert_eq!(
                 last_gauge_value(&exporter, &provider, crate::DATABASE_TLS_EXPIRY_METRIC),
                 0,
             );
             let all_expired_logged = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
-            assert!(all_expired_logged.contains("ERROR"), "{all_expired_logged}");
-            assert!(
-                all_expired_logged.contains("PostgreSQL TLS CA certificate has expired"),
-                "{all_expired_logged}",
+            assert_eq!(
+                all_expired_logged,
+                "ERROR serialmint: PostgreSQL TLS CA certificate has expired remaining_seconds=0 \
+                 expired_count=3 expired_at=2049-12-31 23:59:59.0 +00:00:00 \
+                 total_certificates=3\n"
             );
 
             buffer.0.lock().unwrap().clear();
-            crate::observe_database_tls_certificate(
-                &gauge,
-                &bundle,
-                later.not_before - time::Duration::seconds(1),
-            );
+            observer.observe(&bundle, later.not_before - time::Duration::seconds(1));
             assert_eq!(
                 last_gauge_value(&exporter, &provider, crate::DATABASE_TLS_EXPIRY_METRIC),
                 0,
             );
             let all_future_logged = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
-            assert!(all_future_logged.contains("ERROR"), "{all_future_logged}");
-            assert!(
-                all_future_logged.contains("PostgreSQL TLS CA certificate is not yet valid"),
-                "{all_future_logged}",
+            assert_eq!(
+                all_future_logged,
+                "ERROR serialmint: PostgreSQL TLS CA certificate is not yet valid \
+                 remaining_seconds=0 not_yet_valid_count=3 not_before=2020-01-01 0:00:00.0 \
+                 +00:00:00 total_certificates=3\n"
             );
         });
     }
@@ -1553,14 +1644,14 @@ mx1J1A==
             .with_periodic_exporter(exporter.clone())
             .build();
         let meter = provider.meter("test");
-        let gauge = crate::build_database_tls_expiry_gauge(&meter);
+        let observer = crate::DatabaseTlsExpiryObserver::new(&meter);
 
         let cert = database_runtime::TlsCertificate::from_pem(LATER_CERT_PEM).unwrap();
         let (stop, guard) = stop::new();
         let handle = tokio::spawn(crate::watch_tls_expiry(
             std::time::Duration::from_mins(1),
             stop,
-            move |now| crate::observe_database_tls_certificate(&gauge, &cert, now),
+            move |now| observer.observe(&cert, now),
         ));
         tokio::task::yield_now().await;
         tokio::time::advance(std::time::Duration::from_secs(61)).await;
