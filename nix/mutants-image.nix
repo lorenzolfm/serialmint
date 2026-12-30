@@ -37,6 +37,8 @@ let
     ]
     ++ (serialmintMutants.scope or [ ]);
 
+  packageArgs = lib.filter (lib.hasPrefix "--package=") serialmintMutants.scope;
+
   vendor = craneLib.vendorCargoDeps { cargoLock = ../Cargo.lock; };
 
   tools = [
@@ -73,7 +75,7 @@ let
 
         cd "$out/workspace"
         cargo metadata --offline --locked --format-version 1 > /dev/null
-        cargo mutants --list ${lib.escapeShellArgs scopeArgs} > "$TMPDIR/mutants"
+        cargo mutants --list --shard 0/1 ${lib.escapeShellArgs scopeArgs} > "$TMPDIR/mutants"
         test -s "$TMPDIR/mutants"
       '';
 
@@ -258,7 +260,7 @@ let
         CARGO_TARGET_DIR="$TMPDIR/target" \
         CARGO_PROFILE_TEST_DEBUG=0 \
         CARGO_INCREMENTAL=0 \
-          cargo mutants --list ${lib.escapeShellArgs scopeArgs} > "$TMPDIR/mutants-list"
+          cargo mutants --list --shard 0/1 ${lib.escapeShellArgs scopeArgs} > "$TMPDIR/mutants-list"
         test -s "$TMPDIR/mutants-list"
         HOME="$TMPDIR" \
         CARGO_NET_OFFLINE=true \
@@ -267,6 +269,7 @@ let
         CARGO_INCREMENTAL=0 \
           cargo nextest run --offline --locked \
             --package ${lib.escapeShellArg serialmintMutants.package} \
+            ${lib.escapeShellArgs packageArgs} \
             --profile=default
 
         touch "$out"
