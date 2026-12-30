@@ -2,6 +2,7 @@
 	import { onMount } from 'svelte';
 	import Field from '#lib/components/Field.svelte';
 	import {
+		assertExpiryPresets,
 		checkExpiry,
 		maxExpiryMinuteMs,
 		nextWholeMinuteMs,
@@ -13,7 +14,7 @@
 	interface Props {
 		label?: string;
 		value?: string;
-		activePreset?: string | null;
+		defaultPreset?: string;
 		nowMs?: number;
 		presets: readonly ExpiryPreset[];
 		options: ExpiryOptions;
@@ -22,15 +23,19 @@
 		oninput?: () => void;
 	}
 
-	function describedBy(existing: string | undefined, extra: string | null): string | undefined {
-		const ids = [...(extra === null ? [] : [extra]), ...(existing === undefined ? [] : [existing])];
-		return ids.length === 0 ? undefined : ids.join(' ');
+	type PresetSelection =
+		| { readonly kind: 'initial' }
+		| { readonly kind: 'picked'; readonly label: string; readonly value: string }
+		| { readonly kind: 'manual' };
+
+	function assert(condition: boolean, message: string): asserts condition {
+		if (!condition) throw new RangeError(message);
 	}
 
 	let {
 		label = 'Ends at (UTC)',
 		value = $bindable(''),
-		activePreset = $bindable<string | null>(null),
+		defaultPreset,
 		nowMs = $bindable(Date.now()),
 		presets,
 		options,
@@ -40,9 +45,25 @@
 	}: Props = $props();
 
 	const rangeErrorId = $props.id();
+	let selection = $state<PresetSelection>({ kind: 'initial' });
 
+	let validPresets = $derived.by(() => {
+		assert(label.trim() !== '', 'label must not be blank');
+		if (maxHint !== undefined) assert(maxHint.trim() !== '', 'maxHint must not be blank');
+		assert(Number.isFinite(nowMs), 'nowMs must be finite');
+		assertExpiryPresets(presets, options.lifetimeMsMax, defaultPreset);
+		return presets;
+	});
 	let check = $derived(checkExpiry(value, nowMs, options));
 	let rangeError = $derived(check.kind === 'invalid' ? check.message : null);
+	let activePreset = $derived.by(() => {
+		if (check.kind !== 'valid') return null;
+		if (selection.kind === 'manual') return null;
+		if (selection.kind === 'picked') {
+			return selection.value === value ? selection.label : null;
+		}
+		return defaultPreset ?? null;
+	});
 	let clockHint = $derived(
 		maxHint === undefined
 			? `Times are in UTC · Now: ${utcClock(nowMs)}`
@@ -50,30 +71,40 @@
 	);
 
 	onMount(() => {
+		assert(CLOCK_TICK_MS > 0, 'CLOCK_TICK_MS must be positive');
 		const timer = setInterval(() => {
-			nowMs = Date.now();
+			const now = Date.now();
+			assert(Number.isFinite(now), 'nowMs must be finite');
+			nowMs = now;
 		}, CLOCK_TICK_MS);
 		return () => clearInterval(timer);
 	});
 
 	function pickPreset(preset: ExpiryPreset) {
 		const now = Date.now();
+		assert(Number.isFinite(now), 'nowMs must be finite');
+		const nextValue = presetExpiryLocal(preset, now, options);
 		nowMs = now;
-		value = presetExpiryLocal(preset.offsetMs, now, options.lifetimeMsMax);
-		activePreset = preset.label;
+		value = nextValue;
+		selection = { kind: 'picked', label: preset.label, value: nextValue };
 		oninput?.();
 	}
 
 	function handleInput() {
-		activePreset = null;
+		selection = { kind: 'manual' };
 		oninput?.();
 	}
 </script>
 
-<Field {label} error={rangeError === null ? error : null} hint={clockHint}>
+<Field
+	{label}
+	error={rangeError === null ? error : null}
+	errorDescribedBy={rangeError === null ? undefined : rangeErrorId}
+	hint={clockHint}
+>
 	{#snippet children(control)}
 		<div class="presets row" role="group" aria-label="Expiry presets">
-			{#each presets as preset (preset.label)}
+			{#each validPresets as preset (preset.label)}
 				<button
 					type="button"
 					class="compact"
@@ -90,11 +121,6 @@
 			required
 			min={utcLocal(nextWholeMinuteMs(nowMs))}
 			max={utcLocal(maxExpiryMinuteMs(nowMs, options.lifetimeMsMax))}
-			aria-invalid={error !== null || rangeError !== null ? 'true' : undefined}
-			aria-describedby={describedBy(
-				control['aria-describedby'],
-				rangeError === null ? null : rangeErrorId
-			)}
 			bind:value
 			oninput={handleInput}
 		/>

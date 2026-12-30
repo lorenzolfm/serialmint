@@ -35,7 +35,7 @@ test('keeps active preset across minute boundaries and clears it only on manual 
 	vi.setSystemTime(NOW);
 	render(UtcExpiryPicker, {
 		value: '2026-12-28T14:25',
-		activePreset: '24 hours',
+		defaultPreset: '24 hours',
 		nowMs: NOW.getTime(),
 		presets: PRESETS,
 		options: OPTIONS,
@@ -75,7 +75,7 @@ test('shows range alert, updates aria attributes, and clears interval on unmount
 	vi.setSystemTime(NOW);
 	const { unmount } = render(UtcExpiryPicker, {
 		value: '2026-12-28T14:25',
-		activePreset: '24 hours',
+		defaultPreset: '24 hours',
 		nowMs: NOW.getTime(),
 		presets: PRESETS,
 		options: OPTIONS
@@ -99,4 +99,43 @@ test('shows range alert, updates aria attributes, and clears interval on unmount
 
 	unmount();
 	expect(vi.getTimerCount()).toBe(0);
+});
+
+test('clears active preset when the chosen timestamp expires into the past', async () => {
+	vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+	vi.setSystemTime(NOW);
+	render(UtcExpiryPicker, {
+		value: '2026-12-27T15:25',
+		defaultPreset: '1 hour',
+		nowMs: NOW.getTime(),
+		presets: PRESETS,
+		options: OPTIONS
+	});
+
+	const oneHour = screen.getByRole('button', { name: '1 hour' });
+	const input = screen.getByLabelText<HTMLInputElement>('Ends at (UTC)');
+	expect(oneHour.getAttribute('aria-pressed')).toBe('true');
+
+	await vi.advanceTimersByTimeAsync(HOUR_MS);
+	expect(screen.getByRole('alert').textContent).toBe(OPTIONS.messages.past);
+	expect(input.getAttribute('aria-invalid')).toBe('true');
+	expect(oneHour.getAttribute('aria-pressed')).toBe('false');
+
+	await fireEvent.click(oneHour);
+	expect(screen.queryByRole('alert')).toBeNull();
+	expect(input.value).toBe('2026-12-27T16:25');
+	expect(oneHour.getAttribute('aria-pressed')).toBe('true');
+});
+
+test('rejects invalid preset configuration, unknown defaultPreset, and blank labels', () => {
+	const base = {
+		value: '2026-12-28T14:25',
+		nowMs: NOW.getTime(),
+		presets: PRESETS,
+		options: OPTIONS
+	};
+	expect(() => render(UtcExpiryPicker, { ...base, defaultPreset: 'unknown' })).toThrow(RangeError);
+	expect(() => render(UtcExpiryPicker, { ...base, presets: [] })).toThrow(RangeError);
+	expect(() => render(UtcExpiryPicker, { ...base, label: '   ' })).toThrow(RangeError);
+	expect(() => render(UtcExpiryPicker, { ...base, maxHint: '   ' })).toThrow(RangeError);
 });

@@ -16,7 +16,7 @@
 	import { api } from '#lib/api/client.ts';
 	import { UserError } from '#lib/api/failure.ts';
 	import type { Proof } from '#lib/api/webauthn.ts';
-	import { DAY_MS, checkExpiry, presetExpiryLocal } from '#lib/expiry.ts';
+	import { DAY_MS, assertExpiryPresets, checkExpiry, presetExpiryLocal } from '#lib/expiry.ts';
 	import type { ExpiryOptions, ExpiryPreset } from '#lib/expiry.ts';
 	import { ago, dateTime, short } from '#lib/format.ts';
 	import type { McpToken } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
@@ -47,6 +47,7 @@
 		DEFAULT_PRESET,
 		{ label: '30 days', offsetMs: 30 * DAY_MS }
 	];
+	assertExpiryPresets(PRESETS, LIFE_MS_MAX, DEFAULT_PRESET.label);
 	const LEAVE_PROMPT = 'Leave without saving this MCP token? It is never shown again.';
 	const MCP_ENDPOINT = 'POST /mcp';
 	const MCP_HEADER = 'Authorization: Bearer ${SERIALMINT_MCP_TOKEN}';
@@ -79,7 +80,6 @@
 				readonly kind: 'creating';
 				name: string;
 				until: string;
-				activePreset: string | null;
 				nameError: string | null;
 				untilError: string | null;
 				nowMs: number;
@@ -134,8 +134,7 @@
 		flow = {
 			kind: 'creating',
 			name: '',
-			until: presetExpiryLocal(DEFAULT_PRESET.offsetMs, nowMs, LIFE_MS_MAX),
-			activePreset: DEFAULT_PRESET.label,
+			until: presetExpiryLocal(DEFAULT_PRESET, nowMs, EXPIRY_OPTIONS),
 			nameError: null,
 			untilError: null,
 			nowMs,
@@ -441,7 +440,7 @@
 		</Field>
 		<UtcExpiryPicker
 			bind:value={draft.until}
-			bind:activePreset={draft.activePreset}
+			defaultPreset={DEFAULT_PRESET.label}
 			bind:nowMs={draft.nowMs}
 			presets={PRESETS}
 			options={EXPIRY_OPTIONS}

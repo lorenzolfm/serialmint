@@ -12,7 +12,13 @@
 	import type { Method } from '#lib/api/client.ts';
 	import { failureOf, UserError } from '#lib/api/failure.ts';
 	import type { Proof } from '#lib/api/webauthn.ts';
-	import { DAY_MS, HOUR_MS, MINUTE_MS, checkExpiry, presetExpiryLocal } from '#lib/expiry.ts';
+	import {
+		DAY_MS,
+		HOUR_MS,
+		assertExpiryPresets,
+		checkExpiry,
+		presetExpiryLocal
+	} from '#lib/expiry.ts';
 	import type { ExpiryOptions, ExpiryPreset } from '#lib/expiry.ts';
 	import { dateTime, short } from '#lib/format.ts';
 	import type { Permission } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
@@ -52,13 +58,7 @@
 	}
 
 	type ExpiryDraft =
-		| { readonly kind: 'never' }
-		| {
-				readonly kind: 'until';
-				raw: string;
-				activePreset: string | null;
-				error: string | null;
-		  };
+		{ readonly kind: 'never' } | { readonly kind: 'until'; raw: string; error: string | null };
 
 	type EditRestriction = 'deactivated' | 'own' | null;
 
@@ -81,11 +81,7 @@
 		if (!condition) throw new RangeError(message);
 	}
 
-	assert(EXPIRY_MS_MAX > MINUTE_MS, 'EXPIRY_MS_MAX must exceed one minute');
-	for (const preset of PRESETS) {
-		assert(preset.offsetMs >= MINUTE_MS, 'preset offset must be at least one minute');
-		assert(preset.offsetMs <= EXPIRY_MS_MAX, 'preset offset must not exceed EXPIRY_MS_MAX');
-	}
+	assertExpiryPresets(PRESETS, EXPIRY_MS_MAX, DEFAULT_PRESET.label);
 
 	let {
 		publicId,
@@ -186,12 +182,12 @@
 	function setEnds(checked: boolean) {
 		if (dialog.kind !== 'granting') return;
 		const nowMs = Date.now();
+		assert(Number.isFinite(nowMs), 'nowMs must be finite');
 		dialog.nowMs = nowMs;
 		dialog.expiry = checked
 			? {
 					kind: 'until',
-					raw: presetExpiryLocal(DEFAULT_PRESET.offsetMs, nowMs, EXPIRY_MS_MAX),
-					activePreset: DEFAULT_PRESET.label,
+					raw: presetExpiryLocal(DEFAULT_PRESET, nowMs, EXPIRY_OPTIONS),
 					error: null
 				}
 			: { kind: 'never' };
@@ -450,7 +446,7 @@
 				<div class="expiry-panel stack">
 					<UtcExpiryPicker
 						bind:value={until.raw}
-						bind:activePreset={until.activePreset}
+						defaultPreset={DEFAULT_PRESET.label}
 						bind:nowMs={grant.nowMs}
 						presets={PRESETS}
 						options={EXPIRY_OPTIONS}
