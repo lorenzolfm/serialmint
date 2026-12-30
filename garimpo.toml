@@ -62,8 +62,21 @@ image = "ghcr.io/lorenzolfm/serialmint-mutants:main"
 nix_flake_attr = "mutantsImage"
 tool = "cargo_mutants"
 package = "cashu"
-scope = ["--test-workspace=false", "--jobs", "4"]
-default_duration_seconds = 7200
+scope = [
+  "--package=blind_index",
+  "--package=keytext",
+  "--package=mcp",
+  "--package=password",
+  "--package=seal",
+  "--package=stop",
+  "--package=telemetry",
+  "--package=totp",
+  "--package=webauthn",
+  "--test-workspace=false",
+  "--sharding=round-robin",
+  "--jobs=2",
+]
+default_duration_seconds = 900
 default_overrun_policy = "allow_overrun"
 cpu_millicores = 8000
 memory_mib = 4096

@@ -162,8 +162,8 @@ checkout is gone, even with idle cleanup disabled. Use `dev test-stop` for immed
   nix build --no-update-lock-file .#checks.<system>.fuzzImage
   ```
 - **Build and verify the offline `cargo-mutants` image** (Linux; vendors crates and checks
-  offline `cargo mutants --list` and `cargo nextest run --offline --locked --package cashu` with
-  `.cargo/mutants.toml`):
+  `cargo mutants --list` and `cargo nextest run --offline --locked` for the packages in
+  `garimpo.toml`):
   ```sh
   nix build --no-update-lock-file .#mutantsImage
   nix build --no-update-lock-file .#checks.<system>.mutantsImage
@@ -314,7 +314,7 @@ the other gates of a pull request:
   checked against `garimpo.toml`.
 - `mutantsImage` (Linux): offline `/workspace` with vendored crates, `.cargo/mutants.toml`,
   `.config/nextest.toml`, and `garimpo-job-run`, verified with offline `cargo mutants --list` and
-  `cargo nextest run --offline --locked --package cashu`.
+  `cargo nextest run --offline --locked` for the target packages.
 - `package` and `adminWeb` (macOS, which builds no image): `.#default` and `.#adminWeb`.
 
 A flake check sees one commit and no base, and no network. The steps in `ci.toml` cover what that
@@ -331,7 +331,7 @@ leaves out, on every garimpo run:
 One more step, `filters`, runs on pull requests that change how the checks are built (its
 `when.paths`) and in manual runs. It never runs on a push, so no deploy waits for it. GitHub runs
 the same two builds every night on `main` (`.github/workflows/filters.yml`). Root `garimpo.toml`
-declares the scheduled `[[fuzz_targets]]` and `[[mutation_targets]]` for Garimpo, and
+declares the `[[fuzz_targets]]` and `[[mutation_targets]]` for Garimpo, and
 `.github/workflows/garimpo-images.yml` publishes `ghcr.io/lorenzolfm/serialmint-fuzz:main` and
 `ghcr.io/lorenzolfm/serialmint-mutants:main` (plus `sha-<commit>` tags) on pushes to `main`.
 See [What each check reads](#what-each-check-reads).
@@ -341,6 +341,27 @@ These stay on GitHub only: `dev mutants --in-diff` (`mutants`), the `main`-only 
 (`dev-cache`, `deps-cache`, `mutants-cache`, `prune-nix-caches`), the fork-PR fallback
 (`fork-check`), the site's container build and deploy (`site.yml`), and the scheduled
 `security.yml` and `filters.yml` workflows.
+
+### Garimpo mutation target
+
+For [`serialmint-mutants`](garimpo.toml), use seven round-robin shards on the desktop batch
+lane, one per idle night. Set the count on the Garimpo schedule when enabling it. Garimpo
+supplies `--shard 0/7` through `--shard 6/7` in turn. A fixed `--shard` in `scope` would
+repeat the same shard. The image check uses `--shard 0/1` to list the whole target.
+
+On 2026-12-30 the expanded target on `d5772204` had 1,475 mutants across ten packages
+(210 or 211 per shard). With Garimpo's rootless Podman settings on the desktop, shard
+`0/7` took 5 min 55 s and peaked at 2,448 MiB with an 8 GiB ceiling. Shard `1/7` took
+6 min 23 s and peaked at 2,289 MiB with the proposed 4 GiB ceiling. Both produced
+211 outcomes with diffs and no survivors or timeouts.
+
+Two mutation jobs can each run four nextest threads on the eight CPUs. The 4 GiB limit
+includes the build directories on tmpfs. The 15-minute slot leaves room for slower tests
+and a cold build.
+
+Keep extra packages in `scope` as `--package=NAME` so the offline nextest check picks them
+up too. The `serialmint`, `database`, `database_runtime`, `features` and `handlers` test
+suites need Postgres. The separate `fuzz/` workspace runs in the fuzz image.
 
 ### The `lint` check
 
