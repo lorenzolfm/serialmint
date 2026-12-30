@@ -1,6 +1,7 @@
 use prost::Message as _;
 use tokio::io::AsyncReadExt as _;
 use tokio::io::AsyncWriteExt as _;
+use tracing_subscriber::layer::SubscriberExt as _;
 
 const WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -740,20 +741,65 @@ async fn a_tool_that_fails_says_so_without_why_and_is_logged_failed() {
     assert_eq!(setup.calls().await, [logged("list_keysets", "failed")]);
 }
 
+struct HttpRequests(tokio::sync::mpsc::Sender<Option<u64>>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for HttpRequests {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        if event.metadata().target() != "telemetry::requests" {
+            return;
+        }
+        let mut fields = HttpRequestFields::default();
+        event.record(&mut fields);
+        if fields.http {
+            match self.0.try_send(fields.status) {
+                Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {},
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                    panic!("more HTTP requests logged than expected");
+                },
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct HttpRequestFields {
+    http: bool,
+    status: Option<u64>,
+}
+
+impl tracing::field::Visit for HttpRequestFields {
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        if field.name() == "status" {
+            self.status = Some(value);
+        }
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" && format!("{value:?}") == "HTTP request" {
+            self.http = true;
+        }
+    }
+}
+
 async fn waiting_on_answer_lock(client: &tokio_postgres::Client) -> bool {
     let query = "SELECT EXISTS (
                      SELECT 1
                      FROM pg_locks
                      JOIN pg_stat_activity ON pg_stat_activity.pid = pg_locks.pid
-                     WHERE pg_locks.relation = 'mcp_call_answers'::regclass
+                     WHERE pg_locks.locktype = 'relation'
+                       AND pg_locks.relation = 'mcp_call_answers'::regclass
                        AND NOT pg_locks.granted
                        AND pg_stat_activity.datname = current_database()
+                       AND pg_stat_activity.application_name = 'test'
                  )";
     client.query_one(query, &[]).await.unwrap().get(0)
 }
 
 #[tokio::test]
 async fn a_call_whose_client_gives_up_is_still_answered_in_its_log() {
+    let (http_sent, mut http_received) = tokio::sync::mpsc::channel(4);
+    let subscriber = tracing_subscriber::registry().with(HttpRequests(http_sent));
+    let subscriber = tracing::subscriber::set_default(subscriber);
     let mut setup = setup().await;
     let token = setup.token("a token").await;
     let holder = setup.served.look().await.unwrap();
@@ -771,9 +817,15 @@ async fn a_call_whose_client_gives_up_is_still_answered_in_its_log() {
     tokio::select! {
         biased;
         answer = &mut call => panic!("answered before its outcome was logged: {answer:?}"),
-        waited = waiting => waited.unwrap(),
+        waited = waiting => waited.expect("the MCP call blocked on mcp_call_answers"),
     }
     drop(call);
+    let status = tokio::time::timeout(WAIT_MAX, http_received.recv())
+        .await
+        .expect("the server observed the client give up")
+        .expect("the HTTP request logger stays open");
+    assert_eq!(status, None, "answered before its outcome was logged");
+    drop(subscriber);
     holder.batch_execute("COMMIT").await.unwrap();
 
     let answered = tokio::time::timeout(WAIT_MAX, async {

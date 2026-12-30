@@ -388,7 +388,8 @@ async fn waiting_on_answer_lock(client: &tokio_postgres::Client) -> bool {
                      SELECT 1
                      FROM pg_locks
                      JOIN pg_stat_activity ON pg_stat_activity.pid = pg_locks.pid
-                     WHERE pg_locks.relation = 'mcp_call_answers'::regclass
+                     WHERE pg_locks.locktype = 'relation'
+                       AND pg_locks.relation = 'mcp_call_answers'::regclass
                        AND NOT pg_locks.granted
                        AND pg_stat_activity.datname = current_database()
                        AND pg_stat_activity.application_name = 'mcp'
@@ -423,10 +424,13 @@ async fn a_call_whose_client_gives_up_is_still_logged_and_measured() {
     tokio::select! {
         biased;
         answer = &mut asked => panic!("answered before its outcome was logged: {answer}"),
-        waited = waiting => waited.unwrap(),
+        waited = waiting => waited.unwrap_or_else(|_| {
+            let lines = booted.lines().join("\n");
+            panic!("the MCP call never waited on mcp_call_answers:\n{lines}");
+        }),
     }
     drop(asked);
-    let http = booted.line("HTTP request").await;
+    let http = booted.line(" HTTP request ").await;
     assert!(!http.contains("status="), "{http}");
     holder.batch_execute("COMMIT").await.unwrap();
 
