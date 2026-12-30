@@ -91,7 +91,7 @@
 	function handleDeactivated(publicId: string) {
 		assert(publicId.trim() !== '', 'deactivated admin publicId must not be empty');
 		knownDeactivatedIds.add(publicId);
-		if (session.can('ListAdmins')) void admins.refresh();
+		if (session.can('ListAdmins')) void admins.refreshSilently();
 	}
 
 	function pick(publicId: string) {
@@ -125,6 +125,7 @@
 			loading={admins.first.loading}
 			loadedAtMilliseconds={admins.first.snapshot?.loadedAtMilliseconds ?? null}
 			onrefresh={admins.refresh}
+			announce={false}
 		/>
 	{/if}
 </PageHead>

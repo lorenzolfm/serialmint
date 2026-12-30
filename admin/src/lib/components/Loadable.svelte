@@ -1,18 +1,30 @@
 <script lang="ts" generics="T">
+	import { untrack } from 'svelte';
 	import type { Snippet } from 'svelte';
-	import type { Loaded } from '#lib/state/loaded.svelte.ts';
+	import type { Loaded, Snapshot } from '#lib/state/loaded.svelte.ts';
 	import { notice } from '#lib/state/notice.svelte.ts';
 
-	interface Props {
+	type StatusAnnouncement<T> =
+		| { status?: undefined; announceInitial?: never }
+		| { status: (data: T) => string | null; announceInitial?: boolean };
+
+	type Props = StatusAnnouncement<T> & {
 		of: Loaded<T>;
 		what: string;
 		empty?: (data: T) => boolean;
 		nothing?: string;
-		status?: (data: T) => string | null;
-		announceInitial?: boolean;
 		retry?: () => Promise<void>;
 		children: Snippet<[T]>;
-	}
+	};
+
+	type Tracker<T> =
+		| { readonly kind: 'unset' }
+		| {
+				readonly kind: 'watching';
+				readonly target: Loaded<T>;
+				readonly initialSettled: boolean;
+				readonly lastSnapshot: Snapshot<T> | null;
+		  };
 
 	let {
 		of,
@@ -35,10 +47,15 @@
 		void subject;
 	});
 
-	let currentOf: Loaded<T> | null = null;
-	let wasLoading = false;
-	let lastSnapshot: typeof of.snapshot = null;
-	let settledInitial = false;
+	function announcementFor(data: T): string | null {
+		if (status === undefined) return null;
+		const emptyText = nothing?.trim() ?? '';
+		const raw = empty?.(data) && emptyText !== '' ? emptyText : status(data);
+		const trimmed = raw?.trim() ?? '';
+		return trimmed === '' ? null : trimmed;
+	}
+
+	let tracker: Tracker<T> = { kind: 'unset' };
 
 	$effect(() => {
 		const target = of;
@@ -46,40 +63,45 @@
 		const snapshot = target.snapshot;
 		const error = target.error;
 
-		if (target !== currentOf) {
-			currentOf = target;
-			wasLoading = loading;
-			lastSnapshot = loading ? null : snapshot;
-			settledInitial = !loading;
-			return;
-		}
+		untrack(() => {
+			if (tracker.kind === 'unset' || tracker.target !== target) {
+				tracker = {
+					kind: 'watching',
+					target,
+					initialSettled: !loading,
+					lastSnapshot: snapshot
+				};
+				if (
+					!loading &&
+					announceInitial &&
+					error === null &&
+					snapshot !== null &&
+					snapshot.source === 'refresh'
+				) {
+					const text = announcementFor(snapshot.data);
+					if (text !== null) notice.announce({ tone: 'good', text });
+				}
+				return;
+			}
 
-		if (loading) {
-			wasLoading = true;
-			return;
-		}
+			if (loading) return;
 
-		if (!wasLoading) {
-			lastSnapshot = snapshot;
-			return;
-		}
+			const isInitial = !tracker.initialSettled;
+			const changed = snapshot !== tracker.lastSnapshot;
+			tracker = {
+				kind: 'watching',
+				target,
+				initialSettled: true,
+				lastSnapshot: snapshot
+			};
 
-		wasLoading = false;
-		const initial = !settledInitial;
-		settledInitial = true;
+			if (error !== null || snapshot === null || !changed) return;
+			if (snapshot.source !== 'refresh') return;
+			if (isInitial && !announceInitial) return;
 
-		if (error !== null || snapshot === null || snapshot === lastSnapshot) return;
-		lastSnapshot = snapshot;
-
-		if (status === undefined || (initial && !announceInitial)) return;
-
-		const message =
-			empty?.(snapshot.data) && nothing !== undefined && nothing !== ''
-				? nothing
-				: status(snapshot.data);
-		if (message !== null && message !== '') {
-			notice.announce({ tone: 'good', text: message });
-		}
+			const text = announcementFor(snapshot.data);
+			if (text !== null) notice.announce({ tone: 'good', text });
+		});
 	});
 </script>
 

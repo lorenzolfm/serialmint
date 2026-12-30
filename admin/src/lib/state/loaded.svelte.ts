@@ -1,8 +1,11 @@
 import { failureOf } from '#lib/api/failure.ts';
 
-interface Snapshot<T> {
+export type SnapshotSource = 'refresh' | 'append' | 'silent';
+
+export interface Snapshot<T> {
 	readonly data: T;
 	readonly loadedAtMilliseconds: number;
+	readonly source: SnapshotSource;
 }
 
 export class Loaded<T> {
@@ -20,7 +23,11 @@ export class Loaded<T> {
 		return this.snapshot === null ? null : this.snapshot.data;
 	}
 
-	refresh = async (): Promise<void> => {
+	refresh = (): Promise<void> => this.#loadWith('refresh');
+
+	refreshSilently = (): Promise<void> => this.#loadWith('silent');
+
+	async #loadWith(source: 'refresh' | 'silent'): Promise<void> {
 		this.#controller?.abort();
 		const controller = new AbortController();
 		this.#controller = controller;
@@ -29,14 +36,14 @@ export class Loaded<T> {
 		try {
 			const data = await this.#load(controller.signal);
 			if (!controller.signal.aborted) {
-				this.snapshot = { data, loadedAtMilliseconds: Date.now() };
+				this.snapshot = { data, loadedAtMilliseconds: Date.now(), source };
 			}
 		} catch (error) {
 			if (!controller.signal.aborted) this.error = failureOf(error).message;
 		} finally {
 			if (!controller.signal.aborted) this.loading = false;
 		}
-	};
+	}
 
 	stop = (): void => {
 		this.#controller?.abort();
@@ -105,9 +112,9 @@ export class Paged<Row, Cursor> {
 		);
 	}
 
-	refresh = async (): Promise<void> => {
-		await this.first.refresh();
-	};
+	refresh = (): Promise<void> => this.first.refresh();
+
+	refreshSilently = (): Promise<void> => this.first.refreshSilently();
 
 	next = async (): Promise<NextOutcome> => {
 		if (this.first.loading || this.first.error !== null) return NEXT_IGNORED;
@@ -125,7 +132,8 @@ export class Paged<Row, Cursor> {
 			if (this.#ownsMore(controller) && this.first.snapshot === baseSnapshot) {
 				this.first.snapshot = {
 					data: { rows: [...baseSnapshot.data.rows, ...page.rows], next: page.next },
-					loadedAtMilliseconds: Date.now()
+					loadedAtMilliseconds: Date.now(),
+					source: 'append'
 				};
 				this.#more = MORE_IDLE;
 				return { kind: 'loaded', added: page.rows.length, endOfList: page.next === undefined };

@@ -150,6 +150,7 @@
 			loading={logs.first.loading}
 			loadedAtMilliseconds={logs.first.snapshot?.loadedAtMilliseconds ?? null}
 			onrefresh={logs.refresh}
+			announce={false}
 		/>
 	{/if}
 </PageHead>

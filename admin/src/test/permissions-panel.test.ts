@@ -289,6 +289,9 @@ test('GrantPermission warning uses a persistent alert region inside the dialog',
 	const alertRegion = modal.querySelector('[role="alert"]');
 	expect(alertRegion).not.toBeNull();
 	expect(alertRegion?.textContent?.trim()).toBe('');
+	expect(
+		Array.from(alertRegion?.childNodes ?? []).filter((node) => node.nodeType !== Node.COMMENT_NODE)
+	).toHaveLength(0);
 
 	await choose('Permission', 'GrantPermission', modal);
 	expect(modal.querySelector('[role="alert"]')).toBe(alertRegion);
@@ -333,7 +336,13 @@ test('expiry presets announce the formatted UTC time through the dialog live reg
 	expect(statusRegion?.textContent?.trim()).toBe('');
 
 	await press('1 hour', modal);
+	const firstAnnouncement = statusRegion?.firstElementChild;
+	expect(firstAnnouncement?.textContent).toBe('Expiry set to 2026-12-27 15:25 UTC.');
+
+	await press('1 hour', modal);
 	expect(statusRegion?.textContent?.trim()).toBe('Expiry set to 2026-12-27 15:25 UTC.');
+	expect(statusRegion?.firstElementChild).not.toBe(firstAnnouncement);
+	expect(firstAnnouncement?.isConnected).toBe(false);
 
 	await tick('End it at a set time', modal);
 	expect(statusRegion?.textContent?.trim()).toBe('');

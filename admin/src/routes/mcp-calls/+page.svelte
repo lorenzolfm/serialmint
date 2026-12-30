@@ -268,6 +268,7 @@
 			loading={calls.first.loading}
 			loadedAtMilliseconds={calls.first.snapshot?.loadedAtMilliseconds ?? null}
 			onrefresh={calls.refresh}
+			announce={false}
 		/>
 	{/if}
 </PageHead>

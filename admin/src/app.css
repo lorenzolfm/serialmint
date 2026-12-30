@@ -114,7 +114,8 @@ pre,
 .small {
 	font-size: 13px;
 }
-.hush {
+.hush,
+.live-slot:empty {
 	position: absolute;
 	width: 1px;
 	height: 1px;

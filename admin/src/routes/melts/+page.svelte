@@ -163,12 +163,4 @@
 		flex-wrap: nowrap;
 		justify-content: end;
 	}
-	.live-slot:empty {
-		position: absolute;
-		width: 1px;
-		height: 1px;
-		overflow: hidden;
-		clip-path: inset(50%);
-		white-space: nowrap;
-	}
 </style>

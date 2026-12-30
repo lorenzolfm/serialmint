@@ -231,10 +231,11 @@ test('RefreshButton keeps focus, guards clicks, and announces settled updates', 
 	expect(status.textContent).toBe('');
 });
 
-test('Admins refresh announces updates without duplicating initial or failed loads', async () => {
+test('Admins refresh announces once without duplicating initial or failed loads', async () => {
 	const firstMs = Date.UTC(2026, 11, 26, 10, 0, 0);
 	const secondMs = Date.UTC(2026, 11, 26, 10, 5, 0);
 	const now = vi.spyOn(Date, 'now').mockReturnValue(firstMs);
+	const announce = vi.spyOn(notice, 'announce');
 	const second = Promise.withResolvers<{ admins: [] }>();
 	const listAdmins = vi
 		.fn()
@@ -249,6 +250,7 @@ test('Admins refresh announces updates without duplicating initial or failed loa
 
 	const button = await screen.findByRole<HTMLButtonElement>('button', { name: 'Refresh' });
 	expect(status.textContent).toBe('');
+	expect(announce).not.toHaveBeenCalled();
 
 	button.focus();
 	now.mockReturnValue(secondMs);
@@ -263,61 +265,94 @@ test('Admins refresh announces updates without duplicating initial or failed loa
 	await waitFor(() => expect(button.getAttribute('aria-disabled')).toBeNull());
 	expect(document.activeElement).toBe(button);
 	expect(status.textContent).toBe('No admin matches.');
+	expect(announce).toHaveBeenCalledTimes(1);
 
 	flushSync(() => notice.hush());
 	await fireEvent.click(button);
 	await screen.findByText(/Could not load admins\./);
 	expect(status.textContent).toBe('');
+	expect(announce).toHaveBeenCalledTimes(1);
 });
 
 test('RefreshButton announces recovery after an initial load fails', async () => {
 	const recoveredMs = Date.UTC(2026, 11, 26, 10, 10, 0);
 	const now = vi.spyOn(Date, 'now').mockReturnValue(recoveredMs);
-	const listAdmins = vi
+	const listPendingMelts = vi
 		.fn()
 		.mockImplementationOnce(() => unavailable())
-		.mockResolvedValueOnce({ admins: [] });
+		.mockResolvedValueOnce({ melts: [] });
 
-	await signedIn(['ListAdmins'], { listAdmins });
+	await signedIn(['ListPendingMelts'], { listPendingMelts });
 	render(Frame, { children });
 	const status = screen.getByRole('status');
-	render(Admins);
+	render(Melts);
 
-	await screen.findByText(/Could not load admins\./);
+	await screen.findByText(/Could not load pending melts\./);
 	expect(status.textContent).toBe('');
 
 	const button = screen.getByRole<HTMLButtonElement>('button', { name: 'Refresh' });
 	now.mockReturnValue(recoveredMs);
 	await fireEvent.click(button);
-	await waitFor(() => expect(status.textContent).toBe('No admin matches.'));
+	await waitFor(() =>
+		expect(status.textContent).toBe(`Updated ${dateTime(timestampFromMs(recoveredMs))}.`)
+	);
 });
 
 test('RefreshButton clears pending click state after a fast failure', async () => {
 	const firstMs = Date.UTC(2026, 11, 26, 10, 0, 0);
 	const laterMs = Date.UTC(2026, 11, 26, 10, 15, 0);
-	const now = vi.spyOn(Date, 'now').mockReturnValue(firstMs);
-	const listAdmins = vi
-		.fn()
-		.mockResolvedValueOnce({ admins: [] })
-		.mockImplementationOnce(() => unavailable())
-		.mockResolvedValueOnce({ admins: [] });
+	const onrefresh = vi.fn(() => Promise.resolve());
 
-	await signedIn(['ListAdmins'], { listAdmins });
+	await signedIn([]);
 	render(Frame, { children });
 	const status = screen.getByRole('status');
-	render(Admins);
+	const view = render(RefreshButton, {
+		loading: false,
+		loadedAtMilliseconds: firstMs,
+		onrefresh
+	});
 
-	const button = await screen.findByRole<HTMLButtonElement>('button', { name: 'Refresh' });
-	await fireEvent.click(button);
-	await screen.findByText(/Could not load admins\./);
+	await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+	expect(onrefresh).toHaveBeenCalledTimes(1);
+	await Promise.resolve();
+
+	await view.rerender({ loading: false, loadedAtMilliseconds: laterMs, onrefresh });
 	expect(status.textContent).toBe('');
+});
 
-	now.mockReturnValue(laterMs);
-	await fireEvent.click(screen.getByLabelText('Only active'));
-	await waitFor(() => expect(listAdmins).toHaveBeenCalledTimes(3));
-	await waitFor(() => expect(button.getAttribute('aria-disabled')).toBeNull());
-	expect(status.textContent).toBe('No admin matches.');
-	expect(status.textContent).not.toContain('Updated');
+test('RefreshButton does not announce when announce is false', async () => {
+	const firstMs = Date.UTC(2026, 11, 26, 10, 0, 0);
+	const secondMs = Date.UTC(2026, 11, 26, 10, 5, 0);
+	const onrefresh = vi.fn();
+	const announce = vi.spyOn(notice, 'announce');
+
+	await signedIn([]);
+	render(Frame, { children });
+	const status = screen.getByRole('status');
+	const view = render(RefreshButton, {
+		loading: false,
+		loadedAtMilliseconds: firstMs,
+		onrefresh,
+		announce: false
+	});
+
+	await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+	expect(onrefresh).toHaveBeenCalledTimes(1);
+
+	await view.rerender({
+		loading: true,
+		loadedAtMilliseconds: firstMs,
+		onrefresh,
+		announce: false
+	});
+	await view.rerender({
+		loading: false,
+		loadedAtMilliseconds: secondMs,
+		onrefresh,
+		announce: false
+	});
+	expect(announce).not.toHaveBeenCalled();
+	expect(status.textContent).toBe('');
 });
 
 test('RefreshButton clears rejected async onrefresh cleanly', async () => {
@@ -421,6 +456,105 @@ test('Loadable announces initial load when announceInitial is true', async () =>
 
 	await of.refresh();
 	await waitFor(() => expect(status.textContent).toBe('Showing 2 items.'));
+});
+
+test('Loadable announces pre-loaded initial data when announceInitial is true', async () => {
+	const rowsSnippet = createRawSnippet<[readonly string[]]>((getRows) => ({
+		render: () => `<p>${getRows().join(', ')}</p>`
+	}));
+	const of = new Loaded(async () => ['alpha', 'beta']);
+	await of.refresh();
+
+	await signedIn([]);
+	render(Frame, { children });
+	const status = screen.getByRole('status');
+	render(
+		Loadable as Component<{
+			of: Loaded<readonly string[]>;
+			what: string;
+			status?: (data: readonly string[]) => string | null;
+			announceInitial?: boolean;
+			children: Snippet<[readonly string[]]>;
+		}>,
+		{
+			of,
+			what: 'items',
+			status: (rows) => `Showing ${rows.length} items.`,
+			announceInitial: true,
+			children: rowsSnippet
+		}
+	);
+
+	await waitFor(() => expect(status.textContent).toBe('Showing 2 items.'));
+});
+
+test('Loadable skips refreshSilently and ignores blank status messages', async () => {
+	const rowsSnippet = createRawSnippet<[readonly string[]]>((getRows) => ({
+		render: () => `<p>${getRows().join(', ')}</p>`
+	}));
+	const load = vi
+		.fn<(signal: AbortSignal) => Promise<readonly string[]>>()
+		.mockResolvedValueOnce(['alpha'])
+		.mockResolvedValueOnce(['beta'])
+		.mockResolvedValueOnce(['gamma']);
+	const of = new Loaded(load);
+	const announce = vi.spyOn(notice, 'announce');
+
+	await signedIn([]);
+	render(Frame, { children });
+	const status = screen.getByRole('status');
+	render(
+		Loadable as Component<{
+			of: Loaded<readonly string[]>;
+			what: string;
+			status?: (data: readonly string[]) => string | null;
+			children: Snippet<[readonly string[]]>;
+		}>,
+		{
+			of,
+			what: 'items',
+			status: (rows) => (rows[0] === 'gamma' ? '   ' : `Showing ${rows.length} items.`),
+			children: rowsSnippet
+		}
+	);
+
+	await of.refresh();
+	await screen.findByText('alpha');
+	expect(announce).not.toHaveBeenCalled();
+
+	await of.refreshSilently();
+	flushSync();
+	expect(of.data).toEqual(['beta']);
+	expect(announce).not.toHaveBeenCalled();
+	expect(status.textContent).toBe('');
+
+	await of.refresh();
+	flushSync();
+	expect(of.data).toEqual(['gamma']);
+	expect(announce).not.toHaveBeenCalled();
+	expect(status.textContent).toBe('');
+});
+
+test('Admins recovery after an initial failure announces once', async () => {
+	const listAdmins = vi
+		.fn()
+		.mockImplementationOnce(() => unavailable())
+		.mockResolvedValueOnce({
+			admins: [
+				{ publicId: OTHER, email: 'b***@example.com', createdAt: at('2026-01-02T00:00:00Z') }
+			]
+		});
+
+	const announce = vi.spyOn(notice, 'announce');
+	await signedIn(['ListAdmins'], { listAdmins });
+	render(Frame, { children });
+	const status = screen.getByRole('status');
+	render(Admins);
+
+	await screen.findByText(/Could not load admins\./);
+	await press('Refresh');
+	await waitFor(() => expect(status.textContent).toBe('Showing 1 admin.'));
+	expect(announce).toHaveBeenCalledTimes(1);
 });
 
 test('Loadable does not duplicate MoreRows announcements during pagination', async () => {
