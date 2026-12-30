@@ -1,0 +1,69 @@
+[project]
+slug = "serialmint"
+repo_url = "https://github.com/lorenzolfm/serialmint"
+default_branch = "main"
+description = "Bolt11 Cashu mint"
+
+[triggers]
+on_push = false
+on_pull_request = false
+branches = ["main"]
+
+[[triggers.schedules]]
+name = "batch-images"
+cron = "0 2 * * *"
+time_zone = "America/Sao_Paulo"
+
+[[fuzz_targets]]
+name = "bolt11_invoice"
+image = "ghcr.io/lorenzolfm/serialmint-fuzz:main"
+binary = "/targets/bolt11_invoice"
+nix_flake_attr = "fuzzImage"
+seed_corpus_dir = "/corpus/bolt11_invoice"
+max_len = 4096
+timeout_seconds = 10
+default_duration_seconds = 1800
+cpu_millicores = 1000
+memory_mib = 1024
+idle_eligible = true
+stop_on_crash = true
+
+[[fuzz_targets]]
+name = "cashu_primitives"
+image = "ghcr.io/lorenzolfm/serialmint-fuzz:main"
+binary = "/targets/cashu_primitives"
+nix_flake_attr = "fuzzImage"
+seed_corpus_dir = "/corpus/cashu_primitives"
+max_len = 4096
+timeout_seconds = 10
+default_duration_seconds = 1800
+cpu_millicores = 1000
+memory_mib = 1024
+idle_eligible = true
+stop_on_crash = true
+
+[[fuzz_targets]]
+name = "spending_conditions"
+image = "ghcr.io/lorenzolfm/serialmint-fuzz:main"
+binary = "/targets/spending_conditions"
+nix_flake_attr = "fuzzImage"
+seed_corpus_dir = "/corpus/spending_conditions"
+max_len = 8192
+timeout_seconds = 10
+default_duration_seconds = 1800
+cpu_millicores = 1000
+memory_mib = 1024
+idle_eligible = true
+stop_on_crash = true
+
+[[mutation_targets]]
+name = "serialmint-mutants"
+image = "ghcr.io/lorenzolfm/serialmint-mutants:main"
+nix_flake_attr = "mutantsImage"
+tool = "cargo_mutants"
+package = "cashu"
+scope = ["--test-workspace=false", "--jobs", "4"]
+default_duration_seconds = 7200
+default_overrun_policy = "allow_overrun"
+cpu_millicores = 8000
+memory_mib = 4096

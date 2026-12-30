@@ -319,9 +319,40 @@
             source = serialmint.meta.homepage;
           };
 
+          runnerEntrypoint = import ./nix/runner-entrypoint.nix { inherit pkgs systems; };
+
+          fuzzImage = import ./nix/fuzz-image.nix {
+            inherit
+              pkgs
+              craneLib
+              version
+              runnerEntrypoint
+              ;
+            src = sources.fuzzBuilt;
+            garimpoToml = ./garimpo.toml;
+            inherit (serialmint.meta) homepage;
+          };
+
+          mutantsImage = import ./nix/mutants-image.nix {
+            inherit
+              pkgs
+              craneLib
+              toolchain
+              runnerEntrypoint
+              ;
+            src = sources.mutantsWorkspace;
+            garimpoToml = ./garimpo.toml;
+            inherit (serialmint.meta) homepage;
+          };
+
           shippedAt = commit: {
             image = imageAt commit;
             adminImage = adminImage.imageAt (revisionOf commit);
+          };
+
+          batchImagesAt = commit: {
+            fuzzImage = fuzzImage.imageAt (revisionOf commit);
+            mutantsImage = mutantsImage.imageAt (revisionOf commit);
           };
 
           clippyRun = "--all-targets --workspace";
@@ -439,19 +470,23 @@
             '';
           };
 
-          fmtRust = {
-            tools = [
-              toolchain
-              pkgs.coreutils
-              pkgs.diffutils
-            ];
-            src = sources.fmtRust;
-            text = ''
-              ${seesEveryTest}
-              RUSTFMT=${import ./nix/rustfmt.nix { inherit pkgs toolchain; }} \
-                cargo fmt --all -- --check
-            '';
-          };
+          fmtRust =
+            let
+              rustfmt = import ./nix/rustfmt.nix { inherit pkgs toolchain; };
+            in
+            {
+              tools = [
+                toolchain
+                pkgs.coreutils
+                pkgs.diffutils
+              ];
+              src = sources.fmtRust;
+              text = ''
+                ${seesEveryTest}
+                RUSTFMT=${rustfmt} cargo fmt --all -- --check
+                RUSTFMT=${rustfmt} cargo fmt --manifest-path fuzz/Cargo.toml --all -- --check
+              '';
+            };
 
           fmtNix = {
             tools = [
@@ -1180,7 +1215,9 @@
                 ;
               default = serialmint;
             }
-            // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux (shippedAt commit)
+            // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux (
+              shippedAt commit // batchImagesAt commit
+            )
             // pkgs.lib.optionalAttrs deploys {
               deploy = import ./nix/deploy.nix (shippedAt commit // { inherit pkgs; });
             };
@@ -1200,7 +1237,9 @@
             if pkgs.stdenv.hostPlatform.isLinux then
               {
                 adminImage = adminImage.servesAt checkedCommit;
+                fuzzImage = fuzzImage.checkAt checkedCommit;
                 image = imageStarts;
+                mutantsImage = mutantsImage.checkAt checkedCommit;
               }
             else
               {
@@ -1229,7 +1268,11 @@
               jobs
               ;
             root = ./.;
-            builds = { inherit adminWeb serialmint; };
+            builds = {
+              inherit adminWeb serialmint;
+              inherit (fuzzImage) fuzzBuilt;
+              mutantsWorkspace = mutantsImage.workspace;
+            };
           };
 
           oneJobPerBuild = import ./nix/one-job-per-build.nix { inherit pkgs sources jobs; };

@@ -155,6 +155,19 @@ checkout is gone, even with idle cleanup disabled. Use `dev test-stop` for immed
   ```sh
   nix build --no-update-lock-file .#checks.<system>.adminImage
   ```
+- **Build and verify the Garimpo fuzz image** (Linux; compiles `fuzz/` with libFuzzer
+  instrumentation, replays seed corpora, and checks `garimpo.toml` parity):
+  ```sh
+  nix build --no-update-lock-file .#fuzzImage
+  nix build --no-update-lock-file .#checks.<system>.fuzzImage
+  ```
+- **Build and verify the offline `cargo-mutants` image** (Linux; vendors crates and checks
+  offline `cargo mutants --list` and `cargo nextest run --offline --locked --package cashu` with
+  `.cargo/mutants.toml`):
+  ```sh
+  nix build --no-update-lock-file .#mutantsImage
+  nix build --no-update-lock-file .#checks.<system>.mutantsImage
+  ```
 
 ### Admin page (`admin/`)
 
@@ -296,6 +309,12 @@ the other gates of a pull request:
 - `adminImage` (Linux): `.#adminWeb`, the admin page's types, lint, tests and build, then the
   image around it with a made-up commit, its user and revision label, and its nginx config on Unix
   sockets: every page, the cache and security headers, and the gRPC-web proxy.
+- `fuzzImage` (Linux): standalone `fuzz/` targets compiled with libFuzzer sanitizer-coverage flags
+  and replayed with `-runs=0` against `fuzz/corpus/<target>`, packaged with `garimpo-job-run`, and
+  checked against `garimpo.toml`.
+- `mutantsImage` (Linux): offline `/workspace` with vendored crates, `.cargo/mutants.toml`,
+  `.config/nextest.toml`, and `garimpo-job-run`, verified with offline `cargo mutants --list` and
+  `cargo nextest run --offline --locked --package cashu`.
 - `package` and `adminWeb` (macOS, which builds no image): `.#default` and `.#adminWeb`.
 
 A flake check sees one commit and no base, and no network. The steps in `ci.toml` cover what that
@@ -311,8 +330,10 @@ leaves out, on every garimpo run:
 
 One more step, `filters`, runs on pull requests that change how the checks are built (its
 `when.paths`) and in manual runs. It never runs on a push, so no deploy waits for it. GitHub runs
-the same two builds every night on `main` (`.github/workflows/filters.yml`), because garimpo takes a
-schedule only from a `garimpo.toml` with a fuzz or mutation target, and this repository has none.
+the same two builds every night on `main` (`.github/workflows/filters.yml`). Root `garimpo.toml`
+declares the scheduled `[[fuzz_targets]]` and `[[mutation_targets]]` for Garimpo, and
+`.github/workflows/garimpo-images.yml` publishes `ghcr.io/lorenzolfm/serialmint-fuzz:main` and
+`ghcr.io/lorenzolfm/serialmint-mutants:main` (plus `sha-<commit>` tags) on pushes to `main`.
 See [What each check reads](#what-each-check-reads).
 
 These stay on GitHub only: `dev mutants --in-diff` (`mutants`), the `main`-only Docker

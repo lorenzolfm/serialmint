@@ -11,15 +11,16 @@ let
   crates = [ "." ] ++ (lib.importTOML (at "Cargo.toml")).workspace.members;
   testDirectories = lib.filter builtins.pathExists (map (crate: at "${crate}/tests") crates);
 
+  fuzzDir = at "fuzz";
   nix = typed "nix";
   proto = at "proto";
-  rust = typed "rs";
+  rust = fileset.difference (typed "rs") fuzzDir;
   tests = fileset.intersection rust (fileset.unions testDirectories);
   integrationTests = lib.filter (
     file: builtins.match "\\./([^/]+/)?tests/([^/]+|[^/]+/main)\\.rs" file != null
   ) (namesIn tests);
 
-  manifests = fileset.union (at "Cargo.lock") (named "Cargo.toml");
+  manifests = fileset.difference (fileset.union (at "Cargo.lock") (named "Cargo.toml")) fuzzDir;
 
   program = {
     inherit manifests proto;
@@ -59,12 +60,31 @@ let
     fmtRust = {
       inherit manifests tests;
       inherit (program) rust;
+      fuzz = fileset.unions [
+        (at "fuzz/Cargo.toml")
+        (at "fuzz/fuzz_targets")
+      ];
       rustfmtConfig = at "rustfmt.toml";
+    };
+    fuzzBuilt = {
+      fuzz = fuzzDir;
+      workspace = fileset.unions [
+        manifests
+        program.rust
+      ];
     };
     migrations = {
       inherit (program) migrations;
       dieselConfig = at "diesel.toml";
       schema = at "database/src/schema.rs";
+    };
+    mutantsWorkspace = {
+      mutantsConfig = at ".cargo/mutants.toml";
+      nextestConfig = at ".config/nextest.toml";
+      workspace = fileset.unions [
+        manifests
+        rust
+      ];
     };
     selectExpressionsAreOneValue = {
       inherit rust;
@@ -83,6 +103,7 @@ let
     (at ".config/protocol-retired.toml")
     (at "ci.toml")
     (at "flake.lock")
+    (at "garimpo.toml")
     (at "nix")
     (at "rust-toolchain.toml")
     (at "vulnix.toml")
