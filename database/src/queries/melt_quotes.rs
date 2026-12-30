@@ -66,6 +66,10 @@ pub struct PendingMeltCursor {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MeltRequest {
     Fixed(crate::queries::mint_quotes::FixedBolt11Invoice),
+    Mpp {
+        invoice: crate::queries::mint_quotes::FixedBolt11Invoice,
+        amount_milli_satoshis: crate::types::PositiveBigint,
+    },
     Amountless {
         invoice: crate::queries::mint_quotes::AmountlessBolt11Invoice,
         amount_milli_satoshis: crate::types::PositiveBigint,
@@ -76,7 +80,7 @@ impl MeltRequest {
     #[must_use]
     pub const fn as_invoice(&self) -> &crate::queries::mint_quotes::Bolt11Invoice {
         match self {
-            Self::Fixed(invoice) => invoice.as_invoice(),
+            Self::Fixed(invoice) | Self::Mpp { invoice, .. } => invoice.as_invoice(),
             Self::Amountless { invoice, .. } => invoice.as_invoice(),
         }
     }
@@ -89,7 +93,7 @@ impl MeltRequest {
     #[must_use]
     pub const fn amountless_amount_milli_satoshis(&self) -> Option<crate::types::PositiveBigint> {
         match self {
-            Self::Fixed(_) => None,
+            Self::Fixed(_) | Self::Mpp { .. } => None,
             Self::Amountless { amount_milli_satoshis, .. } => Some(*amount_milli_satoshis),
         }
     }
@@ -315,13 +319,15 @@ impl CoreRow {
 struct Row {
     #[diesel(embed)]
     core: CoreRow,
-    request: crate::queries::mint_quotes::Bolt11Invoice,
+    request: Option<crate::queries::mint_quotes::Bolt11Invoice>,
+    mpp_request: Option<crate::queries::mint_quotes::Bolt11Invoice>,
     pending_at: Option<time::OffsetDateTime>,
     pay_message_id: Option<crate::types::PositiveBigint>,
     paid_at: Option<time::OffsetDateTime>,
     fee_paid: Option<crate::types::NonNegativeBigint>,
     preimage: Option<PaymentPreimage>,
     request_digest: Option<crate::queries::RequestDigest>,
+    mpp_amount_msat: Option<crate::types::PositiveBigint>,
     amountless_amount_msat: Option<crate::types::PositiveBigint>,
     invoice_expires_at: Option<time::OffsetDateTime>,
     payment_unavailable_version: Option<crate::types::NonNegativeInteger>,
@@ -332,24 +338,35 @@ impl Row {
         let Self {
             core,
             request,
+            mpp_request,
             pending_at,
             pay_message_id,
             paid_at,
             fee_paid,
             preimage,
             request_digest,
+            mpp_amount_msat,
             amountless_amount_msat,
             invoice_expires_at,
             payment_unavailable_version,
         } = self;
         let core = core.into_core();
-        let request = match (request.into_kind(), amountless_amount_msat) {
-            (crate::queries::mint_quotes::Bolt11InvoiceKind::Fixed(invoice), None) => {
+        let request = request
+            .or(mpp_request)
+            .unwrap_or_else(|| unreachable!("SQL enforces melt_quotes_mpp_amount"));
+        let request = match (request.into_kind(), amountless_amount_msat, mpp_amount_msat) {
+            (
+                crate::queries::mint_quotes::Bolt11InvoiceKind::Fixed(invoice),
+                None,
+                Some(amount_milli_satoshis),
+            ) => MeltRequest::Mpp { invoice, amount_milli_satoshis },
+            (crate::queries::mint_quotes::Bolt11InvoiceKind::Fixed(invoice), None, None) => {
                 MeltRequest::Fixed(invoice)
             },
             (
                 crate::queries::mint_quotes::Bolt11InvoiceKind::Amountless(invoice),
                 Some(amount_milli_satoshis),
+                None,
             ) => {
                 match core.unit {
                     crate::queries::keysets::MintUnit::Sat => {
@@ -516,6 +533,14 @@ pub async fn create(
         invoice_expires_at >= expires_at,
         "melt invoice expiry must not precede melt quote expiry"
     );
+    let (regular, mpp, mpp_amount_msat) = match request {
+        MeltRequest::Mpp { amount_milli_satoshis, .. } => {
+            (None, Some(request.as_invoice()), Some(*amount_milli_satoshis))
+        },
+        MeltRequest::Fixed(_) | MeltRequest::Amountless { .. } => {
+            (Some(request.as_invoice()), None, None)
+        },
+    };
     if let MeltRequest::Amountless { amount_milli_satoshis, .. } = request {
         match unit {
             crate::queries::keysets::MintUnit::Sat => {
@@ -540,7 +565,8 @@ pub async fn create(
             crate::schema::melt_quotes::unit.eq(unit),
             crate::schema::melt_quotes::amount.eq(amount),
             crate::schema::melt_quotes::fee_reserve.eq(fee_reserve),
-            crate::schema::melt_quotes::request.eq(request.as_invoice()),
+            crate::schema::melt_quotes::request.eq(regular),
+            crate::schema::melt_quotes::mpp_request.eq(mpp),
             crate::schema::melt_quotes::payment_hash.eq(payment_hash),
             crate::schema::melt_quotes::created_at.eq(now),
             crate::schema::melt_quotes::expires_at.eq(expires_at),
@@ -550,6 +576,7 @@ pub async fn create(
             crate::schema::melt_quotes::fee_paid.eq(None::<crate::types::NonNegativeBigint>),
             crate::schema::melt_quotes::preimage.eq(None::<PaymentPreimage>),
             crate::schema::melt_quotes::state_version.eq(zero_version),
+            crate::schema::melt_quotes::mpp_amount_msat.eq(mpp_amount_msat),
             crate::schema::melt_quotes::amountless_amount_msat
                 .eq(request.amountless_amount_milli_satoshis()),
             crate::schema::melt_quotes::invoice_expires_at.eq(Some(invoice_expires_at)),

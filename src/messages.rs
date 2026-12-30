@@ -180,6 +180,12 @@ impl crate::outbox::Outside for features::melt::PayRequested {
                         );
                         return Ok(());
                     }
+                    if matches!(
+                        payment.request,
+                        database::queries::melt_quotes::MeltRequest::Mpp { .. }
+                    ) {
+                        earlier_dispatches_settled(delivery.tries)?;
+                    }
                     if delivery.tries.pause().is_none() {
                         return Err(Box::new(DispatchUnconfirmedError));
                     }
@@ -758,8 +764,20 @@ mod tests {
             (1, 1, not_found, fails, 1, 1, Handled::Failed),
             (2, 1, not_found, fails, 1, 1, Handled::Held),
         ];
-        for (index, (tries, revivals, tracked, behavior, tracks, payments, expected)) in
-            (0_u8..).zip(cases)
+        let mpp_cases: [(i16, u32, TrackedOf, PaysAs, u32, u32, Handled); 5] = [
+            (2, 0, not_found, pays, 1, 0, Handled::Held),
+            (2, 0, failed, pays, 1, 0, Handled::Held),
+            (8, 0, in_flight, pays, 1, 0, Handled::LeftToCron),
+            (8, 0, succeeded, pays, 1, 0, Handled::Paid),
+            (8, 0, not_found, pays, 1, 1, Handled::Paid),
+        ];
+        let mpp = Some(features::melt::QuoteOption::Mpp { amount_milli_satoshis: 5_000 });
+        let all = cases
+            .into_iter()
+            .map(|case| (None, case))
+            .chain(mpp_cases.into_iter().map(|case| (mpp, case)));
+        for (index, (option, (tries, revivals, tracked, behavior, tracks, payments, expected))) in
+            (0_u8..).zip(all)
         {
             let preimage = database::queries::melt_quotes::PaymentPreimage::new([0x81 + index; 32]);
             let tracked = tracked(preimage);
@@ -772,7 +790,7 @@ mod tests {
                     &pool,
                     database::queries::keysets::MintUnit::Sat,
                     invoice,
-                    None,
+                    option,
                     &node_info,
                 ),
             )

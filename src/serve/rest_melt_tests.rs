@@ -2373,3 +2373,66 @@ async fn a_pod_with_a_stale_controls_cache_still_refuses_quotes_and_melts_after_
     assert_eq!(count("SELECT count(*) FROM proofs").await, 0);
     assert_eq!(lightning.payment_attempts(preimage.payment_hash()), 0);
 }
+
+#[tokio::test]
+async fn melt_mpp_quotes_and_pays_only_the_requested_share() {
+    let lightning = std::sync::Arc::new(serialmint::lightning::FakeLightning::new());
+    let served = crate::testing::Served::start_with_lightning(std::sync::Arc::clone(&lightning))
+        .await
+        .unwrap();
+    let preimage = database::queries::melt_quotes::PaymentPreimage::new([0xb4; 32]);
+    let payment_hash = preimage.payment_hash();
+    let invoice = signed_invoice(1_000_001, preimage);
+    let path = "/v1/melt/quote/bolt11";
+    let quote = |request: &str, amount: u64| {
+        serde_json::json!({
+            "request": request, "unit": "sat", "options": { "mpp": { "amount": amount } }
+        })
+    };
+    let mut conflicting = quote(&invoice, 10_000);
+    conflicting["options"]["amountless"] = serde_json::json!({ "amount_msat": 10_000 });
+    for (body, code) in [
+        (quote(&signed_invoice(10, preimage), 10_001), 11012),
+        (quote(&signed_amountless_invoice(preimage), 10_000), 11012),
+        (conflicting, 11012),
+        (quote(&invoice, 0), 11006),
+        (quote(&invoice, 999), 11006),
+        (quote(&invoice, 1_000_000_001), 11006),
+    ] {
+        let (status, refused) = post_json(&served, path, &body).await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{refused}");
+        assert_eq!(refused["code"], code, "{refused}");
+    }
+    let (status, quoted) = post_json(&served, path, &quote(&invoice, 9_501)).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{quoted}");
+    assert_eq!(quoted["request"], invoice);
+    assert_eq!(quoted["amount"], 10);
+    assert_eq!(quoted["fee_reserve"], 2);
+
+    let (_, keys) = crate::serve::rest_keysets_tests::get_json(&served, "/v1/keys").await;
+    let keyset = &keys["keysets"][0];
+    let id = keyset["id"].as_str().unwrap();
+    let public_key = cashu::Point::from_hex(keyset["keys"]["16"].as_str().unwrap()).unwrap();
+    let (secret, signature) = mint_proof(&served, &lightning, id, &public_key, 16, "mpp-16").await;
+    lightning.set_payment_behavior(
+        payment_hash,
+        serialmint::lightning::FakePaymentBehavior::Succeed { preimage, fee_paid_satoshis: 1 },
+    );
+    let body = serde_json::json!({
+        "quote": quoted["quote"],
+        "inputs": [{ "amount": 16, "id": id, "secret": secret, "C": signature.to_hex() }],
+    });
+    let (status, paid) = post_json(&served, "/v1/melt/bolt11", &body).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{paid}");
+    assert_eq!(paid["state"], "PAID");
+    assert_eq!(paid["payment_preimage"], preimage.to_hex());
+    let attempt = lightning.last_payment(payment_hash).unwrap();
+    assert_eq!(attempt.fee_limit_satoshis, 2);
+    assert_eq!(attempt.request.as_str(), invoice);
+    let database::queries::melt_quotes::MeltRequest::Mpp { amount_milli_satoshis, .. } =
+        attempt.request
+    else {
+        panic!("expected partial payment");
+    };
+    assert_eq!(*amount_milli_satoshis, 9_501);
+}

@@ -128,6 +128,15 @@ impl MeltLimits {
         self.max_amount() * crate::quote_limits::MILLISATOSHIS_PER_SATOSHI
     }
 
+    fn checked_milli_satoshis(&self, amount: u64) -> Option<database::types::PositiveBigint> {
+        if !(self.min_milli_satoshis()..=self.max_milli_satoshis()).contains(&amount) {
+            return None;
+        }
+        i64::try_from(amount)
+            .ok()
+            .and_then(|value| database::types::PositiveBigint::try_from(value).ok())
+    }
+
     #[must_use]
     pub const fn quote_life(&self) -> std::time::Duration {
         self.base.quote_life()
@@ -416,6 +425,7 @@ pub struct LightningNodeInfo {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuoteOption {
     Amountless { amount_milli_satoshis: u64 },
+    Mpp { amount_milli_satoshis: u64 },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -499,6 +509,27 @@ fn prepare_melt_quote(
                 }
                 (amount_satoshis, database::queries::melt_quotes::MeltRequest::Fixed(invoice))
             },
+            (
+                database::queries::mint_quotes::Bolt11InvoiceKind::Fixed(invoice),
+                Some(total),
+                Some(QuoteOption::Mpp { amount_milli_satoshis }),
+            ) => {
+                if amount_milli_satoshis > total {
+                    return PrepareQuoteOutcome::Refused(QuoteOutcome::InvoiceAmountMismatch);
+                }
+                let Some(share) = limits.checked_milli_satoshis(amount_milli_satoshis) else {
+                    return PrepareQuoteOutcome::Refused(QuoteOutcome::AmountOutOfRange);
+                };
+                let amount_satoshis =
+                    amount_milli_satoshis.div_ceil(crate::quote_limits::MILLISATOSHIS_PER_SATOSHI);
+                (
+                    amount_satoshis,
+                    database::queries::melt_quotes::MeltRequest::Mpp {
+                        invoice,
+                        amount_milli_satoshis: share,
+                    },
+                )
+            },
             (database::queries::mint_quotes::Bolt11InvoiceKind::Amountless(_), None, None) => {
                 return PrepareQuoteOutcome::Refused(QuoteOutcome::AmountlessNotSupported);
             },
@@ -506,6 +537,11 @@ fn prepare_melt_quote(
                 database::queries::mint_quotes::Bolt11InvoiceKind::Fixed(_),
                 Some(_),
                 Some(QuoteOption::Amountless { .. }),
+            )
+            | (
+                database::queries::mint_quotes::Bolt11InvoiceKind::Amountless(_),
+                None,
+                Some(QuoteOption::Mpp { .. }),
             ) => {
                 return PrepareQuoteOutcome::Refused(QuoteOutcome::InvoiceAmountMismatch);
             },
@@ -515,11 +551,10 @@ fn prepare_melt_quote(
                 Some(QuoteOption::Amountless { amount_milli_satoshis }),
             ) => match unit {
                 database::queries::keysets::MintUnit::Sat => {
-                    if !(limits.min_milli_satoshis()..=limits.max_milli_satoshis())
-                        .contains(&amount_milli_satoshis)
-                    {
+                    let Some(positive) = limits.checked_milli_satoshis(amount_milli_satoshis)
+                    else {
                         return PrepareQuoteOutcome::Refused(QuoteOutcome::AmountOutOfRange);
-                    }
+                    };
                     if !amount_milli_satoshis
                         .is_multiple_of(crate::quote_limits::MILLISATOSHIS_PER_SATOSHI)
                     {
@@ -532,17 +567,11 @@ fn prepare_melt_quote(
                         amount_milli_satoshis
                     );
                     assert!((limits.min_amount()..=limits.max_amount()).contains(&amount_satoshis));
-                    let amount_milli_satoshis_positive = i64::try_from(amount_milli_satoshis)
-                        .ok()
-                        .and_then(|value| database::types::PositiveBigint::try_from(value).ok())
-                        .unwrap_or_else(|| {
-                            unreachable!("MeltLimits max_milli_satoshis fits in PositiveBigint")
-                        });
                     (
                         amount_satoshis,
                         database::queries::melt_quotes::MeltRequest::Amountless {
                             invoice,
-                            amount_milli_satoshis: amount_milli_satoshis_positive,
+                            amount_milli_satoshis: positive,
                         },
                     )
                 },

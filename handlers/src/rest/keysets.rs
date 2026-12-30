@@ -198,6 +198,9 @@ async fn get_info(
         }],
         "disabled": controls.melt_disabled,
     });
+    let nut15 = serde_json::json!({
+        "methods": [{ "method": "bolt11", "unit": "sat" }],
+    });
     let nut17 = serde_json::json!({
         "supported": [{
             "method": "bolt11",
@@ -227,6 +230,7 @@ async fn get_info(
         ("11", supported.clone()),
         ("12", supported.clone()),
         ("14", supported.clone()),
+        ("15", nut15),
         ("17", nut17),
         ("19", nut19),
         ("20", supported),

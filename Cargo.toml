@@ -21,6 +21,7 @@ features = { workspace = true }
 gethostname = { workspace = true }
 handlers = { workspace = true }
 http-body = { workspace = true }
+lightning-invoice = { workspace = true }
 opentelemetry = { workspace = true, features = ["metrics"] }
 password = { workspace = true }
 prost = { workspace = true }
@@ -64,7 +65,6 @@ features = { workspace = true, features = ["testing"] }
 flate2 = { workspace = true }
 futures-util = { workspace = true }
 handlers = { workspace = true, features = ["testing"] }
-lightning-invoice = { workspace = true }
 mcp = { workspace = true, features = ["testing"] }
 opentelemetry = { workspace = true, features = ["trace"] }
 opentelemetry-proto = { workspace = true }
