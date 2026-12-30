@@ -626,7 +626,7 @@ fn parse_json_only(
     if contains_help(tail) {
         return Ok(ParsedAction::Help(help));
     }
-    let (_, json) = parse_switches(tail, false)?;
+    let json = parse_json_switch(tail)?;
     Ok(ParsedAction::authenticated(build(json)))
 }
 
@@ -828,7 +828,7 @@ fn parse_permissions(tail: &[String]) -> Result<ParsedAction, AdminParseError> {
             let (method, rest) = take_positional(rest, "<method>")?;
             let public_id = parse_admin_public_id("public_id", public_id)?;
             let method = parse_permission_method(method)?;
-            let (_, json) = parse_switches(rest, false)?;
+            let json = parse_json_switch(rest)?;
             Ok(ParsedAction::authenticated(Action::PermissionsRevoke { public_id, method, json }))
         },
         "methods" => {
@@ -908,7 +908,7 @@ fn parse_mcp_tokens(tail: &[String]) -> Result<ParsedAction, AdminParseError> {
             }
             let (public_id, rest) = take_positional(args, "<public_id>")?;
             let public_id = parse_admin_public_id("public_id", public_id)?;
-            let (yes, json) = parse_switches(rest, true)?;
+            let ConfirmationSwitches { yes, json } = parse_confirmation_switches(rest)?;
             Ok(ParsedAction::authenticated(Action::McpTokensRevoke { public_id, yes, json }))
         },
         other => Err(AdminParseError::unknown_subcommand(other)),
@@ -1028,7 +1028,6 @@ fn parse_crons(tail: &[String]) -> Result<ParsedAction, AdminParseError> {
             crate::commands::HelpTopic::AdminCrons,
         ),
         "enable" | "disable" => {
-            let disable = sub == "disable";
             let (key, flags) = take_positional(args, "<key>")?;
             let key = database::queries::cron_runs::KeyName::parse(key).ok_or_else(|| {
                 format!(
@@ -1036,8 +1035,13 @@ fn parse_crons(tail: &[String]) -> Result<ParsedAction, AdminParseError> {
                     handlers::grpc::admin::NOT_A_CRON_KEY,
                 )
             })?;
-            let (yes, json) = parse_switches(flags, disable)?;
-            let switch = if disable { CronSwitch::Disable { yes } } else { CronSwitch::Enable };
+            let (switch, json) = if sub == "disable" {
+                let ConfirmationSwitches { yes, json } = parse_confirmation_switches(flags)?;
+                (CronSwitch::Disable { yes }, json)
+            } else {
+                assert_eq!(sub, "enable");
+                (CronSwitch::Enable, parse_json_switch(flags)?)
+            };
             Ok(ParsedAction::authenticated(Action::CronsSet {
                 key: key.as_str().to_owned(),
                 switch,
@@ -1873,7 +1877,7 @@ fn parse_messages(tail: &[String]) -> Result<ParsedAction, AdminParseError> {
             if id <= 0 {
                 return Err(format!("id {raw_id}: must be positive").into());
             }
-            let (yes, json) = parse_switches(flags, true)?;
+            let ConfirmationSwitches { yes, json } = parse_confirmation_switches(flags)?;
             Ok(ParsedAction::authenticated(Action::MessagesRevive { id, yes, json }))
         },
         "dismiss" => {
@@ -1953,12 +1957,32 @@ fn set_switch(flag: &str, slot: &mut bool) -> Result<(), AdminParseError> {
     Ok(())
 }
 
-fn parse_switches(args: &[String], allow_yes: bool) -> Result<(bool, bool), AdminParseError> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ConfirmationSwitches {
+    yes: bool,
+    json: bool,
+}
+
+fn parse_json_switch(args: &[String]) -> Result<bool, AdminParseError> {
+    let mut json = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => {
+                set_switch("--json", &mut json)?;
+            },
+            other => return Err(AdminParseError::unexpected(other)),
+        }
+    }
+    assert_eq!(args.len(), usize::from(json));
+    Ok(json)
+}
+
+fn parse_confirmation_switches(args: &[String]) -> Result<ConfirmationSwitches, AdminParseError> {
     let mut yes = false;
     let mut json = false;
     for arg in args {
         match arg.as_str() {
-            "--yes" if allow_yes => {
+            "--yes" => {
                 set_switch("--yes", &mut yes)?;
             },
             "--json" => {
@@ -1967,7 +1991,8 @@ fn parse_switches(args: &[String], allow_yes: bool) -> Result<(bool, bool), Admi
             other => return Err(AdminParseError::unexpected(other)),
         }
     }
-    Ok((yes, json))
+    assert_eq!(args.len(), usize::from(yes) + usize::from(json));
+    Ok(ConfirmationSwitches { yes, json })
 }
 
 fn parse_i64(flag: &str, value: &str) -> Result<i64, String> {
@@ -11189,50 +11214,72 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
     }
 
     #[test]
-    fn parse_switches_handles_valid_repeated_disallowed_and_unknown_arguments() {
-        assert_eq!(crate::admin_cli::parse_switches(&words(&[]), false), Ok((false, false)));
-        assert_eq!(crate::admin_cli::parse_switches(&words(&[]), true), Ok((false, false)));
-        assert_eq!(crate::admin_cli::parse_switches(&words(&["--json"]), false), Ok((false, true)));
-        assert_eq!(crate::admin_cli::parse_switches(&words(&["--json"]), true), Ok((false, true)));
-        assert_eq!(crate::admin_cli::parse_switches(&words(&["--yes"]), true), Ok((true, false)));
+    fn switch_parsers_handle_valid_repeated_disallowed_and_unknown_arguments() {
+        assert_eq!(crate::admin_cli::parse_json_switch(&words(&[])), Ok(false));
+        assert_eq!(crate::admin_cli::parse_json_switch(&words(&["--json"])), Ok(true));
         assert_eq!(
-            crate::admin_cli::parse_switches(&words(&["--yes", "--json"]), true),
-            Ok((true, true))
-        );
-        assert_eq!(
-            crate::admin_cli::parse_switches(&words(&["--json", "--yes"]), true),
-            Ok((true, true))
-        );
-        assert_eq!(
-            crate::admin_cli::parse_switches(&words(&["--yes"]), false),
+            crate::admin_cli::parse_json_switch(&words(&["--yes"])),
             Err(crate::admin_cli::AdminParseError::UnrecognizedOption("--yes".to_owned()))
         );
         assert_eq!(
-            crate::admin_cli::parse_switches(&words(&["--yes", "--yes"]), false),
+            crate::admin_cli::parse_json_switch(&words(&["--yes", "--yes"])),
             Err(crate::admin_cli::AdminParseError::UnrecognizedOption("--yes".to_owned()))
         );
         assert_eq!(
-            crate::admin_cli::parse_switches(&words(&["--yes", "--yes"]), true),
-            Err(crate::admin_cli::AdminParseError::Repeated("--yes".to_owned()))
-        );
-        assert_eq!(
-            crate::admin_cli::parse_switches(&words(&["--json", "--json"]), false),
+            crate::admin_cli::parse_json_switch(&words(&["--json", "--json"])),
             Err(crate::admin_cli::AdminParseError::Repeated("--json".to_owned()))
         );
         assert_eq!(
-            crate::admin_cli::parse_switches(&words(&["--json", "--json"]), true),
-            Err(crate::admin_cli::AdminParseError::Repeated("--json".to_owned()))
-        );
-        assert_eq!(
-            crate::admin_cli::parse_switches(&words(&["--json", "--bad", "--json"]), true),
+            crate::admin_cli::parse_json_switch(&words(&["--json", "--bad", "--json"])),
             Err(crate::admin_cli::AdminParseError::UnrecognizedOption("--bad".to_owned()))
         );
         assert_eq!(
-            crate::admin_cli::parse_switches(&words(&["--json", "--json", "--bad"]), true),
+            crate::admin_cli::parse_json_switch(&words(&["--json", "--json", "--bad"])),
             Err(crate::admin_cli::AdminParseError::Repeated("--json".to_owned()))
         );
         assert_eq!(
-            crate::admin_cli::parse_switches(&words(&["extra"]), true),
+            crate::admin_cli::parse_json_switch(&words(&["extra"])),
+            Err(crate::admin_cli::AdminParseError::UnexpectedArgument("extra".to_owned()))
+        );
+
+        assert_eq!(
+            crate::admin_cli::parse_confirmation_switches(&words(&[])),
+            Ok(crate::admin_cli::ConfirmationSwitches { yes: false, json: false })
+        );
+        assert_eq!(
+            crate::admin_cli::parse_confirmation_switches(&words(&["--json"])),
+            Ok(crate::admin_cli::ConfirmationSwitches { yes: false, json: true })
+        );
+        assert_eq!(
+            crate::admin_cli::parse_confirmation_switches(&words(&["--yes"])),
+            Ok(crate::admin_cli::ConfirmationSwitches { yes: true, json: false })
+        );
+        assert_eq!(
+            crate::admin_cli::parse_confirmation_switches(&words(&["--yes", "--json"])),
+            Ok(crate::admin_cli::ConfirmationSwitches { yes: true, json: true })
+        );
+        assert_eq!(
+            crate::admin_cli::parse_confirmation_switches(&words(&["--json", "--yes"])),
+            Ok(crate::admin_cli::ConfirmationSwitches { yes: true, json: true })
+        );
+        assert_eq!(
+            crate::admin_cli::parse_confirmation_switches(&words(&["--yes", "--yes"])),
+            Err(crate::admin_cli::AdminParseError::Repeated("--yes".to_owned()))
+        );
+        assert_eq!(
+            crate::admin_cli::parse_confirmation_switches(&words(&["--json", "--json"])),
+            Err(crate::admin_cli::AdminParseError::Repeated("--json".to_owned()))
+        );
+        assert_eq!(
+            crate::admin_cli::parse_confirmation_switches(&words(&["--json", "--bad", "--json"])),
+            Err(crate::admin_cli::AdminParseError::UnrecognizedOption("--bad".to_owned()))
+        );
+        assert_eq!(
+            crate::admin_cli::parse_confirmation_switches(&words(&["--json", "--json", "--bad"])),
+            Err(crate::admin_cli::AdminParseError::Repeated("--json".to_owned()))
+        );
+        assert_eq!(
+            crate::admin_cli::parse_confirmation_switches(&words(&["extra"])),
             Err(crate::admin_cli::AdminParseError::UnexpectedArgument("extra".to_owned()))
         );
     }
