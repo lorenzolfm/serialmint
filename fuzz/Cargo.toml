@@ -33,4 +33,7 @@ test = false
 doc = false
 bench = false
 
+[lints.rust]
+unstable_features = "deny"
+
 [workspace]

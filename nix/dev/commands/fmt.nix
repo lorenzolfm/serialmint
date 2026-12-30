@@ -53,6 +53,7 @@ in
     }
 
     RUSTFMT=${rustfmt} cargo fmt --all "''${check[@]}"
+    RUSTFMT=${rustfmt} cargo fmt --manifest-path fuzz/Cargo.toml --all "''${check[@]}"
 
     declare -a nix_files
     existing_files nix_files '*.nix'

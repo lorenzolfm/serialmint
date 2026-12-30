@@ -28,6 +28,9 @@ let
     assert lib.assertMsg (
       (serialmintMutants.package or null) == "cashu"
     ) "garimpo.toml: serialmint-mutants package must be cashu";
+    assert lib.assertMsg (lib.elem "--test-workspace=false" (
+      serialmintMutants.scope or [ ]
+    )) "garimpo.toml: serialmint-mutants scope must include --test-workspace=false";
     [
       "--package"
       serialmintMutants.package
@@ -96,6 +99,7 @@ let
           User = "65532:65532";
           Env = [
             "PATH=${lib.makeBinPath tools}:/bin"
+            "HOME=/tmp"
             "SERVICE_VERSION=${revision}"
             "CARGO_NET_OFFLINE=true"
             "CARGO_PROFILE_TEST_DEBUG=0"
@@ -116,8 +120,11 @@ let
       name = "mutants";
       uncheckedImage = uncheckedMutantsImage;
       expectedEntrypoint = [ (lib.getExe runnerEntrypoint) ];
+      expectedRevision = revision;
+      expectedSource = homepage;
       expectedWorkingDir = "/workspace";
       expectedEnv = [
+        "HOME=/tmp"
         "CARGO_NET_OFFLINE=true"
         "CARGO_PROFILE_TEST_DEBUG=0"
         "CARGO_INCREMENTAL=0"
@@ -153,7 +160,7 @@ let
         fi
 
         IFS=':' read -r -a path_dirs <<< "$path_env"
-        for required_tool in cargo cargo-mutants cargo-nextest; do
+        for required_tool in cargo cargo-mutants cargo-nextest cc; do
           tool_found=0
           for dir in "''${path_dirs[@]}"; do
             [ -n "$dir" ] || continue
@@ -181,7 +188,8 @@ let
             echo "mutants image missing /workspace/$required_file" >&2
             exit 1
           fi
-          if [ ! -w "$rootfs/workspace/$required_file" ]; then
+          if [ -z "$(find "$rootfs/workspace/$required_file" -maxdepth 0 -perm -u+w -print -quit)" ]
+          then
             echo "mutants image /workspace/$required_file is missing u+w mode bit" >&2
             exit 1
           fi
@@ -239,7 +247,7 @@ let
       }
       ''
         set -euo pipefail
-        ${lib.getExe verified.verifyScript} ${verified.image}
+        test -e ${verified.image}
 
         work_dir="$TMPDIR/workspace"
         cp --recursive --no-preserve=mode "${workspace}/workspace" "$work_dir"
@@ -248,8 +256,18 @@ let
         HOME="$TMPDIR" \
         CARGO_NET_OFFLINE=true \
         CARGO_TARGET_DIR="$TMPDIR/target" \
-          cargo mutants --list --package cashu > "$TMPDIR/mutants-list"
+        CARGO_PROFILE_TEST_DEBUG=0 \
+        CARGO_INCREMENTAL=0 \
+          cargo mutants --list ${lib.escapeShellArgs scopeArgs} > "$TMPDIR/mutants-list"
         test -s "$TMPDIR/mutants-list"
+        HOME="$TMPDIR" \
+        CARGO_NET_OFFLINE=true \
+        CARGO_TARGET_DIR="$TMPDIR/target" \
+        CARGO_PROFILE_TEST_DEBUG=0 \
+        CARGO_INCREMENTAL=0 \
+          cargo nextest run --offline --locked \
+            --package ${lib.escapeShellArg serialmintMutants.package} \
+            --profile=default
 
         touch "$out"
       '';

@@ -16,15 +16,16 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     }
 
     if let Ok(keyset_id) = cashu::KeysetId::from_bytes(data) {
+        assert_eq!(keyset_id.as_bytes(), data);
         let hex = keyset_id.to_hex();
         assert_eq!(cashu::KeysetId::from_hex(&hex), Ok(keyset_id));
         std::hint::black_box(keyset_id.version());
     }
 
-    if data.len() == cashu::SCHNORR_SIGNATURE_BYTES
-        && let Ok(bytes) = <[u8; cashu::SCHNORR_SIGNATURE_BYTES]>::try_from(data)
+    if let Ok(bytes) = <[u8; cashu::SCHNORR_SIGNATURE_BYTES]>::try_from(data)
         && let Ok(signature) = cashu::SchnorrSignature::from_bytes(&bytes)
     {
+        assert_eq!(signature.to_bytes(), bytes);
         let hex = signature.to_hex();
         assert_eq!(cashu::SchnorrSignature::from_hex(&hex), Ok(signature));
     }

@@ -60,13 +60,17 @@ let
     fmtRust = {
       inherit manifests tests;
       inherit (program) rust;
+      fuzz = fileset.unions [
+        (at "fuzz/Cargo.toml")
+        (at "fuzz/fuzz_targets")
+      ];
       rustfmtConfig = at "rustfmt.toml";
     };
     fuzzBuilt = {
       fuzz = fuzzDir;
       workspace = fileset.unions [
         manifests
-        rust
+        program.rust
       ];
     };
     migrations = {
@@ -80,7 +84,6 @@ let
       workspace = fileset.unions [
         manifests
         rust
-        tests
       ];
     };
     selectExpressionsAreOneValue = {

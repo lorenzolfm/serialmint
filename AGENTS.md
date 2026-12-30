@@ -162,7 +162,8 @@ checkout is gone, even with idle cleanup disabled. Use `dev test-stop` for immed
   nix build --no-update-lock-file .#checks.<system>.fuzzImage
   ```
 - **Build and verify the offline `cargo-mutants` image** (Linux; vendors crates and checks
-  offline `cargo mutants --list --package cashu` with `.cargo/mutants.toml`):
+  offline `cargo mutants --list` and `cargo nextest run --offline --locked --package cashu` with
+  `.cargo/mutants.toml`):
   ```sh
   nix build --no-update-lock-file .#mutantsImage
   nix build --no-update-lock-file .#checks.<system>.mutantsImage
@@ -312,8 +313,8 @@ the other gates of a pull request:
   and replayed with `-runs=0` against `fuzz/corpus/<target>`, packaged with `garimpo-job-run`, and
   checked against `garimpo.toml`.
 - `mutantsImage` (Linux): offline `/workspace` with vendored crates, `.cargo/mutants.toml`,
-  `.config/nextest.toml`, and `garimpo-job-run`, verified with offline
-  `cargo mutants --list --package cashu`.
+  `.config/nextest.toml`, and `garimpo-job-run`, verified with offline `cargo mutants --list` and
+  `cargo nextest run --offline --locked --package cashu`.
 - `package` and `adminWeb` (macOS, which builds no image): `.#default` and `.#adminWeb`.
 
 A flake check sees one commit and no base, and no network. The steps in `ci.toml` cover what that

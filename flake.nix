@@ -470,19 +470,23 @@
             '';
           };
 
-          fmtRust = {
-            tools = [
-              toolchain
-              pkgs.coreutils
-              pkgs.diffutils
-            ];
-            src = sources.fmtRust;
-            text = ''
-              ${seesEveryTest}
-              RUSTFMT=${import ./nix/rustfmt.nix { inherit pkgs toolchain; }} \
-                cargo fmt --all -- --check
-            '';
-          };
+          fmtRust =
+            let
+              rustfmt = import ./nix/rustfmt.nix { inherit pkgs toolchain; };
+            in
+            {
+              tools = [
+                toolchain
+                pkgs.coreutils
+                pkgs.diffutils
+              ];
+              src = sources.fmtRust;
+              text = ''
+                ${seesEveryTest}
+                RUSTFMT=${rustfmt} cargo fmt --all -- --check
+                RUSTFMT=${rustfmt} cargo fmt --manifest-path fuzz/Cargo.toml --all -- --check
+              '';
+            };
 
           fmtNix = {
             tools = [

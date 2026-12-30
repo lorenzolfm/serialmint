@@ -172,8 +172,12 @@ pkgs.writeShellApplication {
 
     verify_no_symlink_ancestors() {
       local current="$1" rel="$2" segment
-      local IFS='/'
-      for segment in $rel; do
+      local -a segments=()
+      if [ -L "$current" ]; then
+        die 1 "refusing symlink directory component: $current"
+      fi
+      IFS='/' read -r -a segments <<< "$rel"
+      for segment in "''${segments[@]}"; do
         [ -n "$segment" ] || continue
         current="$current/$segment"
         if [ -L "$current" ]; then
@@ -648,7 +652,10 @@ pkgs.writeShellApplication {
       if [ -L "$src" ] || [ ! -f "$src" ]; then
         return 0
       fi
-      cp --no-dereference -- "$src" "$staged"
+      if ! cp --no-dereference -- "$src" "$staged" 2>/dev/null; then
+        rm --force -- "$staged"
+        return 0
+      fi
       if tail --lines=1 -- "$staged" \
         | grep --text --quiet --extended-regexp '^([[{].*)?[]}]$'; then
         atomic_copy "$staged" "$dst" worker
@@ -986,7 +993,7 @@ pkgs.writeShellApplication {
       local LC_ALL=C
       local pid="$1" poll=0
       [[ "$pid" =~ ^[1-9][0-9]*$ ]] || die 1 "internal invariant: invalid helper pid: $pid"
-      while [ "$poll" -lt 50 ]; do
+      while [ "$poll" -lt "$CHILD_TERM_GRACE_POLLS" ]; do
         if ! kill -0 "$pid" 2>/dev/null; then
           set +o errexit
           wait "$pid" 2>/dev/null
@@ -994,7 +1001,7 @@ pkgs.writeShellApplication {
           return 0
         fi
         poll=$((poll + 1))
-        sleep 0.1
+        sleep 0.1 || true
       done
       kill -KILL "$pid" 2>/dev/null || true
       set +o errexit
@@ -1121,6 +1128,12 @@ pkgs.writeShellApplication {
 
       harvest_crashes "$crash_tmp" "$crashes_dir" "$log_file"
       merge_corpus "$work_corpus" "$corpus_dir" "$fuzz_merge_deadline"
+      if [ "$child_exit" -eq 0 ] && [ -n "$termination_signal" ]; then
+        if [ "$termination_signal" = "INT" ]; then
+          exit 130
+        fi
+        exit 143
+      fi
 
       exit "$child_exit"
     fi

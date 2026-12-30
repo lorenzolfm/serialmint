@@ -3,12 +3,13 @@
   name,
   uncheckedImage,
   expectedEntrypoint,
+  expectedRevision,
+  expectedSource,
   expectedEnv ? [ ],
   expectedUser ? "65532:65532",
   expectedWorkingDir ? null,
   requiredDirs ? [ "tmp" ],
   checkJobRun ? false,
-  recordRawEntries ? false,
   extraRuntimeInputs ? [ ],
   extraChecks ? "",
 }:
@@ -26,6 +27,10 @@ let
     && expectedEntrypoint != [ ]
     && lib.all isNonEmptySingleLine expectedEntrypoint
     && lib.hasPrefix "/" (builtins.head expectedEntrypoint);
+
+  isValidRevision = isNonEmptySingleLine expectedRevision;
+
+  isValidSource = isNonEmptySingleLine expectedSource;
 
   isValidEnv =
     builtins.isList expectedEnv
@@ -61,12 +66,11 @@ let
     && lib.all isRelativeDirPath requiredDirs
     && lib.allUnique requiredDirs;
 
-  isValidFlags =
-    builtins.isBool checkJobRun
-    && builtins.isBool recordRawEntries
-    && builtins.isList extraRuntimeInputs
-    && builtins.isString extraChecks
-    && (!recordRawEntries || extraChecks != "");
+  isValidFlags = lib.all lib.id [
+    (builtins.isBool checkJobRun)
+    (builtins.isList extraRuntimeInputs)
+    (builtins.isString extraChecks)
+  ];
 
   scriptName = "verify-serialmint-${name}-image";
   imageName = "serialmint-${name}-image.tar.gz";
@@ -91,14 +95,6 @@ let
         exit 1
       fi
     done
-  '';
-
-  initRawEntries = lib.optionalString recordRawEntries ''
-    : > "$work/raw-entries"
-  '';
-
-  recordLayerEntries = lib.optionalString recordRawEntries ''
-    tar --list --file "$layer_path" >> "$work/raw-entries"
   '';
 
   jobRunCheck = lib.optionalString checkJobRun ''
@@ -185,30 +181,24 @@ let
       fi
 
       ${envCheck}
-      service_version_ok='(.config.Env | type == "array")'
-      service_version_ok+=' and (.config.Env | any(type == "string"'
-      service_version_ok+='   and startswith("SERVICE_VERSION=") and length > 16))'
-      if ! jq -e "$service_version_ok" "$config" >/dev/null; then
-        echo "${name} image missing non-empty SERVICE_VERSION Env entry" >&2
+      expected_revision=${lib.escapeShellArg expectedRevision}
+      expected_source=${lib.escapeShellArg expectedSource}
+      if ! jq -e --arg rev "$expected_revision" --arg src "$expected_source" '
+        (.config.Labels | type == "object")
+        and .config.Labels["org.opencontainers.image.revision"] == $rev
+        and .config.Labels["org.opencontainers.image.source"] == $src
+        and (.config.Env | type == "array")
+        and ((.config.Env | map(select(startswith("SERVICE_VERSION=")))) ==
+          ["SERVICE_VERSION=" + $rev])
+      ' "$config" >/dev/null
+      then
+        echo "${name} image revision, source, or SERVICE_VERSION disagrees with expected metadata" \
+          >&2
         exit 1
       fi
 
-      for expected_label in \
-        'org.opencontainers.image.revision' \
-        'org.opencontainers.image.source'; do
-        if ! jq -e --arg k "$expected_label" \
-          '(.config.Labels | type == "object")
-            and (.config.Labels[$k] | type == "string" and length > 0)' \
-          "$config" >/dev/null
-        then
-          echo "${name} image missing non-empty OCI label: $expected_label" >&2
-          exit 1
-        fi
-      done
-
       rootfs="$work/rootfs"
       mkdir --parents "$rootfs"
-      ${initRawEntries}
       while IFS= read -r layer; do
         case "$layer" in
           /*)
@@ -228,7 +218,6 @@ let
           echo "${name} image layer tarball not found: $layer" >&2
           exit 1
         fi
-        ${recordLayerEntries}
         tar --extract --preserve-permissions --file "$layer_path" --directory "$rootfs"
       done < <(jq -r '.[0].Layers[]' "$work/manifest.json")
       wait "$!"
@@ -301,6 +290,10 @@ assert lib.assertMsg isValidEntrypoint (
   "nix/verify-image.nix (${name}): expectedEntrypoint must be a non-empty list"
   + " starting with an absolute path"
 );
+assert lib.assertMsg isValidRevision
+  "nix/verify-image.nix (${name}): expectedRevision must be a non-empty single-line string";
+assert lib.assertMsg isValidSource
+  "nix/verify-image.nix (${name}): expectedSource must be a non-empty single-line string";
 assert lib.assertMsg isValidEnv
   "nix/verify-image.nix (${name}): expectedEnv must be a list of unique KEY=VALUE strings";
 assert lib.assertMsg isValidUser
@@ -309,8 +302,7 @@ assert lib.assertMsg isValidWorkingDir
   "nix/verify-image.nix (${name}): expectedWorkingDir must be null or an absolute path";
 assert lib.assertMsg isValidRequiredDirs
   "nix/verify-image.nix (${name}): requiredDirs must be unique clean relative paths";
-assert lib.assertMsg isValidFlags
-  "nix/verify-image.nix (${name}): invalid verifier flags or recordRawEntries without extraChecks";
+assert lib.assertMsg isValidFlags "nix/verify-image.nix (${name}): invalid verifier flags";
 {
   inherit verifyScript image;
 }

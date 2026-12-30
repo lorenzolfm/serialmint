@@ -13,12 +13,25 @@ let
   manifest = builtins.fromTOML (builtins.readFile garimpoToml);
   fuzzTargetEntries = manifest.fuzz_targets or [ ];
   declaredTargets = lib.sort builtins.lessThan (map (target: target.name) fuzzTargetEntries);
-  validTargets = lib.all (
-    target:
-    (target.nix_flake_attr or null) == "fuzzImage"
-    && (target.binary or null) == "/targets/${target.name}"
-    && (target.seed_corpus_dir or null) == "/corpus/${target.name}"
-  ) fuzzTargetEntries;
+  isValidSegment =
+    value:
+    builtins.isString value
+    && builtins.match "[A-Za-z0-9][A-Za-z0-9._-]*" value != null
+    && !(lib.hasInfix ".." value)
+    && !(lib.hasSuffix "-" value);
+  validTargets =
+    lib.allUnique declaredTargets
+    && lib.all (
+      target:
+      isValidSegment (target.name or null)
+      && (target.nix_flake_attr or null) == "fuzzImage"
+      && (target.binary or null) == "/targets/${target.name}"
+      && (target.seed_corpus_dir or null) == "/corpus/${target.name}"
+      && builtins.isInt (target.max_len or null)
+      && target.max_len > 0
+      && builtins.isInt (target.timeout_seconds or null)
+      && target.timeout_seconds > 0
+    ) fuzzTargetEntries;
 
   fuzzRustflags = lib.concatStringsSep " " [
     "-C passes=sancov-module"
@@ -157,6 +170,7 @@ let
           User = "65532:65532";
           Env = [
             "PATH=/bin"
+            "HOME=/tmp"
             "SERVICE_VERSION=${revision}"
             "RUST_BACKTRACE=1"
           ];
@@ -172,8 +186,11 @@ let
       name = "fuzz";
       uncheckedImage = uncheckedFuzzImage;
       expectedEntrypoint = [ (lib.getExe runnerEntrypoint) ];
+      expectedRevision = revision;
+      expectedSource = homepage;
       expectedEnv = [
         "PATH=/bin"
+        "HOME=/tmp"
         "RUST_BACKTRACE=1"
       ];
       requiredDirs = [
@@ -245,12 +262,15 @@ let
         ];
       }
       ''
-        ${lib.getExe verified.verifyScript} ${verified.image}
+        set -euo pipefail
+        test -e ${verified.image}
 
         data_dir="$TMPDIR/data"
         tmp_dir="$TMPDIR/tmp"
         mkdir --parents "$data_dir" "$tmp_dir"
-        for smoke_target in bolt11_invoice spending_conditions; do
+        run_smoke() {
+          local smoke_target="$1" max_len="$2" timeout_seconds="$3" smoke_start smoke_elapsed
+          local corpus_out
           smoke_start="$SECONDS"
           GARIMPO_RUN_ID="smoke-$smoke_target" \
           GARIMPO_PROJECT="serialmint" \
@@ -262,7 +282,8 @@ let
           GARIMPO_DATA_DIR="$data_dir" \
           TMPDIR="$tmp_dir" \
           HOME="$tmp_dir" \
-            garimpo-job-run "${fuzzTargets}/targets/$smoke_target" -max_len=4096 -timeout=10
+            garimpo-job-run "${fuzzTargets}/targets/$smoke_target" \
+              "-max_len=$max_len" "-timeout=$timeout_seconds"
           smoke_elapsed=$((SECONDS - smoke_start))
           if [ "$smoke_elapsed" -gt 20 ]; then
             echo "garimpo-job-run smoke run exceeded 20s for $smoke_target: ''${smoke_elapsed}s" >&2
@@ -273,7 +294,12 @@ let
             echo "garimpo-job-run smoke run left no corpus files for $smoke_target" >&2
             exit 1
           fi
-        done
+        }
+        ${lib.concatMapStringsSep "\n        " (
+          target:
+          "run_smoke ${lib.escapeShellArg target.name} ${toString target.max_len} "
+          + "${toString target.timeout_seconds}"
+        ) fuzzTargetEntries}
 
         touch "$out"
       '';

@@ -3,8 +3,11 @@
 const GENERATOR_HEX: &str = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
 
 fn generator_point() -> cashu::Point {
-    cashu::Point::from_hex(GENERATOR_HEX)
-        .unwrap_or_else(|_| unreachable!("secp256k1 generator point is always valid"))
+    static GENERATOR: std::sync::OnceLock<cashu::Point> = std::sync::OnceLock::new();
+    *GENERATOR.get_or_init(|| {
+        cashu::Point::from_hex(GENERATOR_HEX)
+            .unwrap_or_else(|_| unreachable!("secp256k1 generator point is always valid"))
+    })
 }
 
 libfuzzer_sys::fuzz_target!(|data: &[u8]| {

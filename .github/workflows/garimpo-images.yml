@@ -47,27 +47,47 @@ jobs:
           GHCR_ACTOR: ${{ github.actor }}
           GHCR_TOKEN: ${{ github.token }}
           COMMIT_SHA: ${{ github.sha }}
+          PUBLISH_REF: ${{ github.ref }}
         run: |
           set -euo pipefail
+          work="$(mktemp --directory)"
+          trap 'rm --recursive --force -- "$work"' EXIT
+          export REGISTRY_AUTH_FILE="$work/auth.json"
+          (
+            umask 077
+            printf '{"auths":{"ghcr.io":{"auth":"%s"}}}\n' \
+              "$(printf '%s:%s' "$GHCR_ACTOR" "$GHCR_TOKEN" | base64 --wrap=0)" \
+              > "$REGISTRY_AUTH_FILE"
+          )
+          unset GHCR_ACTOR GHCR_TOKEN
+          skopeo_bin="$(
+            nix build --no-update-lock-file --inputs-from . \
+              --no-link --print-out-paths nixpkgs#skopeo
+          )/bin/skopeo"
           verify_and_push() {
-            local archive="$1" repo="$2" work config revision
-            work="$(mktemp --directory)"
-            tar --extract --gzip --file "$archive" --directory "$work" manifest.json
-            config="$(jq --raw-output '.[0].Config' "$work/manifest.json")"
-            tar --extract --gzip --file "$archive" --directory "$work" "$config"
-            revision="$(jq --raw-output \
-              '.config.Labels["org.opencontainers.image.revision"] // ""' "$work/$config")"
-            rm --recursive --force "$work"
+            local archive="$1" repo="$2" revision digest
+            revision="$(
+              "$skopeo_bin" --tmpdir "$work" inspect --config "docker-archive:$archive" |
+                jq --raw-output '.config.Labels["org.opencontainers.image.revision"] // ""'
+            )"
             if [ "$revision" != "$COMMIT_SHA" ]; then
               echo "$repo image revision is '$revision', expected '$COMMIT_SHA'" >&2
               exit 1
             fi
-            for tag in "sha-$COMMIT_SHA" "main"; do
-              nix run --no-update-lock-file --inputs-from . nixpkgs#skopeo -- \
-                copy --insecure-policy --retry-times 3 --retry-delay 2s \
-                --dest-creds "$GHCR_ACTOR:$GHCR_TOKEN" \
-                "docker-archive:$archive" "docker://$repo:$tag"
-            done
+            "$skopeo_bin" --tmpdir "$work" copy --insecure-policy \
+              --retry-times 3 --retry-delay 2s \
+              --digestfile "$work/digest" \
+              "docker-archive:$archive" "docker://$repo:sha-$COMMIT_SHA"
+            digest="$(<"$work/digest")"
+            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "skopeo gave no digest for $repo:sha-$COMMIT_SHA: $digest" >&2
+              exit 1
+            fi
+            if [ "$PUBLISH_REF" = "refs/heads/main" ]; then
+              "$skopeo_bin" --tmpdir "$work" copy --insecure-policy \
+                --retry-times 3 --retry-delay 2s \
+                "docker://$repo@$digest" "docker://$repo:main"
+            fi
           }
           verify_and_push result-fuzz-image ghcr.io/lorenzolfm/serialmint-fuzz
           verify_and_push result-mutants-image ghcr.io/lorenzolfm/serialmint-mutants
