@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { createRawSnippet } from 'svelte';
-import { render, screen, waitFor, within } from '@testing-library/svelte';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { expect, test, vi } from 'vitest';
 import Field from '#lib/components/Field.svelte';
 import PermissionsPanel from '#lib/components/PermissionsPanel.svelte';
@@ -18,8 +18,8 @@ import McpCalls from '../routes/mcp-calls/+page.svelte';
 import McpTokens from '../routes/mcp-tokens/+page.svelte';
 import Melts from '../routes/melts/+page.svelte';
 import Messages from '../routes/messages/+page.svelte';
-import { ME, OTHER, at, signedIn } from './backend.ts';
-import { choose, press, submit, type } from './page.ts';
+import { ME, OTHER, at, passkey, signedIn } from './backend.ts';
+import { choose, dialog, press, submit, type } from './page.ts';
 
 const place = vi.hoisted(() => ({ url: new URL('http://localhost/admins') }));
 vi.mock('$app/state', () => ({ page: place }));
@@ -71,7 +71,7 @@ function expectTableHeaders(
 	assertRowHeaders(table, rows);
 }
 
-function expectScrollRegion(name: string, tag: 'DIV' | 'PRE' = 'DIV'): HTMLElement {
+function expectScrollRegion(name: string, tag: 'DIV' | 'PRE' | 'CODE' = 'DIV'): HTMLElement {
 	const region = screen.getByRole('region', { name });
 	expect(region.tagName).toBe(tag);
 	expect(region.classList.contains('scroll')).toBe(true);
@@ -175,9 +175,9 @@ test('melts table sets header scopes and labels each row action with its melt ID
 	render(Melts);
 	await screen.findByText(/^Melt 42,/);
 
-	const meltsTable = screen.getByRole('table');
+	const meltsRegion = expectScrollRegion('Pending melts table');
 	expectTableHeaders(
-		meltsTable,
+		within(meltsRegion).getByRole('table'),
 		['Payment hash', 'Amount', 'Fee reserve', 'Pending since', 'State', 'Actions'],
 		[
 			new RegExp(`^${short('a'.repeat(64))}[\\s\\S]*Melt 42, message 101$`),
@@ -215,6 +215,8 @@ test('admins and permissions tables set column scopes and label Permissions butt
 	if (adminsTable === undefined || permissionsTable === undefined) {
 		throw new Error('missing admins or permissions table');
 	}
+	const adminsRegion = expectScrollRegion('Admins table');
+	expect(adminsRegion.contains(adminsTable)).toBe(true);
 	const sectionRegion = screen.getByRole('region', { name: `Permissions of ${short(OTHER)}` });
 	const permissionsRegion = expectScrollRegion('Live permissions');
 	expect(sectionRegion.contains(permissionsRegion)).toBe(true);
@@ -329,8 +331,9 @@ test('keysets, crons, and logs tables set header scopes', async () => {
 
 	const keysets = render(Keysets);
 	await screen.findByText('00active');
+	const keysetsRegion = expectScrollRegion('Keysets table');
 	expectTableHeaders(
-		within(keysets.container).getByRole('table'),
+		within(keysetsRegion).getByRole('table'),
 		['Keyset', 'Status', 'Unit', 'Index', 'Input fee', 'Created', 'Deactivated'],
 		[/^00active\b/]
 	);
@@ -347,7 +350,8 @@ test('keysets, crons, and logs tables set header scopes', async () => {
 
 	const logs = render(Logs);
 	await screen.findByText('OK');
-	expectColumnHeaders(within(logs.container).getByRole('table'), [
+	const logsRegion = expectScrollRegion('Admin logs table');
+	expectColumnHeaders(within(logsRegion).getByRole('table'), [
 		'Time',
 		'Admin',
 		'Method',
@@ -358,7 +362,9 @@ test('keysets, crons, and logs tables set header scopes', async () => {
 });
 
 test('MCP tokens table sets column scopes and labels each Revoke button', async () => {
-	await signedIn(['ListMcpTokens', 'RevokeMcpToken'], {
+	passkey();
+	const tokenValue = `serialmint_mcp_${'9'.repeat(32)}`;
+	await signedIn(['ListMcpTokens', 'RevokeMcpToken', 'CreateMcpToken'], {
 		listMcpTokens: () => ({
 			tokens: ['laptop', 'server'].map((name) => ({
 				publicId: `id of ${name}`,
@@ -366,20 +372,38 @@ test('MCP tokens table sets column scopes and labels each Revoke button', async 
 				createdBy: ME,
 				state: { case: 'active' as const, value: {} }
 			}))
-		})
+		}),
+		createMcpToken: () => ({ publicId: 'id-new', token: tokenValue })
 	});
 
 	render(McpTokens);
 	await screen.findByText('laptop');
 
-	expectColumnHeaders(screen.getByRole('table'), ['Token', 'Made', 'Ends', 'Status', 'Actions']);
+	const tokensRegion = expectScrollRegion('MCP tokens table');
+	expectColumnHeaders(within(tokensRegion).getByRole('table'), [
+		'Token',
+		'Made',
+		'Ends',
+		'Status',
+		'Actions'
+	]);
 	for (const name of ['laptop', 'server']) {
 		const revoke = screen.getByRole('button', { name: `Revoke ${name}` });
 		expect(revoke.textContent?.trim()).toBe('Revoke');
 	}
+
+	await press('Create a token');
+	await type('Name', 'ops-agent', dialog());
+	await submit(dialog());
+	await screen.findByText(tokenValue);
+
+	expectScrollRegion('MCP endpoint', 'CODE');
+	expectScrollRegion('MCP authorization header', 'CODE');
+	expectScrollRegion('MCP client config', 'PRE');
 });
 
 test('MCP calls table sets column scopes', async () => {
+	const encoder = new TextEncoder();
 	await signedIn(['ListMcpCalls'], {
 		listMcpCalls: () => ({
 			calls: [
@@ -389,7 +413,7 @@ test('MCP calls table sets column scopes', async () => {
 					tokenName: 'ops',
 					adminPublicId: ME,
 					tool: 'get_solvency',
-					arguments: new Uint8Array(),
+					arguments: encoder.encode('{"limit":10}'),
 					outcome: { kind: { case: 'answered', value: {} } }
 				}
 			]
@@ -398,7 +422,17 @@ test('MCP calls table sets column scopes', async () => {
 
 	render(McpCalls);
 	await screen.findByRole('table');
-	expectColumnHeaders(screen.getByRole('table'), ['Time', 'Token', 'Tool', 'Outcome', 'Arguments']);
+	const callsRegion = expectScrollRegion('MCP calls table');
+	expectColumnHeaders(within(callsRegion).getByRole('table'), [
+		'Time',
+		'Token',
+		'Tool',
+		'Outcome',
+		'Arguments'
+	]);
+	await fireEvent.click(screen.getByText('Show arguments'));
+	const argsRegion = expectScrollRegion('Arguments for call 1', 'PRE');
+	expect(argsRegion.textContent).toContain('"limit": 10');
 });
 
 test('account page distinguishes authenticator and passkey remove buttons', async () => {

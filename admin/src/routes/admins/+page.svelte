@@ -12,6 +12,7 @@
 	import PageHead from '#lib/components/PageHead.svelte';
 	import PermissionsPanel from '#lib/components/PermissionsPanel.svelte';
 	import RefreshButton from '#lib/components/RefreshButton.svelte';
+	import ScrollRegion from '#lib/components/ScrollRegion.svelte';
 	import { api } from '#lib/api/client.ts';
 	import { dateTime, short } from '#lib/format.ts';
 	import type { Admin } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
@@ -138,7 +139,7 @@
 			retry={admins.refresh}
 		>
 			{#snippet children(all)}
-				<div class="scroll">
+				<ScrollRegion label="Admins table">
 					<table>
 						<thead>
 							<tr>
@@ -200,7 +201,7 @@
 							{/each}
 						</tbody>
 					</table>
-				</div>
+				</ScrollRegion>
 			{/snippet}
 		</Loadable>
 		<MoreRows of={admins} />

@@ -12,6 +12,7 @@
 	import MoreRows from '#lib/components/MoreRows.svelte';
 	import PageHead from '#lib/components/PageHead.svelte';
 	import RefreshButton from '#lib/components/RefreshButton.svelte';
+	import ScrollRegion from '#lib/components/ScrollRegion.svelte';
 	import { api, methodName, methodPath } from '#lib/api/client.ts';
 	import { loggedRequest } from '#lib/api/logged-request.ts';
 	import { CLOCK_TICK_MS, dateTime, utcClock, utcTimestamp } from '#lib/format.ts';
@@ -239,7 +240,7 @@
 			retry={logs.refresh}
 		>
 			{#snippet children(page)}
-				<div class="scroll">
+				<ScrollRegion label="Admin logs table">
 					<table>
 						<thead>
 							<tr>
@@ -290,7 +291,7 @@
 							{/each}
 						</tbody>
 					</table>
-				</div>
+				</ScrollRegion>
 			{/snippet}
 		</Loadable>
 		{#if dirty && logs.hasNext && logs.first.error === null}

@@ -8,6 +8,7 @@
 	import MoreRows from '#lib/components/MoreRows.svelte';
 	import PageHead from '#lib/components/PageHead.svelte';
 	import RefreshButton from '#lib/components/RefreshButton.svelte';
+	import ScrollRegion from '#lib/components/ScrollRegion.svelte';
 	import { api } from '#lib/api/client.ts';
 	import { ago, dateTime, plural, sats } from '#lib/format.ts';
 	import { OutboxState } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
@@ -90,7 +91,7 @@
 			retry={melts.refresh}
 		>
 			{#snippet children(page)}
-				<div class="scroll">
+				<ScrollRegion label="Pending melts table">
 					<table>
 						<thead>
 							<tr>
@@ -144,7 +145,7 @@
 							{/each}
 						</tbody>
 					</table>
-				</div>
+				</ScrollRegion>
 			{/snippet}
 		</Loadable>
 		<MoreRows of={melts} />
