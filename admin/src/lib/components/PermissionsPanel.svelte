@@ -7,19 +7,20 @@
 	import Loadable from '#lib/components/Loadable.svelte';
 	import MoreRows from '#lib/components/MoreRows.svelte';
 	import ScrollRegion from '#lib/components/ScrollRegion.svelte';
+	import UtcExpiryPicker from '#lib/components/UtcExpiryPicker.svelte';
 	import { api, methodName, methodPath } from '#lib/api/client.ts';
 	import type { Method } from '#lib/api/client.ts';
 	import { failureOf, UserError } from '#lib/api/failure.ts';
 	import type { Proof } from '#lib/api/webauthn.ts';
 	import {
-		MINUTE_MS,
+		DAY_MS,
+		HOUR_MS,
+		assertExpiryPresets,
 		checkExpiry,
-		maxExpiryMinuteMs,
-		nextWholeMinuteMs,
-		wholeMinuteFloorMs
+		presetExpiryLocal
 	} from '#lib/expiry.ts';
-	import type { ExpiryOptions } from '#lib/expiry.ts';
-	import { dateTime, short, utcLocal } from '#lib/format.ts';
+	import type { ExpiryOptions, ExpiryPreset } from '#lib/expiry.ts';
+	import { dateTime, short } from '#lib/format.ts';
 	import type { Permission } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
 	import { expiryOf, meaningOf, missing } from '#lib/permissions.ts';
 	import { Loaded, Paged } from '#lib/state/loaded.svelte.ts';
@@ -27,10 +28,9 @@
 	import { session } from '#lib/state/session.svelte.ts';
 
 	const LIVE_PAGES_MAX = 10;
-	const HOUR_MS = 60 * MINUTE_MS;
 	const EXPIRY_HOURS_MAX = 8760;
 	const EXPIRY_MS_MAX = EXPIRY_HOURS_MAX * HOUR_MS;
-	const EXPIRY_HINT = 'Must be in the future and at most 365 days (8,760 hours) from now, in UTC.';
+	const EXPIRY_MAX_HINT = 'At most 365 days from now.';
 	const EXPIRY_OPTIONS: ExpiryOptions = {
 		lifetimeMsMax: EXPIRY_MS_MAX,
 		messages: {
@@ -40,14 +40,13 @@
 			tooLate: 'Choose a UTC time within 365 days (8,760 hours) from now.'
 		}
 	};
-	const PRESETS = [
-		{ label: '+1h', offsetMs: HOUR_MS },
-		{ label: '+24h', offsetMs: 24 * HOUR_MS },
-		{ label: '+7d', offsetMs: 7 * 24 * HOUR_MS },
-		{ label: '+30d', offsetMs: 30 * 24 * HOUR_MS }
-	] as const;
-
-	type PresetOffsetMs = (typeof PRESETS)[number]['offsetMs'];
+	const DEFAULT_PRESET: ExpiryPreset = { label: '24 hours', offsetMs: 24 * HOUR_MS };
+	const PRESETS: readonly ExpiryPreset[] = [
+		{ label: '1 hour', offsetMs: HOUR_MS },
+		DEFAULT_PRESET,
+		{ label: '7 days', offsetMs: 7 * DAY_MS },
+		{ label: '30 days', offsetMs: 30 * DAY_MS }
+	];
 
 	type GrantExpiry =
 		| { readonly case: 'never'; readonly value: Record<string, never> }
@@ -82,11 +81,7 @@
 		if (!condition) throw new RangeError(message);
 	}
 
-	assert(EXPIRY_MS_MAX > MINUTE_MS, 'EXPIRY_MS_MAX must exceed one minute');
-	for (const preset of PRESETS) {
-		assert(preset.offsetMs >= MINUTE_MS, 'preset offset must be at least one minute');
-		assert(preset.offsetMs <= EXPIRY_MS_MAX, 'preset offset must not exceed EXPIRY_MS_MAX');
-	}
+	assertExpiryPresets(PRESETS, EXPIRY_MS_MAX, DEFAULT_PRESET.label);
 
 	let {
 		publicId,
@@ -189,23 +184,13 @@
 		const nowMs = Date.now();
 		assert(Number.isFinite(nowMs), 'nowMs must be finite');
 		dialog.nowMs = nowMs;
-		dialog.expiry = checked ? { kind: 'until', raw: '', error: null } : { kind: 'never' };
-	}
-
-	function applyPreset(offsetMs: PresetOffsetMs) {
-		assert(offsetMs >= MINUTE_MS, 'preset offset must be at least one minute');
-		assert(offsetMs <= EXPIRY_MS_MAX, 'preset offset must not exceed EXPIRY_MS_MAX');
-		if (dialog.kind !== 'granting' || dialog.expiry.kind !== 'until') return;
-		const nowMs = Date.now();
-		const presetMs = wholeMinuteFloorMs(nowMs + offsetMs);
-		assert(presetMs >= nextWholeMinuteMs(nowMs), 'preset must not precede min expiry minute');
-		assert(
-			presetMs <= maxExpiryMinuteMs(nowMs, EXPIRY_MS_MAX),
-			'preset must not exceed max expiry minute'
-		);
-		dialog.nowMs = nowMs;
-		dialog.expiry.raw = utcLocal(presetMs);
-		dialog.expiry.error = null;
+		dialog.expiry = checked
+			? {
+					kind: 'until',
+					raw: presetExpiryLocal(DEFAULT_PRESET, nowMs, EXPIRY_OPTIONS),
+					error: null
+				}
+			: { kind: 'never' };
 	}
 
 	function askRevoke(held: Permission) {
@@ -228,13 +213,9 @@
 			grantExpiry = { case: 'never', value: {} };
 		} else {
 			const checked = checkExpiry(dialog.expiry.raw, nowMs, EXPIRY_OPTIONS);
-			if (checked.kind === 'valid') {
-				dialog.expiry.error = null;
-				grantExpiry = { case: 'expiresAt', value: checked.timestamp };
-			} else {
-				dialog.expiry.error = checked.message;
-				grantExpiry = null;
-			}
+			dialog.expiry.error = checked.kind === 'empty' ? checked.message : null;
+			grantExpiry =
+				checked.kind === 'valid' ? { case: 'expiresAt', value: checked.timestamp } : null;
 		}
 		if (dialog.method !== '' && grantExpiry !== null) {
 			dialog.submitted = { method: dialog.method, expiry: grantExpiry };
@@ -462,25 +443,17 @@
 			</label>
 			{#if grant.expiry.kind === 'until'}
 				{const until = $derived(grant.expiry)}
-				<Field label="Ends at (UTC)" error={until.error} hint={EXPIRY_HINT}>
-					{#snippet children(control)}
-						<input
-							{...control}
-							type="datetime-local"
-							required
-							min={utcLocal(nextWholeMinuteMs(grant.nowMs))}
-							max={utcLocal(maxExpiryMinuteMs(grant.nowMs, EXPIRY_MS_MAX))}
-							bind:value={until.raw}
-							oninput={() => (until.error = null)}
-						/>
-					{/snippet}
-				</Field>
-				<div class="row" role="group" aria-label="Quick expiry presets">
-					{#each PRESETS as preset (preset.label)}
-						<button type="button" class="compact" onclick={() => applyPreset(preset.offsetMs)}>
-							{preset.label}
-						</button>
-					{/each}
+				<div class="expiry-panel stack">
+					<UtcExpiryPicker
+						bind:value={until.raw}
+						defaultPreset={DEFAULT_PRESET.label}
+						bind:nowMs={grant.nowMs}
+						presets={PRESETS}
+						options={EXPIRY_OPTIONS}
+						maxHint={EXPIRY_MAX_HINT}
+						error={until.error}
+						oninput={() => (until.error = null)}
+					/>
 				</div>
 			{/if}
 		{/if}
@@ -495,5 +468,12 @@
 	}
 	li {
 		padding: 8px 0;
+	}
+	.expiry-panel {
+		padding: 14px;
+		border: 1px solid var(--line);
+		border-radius: var(--radius);
+		background: var(--raised);
+		gap: 12px;
 	}
 </style>

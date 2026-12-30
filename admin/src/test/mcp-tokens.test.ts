@@ -45,7 +45,7 @@ test('create dialog prefills 7 days, shows live UTC clock, and supports presets'
 	const until = within(modal).getByLabelText<HTMLInputElement>('Ends at (UTC)');
 	expect(until.value).toBe('2027-01-02T08:45');
 	expect(until.min).toBe('2026-12-26T08:46');
-	expect(until.max).toBe('2027-01-25T08:44');
+	expect(until.max).toBe('2027-01-25T08:45');
 	expect(modal.textContent).toContain('Times are in UTC · Now: 2026-12-26 08:45 UTC');
 
 	const oneDay = within(modal).getByRole('button', { name: '1 day' });
@@ -59,12 +59,18 @@ test('create dialog prefills 7 days, shows live UTC clock, and supports presets'
 	expect(sevenDays.getAttribute('aria-pressed')).toBe('false');
 
 	await fireEvent.click(thirtyDays);
-	expect(until.value).toBe('2027-01-25T08:44');
+	expect(until.value).toBe('2027-01-25T08:45');
 	expect(until.value <= until.max).toBe(true);
 	expect(thirtyDays.getAttribute('aria-pressed')).toBe('true');
 
 	await vi.advanceTimersByTimeAsync(60_000);
 	expect(modal.textContent).toContain('Times are in UTC · Now: 2026-12-26 08:46 UTC');
+	expect(thirtyDays.getAttribute('aria-pressed')).toBe('true');
+
+	await type('Ends at (UTC)', '2027-01-10T08:45', modal);
+	expect(oneDay.getAttribute('aria-pressed')).toBe('false');
+	expect(sevenDays.getAttribute('aria-pressed')).toBe('false');
+	expect(thirtyDays.getAttribute('aria-pressed')).toBe('false');
 });
 
 test('out-of-range expiry shows alert and blocks passkeyProof before submission', async () => {

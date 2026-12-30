@@ -588,6 +588,7 @@ test('a permission is granted with a passkey and an end', async () => {
 	const offered = within(dialog()).getByLabelText('Permission') as HTMLSelectElement;
 	expect([...offered.options].map(({ value }) => value)).not.toContain('ListKeysets');
 	await tick('End it at a set time', dialog());
+	await type('Ends at (UTC)', '', dialog());
 	await submit();
 	expect(get).not.toHaveBeenCalled();
 	expect(grantPermission).not.toHaveBeenCalled();

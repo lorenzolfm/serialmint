@@ -1,16 +1,20 @@
 import { expect, test } from 'vitest';
 import {
+	DAY_MS,
+	EXPIRY_PRESETS_MAX,
+	HOUR_MS,
 	MINUTE_MS,
+	assertExpiryPresets,
 	checkExpiry,
 	maxExpiryMinuteMs,
 	nextWholeMinuteMs,
+	presetExpiryLocal,
 	wholeMinuteFloorMs
 } from '#lib/expiry.ts';
-import type { ExpiryOptions } from '#lib/expiry.ts';
+import type { ExpiryOptions, ExpiryPreset } from '#lib/expiry.ts';
 import { at } from '../test/backend.ts';
 
-const HOUR_MS = 60 * MINUTE_MS;
-const LIFETIME_MS_MAX = 24 * HOUR_MS;
+const LIFETIME_MS_MAX = DAY_MS;
 const OPTIONS: ExpiryOptions = {
 	lifetimeMsMax: LIFETIME_MS_MAX,
 	messages: {
@@ -104,4 +108,79 @@ test('checkExpiry rejects non-finite nowMs, overflow, and non-positive lifetimeM
 	expect(() => checkExpiry('2026-12-27T14:26', nowMs, { ...OPTIONS, lifetimeMsMax: -1 })).toThrow(
 		RangeError
 	);
+});
+
+test('assertExpiryPresets validates preset count, labels, offsets, and defaultPreset', () => {
+	const presets: readonly ExpiryPreset[] = [
+		{ label: '1 hour', offsetMs: HOUR_MS },
+		{ label: '24 hours', offsetMs: DAY_MS }
+	];
+	expect(() => assertExpiryPresets(presets, LIFETIME_MS_MAX, '24 hours')).not.toThrow();
+	expect(() => assertExpiryPresets(presets, LIFETIME_MS_MAX)).not.toThrow();
+
+	expect(() => assertExpiryPresets([], LIFETIME_MS_MAX)).toThrow(RangeError);
+	const tooMany = Array.from({ length: EXPIRY_PRESETS_MAX + 1 }, (_, index) => ({
+		label: `${index + 1}m`,
+		offsetMs: (index + 1) * MINUTE_MS
+	}));
+	expect(() => assertExpiryPresets(tooMany, LIFETIME_MS_MAX)).toThrow(RangeError);
+	expect(() => assertExpiryPresets([{ label: '   ', offsetMs: HOUR_MS }], LIFETIME_MS_MAX)).toThrow(
+		RangeError
+	);
+	expect(() =>
+		assertExpiryPresets(
+			[
+				{ label: '1 hour', offsetMs: HOUR_MS },
+				{ label: '1 hour', offsetMs: 2 * HOUR_MS }
+			],
+			LIFETIME_MS_MAX
+		)
+	).toThrow(RangeError);
+	expect(() =>
+		assertExpiryPresets([{ label: 'too short', offsetMs: MINUTE_MS - 1 }], LIFETIME_MS_MAX)
+	).toThrow(RangeError);
+	expect(() =>
+		assertExpiryPresets([{ label: 'too long', offsetMs: LIFETIME_MS_MAX + 1 }], LIFETIME_MS_MAX)
+	).toThrow(RangeError);
+	expect(() => assertExpiryPresets(presets, MINUTE_MS)).toThrow(RangeError);
+	expect(() => assertExpiryPresets(presets, LIFETIME_MS_MAX, 'missing')).toThrow(RangeError);
+});
+
+test('presetExpiryLocal floors preset offsets and rejects invalid bounds', () => {
+	const nowMs = Date.UTC(2026, 11, 27, 14, 25, 30);
+	const oneHour: ExpiryPreset = { label: '1 hour', offsetMs: HOUR_MS };
+	const oneDay: ExpiryPreset = { label: '24 hours', offsetMs: DAY_MS };
+	expect(presetExpiryLocal(oneHour, nowMs, OPTIONS)).toBe('2026-12-27T15:25');
+	expect(presetExpiryLocal(oneDay, nowMs, OPTIONS)).toBe('2026-12-28T14:25');
+
+	for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+		expect(() => presetExpiryLocal({ label: 'bad', offsetMs: bad }, nowMs, OPTIONS)).toThrow(
+			RangeError
+		);
+		expect(() => presetExpiryLocal(oneHour, bad, OPTIONS)).toThrow(RangeError);
+		expect(() => presetExpiryLocal(oneHour, nowMs, { ...OPTIONS, lifetimeMsMax: bad })).toThrow(
+			RangeError
+		);
+	}
+	expect(() => presetExpiryLocal({ label: '  ', offsetMs: HOUR_MS }, nowMs, OPTIONS)).toThrow(
+		RangeError
+	);
+	expect(() =>
+		presetExpiryLocal({ label: 'short', offsetMs: MINUTE_MS - 1 }, nowMs, OPTIONS)
+	).toThrow(RangeError);
+	expect(() =>
+		presetExpiryLocal({ label: 'long', offsetMs: LIFETIME_MS_MAX + 1 }, nowMs, OPTIONS)
+	).toThrow(RangeError);
+	expect(() =>
+		presetExpiryLocal({ label: '1m', offsetMs: MINUTE_MS }, nowMs, {
+			...OPTIONS,
+			lifetimeMsMax: MINUTE_MS
+		})
+	).toThrow(RangeError);
+	expect(() =>
+		presetExpiryLocal({ label: 'max', offsetMs: Number.MAX_VALUE }, Number.MAX_VALUE, {
+			...OPTIONS,
+			lifetimeMsMax: Number.MAX_VALUE
+		})
+	).toThrow(RangeError);
 });
