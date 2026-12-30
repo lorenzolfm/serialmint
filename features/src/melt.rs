@@ -436,6 +436,7 @@ pub enum QuoteOutcome {
     WrongNetwork,
     SelfPayment,
     AmountlessNotSupported,
+    MppNotSupported,
     InvoiceAmountMismatch,
     AmountNotRepresentable,
     AmountOutOfRange,
@@ -516,6 +517,9 @@ fn prepare_melt_quote(
             ) => {
                 if amount_milli_satoshis > total {
                     return PrepareQuoteOutcome::Refused(QuoteOutcome::InvoiceAmountMismatch);
+                }
+                if !matches!(parsed.features(), Some(features) if features.supports_basic_mpp()) {
+                    return PrepareQuoteOutcome::Refused(QuoteOutcome::MppNotSupported);
                 }
                 let Some(share) = limits.checked_milli_satoshis(amount_milli_satoshis) else {
                     return PrepareQuoteOutcome::Refused(QuoteOutcome::AmountOutOfRange);

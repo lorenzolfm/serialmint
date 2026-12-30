@@ -497,6 +497,7 @@ mod tests {
             .amount_milli_satoshis(10_000)
             .payment_hash(payment_hash)
             .payment_secret(lightning_invoice::PaymentSecret([0x55; 32]))
+            .basic_mpp()
             .duration_since_epoch(std::time::Duration::from_secs(timestamp_seconds))
             .expiry_time(std::time::Duration::from_secs(expiry_seconds))
             .min_final_cltv_expiry_delta(144)

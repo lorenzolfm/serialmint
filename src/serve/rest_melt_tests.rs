@@ -29,6 +29,7 @@ pub(super) fn blind_output(label: &str) -> (String, cashu::Scalar, cashu::Point)
 }
 
 fn signed_invoice_with_optional_amount(
+    basic_mpp: bool,
     amount_satoshis: Option<u64>,
     preimage: database::queries::melt_quotes::PaymentPreimage,
 ) -> String {
@@ -43,6 +44,9 @@ fn signed_invoice_with_optional_amount(
         .duration_since_epoch(std::time::Duration::from_secs(2_000_000_000))
         .expiry_time(std::time::Duration::from_hours(1))
         .min_final_cltv_expiry_delta(144);
+    if basic_mpp {
+        builder = builder.basic_mpp();
+    }
     if let Some(amount) = amount_satoshis {
         builder = builder.amount_milli_satoshis(amount * 1000);
     }
@@ -53,11 +57,11 @@ pub(super) fn signed_invoice(
     amount_satoshis: u64,
     preimage: database::queries::melt_quotes::PaymentPreimage,
 ) -> String {
-    signed_invoice_with_optional_amount(Some(amount_satoshis), preimage)
+    signed_invoice_with_optional_amount(false, Some(amount_satoshis), preimage)
 }
 
 fn signed_amountless_invoice(preimage: database::queries::melt_quotes::PaymentPreimage) -> String {
-    signed_invoice_with_optional_amount(None, preimage)
+    signed_invoice_with_optional_amount(false, None, preimage)
 }
 
 async fn mint_proof(
@@ -2382,17 +2386,22 @@ async fn melt_mpp_quotes_and_pays_only_the_requested_share() {
         .unwrap();
     let preimage = database::queries::melt_quotes::PaymentPreimage::new([0xb4; 32]);
     let payment_hash = preimage.payment_hash();
-    let invoice = signed_invoice(1_000_001, preimage);
+    let invoice = signed_invoice_with_optional_amount(true, Some(1_000_001), preimage);
     let path = "/v1/melt/quote/bolt11";
     let quote = |request: &str, amount: u64| {
         serde_json::json!({
             "request": request, "unit": "sat", "options": { "mpp": { "amount": amount } }
         })
     };
+    let unsupported = signed_invoice(100, preimage);
+    let (status, body) = post_json(&served, path, &quote(&unsupported, 9_501)).await;
+    assert_eq!(status, axum::http::StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["detail"], "request: bolt11 invoice does not support basic_mpp");
+    let small = signed_invoice_with_optional_amount(true, Some(10), preimage);
     let mut conflicting = quote(&invoice, 10_000);
     conflicting["options"]["amountless"] = serde_json::json!({ "amount_msat": 10_000 });
     for (body, code) in [
-        (quote(&signed_invoice(10, preimage), 10_001), 11012),
+        (quote(&small, 10_001), 11012),
         (quote(&signed_amountless_invoice(preimage), 10_000), 11012),
         (conflicting, 11012),
         (quote(&invoice, 0), 11006),

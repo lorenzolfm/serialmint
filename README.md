@@ -180,7 +180,8 @@ request holds at most 100 inputs, outputs or keys to look up.
 | 20 | Mint quotes locked to their owner's public key. |
 | 23 | The Bolt11 method for quotes. |
 
-To split a fixed-amount invoice across mints, include `"options": {"mpp": {"amount": 9501}}`
+To split a fixed-amount invoice across mints, the invoice must advertise `basic_mpp`.
+Include `"options": {"mpp": {"amount": 9501}}`
 in the melt quote request for a share of 9,501 msat. The mint quotes 10 sat and reserves fees
 on that amount. It asks LND for a route for exactly 9,501 msat and sends one part with the
 invoice total and payment secret. The wallet submits the melts together so the recipient can

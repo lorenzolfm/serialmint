@@ -207,6 +207,11 @@ async fn post_melt_quote(
                 crate::rest::cashu::CashuProtocolError::AmountlessNotSupported,
             ))
         },
+        features::melt::QuoteOutcome::MppNotSupported => {
+            Err(crate::rest::cashu::CashuRefusal::unprocessable(
+                "request: bolt11 invoice does not support basic_mpp",
+            ))
+        },
         features::melt::QuoteOutcome::InvoiceAmountMismatch => {
             Err(crate::rest::cashu::CashuRefusal::protocol(
                 crate::rest::cashu::CashuProtocolError::InvoiceAmountMismatch,

@@ -1367,13 +1367,23 @@ impl LndClient {
         &self,
         invoice: database::queries::mint_quotes::FixedBolt11Invoice,
         payment_hash: database::queries::mint_quotes::PaymentHash,
-        amount_msat: i64,
+        share: database::types::PositiveBigint,
         fee_limit_msat: i64,
     ) -> Result<PaymentOutcome, LightningError> {
         let parsed =
             invoice.as_invoice().as_str().parse::<lightning_invoice::Bolt11Invoice>().map_err(
                 |_| LightningError::InvalidConfiguration("invalid MPP invoice".to_owned()),
             )?;
+        let amount_msat = *share;
+        let invoice_hash: &[u8] = parsed.payment_hash().as_ref();
+        if invoice_hash != payment_hash.as_bytes() {
+            return Err(LightningError::InvalidConfiguration(
+                "MPP payment hash mismatch".to_owned(),
+            ));
+        }
+        if !matches!(parsed.features(), Some(features) if features.supports_basic_mpp()) {
+            return Ok(PaymentOutcome::Failed);
+        }
         let total_amt_msat = parsed
             .amount_milli_satoshis()
             .and_then(|value| i64::try_from(value).ok())
@@ -1412,8 +1422,12 @@ impl LndClient {
             UNARY_RPC_TIMEOUT,
         );
         let mut client = lnrpc::lightning_client::LightningClient::new(self.channel.clone());
-        let Ok(response) = client.query_routes(query).await else {
-            return Ok(PaymentOutcome::Failed);
+        let response = match client.query_routes(query).await {
+            Ok(response) => response,
+            Err(status) => {
+                tracing::warn!(code = ?status.code(), "LND QueryRoutes failed before MPP dispatch");
+                return Ok(PaymentOutcome::Failed);
+            },
         };
         let Some(mut route) = response.into_inner().routes.into_iter().next() else {
             return Ok(PaymentOutcome::Failed);
@@ -1437,6 +1451,10 @@ impl LndClient {
         let fee_paid_satoshis = u64::try_from(route.total_fees_msat)
             .unwrap_or_else(|_| unreachable!("validated nonnegative route fee"))
             .div_ceil(1000);
+        if parsed.expires_at().is_none_or(|expiry| expiry.as_secs() <= crate::clock::unix_seconds())
+        {
+            return Ok(PaymentOutcome::Failed);
+        }
         let request = self.pay_request(routerrpc::SendToRouteRequest {
             payment_hash: payment_hash.as_bytes().to_vec(),
             route: Some(route),
@@ -1450,7 +1468,14 @@ impl LndClient {
             Err(status) if is_refused_before_dispatch(&status) => {
                 return Ok(PaymentOutcome::Unavailable);
             },
-            Err(status) => return Err(LightningError::Rpc(status.to_string())),
+            Err(status) => {
+                return Err(lnd_rpc_error(
+                    "SendToRouteV2",
+                    "offchain:write",
+                    &status,
+                    ErrorDetail::Redact,
+                ));
+            },
         };
         match attempt.status() {
             lnrpc::htlc_attempt::HtlcStatus::InFlight => Ok(PaymentOutcome::InFlight),
@@ -2070,7 +2095,7 @@ impl Lightning for LndClient {
                         self.pay_mpp(
                             invoice,
                             request.payment_hash,
-                            *amount_milli_satoshis,
+                            amount_milli_satoshis,
                             fee_limit_milli_satoshis,
                         ),
                     )
@@ -5800,42 +5825,63 @@ mx1J1A==
         let payment_hash = preimage.payment_hash();
         let secp = bitcoin::secp256k1::Secp256k1::new();
         let key = bitcoin::secp256k1::SecretKey::from_slice(&[0x44; 32]).unwrap();
-        let raw = lightning_invoice::InvoiceBuilder::new(lightning_invoice::Currency::Regtest)
-            .description("MPP".to_owned())
-            .amount_milli_satoshis(100_000)
-            .payment_hash(
-                bitcoin::hashes::sha256::Hash::from_slice(payment_hash.as_bytes()).unwrap(),
-            )
-            .payment_secret(lightning_invoice::PaymentSecret([0x66; 32]))
-            .basic_mpp()
-            .duration_since_epoch(std::time::Duration::from_secs(2_000_000_000))
-            .min_final_cltv_expiry_delta(144)
-            .build_signed(|hash| secp.sign_ecdsa_recoverable(hash, &key))
-            .unwrap()
-            .to_string();
-        let database::queries::mint_quotes::Bolt11InvoiceKind::Fixed(invoice) =
-            database::queries::mint_quotes::Bolt11Invoice::new(raw).unwrap().into_kind()
-        else {
-            panic!("expected fixed invoice");
+        let signed = |timestamp| {
+            let raw = lightning_invoice::InvoiceBuilder::new(lightning_invoice::Currency::Regtest)
+                .description("MPP".to_owned())
+                .amount_milli_satoshis(100_000)
+                .payment_hash(
+                    bitcoin::hashes::sha256::Hash::from_slice(payment_hash.as_bytes()).unwrap(),
+                )
+                .payment_secret(lightning_invoice::PaymentSecret([0x66; 32]))
+                .basic_mpp()
+                .duration_since_epoch(std::time::Duration::from_secs(timestamp))
+                .min_final_cltv_expiry_delta(144)
+                .build_signed(|hash| secp.sign_ecdsa_recoverable(hash, &key))
+                .unwrap()
+                .to_string();
+            let database::queries::mint_quotes::Bolt11InvoiceKind::Fixed(invoice) =
+                database::queries::mint_quotes::Bolt11Invoice::new(raw).unwrap().into_kind()
+            else {
+                panic!("expected fixed invoice");
+            };
+            invoice
         };
-        let pay = |amount: i64| {
-            client.pay_invoice(crate::lightning::PayInvoiceRequest {
-                request: database::queries::melt_quotes::MeltRequest::Mpp {
-                    invoice: invoice.clone(),
-                    amount_milli_satoshis: database::types::PositiveBigint::try_from(amount)
-                        .unwrap(),
-                },
-                payment_hash,
-                fee_limit_satoshis: 2,
-                timeout: std::time::Duration::from_secs(2),
-            })
+        let invoice = signed(2_000_000_000);
+        let request = |amount: i64| crate::lightning::PayInvoiceRequest {
+            request: database::queries::melt_quotes::MeltRequest::Mpp {
+                invoice: invoice.clone(),
+                amount_milli_satoshis: database::types::PositiveBigint::try_from(amount).unwrap(),
+            },
+            payment_hash,
+            fee_limit_satoshis: 2,
+            timeout: std::time::Duration::from_secs(2),
         };
+        let mut mismatched = request(9_501);
+        mismatched.payment_hash = database::queries::mint_quotes::PaymentHash::new([0x11; 32]);
+        assert!(matches!(
+            client.pay_invoice(mismatched).await,
+            Err(crate::lightning::LightningError::InvalidConfiguration(_))
+        ));
+        let mut expired = request(9_501);
+        expired.request = database::queries::melt_quotes::MeltRequest::Mpp {
+            invoice: signed(1),
+            amount_milli_satoshis: database::types::PositiveBigint::try_from(9_501).unwrap(),
+        };
+        assert_eq!(
+            client.pay_invoice(expired).await.unwrap(),
+            crate::lightning::PaymentOutcome::Failed
+        );
+        let pay = |amount| client.pay_invoice(request(amount));
         assert_eq!(
             pay(9_501).await.unwrap(),
             crate::lightning::PaymentOutcome::Succeeded { preimage, fee_paid_satoshis: 2 }
         );
         assert_eq!(pay(9_502).await.unwrap(), crate::lightning::PaymentOutcome::InFlight);
-        assert!(matches!(pay(9_503).await, Err(crate::lightning::LightningError::Rpc(_))));
+        let Err(crate::lightning::LightningError::Rpc(message)) = pay(9_503).await else {
+            panic!("expected uncertain dispatch");
+        };
+        assert!(message.contains("SendToRouteV2"));
+        assert!(!message.contains("connection lost"));
         assert_eq!(pay(9_504).await.unwrap(), crate::lightning::PaymentOutcome::Failed);
         assert_eq!(pay(9_505).await.unwrap(), crate::lightning::PaymentOutcome::Failed);
         server.abort();

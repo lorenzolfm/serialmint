@@ -359,7 +359,14 @@ impl Row {
                 crate::queries::mint_quotes::Bolt11InvoiceKind::Fixed(invoice),
                 None,
                 Some(amount_milli_satoshis),
-            ) => MeltRequest::Mpp { invoice, amount_milli_satoshis },
+            ) => {
+                let share = amount_milli_satoshis.unsigned_abs();
+                assert_eq!(
+                    share.div_ceil(MILLISATOSHIS_PER_SATOSHI.unsigned_abs()),
+                    core.amount.get()
+                );
+                MeltRequest::Mpp { invoice, amount_milli_satoshis }
+            },
             (crate::queries::mint_quotes::Bolt11InvoiceKind::Fixed(invoice), None, None) => {
                 MeltRequest::Fixed(invoice)
             },
@@ -535,6 +542,11 @@ pub async fn create(
     );
     let (regular, mpp, mpp_amount_msat) = match request {
         MeltRequest::Mpp { amount_milli_satoshis, .. } => {
+            let share = amount_milli_satoshis.unsigned_abs();
+            assert_eq!(
+                share.div_ceil(MILLISATOSHIS_PER_SATOSHI.unsigned_abs()),
+                amount.unsigned_abs()
+            );
             (None, Some(request.as_invoice()), Some(*amount_milli_satoshis))
         },
         MeltRequest::Fixed(_) | MeltRequest::Amountless { .. } => {
