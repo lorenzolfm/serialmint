@@ -1,5 +1,3 @@
-pub const RATE_LIMITED_METRIC: &str = telemetry::QUOTE_RATE_LIMITED_METRIC;
-
 pub const MINT_PER_IP_BURST_DEFAULT: std::num::NonZeroU32 = std::num::NonZeroU32::new(10).unwrap();
 pub const MINT_PER_IP_REFILL_MILLIS_DEFAULT: std::num::NonZeroU64 =
     std::num::NonZeroU64::new(6_000).unwrap();
@@ -82,21 +80,6 @@ const _: () = assert!(
 const _: () = assert!(PER_IP_ENTRIES_MAX_DEFAULT.get() <= PER_IP_ENTRIES_LIMIT_MAX.get());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BucketConfigError {
-    ZeroRefillInterval,
-}
-
-impl std::fmt::Display for BucketConfigError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::ZeroRefillInterval => formatter.write_str("refill interval must be non-zero"),
-        }
-    }
-}
-
-impl std::error::Error for BucketConfigError {}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PerIpEntriesError {
     ExceedsMax { max: std::num::NonZeroUsize },
 }
@@ -162,16 +145,6 @@ impl BucketConfig {
     pub const fn new(burst: std::num::NonZeroU32, refill_interval: std::time::Duration) -> Self {
         assert!(!refill_interval.is_zero());
         Self { burst, refill_interval }
-    }
-
-    pub const fn try_new(
-        burst: std::num::NonZeroU32,
-        refill_interval: std::time::Duration,
-    ) -> Result<Self, BucketConfigError> {
-        if refill_interval.is_zero() {
-            return Err(BucketConfigError::ZeroRefillInterval);
-        }
-        Ok(Self { burst, refill_interval })
     }
 
     #[must_use]
@@ -1105,13 +1078,7 @@ mod tests {
     }
 
     #[test]
-    fn quote_limits_validation_rejects_zero_refill_excess_entries_and_per_ip_exceeding_global() {
-        let zero_err =
-            super::BucketConfig::try_new(std::num::NonZeroU32::MIN, std::time::Duration::ZERO)
-                .unwrap_err();
-        assert_eq!(zero_err, super::BucketConfigError::ZeroRefillInterval);
-        assert_eq!(zero_err.to_string(), "refill interval must be non-zero");
-
+    fn quote_limits_validation_rejects_excess_entries_and_per_ip_exceeding_global() {
         let at_limit = super::PerIpEntriesMax::try_new(super::PER_IP_ENTRIES_LIMIT_MAX).unwrap();
         assert_eq!(at_limit.get(), super::PER_IP_ENTRIES_LIMIT_MAX.get());
         let over_limit =
