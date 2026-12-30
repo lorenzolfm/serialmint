@@ -740,18 +740,41 @@ async fn a_tool_that_fails_says_so_without_why_and_is_logged_failed() {
     assert_eq!(setup.calls().await, [logged("list_keysets", "failed")]);
 }
 
+async fn waiting_on_answer_lock(client: &tokio_postgres::Client) -> bool {
+    let query = "SELECT EXISTS (
+                     SELECT 1
+                     FROM pg_locks
+                     JOIN pg_stat_activity ON pg_stat_activity.pid = pg_locks.pid
+                     WHERE pg_locks.relation = 'mcp_call_answers'::regclass
+                       AND NOT pg_locks.granted
+                       AND pg_stat_activity.datname = current_database()
+                 )";
+    client.query_one(query, &[]).await.unwrap().get(0)
+}
+
 #[tokio::test]
 async fn a_call_whose_client_gives_up_is_still_answered_in_its_log() {
     let mut setup = setup().await;
     let token = setup.token("a token").await;
-    let look = setup.served.look().await.unwrap();
-    look.batch_execute("BEGIN; LOCK TABLE mcp_call_answers IN ACCESS EXCLUSIVE MODE")
+    let holder = setup.served.look().await.unwrap();
+    let observer = setup.served.look().await.unwrap();
+    holder
+        .batch_execute("BEGIN; LOCK TABLE mcp_call_answers IN ACCESS EXCLUSIVE MODE")
         .await
         .unwrap();
-    let call = setup.call(&token, "get_controls", serde_json::json!({}));
-    let gave_up = tokio::time::timeout(std::time::Duration::from_millis(300), call).await;
-    assert!(gave_up.is_err(), "answered before its outcome was logged");
-    look.batch_execute("COMMIT").await.unwrap();
+    let mut call = Box::pin(setup.call(&token, "get_controls", serde_json::json!({})));
+    let waiting = tokio::time::timeout(WAIT_MAX, async {
+        while !waiting_on_answer_lock(&observer).await {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    });
+    tokio::select! {
+        biased;
+        answer = &mut call => panic!("answered before its outcome was logged: {answer:?}"),
+        waited = waiting => waited.unwrap(),
+    }
+    drop(call);
+    holder.batch_execute("COMMIT").await.unwrap();
 
     let answered = tokio::time::timeout(WAIT_MAX, async {
         while setup.calls().await != [logged("get_controls", "answered")] {

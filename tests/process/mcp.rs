@@ -383,6 +383,19 @@ fn logged_and_measured(collector: &crate::collector::Collector, stdout: &str, pu
     }
 }
 
+async fn waiting_on_answer_lock(client: &tokio_postgres::Client) -> bool {
+    let query = "SELECT EXISTS (
+                     SELECT 1
+                     FROM pg_locks
+                     JOIN pg_stat_activity ON pg_stat_activity.pid = pg_locks.pid
+                     WHERE pg_locks.relation = 'mcp_call_answers'::regclass
+                       AND NOT pg_locks.granted
+                       AND pg_stat_activity.datname = current_database()
+                       AND pg_stat_activity.application_name = 'mcp'
+                 )";
+    client.query_one(query, &[]).await.unwrap().get(0)
+}
+
 #[tokio::test]
 async fn a_call_whose_client_gives_up_is_still_logged_and_measured() {
     let collector = crate::collector::Collector::start().await;
@@ -397,13 +410,24 @@ async fn a_call_whose_client_gives_up_is_still_logged_and_measured() {
     let session = admin(test, test_database.url(), &mut client).await;
     let made = token(&mut client, &session, "a token").await;
     let holder = look(test_database.url()).await;
+    let observer = look(test_database.url()).await;
     let lock = "BEGIN; LOCK TABLE mcp_call_answers IN ACCESS EXCLUSIVE MODE";
     holder.batch_execute(lock).await.unwrap();
 
-    let asked = call(address, &made.token, LEGACY, "get_controls");
-    let gave_up = tokio::time::timeout(std::time::Duration::from_millis(500), asked).await;
-    assert!(gave_up.is_err(), "answered before its outcome was logged");
-    booted.line("HTTP request").await;
+    let mut asked = Box::pin(call(address, &made.token, LEGACY, "get_controls"));
+    let waiting = tokio::time::timeout(crate::WAIT_MAX, async {
+        while !waiting_on_answer_lock(&observer).await {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    });
+    tokio::select! {
+        biased;
+        answer = &mut asked => panic!("answered before its outcome was logged: {answer}"),
+        waited = waiting => waited.unwrap(),
+    }
+    drop(asked);
+    let http = booted.line("HTTP request").await;
+    assert!(!http.contains("status="), "{http}");
     holder.batch_execute("COMMIT").await.unwrap();
 
     let line = booted.line(" MCP request ").await;
