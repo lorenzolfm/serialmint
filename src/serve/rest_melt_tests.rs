@@ -2397,7 +2397,11 @@ async fn melt_mpp_quotes_and_pays_only_the_requested_share() {
     let (status, body) = post_json(&served, path, &quote(&unsupported, 9_501)).await;
     assert_eq!(status, axum::http::StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_eq!(body["detail"], "request: bolt11 invoice does not support basic_mpp");
-    let small = signed_invoice_with_optional_amount(true, Some(10), preimage);
+    let small = signed_invoice_with_optional_amount(
+        true,
+        Some(10),
+        database::queries::melt_quotes::PaymentPreimage::new([0xb5; 32]),
+    );
     let mut conflicting = quote(&invoice, 10_000);
     conflicting["options"]["amountless"] = serde_json::json!({ "amount_msat": 10_000 });
     for (body, code) in [
@@ -2412,6 +2416,10 @@ async fn melt_mpp_quotes_and_pays_only_the_requested_share() {
         assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{refused}");
         assert_eq!(refused["code"], code, "{refused}");
     }
+    let (status, quoted) = post_json(&served, path, &quote(&small, 10_000)).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{quoted}");
+    assert_eq!(quoted["amount"], 10);
+
     let (status, quoted) = post_json(&served, path, &quote(&invoice, 9_501)).await;
     assert_eq!(status, axum::http::StatusCode::OK, "{quoted}");
     assert_eq!(quoted["request"], invoice);

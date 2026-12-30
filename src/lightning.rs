@@ -3307,7 +3307,11 @@ mx1J1A==
                     },
                     crate::lightning::lnrpc::Hop {
                         pub_key: query.pub_key,
-                        amt_to_forward_msat: query.amt_msat,
+                        amt_to_forward_msat: if query.amt_msat == 9_506 {
+                            9_501
+                        } else {
+                            query.amt_msat
+                        },
                         ..Default::default()
                     },
                 ],
@@ -4459,6 +4463,8 @@ mx1J1A==
                 9_502 => 99,
                 9_503 => return Err(tonic::Status::unavailable("connection lost")),
                 9_505 => crate::lightning::lnrpc::htlc_attempt::HtlcStatus::Failed.into(),
+                9_507 => return Err(tonic::Status::already_exists("payment in progress")),
+                9_508 => return Err(tonic::Status::unknown("account balance insufficient")),
                 _ => panic!("unexpected share"),
             };
             Ok(tonic::Response::new(crate::lightning::lnrpc::HtlcAttempt {
@@ -5884,6 +5890,9 @@ mx1J1A==
         assert!(!message.contains("connection lost"));
         assert_eq!(pay(9_504).await.unwrap(), crate::lightning::PaymentOutcome::Failed);
         assert_eq!(pay(9_505).await.unwrap(), crate::lightning::PaymentOutcome::Failed);
+        assert_eq!(pay(9_506).await.unwrap(), crate::lightning::PaymentOutcome::Failed);
+        assert_eq!(pay(9_507).await.unwrap(), crate::lightning::PaymentOutcome::InFlight);
+        assert_eq!(pay(9_508).await.unwrap(), crate::lightning::PaymentOutcome::Unavailable);
         server.abort();
     }
 
