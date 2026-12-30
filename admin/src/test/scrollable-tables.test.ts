@@ -2,6 +2,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { create } from '@bufbuild/protobuf';
+import { ESLint } from 'eslint';
 import { createRawSnippet } from 'svelte';
 import type { ComponentProps } from 'svelte';
 import { fireEvent, render, screen, within } from '@testing-library/svelte';
@@ -24,30 +25,74 @@ import Melts from '../routes/melts/+page.svelte';
 import { ME, at, passkey, signedIn } from './backend.ts';
 import { dialog, press, submit, type } from './page.ts';
 
-const SRC_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const RAW_CLASS_SCROLL = /\bclass\s*=\s*(?:"[^"]*\bscroll\b[^"]*"|'[^']*\bscroll\b[^']*')/;
-const DIRECTIVE_CLASS_SCROLL = /\bclass:scroll(?:\b|=)/;
-const RAW_OVERFLOW_X = /\boverflow-x\s*:\s*(?:auto|scroll)\b/;
+const ADMIN_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+const SRC_ROOT = resolve(ADMIN_ROOT, 'src');
+const SVELTE_DIRS_MAX = 64;
+const SVELTE_FILES_MAX = 512;
+const RAW_CLASS_SCROLL = new RegExp(
+	[
+		'\\bclass\\s*=\\s*(?:',
+		'"(?:[^"]*\\s)?scroll(?:\\s[^"]*)?"|',
+		"'(?:[^']*\\s)?scroll(?:\\s[^']*)?'|",
+		'scroll(?=[\\s/>]))'
+	].join('')
+);
+const DIRECTIVE_CLASS_SCROLL = /(?:^|[\s<])class:scroll(?=[\s=/>|]|$)/;
+const RAW_HORIZONTAL_OVERFLOW =
+	/(?:^|[;{"'\s])(?:overflow-x|overflow-inline|overflow)\s*:\s*(?:auto|scroll)(?=[\s;!}"']|$)/g;
+const FRAME_MOBILE_NAV_OVERFLOW = /(?:^|\n)\s*nav\s*\{[^}]*\boverflow-x\s*:\s*auto\s*;[^}]*\}/;
 
-function listSvelteFiles(dir: string): string[] {
+function assert(condition: boolean, message: string): asserts condition {
+	if (!condition) throw new Error(message);
+}
+
+function listSvelteFiles(rootDir: string): string[] {
+	assert(rootDir.trim() !== '', 'rootDir must be non-empty');
+	const queue: string[] = [rootDir];
 	const files: string[] = [];
-	for (const entry of readdirSync(dir, { withFileTypes: true })) {
-		const full = join(dir, entry.name);
-		if (entry.isDirectory()) files.push(...listSvelteFiles(full));
-		else if (entry.isFile() && entry.name.endsWith('.svelte')) files.push(full);
+	let dirsVisited = 0;
+
+	while (queue.length > 0) {
+		dirsVisited += 1;
+		assert(dirsVisited <= SVELTE_DIRS_MAX, `exceeded directory scan bound (${SVELTE_DIRS_MAX})`);
+		const current = queue.pop();
+		assert(current !== undefined, 'directory queue must yield a path');
+		for (const entry of readdirSync(current, { withFileTypes: true })) {
+			const full = join(current, entry.name);
+			if (entry.isDirectory()) {
+				queue.push(full);
+			} else if (entry.isFile() && entry.name.endsWith('.svelte')) {
+				files.push(full);
+				assert(files.length <= SVELTE_FILES_MAX, `exceeded file scan bound (${SVELTE_FILES_MAX})`);
+			}
+		}
 	}
-	return files;
+
+	assert(files.length > 0, 'expected at least one Svelte file under src/');
+	return files.sort();
+}
+
+function countHorizontalOverflow(source: string): number {
+	return Array.from(source.matchAll(RAW_HORIZONTAL_OVERFLOW)).length;
 }
 
 function findScrollViolations(relPath: string, source: string): string[] {
 	const normalized = relPath.replaceAll('\\', '/');
+	assert(normalized.trim() !== '', 'relPath must be non-empty');
+	assert(!normalized.startsWith('/'), 'relPath must be relative to src/');
 	if (normalized === 'lib/components/ScrollRegion.svelte') return [];
+
 	const violations: string[] = [];
 	if (RAW_CLASS_SCROLL.test(source) || DIRECTIVE_CLASS_SCROLL.test(source)) {
 		violations.push(`${normalized}: raw scroll class markup outside ScrollRegion.svelte`);
 	}
-	if (normalized.startsWith('routes/') && RAW_OVERFLOW_X.test(source)) {
-		violations.push(`${normalized}: raw overflow-x: auto/scroll in route`);
+	const overflowCount = countHorizontalOverflow(source);
+	const allowedFrameNav =
+		normalized === 'lib/components/Frame.svelte' &&
+		overflowCount === 1 &&
+		FRAME_MOBILE_NAV_OVERFLOW.test(source);
+	if (overflowCount > 0 && !allowedFrameNav) {
+		violations.push(`${normalized}: raw horizontal overflow CSS outside ScrollRegion.svelte`);
 	}
 	return violations;
 }
@@ -165,11 +210,41 @@ test('ScrollRegion supports as="code" and merges optional CSS classes with scrol
 	expect(divRegion.tagName).toBe('DIV');
 	expect(divRegion.className).toBe('scroll');
 	blankClassRendered.unmount();
+
+	const dedupedRendered = render(ScrollRegion, {
+		as: 'code',
+		class: '  meta-value   scroll   meta-value  ',
+		label: 'Deduped class',
+		children: snippet
+	});
+	const dedupedRegion = screen.getByRole('region', { name: 'Deduped class' });
+	expect(dedupedRegion.className).toBe('scroll meta-value');
+	dedupedRendered.unmount();
+
+	expect(() =>
+		render(ScrollRegion, {
+			class: 42,
+			label: 'Invalid class',
+			children: snippet
+		} as unknown as ComponentProps<typeof ScrollRegion>)
+	).toThrow('ScrollRegion requires class to be a string.');
 });
 
-test('static guardrail rejects raw scroll class and route overflow-x containers', () => {
+test('app.css styles code.scroll as a block scroll container', () => {
+	const appCss = readFileSync(resolve(SRC_ROOT, 'app.css'), 'utf8');
+	const scrollRule = appCss.match(/(?:^|\n)\.scroll\s*\{([^}]*)\}/)?.[1] ?? '';
+	expect(scrollRule).toMatch(/overflow-x:\s*auto;/);
+	expect(scrollRule).toMatch(/min-width:\s*0;/);
+	const codeScrollRule = appCss.match(/(?:^|\n)code\.scroll\s*\{([^}]*)\}/)?.[1] ?? '';
+	expect(codeScrollRule).toMatch(/display:\s*block;/);
+});
+
+test('static guardrail rejects raw scroll class and horizontal overflow across src', () => {
 	expect(
 		findScrollViolations('routes/demo/+page.svelte', '<div class="scroll"><table /></div>')
+	).toHaveLength(1);
+	expect(
+		findScrollViolations('routes/demo/+page.svelte', '<div class=scroll><table /></div>')
 	).toHaveLength(1);
 	expect(
 		findScrollViolations('routes/demo/+page.svelte', '<pre class="setup scroll">x</pre>')
@@ -178,16 +253,82 @@ test('static guardrail rejects raw scroll class and route overflow-x containers'
 		findScrollViolations('routes/demo/+page.svelte', '<div class:scroll={wide}></div>')
 	).toHaveLength(1);
 	expect(
+		findScrollViolations('routes/demo/+page.svelte', '<div class="scroll-hint"></div>')
+	).toHaveLength(0);
+	expect(
+		findScrollViolations('routes/demo/+page.svelte', '<div class:scroll-locked={wide}></div>')
+	).toHaveLength(0);
+	expect(
 		findScrollViolations('routes/demo/+page.svelte', '<style>.x { overflow-x: auto; }</style>')
+	).toHaveLength(1);
+	expect(
+		findScrollViolations('routes/demo/+page.svelte', '<style>.x { overflow-inline: auto; }</style>')
+	).toHaveLength(1);
+	expect(
+		findScrollViolations('routes/demo/+page.svelte', '<style>.x { overflow: auto hidden; }</style>')
+	).toHaveLength(1);
+	expect(
+		findScrollViolations('routes/demo/+page.svelte', '<div style="overflow-x: auto"></div>')
+	).toHaveLength(1);
+	expect(
+		findScrollViolations('routes/demo/+page.svelte', '<style>.x { overflow: hidden auto; }</style>')
+	).toHaveLength(0);
+	expect(
+		findScrollViolations('lib/components/Panel.svelte', '<style>.x { overflow-x: scroll; }</style>')
+	).toHaveLength(1);
+	expect(
+		findScrollViolations(
+			'lib/components/Frame.svelte',
+			'<style>.other { overflow-x: auto; }</style>'
+		)
+	).toHaveLength(1);
+	expect(
+		findScrollViolations(
+			'lib/components/Frame.svelte',
+			'<style>nav { overflow-x: auto; } .extra { overflow-x: auto; }</style>'
+		)
 	).toHaveLength(1);
 	expect(
 		findScrollViolations('lib/components/ScrollRegion.svelte', '<div class="scroll"></div>')
 	).toHaveLength(0);
 
-	const violations = listSvelteFiles(SRC_ROOT).flatMap((file) =>
+	const svelteFiles = listSvelteFiles(SRC_ROOT);
+	const relativeFiles = svelteFiles.map((file) => relative(SRC_ROOT, file).replaceAll('\\', '/'));
+	expect(relativeFiles).toContain('lib/components/ScrollRegion.svelte');
+	expect(relativeFiles.some((file) => file.startsWith('routes/'))).toBe(true);
+	const violations = svelteFiles.flatMap((file) =>
 		findScrollViolations(relative(SRC_ROOT, file), readFileSync(file, 'utf8'))
 	);
 	expect(violations).toEqual([]);
+});
+
+test('ESLint guardrail rejects raw scroll class in static and dynamic Svelte forms', async () => {
+	const eslint = new ESLint({ cwd: ADMIN_ROOT });
+	const cases: ReadonlyArray<readonly [string, boolean, string?]> = [
+		['<div class="scroll"></div>', true],
+		['<div class="foo scroll bar"></div>', true],
+		['<script>let scroll = true;</script><div class:scroll></div>', true],
+		['<script>let x = true;</script><div class:scroll={x}></div>', true],
+		['<div class={"scroll"}></div>', true],
+		['<div class={`foo scroll`}></div>', true],
+		['<div class={["scroll", "other"]}></div>', true],
+		['<script>let wide = true;</script><div class={["a", { scroll: wide }]}></div>', true],
+		['<script>let scroll = true;</script><div class={{ scroll }}></div>', true],
+		['<div class={{ "foo scroll": true }}></div>', true],
+		['<script>let ok = true;</script><div class={ok ? "scroll" : ""}></div>', true],
+		['<script>let ok = true;</script><div class={[ok && "scroll"]}></div>', true],
+		['<div class="scroll-hint"></div>', false],
+		['<script>let x = true;</script><div class:scroll-locked={x}></div>', false],
+		['<script>let m = "a";</script><div class={m === "scroll" ? "a" : "b"}></div>', false],
+		['<div class="scroll"></div>', false, 'src/lib/components/ScrollRegion.svelte']
+	];
+
+	for (const [source, shouldReject, filePath = 'src/routes/demo/+page.svelte'] of cases) {
+		const [result] = await eslint.lintText(source, { filePath });
+		assert(result !== undefined, 'ESLint must return a result');
+		const restricted = result.messages.filter((msg) => msg.ruleId === 'no-restricted-syntax');
+		expect(restricted.length > 0, `case: ${source}`).toBe(shouldReject);
+	}
 });
 
 test('ActivityPanel daily volume table scroll wrapper is a focusable named region', async () => {

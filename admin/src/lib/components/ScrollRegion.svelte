@@ -25,8 +25,13 @@
 	});
 
 	let classes = $derived.by(() => {
-		const extra = className?.trim() ?? '';
-		return extra === '' ? 'scroll' : `scroll ${extra}`;
+		if (className === undefined) return 'scroll';
+		if (typeof className !== 'string') {
+			throw new Error('ScrollRegion requires class to be a string.');
+		}
+		const trimmed = className.trim();
+		if (trimmed === '') return 'scroll';
+		return Array.from(new Set(['scroll', ...trimmed.split(/\s+/)])).join(' ');
 	});
 
 	let naming = $derived.by((): Naming => {

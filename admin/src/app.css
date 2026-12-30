@@ -322,6 +322,9 @@ fieldset {
 	min-width: 0;
 	overflow-x: auto;
 }
+code.scroll {
+	display: block;
+}
 .scroll:focus-visible {
 	border-radius: 8px;
 	outline: 3px solid var(--copper);
