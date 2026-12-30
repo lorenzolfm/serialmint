@@ -1,3 +1,4 @@
+import { Code } from '@connectrpc/connect';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { expect, test, vi } from 'vitest';
 import { methodPath } from '#lib/api/client.ts';
@@ -14,7 +15,7 @@ import Logs from '../routes/logs/+page.svelte';
 import McpTokens from '../routes/mcp-tokens/+page.svelte';
 import Melts from '../routes/melts/+page.svelte';
 import Messages from '../routes/messages/+page.svelte';
-import { ME, OTHER, at, passkey, sent, signedIn, unavailable } from './backend.ts';
+import { ME, OTHER, at, passkey, refusal, sent, signedIn, unavailable } from './backend.ts';
 import { cancels } from './navigation.ts';
 import { choose, dialog, press, submit, tick, type } from './page.ts';
 
@@ -832,6 +833,37 @@ test('past permissions retry on reopen after a failed refresh of stale data', as
 	await fireEvent.click(summary);
 	expect(await screen.findByText('SetControls')).toBeTruthy();
 	expect(listPermissions).toHaveBeenCalledTimes(5);
+});
+
+test('Admins background refresh after NO_ACTIVE_ADMIN preserves the error alert', async () => {
+	passkey();
+	place.url = new URL(`http://localhost/admins?admin=${OTHER}`);
+	const listAdmins = vi
+		.fn()
+		.mockResolvedValueOnce({ admins: [{ publicId: OTHER }] })
+		.mockResolvedValueOnce({
+			admins: [{ publicId: OTHER, deactivatedAt: at('2026-12-03T00:00:00Z') }]
+		});
+	const announce = vi.spyOn(notice, 'announce');
+	await signedIn(ADMINS, {
+		listAdmins,
+		listPermissions: () => ({ permissions: [{ method: methodPath('SetControls') }] }),
+		revokePermission: () => {
+			throw refusal('NO_ACTIVE_ADMIN', 'not active', Code.NotFound);
+		}
+	});
+	render(Admins);
+	await screen.findByText('SetControls');
+
+	await press('Revoke SetControls');
+	await submit();
+	await waitFor(() => expect(listAdmins).toHaveBeenCalledTimes(2));
+
+	expect(notice.spoken).toEqual({
+		tone: 'bad',
+		text: 'That admin account is not active. Reload Admins to check its status.'
+	});
+	expect(announce).not.toHaveBeenCalled();
 });
 
 test('live permissions page through nextAfter instead of silently truncating', async () => {

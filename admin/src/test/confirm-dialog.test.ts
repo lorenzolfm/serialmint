@@ -503,3 +503,96 @@ test('confirm button uses aria-disabled while busy and retains focus on error', 
 	expect(button.getAttribute('aria-disabled')).toBeNull();
 	expect(document.activeElement).toBe(button);
 });
+
+test('ConfirmDialog mounts a persistent polite status live region inside dialog', async () => {
+	vi.useFakeTimers();
+	try {
+		const onconfirm = vi.fn(() => Promise.resolve());
+		const onclose = vi.fn();
+		const view = render(ConfirmDialog, {
+			title: 'Sure?',
+			confirmLabel: 'Do it',
+			stepUp: 'none',
+			status: null,
+			effect,
+			onconfirm,
+			onclose
+		});
+
+		const modal = dialog();
+		const status = modal.querySelector('[role="status"][aria-atomic="true"]');
+		expect(status).not.toBeNull();
+		expect(status?.classList.contains('hush')).toBe(true);
+		expect(status?.textContent?.trim()).toBe('');
+
+		await view.rerender({
+			title: 'Sure?',
+			confirmLabel: 'Do it',
+			stepUp: 'none',
+			status: { text: 'Expiry set to 2026-12-27 15:25 UTC.' },
+			effect,
+			onconfirm,
+			onclose
+		});
+		expect(modal.querySelector('[role="status"][aria-atomic="true"]')).toBe(status);
+		const firstNode = status?.firstElementChild;
+		expect(firstNode?.textContent).toBe('Expiry set to 2026-12-27 15:25 UTC.');
+
+		await view.rerender({
+			title: 'Sure?',
+			confirmLabel: 'Do it',
+			stepUp: 'none',
+			status: { text: 'Expiry set to 2026-12-27 15:25 UTC.' },
+			effect,
+			onconfirm,
+			onclose
+		});
+		expect(status?.textContent?.trim()).toBe('Expiry set to 2026-12-27 15:25 UTC.');
+		expect(status?.firstElementChild).not.toBe(firstNode);
+		expect(firstNode?.isConnected).toBe(false);
+
+		vi.advanceTimersByTime(6_999);
+		expect(status?.textContent?.trim()).toBe('Expiry set to 2026-12-27 15:25 UTC.');
+		vi.advanceTimersByTime(1);
+		await waitFor(() => expect(status?.textContent?.trim()).toBe(''));
+
+		await view.rerender({
+			title: 'Sure?',
+			confirmLabel: 'Do it',
+			stepUp: 'none',
+			status: { text: 'Expiry set to 2026-12-28 14:25 UTC.' },
+			effect,
+			onconfirm,
+			onclose
+		});
+		expect(status?.textContent?.trim()).toBe('Expiry set to 2026-12-28 14:25 UTC.');
+
+		await view.rerender({
+			title: 'Sure?',
+			confirmLabel: 'Do it',
+			stepUp: 'none',
+			status: null,
+			effect,
+			onconfirm,
+			onclose
+		});
+		expect(modal.querySelector('[role="status"][aria-atomic="true"]')).toBe(status);
+		expect(status?.textContent?.trim()).toBe('');
+	} finally {
+		vi.useRealTimers();
+	}
+});
+
+test('ConfirmDialog rejects blank status text', () => {
+	expect(() =>
+		render(ConfirmDialog, {
+			title: 'Sure?',
+			confirmLabel: 'Do it',
+			stepUp: 'none',
+			status: { text: '   ' },
+			effect,
+			onconfirm: vi.fn(() => Promise.resolve()),
+			onclose: vi.fn()
+		})
+	).toThrow('ConfirmDialog status text must not be empty.');
+});

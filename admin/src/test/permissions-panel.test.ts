@@ -101,8 +101,11 @@ test('past and over-limit expiries block passkey step-up with inline errors', as
 	const until = within(modal).getByLabelText<HTMLInputElement>('Ends at (UTC)');
 
 	await type('Ends at (UTC)', '2026-12-27T14:25', modal);
-	const pastAlert = within(modal).getByRole('alert');
-	expect(pastAlert.textContent).toBe('Choose a UTC time in the future.');
+	const pastAlerts = within(modal)
+		.getAllByRole('alert')
+		.map((node) => node.textContent?.trim())
+		.filter((text): text is string => Boolean(text));
+	expect(pastAlerts).toEqual(['Choose a UTC time in the future.']);
 	expect(until.getAttribute('aria-invalid')).toBe('true');
 	await submit(modal);
 	expect(get).not.toHaveBeenCalled();
@@ -110,8 +113,11 @@ test('past and over-limit expiries block passkey step-up with inline errors', as
 	expect(document.activeElement).toBe(until);
 
 	await type('Ends at (UTC)', '2027-12-27T14:26', modal);
-	const maxAlert = within(modal).getByRole('alert');
-	expect(maxAlert.textContent).toBe('Choose a UTC time within 365 days (8,760 hours) from now.');
+	const maxAlerts = within(modal)
+		.getAllByRole('alert')
+		.map((node) => node.textContent?.trim())
+		.filter((text): text is string => Boolean(text));
+	expect(maxAlerts).toEqual(['Choose a UTC time within 365 days (8,760 hours) from now.']);
 	expect(until.getAttribute('aria-invalid')).toBe('true');
 	await submit(modal);
 	expect(get).not.toHaveBeenCalled();
@@ -119,7 +125,11 @@ test('past and over-limit expiries block passkey step-up with inline errors', as
 	expect(document.activeElement).toBe(until);
 
 	await press('24 hours', modal);
-	expect(within(modal).queryByRole('alert')).toBeNull();
+	const clearedAlerts = within(modal)
+		.getAllByRole('alert')
+		.map((node) => node.textContent?.trim())
+		.filter((text): text is string => Boolean(text));
+	expect(clearedAlerts).toEqual([]);
 	expect(until.getAttribute('aria-invalid')).toBeNull();
 	expect(until.value).toBe('2026-12-28T14:25');
 
@@ -271,6 +281,71 @@ test('permanent grants still submit never without requiring an expiry', async ()
 		expiry: { case: 'never', value: {} },
 		proof: PASSKEY_PROOF
 	});
+});
+
+test('GrantPermission warning uses a persistent alert region inside the dialog', async () => {
+	await openGrantDialog();
+	const modal = dialog();
+	const alertRegion = modal.querySelector('[role="alert"]');
+	expect(alertRegion).not.toBeNull();
+	expect(alertRegion?.textContent?.trim()).toBe('');
+	expect(
+		Array.from(alertRegion?.childNodes ?? []).filter((node) => node.nodeType !== Node.COMMENT_NODE)
+	).toHaveLength(0);
+
+	await choose('Permission', 'GrantPermission', modal);
+	expect(modal.querySelector('[role="alert"]')).toBe(alertRegion);
+	expect(alertRegion?.textContent?.trim()).toContain(
+		'With this one, they can give any permission to any other admin.'
+	);
+
+	await choose('Permission', 'GetSolvency', modal);
+	expect(modal.querySelector('[role="alert"]')).toBe(alertRegion);
+	expect(alertRegion?.textContent?.trim()).toBe('');
+});
+
+test('expiry presets announce the formatted UTC time through the dialog live region', async () => {
+	vi.useFakeTimers();
+	vi.setSystemTime(new Date('2026-12-27T14:25:30Z'));
+	await openGrantDialog();
+
+	const modal = dialog();
+	const statusRegion = modal.querySelector('[role="status"][aria-atomic="true"]');
+	expect(statusRegion).not.toBeNull();
+	expect(statusRegion?.textContent?.trim()).toBe('');
+
+	await tick('End it at a set time', modal);
+
+	const cases = [
+		['1 hour', 'Expiry set to 2026-12-27 15:25 UTC.'],
+		['24 hours', 'Expiry set to 2026-12-28 14:25 UTC.'],
+		['7 days', 'Expiry set to 2027-01-03 14:25 UTC.'],
+		['30 days', 'Expiry set to 2027-01-26 14:25 UTC.']
+	] as const;
+
+	for (const [label, expected] of cases) {
+		const button = within(modal).getByRole('button', { name: label });
+		button.focus();
+		await press(label, modal);
+		expect(modal.querySelector('[role="status"][aria-atomic="true"]')).toBe(statusRegion);
+		expect(statusRegion?.textContent?.trim()).toBe(expected);
+		expect(document.activeElement).toBe(button);
+	}
+
+	await type('Ends at (UTC)', '2026-12-29T10:00', modal);
+	expect(statusRegion?.textContent?.trim()).toBe('');
+
+	await press('1 hour', modal);
+	const firstAnnouncement = statusRegion?.firstElementChild;
+	expect(firstAnnouncement?.textContent).toBe('Expiry set to 2026-12-27 15:25 UTC.');
+
+	await press('1 hour', modal);
+	expect(statusRegion?.textContent?.trim()).toBe('Expiry set to 2026-12-27 15:25 UTC.');
+	expect(statusRegion?.firstElementChild).not.toBe(firstAnnouncement);
+	expect(firstAnnouncement?.isConnected).toBe(false);
+
+	await tick('End it at a set time', modal);
+	expect(statusRegion?.textContent?.trim()).toBe('');
 });
 
 test('deactivated admin renders read-only banner and hides grant and revoke controls', async () => {

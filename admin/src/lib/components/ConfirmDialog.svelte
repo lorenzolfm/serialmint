@@ -1,3 +1,9 @@
+<script module lang="ts">
+	export interface DialogStatus {
+		readonly text: string;
+	}
+</script>
+
 <script lang="ts">
 	import { onMount, tick } from 'svelte';
 	import type { Snippet } from 'svelte';
@@ -20,6 +26,7 @@
 		title: string;
 		confirmLabel: string;
 		danger?: boolean;
+		status?: DialogStatus | null;
 		validate?: () => boolean;
 		effect: Snippet;
 		children?: Snippet;
@@ -51,6 +58,7 @@
 		title,
 		confirmLabel,
 		danger = false,
+		status = null,
 		validate,
 		effect: effectSnippet,
 		children,
@@ -58,9 +66,12 @@
 		...approval
 	}: Props = $props();
 
+	const SPOKEN_FOR_MILLISECONDS = 7_000;
+
 	let dialog: HTMLDialogElement;
 	let opener: HTMLElement | null = null;
 	let unmounted = false;
+	let hushedStatus = $state.raw<DialogStatus | null>(null);
 	let busy = $state(false);
 	let error = $state<string | null>(null);
 	let passwordError = $state<string | null>(null);
@@ -78,6 +89,26 @@
 	let label = $derived(
 		stepUp === 'none' || needsPassword ? confirmLabel : `${confirmLabel} with passkey`
 	);
+	let statusText = $derived.by(() => {
+		if (status === null) return null;
+		const trimmed = status.text.trim();
+		if (trimmed === '') throw new RangeError('ConfirmDialog status text must not be empty.');
+		return trimmed;
+	});
+	let activeStatus = $derived(status !== null && status !== hushedStatus ? status : null);
+
+	$effect.pre(() => {
+		void statusText;
+	});
+
+	$effect(() => {
+		const next = status;
+		if (next === null) return;
+		const timer = setTimeout(() => {
+			hushedStatus = next;
+		}, SPOKEN_FOR_MILLISECONDS);
+		return () => clearTimeout(timer);
+	});
 
 	function clearPasswordState() {
 		password = '';
@@ -185,6 +216,11 @@
 </script>
 
 <dialog bind:this={dialog} aria-labelledby={heading} oncancel={cancel} onclose={closed}>
+	<div class="hush" role="status" aria-atomic="true">
+		{#key activeStatus}
+			{#if activeStatus !== null && statusText !== null}<p>{statusText}</p>{/if}
+		{/key}
+	</div>
 	<form class="stack" novalidate onsubmit={(event) => void confirm(event)}>
 		<h2 id={heading}>{title}</h2>
 		<div class="effect stack">{@render effectSnippet()}</div>

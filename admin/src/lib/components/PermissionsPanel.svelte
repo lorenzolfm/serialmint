@@ -3,6 +3,7 @@
 	import { onMount } from 'svelte';
 	import Badge from '#lib/components/Badge.svelte';
 	import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
+	import type { DialogStatus } from '#lib/components/ConfirmDialog.svelte';
 	import Field from '#lib/components/Field.svelte';
 	import Loadable from '#lib/components/Loadable.svelte';
 	import MoreRows from '#lib/components/MoreRows.svelte';
@@ -58,7 +59,13 @@
 	}
 
 	type ExpiryDraft =
-		{ readonly kind: 'never' } | { readonly kind: 'until'; raw: string; error: string | null };
+		| { readonly kind: 'never' }
+		| {
+				readonly kind: 'until';
+				raw: string;
+				error: string | null;
+				status: DialogStatus | null;
+		  };
 
 	type EditRestriction = 'deactivated' | 'own' | null;
 
@@ -188,7 +195,8 @@
 			? {
 					kind: 'until',
 					raw: presetExpiryLocal(DEFAULT_PRESET, nowMs, EXPIRY_OPTIONS),
-					error: null
+					error: null,
+					status: null
 				}
 			: { kind: 'never' };
 	}
@@ -391,6 +399,9 @@
 		title={dialog.kind === 'granting' ? 'Grant a permission?' : `Revoke ${dialog.method}?`}
 		confirmLabel={dialog.kind === 'granting' ? 'Grant permission' : 'Revoke permission'}
 		danger={dialog.kind === 'revoking'}
+		status={dialog.kind === 'granting' && dialog.expiry.kind === 'until'
+			? dialog.expiry.status
+			: null}
 		stepUp="passkey"
 		{validate}
 		onconfirm={confirm}
@@ -401,11 +412,14 @@
 				<p>
 					Admin <span class="serial">{short(publicId)}</span> can use this as soon as you confirm.
 				</p>
-				{#if dialog.method === 'GrantPermission'}
-					<p class="banner warn">
-						With this one, they can give any permission to any other admin. Be sure you trust them.
-					</p>
-				{/if}
+				<div class="live-slot" role="alert" aria-atomic="true">
+					{#if dialog.method === 'GrantPermission'}
+						<p class="banner warn">
+							With this one, they can give any permission to any other admin. Be sure you trust
+							them.
+						</p>
+					{/if}
+				</div>
 			{:else if dialog.kind === 'revoking'}
 				<p>
 					Admin <span class="serial">{short(publicId)}</span> loses this at once: {meaningOf(
@@ -452,7 +466,14 @@
 						options={EXPIRY_OPTIONS}
 						maxHint={EXPIRY_MAX_HINT}
 						error={until.error}
-						oninput={() => (until.error = null)}
+						oninput={() => {
+							until.error = null;
+							until.status = null;
+						}}
+						onpreset={(raw) => {
+							assert(raw.includes('T'), 'preset value must include a UTC time separator');
+							until.status = { text: `Expiry set to ${raw.replace('T', ' ')} UTC.` };
+						}}
 					/>
 				</div>
 			{/if}

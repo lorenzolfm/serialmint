@@ -77,11 +77,13 @@
 </PageHead>
 
 <Gate needs="ListPendingMelts">
-	{#if stuck > 0}
-		<p class="banner warn">
-			{plural(stuck, 'melt')} may need you. Look up the payment in LND first.
-		</p>
-	{/if}
+	<div class="live-slot" role="status" aria-atomic="true">
+		{#if stuck > 0}
+			<p class="banner warn">
+				{plural(stuck, 'melt')} may need you. Look up the payment in LND first.
+			</p>
+		{/if}
+	</div>
 	<section class="card" aria-label="Pending melts">
 		<Loadable
 			of={melts.first}
