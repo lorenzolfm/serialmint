@@ -15,6 +15,11 @@ let
   serialmintMutants = lib.findFirst (
     target: target.name == "serialmint-mutants"
   ) null mutationTargets;
+  scope = serialmintMutants.scope or [ ];
+  args = [ "--package=${serialmintMutants.package}" ] ++ scope;
+  separator = lib.lists.findFirstIndex (arg: arg == "--") (lib.length args) args;
+  mutantOptions = lib.take separator args;
+
   scopeArgs =
     assert lib.assertMsg (
       serialmintMutants != null
@@ -28,16 +33,14 @@ let
     assert lib.assertMsg (
       (serialmintMutants.package or null) == "cashu"
     ) "garimpo.toml: serialmint-mutants package must be cashu";
-    assert lib.assertMsg (lib.elem "--test-workspace=false" (
-      serialmintMutants.scope or [ ]
-    )) "garimpo.toml: serialmint-mutants scope must include --test-workspace=false";
-    [
-      "--package"
-      serialmintMutants.package
-    ]
-    ++ (serialmintMutants.scope or [ ]);
+    assert lib.assertMsg (lib.elem "--test-workspace=false" mutantOptions)
+      "garimpo.toml: serialmint-mutants scope must include --test-workspace=false";
+    assert lib.assertMsg (lib.all (
+      arg: arg != "--package" && !(lib.hasPrefix "-p" arg)
+    ) mutantOptions) "garimpo.toml: use --package=NAME for extra serialmint-mutants packages";
+    args;
 
-  packageArgs = lib.filter (lib.hasPrefix "--package=") serialmintMutants.scope;
+  packageArgs = lib.filter (lib.hasPrefix "--package=") mutantOptions;
 
   vendor = craneLib.vendorCargoDeps { cargoLock = ../Cargo.lock; };
 
@@ -268,7 +271,6 @@ let
         CARGO_PROFILE_TEST_DEBUG=0 \
         CARGO_INCREMENTAL=0 \
           cargo nextest run --offline --locked \
-            --package ${lib.escapeShellArg serialmintMutants.package} \
             ${lib.escapeShellArgs packageArgs} \
             --profile=default
 
