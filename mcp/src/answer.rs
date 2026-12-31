@@ -215,9 +215,10 @@ impl ToolAnswer {
     }
 }
 
-fn unknown_tool(id: &crate::id::Id, status: Status) -> Reply {
-    let message = "Unknown tool: tools/list names the tools there are";
-    Reply::error(Some(id), status, INVALID_PARAMETERS, message, None)
+fn unknown_tool(id: &crate::id::Id, status: Status, name: &crate::message::ToolName) -> Reply {
+    let message =
+        format!("Unknown tool '{}': call tools/list to see available tools", name.bounded());
+    Reply::error(Some(id), status, INVALID_PARAMETERS, &message, None)
 }
 
 impl crate::era::Asked<crate::era::Modern> {
@@ -313,8 +314,8 @@ impl crate::era::Asking {
     }
 
     #[must_use]
-    pub fn unknown_tool(&self) -> Reply {
-        unknown_tool(self.id(), refused_status(self.revision(), Status::BadRequest))
+    pub fn unknown_tool(&self, name: &crate::message::ToolName) -> Reply {
+        unknown_tool(self.id(), refused_status(self.revision(), Status::BadRequest), name)
     }
 
     #[must_use]

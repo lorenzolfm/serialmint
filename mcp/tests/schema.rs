@@ -267,9 +267,26 @@ fn the_checker_refuses_what_a_schema_does() {
         (serde_json::json!([]), false),
         (serde_json::json!({ "other": 1 }), false),
         (serde_json::json!({ "at": "2026-12-22T01:02:03Z" }), true),
+        (serde_json::json!({ "at": "2026-12-22t01:02:03z" }), true),
+        (serde_json::json!({ "at": "2026-12-22T01:02:03+00:00" }), true),
+        (serde_json::json!({ "at": "2026-12-22T01:02:03-00:00" }), true),
+        (serde_json::json!({ "at": "2026-12-22T01:02:03+23:59" }), true),
+        (serde_json::json!({ "at": "2026-12-22T01:02:03-23:59" }), true),
+        (serde_json::json!({ "at": "2026-12-22t01:02:03.45+05:30" }), true),
         (serde_json::json!({ "at": "2026-12-22T01:02:03.45Z" }), true),
         (serde_json::json!({ "at": "0001-01-01T00:00:00Z" }), true),
+        (serde_json::json!({ "at": "0001-01-01T00:00:00+00:00" }), true),
+        (serde_json::json!({ "at": "0001-01-01T00:01:00+00:01" }), true),
+        (serde_json::json!({ "at": "0001-01-01T00:00:00+02:00" }), false),
+        (serde_json::json!({ "at": "0001-01-01T00:00:59+00:01" }), false),
+        (serde_json::json!({ "at": "0001-01-01T00:01:59+00:02" }), false),
+        (serde_json::json!({ "at": "9999-12-31T23:58:59-00:01" }), true),
+        (serde_json::json!({ "at": "9999-12-31T23:59:59-02:00" }), false),
+        (serde_json::json!({ "at": "9999-12-31T23:59:00-00:01" }), false),
         (serde_json::json!({ "at": "0000-01-01T00:00:00Z" }), false),
+        (serde_json::json!({ "at": "2026-12-22T01:02:03+24:00" }), false),
+        (serde_json::json!({ "at": "2026-12-22T01:02:03-00:60" }), false),
+        (serde_json::json!({ "at": "2026-12-22T01:02:03+0200" }), false),
         (serde_json::json!({ "at": "2000-02-29T00:00:00Z" }), true),
         (serde_json::json!({ "at": "2024-02-29T00:00:00Z" }), true),
         (serde_json::json!({ "at": "2100-02-29T00:00:00Z" }), false),
@@ -287,7 +304,11 @@ fn the_checker_refuses_what_a_schema_does() {
         (serde_json::json!({ "at": "2026-01-01T00:00:00.1234567890Z" }), false),
         (serde_json::json!({ "at": "2026-12-22T01:02:03.Z" }), false),
         (serde_json::json!({ "at": "2026-12-22T01:02:03" }), false),
+        (serde_json::json!({ "at": "2026/12-22T01:02:03Z" }), false),
+        (serde_json::json!({ "at": "2026-12/22T01:02:03Z" }), false),
         (serde_json::json!({ "at": "2026-12-22 01:02:03Z" }), false),
+        (serde_json::json!({ "at": "2026-12-22T01-02:03Z" }), false),
+        (serde_json::json!({ "at": "2026-12-22T01:02-03Z" }), false),
         (serde_json::json!({ "id": "a-9cx" }), true),
         (serde_json::json!({ "id": "a00xxx" }), true),
         (serde_json::json!({ "id": "a00xxxx" }), false),
@@ -333,10 +354,23 @@ fn the_generator_reaches_each_end_of_what_a_schema_allows() {
     assert_eq!(most, serde_json::json!({ "text": "xxxxy" }));
     let at = serde_json::json!({ "type": "string", "format": "date-time" });
     assert_eq!(mcp::testing::generate(&at, &mut |_| 0), serde_json::json!("0001-01-01T00:00:00Z"));
+    let mut lower_z = [0, 0, 0, 0, 0, 0, 0, 0, 1].into_iter();
+    assert_eq!(
+        mcp::testing::generate(&at, &mut |_| lower_z.next().unwrap()),
+        serde_json::json!("0001-01-01T00:00:00z")
+    );
+    assert_eq!(lower_z.next(), None);
     assert_eq!(
         mcp::testing::generate(&at, &mut |below| below - 1),
-        serde_json::json!("9999-12-31T23:59:59.999999999Z")
+        serde_json::json!("9999-12-31t23:59:59.999999999+23:59")
     );
+    let mut picks = [0, 0, 0, 0, 0, 0, 0, 0, 2, 1, 0, 1].into_iter();
+    assert_eq!(
+        mcp::testing::generate(&at, &mut |_| picks.next().unwrap()),
+        serde_json::json!("0001-01-01T00:00:00Z"),
+        "an offset that leaves UTC years 1 to 9999 gives way to Z"
+    );
+    assert_eq!(picks.next(), None);
     let list =
         serde_json::json!({ "type": "array", "items": { "type": "boolean" }, "maxItems": 2 });
     assert_eq!(mcp::testing::generate(&list, &mut |_| 0), serde_json::json!([]));

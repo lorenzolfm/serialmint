@@ -910,9 +910,11 @@ mcp::input! {
             mcp::schema::Page<crate::mcp::tools::members::ResponseCode, RESPONSE_CODES_ASKED_MAX>,
         > = "Only requests answered with these gRPC status codes; all codes if left out or empty",
         from: Option<crate::mcp::tools::members::Timestamp> =
-            "Only requests at or after this UTC RFC 3339 time; no lower bound if left out",
+            "Only requests at or after this RFC 3339 time (normalized to UTC); no lower bound if \
+             left out",
         to: Option<crate::mcp::tools::members::Timestamp> =
-            "Only requests at or before this UTC RFC 3339 time; no upper bound if left out",
+            "Only requests at or before this RFC 3339 time (normalized to UTC); no upper bound if \
+             left out",
     }
 }
 
@@ -1061,7 +1063,7 @@ impl crate::mcp::tools::Tool for features::mcp_tools::ListAdminLogs {
     const TITLE: &'static str = "List admin logs";
     const DESCRIPTION: &'static str = "Lists what admins asked the admin API, newest first: who, \
         when, which RPC and how it was answered. Filter by methods, admin_public_id, \
-        response_codes, UTC from/to times, or mutations_only. What a request held is left out: an \
+        response_codes, from/to times, or mutations_only. What a request held is left out: an \
         admin reads it with serialmint admin logs list. For the next page, call it again with \
         before set to the answer's next_before.";
     const TRANSACTIONS: u16 = 1;

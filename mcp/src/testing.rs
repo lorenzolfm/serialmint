@@ -127,17 +127,9 @@ impl Pattern {
                     .unwrap_or_else(|| unreachable!("{pattern}: a class that isn't closed"));
                 characters = class_of(class);
                 rest = after;
-            } else if let Some(escaped) = rest.strip_prefix('\\') {
-                let literal = escaped
-                    .chars()
-                    .next()
-                    .unwrap_or_else(|| unreachable!("{pattern}: a trailing escape"));
-                assert_eq!(literal, '.', "{pattern}: '\\{literal}' isn't read here");
-                characters = vec![literal];
-                rest = &escaped[1..];
             } else {
                 assert!(
-                    first.is_ascii_alphanumeric() || matches!(first, '-' | '_' | ':' | '/'),
+                    first.is_ascii_alphanumeric() || matches!(first, '-' | '_' | ':'),
                     "{pattern}: '{first}' isn't read here"
                 );
                 characters = vec![first];
@@ -222,23 +214,60 @@ fn days_in_month(year: u16, month: u8) -> Option<u8> {
     }
 }
 
+fn parse_offset_minutes(text: &str) -> Option<i32> {
+    let [sign, h1, h2, b':', m1, m2] = text.as_bytes() else {
+        return None;
+    };
+    let positive = match sign {
+        b'+' => true,
+        b'-' => false,
+        _ => return None,
+    };
+    if ![h1, h2, m1, m2].into_iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let hours = i32::from(h1 - b'0') * 10 + i32::from(h2 - b'0');
+    let minutes = i32::from(m1 - b'0') * 10 + i32::from(m2 - b'0');
+    if hours > 23 || minutes > 59 {
+        return None;
+    }
+    let total = hours * 60 + minutes;
+    Some(if positive { total } else { -total })
+}
+
 fn is_date_time(text: &str) -> bool {
-    let Some((seconds, fraction)) = text.split_at_checked(19) else {
+    let Some((seconds, rest)) = text.split_at_checked(19) else {
         return false;
     };
-    let shape = seconds.chars().zip("0000-00-00T00:00:00".chars());
-    let shaped = shape.into_iter().all(|(given, expected)| {
-        if expected == '0' { given.is_ascii_digit() } else { given == expected }
-    });
-    if !shaped {
+    let bytes = seconds.as_bytes();
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b't')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
         return false;
     }
+    let digit_ranges = [0..4, 5..7, 8..10, 11..13, 14..16, 17..19];
+    if !digit_ranges.into_iter().all(|range| bytes[range].iter().all(u8::is_ascii_digit)) {
+        return false;
+    }
+    let Some((fraction, offset_minutes)) = rest.strip_suffix(['Z', 'z']).map_or_else(
+        || {
+            let offset_start = rest.len().checked_sub(6)?;
+            let (fraction, offset_text) = rest.split_at_checked(offset_start)?;
+            Some((fraction, parse_offset_minutes(offset_text)?))
+        },
+        |fraction| Some((fraction, 0)),
+    ) else {
+        return false;
+    };
     let fraction_is_digits = |fraction: &str| {
         fraction.strip_prefix('.').map_or(fraction.is_empty(), |digits| {
             (1..=9).contains(&digits.len()) && digits.bytes().all(|byte| byte.is_ascii_digit())
         })
     };
-    if !fraction.strip_suffix('Z').is_some_and(fraction_is_digits) {
+    if !fraction_is_digits(fraction) {
         return false;
     }
     let Ok(year) = seconds[0..4].parse::<u16>() else {
@@ -262,7 +291,17 @@ fn is_date_time(text: &str) -> bool {
     let Some(max_day) = days_in_month(year, month) else {
         return false;
     };
-    (1..=max_day).contains(&day) && hour <= 23 && minute <= 59 && second <= 59
+    if !((1..=max_day).contains(&day) && hour <= 23 && minute <= 59 && second <= 59) {
+        return false;
+    }
+    let local_minutes = i32::from(hour) * 60 + i32::from(minute);
+    if year == 1 && month == 1 && day == 1 && local_minutes < offset_minutes {
+        return false;
+    }
+    if year == 9999 && month == 12 && day == 31 && local_minutes - offset_minutes >= 24 * 60 {
+        return false;
+    }
+    true
 }
 
 fn generate_date_time(pick: &mut dyn FnMut(usize) -> usize) -> String {
@@ -276,7 +315,9 @@ fn generate_date_time(pick: &mut dyn FnMut(usize) -> usize) -> String {
     let hour = pick(24);
     let minute = pick(60);
     let second = pick(60);
-    let mut text = format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}");
+    let separator = ['T', 't'][pick(2)];
+    let mut text =
+        format!("{year:04}-{month:02}-{day:02}{separator}{hour:02}:{minute:02}:{second:02}");
     if pick(2) == 1 {
         text.push('.');
         let digits = 1 + pick(9);
@@ -287,6 +328,15 @@ fn generate_date_time(pick: &mut dyn FnMut(usize) -> usize) -> String {
                 b'0' + u8::try_from(picked).unwrap_or_else(|_| unreachable!("pick(10) < 10"));
             text.push(char::from(digit));
         }
+    }
+    let zone = match pick(3) {
+        0 => "Z".to_owned(),
+        1 => "z".to_owned(),
+        _ => format!("{}{:02}:{:02}", ['-', '+'][pick(2)], pick(24), pick(60)),
+    };
+    let zoned = format!("{text}{zone}");
+    if is_date_time(&zoned) {
+        return zoned;
     }
     text.push('Z');
     assert!(is_date_time(&text), "{text}");

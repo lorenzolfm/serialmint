@@ -154,16 +154,34 @@ fn a_call_is_answered_in_the_shape_of_the_asking_era() {
 
 #[test]
 fn an_unknown_tool_and_a_failure_are_protocol_errors() {
+    let name = mcp::ToolName::new("missing_tool".to_owned());
+    let sanitized = mcp::ToolName::new(format!("bad\ntool {}", "a".repeat(100)));
     for (asking, unknown) in
         [(mcp::Asking::Modern(modern()), 400), (mcp::Asking::Legacy(legacy()), 200)]
     {
-        for (reply, status, code) in
-            [(asking.unknown_tool(), unknown, -32602), (asking.failed("failed"), 500, -32603)]
-        {
+        for (reply, status, code, expected_message) in [
+            (
+                asking.unknown_tool(&name),
+                unknown,
+                -32602,
+                "Unknown tool 'missing_tool': call tools/list to see available tools".to_owned(),
+            ),
+            (
+                asking.unknown_tool(&sanitized),
+                unknown,
+                -32602,
+                format!(
+                    "Unknown tool '{}': call tools/list to see available tools",
+                    sanitized.bounded()
+                ),
+            ),
+            (asking.failed("failed"), 500, -32603, "failed".to_owned()),
+        ] {
             assert_eq!((reply.status.code(), reply.error), (status, Some(code)));
             let body: serde_json::Value = serde_json::from_str(&reply.body.unwrap()).unwrap();
             assert_eq!(body["id"], 7);
             assert_eq!(body["error"]["code"], code);
+            assert_eq!(body["error"]["message"], expected_message);
         }
     }
 }

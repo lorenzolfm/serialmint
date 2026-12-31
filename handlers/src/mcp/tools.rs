@@ -495,10 +495,58 @@ mod tests {
                  cashu_mint.admin.v1.AdminService"
                 .to_owned())
         );
+        for retired_method in [
+            "ResolvePendingMelt",
+            "/serialmint.admin.v1.AdminService/ResolvePendingMelt",
+            "/cashu_mint.admin.v1.AdminService/ResolvePendingMelt",
+        ] {
+            assert_eq!(
+                read_by(
+                    logs,
+                    &HANDLED_ADDRESSES,
+                    &serde_json::json!({ "methods": [retired_method] })
+                ),
+                Ok(()),
+                "{retired_method}"
+            );
+        }
+        for unknown_method in [
+            "GetSolvenc",
+            "/serialmint.admin.v1.AdminService/GetSolvenc",
+            "/cashu_mint.admin.v1.AdminService/GetSolvenc",
+        ] {
+            assert_eq!(
+                read_by(
+                    logs,
+                    &HANDLED_ADDRESSES,
+                    &serde_json::json!({ "methods": [unknown_method] })
+                ),
+                Err("methods item 0 is not a known admin RPC: GetSolvenc".to_owned()),
+                "{unknown_method}"
+            );
+        }
         assert_eq!(
             read_by(logs, &HANDLED_ADDRESSES, &serde_json::json!({ "methods": [123] })),
             Err("methods item 0 is not an admin RPC method name or full service path".to_owned())
         );
+        let method_variants =
+            logs.listed(&HANDLED_ADDRESSES).input["properties"]["methods"]["items"]["anyOf"]
+                .as_array()
+                .unwrap()
+                .clone();
+        assert_eq!(method_variants.len(), 3);
+        let names = features::admin_permissions::Rpc::ALL
+            .into_iter()
+            .map(features::admin_permissions::Rpc::name)
+            .chain(["ResolvePendingMelt"]);
+        for (variant, prefix) in method_variants.iter().zip([
+            "",
+            "/serialmint.admin.v1.AdminService/",
+            "/cashu_mint.admin.v1.AdminService/",
+        ]) {
+            let labels: Vec<_> = names.clone().map(|name| format!("{prefix}{name}")).collect();
+            assert_eq!(*variant, serde_json::json!({ "type": "string", "enum": labels }));
+        }
         for bad_id in [
             "0190A1B2-C3D4-7E5F-8A6B-7C8D9E0F1A2B",
             "0190a1b2-c3d4-4e5f-8a6b-7c8d9e0f1a2b",
@@ -526,16 +574,53 @@ mod tests {
                 "{bad_code}"
             );
         }
+        for good_time in [
+            "0001-01-01T00:00:00Z",
+            "0001-01-01T02:00:00+02:00",
+            "9999-12-31T21:59:59-02:00",
+            "2026-01-01T00:00:00+00:00",
+            "2026-01-01T00:00:00-00:00",
+            "2026-01-01T00:00:00+23:59",
+            "2026-01-01T00:00:00-23:59",
+            "2026-01-01t00:00:00z",
+            "2026-01-01t12:34:56.789+05:30",
+        ] {
+            for field in ["from", "to"] {
+                assert_eq!(
+                    read_by(logs, &HANDLED_ADDRESSES, &serde_json::json!({ field: good_time })),
+                    Ok(()),
+                    "{field}={good_time}"
+                );
+            }
+        }
         assert_eq!(
             read_by(
                 logs,
                 &HANDLED_ADDRESSES,
-                &serde_json::json!({ "from": "0001-01-01T00:00:00Z" })
+                &serde_json::json!({
+                    "from": "2026-01-01T02:00:00+02:00",
+                    "to": "2026-01-01T00:00:00Z",
+                })
             ),
             Ok(())
         );
+        assert_eq!(
+            read_by(
+                logs,
+                &HANDLED_ADDRESSES,
+                &serde_json::json!({
+                    "from": "2026-01-01T02:00:01+02:00",
+                    "to": "2026-01-01T00:00:00Z",
+                })
+            ),
+            Err("from must not be after to".to_owned())
+        );
         for bad_time in [
             "0000-01-01T00:00:00Z",
+            "0001-01-01T00:00:00+02:00",
+            "0001-01-01T00:00:59+00:01",
+            "9999-12-31T23:59:59-02:00",
+            "9999-12-31T23:59:00-00:01",
             "2026/01-01T00:00:00Z",
             "2026-01/01T00:00:00Z",
             "2026-01-01 00:00:00Z",
@@ -544,14 +629,17 @@ mod tests {
             "2026-02-29T00:00:00Z",
             "2026-13-01T00:00:00Z",
             "2026-01-01T24:00:00Z",
-            "2026-01-01T00:00:00+00:00",
-            "2026-01-01t00:00:00z",
+            "2026-01-01T00:00:00+24:00",
+            "2026-01-01T00:00:00-00:60",
+            "2026-01-01T00:00:00+0200",
             "2026-01-01T00:00:00.Z",
             "2026-01-01T00:00:00.1234567890Z",
         ] {
             for field in ["from", "to"] {
-                let expected =
-                    format!("{field} is not a UTC RFC 3339 timestamp in year 1 or later");
+                let expected = format!(
+                    "{field} is not an RFC 3339 timestamp (e.g. 2026-01-01T00:00:00Z) in UTC \
+                     years 1 to 9999"
+                );
                 assert_eq!(
                     read_by(logs, &HANDLED_ADDRESSES, &serde_json::json!({ field: bad_time })),
                     Err(expected),
@@ -735,12 +823,20 @@ mod tests {
                         "2026-02-29T00:00:00Z",
                         "0000-01-01T00:00:00Z",
                         "2026-01-02T03:04:05+00:00",
+                        "2026-01-02t03:04:05z",
+                        "2026-01-02T03:04:05-05:30",
+                        "2026-01-02T03:04:05-00:30",
+                        "0001-01-01T00:00:00+02:00",
+                        "9999-12-31T23:59:59-02:00",
                     ])
                     .prop_map(serde_json::Value::from),
                     proptest::collection::vec(
                         proptest::sample::select(vec![
                             "GetControls",
+                            "GetSolvenc",
+                            "ResolvePendingMelt",
                             "/serialmint.admin.v1.AdminService/DismissMessage",
+                            "/serialmint.admin.v1.AdminService/GetSolvenc",
                             "/cashu_mint.admin.v1.AdminService/ListAdminLogs",
                             "/other.service/GetControls",
                             "bad_method",

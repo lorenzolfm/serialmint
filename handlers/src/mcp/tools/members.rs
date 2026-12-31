@@ -176,14 +176,49 @@ const NANOSECONDS_PER_SECOND: u32 = 1_000_000_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Timestamp(time::OffsetDateTime);
 
+const OFFSET_BYTES: usize = 6;
+
+fn parse_offset(text: &str) -> Option<time::UtcOffset> {
+    let [sign, h1, h2, b':', m1, m2] = text.as_bytes() else {
+        return None;
+    };
+    let positive = match sign {
+        b'+' => true,
+        b'-' => false,
+        _ => return None,
+    };
+    if ![h1, h2, m1, m2].into_iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let hours = i8::try_from((h1 - b'0') * 10 + (h2 - b'0')).ok()?;
+    let minutes = i8::try_from((m1 - b'0') * 10 + (m2 - b'0')).ok()?;
+    if hours > 23 || minutes > 59 {
+        return None;
+    }
+    if positive {
+        time::UtcOffset::from_hms(hours, minutes, 0).ok()
+    } else {
+        time::UtcOffset::from_hms(-hours, -minutes, 0).ok()
+    }
+}
+
+fn split_fraction_and_offset(rest: &str) -> Option<(&str, time::UtcOffset)> {
+    if let Some(fraction) = rest.strip_suffix(['Z', 'z']) {
+        return Some((fraction, time::UtcOffset::UTC));
+    }
+    let offset_start = rest.len().checked_sub(OFFSET_BYTES)?;
+    let (fraction, offset_text) = rest.split_at_checked(offset_start)?;
+    Some((fraction, parse_offset(offset_text)?))
+}
+
 fn parse_utc_rfc3339(text: &str) -> Option<time::OffsetDateTime> {
-    let body = text.strip_suffix('Z')?;
-    let (seconds, fraction) = body.split_at_checked(TIMESTAMP_SECONDS_BYTES)?;
+    let (seconds, rest) = text.split_at_checked(TIMESTAMP_SECONDS_BYTES)?;
+    let (fraction, offset) = split_fraction_and_offset(rest)?;
     let bytes = seconds.as_bytes();
     assert_eq!(bytes.len(), TIMESTAMP_SECONDS_BYTES);
     if bytes[4] != b'-'
         || bytes[7] != b'-'
-        || bytes[10] != b'T'
+        || !matches!(bytes[10], b'T' | b't')
         || bytes[13] != b':'
         || bytes[16] != b':'
     {
@@ -224,9 +259,11 @@ fn parse_utc_rfc3339(text: &str) -> Option<time::OffsetDateTime> {
     };
     let date = time::Date::from_calendar_date(year, month, day).ok()?;
     let clock = time::Time::from_hms_nano(hour, minute, second, nanosecond).ok()?;
-    let at = date.with_time(clock).assume_utc();
+    let at = date.with_time(clock).assume_offset(offset).checked_to_offset(time::UtcOffset::UTC)?;
+    if !(1..=9999).contains(&at.year()) {
+        return None;
+    }
     assert_eq!(at.offset(), time::UtcOffset::UTC);
-    assert!((1..=9999).contains(&at.year()));
     Some(at)
 }
 
@@ -265,7 +302,9 @@ impl mcp::schema::Argument for Timestamp {
 
     fn read(value: &serde_json::Value) -> Result<Self, mcp::schema::Invalid> {
         value.as_str().and_then(Self::parse).ok_or_else(|| {
-            mcp::schema::Invalid::new("is not a UTC RFC 3339 timestamp in year 1 or later")
+            mcp::schema::Invalid::new(
+                "is not an RFC 3339 timestamp (e.g. 2026-01-01T00:00:00Z) in UTC years 1 to 9999",
+            )
         })
     }
 }
@@ -293,28 +332,21 @@ impl AdminMethod {
     }
 }
 
-fn service_pattern(service: &str) -> String {
-    assert_ne!(service, "");
-    assert!(
-        service.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_')),
-        "{service}: service name uses only ASCII letters, digits, '.' and '_'"
-    );
-    service.replace('.', "\\.")
-}
-
 impl mcp::schema::Argument for AdminMethod {
     fn schema() -> serde_json::Value {
-        let suffix_max = database::queries::admin_logs::METHOD_NAME_BYTES_MAX - 1;
-        let bare = format!("^[A-Z][A-Za-z0-9]{{0,{suffix_max}}}$");
-        let service = service_pattern(database::queries::admin_logs::SERVICE);
-        let legacy = service_pattern(database::queries::admin_logs::LEGACY_SERVICE);
-        let current = format!("^/{service}/[A-Z][A-Za-z0-9]{{0,{suffix_max}}}$");
-        let legacy = format!("^/{legacy}/[A-Z][A-Za-z0-9]{{0,{suffix_max}}}$");
+        let bare: Vec<_> = features::admin_logs::known_methods()
+            .map(|method| method.as_str().to_owned())
+            .collect();
+        let [current, legacy] =
+            [database::queries::admin_logs::SERVICE, database::queries::admin_logs::LEGACY_SERVICE]
+                .map(|service| {
+                    bare.iter().map(|name| format!("/{service}/{name}")).collect::<Vec<_>>()
+                });
         serde_json::json!({
             "anyOf": [
-                { "type": "string", "pattern": bare },
-                { "type": "string", "pattern": current },
-                { "type": "string", "pattern": legacy },
+                { "type": "string", "enum": bare },
+                { "type": "string", "enum": current },
+                { "type": "string", "enum": legacy },
             ]
         })
     }
@@ -323,7 +355,7 @@ impl mcp::schema::Argument for AdminMethod {
         let text = value.as_str().ok_or_else(|| {
             mcp::schema::Invalid::new("is not an admin RPC method name or full service path")
         })?;
-        database::queries::admin_logs::MethodName::parse(text).map(Self).map_err(|error| {
+        let parsed = database::queries::admin_logs::MethodName::parse(text).map_err(|error| {
             let message = match error {
                 database::queries::admin_logs::NotAMethod::OtherService => format!(
                     "is not a method of {} or {}",
@@ -337,7 +369,14 @@ impl mcp::schema::Argument for AdminMethod {
                 ),
             };
             mcp::schema::Invalid::new(message)
-        })
+        })?;
+        if !features::admin_logs::known_methods().any(|known| known == parsed) {
+            return Err(mcp::schema::Invalid::new(format!(
+                "is not a known admin RPC: {}",
+                parsed.as_str(),
+            )));
+        }
+        Ok(Self(parsed))
     }
 }
 
