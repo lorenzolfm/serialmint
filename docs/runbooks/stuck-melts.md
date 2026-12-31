@@ -92,6 +92,8 @@ lncli trackpayment --json <payment_hash>
   LND can fail one dispatch and still receive an earlier one, so a retry that finds the payment
   failed or in flight keeps the message `live` until a try that follows a pause of one minute or
   more. That takes about two minutes, and the proofs stay locked meanwhile.
+  For a partial payment (NUT-15), LND accepts multiple parts under the same hash. Even a
+  `NotFound` lookup waits for that pause before the worker can send another part.
   Once the invoice expires, retries stop paying and release the proofs one minute after expiry
   if LND reports `NotFound` or `FAILED`. These waits record the error `an earlier melt payment
   dispatch may still reach the lightning node`. Find the original LND error in the logs.

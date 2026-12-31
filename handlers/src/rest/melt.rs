@@ -40,7 +40,13 @@ struct AmountlessOptionBody {
 }
 
 #[derive(serde::Deserialize)]
+struct MppOptionBody {
+    amount: u64,
+}
+
+#[derive(serde::Deserialize, Default)]
 struct PostMeltQuoteOptionsBody {
+    mpp: Option<MppOptionBody>,
     #[serde(default)]
     amountless: Option<AmountlessOptionBody>,
 }
@@ -147,9 +153,21 @@ async fn post_melt_quote(
             crate::rest::cashu::CashuProtocolError::MeltingDisabled,
         ));
     }
-    let option = options.and_then(|value| value.amountless).map(|amountless| {
-        features::melt::QuoteOption::Amountless { amount_milli_satoshis: amountless.amount_msat }
-    });
+    let options = options.unwrap_or_default();
+    let option = match (options.amountless, options.mpp) {
+        (None, None) => None,
+        (Some(amountless), None) => Some(features::melt::QuoteOption::Amountless {
+            amount_milli_satoshis: amountless.amount_msat,
+        }),
+        (None, Some(mpp)) => {
+            Some(features::melt::QuoteOption::Mpp { amount_milli_satoshis: mpp.amount })
+        },
+        (Some(_), Some(_)) => {
+            return Err(crate::rest::cashu::CashuRefusal::protocol(
+                crate::rest::cashu::CashuProtocolError::InvoiceAmountMismatch,
+            ));
+        },
+    };
     match features::melt::quote_with_limits(
         &state.database,
         unit,
@@ -187,6 +205,11 @@ async fn post_melt_quote(
         features::melt::QuoteOutcome::AmountlessNotSupported => {
             Err(crate::rest::cashu::CashuRefusal::protocol(
                 crate::rest::cashu::CashuProtocolError::AmountlessNotSupported,
+            ))
+        },
+        features::melt::QuoteOutcome::MppNotSupported => {
+            Err(crate::rest::cashu::CashuRefusal::unprocessable(
+                "request: bolt11 invoice does not support basic_mpp",
             ))
         },
         features::melt::QuoteOutcome::InvoiceAmountMismatch => {

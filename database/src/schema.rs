@@ -660,7 +660,7 @@ diesel::table! {
         unit -> MintUnit,
         amount -> PositiveBigint,
         fee_reserve -> NonNegativeBigint,
-        request -> Bolt11,
+        request -> Nullable<Bolt11>,
         payment_hash -> Sha256,
         created_at -> Timestamptz,
         expires_at -> Timestamptz,
@@ -674,6 +674,8 @@ diesel::table! {
         amountless_amount_msat -> Nullable<PositiveBigint>,
         invoice_expires_at -> Nullable<Timestamptz>,
         payment_unavailable_version -> Nullable<NonNegativeInteger>,
+        mpp_request -> Nullable<Bolt11>,
+        mpp_amount_msat -> Nullable<PositiveBigint>,
     }
 }
 
