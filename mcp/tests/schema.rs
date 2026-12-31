@@ -348,8 +348,15 @@ fn the_generator_reaches_each_end_of_what_a_schema_allows() {
     assert_eq!(mcp::testing::generate(&at, &mut |_| 0), serde_json::json!("0001-01-01T00:00:00Z"));
     assert_eq!(
         mcp::testing::generate(&at, &mut |below| below - 1),
-        serde_json::json!("9999-12-31T23:59:59.999999999Z")
+        serde_json::json!("9999-12-31t23:59:59.999999999+23:59")
     );
+    let mut picks = [0, 0, 0, 0, 0, 0, 0, 0, 2, 1, 0, 1].into_iter();
+    assert_eq!(
+        mcp::testing::generate(&at, &mut |_| picks.next().unwrap()),
+        serde_json::json!("0001-01-01T00:00:00Z"),
+        "an offset that leaves UTC years 1 to 9999 gives way to Z"
+    );
+    assert_eq!(picks.next(), None);
     let list =
         serde_json::json!({ "type": "array", "items": { "type": "boolean" }, "maxItems": 2 });
     assert_eq!(mcp::testing::generate(&list, &mut |_| 0), serde_json::json!([]));

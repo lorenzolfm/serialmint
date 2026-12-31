@@ -127,17 +127,9 @@ impl Pattern {
                     .unwrap_or_else(|| unreachable!("{pattern}: a class that isn't closed"));
                 characters = class_of(class);
                 rest = after;
-            } else if let Some(escaped) = rest.strip_prefix('\\') {
-                let literal = escaped
-                    .chars()
-                    .next()
-                    .unwrap_or_else(|| unreachable!("{pattern}: a trailing escape"));
-                assert_eq!(literal, '.', "{pattern}: '\\{literal}' isn't read here");
-                characters = vec![literal];
-                rest = &escaped[1..];
             } else {
                 assert!(
-                    first.is_ascii_alphanumeric() || matches!(first, '-' | '_' | ':' | '/'),
+                    first.is_ascii_alphanumeric() || matches!(first, '-' | '_' | ':'),
                     "{pattern}: '{first}' isn't read here"
                 );
                 characters = vec![first];
@@ -248,8 +240,7 @@ fn is_date_time(text: &str) -> bool {
         return false;
     };
     let bytes = seconds.as_bytes();
-    if bytes.len() != 19
-        || bytes[4] != b'-'
+    if bytes[4] != b'-'
         || bytes[7] != b'-'
         || !matches!(bytes[10], b'T' | b't')
         || bytes[13] != b':'
@@ -324,7 +315,9 @@ fn generate_date_time(pick: &mut dyn FnMut(usize) -> usize) -> String {
     let hour = pick(24);
     let minute = pick(60);
     let second = pick(60);
-    let mut text = format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}");
+    let separator = ['T', 't'][pick(2)];
+    let mut text =
+        format!("{year:04}-{month:02}-{day:02}{separator}{hour:02}:{minute:02}:{second:02}");
     if pick(2) == 1 {
         text.push('.');
         let digits = 1 + pick(9);
@@ -335,6 +328,15 @@ fn generate_date_time(pick: &mut dyn FnMut(usize) -> usize) -> String {
                 b'0' + u8::try_from(picked).unwrap_or_else(|_| unreachable!("pick(10) < 10"));
             text.push(char::from(digit));
         }
+    }
+    let zone = match pick(3) {
+        0 => "Z".to_owned(),
+        1 => "z".to_owned(),
+        _ => format!("{}{:02}:{:02}", ['-', '+'][pick(2)], pick(24), pick(60)),
+    };
+    let zoned = format!("{text}{zone}");
+    if is_date_time(&zoned) {
+        return zoned;
     }
     text.push('Z');
     assert!(is_date_time(&text), "{text}");

@@ -495,6 +495,21 @@ mod tests {
                  cashu_mint.admin.v1.AdminService"
                 .to_owned())
         );
+        for retired_method in [
+            "ResolvePendingMelt",
+            "/serialmint.admin.v1.AdminService/ResolvePendingMelt",
+            "/cashu_mint.admin.v1.AdminService/ResolvePendingMelt",
+        ] {
+            assert_eq!(
+                read_by(
+                    logs,
+                    &HANDLED_ADDRESSES,
+                    &serde_json::json!({ "methods": [retired_method] })
+                ),
+                Ok(()),
+                "{retired_method}"
+            );
+        }
         for unknown_method in [
             "GetSolvenc",
             "/serialmint.admin.v1.AdminService/GetSolvenc",
@@ -520,11 +535,18 @@ mod tests {
                 .unwrap()
                 .clone();
         assert_eq!(method_variants.len(), 3);
-        let bare: Vec<_> = features::admin_permissions::Rpc::ALL
+        let names = features::admin_permissions::Rpc::ALL
             .into_iter()
             .map(features::admin_permissions::Rpc::name)
-            .collect();
-        assert_eq!(method_variants[0], serde_json::json!({ "type": "string", "enum": bare }));
+            .chain(["ResolvePendingMelt"]);
+        for (variant, prefix) in method_variants.iter().zip([
+            "",
+            "/serialmint.admin.v1.AdminService/",
+            "/cashu_mint.admin.v1.AdminService/",
+        ]) {
+            let labels: Vec<_> = names.clone().map(|name| format!("{prefix}{name}")).collect();
+            assert_eq!(*variant, serde_json::json!({ "type": "string", "enum": labels }));
+        }
         for bad_id in [
             "0190A1B2-C3D4-7E5F-8A6B-7C8D9E0F1A2B",
             "0190a1b2-c3d4-4e5f-8a6b-7c8d9e0f1a2b",
@@ -801,6 +823,7 @@ mod tests {
                         "2026-01-02T03:04:05+00:00",
                         "2026-01-02t03:04:05z",
                         "2026-01-02T03:04:05-05:30",
+                        "2026-01-02T03:04:05-00:30",
                         "0001-01-01T00:00:00+02:00",
                         "9999-12-31T23:59:59-02:00",
                     ])
@@ -809,6 +832,7 @@ mod tests {
                         proptest::sample::select(vec![
                             "GetControls",
                             "GetSolvenc",
+                            "ResolvePendingMelt",
                             "/serialmint.admin.v1.AdminService/DismissMessage",
                             "/serialmint.admin.v1.AdminService/GetSolvenc",
                             "/cashu_mint.admin.v1.AdminService/ListAdminLogs",

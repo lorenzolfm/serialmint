@@ -334,18 +334,14 @@ impl AdminMethod {
 
 impl mcp::schema::Argument for AdminMethod {
     fn schema() -> serde_json::Value {
-        let bare: Vec<_> = features::admin_permissions::Rpc::ALL
-            .into_iter()
-            .map(features::admin_permissions::Rpc::name)
+        let bare: Vec<_> = features::admin_logs::known_methods()
+            .map(|method| method.as_str().to_owned())
             .collect();
-        let current: Vec<_> = features::admin_permissions::Rpc::ALL
-            .into_iter()
-            .map(|rpc| format!("/{}/{}", database::queries::admin_logs::SERVICE, rpc.name()))
-            .collect();
-        let legacy: Vec<_> = features::admin_permissions::Rpc::ALL
-            .into_iter()
-            .map(|rpc| format!("/{}/{}", database::queries::admin_logs::LEGACY_SERVICE, rpc.name()))
-            .collect();
+        let [current, legacy] =
+            [database::queries::admin_logs::SERVICE, database::queries::admin_logs::LEGACY_SERVICE]
+                .map(|service| {
+                    bare.iter().map(|name| format!("/{service}/{name}")).collect::<Vec<_>>()
+                });
         serde_json::json!({
             "anyOf": [
                 { "type": "string", "enum": bare },
@@ -374,7 +370,7 @@ impl mcp::schema::Argument for AdminMethod {
             };
             mcp::schema::Invalid::new(message)
         })?;
-        if features::admin_permissions::Rpc::named(parsed.as_str()).is_none() {
+        if !features::admin_logs::known_methods().any(|known| known == parsed) {
             return Err(mcp::schema::Invalid::new(format!(
                 "is not a known admin RPC: {}",
                 parsed.as_str(),
