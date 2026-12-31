@@ -910,9 +910,11 @@ mcp::input! {
             mcp::schema::Page<crate::mcp::tools::members::ResponseCode, RESPONSE_CODES_ASKED_MAX>,
         > = "Only requests answered with these gRPC status codes; all codes if left out or empty",
         from: Option<crate::mcp::tools::members::Timestamp> =
-            "Only requests at or after this UTC RFC 3339 time; no lower bound if left out",
+            "Only requests at or after this RFC 3339 time (normalized to UTC); no lower bound if \
+             left out",
         to: Option<crate::mcp::tools::members::Timestamp> =
-            "Only requests at or before this UTC RFC 3339 time; no upper bound if left out",
+            "Only requests at or before this RFC 3339 time (normalized to UTC); no upper bound if \
+             left out",
     }
 }
 

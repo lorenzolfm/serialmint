@@ -222,23 +222,61 @@ fn days_in_month(year: u16, month: u8) -> Option<u8> {
     }
 }
 
+fn parse_offset_minutes(text: &str) -> Option<i32> {
+    let [sign, h1, h2, b':', m1, m2] = text.as_bytes() else {
+        return None;
+    };
+    let positive = match sign {
+        b'+' => true,
+        b'-' => false,
+        _ => return None,
+    };
+    if ![h1, h2, m1, m2].into_iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let hours = i32::from(h1 - b'0') * 10 + i32::from(h2 - b'0');
+    let minutes = i32::from(m1 - b'0') * 10 + i32::from(m2 - b'0');
+    if hours > 23 || minutes > 59 {
+        return None;
+    }
+    let total = hours * 60 + minutes;
+    Some(if positive { total } else { -total })
+}
+
 fn is_date_time(text: &str) -> bool {
-    let Some((seconds, fraction)) = text.split_at_checked(19) else {
+    let Some((seconds, rest)) = text.split_at_checked(19) else {
         return false;
     };
-    let shape = seconds.chars().zip("0000-00-00T00:00:00".chars());
-    let shaped = shape.into_iter().all(|(given, expected)| {
-        if expected == '0' { given.is_ascii_digit() } else { given == expected }
-    });
-    if !shaped {
+    let bytes = seconds.as_bytes();
+    if bytes.len() != 19
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b't')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
         return false;
     }
+    let digit_ranges = [0..4, 5..7, 8..10, 11..13, 14..16, 17..19];
+    if !digit_ranges.into_iter().all(|range| bytes[range].iter().all(u8::is_ascii_digit)) {
+        return false;
+    }
+    let Some((fraction, offset_minutes)) = rest.strip_suffix(['Z', 'z']).map_or_else(
+        || {
+            let offset_start = rest.len().checked_sub(6)?;
+            let (fraction, offset_text) = rest.split_at_checked(offset_start)?;
+            Some((fraction, parse_offset_minutes(offset_text)?))
+        },
+        |fraction| Some((fraction, 0)),
+    ) else {
+        return false;
+    };
     let fraction_is_digits = |fraction: &str| {
         fraction.strip_prefix('.').map_or(fraction.is_empty(), |digits| {
             (1..=9).contains(&digits.len()) && digits.bytes().all(|byte| byte.is_ascii_digit())
         })
     };
-    if !fraction.strip_suffix('Z').is_some_and(fraction_is_digits) {
+    if !fraction_is_digits(fraction) {
         return false;
     }
     let Ok(year) = seconds[0..4].parse::<u16>() else {
@@ -262,7 +300,17 @@ fn is_date_time(text: &str) -> bool {
     let Some(max_day) = days_in_month(year, month) else {
         return false;
     };
-    (1..=max_day).contains(&day) && hour <= 23 && minute <= 59 && second <= 59
+    if !((1..=max_day).contains(&day) && hour <= 23 && minute <= 59 && second <= 59) {
+        return false;
+    }
+    let local_minutes = i32::from(hour) * 60 + i32::from(minute);
+    if year == 1 && month == 1 && day == 1 && local_minutes < offset_minutes {
+        return false;
+    }
+    if year == 9999 && month == 12 && day == 31 && local_minutes - offset_minutes >= 24 * 60 {
+        return false;
+    }
+    true
 }
 
 fn generate_date_time(pick: &mut dyn FnMut(usize) -> usize) -> String {

@@ -439,7 +439,7 @@ impl Mcp {
                 let Some(tool) = seen.tool else {
                     self.telemetry.unknown_tools.add(1, &[]);
                     tracing::warn!(tool = name.bounded(), "an MCP call to a tool there isn't");
-                    return Some((Outcome::UnknownTool, asking.unknown_tool()));
+                    return Some((Outcome::UnknownTool, asking.unknown_tool(&name)));
                 };
                 self.call(tool, asking, token, arguments).await
             },
