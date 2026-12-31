@@ -190,15 +190,15 @@ checkout is gone, even with idle cleanup disabled. Use `dev test-stop` for immed
 ## CI Checks (`.github/workflows/ci.yml`)
 
 `.github/workflows/ci.yml` runs only GitHub-only guardrails, shared Nix cache warmers on `main`,
-and a fork pull request fallback. Same-repo pull requests run only `changes` and `mutants`
-alongside `garimpo / all`.
+and a fork pull request fallback. Same-repo pull requests run only `changes` alongside
+`garimpo / all`. No pull request runs mutation tests.
 
 ### `changes` job
 
 Runs only on non-draft pull requests. Diffs `HEAD^1 HEAD` excluding `site/**` and
 `.github/workflows/site.yml` to set `run_ci` (`true` when any other file changed, `false` for
-site-only pull requests). Downstream `mutants` and `fork-check` jobs only run on pull requests
-when `run_ci == 'true'`.
+site-only pull requests). The downstream `fork-check` job only runs on pull requests when
+`run_ci == 'true'`.
 
 ### `image-smoke` job
 
@@ -213,8 +213,8 @@ Runs only on pushes to `main`. Checks for `nix-checks-<os>-<arch>-<hash>` (cover
 `flake.lock`, `nix/**`, and `rust-toolchain.toml`) with `lookup-only: true` first. An exact hit
 skips Nix setup and the cache download. On a miss it installs Nix, restores a previous
 `nix-checks-*` cache if available, builds `.#dev` and `.#checks.x86_64-linux.lint.lineWidth`, and
-saves the Nix store with a garbage collection target of 2 GiB. `.github/workflows/site.yml`,
-`mutants-cache`, and `mutants` restore `nix-checks-*` in read-only mode (`save: false`).
+saves the Nix store with a garbage collection target of 2 GiB. `.github/workflows/site.yml`
+restores `nix-checks-*` in read-only mode (`save: false`).
 
 ### `deps-cache` job
 
@@ -249,34 +249,11 @@ compile a third-party package that their dependency build leaves out (`onDeps` i
 
 ### `prune-nix-caches` job
 
-After `dev-cache`, `deps-cache`, and `mutants-cache` finish on `main` (unless cancelled), this job
-lists up to 100 caches per key prefix (`nix-checks-*`, `nix-deps-*`, `cargo-registry-*`, and
-`mutants-sccache-*`) for each producer job that succeeded. Only after listing does it check that
-the commit is still the tip of `main`, so it never deletes a cache that a newer commit saved. For
-each prefix it deletes superseded entries by ID only if the list includes the current key. Only
-this job needs `actions: write`.
-
-### `mutants-cache` and `mutants` jobs
-
-- **Warm mutation test caches** (runs in `mutants-cache` on pushes to `main` when the Cargo
-  registry or `sccache` cache misses):
-  ```sh
-  dev mutants --warm-cache
-  ```
-  Pre-compiles workspace test binaries (`cargo test --no-run --workspace --locked`) with the
-  mutants build environment (`CARGO_PROFILE_DEV_DEBUG=0`, `mold` on Linux, unset
-  `CARGO_TARGET_DIR`) to populate `sccache` and Cargo registry caches.
-- **Mutation testing on a diff**:
-  ```sh
-  git -c core.quotepath=off diff "$(git merge-base HEAD origin/main)" HEAD \
-    > /tmp/pull-request.diff
-  dev mutants --in-diff /tmp/pull-request.diff
-  ```
-  CI diffs `HEAD^1 HEAD` on the pull request's merge commit, which also holds every branch
-  change, and shards across 4 workers with `--shard <n>/4 --sharding round-robin --jobs 2`.
-  Both `mutants-cache` and `mutants` use `RUSTC_WRAPPER=sccache`,
-  `SCCACHE_DIR=$RUNNER_TEMP/sccache`, `SCCACHE_CACHE_SIZE=4G`, and `CARGO_INCREMENTAL=0`, and
-  `mutants` restores the Cargo registry and `sccache` caches before running.
+After `dev-cache` and `deps-cache` finish on `main` (unless cancelled), this job lists up to 100
+caches per key prefix (`nix-checks-*` and `nix-deps-*`) for each producer job that succeeded. Only
+after listing does it check that the commit is still the tip of `main`, so it never deletes a cache
+that a newer commit saved. For each prefix it deletes superseded entries by ID only if the list
+includes the current key. Only this job needs `actions: write`.
 
 ### `fork-check` job
 
@@ -336,11 +313,10 @@ declares the `[[fuzz_targets]]` and `[[mutation_targets]]` for Garimpo, and
 `ghcr.io/lorenzolfm/serialmint-mutants:main` (plus `sha-<commit>` tags) on pushes to `main`.
 See [What each check reads](#what-each-check-reads).
 
-These stay on GitHub only: `dev mutants --in-diff` (`mutants`), the `main`-only Docker
-`--read-only` non-root image startup check (`image-smoke`), the `main`-only cache warmers
-(`dev-cache`, `deps-cache`, `mutants-cache`, `prune-nix-caches`), the fork-PR fallback
-(`fork-check`), the site's container build and deploy (`site.yml`), and the scheduled
-`security.yml` and `filters.yml` workflows.
+These stay on GitHub only: the `main`-only Docker `--read-only` non-root image startup check
+(`image-smoke`), the `main`-only cache warmers (`dev-cache`, `deps-cache`, `prune-nix-caches`), the
+fork-PR fallback (`fork-check`), the site's container build and deploy (`site.yml`), and the
+scheduled `security.yml` and `filters.yml` workflows.
 
 ### Garimpo mutation target
 
