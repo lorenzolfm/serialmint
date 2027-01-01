@@ -135,19 +135,19 @@ ctutils = { version = "0.4.8", default-features = false }
 database = { path = "database" }
 database_runtime = { path = "database_runtime" }
 deadpool = { version = "0.13.1", features = ["rt_tokio_1"], default-features = false }
-diesel = { version = "2.3.14", features = [
+diesel = { version = "2.4.1", features = [
   "32-column-tables",
   "postgres_backend",
   "serde_json",
   "time",
   "uuid",
 ], default-features = false }
-diesel-async = { version = "0.9.2", features = [
+diesel-async = { version = "0.10.1", features = [
   "async-connection-wrapper",
   "deadpool",
   "postgres",
 ], default-features = false }
-diesel_migrations = { version = "2.3.2", default-features = false }
+diesel_migrations = { version = "2.4.0", default-features = false }
 ed25519-dalek = { version = "3.0.0", default-features = false }
 features = { path = "features" }
 futures-core = { version = "0.3.34", default-features = false }
