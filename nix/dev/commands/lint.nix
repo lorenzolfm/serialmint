@@ -141,6 +141,7 @@ let
         rules = {
           preset = "recommended";
           complexity.useOptionalChain = "off";
+          style.noDescendingSpecificity = "off";
           suspicious.noDuplicateProperties = "off";
         };
       };

@@ -3,14 +3,17 @@
 pub mod sql_types {
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "admin_auth_kind"))]
+    #[diesel(enum_type)]
     pub struct AdminAuthKind;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "admin_auth_method"))]
+    #[diesel(enum_type)]
     pub struct AdminAuthMethod;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "admin_auth_outcome"))]
+    #[diesel(enum_type)]
     pub struct AdminAuthOutcome;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
@@ -19,6 +22,7 @@ pub mod sql_types {
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "admin_passkey_ceremony"))]
+    #[diesel(enum_type)]
     pub struct AdminPasskeyCeremony;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
@@ -27,6 +31,7 @@ pub mod sql_types {
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "admin_password_source"))]
+    #[diesel(enum_type)]
     pub struct AdminPasswordSource;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
@@ -35,10 +40,12 @@ pub mod sql_types {
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "admin_session_end"))]
+    #[diesel(enum_type)]
     pub struct AdminSessionEnd;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "admin_totp_enrolment_end"))]
+    #[diesel(enum_type)]
     pub struct AdminTotpEnrolmentEnd;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
@@ -91,6 +98,7 @@ pub mod sql_types {
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "cron_outcome"))]
+    #[diesel(enum_type)]
     pub struct CronOutcome;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
@@ -115,6 +123,7 @@ pub mod sql_types {
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "mcp_call_outcome"))]
+    #[diesel(enum_type)]
     pub struct McpCallOutcome;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
@@ -127,6 +136,7 @@ pub mod sql_types {
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "mint_unit"))]
+    #[diesel(enum_type)]
     pub struct MintUnit;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
@@ -151,6 +161,7 @@ pub mod sql_types {
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "outbox_concurrency"))]
+    #[diesel(enum_type)]
     pub struct OutboxConcurrency;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
@@ -159,6 +170,7 @@ pub mod sql_types {
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "outbox_kind"))]
+    #[diesel(enum_type)]
     pub struct OutboxKind;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]

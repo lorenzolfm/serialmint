@@ -371,7 +371,7 @@ impl<Table: diesel::query_source::QuerySource, Values, Op, Expression> sealed::R
         Table,
         Values,
         Op,
-        diesel::query_builder::ReturningClause<Expression>,
+        diesel::query_builder::returning::ReturningClause<Expression>,
     >
 {
 }
@@ -381,7 +381,7 @@ impl<Table: diesel::query_source::QuerySource, Where, Values, Expression> sealed
         Table,
         Where,
         Values,
-        diesel::query_builder::ReturningClause<Expression>,
+        diesel::query_builder::returning::ReturningClause<Expression>,
     >
 {
 }
@@ -390,7 +390,7 @@ impl<Table: diesel::query_source::QuerySource, Where, Expression> sealed::Return
     for diesel::query_builder::DeleteStatement<
         Table,
         Where,
-        diesel::query_builder::ReturningClause<Expression>,
+        diesel::query_builder::returning::ReturningClause<Expression>,
     >
 {
 }
@@ -612,7 +612,7 @@ impl<Table: diesel::query_source::QuerySource, Where, Returning>
 
 type RunResult<Value> = Result<Value, crate::Error>;
 
-pub trait Run<S>: sealed::Runnable<S> + Sized
+pub trait Run<S>: sealed::Runnable<S> + diesel::query_dsl::RunQueryDslSupport + Sized
 where
     S: sealed::Session,
 {
@@ -958,8 +958,10 @@ fn load_counted<'session, 'query, S, Statement, Row>(
 where
     S: sealed::Session,
     Statement: diesel::query_dsl::methods::LimitDsl,
-    diesel::dsl::Limit<Statement>:
-        diesel_async::methods::LoadQuery<'query, crate::Connection, Row> + Send + 'query,
+    diesel::dsl::Limit<Statement>: diesel::query_dsl::RunQueryDslSupport
+        + diesel_async::methods::LoadQuery<'query, crate::Connection, Row>
+        + Send
+        + 'query,
     Row: Send,
 {
     assert!(!expected.is_empty(), "{expected:?}");
@@ -989,7 +991,10 @@ async fn load_limited<'query, S, Statement, Row>(
 ) -> (crate::call::Answered, Result<Vec<Row>, crate::error::Refusal>)
 where
     S: sealed::Session,
-    Statement: diesel_async::methods::LoadQuery<'query, crate::Connection, Row> + Send + 'query,
+    Statement: diesel::query_dsl::RunQueryDslSupport
+        + diesel_async::methods::LoadQuery<'query, crate::Connection, Row>
+        + Send
+        + 'query,
     Row: Send,
 {
     connection.sent();
@@ -1009,6 +1014,7 @@ fn get_counted<'session, 'query, S, Statement, Row>(
 where
     S: sealed::Writable,
     Statement: sealed::Returning
+        + diesel::query_dsl::RunQueryDslSupport
         + diesel_async::methods::LoadQuery<'query, crate::Connection, Row>
         + Send
         + 'query,
@@ -1141,7 +1147,7 @@ pub(crate) async fn settled<S: sealed::Session, T>(
 
 impl<Statement, S> Run<S> for Statement
 where
-    Statement: sealed::Runnable<S>,
+    Statement: sealed::Runnable<S> + diesel::query_dsl::RunQueryDslSupport,
     S: sealed::Session,
 {
 }
