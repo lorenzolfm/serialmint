@@ -120,15 +120,15 @@ impl Worker {
         Self::start_outbox(outbox, url, database)
     }
 
-    fn start_outbox(
+    fn prepare(
         outbox: serialmint::outbox::Outbox,
         url: &str,
         database: database_runtime::Database,
-    ) -> Self {
+    ) -> (stop::Guard, impl Future<Output = Result<(), stop::Error>> + use<>) {
         let url: database_runtime::Url = url.parse().unwrap();
         let (sessions, _close) = database_runtime::Sessions::new(&url);
         let (stop, guard) = stop::new();
-        let running = tokio::spawn(serialmint::outbox::run(
+        let run = serialmint::outbox::run(
             outbox,
             serialmint::outbox::Context {
                 database,
@@ -139,8 +139,32 @@ impl Worker {
             },
             sessions,
             stop,
-        ));
-        Self { guard, running }
+        );
+        (guard, run)
+    }
+
+    fn start_outbox(
+        outbox: serialmint::outbox::Outbox,
+        url: &str,
+        database: database_runtime::Database,
+    ) -> Self {
+        let (guard, run) = Self::prepare(outbox, url, database);
+        Self { guard, running: tokio::spawn(run) }
+    }
+
+    fn start_outbox_with<S>(
+        outbox: serialmint::outbox::Outbox,
+        url: &str,
+        database: database_runtime::Database,
+        subscriber: S,
+    ) -> Self
+    where
+        S: tracing::Subscriber + Send + Sync + 'static,
+    {
+        use tracing::instrument::WithSubscriber as _;
+
+        let (guard, run) = Self::prepare(outbox, url, database);
+        Self { guard, running: tokio::spawn(run.with_subscriber(subscriber)) }
     }
 
     async fn stop(self) {
@@ -262,21 +286,106 @@ impl serialmint::outbox::Outside for Ping {
 
 static PINGS: [serialmint::outbox::Handler; 1] = [serialmint::outbox::Handler::outside::<Ping>()];
 
+const OUTBOX_CLAIM_SPAN: &str = "outbox claim";
+
+const OUTBOX_CLAIMED_FIELD: &str = "outbox.claimed";
+
+#[derive(Clone, Default)]
+struct Claims {
+    claimed: std::sync::Arc<std::sync::Mutex<Vec<u16>>>,
+}
+
+impl Claims {
+    fn subscriber(&self) -> impl tracing::Subscriber + Send + Sync {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        tracing_subscriber::registry().with(self.clone())
+    }
+
+    fn recorded(&self) -> Vec<u16> {
+        self.claimed.lock().unwrap().clone()
+    }
+}
+
+struct OutboxClaimed(Option<u16>);
+
+impl tracing::field::Visit for OutboxClaimed {
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        if field.name() == OUTBOX_CLAIMED_FIELD {
+            let claimed = u16::try_from(value).expect("outbox.claimed fits u16");
+            assert!(
+                claimed <= serialmint::outbox::SLOTS_MAX,
+                "outbox.claimed {claimed} exceeds SLOTS_MAX {}",
+                serialmint::outbox::SLOTS_MAX,
+            );
+            let previous = self.0.replace(claimed);
+            assert!(previous.is_none(), "duplicate {OUTBOX_CLAIMED_FIELD} field in one record");
+        }
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        assert_ne!(
+            field.name(),
+            OUTBOX_CLAIMED_FIELD,
+            "{OUTBOX_CLAIMED_FIELD} recorded as non-u64: {value:?}",
+        );
+    }
+}
+
+impl<S> tracing_subscriber::Layer<S> for Claims
+where
+    S: tracing::Subscriber + for<'lookup> tracing_subscriber::registry::LookupSpan<'lookup>,
+{
+    fn on_record(
+        &self,
+        id: &tracing::span::Id,
+        values: &tracing::span::Record<'_>,
+        context: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        let span = context.span(id).expect("recorded span exists in registry");
+        if span.metadata().name() != OUTBOX_CLAIM_SPAN {
+            return;
+        }
+        let mut visitor = OutboxClaimed(None);
+        values.record(&mut visitor);
+        if let Some(claimed) = visitor.0 {
+            self.claimed.lock().unwrap().push(claimed);
+        }
+    }
+}
+
 #[tokio::test]
-async fn a_committed_message_is_handled_within_a_second_of_its_notification() {
+async fn a_committed_message_is_handled_by_its_notification_without_the_poll() {
     let (test_database, client) = setup().await;
     let database = database_on(test_database.url());
-    let worker = Worker::start(&PINGS, test_database.url(), database.clone(), HOUR);
+    let claims = Claims::default();
+    let outbox = serialmint::outbox::Outbox::new(&PINGS)
+        .unwrap()
+        .polling_every(HOUR)
+        .maintaining_every(HOUR);
+    let started_at = tokio::time::Instant::now();
+    let worker = Worker::start_outbox_with(
+        outbox,
+        test_database.url(),
+        database.clone(),
+        claims.subscriber(),
+    );
     until_listening(&client, 1).await;
+    let initial = until("the initial claim", async || {
+        let recorded = claims.recorded();
+        (!recorded.is_empty()).then_some(recorded)
+    })
+    .await;
+    assert_eq!(initial, [0]);
 
-    let sent_at = tokio::time::Instant::now();
     let id = send(&database, &Ping).await;
     until("the ping", async || (pinged() == [id]).then_some(())).await;
-    let took = sent_at.elapsed();
+    let took = started_at.elapsed();
     until_empty(&client).await;
     worker.stop().await;
 
-    assert!(took < std::time::Duration::from_secs(1), "{took:?}");
+    assert!(took < HOUR, "{took:?}");
+    assert_eq!(claims.recorded(), [0, 1]);
     assert_eq!(pinged(), [id]);
 }
 

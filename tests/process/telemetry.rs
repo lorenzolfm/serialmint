@@ -1582,7 +1582,11 @@ async fn no_admin_password_token_or_email_is_exported_or_written() {
 async fn each_served_pool_and_the_lightning_client_export_their_metrics() {
     let collector = crate::collector::Collector::start().await;
     let endpoint = collector.endpoint();
-    let environment = [crate::MCP_SOCKET, ("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str())];
+    let environment = [
+        crate::MCP_SOCKET,
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str()),
+        ("LND_PAY_MACAROON", "0f0e0d0c0b0a0908"),
+    ];
     let test_database = database::testing::test_database().await;
     let booted = crate::booted::Booted::start(
         "each_served_pool_and_the_lightning_client_export_their_metrics",
@@ -1609,6 +1613,15 @@ async fn each_served_pool_and_the_lightning_client_export_their_metrics() {
                           AND application_name IN ('admin', 'crons', 'mcp', 'outbox', 'public')";
     tokio::time::timeout(crate::WAIT_MAX, async {
         while client.query_one(active_pools, &[]).await.unwrap().get::<_, i64>(0) < 5 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let solvency_finished = "SELECT count(*) FROM cron_runs
+                             WHERE key = 'check-solvency' AND finished_at IS NOT NULL";
+    tokio::time::timeout(crate::WAIT_MAX, async {
+        while client.query_one(solvency_finished, &[]).await.unwrap().get::<_, i64>(0) < 1 {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })
@@ -1646,6 +1659,11 @@ async fn each_served_pool_and_the_lightning_client_export_their_metrics() {
         attribute(point, "lightning.operation").as_deref() == Some("subscribe_settled")
     });
     assert!(subscribed, "{lightning:?}");
+    let paying_account = lightning.iter().any(|(point, _)| {
+        attribute(point, "lightning.operation").as_deref() == Some("paying_account_balance")
+            && attribute(point, "error.type").as_deref() == Some("unavailable")
+    });
+    assert!(paying_account, "{lightning:?}");
 }
 
 #[tokio::test]
@@ -1799,7 +1817,8 @@ async fn active_circuit_breakers_are_said_at_boot_and_exported_until_cleared() {
     booted.terminate().await.well();
     assert_eq!(disabled_controls(&collector.metrics()), Some(states(0, 1)));
 
-    let logs = collector.logs();
+    let mut logs = collector.logs();
+    logs.sort_by_key(|(_, record)| (record.time_unix_nano, record.observed_time_unix_nano));
     let said: Vec<_> = logs
         .iter()
         .map(|(_, record)| {

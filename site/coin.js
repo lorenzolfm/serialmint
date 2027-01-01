@@ -126,10 +126,6 @@ const PERCH = {
 };
 
 const calm = matchMedia("(prefers-reduced-motion: reduce)");
-const TOGGLE_LABEL = Object.freeze({
-  paused: "Play animation",
-  playing: "Pause animation",
-});
 const clamp = (value, low, high) => Math.min(high, Math.max(low, value));
 const mix = (from, to, part) => from + (to - from) * part;
 
@@ -262,6 +258,7 @@ function letters(heading, word) {
   const walk = document.createTreeWalker(heading, NodeFilter.SHOW_TEXT);
   while (walk.nextNode()) {
     const text = walk.currentNode;
+    if (text.parentElement?.closest(".word, .hush")) continue;
     const start = text.data.indexOf(word);
     if (start < 0) continue;
     const dot = word.endsWith(".") ? word.length - 1 : word.indexOf("i");
@@ -270,8 +267,13 @@ function letters(heading, word) {
     middle.splitText(word.length);
     const whole = document.createElement("span");
     whole.className = "word";
+    const label = document.createElement("span");
+    label.className = "hush";
+    label.textContent = word;
+    whole.append(label);
     const parts = [...word].map((letter) => {
       const part = document.createElement("span");
+      part.setAttribute("aria-hidden", "true");
       part.textContent = letter;
       whole.append(part);
       return part;
@@ -584,7 +586,7 @@ function walking(coin, heading, motion) {
   };
 }
 
-function follow(coin, stops, hero, toggle, motion) {
+function follow(coin, stops, hero, motion) {
   const walk = walking(coin, stops[0].slots, motion);
   const tillStop = stops.find((item) => item.till);
   const events = new AbortController();
@@ -594,13 +596,7 @@ function follow(coin, stops, hero, toggle, motion) {
   let active = true;
   let wasQuiet = motion.quiet;
 
-  const syncToggle = () => {
-    if (!toggle) return;
-    toggle.hidden = !active || calm.matches;
-    toggle.textContent = motion.paused ? TOGGLE_LABEL.paused : TOGGLE_LABEL.playing;
-  };
   const syncMotion = () => {
-    syncToggle();
     const nowQuiet = motion.quiet;
     if (nowQuiet === wasQuiet) return;
     wasQuiet = nowQuiet;
@@ -674,7 +670,6 @@ function follow(coin, stops, hero, toggle, motion) {
     queued = 0;
     events.abort();
     resize.disconnect();
-    syncToggle();
     walk.leave();
     coin.stop();
   };
@@ -683,7 +678,6 @@ function follow(coin, stops, hero, toggle, motion) {
     if (tillStop) tillStop.till.dispatchEvent(new CustomEvent("ready", { detail: pay }));
     if (focused()) visit(tillStop);
     else look();
-    syncToggle();
   } catch (error) {
     stop();
     throw error;
@@ -711,18 +705,10 @@ function follow(coin, stops, hero, toggle, motion) {
     },
     { passive: true, signal },
   );
-  if (toggle) {
-    toggle.addEventListener(
-      "click",
-      () => {
-        if (calm.matches) return;
-        motion.toggle();
-        syncMotion();
-      },
-      { signal },
-    );
+  document.documentElement.addEventListener("motionchange", syncMotion, { signal });
+  if (typeof calm.addEventListener === "function") {
+    calm.addEventListener("change", syncMotion, { signal });
   }
-  calm.addEventListener("change", syncMotion, { signal });
   return stop;
 }
 
@@ -730,7 +716,6 @@ async function mint() {
   const root = document.documentElement;
   const hero = document.querySelector(".hero");
   const till = document.getElementById("till");
-  const toggle = document.getElementById("coin-toggle");
   const headings = [...document.querySelectorAll("[data-coin]")];
   if (!hero || headings.length === 0) return;
   await document.fonts.load('100px "Abril Fatface"', "1sat");
@@ -752,18 +737,11 @@ async function mint() {
   }
   if (!paint) return;
 
-  let paused = false;
-  const motion = {
-    get paused() {
-      return paused;
-    },
+  const motion = Object.freeze({
     get quiet() {
-      return calm.matches || paused;
+      return calm.matches || root.dataset.motion === "paused";
     },
-    toggle() {
-      paused = !paused;
-    },
-  };
+  });
   const coin = throwing(paint, canvas, motion);
   const stops = headings.map((heading) => {
     if (heading === till) {
@@ -773,7 +751,6 @@ async function mint() {
       }
       return { slots, trigger: till, till };
     }
-    heading.setAttribute("aria-label", heading.textContent.replace(/\s+/g, " ").trim());
     const slots = heading.dataset.coin.split(" ").map((word) => letters(heading, word));
     return { slots, trigger: slots[0].slot };
   });
@@ -782,7 +759,7 @@ async function mint() {
   stage.append(canvas);
   document.body.append(stage);
   root.classList.add("coined");
-  const stop = follow(coin, stops, hero, toggle, motion);
+  const stop = follow(coin, stops, hero, motion);
   canvas.addEventListener(
     "webglcontextlost",
     () => {
@@ -798,8 +775,6 @@ async function mint() {
 mint().catch((error) => {
   document.documentElement.classList.remove("coined");
   document.querySelector(".stage")?.remove();
-  const toggle = document.getElementById("coin-toggle");
-  if (toggle) toggle.hidden = true;
   document.getElementById("till")?.dispatchEvent(new CustomEvent("unready"));
   console.error(error);
 });

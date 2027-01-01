@@ -5,6 +5,7 @@ const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf
 const appCss = read('../app.css');
 const barChart = read('../lib/components/BarChart.svelte');
 const frame = read('../lib/components/Frame.svelte');
+const mcpTokensPage = read('../routes/mcp-tokens/+page.svelte');
 const solvencyPanel = read('../lib/components/SolvencyPanel.svelte');
 
 type Scheme = 'light' | 'dark';
@@ -45,6 +46,27 @@ function contrast(first: string, second: string): number {
 	return (lighter + 0.05) / (darker + 0.05);
 }
 
+const HEX_COLOR = /^#[0-9a-f]{6}$/i;
+
+function composite(foreground: string, background: string, opacity: number): string {
+	expect(foreground).toMatch(HEX_COLOR);
+	expect(background).toMatch(HEX_COLOR);
+	expect(Number.isFinite(opacity)).toBe(true);
+	expect(opacity).toBeGreaterThanOrEqual(0);
+	expect(opacity).toBeLessThanOrEqual(1);
+	const channels = [0, 2, 4].map((offset) => {
+		const foregroundChannel = Number.parseInt(foreground.slice(1 + offset, 3 + offset), 16);
+		const backgroundChannel = Number.parseInt(background.slice(1 + offset, 3 + offset), 16);
+		const blended = Math.round(foregroundChannel * opacity + backgroundChannel * (1 - opacity));
+		expect(blended).toBeGreaterThanOrEqual(0);
+		expect(blended).toBeLessThanOrEqual(255);
+		return blended.toString(16).padStart(2, '0');
+	});
+	const result = `#${channels.join('')}`;
+	expect(result).toMatch(HEX_COLOR);
+	return result;
+}
+
 const tokens = parseTokens(appCss);
 
 function color(name: string, scheme: Scheme): string {
@@ -53,8 +75,9 @@ function color(name: string, scheme: Scheme): string {
 	return value!;
 }
 
+const schemes: readonly Scheme[] = ['light', 'dark'];
+
 describe('WCAG 2.2 SC 1.4.11 non-text contrast', () => {
-	const schemes: readonly Scheme[] = ['light', 'dark'];
 	const surfaces = [
 		'--surface',
 		'--raised',
@@ -111,6 +134,22 @@ describe('WCAG 2.2 SC 1.4.11 non-text contrast', () => {
 		expect(contrast(color('--mark', scheme), color('--track', scheme))).toBeGreaterThanOrEqual(3);
 	});
 
+	test.each(schemes)('bar chart dimmed and active bars meet 3:1 in %s mode', (scheme) => {
+		expect(barChart).toMatch(/\tpath\s*\{\s*fill:\s*var\(--mark\);\s*\}/);
+		expect(barChart).toMatch(/\tpath\[data-state='active'\]\s*\{\s*fill:\s*var\(--accent\);\s*\}/);
+		const dimOpacity = barChart.match(
+			/\tpath\[data-state='dim'\]\s*\{\s*opacity:\s*([0-9]+(?:\.[0-9]+)?|\.[0-9]+);\s*\}/
+		)?.[1];
+		expect(dimOpacity).toBeDefined();
+		const opacity = Number(dimOpacity);
+		expect(opacity).toBeGreaterThan(0);
+		expect(opacity).toBeLessThanOrEqual(1);
+		const surface = color('--surface', scheme);
+		const dimmed = composite(color('--mark', scheme), surface, opacity);
+		expect(contrast(dimmed, surface)).toBeGreaterThanOrEqual(3);
+		expect(contrast(color('--accent', scheme), surface)).toBeGreaterThanOrEqual(3);
+	});
+
 	test('an invalid checkbox or radio still shows the focus ring', () => {
 		const rule = appCss.split('outline: 2px solid var(--bad)')[0]?.split('}').at(-1) ?? '';
 		const selectors = rule.split('{')[0]?.split(',') ?? [];
@@ -122,5 +161,58 @@ describe('WCAG 2.2 SC 1.4.11 non-text contrast', () => {
 		const ring = 'outline:\\s*3px solid var\\(--copper\\);\\s*outline-offset:\\s*2px;';
 		expect(appCss).toMatch(new RegExp(`:focus-visible\\s*\\{\\s*${ring}\\s*\\}`));
 		expect(barChart).toMatch(new RegExp(`input:focus-visible \\+ svg\\s*\\{\\s*${ring}\\s*\\}`));
+	});
+});
+
+describe('WCAG 2.2 SC 1.4.1 toggle button pressed styles', () => {
+	test('app.css defines shared pressed styles with inset border and hover state', () => {
+		const pressed = appCss.split("\nbutton[aria-pressed='true'] {")[1]?.split('}')[0];
+		expect(pressed).toContain('border-color: var(--accent);');
+		expect(pressed).toContain('background: var(--good-wash);');
+		expect(pressed).toContain('color: var(--accent);');
+		expect(pressed).toContain('box-shadow: inset 0 0 0 1px var(--accent);');
+
+		const hover = appCss
+			.split("\nbutton[aria-pressed='true']:hover:not(:disabled):not([aria-disabled='true']) {")[1]
+			?.split('}')[0];
+		expect(hover).toContain('background: var(--good-wash);');
+	});
+
+	test('app.css draws a geometric checkmark via ::before without spoken text', () => {
+		const indicator = appCss.split("\nbutton[aria-pressed='true']::before {")[1]?.split('}')[0];
+		expect(indicator).toContain("content: '';");
+		expect(indicator).toContain('border-right: 2px solid currentColor;');
+		expect(indicator).toContain('border-bottom: 2px solid currentColor;');
+		expect(indicator).toContain('transform: rotate(45deg);');
+	});
+
+	test('app.css preserves pressed button visibility in forced-colors mode', () => {
+		const forcedColors = appCss.split('\n@media (forced-colors: active) {')[1]?.split('\n}')[0];
+		const enabled = forcedColors?.split("\n\tbutton[aria-pressed='true'] {")[1]?.split('}')[0];
+		expect(enabled).toContain('border: 2px solid SelectedItem;');
+
+		const disabledSelector =
+			"\n\tbutton[aria-pressed='true']:disabled,\n\t" +
+			"button[aria-pressed='true'][aria-disabled='true'] {";
+		const disabled = forcedColors?.split(disabledSelector)[1]?.split('}')[0];
+		expect(disabled).toContain('border-color: GrayText;');
+	});
+
+	test.each(schemes)('pressed button text and border meet WCAG contrast in %s mode', (scheme) => {
+		const accent = color('--accent', scheme);
+		expect(
+			contrast(accent, color('--good-wash', scheme)),
+			`--accent vs --good-wash (${scheme})`
+		).toBeGreaterThanOrEqual(4.5);
+		for (const surface of ['--surface', '--raised', '--page'] as const) {
+			expect(
+				contrast(accent, color(surface, scheme)),
+				`--accent vs ${surface} (${scheme})`
+			).toBeGreaterThanOrEqual(3);
+		}
+	});
+
+	test('mcp-tokens page inherits shared pressed styles without a duplicate override', () => {
+		expect(mcpTokensPage).not.toMatch(/\[aria-pressed=['"]true['"]\]/);
 	});
 });

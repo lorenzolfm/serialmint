@@ -5,15 +5,17 @@
 	import { page } from '$app/state';
 	import { Code } from '@connectrpc/connect';
 	import Badge from '#lib/components/Badge.svelte';
+	import DateRangeFilter from '#lib/components/DateRangeFilter.svelte';
 	import Gate from '#lib/components/Gate.svelte';
 	import Identifier from '#lib/components/Identifier.svelte';
 	import Loadable from '#lib/components/Loadable.svelte';
 	import MoreRows from '#lib/components/MoreRows.svelte';
 	import PageHead from '#lib/components/PageHead.svelte';
 	import RefreshButton from '#lib/components/RefreshButton.svelte';
+	import ScrollRegion from '#lib/components/ScrollRegion.svelte';
 	import { api, methodName, methodPath } from '#lib/api/client.ts';
 	import { loggedRequest } from '#lib/api/logged-request.ts';
-	import { dateTime, utcTimestamp } from '#lib/format.ts';
+	import { CLOCK_TICK_MS, dateTime, plural, utcClock, utcTimestamp } from '#lib/format.ts';
 	import type { AdminLog } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
 	import {
 		DEFAULT_LOG_FILTERS,
@@ -30,16 +32,16 @@
 
 	const ERROR_CODES = Object.values(Code).filter((code): code is Code => typeof code === 'number');
 
-	function utcNow(at: Date = new Date()): string {
-		return `${at.toISOString().slice(0, 16).replace('T', ' ')} UTC`;
-	}
+	const uid = $props.id();
+	const readOnlyNoteId = `${uid}-read-only-note`;
+	const loadMoreNoteId = `${uid}-load-more-note`;
 
 	const initial = parseLogFilters(page.url.searchParams);
 	let form = $state({ ...initial });
 	let applied = $state(normalizeLogFilters(initial));
 	let appliedChangesOnly = initial.changesOnly;
 	let syncedQuery = serializeLogFilters(initial).toString();
-	let now = $state(utcNow());
+	let now = $state(utcClock());
 	let rangeAlert = $state(false);
 
 	const readOnly = $derived(form.method !== '' && isReadOnly(form.method));
@@ -82,8 +84,8 @@
 	onMount(() => {
 		if (session.can('ListAdminLogs')) void logs.refresh();
 		const timer = setInterval(() => {
-			now = utcNow();
-		}, 15_000);
+			now = utcClock();
+		}, CLOCK_TICK_MS);
 		return () => {
 			clearInterval(timer);
 			logs.stop();
@@ -148,6 +150,7 @@
 			loading={logs.first.loading}
 			loadedAtMilliseconds={logs.first.snapshot?.loadedAtMilliseconds ?? null}
 			onrefresh={logs.refresh}
+			announce={false}
 		/>
 	{/if}
 </PageHead>
@@ -187,20 +190,10 @@
 				<option value="failed">Failed</option>
 			</select>
 		</label>
-		<label class="field">
-			<span>From (UTC)</span>
-			<input type="datetime-local" max={form.to || undefined} bind:value={form.from} />
-		</label>
-		<label class="field">
-			<span>To (UTC)</span>
-			<input type="datetime-local" min={form.from || undefined} bind:value={form.to} />
-		</label>
+		<DateRangeFilter bind:from={form.from} bind:to={form.to} bind:rangeAlert />
 		<p class="full small soft">
 			Times are in UTC · Now: <span class="serial">{now}</span>
 		</p>
-		{#if rangeAlert && inverted}
-			<p class="full banner bad small" role="alert">From (UTC) must be at or before To (UTC).</p>
-		{/if}
 		{#if dirty}
 			<div class="full banner warn between small" role="status">
 				<p>Filter changes are not applied yet. Results below still match your previous search.</p>
@@ -219,12 +212,15 @@
 						type="checkbox"
 						checked={changesOnly}
 						disabled={readOnly}
+						aria-describedby={readOnly ? readOnlyNoteId : undefined}
 						onchange={(event) => (form.changesOnly = event.currentTarget.checked)}
 					/>
 					<span>Only changes, not reads</span>
 				</label>
 				{#if readOnly}
-					<p class="small soft note">Includes reads because this method is read-only.</p>
+					<p id={readOnlyNoteId} class="small soft note">
+						Includes reads because this method is read-only.
+					</p>
 				{/if}
 			</div>
 			<div class="row">
@@ -242,10 +238,11 @@
 			what="the admin logs"
 			empty={(page) => page.rows.length === 0}
 			nothing="No call matches. Try a wider search."
+			status={(page) => `Showing ${plural(page.rows.length, 'log entry', 'log entries')}.`}
 			retry={logs.refresh}
 		>
 			{#snippet children(page)}
-				<div class="scroll">
+				<ScrollRegion label="Admin logs table">
 					<table>
 						<thead>
 							<tr>
@@ -263,7 +260,10 @@
 									<td class="when">{dateTime(log.at)}</td>
 									<td>
 										{#if log.session}
-											<Identifier value={log.session.adminPublicId} label="admin ID" />
+											<Identifier
+												value={log.session.adminPublicId}
+												label="admin ID for log {log.id}"
+											/>
 										{:else}
 											<span class="soft">Not signed in</span>
 										{/if}
@@ -293,13 +293,15 @@
 							{/each}
 						</tbody>
 					</table>
-				</div>
+				</ScrollRegion>
 			{/snippet}
 		</Loadable>
 		{#if dirty && logs.hasNext && logs.first.error === null}
 			<div class="more-guard">
-				<button type="button" disabled>Load more</button>
-				<p class="small soft">Apply or discard filter changes to load more rows.</p>
+				<button type="button" disabled aria-describedby={loadMoreNoteId}>Load more</button>
+				<p id={loadMoreNoteId} class="small soft">
+					Apply or discard filter changes to load more rows.
+				</p>
 			</div>
 		{:else}
 			<MoreRows of={logs} />

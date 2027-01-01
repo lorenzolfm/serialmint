@@ -148,8 +148,12 @@ Three PostgreSQL tables track the incoming settlement stream. Each holds at most
    `litcli accounts update credit <account_id> <satoshis>` as needed, with no more than the mint
    may lose (incoming mint invoices do not refill the account, and melts fail with HTTP 503
    whenever its balance cannot cover a melt and its fee reserve; see
-   [Stuck Melts](stuck-melts.md#the-paying-account-is-empty)). Run `serialmint doctor`, require a
-   pass for `encryption_keys`, and inspect `lnd_probe` for any paying-macaroon warnings.
+   [Stuck Melts](stuck-melts.md#the-paying-account-is-empty)). Run `serialmint doctor`, require
+   `encryption_keys` to pass, and confirm `environment` does not fail. Require `lnd_probe` to pass
+   when restoring against the intact original node (`lnd_probe` fails when `LND_PAY_MACAROON` is
+   configured and fails verification); for a replacement node with a new public key, expect only
+   the identity-mismatch failure until Section 3 rebinds the node, with no paying-macaroon error
+   in `lnd_probe`.
 4. Compare the network, key and invoice history with the pre-outage records. Keep both settlement
    tables if the original node and history are intact. A fresh invoice database can restart
    numbering even with the same public key. For changed or lost history, follow Section 3 before
@@ -258,13 +262,14 @@ COMMIT;
 
 ### Restart Checks
 
-1. Run `serialmint doctor` (or `serialmint doctor --json` in automation) on each pod. Require a
-   matching `lnd_probe` with zero paying-macaroon warnings when `LND_PAY_MACAROON` is configured:
-   a rejected paying macaroon only produces a warning under `lnd_probe` (still exiting `0` with
-   `ok: true`), yet breaks every outbound melt. Check any other warnings. If minting or melting is
-   still stopped, `operational_controls` warns until you re-enable it in step 3. If unpaid
-   `mint_quotes` remain while `lightning_cursor` is empty and `settle_index` 1 is unreachable,
-   `lnd_probe` fails because unpaid quotes block automatic tip seeding.
+1. Run `serialmint doctor` (or `serialmint doctor --json` in automation) on each pod. Require
+   exit code `0` (`ok: true`) and a passing `lnd_probe`. When `LND_PAY_MACAROON` is configured,
+   `serialmint doctor` checks `offchain:write`, `offchain:read`, and a live `ChannelBalance` read
+   with `LND_PAY_MACAROON` (including custom caveat middleware rejections), and fails `lnd_probe`
+   with `ok: false` and exit code `1` on error. Check any warnings. If minting or melting is still
+   stopped, `operational_controls` warns until you re-enable it in step 3. If unpaid `mint_quotes`
+   remain while `lightning_cursor` is empty and `settle_index` 1 is unreachable, `lnd_probe` fails
+   because unpaid quotes block automatic tip seeding.
    If `lightning_cursor` is empty and no unpaid `mint_quotes` remain, `lnd_probe` runs startup's
    settled tip discovery without seeding anything. When it fails with `LND tip discovery failed`,
    startup would stop at the same point. Fix the LND error in the message and rerun
@@ -285,9 +290,9 @@ COMMIT;
    mint is solvent with zero ledger anomalies and exits `1` when insolvent, unknown (reserves
    unavailable or legacy server) or anomalous. When `LND_PAY_MACAROON` is configured, also
    confirm `paying_account` reports the expected balance rather than `unavailable` or `0 sat`:
-   `serialmint doctor` probes only `offchain:write`, and `serialmint admin solvency` still exits
-   `0` when the paying-account lookup fails or the account is empty. `/healthz` alone only
-   confirms HTTP liveness. Start the remaining pods, re-enable minting and melting with
+   `serialmint admin solvency` still exits `0` when the paying-account lookup fails or the
+   account is empty. `/healthz` alone only confirms HTTP liveness. Start the remaining pods,
+   re-enable minting and melting with
    `serialmint admin controls set --mint-disabled false --melt-disabled false --clear-motd`,
    verify `serialmint admin controls get`, and check that `GET /v1/info` on each pod no longer
    reports minting or melting as disabled and that `serialmint_operational_controls_disabled` is

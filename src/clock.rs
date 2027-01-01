@@ -12,8 +12,8 @@ pub fn now_utc() -> time::OffsetDateTime {
 pub fn unix_seconds() -> u64 {
     #[expect(
         clippy::disallowed_methods,
-        reason = "the time /v1/info shows, which takes no transaction, for a wallet to check its \
-                  own clock against"
+        reason = "wall-clock time outside a transaction for /v1/info and the invoice expiry \
+                  check immediately before SendToRouteV2"
     )]
     let now = std::time::SystemTime::now();
     now.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()

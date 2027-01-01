@@ -68,12 +68,14 @@ impl std::fmt::Display for InvalidSignature {
 
 impl std::error::Error for InvalidSignature {}
 
+#[cfg(any(test, feature = "testing"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VerifyError {
     HashToCurve(HashToCurveError),
     InvalidSignature,
 }
 
+#[cfg(any(test, feature = "testing"))]
 impl std::fmt::Display for VerifyError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -83,6 +85,7 @@ impl std::fmt::Display for VerifyError {
     }
 }
 
+#[cfg(any(test, feature = "testing"))]
 impl std::error::Error for VerifyError {}
 
 #[derive(Debug, Clone, Copy)]
@@ -119,6 +122,7 @@ pub fn blind(secret: &[u8], blinding_factor: &crate::Scalar) -> Result<crate::Po
     crate::Point::from_projective(blinded).ok_or(BlindError::Identity)
 }
 
+#[cfg(any(test, feature = "testing"))]
 #[must_use]
 pub fn sign(secret_key: &crate::SecretKey, blinded_message: &crate::Point) -> crate::Point {
     let scalar = secret_key.non_zero_scalar();
@@ -152,6 +156,7 @@ pub fn verify_point(
     Err(InvalidSignature)
 }
 
+#[cfg(any(test, feature = "testing"))]
 pub fn verify(
     secret_key: &crate::SecretKey,
     secret: &[u8],

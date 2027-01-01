@@ -2548,6 +2548,26 @@ async fn melt_quotes_and_change_outputs_refuse_every_illegal_state() {
             Some("melt_quotes_amountless_invoice"),
         ),
         (
+            "a partial payment cannot expose the full invoice to older workers",
+            "UPDATE melt_quotes SET mpp_request = request, mpp_amount_msat = 100000",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("melt_quotes_mpp_amount"),
+        ),
+        (
+            "partial amount must round up to the quoted satoshis",
+            "UPDATE melt_quotes SET request = NULL, mpp_request = request,
+               mpp_amount_msat = 100001",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("melt_quotes_mpp_amount"),
+        ),
+        (
+            "amountless invoice cannot also have a partial amount",
+            "UPDATE melt_quotes SET request = NULL, mpp_request = 'lnbc1p0testmelt',
+               mpp_amount_msat = 100000",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("melt_quotes_mpp_amount"),
+        ),
+        (
             "fixed-amount bolt11 with amountless_amount_msat",
             "UPDATE melt_quotes SET amountless_amount_msat = 100000",
             tokio_postgres::error::SqlState::CHECK_VIOLATION,

@@ -28,6 +28,13 @@
 	let thickness = $derived(Math.min(24, Math.max(slot - 2, 1)));
 	let shown = $derived(active === null ? undefined : bars[active]);
 
+	type BarState = 'active' | 'dim';
+
+	function barState(index: number): BarState | undefined {
+		if (shown === undefined) return undefined;
+		return active === index ? 'active' : 'dim';
+	}
+
 	function height(value: bigint): number {
 		if (value <= 0n || top <= 0n) return 0;
 		return Math.max((Number(value) / Number(top)) * (BASE - HEAD), 2);
@@ -96,7 +103,7 @@
 		<line class="axis" x1={LEFT} x2={width} y1={BASE} y2={BASE} />
 		<text x={LEFT - 8} y={BASE + 4} text-anchor="end">0</text>
 		{#each bars as bar, index (bar.label)}
-			<path class={{ dim: active !== null && active !== index }} d={column(bar.value, index)} />
+			<path data-state={barState(index)} d={column(bar.value, index)} />
 		{/each}
 		<text x={LEFT} y={HEIGHT - 6}>{bars[0]?.label}</text>
 		<text x={width} y={HEIGHT - 6} text-anchor="end">{bars.at(-1)?.label}</text>
@@ -121,8 +128,11 @@
 	path {
 		fill: var(--mark);
 	}
-	.dim {
-		opacity: 0.45;
+	path[data-state='active'] {
+		fill: var(--accent);
+	}
+	path[data-state='dim'] {
+		opacity: 0.82;
 	}
 	.grid {
 		stroke: var(--line);

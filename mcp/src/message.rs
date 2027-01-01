@@ -159,6 +159,7 @@ pub struct Initialize {
 }
 
 impl Initialize {
+    #[cfg(feature = "testing")]
     #[must_use]
     pub const fn new(id: crate::id::Id, era: crate::era::Legacy) -> Self {
         Self { id, era }
@@ -192,6 +193,7 @@ impl Notification {
 pub struct ToolName(String);
 
 impl ToolName {
+    #[cfg(feature = "testing")]
     #[must_use]
     pub const fn new(name: String) -> Self {
         Self(name)

@@ -145,9 +145,25 @@ impl<L: features::solvency::ReserveBalance> features::solvency::ReserveBalance f
     }
 }
 
+impl Measured<crate::lightning::LndClient> {
+    #[must_use]
+    pub fn paying_account(&self) -> Option<Measured<crate::lightning::PayingAccountClient>> {
+        self.inner
+            .paying_account()
+            .map(|account| Measured { inner: account, duration: self.duration.clone() })
+    }
+}
+
+impl<L: features::solvency::PayingAccount> features::solvency::PayingAccount for Measured<L> {
+    fn balance_satoshis(&self) -> features::solvency::PayingAccountFuture<'_> {
+        Box::pin(self.measure("paying_account_balance", never, self.inner.balance_satoshis()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::lightning::Lightning as _;
+    use features::solvency::PayingAccount as _;
     use features::solvency::ReserveBalance as _;
     use opentelemetry::metrics::MeterProvider as _;
 
@@ -189,16 +205,17 @@ mod tests {
         }
     }
 
-    fn measured() -> (crate::lightning_calls::Measured<crate::lightning::FakeLightning>, Recorded) {
+    fn measured_with<L>(inner: L) -> (crate::lightning_calls::Measured<L>, Recorded) {
         let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
         let reader = opentelemetry_sdk::metrics::PeriodicReader::builder(exporter.clone()).build();
         let meters =
             opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader).build();
-        let measured = crate::lightning_calls::Measured::new(
-            crate::lightning::FakeLightning::new(),
-            &meters.meter("test"),
-        );
+        let measured = crate::lightning_calls::Measured::new(inner, &meters.meter("test"));
         (measured, Recorded { exporter, meters })
+    }
+
+    fn measured() -> (crate::lightning_calls::Measured<crate::lightning::FakeLightning>, Recorded) {
+        measured_with(crate::lightning::FakeLightning::new())
     }
 
     fn invoice_request() -> crate::lightning::InvoiceRequest {
@@ -322,6 +339,74 @@ mod tests {
         assert!(waited.is_err());
         let cancelled = ("subscribe_settled".to_owned(), Some("cancelled".to_owned()));
         assert_eq!(recorded.calls(), std::collections::BTreeMap::from([(cancelled, 1)]));
+    }
+
+    #[tokio::test]
+    async fn paying_account_balance_is_recorded_on_success_and_failure() {
+        let (lightning, recorded) = measured();
+        lightning.inner.set_paying_account_satoshis(Some(42_000));
+        assert_eq!(lightning.balance_satoshis().await.unwrap(), 42_000);
+        let ok = ("paying_account_balance".to_owned(), None);
+        assert_eq!(recorded.calls(), std::collections::BTreeMap::from([(ok.clone(), 1)]));
+
+        lightning.inner.set_paying_account_satoshis(None);
+        assert!(lightning.balance_satoshis().await.is_err());
+        let unavailable = ("paying_account_balance".to_owned(), Some("unavailable".to_owned()));
+        assert_eq!(recorded.calls(), std::collections::BTreeMap::from([(ok, 1), (unavailable, 1)]));
+    }
+
+    #[tokio::test]
+    async fn a_paying_account_balance_call_that_its_caller_gave_up_on_is_cancelled() {
+        struct PendingPayingAccount;
+
+        impl features::solvency::PayingAccount for PendingPayingAccount {
+            fn balance_satoshis(&self) -> features::solvency::PayingAccountFuture<'_> {
+                Box::pin(std::future::pending())
+            }
+        }
+
+        let (account, recorded) = measured_with(PendingPayingAccount);
+        let waited =
+            tokio::time::timeout(std::time::Duration::from_millis(20), account.balance_satoshis())
+                .await;
+        assert!(waited.is_err());
+        let cancelled = ("paying_account_balance".to_owned(), Some("cancelled".to_owned()));
+        assert_eq!(recorded.calls(), std::collections::BTreeMap::from([(cancelled, 1)]));
+    }
+
+    #[tokio::test]
+    async fn paying_account_derived_from_measured_lnd_client_shares_its_histogram() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let endpoint: crate::lightning::LndEndpoint = format!("https://{address}").parse().unwrap();
+        let certificate: crate::lightning::LndTlsCertificate =
+            "LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tClptRnJaUT09Ci0tLS0tRU5EIENFUlRJRklDQVRFLS0tLS0K"
+                .parse()
+                .unwrap();
+        let macaroon: crate::lightning::LndMacaroon = "deadbeef".parse().unwrap();
+        let client =
+            crate::lightning::LndClient::connect_lazy(&endpoint, &certificate, macaroon).unwrap();
+        let (unconfigured, _recorded) = measured_with(client);
+        assert!(unconfigured.paying_account().is_none());
+
+        let macaroon: crate::lightning::LndMacaroon = "deadbeef".parse().unwrap();
+        let pay_macaroon: crate::lightning::LndMacaroon = "0f0e0d0c".parse().unwrap();
+        let client = crate::lightning::LndClient::connect_lazy(&endpoint, &certificate, macaroon)
+            .unwrap()
+            .with_pay_macaroon(Some(pay_macaroon));
+        let (lnd, recorded) = measured_with(client);
+        let account = lnd.paying_account().expect("paying account configured");
+
+        assert!(account.balance_satoshis().await.is_err());
+        assert!(lnd.node_liveness().await.is_err());
+        assert_eq!(
+            recorded.calls(),
+            std::collections::BTreeMap::from([
+                (("node_liveness".to_owned(), Some("rpc".to_owned())), 1),
+                (("paying_account_balance".to_owned(), Some("unavailable".to_owned())), 1),
+            ]),
+        );
     }
 
     #[test]

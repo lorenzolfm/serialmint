@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
@@ -11,13 +12,18 @@
 	import PageHead from '#lib/components/PageHead.svelte';
 	import PermissionsPanel from '#lib/components/PermissionsPanel.svelte';
 	import RefreshButton from '#lib/components/RefreshButton.svelte';
+	import ScrollRegion from '#lib/components/ScrollRegion.svelte';
 	import { api } from '#lib/api/client.ts';
-	import { dateTime, short } from '#lib/format.ts';
+	import { dateTime, plural, short } from '#lib/format.ts';
 	import type { Admin } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
 	import { DEFAULT_LOG_FILTERS, logFiltersHref } from '#lib/log-filters.ts';
 	import { redactText } from '#lib/redact.ts';
 	import { Paged } from '#lib/state/loaded.svelte.ts';
 	import { session } from '#lib/state/session.svelte.ts';
+
+	function assert(condition: boolean, message: string): asserts condition {
+		if (!condition) throw new RangeError(message);
+	}
 
 	function parseActiveOnly(params: Pick<URLSearchParams, 'get'>): boolean {
 		const raw = params.get('activeOnly');
@@ -37,6 +43,7 @@
 
 	let activeOnly = $state(parseActiveOnly(page.url.searchParams));
 	let syncedActiveOnly = parseActiveOnly(page.url.searchParams);
+	const knownDeactivatedIds = new SvelteSet<string>();
 	let picked = $derived(page.url.searchParams.get('admin'));
 	const canPermissions = $derived(session.can('ListPermissions'));
 	const canLogs = $derived(session.can('ListAdminLogs'));
@@ -49,6 +56,13 @@
 		);
 		return { rows: answer.admins, next: answer.nextAfter };
 	});
+
+	const pickedAdmin = $derived(
+		picked === null ? null : (admins.rows?.find((admin) => admin.publicId === picked) ?? null)
+	);
+	const pickedDeactivated = $derived(
+		picked !== null && (pickedAdmin?.deactivatedAt !== undefined || knownDeactivatedIds.has(picked))
+	);
 
 	$effect(() => {
 		const next = parseActiveOnly(page.url.searchParams);
@@ -69,16 +83,30 @@
 		});
 	}
 
+	function closePermissions() {
+		if (picked === null) return;
+		syncUrl(adminsHref(null, activeOnly));
+	}
+
+	function handleDeactivated(publicId: string) {
+		assert(publicId.trim() !== '', 'deactivated admin publicId must not be empty');
+		knownDeactivatedIds.add(publicId);
+		if (session.can('ListAdmins')) void admins.refreshSilently();
+	}
+
 	function pick(publicId: string) {
-		const href = adminsHref(publicId, activeOnly);
-		if (picked === publicId && `${page.url.pathname}${page.url.search}` === href) return;
+		assert(publicId.trim() !== '', 'picked admin publicId must not be empty');
+		const next = picked === publicId ? null : publicId;
+		const href = adminsHref(next, activeOnly);
+		if (`${page.url.pathname}${page.url.search}` === href) return;
 		syncUrl(href);
 	}
 
 	function toggleActiveOnly() {
 		const previousActiveOnly = syncedActiveOnly;
 		syncedActiveOnly = activeOnly;
-		const href = adminsHref(picked, activeOnly);
+		const nextPicked = activeOnly && pickedDeactivated ? null : picked;
+		const href = adminsHref(nextPicked, activeOnly);
 		const expectedSearch = href.includes('?') ? href.slice(href.indexOf('?')) : '';
 		if (activeOnly !== previousActiveOnly || page.url.search !== expectedSearch) {
 			syncUrl(href);
@@ -97,6 +125,7 @@
 			loading={admins.first.loading}
 			loadedAtMilliseconds={admins.first.snapshot?.loadedAtMilliseconds ?? null}
 			onrefresh={admins.refresh}
+			announce={false}
 		/>
 	{/if}
 </PageHead>
@@ -108,10 +137,11 @@
 			what="admins"
 			empty={(all) => all.rows.length === 0}
 			nothing="No admin matches."
+			status={(all) => `Showing ${plural(all.rows.length, 'admin')}.`}
 			retry={admins.refresh}
 		>
 			{#snippet children(all)}
-				<div class="scroll">
+				<ScrollRegion label="Admins table">
 					<table>
 						<thead>
 							<tr>
@@ -173,7 +203,7 @@
 							{/each}
 						</tbody>
 					</table>
-				</div>
+				</ScrollRegion>
 			{/snippet}
 		</Loadable>
 		<MoreRows of={admins} />
@@ -184,16 +214,22 @@
 </Gate>
 
 {#if picked !== null && canPermissions}
-	{#key picked}<PermissionsPanel publicId={picked} />{/key}
+	{#key picked}
+		<PermissionsPanel
+			publicId={picked}
+			deactivated={pickedDeactivated}
+			onclose={closePermissions}
+			ondeactivated={handleDeactivated}
+		/>
+	{/key}
 {/if}
 
 <style>
 	.actions-cell {
 		justify-content: flex-end;
 	}
-	.button.compact {
-		min-height: 32px;
-		padding: 0 12px;
-		font-size: 13px;
+	button[aria-pressed='true'] {
+		background: var(--track);
+		border-color: var(--ink);
 	}
 </style>

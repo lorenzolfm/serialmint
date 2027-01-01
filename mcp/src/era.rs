@@ -76,6 +76,7 @@ pub struct Asked<E: Era> {
 }
 
 impl<E: Era> Asked<E> {
+    #[cfg(feature = "testing")]
     #[must_use]
     pub const fn new(id: crate::id::Id, era: E) -> Self {
         Self { id, era }

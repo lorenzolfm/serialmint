@@ -180,6 +180,12 @@ impl crate::outbox::Outside for features::melt::PayRequested {
                         );
                         return Ok(());
                     }
+                    if matches!(
+                        payment.request,
+                        database::queries::melt_quotes::MeltRequest::Mpp { .. }
+                    ) {
+                        earlier_dispatches_settled(delivery.tries)?;
+                    }
                     if delivery.tries.pause().is_none() {
                         return Err(Box::new(DispatchUnconfirmedError));
                     }
@@ -491,6 +497,7 @@ mod tests {
             .amount_milli_satoshis(10_000)
             .payment_hash(payment_hash)
             .payment_secret(lightning_invoice::PaymentSecret([0x55; 32]))
+            .basic_mpp()
             .duration_since_epoch(std::time::Duration::from_secs(timestamp_seconds))
             .expiry_time(std::time::Duration::from_secs(expiry_seconds))
             .min_final_cltv_expiry_delta(144)
@@ -603,7 +610,13 @@ mod tests {
             let hashed_secret = cashu::hash_to_curve(proof.secret.as_str().as_bytes()).unwrap();
             let features::melt::MeltOutcome::Sent { quote: pending } = database::within(
                 database::Budget::of(2),
-                features::melt::melt(&pool, &mint_keys, quote_id, vec![proof], Vec::new()),
+                features::melt::melt(
+                    &pool,
+                    &mint_keys,
+                    quote_id,
+                    features::swap::SwapBatch::try_from_vec(vec![proof]).unwrap(),
+                    features::swap::QueryBatch::try_from_vec(Vec::new()).unwrap(),
+                ),
             )
             .await
             .unwrap() else {
@@ -752,8 +765,20 @@ mod tests {
             (1, 1, not_found, fails, 1, 1, Handled::Failed),
             (2, 1, not_found, fails, 1, 1, Handled::Held),
         ];
-        for (index, (tries, revivals, tracked, behavior, tracks, payments, expected)) in
-            (0_u8..).zip(cases)
+        let mpp_cases: [(i16, u32, TrackedOf, PaysAs, u32, u32, Handled); 5] = [
+            (2, 0, not_found, pays, 1, 0, Handled::Held),
+            (2, 0, failed, pays, 1, 0, Handled::Held),
+            (8, 0, in_flight, pays, 1, 0, Handled::LeftToCron),
+            (8, 0, succeeded, pays, 1, 0, Handled::Paid),
+            (8, 0, not_found, pays, 1, 1, Handled::Paid),
+        ];
+        let mpp = Some(features::melt::QuoteOption::Mpp { amount_milli_satoshis: 5_000 });
+        let all = cases
+            .into_iter()
+            .map(|case| (None, case))
+            .chain(mpp_cases.into_iter().map(|case| (mpp, case)));
+        for (index, (option, (tries, revivals, tracked, behavior, tracks, payments, expected))) in
+            (0_u8..).zip(all)
         {
             let preimage = database::queries::melt_quotes::PaymentPreimage::new([0x81 + index; 32]);
             let tracked = tracked(preimage);
@@ -766,7 +791,7 @@ mod tests {
                     &pool,
                     database::queries::keysets::MintUnit::Sat,
                     invoice,
-                    None,
+                    option,
                     &node_info,
                 ),
             )
@@ -778,7 +803,13 @@ mod tests {
             let proof = make_melt_proof(&mint_keys, &keyset, 16, &format!("redelivery-{index}"));
             let features::melt::MeltOutcome::Sent { quote: pending } = database::within(
                 database::Budget::of(2),
-                features::melt::melt(&pool, &mint_keys, quote_id, vec![proof], Vec::new()),
+                features::melt::melt(
+                    &pool,
+                    &mint_keys,
+                    quote_id,
+                    features::swap::SwapBatch::try_from_vec(vec![proof]).unwrap(),
+                    features::swap::QueryBatch::try_from_vec(Vec::new()).unwrap(),
+                ),
             )
             .await
             .unwrap() else {
@@ -1200,7 +1231,13 @@ mod tests {
                 let hashed_secret = cashu::hash_to_curve(proof.secret.as_str().as_bytes()).unwrap();
                 let features::melt::MeltOutcome::Sent { quote } = database::within(
                     database::Budget::of(2),
-                    features::melt::melt(&pool, &mint_keys, quote_id, vec![proof], Vec::new()),
+                    features::melt::melt(
+                        &pool,
+                        &mint_keys,
+                        quote_id,
+                        features::swap::SwapBatch::try_from_vec(vec![proof]).unwrap(),
+                        features::swap::QueryBatch::try_from_vec(Vec::new()).unwrap(),
+                    ),
                 )
                 .await
                 .unwrap() else {

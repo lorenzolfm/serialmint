@@ -3,6 +3,7 @@ syntax = "proto3";
 package lnrpc;
 
 service Lightning {
+  rpc QueryRoutes(QueryRoutesRequest) returns (QueryRoutesResponse);
   rpc GetInfo(GetInfoRequest) returns (GetInfoResponse);
   rpc AddInvoice(Invoice) returns (AddInvoiceResponse);
   rpc ListInvoices(ListInvoiceRequest) returns (ListInvoiceResponse);
@@ -138,4 +139,67 @@ message CheckMacPermRequest {
 
 message CheckMacPermResponse {
   bool valid = 1;
+}
+
+message QueryRoutesRequest {
+  string pub_key = 1;
+  int32 final_cltv_delta = 4;
+  FeeLimit fee_limit = 5;
+  bool use_mission_control = 9;
+  int64 amt_msat = 12;
+  repeated RouteHint route_hints = 16;
+}
+
+message FeeLimit {
+  int64 fixed_msat = 3;
+}
+
+message RouteHint {
+  repeated HopHint hop_hints = 1;
+}
+
+message HopHint {
+  string node_id = 1;
+  uint64 chan_id = 2;
+  uint32 fee_base_msat = 3;
+  uint32 fee_proportional_millionths = 4;
+  uint32 cltv_expiry_delta = 5;
+}
+
+message QueryRoutesResponse {
+  repeated Route routes = 1;
+}
+
+message Route {
+  uint32 total_time_lock = 1;
+  repeated Hop hops = 4;
+  int64 total_fees_msat = 5;
+  int64 total_amt_msat = 6;
+}
+
+message Hop {
+  uint64 chan_id = 1;
+  uint32 expiry = 5;
+  int64 amt_to_forward_msat = 6;
+  int64 fee_msat = 7;
+  string pub_key = 8;
+  bool tlv_payload = 9;
+  MPPRecord mpp_record = 10;
+  bytes metadata = 13;
+}
+
+message MPPRecord {
+  int64 total_amt_msat = 10;
+  bytes payment_addr = 11;
+}
+
+message HTLCAttempt {
+  enum HTLCStatus {
+    IN_FLIGHT = 0;
+    SUCCEEDED = 1;
+    FAILED = 2;
+  }
+
+  HTLCStatus status = 1;
+  bytes preimage = 6;
 }

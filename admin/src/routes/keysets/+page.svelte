@@ -7,6 +7,8 @@
 	import Identifier from '#lib/components/Identifier.svelte';
 	import Loadable from '#lib/components/Loadable.svelte';
 	import PageHead from '#lib/components/PageHead.svelte';
+	import RefreshButton from '#lib/components/RefreshButton.svelte';
+	import ScrollRegion from '#lib/components/ScrollRegion.svelte';
 	import { api } from '#lib/api/client.ts';
 	import { UserError } from '#lib/api/failure.ts';
 	import type { Proof } from '#lib/api/webauthn.ts';
@@ -74,6 +76,13 @@
 	title="Keysets"
 	about="The keys the mint signs ecash with. One is active; ecash from the others stays spendable."
 >
+	{#if session.can('ListKeysets')}
+		<RefreshButton
+			loading={keysets.loading}
+			loadedAtMilliseconds={keysets.snapshot?.loadedAtMilliseconds ?? null}
+			onrefresh={keysets.refresh}
+		/>
+	{/if}
 	{#if active && session.can('RotateKeyset')}
 		<button
 			type="button"
@@ -95,7 +104,7 @@
 			nothing="The mint has no keyset yet. It makes one when it first starts."
 		>
 			{#snippet children(all)}
-				<div class="scroll">
+				<ScrollRegion label="Keysets table">
 					<table>
 						<thead>
 							<tr>
@@ -111,12 +120,12 @@
 						<tbody>
 							{#each all as keyset (keyset.keysetId)}
 								<tr>
-									<td>
+									<th scope="row">
 										<Identifier
 											value={keyset.keysetId}
 											label="keyset ID {short(keyset.keysetId)}"
 										/>
-									</td>
+									</th>
 									<td>
 										{#if keyset.status.case === 'active'}
 											<Badge tone="good">Active</Badge>
@@ -135,7 +144,7 @@
 							{/each}
 						</tbody>
 					</table>
-				</div>
+				</ScrollRegion>
 			{/snippet}
 		</Loadable>
 	</section>

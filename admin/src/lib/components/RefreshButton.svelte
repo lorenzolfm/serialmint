@@ -14,9 +14,10 @@
 		loading: boolean;
 		loadedAtMilliseconds: number | null;
 		onrefresh: () => void | Promise<void>;
+		announce?: boolean;
 	}
 
-	let { loading, loadedAtMilliseconds, onrefresh }: Props = $props();
+	let { loading, loadedAtMilliseconds, onrefresh, announce = true }: Props = $props();
 
 	let flow = $state.raw<RefreshFlow>(IDLE);
 
@@ -30,6 +31,10 @@
 	let label = $derived(loadedAtMilliseconds === null ? null : updatedText(loadedAtMilliseconds));
 
 	$effect(() => {
+		if (!announce) {
+			flow = IDLE;
+			return;
+		}
 		const isLoading = loading;
 		const loadedAt = loadedAtMilliseconds;
 		const current = flow;
@@ -62,6 +67,10 @@
 		if (loading) return;
 		const beforeMs = loadedAtMilliseconds;
 		const run = onrefresh();
+		if (!announce) {
+			if (run !== undefined) void Promise.resolve(run).catch(() => undefined);
+			return;
+		}
 		if (loading) {
 			flow = { kind: 'loading', beforeMs };
 			if (run !== undefined) void Promise.resolve(run).catch(() => undefined);

@@ -1,9 +1,14 @@
+import { readFileSync } from 'node:fs';
 import { create, toBinary } from '@bufbuild/protobuf';
-import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
+import { createRawSnippet } from 'svelte';
 import type { Component } from 'svelte';
 import { describe, expect, test, vi } from 'vitest';
 import { methodPath } from '#lib/api/client.ts';
 import type { Method } from '#lib/api/client.ts';
+import Loadable from '#lib/components/Loadable.svelte';
+import PermissionsPanel from '#lib/components/PermissionsPanel.svelte';
+import { Loaded } from '#lib/state/loaded.svelte.ts';
 import {
 	GrantPermissionRequestSchema,
 	ReconcileStuckMeltRequestSchema
@@ -19,9 +24,9 @@ import McpCalls from '../routes/mcp-calls/+page.svelte';
 import McpTokens from '../routes/mcp-tokens/+page.svelte';
 import Melts from '../routes/melts/+page.svelte';
 import Messages from '../routes/messages/+page.svelte';
-import { at, pending, sent, signedIn, unavailable } from './backend.ts';
+import { OTHER, at, passkey, pending, sent, signedIn, unavailable } from './backend.ts';
 import type { Backend } from './backend.ts';
-import { choose, press, tick, type } from './page.ts';
+import { choose, dialog, press, submit, tick, type, visibleText } from './page.ts';
 
 vi.mock('$app/state', () => ({ page: { url: new URL('http://localhost/admins') } }));
 
@@ -155,8 +160,11 @@ describe.each(CASES)('$name', ({ screen: Screen, needs, call, what, nothing }) =
 		const alert = await screen.findByRole('alert');
 		expect(alert.textContent).toContain(`Could not load ${what}.`);
 		expect(alert.textContent).toContain('LND is down');
+		const retry = within(alert).getByRole('button', { name: `Try again to load ${what}` });
+		expect(visibleText(retry)).toBe('Try again');
+		expect(retry.textContent?.trim()).toBe(`Try again to load ${what}`);
 		down = false;
-		await press('Try again', alert);
+		await press(`Try again to load ${what}`, alert);
 		expect(await screen.findByText(nothing ?? '')).toBeTruthy();
 		expect(alert.isConnected).toBe(false);
 		expect(screen.queryByText(`Could not load ${what}.`, { exact: false })).toBeNull();
@@ -305,4 +313,149 @@ test('logs render formatted labels, oneof empties, and redacted nested fields', 
 		'Settle · Fee paid satoshis: 42'
 	);
 	expect(container.textContent).not.toContain('secret-preimage');
+});
+
+test('dashboard exposes distinct retry names when solvency and activity both fail', async () => {
+	await signedIn(['GetSolvency', 'GetActivity'], {
+		getSolvency: () => unavailable(),
+		getActivity: () => unavailable()
+	});
+
+	render(Dashboard);
+	const solvencyRetry = await screen.findByRole('button', {
+		name: 'Try again to load solvency'
+	});
+	const activityRetry = await screen.findByRole('button', {
+		name: 'Try again to load activity'
+	});
+
+	expect(visibleText(solvencyRetry)).toBe('Try again');
+	expect(visibleText(activityRetry)).toBe('Try again');
+	expect(solvencyRetry.textContent?.trim()).toBe('Try again to load solvency');
+	expect(activityRetry.textContent?.trim()).toBe('Try again to load activity');
+	expect(new Set([solvencyRetry.textContent?.trim(), activityRetry.textContent?.trim()]).size).toBe(
+		2
+	);
+});
+
+test('permissions panel exposes distinct retry names when nested loadables fail', async () => {
+	passkey();
+	let liveLoads = 0;
+	let pastLoads = 0;
+	await signedIn(['ListPermissions', 'GrantPermission'], {
+		listPermissions: (request) => {
+			if (request.status?.kind.case === 'past') {
+				pastLoads += 1;
+				return unavailable();
+			}
+			liveLoads += 1;
+			return liveLoads === 1 ? { permissions: [] } : unavailable();
+		},
+		grantPermission: () => ({})
+	});
+
+	render(PermissionsPanel, { publicId: OTHER });
+	await screen.findByText('This admin has no permissions now.');
+
+	await fireEvent.click(screen.getByText('Past permissions'));
+	const pastRetry = await screen.findByRole('button', {
+		name: 'Try again to load past permissions'
+	});
+	expect(visibleText(pastRetry)).toBe('Try again');
+
+	await press('Grant a permission');
+	const modal = dialog();
+	await choose('Permission', 'GetSolvency', modal);
+	await submit(modal);
+
+	await waitFor(() => {
+		expect(pastLoads).toBe(2);
+		expect(screen.getAllByRole('button', { name: /^Try again/ })).toHaveLength(2);
+	});
+	const liveRetry = screen.getByRole('button', { name: 'Try again to load permissions' });
+	const currentPastRetry = screen.getByRole('button', {
+		name: 'Try again to load past permissions'
+	});
+	const retryButtons = screen.getAllByRole('button', { name: /^Try again/ });
+	expect(retryButtons).toEqual([liveRetry, currentPastRetry]);
+	for (const button of retryButtons) {
+		expect(visibleText(button)).toBe('Try again');
+	}
+	const retryNames = retryButtons.map((button) => button.textContent?.trim() ?? '');
+	expect(retryNames).toEqual([
+		'Try again to load permissions',
+		'Try again to load past permissions'
+	]);
+	expect(new Set(retryNames).size).toBe(2);
+});
+
+test('dead messages expose unique summary names with unchanged visible text', async () => {
+	await signedIn(['ListDeadMessages'], {
+		listDeadMessages: () => ({
+			messages: [
+				{
+					id: 9n,
+					address: 'melt.pay',
+					lastError: 'no route',
+					attempts: 4,
+					revivals: 0,
+					payload: '{"melt":9}'
+				},
+				{
+					id: 10n,
+					address: 'melt.pay',
+					lastError: 'timeout',
+					attempts: 6,
+					revivals: 1,
+					payload: '{"melt":10}'
+				}
+			]
+		})
+	});
+
+	const { container } = render(Messages);
+	await screen.findByText('no route');
+
+	const summaries = [...container.querySelectorAll('summary')];
+	expect(summaries).toHaveLength(2);
+	const names = summaries.map((summary) => summary.textContent?.trim() ?? '');
+	for (const summary of summaries) {
+		expect(visibleText(summary)).toBe('Contents');
+	}
+	expect(names).toEqual(['Contents for message 9', 'Contents for message 10']);
+	expect(new Set(names).size).toBe(2);
+});
+
+test('Loadable rejects blank subjects and trims surrounding whitespace', async () => {
+	const children = createRawSnippet(() => ({ render: () => '<p>Ready</p>' }));
+	const ready = new Loaded<string>(() => Promise.resolve('ok'));
+	await ready.refresh();
+	expect(() => render(Loadable, { of: ready, what: '', children })).toThrow(
+		'Loadable requires a non-empty what.'
+	);
+	expect(() => render(Loadable, { of: ready, what: '   ', children })).toThrow(
+		'Loadable requires a non-empty what.'
+	);
+
+	const failing = new Loaded<string>(() => Promise.reject(new Error('boom')));
+	void failing.refresh();
+	render(Loadable, { of: failing, what: '  solvency  ', children });
+	const retry = await screen.findByRole('button', { name: 'Try again to load solvency' });
+	expect(visibleText(retry)).toBe('Try again');
+	expect(retry.textContent?.trim()).toBe('Try again to load solvency');
+});
+
+test('controls holding .hush context spans establish a relative containing block', () => {
+	const cases = [
+		{ path: '../lib/components/Loadable.svelte', selector: 'button' },
+		{ path: '../routes/mcp-calls/+page.svelte', selector: 'summary' },
+		{ path: '../routes/messages/+page.svelte', selector: 'summary' }
+	] as const;
+
+	for (const { path, selector } of cases) {
+		const source = readFileSync(new URL(path, import.meta.url), 'utf8');
+		const style = source.match(/<style[^>]*>([\s\S]*?)<\/style>/)?.[1] ?? '';
+		const rule = style.match(new RegExp(`(?:^|\\n)\\s*${selector}\\s*\\{([^}]*)\\}`))?.[1] ?? '';
+		expect(rule, `${path} ${selector} rule`).toMatch(/position:\s*relative;/);
+	}
 });

@@ -134,6 +134,13 @@ impl Service {
 
 #[tonic::async_trait]
 impl lnrpc::lightning_server::Lightning for Service {
+    async fn query_routes(
+        &self,
+        _request: tonic::Request<lnrpc::QueryRoutesRequest>,
+    ) -> Result<tonic::Response<lnrpc::QueryRoutesResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("no routes"))
+    }
+
     async fn get_info(
         &self,
         request: tonic::Request<lnrpc::GetInfoRequest>,

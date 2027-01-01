@@ -6,6 +6,7 @@
 	import Gate from '#lib/components/Gate.svelte';
 	import Loadable from '#lib/components/Loadable.svelte';
 	import PageHead from '#lib/components/PageHead.svelte';
+	import RefreshButton from '#lib/components/RefreshButton.svelte';
 	import ScrollRegion from '#lib/components/ScrollRegion.svelte';
 	import { api } from '#lib/api/client.ts';
 	import type { Proof } from '#lib/api/webauthn.ts';
@@ -15,19 +16,23 @@
 	import { notice } from '#lib/state/notice.svelte.ts';
 	import { session } from '#lib/state/session.svelte.ts';
 
-	type Change = 'mint' | 'melt' | 'motd-set' | 'motd-clear';
+	type PendingChange =
+		| { readonly kind: 'mint'; readonly disable: boolean }
+		| { readonly kind: 'melt'; readonly disable: boolean }
+		| { readonly kind: 'motd-set'; message: string; error: string | null }
+		| { readonly kind: 'motd-clear' };
+
+	interface DialogCopy {
+		readonly title: string;
+		readonly label: string;
+		readonly told: string;
+	}
 
 	const MOTD_BYTES_MAX = 1024;
 
 	const controls = new Loaded((signal) => api().getControls({}, { signal }));
 
-	let change = $state<Change | null>(null);
-	let message = $state('');
-	let messageError = $state<string | null>(null);
-	let mintOff = $derived(controls.data?.mintDisabled ?? false);
-	let meltOff = $derived(controls.data?.meltDisabled ?? false);
-	let motd = $derived(message.trim());
-	let motdBytes = $derived(utf8Bytes(motd));
+	let change = $state<PendingChange | null>(null);
 	let effectiveMotd = $derived(controls.data?.effectiveMotd ?? controls.data?.motd);
 	let configuredMotd = $derived(controls.data?.configuredMotd);
 
@@ -36,56 +41,57 @@
 		return controls.stop;
 	});
 
-	function ask(next: Change) {
-		message = controls.data?.motd ?? '';
-		messageError = null;
-		change = next;
-	}
-
-	function validate(): boolean {
-		if (change !== 'motd-set') return true;
-		if (motd === '') {
-			messageError = 'Enter a message to show wallets.';
-			return false;
-		}
-		if (motdBytes > MOTD_BYTES_MAX) {
-			messageError = `Keep the message within ${number(MOTD_BYTES_MAX)} bytes.`;
-			return false;
-		}
-		messageError = null;
-		return true;
-	}
-
-	const words = $derived.by(() => {
-		switch (change) {
+	function dialogCopy(pending: PendingChange): DialogCopy {
+		switch (pending.kind) {
 			case 'mint':
-				return mintOff
-					? { title: 'Turn minting on?', label: 'Turn minting on', told: 'Minting is on.' }
-					: { title: 'Turn minting off?', label: 'Turn minting off', told: 'Minting is off.' };
+				return pending.disable
+					? { title: 'Turn minting off?', label: 'Turn minting off', told: 'Minting is off.' }
+					: { title: 'Turn minting on?', label: 'Turn minting on', told: 'Minting is on.' };
 			case 'melt':
-				return meltOff
-					? { title: 'Turn melting on?', label: 'Turn melting on', told: 'Melting is on.' }
-					: { title: 'Turn melting off?', label: 'Turn melting off', told: 'Melting is off.' };
+				return pending.disable
+					? { title: 'Turn melting off?', label: 'Turn melting off', told: 'Melting is off.' }
+					: { title: 'Turn melting on?', label: 'Turn melting on', told: 'Melting is on.' };
 			case 'motd-clear':
 				return {
 					title: 'Clear the message?',
 					label: 'Clear message',
 					told: 'The message is cleared.'
 				};
-			default:
+			case 'motd-set':
 				return { title: 'Change the message?', label: 'Set message', told: 'The message is set.' };
 		}
-	});
+	}
+
+	function clearMessageError() {
+		if (change !== null && change.kind === 'motd-set') change.error = null;
+	}
+
+	function validate(): boolean {
+		if (change === null || change.kind !== 'motd-set') return true;
+		const trimmed = change.message.trim();
+		if (trimmed === '') {
+			change.error = 'Enter a message to show wallets.';
+			return false;
+		}
+		if (utf8Bytes(trimmed) > MOTD_BYTES_MAX) {
+			change.error = `Keep the message within ${number(MOTD_BYTES_MAX)} bytes.`;
+			return false;
+		}
+		change.error = null;
+		return true;
+	}
 
 	async function apply(proof: Proof) {
-		const told = words.told;
+		const pending = change;
+		if (pending === null) return;
+		const { told } = dialogCopy(pending);
 		await api().setControls({
-			...(change === 'mint' ? { mintDisabled: !mintOff } : {}),
-			...(change === 'melt' ? { meltDisabled: !meltOff } : {}),
+			...(pending.kind === 'mint' ? { mintDisabled: pending.disable } : {}),
+			...(pending.kind === 'melt' ? { meltDisabled: pending.disable } : {}),
 			motdUpdate:
-				change === 'motd-set'
-					? { case: 'set', value: motd }
-					: change === 'motd-clear'
+				pending.kind === 'motd-set'
+					? { case: 'set', value: pending.message.trim() }
+					: pending.kind === 'motd-clear'
 						? { case: 'clear', value: {} }
 						: { case: 'keep', value: {} },
 			proof
@@ -96,7 +102,15 @@
 	}
 </script>
 
-<PageHead title="Controls" about="What the mint accepts right now, and what it tells wallets." />
+<PageHead title="Controls" about="What the mint accepts right now, and what it tells wallets.">
+	{#if session.can('GetControls')}
+		<RefreshButton
+			loading={controls.loading}
+			loadedAtMilliseconds={controls.snapshot?.loadedAtMilliseconds ?? null}
+			onrefresh={controls.refresh}
+		/>
+	{/if}
+</PageHead>
 
 <Gate needs="GetControls">
 	<Loadable of={controls} what="the controls">
@@ -120,7 +134,11 @@
 						{#if session.can('SetControls')}
 							{const turn = $derived(now.mintDisabled ? 'Turn on' : 'Turn off')}
 							<div>
-								<button type="button" aria-label="{turn} minting" onclick={() => ask('mint')}>
+								<button
+									type="button"
+									aria-label="{turn} minting"
+									onclick={() => (change = { kind: 'mint', disable: !now.mintDisabled })}
+								>
 									{turn}
 								</button>
 							</div>
@@ -143,7 +161,11 @@
 						{#if session.can('SetControls')}
 							{const turn = $derived(now.meltDisabled ? 'Turn on' : 'Turn off')}
 							<div>
-								<button type="button" aria-label="{turn} melting" onclick={() => ask('melt')}>
+								<button
+									type="button"
+									aria-label="{turn} melting"
+									onclick={() => (change = { kind: 'melt', disable: !now.meltDisabled })}
+								>
 									{turn}
 								</button>
 							</div>
@@ -177,11 +199,19 @@
 					{/if}
 					{#if session.can('SetControls')}
 						<div class="row">
-							<button type="button" onclick={() => ask('motd-set')}>
+							<button
+								type="button"
+								onclick={() =>
+									(change = { kind: 'motd-set', message: now.motd ?? '', error: null })}
+							>
 								{now.motd === undefined ? 'Set a message' : 'Change message'}
 							</button>
 							{#if now.motd !== undefined}
-								<button type="button" class="quiet" onclick={() => ask('motd-clear')}>
+								<button
+									type="button"
+									class="quiet"
+									onclick={() => (change = { kind: 'motd-clear' })}
+								>
 									Clear message
 								</button>
 							{/if}
@@ -208,7 +238,7 @@
 								</thead>
 								<tbody>
 									<tr>
-										<td>Most ecash the mint may owe</td>
+										<th scope="row">Most ecash the mint may owe</th>
 										<td class="num">
 											{now.limits.liabilitiesMaxSatoshis === undefined
 												? 'No cap'
@@ -217,32 +247,32 @@
 										<td><code>MINT_LIABILITIES_MAX</code></td>
 									</tr>
 									<tr>
-										<td>Smallest mint</td>
+										<th scope="row">Smallest mint</th>
 										<td class="num">{sats(now.limits.mintMinSatoshis)}</td>
 										<td><code>MINT_MIN_AMOUNT</code></td>
 									</tr>
 									<tr>
-										<td>Largest mint</td>
+										<th scope="row">Largest mint</th>
 										<td class="num">{sats(now.limits.mintMaxSatoshis)}</td>
 										<td><code>MINT_MAX_AMOUNT</code></td>
 									</tr>
 									<tr>
-										<td>Smallest melt</td>
+										<th scope="row">Smallest melt</th>
 										<td class="num">{sats(now.limits.meltMinSatoshis)}</td>
 										<td><code>MELT_MIN_AMOUNT</code></td>
 									</tr>
 									<tr>
-										<td>Largest melt</td>
+										<th scope="row">Largest melt</th>
 										<td class="num">{sats(now.limits.meltMaxSatoshis)}</td>
 										<td><code>MELT_MAX_AMOUNT</code></td>
 									</tr>
 									<tr>
-										<td>Life of a mint quote</td>
+										<th scope="row">Life of a mint quote</th>
 										<td class="num">{duration(now.limits.mintQuoteLife)}</td>
 										<td><code>MINT_QUOTE_LIFE_SECONDS</code></td>
 									</tr>
 									<tr>
-										<td>Life of a melt quote</td>
+										<th scope="row">Life of a melt quote</th>
 										<td class="num">{duration(now.limits.meltQuoteLife)}</td>
 										<td><code>MELT_QUOTE_LIFE_SECONDS</code></td>
 									</tr>
@@ -268,30 +298,32 @@
 </Gate>
 
 {#if change !== null}
+	{const pending = $derived(change)}
+	{const words = $derived(dialogCopy(pending))}
 	<ConfirmDialog
 		title={words.title}
 		confirmLabel={words.label}
-		danger={(change === 'mint' && !mintOff) || (change === 'melt' && !meltOff)}
+		danger={(pending.kind === 'mint' || pending.kind === 'melt') && pending.disable}
 		stepUp="passkey"
 		{validate}
 		onconfirm={apply}
 		onclose={() => (change = null)}
 	>
 		{#snippet effect()}
-			{#if change === 'mint' && mintOff}
+			{#if pending.kind === 'mint' && !pending.disable}
 				<p>Anyone can ask for new mint quotes again, up to the mint's limits.</p>
-			{:else if change === 'mint'}
+			{:else if pending.kind === 'mint'}
 				<p>The mint refuses every new mint quote from now on, on all pods.</p>
 				<p>Invoices already given out can still be paid, and their ecash claimed.</p>
-			{:else if change === 'melt' && meltOff}
+			{:else if pending.kind === 'melt' && !pending.disable}
 				<p>Holders can withdraw their ecash to Lightning again.</p>
-			{:else if change === 'melt'}
+			{:else if pending.kind === 'melt'}
 				<p>
 					The mint refuses new melt quotes and new melts from now on, so nobody can withdraw to
 					Lightning.
 				</p>
 				<p>Melts already pending go on.</p>
-			{:else if change === 'motd-clear'}
+			{:else if pending.kind === 'motd-clear'}
 				{#if configuredMotd?.case === 'configuredMotdText'}
 					<p>Wallets stop seeing this message and will see <code>MINT_MOTD</code> instead:</p>
 					<p class="banner fallback">{configuredMotd.value}</p>
@@ -310,14 +342,15 @@
 				<p>Wallets show this message to everyone who uses the mint. It is public.</p>
 			{/if}
 		{/snippet}
-		{#if change === 'motd-set'}
+		{#if pending.kind === 'motd-set'}
+			{const motdBytes = $derived(utf8Bytes(pending.message.trim()))}
 			<Field
 				label="Message"
-				error={messageError}
+				error={pending.error}
 				hint="{number(motdBytes)} / {number(MOTD_BYTES_MAX)} bytes"
 			>
 				{#snippet children(control)}
-					<textarea {...control} required bind:value={message} oninput={() => (messageError = null)}
+					<textarea {...control} required bind:value={pending.message} oninput={clearMessageError}
 					></textarea>
 				{/snippet}
 			</Field>
