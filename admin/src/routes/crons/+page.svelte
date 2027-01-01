@@ -114,10 +114,10 @@
 						<tbody>
 							{#each all.crons as cron (cron.key)}
 								<tr>
-									<td>
+									<th scope="row">
 										<code>{cron.key}</code>
 										<p class="small soft">{PURPOSES[cron.key] ?? ''}</p>
-									</td>
+									</th>
 									<td>
 										{duration(cron.interval)}
 										<p class="small soft">at most {duration(cron.timeout)}</p>

@@ -62,6 +62,7 @@ let
       ".gitkeep"
       "LICENSE"
     ];
+    directories = [ "fuzz/corpus" ];
   };
   patterns =
     types:
@@ -69,6 +70,11 @@ let
       map (extension: "*.${pkgs.lib.escapeShellArg extension}") types.extensions
       ++ map pkgs.lib.escapeShellArg types.names
     );
+  directoryExcludes =
+    directories:
+    pkgs.lib.concatMapStringsSep " " (
+      directory: pkgs.lib.escapeShellArg ":(exclude)${directory}"
+    ) directories;
   grammar = language: "${pkgs.tree-sitter-grammars."tree-sitter-${language}"}/parser";
   runBlock = {
     kind = "block_node";
@@ -422,7 +428,7 @@ in
 
     comments() {
       local tree=() unread=() file status=0
-      files tree
+      files tree -- ${directoryExcludes unscanned.directories}
       for file in "''${tree[@]}"; do
         case "''${file##*/}" in
           ${patterns scanned}) ;;
@@ -582,7 +588,7 @@ in
       if [ "''${#found[@]}" -eq 0 ]; then
         return 0
       fi
-      shellcheck -- "''${found[@]}"
+      shellcheck --external-sources --source-path=SCRIPTDIR:. -- "''${found[@]}"
     }
 
     dockerfiles() {

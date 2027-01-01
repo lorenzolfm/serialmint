@@ -78,28 +78,71 @@ pub(crate) async fn acquire(
     Ok(Held { connection, lock })
 }
 
-pub(crate) const CORE_WRITES: [(&str, &str); 20] = [
-    ("keysets", "INSERT"),
-    ("keysets", "UPDATE"),
-    ("mint_quotes", "INSERT"),
-    ("mint_quotes", "UPDATE"),
-    ("mint_quotes", "DELETE"),
-    ("melt_quotes", "INSERT"),
-    ("melt_quotes", "UPDATE"),
-    ("melt_quotes", "DELETE"),
-    ("proofs", "INSERT"),
-    ("proofs", "UPDATE"),
-    ("proofs", "DELETE"),
-    ("blind_signatures", "INSERT"),
-    ("blinded_messages", "INSERT"),
-    ("blinded_messages", "DELETE"),
-    ("outbox", "INSERT"),
-    ("outbox", "UPDATE"),
-    ("outbox", "DELETE"),
-    ("cron_runs", "INSERT"),
-    ("cron_runs", "UPDATE"),
-    ("cron_runs", "DELETE"),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WritePrivileges {
+    Insert,
+    InsertUpdate,
+    InsertDelete,
+    InsertUpdateDelete,
+}
+
+impl WritePrivileges {
+    pub(crate) const fn as_sql(self) -> &'static [&'static str] {
+        match self {
+            Self::Insert => &["INSERT"],
+            Self::InsertUpdate => &["INSERT", "UPDATE"],
+            Self::InsertDelete => &["INSERT", "DELETE"],
+            Self::InsertUpdateDelete => &["INSERT", "UPDATE", "DELETE"],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TableWrites {
+    pub(crate) table: &'static str,
+    pub(crate) privileges: WritePrivileges,
+}
+
+pub(crate) const CORE_WRITES: [TableWrites; 32] = [
+    TableWrites { table: "admin_log_answers", privileges: WritePrivileges::Insert },
+    TableWrites { table: "admin_logs", privileges: WritePrivileges::Insert },
+    TableWrites { table: "admin_passkey_challenges", privileges: WritePrivileges::InsertDelete },
+    TableWrites { table: "admin_sessions", privileges: WritePrivileges::InsertUpdate },
+    TableWrites { table: "admin_user_auth_attempts", privileges: WritePrivileges::Insert },
+    TableWrites { table: "admin_user_passkeys", privileges: WritePrivileges::InsertUpdate },
+    TableWrites { table: "admin_user_passwords", privileges: WritePrivileges::InsertUpdate },
+    TableWrites { table: "admin_user_permissions", privileges: WritePrivileges::InsertUpdate },
+    TableWrites { table: "admin_user_recovery_codes", privileges: WritePrivileges::InsertUpdate },
+    TableWrites { table: "admin_user_totp_enrolments", privileges: WritePrivileges::InsertUpdate },
+    TableWrites { table: "admin_user_totps", privileges: WritePrivileges::InsertUpdate },
+    TableWrites { table: "admin_users", privileges: WritePrivileges::InsertUpdate },
+    TableWrites { table: "blind_signatures", privileges: WritePrivileges::Insert },
+    TableWrites { table: "blinded_messages", privileges: WritePrivileges::InsertDelete },
+    TableWrites { table: "cron_runs", privileges: WritePrivileges::InsertUpdateDelete },
+    TableWrites { table: "crons", privileges: WritePrivileges::InsertUpdate },
+    TableWrites { table: "key_checks", privileges: WritePrivileges::Insert },
+    TableWrites { table: "keyset_balance_deltas", privileges: WritePrivileges::InsertDelete },
+    TableWrites { table: "keysets", privileges: WritePrivileges::InsertUpdate },
+    TableWrites { table: "lightning_cursor", privileges: WritePrivileges::InsertUpdate },
+    TableWrites { table: "lightning_node", privileges: WritePrivileges::Insert },
+    TableWrites { table: "lightning_settlement_sync", privileges: WritePrivileges::InsertUpdate },
+    TableWrites { table: "mcp_call_answers", privileges: WritePrivileges::Insert },
+    TableWrites { table: "mcp_calls", privileges: WritePrivileges::Insert },
+    TableWrites { table: "mcp_tokens", privileges: WritePrivileges::InsertUpdate },
+    TableWrites { table: "melt_change_outputs", privileges: WritePrivileges::InsertDelete },
+    TableWrites { table: "melt_quotes", privileges: WritePrivileges::InsertUpdateDelete },
+    TableWrites { table: "mint_quotes", privileges: WritePrivileges::InsertUpdateDelete },
+    TableWrites { table: "operational_controls", privileges: WritePrivileges::InsertUpdate },
+    TableWrites { table: "outbox", privileges: WritePrivileges::InsertUpdateDelete },
+    TableWrites { table: "proof_state_versions", privileges: WritePrivileges::InsertUpdate },
+    TableWrites { table: "proofs", privileges: WritePrivileges::InsertUpdateDelete },
 ];
+
+pub(crate) fn core_write_pairs() -> impl Iterator<Item = (&'static str, &'static str)> {
+    CORE_WRITES.iter().flat_map(|entry| {
+        entry.privileges.as_sql().iter().map(move |&privilege| (entry.table, privilege))
+    })
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PostgresProbe {
@@ -178,7 +221,8 @@ pub(crate) async fn probe_postgres(
     }
     let (mut connection, transport) = connect_raw(config, tls).await?;
     connection.batch_execute(PROBE_SESSION).await.map_err(Error::Query)?;
-    let (tables, privileges): (Vec<&str>, Vec<&str>) = CORE_WRITES.into_iter().unzip();
+    let (tables, privileges): (Vec<&str>, Vec<&str>) = core_write_pairs().unzip();
+    assert_eq!(tables.len(), privileges.len());
     #[expect(
         clippy::disallowed_methods,
         reason = "a single-row server readiness query outside any pool"
@@ -279,7 +323,7 @@ impl Held {
     }
 }
 
-const MIGRATIONS_TABLE: &str = "__diesel_schema_migrations";
+pub(crate) const MIGRATIONS_TABLE: &str = "__diesel_schema_migrations";
 
 #[derive(diesel::deserialize::QueryableByName)]
 struct PendingMigrations {

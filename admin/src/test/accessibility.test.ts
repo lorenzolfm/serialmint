@@ -1,5 +1,8 @@
-import { render, screen, within } from '@testing-library/svelte';
+import { readFileSync } from 'node:fs';
+import { createRawSnippet } from 'svelte';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { expect, test, vi } from 'vitest';
+import Field from '#lib/components/Field.svelte';
 import PermissionsPanel from '#lib/components/PermissionsPanel.svelte';
 import { methodPath } from '#lib/api/client.ts';
 import { short } from '#lib/format.ts';
@@ -15,12 +18,16 @@ import McpCalls from '../routes/mcp-calls/+page.svelte';
 import McpTokens from '../routes/mcp-tokens/+page.svelte';
 import Melts from '../routes/melts/+page.svelte';
 import Messages from '../routes/messages/+page.svelte';
-import { ME, OTHER, at, signedIn } from './backend.ts';
+import { ME, OTHER, at, passkey, signedIn } from './backend.ts';
+import { choose, dialog, press, submit, type } from './page.ts';
 
 const place = vi.hoisted(() => ({ url: new URL('http://localhost/admins') }));
 vi.mock('$app/state', () => ({ page: place }));
 
-function expectColumnHeaders(table: HTMLElement, names: readonly string[]) {
+type NonEmpty<T> = readonly [T, ...T[]];
+type RowHeaderName = string | RegExp;
+
+function expectColumnHeaders(table: HTMLElement, names: NonEmpty<string>) {
 	const headers = within(table).getAllByRole('columnheader');
 	expect(headers.map((header) => header.textContent?.trim())).toEqual(names);
 	for (const header of headers) {
@@ -28,16 +35,43 @@ function expectColumnHeaders(table: HTMLElement, names: readonly string[]) {
 	}
 }
 
-function expectRowHeaders(table: HTMLElement, names: readonly string[]) {
+function assertRowHeaders(table: HTMLElement, names: NonEmpty<RowHeaderName>) {
+	const rows = Array.from(table.querySelectorAll('tbody > tr'));
 	const headers = within(table).getAllByRole('rowheader');
-	expect(headers.map((header) => header.textContent?.trim())).toEqual(names);
-	for (const header of headers) {
+	expect(rows).toHaveLength(names.length);
+	expect(headers).toHaveLength(names.length);
+	for (const [index, expected] of names.entries()) {
+		const header = headers[index];
+		const row = rows[index];
+		if (header === undefined || row === undefined) {
+			throw new Error(`missing row header at index ${index}`);
+		}
+		expect(row.firstElementChild).toBe(header);
+		const text = header.textContent?.trim() ?? '';
+		if (expected instanceof RegExp) {
+			expect(text).toMatch(expected);
+		} else {
+			expect(text).toBe(expected);
+		}
 		expect(header.getAttribute('scope')).toBe('row');
 	}
+}
+
+function expectRowHeaders(table: HTMLElement, names: NonEmpty<RowHeaderName>) {
+	assertRowHeaders(table, names);
 	expect(within(table).queryAllByRole('columnheader')).toHaveLength(0);
 }
 
-function expectScrollRegion(name: string, tag: 'DIV' | 'PRE' = 'DIV'): HTMLElement {
+function expectTableHeaders(
+	table: HTMLElement,
+	columns: NonEmpty<string>,
+	rows: NonEmpty<RowHeaderName>
+) {
+	expectColumnHeaders(table, columns);
+	assertRowHeaders(table, rows);
+}
+
+function expectScrollRegion(name: string, tag: 'DIV' | 'PRE' | 'CODE' = 'DIV'): HTMLElement {
 	const region = screen.getByRole('region', { name });
 	expect(region.tagName).toBe(tag);
 	expect(region.classList.contains('scroll')).toBe(true);
@@ -114,7 +148,7 @@ test('solvency and activity tables expose row and column header scopes', async (
 	]);
 });
 
-test('melts table sets column scopes and labels each row action with its melt ID', async () => {
+test('melts table sets header scopes and labels each row action with its melt ID', async () => {
 	await signedIn(['ListPendingMelts', 'ReconcileStuckMelt'], {
 		listPendingMelts: () => ({
 			melts: [
@@ -141,14 +175,15 @@ test('melts table sets column scopes and labels each row action with its melt ID
 	render(Melts);
 	await screen.findByText(/^Melt 42,/);
 
-	expectColumnHeaders(screen.getByRole('table'), [
-		'Payment hash',
-		'Amount',
-		'Fee reserve',
-		'Pending since',
-		'State',
-		'Actions'
-	]);
+	const meltsRegion = expectScrollRegion('Pending melts table');
+	expectTableHeaders(
+		within(meltsRegion).getByRole('table'),
+		['Payment hash', 'Amount', 'Fee reserve', 'Pending since', 'State', 'Actions'],
+		[
+			new RegExp(`^${short('a'.repeat(64))}[\\s\\S]*Melt 42, message 101$`),
+			new RegExp(`^${short('b'.repeat(64))}[\\s\\S]*Melt 43, message 102$`)
+		]
+	);
 
 	for (const id of [42, 43]) {
 		const settle = screen.getByRole('button', { name: `Settle melt ${id}` });
@@ -180,6 +215,8 @@ test('admins and permissions tables set column scopes and label Permissions butt
 	if (adminsTable === undefined || permissionsTable === undefined) {
 		throw new Error('missing admins or permissions table');
 	}
+	const adminsRegion = expectScrollRegion('Admins table');
+	expect(adminsRegion.contains(adminsTable)).toBe(true);
 	const sectionRegion = screen.getByRole('region', { name: `Permissions of ${short(OTHER)}` });
 	const permissionsRegion = expectScrollRegion('Live permissions');
 	expect(sectionRegion.contains(permissionsRegion)).toBe(true);
@@ -190,6 +227,7 @@ test('admins and permissions tables set column scopes and label Permissions butt
 	for (const id of [ME, OTHER]) {
 		const button = screen.getByRole('button', { name: `Permissions for ${short(id)}` });
 		expect(button.textContent?.trim()).toBe('Permissions');
+		expect(button.getAttribute('aria-pressed')).toBe(id === OTHER ? 'true' : 'false');
 	}
 });
 
@@ -230,7 +268,20 @@ test('controls page labels minting and melting buttons and sets limits table sco
 
 	const limitsRegion = expectScrollRegion('Limits');
 	expect(limitsRegion.getAttribute('aria-labelledby')).toBe('limits');
-	expectColumnHeaders(within(limitsRegion).getByRole('table'), ['Limit', 'Value', 'Variable']);
+	const limitsTable = within(limitsRegion).getByRole('table');
+	expectTableHeaders(
+		limitsTable,
+		['Limit', 'Value', 'Variable'],
+		[
+			'Most ecash the mint may owe',
+			'Smallest mint',
+			'Largest mint',
+			'Smallest melt',
+			'Largest melt',
+			'Life of a mint quote',
+			'Life of a melt quote'
+		]
+	);
 
 	const mintButton = screen.getByRole('button', { name: 'Turn off minting' });
 	const meltButton = screen.getByRole('button', { name: 'Turn on melting' });
@@ -250,7 +301,7 @@ test('controls page swaps minting and melting accessible names when states rever
 	expect(meltButton.textContent?.trim()).toBe('Turn off');
 });
 
-test('keysets, crons, and logs tables set column header scopes', async () => {
+test('keysets, crons, and logs tables set header scopes', async () => {
 	await signedIn(['ListKeysets', 'ListCrons', 'SetCronEnabled', 'ListAdminLogs'], {
 		listKeysets: () => ({
 			keysets: [
@@ -280,31 +331,27 @@ test('keysets, crons, and logs tables set column header scopes', async () => {
 
 	const keysets = render(Keysets);
 	await screen.findByText('00active');
-	expectColumnHeaders(within(keysets.container).getByRole('table'), [
-		'Keyset',
-		'Status',
-		'Unit',
-		'Index',
-		'Input fee',
-		'Created',
-		'Deactivated'
-	]);
+	const keysetsRegion = expectScrollRegion('Keysets table');
+	expectTableHeaders(
+		within(keysetsRegion).getByRole('table'),
+		['Keyset', 'Status', 'Unit', 'Index', 'Input fee', 'Created', 'Deactivated'],
+		[/^00active\b/]
+	);
 	keysets.unmount();
 
 	const crons = render(Crons);
 	await screen.findByText('check-solvency');
-	expectColumnHeaders(within(crons.container).getByRole('table'), [
-		'Cron',
-		'Every',
-		'Last run',
-		'Switch',
-		'Actions'
-	]);
+	expectTableHeaders(
+		within(crons.container).getByRole('table'),
+		['Cron', 'Every', 'Last run', 'Switch', 'Actions'],
+		[/^check-solvency\b/]
+	);
 	crons.unmount();
 
 	const logs = render(Logs);
 	await screen.findByText('OK');
-	expectColumnHeaders(within(logs.container).getByRole('table'), [
+	const logsRegion = expectScrollRegion('Admin logs table');
+	expectColumnHeaders(within(logsRegion).getByRole('table'), [
 		'Time',
 		'Admin',
 		'Method',
@@ -315,7 +362,9 @@ test('keysets, crons, and logs tables set column header scopes', async () => {
 });
 
 test('MCP tokens table sets column scopes and labels each Revoke button', async () => {
-	await signedIn(['ListMcpTokens', 'RevokeMcpToken'], {
+	passkey();
+	const tokenValue = `serialmint_mcp_${'9'.repeat(32)}`;
+	await signedIn(['ListMcpTokens', 'RevokeMcpToken', 'CreateMcpToken'], {
 		listMcpTokens: () => ({
 			tokens: ['laptop', 'server'].map((name) => ({
 				publicId: `id of ${name}`,
@@ -323,20 +372,38 @@ test('MCP tokens table sets column scopes and labels each Revoke button', async 
 				createdBy: ME,
 				state: { case: 'active' as const, value: {} }
 			}))
-		})
+		}),
+		createMcpToken: () => ({ publicId: 'id-new', token: tokenValue })
 	});
 
 	render(McpTokens);
 	await screen.findByText('laptop');
 
-	expectColumnHeaders(screen.getByRole('table'), ['Token', 'Made', 'Ends', 'Status', 'Actions']);
+	const tokensRegion = expectScrollRegion('MCP tokens table');
+	expectColumnHeaders(within(tokensRegion).getByRole('table'), [
+		'Token',
+		'Made',
+		'Ends',
+		'Status',
+		'Actions'
+	]);
 	for (const name of ['laptop', 'server']) {
 		const revoke = screen.getByRole('button', { name: `Revoke ${name}` });
 		expect(revoke.textContent?.trim()).toBe('Revoke');
 	}
+
+	await press('Create a token');
+	await type('Name', 'ops-agent', dialog());
+	await submit(dialog());
+	await screen.findByText(tokenValue);
+
+	expectScrollRegion('MCP endpoint', 'CODE');
+	expectScrollRegion('MCP authorization header', 'CODE');
+	expectScrollRegion('MCP client config', 'PRE');
 });
 
 test('MCP calls table sets column scopes', async () => {
+	const encoder = new TextEncoder();
 	await signedIn(['ListMcpCalls'], {
 		listMcpCalls: () => ({
 			calls: [
@@ -346,7 +413,7 @@ test('MCP calls table sets column scopes', async () => {
 					tokenName: 'ops',
 					adminPublicId: ME,
 					tool: 'get_solvency',
-					arguments: new Uint8Array(),
+					arguments: encoder.encode('{"limit":10}'),
 					outcome: { kind: { case: 'answered', value: {} } }
 				}
 			]
@@ -354,8 +421,18 @@ test('MCP calls table sets column scopes', async () => {
 	});
 
 	render(McpCalls);
-	await screen.findByText('get_solvency');
-	expectColumnHeaders(screen.getByRole('table'), ['Time', 'Token', 'Tool', 'Outcome', 'Arguments']);
+	await screen.findByRole('table');
+	const callsRegion = expectScrollRegion('MCP calls table');
+	expectColumnHeaders(within(callsRegion).getByRole('table'), [
+		'Time',
+		'Token',
+		'Tool',
+		'Outcome',
+		'Arguments'
+	]);
+	await fireEvent.click(screen.getByText('Show arguments'));
+	const argsRegion = expectScrollRegion('Arguments for call 1', 'PRE');
+	expect(argsRegion.textContent).toContain('"limit": 10');
 });
 
 test('account page distinguishes authenticator and passkey remove buttons', async () => {
@@ -400,4 +477,267 @@ test('dead message payloads render as focusable preformatted scroll regions', as
 	expect(first.textContent).toBe('{\n  "quote_id": "q-7",\n  "token": "[redacted]"\n}');
 	const second = expectScrollRegion('Message 8 contents', 'PRE');
 	expect(second.textContent).toBe('{\n  "quote_id": "q-8"\n}');
+});
+
+function styleBlock(svelteSource: string, label: string): string {
+	const style = svelteSource.match(/<style[^>]*>([\s\S]*?)<\/style>/)?.[1];
+	expect(style, `${label} <style> block`).toBeDefined();
+	return style ?? '';
+}
+
+function cssLength(token: string): number {
+	if (token === '0') return 0;
+	const match = token.match(/^(\d+(?:\.\d+)?|\.\d+)(?:px|rem|em)$/);
+	expect(match, `expected CSS length token, got "${token}"`).not.toBeNull();
+	return Number(match?.[1]);
+}
+
+function expectPositiveVerticalPadding(ruleBody: string, label: string) {
+	let top: number | null = null;
+	let bottom: number | null = null;
+	for (const declaration of ruleBody.split(';')) {
+		const colon = declaration.indexOf(':');
+		if (colon === -1) continue;
+		const property = declaration.slice(0, colon).trim();
+		const value = declaration.slice(colon + 1).trim();
+		if (property === 'padding') {
+			const parts = value.split(/\s+/).filter(Boolean);
+			expect(parts.length, `${label} padding parts`).toBeGreaterThanOrEqual(1);
+			expect(parts.length, `${label} padding parts`).toBeLessThanOrEqual(4);
+			const first = parts[0];
+			if (first === undefined) continue;
+			top = cssLength(first);
+			bottom = parts.length >= 3 && parts[2] !== undefined ? cssLength(parts[2]) : top;
+		} else if (property === 'padding-top') {
+			top = cssLength(value);
+		} else if (property === 'padding-bottom') {
+			bottom = cssLength(value);
+		} else if (property === 'padding-block') {
+			const parts = value.split(/\s+/).filter(Boolean);
+			expect(parts.length, `${label} padding-block parts`).toBeGreaterThanOrEqual(1);
+			expect(parts.length, `${label} padding-block parts`).toBeLessThanOrEqual(2);
+			const first = parts[0];
+			if (first === undefined) continue;
+			top = cssLength(first);
+			bottom = parts[1] !== undefined ? cssLength(parts[1]) : top;
+		} else if (property === 'padding-block-start') {
+			top = cssLength(value);
+		} else if (property === 'padding-block-end') {
+			bottom = cssLength(value);
+		}
+	}
+	expect(top, `${label} top padding`).not.toBeNull();
+	expect(bottom, `${label} bottom padding`).not.toBeNull();
+	expect(top, `${label} top padding`).toBeGreaterThan(0);
+	expect(bottom, `${label} bottom padding`).toBeGreaterThan(0);
+}
+
+test('global button styles allow label wrapping with bounded width and vertical padding', () => {
+	const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
+	const appCss = read('../app.css');
+	const confirmDialogStyle = styleBlock(
+		read('../lib/components/ConfirmDialog.svelte'),
+		'ConfirmDialog'
+	);
+	const identifierStyle = styleBlock(read('../lib/components/Identifier.svelte'), 'Identifier');
+	const adminsStyle = styleBlock(read('../routes/admins/+page.svelte'), 'Admins');
+
+	const buttonRule = appCss.match(/button,\s*\.button\s*\{([^}]*)\}/)?.[1] ?? '';
+	expect(buttonRule).not.toBe('');
+	expect(buttonRule).not.toMatch(/white-space:\s*nowrap/);
+	expect(buttonRule).toMatch(/white-space:\s*normal;/);
+	expect(buttonRule).toMatch(/max-width:\s*100%;/);
+	expect(buttonRule).toMatch(/text-align:\s*center;/);
+	expect(buttonRule).toMatch(/overflow-wrap:\s*break-word;/);
+	expectPositiveVerticalPadding(buttonRule, 'button, .button');
+
+	const compactRule = appCss.match(/button\.compact,\s*\.button\.compact\s*\{([^}]*)\}/)?.[1] ?? '';
+	expect(compactRule).not.toBe('');
+	expectPositiveVerticalPadding(compactRule, 'button.compact, .button.compact');
+	expect(adminsStyle).not.toMatch(/\.button\.compact\s*\{/);
+
+	const identifierButtonRule = identifierStyle.match(/(?:^|\n)\s*button\s*\{([^}]*)\}/)?.[1] ?? '';
+	expect(identifierButtonRule).not.toBe('');
+	expectPositiveVerticalPadding(identifierButtonRule, 'Identifier button');
+
+	const quietRule = confirmDialogStyle.match(/\.quiet\s*\{([^}]*)\}/)?.[1] ?? '';
+	expect(quietRule).not.toBe('');
+	expect(quietRule).toMatch(/text-align:\s*left;/);
+	expect(quietRule).not.toMatch(/padding(?:-(?:top|bottom|block(?:-start|-end)?))?\s*:/);
+});
+
+test('MCP calls links inverted UTC range inputs to alert and clears when valid', async () => {
+	const listMcpCalls = vi.fn(() => ({ calls: [] }));
+	await signedIn(['ListMcpCalls'], { listMcpCalls });
+	render(McpCalls);
+	await waitFor(() => expect(listMcpCalls).toHaveBeenCalledTimes(1));
+
+	const form = screen.getByRole('form', { name: 'Search MCP calls' });
+	const fromInput = within(form).getByLabelText('From (UTC)');
+	const toInput = within(form).getByLabelText('To (UTC)');
+	expect(fromInput.getAttribute('aria-invalid')).toBeNull();
+	expect(fromInput.getAttribute('aria-describedby')).toBeNull();
+	expect(toInput.getAttribute('aria-invalid')).toBeNull();
+	expect(toInput.getAttribute('aria-describedby')).toBeNull();
+
+	await type('From (UTC)', '2026-12-27T03:00', form);
+	await type('To (UTC)', '2026-12-27T02:00', form);
+	await submit(form.parentElement ?? document.body);
+
+	const alert = screen.getByRole('alert');
+	expect(alert.textContent?.trim()).toBe('From (UTC) must be at or before To (UTC).');
+	expect(alert.id).toBeTruthy();
+	expect(fromInput.getAttribute('aria-invalid')).toBe('true');
+	expect(fromInput.getAttribute('aria-describedby')).toBe(alert.id);
+	expect(toInput.getAttribute('aria-invalid')).toBe('true');
+	expect(toInput.getAttribute('aria-describedby')).toBe(alert.id);
+
+	await type('To (UTC)', '2026-12-27T04:00', form);
+	expect(screen.queryByRole('alert')).toBeNull();
+	expect(fromInput.getAttribute('aria-invalid')).toBeNull();
+	expect(fromInput.getAttribute('aria-describedby')).toBeNull();
+	expect(toInput.getAttribute('aria-invalid')).toBeNull();
+	expect(toInput.getAttribute('aria-describedby')).toBeNull();
+
+	await type('To (UTC)', '2026-12-27T02:00', form);
+	expect(screen.queryByRole('alert')).toBeNull();
+	expect(fromInput.getAttribute('aria-invalid')).toBeNull();
+	expect(toInput.getAttribute('aria-invalid')).toBeNull();
+	await submit(form.parentElement ?? document.body);
+	expect(fromInput.getAttribute('aria-invalid')).toBe('true');
+	await press('Clear', form);
+	expect(screen.queryByRole('alert')).toBeNull();
+	expect(fromInput.getAttribute('aria-invalid')).toBeNull();
+	expect(fromInput.getAttribute('aria-describedby')).toBeNull();
+	expect(toInput.getAttribute('aria-invalid')).toBeNull();
+	expect(toInput.getAttribute('aria-describedby')).toBeNull();
+});
+
+test('Admin logs links inverted UTC range inputs to alert and clears when valid', async () => {
+	place.url = new URL('http://localhost/logs');
+	const listAdminLogs = vi.fn(() => ({ logs: [] }));
+	await signedIn(['ListAdminLogs'], { listAdminLogs });
+	render(Logs);
+	await waitFor(() => expect(listAdminLogs).toHaveBeenCalledTimes(1));
+
+	const form = screen.getByRole('form', { name: 'Search the logs' });
+	const fromInput = within(form).getByLabelText('From (UTC)');
+	const toInput = within(form).getByLabelText('To (UTC)');
+	expect(fromInput.getAttribute('aria-invalid')).toBeNull();
+	expect(fromInput.getAttribute('aria-describedby')).toBeNull();
+	expect(toInput.getAttribute('aria-invalid')).toBeNull();
+	expect(toInput.getAttribute('aria-describedby')).toBeNull();
+
+	await type('From (UTC)', '2026-12-24T12:00', form);
+	await type('To (UTC)', '2026-12-24T10:00', form);
+	await submit(form.parentElement ?? document.body);
+
+	const alert = screen.getByRole('alert');
+	expect(alert.textContent?.trim()).toBe('From (UTC) must be at or before To (UTC).');
+	expect(alert.id).toBeTruthy();
+	expect(fromInput.getAttribute('aria-invalid')).toBe('true');
+	expect(fromInput.getAttribute('aria-describedby')).toBe(alert.id);
+	expect(toInput.getAttribute('aria-invalid')).toBe('true');
+	expect(toInput.getAttribute('aria-describedby')).toBe(alert.id);
+
+	await type('To (UTC)', '2026-12-24T13:00', form);
+	expect(screen.queryByRole('alert')).toBeNull();
+	expect(fromInput.getAttribute('aria-invalid')).toBeNull();
+	expect(fromInput.getAttribute('aria-describedby')).toBeNull();
+	expect(toInput.getAttribute('aria-invalid')).toBeNull();
+	expect(toInput.getAttribute('aria-describedby')).toBeNull();
+
+	await type('To (UTC)', '2026-12-24T10:00', form);
+	expect(screen.queryByRole('alert')).toBeNull();
+	expect(fromInput.getAttribute('aria-invalid')).toBeNull();
+	expect(toInput.getAttribute('aria-invalid')).toBeNull();
+	await submit(form.parentElement ?? document.body);
+	expect(fromInput.getAttribute('aria-invalid')).toBe('true');
+	await press('Clear', form);
+	expect(screen.queryByRole('alert')).toBeNull();
+	expect(fromInput.getAttribute('aria-invalid')).toBeNull();
+	expect(fromInput.getAttribute('aria-describedby')).toBeNull();
+	expect(toInput.getAttribute('aria-invalid')).toBeNull();
+	expect(toInput.getAttribute('aria-describedby')).toBeNull();
+});
+
+test('Field merges deduplicated errorDescribedBy with error and hint and rejects blank ids', () => {
+	const inputSnippet = createRawSnippet<
+		[{ id: string; 'aria-invalid': 'true' | undefined; 'aria-describedby': string | undefined }]
+	>((control) => ({
+		render: () => {
+			const c = control();
+			const invalid = c['aria-invalid'] === undefined ? '' : ` aria-invalid="${c['aria-invalid']}"`;
+			const described =
+				c['aria-describedby'] === undefined ? '' : ` aria-describedby="${c['aria-describedby']}"`;
+			return `<input id="${c.id}"${invalid}${described} />`;
+		}
+	}));
+
+	render(Field, {
+		label: 'Range bound',
+		error: 'Local error',
+		hint: 'Helpful hint',
+		errorDescribedBy: 'range-alert range-alert',
+		children: inputSnippet
+	});
+	const input = screen.getByLabelText('Range bound');
+	expect(input.getAttribute('aria-invalid')).toBe('true');
+	const ids = (input.getAttribute('aria-describedby') ?? '').split(' ');
+	expect(ids).toEqual([`${input.id}-error`, 'range-alert', `${input.id}-hint`]);
+
+	expect(() =>
+		render(Field, {
+			label: 'Broken field',
+			errorDescribedBy: '   ',
+			children: inputSnippet
+		})
+	).toThrow(/errorDescribedBy/);
+});
+
+test('Admin logs links disabled checkbox and Load more button to conditional notes', async () => {
+	place.url = new URL('http://localhost/logs');
+	const listAdminLogs = vi.fn(() => ({
+		logs: [{ id: 10n, method: methodPath('SetControls'), responseCode: 0 }],
+		nextBefore: 10n
+	}));
+	await signedIn(['ListAdminLogs'], { listAdminLogs });
+	render(Logs);
+	await screen.findByText('OK');
+
+	const checkbox = screen.getByLabelText<HTMLInputElement>('Only changes, not reads');
+	expect(checkbox.disabled).toBe(false);
+	expect(checkbox.getAttribute('aria-describedby')).toBeNull();
+
+	const loadMoreBefore = screen.getByRole<HTMLButtonElement>('button', { name: 'Load more' });
+	expect(loadMoreBefore.disabled).toBe(false);
+	expect(loadMoreBefore.getAttribute('aria-describedby')).toBeNull();
+
+	await choose('Method', 'GetSolvency');
+
+	expect(checkbox.disabled).toBe(true);
+	const readOnlyNoteId = checkbox.getAttribute('aria-describedby');
+	expect(readOnlyNoteId).toBeTruthy();
+	const readOnlyNote = readOnlyNoteId === null ? null : document.getElementById(readOnlyNoteId);
+	expect(readOnlyNote?.textContent?.trim()).toBe(
+		'Includes reads because this method is read-only.'
+	);
+
+	const loadMoreDisabled = screen.getByRole<HTMLButtonElement>('button', { name: 'Load more' });
+	expect(loadMoreDisabled.disabled).toBe(true);
+	const loadMoreNoteId = loadMoreDisabled.getAttribute('aria-describedby');
+	expect(loadMoreNoteId).toBeTruthy();
+	const loadMoreNote = loadMoreNoteId === null ? null : document.getElementById(loadMoreNoteId);
+	expect(loadMoreNote?.textContent?.trim()).toBe(
+		'Apply or discard filter changes to load more rows.'
+	);
+
+	await choose('Method', 'SetControls');
+	expect(checkbox.disabled).toBe(false);
+	expect(checkbox.getAttribute('aria-describedby')).toBeNull();
+
+	await press('Discard', screen.getByRole('status'));
+	const loadMoreAfter = screen.getByRole<HTMLButtonElement>('button', { name: 'Load more' });
+	expect(loadMoreAfter.disabled).toBe(false);
+	expect(loadMoreAfter.getAttribute('aria-describedby')).toBeNull();
 });

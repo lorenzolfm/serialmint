@@ -12,44 +12,18 @@ for file in "$refusal_rs" "$failure_ts"; do
   fi
 done
 
-failures=0
-
-fail() {
-  echo "admin refusal drift: $1" >&2
-  failures=$((failures + 1))
-}
-
-parsed() {
-  if [ -z "$2" ]; then
-    echo "admin refusal drift: found no $1: update check-admin-refusal-drift.sh" >&2
-    exit 1
-  fi
-}
-
-only_first() {
-  comm -23 <(sort --unique <<< "$1") <(sort --unique <<< "$2")
-}
-
-each_missing() {
-  local item missing
-  missing="$(only_first "$1" "$2")"
-  while IFS= read -r item; do
-    if [ -n "$item" ]; then
-      fail "${item} $3"
-    fi
-  done <<< "$missing"
-}
+source "$(dirname -- "${BASH_SOURCE[0]}")/drift-lib.sh"
+init_drift_check "admin refusal drift" "update check-admin-refusal-drift.sh"
 
 backend_reasons="$(
-  awk '
-    /^#\[cfg\(test\)\]/ { exit }
+  code_above_tests "$refusal_rs" | awk '
     {
       while (match($0, /"[A-Z][A-Z0-9_]*"/)) {
         print substr($0, RSTART + 1, RLENGTH - 2)
         $0 = substr($0, RSTART + RLENGTH)
       }
     }
-  ' "$refusal_rs"
+  '
 )"
 parsed "refusal reasons in ${refusal_rs}" "$backend_reasons"
 
@@ -73,6 +47,4 @@ each_missing "$backend_reasons" "$frontend_reasons" \
 each_missing "$frontend_reasons" "$backend_reasons" \
   "is in ${failure_ts} but missing from ${refusal_rs}"
 
-if [ "$failures" -ne 0 ]; then
-  exit 1
-fi
+finish_drift_check

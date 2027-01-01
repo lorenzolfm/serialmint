@@ -118,6 +118,25 @@ impl Property {
     }
 
     #[must_use]
+    pub fn optional_choice(
+        name: &'static str,
+        description: &'static str,
+        choices: &[&str],
+    ) -> Self {
+        assert!(!choices.is_empty(), "{name}: an enum schema has at least one choice");
+        for (index, choice) in choices.iter().enumerate() {
+            assert!(!choices[..index].contains(choice), "{name}: duplicate choice {choice:?}");
+        }
+        let choices: Vec<serde_json::Value> =
+            choices.iter().map(|choice| serde_json::Value::from(*choice)).collect();
+        let schema = crate::json::object([
+            ("type", serde_json::Value::from("string")),
+            ("enum", serde_json::Value::Array(choices)),
+        ]);
+        Self { name, description, required: false, schema }
+    }
+
+    #[must_use]
     pub fn member<T: Member>(name: &'static str, description: &'static str) -> Self {
         Self { name, description, required: true, schema: T::schema() }
     }
@@ -147,6 +166,57 @@ pub fn object(properties: Vec<Property>) -> serde_json::Value {
     ])
 }
 
+const UNKNOWN_ARGUMENTS_MAX: usize = 5;
+
+const UNKNOWN_ARGUMENT_CHARACTERS_MAX: usize = 64;
+
+const UNKNOWN_ARGUMENT_ESCAPED_BYTES_PER_CHARACTER_MAX: usize = 10;
+
+const UNKNOWN_ARGUMENT_FORMATTED_BYTES_MAX: usize =
+    UNKNOWN_ARGUMENT_CHARACTERS_MAX * UNKNOWN_ARGUMENT_ESCAPED_BYTES_PER_CHARACTER_MAX + 5;
+
+const _: () = {
+    assert!(UNKNOWN_ARGUMENTS_MAX > 0);
+    assert!(UNKNOWN_ARGUMENT_CHARACTERS_MAX > 0);
+};
+
+fn format_unknown_argument(name: &str) -> String {
+    let formatted = match name.char_indices().nth(UNKNOWN_ARGUMENT_CHARACTERS_MAX) {
+        Some((end, _)) => {
+            assert!(end >= UNKNOWN_ARGUMENT_CHARACTERS_MAX);
+            assert!(end < name.len());
+            format!("{:?}...", &name[..end])
+        },
+        None => format!("{name:?}"),
+    };
+    assert!(formatted.len() <= UNKNOWN_ARGUMENT_FORMATTED_BYTES_MAX);
+    formatted
+}
+
+fn unknown_arguments(first: String, mut rest: Vec<String>) -> Invalid {
+    if rest.is_empty() {
+        let listed = format_unknown_argument(&first);
+        return Invalid::new(format!("unknown argument {listed}"));
+    }
+    rest.push(first);
+    rest.sort_unstable();
+    let count = rest.len();
+    assert!(count >= 2);
+    let shown: Vec<_> =
+        rest.iter().take(UNKNOWN_ARGUMENTS_MAX).map(|name| format_unknown_argument(name)).collect();
+    assert_eq!(shown.len(), count.min(UNKNOWN_ARGUMENTS_MAX));
+    assert!(shown.len() <= UNKNOWN_ARGUMENTS_MAX);
+    let listed = shown.join(", ");
+    let message = if count <= UNKNOWN_ARGUMENTS_MAX {
+        format!("unknown arguments {listed}")
+    } else {
+        let omitted = count - shown.len();
+        assert!(omitted > 0);
+        format!("unknown arguments {listed} and {omitted} more")
+    };
+    Invalid::new(message)
+}
+
 pub struct Given(serde_json::Map<String, serde_json::Value>);
 
 impl Given {
@@ -155,12 +225,20 @@ impl Given {
         read.map_err(|error| error.of(name))
     }
 
+    pub fn take_optional<T>(
+        &mut self,
+        name: &'static str,
+        read: impl FnOnce(&serde_json::Value) -> Result<T, Invalid>,
+    ) -> Result<Option<T>, Invalid> {
+        self.0.remove(name).map(|value| read(&value).map_err(|error| error.of(name))).transpose()
+    }
+
     pub fn finish(self) -> Result<(), Invalid> {
-        if self.0.is_empty() {
-            Ok(())
-        } else {
-            Err(Invalid::new("an argument the tool's input schema doesn't name was given"))
-        }
+        let mut remaining = self.0.into_iter().map(|(name, _)| name);
+        let Some(first) = remaining.next() else {
+            return Ok(());
+        };
+        Err(unknown_arguments(first, remaining.collect()))
     }
 }
 
@@ -257,15 +335,46 @@ impl<T, const ITEMS_MAX: usize> Page<T, ITEMS_MAX> {
     pub fn new(items: Vec<T>) -> Option<Self> {
         (items.len() <= ITEMS_MAX).then_some(Self(items))
     }
+
+    #[must_use]
+    pub fn into_vec(self) -> Vec<T> {
+        self.0
+    }
+}
+
+fn page_schema<const ITEMS_MAX: usize>(items: serde_json::Value) -> serde_json::Value {
+    crate::json::object([
+        ("type", serde_json::Value::from("array")),
+        ("items", items),
+        ("maxItems", serde_json::Value::from(ITEMS_MAX)),
+    ])
+}
+
+impl<T: Argument, const ITEMS_MAX: usize> Argument for Page<T, ITEMS_MAX> {
+    fn schema() -> serde_json::Value {
+        page_schema::<ITEMS_MAX>(T::schema())
+    }
+
+    fn read(value: &serde_json::Value) -> Result<Self, Invalid> {
+        let items = value.as_array().ok_or_else(|| Invalid::new("is not an array"))?;
+        if items.len() > ITEMS_MAX {
+            return Err(Invalid::new(format!("has more than {ITEMS_MAX} items")));
+        }
+        let mut parsed = Vec::with_capacity(items.len());
+        for (index, item) in items.iter().enumerate() {
+            let item =
+                T::read(item).map_err(|error| Invalid::new(format!("item {index} {error}")))?;
+            parsed.push(item);
+        }
+        assert_eq!(parsed.len(), items.len());
+        assert!(parsed.len() <= ITEMS_MAX);
+        Ok(Self(parsed))
+    }
 }
 
 impl<T: Member, const ITEMS_MAX: usize> Member for Page<T, ITEMS_MAX> {
     fn schema() -> serde_json::Value {
-        crate::json::object([
-            ("type", serde_json::Value::from("array")),
-            ("items", T::schema()),
-            ("maxItems", serde_json::Value::from(ITEMS_MAX)),
-        ])
+        page_schema::<ITEMS_MAX>(T::schema())
     }
 
     fn write(self) -> serde_json::Value {
@@ -341,4 +450,26 @@ macro_rules! output {
 
         impl $crate::schema::Output for $name {}
     };
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn unknown_arguments_sorts_unsorted_names() {
+        let first = "middle".to_owned();
+        let rest = vec!["zeta".to_owned(), "alpha".to_owned()];
+        assert_eq!(
+            crate::schema::unknown_arguments(first, rest).to_string(),
+            r#"unknown arguments "alpha", "middle", "zeta""#
+        );
+    }
+
+    #[test]
+    fn formatted_unknown_argument_bound_is_exact() {
+        let worst = "\u{10ffff}".repeat(crate::schema::UNKNOWN_ARGUMENT_CHARACTERS_MAX + 1);
+        assert_eq!(
+            crate::schema::format_unknown_argument(&worst).len(),
+            crate::schema::UNKNOWN_ARGUMENT_FORMATTED_BYTES_MAX
+        );
+    }
 }

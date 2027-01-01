@@ -1,3 +1,4 @@
+import { Code } from '@connectrpc/connect';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { expect, test, vi } from 'vitest';
 import { methodPath } from '#lib/api/client.ts';
@@ -14,7 +15,7 @@ import Logs from '../routes/logs/+page.svelte';
 import McpTokens from '../routes/mcp-tokens/+page.svelte';
 import Melts from '../routes/melts/+page.svelte';
 import Messages from '../routes/messages/+page.svelte';
-import { ME, OTHER, at, passkey, sent, signedIn, unavailable } from './backend.ts';
+import { ME, OTHER, at, passkey, refusal, sent, signedIn, unavailable } from './backend.ts';
 import { cancels } from './navigation.ts';
 import { choose, dialog, press, submit, tick, type } from './page.ts';
 
@@ -263,12 +264,53 @@ test('turning minting off changes only minting, after a passkey', async () => {
 	expect(sent(setControls)).not.toHaveProperty('meltDisabled', expect.anything());
 });
 
+test('an in-flight controls refresh does not invert a pending toggle confirmation', async () => {
+	passkey();
+	const refreshed = Promise.withResolvers<{ mintDisabled: boolean; meltDisabled: boolean }>();
+	const getControls = vi
+		.fn()
+		.mockResolvedValueOnce({ mintDisabled: false, meltDisabled: false })
+		.mockReturnValueOnce(refreshed.promise)
+		.mockResolvedValueOnce({ mintDisabled: true, meltDisabled: false });
+	const setControls = vi.fn(() => ({}));
+	await signedIn(['GetControls', 'SetControls'], { getControls, setControls });
+
+	render(Controls);
+	await screen.findByRole('button', { name: 'Turn off minting' });
+
+	await press('Refresh');
+	await waitFor(() => expect(getControls).toHaveBeenCalledTimes(2));
+
+	await press('Turn off minting');
+	await screen.findByRole('dialog');
+	expect(within(dialog()).getByRole('heading', { name: 'Turn minting off?' })).toBeTruthy();
+
+	refreshed.resolve({ mintDisabled: true, meltDisabled: false });
+	await screen.findByText('Off');
+
+	expect(within(dialog()).getByRole('heading', { name: 'Turn minting off?' })).toBeTruthy();
+	expect(
+		within(dialog()).getByRole('button', { name: 'Turn minting off with passkey' })
+	).toBeTruthy();
+
+	await submit();
+	await waitFor(() => expect(notice.text).toBe('Minting is off.'));
+	expect(sent(setControls)).toMatchObject({
+		mintDisabled: true,
+		motdUpdate: { case: 'keep' },
+		proof: PASSKEY_PROOF
+	});
+	expect(sent(setControls)).not.toHaveProperty('meltDisabled', expect.anything());
+});
+
 test('an admin who cannot change controls sees no switches', async () => {
 	await signedIn(['GetControls'], { getControls: () => ({ motd: 'Hello' }) });
 	render(Controls);
 	expect(await screen.findByText('Hello')).toBeTruthy();
 	expect(screen.getByText('Override')).toBeTruthy();
-	expect(screen.queryAllByRole('button')).toHaveLength(0);
+	expect(screen.getAllByRole('button').map((button) => button.textContent?.trim())).toEqual([
+		'Refresh'
+	]);
 });
 
 test('setting a message counts UTF-8 bytes and reports invalid input inline', async () => {
@@ -547,6 +589,7 @@ test('a permission is granted with a passkey and an end', async () => {
 	const offered = within(dialog()).getByLabelText('Permission') as HTMLSelectElement;
 	expect([...offered.options].map(({ value }) => value)).not.toContain('ListKeysets');
 	await tick('End it at a set time', dialog());
+	await type('Ends at (UTC)', '', dialog());
 	await submit();
 	expect(get).not.toHaveBeenCalled();
 	expect(grantPermission).not.toHaveBeenCalled();
@@ -790,6 +833,37 @@ test('past permissions retry on reopen after a failed refresh of stale data', as
 	await fireEvent.click(summary);
 	expect(await screen.findByText('SetControls')).toBeTruthy();
 	expect(listPermissions).toHaveBeenCalledTimes(5);
+});
+
+test('Admins background refresh after NO_ACTIVE_ADMIN preserves the error alert', async () => {
+	passkey();
+	place.url = new URL(`http://localhost/admins?admin=${OTHER}`);
+	const listAdmins = vi
+		.fn()
+		.mockResolvedValueOnce({ admins: [{ publicId: OTHER }] })
+		.mockResolvedValueOnce({
+			admins: [{ publicId: OTHER, deactivatedAt: at('2026-12-03T00:00:00Z') }]
+		});
+	const announce = vi.spyOn(notice, 'announce');
+	await signedIn(ADMINS, {
+		listAdmins,
+		listPermissions: () => ({ permissions: [{ method: methodPath('SetControls') }] }),
+		revokePermission: () => {
+			throw refusal('NO_ACTIVE_ADMIN', 'not active', Code.NotFound);
+		}
+	});
+	render(Admins);
+	await screen.findByText('SetControls');
+
+	await press('Revoke SetControls');
+	await submit();
+	await waitFor(() => expect(listAdmins).toHaveBeenCalledTimes(2));
+
+	expect(notice.spoken).toEqual({
+		tone: 'bad',
+		text: 'That admin account is not active. Reload Admins to check its status.'
+	});
+	expect(announce).not.toHaveBeenCalled();
 });
 
 test('live permissions page through nextAfter instead of silently truncating', async () => {

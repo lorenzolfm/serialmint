@@ -142,6 +142,7 @@ async fn info_keys_keysets_and_rotate_keyset_follow_nut01_02_06() {
             "11": { "supported": true },
             "12": { "supported": true },
             "14": { "supported": true },
+            "15": { "methods": [{ "method": "bolt11", "unit": "sat" }] },
             "17": {
                 "supported": [{
                     "method": "bolt11",

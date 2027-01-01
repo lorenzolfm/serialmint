@@ -1,18 +1,27 @@
 <script lang="ts">
-	import { timestampDate } from '@bufbuild/protobuf/wkt';
 	import type { Timestamp } from '@bufbuild/protobuf/wkt';
 	import { onMount } from 'svelte';
 	import Badge from '#lib/components/Badge.svelte';
 	import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
+	import type { DialogStatus } from '#lib/components/ConfirmDialog.svelte';
 	import Field from '#lib/components/Field.svelte';
 	import Loadable from '#lib/components/Loadable.svelte';
 	import MoreRows from '#lib/components/MoreRows.svelte';
 	import ScrollRegion from '#lib/components/ScrollRegion.svelte';
+	import UtcExpiryPicker from '#lib/components/UtcExpiryPicker.svelte';
 	import { api, methodName, methodPath } from '#lib/api/client.ts';
 	import type { Method } from '#lib/api/client.ts';
-	import { UserError } from '#lib/api/failure.ts';
+	import { failureOf, UserError } from '#lib/api/failure.ts';
 	import type { Proof } from '#lib/api/webauthn.ts';
-	import { dateTime, short, utcTimestamp } from '#lib/format.ts';
+	import {
+		DAY_MS,
+		HOUR_MS,
+		assertExpiryPresets,
+		checkExpiry,
+		presetExpiryLocal
+	} from '#lib/expiry.ts';
+	import type { ExpiryOptions, ExpiryPreset } from '#lib/expiry.ts';
+	import { dateTime, short } from '#lib/format.ts';
 	import type { Permission } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
 	import { expiryOf, meaningOf, missing } from '#lib/permissions.ts';
 	import { Loaded, Paged } from '#lib/state/loaded.svelte.ts';
@@ -20,25 +29,25 @@
 	import { session } from '#lib/state/session.svelte.ts';
 
 	const LIVE_PAGES_MAX = 10;
-	const MINUTE_MS = 60_000;
-	const HOUR_MS = 60 * MINUTE_MS;
 	const EXPIRY_HOURS_MAX = 8760;
 	const EXPIRY_MS_MAX = EXPIRY_HOURS_MAX * HOUR_MS;
-	const EXPIRY_HINT = 'Must be in the future and at most 365 days (8,760 hours) from now, in UTC.';
-	const UTC_LOCAL_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/;
-	const PRESETS = [
-		{ label: '+1h', offsetMs: HOUR_MS },
-		{ label: '+24h', offsetMs: 24 * HOUR_MS },
-		{ label: '+7d', offsetMs: 7 * 24 * HOUR_MS },
-		{ label: '+30d', offsetMs: 30 * 24 * HOUR_MS }
-	] as const;
-
-	type PresetOffsetMs = (typeof PRESETS)[number]['offsetMs'];
-
-	type ExpiryCheck =
-		| { readonly kind: 'empty'; readonly message: string }
-		| { readonly kind: 'invalid'; readonly message: string }
-		| { readonly kind: 'valid'; readonly timestamp: Timestamp };
+	const EXPIRY_MAX_HINT = 'At most 365 days from now.';
+	const EXPIRY_OPTIONS: ExpiryOptions = {
+		lifetimeMsMax: EXPIRY_MS_MAX,
+		messages: {
+			empty: 'Enter when the permission ends in UTC.',
+			invalid: 'Enter a valid UTC date and time.',
+			past: 'Choose a UTC time in the future.',
+			tooLate: 'Choose a UTC time within 365 days (8,760 hours) from now.'
+		}
+	};
+	const DEFAULT_PRESET: ExpiryPreset = { label: '24 hours', offsetMs: 24 * HOUR_MS };
+	const PRESETS: readonly ExpiryPreset[] = [
+		{ label: '1 hour', offsetMs: HOUR_MS },
+		DEFAULT_PRESET,
+		{ label: '7 days', offsetMs: 7 * DAY_MS },
+		{ label: '30 days', offsetMs: 30 * DAY_MS }
+	];
 
 	type GrantExpiry =
 		| { readonly case: 'never'; readonly value: Record<string, never> }
@@ -50,7 +59,15 @@
 	}
 
 	type ExpiryDraft =
-		{ readonly kind: 'never' } | { readonly kind: 'until'; raw: string; error: string | null };
+		| { readonly kind: 'never' }
+		| {
+				readonly kind: 'until';
+				raw: string;
+				error: string | null;
+				status: DialogStatus | null;
+		  };
+
+	type EditRestriction = 'deactivated' | 'own' | null;
 
 	type DialogState =
 		| { readonly kind: 'idle' }
@@ -71,66 +88,21 @@
 		if (!condition) throw new RangeError(message);
 	}
 
-	assert(EXPIRY_MS_MAX > MINUTE_MS, 'EXPIRY_MS_MAX must exceed one minute');
-	for (const preset of PRESETS) {
-		assert(preset.offsetMs >= MINUTE_MS, 'preset offset must be at least one minute');
-		assert(preset.offsetMs <= EXPIRY_MS_MAX, 'preset offset must not exceed EXPIRY_MS_MAX');
-	}
+	assertExpiryPresets(PRESETS, EXPIRY_MS_MAX, DEFAULT_PRESET.label);
 
-	function wholeMinuteFloorMs(epochMs: number): number {
-		assert(Number.isFinite(epochMs), 'epochMs must be finite');
-		const flooredMs = Math.floor(epochMs / MINUTE_MS) * MINUTE_MS;
-		assert(flooredMs <= epochMs, 'floored minute must not exceed epochMs');
-		assert(epochMs - flooredMs < MINUTE_MS, 'floored minute must be within one minute of epochMs');
-		return flooredMs;
-	}
+	let {
+		publicId,
+		deactivated = false,
+		onclose,
+		ondeactivated
+	}: {
+		publicId: string;
+		deactivated?: boolean;
+		onclose?: () => void;
+		ondeactivated?: (publicId: string) => void;
+	} = $props();
 
-	function nextWholeMinuteMs(nowMs: number): number {
-		assert(Number.isFinite(nowMs), 'nowMs must be finite');
-		const nextMs = wholeMinuteFloorMs(nowMs) + MINUTE_MS;
-		assert(nextMs > nowMs, 'next whole minute must be strictly after nowMs');
-		assert(nextMs - nowMs <= MINUTE_MS, 'next whole minute must be within one minute of nowMs');
-		return nextMs;
-	}
-
-	function maxExpiryMinuteMs(nowMs: number): number {
-		assert(Number.isFinite(nowMs), 'nowMs must be finite');
-		const maxMs = wholeMinuteFloorMs(nowMs + EXPIRY_MS_MAX);
-		assert(maxMs <= nowMs + EXPIRY_MS_MAX, 'max expiry minute must not exceed EXPIRY_MS_MAX');
-		assert(maxMs >= nextWholeMinuteMs(nowMs), 'max expiry minute must not precede min expiry');
-		return maxMs;
-	}
-
-	function utcLocal(epochMs: number): string {
-		assert(Number.isFinite(epochMs), 'epochMs must be finite');
-		const formatted = new Date(epochMs).toISOString().slice(0, 16);
-		assert(UTC_LOCAL_PATTERN.test(formatted), 'UTC local timestamp must match YYYY-MM-DDTHH:mm');
-		return formatted;
-	}
-
-	function checkExpiry(raw: string, nowMs: number): ExpiryCheck {
-		assert(Number.isFinite(nowMs), 'nowMs must be finite');
-		if (raw === '') return { kind: 'empty', message: 'Enter when the permission ends in UTC.' };
-		const timestamp = utcTimestamp(raw);
-		if (timestamp === null) {
-			return { kind: 'invalid', message: 'Enter a valid UTC date and time.' };
-		}
-		const targetMs = timestampDate(timestamp).getTime();
-		assert(Number.isFinite(targetMs), 'targetMs must be finite');
-		if (targetMs <= nowMs) return { kind: 'invalid', message: 'Choose a UTC time in the future.' };
-		if (targetMs > nowMs + EXPIRY_MS_MAX) {
-			return {
-				kind: 'invalid',
-				message: 'Choose a UTC time within 365 days (8,760 hours) from now.'
-			};
-		}
-		assert(targetMs > nowMs, 'valid expiry must be after nowMs');
-		assert(targetMs <= nowMs + EXPIRY_MS_MAX, 'valid expiry must not exceed EXPIRY_MS_MAX');
-		return { kind: 'valid', timestamp };
-	}
-
-	let { publicId }: { publicId: string } = $props();
-
+	let deactivatedFallbackId = $state<string | null>(null);
 	let pastOpen = $state(false);
 	let pastVersion = 1;
 	let pastLoadedVersion = 0;
@@ -167,6 +139,19 @@
 	let live = $derived(permissions.data ?? []);
 	let grantable = $derived(missing(live));
 	let own = $derived(publicId === session.who?.publicId);
+	let isDeactivated = $derived(deactivated || deactivatedFallbackId === publicId);
+	let restriction = $derived<EditRestriction>(isDeactivated ? 'deactivated' : own ? 'own' : null);
+	let canEdit = $derived(restriction === null);
+	let canGrant = $derived(
+		canEdit && session.can('GrantPermission') && grantable.length > 0 && permissions.data !== null
+	);
+	let canRevoke = $derived(canEdit && session.can('RevokePermission'));
+
+	$effect(() => {
+		if (!canEdit && dialog.kind !== 'idle') {
+			dialog = { kind: 'idle' };
+		}
+	});
 
 	onMount(() => {
 		void permissions.refresh();
@@ -188,6 +173,7 @@
 	}
 
 	function askGrant() {
+		if (!canEdit) return;
 		const nowMs = Date.now();
 		assert(Number.isFinite(nowMs), 'nowMs must be finite');
 		dialog = {
@@ -205,23 +191,18 @@
 		const nowMs = Date.now();
 		assert(Number.isFinite(nowMs), 'nowMs must be finite');
 		dialog.nowMs = nowMs;
-		dialog.expiry = checked ? { kind: 'until', raw: '', error: null } : { kind: 'never' };
-	}
-
-	function applyPreset(offsetMs: PresetOffsetMs) {
-		assert(offsetMs >= MINUTE_MS, 'preset offset must be at least one minute');
-		assert(offsetMs <= EXPIRY_MS_MAX, 'preset offset must not exceed EXPIRY_MS_MAX');
-		if (dialog.kind !== 'granting' || dialog.expiry.kind !== 'until') return;
-		const nowMs = Date.now();
-		const presetMs = wholeMinuteFloorMs(nowMs + offsetMs);
-		assert(presetMs >= nextWholeMinuteMs(nowMs), 'preset must not precede min expiry minute');
-		assert(presetMs <= maxExpiryMinuteMs(nowMs), 'preset must not exceed max expiry minute');
-		dialog.nowMs = nowMs;
-		dialog.expiry.raw = utcLocal(presetMs);
-		dialog.expiry.error = null;
+		dialog.expiry = checked
+			? {
+					kind: 'until',
+					raw: presetExpiryLocal(DEFAULT_PRESET, nowMs, EXPIRY_OPTIONS),
+					error: null,
+					status: null
+				}
+			: { kind: 'never' };
 	}
 
 	function askRevoke(held: Permission) {
+		if (!canEdit) return;
 		dialog = {
 			kind: 'revoking',
 			method: methodName(held.method) as Method
@@ -229,6 +210,7 @@
 	}
 
 	function validate(): boolean {
+		if (!canEdit) return false;
 		if (dialog.kind === 'revoking') return true;
 		if (dialog.kind !== 'granting') return false;
 		const nowMs = Date.now();
@@ -238,14 +220,10 @@
 		if (dialog.expiry.kind === 'never') {
 			grantExpiry = { case: 'never', value: {} };
 		} else {
-			const checked = checkExpiry(dialog.expiry.raw, nowMs);
-			if (checked.kind === 'valid') {
-				dialog.expiry.error = null;
-				grantExpiry = { case: 'expiresAt', value: checked.timestamp };
-			} else {
-				dialog.expiry.error = checked.message;
-				grantExpiry = null;
-			}
+			const checked = checkExpiry(dialog.expiry.raw, nowMs, EXPIRY_OPTIONS);
+			dialog.expiry.error = checked.kind === 'empty' ? checked.message : null;
+			grantExpiry =
+				checked.kind === 'valid' ? { case: 'expiresAt', value: checked.timestamp } : null;
 		}
 		if (dialog.method !== '' && grantExpiry !== null) {
 			dialog.submitted = { method: dialog.method, expiry: grantExpiry };
@@ -256,22 +234,44 @@
 	}
 
 	async function confirm(proof: Proof) {
-		if (dialog.kind === 'revoking') {
-			const revoked = dialog.method;
-			await api().revokePermission({ publicId, method: methodPath(revoked), proof });
-			notice.show(`${revoked} is revoked.`);
-		} else if (dialog.kind === 'granting') {
-			if (dialog.submitted === null) throw new UserError('Pick a permission.');
-			const { method, expiry } = dialog.submitted;
-			await api().grantPermission({
-				publicId,
-				method: methodPath(method),
-				expiry,
-				proof
-			});
-			notice.show(`${method} is granted.`);
-		} else {
+		if (!canEdit) {
+			dialog = { kind: 'idle' };
 			return;
+		}
+		const targetPublicId = publicId;
+		assert(targetPublicId.trim() !== '', 'target publicId must not be empty');
+		try {
+			if (dialog.kind === 'revoking') {
+				const revoked = dialog.method;
+				await api().revokePermission({
+					publicId: targetPublicId,
+					method: methodPath(revoked),
+					proof
+				});
+				notice.show(`${revoked} is revoked.`);
+			} else if (dialog.kind === 'granting') {
+				if (dialog.submitted === null) throw new UserError('Pick a permission.');
+				const { method, expiry } = dialog.submitted;
+				await api().grantPermission({
+					publicId: targetPublicId,
+					method: methodPath(method),
+					expiry,
+					proof
+				});
+				notice.show(`${method} is granted.`);
+			} else {
+				return;
+			}
+		} catch (thrown) {
+			const failure = failureOf(thrown);
+			if (failure.reason === 'NO_ACTIVE_ADMIN') {
+				deactivatedFallbackId = targetPublicId;
+				dialog = { kind: 'idle' };
+				notice.fail(failure.message);
+				ondeactivated?.(targetPublicId);
+				return;
+			}
+			throw thrown;
 		}
 		dialog = { kind: 'idle' };
 		pastVersion += 1;
@@ -290,11 +290,20 @@
 <section class="card stack" aria-labelledby="permissions">
 	<div class="between">
 		<h2 id="permissions">Permissions of <span class="serial">{short(publicId)}</span></h2>
-		{#if !own && session.can('GrantPermission') && grantable.length > 0 && permissions.data !== null}
-			<button type="button" class="primary" onclick={askGrant}>Grant a permission</button>
+		{#if canGrant || onclose !== undefined}
+			<div class="row">
+				{#if canGrant}
+					<button type="button" class="primary" onclick={askGrant}>Grant a permission</button>
+				{/if}
+				{#if onclose !== undefined}
+					<button type="button" class="compact" onclick={onclose}>Close</button>
+				{/if}
+			</div>
 		{/if}
 	</div>
-	{#if own}
+	{#if restriction === 'deactivated'}
+		<p class="banner">This admin is deactivated. Permissions cannot be granted or revoked.</p>
+	{:else if restriction === 'own'}
 		<p class="banner">These are yours. Only another admin can change them.</p>
 	{/if}
 	<Loadable of={permissions} what="permissions">
@@ -308,7 +317,7 @@
 							<th scope="col">Permission</th>
 							<th scope="col">Granted</th>
 							<th scope="col">Ends</th>
-							{#if !own && session.can('RevokePermission')}
+							{#if canRevoke}
 								<th scope="col" class="end">Actions</th>
 							{/if}
 						</tr>
@@ -326,7 +335,7 @@
 									<p class="small soft">{granter(held)}</p>
 								</td>
 								<td>{dateTime(expiryOf(held))}</td>
-								{#if !own && session.can('RevokePermission')}
+								{#if canRevoke}
 									<td class="end">
 										<button
 											type="button"
@@ -390,6 +399,9 @@
 		title={dialog.kind === 'granting' ? 'Grant a permission?' : `Revoke ${dialog.method}?`}
 		confirmLabel={dialog.kind === 'granting' ? 'Grant permission' : 'Revoke permission'}
 		danger={dialog.kind === 'revoking'}
+		status={dialog.kind === 'granting' && dialog.expiry.kind === 'until'
+			? dialog.expiry.status
+			: null}
 		stepUp="passkey"
 		{validate}
 		onconfirm={confirm}
@@ -400,11 +412,14 @@
 				<p>
 					Admin <span class="serial">{short(publicId)}</span> can use this as soon as you confirm.
 				</p>
-				{#if dialog.method === 'GrantPermission'}
-					<p class="banner warn">
-						With this one, they can give any permission to any other admin. Be sure you trust them.
-					</p>
-				{/if}
+				<div class="live-slot" role="alert" aria-atomic="true">
+					{#if dialog.method === 'GrantPermission'}
+						<p class="banner warn">
+							With this one, they can give any permission to any other admin. Be sure you trust
+							them.
+						</p>
+					{/if}
+				</div>
 			{:else if dialog.kind === 'revoking'}
 				<p>
 					Admin <span class="serial">{short(publicId)}</span> loses this at once: {meaningOf(
@@ -442,25 +457,24 @@
 			</label>
 			{#if grant.expiry.kind === 'until'}
 				{const until = $derived(grant.expiry)}
-				<Field label="Ends at (UTC)" error={until.error} hint={EXPIRY_HINT}>
-					{#snippet children(control)}
-						<input
-							{...control}
-							type="datetime-local"
-							required
-							min={utcLocal(nextWholeMinuteMs(grant.nowMs))}
-							max={utcLocal(maxExpiryMinuteMs(grant.nowMs))}
-							bind:value={until.raw}
-							oninput={() => (until.error = null)}
-						/>
-					{/snippet}
-				</Field>
-				<div class="row" role="group" aria-label="Quick expiry presets">
-					{#each PRESETS as preset (preset.label)}
-						<button type="button" class="compact" onclick={() => applyPreset(preset.offsetMs)}>
-							{preset.label}
-						</button>
-					{/each}
+				<div class="expiry-panel stack">
+					<UtcExpiryPicker
+						bind:value={until.raw}
+						defaultPreset={DEFAULT_PRESET.label}
+						bind:nowMs={grant.nowMs}
+						presets={PRESETS}
+						options={EXPIRY_OPTIONS}
+						maxHint={EXPIRY_MAX_HINT}
+						error={until.error}
+						oninput={() => {
+							until.error = null;
+							until.status = null;
+						}}
+						onpreset={(raw) => {
+							assert(raw.includes('T'), 'preset value must include a UTC time separator');
+							until.status = { text: `Expiry set to ${raw.replace('T', ' ')} UTC.` };
+						}}
+					/>
 				</div>
 			{/if}
 		{/if}
@@ -475,5 +489,12 @@
 	}
 	li {
 		padding: 8px 0;
+	}
+	.expiry-panel {
+		padding: 14px;
+		border: 1px solid var(--line);
+		border-radius: var(--radius);
+		background: var(--raised);
+		gap: 12px;
 	}
 </style>

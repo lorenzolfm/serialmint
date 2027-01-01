@@ -249,6 +249,7 @@ pub(crate) enum Action {
     PermissionsList {
         public_id: database::types::Uuidv7,
         after: Option<i64>,
+        status: Option<database::queries::admin_user_permissions::ListStatus>,
         json: bool,
     },
     PermissionsGrant {
@@ -625,15 +626,7 @@ fn parse_json_only(
     if contains_help(tail) {
         return Ok(ParsedAction::Help(help));
     }
-    let mut json = false;
-    for arg in tail {
-        match arg.as_str() {
-            "--json" => {
-                set_switch("--json", &mut json)?;
-            },
-            other => return Err(AdminParseError::unexpected(other)),
-        }
-    }
+    let json = parse_json_switch(tail)?;
     Ok(ParsedAction::authenticated(build(json)))
 }
 
@@ -752,6 +745,7 @@ fn parse_permissions(tail: &[String]) -> Result<ParsedAction, AdminParseError> {
             let public_id = parse_admin_public_id("public_id", public_id)?;
             let mut iter = rest.iter();
             let mut after = None;
+            let mut status = None;
             let mut json = false;
             while let Some(flag) = iter.next() {
                 match flag.as_str() {
@@ -760,13 +754,27 @@ fn parse_permissions(tail: &[String]) -> Result<ParsedAction, AdminParseError> {
                             parse_i64(flag, value)
                         })?;
                     },
+                    "--status" => {
+                        take_flag_value(
+                            &mut iter,
+                            flag,
+                            &mut status,
+                            "all, live, or past",
+                            parse_permission_status,
+                        )?;
+                    },
                     "--json" => {
                         set_switch("--json", &mut json)?;
                     },
                     other => return Err(AdminParseError::unexpected(other)),
                 }
             }
-            Ok(ParsedAction::authenticated(Action::PermissionsList { public_id, after, json }))
+            Ok(ParsedAction::authenticated(Action::PermissionsList {
+                public_id,
+                after,
+                status,
+                json,
+            }))
         },
         "grant" => {
             if contains_help(args) {
@@ -820,15 +828,7 @@ fn parse_permissions(tail: &[String]) -> Result<ParsedAction, AdminParseError> {
             let (method, rest) = take_positional(rest, "<method>")?;
             let public_id = parse_admin_public_id("public_id", public_id)?;
             let method = parse_permission_method(method)?;
-            let mut json = false;
-            for flag in rest {
-                match flag.as_str() {
-                    "--json" => {
-                        set_switch("--json", &mut json)?;
-                    },
-                    other => return Err(AdminParseError::unexpected(other)),
-                }
-            }
+            let json = parse_json_switch(rest)?;
             Ok(ParsedAction::authenticated(Action::PermissionsRevoke { public_id, method, json }))
         },
         "methods" => {
@@ -908,19 +908,7 @@ fn parse_mcp_tokens(tail: &[String]) -> Result<ParsedAction, AdminParseError> {
             }
             let (public_id, rest) = take_positional(args, "<public_id>")?;
             let public_id = parse_admin_public_id("public_id", public_id)?;
-            let mut yes = false;
-            let mut json = false;
-            for flag in rest {
-                match flag.as_str() {
-                    "--yes" => {
-                        set_switch("--yes", &mut yes)?;
-                    },
-                    "--json" => {
-                        set_switch("--json", &mut json)?;
-                    },
-                    other => return Err(AdminParseError::unexpected(other)),
-                }
-            }
+            let ConfirmationSwitches { yes, json } = parse_confirmation_switches(rest)?;
             Ok(ParsedAction::authenticated(Action::McpTokensRevoke { public_id, yes, json }))
         },
         other => Err(AdminParseError::unknown_subcommand(other)),
@@ -1040,7 +1028,6 @@ fn parse_crons(tail: &[String]) -> Result<ParsedAction, AdminParseError> {
             crate::commands::HelpTopic::AdminCrons,
         ),
         "enable" | "disable" => {
-            let disable = sub == "disable";
             let (key, flags) = take_positional(args, "<key>")?;
             let key = database::queries::cron_runs::KeyName::parse(key).ok_or_else(|| {
                 format!(
@@ -1048,20 +1035,13 @@ fn parse_crons(tail: &[String]) -> Result<ParsedAction, AdminParseError> {
                     handlers::grpc::admin::NOT_A_CRON_KEY,
                 )
             })?;
-            let mut yes = false;
-            let mut json = false;
-            for flag in flags {
-                match flag.as_str() {
-                    "--yes" if disable => {
-                        set_switch("--yes", &mut yes)?;
-                    },
-                    "--json" => {
-                        set_switch("--json", &mut json)?;
-                    },
-                    other => return Err(AdminParseError::unexpected(other)),
-                }
-            }
-            let switch = if disable { CronSwitch::Disable { yes } } else { CronSwitch::Enable };
+            let (switch, json) = if sub == "disable" {
+                let ConfirmationSwitches { yes, json } = parse_confirmation_switches(flags)?;
+                (CronSwitch::Disable { yes }, json)
+            } else {
+                assert_eq!(sub, "enable");
+                (CronSwitch::Enable, parse_json_switch(flags)?)
+            };
             Ok(ParsedAction::authenticated(Action::CronsSet {
                 key: key.as_str().to_owned(),
                 switch,
@@ -1521,6 +1501,37 @@ fn parse_order(value: &str) -> Result<crate::proto::admin::admin_log_order::Dire
     }
 }
 
+fn parse_permission_status(
+    value: &str,
+) -> Result<database::queries::admin_user_permissions::ListStatus, String> {
+    if value.eq_ignore_ascii_case("all") {
+        Ok(database::queries::admin_user_permissions::ListStatus::All)
+    } else if value.eq_ignore_ascii_case("live") {
+        Ok(database::queries::admin_user_permissions::ListStatus::Live)
+    } else if value.eq_ignore_ascii_case("past") {
+        Ok(database::queries::admin_user_permissions::ListStatus::Past)
+    } else {
+        Err(format!("--status {value}: expected all, live, or past"))
+    }
+}
+
+const fn proto_permission_status(
+    status: database::queries::admin_user_permissions::ListStatus,
+) -> crate::proto::admin::PermissionStatus {
+    let kind = match status {
+        database::queries::admin_user_permissions::ListStatus::All => {
+            crate::proto::admin::permission_status::Kind::All(())
+        },
+        database::queries::admin_user_permissions::ListStatus::Live => {
+            crate::proto::admin::permission_status::Kind::Live(())
+        },
+        database::queries::admin_user_permissions::ListStatus::Past => {
+            crate::proto::admin::permission_status::Kind::Past(())
+        },
+    };
+    crate::proto::admin::PermissionStatus { kind: Some(kind) }
+}
+
 const GRPC_CODE_NAMES: [&str; 17] = [
     "OK",
     "CANCELLED",
@@ -1866,19 +1877,7 @@ fn parse_messages(tail: &[String]) -> Result<ParsedAction, AdminParseError> {
             if id <= 0 {
                 return Err(format!("id {raw_id}: must be positive").into());
             }
-            let mut yes = false;
-            let mut json = false;
-            for flag in flags {
-                match flag.as_str() {
-                    "--yes" => {
-                        set_switch("--yes", &mut yes)?;
-                    },
-                    "--json" => {
-                        set_switch("--json", &mut json)?;
-                    },
-                    other => return Err(AdminParseError::unexpected(other)),
-                }
-            }
+            let ConfirmationSwitches { yes, json } = parse_confirmation_switches(flags)?;
             Ok(ParsedAction::authenticated(Action::MessagesRevive { id, yes, json }))
         },
         "dismiss" => {
@@ -1956,6 +1955,44 @@ fn set_switch(flag: &str, slot: &mut bool) -> Result<(), AdminParseError> {
     }
     *slot = true;
     Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ConfirmationSwitches {
+    yes: bool,
+    json: bool,
+}
+
+fn parse_json_switch(args: &[String]) -> Result<bool, AdminParseError> {
+    let mut json = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => {
+                set_switch("--json", &mut json)?;
+            },
+            other => return Err(AdminParseError::unexpected(other)),
+        }
+    }
+    assert_eq!(args.len(), usize::from(json));
+    Ok(json)
+}
+
+fn parse_confirmation_switches(args: &[String]) -> Result<ConfirmationSwitches, AdminParseError> {
+    let mut yes = false;
+    let mut json = false;
+    for arg in args {
+        match arg.as_str() {
+            "--yes" => {
+                set_switch("--yes", &mut yes)?;
+            },
+            "--json" => {
+                set_switch("--json", &mut json)?;
+            },
+            other => return Err(AdminParseError::unexpected(other)),
+        }
+    }
+    assert_eq!(args.len(), usize::from(yes) + usize::from(json));
+    Ok(ConfirmationSwitches { yes, json })
 }
 
 fn parse_i64(flag: &str, value: &str) -> Result<i64, String> {
@@ -2589,6 +2626,9 @@ fn argument_of(rpc: features::admin_permissions::Rpc, field: &str) -> Option<&'s
         )
         | (features::admin_permissions::Rpc::ListPendingMelts, "after.id" | "after.pending_at") => {
             Some("--after")
+        },
+        (features::admin_permissions::Rpc::ListPermissions, "status" | "status.kind") => {
+            Some("--status")
         },
         (features::admin_permissions::Rpc::SetCronEnabled, "key") => Some("<key>"),
         (features::admin_permissions::Rpc::RotateKeyset, "unit") => Some("--unit"),
@@ -3637,11 +3677,11 @@ async fn run_authenticated(
             session.call(request, AdminClient::remove_totp).await?;
             io.write_line("totp removed")?;
         },
-        Action::PermissionsList { public_id, after, json } => {
+        Action::PermissionsList { public_id, after, status, json } => {
             let request = crate::proto::admin::ListPermissionsRequest {
                 public_id: public_id.to_string(),
                 after,
-                status: None,
+                status: status.map(proto_permission_status),
             };
             let response = session.call(request, AdminClient::list_permissions).await?;
             write_permissions_list(io.out, &response, json)?;
@@ -6328,6 +6368,7 @@ mod tests {
             crate::admin_cli::Action::PermissionsList {
                 public_id: uid_v7,
                 after: None,
+                status: None,
                 json: false,
             }
         );
@@ -6336,6 +6377,7 @@ mod tests {
             crate::admin_cli::Action::PermissionsList {
                 public_id: uid_v7,
                 after: Some(9),
+                status: None,
                 json: false,
             }
         );
@@ -7101,6 +7143,7 @@ mod tests {
             (&["whoami", "--endpoint"], true),
             (&["list", "--after"], true),
             (&["permissions", "list", uid, "--after"], true),
+            (&["permissions", "list", uid, "--status"], true),
             (&["controls", "set", "--mint-disabled"], true),
             (&["controls", "set", "--motd"], false),
             (&["keysets", "rotate", "--unit"], true),
@@ -7836,7 +7879,12 @@ mod tests {
             (
                 &["permissions", "list", uid],
                 "",
-                &[("public_id", "<public_id>"), ("after", "--after")],
+                &[
+                    ("public_id", "<public_id>"),
+                    ("after", "--after"),
+                    ("status", "--status"),
+                    ("status.kind", "--status"),
+                ],
                 "",
             ),
             (
@@ -10977,6 +11025,7 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             crate::admin_cli::Action::PermissionsList {
                 public_id: uid_v7,
                 after: Some(9),
+                status: None,
                 json: true,
             }
         );
@@ -11162,6 +11211,77 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
             let error = crate::admin_cli::parse(&words(flag_first)).unwrap_err();
             assert!(error.starts_with(reason), "{flag_first:?}: {error}");
         }
+    }
+
+    #[test]
+    fn switch_parsers_handle_valid_repeated_disallowed_and_unknown_arguments() {
+        assert_eq!(crate::admin_cli::parse_json_switch(&words(&[])), Ok(false));
+        assert_eq!(crate::admin_cli::parse_json_switch(&words(&["--json"])), Ok(true));
+        assert_eq!(
+            crate::admin_cli::parse_json_switch(&words(&["--yes"])),
+            Err(crate::admin_cli::AdminParseError::UnrecognizedOption("--yes".to_owned()))
+        );
+        assert_eq!(
+            crate::admin_cli::parse_json_switch(&words(&["--yes", "--yes"])),
+            Err(crate::admin_cli::AdminParseError::UnrecognizedOption("--yes".to_owned()))
+        );
+        assert_eq!(
+            crate::admin_cli::parse_json_switch(&words(&["--json", "--json"])),
+            Err(crate::admin_cli::AdminParseError::Repeated("--json".to_owned()))
+        );
+        assert_eq!(
+            crate::admin_cli::parse_json_switch(&words(&["--json", "--bad", "--json"])),
+            Err(crate::admin_cli::AdminParseError::UnrecognizedOption("--bad".to_owned()))
+        );
+        assert_eq!(
+            crate::admin_cli::parse_json_switch(&words(&["--json", "--json", "--bad"])),
+            Err(crate::admin_cli::AdminParseError::Repeated("--json".to_owned()))
+        );
+        assert_eq!(
+            crate::admin_cli::parse_json_switch(&words(&["extra"])),
+            Err(crate::admin_cli::AdminParseError::UnexpectedArgument("extra".to_owned()))
+        );
+
+        assert_eq!(
+            crate::admin_cli::parse_confirmation_switches(&words(&[])),
+            Ok(crate::admin_cli::ConfirmationSwitches { yes: false, json: false })
+        );
+        assert_eq!(
+            crate::admin_cli::parse_confirmation_switches(&words(&["--json"])),
+            Ok(crate::admin_cli::ConfirmationSwitches { yes: false, json: true })
+        );
+        assert_eq!(
+            crate::admin_cli::parse_confirmation_switches(&words(&["--yes"])),
+            Ok(crate::admin_cli::ConfirmationSwitches { yes: true, json: false })
+        );
+        assert_eq!(
+            crate::admin_cli::parse_confirmation_switches(&words(&["--yes", "--json"])),
+            Ok(crate::admin_cli::ConfirmationSwitches { yes: true, json: true })
+        );
+        assert_eq!(
+            crate::admin_cli::parse_confirmation_switches(&words(&["--json", "--yes"])),
+            Ok(crate::admin_cli::ConfirmationSwitches { yes: true, json: true })
+        );
+        assert_eq!(
+            crate::admin_cli::parse_confirmation_switches(&words(&["--yes", "--yes"])),
+            Err(crate::admin_cli::AdminParseError::Repeated("--yes".to_owned()))
+        );
+        assert_eq!(
+            crate::admin_cli::parse_confirmation_switches(&words(&["--json", "--json"])),
+            Err(crate::admin_cli::AdminParseError::Repeated("--json".to_owned()))
+        );
+        assert_eq!(
+            crate::admin_cli::parse_confirmation_switches(&words(&["--json", "--bad", "--json"])),
+            Err(crate::admin_cli::AdminParseError::UnrecognizedOption("--bad".to_owned()))
+        );
+        assert_eq!(
+            crate::admin_cli::parse_confirmation_switches(&words(&["--json", "--json", "--bad"])),
+            Err(crate::admin_cli::AdminParseError::Repeated("--json".to_owned()))
+        );
+        assert_eq!(
+            crate::admin_cli::parse_confirmation_switches(&words(&["extra"])),
+            Err(crate::admin_cli::AdminParseError::UnexpectedArgument("extra".to_owned()))
+        );
     }
 
     #[test]
@@ -14117,5 +14237,230 @@ T/tm9XaNIau30Iey5weUC939zM/WrtADFg==
         assert_eq!(logs_desc.after, None);
         assert_eq!(logs_desc.before, Some(13));
         assert_eq!(logs_desc.page_size, Some(1));
+    }
+
+    #[test]
+    fn parses_permissions_list_status_flag_and_rejects_invalid_or_duplicate_values() {
+        let uid = "01955555-5555-7555-8555-555555555555";
+        let uid_v7 =
+            database::types::Uuidv7::try_from(uuid::Uuid::try_parse(uid).unwrap()).unwrap();
+
+        for (raw, expected) in [
+            ("all", database::queries::admin_user_permissions::ListStatus::All),
+            ("ALL", database::queries::admin_user_permissions::ListStatus::All),
+            ("live", database::queries::admin_user_permissions::ListStatus::Live),
+            ("Live", database::queries::admin_user_permissions::ListStatus::Live),
+            ("past", database::queries::admin_user_permissions::ListStatus::Past),
+            ("PAST", database::queries::admin_user_permissions::ListStatus::Past),
+        ] {
+            assert_eq!(
+                parse_authenticated(&["permissions", "list", uid, "--status", raw]),
+                crate::admin_cli::Action::PermissionsList {
+                    public_id: uid_v7,
+                    after: None,
+                    status: Some(expected),
+                    json: false,
+                }
+            );
+        }
+
+        assert_eq!(
+            parse_authenticated(&[
+                "permissions",
+                "list",
+                uid,
+                "--after",
+                "12",
+                "--status",
+                "live",
+                "--json",
+            ]),
+            crate::admin_cli::Action::PermissionsList {
+                public_id: uid_v7,
+                after: Some(12),
+                status: Some(database::queries::admin_user_permissions::ListStatus::Live),
+                json: true,
+            }
+        );
+
+        let missing =
+            crate::admin_cli::parse(&words(&["permissions", "list", uid, "--status"])).unwrap_err();
+        assert!(missing.contains("--status"), "{missing}");
+        assert!(missing.contains("all, live, or past"), "{missing}");
+
+        let invalid =
+            crate::admin_cli::parse(&words(&["permissions", "list", uid, "--status", "retired"]))
+                .unwrap_err();
+        assert!(invalid.contains("--status retired: expected all, live, or past"), "{invalid}");
+
+        let empty = crate::admin_cli::parse(&words(&["permissions", "list", uid, "--status", ""]))
+            .unwrap_err();
+        assert!(empty.contains("--status : expected all, live, or past"), "{empty}");
+
+        let repeated = crate::admin_cli::parse(&words(&[
+            "permissions",
+            "list",
+            uid,
+            "--status",
+            "live",
+            "--status",
+            "past",
+        ]))
+        .unwrap_err();
+        assert!(repeated.contains("--status"), "{repeated}");
+        assert!(repeated.contains("once"), "{repeated}");
+
+        for field in ["status", "status.kind"] {
+            assert_eq!(
+                crate::admin_cli::argument_of(
+                    features::admin_permissions::Rpc::ListPermissions,
+                    field,
+                ),
+                Some("--status"),
+                "{field}",
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn mock_grpc_forwards_permissions_list_status_filter() {
+        #[derive(Clone)]
+        struct PermissionsMock {
+            captured:
+                std::sync::Arc<std::sync::Mutex<Vec<crate::proto::admin::ListPermissionsRequest>>>,
+        }
+
+        impl tonic::server::NamedService for PermissionsMock {
+            const NAME: &'static str = "serialmint.admin.v1.AdminService";
+        }
+
+        impl tower::Service<tonic::codegen::http::Request<tonic::body::Body>> for PermissionsMock {
+            type Response = tonic::codegen::http::Response<tonic::body::Body>;
+            type Error = std::convert::Infallible;
+            type Future = std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>,
+            >;
+
+            fn poll_ready(
+                &mut self,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Result<(), Self::Error>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+
+            fn call(
+                &mut self,
+                req: tonic::codegen::http::Request<tonic::body::Body>,
+            ) -> Self::Future {
+                let captured = std::sync::Arc::clone(&self.captured);
+                Box::pin(async move {
+                    let path = req.uri().path().to_owned();
+                    let body_bytes =
+                        axum::body::to_bytes(axum::body::Body::new(req.into_body()), 64 * 1024)
+                            .await
+                            .unwrap();
+                    assert!(body_bytes.len() >= 5, "short gRPC frame: {}", body_bytes.len());
+                    assert_eq!(body_bytes[0], 0, "unexpected compressed gRPC frame");
+                    let frame_len = usize::try_from(u32::from_be_bytes([
+                        body_bytes[1],
+                        body_bytes[2],
+                        body_bytes[3],
+                        body_bytes[4],
+                    ]))
+                    .unwrap();
+                    assert_eq!(body_bytes.len(), 5 + frame_len);
+                    let payload = &body_bytes[5..];
+                    let reply_bytes = match path.as_str() {
+                        "/serialmint.admin.v1.AdminService/ListPermissions" => {
+                            let decoded: crate::proto::admin::ListPermissionsRequest =
+                                prost::Message::decode(payload).unwrap();
+                            captured.lock().unwrap().push(decoded);
+                            let msg = crate::proto::admin::ListPermissionsResponse::default();
+                            prost::Message::encode_to_vec(&msg)
+                        },
+                        other => {
+                            return Ok(tonic::Status::unimplemented(other).into_http());
+                        },
+                    };
+                    let mut framed = Vec::with_capacity(5 + reply_bytes.len());
+                    framed.push(0);
+                    framed.extend_from_slice(
+                        &u32::try_from(reply_bytes.len()).unwrap().to_be_bytes(),
+                    );
+                    framed.extend_from_slice(&reply_bytes);
+                    let response = tonic::codegen::http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/grpc")
+                        .header("grpc-status", "0")
+                        .body(tonic::body::Body::new(axum::body::Body::from(framed)))
+                        .unwrap();
+                    Ok(response)
+                })
+            }
+        }
+
+        let dir = test_directory("permissions-status-mock");
+        let token_path = dir.join("session.token");
+        crate::admin_cli::write_session_token(&token_path, "test-token").unwrap();
+
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mock = PermissionsMock { captured: std::sync::Arc::clone(&captured) };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        let (shutdown, stopped) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(mock)
+                .serve_with_incoming_shutdown(incoming, async { stopped.await.unwrap() })
+                .await
+        });
+
+        let endpoint: crate::admin_cli::AdminEndpoint = addr.to_string().parse().unwrap();
+        let uid = "01955555-5555-7555-8555-555555555555";
+
+        for args in [
+            &["permissions", "list", uid][..],
+            &["permissions", "list", uid, "--status", "all"][..],
+            &["permissions", "list", uid, "--status", "live"][..],
+            &["permissions", "list", uid, "--status", "past"][..],
+            &["permissions", "list", uid, "--after", "12", "--status", "live"][..],
+        ] {
+            let (_, _, exit) =
+                run_cli_with_exit_code(&endpoint, &token_path, args, "").await.unwrap();
+            assert_eq!(exit, std::process::ExitCode::SUCCESS);
+        }
+
+        shutdown.send(()).unwrap();
+        server.await.unwrap().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 5);
+        for request in requests.iter() {
+            assert_eq!(request.public_id, uid);
+        }
+        assert_eq!(requests[0].after, None);
+        assert!(requests[0].status.is_none());
+        assert_eq!(requests[1].after, None);
+        assert!(matches!(
+            requests[1].status.as_ref().and_then(|status| status.kind.as_ref()),
+            Some(crate::proto::admin::permission_status::Kind::All(())),
+        ));
+        assert_eq!(requests[2].after, None);
+        assert!(matches!(
+            requests[2].status.as_ref().and_then(|status| status.kind.as_ref()),
+            Some(crate::proto::admin::permission_status::Kind::Live(())),
+        ));
+        assert_eq!(requests[3].after, None);
+        assert!(matches!(
+            requests[3].status.as_ref().and_then(|status| status.kind.as_ref()),
+            Some(crate::proto::admin::permission_status::Kind::Past(())),
+        ));
+        assert_eq!(requests[4].after, Some(12));
+        assert!(matches!(
+            requests[4].status.as_ref().and_then(|status| status.kind.as_ref()),
+            Some(crate::proto::admin::permission_status::Kind::Live(())),
+        ));
     }
 }

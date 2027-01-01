@@ -45,7 +45,7 @@ test('create dialog prefills 7 days, shows live UTC clock, and supports presets'
 	const until = within(modal).getByLabelText<HTMLInputElement>('Ends at (UTC)');
 	expect(until.value).toBe('2027-01-02T08:45');
 	expect(until.min).toBe('2026-12-26T08:46');
-	expect(until.max).toBe('2027-01-25T08:44');
+	expect(until.max).toBe('2027-01-25T08:45');
 	expect(modal.textContent).toContain('Times are in UTC · Now: 2026-12-26 08:45 UTC');
 
 	const oneDay = within(modal).getByRole('button', { name: '1 day' });
@@ -59,12 +59,18 @@ test('create dialog prefills 7 days, shows live UTC clock, and supports presets'
 	expect(sevenDays.getAttribute('aria-pressed')).toBe('false');
 
 	await fireEvent.click(thirtyDays);
-	expect(until.value).toBe('2027-01-25T08:44');
+	expect(until.value).toBe('2027-01-25T08:45');
 	expect(until.value <= until.max).toBe(true);
 	expect(thirtyDays.getAttribute('aria-pressed')).toBe('true');
 
 	await vi.advanceTimersByTimeAsync(60_000);
 	expect(modal.textContent).toContain('Times are in UTC · Now: 2026-12-26 08:46 UTC');
+	expect(thirtyDays.getAttribute('aria-pressed')).toBe('true');
+
+	await type('Ends at (UTC)', '2027-01-10T08:45', modal);
+	expect(oneDay.getAttribute('aria-pressed')).toBe('false');
+	expect(sevenDays.getAttribute('aria-pressed')).toBe('false');
+	expect(thirtyDays.getAttribute('aria-pressed')).toBe('false');
 });
 
 test('out-of-range expiry shows alert and blocks passkeyProof before submission', async () => {
@@ -493,4 +499,108 @@ test('invalid MCP token inputs show inline errors without running passkey step-u
 	expect(nameInput.getAttribute('aria-invalid')).toBe('true');
 	expect(document.activeElement).toBe(nameInput);
 	expect(descriptionOf(nameInput)[0]).toMatch(/^Start with a letter or digit/);
+});
+
+test('token rows link to View calls for all states when ListMcpCalls is granted', async () => {
+	const cases = [
+		{ publicId: 'tok_active', name: 'ops-active' },
+		{ publicId: 'tok_expired', name: 'ops-expired' },
+		{ publicId: 'tok_revoked', name: 'ops-revoked' }
+	] as const;
+
+	await signedIn(['ListMcpTokens', 'ListMcpCalls', 'RevokeMcpToken'], {
+		listMcpTokens: () => ({
+			tokens: [
+				{
+					publicId: 'tok_active',
+					name: 'ops-active',
+					createdAt: at('2026-12-01T00:00:00Z'),
+					createdBy: ME,
+					expiresAt: at('2026-12-30T00:00:00Z'),
+					state: { case: 'active' as const, value: {} as Record<string, never> }
+				},
+				{
+					publicId: 'tok_expired',
+					name: 'ops-expired',
+					createdAt: at('2026-11-01T00:00:00Z'),
+					createdBy: ME,
+					expiresAt: at('2026-11-30T00:00:00Z'),
+					state: { case: 'expired' as const, value: {} as Record<string, never> }
+				},
+				{
+					publicId: 'tok_revoked',
+					name: 'ops-revoked',
+					createdAt: at('2026-11-01T00:00:00Z'),
+					createdBy: ME,
+					expiresAt: at('2026-12-30T00:00:00Z'),
+					state: {
+						case: 'revoked',
+						value: { at: at('2026-12-05T00:00:00Z'), by: ME }
+					}
+				}
+			]
+		})
+	});
+	render(McpTokens);
+	await screen.findByText('ops-active');
+
+	for (const token of cases) {
+		const link = screen.getByRole('link', { name: `View calls for ${token.name}` });
+		expect(link.getAttribute('href')).toBe(`/mcp-calls?token=${token.publicId}`);
+	}
+	expect(screen.getByRole('button', { name: 'Revoke ops-active' })).toBeTruthy();
+	expect(screen.getByRole('button', { name: 'Revoke ops-expired' })).toBeTruthy();
+	expect(screen.queryByRole('button', { name: 'Revoke ops-revoked' })).toBeNull();
+});
+
+test('Actions column shows with ListMcpCalls only and hides without actions', async () => {
+	const token = {
+		publicId: 'tok_only_calls',
+		name: 'readonly-agent',
+		createdAt: at('2026-12-01T00:00:00Z'),
+		createdBy: ME,
+		expiresAt: at('2026-12-30T00:00:00Z'),
+		state: { case: 'active' as const, value: {} }
+	};
+
+	await signedIn(['ListMcpTokens', 'ListMcpCalls'], {
+		listMcpTokens: () => ({ tokens: [token] })
+	});
+	const withCalls = render(McpTokens);
+	await screen.findByText('readonly-agent');
+
+	expect(screen.getByRole('columnheader', { name: 'Actions' })).toBeTruthy();
+	const link = screen.getByRole('link', { name: 'View calls for readonly-agent' });
+	expect(link.getAttribute('href')).toBe('/mcp-calls?token=tok_only_calls');
+	expect(screen.queryByRole('button', { name: /Revoke/ })).toBeNull();
+	withCalls.unmount();
+
+	await signedIn(['ListMcpTokens'], {
+		listMcpTokens: () => ({ tokens: [token] })
+	});
+	render(McpTokens);
+	await screen.findByText('readonly-agent');
+	expect(screen.queryByRole('columnheader', { name: 'Actions' })).toBeNull();
+	expect(screen.queryByRole('link', { name: /View calls/ })).toBeNull();
+	expect(screen.queryByRole('button', { name: /Revoke/ })).toBeNull();
+});
+
+test('omits View calls link when a token has a blank public ID', async () => {
+	await signedIn(['ListMcpTokens', 'ListMcpCalls'], {
+		listMcpTokens: () => ({
+			tokens: [
+				{
+					publicId: '   ',
+					name: 'blank-id-token',
+					createdAt: at('2026-12-01T00:00:00Z'),
+					createdBy: ME,
+					expiresAt: at('2026-12-30T00:00:00Z'),
+					state: { case: 'active' as const, value: {} }
+				}
+			]
+		})
+	});
+	render(McpTokens);
+	await screen.findByText('blank-id-token');
+	expect(screen.queryByRole('link', { name: /View calls/ })).toBeNull();
 });

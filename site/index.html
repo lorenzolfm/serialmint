@@ -35,6 +35,14 @@ content="serialmint in heavy dark letters on mint green. One copper coin dots on
 <a href="#mcp">MCP</a>
 <a href="#admin">Admin panel</a>
 <a href="https://github.com/lorenzolfm/serialmint">GitHub</a>
+<button id="coin-toggle" type="button" hidden>
+<svg class="motion-icon" aria-hidden="true" viewBox="0 0 12 12" width="12" height="12">
+<rect class="icon-pause" x="2" y="1.5" width="2.5" height="9" rx="0.5"></rect>
+<rect class="icon-pause" x="7.5" y="1.5" width="2.5" height="9" rx="0.5"></rect>
+<polygon class="icon-play" points="2.5,1.5 10.5,6 2.5,10.5"></polygon>
+</svg>
+<span class="motion-label">Pause motion</span>
+</button>
 </nav>
 </div>
 <h1 data-coin="serial mint"><span>serial</span><span>mint</span></h1>
@@ -46,7 +54,6 @@ software to run your own.</p>
 <p class="actions">
 <a class="button" href="#run">Run it</a>
 <a class="button quiet" href="https://github.com/lorenzolfm/serialmint">Read the code</a>
-<button class="button quiet" id="coin-toggle" type="button" hidden>Pause animation</button>
 </p>
 </div>
 </div>
@@ -113,7 +120,9 @@ alt="The admin dashboard. The mint is solvent: it holds 385,784 sat more than it
 <h2 data-coin="opinionated">Why opinionated?</h2>
 <p class="say">Because we’ve made the big choices for you. You won’t find a setting for them.</p>
 
-<h3 class="only" data-coin="only."><s>SQLite</s> <s>MySQL</s> <s>Redis</s> <s>Kafka</s>
+<h3 class="only" data-coin="only."><span class="hush">Not </span><s>SQLite</s><span
+class="hush">,</span> <s>MySQL</s><span class="hush">,</span> <s>Redis</s><span
+class="hush">, or</span> <s>Kafka</s><span class="hush">.</span>
 <strong>Postgres only.</strong></h3>
 <p>Postgres is a database: it’s where the mint keeps its books. We picked one and use it for
 everything, so there’s less to install and less to look after.</p>
@@ -154,7 +163,7 @@ send in the same coin at the same moment.</p>
 <p class="reply lost">Refused. This coin was already spent.</p>
 </div>
 </div>
-<p class="hush" id="outcome" role="status"></p>
+<p class="hush" id="outcome" role="status" aria-atomic="true"></p>
 <p>There’s one coin on this page, and it’s only ever in one place. The mint works the same way. It
 writes every coin it takes in a list, and the list can’t hold the same coin twice. That’s been true
 since day one. Our tests send one coin in 8 times at once, and it goes through once.</p>
@@ -233,6 +242,9 @@ href="https://github.com/cashubtc/nuts/blob/main/legacy/12.md">12</a></th>
 href="https://github.com/cashubtc/nuts/blob/main/legacy/14.md">14</a></th>
 <td>Coins locked with a secret and a deadline</td></tr>
 <tr><th scope="row"><a class="number"
+href="https://github.com/cashubtc/nuts/blob/main/15.md">15</a></th>
+<td>Paying one invoice from several mints</td></tr>
+<tr><th scope="row"><a class="number"
 href="https://github.com/cashubtc/nuts/blob/main/legacy/17.md">17</a></th>
 <td>Live updates, without asking again and again</td></tr>
 <tr><th scope="row"><a class="number"
@@ -254,9 +266,6 @@ href="https://github.com/cashubtc/nuts/blob/main/legacy/23.md">23</a></th>
 <tr><th scope="row"><a class="number"
 href="https://github.com/cashubtc/nuts/blob/main/02.md">02</a></th>
 <td>The newest kind of key, version 3, from December 2026</td></tr>
-<tr><th scope="row"><a class="number"
-href="https://github.com/cashubtc/nuts/blob/main/15.md">15</a></th>
-<td>Paying one invoice from several mints</td></tr>
 <tr><th scope="row"><a class="number"
 href="https://github.com/cashubtc/nuts/blob/main/21.md">21</a></th>
 <td>Mints that ask you to log in</td></tr>
@@ -283,13 +292,15 @@ nothing to do for them.</p>
 <section class="run" id="run">
 <h2 data-coin="it">Run it</h2>
 <div class="copy">
+<div class="commands-frame">
 <pre class="commands" id="commands" tabindex="0" role="region"
 aria-label="Install commands"><code>git clone https://github.com/lorenzolfm/serialmint.git
 cd serialmint
 nix run .#dev -- up</code></pre>
-<button type="button" data-copy="commands" data-status="copy-status" hidden>Copy</button>
-<p class="hush" id="copy-status" role="status" aria-atomic="true"></p>
 </div>
+<button type="button" data-copy="commands" data-status="copy-status" hidden>Copy</button>
+</div>
+<p class="copy-status hush" id="copy-status" role="status" aria-atomic="true"></p>
 <p>This part is for whoever sets it up. You need Nix, and a Bitcoin Lightning node that runs LND.
 These commands download serialmint and start its database.
 <a href="https://github.com/lorenzolfm/serialmint#generate-secrets-and-boot">The README</a> has the

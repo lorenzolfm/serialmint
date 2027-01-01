@@ -234,7 +234,8 @@ describe('Paged', () => {
 		const loadingNext = paged.next();
 		paged.first.snapshot = {
 			data: { rows: ['replaced'], next: 'c9' },
-			loadedAtMilliseconds: Date.now()
+			loadedAtMilliseconds: Date.now(),
+			source: 'refresh'
 		};
 
 		page2.resolve({ rows: ['stale-p2'], next: undefined });

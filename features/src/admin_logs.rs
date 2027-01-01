@@ -215,7 +215,7 @@ fn is_mutation(name: &str) -> bool {
     }
 }
 
-fn mutations() -> impl Iterator<Item = database::queries::admin_logs::MethodName> {
+pub fn known_methods() -> impl Iterator<Item = database::queries::admin_logs::MethodName> {
     let current = crate::admin_permissions::Rpc::ALL
         .into_iter()
         .map(|rpc| database::queries::admin_logs::MethodName::from(rpc.method()));
@@ -225,7 +225,11 @@ fn mutations() -> impl Iterator<Item = database::queries::admin_logs::MethodName
             database::queries::admin_logs::MethodName::parse(name)
                 .unwrap_or_else(|error| unreachable!("{name}: {error}"))
         });
-    current.chain(retired).filter(|method| is_mutation(method.as_str()))
+    current.chain(retired)
+}
+
+fn mutations() -> impl Iterator<Item = database::queries::admin_logs::MethodName> {
+    known_methods().filter(|method| is_mutation(method.as_str()))
 }
 
 fn expand_methods(

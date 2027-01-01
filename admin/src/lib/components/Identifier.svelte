@@ -54,7 +54,7 @@
 	button {
 		position: relative;
 		min-height: 24px;
-		padding: 0 6px;
+		padding: 3px 6px;
 		font-size: 12px;
 	}
 </style>

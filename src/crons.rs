@@ -805,45 +805,46 @@ async fn check_solvency_once_with_metrics(
     metrics.uncovered_deficit.record(uncovered_deficit_satoshis, &[]);
     metrics.solvent.record(u64::from(solvent), &[]);
 
-    match evaluation.status() {
-        features::solvency::SolvencyStatus::LimboCovered { deficit_satoshis } => {
-            tracing::warn!(
+    macro_rules! log_solvency {
+        ($level:ident, $report:expr, $evaluation:expr, $($rest:tt)+) => {{
+            let report: &features::solvency::SolvencyReport = &$report;
+            let evaluation: &features::solvency::SolvencyEvaluation = &$evaluation;
+            tracing::event!(
+                tracing::Level::$level,
                 total_outstanding_satoshis = report.total_outstanding_satoshis,
                 paid_unminted_satoshis = report.paid_unminted_satoshis,
                 pending_melt_amount_satoshis = report.pending_melt_amount_satoshis,
                 pending_melt_fee_reserve_satoshis = report.pending_melt_fee_reserve_satoshis,
                 total_liabilities_satoshis = report.total_liabilities_satoshis,
-                total_reserves_satoshis,
-                channel_limbo_satoshis = reserves.channel_limbo_satoshis,
+                total_reserves_satoshis = evaluation.total_reserves_satoshis(),
+                channel_limbo_satoshis = evaluation.reserves().channel_limbo_satoshis,
+                $($rest)+
+            );
+        }};
+    }
+
+    match evaluation.status() {
+        features::solvency::SolvencyStatus::LimboCovered { deficit_satoshis } => {
+            log_solvency!(
+                WARN,
+                report,
+                evaluation,
                 deficit_satoshis = deficit_satoshis.get(),
                 uncovered_deficit_satoshis = 0_u64,
                 "mint liquid reserves below liabilities, covered by channel limbo balance"
             );
         },
         features::solvency::SolvencyStatus::Solvent => {
-            tracing::debug!(
-                total_outstanding_satoshis = report.total_outstanding_satoshis,
-                paid_unminted_satoshis = report.paid_unminted_satoshis,
-                pending_melt_amount_satoshis = report.pending_melt_amount_satoshis,
-                pending_melt_fee_reserve_satoshis = report.pending_melt_fee_reserve_satoshis,
-                total_liabilities_satoshis = report.total_liabilities_satoshis,
-                total_reserves_satoshis,
-                channel_limbo_satoshis = reserves.channel_limbo_satoshis,
-                "mint solvency check passed"
-            );
+            log_solvency!(DEBUG, report, evaluation, "mint solvency check passed");
         },
         features::solvency::SolvencyStatus::Insolvent {
             deficit_satoshis,
             uncovered_deficit_satoshis,
         } => {
-            tracing::error!(
-                total_outstanding_satoshis = report.total_outstanding_satoshis,
-                paid_unminted_satoshis = report.paid_unminted_satoshis,
-                pending_melt_amount_satoshis = report.pending_melt_amount_satoshis,
-                pending_melt_fee_reserve_satoshis = report.pending_melt_fee_reserve_satoshis,
-                total_liabilities_satoshis = report.total_liabilities_satoshis,
-                total_reserves_satoshis,
-                channel_limbo_satoshis = reserves.channel_limbo_satoshis,
+            log_solvency!(
+                ERROR,
+                report,
+                evaluation,
                 deficit_satoshis,
                 uncovered_deficit_satoshis,
                 ledger_anomalies,
@@ -1795,7 +1796,13 @@ mod tests {
             let proof_4 = test_proof(mint_keys, &keyset, 4, &format!("{index}-4"));
             let sent = database::within(
                 database::Budget::of(2),
-                features::melt::melt(pool, mint_keys, quote_id, vec![proof_8, proof_4], Vec::new()),
+                features::melt::melt(
+                    pool,
+                    mint_keys,
+                    quote_id,
+                    features::swap::SwapBatch::try_from_vec(vec![proof_8, proof_4]).unwrap(),
+                    features::swap::QueryBatch::try_from_vec(Vec::new()).unwrap(),
+                ),
             )
             .await
             .unwrap();
@@ -2398,7 +2405,13 @@ mod tests {
                 let hashed_secret = cashu::hash_to_curve(proof.secret.as_str().as_bytes()).unwrap();
                 let features::melt::MeltOutcome::Sent { quote } = database::within(
                     database::Budget::of(2),
-                    features::melt::melt(&pool, &mint_keys, quote_id, vec![proof], Vec::new()),
+                    features::melt::melt(
+                        &pool,
+                        &mint_keys,
+                        quote_id,
+                        features::swap::SwapBatch::try_from_vec(vec![proof]).unwrap(),
+                        features::swap::QueryBatch::try_from_vec(Vec::new()).unwrap(),
+                    ),
                 )
                 .await
                 .unwrap() else {
@@ -3081,9 +3094,29 @@ mod tests {
     }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
+    enum CapturedValue {
+        U64(u64),
+        Str(String),
+        Debug(String),
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
     struct CapturedEvent {
         level: tracing::Level,
         message: String,
+        fields: std::collections::BTreeMap<String, CapturedValue>,
+    }
+
+    fn event_fields(
+        entries: &[(&str, CapturedValue)],
+    ) -> std::collections::BTreeMap<String, CapturedValue> {
+        let mut fields = std::collections::BTreeMap::new();
+        for (key, value) in entries {
+            let previous = fields.insert((*key).to_owned(), value.clone());
+            assert!(previous.is_none(), "duplicate expected tracing field `{key}`");
+        }
+        assert_eq!(fields.len(), entries.len());
+        fields
     }
 
     #[derive(Clone)]
@@ -3107,18 +3140,44 @@ mod tests {
         }
     }
 
-    struct MessageRecorder(Option<String>);
+    #[derive(Default)]
+    struct EventRecorder {
+        message: Option<String>,
+        fields: std::collections::BTreeMap<String, CapturedValue>,
+    }
 
-    impl tracing::field::Visit for MessageRecorder {
+    impl EventRecorder {
+        fn record_field(&mut self, field: &tracing::field::Field, value: CapturedValue) {
+            assert_ne!(field.name(), "message");
+            let previous = self.fields.insert(field.name().to_owned(), value);
+            assert!(previous.is_none(), "duplicate tracing field `{}`", field.name());
+        }
+
+        fn record_message(&mut self, message: String) {
+            let previous = self.message.replace(message);
+            assert!(previous.is_none(), "duplicate tracing event message");
+        }
+    }
+
+    impl tracing::field::Visit for EventRecorder {
+        fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+            self.record_field(field, CapturedValue::U64(value));
+        }
+
         fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
             if field.name() == "message" {
-                self.0 = Some(value.to_owned());
+                self.record_message(value.to_owned());
+            } else {
+                self.record_field(field, CapturedValue::Str(value.to_owned()));
             }
         }
 
         fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            let formatted = format!("{value:?}");
             if field.name() == "message" {
-                self.0 = Some(format!("{value:?}"));
+                self.record_message(formatted);
+            } else {
+                self.record_field(field, CapturedValue::Debug(formatted));
             }
         }
     }
@@ -3132,11 +3191,13 @@ mod tests {
             if event.metadata().target() != "serialmint::crons" {
                 return;
             }
-            let mut recorder = MessageRecorder(None);
+            let mut recorder = EventRecorder::default();
             event.record(&mut recorder);
+            let message = recorder.message.expect("captured tracing event must record a message");
             self.events.lock().unwrap().push(CapturedEvent {
                 level: *event.metadata().level(),
-                message: recorder.0.unwrap_or_default(),
+                message,
+                fields: recorder.fields,
             });
         }
     }
@@ -3175,6 +3236,15 @@ mod tests {
             vec![CapturedEvent {
                 level: tracing::Level::DEBUG,
                 message: "mint solvency check passed".to_owned(),
+                fields: event_fields(&[
+                    ("total_outstanding_satoshis", CapturedValue::U64(16)),
+                    ("paid_unminted_satoshis", CapturedValue::U64(0)),
+                    ("pending_melt_amount_satoshis", CapturedValue::U64(0)),
+                    ("pending_melt_fee_reserve_satoshis", CapturedValue::U64(0)),
+                    ("total_liabilities_satoshis", CapturedValue::U64(16)),
+                    ("total_reserves_satoshis", CapturedValue::U64(20)),
+                    ("channel_limbo_satoshis", CapturedValue::U64(0)),
+                ]),
             }]
         );
         let collected = harness.collect();
@@ -3233,6 +3303,17 @@ mod tests {
                 level: tracing::Level::WARN,
                 message: "mint liquid reserves below liabilities, covered by channel limbo balance"
                     .to_owned(),
+                fields: event_fields(&[
+                    ("total_outstanding_satoshis", CapturedValue::U64(16)),
+                    ("paid_unminted_satoshis", CapturedValue::U64(0)),
+                    ("pending_melt_amount_satoshis", CapturedValue::U64(0)),
+                    ("pending_melt_fee_reserve_satoshis", CapturedValue::U64(0)),
+                    ("total_liabilities_satoshis", CapturedValue::U64(16)),
+                    ("total_reserves_satoshis", CapturedValue::U64(10)),
+                    ("channel_limbo_satoshis", CapturedValue::U64(6)),
+                    ("deficit_satoshis", CapturedValue::U64(6)),
+                    ("uncovered_deficit_satoshis", CapturedValue::U64(0)),
+                ]),
             }]
         );
         let limbo_collected = limbo_harness.collect();
@@ -3273,6 +3354,18 @@ mod tests {
             vec![CapturedEvent {
                 level: tracing::Level::ERROR,
                 message: "mint solvency check failed".to_owned(),
+                fields: event_fields(&[
+                    ("total_outstanding_satoshis", CapturedValue::U64(16)),
+                    ("paid_unminted_satoshis", CapturedValue::U64(0)),
+                    ("pending_melt_amount_satoshis", CapturedValue::U64(0)),
+                    ("pending_melt_fee_reserve_satoshis", CapturedValue::U64(0)),
+                    ("total_liabilities_satoshis", CapturedValue::U64(16)),
+                    ("total_reserves_satoshis", CapturedValue::U64(10)),
+                    ("channel_limbo_satoshis", CapturedValue::U64(2)),
+                    ("deficit_satoshis", CapturedValue::U64(6)),
+                    ("uncovered_deficit_satoshis", CapturedValue::U64(4)),
+                    ("ledger_anomalies", CapturedValue::U64(0)),
+                ]),
             }]
         );
         let deficit_collected = deficit_harness.collect();
@@ -3372,6 +3465,20 @@ mod tests {
         )
         .await
         .unwrap();
+        pg.execute(
+            "INSERT INTO melt_quotes (
+                quote_sha256, unit, amount, fee_reserve, request, payment_hash,
+                created_at, expires_at, pending_at, pay_message_id, paid_at, fee_paid,
+                preimage, state_version
+            ) VALUES (
+                decode(repeat('ef', 32), 'hex'), 'sat', 11, 3, 'lnbcrt11n1p000000q',
+                decode(repeat('fe', 32), 'hex'), now(), now() + interval '1 hour',
+                now(), 1, NULL, NULL, NULL, 1
+            )",
+            &[],
+        )
+        .await
+        .unwrap();
         drop(pg);
         pg_task.await.unwrap().unwrap();
 
@@ -3397,6 +3504,7 @@ mod tests {
         assert_eq!(anomalous_limbo_checked.deficit_satoshis, 20);
         assert_eq!(anomalous_limbo_checked.uncovered_deficit_satoshis, 0);
         assert_eq!(anomalous_limbo_checked.ledger_anomalies, 1);
+        let keyset_hex = keyset.keyset_id().to_hex();
         assert_eq!(
             anomalous_limbo_events.events(),
             vec![
@@ -3404,10 +3512,29 @@ mod tests {
                     level: tracing::Level::ERROR,
                     message: "mint ledger anomaly detected: spent proofs exceed issued signatures"
                         .to_owned(),
+                    fields: event_fields(&[
+                        ("keyset_id", CapturedValue::Debug(keyset_hex)),
+                        ("unit", CapturedValue::Str("sat".to_owned())),
+                        ("issued_satoshis", CapturedValue::U64(16)),
+                        ("spent_satoshis", CapturedValue::U64(64)),
+                        ("excess_spent_satoshis", CapturedValue::U64(48)),
+                    ]),
                 },
                 CapturedEvent {
                     level: tracing::Level::ERROR,
                     message: "mint solvency check failed".to_owned(),
+                    fields: event_fields(&[
+                        ("total_outstanding_satoshis", CapturedValue::U64(0)),
+                        ("paid_unminted_satoshis", CapturedValue::U64(20)),
+                        ("pending_melt_amount_satoshis", CapturedValue::U64(11)),
+                        ("pending_melt_fee_reserve_satoshis", CapturedValue::U64(3)),
+                        ("total_liabilities_satoshis", CapturedValue::U64(20)),
+                        ("total_reserves_satoshis", CapturedValue::U64(0)),
+                        ("channel_limbo_satoshis", CapturedValue::U64(20)),
+                        ("deficit_satoshis", CapturedValue::U64(20)),
+                        ("uncovered_deficit_satoshis", CapturedValue::U64(0)),
+                        ("ledger_anomalies", CapturedValue::U64(1)),
+                    ]),
                 },
             ]
         );

@@ -132,7 +132,7 @@
 							{/if}
 						</dl>
 						<details>
-							<summary>Contents</summary>
+							<summary>Contents<span class="hush">{` for message ${message.id}`}</span></summary>
 							<ScrollRegion as="pre" label="Message {message.id} contents">
 								{redactJson(message.payload)}
 							</ScrollRegion>
@@ -191,6 +191,7 @@
 		min-width: 0;
 	}
 	summary {
+		position: relative;
 		font-weight: 600;
 		font-size: 14px;
 		cursor: pointer;

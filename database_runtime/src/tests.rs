@@ -213,12 +213,13 @@ async fn postgres_probe_reports_capacity_recovery_pred_locks_and_privileges() {
     assert!(!ro_probe.can_create_in_schema);
     let mut missing = ro_probe.missing_write_privileges;
     missing.sort_unstable();
-    let mut required =
-        crate::lock::CORE_WRITES.map(|(table, privilege)| format!("{table} ({privilege})"));
+    let mut required: Vec<String> = crate::lock::core_write_pairs()
+        .map(|(table, privilege)| format!("{table} ({privilege})"))
+        .collect();
     required.sort_unstable();
     assert_eq!(missing, required);
 
-    for (table, privilege) in crate::lock::CORE_WRITES {
+    for (table, privilege) in crate::lock::core_write_pairs() {
         client.batch_execute(&format!("GRANT {privilege} ON {table} TO {role}")).await.unwrap();
     }
     let granted = ro_sessions.probe_postgres().await.unwrap();
@@ -243,10 +244,8 @@ async fn postgres_probe_reports_missing_tables_and_schema_create_on_unmigrated_d
         tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
     tokio::spawn(connection);
 
-    let mut expected_tables: Vec<String> =
-        crate::lock::CORE_WRITES.into_iter().map(|(table, _)| table.to_owned()).collect();
-    expected_tables.sort_unstable();
-    expected_tables.dedup();
+    let expected_tables: Vec<String> =
+        crate::lock::CORE_WRITES.iter().map(|entry| entry.table.to_owned()).collect();
 
     let (sessions, _close) = crate::Sessions::new(test_database.database_url());
     let probe = sessions.probe_postgres().await.unwrap();
@@ -287,6 +286,54 @@ async fn postgres_probe_reports_missing_tables_and_schema_create_on_unmigrated_d
         ))
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn core_writes_covers_every_migrated_table() {
+    let test_database = crate::testing::test_database().await;
+    let (client, connection) =
+        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+
+    let rows = client
+        .query(
+            "SELECT tablename \
+             FROM pg_tables \
+             WHERE schemaname = current_schema() \
+             ORDER BY tablename",
+            &[],
+        )
+        .await
+        .unwrap();
+    let row_count = rows.len();
+    let mut migrated: std::collections::BTreeSet<String> =
+        rows.into_iter().map(|row| row.get::<_, String>(0)).collect();
+    assert_eq!(migrated.len(), row_count);
+    assert!(
+        migrated.remove(crate::lock::MIGRATIONS_TABLE),
+        "expected migrations table {} in current_schema()",
+        crate::lock::MIGRATIONS_TABLE,
+    );
+    assert_ne!(migrated.len(), 0);
+
+    for pair in crate::lock::CORE_WRITES.windows(2) {
+        assert!(
+            pair[0].table < pair[1].table,
+            "CORE_WRITES must be strictly sorted without duplicates: {} >= {}",
+            pair[0].table,
+            pair[1].table,
+        );
+    }
+    let covered: std::collections::BTreeSet<String> =
+        crate::lock::CORE_WRITES.iter().map(|entry| entry.table.to_owned()).collect();
+    assert_eq!(covered.len(), crate::lock::CORE_WRITES.len());
+
+    let missing: Vec<&str> = migrated.difference(&covered).map(String::as_str).collect();
+    let unexpected: Vec<&str> = covered.difference(&migrated).map(String::as_str).collect();
+    assert_eq!(
+        migrated, covered,
+        "schema drift detected: missing={missing:?}, unexpected={unexpected:?}",
+    );
 }
 
 #[diesel::expression::functions::declare_sql_function]

@@ -8,6 +8,7 @@
 	import MoreRows from '#lib/components/MoreRows.svelte';
 	import PageHead from '#lib/components/PageHead.svelte';
 	import RefreshButton from '#lib/components/RefreshButton.svelte';
+	import ScrollRegion from '#lib/components/ScrollRegion.svelte';
 	import { api } from '#lib/api/client.ts';
 	import { ago, dateTime, plural, sats } from '#lib/format.ts';
 	import { OutboxState } from '#lib/gen/serialmint/admin/v1/admin_pb.ts';
@@ -76,11 +77,13 @@
 </PageHead>
 
 <Gate needs="ListPendingMelts">
-	{#if stuck > 0}
-		<p class="banner warn">
-			{plural(stuck, 'melt')} may need you. Look up the payment in LND first.
-		</p>
-	{/if}
+	<div class="live-slot" role="status" aria-atomic="true">
+		{#if stuck > 0}
+			<p class="banner warn">
+				{plural(stuck, 'melt')} may need you. Look up the payment in LND first.
+			</p>
+		{/if}
+	</div>
 	<section class="card" aria-label="Pending melts">
 		<Loadable
 			of={melts.first}
@@ -90,7 +93,7 @@
 			retry={melts.refresh}
 		>
 			{#snippet children(page)}
-				<div class="scroll">
+				<ScrollRegion label="Pending melts table">
 					<table>
 						<thead>
 							<tr>
@@ -105,10 +108,10 @@
 						<tbody>
 							{#each page.rows as melt (melt.id)}
 								<tr>
-									<td>
+									<th scope="row">
 										<Identifier value={melt.paymentHash} label="payment hash for melt {melt.id}" />
 										<p class="small soft">Melt {melt.id}, message {melt.payMessageId}</p>
-									</td>
+									</th>
 									<td class="num">{sats(melt.amount)}</td>
 									<td class="num">{sats(melt.feeReserve)}</td>
 									<td>
@@ -144,7 +147,7 @@
 							{/each}
 						</tbody>
 					</table>
-				</div>
+				</ScrollRegion>
 			{/snippet}
 		</Loadable>
 		<MoreRows of={melts} />

@@ -565,7 +565,7 @@ async fn quote_rate_limits_enforce_per_ip_and_global_budgets_and_honor_trusted_p
     for resource in &finished {
         for scope in resource.scope_metrics() {
             for metric in scope.metrics() {
-                if metric.name() != handlers::rest::RATE_LIMITED_METRIC {
+                if metric.name() != telemetry::QUOTE_RATE_LIMITED_METRIC {
                     continue;
                 }
                 let opentelemetry_sdk::metrics::data::AggregatedMetrics::U64(

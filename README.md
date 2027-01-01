@@ -140,7 +140,7 @@ budget is an error.
 | `POST /v1/mint/quote/bolt11` | 04, 20, 23 | 3 | Ask for an invoice to pay. Rate limited. |
 | `GET /v1/mint/quote/bolt11/{quote}` | 04, 23 | 1 | `UNPAID`, `PAID` or `ISSUED`. |
 | `POST /v1/mint/bolt11` | 04, 12, 20 | 3 | Sign outputs for a paid quote. |
-| `POST /v1/melt/quote/bolt11` | 05, 23 | 1 | Price the payment of an invoice. Rate limited. |
+| `POST /v1/melt/quote/bolt11` | 05, 15, 23 | 1 | Price the payment of an invoice. Rate limited. |
 | `GET /v1/melt/quote/bolt11/{quote}` | 05, 23 | 1 | `UNPAID`, `PENDING` or `PAID`. |
 | `POST /v1/melt/bolt11` | 05, 08, 12 | 4 | Pay with proofs, return change. Rate limited. |
 | `POST /v1/swap` | 03, 12 | 3 | Exchange proofs for new signatures. |
@@ -174,14 +174,20 @@ request holds at most 100 inputs, outputs or keys to look up.
 | 11 | Locks to one or more public keys, with a locktime and refund keys. |
 | 12 | A DLEQ proof on every signature, which a wallet can check offline. |
 | 14 | Locks to a hash, with a locktime and refund keys. |
+| 15 | Paying part of a Bolt11 invoice alongside other mints. |
 | 17 | WebSocket subscriptions. |
 | 19 | Safe retries of mint, melt and swap requests. |
 | 20 | Mint quotes locked to their owner's public key. |
 | 23 | The Bolt11 method for quotes. |
 
-Not supported: paying one invoice across several melts (NUT-15,
-[#46](https://github.com/lorenzolfm/serialmint/issues/46)), units other than `sat`, and Lightning
-nodes other than LND.
+To split a fixed-amount invoice across mints, the invoice must advertise `basic_mpp`.
+Include `"options": {"mpp": {"amount": 9501}}`
+in the melt quote request for a share of 9,501 msat. The mint quotes 10 sat and reserves fees
+on that amount. It asks LND for a route for exactly 9,501 msat and sends one part with the
+invoice total and payment secret. The wallet submits the melts together so the recipient can
+settle them all. Each mint can have only one pending or paid melt for that payment hash.
+
+Only the `sat` unit and LND are supported.
 
 ### How the Mint Protects Its State
 

@@ -21,6 +21,7 @@ pub use crate::era::Era;
 pub use crate::era::Legacy;
 pub use crate::era::Modern;
 pub use crate::era::Revision;
+#[cfg(feature = "testing")]
 pub use crate::id::Id;
 pub use crate::message::Arguments;
 pub use crate::message::Header;
