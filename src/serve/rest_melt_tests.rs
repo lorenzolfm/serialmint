@@ -618,19 +618,35 @@ async fn unknown_is_not_failed_and_only_definite_failure_frees_pending_proofs() 
             .unwrap();
     lightning.set_tracked_payment(
         payment_hash,
-        serialmint::lightning::PaymentState::Failed {
-            created_at: Some(pending_at - time::Duration::seconds(6)),
-        },
+        serialmint::lightning::PaymentState::Failed { created_at: None },
     );
-    let check_stale_failed = served.settle_pending_melts(std::time::Duration::ZERO).await.unwrap();
-    assert_eq!(check_stale_failed.failed, 0);
-    assert_eq!(check_stale_failed.still_pending, 1);
+    let check_missing_ts = served.settle_pending_melts(std::time::Duration::ZERO).await.unwrap();
+    assert_eq!(check_missing_ts.failed, 0);
+    assert_eq!(check_missing_ts.still_pending, 1);
 
     lightning.set_tracked_payment(
         payment_hash,
         serialmint::lightning::PaymentState::Failed {
             created_at: Some(pending_at - time::Duration::seconds(5)),
         },
+    );
+    let check_stale_5s = served.settle_pending_melts(std::time::Duration::ZERO).await.unwrap();
+    assert_eq!(check_stale_5s.failed, 0);
+    assert_eq!(check_stale_5s.still_pending, 1);
+
+    lightning.set_tracked_payment(
+        payment_hash,
+        serialmint::lightning::PaymentState::Failed {
+            created_at: Some(pending_at - time::Duration::seconds(1)),
+        },
+    );
+    let check_stale_1s = served.settle_pending_melts(std::time::Duration::ZERO).await.unwrap();
+    assert_eq!(check_stale_1s.failed, 0);
+    assert_eq!(check_stale_1s.still_pending, 1);
+
+    lightning.set_tracked_payment(
+        payment_hash,
+        serialmint::lightning::PaymentState::Failed { created_at: Some(pending_at) },
     );
     let check_failed = served.settle_pending_melts(std::time::Duration::ZERO).await.unwrap();
     assert_eq!(check_failed.failed, 1);
@@ -1009,7 +1025,9 @@ async fn admin_lists_pending_melts_revives_dead_pay_requested_and_expire_quotes_
 
     lightning.set_tracked_payment(
         payment_hash,
-        serialmint::lightning::PaymentState::Failed { created_at: None },
+        serialmint::lightning::PaymentState::Failed {
+            created_at: Some(serialmint::clock::now_utc()),
+        },
     );
     let dispatch_live = served.settle_pending_melts(std::time::Duration::ZERO).await.unwrap();
     assert_eq!(dispatch_live.failed, 0);

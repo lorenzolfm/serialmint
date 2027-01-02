@@ -3002,9 +3002,10 @@ impl Lightning for FakeLightning {
                     Ok(PaymentOutcome::Succeeded { preimage, fee_paid_satoshis })
                 },
                 FakePaymentBehavior::Fail => {
+                    let now = state.now_override.unwrap_or_else(crate::clock::now_utc);
                     state.tracked_payments.extend([(
                         request.payment_hash,
-                        PaymentState::Failed { created_at: None },
+                        PaymentState::Failed { created_at: Some(now) },
                     )]);
                     Ok(PaymentOutcome::Failed)
                 },

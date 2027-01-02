@@ -401,8 +401,15 @@ pub async fn settle_pending_melts_once(
                     | features::melt::SettleOutcome::NotFound => {},
                 }
             },
+            (Ok(crate::lightning::PaymentState::Failed { created_at: None }), _) => {
+                tracing::warn!(
+                    payment_hash = %quote.payment_hash().to_hex(),
+                    "node reported a failed payment with no creation time; leaving melt pending"
+                );
+                still_pending += 1;
+            },
             (Ok(crate::lightning::PaymentState::Failed { created_at: Some(at) }), _)
-                if at + time::Duration::seconds(5) < quote.pending_at() =>
+                if at < quote.pending_at() =>
             {
                 tracing::warn!(
                     payment_hash = %quote.payment_hash().to_hex(),
@@ -410,7 +417,7 @@ pub async fn settle_pending_melts_once(
                 );
                 still_pending += 1;
             },
-            (Ok(state @ crate::lightning::PaymentState::Failed { .. }), _)
+            (Ok(state @ crate::lightning::PaymentState::Failed { created_at: Some(_) }), _)
             | (
                 Ok(state @ crate::lightning::PaymentState::NotFound),
                 database::queries::outbox::MessageState::Dead { .. },
@@ -2547,6 +2554,190 @@ mod tests {
         assert_eq!(states[1].state, features::swap::TokenState::Pending);
         assert_eq!(states[2].state, features::swap::TokenState::Pending);
         assert_eq!(states[3].state, features::swap::TokenState::Pending);
+    }
+
+    #[tokio::test]
+    async fn settle_pending_melts_fails_closed_on_missing_or_pre_pending_failure_timestamps() {
+        const START_UNIX: i64 = 1_762_650_000;
+        let test_database = database::testing::test_database().await;
+        let current = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(START_UNIX));
+        let current_for_clock = std::sync::Arc::clone(&current);
+        let clock = std::sync::Arc::new(move || {
+            time::OffsetDateTime::from_unix_timestamp(
+                current_for_clock.load(std::sync::atomic::Ordering::SeqCst),
+            )
+            .unwrap()
+        });
+        let (database, _close) = database_runtime::Database::build_with_clock(
+            test_database.database_url(),
+            database_runtime::PoolOptions::new(
+                "crons-fail-closed-ts-test",
+                std::num::NonZeroU16::new(2).unwrap(),
+                database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap(),
+            ),
+            clock,
+            database::Budgeting::Required,
+        );
+        let pool = database.pool();
+        let mint_keys =
+            std::sync::Arc::new(features::keysets::MintKeys::new(cashu::testing::seed()).unwrap());
+        let features::keysets::BootOutcome::CreatedInitial(keyset) =
+            database::within(database::Budget::of(1), features::keysets::boot(&pool, &mint_keys))
+                .await
+                .unwrap()
+        else {
+            panic!("expected CreatedInitial");
+        };
+        let lightning = std::sync::Arc::new(crate::lightning::FakeLightning::new());
+        let lightning_client: std::sync::Arc<dyn crate::lightning::Lightning> = lightning.clone();
+        let context = crate::cron::Context {
+            database: database.clone(),
+            lightning: lightning_client,
+            mint_keys: std::sync::Arc::clone(&mint_keys),
+            paying_account: None,
+            mint_limits: features::mint::MintLimits::DEFAULT,
+        };
+        let (stop, _guard) = stop::new();
+        let node_info = lightning.node_info_snapshot();
+        let create_pending = |seed_byte: u8, label: &'static str| {
+            let pool = pool.clone();
+            let mint_keys = std::sync::Arc::clone(&mint_keys);
+            async move {
+                let preimage =
+                    database::queries::melt_quotes::PaymentPreimage::new([seed_byte; 32]);
+                let invoice = test_melt_invoice(preimage, u64::try_from(START_UNIX).unwrap());
+                let features::melt::QuoteOutcome::Quoted { quote_id, .. } = database::within(
+                    database::Budget::of(1),
+                    features::melt::quote(
+                        &pool,
+                        database::queries::keysets::MintUnit::Sat,
+                        invoice,
+                        None,
+                        &node_info,
+                    ),
+                )
+                .await
+                .unwrap() else {
+                    panic!("expected Quoted");
+                };
+                let proof = test_proof(&mint_keys, &keyset, 16, label);
+                let hashed_secret = cashu::hash_to_curve(proof.secret.as_str().as_bytes()).unwrap();
+                let features::melt::MeltOutcome::Sent { quote } = database::within(
+                    database::Budget::of(2),
+                    features::melt::melt(
+                        &pool,
+                        &mint_keys,
+                        quote_id,
+                        features::swap::SwapBatch::try_from_vec(vec![proof]).unwrap(),
+                        features::swap::QueryBatch::try_from_vec(Vec::new()).unwrap(),
+                    ),
+                )
+                .await
+                .unwrap() else {
+                    panic!("expected Sent");
+                };
+                let database::queries::melt_quotes::MeltQuoteState::Pending {
+                    pay_message_id, ..
+                } = quote.state()
+                else {
+                    panic!("expected Pending");
+                };
+                (quote_id, preimage.payment_hash(), pay_message_id, hashed_secret)
+            }
+        };
+
+        let (missing_id, missing_hash, missing_msg, missing_y) =
+            create_pending(0x71, "missing-ts").await;
+        let (stale_id, stale_hash, stale_msg, stale_y) = create_pending(0x72, "stale-1s").await;
+        let (exact_id, exact_hash, exact_msg, exact_y) = create_pending(0x73, "exact-ts").await;
+
+        let pending_at = time::OffsetDateTime::from_unix_timestamp(START_UNIX).unwrap();
+        lightning.set_tracked_payment(
+            missing_hash,
+            crate::lightning::PaymentState::Failed { created_at: None },
+        );
+        lightning.set_tracked_payment(
+            stale_hash,
+            crate::lightning::PaymentState::Failed {
+                created_at: Some(pending_at - time::Duration::seconds(1)),
+            },
+        );
+        lightning.set_tracked_payment(
+            exact_hash,
+            crate::lightning::PaymentState::Failed { created_at: Some(pending_at) },
+        );
+
+        let (pg, connection) =
+            tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+        let pg_task = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        for msg_id in [*missing_msg, *stale_msg, *exact_msg] {
+            pg.execute("DELETE FROM outbox WHERE id = $1", &[&msg_id]).await.unwrap();
+        }
+        drop(pg);
+        pg_task.abort();
+
+        current.store(
+            START_UNIX + i64::try_from(features::melt::PENDING_SETTLE_AGE.as_secs()).unwrap() + 5,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+
+        let checked = database::within(
+            database::Budget::of(1 + 2 * features::melt::PENDING_SETTLE_BATCH_MAX.get()),
+            crate::crons::settle_pending_melts_once(
+                &context,
+                &stop,
+                features::melt::PENDING_SETTLE_AGE,
+                &crate::crons::PendingMeltsCursor::starting_after(None),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(checked.settled, 0);
+        assert_eq!(checked.failed, 1);
+        assert_eq!(checked.still_pending, 2);
+
+        for pending_id in [missing_id, stale_id] {
+            let features::melt::FindQuoteOutcome::Found(found) = database::within(
+                database::Budget::of(1),
+                features::melt::find_quote(&pool, pending_id),
+            )
+            .await
+            .unwrap() else {
+                panic!("expected pending quote Found");
+            };
+            assert!(matches!(
+                found.quote.state(),
+                database::queries::melt_quotes::MeltQuoteState::Pending { .. }
+            ));
+        }
+
+        let features::melt::FindQuoteOutcome::Found(exact_found) =
+            database::within(database::Budget::of(1), features::melt::find_quote(&pool, exact_id))
+                .await
+                .unwrap()
+        else {
+            panic!("expected exact_found Found");
+        };
+        assert!(matches!(
+            exact_found.quote.state(),
+            database::queries::melt_quotes::MeltQuoteState::Unpaid
+        ));
+
+        let states = database::within(
+            database::Budget::of(1),
+            features::swap::check_state(
+                &pool,
+                features::swap::QueryBatch::try_from_vec(vec![missing_y, stale_y, exact_y])
+                    .unwrap(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(states[0].state, features::swap::TokenState::Pending);
+        assert_eq!(states[1].state, features::swap::TokenState::Pending);
+        assert_eq!(states[2].state, features::swap::TokenState::Unspent);
     }
 
     #[tokio::test]
