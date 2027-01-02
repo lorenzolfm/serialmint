@@ -24,9 +24,14 @@ pub use crate::rest::ws::WsLimits;
 
 pub(crate) const BODY_MAX: std::num::NonZeroUsize = std::num::NonZeroUsize::new(64 * 1024).unwrap();
 
+pub(crate) const CHECK_STATE_BODY_MAX: std::num::NonZeroUsize =
+    std::num::NonZeroUsize::new(128 * 1024).unwrap();
+
 const PROOF_BATCH_BODY_MAX: std::num::NonZeroUsize =
     std::num::NonZeroUsize::new(512 * 1024).unwrap();
 
+const _: () = assert!(CHECK_STATE_BODY_MAX.get() > BODY_MAX.get());
+const _: () = assert!(CHECK_STATE_BODY_MAX.get() <= PROOF_BATCH_BODY_MAX.get());
 const _: () = assert!(PROOF_BATCH_BODY_MAX.get() > BODY_MAX.get());
 
 pub(crate) const PROBE_PATHS: [&str; 2] = ["/healthz", "/readyz"];

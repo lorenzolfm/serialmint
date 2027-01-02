@@ -5,6 +5,8 @@ const PARALLEL_WORKERS_MAX: usize = 4;
 const PARALLEL_HELPER_THREADS_MAX: std::num::NonZeroUsize =
     std::num::NonZeroUsize::new(64).unwrap();
 
+pub const CHECK_STATE_BATCH_MAX: usize = database::queries::proofs::CHECK_STATE_BATCH_MAX_USIZE;
+
 const _: () = assert!(PARALLEL_ITEMS_PER_WORKER > 0);
 const _: () = assert!(PARALLEL_WORKERS_MAX >= 1);
 const _: () = assert!(PARALLEL_HELPER_THREADS_MAX.get() >= PARALLEL_WORKERS_MAX);
@@ -12,6 +14,9 @@ const _: () = assert!(crate::keysets::ARRAY_LENGTH_MAX == 100);
 const _: () = assert!(crate::keysets::ARRAY_LENGTH_MAX_USIZE == 100);
 const _: () = assert!(database::queries::proofs::BATCH_MAX.get() == 100);
 const _: () = assert!(database::queries::proofs::BATCH_MAX_USIZE == 100);
+const _: () = assert!(database::queries::proofs::CHECK_STATE_BATCH_MAX.get() == 1000);
+const _: () = assert!(database::queries::proofs::CHECK_STATE_BATCH_MAX_USIZE == 1000);
+const _: () = assert!(CHECK_STATE_BATCH_MAX == 1000);
 const _: () = assert!(database::queries::blind_signatures::BATCH_MAX.get() == 100);
 const _: () = assert!(database::queries::blind_signatures::BATCH_MAX_USIZE == 100);
 const _: () = assert!(crate::keysets::ARRAY_LENGTH_MAX_USIZE <= cashu::INPUT_FEES_MAX);
@@ -30,6 +35,8 @@ pub type SwapBatch<T> =
 
 pub type QueryBatch<T> =
     database::queries::BoundedBatch<T, { crate::keysets::ARRAY_LENGTH_MAX_USIZE }>;
+
+pub type CheckStateBatch<T> = database::queries::BoundedBatch<T, CHECK_STATE_BATCH_MAX>;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProofInput {
@@ -581,14 +588,18 @@ fn run_batch_chunks_inline<C, I: Iterator<Item = C>, R>(
     results
 }
 
-pub(crate) fn run_batch_chunks<C: Send, I: Iterator<Item = C>, R: Send>(
+fn run_bounded_batch_chunks<const MAX: usize, C: Send, I: Iterator<Item = C>, R: Send>(
     item_count: usize,
     workers: BatchWorkers,
     make_chunks: impl FnOnce(usize) -> I,
     run_chunk: impl Fn(C) -> R + Sync,
 ) -> Vec<R> {
+    const {
+        assert!(MAX > 0);
+        assert!(MAX <= CHECK_STATE_BATCH_MAX);
+    }
     assert!(item_count > 0);
-    assert!(item_count <= crate::keysets::ARRAY_LENGTH_MAX_USIZE);
+    assert!(item_count <= MAX);
     assert!(workers.get() <= PARALLEL_WORKERS_MAX);
     if workers.get() == 1 {
         return run_batch_chunks_inline(item_count, make_chunks, run_chunk);
@@ -598,9 +609,10 @@ pub(crate) fn run_batch_chunks<C: Send, I: Iterator<Item = C>, R: Send>(
     };
     let chunk_size = item_count.div_ceil(workers.get());
     let mut chunks = make_chunks(chunk_size);
-    let first_chunk = chunks.next().unwrap_or_else(|| unreachable!("SwapBatch is never empty"));
+    let first_chunk = chunks.next().unwrap_or_else(|| unreachable!("batch is never empty"));
     let helper_chunks: Vec<C> = chunks.collect();
-    assert!(helper_chunks.len() < workers.get());
+    let helper_chunks_count = helper_chunks.len();
+    assert!(helper_chunks_count < workers.get());
 
     let run_chunk = &run_chunk;
     let mut helper_results: Vec<Option<R>> = helper_chunks.iter().map(|_| None).collect();
@@ -616,24 +628,44 @@ pub(crate) fn run_batch_chunks<C: Send, I: Iterator<Item = C>, R: Send>(
     results.extend(helper_results.into_iter().map(|result| {
         result.unwrap_or_else(|| unreachable!("the scope waits for every helper chunk"))
     }));
+    assert_eq!(results.len(), 1 + helper_chunks_count);
     assert!(results.len() <= workers.get());
     results
 }
 
-fn try_map_query_batch_with_workers<T: Send, U: Send, E: Send>(
-    batch: QueryBatch<T>,
+pub(crate) fn run_batch_chunks<C: Send, I: Iterator<Item = C>, R: Send>(
+    item_count: usize,
+    workers: BatchWorkers,
+    make_chunks: impl FnOnce(usize) -> I,
+    run_chunk: impl Fn(C) -> R + Sync,
+) -> Vec<R> {
+    assert!(item_count <= crate::keysets::ARRAY_LENGTH_MAX_USIZE);
+    run_bounded_batch_chunks::<{ crate::keysets::ARRAY_LENGTH_MAX_USIZE }, _, _, _>(
+        item_count,
+        workers,
+        make_chunks,
+        run_chunk,
+    )
+}
+
+fn try_map_bounded_batch_with_workers<const MAX: usize, T: Send, U: Send, E: Send>(
+    batch: database::queries::BoundedBatch<T, MAX>,
     workers: BatchWorkers,
     map: impl Fn(T) -> Result<U, E> + Sync,
-) -> Result<QueryBatch<U>, E> {
+) -> Result<database::queries::BoundedBatch<U, MAX>, E> {
+    const {
+        assert!(MAX > 0);
+        assert!(MAX <= CHECK_STATE_BATCH_MAX);
+    }
     let item_count = batch.len();
-    assert!(item_count <= crate::keysets::ARRAY_LENGTH_MAX_USIZE);
+    assert!(item_count <= MAX);
     if item_count == 0 || workers.get() == 1 {
         let mapped = batch.try_map_into(map)?;
         assert_eq!(mapped.len(), item_count);
         return Ok(mapped);
     }
     let map = &map;
-    let chunk_results = run_batch_chunks(
+    let chunk_results = run_bounded_batch_chunks::<MAX, _, _, _>(
         item_count,
         workers,
         move |chunk_size| {
@@ -656,8 +688,17 @@ fn try_map_query_batch_with_workers<T: Send, U: Send, E: Send>(
         mapped.extend(chunk_result?);
     }
     assert_eq!(mapped.len(), item_count);
-    Ok(QueryBatch::try_from_vec(mapped)
-        .unwrap_or_else(|_| unreachable!("try_map_query_batch preserves QueryBatch length")))
+    Ok(database::queries::BoundedBatch::try_from_vec(mapped)
+        .unwrap_or_else(|_| unreachable!("try_map_bounded_batch preserves BoundedBatch length")))
+}
+
+fn try_map_query_batch_with_workers<T: Send, U: Send, E: Send>(
+    batch: QueryBatch<T>,
+    workers: BatchWorkers,
+    map: impl Fn(T) -> Result<U, E> + Sync,
+) -> Result<QueryBatch<U>, E> {
+    assert!(batch.len() <= crate::keysets::ARRAY_LENGTH_MAX_USIZE);
+    try_map_bounded_batch_with_workers(batch, workers, map)
 }
 
 pub fn try_map_query_batch<T: Send, U: Send, E: Send>(
@@ -667,6 +708,17 @@ pub fn try_map_query_batch<T: Send, U: Send, E: Send>(
     let item_count = batch.len();
     let workers = available_batch_workers(item_count);
     let mapped = try_map_query_batch_with_workers(batch, workers, map)?;
+    assert_eq!(mapped.len(), item_count);
+    Ok(mapped)
+}
+
+pub fn try_map_check_state_batch<T: Send, U: Send, E: Send>(
+    batch: CheckStateBatch<T>,
+    map: impl Fn(T) -> Result<U, E> + Sync,
+) -> Result<CheckStateBatch<U>, E> {
+    let item_count = batch.len();
+    let workers = available_batch_workers(item_count);
+    let mapped = try_map_bounded_batch_with_workers(batch, workers, map)?;
     assert_eq!(mapped.len(), item_count);
     Ok(mapped)
 }
@@ -1383,19 +1435,24 @@ pub async fn watch_proof_states(
     hub.open_many_subscriber(database, hashed_secrets).await
 }
 
-async fn read_rows_by_point<Row, Query, Key>(
+async fn read_rows_by_point<const MAX: usize, Row, Query, Key>(
     database: &database::Pool,
-    points: &QueryBatch<cashu::Point>,
+    points: &database::queries::BoundedBatch<cashu::Point, MAX>,
     query: Query,
     key: Key,
 ) -> Result<std::collections::HashMap<cashu::Point, Row>, database::Error>
 where
     Query: AsyncFn(
         &mut database::ReadConnection<'_>,
-        &QueryBatch<cashu::Point>,
+        &database::queries::BoundedBatch<cashu::Point, MAX>,
     ) -> Result<Vec<Row>, database::Error>,
     Key: Fn(&Row) -> cashu::Point,
 {
+    const {
+        assert!(MAX > 0);
+        assert!(MAX <= CHECK_STATE_BATCH_MAX);
+    }
+    assert!(points.len() <= MAX);
     if points.is_empty() {
         return Ok(std::collections::HashMap::new());
     }
@@ -1409,8 +1466,8 @@ where
         }
     }
     assert!(unique.len() <= requested_count);
-    let unique = QueryBatch::try_from_vec(unique)
-        .unwrap_or_else(|_| unreachable!("deduplicated subset stays within ARRAY_LENGTH_MAX"));
+    let unique = database::queries::BoundedBatch::<cashu::Point, MAX>::try_from_vec(unique)
+        .unwrap_or_else(|_| unreachable!("deduplicated subset stays within batch bound"));
     let unique_count = unique.len();
 
     let found = database.read(async move |connection| query(connection, &unique).await).await?;
@@ -1427,7 +1484,7 @@ where
 
 pub async fn check_state(
     database: &database::Pool,
-    hashed_secrets: QueryBatch<cashu::Point>,
+    hashed_secrets: CheckStateBatch<cashu::Point>,
 ) -> Result<Vec<CheckedProofState>, database::Error> {
     let requested_count = hashed_secrets.len();
     let by_point = read_rows_by_point(
@@ -1511,6 +1568,10 @@ mod tests {
         crate::swap::QueryBatch::try_from_vec(items).unwrap()
     }
 
+    fn check_state_batch<T>(items: Vec<T>) -> crate::swap::CheckStateBatch<T> {
+        crate::swap::CheckStateBatch::try_from_vec(items).unwrap()
+    }
+
     fn scalar_from(byte: u8) -> cashu::Scalar {
         cashu::Scalar::from_bytes(&[byte; cashu::SCALAR_BYTES]).unwrap()
     }
@@ -1585,7 +1646,7 @@ mod tests {
             make_output(initial.keyset_id().get(), 4, "swapped-second", 13);
 
         let before =
-            crate::swap::check_state(&setup.database, query_batch(vec![input_hashed_secret]))
+            crate::swap::check_state(&setup.database, check_state_batch(vec![input_hashed_secret]))
                 .await
                 .unwrap();
         assert_eq!(before.len(), 1);
@@ -1628,7 +1689,7 @@ mod tests {
         }
 
         let after =
-            crate::swap::check_state(&setup.database, query_batch(vec![input_hashed_secret]))
+            crate::swap::check_state(&setup.database, check_state_batch(vec![input_hashed_secret]))
                 .await
                 .unwrap();
         assert_eq!(
@@ -1911,10 +1972,12 @@ mod tests {
             .unwrap(),
             crate::swap::SwapOutcome::Pending
         );
-        let checked_pending =
-            crate::swap::check_state(&setup.database, query_batch(vec![pending_hashed_secret]))
-                .await
-                .unwrap();
+        let checked_pending = crate::swap::check_state(
+            &setup.database,
+            check_state_batch(vec![pending_hashed_secret]),
+        )
+        .await
+        .unwrap();
         assert_eq!(checked_pending[0].state, crate::swap::TokenState::Pending);
 
         assert!(matches!(
@@ -1964,7 +2027,7 @@ mod tests {
         assert_eq!(
             database::within(
                 database::Budget::of(0),
-                crate::swap::check_state(&setup.database, query_batch(Vec::new())),
+                crate::swap::check_state(&setup.database, check_state_batch(Vec::new())),
             )
             .await
             .unwrap(),
@@ -2019,7 +2082,7 @@ mod tests {
             database::Budget::of(1),
             crate::swap::check_state(
                 &setup.database,
-                query_batch(vec![
+                check_state_batch(vec![
                     spent_hashed_secret,
                     unspent_hashed_secret,
                     spent_hashed_secret,
@@ -2578,9 +2641,10 @@ mod tests {
             "concurrent duplicate output must resolve via blinded_messages_pkey without 40001"
         );
 
-        let states = crate::swap::check_state(&setup.database, query_batch(raced_hashed_secrets))
-            .await
-            .unwrap();
+        let states =
+            crate::swap::check_state(&setup.database, check_state_batch(raced_hashed_secrets))
+                .await
+                .unwrap();
         let spent_count = states
             .iter()
             .filter(|entry| matches!(entry.state, crate::swap::TokenState::Spent { .. }))
@@ -3413,6 +3477,135 @@ mod tests {
                 assert_eq!(result, Err(expected_first));
             }
         }
+    }
+
+    #[test]
+    fn try_map_check_state_batch_handles_200_and_1000_items_with_bounded_workers() {
+        assert_eq!(crate::swap::CHECK_STATE_BATCH_MAX, 1000);
+        assert_eq!(
+            crate::swap::CheckStateBatch::try_from_vec(vec![0_usize; 1001]),
+            Err(database::queries::BatchTooLargeError { length: 1001, max: 1000 })
+        );
+
+        let two_hundred: Vec<usize> = (0..200).collect();
+        let workers_200 = crate::swap::batch_worker_count(two_hundred.len(), 16);
+        assert_eq!(workers_200.get(), crate::swap::PARALLEL_WORKERS_MAX);
+        let mapped_200 = crate::swap::try_map_check_state_batch(
+            check_state_batch(two_hundred.clone()),
+            |item| Ok::<_, usize>(item * 2 + 1),
+        )
+        .unwrap();
+        let expected_200: Vec<usize> = two_hundred.iter().map(|item| item * 2 + 1).collect();
+        assert_eq!(mapped_200.into_vec(), expected_200);
+
+        let thousand: Vec<usize> = (0..crate::swap::CHECK_STATE_BATCH_MAX).collect();
+        let workers_1000 = crate::swap::batch_worker_count(thousand.len(), 16);
+        assert_eq!(workers_1000.get(), crate::swap::PARALLEL_WORKERS_MAX);
+        let mapped_1000 =
+            crate::swap::try_map_check_state_batch(check_state_batch(thousand.clone()), |item| {
+                Ok::<_, usize>(item * 3 + 2)
+            })
+            .unwrap();
+        let expected_1000: Vec<usize> = thousand.iter().map(|item| item * 3 + 2).collect();
+        assert_eq!(mapped_1000.into_vec(), expected_1000);
+
+        let err = crate::swap::try_map_check_state_batch(check_state_batch(thousand), |item| {
+            if item == 199 || item == 777 { Err(item) } else { Ok(item) }
+        });
+        assert_eq!(err, Err(199));
+    }
+
+    #[tokio::test]
+    async fn check_state_handles_200_and_1000_batches_with_duplicates_and_order() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let keys = mint_keys();
+        let crate::keysets::BootOutcome::CreatedInitial(initial) =
+            crate::keysets::boot(&setup.database, &keys).await.unwrap()
+        else {
+            panic!("expected CreatedInitial");
+        };
+
+        let mut spent_proof = mint_proof_directly(&keys, &initial, 8, "large-checkstate-spent", 51);
+        let witness = database::queries::proofs::ProofWitness::try_from(
+            "{\"signatures\":[\"feedface\"]}".to_owned(),
+        )
+        .unwrap();
+        spent_proof.witness = Some(witness.clone());
+        let spent_y = cashu::hash_to_curve(b"large-checkstate-spent").unwrap();
+        let (out_a, _) = make_output(initial.keyset_id().get(), 4, "large-checkstate-out-a", 52);
+        let (out_b, _) = make_output(initial.keyset_id().get(), 4, "large-checkstate-out-b", 53);
+
+        let crate::swap::SwapOutcome::Swapped(_) = crate::swap::swap(
+            &setup.database,
+            &keys,
+            swap_batch(vec![spent_proof]),
+            swap_batch(vec![out_a, out_b]),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Swapped");
+        };
+
+        let mut nutshell_ys: Vec<cashu::Point> = (0..199_usize)
+            .map(|index| {
+                cashu::hash_to_curve(format!("nutshell-unspent-{index}").as_bytes()).unwrap()
+            })
+            .collect();
+        nutshell_ys.insert(100, spent_y);
+        assert_eq!(nutshell_ys.len(), 200);
+
+        let nutshell_states = database::within(
+            database::Budget::of(1),
+            crate::swap::check_state(&setup.database, check_state_batch(nutshell_ys.clone())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(nutshell_states.len(), 200);
+        for (index, (expected_y, entry)) in nutshell_ys.iter().zip(&nutshell_states).enumerate() {
+            assert_eq!(entry.hashed_secret, *expected_y);
+            if index == 100 {
+                assert_eq!(
+                    entry.state,
+                    crate::swap::TokenState::Spent { witness: Some(witness.clone()) }
+                );
+            } else {
+                assert_eq!(entry.state, crate::swap::TokenState::Unspent);
+            }
+        }
+
+        let mut cdk_ys: Vec<cashu::Point> = (0..997_usize)
+            .map(|index| cashu::hash_to_curve(format!("cdk-unspent-{index}").as_bytes()).unwrap())
+            .collect();
+        cdk_ys.insert(0, spent_y);
+        cdk_ys.insert(500, spent_y);
+        cdk_ys.push(cdk_ys[1]);
+        assert_eq!(cdk_ys.len(), crate::swap::CHECK_STATE_BATCH_MAX);
+
+        let cdk_states = database::within(
+            database::Budget::of(1),
+            crate::swap::check_state(&setup.database, check_state_batch(cdk_ys.clone())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cdk_states.len(), 1000);
+        for (index, (expected_y, entry)) in cdk_ys.iter().zip(&cdk_states).enumerate() {
+            assert_eq!(entry.hashed_secret, *expected_y);
+            if index == 0 || index == 500 {
+                assert_eq!(
+                    entry.state,
+                    crate::swap::TokenState::Spent { witness: Some(witness.clone()) }
+                );
+            } else {
+                assert_eq!(entry.state, crate::swap::TokenState::Unspent);
+            }
+        }
+
+        let mut over_limit = cdk_ys;
+        over_limit.push(spent_y);
+        assert_eq!(
+            crate::swap::CheckStateBatch::try_from_vec(over_limit),
+            Err(database::queries::BatchTooLargeError { length: 1001, max: 1000 })
+        );
     }
 
     #[test]

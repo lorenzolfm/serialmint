@@ -669,7 +669,7 @@ mod tests {
                 database::Budget::of(1),
                 features::swap::check_state(
                     &pool,
-                    features::swap::QueryBatch::try_from_vec(vec![hashed_secret]).unwrap(),
+                    features::swap::CheckStateBatch::try_from_vec(vec![hashed_secret]).unwrap(),
                 ),
             )
             .await
@@ -1334,7 +1334,7 @@ mod tests {
                 database::Budget::of(1),
                 features::swap::check_state(
                     &pool,
-                    features::swap::QueryBatch::try_from_vec(vec![hashed_secret]).unwrap(),
+                    features::swap::CheckStateBatch::try_from_vec(vec![hashed_secret]).unwrap(),
                 ),
             )
             .await

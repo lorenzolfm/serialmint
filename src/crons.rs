@@ -2532,7 +2532,7 @@ mod tests {
             database::Budget::of(1),
             features::swap::check_state(
                 &pool,
-                features::swap::QueryBatch::try_from_vec(vec![
+                features::swap::CheckStateBatch::try_from_vec(vec![
                     dead_unknown_y,
                     live_unknown_y,
                     dead_inflight_y,
