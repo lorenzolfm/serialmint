@@ -429,10 +429,13 @@ impl Subscribing {
         synced_at: time::OffsetDateTime,
         stop: &stop::Stop,
     ) -> SyncRefresh {
-        let Session::Listening { stream, .. } = &self.session else {
-            unreachable!("record_sync runs only while listening");
+        let Session::Listening { stream, sync: ListeningSync::Pending(pending_at), .. } =
+            &self.session
+        else {
+            unreachable!("record_sync runs only while listening with a pending sync");
         };
-        if stream.is_silent() {
+        assert_eq!(*pending_at, synced_at);
+        if !stream.is_answered() {
             return SyncRefresh::Silent;
         }
         let span = tracing::info_span!("mint settlement");
@@ -512,7 +515,7 @@ impl Subscribing {
             if let Some(received) = stream.try_next() {
                 return SyncRefresh::Received(received);
             }
-            if stream.is_silent() {
+            if !stream.is_answered() {
                 return SyncRefresh::Silent;
             }
             let pool = self.database.pool();

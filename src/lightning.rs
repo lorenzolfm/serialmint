@@ -55,6 +55,29 @@ const LIST_SCAN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4)
 
 const LIST_SCAN_REVERSE_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 
+#[derive(Clone, Copy)]
+struct InvoiceScanBudget {
+    total_timeout: std::time::Duration,
+    reverse_budget: std::time::Duration,
+}
+
+impl InvoiceScanBudget {
+    const fn new(total_timeout: std::time::Duration, reverse_budget: std::time::Duration) -> Self {
+        assert!(!reverse_budget.is_zero(), "reverse scan budget must be positive");
+        assert!(
+            reverse_budget.as_nanos() < total_timeout.as_nanos(),
+            "reverse scan budget must be under total timeout"
+        );
+        Self { total_timeout, reverse_budget }
+    }
+}
+
+const LIST_SCAN_BUDGET: InvoiceScanBudget =
+    InvoiceScanBudget::new(LIST_SCAN_TIMEOUT, LIST_SCAN_REVERSE_BUDGET);
+
+const SILENCE_CHECK_BUDGET: InvoiceScanBudget =
+    InvoiceScanBudget::new(SILENCE_CHECK_TIMEOUT, SILENCE_CHECK_REVERSE_BUDGET);
+
 pub const SETTLED_SYNC_TIMEOUT_MAX: std::time::Duration =
     match LIST_SCAN_TIMEOUT.checked_add(STREAM_OPEN_TIMEOUT) {
         Some(partial) => match partial.checked_add(STREAM_TOTAL_TIMEOUT) {
@@ -597,8 +620,8 @@ enum InvoiceStream {
 }
 
 impl InvoiceStream {
-    const fn is_silent(&self) -> bool {
-        matches!(self, Self::Silent(_))
+    const fn is_answered(&self) -> bool {
+        matches!(self, Self::Answered(_))
     }
 
     async fn answered(&mut self) -> Result<(), tonic::Status> {
@@ -611,7 +634,7 @@ impl InvoiceStream {
                 },
             }
         }
-        assert!(!self.is_silent());
+        assert!(!matches!(self, Self::Silent(_)));
         Ok(())
     }
 
@@ -623,6 +646,13 @@ impl InvoiceStream {
             Self::Silent(_) => unreachable!("answered leaves no silent stream"),
         }
     }
+}
+
+#[cfg(feature = "testing")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChannelAnswer {
+    Silent,
+    Answered,
 }
 
 enum SettledStreamInner {
@@ -637,7 +667,7 @@ enum SettledStreamInner {
     #[cfg(feature = "testing")]
     Channel {
         receiver: tokio::sync::mpsc::Receiver<Result<features::mint::SettledInvoice, StreamEnded>>,
-        silent: bool,
+        answer: ChannelAnswer,
     },
     Ended,
 }
@@ -664,9 +694,9 @@ impl SettledStream {
     const fn channel(
         receiver: tokio::sync::mpsc::Receiver<Result<features::mint::SettledInvoice, StreamEnded>>,
         last_settle_index: u64,
-        silent: bool,
+        answer: ChannelAnswer,
     ) -> Self {
-        Self { inner: SettledStreamInner::Channel { receiver, silent }, last_settle_index }
+        Self { inner: SettledStreamInner::Channel { receiver, answer }, last_settle_index }
     }
 
     #[must_use]
@@ -675,12 +705,12 @@ impl SettledStream {
     }
 
     #[must_use]
-    pub const fn is_silent(&self) -> bool {
+    pub const fn is_answered(&self) -> bool {
         match &self.inner {
-            SettledStreamInner::LndFirstThenTail { tail, .. } => tail.is_silent(),
-            SettledStreamInner::LndTail { stream, .. } => stream.is_silent(),
+            SettledStreamInner::LndFirstThenTail { tail, .. } => tail.is_answered(),
+            SettledStreamInner::LndTail { stream, .. } => stream.is_answered(),
             #[cfg(feature = "testing")]
-            SettledStreamInner::Channel { silent, .. } => *silent,
+            SettledStreamInner::Channel { answer, .. } => matches!(answer, ChannelAnswer::Answered),
             SettledStreamInner::Ended => false,
         }
     }
@@ -733,11 +763,8 @@ impl SettledStream {
                 }
             },
             #[cfg(feature = "testing")]
-            SettledStreamInner::Channel { receiver, silent } => match receiver.recv().await {
-                Some(item) => {
-                    *silent = false;
-                    accept_channel_item(&mut self.last_settle_index, item)
-                },
+            SettledStreamInner::Channel { receiver, answer } => match receiver.recv().await {
+                Some(item) => accept_channel_item(&mut self.last_settle_index, answer, item),
                 None => Err(StreamEnded::Closed),
             },
         };
@@ -774,11 +801,8 @@ impl SettledStream {
                 ready
             },
             #[cfg(feature = "testing")]
-            SettledStreamInner::Channel { receiver, silent } => match receiver.try_recv() {
-                Ok(item) => {
-                    *silent = false;
-                    Some(accept_channel_item(&mut self.last_settle_index, item))
-                },
+            SettledStreamInner::Channel { receiver, answer } => match receiver.try_recv() {
+                Ok(item) => Some(accept_channel_item(&mut self.last_settle_index, answer, item)),
                 Err(tokio::sync::mpsc::error::TryRecvError::Empty) => None,
                 Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
                     Some(Err(StreamEnded::Closed))
@@ -814,9 +838,13 @@ fn decode_lnd_tail_message(
 #[cfg(feature = "testing")]
 fn accept_channel_item(
     last_settle_index: &mut u64,
+    answer: &mut ChannelAnswer,
     item: Result<features::mint::SettledInvoice, StreamEnded>,
 ) -> Result<features::mint::SettledInvoice, StreamEnded> {
-    item.and_then(|invoice| accept_monotonic(last_settle_index, invoice))
+    item.and_then(|invoice| {
+        *answer = ChannelAnswer::Answered;
+        accept_monotonic(last_settle_index, invoice)
+    })
 }
 
 fn accept_monotonic(
@@ -1513,13 +1541,15 @@ impl LndClient {
         }
     }
 
-    async fn list_invoices_page(
+    async fn list_invoices_page_before_deadline(
         &self,
         index_offset: u64,
         reversed: bool,
-        timeout: std::time::Duration,
-    ) -> Result<lnrpc::ListInvoiceResponse, LightningError> {
-        assert!(!timeout.is_zero(), "ListInvoices timeout must be positive");
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<lnrpc::ListInvoiceResponse>, LightningError> {
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(None);
+        }
         let mut client = lnrpc::lightning_client::LightningClient::new(self.channel.clone());
         let request = self.unary_request(
             lnrpc::ListInvoiceRequest {
@@ -1528,13 +1558,14 @@ impl LndClient {
                 num_max_invoices: LIST_PAGE_SIZE,
                 reversed,
             },
-            timeout,
+            UNARY_RPC_TIMEOUT,
         );
-        let response = client
-            .list_invoices(request)
-            .await
-            .map_err(|status| LightningError::Rpc(status.to_string()))?
-            .into_inner();
+        let Ok(result) = tokio::time::timeout_at(deadline, client.list_invoices(request)).await
+        else {
+            return Ok(None);
+        };
+        let response =
+            result.map_err(|status| LightningError::Rpc(status.to_string()))?.into_inner();
         if response.invoices.len() > LIST_PAGE_SIZE_USIZE {
             return Err(LightningError::InvalidResponse(format!(
                 "ListInvoices returned {} invoices, exceeding page size {LIST_PAGE_SIZE_USIZE}",
@@ -1542,44 +1573,32 @@ impl LndClient {
             )));
         }
         assert!(response.invoices.len() <= LIST_PAGE_SIZE_USIZE);
-        Ok(response)
-    }
-
-    async fn list_invoices_page_before_deadline(
-        &self,
-        index_offset: u64,
-        reversed: bool,
-        deadline: tokio::time::Instant,
-    ) -> Result<Option<lnrpc::ListInvoiceResponse>, LightningError> {
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            return Ok(None);
-        }
-        let wait = UNARY_RPC_TIMEOUT.min(deadline.saturating_duration_since(now));
-        self.list_invoices_page(index_offset, reversed, wait).await.map(Some)
+        Ok(Some(response))
     }
 
     async fn scan_invoices_bounded<T>(
         &self,
         scan_page: impl FnMut(&[lnrpc::Invoice]) -> Result<Option<T>, LightningError>,
     ) -> Result<BoundedInvoiceScan<T>, LightningError> {
-        self.scan_invoices_bounded_within(LIST_SCAN_TIMEOUT, LIST_SCAN_REVERSE_BUDGET, scan_page)
-            .await
+        self.scan_invoices_bounded_within(LIST_SCAN_BUDGET, scan_page).await
     }
 
     async fn scan_invoices_bounded_within<T>(
         &self,
-        total_timeout: std::time::Duration,
-        reverse_budget: std::time::Duration,
+        budget: InvoiceScanBudget,
         mut scan_page: impl FnMut(&[lnrpc::Invoice]) -> Result<Option<T>, LightningError>,
     ) -> Result<BoundedInvoiceScan<T>, LightningError> {
-        assert!(!reverse_budget.is_zero(), "reverse scan budget must be positive");
-        assert!(reverse_budget < total_timeout, "reverse scan budget must be under total timeout");
+        assert!(!budget.reverse_budget.is_zero(), "reverse scan budget must be positive");
+        assert!(
+            budget.reverse_budget < budget.total_timeout,
+            "reverse scan budget must be under total timeout"
+        );
         let started_at = tokio::time::Instant::now();
-        let scan_deadline = started_at + total_timeout;
-        let reverse_deadline = started_at + reverse_budget;
+        let scan_deadline = started_at + budget.total_timeout;
+        let reverse_deadline = started_at + budget.reverse_budget;
         let mut found: Option<T> = None;
         let mut exhausted = false;
+        let mut pages_scanned: usize = 0;
         let mut reverse_lowest_offset: Option<u64> = None;
 
         let mut reverse_offset: u64 = 0;
@@ -1590,6 +1609,7 @@ impl LndClient {
             else {
                 break;
             };
+            pages_scanned += 1;
             if let Some(matched) = scan_page(&response.invoices)? {
                 found = Some(matched);
                 break;
@@ -1627,6 +1647,7 @@ impl LndClient {
                 else {
                     break;
                 };
+                pages_scanned += 1;
                 if let Some(matched) = scan_page(&response.invoices)? {
                     found = Some(matched);
                     break;
@@ -1651,11 +1672,15 @@ impl LndClient {
             }
         }
 
+        assert!(pages_scanned <= LIST_PAGES_MAX);
         if let Some(matched) = found {
             return Ok(BoundedInvoiceScan::Found(matched));
         }
         if exhausted {
             return Ok(BoundedInvoiceScan::Exhausted);
+        }
+        if pages_scanned == 0 {
+            return Ok(BoundedInvoiceScan::TimedOut);
         }
         Ok(BoundedInvoiceScan::BoundReached)
     }
@@ -1683,6 +1708,9 @@ impl LndClient {
             (BoundedInvoiceScan::BoundReached, false) => Err(LightningError::Rpc(
                 "ListInvoices scan reached bound before locating settle_index 1".to_owned(),
             )),
+            (BoundedInvoiceScan::TimedOut, _) => {
+                Err(LightningError::Rpc("ListInvoices scan timed out".to_owned()))
+            },
         }
     }
 
@@ -1702,6 +1730,9 @@ impl LndClient {
             BoundedInvoiceScan::BoundReached => Err(LightningError::Rpc(
                 "ListInvoices scan reached bound before locating a settled invoice".to_owned(),
             )),
+            BoundedInvoiceScan::TimedOut => {
+                Err(LightningError::Rpc("ListInvoices scan timed out".to_owned()))
+            },
         }
     }
 
@@ -1713,7 +1744,7 @@ impl LndClient {
             .unwrap_or_else(|_| unreachable!("positive_bigint fits in u64"));
         assert!(start_index > 0);
         let mut stream = self.open_listening_stream(start_index).await?;
-        if stream.is_silent() {
+        if !stream.is_answered() {
             return Ok(start_tip);
         }
         let mut tip = start_tip;
@@ -1771,20 +1802,25 @@ impl LndClient {
         }
     }
 
-    async fn silence_means_caught_up(
+    async fn verify_stream_silence(
         &self,
         after_settle_index: u64,
-    ) -> Result<bool, LightningError> {
+    ) -> Result<SilenceVerification, LightningError> {
         assert!(after_settle_index > 0);
-        let scan = self.scan_invoices_bounded_within(
-            SILENCE_CHECK_TIMEOUT,
-            SILENCE_CHECK_REVERSE_BUDGET,
-            |invoices| scan_page_for_settled_after(invoices, after_settle_index),
-        );
+        let scan = self.scan_invoices_bounded_within(SILENCE_CHECK_BUDGET, |invoices| {
+            scan_page_for_settled_after(invoices, after_settle_index)
+        });
         let outcome = tokio::time::timeout(SILENCE_CHECK_TIMEOUT, scan).await.map_err(|_| {
             LightningError::Rpc("ListInvoices timed out checking a silent stream".to_owned())
         })??;
-        Ok(matches!(outcome, BoundedInvoiceScan::Exhausted))
+        match outcome {
+            BoundedInvoiceScan::Exhausted => Ok(SilenceVerification::CaughtUp),
+            BoundedInvoiceScan::Found(()) => Ok(SilenceVerification::Behind),
+            BoundedInvoiceScan::BoundReached => Ok(SilenceVerification::ScanBoundReached),
+            BoundedInvoiceScan::TimedOut => Err(LightningError::Rpc(
+                "ListInvoices timed out checking a silent stream".to_owned(),
+            )),
+        }
     }
 
     async fn open_listening_stream(
@@ -1793,12 +1829,19 @@ impl LndClient {
     ) -> Result<InvoiceStream, LightningError> {
         assert!(after_settle_index > 0);
         let stream = self.open_subscribe_stream(after_settle_index).await?;
-        if stream.is_silent() && !self.silence_means_caught_up(after_settle_index).await? {
-            return Err(LightningError::Rpc(format!(
-                "SubscribeInvoices is silent about the invoices settled after {after_settle_index}"
-            )));
+        if stream.is_answered() {
+            return Ok(stream);
         }
-        Ok(stream)
+        match self.verify_stream_silence(after_settle_index).await? {
+            SilenceVerification::CaughtUp => Ok(stream),
+            SilenceVerification::Behind => Err(LightningError::Rpc(format!(
+                "SubscribeInvoices is silent about the invoices settled after {after_settle_index}"
+            ))),
+            SilenceVerification::ScanBoundReached => Err(LightningError::Rpc(format!(
+                "SubscribeInvoices is silent about the invoices settled after \
+                 {after_settle_index}: ListInvoices scan reached bound before verifying history"
+            ))),
+        }
     }
 
     async fn drain_settled_stream(
@@ -1809,7 +1852,7 @@ impl LndClient {
         mut on_settled: impl FnMut(features::mint::SettledInvoice) -> std::ops::ControlFlow<()>,
     ) -> Result<BoundedInvoiceDrain, LightningError> {
         assert!(after_settle_index > 0);
-        assert!(!stream.is_silent());
+        assert!(stream.is_answered());
         let start = tokio::time::Instant::now();
         let deadline = start + total_timeout;
         let mut idle_deadline = start + STREAM_IDLE_TIMEOUT;
@@ -1878,8 +1921,11 @@ impl LndClient {
         assert!(batch_max >= 1);
         assert!(batch_max <= features::mint::SETTLED_BATCH_MAX);
         let mut stream = self.open_subscribe_stream(after_settle_index).await?;
-        if stream.is_silent() {
-            let caught_up = self.silence_means_caught_up(after_settle_index).await?;
+        if !stream.is_answered() {
+            let caught_up = match self.verify_stream_silence(after_settle_index).await? {
+                SilenceVerification::CaughtUp => true,
+                SilenceVerification::Behind | SilenceVerification::ScanBoundReached => false,
+            };
             return Ok(SettledInvoices { invoices: Vec::new(), caught_up });
         }
         let mut settled: Vec<features::mint::SettledInvoice> = Vec::with_capacity(batch_max);
@@ -1946,6 +1992,14 @@ enum BoundedInvoiceScan<T> {
     Found(T),
     Exhausted,
     BoundReached,
+    TimedOut,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SilenceVerification {
+    CaughtUp,
+    Behind,
+    ScanBoundReached,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1979,6 +2033,8 @@ fn scan_page_for_settled_after(
     invoices: &[lnrpc::Invoice],
     after_settle_index: u64,
 ) -> Result<Option<()>, LightningError> {
+    assert!(after_settle_index > 0);
+    assert!(invoices.len() <= LIST_PAGE_SIZE_USIZE);
     for invoice in invoices {
         let later = parse_settled_invoice(invoice, after_settle_index)
             .map_err(LightningError::InvalidResponse)?;
@@ -3095,8 +3151,14 @@ impl Lightning for FakeLightning {
                         if let Err(error) = state.check_failure() {
                             SubscribePlan::Ready(Err(error))
                         } else {
-                            let silent = matches!(next_mode, NextSubscribe::Silent);
                             let mut backlog = state.settled_after(settle_index);
+                            let answer = if matches!(next_mode, NextSubscribe::Silent)
+                                && backlog.is_empty()
+                            {
+                                ChannelAnswer::Silent
+                            } else {
+                                ChannelAnswer::Answered
+                            };
                             if matches!(next_mode, NextSubscribe::OutOfOrder) {
                                 backlog.sort_unstable_by_key(|invoice| {
                                     std::cmp::Reverse(*invoice.settle_index)
@@ -3115,7 +3177,7 @@ impl Lightning for FakeLightning {
                             SubscribePlan::Ready(Ok(SettledStream::channel(
                                 receiver,
                                 settle_index,
-                                silent,
+                                answer,
                             )))
                         }
                     },
@@ -3286,6 +3348,7 @@ mx1J1A==
         base_add_index: u64,
         forward_page_limit: Option<usize>,
         subscribe_mode: SubscribeMode,
+        list_delay: Option<std::time::Duration>,
         stall_list_offset: bool,
         ignore_max_invoices: bool,
         channel_balance_satoshis: std::sync::Arc<std::sync::Mutex<Option<u64>>>,
@@ -3318,6 +3381,7 @@ mx1J1A==
                 base_add_index: 0,
                 forward_page_limit: None,
                 subscribe_mode: SubscribeMode::Normal,
+                list_delay: None,
                 stall_list_offset: false,
                 ignore_max_invoices: false,
                 channel_balance_satoshis: std::sync::Arc::new(std::sync::Mutex::new(Some(123_456))),
@@ -3440,6 +3504,9 @@ mx1J1A==
         ) -> Result<tonic::Response<crate::lightning::lnrpc::ListInvoiceResponse>, tonic::Status>
         {
             self.check_macaroon(&request)?;
+            if let Some(delay) = self.list_delay {
+                tokio::time::sleep(delay).await;
+            }
             let inner = request.into_inner();
             self.list_calls
                 .lock()
@@ -5452,7 +5519,7 @@ mx1J1A==
         assert!(error.to_string().contains("silent about the invoices settled after 1"), "{error}");
         assert!(client.settled_invoices_after(2).await.unwrap().caught_up);
         let silent_stream = client.subscribe_settled(2).await.unwrap();
-        assert!(silent_stream.is_silent());
+        assert!(!silent_stream.is_answered());
         server.abort();
 
         let live_mock =
@@ -5460,14 +5527,19 @@ mx1J1A==
         let live = live_mock.live.clone();
         let (live_client, live_server) = start_mock_lnd(live_mock).await;
         let mut stream = live_client.subscribe_settled(1).await.unwrap();
-        assert!(stream.is_silent());
+        assert!(!stream.is_answered());
         live.send(Ok(settled_invoice(2))).unwrap();
         let delivered = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
             .await
             .unwrap()
             .unwrap();
         assert_eq!(*delivered.settle_index, 2);
-        assert!(!stream.is_silent());
+        assert!(stream.is_answered());
+        live.send(Err(tonic::Code::Unavailable)).unwrap();
+        let ended =
+            tokio::time::timeout(std::time::Duration::from_secs(2), stream.next()).await.unwrap();
+        assert!(matches!(ended, Err(crate::lightning::StreamEnded::Rpc(_))), "{ended:?}");
+        assert!(!stream.is_answered());
         live_server.abort();
 
         let forward_count = crate::lightning::LIST_PAGES_PER_DIRECTION_MAX
@@ -5518,6 +5590,32 @@ mx1J1A==
             panic!("expected silent stream over scan bound to fail closed");
         };
         assert!(error.to_string().contains("silent about the invoices settled after 1"), "{error}");
+        assert!(error.to_string().contains("reached bound"), "{error}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn silent_stream_rolls_over_reverse_budget_to_forward_scan() {
+        let mut invoices = vec![settled_invoice(1), settled_invoice(2)];
+        invoices.extend((0..3_000).map(open_invoice));
+        let mut mock = MockLnd::new(std::sync::Arc::new(std::sync::Mutex::new(invoices)));
+        let list_calls = std::sync::Arc::clone(&mock.list_calls);
+        mock.subscribe_mode = SubscribeMode::Stall;
+        mock.list_delay = Some(std::time::Duration::from_millis(90));
+        let (client, server) = start_mock_lnd(mock).await;
+
+        assert_eq!(
+            client.settled_invoices_after(1).await.unwrap(),
+            crate::lightning::SettledInvoices { invoices: Vec::new(), caught_up: false }
+        );
+        let calls = list_calls.lock().unwrap().clone();
+        assert!(calls.iter().any(|&(_, reversed)| reversed));
+        assert!(calls.iter().any(|&(_, reversed)| !reversed));
+        let Err(error) = client.subscribe_settled(1).await else {
+            panic!("expected silent stream lagging past reverse time budget to be refused");
+        };
+        assert!(error.to_string().contains("silent about the invoices settled after 1"), "{error}");
+        assert!(!error.to_string().contains("reached bound"), "{error}");
         server.abort();
     }
 
