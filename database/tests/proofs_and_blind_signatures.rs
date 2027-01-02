@@ -1476,7 +1476,11 @@ async fn find_states_by_hashed_secrets_covers_all_states_and_matches_full_lookup
         .await
         .unwrap();
 
-    let missing_only = database::queries::BoundedBatch::try_from_vec(vec![missing_hashed]).unwrap();
+    let missing_only = database::queries::BoundedBatch::<
+        cashu::Point,
+        { database::queries::proofs::CHECK_STATE_BATCH_MAX_USIZE },
+    >::try_from_vec(vec![missing_hashed])
+    .unwrap();
     let missing_rows = database
         .read(async |connection| {
             database::queries::proofs::find_states_by_hashed_secrets(connection, &missing_only)

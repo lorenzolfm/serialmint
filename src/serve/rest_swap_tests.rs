@@ -507,6 +507,7 @@ async fn swap_checkstate_and_restore_follow_nut03_07_09_12() {
 #[tokio::test]
 async fn swap_accepts_large_witness_payloads_past_default_body_limit_and_refuses_oversized() {
     const DEFAULT_BODY_MAX: usize = 64 * 1024;
+    const CHECK_STATE_BODY_MAX: usize = 128 * 1024;
     const SWAP_BODY_MAX: usize = 512 * 1024;
 
     let served = crate::testing::Served::start().await.unwrap();
@@ -549,17 +550,51 @@ async fn swap_accepts_large_witness_payloads_past_default_body_limit_and_refuses
     assert_eq!(body, serde_json::json!({ "detail": "request body is too large" }));
 
     let past_default = vec![b' '; DEFAULT_BODY_MAX + 1];
-    for path in ["/v1/checkstate", "/v1/restore"] {
-        let request = axum::http::Request::post(path)
-            .header(axum::http::header::CONTENT_TYPE, "application/json")
-            .body(axum::body::Body::from(past_default.clone()))
-            .unwrap();
-        let response = served.rest(request).await;
-        assert_eq!(response.status(), axum::http::StatusCode::PAYLOAD_TOO_LARGE, "{path}");
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(body, serde_json::json!({ "detail": "request body is too large" }), "{path}");
-    }
+    let restore_oversized = axum::http::Request::post("/v1/restore")
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(past_default.clone()))
+        .unwrap();
+    let response = served.rest(restore_oversized).await;
+    assert_eq!(response.status(), axum::http::StatusCode::PAYLOAD_TOO_LARGE, "/v1/restore");
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body, serde_json::json!({ "detail": "request body is too large" }), "/v1/restore");
+
+    let check_state_ys: Vec<String> = (0..features::swap::CHECK_STATE_BATCH_MAX)
+        .map(|index| {
+            cashu::hash_to_curve(format!("body-limit-y-{index}").as_bytes()).unwrap().to_hex()
+        })
+        .collect();
+    let check_state_payload = serde_json::json!({ "Ys": check_state_ys });
+    let check_state_encoded = serde_json::to_vec(&check_state_payload).unwrap();
+    assert!(
+        check_state_encoded.len() > DEFAULT_BODY_MAX,
+        "expected >64KiB checkstate payload, got {}",
+        check_state_encoded.len()
+    );
+    assert!(
+        check_state_encoded.len() <= CHECK_STATE_BODY_MAX,
+        "expected <=128KiB checkstate payload, got {}",
+        check_state_encoded.len()
+    );
+    let (status, body) = post_json(&served, "/v1/checkstate", &check_state_payload).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+    assert_eq!(body["states"].as_array().unwrap().len(), features::swap::CHECK_STATE_BATCH_MAX);
+
+    let past_check_state_limit = vec![b' '; CHECK_STATE_BODY_MAX + 1];
+    let check_state_oversized = axum::http::Request::post("/v1/checkstate")
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(past_check_state_limit))
+        .unwrap();
+    let response = served.rest(check_state_oversized).await;
+    assert_eq!(response.status(), axum::http::StatusCode::PAYLOAD_TOO_LARGE, "/v1/checkstate");
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({ "detail": "request body is too large" }),
+        "/v1/checkstate"
+    );
 
     let wrong_method =
         axum::http::Request::get("/v1/swap").body(axum::body::Body::empty()).unwrap();
@@ -581,6 +616,7 @@ async fn swap_accepts_large_witness_payloads_past_default_body_limit_and_refuses
 #[tokio::test]
 async fn oversized_batches_are_refused_with_their_direction_code_before_decoding() {
     const OVER_LIMIT: usize = features::keysets::ARRAY_LENGTH_MAX_USIZE + 1;
+    const CHECK_STATE_OVER_LIMIT: usize = features::swap::CHECK_STATE_BATCH_MAX + 1;
 
     let served = crate::testing::Served::start().await.unwrap();
     let proof = serde_json::json!({ "amount": 0, "id": "", "secret": "", "C": "" });
@@ -591,7 +627,7 @@ async fn oversized_batches_are_refused_with_their_direction_code_before_decoding
     for (path, payload, code) in [
         ("/v1/swap", serde_json::json!({ "inputs": proofs, "outputs": [output] }), 11014),
         ("/v1/swap", serde_json::json!({ "inputs": [proof], "outputs": outputs }), 11015),
-        ("/v1/checkstate", serde_json::json!({ "Ys": vec![""; OVER_LIMIT] }), 11014),
+        ("/v1/checkstate", serde_json::json!({ "Ys": vec![""; CHECK_STATE_OVER_LIMIT] }), 11014),
         ("/v1/restore", serde_json::json!({ "outputs": outputs }), 11015),
         (
             "/v1/mint/bolt11",

@@ -454,6 +454,14 @@ pub(crate) fn query_batch<T>(
     features::swap::QueryBatch::try_from_vec(items).map_err(|_| CashuRefusal::protocol(too_large))
 }
 
+pub(crate) fn check_state_batch<T>(
+    items: Vec<T>,
+    too_large: CashuProtocolError,
+) -> Result<features::swap::CheckStateBatch<T>, CashuRefusal> {
+    features::swap::CheckStateBatch::try_from_vec(items)
+        .map_err(|_| CashuRefusal::protocol(too_large))
+}
+
 pub(crate) async fn parse_point_query_batch<T: Send + 'static>(
     items: Vec<T>,
     too_large: CashuProtocolError,
@@ -467,6 +475,28 @@ pub(crate) async fn parse_point_query_batch<T: Send + 'static>(
     }
     let parsed = off_the_workers(move || {
         features::swap::try_map_query_batch(batch, |item| {
+            cashu::Point::from_hex(hex(&item))
+                .map_err(|_| CashuRefusal::protocol(CashuProtocolError::InvalidPoint))
+        })
+    })
+    .await??;
+    assert_eq!(parsed.len(), batch_len);
+    Ok(parsed)
+}
+
+pub(crate) async fn parse_point_check_state_batch<T: Send + 'static>(
+    items: Vec<T>,
+    too_large: CashuProtocolError,
+    hex: impl Fn(&T) -> &str + Send + Sync + 'static,
+) -> Result<features::swap::CheckStateBatch<cashu::Point>, CashuRefusal> {
+    let batch = check_state_batch(items, too_large)?;
+    let batch_len = batch.len();
+    if batch_len == 0 {
+        return Ok(features::swap::CheckStateBatch::try_from_vec(Vec::new())
+            .unwrap_or_else(|_| unreachable!("empty batch stays within CHECK_STATE_BATCH_MAX")));
+    }
+    let parsed = off_the_workers(move || {
+        features::swap::try_map_check_state_batch(batch, |item| {
             cashu::Point::from_hex(hex(&item))
                 .map_err(|_| CashuRefusal::protocol(CashuProtocolError::InvalidPoint))
         })
@@ -1189,6 +1219,66 @@ mod tests {
         .await
         else {
             panic!("expected 100-item batch with invalid points to fail");
+        };
+        assert_eq!(error, super::CashuProtocolError::InvalidPoint);
+    }
+
+    #[tokio::test]
+    async fn parse_point_check_state_batch_accepts_up_to_1000_and_rejects_1001() {
+        let max_items = features::swap::CHECK_STATE_BATCH_MAX;
+        assert_eq!(max_items, 1000);
+        let expected_points: Vec<cashu::Point> = (0..max_items)
+            .map(|index| {
+                cashu::hash_to_curve(format!("cashu-checkstate-batch-{index}").as_bytes()).unwrap()
+            })
+            .collect();
+        let hexes: Vec<String> = expected_points.iter().map(cashu::Point::to_hex).collect();
+
+        let Ok(nutshell_batch) = super::parse_point_check_state_batch(
+            hexes[..200].to_vec(),
+            super::CashuProtocolError::MaxInputsExceeded,
+            String::as_str,
+        )
+        .await
+        else {
+            panic!("expected 200-item checkstate batch to succeed");
+        };
+        assert_eq!(nutshell_batch.as_ref(), &expected_points[..200]);
+
+        let Ok(cdk_batch) = super::parse_point_check_state_batch(
+            hexes.clone(),
+            super::CashuProtocolError::MaxInputsExceeded,
+            String::as_str,
+        )
+        .await
+        else {
+            panic!("expected 1000-item checkstate batch to succeed");
+        };
+        assert_eq!(cdk_batch.as_ref(), expected_points.as_slice());
+
+        let mut over_limit = hexes.clone();
+        over_limit.push(hexes[0].clone());
+        let Err(super::CashuRefusal::Protocol(error)) = super::parse_point_check_state_batch(
+            over_limit,
+            super::CashuProtocolError::MaxInputsExceeded,
+            String::as_str,
+        )
+        .await
+        else {
+            panic!("expected 1001-item checkstate batch to fail");
+        };
+        assert_eq!(error, super::CashuProtocolError::MaxInputsExceeded);
+
+        let mut with_invalid = hexes;
+        with_invalid[512] = "not-a-point".to_owned();
+        let Err(super::CashuRefusal::Protocol(error)) = super::parse_point_check_state_batch(
+            with_invalid,
+            super::CashuProtocolError::MaxInputsExceeded,
+            String::as_str,
+        )
+        .await
+        else {
+            panic!("expected invalid point in 1000-item checkstate batch to fail");
         };
         assert_eq!(error, super::CashuProtocolError::InvalidPoint);
     }

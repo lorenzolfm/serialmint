@@ -8,6 +8,10 @@ pub const BATCH_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(100).unwra
 
 pub const BATCH_MAX_USIZE: usize = 100;
 
+pub const CHECK_STATE_BATCH_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(1000).unwrap();
+
+pub const CHECK_STATE_BATCH_MAX_USIZE: usize = 1000;
+
 pub const PRIMARY_KEY_CONSTRAINT: &str = "proofs_pkey";
 
 pub const SECRET_BYTES_MAX: usize = 4096;
@@ -16,6 +20,9 @@ pub const WITNESS_BYTES_MAX: usize = 16384;
 
 const _: () = assert!(BATCH_MAX_USIZE == 100);
 const _: () = assert!(BATCH_MAX.get() == 100);
+const _: () = assert!(CHECK_STATE_BATCH_MAX_USIZE == 1000);
+const _: () = assert!(CHECK_STATE_BATCH_MAX.get() == 1000);
+const _: () = assert!(CHECK_STATE_BATCH_MAX_USIZE >= BATCH_MAX_USIZE);
 const _: () = assert!(SECRET_BYTES_MAX > 0);
 const _: () = assert!(WITNESS_BYTES_MAX > 0);
 
@@ -323,17 +330,22 @@ fn states_by_hashed_secrets_query(
         .select(StateRow::as_select())
 }
 
-pub async fn find_states_by_hashed_secrets(
+pub async fn find_states_by_hashed_secrets<const MAX: usize>(
     connection: &mut crate::ReadConnection<'_>,
-    hashed_secrets: &crate::queries::BoundedBatch<cashu::Point, BATCH_MAX_USIZE>,
+    hashed_secrets: &crate::queries::BoundedBatch<cashu::Point, MAX>,
 ) -> Result<Vec<StoredProofState>, crate::Error> {
+    const {
+        assert!(MAX <= CHECK_STATE_BATCH_MAX_USIZE);
+    }
     if hashed_secrets.is_empty() {
         return Ok(Vec::new());
     }
+    let limit = u16::try_from(MAX)
+        .unwrap_or_else(|_| unreachable!("MAX <= CHECK_STATE_BATCH_MAX_USIZE fits in u16"));
     let stored: Vec<crate::queries::cashu_types::StoredPoint> =
         hashed_secrets.iter().copied().map(crate::queries::cashu_types::StoredPoint).collect();
     let rows: Vec<StateRow> =
-        states_by_hashed_secrets_query(stored).load_at_most(connection, BATCH_MAX.get()).await?;
+        states_by_hashed_secrets_query(stored).load_at_most(connection, limit).await?;
     assert!(
         rows.len() <= hashed_secrets.len(),
         "proofs primary key guarantees at most one row per queried hashed_secret"
