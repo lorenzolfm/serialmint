@@ -1895,7 +1895,8 @@ fn parse_settled_invoice(
     let hash_bytes: [u8; 32] = invoice.r_hash.as_slice().try_into().map_err(|_| {
         format!("settled invoice r_hash is {} bytes, expected 32", invoice.r_hash.len())
     })?;
-    let amount_paid_satoshis = u64::try_from(invoice.amt_paid_sat).map_err(|_| {
+    let amount_paid_satoshis = database::types::NonNegativeBigint::try_from(invoice.amt_paid_sat)
+        .map_err(|_| {
         format!("settled invoice amt_paid_sat is negative: {}", invoice.amt_paid_sat)
     })?;
     let settle_index_i64 = i64::try_from(invoice.settle_index).map_err(|_| {
@@ -2695,6 +2696,10 @@ impl FakeLightning {
         state.next_settle_index += 1;
         let settle_index = database::types::PositiveBigint::try_from(state.next_settle_index)
             .unwrap_or_else(|_| unreachable!("settle_index is positive"));
+        let amount_paid_i64 = i64::try_from(amount_paid_satoshis)
+            .unwrap_or_else(|_| unreachable!("test settled amount fits in i64"));
+        let amount_paid_satoshis = database::types::NonNegativeBigint::try_from(amount_paid_i64)
+            .unwrap_or_else(|_| unreachable!("test settled amount is non-negative"));
         let invoice =
             features::mint::SettledInvoice { payment_hash, amount_paid_satoshis, settle_index };
         state.settled.push(invoice);
@@ -3890,7 +3895,7 @@ mx1J1A==
             crate::lightning::SettledInvoices {
                 invoices: vec![features::mint::SettledInvoice {
                     payment_hash: first.payment_hash,
-                    amount_paid_satoshis: 50,
+                    amount_paid_satoshis: database::types::NonNegativeBigint::try_from(50).unwrap(),
                     settle_index: database::types::PositiveBigint::try_from(1).unwrap(),
                 }],
                 caught_up: true,
@@ -3909,7 +3914,7 @@ mx1J1A==
             crate::lightning::SettledInvoices {
                 invoices: vec![features::mint::SettledInvoice {
                     payment_hash: second.payment_hash,
-                    amount_paid_satoshis: 75,
+                    amount_paid_satoshis: database::types::NonNegativeBigint::try_from(75).unwrap(),
                     settle_index: database::types::PositiveBigint::try_from(2).unwrap(),
                 }],
                 caught_up: true,
@@ -4042,12 +4047,12 @@ mx1J1A==
             vec![
                 features::mint::SettledInvoice {
                     payment_hash: database::queries::mint_quotes::PaymentHash::new(hash_150),
-                    amount_paid_satoshis: 21,
+                    amount_paid_satoshis: database::types::NonNegativeBigint::try_from(21).unwrap(),
                     settle_index: database::types::PositiveBigint::try_from(1).unwrap(),
                 },
                 features::mint::SettledInvoice {
                     payment_hash: database::queries::mint_quotes::PaymentHash::new(hash_151),
-                    amount_paid_satoshis: 42,
+                    amount_paid_satoshis: database::types::NonNegativeBigint::try_from(42).unwrap(),
                     settle_index: database::types::PositiveBigint::try_from(2).unwrap(),
                 },
             ]
@@ -4088,7 +4093,7 @@ mx1J1A==
             batch.invoices,
             vec![features::mint::SettledInvoice {
                 payment_hash: database::queries::mint_quotes::PaymentHash::new(expected_hash),
-                amount_paid_satoshis: 55,
+                amount_paid_satoshis: database::types::NonNegativeBigint::try_from(55).unwrap(),
                 settle_index: database::types::PositiveBigint::try_from(1).unwrap(),
             }]
         );
@@ -4125,7 +4130,7 @@ mx1J1A==
             batch.invoices,
             vec![features::mint::SettledInvoice {
                 payment_hash: database::queries::mint_quotes::PaymentHash::new(first_hash),
-                amount_paid_satoshis: 33,
+                amount_paid_satoshis: database::types::NonNegativeBigint::try_from(33).unwrap(),
                 settle_index: database::types::PositiveBigint::try_from(1).unwrap(),
             }]
         );
@@ -4191,7 +4196,7 @@ mx1J1A==
             batch.invoices,
             vec![features::mint::SettledInvoice {
                 payment_hash: database::queries::mint_quotes::PaymentHash::new(hash_one),
-                amount_paid_satoshis: 21,
+                amount_paid_satoshis: database::types::NonNegativeBigint::try_from(21).unwrap(),
                 settle_index: database::types::PositiveBigint::try_from(1).unwrap(),
             }]
         );
@@ -4367,7 +4372,7 @@ mx1J1A==
             batch.invoices,
             vec![features::mint::SettledInvoice {
                 payment_hash: database::queries::mint_quotes::PaymentHash::new(expected_hash),
-                amount_paid_satoshis: 33,
+                amount_paid_satoshis: database::types::NonNegativeBigint::try_from(33).unwrap(),
                 settle_index: database::types::PositiveBigint::try_from(1).unwrap(),
             }]
         );
@@ -5031,7 +5036,7 @@ mx1J1A==
             received_one,
             features::mint::SettledInvoice {
                 payment_hash: database::queries::mint_quotes::PaymentHash::new(first_hash),
-                amount_paid_satoshis: 50,
+                amount_paid_satoshis: database::types::NonNegativeBigint::try_from(50).unwrap(),
                 settle_index: database::types::PositiveBigint::try_from(1).unwrap(),
             }
         );
@@ -5043,7 +5048,7 @@ mx1J1A==
             received_two,
             features::mint::SettledInvoice {
                 payment_hash: database::queries::mint_quotes::PaymentHash::new(second_hash),
-                amount_paid_satoshis: 75,
+                amount_paid_satoshis: database::types::NonNegativeBigint::try_from(75).unwrap(),
                 settle_index: database::types::PositiveBigint::try_from(2).unwrap(),
             }
         );

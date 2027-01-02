@@ -103,7 +103,7 @@ pub(crate) struct TableWrites {
     pub(crate) privileges: WritePrivileges,
 }
 
-pub(crate) const CORE_WRITES: [TableWrites; 32] = [
+pub(crate) const CORE_WRITES: [TableWrites; 33] = [
     TableWrites { table: "admin_log_answers", privileges: WritePrivileges::Insert },
     TableWrites { table: "admin_logs", privileges: WritePrivileges::Insert },
     TableWrites { table: "admin_passkey_challenges", privileges: WritePrivileges::InsertDelete },
@@ -136,6 +136,7 @@ pub(crate) const CORE_WRITES: [TableWrites; 32] = [
     TableWrites { table: "outbox", privileges: WritePrivileges::InsertUpdateDelete },
     TableWrites { table: "proof_state_versions", privileges: WritePrivileges::InsertUpdate },
     TableWrites { table: "proofs", privileges: WritePrivileges::InsertUpdateDelete },
+    TableWrites { table: "unmatched_settled_invoices", privileges: WritePrivileges::Insert },
 ];
 
 pub(crate) fn core_write_pairs() -> impl Iterator<Item = (&'static str, &'static str)> {

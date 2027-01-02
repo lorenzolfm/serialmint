@@ -393,7 +393,10 @@ pub async fn paid_quote(database_url: &str, amount_satoshis: u64) -> String {
     record_invoice(database_url, &digest, 1).await;
     let settled = features::mint::SettledInvoice {
         payment_hash: database::queries::mint_quotes::PaymentHash::new([1; 32]),
-        amount_paid_satoshis: amount_satoshis,
+        amount_paid_satoshis: database::types::NonNegativeBigint::try_from(
+            i64::try_from(amount_satoshis).unwrap(),
+        )
+        .unwrap(),
         settle_index: database::types::PositiveBigint::try_from(1).unwrap(),
     };
     let paid =

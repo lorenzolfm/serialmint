@@ -62,7 +62,7 @@ unreadable or unmatchable.
 
 ## 2. Coordinated PostgreSQL and LND Backup and Restore
 
-Three PostgreSQL tables track the incoming settlement stream. Each holds at most one row.
+Four PostgreSQL tables track the incoming settlement stream. The first three hold at most one row.
 
 - `lightning_node` records the LND node's compressed public key and the time it was bound.
 - `lightning_cursor` records the highest processed `settle_index`, including unmatched invoices.
@@ -71,6 +71,9 @@ Three PostgreSQL tables track the incoming settlement stream. Each holds at most
   refreshes it about every 45 seconds while LND answers. Without it, `expire-quotes` skips unpaid
   mint quotes. With it, the cutoff is 20 minutes before the earlier of `synced_at` and the
   current time. Melt quote expiry is independent.
+- `unmatched_settled_invoices` records each positive-amount settled invoice whose `payment_hash`
+  matched no `mint_quotes` row, keyed by `payment_hash` with a unique `settle_index` scoped to
+  the bound LND node.
 
 ### What to Back Up
 
@@ -210,7 +213,8 @@ step 4 with every mint pod stopped.
 ### Switch the Binding and Reset the Cursor
 
 Keep every pod stopped, including automatic replacements. Save the database recovery point and
-the current binding, cursor and sync watermark. Confirm the replacement uses the same network.
+the current binding, cursor, sync watermark, and any `unmatched_settled_invoices` rows. Confirm
+the replacement uses the same network.
 Verify its identity independently. If `LND_PAY_MACAROON` uses a `litd` paying account, create the
 replacement account on the new node with `litcli accounts create <satoshis> --save_to <path>`
 (with an initial balance of no more than the mint may lose; top it up later with
@@ -227,7 +231,9 @@ Save the following as `reset.sql`. Run `psql -X -v ON_ERROR_STOP=1 -f reset.sql`
 database selected. Supply the verified 66-digit hex public keys at the prompts. Enter `0` for
 unpaid mints on a planned move. After host loss, enter the number of expired mint quotes you
 independently confirmed unpaid. A count alone cannot establish an invoice's payment status.
-The transaction pins the intended node and clears both settlement tables together.
+The transaction pins the intended node and clears the per-node settlement tables together,
+including `unmatched_settled_invoices` so the replacement node's `settle_index` sequence cannot
+collide with rows from the old node.
 The update must return **one row** with the intended key. Zero rows means nothing changed.
 Stop and investigate a failed check or an unexpected result.
 
@@ -255,6 +261,8 @@ WITH rebound AS (
 ), reset_sync AS (
   DELETE FROM lightning_settlement_sync USING rebound
   WHERE lightning_settlement_sync.id = rebound.id
+), reset_unmatched AS (
+  DELETE FROM unmatched_settled_invoices WHERE EXISTS (SELECT FROM rebound)
 )
 SELECT encode(identity_pubkey, 'hex') AS bound_key FROM rebound;
 COMMIT;

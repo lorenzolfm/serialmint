@@ -1,0 +1,1 @@
+DROP TABLE unmatched_settled_invoices;
