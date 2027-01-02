@@ -268,7 +268,7 @@ async fn mint_routes_enforce_validation_errors_and_service_unavailable_on_lnd_fa
     assert_eq!(status, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(
         bad_description,
-        serde_json::json!({ "detail": "description is too long", "code": 0 }),
+        serde_json::json!({ "detail": "description is too long" }),
         "{bad_description}"
     );
 
@@ -281,7 +281,7 @@ async fn mint_routes_enforce_validation_errors_and_service_unavailable_on_lnd_fa
     assert_eq!(status, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(
         nul_description,
-        serde_json::json!({ "detail": "description is invalid", "code": 0 }),
+        serde_json::json!({ "detail": "description is invalid" }),
         "{nul_description}"
     );
 
@@ -294,10 +294,7 @@ async fn mint_routes_enforce_validation_errors_and_service_unavailable_on_lnd_fa
     let malformed_json_bytes =
         axum::body::to_bytes(malformed_json_response.into_body(), usize::MAX).await.unwrap();
     let malformed_json: serde_json::Value = serde_json::from_slice(&malformed_json_bytes).unwrap();
-    assert_eq!(
-        malformed_json,
-        serde_json::json!({ "detail": "request body is not valid JSON", "code": 0 })
-    );
+    assert_eq!(malformed_json, serde_json::json!({ "detail": "request body is not valid JSON" }));
 
     let missing_content_type_request = axum::http::Request::post("/v1/mint/quote/bolt11")
         .body(axum::body::Body::from(r#"{"amount":10,"unit":"sat"}"#))
@@ -313,7 +310,7 @@ async fn mint_routes_enforce_validation_errors_and_service_unavailable_on_lnd_fa
         serde_json::from_slice(&missing_content_type_bytes).unwrap();
     assert_eq!(
         missing_content_type,
-        serde_json::json!({ "detail": "content type must be application/json", "code": 0 })
+        serde_json::json!({ "detail": "content type must be application/json" })
     );
 
     let (status, unknown_poll) =
@@ -332,7 +329,7 @@ async fn mint_routes_enforce_validation_errors_and_service_unavailable_on_lnd_fa
     assert_eq!(headers.get(axum::http::header::RETRY_AFTER).unwrap(), "5");
     assert_eq!(
         unavailable,
-        serde_json::json!({ "detail": "invoice was not created in time, try again", "code": 0 })
+        serde_json::json!({ "detail": "invoice was not created in time, try again" })
     );
 
     let (status, keys_body) = crate::serve::rest_keysets_tests::get_json(&served, "/v1/keys").await;
@@ -362,7 +359,7 @@ async fn mint_routes_enforce_validation_errors_and_service_unavailable_on_lnd_fa
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
     assert_eq!(
         bad_output_point,
-        serde_json::json!({ "detail": "invalid cryptographic point", "code": 10000 }),
+        serde_json::json!({ "detail": "invalid cryptographic point", "code": 10001 }),
         "{bad_output_point}"
     );
 }
@@ -387,7 +384,7 @@ async fn a_quote_is_refused_before_it_is_written_while_the_mint_quote_watch_is_f
     assert_eq!(headers.get(axum::http::header::RETRY_AFTER).unwrap(), "5");
     assert_eq!(
         refused,
-        serde_json::json!({ "detail": "invoice is not available, try again", "code": 0 }),
+        serde_json::json!({ "detail": "invoice is not available, try again" }),
         "{refused}"
     );
     assert_eq!(count("mint_quotes").await, 0);

@@ -104,7 +104,7 @@ Three PostgreSQL tables track the incoming settlement stream. Each holds at most
    `motd` in the output is the runtime override. `effective_motd` is the message wallets see.
    While minting or melting is stopped, `serialmint doctor` warns under `operational_controls`.
 
-   Pausing blocks new mint quotes (`20003`), new melt quotes, and new melts (`20010`) while
+   Pausing blocks new mint quotes, new melt quotes, and new melts (`20003`) while
    allowing wallets to claim already-paid mint quotes and replay in-flight melts.
    Each pod reports the pause as `serialmint_operational_controls_disabled` `1` for `control`
    `mint` and `melt`. If you silence its alert, end the silence with the maintenance window, so

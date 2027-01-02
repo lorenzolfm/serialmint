@@ -570,14 +570,7 @@ mod tests {
             );
             let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
             let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(
-                body,
-                serde_json::json!({
-                    "detail": detail,
-                    "code": crate::rest::cashu::GENERIC_ERROR_CODE,
-                }),
-                "{error}"
-            );
+            assert_eq!(body, serde_json::json!({ "detail": detail }), "{error}");
             assert!(
                 !body["detail"].as_str().unwrap().to_ascii_lowercase().contains("database"),
                 "{error}: {body}"
@@ -637,13 +630,7 @@ mod tests {
         assert_eq!(response.status(), axum::http::StatusCode::INTERNAL_SERVER_ERROR);
         let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(
-            body,
-            serde_json::json!({
-                "detail": "internal error",
-                "code": crate::rest::cashu::GENERIC_ERROR_CODE,
-            })
-        );
+        assert_eq!(body, serde_json::json!({ "detail": "internal error" }));
 
         let peer = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
         let response = served.for_connection(Dummy, peer).oneshot(request()).await.unwrap();
@@ -666,13 +653,7 @@ mod tests {
         assert_eq!(response.status(), axum::http::StatusCode::PAYLOAD_TOO_LARGE);
         let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(
-            body,
-            serde_json::json!({
-                "detail": "request body is too large",
-                "code": crate::rest::cashu::GENERIC_ERROR_CODE,
-            })
-        );
+        assert_eq!(body, serde_json::json!({ "detail": "request body is too large" }));
     }
 
     #[test]
@@ -757,10 +738,7 @@ mod tests {
                 "/v1/missing",
                 true,
                 axum::http::StatusCode::NOT_FOUND,
-                serde_json::json!({
-                    "detail": crate::rest::NO_ROUTE_MESSAGE,
-                    "code": crate::rest::cashu::GENERIC_ERROR_CODE,
-                }),
+                serde_json::json!({ "detail": crate::rest::NO_ROUTE_MESSAGE }),
             ),
             (
                 axum::http::Method::POST,
@@ -774,10 +752,7 @@ mod tests {
                 "/v1/info",
                 true,
                 axum::http::StatusCode::METHOD_NOT_ALLOWED,
-                serde_json::json!({
-                    "detail": crate::rest::NO_METHOD_MESSAGE,
-                    "code": crate::rest::cashu::GENERIC_ERROR_CODE,
-                }),
+                serde_json::json!({ "detail": crate::rest::NO_METHOD_MESSAGE }),
             ),
         ];
 
@@ -821,10 +796,7 @@ mod tests {
                 "untracked served {method} {path}"
             );
             let expected_internal = if is_cashu {
-                serde_json::json!({
-                    "detail": crate::failure::INTERNAL,
-                    "code": crate::rest::cashu::GENERIC_ERROR_CODE,
-                })
+                serde_json::json!({ "detail": crate::failure::INTERNAL })
             } else {
                 serde_json::json!({ "message": crate::failure::INTERNAL })
             };
@@ -873,10 +845,7 @@ mod tests {
             if is_cashu {
                 assert_eq!(
                     router_body,
-                    serde_json::json!({
-                        "detail": "request body is too large",
-                        "code": crate::rest::cashu::GENERIC_ERROR_CODE,
-                    }),
+                    serde_json::json!({ "detail": "request body is too large" }),
                     "POST {path}"
                 );
             } else {

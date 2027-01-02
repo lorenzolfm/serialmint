@@ -251,7 +251,7 @@ If a deficit remains unexplained after sections 2 and 3, or if section 4 confirm
    `motd` in the output is the runtime override. `effective_motd` is the message wallets see.
    While minting or melting is stopped, `serialmint doctor` warns under `operational_controls`.
 
-   Pausing rejects new mint quotes (`20003`), new melt quotes, and new melts (`20010`) and
+   Pausing rejects new mint quotes, new melt quotes, and new melts (`20003`) and
    updates `GET /v1/info` across all pods without restarting. Already-paid mint quotes, in-flight
    melt replays, and NUT-03 swaps remain available.
 

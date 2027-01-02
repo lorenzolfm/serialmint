@@ -1,7 +1,3 @@
-pub(crate) const GENERIC_ERROR_CODE: u16 = 0;
-
-const _: () = assert!(GENERIC_ERROR_CODE == 0);
-
 const RETRY_AFTER_SECONDS: std::num::NonZeroU64 = std::num::NonZeroU64::new(5).unwrap();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,8 +41,8 @@ pub(crate) enum CashuProtocolError {
 impl CashuProtocolError {
     const fn code(self) -> u16 {
         match self {
-            Self::InvalidPoint => 10000,
-            Self::ProofVerificationFailed
+            Self::InvalidPoint
+            | Self::ProofVerificationFailed
             | Self::SpendingConditionFailed(_)
             | Self::InvalidProofSecretLength
             | Self::ProofSecretContainsNul => 10001,
@@ -69,15 +65,13 @@ impl CashuProtocolError {
             Self::InactiveKeyset => 12002,
             Self::QuoteNotPaid => 20001,
             Self::QuoteAlreadyIssued => 20002,
-            Self::MintingDisabled => 20003,
-            Self::LiabilitiesFull => Self::MintingDisabled.code(),
+            Self::MintingDisabled | Self::LiabilitiesFull | Self::MeltingDisabled => 20003,
             Self::LightningPaymentFailed => 20004,
             Self::QuotePending => 20005,
             Self::InvoiceAlreadyPaid => 20006,
             Self::QuoteExpired => 20007,
             Self::InvalidMintSignature => 20008,
             Self::InvalidMintPubkey => 20009,
-            Self::MeltingDisabled => 20010,
             Self::UnknownQuote => 50000,
         }
     }
@@ -269,13 +263,18 @@ struct CashuErrorBody {
     code: u16,
 }
 
+#[derive(serde::Serialize)]
+struct OperationalErrorBody {
+    detail: &'static str,
+}
+
 impl axum::response::IntoResponse for CashuRefusal {
     fn into_response(self) -> axum::response::Response {
         match self {
             Self::Protocol(error) => {
                 let code = error.code();
                 let detail = error.detail();
-                assert_ne!(code, GENERIC_ERROR_CODE);
+                assert_ne!(code, 0);
                 assert_ne!(detail, "");
                 (axum::http::StatusCode::BAD_REQUEST, axum::Json(CashuErrorBody { detail, code }))
                     .into_response()
@@ -285,8 +284,7 @@ impl axum::response::IntoResponse for CashuRefusal {
                 assert_ne!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
                 assert_ne!(status, axum::http::StatusCode::TOO_MANY_REQUESTS);
                 assert_ne!(detail, "");
-                (status, axum::Json(CashuErrorBody { detail, code: GENERIC_ERROR_CODE }))
-                    .into_response()
+                (status, axum::Json(OperationalErrorBody { detail })).into_response()
             },
             Self::Operational(OperationalRefusal(OperationalKind::ServiceUnavailable {
                 detail,
@@ -294,7 +292,7 @@ impl axum::response::IntoResponse for CashuRefusal {
                 assert_ne!(detail, "");
                 let mut response = (
                     axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                    axum::Json(CashuErrorBody { detail, code: GENERIC_ERROR_CODE }),
+                    axum::Json(OperationalErrorBody { detail }),
                 )
                     .into_response();
                 let value = axum::http::HeaderValue::from(RETRY_AFTER_SECONDS.get());
@@ -310,7 +308,7 @@ impl axum::response::IntoResponse for CashuRefusal {
                 assert_ne!(detail, "");
                 let mut response = (
                     axum::http::StatusCode::TOO_MANY_REQUESTS,
-                    axum::Json(CashuErrorBody { detail, code: GENERIC_ERROR_CODE }),
+                    axum::Json(OperationalErrorBody { detail }),
                 )
                     .into_response();
                 let value = axum::http::HeaderValue::from(retry_after.get());
@@ -572,6 +570,7 @@ mod tests {
     #[test]
     fn proof_failures_share_code_10001_with_distinct_details() {
         let failures = [
+            (super::CashuProtocolError::InvalidPoint, "invalid cryptographic point"),
             (super::CashuProtocolError::ProofVerificationFailed, "proof verification failed"),
             (
                 super::CashuProtocolError::InvalidProofSecretLength,
@@ -663,10 +662,37 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn invalid_point_and_nut20_protocol_errors_report_expected_codes_and_details() {
-        assert_eq!(super::CashuProtocolError::InvalidPoint.code(), 10000);
-        assert_eq!(super::CashuProtocolError::InvalidPoint.detail(), "invalid cryptographic point");
+    #[tokio::test]
+    async fn invalid_point_and_nut20_protocol_errors_report_expected_codes_and_details() {
+        let invalid_point =
+            super::CashuRefusal::protocol(super::CashuProtocolError::InvalidPoint).into_response();
+        assert_eq!(invalid_point.status(), axum::http::StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(invalid_point.into_body(), usize::MAX).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "detail": "invalid cryptographic point",
+                "code": 10001,
+            })
+        );
+
+        let melting_disabled =
+            super::CashuRefusal::protocol(super::CashuProtocolError::MeltingDisabled)
+                .into_response();
+        assert_eq!(melting_disabled.status(), axum::http::StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(melting_disabled.into_body(), usize::MAX).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "detail": "melting is disabled",
+                "code": 20003,
+            })
+        );
+
+        assert_eq!(super::CashuProtocolError::MintingDisabled.code(), 20003);
+        assert_eq!(super::CashuProtocolError::LiabilitiesFull.code(), 20003);
         assert_eq!(super::CashuProtocolError::InvalidMintSignature.code(), 20008);
         assert_eq!(
             super::CashuProtocolError::InvalidMintSignature.detail(),
@@ -687,7 +713,6 @@ mod tests {
     #[test]
     fn protocol_error_categories_have_unique_nonzero_codes_and_nonempty_details() {
         let all = [
-            super::CashuProtocolError::InvalidPoint,
             super::CashuProtocolError::ProofVerificationFailed,
             super::CashuProtocolError::ProofsAlreadySpent,
             super::CashuProtocolError::ProofsPending,
@@ -715,12 +740,11 @@ mod tests {
             super::CashuProtocolError::QuoteExpired,
             super::CashuProtocolError::InvalidMintSignature,
             super::CashuProtocolError::InvalidMintPubkey,
-            super::CashuProtocolError::MeltingDisabled,
             super::CashuProtocolError::UnknownQuote,
         ];
         let mut codes = std::collections::BTreeSet::new();
         for error in all {
-            assert_ne!(error.code(), super::GENERIC_ERROR_CODE, "{error:?}");
+            assert_ne!(error.code(), 0, "{error:?}");
             assert_ne!(error.detail(), "", "{error:?}");
             assert!(codes.insert(error.code()), "duplicate code for {error:?}");
         }
@@ -769,13 +793,8 @@ mod tests {
             assert_eq!(response.status(), expected_status);
             let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
             let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(
-                body,
-                serde_json::json!({
-                    "detail": expected_detail,
-                    "code": super::GENERIC_ERROR_CODE,
-                })
-            );
+            assert_eq!(body, serde_json::json!({ "detail": expected_detail }));
+            assert!(body.get("code").is_none(), "{body}");
             assert_ne!(body["detail"].as_str().unwrap(), raw);
         }
 
@@ -801,13 +820,8 @@ mod tests {
         assert_eq!(response.status(), axum::http::StatusCode::PAYLOAD_TOO_LARGE);
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(
-            body,
-            serde_json::json!({
-                "detail": "request body is too large",
-                "code": super::GENERIC_ERROR_CODE,
-            })
-        );
+        assert_eq!(body, serde_json::json!({ "detail": "request body is too large" }));
+        assert!(body.get("code").is_none(), "{body}");
     }
 
     #[tokio::test]
@@ -850,13 +864,91 @@ mod tests {
             assert_eq!(response.status(), expected_status);
             let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
             let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(
-                body,
-                serde_json::json!({
-                    "detail": expected_detail,
-                    "code": super::GENERIC_ERROR_CODE,
-                })
-            );
+            assert_eq!(body, serde_json::json!({ "detail": expected_detail }));
+            assert!(body.get("code").is_none(), "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn operational_refusals_omit_code_and_preserve_retry_after_headers() {
+        let cases = [
+            (
+                super::CashuRefusal::unprocessable("invalid bolt11 invoice"),
+                axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid bolt11 invoice",
+                None,
+            ),
+            (
+                super::CashuRefusal::not_found(),
+                axum::http::StatusCode::NOT_FOUND,
+                crate::rest::NO_ROUTE_MESSAGE,
+                None,
+            ),
+            (
+                super::CashuRefusal::method_not_allowed(),
+                axum::http::StatusCode::METHOD_NOT_ALLOWED,
+                crate::rest::NO_METHOD_MESSAGE,
+                None,
+            ),
+            (
+                super::CashuRefusal::operational(
+                    axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+                    "request body is too large",
+                ),
+                axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+                "request body is too large",
+                None,
+            ),
+            (
+                super::CashuRefusal::operational(
+                    axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "content type must be application/json",
+                ),
+                axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "content type must be application/json",
+                None,
+            ),
+            (
+                super::CashuRefusal::too_many_requests("rate limited"),
+                axum::http::StatusCode::TOO_MANY_REQUESTS,
+                "rate limited",
+                Some("5"),
+            ),
+            (
+                super::CashuRefusal::too_many_requests_after(
+                    "custom retry window",
+                    std::num::NonZeroU64::new(42).unwrap(),
+                ),
+                axum::http::StatusCode::TOO_MANY_REQUESTS,
+                "custom retry window",
+                Some("42"),
+            ),
+            (
+                super::CashuRefusal::internal(),
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                crate::failure::INTERNAL,
+                None,
+            ),
+            (
+                super::CashuRefusal::service_unavailable("temporarily unavailable"),
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily unavailable",
+                Some("5"),
+            ),
+        ];
+
+        for (refusal, expected_status, expected_detail, expected_retry_after) in cases {
+            let response = refusal.into_response();
+            assert_eq!(response.status(), expected_status, "{expected_detail}");
+            let retry_after = response
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .map(|value| value.to_str().unwrap());
+            assert_eq!(retry_after, expected_retry_after, "{expected_status}");
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body, serde_json::json!({ "detail": expected_detail }), "{expected_status}");
+            assert!(body.get("code").is_none(), "{expected_status}: {body}");
         }
     }
 

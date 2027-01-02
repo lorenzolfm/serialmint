@@ -198,7 +198,7 @@ fn succeeds(preimage: u8) -> serialmint::lightning::FakePaymentBehavior {
 
 fn assert_limited(answer: &Answer, detail: &str) {
     assert_eq!(answer.status, axum::http::StatusCode::TOO_MANY_REQUESTS, "{}", answer.body);
-    assert_eq!(answer.body, serde_json::json!({ "detail": detail, "code": 0 }));
+    assert_eq!(answer.body, serde_json::json!({ "detail": detail }));
     assert!(answer.headers.contains_key(axum::http::header::RETRY_AFTER));
     assert!(answer.headers.contains_key(axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN));
 }
@@ -366,7 +366,7 @@ async fn a_melt_that_the_paying_account_can_t_cover_is_unavailable_and_mints_go_
     let refused = mint.post(NEIGHBOR, MELT, &body).await;
     assert_eq!(refused.status, axum::http::StatusCode::SERVICE_UNAVAILABLE, "{}", refused.body);
     let detail = "lightning payments are temporarily unavailable, try again later";
-    assert_eq!(refused.body, serde_json::json!({ "detail": detail, "code": 0 }));
+    assert_eq!(refused.body, serde_json::json!({ "detail": detail }));
     assert!(refused.headers.contains_key(axum::http::header::RETRY_AFTER));
     assert_eq!(mint.state_of(&proof).await, "UNSPENT");
     let quote_path = format!("{MELT_QUOTE}/{}", body["quote"].as_str().unwrap());

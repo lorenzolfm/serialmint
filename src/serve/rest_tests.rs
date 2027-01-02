@@ -79,7 +79,7 @@ async fn a_path_or_a_method_that_no_route_takes_is_a_refusal() {
         let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
         let expected = if uri == "/v1" || uri.starts_with("/v1/") {
-            serde_json::json!({ "detail": message, "code": 0 })
+            serde_json::json!({ "detail": message })
         } else {
             serde_json::json!({ "message": message })
         };
@@ -93,10 +93,7 @@ async fn a_path_or_a_method_that_no_route_takes_is_a_refusal() {
     let plain_ws_bytes =
         axum::body::to_bytes(plain_ws_response.into_body(), usize::MAX).await.unwrap();
     let plain_ws_body: serde_json::Value = serde_json::from_slice(&plain_ws_bytes).unwrap();
-    assert_eq!(
-        plain_ws_body,
-        serde_json::json!({ "detail": "invalid websocket upgrade request", "code": 0 })
-    );
+    assert_eq!(plain_ws_body, serde_json::json!({ "detail": "invalid websocket upgrade request" }));
 }
 
 #[tokio::test]
@@ -347,13 +344,7 @@ async fn ws_global_cap_rejects_excess_with_503_while_probes_and_info_succeed() {
     );
     let body: serde_json::Value =
         serde_json::from_slice(response.body().as_deref().unwrap()).unwrap();
-    assert_eq!(
-        body,
-        serde_json::json!({
-            "detail": "too many websocket connections, try again",
-            "code": 0,
-        })
-    );
+    assert_eq!(body, serde_json::json!({ "detail": "too many websocket connections, try again" }));
 
     let healthz = http_get_raw(address, "/healthz").await;
     assert!(healthz.starts_with("HTTP/1.1 204 No Content\r\n"), "{healthz}");
@@ -428,10 +419,7 @@ async fn ws_per_ip_cap_rejects_single_source_with_429_and_honors_trusted_proxies
         serde_json::from_slice(response.body().as_deref().unwrap()).unwrap();
     assert_eq!(
         body,
-        serde_json::json!({
-            "detail": "too many websocket connections from this address",
-            "code": 0,
-        })
+        serde_json::json!({ "detail": "too many websocket connections from this address" })
     );
 
     let (mut bob_first, _) =
@@ -545,7 +533,7 @@ async fn quote_rate_limits_enforce_per_ip_and_global_budgets_and_honor_trusted_p
         let (head, body) = parse_http_json_response(&per_ip_limited);
         assert!(head.starts_with("HTTP/1.1 429 Too Many Requests\r\n"), "{per_ip_limited}");
         assert!(head.to_ascii_lowercase().contains("retry-after:"), "{per_ip_limited}");
-        assert_eq!(body, serde_json::json!({ "detail": per_ip_detail, "code": 0 }));
+        assert_eq!(body, serde_json::json!({ "detail": per_ip_detail }));
 
         let second_ip = http_post_json_raw(address, path, payload, Some("198.51.100.11")).await;
         let (head, _) = parse_http_json_response(&second_ip);
@@ -556,7 +544,7 @@ async fn quote_rate_limits_enforce_per_ip_and_global_budgets_and_honor_trusted_p
         let (head, body) = parse_http_json_response(&global_limited);
         assert!(head.starts_with("HTTP/1.1 429 Too Many Requests\r\n"), "{global_limited}");
         assert!(head.to_ascii_lowercase().contains("retry-after:"), "{global_limited}");
-        assert_eq!(body, serde_json::json!({ "detail": global_detail, "code": 0 }));
+        assert_eq!(body, serde_json::json!({ "detail": global_detail }));
     }
 
     meters.force_flush().unwrap();
@@ -668,7 +656,6 @@ async fn quote_rate_limits_ignore_untrusted_forwarded_for_header() {
         body,
         serde_json::json!({
             "detail": "too many mint quote requests from this address, try again",
-            "code": 0,
         })
     );
 }
@@ -703,7 +690,7 @@ async fn a_cached_pause_refuses_quotes_without_the_database_or_the_invoice() {
         let status = response.status();
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        (status, body["code"].as_u64().unwrap())
+        (status, body.get("code").map(|code| code.as_u64().unwrap()))
     };
 
     let mint = "/v1/mint/quote/bolt11";
@@ -711,16 +698,16 @@ async fn a_cached_pause_refuses_quotes_without_the_database_or_the_invoice() {
     let mint_body = serde_json::json!({ "amount": 8, "unit": "sat" });
     let melt_body = serde_json::json!({ "request": "not an invoice", "unit": "sat" });
     let bad_request = axum::http::StatusCode::BAD_REQUEST;
-    assert_eq!(post(&paused, mint, &mint_body).await, (bad_request, 20003));
-    assert_eq!(post(&paused, melt, &melt_body).await, (bad_request, 20010));
+    assert_eq!(post(&paused, mint, &mint_body).await, (bad_request, Some(20003)));
+    assert_eq!(post(&paused, melt, &melt_body).await, (bad_request, Some(20003)));
 
     let unavailable = axum::http::StatusCode::SERVICE_UNAVAILABLE;
     let unprocessable = axum::http::StatusCode::UNPROCESSABLE_ENTITY;
-    assert_eq!(post(&running, mint, &mint_body).await, (unavailable, 0));
-    assert_eq!(post(&running, melt, &melt_body).await, (unprocessable, 0));
+    assert_eq!(post(&running, mint, &mint_body).await, (unavailable, None));
+    assert_eq!(post(&running, melt, &melt_body).await, (unprocessable, None));
 
     let mint_in_dollars = serde_json::json!({ "amount": 8, "unit": "usd" });
     let melt_in_dollars = serde_json::json!({ "request": "not an invoice", "unit": "usd" });
-    assert_eq!(post(&paused, mint, &mint_in_dollars).await, (bad_request, 11013));
-    assert_eq!(post(&paused, melt, &melt_in_dollars).await, (bad_request, 11013));
+    assert_eq!(post(&paused, mint, &mint_in_dollars).await, (bad_request, Some(11013)));
+    assert_eq!(post(&paused, melt, &melt_in_dollars).await, (bad_request, Some(11013)));
 }
