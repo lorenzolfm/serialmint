@@ -522,3 +522,95 @@ async fn a_paid_batch_keeps_its_order_and_an_already_paid_quote_rolls_it_back() 
         .unwrap();
     assert!(matches!(reloaded, database::queries::mint_quotes::MintQuote::Unpaid(_)));
 }
+
+#[tokio::test]
+async fn unmatched_settled_invoices_record_many_handles_batches_replays_and_conflicts() {
+    let test_database = database::testing::test_database().await;
+    let database = database::testing::pool(
+        test_database.url(),
+        std::num::NonZeroU16::new(2).unwrap(),
+        CONNECTION_WAIT_MAX,
+    )
+    .unwrap();
+
+    let first = database::queries::unmatched_settled_invoices::NewUnmatchedSettledInvoice {
+        payment_hash: database::queries::mint_quotes::PaymentHash::new([0xbb; 32]),
+        amount_paid: database::types::PositiveBigint::try_from(40).unwrap(),
+        settle_index: database::types::PositiveBigint::try_from(2).unwrap(),
+    };
+    let second = database::queries::unmatched_settled_invoices::NewUnmatchedSettledInvoice {
+        payment_hash: database::queries::mint_quotes::PaymentHash::new([0xaa; 32]),
+        amount_paid: database::types::PositiveBigint::try_from(25).unwrap(),
+        settle_index: database::types::PositiveBigint::try_from(1).unwrap(),
+    };
+
+    let inserted = database
+        .write(async move |connection| {
+            let batch =
+                database::queries::NonEmptyBatch::try_from_vec(vec![first, second]).unwrap();
+            database::queries::unmatched_settled_invoices::record_many(connection, &batch).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(inserted, 2);
+
+    let replayed = database
+        .write(async move |connection| {
+            let batch = database::queries::NonEmptyBatch::try_from_vec(vec![first]).unwrap();
+            database::queries::unmatched_settled_invoices::record_many(connection, &batch).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(replayed, 0);
+
+    let colliding_index =
+        database::queries::unmatched_settled_invoices::NewUnmatchedSettledInvoice {
+            payment_hash: database::queries::mint_quotes::PaymentHash::new([0xcc; 32]),
+            amount_paid: database::types::PositiveBigint::try_from(15).unwrap(),
+            settle_index: database::types::PositiveBigint::try_from(1).unwrap(),
+        };
+    let conflict = database
+        .write(async move |connection| {
+            let batch =
+                database::queries::NonEmptyBatch::try_from_vec(vec![colliding_index]).unwrap();
+            database::queries::unmatched_settled_invoices::record_many(connection, &batch).await
+        })
+        .await;
+    assert!(matches!(
+        conflict,
+        Err(database::Error::Query(diesel::result::Error::DatabaseError(
+            diesel::result::DatabaseErrorKind::UniqueViolation,
+            _,
+        )))
+    ));
+}
+
+#[tokio::test]
+#[should_panic(expected = "duplicate payment_hash in unmatched_settled_invoices::record_many")]
+async fn unmatched_settled_invoices_record_many_panics_on_duplicate_payment_hash_in_batch() {
+    let test_database = database::testing::test_database().await;
+    let database = database::testing::pool(
+        test_database.url(),
+        std::num::NonZeroU16::new(2).unwrap(),
+        CONNECTION_WAIT_MAX,
+    )
+    .unwrap();
+    let hash = database::queries::mint_quotes::PaymentHash::new([0xdd; 32]);
+    let first = database::queries::unmatched_settled_invoices::NewUnmatchedSettledInvoice {
+        payment_hash: hash,
+        amount_paid: database::types::PositiveBigint::try_from(10).unwrap(),
+        settle_index: database::types::PositiveBigint::try_from(1).unwrap(),
+    };
+    let second = database::queries::unmatched_settled_invoices::NewUnmatchedSettledInvoice {
+        payment_hash: hash,
+        amount_paid: database::types::PositiveBigint::try_from(20).unwrap(),
+        settle_index: database::types::PositiveBigint::try_from(2).unwrap(),
+    };
+    let _ = database
+        .write(async move |connection| {
+            let batch =
+                database::queries::NonEmptyBatch::try_from_vec(vec![first, second]).unwrap();
+            database::queries::unmatched_settled_invoices::record_many(connection, &batch).await
+        })
+        .await;
+}

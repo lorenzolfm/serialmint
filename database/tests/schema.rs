@@ -2040,7 +2040,15 @@ async fn mint_quotes_and_lightning_cursor_refuse_every_illegal_state() {
                '2026-11-29 12:00:00+00'
              );
              INSERT INTO lightning_settlement_sync (id, synced_at)
-             VALUES (TRUE, '2026-11-29 12:00:00+00');",
+             VALUES (TRUE, '2026-11-29 12:00:00+00');
+             INSERT INTO unmatched_settled_invoices (
+               payment_hash, amount_paid, settle_index, recorded_at
+             ) VALUES (
+               decode(repeat('44', 32), 'hex'),
+               50,
+               1,
+               '2026-11-29 12:00:00+00'
+             );",
         )
         .await
         .unwrap();
@@ -2213,6 +2221,52 @@ async fn mint_quotes_and_lightning_cursor_refuse_every_illegal_state() {
              VALUES (TRUE, '2026-11-29 12:01:00+00')",
             tokio_postgres::error::SqlState::UNIQUE_VIOLATION,
             Some("lightning_settlement_sync_pkey"),
+        ),
+        (
+            "unmatched_settled_invoices with short payment_hash",
+            "INSERT INTO unmatched_settled_invoices (
+               payment_hash, amount_paid, settle_index, recorded_at
+             ) VALUES (decode('0102', 'hex'), 10, 2, '2026-11-29 12:00:00+00')",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("sha256_32_bytes"),
+        ),
+        (
+            "unmatched_settled_invoices with zero amount_paid",
+            "UPDATE unmatched_settled_invoices SET amount_paid = 0",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("positive_bigint_positive"),
+        ),
+        (
+            "unmatched_settled_invoices with zero settle_index",
+            "UPDATE unmatched_settled_invoices SET settle_index = 0",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("positive_bigint_positive"),
+        ),
+        (
+            "unmatched_settled_invoices with infinite recorded_at",
+            "UPDATE unmatched_settled_invoices SET recorded_at = 'infinity'",
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("unmatched_settled_invoices_recorded_at_finite"),
+        ),
+        (
+            "unmatched_settled_invoices duplicate payment_hash",
+            "INSERT INTO unmatched_settled_invoices (
+               payment_hash, amount_paid, settle_index, recorded_at
+             ) VALUES (
+               decode(repeat('44', 32), 'hex'), 99, 2, '2026-11-29 12:01:00+00'
+             )",
+            tokio_postgres::error::SqlState::UNIQUE_VIOLATION,
+            Some("unmatched_settled_invoices_pkey"),
+        ),
+        (
+            "unmatched_settled_invoices duplicate settle_index",
+            "INSERT INTO unmatched_settled_invoices (
+               payment_hash, amount_paid, settle_index, recorded_at
+             ) VALUES (
+               decode(repeat('55', 32), 'hex'), 99, 1, '2026-11-29 12:01:00+00'
+             )",
+            tokio_postgres::error::SqlState::UNIQUE_VIOLATION,
+            Some("unmatched_settled_invoices_settle_index_unique"),
         ),
         (
             "mint quote paid before created_at",

@@ -19,9 +19,17 @@ pub async fn record_many(
     let expected = invoices.len();
     assert!(expected >= 1);
     assert!(expected <= BATCH_MAX_USIZE);
+    let mut ordered: Vec<&NewUnmatchedSettledInvoice> = invoices.iter().collect();
+    ordered.sort_unstable_by_key(|invoice| invoice.payment_hash.as_bytes());
+    assert!(
+        ordered
+            .windows(2)
+            .all(|pair| pair[0].payment_hash.as_bytes() < pair[1].payment_hash.as_bytes()),
+        "duplicate payment_hash in unmatched_settled_invoices::record_many"
+    );
     let now = connection.now();
-    let rows: Vec<_> = invoices
-        .iter()
+    let rows: Vec<_> = ordered
+        .into_iter()
         .map(|invoice| {
             (
                 crate::schema::unmatched_settled_invoices::payment_hash.eq(invoice.payment_hash),
@@ -32,10 +40,12 @@ pub async fn record_many(
         })
         .collect();
     assert_eq!(rows.len(), expected);
-    diesel::insert_into(crate::schema::unmatched_settled_invoices::table)
+    let recorded = diesel::insert_into(crate::schema::unmatched_settled_invoices::table)
         .values(rows)
         .on_conflict(crate::schema::unmatched_settled_invoices::payment_hash)
         .do_nothing()
         .execute_at_most(connection, expected)
-        .await
+        .await?;
+    assert!(recorded <= expected);
+    Ok(recorded)
 }

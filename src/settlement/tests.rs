@@ -192,12 +192,12 @@ fn subscriber_defaults_and_bounds_match_contract() {
 
     let first = features::mint::SettledInvoice {
         payment_hash: database::queries::mint_quotes::PaymentHash::new([0x11; 32]),
-        amount_paid_satoshis: 10,
+        amount_paid_satoshis: database::types::NonNegativeBigint::try_from(10).unwrap(),
         settle_index: database::types::PositiveBigint::try_from(2).unwrap(),
     };
     let second = features::mint::SettledInvoice {
         payment_hash: database::queries::mint_quotes::PaymentHash::new([0x22; 32]),
-        amount_paid_satoshis: 20,
+        amount_paid_satoshis: database::types::NonNegativeBigint::try_from(20).unwrap(),
         settle_index: database::types::PositiveBigint::try_from(5).unwrap(),
     };
     let mut batch = crate::settlement::SettledBatch::new(first);
@@ -427,7 +427,7 @@ async fn stalled_open_and_out_of_order_streams_pause_resubscribe_and_preserve_al
 
     lightning.push_raw_invoice(features::mint::SettledInvoice {
         payment_hash: hash_two,
-        amount_paid_satoshis: 25,
+        amount_paid_satoshis: database::types::NonNegativeBigint::try_from(25).unwrap(),
         settle_index: database::types::PositiveBigint::try_from(2).unwrap(),
     });
     let reconnected = tokio::time::timeout(WAIT_MAX, async {
