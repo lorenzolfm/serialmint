@@ -1521,6 +1521,7 @@ pub struct PendingPayment {
     pub payment_hash: database::queries::mint_quotes::PaymentHash,
     pub fee_reserve: u64,
     pub state_version: u32,
+    pub pending_at: time::OffsetDateTime,
 }
 
 fn parse_invoice_expires_at(
@@ -1588,7 +1589,8 @@ pub async fn pending_payment(
             else {
                 return Ok(PendingPaymentLookup::NotFound);
             };
-            let database::queries::melt_quotes::MeltQuoteState::Pending { .. } = quote.state()
+            let database::queries::melt_quotes::MeltQuoteState::Pending { pending_at, .. } =
+                quote.state()
             else {
                 return Ok(PendingPaymentLookup::NotPending);
             };
@@ -1601,6 +1603,7 @@ pub async fn pending_payment(
                     payment_hash: quote.payment_hash(),
                     fee_reserve: quote.fee_reserve(),
                     state_version: quote.state_version(),
+                    pending_at,
                 },
                 invoice_expires_at: quote.invoice_expires_at(),
                 now,
