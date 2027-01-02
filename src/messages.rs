@@ -184,30 +184,49 @@ impl crate::outbox::Outside for features::melt::PayRequested {
                         payment.request,
                         database::queries::melt_quotes::MeltRequest::Mpp { .. }
                     ) {
+                        assert!(!delivery.is_first_delivery());
                         earlier_dispatches_settled(delivery.tries)?;
                         if let crate::lightning::PaymentState::Failed { created_at } = tracked {
-                            let older_than_pending = matches!(
+                            match crate::lightning::classify_failed_payment(
                                 created_at,
-                                Some(at)
-                                    if at + time::Duration::seconds(5) < payment.pending_at
-                            );
-                            if !older_than_pending {
-                                let outcome = features::melt::failed(
-                                    &pool,
-                                    quote_digest,
-                                    payment.state_version,
-                                )
-                                .await?;
-                                tracing::info!(
-                                    message.id = %*id,
-                                    payment_hash = %payment.payment_hash.to_hex(),
-                                    failed = matches!(
-                                        outcome,
-                                        features::melt::FailOutcome::Failed { .. }
-                                    ),
-                                    "melt payment failed"
-                                );
-                                return Ok(());
+                                payment.pending_at,
+                            ) {
+                                crate::lightning::FailedPaymentOrigin::CurrentAttempt {
+                                    created_at,
+                                } => {
+                                    assert!(
+                                        created_at >= payment.pending_at,
+                                        "confirmed melt failure must not predate pending_at"
+                                    );
+                                    let outcome = features::melt::failed(
+                                        &pool,
+                                        quote_digest,
+                                        payment.state_version,
+                                    )
+                                    .await?;
+                                    tracing::info!(
+                                        message.id = %*id,
+                                        payment_hash = %payment.payment_hash.to_hex(),
+                                        failed = matches!(
+                                            outcome,
+                                            features::melt::FailOutcome::Failed { .. }
+                                        ),
+                                        "melt payment failed"
+                                    );
+                                    return Ok(());
+                                },
+                                crate::lightning::FailedPaymentOrigin::MissingTimestamp => {
+                                    tracing::warn!(
+                                        message.id = %*id,
+                                        payment_hash = %payment.payment_hash.to_hex(),
+                                        "node reported a failed MPP payment with no creation \
+                                         time; leaving melt pending"
+                                    );
+                                    return Ok(());
+                                },
+                                crate::lightning::FailedPaymentOrigin::PredatesAttempt {
+                                    ..
+                                } => {},
                             }
                         }
                     }
@@ -760,7 +779,10 @@ mod tests {
         let succeeded =
             |preimage| crate::lightning::PaymentState::Succeeded { preimage, fee_paid_satoshis: 1 };
         let in_flight = |_| crate::lightning::PaymentState::InFlight;
-        let failed = |_| crate::lightning::PaymentState::Failed { created_at: None };
+        let failed = |_| crate::lightning::PaymentState::Failed {
+            created_at: Some(time::OffsetDateTime::from_unix_timestamp(START_UNIX).unwrap()),
+        };
+        let failed_missing_ts = |_| crate::lightning::PaymentState::Failed { created_at: None };
         let not_found = |_| crate::lightning::PaymentState::NotFound;
         let pays = |preimage| crate::lightning::FakePaymentBehavior::Succeed {
             preimage,
@@ -790,13 +812,14 @@ mod tests {
             (1, 1, not_found, fails, 1, 1, Handled::Failed),
             (2, 1, not_found, fails, 1, 1, Handled::Held),
         ];
-        let mpp_cases: [(i16, u32, TrackedOf, PaysAs, u32, u32, Handled); 7] = [
+        let mpp_cases: [(i16, u32, TrackedOf, PaysAs, u32, u32, Handled); 8] = [
             (2, 0, not_found, pays, 1, 0, Handled::Held),
             (2, 0, failed, pays, 1, 0, Handled::Held),
             (8, 0, in_flight, pays, 1, 0, Handled::LeftToCron),
             (8, 0, succeeded, pays, 1, 0, Handled::Paid),
             (8, 0, failed, pays, 1, 0, Handled::Failed),
             (1, 1, failed, pays, 1, 0, Handled::Failed),
+            (8, 0, failed_missing_ts, pays, 1, 0, Handled::LeftToCron),
             (8, 0, not_found, pays, 1, 1, Handled::Paid),
         ];
         let mpp = Some(features::melt::QuoteOption::Mpp { amount_milli_satoshis: 5_000 });
@@ -1706,7 +1729,7 @@ mod tests {
                 database::Budget::of(1),
                 features::swap::check_state(
                     &pool,
-                    features::swap::QueryBatch::try_from_vec(vec![hashed_secret]).unwrap(),
+                    features::swap::CheckStateBatch::try_from_vec(vec![hashed_secret]).unwrap(),
                 ),
             )
             .await
@@ -1749,7 +1772,7 @@ mod tests {
         lightning.inner.set_tracked_payment(
             stale_hash,
             crate::lightning::PaymentState::Failed {
-                created_at: Some(stale_pending_at - time::Duration::seconds(6)),
+                created_at: Some(stale_pending_at - time::Duration::nanoseconds(1)),
             },
         );
         lightning.inner.set_payment_behavior(
@@ -1792,9 +1815,7 @@ mod tests {
             start_mpp_melt(fresh_preimage, "mpp-fresh-failed").await;
         lightning.inner.set_tracked_payment(
             fresh_hash,
-            crate::lightning::PaymentState::Failed {
-                created_at: Some(fresh_pending_at - time::Duration::seconds(5)),
-            },
+            crate::lightning::PaymentState::Failed { created_at: Some(fresh_pending_at) },
         );
         database::within(
             features::melt::PayRequested::TRANSACTIONS,

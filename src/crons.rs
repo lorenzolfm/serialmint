@@ -408,26 +408,31 @@ pub async fn settle_pending_melts_once(
                 }
                 None
             },
-            (Ok(crate::lightning::PaymentState::Failed { created_at: None }), _) => {
-                tracing::warn!(
-                    payment_hash = %quote.payment_hash().to_hex(),
-                    "node reported a failed payment with no creation time; leaving melt pending"
-                );
-                still_pending += 1;
-                None
-            },
-            (Ok(crate::lightning::PaymentState::Failed { created_at: Some(at) }), _) => {
-                if at >= quote.pending_at() {
-                    Some(ReconcileFailure::ConfirmedFailed { created_at: at })
-                } else {
-                    tracing::warn!(
-                        payment_hash = %quote.payment_hash().to_hex(),
-                        created_at = %at,
-                        pending_at = %quote.pending_at(),
-                        "node reported a failed payment older than pending_at; leaving melt pending"
-                    );
-                    still_pending += 1;
-                    None
+            (Ok(crate::lightning::PaymentState::Failed { created_at }), _) => {
+                match crate::lightning::classify_failed_payment(created_at, quote.pending_at()) {
+                    crate::lightning::FailedPaymentOrigin::CurrentAttempt { created_at } => {
+                        Some(ReconcileFailure::ConfirmedFailed { created_at })
+                    },
+                    crate::lightning::FailedPaymentOrigin::PredatesAttempt { created_at } => {
+                        tracing::warn!(
+                            payment_hash = %quote.payment_hash().to_hex(),
+                            created_at = %created_at,
+                            pending_at = %quote.pending_at(),
+                            "node reported a failed payment older than pending_at; \
+                             leaving melt pending"
+                        );
+                        still_pending += 1;
+                        None
+                    },
+                    crate::lightning::FailedPaymentOrigin::MissingTimestamp => {
+                        tracing::warn!(
+                            payment_hash = %quote.payment_hash().to_hex(),
+                            "node reported a failed payment with no creation time; \
+                             leaving melt pending"
+                        );
+                        still_pending += 1;
+                        None
+                    },
                 }
             },
             (
