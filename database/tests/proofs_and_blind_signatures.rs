@@ -1537,6 +1537,104 @@ async fn find_states_by_hashed_secrets_covers_all_states_and_matches_full_lookup
 }
 
 #[tokio::test]
+async fn find_states_by_hashed_secrets_loads_more_than_batch_max_stored_rows() {
+    const STORED_COUNT: usize = database::queries::proofs::BATCH_MAX_USIZE * 2;
+    const _: () = assert!(STORED_COUNT > database::queries::proofs::BATCH_MAX_USIZE);
+    const _: () = assert!(STORED_COUNT < database::queries::proofs::CHECK_STATE_BATCH_MAX_USIZE);
+
+    let (_test_database, database) = setup().await;
+    let seed = cashu::testing::seed();
+    let unit = cashu::Unit::parse("sat").unwrap();
+    let eight = std::num::NonZeroU64::new(8).unwrap();
+    let secret_key = seed.derive_secret_key(unit, 0, eight).unwrap();
+    let mut public_keys = std::collections::BTreeMap::new();
+    public_keys.insert(eight, secret_key.public_key());
+    let keyset_keys = cashu::KeysetKeys::new(public_keys).unwrap();
+    let keyset_id = cashu::KeysetId::derive_v2(&keyset_keys, unit, 0, None);
+    let keyset_id_v2 = database::queries::keysets::KeysetIdV2::try_from(keyset_id).unwrap();
+    let keyset = database
+        .write(async |connection| {
+            database::queries::keysets::create_initial(
+                connection,
+                keyset_id_v2,
+                database::queries::keysets::MintUnit::Sat,
+                database::queries::keysets::InputFeePartsPerThousand::ZERO,
+            )
+            .await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+    let amount = database::queries::Denomination::new(8).unwrap();
+    let blinding = cashu::Scalar::from_bytes(&[11_u8; cashu::SCALAR_BYTES]).unwrap();
+    let mut expected_stored = std::collections::HashSet::with_capacity(STORED_COUNT);
+    let mut queried = Vec::with_capacity(database::queries::proofs::CHECK_STATE_BATCH_MAX_USIZE);
+
+    for chunk_index in 0..2_usize {
+        let mut proofs = Vec::with_capacity(database::queries::proofs::BATCH_MAX_USIZE);
+        for offset in 0..database::queries::proofs::BATCH_MAX_USIZE {
+            let index = chunk_index * database::queries::proofs::BATCH_MAX_USIZE + offset;
+            let raw_secret = format!("large-state-spent-{index}");
+            let blinded = cashu::blind(raw_secret.as_bytes(), &blinding).unwrap();
+            let signed = cashu::sign_with_dleq(&secret_key, &blinded).unwrap();
+            let signature =
+                cashu::unblind(&signed.blinded_signature, &blinding, &secret_key.public_key())
+                    .unwrap();
+            let hashed_secret = database::queries::proofs::HashedProofSecret::new(
+                database::queries::proofs::ProofSecret::try_from(raw_secret).unwrap(),
+            )
+            .unwrap();
+            assert!(expected_stored.insert(hashed_secret.hashed_secret()));
+            queried.push(hashed_secret.hashed_secret());
+            proofs.push(database::queries::proofs::NewSpentProof {
+                secret: hashed_secret,
+                keyset_row_id: keyset.id(),
+                amount,
+                signature,
+                witness: None,
+            });
+        }
+        let batch = database::queries::NonEmptyBatch::try_from_vec(proofs).unwrap();
+        database
+            .write(async |connection| {
+                database::queries::proofs::insert_spent(connection, &batch, None).await
+            })
+            .await
+            .unwrap();
+    }
+
+    let missing_count = database::queries::proofs::CHECK_STATE_BATCH_MAX_USIZE - STORED_COUNT;
+    for index in 0..missing_count {
+        queried
+            .push(cashu::hash_to_curve(format!("large-state-missing-{index}").as_bytes()).unwrap());
+    }
+    assert_eq!(queried.len(), database::queries::proofs::CHECK_STATE_BATCH_MAX_USIZE);
+
+    let full_batch = database::queries::BoundedBatch::<
+        cashu::Point,
+        { database::queries::proofs::CHECK_STATE_BATCH_MAX_USIZE },
+    >::try_from_vec(queried)
+    .unwrap();
+    let loaded = database
+        .read(async |connection| {
+            database::queries::proofs::find_states_by_hashed_secrets(connection, &full_batch).await
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(loaded.len(), STORED_COUNT);
+    let loaded_points: std::collections::HashSet<cashu::Point> = loaded
+        .into_iter()
+        .map(|row| {
+            assert!(matches!(row.state(), database::queries::proofs::ProofState::Spent { .. }));
+            row.hashed_secret()
+        })
+        .collect();
+    assert_eq!(loaded_points, expected_stored);
+}
+
+#[tokio::test]
 async fn unused_keyset_indexes_are_absent_and_melt_settlement_uses_hot_updates() {
     let (test_database, database) = setup().await;
     let (client, connection) =

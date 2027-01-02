@@ -595,6 +595,7 @@ fn run_bounded_batch_chunks<const MAX: usize, C: Send, I: Iterator<Item = C>, R:
     run_chunk: impl Fn(C) -> R + Sync,
 ) -> Vec<R> {
     const {
+        assert!(MAX > 0);
         assert!(MAX <= CHECK_STATE_BATCH_MAX);
     }
     assert!(item_count > 0);
@@ -610,7 +611,8 @@ fn run_bounded_batch_chunks<const MAX: usize, C: Send, I: Iterator<Item = C>, R:
     let mut chunks = make_chunks(chunk_size);
     let first_chunk = chunks.next().unwrap_or_else(|| unreachable!("batch is never empty"));
     let helper_chunks: Vec<C> = chunks.collect();
-    assert!(helper_chunks.len() < workers.get());
+    let helper_chunks_count = helper_chunks.len();
+    assert!(helper_chunks_count < workers.get());
 
     let run_chunk = &run_chunk;
     let mut helper_results: Vec<Option<R>> = helper_chunks.iter().map(|_| None).collect();
@@ -626,6 +628,7 @@ fn run_bounded_batch_chunks<const MAX: usize, C: Send, I: Iterator<Item = C>, R:
     results.extend(helper_results.into_iter().map(|result| {
         result.unwrap_or_else(|| unreachable!("the scope waits for every helper chunk"))
     }));
+    assert_eq!(results.len(), 1 + helper_chunks_count);
     assert!(results.len() <= workers.get());
     results
 }
@@ -651,6 +654,7 @@ fn try_map_bounded_batch_with_workers<const MAX: usize, T: Send, U: Send, E: Sen
     map: impl Fn(T) -> Result<U, E> + Sync,
 ) -> Result<database::queries::BoundedBatch<U, MAX>, E> {
     const {
+        assert!(MAX > 0);
         assert!(MAX <= CHECK_STATE_BATCH_MAX);
     }
     let item_count = batch.len();
@@ -1444,6 +1448,11 @@ where
     ) -> Result<Vec<Row>, database::Error>,
     Key: Fn(&Row) -> cashu::Point,
 {
+    const {
+        assert!(MAX > 0);
+        assert!(MAX <= CHECK_STATE_BATCH_MAX);
+    }
+    assert!(points.len() <= MAX);
     if points.is_empty() {
         return Ok(std::collections::HashMap::new());
     }

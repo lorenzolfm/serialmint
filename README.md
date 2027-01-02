@@ -151,10 +151,11 @@ budget is an error.
 | `GET /readyz` | | 0 | `200`, or `503` once shutdown has started. |
 
 Every route except `/healthz` and `/readyz` also counts against the [request rate
-limit](#rate-limiting). A request body holds at most 64 KiB, or 512 KiB on the routes that take
-proofs. Transactions that a WebSocket subscription needs run under their own budget. A mint or melt
-is between 1 and 1,000,000 sat unless you change the [limits](#mint-and-melt-limits), and one
-request holds at most 100 inputs, outputs or keys to look up.
+limit](#rate-limiting). A request body holds at most 64 KiB, 128 KiB on `/v1/checkstate`, or
+512 KiB on the routes that take proofs. Transactions that a WebSocket subscription needs run under
+their own budget. A mint or melt is between 1 and 1,000,000 sat unless you change the
+[limits](#mint-and-melt-limits), and one request holds at most 100 inputs, outputs or keys to look
+up (1,000 keys on `/v1/checkstate`).
 
 ### Supported NUTs
 

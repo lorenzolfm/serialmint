@@ -335,13 +335,16 @@ pub async fn find_states_by_hashed_secrets<const MAX: usize>(
     hashed_secrets: &crate::queries::BoundedBatch<cashu::Point, MAX>,
 ) -> Result<Vec<StoredProofState>, crate::Error> {
     const {
+        assert!(MAX > 0);
         assert!(MAX <= CHECK_STATE_BATCH_MAX_USIZE);
     }
+    assert!(hashed_secrets.len() <= MAX);
     if hashed_secrets.is_empty() {
         return Ok(Vec::new());
     }
-    let limit = u16::try_from(MAX)
-        .unwrap_or_else(|_| unreachable!("MAX <= CHECK_STATE_BATCH_MAX_USIZE fits in u16"));
+    let limit = u16::try_from(hashed_secrets.len()).unwrap_or_else(|_| {
+        unreachable!("hashed_secrets.len() <= CHECK_STATE_BATCH_MAX_USIZE fits in u16")
+    });
     let stored: Vec<crate::queries::cashu_types::StoredPoint> =
         hashed_secrets.iter().copied().map(crate::queries::cashu_types::StoredPoint).collect();
     let rows: Vec<StateRow> =

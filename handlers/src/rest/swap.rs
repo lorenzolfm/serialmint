@@ -1,3 +1,12 @@
+const CHECK_STATE_JSON_ITEM_BYTES: usize = cashu::POINT_COMPRESSED_BYTES * 2 + 3;
+const CHECK_STATE_JSON_OVERHEAD_BYTES: usize = 8;
+
+const _: () = assert!(
+    (features::swap::CHECK_STATE_BATCH_MAX + 1) * CHECK_STATE_JSON_ITEM_BYTES
+        + CHECK_STATE_JSON_OVERHEAD_BYTES
+        < crate::rest::CHECK_STATE_BODY_MAX.get()
+);
+
 pub(crate) fn routes() -> crate::rest::budgeted::BudgetedRouter<crate::state::AppState> {
     let swap_route = crate::rest::budgeted::BudgetedRouter::with_body_limit(
         database::Budget::of(3),
@@ -214,12 +223,7 @@ async fn post_check_state(
     let axum::Json(PostCheckStateBody { hashed_secrets }) =
         body.map_err(crate::rest::cashu::CashuRefusal::from)?;
     let requested_count = hashed_secrets.len();
-    let points = crate::rest::cashu::parse_point_check_state_batch(
-        hashed_secrets,
-        crate::rest::cashu::CashuProtocolError::MaxInputsExceeded,
-        String::as_str,
-    )
-    .await?;
+    let points = crate::rest::cashu::parse_point_check_state_batch(hashed_secrets).await?;
 
     let states = features::swap::check_state(&state.database, points)
         .await
