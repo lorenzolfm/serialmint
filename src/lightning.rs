@@ -35,6 +35,10 @@ pub const STREAM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_m
 
 const STREAM_TOTAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
+const MPP_CONFIRM_TIMEOUT_MAX: std::time::Duration = std::time::Duration::from_secs(1);
+
+const MPP_CONFIRM_TIMEOUT_DIVISOR: u32 = 4;
+
 const STREAM_MESSAGES_MAX: usize = 1000;
 
 const TIP_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
@@ -126,6 +130,9 @@ const _: () = assert!(!PROBE_TIMEOUT.is_zero());
 const _: () =
     assert!(PROBE_TIMEOUT.as_nanos() == CONNECT_TIMEOUT.as_nanos() + UNARY_RPC_TIMEOUT.as_nanos());
 const _: () = assert!(!TRACK_PAYMENT_TIMEOUT_MAX.is_zero());
+const _: () = assert!(!MPP_CONFIRM_TIMEOUT_MAX.is_zero());
+const _: () = assert!(MPP_CONFIRM_TIMEOUT_DIVISOR >= 2);
+const _: () = assert!(MPP_CONFIRM_TIMEOUT_MAX.as_nanos() <= TRACK_PAYMENT_TIMEOUT_MAX.as_nanos());
 const _: () = assert!(!STREAM_IDLE_TIMEOUT.is_zero());
 const _: () = assert!(STREAM_IDLE_TIMEOUT.as_nanos() < STREAM_TOTAL_TIMEOUT.as_nanos());
 const _: () = assert!(STREAM_IDLE_TIMEOUT.as_nanos() < TIP_DRAIN_TIMEOUT.as_nanos());
@@ -580,6 +587,25 @@ pub enum PaymentState {
     InFlight,
     Succeeded { preimage: database::queries::melt_quotes::PaymentPreimage, fee_paid_satoshis: u64 },
     Failed { created_at: Option<time::OffsetDateTime> },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum FailedPaymentOrigin {
+    CurrentAttempt { created_at: time::OffsetDateTime },
+    PredatesAttempt { created_at: time::OffsetDateTime },
+    MissingTimestamp,
+}
+
+pub fn classify_failed_payment(
+    created_at: Option<time::OffsetDateTime>,
+    pending_at: time::OffsetDateTime,
+) -> FailedPaymentOrigin {
+    match created_at {
+        Some(at) if at >= pending_at => FailedPaymentOrigin::CurrentAttempt { created_at: at },
+        Some(at) => FailedPaymentOrigin::PredatesAttempt { created_at: at },
+        None => FailedPaymentOrigin::MissingTimestamp,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1414,13 +1440,51 @@ impl LndClient {
         request
     }
 
+    async fn confirm_mpp_after_timeout(
+        &self,
+        payment_hash: database::queries::mint_quotes::PaymentHash,
+        deadline: tokio::time::Instant,
+    ) -> Result<PaymentOutcome, LightningError> {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(LightningError::Rpc("MPP payment timed out".to_owned()));
+        }
+        assert!(deadline.saturating_duration_since(now) <= MPP_CONFIRM_TIMEOUT_MAX);
+        let tracked =
+            tokio::time::timeout_at(deadline, Lightning::track_payment(self, payment_hash))
+                .await
+                .map_err(|_| {
+                    LightningError::Rpc("MPP payment timed out confirming status".to_owned())
+                })??;
+        match tracked {
+            PaymentState::InFlight => Ok(PaymentOutcome::InFlight),
+            PaymentState::Succeeded { preimage, fee_paid_satoshis } => {
+                Ok(PaymentOutcome::Succeeded { preimage, fee_paid_satoshis })
+            },
+            PaymentState::Failed { .. } => Err(LightningError::Rpc(
+                "MPP payment timed out with failed LND payment record".to_owned(),
+            )),
+            PaymentState::NotFound => Err(LightningError::Rpc(
+                "MPP payment timed out without LND payment record".to_owned(),
+            )),
+        }
+    }
+
     async fn pay_mpp(
         &self,
         invoice: database::queries::mint_quotes::FixedBolt11Invoice,
         payment_hash: database::queries::mint_quotes::PaymentHash,
         share: database::types::PositiveBigint,
         fee_limit_msat: i64,
+        timeout: std::time::Duration,
     ) -> Result<PaymentOutcome, LightningError> {
+        assert!(fee_limit_msat > 0);
+        assert!(!timeout.is_zero(), "MPP payment timeout must be positive");
+        let deadline = tokio::time::Instant::now() + timeout;
+        let confirm_budget = (timeout / MPP_CONFIRM_TIMEOUT_DIVISOR).min(MPP_CONFIRM_TIMEOUT_MAX);
+        assert!(confirm_budget <= MPP_CONFIRM_TIMEOUT_MAX);
+        let dispatch_deadline = deadline - confirm_budget;
+        assert!(dispatch_deadline <= deadline);
         let parsed =
             invoice.as_invoice().as_str().parse::<lightning_invoice::Bolt11Invoice>().map_err(
                 |_| LightningError::InvalidConfiguration("invalid MPP invoice".to_owned()),
@@ -1461,6 +1525,10 @@ impl LndClient {
                     .collect(),
             })
             .collect();
+        let query_budget = dispatch_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if query_budget.is_zero() {
+            return Err(LightningError::Rpc("MPP QueryRoutes timed out".to_owned()));
+        }
         let query = self.unary_request(
             lnrpc::QueryRoutesRequest {
                 pub_key: pub_key.clone(),
@@ -1470,16 +1538,49 @@ impl LndClient {
                 use_mission_control: true,
                 route_hints,
             },
-            UNARY_RPC_TIMEOUT,
+            UNARY_RPC_TIMEOUT.min(query_budget),
         );
         let mut client = lnrpc::lightning_client::LightningClient::new(self.channel.clone());
-        let response = match client.query_routes(query).await {
-            Ok(response) => response,
-            Err(status) => {
-                tracing::warn!(code = ?status.code(), "LND QueryRoutes failed before MPP dispatch");
-                return Ok(PaymentOutcome::Failed);
-            },
-        };
+        let response =
+            match tokio::time::timeout_at(dispatch_deadline, client.query_routes(query)).await {
+                Ok(Ok(response)) => response,
+                Ok(Err(status))
+                    if matches!(
+                        status.code(),
+                        tonic::Code::DeadlineExceeded | tonic::Code::Cancelled
+                    ) =>
+                {
+                    return Err(LightningError::Rpc("MPP QueryRoutes timed out".to_owned()));
+                },
+                Ok(Err(status))
+                    if is_macaroon_permission_denied(&status)
+                        || matches!(
+                            status.code(),
+                            tonic::Code::Unavailable
+                                | tonic::Code::ResourceExhausted
+                                | tonic::Code::Internal
+                                | tonic::Code::Aborted
+                                | tonic::Code::Unauthenticated
+                        ) =>
+                {
+                    return Err(lnd_rpc_error(
+                        "QueryRoutes",
+                        "info:read",
+                        &status,
+                        ErrorDetail::Redact,
+                    ));
+                },
+                Ok(Err(status)) => {
+                    tracing::warn!(
+                        code = ?status.code(),
+                        "LND QueryRoutes failed before MPP dispatch"
+                    );
+                    return Ok(PaymentOutcome::Failed);
+                },
+                Err(_) => {
+                    return Err(LightningError::Rpc("MPP QueryRoutes timed out".to_owned()));
+                },
+            };
         let Some(mut route) = response.into_inner().routes.into_iter().next() else {
             return Ok(PaymentOutcome::Failed);
         };
@@ -1506,20 +1607,28 @@ impl LndClient {
         {
             return Ok(PaymentOutcome::Failed);
         }
+        if tokio::time::Instant::now() >= dispatch_deadline {
+            return Err(LightningError::Rpc("MPP payment timed out before dispatch".to_owned()));
+        }
         let request = self.pay_request(routerrpc::SendToRouteRequest {
             payment_hash: payment_hash.as_bytes().to_vec(),
             route: Some(route),
         });
         let mut router = routerrpc::router_client::RouterClient::new(self.channel.clone());
-        let attempt = match router.send_to_route_v2(request).await {
-            Ok(response) => response.into_inner(),
-            Err(status) if status.code() == tonic::Code::AlreadyExists => {
+        let attempt = match tokio::time::timeout_at(
+            dispatch_deadline,
+            router.send_to_route_v2(request),
+        )
+        .await
+        {
+            Ok(Ok(response)) => response.into_inner(),
+            Ok(Err(status)) if status.code() == tonic::Code::AlreadyExists => {
                 return Ok(PaymentOutcome::InFlight);
             },
-            Err(status) if is_refused_before_dispatch(&status) => {
+            Ok(Err(status)) if is_refused_before_dispatch(&status) => {
                 return Ok(PaymentOutcome::Unavailable);
             },
-            Err(status) => {
+            Ok(Err(status)) => {
                 return Err(lnd_rpc_error(
                     "SendToRouteV2",
                     "offchain:write",
@@ -1527,6 +1636,7 @@ impl LndClient {
                     ErrorDetail::Redact,
                 ));
             },
+            Err(_) => return self.confirm_mpp_after_timeout(payment_hash, deadline).await,
         };
         match attempt.status() {
             lnrpc::htlc_attempt::HtlcStatus::InFlight => Ok(PaymentOutcome::InFlight),
@@ -2192,17 +2302,15 @@ impl Lightning for LndClient {
                     invoice,
                     amount_milli_satoshis,
                 } => {
-                    return tokio::time::timeout(
-                        request.timeout,
-                        self.pay_mpp(
+                    return self
+                        .pay_mpp(
                             invoice,
                             request.payment_hash,
                             amount_milli_satoshis,
                             fee_limit_milli_satoshis,
-                        ),
-                    )
-                    .await
-                    .map_err(|_| LightningError::Rpc("MPP payment timed out".to_owned()))?;
+                            request.timeout,
+                        )
+                        .await;
                 },
                 database::queries::melt_quotes::MeltRequest::Fixed(invoice) => {
                     (invoice.into_string(), 0_i64)
@@ -3417,6 +3525,19 @@ mx1J1A==
         {
             self.check_macaroon(&request)?;
             let query = request.into_inner();
+            if query.amt_msat == 9_510 {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                return Err(tonic::Status::deadline_exceeded("query routes stalled"));
+            }
+            if query.amt_msat == 9_511 {
+                return Err(tonic::Status::unavailable("lnd restarting"));
+            }
+            if query.amt_msat == 9_512 {
+                return Err(tonic::Status::permission_denied("missing info:read"));
+            }
+            if query.amt_msat == 9_513 {
+                return Err(tonic::Status::not_found("unable to find a path to destination"));
+            }
             assert_eq!(query.final_cltv_delta, 144);
             assert_eq!(query.fee_limit.unwrap().fixed_msat, 2_000);
             let fee = if query.amt_msat == 9_504 { 2_001 } else { 1_001 };
@@ -4594,6 +4715,10 @@ mx1J1A==
                 9_505 => crate::lightning::lnrpc::htlc_attempt::HtlcStatus::Failed.into(),
                 9_507 => return Err(tonic::Status::already_exists("payment in progress")),
                 9_508 => return Err(tonic::Status::unknown("account balance insufficient")),
+                9_509 => {
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    return Err(tonic::Status::deadline_exceeded("send to route stalled"));
+                },
                 _ => panic!("unexpected share"),
             };
             Ok(tonic::Response::new(crate::lightning::lnrpc::HtlcAttempt {
@@ -6160,6 +6285,155 @@ mx1J1A==
         assert_eq!(pay(9_507).await.unwrap(), crate::lightning::PaymentOutcome::InFlight);
         assert_eq!(pay(9_508).await.unwrap(), crate::lightning::PaymentOutcome::Unavailable);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn mpp_timeout_confirms_payment_state_via_track_payment_and_guards_query_routes() {
+        use bitcoin::hashes::Hash as _;
+
+        let track_responses = std::sync::Arc::new(std::sync::Mutex::new(TrackResponses::new()));
+        let router = MockRouter {
+            expected_macaroon: "deadbeef".to_owned(),
+            track_responses: std::sync::Arc::clone(&track_responses),
+            pay_responses: std::sync::Arc::default(),
+            pay_requests: std::sync::Arc::default(),
+        };
+        let (address, server) = start_mock_router(router).await;
+        let client = crate::lightning::LndClient::connect_insecure_for_test(
+            address,
+            "deadbeef".parse().unwrap(),
+        );
+        let preimage = database::queries::melt_quotes::PaymentPreimage::new([0x77; 32]);
+        let payment_hash = preimage.payment_hash();
+        let secp = bitcoin::secp256k1::Secp256k1::new();
+        let key = bitcoin::secp256k1::SecretKey::from_slice(&[0x44; 32]).unwrap();
+        let raw = lightning_invoice::InvoiceBuilder::new(lightning_invoice::Currency::Regtest)
+            .description("MPP timeout".to_owned())
+            .amount_milli_satoshis(100_000)
+            .payment_hash(
+                bitcoin::hashes::sha256::Hash::from_slice(payment_hash.as_bytes()).unwrap(),
+            )
+            .payment_secret(lightning_invoice::PaymentSecret([0x66; 32]))
+            .basic_mpp()
+            .duration_since_epoch(std::time::Duration::from_secs(2_000_000_000))
+            .min_final_cltv_expiry_delta(144)
+            .build_signed(|hash| secp.sign_ecdsa_recoverable(hash, &key))
+            .unwrap()
+            .to_string();
+        let database::queries::mint_quotes::Bolt11InvoiceKind::Fixed(invoice) =
+            database::queries::mint_quotes::Bolt11Invoice::new(raw).unwrap().into_kind()
+        else {
+            panic!("expected fixed invoice");
+        };
+        let request = |amount: i64| crate::lightning::PayInvoiceRequest {
+            request: database::queries::melt_quotes::MeltRequest::Mpp {
+                invoice: invoice.clone(),
+                amount_milli_satoshis: database::types::PositiveBigint::try_from(amount).unwrap(),
+            },
+            payment_hash,
+            fee_limit_satoshis: 2,
+            timeout: std::time::Duration::from_millis(200),
+        };
+        let set_track = |outcome: MockTrackOutcome| {
+            track_responses.lock().unwrap().insert(payment_hash.as_bytes().to_vec(), outcome);
+        };
+
+        set_track(MockTrackOutcome::StreamItem(Ok(crate::lightning::lnrpc::Payment {
+            status: crate::lightning::lnrpc::payment::PaymentStatus::InFlight.into(),
+            ..Default::default()
+        })));
+        assert_eq!(
+            client.pay_invoice(request(9_509)).await.unwrap(),
+            crate::lightning::PaymentOutcome::InFlight
+        );
+        assert!(matches!(
+            client.pay_invoice(request(9_510)).await,
+            Err(crate::lightning::LightningError::Rpc(_))
+        ));
+        assert!(matches!(
+            client.pay_invoice(request(9_511)).await,
+            Err(crate::lightning::LightningError::Rpc(_))
+        ));
+        assert!(matches!(
+            client.pay_invoice(request(9_512)).await,
+            Err(crate::lightning::LightningError::InvalidConfiguration(_))
+        ));
+        assert_eq!(
+            client.pay_invoice(request(9_513)).await.unwrap(),
+            crate::lightning::PaymentOutcome::Failed
+        );
+
+        set_track(MockTrackOutcome::StreamItem(Ok(crate::lightning::lnrpc::Payment {
+            status: crate::lightning::lnrpc::payment::PaymentStatus::Succeeded.into(),
+            payment_preimage: preimage.to_hex(),
+            fee_sat: 3,
+            ..Default::default()
+        })));
+        assert_eq!(
+            client.pay_invoice(request(9_509)).await.unwrap(),
+            crate::lightning::PaymentOutcome::Succeeded { preimage, fee_paid_satoshis: 3 }
+        );
+
+        set_track(MockTrackOutcome::StreamItem(Ok(crate::lightning::lnrpc::Payment {
+            status: crate::lightning::lnrpc::payment::PaymentStatus::Failed.into(),
+            ..Default::default()
+        })));
+        assert!(matches!(
+            client.pay_invoice(request(9_509)).await,
+            Err(crate::lightning::LightningError::Rpc(_))
+        ));
+
+        track_responses.lock().unwrap().remove(payment_hash.as_bytes().as_slice());
+        assert!(matches!(
+            client.pay_invoice(request(9_509)).await,
+            Err(crate::lightning::LightningError::Rpc(_))
+        ));
+
+        set_track(MockTrackOutcome::OpenErr(tonic::Status::unavailable("lnd down")));
+        assert!(matches!(
+            client.pay_invoice(request(9_509)).await,
+            Err(crate::lightning::LightningError::Rpc(_))
+        ));
+
+        server.abort();
+    }
+
+    #[test]
+    fn classify_failed_payment_fails_closed_on_missing_or_pre_pending_timestamps() {
+        let pending_at = time::OffsetDateTime::from_unix_timestamp(1_762_700_000).unwrap();
+        let one_ns_before = pending_at - time::Duration::nanoseconds(1);
+        assert_eq!(
+            crate::lightning::classify_failed_payment(Some(one_ns_before), pending_at),
+            crate::lightning::FailedPaymentOrigin::PredatesAttempt { created_at: one_ns_before }
+        );
+        let one_sec_before = pending_at - time::Duration::seconds(1);
+        assert_eq!(
+            crate::lightning::classify_failed_payment(Some(one_sec_before), pending_at),
+            crate::lightning::FailedPaymentOrigin::PredatesAttempt { created_at: one_sec_before }
+        );
+        assert_eq!(
+            crate::lightning::classify_failed_payment(Some(pending_at), pending_at),
+            crate::lightning::FailedPaymentOrigin::CurrentAttempt { created_at: pending_at }
+        );
+        let one_sec_after = pending_at + time::Duration::seconds(1);
+        assert_eq!(
+            crate::lightning::classify_failed_payment(Some(one_sec_after), pending_at),
+            crate::lightning::FailedPaymentOrigin::CurrentAttempt { created_at: one_sec_after }
+        );
+        assert_eq!(
+            crate::lightning::classify_failed_payment(None, pending_at),
+            crate::lightning::FailedPaymentOrigin::MissingTimestamp
+        );
+        let max_time = time::PrimitiveDateTime::MAX.assume_utc();
+        assert_eq!(
+            crate::lightning::classify_failed_payment(Some(max_time), pending_at),
+            crate::lightning::FailedPaymentOrigin::CurrentAttempt { created_at: max_time }
+        );
+        let min_time = time::PrimitiveDateTime::MIN.assume_utc();
+        assert_eq!(
+            crate::lightning::classify_failed_payment(Some(min_time), pending_at),
+            crate::lightning::FailedPaymentOrigin::PredatesAttempt { created_at: min_time }
+        );
     }
 
     async fn start_mock_router(
