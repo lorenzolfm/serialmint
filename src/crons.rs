@@ -297,6 +297,12 @@ fn settle_pending_melts_spawn(
     assert!(in_flight.len() <= usize::from(PENDING_TRACK_CONCURRENCY_MAX.get()));
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReconcileFailure {
+    ConfirmedFailed { created_at: time::OffsetDateTime },
+    DeadOutboxNotFound,
+}
+
 pub async fn settle_pending_melts_once(
     context: &crate::cron::Context,
     stop: &stop::Stop,
@@ -377,7 +383,7 @@ pub async fn settle_pending_melts_once(
             settle_pending_melts_spawn(&mut in_flight, &context.lightning, next_melt);
         }
         let quote = &melt.quote;
-        match (tracked, melt.outbox_state) {
+        let reconcile = match (tracked, melt.outbox_state) {
             (Ok(crate::lightning::PaymentState::Succeeded { preimage, fee_paid_satoshis }), _) => {
                 match features::melt::settled(
                     &pool,
@@ -400,6 +406,7 @@ pub async fn settle_pending_melts_once(
                     | features::melt::SettleOutcome::NotPending
                     | features::melt::SettleOutcome::NotFound => {},
                 }
+                None
             },
             (Ok(crate::lightning::PaymentState::Failed { created_at: None }), _) => {
                 tracing::warn!(
@@ -407,23 +414,67 @@ pub async fn settle_pending_melts_once(
                     "node reported a failed payment with no creation time; leaving melt pending"
                 );
                 still_pending += 1;
+                None
             },
-            (Ok(crate::lightning::PaymentState::Failed { created_at: Some(at) }), _)
-                if at < quote.pending_at() =>
-            {
+            (Ok(crate::lightning::PaymentState::Failed { created_at: Some(at) }), _) => {
+                if at >= quote.pending_at() {
+                    Some(ReconcileFailure::ConfirmedFailed { created_at: at })
+                } else {
+                    tracing::warn!(
+                        payment_hash = %quote.payment_hash().to_hex(),
+                        created_at = %at,
+                        pending_at = %quote.pending_at(),
+                        "node reported a failed payment older than pending_at; leaving melt pending"
+                    );
+                    still_pending += 1;
+                    None
+                }
+            },
+            (
+                Ok(crate::lightning::PaymentState::NotFound),
+                database::queries::outbox::MessageState::Dead { .. },
+            ) => Some(ReconcileFailure::DeadOutboxNotFound),
+            (
+                Ok(
+                    crate::lightning::PaymentState::InFlight
+                    | crate::lightning::PaymentState::NotFound,
+                ),
+                _,
+            ) => {
+                still_pending += 1;
+                None
+            },
+            (Err(error), _) => {
                 tracing::warn!(
                     payment_hash = %quote.payment_hash().to_hex(),
-                    "node reported a failed payment older than pending_at; leaving melt pending"
+                    error = %error,
+                    "tracking pending melt failed; leaving melt pending"
                 );
                 still_pending += 1;
+                None
             },
-            (Ok(state @ crate::lightning::PaymentState::Failed { created_at: Some(_) }), _)
-            | (
-                Ok(state @ crate::lightning::PaymentState::NotFound),
-                database::queries::outbox::MessageState::Dead { .. },
-            ) => match features::melt::reconcile_failed(&pool, &melt).await? {
+        };
+        if let Some(reason) = reconcile {
+            match reason {
+                ReconcileFailure::ConfirmedFailed { created_at } => {
+                    assert!(
+                        created_at >= quote.pending_at(),
+                        "confirmed melt failure must not predate pending_at"
+                    );
+                },
+                ReconcileFailure::DeadOutboxNotFound => {
+                    assert!(
+                        matches!(
+                            melt.outbox_state,
+                            database::queries::outbox::MessageState::Dead { .. }
+                        ),
+                        "unknown payment unlock requires a dead outbox message"
+                    );
+                },
+            }
+            match features::melt::reconcile_failed(&pool, &melt).await? {
                 features::melt::FailOutcome::Failed { .. } => {
-                    if matches!(state, crate::lightning::PaymentState::NotFound) {
+                    if matches!(reason, ReconcileFailure::DeadOutboxNotFound) {
                         tracing::warn!(
                             payment_hash = %quote.payment_hash().to_hex(),
                             reason = "dead_outbox_unknown_payment",
@@ -437,24 +488,7 @@ pub async fn settle_pending_melts_once(
                 features::melt::FailOutcome::AlreadyPaid
                 | features::melt::FailOutcome::NotPending
                 | features::melt::FailOutcome::NotFound => {},
-            },
-            (
-                Ok(
-                    crate::lightning::PaymentState::InFlight
-                    | crate::lightning::PaymentState::NotFound,
-                ),
-                _,
-            ) => {
-                still_pending += 1;
-            },
-            (Err(error), _) => {
-                tracing::warn!(
-                    payment_hash = %quote.payment_hash().to_hex(),
-                    error = %error,
-                    "tracking pending melt failed; leaving melt pending"
-                );
-                still_pending += 1;
-            },
+            }
         }
     }
     assert!(in_flight.is_empty());
@@ -2648,8 +2682,12 @@ mod tests {
 
         let (missing_id, missing_hash, missing_msg, missing_y) =
             create_pending(0x71, "missing-ts").await;
-        let (stale_id, stale_hash, stale_msg, stale_y) = create_pending(0x72, "stale-1s").await;
-        let (exact_id, exact_hash, exact_msg, exact_y) = create_pending(0x73, "exact-ts").await;
+        let (dead_stale_id, dead_stale_hash, dead_stale_msg, dead_stale_y) =
+            create_pending(0x72, "stale-1ns").await;
+        let (finished_stale_id, finished_stale_hash, finished_stale_msg, finished_stale_y) =
+            create_pending(0x73, "stale-1s").await;
+        let (exact_id, exact_hash, exact_msg, exact_y) = create_pending(0x74, "exact-ts").await;
+        let (after_id, after_hash, after_msg, after_y) = create_pending(0x75, "after-ts").await;
 
         let pending_at = time::OffsetDateTime::from_unix_timestamp(START_UNIX).unwrap();
         lightning.set_tracked_payment(
@@ -2657,7 +2695,13 @@ mod tests {
             crate::lightning::PaymentState::Failed { created_at: None },
         );
         lightning.set_tracked_payment(
-            stale_hash,
+            dead_stale_hash,
+            crate::lightning::PaymentState::Failed {
+                created_at: Some(pending_at - time::Duration::nanoseconds(1)),
+            },
+        );
+        lightning.set_tracked_payment(
+            finished_stale_hash,
             crate::lightning::PaymentState::Failed {
                 created_at: Some(pending_at - time::Duration::seconds(1)),
             },
@@ -2666,17 +2710,33 @@ mod tests {
             exact_hash,
             crate::lightning::PaymentState::Failed { created_at: Some(pending_at) },
         );
+        lightning.set_tracked_payment(
+            after_hash,
+            crate::lightning::PaymentState::Failed {
+                created_at: Some(pending_at + time::Duration::seconds(1)),
+            },
+        );
 
         let (pg, connection) =
             tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
-        let pg_task = tokio::spawn(async move {
-            let _ = connection.await;
-        });
-        for msg_id in [*missing_msg, *stale_msg, *exact_msg] {
-            pg.execute("DELETE FROM outbox WHERE id = $1", &[&msg_id]).await.unwrap();
+        let pg_task = tokio::spawn(connection);
+        for msg_id in [*missing_msg, *dead_stale_msg] {
+            let updated = pg
+                .execute(
+                    "UPDATE outbox SET dead_at = now(), attempts = tries_max, \
+                     last_error = 'exhausted' WHERE id = $1",
+                    &[&msg_id],
+                )
+                .await
+                .unwrap();
+            assert_eq!(updated, 1);
+        }
+        for msg_id in [*finished_stale_msg, *exact_msg, *after_msg] {
+            let deleted = pg.execute("DELETE FROM outbox WHERE id = $1", &[&msg_id]).await.unwrap();
+            assert_eq!(deleted, 1);
         }
         drop(pg);
-        pg_task.abort();
+        pg_task.await.unwrap().unwrap();
 
         current.store(
             START_UNIX + i64::try_from(features::melt::PENDING_SETTLE_AGE.as_secs()).unwrap() + 5,
@@ -2695,10 +2755,10 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(checked.settled, 0);
-        assert_eq!(checked.failed, 1);
-        assert_eq!(checked.still_pending, 2);
+        assert_eq!(checked.failed, 2);
+        assert_eq!(checked.still_pending, 3);
 
-        for pending_id in [missing_id, stale_id] {
+        for pending_id in [missing_id, dead_stale_id, finished_stale_id] {
             let features::melt::FindQuoteOutcome::Found(found) = database::within(
                 database::Budget::of(1),
                 features::melt::find_quote(&pool, pending_id),
@@ -2713,31 +2773,42 @@ mod tests {
             ));
         }
 
-        let features::melt::FindQuoteOutcome::Found(exact_found) =
-            database::within(database::Budget::of(1), features::melt::find_quote(&pool, exact_id))
-                .await
-                .unwrap()
-        else {
-            panic!("expected exact_found Found");
-        };
-        assert!(matches!(
-            exact_found.quote.state(),
-            database::queries::melt_quotes::MeltQuoteState::Unpaid
-        ));
+        for unpaid_id in [exact_id, after_id] {
+            let features::melt::FindQuoteOutcome::Found(found) = database::within(
+                database::Budget::of(1),
+                features::melt::find_quote(&pool, unpaid_id),
+            )
+            .await
+            .unwrap() else {
+                panic!("expected unpaid quote Found");
+            };
+            assert!(matches!(
+                found.quote.state(),
+                database::queries::melt_quotes::MeltQuoteState::Unpaid
+            ));
+        }
 
         let states = database::within(
             database::Budget::of(1),
             features::swap::check_state(
                 &pool,
-                features::swap::QueryBatch::try_from_vec(vec![missing_y, stale_y, exact_y])
-                    .unwrap(),
+                features::swap::QueryBatch::try_from_vec(vec![
+                    missing_y,
+                    dead_stale_y,
+                    finished_stale_y,
+                    exact_y,
+                    after_y,
+                ])
+                .unwrap(),
             ),
         )
         .await
         .unwrap();
         assert_eq!(states[0].state, features::swap::TokenState::Pending);
         assert_eq!(states[1].state, features::swap::TokenState::Pending);
-        assert_eq!(states[2].state, features::swap::TokenState::Unspent);
+        assert_eq!(states[2].state, features::swap::TokenState::Pending);
+        assert_eq!(states[3].state, features::swap::TokenState::Unspent);
+        assert_eq!(states[4].state, features::swap::TokenState::Unspent);
     }
 
     #[tokio::test]

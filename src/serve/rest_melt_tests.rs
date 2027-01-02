@@ -566,9 +566,25 @@ async fn unknown_is_not_failed_and_only_definite_failure_frees_pending_proofs() 
     assert_eq!(check_in_flight.failed, 0);
     assert_eq!(check_in_flight.still_pending, 1);
 
+    let pending_at_unix_micros: i64 = served
+        .look()
+        .await
+        .unwrap()
+        .query_one(
+            "SELECT (EXTRACT(EPOCH FROM pending_at) * 1000000)::bigint
+               FROM melt_quotes WHERE payment_hash = $1",
+            &[&payment_hash.as_bytes().as_slice()],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let pending_at =
+        time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(pending_at_unix_micros) * 1000)
+            .unwrap();
+
     lightning.set_tracked_payment(
         payment_hash,
-        serialmint::lightning::PaymentState::Failed { created_at: None },
+        serialmint::lightning::PaymentState::Failed { created_at: Some(pending_at) },
     );
     lightning.set_track_error(payment_hash, Some("lnd temporarily unreachable".to_owned()));
     let check_error = served.settle_pending_melts(std::time::Duration::ZERO).await.unwrap();
@@ -601,21 +617,6 @@ async fn unknown_is_not_failed_and_only_definite_failure_frees_pending_proofs() 
     assert_eq!(status, axum::http::StatusCode::OK);
     assert_eq!(still_pending_quote["state"], "PENDING");
 
-    let pending_at_unix_micros: i64 = served
-        .look()
-        .await
-        .unwrap()
-        .query_one(
-            "SELECT (EXTRACT(EPOCH FROM pending_at) * 1000000)::bigint
-               FROM melt_quotes WHERE payment_hash = $1",
-            &[&payment_hash.as_bytes().as_slice()],
-        )
-        .await
-        .unwrap()
-        .get(0);
-    let pending_at =
-        time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(pending_at_unix_micros) * 1000)
-            .unwrap();
     lightning.set_tracked_payment(
         payment_hash,
         serialmint::lightning::PaymentState::Failed { created_at: None },
