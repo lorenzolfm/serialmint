@@ -2792,7 +2792,7 @@ mod tests {
             database::Budget::of(1),
             features::swap::check_state(
                 &pool,
-                features::swap::QueryBatch::try_from_vec(vec![
+                features::swap::CheckStateBatch::try_from_vec(vec![
                     missing_y,
                     dead_stale_y,
                     finished_stale_y,
