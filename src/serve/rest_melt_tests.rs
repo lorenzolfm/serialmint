@@ -187,7 +187,7 @@ async fn melt_end_to_end_returns_nut08_change_with_dleq_that_swaps_cleanly() {
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
     assert_eq!(
         bad_blank_point,
-        serde_json::json!({ "detail": "invalid cryptographic point", "code": 10000 })
+        serde_json::json!({ "detail": "invalid cryptographic point", "code": 10001 })
     );
     assert_eq!(lightning.payment_attempts(payment_hash), 0);
     let hashed_secret_16 = cashu::hash_to_curve(secret_16.as_bytes()).unwrap();
@@ -1225,7 +1225,6 @@ async fn melt_amountless_bolt11_end_to_end_covers_quote_payment_change_failure_a
         non_whole_sat,
         serde_json::json!({
             "detail": "amount must be a whole multiple of 1000 msat for unit sat",
-            "code": 0,
         })
     );
 
@@ -1236,10 +1235,7 @@ async fn melt_amountless_bolt11_end_to_end_covers_quote_payment_change_failure_a
     )
     .await;
     assert_eq!(status, axum::http::StatusCode::UNPROCESSABLE_ENTITY, "{unreadable_invoice}");
-    assert_eq!(
-        unreadable_invoice,
-        serde_json::json!({ "detail": "invalid bolt11 invoice", "code": 0 })
-    );
+    assert_eq!(unreadable_invoice, serde_json::json!({ "detail": "invalid bolt11 invoice" }));
 
     let (status, fee_quote) = post_json(
         &served,
@@ -1583,11 +1579,7 @@ async fn melt_accepts_large_witness_payloads_past_default_body_limit_and_refuses
         assert_eq!(response.status(), axum::http::StatusCode::PAYLOAD_TOO_LARGE, "{route}");
         let body = axum::body::to_bytes(response.into_body(), DEFAULT_BODY_MAX).await.unwrap();
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(
-            body,
-            serde_json::json!({ "detail": "request body is too large", "code": 0 }),
-            "{route}"
-        );
+        assert_eq!(body, serde_json::json!({ "detail": "request body is too large" }), "{route}");
     }
     assert_eq!(lightning.payment_attempts(payment_hash), 0);
 
@@ -1608,10 +1600,7 @@ async fn melt_accepts_large_witness_payloads_past_default_body_limit_and_refuses
     assert_eq!(response.status(), axum::http::StatusCode::METHOD_NOT_ALLOWED);
     let body = axum::body::to_bytes(response.into_body(), DEFAULT_BODY_MAX).await.unwrap();
     let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(
-        body,
-        serde_json::json!({ "detail": "the route doesn't take that method", "code": 0 })
-    );
+    assert_eq!(body, serde_json::json!({ "detail": "the route doesn't take that method" }));
 }
 
 #[tokio::test]
@@ -2340,7 +2329,7 @@ async fn a_pod_with_a_stale_controls_cache_still_refuses_quotes_and_melts_after_
         (
             "/v1/melt/quote/bolt11",
             serde_json::json!({ "request": refused_invoice, "unit": "sat" }),
-            20010,
+            20003,
         ),
         (
             "/v1/melt/bolt11",
@@ -2353,7 +2342,7 @@ async fn a_pod_with_a_stale_controls_cache_still_refuses_quotes_and_melts_after_
                     "C": signature.to_hex(),
                 }],
             }),
-            20010,
+            20003,
         ),
     ];
     for (path, body, code) in requests {

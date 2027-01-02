@@ -89,7 +89,7 @@ async fn swap_checkstate_and_restore_follow_nut03_07_09_12() {
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
     assert_eq!(
         bad_check_point,
-        serde_json::json!({ "detail": "invalid cryptographic point", "code": 10000 }),
+        serde_json::json!({ "detail": "invalid cryptographic point", "code": 10001 }),
         "{bad_check_point}"
     );
 
@@ -102,7 +102,7 @@ async fn swap_checkstate_and_restore_follow_nut03_07_09_12() {
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
     assert_eq!(
         bad_restore_point,
-        serde_json::json!({ "detail": "invalid cryptographic point", "code": 10000 }),
+        serde_json::json!({ "detail": "invalid cryptographic point", "code": 10001 }),
         "{bad_restore_point}"
     );
 
@@ -191,7 +191,7 @@ async fn swap_checkstate_and_restore_follow_nut03_07_09_12() {
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
     assert_eq!(
         bad_input_point,
-        serde_json::json!({ "detail": "invalid cryptographic point", "code": 10000 }),
+        serde_json::json!({ "detail": "invalid cryptographic point", "code": 10001 }),
         "{bad_input_point}"
     );
 
@@ -212,7 +212,7 @@ async fn swap_checkstate_and_restore_follow_nut03_07_09_12() {
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
     assert_eq!(
         bad_output_point,
-        serde_json::json!({ "detail": "invalid cryptographic point", "code": 10000 }),
+        serde_json::json!({ "detail": "invalid cryptographic point", "code": 10001 }),
         "{bad_output_point}"
     );
 
@@ -546,7 +546,7 @@ async fn swap_accepts_large_witness_payloads_past_default_body_limit_and_refuses
     assert_eq!(response.status(), axum::http::StatusCode::PAYLOAD_TOO_LARGE);
     let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
     let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(body, serde_json::json!({ "detail": "request body is too large", "code": 0 }));
+    assert_eq!(body, serde_json::json!({ "detail": "request body is too large" }));
 
     let past_default = vec![b' '; DEFAULT_BODY_MAX + 1];
     for path in ["/v1/checkstate", "/v1/restore"] {
@@ -558,11 +558,7 @@ async fn swap_accepts_large_witness_payloads_past_default_body_limit_and_refuses
         assert_eq!(response.status(), axum::http::StatusCode::PAYLOAD_TOO_LARGE, "{path}");
         let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(
-            body,
-            serde_json::json!({ "detail": "request body is too large", "code": 0 }),
-            "{path}"
-        );
+        assert_eq!(body, serde_json::json!({ "detail": "request body is too large" }), "{path}");
     }
 
     let wrong_method =
@@ -571,10 +567,7 @@ async fn swap_accepts_large_witness_payloads_past_default_body_limit_and_refuses
     assert_eq!(response.status(), axum::http::StatusCode::METHOD_NOT_ALLOWED);
     let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
     let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(
-        body,
-        serde_json::json!({ "detail": "the route doesn't take that method", "code": 0 })
-    );
+    assert_eq!(body, serde_json::json!({ "detail": "the route doesn't take that method" }));
 
     let wrong_method_oversized =
         axum::http::Request::get("/v1/swap").body(axum::body::Body::from(past_default)).unwrap();
@@ -582,7 +575,7 @@ async fn swap_accepts_large_witness_payloads_past_default_body_limit_and_refuses
     assert_eq!(response.status(), axum::http::StatusCode::PAYLOAD_TOO_LARGE);
     let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
     let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(body, serde_json::json!({ "detail": "request body is too large", "code": 0 }));
+    assert_eq!(body, serde_json::json!({ "detail": "request body is too large" }));
 }
 
 #[tokio::test]

@@ -1062,7 +1062,6 @@ mod tests {
             json,
             serde_json::json!({
                 "detail": "too many mint quote requests from this address, try again",
-                "code": crate::rest::cashu::GENERIC_ERROR_CODE,
             })
         );
 

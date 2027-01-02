@@ -2405,7 +2405,7 @@ async fn operational_controls_enforce_permissions_circuit_breakers_and_notify_pe
         &axum::body::to_bytes(blocked_melt_exec.into_body(), usize::MAX).await.unwrap(),
     )
     .unwrap();
-    assert_eq!(blocked_melt_exec_body["code"], 20010);
+    assert_eq!(blocked_melt_exec_body["code"], 20003);
 
     let blocked_melt = served
         .rest(post_json(
@@ -2418,7 +2418,7 @@ async fn operational_controls_enforce_permissions_circuit_breakers_and_notify_pe
         &axum::body::to_bytes(blocked_melt.into_body(), usize::MAX).await.unwrap(),
     )
     .unwrap();
-    assert_eq!(blocked_melt_body["code"], 20010);
+    assert_eq!(blocked_melt_body["code"], 20003);
 
     let resumed = client
         .set_controls(with_token(
