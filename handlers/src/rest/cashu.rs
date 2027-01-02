@@ -1,5 +1,15 @@
 const RETRY_AFTER_SECONDS: std::num::NonZeroU64 = std::num::NonZeroU64::new(5).unwrap();
 
+const PROTOCOL_CODE_MIN: u16 = 10_000;
+
+const fn protocol_code(code: u16) -> std::num::NonZeroU16 {
+    assert!(code >= PROTOCOL_CODE_MIN);
+    match std::num::NonZeroU16::new(code) {
+        Some(non_zero) => non_zero,
+        None => unreachable!(),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CashuProtocolError {
     InvalidPoint,
@@ -39,40 +49,42 @@ pub(crate) enum CashuProtocolError {
 }
 
 impl CashuProtocolError {
-    const fn code(self) -> u16 {
+    const fn code(self) -> std::num::NonZeroU16 {
         match self {
             Self::InvalidPoint
             | Self::ProofVerificationFailed
             | Self::SpendingConditionFailed(_)
             | Self::InvalidProofSecretLength
-            | Self::ProofSecretContainsNul => 10001,
-            Self::ProofsAlreadySpent => 11001,
-            Self::ProofsPending => 11002,
-            Self::OutputsAlreadySigned => 11003,
-            Self::OutputsPending => 11004,
-            Self::TransactionUnbalanced => 11005,
-            Self::AmountOutOfRange => 11006,
-            Self::DuplicateInputs => 11007,
-            Self::DuplicateOutputs => 11008,
-            Self::MultipleUnits => 11009,
-            Self::UnitMismatch => 11010,
-            Self::AmountlessNotSupported => 11011,
-            Self::InvoiceAmountMismatch => 11012,
-            Self::UnitUnsupported => 11013,
-            Self::MaxInputsExceeded => 11014,
-            Self::MaxOutputsExceeded => 11015,
-            Self::UnknownKeyset => 12001,
-            Self::InactiveKeyset => 12002,
-            Self::QuoteNotPaid => 20001,
-            Self::QuoteAlreadyIssued => 20002,
-            Self::MintingDisabled | Self::LiabilitiesFull | Self::MeltingDisabled => 20003,
-            Self::LightningPaymentFailed => 20004,
-            Self::QuotePending => 20005,
-            Self::InvoiceAlreadyPaid => 20006,
-            Self::QuoteExpired => 20007,
-            Self::InvalidMintSignature => 20008,
-            Self::InvalidMintPubkey => 20009,
-            Self::UnknownQuote => 50000,
+            | Self::ProofSecretContainsNul => const { protocol_code(10001) },
+            Self::ProofsAlreadySpent => const { protocol_code(11001) },
+            Self::ProofsPending => const { protocol_code(11002) },
+            Self::OutputsAlreadySigned => const { protocol_code(11003) },
+            Self::OutputsPending => const { protocol_code(11004) },
+            Self::TransactionUnbalanced => const { protocol_code(11005) },
+            Self::AmountOutOfRange => const { protocol_code(11006) },
+            Self::DuplicateInputs => const { protocol_code(11007) },
+            Self::DuplicateOutputs => const { protocol_code(11008) },
+            Self::MultipleUnits => const { protocol_code(11009) },
+            Self::UnitMismatch => const { protocol_code(11010) },
+            Self::AmountlessNotSupported => const { protocol_code(11011) },
+            Self::InvoiceAmountMismatch => const { protocol_code(11012) },
+            Self::UnitUnsupported => const { protocol_code(11013) },
+            Self::MaxInputsExceeded => const { protocol_code(11014) },
+            Self::MaxOutputsExceeded => const { protocol_code(11015) },
+            Self::UnknownKeyset => const { protocol_code(12001) },
+            Self::InactiveKeyset => const { protocol_code(12002) },
+            Self::QuoteNotPaid => const { protocol_code(20001) },
+            Self::QuoteAlreadyIssued => const { protocol_code(20002) },
+            Self::MintingDisabled | Self::LiabilitiesFull | Self::MeltingDisabled => {
+                const { protocol_code(20003) }
+            },
+            Self::LightningPaymentFailed => const { protocol_code(20004) },
+            Self::QuotePending => const { protocol_code(20005) },
+            Self::InvoiceAlreadyPaid => const { protocol_code(20006) },
+            Self::QuoteExpired => const { protocol_code(20007) },
+            Self::InvalidMintSignature => const { protocol_code(20008) },
+            Self::InvalidMintPubkey => const { protocol_code(20009) },
+            Self::UnknownQuote => const { protocol_code(50000) },
         }
     }
 
@@ -260,7 +272,7 @@ impl From<axum::extract::ws::rejection::WebSocketUpgradeRejection> for CashuRefu
 #[derive(serde::Serialize)]
 struct CashuErrorBody {
     detail: &'static str,
-    code: u16,
+    code: std::num::NonZeroU16,
 }
 
 #[derive(serde::Serialize)]
@@ -274,7 +286,7 @@ impl axum::response::IntoResponse for CashuRefusal {
             Self::Protocol(error) => {
                 let code = error.code();
                 let detail = error.detail();
-                assert_ne!(code, 0);
+                assert!(code.get() >= PROTOCOL_CODE_MIN);
                 assert_ne!(detail, "");
                 (axum::http::StatusCode::BAD_REQUEST, axum::Json(CashuErrorBody { detail, code }))
                     .into_response()
@@ -618,7 +630,26 @@ mod tests {
         });
         let mut details = std::collections::BTreeSet::new();
         for (error, detail) in failures.into_iter().chain(conditions) {
-            assert_eq!(error.code(), 10001, "{error:?}");
+            assert_eq!(error.code().get(), 10001, "{error:?}");
+            assert_eq!(error.detail(), detail, "{error:?}");
+            assert_ne!(detail, "", "{error:?}");
+            assert!(details.insert(detail), "duplicate detail for {error:?}");
+        }
+    }
+
+    #[test]
+    fn disabled_errors_share_code_20003_with_distinct_details() {
+        let cases = [
+            (super::CashuProtocolError::MintingDisabled, "minting is disabled"),
+            (
+                super::CashuProtocolError::LiabilitiesFull,
+                "minting this amount would pass the mint's limit on outstanding ecash",
+            ),
+            (super::CashuProtocolError::MeltingDisabled, "melting is disabled"),
+        ];
+        let mut details = std::collections::BTreeSet::new();
+        for (error, detail) in cases {
+            assert_eq!(error.code().get(), 20003, "{error:?}");
             assert_eq!(error.detail(), detail, "{error:?}");
             assert_ne!(detail, "", "{error:?}");
             assert!(details.insert(detail), "duplicate detail for {error:?}");
@@ -691,19 +722,19 @@ mod tests {
             })
         );
 
-        assert_eq!(super::CashuProtocolError::MintingDisabled.code(), 20003);
-        assert_eq!(super::CashuProtocolError::LiabilitiesFull.code(), 20003);
-        assert_eq!(super::CashuProtocolError::InvalidMintSignature.code(), 20008);
+        assert_eq!(super::CashuProtocolError::MintingDisabled.code().get(), 20003);
+        assert_eq!(super::CashuProtocolError::LiabilitiesFull.code().get(), 20003);
+        assert_eq!(super::CashuProtocolError::InvalidMintSignature.code().get(), 20008);
         assert_eq!(
             super::CashuProtocolError::InvalidMintSignature.detail(),
             "signature for mint request invalid"
         );
-        assert_eq!(super::CashuProtocolError::InvalidMintPubkey.code(), 20009);
+        assert_eq!(super::CashuProtocolError::InvalidMintPubkey.code().get(), 20009);
         assert_eq!(
             super::CashuProtocolError::InvalidMintPubkey.detail(),
             "invalid public key for mint quote"
         );
-        assert_eq!(super::CashuProtocolError::InvoiceAmountMismatch.code(), 11012);
+        assert_eq!(super::CashuProtocolError::InvoiceAmountMismatch.code().get(), 11012);
         assert_eq!(
             super::CashuProtocolError::InvoiceAmountMismatch.detail(),
             "amount in request does not equal invoice"
@@ -744,14 +775,14 @@ mod tests {
         ];
         let mut codes = std::collections::BTreeSet::new();
         for error in all {
-            assert_ne!(error.code(), 0, "{error:?}");
+            assert!(error.code().get() >= super::PROTOCOL_CODE_MIN, "{error:?}");
             assert_ne!(error.detail(), "", "{error:?}");
             assert!(codes.insert(error.code()), "duplicate code for {error:?}");
         }
     }
 
     #[tokio::test]
-    async fn json_rejections_map_to_sanitized_nut00_responses() {
+    async fn json_rejections_map_to_sanitized_operational_responses() {
         use tower::ServiceExt as _;
 
         #[derive(serde::Deserialize)]
@@ -825,7 +856,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn websocket_upgrade_rejections_map_to_sanitized_nut00_responses() {
+    async fn websocket_upgrade_rejections_map_to_sanitized_operational_responses() {
         use axum::extract::FromRequestParts as _;
 
         let cases = [

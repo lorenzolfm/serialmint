@@ -502,7 +502,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_database_error_on_cashu_is_a_nut00_status_and_says_no_more() {
+    async fn a_database_error_on_cashu_is_an_operational_refusal_and_says_no_more() {
         let unavailable = (
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
             "service is temporarily unavailable, try again",
