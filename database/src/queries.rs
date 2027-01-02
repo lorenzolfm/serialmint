@@ -34,6 +34,7 @@ pub mod outbox;
 pub mod proofs;
 pub mod quotes;
 pub mod solvency;
+pub mod unmatched_settled_invoices;
 
 pub(crate) const fn is_words(text: &str, size_max: usize) -> bool {
     database_runtime::is_words(text, size_max)

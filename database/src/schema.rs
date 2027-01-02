@@ -803,6 +803,19 @@ diesel::table! {
     }
 }
 
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::Sha256;
+    use super::sql_types::PositiveBigint;
+
+    unmatched_settled_invoices (payment_hash) {
+        payment_hash -> Sha256,
+        amount_paid -> PositiveBigint,
+        settle_index -> PositiveBigint,
+        recorded_at -> Timestamptz,
+    }
+}
+
 diesel::joinable!(admin_log_answers -> admin_logs (admin_log_id));
 diesel::joinable!(admin_logs -> admin_sessions (admin_session_id));
 diesel::joinable!(admin_passkey_challenges -> admin_users (admin_user_id));
