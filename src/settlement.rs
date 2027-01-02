@@ -203,7 +203,7 @@ pub async fn run(
                         ListeningSync::Idle { .. } => subscribing.heartbeat(&stop).await,
                     };
                     match refreshed {
-                        SyncRefresh::Recorded => {
+                        SyncRefresh::Recorded | SyncRefresh::Silent => {
                             subscribing.schedule_heartbeat();
                             continue;
                         },
@@ -360,6 +360,7 @@ enum Credit {
 
 enum SyncRefresh {
     Recorded,
+    Silent,
     Received(Result<features::mint::SettledInvoice, crate::lightning::StreamEnded>),
     Failed,
     Stopped,
@@ -428,7 +429,15 @@ impl Subscribing {
         synced_at: time::OffsetDateTime,
         stop: &stop::Stop,
     ) -> SyncRefresh {
-        assert!(matches!(self.session, Session::Listening { .. }));
+        let Session::Listening { stream, sync: ListeningSync::Pending(pending_at), .. } =
+            &self.session
+        else {
+            unreachable!("record_sync runs only while listening with a pending sync");
+        };
+        assert_eq!(*pending_at, synced_at);
+        if !stream.is_answered() {
+            return SyncRefresh::Silent;
+        }
         let span = tracing::info_span!("mint settlement");
         async {
             let pool = self.database.pool();
@@ -505,6 +514,9 @@ impl Subscribing {
             };
             if let Some(received) = stream.try_next() {
                 return SyncRefresh::Received(received);
+            }
+            if !stream.is_answered() {
+                return SyncRefresh::Silent;
             }
             let pool = self.database.pool();
             let recorded = tokio::select! {

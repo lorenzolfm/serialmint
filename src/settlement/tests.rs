@@ -1116,3 +1116,118 @@ async fn heartbeat_transport_timeout_and_invalid_response_pause_and_drop_listeni
         tokio::time::timeout(WAIT_MAX, task).await.unwrap().unwrap().unwrap();
     }
 }
+
+#[tokio::test]
+async fn silent_stream_never_advances_synced_at_or_purges_unpaid_quote_past_grace() {
+    use crate::lightning::Lightning as _;
+
+    const START_UNIX: i64 = 1_762_600_000;
+    let test_database = database::testing::test_database().await;
+    let current = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(START_UNIX));
+    let current_for_clock = std::sync::Arc::clone(&current);
+    let clock = std::sync::Arc::new(move || {
+        time::OffsetDateTime::from_unix_timestamp(
+            current_for_clock.load(std::sync::atomic::Ordering::SeqCst),
+        )
+        .unwrap()
+    });
+    let (database, _close_pool) = database_runtime::Database::build_with_clock(
+        test_database.database_url(),
+        database_runtime::PoolOptions::new(
+            "settlement-silent-test",
+            std::num::NonZeroU16::new(4).unwrap(),
+            CONNECTION_WAIT_MAX,
+        ),
+        clock,
+        database::Budgeting::Required,
+    );
+    let pool = database.pool();
+    let lightning = std::sync::Arc::new(crate::lightning::FakeLightning::new());
+    lightning.set_now(Some(time::OffsetDateTime::from_unix_timestamp(START_UNIX).unwrap()));
+
+    let (older_quote_id, _older_digest, older_payment_hash) =
+        create_unpaid_quote(&database, &lightning, 42).await;
+    let quote_life_secs = i64::try_from(features::mint::QUOTE_LIFE.as_secs()).unwrap();
+    let grace_secs = i64::try_from(features::mint::QUOTE_PURGE_GRACE.as_secs()).unwrap();
+    let expires_unix = START_UNIX + quote_life_secs;
+    let expires_at = time::OffsetDateTime::from_unix_timestamp(expires_unix).unwrap();
+    let amount = database::types::PositiveBigint::try_from(10).unwrap();
+    for _ in 0..150 {
+        let outcome = lightning
+            .add_invoice(crate::lightning::InvoiceRequest {
+                amount_satoshis: amount,
+                memo: None,
+                expires_at,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(outcome, crate::lightning::AddInvoiceOutcome::Created(_)));
+    }
+
+    current.store(expires_unix + grace_secs + 300, std::sync::atomic::Ordering::SeqCst);
+    lightning.silent_next_subscribe();
+
+    let (stop, guard) = stop::new();
+    let task = tokio::spawn(crate::settlement::run(
+        crate::settlement::Subscriber::new()
+            .with_retry_after(FAST_RETRY)
+            .with_open_wait_max(FAST_OPEN_WAIT)
+            .with_sync_heartbeat(FAST_HEARTBEAT),
+        database.clone(),
+        as_lightning(&lightning),
+        stop,
+    ));
+    wait_for_subscribers(&lightning, 1).await;
+
+    let heartbeats = tokio::time::timeout(WAIT_MAX, async {
+        while lightning.node_liveness_calls() < 3 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(heartbeats.is_ok(), "silent subscriber did not run liveness heartbeats");
+
+    let snapshot = database::within(database::Budget::of(1), features::mint::read_cursor(&pool))
+        .await
+        .unwrap();
+    assert_eq!(snapshot.synced_at, None);
+
+    let batch = std::num::NonZeroU16::new(100).unwrap();
+    let deleted = database::within(
+        database::Budget::of(1),
+        features::mint::delete_expired_unpaid_batch(&pool, batch),
+    )
+    .await
+    .unwrap();
+    assert_eq!(deleted, 0);
+    assert!(matches!(
+        find_quote(&database, older_quote_id).await,
+        database::queries::mint_quotes::MintQuote::Unpaid(_)
+    ));
+
+    assert_eq!(lightning.settle(older_payment_hash), 1);
+    wait_for_cursor(&database, 1).await;
+    assert!(matches!(
+        find_quote(&database, older_quote_id).await,
+        database::queries::mint_quotes::MintQuote::Paid(_)
+    ));
+
+    let synced_after_delivery = tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let snapshot =
+                database::within(database::Budget::of(1), features::mint::read_cursor(&pool))
+                    .await
+                    .unwrap();
+            if let Some(synced_at) = snapshot.synced_at {
+                return synced_at;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(synced_after_delivery.unix_timestamp() >= expires_unix + grace_secs + 300);
+
+    drop(guard);
+    tokio::time::timeout(WAIT_MAX, task).await.unwrap().unwrap().unwrap();
+}
