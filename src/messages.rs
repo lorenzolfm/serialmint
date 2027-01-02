@@ -1366,9 +1366,13 @@ mod tests {
             .await;
             assert_eq!(lightning.calls_for(hash), vec!["pay", "track", "pay"], "{label}");
 
+            let failed_at = time::OffsetDateTime::from_unix_timestamp(
+                current.load(std::sync::atomic::Ordering::SeqCst),
+            )
+            .unwrap();
             lightning.inner.set_tracked_payment(
                 hash,
-                crate::lightning::PaymentState::Failed { created_at: None },
+                crate::lightning::PaymentState::Failed { created_at: Some(failed_at) },
             );
             let _ = settle_pending_melts().await;
             assert_eq!(

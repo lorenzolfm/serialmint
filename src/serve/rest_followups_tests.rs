@@ -633,7 +633,9 @@ async fn nut17_websocket_streams_mint_quote_melt_quote_and_proof_state_updates()
     wait_for_pay_outbox_idle(&served, &lightning, melt_hash, 1).await;
     lightning.set_tracked_payment(
         melt_hash,
-        serialmint::lightning::PaymentState::Failed { created_at: None },
+        serialmint::lightning::PaymentState::Failed {
+            created_at: Some(serialmint::clock::now_utc()),
+        },
     );
     assert_eq!(served.settle_pending_melts(std::time::Duration::ZERO).await.unwrap().failed, 1);
 

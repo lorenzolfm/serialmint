@@ -82,8 +82,9 @@ lncli trackpayment --json <payment_hash>
 - For `SUCCEEDED`, allow automatic settlement first. If it stalls, verify the preimage and
   fee for the matching payment and follow the settlement procedure below.
 - For `FAILED`, check that the failure belongs to this attempt. Automatic recovery ignores
-  failures created more than five seconds before `pending_at`. The message must be inactive
-  before the lookup and still have the same state and revival count when proofs are released.
+  failures with no creation time or created before `pending_at` (including when LND's clock lags
+  behind `pending_at`). The message must be inactive before the lookup and still have the same
+  state and revival count when proofs are released.
 - If `TrackPaymentV2` returns gRPC `NotFound`, the cron releases proofs and resets the quote
   to `UNPAID` only if the message was already dead before the lookup and is still dead with
   the same revival count. A retry or revival during lookup requires a fresh check.

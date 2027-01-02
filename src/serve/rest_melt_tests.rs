@@ -566,9 +566,25 @@ async fn unknown_is_not_failed_and_only_definite_failure_frees_pending_proofs() 
     assert_eq!(check_in_flight.failed, 0);
     assert_eq!(check_in_flight.still_pending, 1);
 
+    let pending_at_unix_micros: i64 = served
+        .look()
+        .await
+        .unwrap()
+        .query_one(
+            "SELECT (EXTRACT(EPOCH FROM pending_at) * 1000000)::bigint
+               FROM melt_quotes WHERE payment_hash = $1",
+            &[&payment_hash.as_bytes().as_slice()],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let pending_at =
+        time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(pending_at_unix_micros) * 1000)
+            .unwrap();
+
     lightning.set_tracked_payment(
         payment_hash,
-        serialmint::lightning::PaymentState::Failed { created_at: None },
+        serialmint::lightning::PaymentState::Failed { created_at: Some(pending_at) },
     );
     lightning.set_track_error(payment_hash, Some("lnd temporarily unreachable".to_owned()));
     let check_error = served.settle_pending_melts(std::time::Duration::ZERO).await.unwrap();
@@ -601,36 +617,37 @@ async fn unknown_is_not_failed_and_only_definite_failure_frees_pending_proofs() 
     assert_eq!(status, axum::http::StatusCode::OK);
     assert_eq!(still_pending_quote["state"], "PENDING");
 
-    let pending_at_unix_micros: i64 = served
-        .look()
-        .await
-        .unwrap()
-        .query_one(
-            "SELECT (EXTRACT(EPOCH FROM pending_at) * 1000000)::bigint
-               FROM melt_quotes WHERE payment_hash = $1",
-            &[&payment_hash.as_bytes().as_slice()],
-        )
-        .await
-        .unwrap()
-        .get(0);
-    let pending_at =
-        time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(pending_at_unix_micros) * 1000)
-            .unwrap();
     lightning.set_tracked_payment(
         payment_hash,
-        serialmint::lightning::PaymentState::Failed {
-            created_at: Some(pending_at - time::Duration::seconds(6)),
-        },
+        serialmint::lightning::PaymentState::Failed { created_at: None },
     );
-    let check_stale_failed = served.settle_pending_melts(std::time::Duration::ZERO).await.unwrap();
-    assert_eq!(check_stale_failed.failed, 0);
-    assert_eq!(check_stale_failed.still_pending, 1);
+    let check_missing_ts = served.settle_pending_melts(std::time::Duration::ZERO).await.unwrap();
+    assert_eq!(check_missing_ts.failed, 0);
+    assert_eq!(check_missing_ts.still_pending, 1);
 
     lightning.set_tracked_payment(
         payment_hash,
         serialmint::lightning::PaymentState::Failed {
             created_at: Some(pending_at - time::Duration::seconds(5)),
         },
+    );
+    let check_stale_5s = served.settle_pending_melts(std::time::Duration::ZERO).await.unwrap();
+    assert_eq!(check_stale_5s.failed, 0);
+    assert_eq!(check_stale_5s.still_pending, 1);
+
+    lightning.set_tracked_payment(
+        payment_hash,
+        serialmint::lightning::PaymentState::Failed {
+            created_at: Some(pending_at - time::Duration::seconds(1)),
+        },
+    );
+    let check_stale_1s = served.settle_pending_melts(std::time::Duration::ZERO).await.unwrap();
+    assert_eq!(check_stale_1s.failed, 0);
+    assert_eq!(check_stale_1s.still_pending, 1);
+
+    lightning.set_tracked_payment(
+        payment_hash,
+        serialmint::lightning::PaymentState::Failed { created_at: Some(pending_at) },
     );
     let check_failed = served.settle_pending_melts(std::time::Duration::ZERO).await.unwrap();
     assert_eq!(check_failed.failed, 1);
@@ -1009,7 +1026,9 @@ async fn admin_lists_pending_melts_revives_dead_pay_requested_and_expire_quotes_
 
     lightning.set_tracked_payment(
         payment_hash,
-        serialmint::lightning::PaymentState::Failed { created_at: None },
+        serialmint::lightning::PaymentState::Failed {
+            created_at: Some(serialmint::clock::now_utc()),
+        },
     );
     let dispatch_live = served.settle_pending_melts(std::time::Duration::ZERO).await.unwrap();
     assert_eq!(dispatch_live.failed, 0);
